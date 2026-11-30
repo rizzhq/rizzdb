@@ -267,11 +267,6 @@ impl std::fmt::Debug for KeyLogRoot {
 }
 
 impl KeyLogRoot {
-    /// The tail `[sealed, len)`, unsorted.
-    fn tail(&self) -> impl Iterator<Item = KeyEntry> + '_ {
-        (self.sealed..self.len).map(|i| self.log.get(i))
-    }
-
     /// The newest entry of `key` with `ts ≤ at`: `None` = no entry, `Some((t, None))` = a
     /// tombstone, `Some((t, Some(owner)))` = a put. One pass over the tail (at most
     /// `tail_bound` entries) and one binary search per run; a put wins over a tombstone at the
@@ -299,11 +294,21 @@ impl KeyLogRoot {
                     best = Some((*ts, *owner));
                 }
             });
-        for run in self.runs.iter() {
+        // Log order = commit order: if the tail already holds a visible PUT, no older run can
+        // beat it (same-ts puts cannot happen, and a put beats a tombstone at the same ts).
+        if let Some((ts, owner)) = best
+            && owner != TOMBSTONE
+        {
+            return Some((Timestamp::new(ts), Some(owner)));
+        }
+        for run in self.runs.iter().rev() {
             if let Some((_, ts, owner)) = run.newest(key, at)
                 && better(&best, (*ts, *owner))
             {
                 best = Some((*ts, *owner));
+                if *owner != TOMBSTONE {
+                    break;
+                }
             }
         }
         best.map(|(ts, owner)| (Timestamp::new(ts), owner_of(owner)))
@@ -313,9 +318,38 @@ impl KeyLogRoot {
     /// `> k`) in entry order, one per `(key, ts)`: a merge of the runs and a sorted copy of the
     /// tail.
     pub fn cursor(&self, from: Bound<&[u8]>) -> KeyLogCursor {
-        let tail = sort_resolved(self.tail().collect());
+        self.cursor_bounded(from, Bound::Unbounded)
+    }
+
+    /// Like [`KeyLogRoot::cursor`], but skips unsealed tail entries outside `[from, upper]`
+    /// before cloning or sorting (Phase 36: avoids cloning/sorting the whole tail on short
+    /// range scans).
+    pub fn cursor_bounded(&self, from: Bound<&[u8]>, upper: Bound<&[u8]>) -> KeyLogCursor {
+        let mut tail_entries = Vec::new();
+        if self.sealed < self.len {
+            self.log
+                .for_each_in(self.sealed, self.len, |(k, ts, owner)| {
+                    let above_lo = match from {
+                        Bound::Included(lo) => &**k >= lo,
+                        Bound::Excluded(lo) => &**k > lo,
+                        Bound::Unbounded => true,
+                    };
+                    if !above_lo {
+                        return;
+                    }
+                    let below_hi = match upper {
+                        Bound::Included(hi) => &**k <= hi,
+                        Bound::Excluded(hi) => &**k < hi,
+                        Bound::Unbounded => true,
+                    };
+                    if below_hi {
+                        tail_entries.push((Arc::clone(k), *ts, *owner));
+                    }
+                });
+        }
+        let tail = sort_resolved(tail_entries);
         let mut pos: Vec<usize> = self.runs.iter().map(|r| r.start(from)).collect();
-        pos.push(start_of(&tail, from));
+        pos.push(0);
         KeyLogCursor {
             runs: self.runs.clone(),
             tail: tail.into(),

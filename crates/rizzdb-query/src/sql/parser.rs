@@ -27,15 +27,15 @@ pub enum Statement {
         table: String,
         /// Optional explicit column list.
         columns: Option<Vec<String>>,
-        /// Rows of literal values.
-        rows: Vec<Vec<Value>>,
+        /// Rows of literal values or positional parameters.
+        rows: Vec<Vec<SqlArg>>,
     },
     /// `UPDATE table SET col = val, ... [WHERE expr]`
     Update {
         /// Target table name.
         table: String,
-        /// `(column_name, value)` assignments.
-        assignments: Vec<(String, Value)>,
+        /// `(column_name, value_or_param)` assignments.
+        assignments: Vec<(String, SqlArg)>,
         /// Optional `WHERE` filter.
         filter: Option<SqlExpr>,
     },
@@ -155,6 +155,15 @@ pub struct OrderItem {
     pub order: Order,
 }
 
+/// A literal value or positional parameter (`$1`, `$2`, ...) in `INSERT` / `UPDATE`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SqlArg {
+    /// Constant literal value.
+    Literal(Value),
+    /// Positional parameter (1-based).
+    Param(usize),
+}
+
 /// A parsed SQL expression.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SqlExpr {
@@ -162,6 +171,8 @@ pub enum SqlExpr {
     Column(ColRef),
     /// Constant literal.
     Literal(Value),
+    /// Positional parameter (`$1`, `$2`, ...; 1-based).
+    Param(usize),
     /// Comparison.
     Cmp(CmpOp, Box<SqlExpr>, Box<SqlExpr>),
     /// Conjunction.
@@ -490,7 +501,7 @@ impl Parser {
             self.expect(&Token::LParen)?;
             let mut vals = Vec::new();
             loop {
-                vals.push(self.parse_literal()?);
+                vals.push(self.parse_arg()?);
                 if !self.consume_if(&Token::Comma) {
                     break;
                 }
@@ -515,7 +526,7 @@ impl Parser {
         loop {
             let col = self.parse_ident()?;
             self.expect(&Token::Eq)?;
-            let val = self.parse_literal()?;
+            let val = self.parse_arg()?;
             assignments.push((col, val));
             if !self.consume_if(&Token::Comma) {
                 break;
@@ -757,10 +768,22 @@ impl Parser {
             self.expect(&Token::RParen)?;
             return Ok(inner);
         }
+        if let Some(&Token::Param(idx)) = self.peek() {
+            self.pos += 1;
+            return Ok(SqlExpr::Param(idx));
+        }
         if self.is_literal_start() {
             return Ok(SqlExpr::Literal(self.parse_literal()?));
         }
         Ok(SqlExpr::Column(self.parse_col_ref()?))
+    }
+
+    fn parse_arg(&mut self) -> Result<SqlArg> {
+        if let Some(&Token::Param(idx)) = self.peek() {
+            self.pos += 1;
+            return Ok(SqlArg::Param(idx));
+        }
+        Ok(SqlArg::Literal(self.parse_literal()?))
     }
 
     fn is_literal_start(&self) -> bool {

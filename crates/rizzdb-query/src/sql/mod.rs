@@ -17,9 +17,108 @@ use crate::rewrite::optimize;
 use crate::{ResultSet, run};
 
 pub use parser::{
-    ColRef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt, SqlExpr, Statement,
-    TableRef, parse_sql,
+    ColRef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt, SqlArg, SqlExpr,
+    Statement, TableRef, parse_sql,
 };
+
+/// A pre-parsed SQL statement with optional positional parameters (`$1`, `$2`, ...).
+///
+/// Created once via [`prepare_sql`] and executed repeatedly with different parameter slices
+/// without re-lexing or re-parsing. Single-table primary-key point lookups (`SELECT`, `UPDATE`,
+/// `DELETE`) also take a direct `get_by_pk` fast path.
+#[derive(Clone, Debug)]
+pub struct PreparedSql {
+    stmt: Statement,
+    param_count: usize,
+    pk_select: Option<PkSelectFastPath>,
+}
+
+/// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> = $N | <lit>` (single-table,
+/// no joins/grouping/ordering) so repeated OLTP point reads skip binder, optimizer, and planner.
+#[derive(Clone, Debug)]
+struct PkSelectFastPath {
+    table: String,
+    key_col: String,
+    key_arg: SqlArg,
+    /// `None` for `*`, or `Some(vec![(col_name, output_name)])`.
+    projection: Option<Vec<(String, String)>>,
+    limit_zero: bool,
+}
+
+/// Parses and validates a SQL statement for repeated parameterized execution.
+pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
+    let stmt = parse_sql(sql)?;
+    let param_count = max_param_in_stmt(&stmt);
+    let pk_select = match &stmt {
+        Statement::Select(s) => analyze_pk_select(s),
+        _ => None,
+    };
+    Ok(PreparedSql {
+        stmt,
+        param_count,
+        pk_select,
+    })
+}
+
+impl PreparedSql {
+    /// Number of positional parameters (`$1..=$N`) referenced by this statement.
+    pub fn param_count(&self) -> usize {
+        self.param_count
+    }
+
+    /// Executes a prepared `SELECT` against `reader` with `params`.
+    pub fn query(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
+        self.check_params(params)?;
+        if let Some(fp) = &self.pk_select
+            && let Some(rs) = try_exec_pk_select(reader, fp, params)?
+        {
+            return Ok(rs);
+        }
+        let Statement::Select(select) = &self.stmt else {
+            return Err(Error::InvalidQuery {
+                message: "PreparedSql::query accepts SELECT statements only".to_owned(),
+            });
+        };
+        let bound = subst_select(select, params)?;
+        exec_select(reader, &bound)
+    }
+
+    /// Executes the prepared statement inside an existing transaction with `params`.
+    pub fn execute_in_txn(&self, txn: &mut Txn<'_>, params: &[Value]) -> Result<SqlResult> {
+        self.check_params(params)?;
+        if let Some(fp) = &self.pk_select
+            && let Some(rs) = try_exec_pk_select(txn, fp, params)?
+        {
+            return Ok(SqlResult::Query(rs));
+        }
+        exec_stmt_in_txn(txn, &self.stmt, params)
+    }
+
+    /// Executes the prepared statement against `engine` with `params` (autocommit for DML).
+    pub fn execute(&self, engine: &Engine, params: &[Value]) -> Result<SqlResult> {
+        self.check_params(params)?;
+        if let Some(fp) = &self.pk_select {
+            let ro = engine.begin_read_only();
+            if let Some(rs) = try_exec_pk_select(&ro, fp, params)? {
+                return Ok(SqlResult::Query(rs));
+            }
+        }
+        exec_stmt_on_engine(engine, &self.stmt, params)
+    }
+
+    fn check_params(&self, params: &[Value]) -> Result<()> {
+        if params.len() < self.param_count {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "statement expects at least {} parameter(s), got {}",
+                    self.param_count,
+                    params.len()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
 
 /// The result of executing a SQL statement.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,22 +145,45 @@ pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
 
 /// Executes a `SELECT`, `EXPLAIN`, `INSERT`, `UPDATE`, or `DELETE` inside an existing transaction.
 pub fn execute_sql_in_txn(txn: &mut Txn<'_>, sql: &str) -> Result<SqlResult> {
-    match parse_sql(sql)? {
-        Statement::Select(select) => Ok(SqlResult::Query(exec_select(txn, &select)?)),
+    let stmt = parse_sql(sql)?;
+    exec_stmt_in_txn(txn, &stmt, &[])
+}
+
+/// Executes any supported SQL statement (`SELECT`, `EXPLAIN`, DML, or DDL) against `engine`.
+///
+/// DML statements run in their own transaction and commit automatically.
+pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
+    let stmt = parse_sql(sql)?;
+    exec_stmt_on_engine(engine, &stmt, &[])
+}
+
+fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Result<SqlResult> {
+    match stmt {
+        Statement::Select(select) => {
+            let bound = subst_select(select, params)?;
+            Ok(SqlResult::Query(exec_select(txn, &bound)?))
+        }
         Statement::Explain { logical, query } => {
-            Ok(SqlResult::Explain(exec_explain(txn, &query, logical)?))
+            let bound = subst_select(query, params)?;
+            Ok(SqlResult::Explain(exec_explain(txn, &bound, *logical)?))
         }
         Statement::Insert {
             table,
             columns,
             rows,
-        } => exec_insert(txn, &table, columns.as_deref(), &rows),
+        } => exec_insert(txn, table, columns.as_deref(), rows, params),
         Statement::Update {
             table,
             assignments,
             filter,
-        } => exec_update(txn, &table, &assignments, filter.as_ref()),
-        Statement::Delete { table, filter } => exec_delete(txn, &table, filter.as_ref()),
+        } => {
+            let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
+            exec_update(txn, table, assignments, bound_filter.as_ref(), params)
+        }
+        Statement::Delete { table, filter } => {
+            let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
+            exec_delete(txn, table, bound_filter.as_ref())
+        }
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::DropIndex { .. } => Err(Error::InvalidQuery {
@@ -70,18 +192,17 @@ pub fn execute_sql_in_txn(txn: &mut Txn<'_>, sql: &str) -> Result<SqlResult> {
     }
 }
 
-/// Executes any supported SQL statement (`SELECT`, `EXPLAIN`, DML, or DDL) against `engine`.
-///
-/// DML statements run in their own transaction and commit automatically.
-pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
-    match parse_sql(sql)? {
+fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> Result<SqlResult> {
+    match stmt {
         Statement::Select(select) => {
             let ro = engine.begin_read_only();
-            Ok(SqlResult::Query(exec_select(&ro, &select)?))
+            let bound = subst_select(select, params)?;
+            Ok(SqlResult::Query(exec_select(&ro, &bound)?))
         }
         Statement::Explain { logical, query } => {
             let ro = engine.begin_read_only();
-            Ok(SqlResult::Explain(exec_explain(&ro, &query, logical)?))
+            let bound = subst_select(query, params)?;
+            Ok(SqlResult::Explain(exec_explain(&ro, &bound, *logical)?))
         }
         Statement::Insert {
             table,
@@ -89,7 +210,7 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
             rows,
         } => {
             let mut tx = engine.begin();
-            let res = exec_insert(&mut tx, &table, columns.as_deref(), &rows)?;
+            let res = exec_insert(&mut tx, table, columns.as_deref(), rows, params)?;
             tx.commit()?;
             Ok(res)
         }
@@ -98,14 +219,16 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
             assignments,
             filter,
         } => {
+            let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
             let mut tx = engine.begin();
-            let res = exec_update(&mut tx, &table, &assignments, filter.as_ref())?;
+            let res = exec_update(&mut tx, table, assignments, bound_filter.as_ref(), params)?;
             tx.commit()?;
             Ok(res)
         }
         Statement::Delete { table, filter } => {
+            let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
             let mut tx = engine.begin();
-            let res = exec_delete(&mut tx, &table, filter.as_ref())?;
+            let res = exec_delete(&mut tx, table, bound_filter.as_ref())?;
             tx.commit()?;
             Ok(res)
         }
@@ -115,7 +238,7 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
             primary_key,
         } => {
             let mut pk_ids = Vec::with_capacity(primary_key.len());
-            for pk_name in &primary_key {
+            for pk_name in primary_key {
                 let pos = columns
                     .iter()
                     .position(|c| c.name == *pk_name)
@@ -127,8 +250,8 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
                 ));
             }
             let _ = engine.create_table(TableDefInput {
-                name,
-                columns,
+                name: name.clone(),
+                columns: columns.clone(),
                 primary_key: pk_ids,
             })?;
             Ok(SqlResult::Ddl)
@@ -141,11 +264,11 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
             bitmap,
         } => {
             let ro = engine.begin_read_only();
-            let table_id = ro.table(&table)?;
+            let table_id = ro.table(table)?;
             let def = ro.table_def(table_id)?;
             drop(ro);
             let mut col_ids = Vec::with_capacity(columns.len());
-            for col_name in &columns {
+            for col_name in columns {
                 let id =
                     def.live_column_named(col_name)
                         .ok_or_else(|| Error::UnknownColumnName {
@@ -153,9 +276,9 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
                         })?;
                 col_ids.push(id);
             }
-            if bitmap {
+            if *bitmap {
                 if col_ids.len() == 1 {
-                    let _ = engine.create_index(&name, table_id, col_ids[0])?;
+                    let _ = engine.create_index(name, table_id, col_ids[0])?;
                 } else {
                     let cols: Vec<rizzdb_core::BitmapColumn> = col_ids
                         .into_iter()
@@ -164,16 +287,16 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
                             bands: None,
                         })
                         .collect();
-                    let _ = engine.create_bitmap_index(&name, table_id, &cols)?;
+                    let _ = engine.create_bitmap_index(name, table_id, &cols)?;
                 }
             } else {
-                let _ = engine.create_ordered_index(&name, table_id, col_ids, unique)?;
+                let _ = engine.create_ordered_index(name, table_id, col_ids, *unique)?;
             }
             Ok(SqlResult::Ddl)
         }
         Statement::DropIndex { name } => {
             let ro = engine.begin_read_only();
-            let found = ro.index(&name);
+            let found = ro.index(name);
             drop(ro);
             let Some(idx_id) = found else {
                 return Err(Error::InvalidQuery {
@@ -222,11 +345,24 @@ fn exec_explain(reader: &impl Reader, select: &SelectStmt, logical_only: bool) -
     }
 }
 
+fn resolve_arg(arg: &SqlArg, params: &[Value]) -> Result<Value> {
+    match arg {
+        SqlArg::Literal(v) => Ok(v.clone()),
+        SqlArg::Param(idx) => params
+            .get(*idx - 1)
+            .cloned()
+            .ok_or_else(|| Error::InvalidQuery {
+                message: format!("missing parameter ${idx}"),
+            }),
+    }
+}
+
 fn exec_insert(
     txn: &mut Txn<'_>,
     table: &str,
     columns: Option<&[String]>,
-    rows: &[Vec<Value>],
+    rows: &[Vec<SqlArg>],
+    params: &[Value],
 ) -> Result<SqlResult> {
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
@@ -260,32 +396,76 @@ fn exec_insert(
             });
         }
         let mut full = vec![Value::Null; def.columns.len()];
-        for (&slot, val) in target_slots.iter().zip(row_vals) {
-            full[slot.index()] = val.clone();
+        for (&slot, arg) in target_slots.iter().zip(row_vals) {
+            full[slot.index()] = resolve_arg(arg, params)?;
         }
         txn.insert(table_id, Row::new(full))?;
     }
     Ok(SqlResult::Affected(rows.len()))
 }
 
+/// If `filter` is `pk_col = <non-null literal>` for a single-column primary key, returns the
+/// literal value so `UPDATE`/`DELETE` can use O(1) `get_by_pk` instead of a full table scan.
+fn single_pk_eq_literal(def: &rizzdb_core::TableDef, filter: Option<&SqlExpr>) -> Option<Value> {
+    if def.primary_key.len() != 1 {
+        return None;
+    }
+    let pk_col = &def.columns[def.primary_key[0].index()];
+    let SqlExpr::Cmp(crate::CmpOp::Eq, lhs, rhs) = filter? else {
+        return None;
+    };
+    let (col_ref, lit) = match (lhs.as_ref(), rhs.as_ref()) {
+        (SqlExpr::Column(c), SqlExpr::Literal(v)) | (SqlExpr::Literal(v), SqlExpr::Column(c)) => {
+            (c, v)
+        }
+        _ => return None,
+    };
+    if col_ref.table.is_none()
+        && col_ref.column == pk_col.name
+        && !matches!(lit, Value::Null)
+        && pk_col.data_type.admits(lit)
+    {
+        Some(lit.clone())
+    } else {
+        None
+    }
+}
+
 fn exec_update(
     txn: &mut Txn<'_>,
     table: &str,
-    assignments: &[(String, Value)],
+    assignments: &[(String, SqlArg)],
     filter: Option<&SqlExpr>,
+    params: &[Value],
 ) -> Result<SqlResult> {
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
-    let bound_filter = filter
-        .map(|f| binder::bind_table_filter(&def, f))
-        .transpose()?;
     let mut updates: Vec<(ColumnId, Value)> = Vec::with_capacity(assignments.len());
-    for (name, val) in assignments {
+    for (name, arg) in assignments {
         let id = def
             .live_column_named(name)
             .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-        updates.push((id, val.clone()));
+        updates.push((id, resolve_arg(arg, params)?));
     }
+    if let Some(pk_val) = single_pk_eq_literal(&def, filter) {
+        let Some((row_id, row)) = txn.get_by_pk(table_id, &[pk_val])? else {
+            return Ok(SqlResult::Affected(0));
+        };
+        let mut values: Vec<Value> = (0..def.columns.len())
+            .map(|i| {
+                row.slot(&def, ColumnId::new(u16::try_from(i).expect("fits")))
+                    .clone()
+            })
+            .collect();
+        for (id, val) in &updates {
+            values[id.index()] = val.clone();
+        }
+        txn.update(table_id, row_id, Row::new(values))?;
+        return Ok(SqlResult::Affected(1));
+    }
+    let bound_filter = filter
+        .map(|f| binder::bind_table_filter(&def, f))
+        .transpose()?;
     let rows = txn.scan(table_id)?;
     let mut affected = 0;
     for (row_id, row) in rows {
@@ -312,6 +492,13 @@ fn exec_update(
 fn exec_delete(txn: &mut Txn<'_>, table: &str, filter: Option<&SqlExpr>) -> Result<SqlResult> {
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
+    if let Some(pk_val) = single_pk_eq_literal(&def, filter) {
+        let Some((row_id, _)) = txn.get_by_pk(table_id, &[pk_val])? else {
+            return Ok(SqlResult::Affected(0));
+        };
+        txn.delete(table_id, row_id)?;
+        return Ok(SqlResult::Affected(1));
+    }
     let bound_filter = filter
         .map(|f| binder::bind_table_filter(&def, f))
         .transpose()?;
@@ -327,4 +514,237 @@ fn exec_delete(txn: &mut Txn<'_>, table: &str, filter: Option<&SqlExpr>) -> Resu
         affected += 1;
     }
     Ok(SqlResult::Affected(affected))
+}
+
+fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
+    if !select.joins.is_empty() || !select.group_by.is_empty() || !select.order_by.is_empty() {
+        return None;
+    }
+    let SqlExpr::Cmp(crate::CmpOp::Eq, lhs, rhs) = select.filter.as_ref()? else {
+        return None;
+    };
+    let (col_ref, key_arg) =
+        match (lhs.as_ref(), rhs.as_ref()) {
+            (SqlExpr::Column(c), SqlExpr::Param(idx))
+            | (SqlExpr::Param(idx), SqlExpr::Column(c)) => (c, SqlArg::Param(*idx)),
+            (SqlExpr::Column(c), SqlExpr::Literal(v))
+            | (SqlExpr::Literal(v), SqlExpr::Column(c)) => (c, SqlArg::Literal(v.clone())),
+            _ => return None,
+        };
+    if let Some(t) = &col_ref.table {
+        let alias = select.from.alias.as_deref().unwrap_or(&select.from.name);
+        if t != alias && t != &select.from.name {
+            return None;
+        }
+    }
+    let projection = if select.items.len() == 1 && matches!(select.items[0], SelectItem::Wildcard) {
+        None
+    } else {
+        let mut cols = Vec::with_capacity(select.items.len());
+        for item in &select.items {
+            match item {
+                SelectItem::Column { col, alias } => {
+                    if let Some(t) = &col.table {
+                        let table_alias = select.from.alias.as_deref().unwrap_or(&select.from.name);
+                        if t != table_alias && t != &select.from.name {
+                            return None;
+                        }
+                    }
+                    let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
+                    cols.push((col.column.clone(), out_name));
+                }
+                _ => return None,
+            }
+        }
+        Some(cols)
+    };
+    Some(PkSelectFastPath {
+        table: select.from.name.clone(),
+        key_col: col_ref.column.clone(),
+        key_arg,
+        projection,
+        limit_zero: select.limit == Some(0),
+    })
+}
+
+fn try_exec_pk_select(
+    reader: &impl Reader,
+    fp: &PkSelectFastPath,
+    params: &[Value],
+) -> Result<Option<ResultSet>> {
+    let table_id = reader.table_id(&fp.table)?;
+    let def = reader.table_def(table_id)?;
+    if def.primary_key.len() != 1 {
+        return Ok(None);
+    }
+    let pk_col = &def.columns[def.primary_key[0].index()];
+    if pk_col.name != fp.key_col {
+        return Ok(None);
+    }
+    let key_val = resolve_arg(&fp.key_arg, params)?;
+    if matches!(key_val, Value::Null) {
+        // SQL `pk = NULL` evaluates to UNKNOWN -> 0 rows.
+        let out_cols = resolve_fast_path_columns(&def, fp.projection.as_deref())?;
+        let meta = out_cols
+            .into_iter()
+            .map(|(_, name, dt)| (name, dt))
+            .collect();
+        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+    }
+    if !pk_col.data_type.admits(&key_val) {
+        // Fall back to full binder for type-mismatch diagnostics.
+        return Ok(None);
+    }
+    let out_cols = resolve_fast_path_columns(&def, fp.projection.as_deref())?;
+    let meta: Vec<(String, rizzdb_core::DataType)> = out_cols
+        .iter()
+        .map(|(_, name, dt)| (name.clone(), *dt))
+        .collect();
+    if fp.limit_zero {
+        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+    }
+    let Some((_, row)) = reader.get_by_pk(table_id, &[key_val])? else {
+        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+    };
+    let mut vals = Vec::with_capacity(out_cols.len());
+    for (col_id, _, _) in &out_cols {
+        vals.push(row.slot(&def, *col_id).clone());
+    }
+    Ok(Some(ResultSet::from_rows(meta, vec![vals])))
+}
+
+fn resolve_fast_path_columns(
+    def: &rizzdb_core::TableDef,
+    projection: Option<&[(String, String)]>,
+) -> Result<Vec<(ColumnId, String, rizzdb_core::DataType)>> {
+    match projection {
+        None => Ok(def
+            .live_columns()
+            .map(|(id, c)| (id, c.name.clone(), c.data_type))
+            .collect()),
+        Some(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (col_name, out_name) in items {
+                let id =
+                    def.live_column_named(col_name)
+                        .ok_or_else(|| Error::UnknownColumnName {
+                            name: col_name.clone(),
+                        })?;
+                out.push((id, out_name.clone(), def.columns[id.index()].data_type));
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn max_param_in_arg(arg: &SqlArg) -> usize {
+    match arg {
+        SqlArg::Literal(_) => 0,
+        SqlArg::Param(i) => *i,
+    }
+}
+
+fn max_param_in_expr(expr: &SqlExpr) -> usize {
+    match expr {
+        SqlExpr::Column(_) | SqlExpr::Literal(_) => 0,
+        SqlExpr::Param(i) => *i,
+        SqlExpr::Cmp(_, a, b) | SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
+            max_param_in_expr(a).max(max_param_in_expr(b))
+        }
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) => max_param_in_expr(a),
+    }
+}
+
+fn max_param_in_select(select: &SelectStmt) -> usize {
+    let mut m = select.filter.as_ref().map_or(0, max_param_in_expr);
+    for j in &select.joins {
+        if let Some(on) = &j.on {
+            m = m.max(max_param_in_expr(on));
+        }
+    }
+    m
+}
+
+fn max_param_in_stmt(stmt: &Statement) -> usize {
+    match stmt {
+        Statement::Select(s) | Statement::Explain { query: s, .. } => max_param_in_select(s),
+        Statement::Insert { rows, .. } => rows
+            .iter()
+            .flat_map(|r| r.iter())
+            .map(max_param_in_arg)
+            .max()
+            .unwrap_or(0),
+        Statement::Update {
+            assignments,
+            filter,
+            ..
+        } => assignments
+            .iter()
+            .map(|(_, a)| max_param_in_arg(a))
+            .max()
+            .unwrap_or(0)
+            .max(filter.as_ref().map_or(0, max_param_in_expr)),
+        Statement::Delete { filter, .. } => filter.as_ref().map_or(0, max_param_in_expr),
+        Statement::CreateTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropIndex { .. } => 0,
+    }
+}
+
+fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
+    Ok(match expr {
+        SqlExpr::Column(c) => SqlExpr::Column(c.clone()),
+        SqlExpr::Literal(v) => SqlExpr::Literal(v.clone()),
+        SqlExpr::Param(idx) => {
+            let v = params
+                .get(*idx - 1)
+                .cloned()
+                .ok_or_else(|| Error::InvalidQuery {
+                    message: format!("missing parameter ${idx}"),
+                })?;
+            SqlExpr::Literal(v)
+        }
+        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
+            *op,
+            Box::new(subst_expr(a, params)?),
+            Box::new(subst_expr(b, params)?),
+        ),
+        SqlExpr::And(a, b) => SqlExpr::And(
+            Box::new(subst_expr(a, params)?),
+            Box::new(subst_expr(b, params)?),
+        ),
+        SqlExpr::Or(a, b) => SqlExpr::Or(
+            Box::new(subst_expr(a, params)?),
+            Box::new(subst_expr(b, params)?),
+        ),
+        SqlExpr::Not(a) => SqlExpr::Not(Box::new(subst_expr(a, params)?)),
+        SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(subst_expr(a, params)?)),
+    })
+}
+
+fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
+    if params.is_empty() && max_param_in_select(select) == 0 {
+        return Ok(select.clone());
+    }
+    let mut joins = Vec::with_capacity(select.joins.len());
+    for j in &select.joins {
+        joins.push(JoinClause {
+            kind: j.kind,
+            table: j.table.clone(),
+            on: j.on.as_ref().map(|e| subst_expr(e, params)).transpose()?,
+        });
+    }
+    Ok(SelectStmt {
+        items: select.items.clone(),
+        from: select.from.clone(),
+        joins,
+        filter: select
+            .filter
+            .as_ref()
+            .map(|e| subst_expr(e, params))
+            .transpose()?,
+        group_by: select.group_by.clone(),
+        order_by: select.order_by.clone(),
+        limit: select.limit,
+    })
 }

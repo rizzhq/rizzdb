@@ -42,6 +42,8 @@ pub(crate) enum Token {
     Gt,
     /// `>=`
     Ge,
+    /// Positional parameter placeholder (`$1`, `$2`, ...; 1-based).
+    Param(usize),
 }
 
 fn lex_err(msg: impl Into<String>) -> Error {
@@ -224,6 +226,23 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                     i += 1;
                 }
                 out.push(Token::Ident(sql[start..i].to_owned()));
+            }
+            b'$' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(lex_err("expected parameter index after '$'"));
+                }
+                let idx: usize = sql[start..i]
+                    .parse()
+                    .map_err(|_| lex_err("invalid parameter index"))?;
+                if idx == 0 {
+                    return Err(lex_err("parameter indices are 1-based (got $0)"));
+                }
+                out.push(Token::Param(idx));
             }
             _ => {
                 let ch = sql[i..].chars().next().expect("valid utf8");

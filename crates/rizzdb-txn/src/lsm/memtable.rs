@@ -64,7 +64,7 @@ impl MemRoot {
     }
 
     /// The key log of `tree`, if this memtable has one.
-    fn log(&self, tree: Tree) -> Option<&KeyLogRoot> {
+    pub(super) fn log(&self, tree: Tree) -> Option<&KeyLogRoot> {
         self.logs.iter().find(|(t, _)| *t == tree).map(|(_, l)| l)
     }
 
