@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase 29a (criterion 5, spec "Benchmarks and harnesses"): builds `rizzdb-bench` without
 features (the measurement build: no `verify`, so no `testing` in the engine) and runs every
-measurement command of `suite_p2` (`scripts/bench/gce-startup.sh`) that the spec puts in the
+measurement command of `SUITES["p2"]` (`scripts/bench/gce_startup.py`) that the spec puts in the
 measurement build, at the smallest scale. Fails unless each exits 0 and prints
 `testing: off`. Full tier (AGENTS.md).
 
