@@ -712,9 +712,39 @@ impl DataType {
             _ => None,
         }
     }
+
+    /// Standard PostgreSQL wire protocol type OID for this [`DataType`].
+    pub fn pg_oid(self) -> i32 {
+        match self {
+            Self::Bool => 16,             // BOOLOID
+            Self::Int64 => 20,            // INT8OID
+            Self::Text => 25,             // TEXTOID
+            Self::Json => 114,            // JSONOID
+            Self::Float64 => 701,         // FLOAT8OID
+            Self::Date => 1082,           // DATEOID
+            Self::Timestamp => 1114,      // TIMESTAMPOID
+            Self::Decimal { .. } => 1700, // NUMERICOID
+        }
+    }
 }
 
 impl Value {
+    /// Formats `self` in PostgreSQL v3 text wire format (`None` for SQL `NULL`).
+    pub fn pg_text(&self) -> Option<String> {
+        match self {
+            Value::Null => None,
+            Value::Bool(true) => Some("t".to_owned()),
+            Value::Bool(false) => Some("f".to_owned()),
+            Value::Int64(n) => Some(n.to_string()),
+            Value::Float64(f) => Some(f.get().to_string()),
+            Value::Text(s) => Some(s.as_ref().to_owned()),
+            Value::Json(j) => Some(j.as_str().to_owned()),
+            Value::Decimal(d) => Some(d.to_string()),
+            Value::Date(d) => Some(d.to_string()),
+            Value::Timestamp(t) => Some(t.to_string()),
+        }
+    }
+
     /// The borrowed physical value (ADR 0026 decision 2).
     #[inline]
     pub fn physical(&self) -> Physical<'_> {

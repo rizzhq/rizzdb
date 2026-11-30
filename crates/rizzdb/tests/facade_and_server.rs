@@ -1,0 +1,340 @@
+//! Phase 35 integration tests: public `rizzdb` embedding facade and real TCP PostgreSQL v3.0
+//! wire protocol server sessions.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use rizzdb::server::{Server, ServerConfig};
+use rizzdb::{Database, DatabaseConfig, SqlResult, StorageKind};
+use tempfile::tempdir;
+
+#[test]
+fn embedding_facade_persistence_transactions_and_online_backup() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            storage: StorageKind::Column,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        db.execute(
+            "CREATE TABLE products (
+                id INT PRIMARY KEY,
+                name TEXT NOT NULL,
+                price DOUBLE,
+                in_stock BOOL
+            )"
+        )
+        .unwrap(),
+        SqlResult::Ddl
+    );
+    assert_eq!(
+        db.execute(
+            "INSERT INTO products VALUES (1, 'Keyboard', 79.5, TRUE), (2, 'Mouse', NULL, FALSE)"
+        )
+        .unwrap(),
+        SqlResult::Affected(2)
+    );
+
+    // Named and typed row access.
+    let rows = db
+        .query("SELECT id, name, price, in_stock FROM products ORDER BY id ASC")
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.row(0).get_i64("id").unwrap(), Some(1));
+    assert_eq!(rows.row(0).get_str("name").unwrap(), Some("Keyboard"));
+    assert_eq!(rows.row(0).get_f64("price").unwrap(), Some(79.5));
+    assert_eq!(rows.row(0).get_bool("in_stock").unwrap(), Some(true));
+    assert_eq!(rows.row(1).get_f64("price").unwrap(), None);
+    assert_eq!(rows.row(1).get_bool("in_stock").unwrap(), Some(false));
+
+    // Connection explicit transaction: commit persists, drop rolls back.
+    let mut conn = db.connect();
+    conn.begin().unwrap();
+    assert!(conn.in_transaction());
+    conn.execute("INSERT INTO products VALUES (3, 'Monitor', 299.0, TRUE)")
+        .unwrap();
+    conn.commit().unwrap();
+    assert!(!conn.in_transaction());
+
+    {
+        let mut aborted = db.connect();
+        aborted.begin().unwrap();
+        aborted
+            .execute("INSERT INTO products VALUES (4, 'Ghost', 1.0, FALSE)")
+            .unwrap();
+        // Dropped without commit -> rolls back.
+    }
+    drop(conn);
+
+    // Online backup into a fresh directory.
+    let backup_dir = tempdir().unwrap();
+    let _report = db.backup(backup_dir.path()).unwrap();
+    assert!(db.settle(Duration::from_secs(30)).unwrap());
+    db.close().unwrap();
+
+    // Reopen original and backup: both have rows 1, 2, 3 (not 4).
+    for path in [dir.path(), backup_dir.path()] {
+        let reopened = Database::open(path).unwrap();
+        let rows = reopened
+            .query("SELECT id FROM products ORDER BY id ASC")
+            .unwrap();
+        let ids: Vec<Option<i64>> = rows.iter().map(|r| r.get_i64("id").unwrap()).collect();
+        assert_eq!(ids, vec![Some(1), Some(2), Some(3)]);
+        reopened.close().unwrap();
+    }
+}
+
+/// Minimal PostgreSQL v3.0 wire protocol test client over raw TCP.
+struct PgClient {
+    stream: TcpStream,
+}
+
+#[derive(Debug)]
+struct PgResponse {
+    columns: Vec<(String, i32)>,
+    rows: Vec<Vec<Option<String>>>,
+    commands: Vec<String>,
+    errors: Vec<(String, String)>,
+    ready_status: u8,
+}
+
+impl PgClient {
+    fn connect(addr: std::net::SocketAddr, request_ssl: bool) -> Self {
+        let mut stream = TcpStream::connect(addr).expect("connect to server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+
+        if request_ssl {
+            // SSLRequest: len=8, code=80877103
+            let mut ssl = Vec::new();
+            ssl.extend_from_slice(&8_i32.to_be_bytes());
+            ssl.extend_from_slice(&80_877_103_i32.to_be_bytes());
+            stream.write_all(&ssl).expect("write SSLRequest");
+            let mut reply = [0u8; 1];
+            stream.read_exact(&mut reply).expect("read SSL reply");
+            assert_eq!(reply[0], b'N', "expected SSL refusal 'N'");
+        }
+
+        // StartupMessage: protocol 3.0 + user=postgres
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608_i32.to_be_bytes());
+        body.extend_from_slice(b"user\0postgres\0database\0rizzdb\0\0");
+        let len = i32::try_from(body.len() + 4).expect("startup len fits i32");
+        stream
+            .write_all(&len.to_be_bytes())
+            .expect("write startup len");
+        stream.write_all(&body).expect("write startup body");
+        stream.flush().expect("flush startup");
+
+        let mut client = Self { stream };
+        let resp = client.read_until_ready();
+        assert_eq!(resp.ready_status, b'I');
+        assert!(resp.errors.is_empty(), "startup errors: {:?}", resp.errors);
+        client
+    }
+
+    fn query(&mut self, sql: &str) -> PgResponse {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        let len = i32::try_from(payload.len() + 4).expect("query len fits i32");
+        self.stream.write_all(b"Q").expect("write Q tag");
+        self.stream
+            .write_all(&len.to_be_bytes())
+            .expect("write Q len");
+        self.stream.write_all(&payload).expect("write Q payload");
+        self.stream.flush().expect("flush Q");
+        self.read_until_ready()
+    }
+
+    fn terminate(mut self) {
+        self.stream.write_all(b"X").expect("write X tag");
+        self.stream
+            .write_all(&4_i32.to_be_bytes())
+            .expect("write X len");
+        let _ = self.stream.flush();
+    }
+
+    fn read_until_ready(&mut self) -> PgResponse {
+        let mut resp = PgResponse {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            commands: Vec::new(),
+            errors: Vec::new(),
+            ready_status: 0,
+        };
+        loop {
+            let mut hdr = [0u8; 5];
+            self.stream.read_exact(&mut hdr).expect("read msg header");
+            let tag = hdr[0];
+            let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            let mut body = vec![0u8; len - 4];
+            self.stream.read_exact(&mut body).expect("read msg body");
+
+            match tag {
+                b'T' => {
+                    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
+                    let mut pos = 2;
+                    for _ in 0..count {
+                        let end = body[pos..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .expect("null-terminated col name")
+                            + pos;
+                        let name = String::from_utf8_lossy(&body[pos..end]).into_owned();
+                        pos = end + 1;
+                        // skip table_oid(4) + attr(2), read type_oid(4), skip size(2)+mod(4)+fmt(2)
+                        let oid = i32::from_be_bytes([
+                            body[pos + 6],
+                            body[pos + 7],
+                            body[pos + 8],
+                            body[pos + 9],
+                        ]);
+                        pos += 18;
+                        resp.columns.push((name, oid));
+                    }
+                }
+                b'D' => {
+                    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
+                    let mut pos = 2;
+                    let mut row = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let clen = i32::from_be_bytes([
+                            body[pos],
+                            body[pos + 1],
+                            body[pos + 2],
+                            body[pos + 3],
+                        ]);
+                        pos += 4;
+                        if clen < 0 {
+                            row.push(None);
+                        } else {
+                            let n = clen as usize;
+                            row.push(Some(
+                                String::from_utf8_lossy(&body[pos..pos + n]).into_owned(),
+                            ));
+                            pos += n;
+                        }
+                    }
+                    resp.rows.push(row);
+                }
+                b'C' => {
+                    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+                    resp.commands
+                        .push(String::from_utf8_lossy(&body[..end]).into_owned());
+                }
+                b'E' => {
+                    let mut code = String::new();
+                    let mut msg = String::new();
+                    let mut pos = 0;
+                    while pos < body.len() && body[pos] != 0 {
+                        let field = body[pos];
+                        pos += 1;
+                        let end = body[pos..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .expect("null-terminated error field")
+                            + pos;
+                        let val = String::from_utf8_lossy(&body[pos..end]).into_owned();
+                        pos = end + 1;
+                        if field == b'C' {
+                            code = val;
+                        } else if field == b'M' {
+                            msg = val;
+                        }
+                    }
+                    resp.errors.push((code, msg));
+                }
+                b'Z' => {
+                    resp.ready_status = body[0];
+                    return resp;
+                }
+                b'R' | b'S' | b'K' | b'I' => {}
+                other => panic!("unexpected PG backend tag '{}'", other as char),
+            }
+        }
+    }
+}
+
+#[test]
+fn pgwire_server_end_to_end_tcp_sessions_transactions_and_clean_shutdown() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    // Client 1: SSL refusal + startup + DDL + multi-statement DML + SELECT.
+    let mut c1 = PgClient::connect(addr, true);
+    let r = c1.query(
+        "CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance INT);
+         INSERT INTO accounts VALUES (1, 'Alice', 100), (2, 'Bob', NULL);",
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.commands, vec!["CREATE TABLE", "INSERT 0 2"]);
+
+    let r = c1.query("SELECT id, owner, balance FROM accounts ORDER BY id ASC");
+    assert_eq!(
+        r.columns,
+        vec![
+            ("id".to_owned(), 20),
+            ("owner".to_owned(), 25),
+            ("balance".to_owned(), 20),
+        ]
+    );
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![
+                Some("1".to_owned()),
+                Some("Alice".to_owned()),
+                Some("100".to_owned()),
+            ],
+            vec![Some("2".to_owned()), Some("Bob".to_owned()), None],
+        ]
+    );
+    assert_eq!(r.commands, vec!["SELECT 2"]);
+
+    // Explicit transaction: BEGIN -> INSERT -> ROLLBACK.
+    let r = c1.query("BEGIN");
+    assert_eq!(r.ready_status, b'T');
+    let r = c1.query("INSERT INTO accounts VALUES (3, 'Temp', 50)");
+    assert_eq!(r.ready_status, b'T');
+    let r = c1.query("ROLLBACK");
+    assert_eq!(r.ready_status, b'I');
+
+    // Client 2 disconnects mid-transaction -> uncommitted row 4 must roll back.
+    {
+        let mut c2 = PgClient::connect(addr, false);
+        assert_eq!(c2.query("BEGIN").ready_status, b'T');
+        assert_eq!(
+            c2.query("INSERT INTO accounts VALUES (4, 'Dropped', 99)")
+                .ready_status,
+            b'T'
+        );
+        // Drop TCP socket without COMMIT or Terminate.
+    }
+
+    // Error response returns SQLSTATE and keeps connection usable.
+    let err_r = c1.query("SELECT * FROM nonexistent_table");
+    assert_eq!(err_r.errors.len(), 1);
+    assert_eq!(err_r.errors[0].0, "42P01");
+    assert_eq!(err_r.ready_status, b'I');
+
+    // Verify only rows 1 and 2 exist.
+    let final_r = c1.query("SELECT COUNT(*) AS n FROM accounts");
+    assert_eq!(final_r.rows, vec![vec![Some("2".to_owned())]]);
+
+    c1.terminate();
+    handle.shutdown().unwrap();
+}

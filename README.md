@@ -3,14 +3,15 @@
 **An experimental single-node storage and transaction engine in Rust, built around one MVCC
 core and per-table physical storage.**
 
-> **Status: a working Rust library, not a database product.** RizzDB has a single-node storage
-> and transaction engine: snapshot-isolated transactions, a write-ahead log with group commit,
-> row-primary and column-primary LSM tables, ordered and bitmap/facet secondary indexes, a
-> rule-based query core, crash recovery and online backup. Milestones P0–P3 are closed (P3,
-> consolidation with no new features, on 2026-11-30); next topics are picked from the
-> [roadmap](docs/roadmap.md).
-> There is no SQL frontend, no server, no stable on-disk format and no stable API. Nothing here
-> is claimed to be production-ready.
+> **Status: an experimental embedded library and PostgreSQL-wire server, not a production database.**
+> RizzDB has a single-node storage and transaction engine: snapshot-isolated transactions, a
+> write-ahead log with group commit, row-primary and column-primary LSM tables, ordered and
+> bitmap/facet secondary indexes, a cost-based query engine with streaming operators and hash
+> joins, a zero-dependency SQL frontend, crash recovery, online backup, an embedding facade crate
+> (`rizzdb`), and a standalone PostgreSQL v3.0 wire server (`rizzdb-server`). Milestones P0–P3
+> are closed (P3 on 2026-11-30), followed by Phases 31–35 from the [roadmap](docs/roadmap.md).
+> There is no stable on-disk format and no stable API. Nothing here is claimed to be
+> production-ready.
 >
 > **Which gate claims rest on.** GitHub Actions runs a short CI on every code push and the full
 > matrix when started by hand, at least at every phase close. Hosted runs started on 2026-11-30;
@@ -51,15 +52,16 @@ consequences leave the covering index open.
 
 ## Architecture as built
 
-The workspace ([Cargo.toml](Cargo.toml)) has eight crates under `crates/` plus the reference
+The workspace ([Cargo.toml](Cargo.toml)) has nine crates under `crates/` plus the reference
 model under `tests/model` and the test seeds under `tests/seed`. Phase 29 moves these
 boundaries (in 29b `rizzdb-column` folded into `rizzdb-lsm` as `rizzdb_lsm::memtable`, and the
 query AST moved from `rizzdb-core` to `rizzdb-query`; in 29c the engine's concurrency foundation
 left `rizzdb-txn` as `rizzdb-base`, and indexes and facets left it as `rizzdb-index`;
-[P3 plan](docs/p3-plan.md)).
+[P3 plan](docs/p3-plan.md)). Phase 35 adds the top-level `rizzdb` facade and server crate.
 
 | Crate | What it holds |
 | --- | --- |
+| `rizzdb` | Public embedding facade (`Database`, `DatabaseConfig`, `StorageKind`, `Connection`, `QueryRows`, `NamedRow`), zero-dependency PostgreSQL v3.0 wire protocol server (`server::Server`, `ServerHandle`), and the standalone `rizzdb-server` CLI binary |
 | `rizzdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, query results (`ResultSet`), errors |
 | `rizzdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
 | `rizzdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction; the delta log (`memtable`), the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is the key log); the table-columns scan of an LSM table (`colscan`). It knows no transactions |
