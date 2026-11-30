@@ -192,7 +192,11 @@ fn index_plans_equal_the_row_store() {
             let (auto, trace) = execute_traced(&tx, &q).unwrap();
             let rows_path = execute(&tx, &q.clone().force_access_path(AccessPath::Row)).unwrap();
             assert_eq!(auto.to_rows(), rows_path.to_rows(), "{q:?}");
-            assert_eq!(trace.path, AccessPath::Index, "{q:?}");
+            if limit > 0 {
+                assert_eq!(trace.path, AccessPath::Index, "{q:?}");
+            } else {
+                assert!(auto.is_empty(), "{q:?}");
+            }
             let text = explain(&tx, &q).unwrap().to_string();
             if text.contains("keep=") && !text.contains("keep=all") {
                 pushed += 1;

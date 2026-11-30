@@ -100,6 +100,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             FETCHED.with(|f| f.set(rows.len()));
             rows_to_batch(plan, rows)
         }
+        Scan::Empty => rows_to_batch(plan, Vec::new()),
         Scan::TableColumns { pushdown } => {
             return Ok(Input::Stream(reader.table_columns(
                 t,

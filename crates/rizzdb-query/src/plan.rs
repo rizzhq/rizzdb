@@ -11,7 +11,10 @@ use rizzdb_core::{
     ValueRange,
 };
 
+use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
+use crate::logical::LogicalPlan;
 use crate::reader::Reader;
+use crate::rewrite::{combine_conjuncts, optimize};
 
 /// How rows are read.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,7 +44,7 @@ pub enum Scan {
         /// Per condition, its index position and values (OR).
         conds: Vec<BitmapCond>,
         /// The candidates' upper bound from the captured roots, when the planner asked for
-        /// one (item 8b's selectivity rule), for `explain`.
+        /// one (cost-based selection), for `explain`.
         estimate: Option<u64>,
     },
     /// Phase 23 (spec "Planner"): an ordered-index read of an equality prefix and at most one
@@ -66,6 +69,9 @@ pub enum Scan {
         /// Pushed-down range.
         pushdown: Option<ValueRange>,
     },
+    /// Phase 31: a constant-folded empty scan (contradictory filter or `LIMIT 0`) that reads
+    /// no rows from storage.
+    Empty,
 }
 
 /// Phase 24b: one condition of a [`Scan::Bitmap`]: rows whose value at an unbanded position
@@ -135,7 +141,9 @@ impl Scan {
     /// The access path.
     pub fn path(&self) -> AccessPath {
         match self {
-            Self::RowPoint { .. } | Self::RowRange { .. } | Self::RowFull => AccessPath::Row,
+            Self::RowPoint { .. } | Self::RowRange { .. } | Self::RowFull | Self::Empty => {
+                AccessPath::Row
+            }
             Self::Bitmap { .. } | Self::OrderedIndex { .. } => AccessPath::Index,
             Self::TableColumns { .. } => AccessPath::TableColumns,
         }
@@ -168,19 +176,21 @@ pub struct Plan {
 /// matter to comparison, ADR 0026) cannot be a key, a key bound, an index value or a pushed-down
 /// value range, so its conjunct stays residual (review of items 4–5b, finding 1).
 fn usable_conjuncts(def: &TableDef, filter: Option<&BoundExpr>) -> Vec<(ColumnId, CmpOp, Value)> {
-    filter
-        .map(BoundExpr::conjuncts)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(BoundExpr::as_column_cmp)
-        .filter(|(_, op, _)| *op != CmpOp::Ne)
-        .filter(|(c, _, v)| {
-            def.columns
-                .get(c.index())
-                .is_some_and(|d| d.data_type.admits(v))
-        })
-        .map(|(c, op, v)| (c, op, v.clone()))
-        .collect()
+    let mut out = Vec::new();
+    if let Some(filter) = filter {
+        filter.for_each_conjunct(&mut |e| {
+            if let Some((c, op, v)) = e.as_column_cmp()
+                && op != CmpOp::Ne
+                && def
+                    .columns
+                    .get(c.index())
+                    .is_some_and(|d| d.data_type.admits(v))
+            {
+                out.push((c, op, v.clone()));
+            }
+        });
+    }
+    out
 }
 
 /// The tighter of two lower (`lower = true`) or upper bounds.
@@ -351,70 +361,48 @@ fn bitmap_conditions(
     indexes: &[IndexDef],
     filter: Option<&BoundExpr>,
 ) -> Vec<BitmapCond> {
-    filter
-        .map(BoundExpr::conjuncts)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|e| {
-            let (c, values) = equality_condition(def, e)?;
-            let (index, position) = bitmap_index_on(def, indexes, c)?;
-            Some(BitmapCond {
-                index: index.clone(),
-                position,
-                values,
-            })
-        })
-        .collect()
-}
-
-/// Phase 24 (ADR 0032 decision 5; spec "The selectivity rule"): the largest share of the
-/// table's rows a bitmap scan may return to replace the row path (a key range or the full row
-/// scan), where it fetches its rows from the row store. Item 9 set it from the measured
-/// crossovers (decision 15, spec note 11; default before data 0.3): on the `p24-pre` sweep the
-/// bitmap lookup beats the row scan at every point through 50 % (0.68 × there). Phase 25b
-/// (ADR 0035 decision 6): the projection case of ADR 0032 decision 5 is gone with projections.
-pub const BITMAP_MAX_FRACTION_ROW: f64 = 0.7;
-
-/// Phase 24: the largest share to replace the table-columns scan of a column-primary table, where
-/// the bitmap scan fetches its rows from the table's column store. Item 9 set it from the
-/// measured crossovers (decision 15, spec note 11; default before data 0.1): on the `p24-pre`
-/// sweep the bitmap lookup beats the table-columns scan at 0.1 % and loses from 1 %, where its
-/// fetches miss the block cache. Phase 25a item A10b (decision 9, spec note 13): on format 2
-/// the lookup and the `Fetch` counts beat the table-columns scan through 1 % and lose from 3 %,
-/// so 0.02. Item A10c (the batched column fetch; decision 9's last re-set, spec note 14): the
-/// lookup beats the scan through 50 % and the `Fetch` counts through 25 % (0.91–1.24 ×) and
-/// lose at 50 % (1.8–1.9 ×), so 0.35 (between 25 % and 50 %).
-pub const BITMAP_MAX_FRACTION_COLUMN: f64 = 0.35;
-
-/// Phase 24 (item 8b; item 9's refinement of decision 15, spec note 11): the fraction by where
-/// the bitmap scan fetches its rows, which is the table's store (Phase 25b, ADR 0035 decision
-/// 6: no projection fetch source). A column-primary table's alternative is its table-columns
-/// scan, against which the column fraction applies; every other alternative is a row path.
-fn bitmap_fraction(alternative: &Scan) -> f64 {
-    match alternative {
-        Scan::TableColumns { .. } => BITMAP_MAX_FRACTION_COLUMN,
-        _ => BITMAP_MAX_FRACTION_ROW,
+    let mut out = Vec::new();
+    if let Some(filter) = filter {
+        filter.for_each_conjunct(&mut |e| {
+            if let Some((c, values)) = equality_condition(def, e)
+                && let Some((index, position)) = bitmap_index_on(def, indexes, c)
+            {
+                out.push(BitmapCond {
+                    index: index.clone(),
+                    position,
+                    values,
+                });
+            }
+        });
     }
+    out
 }
 
-/// Phase 24 (item 8b, spec "The selectivity rule"): the automatic bitmap scan, if it beats the
-/// alternative (what the rules choose without the bitmap index), whose `fraction` is asked only
-/// when a condition was estimated ([`bitmap_fraction`]). Each condition is estimated
-/// on its own (`Reader::bitmap_estimate`, no wait); a condition whose index does not cover the
-/// snapshot now is left out of the scan, so its conjunct stays in the residual (known limit).
-/// The scan is chosen if the smallest condition's cardinality (plus own writes) is at most
-/// `fraction` times the table's rows (the smallest bitmap total of the captured roots).
+/// Counts top-level conjuncts in `filter` without allocating.
+fn conjunct_count(filter: Option<&BoundExpr>) -> usize {
+    let mut n = 0;
+    if let Some(f) = filter {
+        f.for_each_conjunct(&mut |_| n += 1);
+    }
+    n
+}
+
+/// Phase 31 (amending ADR 0032): the automatic bitmap scan, chosen by the cost model
+/// (`cost::choose_bitmap_vs_scan`) against the alternative scan (`RowScan` or
+/// `TableColumnsScan`). Each condition is estimated on its own (`Reader::bitmap_estimate`, no
+/// wait); a condition whose index does not cover the snapshot now is left out of the scan, so
+/// its conjunct stays in the residual.
 fn select_bitmap(
     reader: &impl Reader,
     table: TableId,
     def: &TableDef,
     indexes: &[IndexDef],
-    filter: Option<&BoundExpr>,
-    fraction: impl FnOnce() -> f64,
+    bound: &BoundQuery,
+    alternative: &Scan,
 ) -> Option<Scan> {
     let mut covered = Vec::new();
     let mut best: Option<rizzdb_txn::Estimate> = None;
-    for cond in bitmap_conditions(def, indexes, filter) {
+    for cond in bitmap_conditions(def, indexes, bound.filter.as_ref()) {
         let one = rizzdb_txn::BitmapScan {
             table,
             conds: vec![cond.select()],
@@ -431,9 +419,26 @@ fn select_bitmap(
         }
     }
     let estimate = best?;
-    #[allow(clippy::cast_precision_loss)]
-    let within = estimate.candidates as f64 <= fraction() * estimate.rows as f64;
-    within.then_some(Scan::Bitmap {
+    let storage = match alternative {
+        Scan::TableColumns { .. } => TableStorage::Column,
+        _ => TableStorage::Lsm,
+    };
+    let bitmap_res = residual_for_bitmap(def, bound.filter.as_ref(), &covered);
+    let scan_cols = bound.needed_columns().len();
+    let fetch_cols = bound.needed_columns_with_filter(bitmap_res.as_ref()).len();
+    let filter_conjuncts = conjunct_count(bound.filter.as_ref());
+    let residual_conjuncts = conjunct_count(bitmap_res.as_ref());
+    let prefer = choose_bitmap_vs_scan(BitmapCostInput {
+        storage,
+        rows: estimate.rows,
+        candidates: estimate.candidates,
+        scan_cols,
+        fetch_cols,
+        filter_conjuncts,
+        residual_conjuncts,
+        is_facet_fetch: false,
+    });
+    prefer.then_some(Scan::Bitmap {
         conds: covered,
         estimate: Some(estimate.candidates),
     })
@@ -662,44 +667,241 @@ fn full_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<S
     (def.storage == TableStorage::Column).then(|| table_columns_scan(def, conjuncts))
 }
 
-/// Plans a query by the rules, or by its forced path.
+/// Fast-path check for a single-conjunct primary-key point lookup (`pk = literal`, non-NULL,
+/// admitted by the column type). Avoids `LogicalPlan` construction, rewrites and `indexes_of`.
+fn fast_pk_point(def: &TableDef, filter: Option<&BoundExpr>) -> Option<Value> {
+    let [pk] = def.primary_key[..] else {
+        return None;
+    };
+    let (col, op, val) = filter?.as_column_cmp()?;
+    if col == pk && op == CmpOp::Eq && def.columns[pk.index()].data_type.admits(val) {
+        Some(val.clone())
+    } else {
+        None
+    }
+}
+
+/// Plans a query via the logical plan and rewrite pipeline (with a fast path for simple
+/// primary-key point lookups), then cost-based physical access-path selection.
 pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
     let table = reader.table_id(&query.table)?;
     let def = reader.table_def(table)?;
     let bound = query.bind(&def)?;
+    if query.force.is_none()
+        && bound.limit != Some(0)
+        && let Some(key) = fast_pk_point(&def, bound.filter.as_ref())
+    {
+        let residual = bound.filter.clone();
+        let needed = bound.needed_columns_with_filter(residual.as_ref());
+        return Ok(Plan {
+            table,
+            def,
+            query: bound,
+            needed,
+            residual,
+            scan: Scan::RowPoint { key },
+            forced: false,
+        });
+    }
+    let logical = optimize(LogicalPlan::from_bound(
+        table,
+        def.clone(),
+        &bound,
+        query.force,
+    ));
+    plan_from_optimized(reader, table, def, bound, &logical, query.force)
+}
+
+/// Plans an already-built [`LogicalPlan`] into a physical [`Plan`].
+///
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] for [`LogicalPlan::Join`] (until hash join execution lands)
+/// or a standalone [`LogicalPlan::Empty`] with no base table.
+pub fn plan_logical(reader: &impl Reader, logical: &LogicalPlan) -> Result<Plan> {
+    let optimized = optimize(logical.clone());
+    let mut node = &optimized;
+    let mut limit = None;
+    let mut order_by = Vec::new();
+    let mut select = Vec::new();
+    let mut group_by = Vec::new();
+    let mut aggs = Vec::new();
+    let mut output = optimized.schema();
+    let mut filters = Vec::new();
+
+    loop {
+        match node {
+            LogicalPlan::Limit { count, input } => {
+                limit = Some(*count);
+                node = input;
+            }
+            LogicalPlan::Sort { keys, input } => {
+                order_by.clone_from(keys);
+                node = input;
+            }
+            LogicalPlan::Aggregate {
+                group_by: gb,
+                aggs: ag,
+                schema,
+                input,
+            } => {
+                group_by.clone_from(gb);
+                aggs.clone_from(ag);
+                output.clone_from(schema);
+                node = input;
+            }
+            LogicalPlan::Project {
+                columns,
+                schema,
+                input,
+            } => {
+                select.clone_from(columns);
+                output.clone_from(schema);
+                node = input;
+            }
+            LogicalPlan::Filter { predicate, input } => {
+                filters.push(predicate.clone());
+                node = input;
+            }
+            LogicalPlan::TableScan {
+                table,
+                def,
+                filters: scan_filters,
+                force,
+                ..
+            } => {
+                let mut all_filters = scan_filters.clone();
+                all_filters.extend(filters);
+                let bound = BoundQuery {
+                    filter: combine_conjuncts(all_filters),
+                    select: if select.is_empty() && group_by.is_empty() && aggs.is_empty() {
+                        def.live_columns().map(|(c, _)| c).collect()
+                    } else {
+                        select
+                    },
+                    group_by,
+                    aggs,
+                    order_by,
+                    limit,
+                    output,
+                };
+                return plan_bound(reader, *table, def.clone(), bound, *force);
+            }
+            LogicalPlan::Join { .. } => {
+                return Err(Error::Unsupported {
+                    message: "join execution is not implemented yet".to_owned(),
+                });
+            }
+            LogicalPlan::Empty { .. } => {
+                return Err(Error::Unsupported {
+                    message: "cannot execute standalone Empty logical plan without a base table"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+}
+
+/// Lowers an optimized single-table [`LogicalPlan`] (derived from `bound`) into a physical
+/// [`Plan`], handling constant-folded `Empty` subtrees without touching storage.
+fn plan_from_optimized(
+    reader: &impl Reader,
+    table: TableId,
+    def: TableDef,
+    mut bound: BoundQuery,
+    logical: &LogicalPlan,
+    force: Option<AccessPath>,
+) -> Result<Plan> {
+    if is_empty_logical(logical) {
+        bound.filter = None;
+        let needed = bound.needed_columns_with_filter(None);
+        return Ok(Plan {
+            table,
+            def,
+            query: bound,
+            needed,
+            residual: None,
+            scan: Scan::Empty,
+            forced: force.is_some(),
+        });
+    }
+    let mut filters = Vec::new();
+    collect_logical_filters(logical, &mut filters);
+    bound.filter = combine_conjuncts(filters);
+    plan_bound(reader, table, def, bound, force)
+}
+
+fn is_empty_logical(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Empty { .. } => true,
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => is_empty_logical(input),
+        LogicalPlan::TableScan { .. } | LogicalPlan::Join { .. } => false,
+    }
+}
+
+fn collect_logical_filters(plan: &LogicalPlan, out: &mut Vec<BoundExpr>) {
+    match plan {
+        LogicalPlan::TableScan { filters, .. } => out.extend(filters.iter().cloned()),
+        LogicalPlan::Filter { predicate, input } => {
+            collect_logical_filters(input, out);
+            out.push(predicate.clone());
+        }
+        LogicalPlan::Project { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => collect_logical_filters(input, out),
+        LogicalPlan::Join { .. } | LogicalPlan::Empty { .. } => {}
+    }
+}
+
+/// Physical access-path selection over a bound single-table query. Fetches `Reader::indexes_of`
+/// lazily only when primary-key rules do not already decide the scan.
+fn plan_bound(
+    reader: &impl Reader,
+    table: TableId,
+    def: TableDef,
+    bound: BoundQuery,
+    force: Option<AccessPath>,
+) -> Result<Plan> {
     let conjuncts = usable_conjuncts(&def, bound.filter.as_ref());
-    let indexes = reader.indexes_of(table);
     let unavailable = |path| Error::AccessPathUnavailable { path };
-    let scan = match query.force {
+    let scan = match force {
         Some(AccessPath::Row) => row_scan(&def, &conjuncts)?,
-        Some(AccessPath::Index) => match bitmap_scan(&def, &indexes, bound.filter.as_ref()) {
-            Some(scan) => scan,
-            None => ordered_scan(reader, &def, &indexes, &bound, &conjuncts)?
-                .ok_or_else(|| unavailable(AccessPath::Index))?,
-        },
+        Some(AccessPath::Index) => {
+            let indexes = reader.indexes_of(table);
+            match bitmap_scan(&def, &indexes, bound.filter.as_ref()) {
+                Some(scan) => scan,
+                None => ordered_scan(reader, &def, &indexes, &bound, &conjuncts)?
+                    .ok_or_else(|| unavailable(AccessPath::Index))?,
+            }
+        }
         Some(AccessPath::TableColumns) => table_columns_scan(&def, &conjuncts),
         None => match row_scan(&def, &conjuncts)? {
             point @ Scan::RowPoint { .. } => point,
             // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
             // seek; then the index, the table-columns scan.
             range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
-            // Phase 24 (item 8b): the ordered-index rule keeps priority and captures no bitmap
-            // root; then the bitmap scan only if the selectivity rule prefers it to the path
-            // the rules choose without it.
-            row => match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
-                Some(ordered) => ordered,
-                None => {
-                    let alternative = full_scan(&def, &conjuncts).unwrap_or(row);
-                    select_bitmap(reader, table, &def, &indexes, bound.filter.as_ref(), || {
-                        bitmap_fraction(&alternative)
-                    })
-                    .unwrap_or(alternative)
+            // Ordered-index rule keeps priority and captures no bitmap root; then the bitmap
+            // scan if the cost model prefers it to the full-scan alternative.
+            row => {
+                let indexes = reader.indexes_of(table);
+                match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
+                    Some(ordered) => ordered,
+                    None => {
+                        let alternative = full_scan(&def, &conjuncts).unwrap_or(row);
+                        select_bitmap(reader, table, &def, &indexes, &bound, &alternative)
+                            .unwrap_or(alternative)
+                    }
                 }
-            },
+            }
         },
     };
     let residual = residual(&def, bound.filter.as_ref(), &scan);
-    let needed = needed_with(&bound, residual.as_ref());
+    let needed = bound.needed_columns_with_filter(residual.as_ref());
     Ok(Plan {
         table,
         def,
@@ -707,8 +909,34 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
         needed,
         residual,
         scan,
-        forced: query.force.is_some(),
+        forced: force.is_some(),
     })
+}
+
+/// The filter left after a bitmap scan with `conds`: drops conjuncts answered exactly by
+/// `conds` (ADR 0025 key types only).
+fn residual_for_bitmap(
+    def: &TableDef,
+    filter: Option<&BoundExpr>,
+    conds: &[BitmapCond],
+) -> Option<BoundExpr> {
+    let filter = filter?;
+    // The key types (ADR 0025 decision 3), the only types a bitmap index holds
+    // (`is_index_type`): no condition is on a `Float64` or `Json` column.
+    let exact = |c: ColumnId| def.columns[c.index()].data_type.is_key_type();
+    let mut kept = Vec::new();
+    filter.for_each_conjunct(&mut |e| {
+        let answered = equality_condition(def, e).is_some_and(|(c, values)| {
+            exact(c)
+                && conds
+                    .iter()
+                    .any(|cond| cond.column() == c && cond.values == values)
+        });
+        if !answered {
+            kept.push(e.clone());
+        }
+    });
+    combine_conjuncts(kept)
 }
 
 /// The filter left after `scan`: a bitmap scan returns exactly the rows meeting each of its
@@ -717,36 +945,13 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
 /// `Timestamp`, ADR 0026). For `Float64` it is as well (ADR 0010: `F64` stores one NaN and no
 /// −0.0); its conjuncts stay because no bitmap condition is on a `Float64` column (a bitmap
 /// index holds index types only, the key types). A conjunct whose condition the scan does not
-/// hold stays (item 8b: a condition left out of the scan).
+/// hold stays.
 fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<BoundExpr> {
     let filter = filter?;
     let Scan::Bitmap { conds, .. } = scan else {
         return Some(filter.clone());
     };
-    // The key types (ADR 0025 decision 3), the only types a bitmap index holds
-    // (`is_index_type`): no condition is on a `Float64` or `Json` column.
-    let exact = |c: ColumnId| def.columns[c.index()].data_type.is_key_type();
-    filter
-        .conjuncts()
-        .into_iter()
-        .filter(|e| {
-            let answered = equality_condition(def, e).is_some_and(|(c, values)| {
-                exact(c)
-                    && conds
-                        .iter()
-                        .any(|cond| cond.column() == c && cond.values == values)
-            });
-            !answered
-        })
-        .cloned()
-        .reduce(|a, b| BoundExpr::And(Box::new(a), Box::new(b)))
-}
-
-/// The columns the operators read with this residual filter.
-fn needed_with(bound: &BoundQuery, residual: Option<&BoundExpr>) -> Vec<ColumnId> {
-    let mut q = bound.clone();
-    q.filter = residual.cloned();
-    q.needed_columns()
+    residual_for_bitmap(def, Some(filter), conds)
 }
 
 impl Plan {
@@ -902,6 +1107,7 @@ impl fmt::Display for Plan {
                     Self::bound(&r.upper, false)
                 ),
             },
+            Scan::Empty => format!("Empty {table}"),
         });
         if self.forced {
             let last = lines.len() - 1;

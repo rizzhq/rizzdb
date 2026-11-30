@@ -127,3 +127,13 @@ renaming: the Context's `Txn::facet_counts` (one index) still exists under that 
 `Txn::try_facet_counts_filtered` and `Txn::facet_counts_filtered_unguarded`, beside
 `Txn::bitmap_scan`, `Txn::facet_candidates` and the two estimates.
 
+
+### 2026-11-30, Phase 31: cost-based access-path selection replaces fixed selectivity fractions
+
+In Phase 31 ([spec](../specs/phase-31-logical-plan-and-cost-model.md)), `BITMAP_MAX_FRACTION_ROW`
+and `BITMAP_MAX_FRACTION_COLUMN` are removed and replaced by `rizzdb_query::cost::choose_bitmap_vs_scan`.
+Both `Scan::Bitmap` and `FacetPath::Fetch` now compare an explicit per-row / per-column fetch cost
+against the alternative scan cost (`RowScan` or `TableColumnsScan`), accounting for storage format,
+scanned vs. fetched column counts, eliminated filter conjuncts, and facet fetch overhead. On a
+column-primary table at 50 % selectivity, query bitmap lookups now choose `Scan::Bitmap` (closing
+P2 decision log row 59) while facet `Fetch` with a residual filter chooses `FacetPath::Scan`.

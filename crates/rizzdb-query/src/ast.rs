@@ -66,6 +66,18 @@ impl CmpOp {
             other => other,
         }
     }
+
+    /// The logical negation (`NOT (a op b)` ⇔ `a negated(op) b`, exact under 3-valued NULLs).
+    pub fn negated(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+        }
+    }
 }
 
 /// An unbound expression over column names.
@@ -509,16 +521,33 @@ impl BoundExpr {
         }
     }
 
-    /// The top-level conjuncts (`a AND (b AND c)` → `[a, b, c]`).
-    pub fn conjuncts(&self) -> Vec<&BoundExpr> {
+    /// Appends the top-level conjuncts (`a AND (b AND c)` → `[a, b, c]`) into `out`.
+    pub fn push_conjuncts<'a>(&'a self, out: &mut Vec<&'a BoundExpr>) {
         match self {
             Self::And(a, b) => {
-                let mut out = a.conjuncts();
-                out.extend(b.conjuncts());
-                out
+                a.push_conjuncts(out);
+                b.push_conjuncts(out);
             }
-            other => vec![other],
+            other => out.push(other),
         }
+    }
+
+    /// Visits each top-level conjunct (`a AND (b AND c)` → `a`, `b`, `c`) without allocating.
+    pub fn for_each_conjunct<'a>(&'a self, f: &mut impl FnMut(&'a BoundExpr)) {
+        match self {
+            Self::And(a, b) => {
+                a.for_each_conjunct(f);
+                b.for_each_conjunct(f);
+            }
+            other => f(other),
+        }
+    }
+
+    /// The top-level conjuncts (`a AND (b AND c)` → `[a, b, c]`).
+    pub fn conjuncts(&self) -> Vec<&BoundExpr> {
+        let mut out = Vec::new();
+        self.push_conjuncts(&mut out);
+        out
     }
 
     /// `column op literal` (either side order, normalized to column on the left) with a
@@ -606,8 +635,14 @@ impl BoundQuery {
 
     /// Every table column the query reads, in first-use order.
     pub fn needed_columns(&self) -> Vec<ColumnId> {
+        self.needed_columns_with_filter(self.filter.as_ref())
+    }
+
+    /// Every table column the query reads when its filter is replaced by `filter`, in first-use
+    /// order (avoids cloning `BoundQuery` during planning).
+    pub fn needed_columns_with_filter(&self, filter: Option<&BoundExpr>) -> Vec<ColumnId> {
         let mut out = Vec::new();
-        if let Some(f) = &self.filter {
+        if let Some(f) = filter {
             f.columns(&mut out);
         }
         for c in self

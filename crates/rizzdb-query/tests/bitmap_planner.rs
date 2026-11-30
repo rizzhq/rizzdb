@@ -447,17 +447,13 @@ fn planned(tx: &Txn<'_>, q: &Query) -> String {
     explain(tx, q).unwrap().to_string()
 }
 
-/// Item 8b (exit 3, spec "The selectivity rule"): around each fraction, per alternative. The
-/// table's rows bound is 1 000 (clean indexes); item 9's fractions, keyed by where the bitmap
-/// scan fetches its rows (spec note 11; Phase 25a note 13 for the column fraction): a
-/// candidates bound at most 0.35 × 1 000 takes the
-/// bitmap scan against the table-columns scan (fetches from the column-primary store), at most
-/// 0.7 × 1 000 against the row path (the row store); just above, the alternative. Phase 25b
-/// (ADR 0035 decision 6): the projection case is deleted.
+/// Phase 31 (amending ADR 0032; P2 decision log row 59): the cost model replaces the fixed
+/// fractions. On a column-primary table, a 2-column lookup (`SELECT id, a`) beats
+/// `TableColumnsScan` through 50 % (510/1 000 chooses `BitmapScan`) and switches to
+/// `TableColumnsScan` at 60 % (600/1 000). On a row-primary table, the crossover stays around
+/// 70 % (695 takes `BitmapScan`, 705 takes `RowScan`).
 #[test]
 fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
-    assert!((rizzdb_query::BITMAP_MAX_FRACTION_ROW - 0.7).abs() < f64::EPSILON);
-    assert!((rizzdb_query::BITMAP_MAX_FRACTION_COLUMN - 0.35).abs() < f64::EPSILON);
     let e = rule_engine();
     let tx = e.begin_read_only();
     let q = |t: &str, a: &[i64]| {
@@ -468,23 +464,25 @@ fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
             .unwrap();
         Query::table(t).filter(filter).select(["id", "a"])
     };
-    // Column-primary: the table-columns scan, fraction 0.35 (350 rows of 1 000; Phase 25a item
-    // A10c): 350 candidates at the boundary take the bitmap scan, 351 the scan.
+    // Column-primary: 2-column lookup (`id`, `a`) crosses over near ~57.6 %:
+    // 2 rows, 350 rows, and 510 rows (~50 %, closing P2 row 59) choose BitmapScan;
+    // 600 rows (60 %) chooses TableColumnsScan.
     assert!(planned(&tx, &q("tc", &[6])).contains("BitmapScan tc_a in (6) est=2"));
     assert!(planned(&tx, &q("tc", &[0, 1, 5])).contains("BitmapScan tc_a in (0, 1, 5) est=350"));
-    assert!(planned(&tx, &q("tc", &[0, 1, 5, 7])).contains("TableColumnsScan tc"));
-    // The row path: fraction 0.7 (700 rows).
+    assert!(planned(&tx, &q("tc", &[0, 1, 3])).contains("BitmapScan tc_a in (0, 1, 3) est=510"));
+    assert!(planned(&tx, &q("tc", &[2, 3])).contains("TableColumnsScan tc"));
+    // Row-primary: crosses over at 70 % (700 rows): 695 chooses BitmapScan, 705 RowScan.
     assert!(planned(&tx, &q("tr", &[0, 2, 3])).contains("BitmapScan tr_a in (0, 2, 3) est=695"));
     assert!(planned(&tx, &q("tr", &[1, 2, 3])).contains("RowScan tr"));
-    // `a = 2 OR a = 5` is one condition of 440 candidates (Phase 25a item A10c: above the
-    // column fraction): a row table takes it, a column-primary one does not.
+    // Pruning the filter column (`SELECT id` only, 440 rows = 44 %): both row and column-primary
+    // prefer BitmapScan because the filter column is neither scanned nor evaluated.
     let or = |t: &str| {
         Query::table(t)
             .filter(col("a").eq(lit(2)).or(col("a").eq(lit(5))))
             .select(["id"])
     };
     assert!(planned(&tx, &or("tr")).contains("BitmapScan tr_a in (2, 5) est=440"));
-    assert!(planned(&tx, &or("tc")).contains("TableColumnsScan tc"));
+    assert!(planned(&tx, &or("tc")).contains("BitmapScan tc_a in (2, 5) est=440"));
     // A forced index path takes the bitmap scan whatever the estimate (and estimates nothing).
     let forced = q("tc", &[3]).force_access_path(AccessPath::Index);
     assert!(planned(&tx, &forced).contains("BitmapScan tc_a in (3) (forced)"));
@@ -534,9 +532,10 @@ fn key_and_ordered_plans_capture_no_bitmap_root() {
 #[test]
 fn the_selectivity_rules_known_limits() {
     let e = rule_engine();
-    // The estimate is the smallest condition's cardinality: `a in (2, 3)` and `a in (0, 1, 4,
-    // 5, 8)` select 600 and 397 rows and none together, yet the column-primary table's scan
-    // is kept (Phase 25a item A10c: both above the column fraction's 350).
+    // The estimate is the smallest condition's cardinality, not the intersection's:
+    // `a in (1, 2, 3)` (705 rows) and `a in (0, 1, 3, 4, 5, 8)` (707 rows) intersect to only
+    // 415 rows (`a in (1, 3)`), yet both individual estimates exceed the column-primary cost
+    // crossover (~69.7 % for 2 filter conjuncts), so `TableColumnsScan` is kept.
     let tx = e.begin_read_only();
     let any_of = |a: &[i64]| {
         a.iter()
@@ -544,12 +543,12 @@ fn the_selectivity_rules_known_limits() {
             .reduce(Expr::or)
             .unwrap()
     };
-    let disjoint = Query::table("tc")
-        .filter(any_of(&[2, 3]))
-        .filter(any_of(&[0, 1, 4, 5, 8]))
-        .select(["id"]);
-    assert!(planned(&tx, &disjoint).contains("TableColumnsScan tc"));
-    assert_eq!(execute(&tx, &disjoint).unwrap().row_count(), 0);
+    let unselective_pair = Query::table("tc")
+        .filter(any_of(&[1, 2, 3]))
+        .filter(any_of(&[0, 1, 3, 4, 5, 8]))
+        .select(["id", "a"]);
+    assert!(planned(&tx, &unselective_pair).contains("TableColumnsScan tc"));
+    assert_eq!(execute(&tx, &unselective_pair).unwrap().row_count(), 415);
     // A row table's key range is the alternative: rejected, the plan is the range with the
     // bitmap conjunct residual; accepted, the range conjunct is residual.
     let ranged = |a: &[i64]| {
@@ -563,8 +562,8 @@ fn the_selectivity_rules_known_limits() {
             .filter(filter)
             .select(["id"])
     };
-    // 705 candidates, above the row fraction's 700.
-    let text = planned(&tx, &ranged(&[1, 2, 3]));
+    // 800 candidates, above the row-primary 2-conjunct cost crossover (~72.1 %).
+    let text = planned(&tx, &ranged(&[0, 1, 2, 3]));
     assert!(
         text.contains("RowRangeScan tr") && text.contains("(a = 3)"),
         "{text}"
