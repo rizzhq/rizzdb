@@ -73,6 +73,7 @@ mod memtable;
 mod probe;
 mod read;
 mod retained;
+mod row_cache;
 
 pub(crate) use compact::*;
 pub use config::*;
@@ -83,6 +84,7 @@ pub(crate) use memtable::*;
 pub use probe::*;
 pub(crate) use read::*;
 pub(crate) use retained::*;
+use row_cache::RowCache;
 
 type Handle = std::sync::Arc<RunHandle>;
 
@@ -170,6 +172,11 @@ pub struct LsmAuthority {
     /// memtable, an installed flush, compaction or backfill); set under the table's locks,
     /// taken by whoever then wakes the task with no lock held.
     storage_news: AtomicBool,
+    /// Phase 38: MVCC-safe sharded primary-key row cache (untimed leaf lock).
+    row_cache: RowCache,
+    /// Phase 38: even/odd generation bracket around `apply` / `schema_changed` guarding cache
+    /// miss population against concurrent writes.
+    write_gen: std::sync::atomic::AtomicU64,
 }
 
 fn std_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

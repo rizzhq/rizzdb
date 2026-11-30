@@ -23,7 +23,7 @@ follow-ups remain) · `Done` (complete).
 | `Q1` | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [Phase 31](specs/phase-31-logical-plan-and-cost-model.md) |
 | `Q2` | Query Engine | Streaming physical operators & batch representation | `Q1` | **Partial** | [Phase 32](specs/phase-32-streaming-operators.md) |
 | `Q3` | Query Engine | Hash join & join planning | `Q2` | **Partial** | [Phase 33](specs/phase-33-hash-join-and-logical-exec.md) |
-| `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md) |
+| `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 38](specs/phase-38-mvcc-pk-row-cache.md) |
 | `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **Planned** | — |
 | `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Partial** | [Phase 34](specs/phase-34-sql-frontend.md) |
 | `S2` | SQL Frontend | `sqllogictest` corpus & DuckDB/model differentials | `S1` | **Planned** | — |
@@ -63,16 +63,18 @@ DataFusion, Arrow and DuckDB as design and performance references.
     nested-loop differential oracle.
   - *Remaining:* Multi-way join reordering, optional spill-to-disk above memory budget, DuckDB
     join differentials.
-- **`Q4` — Read path & point-read tuning** · **Partial** ([Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md)) · *(independent)*
-  - *Done:* O(1) intrusive-list `BlockCache` LRU with fast key hasher (no `BTreeMap` / `concat()`
-    on hit); stack-slice memtable lookups and reverse-order `KeyLogRoot::newest_at` early-exit;
-    bounded `KeyLogRoot::cursor_bounded` / `MergeCursor::with_bounds`; zero-clone `key_chunk` and
+- **`Q4` — Read path & point-read tuning** · **Partial** ([Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md), [Phase 38](specs/phase-38-mvcc-pk-row-cache.md)) · *(independent)*
+  - *Done:* O(1) intrusive-list `BlockCache` LRU with fast key hasher; stack-slice memtable
+    lookups and reverse-order `KeyLogRoot::newest_at` early-exit; bounded
+    `KeyLogRoot::cursor_bounded` / `MergeCursor::with_bounds`; zero-clone `key_chunk` and
     zero-resort `scan_range` on clean reads; O(1) PK fast-paths for SQL `SELECT`/`UPDATE`/`DELETE`
     and `PreparedSql`; projected PK point reads (`point_read_value_projected` /
-    `Txn::get_by_pk_projected`) decoding only requested columns.
-  - *Remaining:* Closing the structural 2-tree (`key_tree → row_tree`) indirection gap vs. SQLite
-    (MVCC-safe PK row cache or PK-clustered layout); direct-to-batch row construction;
-    descending ordered-index scan with `LIMIT`; point-read memtable bound on large memtables.
+    `Txn::get_by_pk_projected`); MVCC-safe 16-shard O(1) LRU `RowCache` (`LsmConfig::row_cache_bytes`,
+    prepared SQL point reads 1.25× faster than SQLite, warm p50 0.7–0.9 µs, async mixed OLTP 2.77×
+    faster than SQLite).
+  - *Remaining:* Short range-scan speedup (closing the 144 µs vs 19.6 µs 100-row scan gap via
+    direct-to-batch row construction / PK-clustered scans); descending ordered-index scan with
+    `LIMIT`; point-read memtable bound on large memtables.
 
 ---
 

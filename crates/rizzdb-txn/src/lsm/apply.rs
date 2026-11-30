@@ -143,6 +143,11 @@ impl ApplySink for LsmAuthority {
             "an apply carries the table's mutations"
         );
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
+        // Phase 38: mark write in progress (odd gen) so concurrent read-miss fills skip
+        // inserting stale rows while mutations are being applied.
+        self.write_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let cache_active = !self.row_cache.is_empty();
         debug_assert!(
             commit_ts.get() > self.applied.load(Ordering::Relaxed),
             "commits apply in order"
@@ -166,8 +171,23 @@ impl ApplySink for LsmAuthority {
                 Some(row) => {
                     w.rows.append(m.row_id, commit_ts, Some(row.values()));
                     if a.prev.is_none() {
-                        let key: std::sync::Arc<[u8]> = self.def.key_of(row).as_bytes().into();
+                        let key_enc = self.def.key_of(row);
+                        if cache_active {
+                            self.row_cache.update_if_present(
+                                key_enc.as_bytes(),
+                                commit_ts,
+                                Some((m.row_id, row.clone())),
+                            );
+                        }
+                        let key: std::sync::Arc<[u8]> = key_enc.as_bytes().into();
                         w.keys().append(key, commit_ts, Some(seq));
+                    } else if cache_active {
+                        let key_enc = self.def.key_of(row);
+                        self.row_cache.update_if_present(
+                            key_enc.as_bytes(),
+                            commit_ts,
+                            Some((m.row_id, row.clone())),
+                        );
                     }
                     let new = rizzdb_log::codec::row_len(row) as u64;
                     self.live_bytes.fetch_add(new, Ordering::Relaxed);
@@ -176,6 +196,10 @@ impl ApplySink for LsmAuthority {
                     w.rows.append(m.row_id, commit_ts, None);
                     debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
                     if let Some(p) = a.prev {
+                        if cache_active {
+                            self.row_cache
+                                .update_if_present(p.key.as_bytes(), commit_ts, None);
+                        }
                         w.keys().append(p.key.as_bytes().into(), commit_ts, None);
                     }
                 }
@@ -214,8 +238,11 @@ impl ApplySink for LsmAuthority {
         } else {
             self.publish_mem(mem, None);
         }
-        drop(w);
         self.applied.store(commit_ts.get(), Ordering::Release);
+        // Mark write complete (even gen) before releasing the writer lock.
+        self.write_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        drop(w);
     }
 
     fn applied_through(&self) -> Timestamp {
@@ -228,6 +255,9 @@ impl ApplySink for LsmAuthority {
     fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
         let next = std::sync::Arc::new(SchemaSnapshot::new(def, ts));
         let mut guard = self.locks.lock(&self.writer, LockClass::Authority);
+        self.write_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.row_cache.clear();
         let w: &mut MemWriter = &mut guard;
         let old = self.schema();
         let new_types = old.mem_schema.types() != next.mem_schema.types();
@@ -243,5 +273,7 @@ impl ApplySink for LsmAuthority {
             *w = self.fresh_writer(&w.trees());
             self.publish_mem(Self::mem_root(w), None);
         }
+        self.write_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }

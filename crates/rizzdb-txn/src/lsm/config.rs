@@ -107,6 +107,9 @@ pub struct LsmConfig {
     /// Phase 26 (ADR 0036 decision 3): a manifest file rolls to a new snapshot once its edits
     /// reach `max(manifest_roll_min, snapshot bytes)` (1 MiB; tiny 4 KiB).
     pub manifest_roll_min: u64,
+    /// Phase 38: per-table MVCC-safe primary-key row cache budget in bytes (`32 MiB` default;
+    /// `0` disables the cache, as in [`LsmConfig::tiny`] or when `block_cache` is disabled).
+    pub row_cache_bytes: u64,
 }
 
 /// [`LsmConfig::memtable_bytes`]'s override (Phase 29a): its value is private to this module,
@@ -168,6 +171,7 @@ impl LsmConfig {
             max_group_entries: rizzdb_lsm::group::MAX_GROUP_ENTRIES,
             backfill_buffer_bytes: 4 << 20,
             manifest_roll_min: rizzdb_log::checkpoint::MANIFEST_ROLL_MIN,
+            row_cache_bytes: 32 << 20,
         }
     }
 
@@ -186,6 +190,7 @@ impl LsmConfig {
             max_group_entries: 128,
             backfill_buffer_bytes: 4 << 10,
             manifest_roll_min: 4 << 10,
+            row_cache_bytes: 0,
             ..Self::standard()
         }
     }

@@ -442,13 +442,34 @@ impl TableReader for LsmAuthority {
 
     fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
+        let key_bytes = key.as_bytes();
+        if let Some(hit) = self.row_cache.get(key_bytes, ts) {
+            return Ok(Some(hit));
+        }
+        let wgen = self.write_gen.load(std::sync::atomic::Ordering::Acquire);
         // One root for both trees (review 13b-6).
         let root = self.load();
-        let Some(seq) = Self::owner_in(&root, key.as_bytes(), ts)? else {
+        let Some(seq) = Self::owner_in(&root, key_bytes, ts)? else {
             return Ok(None);
         };
         match Self::row_in(&root, seq, ts)? {
-            Some(row) => Ok(Some((row_id(seq), row))),
+            Some(row) => {
+                let rid = row_id(seq);
+                if self.row_cache.enabled() && (wgen & 1) == 0 {
+                    let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
+                    if ts >= applied {
+                        self.row_cache.insert_if_clean(
+                            key_bytes,
+                            applied,
+                            rid,
+                            row.clone(),
+                            &self.write_gen,
+                            wgen,
+                        );
+                    }
+                }
+                Ok(Some((rid, row)))
+            }
             None => Err(self.missing_row(ts, key, seq)),
         }
     }
@@ -460,10 +481,38 @@ impl TableReader for LsmAuthority {
         slots: &[usize],
     ) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
+        let key_bytes = key.as_bytes();
+        // Phase 38: a RowCache hit returns the Arc-backed Row in O(1) with zero decoding.
+        if let Some(hit) = self.row_cache.get(key_bytes, ts) {
+            return Ok(Some(hit));
+        }
+        let wgen = self.write_gen.load(std::sync::atomic::Ordering::Acquire);
         let root = self.load();
-        let Some(seq) = Self::owner_in(&root, key.as_bytes(), ts)? else {
+        let Some(seq) = Self::owner_in(&root, key_bytes, ts)? else {
             return Ok(None);
         };
+        // When RowCache is enabled and this is a current-snapshot read, load the full row once
+        // so subsequent reads (projected or full) hit the O(1) RowCache.
+        if self.row_cache.enabled() && (wgen & 1) == 0 {
+            let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
+            if ts >= applied {
+                return match Self::row_in(&root, seq, ts)? {
+                    Some(row) => {
+                        let rid = row_id(seq);
+                        self.row_cache.insert_if_clean(
+                            key_bytes,
+                            applied,
+                            rid,
+                            row.clone(),
+                            &self.write_gen,
+                            wgen,
+                        );
+                        Ok(Some((rid, row)))
+                    }
+                    None => Err(self.missing_row(ts, key, seq)),
+                };
+            }
+        }
         match Self::row_in_projected(&root, seq, ts, slots)? {
             Some(row) => Ok(Some((row_id(seq), row))),
             None => Err(self.missing_row(ts, key, seq)),

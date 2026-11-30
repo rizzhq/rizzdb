@@ -458,3 +458,72 @@ fn embedded_wal_preset_keeps_small_database_compact_and_projects_pk_reads() {
 
     db.close().unwrap();
 }
+
+#[test]
+fn mvcc_row_cache_preserves_snapshot_isolation_across_updates_and_deletes() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    db.execute("CREATE TABLE kv (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO kv VALUES (1, 100), (2, 200)")
+        .unwrap();
+
+    let sel = db.prepare("SELECT val FROM kv WHERE id = $1").unwrap();
+    // Warm the PK row cache for keys 1 and 2.
+    assert_eq!(
+        sel.query(&[Value::Int64(1)])
+            .unwrap()
+            .row(0)
+            .get_i64("val")
+            .unwrap(),
+        Some(100)
+    );
+    assert_eq!(
+        sel.query(&[Value::Int64(2)])
+            .unwrap()
+            .row(0)
+            .get_i64("val")
+            .unwrap(),
+        Some(200)
+    );
+
+    // Open a historical snapshot on conn1 before updating key 1 and deleting key 2.
+    let mut snap = db.connect();
+    snap.begin().unwrap();
+
+    // Update key 1 and delete key 2 on auto-commit Database handle.
+    db.execute("UPDATE kv SET val = 999 WHERE id = 1").unwrap();
+    db.execute("DELETE FROM kv WHERE id = 2").unwrap();
+
+    // New snapshots see the updated/deleted state via RowCache.
+    assert_eq!(
+        sel.query(&[Value::Int64(1)])
+            .unwrap()
+            .row(0)
+            .get_i64("val")
+            .unwrap(),
+        Some(999)
+    );
+    assert!(sel.query(&[Value::Int64(2)]).unwrap().is_empty());
+
+    // Historical snapshot still sees 100 and 200 (RowCache misses on read_ts < valid_from).
+    assert_eq!(
+        snap.query_prepared(&sel, &[Value::Int64(1)])
+            .unwrap()
+            .row(0)
+            .get_i64("val")
+            .unwrap(),
+        Some(100)
+    );
+    assert_eq!(
+        snap.query_prepared(&sel, &[Value::Int64(2)])
+            .unwrap()
+            .row(0)
+            .get_i64("val")
+            .unwrap(),
+        Some(200)
+    );
+
+    snap.rollback().unwrap();
+    db.close().unwrap();
+}
