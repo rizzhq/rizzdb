@@ -97,7 +97,9 @@ gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches -f ref
   `run` (empty means `<suite>-<date>-<commit7>-<attempt>`).
 - **What it does:** `scripts/bench/gh-run.py` launches the run (`POST /runs`) and polls
   `GET /runs/<run>` each minute until the VM writes `status`; the job fails unless it is `ok`,
-  or if the VM is gone with no status. Then `fetch-run.sh` downloads the run's files, uploaded
+  or if the VM is gone with no status. Meanwhile the job log streams the startup script's output from
+  the VM's serial console (`GET /runs/<run>/serial?start=`, every 15 s; boot and kernel lines
+  left out, `RIZZDB_SERIAL=all` keeps them). Then `fetch-run.sh` downloads the run's files, uploaded
   as the artifact `bench-<run>` (kept 90 days; the bucket keeps them too). The job summary
   names the run, the commit, the duration and the file count. The `bench` concurrency group
   queues a second dispatch behind the first, as the gateway allows one VM.
