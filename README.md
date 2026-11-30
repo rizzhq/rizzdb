@@ -214,15 +214,15 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
   key point or range, a full or columnar table scan, an ordered-index path or a bitmap path (by a
   selectivity fraction, [ADR 0032](docs/adr/0032-filtered-facet-counts-and-bitmap-selection.md)),
   a scan-based executor with typed filter and aggregate kernels, and facet queries, through a builder API. A logical plan,
-  streaming operators, hash join, a SQL frontend and cost-based planning are planned for P4
-  ([P4 plan](docs/p4-plan.md)).
-- **Server:** a network server and protocol on top of owned sessions (P4 Phase 37).
+  streaming operators, hash join, a SQL frontend and cost-based planning are on the
+  [roadmap](docs/roadmap.md).
+- **Server:** a network server and protocol on top of owned sessions ([roadmap](docs/roadmap.md#4-embedding-facade-server--network-protocol)).
 - **More index families:** JSON-path and full-text inverted indexes, vector (ANN) indexes,
   geospatial; none exists.
 - **Extensions:** versioned, capability-checked extension functions, types and indexes; none
   exists.
-- **Distributed:** replication seeded from an online backup and single-node partitions (P5,
-  [P4 plan](docs/p4-plan.md#later-p5)); sharding, replicated logs and object storage are
+- **Distributed:** replication seeded from an online backup and single-node partitions
+  ([roadmap](docs/roadmap.md#7-scaling-partitions--replication)); sharding, replicated logs and object storage are
   unplanned direction.
 
 ## Prototype milestones
@@ -232,9 +232,9 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
 - [x] **M3 — Row representation:** basic point lookup, mutation, and ordered scans.
 - [x] **M4 — Column representation:** done in P0 as projections (ADR 0007, superseded by ADR 0035); today column-primary tables.
 - [x] **M5 — Index framework:** lifecycle, bitmap/facet index, snapshot verification.
-- [ ] **M6 — Query core:** vectorized batches, filtering, aggregates, early cost-based planning. (P0 slice and P2's typed scans and selectivity-based path choice done; cost-based planning open, P4)
-- [ ] **M7 — SQL frontend and single-node server:** minimal usable SQL subset, network protocol. (P4 Phases 36–37)
-- [ ] **M8 — Distributed prototype:** sharding, durable replication, fault injection, consistent reads. (Replication and partitions in P5)
+- [ ] **M6 — Query core:** vectorized batches, filtering, aggregates, early cost-based planning. (P0 slice and P2's typed scans and selectivity-based path choice done; logical plan, streaming operators, joins and cost-based planning on the [roadmap](docs/roadmap.md))
+- [ ] **M7 — SQL frontend and single-node server:** minimal usable SQL subset, network protocol ([roadmap](docs/roadmap.md)).
+- [ ] **M8 — Distributed prototype:** sharding, durable replication, fault injection, consistent reads ([roadmap](docs/roadmap.md)).
 
 **Plans.**
 
@@ -246,10 +246,12 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
   criterion 7 with a proxy and a restatement; the joint review was held on 2026-11-26
   ([decision log](docs/p2-decision-log.md) rows 48–65).
 - **P3**, consolidation with no new features ([plan](docs/p3-plan.md)): approved, in progress
-  since 2026-11-26. Phases 28 (process and tooling), 29a (deletion), 29b (crate boundaries), 30a
-  (review defects) and 30b (a self-driving engine and the close measurement).
-- **P4**, query engine, SQL and server, M6–M7 ([plan](docs/p4-plan.md)): drafted.
-- **P5**, replication and partitions (part of M8): later.
+  since 2026-11-26. Phases 28 (process and tooling), 29a (deletion), 29b (crate boundaries), 29c
+  (foundation and index crates), 30a (review defects) and 30b (a self-driving engine and the close
+  measurement).
+- **Roadmap** ([docs/roadmap.md](docs/roadmap.md)): high-level backlog of upcoming topics (query
+  engine, event/cohort analytics, SQL, server, engine bounds, benchmarks, partitions/replication),
+  picked one phase at a time.
 
 ## Open design questions
 
@@ -266,7 +268,7 @@ Answered by an ADR:
 Open:
 
 8. Which indexing contracts allow safe untrusted extensions?
-9. Which parts of Arrow/DataFusion can be adopted without constraining the storage model? NexDB has its own batch type for now ([ADR 0009](docs/adr/0009-own-batch-type-arrow-later.md)); Arrow is a P4 open question ([P4 plan](docs/p4-plan.md#open-questions)).
+9. Which parts of Arrow/DataFusion can be adopted without constraining the storage model? NexDB has its own batch type for now ([ADR 0009](docs/adr/0009-own-batch-type-arrow-later.md)); Arrow is an open question on the [roadmap](docs/roadmap.md#1-query-engine).
 10. How can embedded transaction semantics carry forward to sharded distributed operation?
 11. Can one column-primary layout serve point access and analytics on the same table (see [Core thesis](#core-thesis))?
 

@@ -1,8 +1,10 @@
-# P4 plan — query engine and server
+# P4 plan — query engine and server (superseded)
 
-- **Status:** Draft (2026-11-24), for the joint review of P2 and P4. Nothing here is decided:
-  every target is a **proposal**, and the numbers the user has not set are listed as
-  [open questions](#open-questions).
+> **Superseded (2026-11-30):** Replaced by the high-level living [roadmap](roadmap.md), from
+> which work is picked one phase at a time instead of locking in P4/P5 milestones up front. Kept
+> here for historical links from the decision log and review triage.
+
+- **Status:** Superseded draft (originally 2026-11-24).
 - **Renumbered on 2026-11-26** (P2 decision log row 66): this was the P3 plan with Phases 28–35.
   A consolidation milestone was inserted before it as [P3](p3-plan.md) (Phases 28–30), so this
   plan is now P4 with Phases 31–38, and replication and partitions are P5. Documents written
