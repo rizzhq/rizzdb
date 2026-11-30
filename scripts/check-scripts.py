@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Phase 28 (spec, "Lints"): lints the repository's scripts. `bash -n` and `shellcheck` on
-every remaining `scripts/**/*.sh` (skipped when none is left); `ruff check` and a byte-compile
+every `scripts/**/*.sh` (skipped when none is left), and no tracked shell file but the listed
+entry shims; `ruff check` and a byte-compile
 (into a temporary directory, nothing written beside the sources) on the bench gateway,
 `scripts/*.py`, `scripts/bench/*.py` and `scripts/tests/*.py`; then the unit tests under
 `scripts/tests/` (`compare-results.py`, the bench gateway's outbound side with `flask` and
@@ -28,6 +29,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = "pip install ruff shellcheck-py"
+# The only shell files the repository may track: entry points something outside the repository
+# executes by path. Each only starts a program and stays short.
+SHELL_SHIMS = {
+    "scripts/bench/gce-startup.sh",  # the deployed bench gateway runs this path
+    # A Claude Code permission hook (.claude/settings.json). Not a shim: it is left as written
+    # because an agent does not rewrite its own permission checks; porting it is the user's call.
+    ".claude/hooks/gcp-bench-allow.sh",
+}
+SHIM_MAX_LINES = 40
 
 
 def need(tool: str, install: str = INSTALL) -> None:
@@ -47,6 +57,24 @@ def main() -> int:
     need("bash")
     need("ruff")
 
+    # docs/development-process.md, "Tooling": no shell beyond the listed entry shims.
+    tracked = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "--", "*.sh"], check=False, capture_output=True, text=True
+    )
+    if tracked.returncode != 0:
+        print("check-scripts: git ls-files failed", file=sys.stderr)
+        failed = True
+    for name in tracked.stdout.split():
+        if name not in SHELL_SHIMS:
+            print(
+                f"check-scripts: {name}: a new shell script; write it in Python, or in tools/xtask "
+                "if it reads Rust sources (docs/development-process.md, Tooling)",
+                file=sys.stderr,
+            )
+            failed = True
+        elif len((ROOT / name).read_text(encoding="utf-8").splitlines()) > SHIM_MAX_LINES:
+            print(f"check-scripts: {name}: a shim has at most {SHIM_MAX_LINES} lines", file=sys.stderr)
+            failed = True
     shell_files = sorted(p for p in (ROOT / "scripts").rglob("*.sh") if p.is_file())
     if shell_files:
         if not skip_shellcheck:
