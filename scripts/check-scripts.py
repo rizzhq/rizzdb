@@ -4,8 +4,8 @@ every remaining `scripts/**/*.sh` (skipped when none is left); `ruff check` and 
 (into a temporary directory, nothing written beside the sources) on the bench gateway,
 `scripts/*.py`, `scripts/bench/*.py` and `scripts/tests/*.py`; then the unit tests under
 `scripts/tests/` (`compare-results.py`, the bench gateway's outbound side with `flask` and
-`google-auth` faked, `fetch-run.py`, `manifest.py`, `verify-raw.py`, `crash-campaign.py`),
-the self-test of `bench/gce-startup.sh`'s failure paths with stubbed tools, the fixture
+`google-auth` faked, `fetch-run.py`, `manifest.py`, `verify-raw.py`, `crash-campaign.py`,
+`bench/gce_startup.py` with stubbed tools and its suites pinned by a fixture), the fixture
 self-tests of `check-move.py` (Phase 29b spec, "Move discipline": scratch git repositories,
 the pinned `rustfmt`), of `check_mir.py` (scratch cargo crates built on the pinned toolchain,
 about 20 s). A missing tool is an error, never a silent skip. Run it
@@ -101,10 +101,6 @@ def main() -> int:
                 print(f"check-scripts: {t.name} failed", file=sys.stderr)
                 failed = True
             print(f"check-scripts: {t.name} run")
-        gce_test = tests / "gce_startup_test.sh"
-        if gce_test.is_file() and subprocess.run([str(gce_test)], check=False).returncode != 0:
-            print("check-scripts: gce-startup.sh self-test failed", file=sys.stderr)
-            failed = True
 
         need("git", "the system package manager")
         need("rustfmt", "rustup component add rustfmt")

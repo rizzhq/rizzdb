@@ -70,8 +70,12 @@ nothing has to be approved.
   | `GET /runs/<run>/serial` | Returns the serial console while the VM runs |
 
 - **What the VM runs:** it clones the commit and runs that commit's own
-  `scripts/bench/gce-startup.sh`. A new suite therefore only needs a commit that adds it to the
-  script.
+  `scripts/bench/gce-startup.sh`, a shim that starts `scripts/bench/gce_startup.py` (Python 3,
+  standard library only; the `debian-12` image has `python3`). A new suite therefore only needs
+  a commit that adds it to `SUITES` in that program (a tuple of steps) and its commands to
+  `scripts/tests/fixtures/gce_startup_suites.json`.
+  `RIZZDB_SUITE_DRY=1 python3 scripts/bench/gce_startup.py <suite>` prints a suite's commands
+  (`list`: the suite names); the self-test is `python3 scripts/tests/gce_startup_test.py`.
 
 ```bash
 G=https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app
@@ -99,7 +103,7 @@ gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches -f ref
   `GET /runs/<run>` each minute until the VM writes `status`; the job fails unless it is `ok`,
   or if the VM is gone with no status. Meanwhile the job log streams the startup script's output from
   the VM's serial console (`GET /runs/<run>/serial?start=`, every 15 s; boot and kernel lines
-  left out, `RIZZDB_SERIAL=all` keeps them). Then `fetch-run.sh` downloads the run's files, uploaded
+  left out, `RIZZDB_SERIAL=all` keeps them). Then `fetch-run.py` downloads the run's files, uploaded
   as the artifact `bench-<run>` (kept 90 days; the bucket keeps them too). The job summary
   names the run, the commit, the duration and the file count. The `bench` concurrency group
   queues a second dispatch behind the first, as the gateway allows one VM.
@@ -110,7 +114,7 @@ gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches -f ref
   only users with write access can start). That identity may read the secret `bench-gw-key`
   and nothing else; the workflow passes the key to the gateway, whose limits stay as they are.
 - **Results:** as for any run, the results document and `docs/experiments/runs.tsv`
-  (`manifest.sh`) are written by a session afterwards; the artifact is a convenience copy.
+  (`manifest.py`) are written by a session afterwards; the artifact is a convenience copy.
 
 ## Raw output and the run manifest
 
@@ -118,19 +122,21 @@ Raw output stays in the bucket (Phase 28); the repository holds the results docu
 `docs/experiments/runs.tsv` ([docs/experiments/README.md](experiments/README.md)). Three
 scripts reach it through the gateway, with sequential requests and one retry:
 
-- `scripts/bench/fetch-run.sh RUN [DEST]`: downloads one run's files (default
+- `scripts/bench/fetch-run.py RUN [DEST]`: downloads one run's files (default
   `docs/experiments/raw/<run>/`, ignored by git).
-- `scripts/bench/manifest.sh`: rewrites `docs/experiments/runs.tsv`, one line per file of every
+- `scripts/bench/manifest.py`: rewrites `docs/experiments/runs.tsv`, one line per file of every
   run the gateway lists (`run`, `file`, bytes, SHA-256); it writes nothing if a fetch fails.
   Re-run after every launch, in the commit that adds the results document.
-- `scripts/bench/verify-raw.sh [LIST]`: compares every file under `docs/experiments/raw/` with
+- `scripts/bench/verify-raw.py [LIST]`: compares every file under `docs/experiments/raw/` with
   the bucket's copy by SHA-256 and prints `compared`, `equal`, `different`, `absent`.
 
 ## Launch through gcloud (fallback)
 
 The MCP tool asks for approval on every call; use this path only when the gateway is down.
 
-`scripts/bench/gce-startup.sh` is the startup script. The job is in the instance metadata:
+`scripts/bench/gce_startup.py` is the startup script (not the shim `gce-startup.sh`, which
+needs the clone beside it: the program clones the commit itself when the gateway's bootstrap
+has not). The job is in the instance metadata:
 
 - `nexdb-commit`
 - `nexdb-suite` (`smoke`: fio plus `commit-disk` on both disks; `commit`, Phase 20: `commit-disk`
@@ -146,7 +152,7 @@ gcloud compute instances create nexdb-run-<run-id> --project=jsedlacek-nexdb-ben
   --create-disk=name=nexdb-run-<run-id>-pd,device-name=nexdb-pd,size=100GB,type=pd-balanced,auto-delete=yes \
   --scopes=cloud-platform --labels=purpose=nexdb-bench \
   --metadata=nexdb-commit=<sha>,nexdb-suite=smoke,nexdb-run=<run-id>,nexdb-bucket=jsedlacek-nexdb-bench-results \
-  --metadata-from-file=startup-script=scripts/bench/gce-startup.sh --async
+  --metadata-from-file=startup-script=scripts/bench/gce_startup.py --async
 ```
 
 Read the results with `gcloud storage cat gs://jsedlacek-nexdb-bench-results/runs/<run-id>/…`.
@@ -165,6 +171,9 @@ Spot preemption deletes the VM: the run has no `status` file and is repeated.
   cross-check (`crosscheck…: qI differs from DuckDB's or is missing`), `fio-…` (an exit or no
   p50) and `upload: gcloud storage cp failed 5 times` (five attempts, 5, 10, 20 and 40 s
   apart).
+  A failing setup step (tools, disks, clone, toolchain, build) writes no line here: run.log
+  ends with `setup failed: …`. An error of the startup program itself writes `internal error:
+  …`; both end in `failed`.
 - **`host.txt`** also holds `image:`, the boot image the VM resolved from the `debian-12`
   family (metadata `instance/image`). The family is not pinned (security updates), so the
   image is recorded instead.
@@ -185,7 +194,7 @@ error line, or unless its output holds exactly one `Run Time` line per timed que
   text is equal. A float form (exponent, `inf`, `nan`), or a column named in
   `--float-columns`, compares with a relative tolerance of 1e-9. `--min-rows N` fails on fewer
   rows. The script's docstring has the details.
-- **Two DuckDB versions:** `suite_analytics` runs P2's pinned v1.1.3 (`DUCKDB_VERSION`, files
+- **Two DuckDB versions:** an `Analytics` step runs P2's pinned v1.1.3 (`DUCKDB_VERSION`, files
   without a tag, paths as P2's). With `RIZZDB_DUCKDB_CURRENT` set (the `p3-close` suite) it also
   runs the current release (`DUCKDB_CURRENT_VERSION`, v1.5.6, pinned by SHA-256). The current
   release has its own zip and directory (`/opt/duckdb-current.zip`, `/opt/duckdb-current.d/`),
