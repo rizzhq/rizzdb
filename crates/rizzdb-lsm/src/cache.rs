@@ -30,7 +30,8 @@
 //! at insert ([`CheckedChunk::charge`]). A group's parts share a shard (the shard is chosen by
 //! file and offset). Nothing decoded is held: a point read decodes the values it hands out.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -51,6 +52,46 @@ pub fn charge(block: &Block) -> u64 {
 /// group.
 type Key = (FileId, u64, u16);
 
+/// Fast non-cryptographic hasher for internal `(FileId, u64, u16)` cache keys (not attacker-facing).
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct KeyHashBuilder;
+
+impl BuildHasher for KeyHashBuilder {
+    type Hasher = KeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> KeyHasher {
+        KeyHasher(0)
+    }
+}
+
 /// A cached entry: an entries block (its charge may grow) or a checked chunk (fixed).
 #[derive(Clone, Debug)]
 enum Entry {
@@ -67,49 +108,147 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
+const NONE: usize = usize::MAX;
+
+struct Node {
+    key: Key,
+    entry: Entry,
+    charged: u64,
+    prev: usize,
+    next: usize,
+}
+
+/// Per-shard O(1) LRU cache: hash map to slot index + intrusive index-based doubly-linked list
+/// (`head` = LRU, `tail` = MRU), inspired by SQLite `pcache1.c` and RocksDB `lru_cache.cc`.
 struct Shard {
-    /// The entry, its LRU tick and the charge `bytes` counts for it (reconciled on `get`).
-    map: HashMap<Key, (Entry, u64, u64)>,
-    /// LRU order: tick → key (the smallest tick is the least recently used).
-    order: BTreeMap<u64, Key>,
-    tick: u64,
+    map: HashMap<Key, usize, KeyHashBuilder>,
+    nodes: Vec<Option<Node>>,
+    free: Vec<usize>,
+    head: usize,
+    tail: usize,
     bytes: u64,
 }
 
+impl Default for Shard {
+    fn default() -> Self {
+        Self {
+            map: HashMap::with_hasher(KeyHashBuilder),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NONE,
+            tail: NONE,
+            bytes: 0,
+        }
+    }
+}
+
 impl Shard {
+    #[inline]
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let n = self.nodes[idx].as_ref().expect("valid node index");
+            (n.prev, n.next)
+        };
+        if prev != NONE {
+            self.nodes[prev].as_mut().expect("valid prev").next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE {
+            self.nodes[next].as_mut().expect("valid next").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let n = self.nodes[idx].as_mut().expect("valid node index");
+        n.prev = NONE;
+        n.next = NONE;
+    }
+
+    #[inline]
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        {
+            let n = self.nodes[idx].as_mut().expect("valid node index");
+            n.prev = old_tail;
+            n.next = NONE;
+        }
+        if old_tail != NONE {
+            self.nodes[old_tail].as_mut().expect("valid tail").next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+
     /// Makes `key` the most recently used and reconciles its charge (it may have grown).
     fn touch(&mut self, key: Key) -> Option<Entry> {
-        self.tick += 1;
-        let tick = self.tick;
-        let (block, old, charged) = self.map.get_mut(&key)?;
-        self.order.remove(old);
-        *old = tick;
-        self.order.insert(tick, key);
-        let now = block.charge();
-        debug_assert!(now >= *charged, "a block's charge never shrinks");
-        self.bytes += now - *charged;
-        *charged = now;
-        Some(block.clone())
+        let &idx = self.map.get(&key)?;
+        if idx != self.tail {
+            self.unlink(idx);
+            self.push_tail(idx);
+        }
+        let node = self.nodes[idx].as_mut().expect("mapped node exists");
+        let now = node.entry.charge();
+        debug_assert!(now >= node.charged, "a block's charge never shrinks");
+        self.bytes += now - node.charged;
+        node.charged = now;
+        Some(node.entry.clone())
+    }
+
+    fn peek(&self, key: &Key) -> Option<Entry> {
+        let &idx = self.map.get(key)?;
+        self.nodes[idx].as_ref().map(|n| n.entry.clone())
+    }
+
+    fn insert(&mut self, key: Key, entry: Entry, charged: u64) -> Option<Entry> {
+        let replaced = self.remove(&key);
+        let node = Node {
+            key,
+            entry,
+            charged,
+            prev: NONE,
+            next: NONE,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.push_tail(idx);
+        self.map.insert(key, idx);
+        self.bytes += charged;
+        replaced
     }
 
     fn remove(&mut self, key: &Key) -> Option<Entry> {
-        let (block, tick, charged) = self.map.remove(key)?;
-        self.order.remove(&tick);
-        self.bytes -= charged;
-        Some(block)
+        let idx = self.map.remove(key)?;
+        self.unlink(idx);
+        let node = self.nodes[idx].take().expect("mapped node exists");
+        self.free.push(idx);
+        self.bytes -= node.charged;
+        Some(node.entry)
     }
 
     /// Evicts least recently used blocks until the shard is within `capacity` (the most
     /// recently used last: a block grown past the capacity on its own goes too; its readers
     /// keep it). Returns the evicted blocks, to drop after the lock is released.
     fn evict_to(&mut self, capacity: u64) -> Vec<Entry> {
+        if self.bytes <= capacity {
+            return Vec::new();
+        }
         let mut evicted = Vec::new();
         while self.bytes > capacity {
-            let (_, lru) = self.order.pop_first().expect("over capacity, so not empty");
-            let (b, _, charged) = self.map.remove(&lru).expect("ordered keys are mapped");
-            self.bytes -= charged;
-            evicted.push(b);
+            let lru = self.head;
+            debug_assert_ne!(lru, NONE, "over capacity, so not empty");
+            self.unlink(lru);
+            let node = self.nodes[lru].take().expect("head node exists");
+            self.map.remove(&node.key);
+            self.free.push(lru);
+            self.bytes -= node.charged;
+            evicted.push(node.entry);
         }
         evicted
     }
@@ -230,10 +369,11 @@ impl BlockCache {
     }
 
     fn shard(&self, key: &Key) -> MutexGuard<'_, Shard> {
-        let h = crate::hash::xxh64(
-            &[key.0.get().to_le_bytes(), key.1.to_le_bytes()].concat(),
-            0,
-        );
+        // Allocation-free hash of `(file_id, offset)` so all parts of one group share a shard.
+        let mut h = key.0.get().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= key.1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
         // Below SHARDS.
         #[allow(clippy::cast_possible_truncation)]
         let i = (h % self.shards.len() as u64) as usize;
@@ -265,7 +405,12 @@ impl BlockCache {
         let (found, evicted) = {
             let mut s = self.shard(&key);
             let found = s.touch(key);
-            (found, s.evict_to(self.shard_capacity))
+            let evicted = if s.bytes > self.shard_capacity {
+                s.evict_to(self.shard_capacity)
+            } else {
+                Vec::new()
+            };
+            (found, evicted)
         };
         let counter = if found.is_some() {
             &self.hits
@@ -273,9 +418,11 @@ impl BlockCache {
             &self.misses
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        self.evictions
-            .fetch_add(evicted.len() as u64, Ordering::Relaxed);
-        drop(evicted);
+        if !evicted.is_empty() {
+            self.evictions
+                .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+            drop(evicted);
+        }
         found
     }
 
@@ -299,7 +446,7 @@ impl BlockCache {
 
     fn peek_entry(&self, key: Key) -> Option<Entry> {
         self.check_allowed();
-        self.shard(&key).map.get(&key).map(|(b, _, _)| b.clone())
+        self.shard(&key).peek(&key)
     }
 
     /// Caches `block` (replacing a cached copy), then evicts least recently used blocks of its
@@ -325,17 +472,14 @@ impl BlockCache {
         let replaced;
         {
             let mut s = self.shard(&key);
-            replaced = s.remove(&key);
-            s.tick += 1;
-            let tick = s.tick;
-            s.map.insert(key, (entry, tick, c));
-            s.order.insert(tick, key);
-            s.bytes += c;
+            replaced = s.insert(key, entry, c);
             evicted = s.evict_to(self.shard_capacity);
         }
         self.inserts.fetch_add(1, Ordering::Relaxed);
-        self.evictions
-            .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        if !evicted.is_empty() {
+            self.evictions
+                .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        }
         drop((evicted, replaced));
     }
 

@@ -6,7 +6,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use rizzdb::server::{Server, ServerConfig};
-use rizzdb::{Database, DatabaseConfig, SqlResult, StorageKind};
+use rizzdb::{Database, DatabaseConfig, SqlResult, StorageKind, Value};
 use tempfile::tempdir;
 
 #[test]
@@ -337,4 +337,80 @@ fn pgwire_server_end_to_end_tcp_sessions_transactions_and_clean_shutdown() {
 
     c1.terminate();
     handle.shutdown().unwrap();
+}
+
+#[test]
+fn prepared_statements_oltp_crud_range_and_errors() {
+    let db = Database::in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT NOT NULL, balance BIGINT NOT NULL)",
+    )
+    .unwrap();
+
+    let ins = db
+        .prepare("INSERT INTO accounts VALUES ($1, $2, $3)")
+        .unwrap();
+    assert_eq!(ins.param_count(), 3);
+    for i in 1..=10_i64 {
+        let res = ins
+            .execute(&[
+                Value::Int64(i),
+                Value::text(&format!("user-{i}")),
+                Value::Int64(i * 100),
+            ])
+            .unwrap();
+        assert_eq!(res, SqlResult::Affected(1));
+    }
+
+    // PK point-read fast path
+    let sel_pk = db
+        .prepare("SELECT name, balance FROM accounts WHERE id = $1")
+        .unwrap();
+    assert_eq!(sel_pk.param_count(), 1);
+    let rows = sel_pk.query(&[Value::Int64(5)]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.row(0).get_str("name").unwrap(), Some("user-5"));
+    assert_eq!(rows.row(0).get_i64("balance").unwrap(), Some(500));
+
+    // NULL parameter on PK equality -> 0 rows
+    assert!(sel_pk.query(&[Value::Null]).unwrap().is_empty());
+    // Missing parameter -> error
+    assert!(sel_pk.query(&[]).is_err());
+    // $0 rejected at prepare time
+    assert!(db.prepare("SELECT * FROM accounts WHERE id = $0").is_err());
+
+    // PK UPDATE fast path + Connection transaction
+    let upd_pk = db
+        .prepare("UPDATE accounts SET balance = $1 WHERE id = $2")
+        .unwrap();
+    let del_pk = db.prepare("DELETE FROM accounts WHERE id = $1").unwrap();
+    let range_q = db
+        .prepare("SELECT id, balance FROM accounts WHERE id >= $1 AND id < $2 ORDER BY id")
+        .unwrap();
+
+    let mut conn = db.connect();
+    conn.begin().unwrap();
+    assert_eq!(
+        conn.execute_prepared(&upd_pk, &[Value::Int64(999), Value::Int64(5)])
+            .unwrap(),
+        SqlResult::Affected(1)
+    );
+    assert_eq!(
+        conn.execute_prepared(&del_pk, &[Value::Int64(6)]).unwrap(),
+        SqlResult::Affected(1)
+    );
+    // Visible inside transaction
+    let inside = conn
+        .query_prepared(&range_q, &[Value::Int64(4), Value::Int64(8)])
+        .unwrap();
+    assert_eq!(inside.len(), 3); // ids 4, 5, 7
+    assert_eq!(inside.row(1).get_i64("balance").unwrap(), Some(999));
+    conn.commit().unwrap();
+
+    // Persisted after commit
+    let after = sel_pk.query(&[Value::Int64(5)]).unwrap();
+    assert_eq!(after.row(0).get_i64("balance").unwrap(), Some(999));
+    assert!(sel_pk.query(&[Value::Int64(6)]).unwrap().is_empty());
+
+    db.close().unwrap();
 }

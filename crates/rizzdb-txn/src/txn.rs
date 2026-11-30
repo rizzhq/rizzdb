@@ -961,7 +961,14 @@ impl<'e> Txn<'e> {
 
     /// The overlaid row with this primary key.
     fn get_by_pk_unguarded(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
-        let (encoded, authority) = self.resolve(t, |def| Key::encode(def, key))?;
+        let ((encoded, conform), authority) =
+            self.resolve(t, |def| Ok((Key::encode(def, key)?, Conformer::of(def))))?;
+        if self.writes.is_empty() {
+            return Ok(authority
+                .reader
+                .get_by_key(self.snapshot.read_ts, &encoded)?
+                .map(|(id, row)| (id, conform.row(row))));
+        }
         self.overlaid_by_key(&*authority.reader, t, key, &encoded)
     }
 
@@ -975,7 +982,7 @@ impl<'e> Txn<'e> {
     /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
     /// then an empty range returns no rows.
     fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        let ((), authority) = self.resolve(t, |_| Ok(()))?;
+        let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
         if range.is_empty() {
             return Ok(Vec::new());
         }
@@ -999,14 +1006,23 @@ impl<'e> Txn<'e> {
                 break;
             }
         }
-        let committed = self.conformer(t)?.rows(found);
+        let committed = conform.rows(found);
+        // Phase 36: `key_range` already emits rows in primary-key order; when the transaction
+        // has no buffered writes to `t`, skip both overlay and re-sorting.
+        let has_table_writes = self
+            .writes
+            .range((t, RowId::new(0))..)
+            .next()
+            .is_some_and(|((wt, _), _)| *wt == t);
+        if !has_table_writes {
+            return Ok(committed);
+        }
         let def = self.def_of(t)?;
-        let rows = overlay(committed, &self.writes, t, |row| {
+        let mut rows = overlay(committed, &self.writes, t, |row| {
             range.contains(&def.key_of(row))
         });
         // Key order is the order of the key columns' value tuples (ADR 0025's order
         // property): sort by them, without encoding a key per row (Phase 22 measurement).
-        let mut rows = rows;
         rows.sort_by(|a, b| {
             def.primary_key
                 .iter()

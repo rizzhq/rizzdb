@@ -92,6 +92,11 @@ fn bind_sql_expr(expr: &SqlExpr, scope: &BindScope) -> Result<BoundExpr> {
             BoundExpr::Column(c.col_id, c.data_type)
         }
         SqlExpr::Literal(v) => BoundExpr::Literal(v.clone()),
+        SqlExpr::Param(idx) => {
+            return Err(Error::InvalidQuery {
+                message: format!("unbound parameter ${idx}; execute via PreparedSql with params"),
+            });
+        }
         SqlExpr::Cmp(op, a, b) => {
             let a = bind_sql_expr(a, scope)?;
             let b = bind_sql_expr(b, scope)?;

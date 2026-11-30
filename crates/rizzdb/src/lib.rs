@@ -163,6 +163,15 @@ impl Database {
         Ok(QueryRows::from_result_set(rs))
     }
 
+    /// Prepares a SQL statement with optional positional parameters (`$1`, `$2`, ...) for
+    /// repeated execution without re-parsing.
+    pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
+        Ok(PreparedStatement {
+            engine: Arc::clone(&self.engine),
+            inner: rizzdb_query::prepare_sql(sql)?,
+        })
+    }
+
     /// Opens a new owned [`Connection`] (session) for multi-statement transactions.
     pub fn connect(&self) -> Connection {
         Connection {
@@ -201,6 +210,35 @@ impl Database {
     /// Accessor used by [`server::Server`] to share the underlying engine across connection threads.
     pub(crate) fn engine_arc(&self) -> Arc<Engine> {
         Arc::clone(&self.engine)
+    }
+}
+
+/// A pre-parsed SQL statement supporting positional `$1, $2, ...` parameters.
+///
+/// Created via [`Database::prepare`] or [`Connection::prepare`] and safe to reuse across calls
+/// (and across threads).
+#[derive(Clone, Debug)]
+pub struct PreparedStatement {
+    engine: Arc<Engine>,
+    inner: rizzdb_query::PreparedSql,
+}
+
+impl PreparedStatement {
+    /// Number of positional parameters (`$1..=$N`) referenced by this statement.
+    pub fn param_count(&self) -> usize {
+        self.inner.param_count()
+    }
+
+    /// Executes the statement with `params` against the database (DML auto-commits).
+    pub fn execute(&self, params: &[Value]) -> Result<SqlResult> {
+        self.inner.execute(&self.engine, params)
+    }
+
+    /// Executes a prepared `SELECT` with `params` and returns [`QueryRows`].
+    pub fn query(&self, params: &[Value]) -> Result<QueryRows> {
+        let ro = self.engine.begin_read_only();
+        let rs = self.inner.query(&ro, params)?;
+        Ok(QueryRows::from_result_set(rs))
     }
 }
 
@@ -253,6 +291,14 @@ impl Connection {
         Ok(())
     }
 
+    /// Prepares a SQL statement with optional `$1, $2, ...` positional parameters.
+    pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
+        Ok(PreparedStatement {
+            engine: Arc::clone(&self.engine),
+            inner: rizzdb_query::prepare_sql(sql)?,
+        })
+    }
+
     /// Executes a SQL statement on this connection.
     ///
     /// If an explicit transaction is active, DML and `SELECT` run inside it; otherwise each
@@ -265,12 +311,40 @@ impl Connection {
         }
     }
 
+    /// Executes a [`PreparedStatement`] with `params` on this connection (inside the active
+    /// explicit transaction if one is open, else auto-committing).
+    pub fn execute_prepared(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Result<SqlResult> {
+        if let Some(tx) = self.txn.as_mut() {
+            stmt.inner.execute_in_txn(tx, params)
+        } else {
+            stmt.inner.execute(&self.engine, params)
+        }
+    }
+
     /// Executes a SQL `SELECT` on this connection and returns [`QueryRows`].
     pub fn query(&mut self, sql: &str) -> Result<QueryRows> {
         match self.execute(sql)? {
             SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
             _ => Err(Error::InvalidQuery {
                 message: "query() expects a SELECT statement".to_owned(),
+            }),
+        }
+    }
+
+    /// Executes a prepared `SELECT` with `params` on this connection and returns [`QueryRows`].
+    pub fn query_prepared(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Result<QueryRows> {
+        match self.execute_prepared(stmt, params)? {
+            SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
+            _ => Err(Error::InvalidQuery {
+                message: "query_prepared() expects a SELECT statement".to_owned(),
             }),
         }
     }

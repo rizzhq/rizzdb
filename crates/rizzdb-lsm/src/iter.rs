@@ -106,11 +106,16 @@ impl<'a> Mem<'a> {
 
     /// A cursor over the entries of keys in `from`'s range, in entry order.
     pub fn cursor(&self, from: Bound<&[u8]>) -> MemCursor {
+        self.cursor_bounded(from, Bound::Unbounded)
+    }
+
+    /// Like [`Mem::cursor`], pruning unsealed key-log tail entries outside `[from, upper]`.
+    pub fn cursor_bounded(&self, from: Bound<&[u8]>, upper: Bound<&[u8]>) -> MemCursor {
         let inner = match self {
             Mem::Rows(root) => {
                 MemInner::Rows(Box::new(((*root).clone(), root.cursor(after_of(from)))))
             }
-            Mem::Keys(root) => MemInner::Keys(root.cursor(from)),
+            Mem::Keys(root) => MemInner::Keys(root.cursor_bounded(from, upper)),
         };
         let mut c = MemCursor {
             inner,
@@ -317,9 +322,41 @@ impl MergeCursor {
     ///
     /// A block's `StorageCorrupted` or `Io`.
     pub fn new(mems: &[Mem<'_>], levels: &Levels, from: Bound<&[u8]>) -> Result<Self> {
-        let mut sources: Vec<Source> = mems.iter().map(|m| Source::Mem(m.cursor(from))).collect();
+        Self::with_bounds(mems, levels, from, Bound::Unbounded)
+    }
+
+    /// Like [`MergeCursor::new`], but prunes unsealed key-log tail entries and L0 runs whose key
+    /// range does not overlap `[from, upper]` (Phase 36).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn with_bounds(
+        mems: &[Mem<'_>],
+        levels: &Levels,
+        from: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<Self> {
+        let mut sources: Vec<Source> = mems
+            .iter()
+            .filter(|m| !m.is_empty())
+            .map(|m| Source::Mem(m.cursor_bounded(from, upper)))
+            .collect();
         for run in levels.level(0) {
-            sources.push(Source::Run(run_cursor(run.clone(), from)?));
+            let props = run.props();
+            let below_from = match from {
+                Bound::Included(lo) => *props.max_key < *lo,
+                Bound::Excluded(lo) => *props.max_key <= *lo,
+                Bound::Unbounded => false,
+            };
+            let above_upper = match upper {
+                Bound::Included(hi) => *props.min_key > *hi,
+                Bound::Excluded(hi) => *props.min_key >= *hi,
+                Bound::Unbounded => false,
+            };
+            if !below_from && !above_upper {
+                sources.push(Source::Run(run_cursor(run.clone(), from)?));
+            }
         }
         for l in 1..LEVELS {
             if !levels.level(l).is_empty() {
