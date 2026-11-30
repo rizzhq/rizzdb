@@ -2,12 +2,14 @@
 //! comparison kernels, and typed `COUNT`/`SUM` accumulation.
 
 use std::cmp::Ordering;
-
-use crate::{BoundExpr, CmpOp};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::Arc;
 
-use rizzdb_core::{Batch, Column, ColumnId, ColumnVec, Physical, Value};
+use crate::{BoundExpr, CmpOp};
+use rizzdb_core::{
+    Batch, Column, ColumnId, ColumnVec, DataType, F64, Physical, PhysicalType, Value,
+};
 
 /// Three-valued truth: `None` is SQL NULL.
 pub(crate) type Tri = Option<bool>;
@@ -245,6 +247,207 @@ pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut
                 if col.validity()[r] {
                     sums[g as usize].non_null += 1;
                 }
+            }
+        }
+    }
+}
+
+/// Typed per-group running `MIN` / `MAX` accumulator (Phase 32).
+///
+/// Avoids per-row `Value` allocation for `I64` (`Int64`, `Decimal`, `Date`, `Timestamp`),
+/// `Float64`, and `Bool` columns, and compares strings in place for `Text` and `Dict` columns.
+#[derive(Clone, Debug)]
+pub(crate) enum Extremes {
+    /// `Int64`, `Decimal`, `Date`, `Timestamp` (physical `i64` order equals logical order).
+    I64 { values: Vec<i64>, valid: Vec<bool> },
+    /// `Float64` (canonical `F64` total order, ADR 0010).
+    F64 { values: Vec<F64>, valid: Vec<bool> },
+    /// `Bool`.
+    Bool { values: Vec<bool>, valid: Vec<bool> },
+    /// `Text` / `Dict` / fallback (`Value::Null` when no non-NULL input has been seen).
+    Generic(Vec<Value>),
+}
+
+impl Extremes {
+    /// An empty accumulator for `data_type`.
+    pub(crate) fn new(data_type: DataType) -> Self {
+        if data_type.physical() == PhysicalType::I64 {
+            Self::I64 {
+                values: Vec::new(),
+                valid: Vec::new(),
+            }
+        } else if data_type == DataType::Float64 {
+            Self::F64 {
+                values: Vec::new(),
+                valid: Vec::new(),
+            }
+        } else if data_type == DataType::Bool {
+            Self::Bool {
+                values: Vec::new(),
+                valid: Vec::new(),
+            }
+        } else {
+            Self::Generic(Vec::new())
+        }
+    }
+
+    /// Appends one uninitialized (NULL) group slot.
+    pub(crate) fn push_group(&mut self) {
+        match self {
+            Self::I64 { values, valid } => {
+                values.push(0);
+                valid.push(false);
+            }
+            Self::F64 { values, valid } => {
+                values.push(F64::new(0.0));
+                valid.push(false);
+            }
+            Self::Bool { values, valid } => {
+                values.push(false);
+                valid.push(false);
+            }
+            Self::Generic(v) => v.push(Value::Null),
+        }
+    }
+
+    /// Accumulates `col` into `self` for each selected row `rows[k]` and group `group[k]`.
+    pub(crate) fn accumulate(&mut self, col: &Column, rows: &[usize], group: &[u32], is_min: bool) {
+        let src_valid = col.validity();
+        match (self, col.data()) {
+            (Self::I64 { values, valid }, ColumnVec::Int64(src)) => {
+                for (&r, &g) in rows.iter().zip(group) {
+                    if !src_valid[r] {
+                        continue;
+                    }
+                    let x = src[r];
+                    let idx = g as usize;
+                    if !valid[idx]
+                        || if is_min {
+                            x < values[idx]
+                        } else {
+                            x > values[idx]
+                        }
+                    {
+                        values[idx] = x;
+                        valid[idx] = true;
+                    }
+                }
+            }
+            (Self::F64 { values, valid }, ColumnVec::Float64(src)) => {
+                for (&r, &g) in rows.iter().zip(group) {
+                    if !src_valid[r] {
+                        continue;
+                    }
+                    let x = src[r];
+                    let idx = g as usize;
+                    if !valid[idx]
+                        || if is_min {
+                            x < values[idx]
+                        } else {
+                            x > values[idx]
+                        }
+                    {
+                        values[idx] = x;
+                        valid[idx] = true;
+                    }
+                }
+            }
+            (Self::Bool { values, valid }, ColumnVec::Bool(src)) => {
+                for (&r, &g) in rows.iter().zip(group) {
+                    if !src_valid[r] {
+                        continue;
+                    }
+                    let x = src[r];
+                    let idx = g as usize;
+                    if !valid[idx]
+                        || if is_min {
+                            !x && values[idx]
+                        } else {
+                            x && !values[idx]
+                        }
+                    {
+                        values[idx] = x;
+                        valid[idx] = true;
+                    }
+                }
+            }
+            (Self::Generic(out), ColumnVec::Dict(d)) => {
+                for (&r, &g) in rows.iter().zip(group) {
+                    if !src_valid[r] {
+                        continue;
+                    }
+                    let s = d.string(d.codes[r]);
+                    let cur = &mut out[g as usize];
+                    let take = match cur {
+                        Value::Null => true,
+                        Value::Text(prev) => {
+                            if is_min {
+                                s.as_ref() < prev.as_ref()
+                            } else {
+                                s.as_ref() > prev.as_ref()
+                            }
+                        }
+                        _ => true,
+                    };
+                    if take {
+                        *cur = Value::Text(Arc::clone(s));
+                    }
+                }
+            }
+            (Self::Generic(out), ColumnVec::Text(src)) => {
+                for (&r, &g) in rows.iter().zip(group) {
+                    if !src_valid[r] {
+                        continue;
+                    }
+                    let s = &src[r];
+                    let cur = &mut out[g as usize];
+                    let take = match cur {
+                        Value::Null => true,
+                        Value::Text(prev) => {
+                            if is_min {
+                                s.as_ref() < prev.as_ref()
+                            } else {
+                                s.as_ref() > prev.as_ref()
+                            }
+                        }
+                        _ => true,
+                    };
+                    if take {
+                        *cur = Value::Text(Arc::clone(s));
+                    }
+                }
+            }
+            (Self::Generic(out), _) => {
+                for (&r, &g) in rows.iter().zip(group) {
+                    if !src_valid[r] {
+                        continue;
+                    }
+                    let v = col.get(r);
+                    let cur = &mut out[g as usize];
+                    let take = *cur == Value::Null || if is_min { v < *cur } else { v > *cur };
+                    if take {
+                        *cur = v;
+                    }
+                }
+            }
+            _ => unreachable!("Extremes variant matches column physical type"),
+        }
+    }
+
+    /// Consumes the accumulator into a typed output [`Column`] of type `out_type`.
+    pub(crate) fn into_column(self, out_type: DataType) -> Column {
+        match self {
+            Self::I64 { values, valid } => Column::typed(out_type, ColumnVec::Int64(values), valid),
+            Self::F64 { values, valid } => {
+                Column::typed(out_type, ColumnVec::Float64(values), valid)
+            }
+            Self::Bool { values, valid } => Column::typed(out_type, ColumnVec::Bool(values), valid),
+            Self::Generic(v) => {
+                let mut col = Column::with_capacity(out_type, v.len());
+                for x in &v {
+                    col.push(x);
+                }
+                col
             }
         }
     }

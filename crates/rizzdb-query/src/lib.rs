@@ -59,6 +59,7 @@ mod exec;
 mod facets;
 mod kernels;
 mod logical;
+mod operators;
 mod plan;
 mod reader;
 mod rewrite;

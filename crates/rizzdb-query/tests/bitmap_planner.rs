@@ -342,7 +342,7 @@ fn bitmap_conditions_and_the_residual_in_explain() {
                 .filter(col("a").eq(lit(1)))
                 .select(["id"])
         ),
-        "Project [id]\n  Filter ((id = 3) AND (a = 1))\n    RowPointLookup t key=3\n"
+        "Project [id]\n  Filter (a = 1)\n    RowPointLookup t key=3\n"
     );
     // No bitmap condition: a forced index path is unavailable.
     assert_eq!(

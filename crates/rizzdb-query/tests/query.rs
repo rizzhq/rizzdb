@@ -187,7 +187,7 @@ fn selection_rules_and_explain() {
                 .filter(col("category").eq(lit("books")))
                 .filter(col("id").eq(lit(3)))
         ),
-        "Project [id, category, value, payload]\n  Filter ((category = 'books') AND (id = 3))\n    RowPointLookup items key=3\n"
+        "Project [id, category, value, payload]\n  Filter (category = 'books')\n    RowPointLookup items key=3\n"
     );
     // Rule 2: index equality. Phase 24 (item 8b): automatically only within the selectivity
     // rule's fraction; 'books' holds 3 of the 6 rows, within the row fraction 0.7 against the
@@ -676,7 +676,7 @@ fn column_table_planner_rules_and_explain() {
     let q = Query::table("items");
     assert_eq!(
         plan_text(&e, &q.clone().filter(col("id").eq(lit(2)))),
-        "Project [id, category, value, payload]\n  Filter (id = 2)\n    RowPointLookup items key=2\n"
+        "Project [id, category, value, payload]\n  RowPointLookup items key=2\n"
     );
     assert_eq!(
         plan_text(&e, &q.clone().filter(col("id").ge(lit(2)))),
