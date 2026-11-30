@@ -2,12 +2,41 @@
 
 - **Status:** Living backlog (created 2026-11-30). Replaces the fixed P4/P5 milestone plans
   ([p4-plan.md](p4-plan.md) is kept as historical context).
-- **How this is used:** Instead of committing to an eight-phase milestone up front, topics are
-  picked from here one phase at a time. Detailed design, targets and open questions are settled
-  in each phase's short spec ([development-process.md](development-process.md)).
 - **Baseline:** P0–P3 closed (P3, consolidation, Phases 28–30b, on 2026-11-30), with
   `p3-close-1` ([phase-30b-results.md](experiments/phase-30b-results.md)) as the current
   measured baseline on the GCE host (`c3-standard-4-lssd`).
+- **How this file is maintained** (see [development-process.md](development-process.md#roadmap-workflow)):
+  1. **Pick:** mark the item `In progress (Phase NN)` here and create `docs/specs/phase-NN-<slug>.md`
+     citing its roadmap ID.
+  2. **Close:** close the phase spec with its `## Outcome`, then update the item's status here to
+     `Done` or `Partial` (listing what remains), linking the spec. Update `README.md` if
+     architecture or public capabilities changed.
+  3. **Split:** if a remaining sub-scope grows into its own workstream, promote it to a new ID.
+
+## Status overview
+
+Statuses: `Planned` (not started) · `In progress` (active phase) · `Partial` (first wave shipped,
+follow-ups remain) · `Done` (complete).
+
+| ID | Area | Topic | Depends on | Status | Phase / Spec |
+| --- | --- | --- | --- | --- | --- |
+| `Q1` | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [Phase 31](specs/phase-31-logical-plan-and-cost-model.md) |
+| `Q2` | Query Engine | Streaming physical operators & batch representation | `Q1` | **Partial** | [Phase 32](specs/phase-32-streaming-operators.md) |
+| `Q3` | Query Engine | Hash join & join planning | `Q2` | **Partial** | [Phase 33](specs/phase-33-hash-join-and-logical-exec.md) |
+| `Q4` | Query Engine | Read path & point-read tuning | — | **Planned** | — |
+| `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **Planned** | — |
+| `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Partial** | [Phase 34](specs/phase-34-sql-frontend.md) |
+| `S2` | SQL Frontend | `sqllogictest` corpus & DuckDB/model differentials | `S1` | **Planned** | — |
+| `N1` | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
+| `N2` | Facade & Server | Standalone server & PostgreSQL wire protocol | `S1`, `N1` | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
+| `R1` | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
+| `R2` | Robustness | Verification gaps (crash loops, fuzzing, loom, faults) | — | **Planned** | — |
+| `B1` | Benchmarks | Standing comparison table (PG, SQLite, DuckDB) | — | **Planned** | — |
+| `B2` | Benchmarks | Query/scale benchmarks & build tuning (`lto = "thin"`) | `Q3` | **Planned** | — |
+| `P1` | Scaling | Single-node partitions & partition pruning | — | **Planned** | — |
+| `P2` | Scaling | Primary-follower replication | `P1` | **Planned** | — |
+| `X1` | Extensions | Future index families (JSON-path, FTS, vector, geo) | — | **Planned** | — |
+| `X2` | Extensions | Extension framework & serializable isolation / savepoints | — | **Planned** | — |
 
 ---
 
@@ -16,29 +45,27 @@
 Making RizzDB able to plan and execute rich analytical and transactional queries cleanly, using
 DataFusion, Arrow and DuckDB as design and performance references.
 
-- **Logical plan & rewrite layer** *(depends on: —)*
-  - Logical IR (`Scan`, `Filter`, `Project`, `Aggregate`, `Sort`, `Limit`, `Join`) with typing
-    and rule-based rewrites.
-  - Access-path selection (point/range key, ordered index, bitmap, column scan) becomes a
-    physical planning step with a cost model instead of fixed selectivity thresholds (replaces
-    `BITMAP_MAX_FRACTION_COLUMN`, closes the 50 % column-lookup miss).
-  - Eliminate planner fixed cost for light queries (point reads, order history).
-- **Streaming physical operators & batch representation** *(depends on: logical plan)*
-  - Streaming execution over typed column batches instead of materializing whole results.
-  - Typed `MIN`/`MAX` kernels, top-K, single-pass sort, stripped residual filters, and RLE/DICT
-    encoded filters where a workload benefits.
-  - Decide batch validity representation (`Vec<bool>` vs. packed bitmaps, ADR 0009) and whether
-    Arrow is supported at the boundary (interchange/export) or not yet.
-  - Decide single-threaded vs. parallel (morsel/partitioned) execution — P3 close showed a
-    4.7–9.8× gap to 4-thread DuckDB on 10 M analytics vs. 2.3–2.7× at 1 thread.
-- **Hash join & join planning** *(depends on: streaming operators)*
-  - Inner, left, semi and anti hash joins under a memory budget (open question: spill to disk
-    vs. refuse above budget).
-  - Cardinality-based build-side choice and join ordering; differentials against the reference
-    model and DuckDB.
-- **Read path & point-read tuning** *(independent, or alongside operators)*
-  - Direct-to-batch row construction for keyed and range reads (eliminating per-row
-    `Vec<Value>` allocations and composite-key point-read overhead).
+- **`Q1` — Logical plan, rewrites & cost-based access paths** · **Done** ([Phase 31](specs/phase-31-logical-plan-and-cost-model.md))
+  - *Done:* Typed `LogicalPlan` IR (`Scan`, `Filter`, `Project`, `Aggregate`, `Sort`, `Limit`,
+    `Join`), 3-valued logic rewrites (`optimize`), cost-based access-path selection (amending
+    [ADR 0032](adr/0032-filtered-facet-counts-and-bitmap-selection.md), closing the 50 %
+    column-lookup miss), and light-query PK fast path.
+- **`Q2` — Streaming physical operators & batch representation** · **Partial** ([Phase 32](specs/phase-32-streaming-operators.md)) · *(depends on: `Q1`)*
+  - *Done:* Pull-based streaming operators (`FilterProjectOp`, `TopKOp`, `SortOp`), typed
+    `MIN`/`MAX` kernels, stripped residual filters for `Scan::RowPoint` and `Scan::OrderedIndex`.
+  - *Remaining:* RLE/DICT encoded filters where a workload benefits; batch validity
+    representation (`Vec<bool>` vs. packed bitmaps, ADR 0009) and Arrow boundary decision;
+    single-threaded vs. parallel (morsel/partitioned) execution (P3 close showed a 4.7–9.8× gap
+    to 4-thread DuckDB on 10 M analytics vs. 2.3–2.7× at 1 thread).
+- **`Q3` — Hash join & join planning** · **Partial** ([Phase 33](specs/phase-33-hash-join-and-logical-exec.md)) · *(depends on: `Q2`)*
+  - *Done:* Memory-bounded `Inner`/`Left`/`Semi`/`Anti` hash joins (`Error::MemoryBudgetExceeded`),
+    cardinality-based build-side choice, general `LogicalPlan` executor (`execute_logical`),
+    nested-loop differential oracle.
+  - *Remaining:* Multi-way join reordering, optional spill-to-disk above memory budget, DuckDB
+    join differentials.
+- **`Q4` — Read path & point-read tuning** · **Planned** · *(independent)*
+  - Direct-to-batch row construction for keyed and range reads (eliminating per-row `Vec<Value>`
+    allocations and composite-key point-read overhead).
   - Descending ordered-index scan with `LIMIT` (avoid reading the whole prefix).
   - Point-read memtable bound / faster lookup on large memtables; stable baseline check for
     column-primary warm point reads; hot-path allocation cleanup (guided by profiling).
@@ -50,46 +77,49 @@ DataFusion, Arrow and DuckDB as design and performance references.
 Optimizing for high-rate event marking and fast set-algebra analytics over user sets
 ([suggestions.md](suggestions.md), 2026-11-29).
 
-- **Model:** `(event, bucket, user_id)` where each event per time bucket (hour/day/week/month)
-  is a roaring bitmap of user IDs.
-- **Queries:** bitmap `AND`/`OR`/`XOR`/`NOT` across events and time buckets, cheap `COUNT`
-  (popcount), and retention cohort tables (users who did `A` in week `N` who also did `B` in
-  weeks `N+1..N+k`).
-- **Work:** benchmark workload in `rizzdb-bench` measuring cohort query latency and high-rate
-  append write cost on the bitmap index; expose/optimize multi-bitmap set algebra in the query
-  engine and SQL/API where needed.
+- **`E1` — Event & cohort analytics** · **Planned**
+  - **Model:** `(event, bucket, user_id)` where each event per time bucket (hour/day/week/month)
+    is a roaring bitmap of user IDs.
+  - **Queries:** bitmap `AND`/`OR`/`XOR`/`NOT` across events and time buckets, cheap `COUNT`
+    (popcount), and retention cohort tables (users who did `A` in week `N` who also did `B` in
+    weeks `N+1..N+k`).
+  - **Work:** benchmark workload in `rizzdb-bench` measuring cohort query latency and high-rate
+    append write cost on the bitmap index; expose/optimize multi-bitmap set algebra in the query
+    engine and SQL/API where needed.
 
 ---
 
 ## 3. SQL Frontend
 
-- **Parser, binder & type system** *(depends on: logical plan, hash join)*
-  - SQL text → AST → bound logical plan with `Decimal`, `Date`, `Timestamp` rules.
-  - Open question: own parser (educational) vs. `sqlparser` crate (already in `refs/`).
-- **Statement coverage**
-  - Queries (filters, grouping, ordering, limits, inner/outer joins), DML (`INSERT`, `UPDATE`,
-    `DELETE`), DDL (tables, indexes, `DROP TABLE`, truncate/rename), transactions over owned
-    sessions.
-  - Cap expression recursion depth.
-- **Verification**
+- **`S1` — Core SQL parser, binder, executor & DDL/DML** · **Partial** ([Phase 34](specs/phase-34-sql-frontend.md)) · *(depends on: `Q1`, `Q3`)*
+  - *Done:* Zero-dependency SQL lexer, recursive-descent parser (`MAX_EXPR_DEPTH = 64`), binder
+    (with ADR 0026 `Decimal`/`Date`/`Timestamp` support), and executor for `SELECT` (joins,
+    aggregates, `GROUP BY`, `ORDER BY`, `LIMIT`), `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE`,
+    `DELETE`, `CREATE TABLE`, `CREATE [UNIQUE] INDEX [USING BITMAP|ORDERED]`, `DROP INDEX`.
+  - *Remaining:* `HAVING`, `DISTINCT`, `CASE WHEN`, `LIKE`, subqueries / CTEs, `DROP TABLE`,
+    `ALTER TABLE`, `TRUNCATE` / rename, expression arithmetic/functions.
+- **`S2` — SQL verification corpus** · **Planned** · *(depends on: `S1`)*
   - `sqllogictest`-style corpus and differential testing against the reference model and DuckDB.
 
 ---
 
 ## 4. Embedding Facade, Server & Network Protocol
 
-- **Public facade crate (`rizzdb`)** *(depends on: —, best designed with server sessions)*
-  - Clean embedding API hiding `EngineInner` and internal crates; storage choice on table
-    definition rather than `EngineConfig`; named/typed row access instead of positional vectors.
-- **Standalone server & wire protocol** *(depends on: SQL frontend, facade)*
-  - Standalone server process with one owned session per connection, clean shutdown via
-    `Engine::settle`/`close`, and online backup over the server.
-  - Restore `Session::read_at` and `Session::sync`; guard against leaked sessions/parked
-    transactions holding GC horizons or directory locks.
-  - Protocol: PostgreSQL wire protocol (`pgwire` in `refs/`), subset (simple vs. extended
-    query) and authentication to be decided when picked.
-  - Bridge sync/thread-local engine calls with an async server runtime; unified metrics and
-    observability surface.
+- **`N1` — Public embedding facade crate (`rizzdb`)** · **Partial** ([Phase 35](specs/phase-35-facade-and-pgwire-server.md))
+  - *Done:* Top-level `crates/rizzdb` hiding internal crates and `EngineInner`, exposing
+    `Database`, `DatabaseConfig`, `StorageKind`, `Connection`, `QueryRows`/`NamedRow` typed
+    column access, online `backup`, `settle`, and fallible `close`.
+  - *Remaining:* Per-table storage choice on `CREATE TABLE` / table definition rather than only
+    `DatabaseConfig`; expose `Session::read_at` and `Session::sync` on the facade; unified metrics
+    and observability surface.
+- **`N2` — Standalone server & PostgreSQL wire protocol** · **Partial** ([Phase 35](specs/phase-35-facade-and-pgwire-server.md)) · *(depends on: `S1`, `N1`)*
+  - *Done:* Zero-dependency PostgreSQL v3.0 TCP server (`rizzdb::server`, `rizzdb-server` CLI)
+    with Simple Query (`'Q'`), `SSLRequest` → `'N'`, multi-statement queries, `BEGIN`/`COMMIT`/
+    `ROLLBACK`, `SET`/`SHOW`, SQLSTATE error mapping, disconnect rollback + GC pin release, and
+    clean `ServerHandle::shutdown`.
+  - *Remaining:* Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and prepared
+    statements (for `psycopg`/`sqlx`/`tokio-postgres`), authentication & TLS, online backup
+    command over the server, connection/idle-transaction timeouts, metrics endpoint.
 
 ---
 
@@ -98,7 +128,7 @@ Optimizing for high-rate event marking and fast set-algebra analytics over user 
 Carried from post-P2 review triage ([review-triage.md](review-triage.md)) — pick items as they
 become relevant for scale, long-running servers, or safety.
 
-- **Resource bounds & liveness**
+- **`R1` — Resource bounds, memory/fd caps & backpressure** · **Planned**
   - **LSM open-fd bound:** fd cache or coalescing small runs (50 M load currently needs raised
     `ulimit -n`).
   - **Index-attach catch-up bound:** bound catch-up by work/time rather than rounds under write
@@ -111,7 +141,7 @@ become relevant for scale, long-running servers, or safety.
   - **Backpressure & durability polish:** slowdown stage and priority for stalled trees before
     `WriteStalled`; durable failure state for failed ordered-index builds; long-snapshot impact
     on GC horizon and bitmap dirty sets.
-- **Verification gaps**
+- **`R2` — Verification gaps** · **Planned**
   - Multi-writer crash loops (crashes during group commit with concurrent writers) and a
     black-box concurrency history checker.
   - Fuzzing of WAL, manifest and run decoders; Miri / sanitizer runs.
@@ -124,16 +154,16 @@ become relevant for scale, long-running servers, or safety.
 
 ## 6. Benchmarks, Comparisons & Build Tuning
 
-- **Standing comparison table** ([comparison-table.md](experiments/comparison-table.md)): build
-  the driver for PostgreSQL (OLTP), SQLite (embedded) and DuckDB (analytics) and record the
-  first baseline column.
-- **Query & scale benchmarks:** add e-shop join queries, DataFusion comparison, the
-  orders-shaped larger-than-memory run (replacing P2 criterion 7's proxy), and the
-  `bitmapist`-style cohort workload.
-- **Build & perf checks:** evaluate `lto = "thin"` on the measurement host (cross-crate
-  inlining after `rizzdb-index` extraction); measure row-primary vs. column-primary on the same
-  workload, single-commit-section scaling, and column-primary key-tree overhead (~43 B/row).
-- **Carried from the P3 close:** DuckDB at a current release in the analytics comparison.
+- **`B1` — Standing comparison table** · **Planned**
+  - ([comparison-table.md](experiments/comparison-table.md)): build the driver for PostgreSQL
+    (OLTP), SQLite (embedded) and DuckDB (analytics, current release) and record the first
+    baseline column.
+- **`B2` — Query/scale benchmarks & build tuning** · **Planned** · *(depends on: `Q3`)*
+  - Add e-shop join queries, DataFusion comparison, the orders-shaped larger-than-memory run
+    (replacing P2 criterion 7's proxy), and the `bitmapist`-style cohort workload.
+  - Evaluate `lto = "thin"` on the measurement host (cross-crate inlining after `rizzdb-index`
+    extraction); measure row-primary vs. column-primary on the same workload, single-commit-section
+    scaling, and column-primary key-tree overhead (~43 B/row).
 
 ---
 
@@ -141,13 +171,15 @@ become relevant for scale, long-running servers, or safety.
 
 Formerly P5 — single-node partitioning and primary-follower replication.
 
-- **Partitions:** partition IDs in the public API, partitioned tables, partition pruning in the
-  planner, per-partition maintenance.
-- **Replication:** follower seeded from an online backup (with optional hard-link export if
-  seeding cost demands it), applying the leader's WAL with bounded lag, consistent snapshot
-  reads on followers, leader/follower crash loops. Revisit formal specification tooling
-  (Quint/TLA+) for the replication protocol.
-- **Later / exploratory:** sharding, replicated logs, object storage, distributed transactions.
+- **`P1` — Single-node partitions** · **Planned**
+  - Partition IDs in the public API, partitioned tables, partition pruning in the planner,
+    per-partition maintenance.
+- **`P2` — Primary-follower replication** · **Planned** · *(depends on: `P1`)*
+  - Follower seeded from an online backup (with optional hard-link export if seeding cost demands
+    it), applying the leader's WAL with bounded lag, consistent snapshot reads on followers,
+    leader/follower crash loops. Revisit formal specification tooling (Quint/TLA+) for the
+    replication protocol.
+  - Later / exploratory: sharding, replicated logs, object storage, distributed transactions.
 
 ---
 
@@ -155,11 +187,11 @@ Formerly P5 — single-node partitioning and primary-follower replication.
 
 Longer-term direction (not needed by any current workload):
 
-- **More index families:** JSON-path, full-text inverted, vector (ANN) with exact MVCC
-  visibility, geospatial.
-- **Extension framework:** versioned, capability-checked extension functions, types and index
-  implementations.
-- **Isolation:** serializable isolation / predicate conflicts, savepoints (when SQL needs them).
+- **`X1` — Future index families** · **Planned**
+  - JSON-path, full-text inverted, vector (ANN) with exact MVCC visibility, geospatial.
+- **`X2` — Extension framework & isolation** · **Planned**
+  - Versioned, capability-checked extension functions, types and index implementations.
+  - Serializable isolation / predicate conflicts, savepoints (when SQL needs them).
 
 ---
 
