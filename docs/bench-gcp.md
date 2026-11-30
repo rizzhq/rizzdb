@@ -83,6 +83,33 @@ curl -s $G/runs/p18-baseline-1
 - **Changing a limit** (for example a larger machine after the discussion with the user) means
   redeploying with a changed environment variable.
 
+## Launch through GitHub Actions
+
+The workflow `Bench` (`.github/workflows/bench.yml`, started by hand) runs one measurement and
+waits for it, so a run needs neither a session on the `rizzdb` environment nor gcloud:
+
+```bash
+gh workflow run bench.yml -f suite=smoke
+gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches -f ref=main -f 'inputs[suite]=smoke'
+```
+
+- **Inputs:** `suite` (required), `commit` (40 hex, pushed; empty means the head of `main`),
+  `run` (empty means `<suite>-<date>-<commit7>-<attempt>`).
+- **What it does:** `scripts/bench/gh-run.py` launches the run (`POST /runs`) and polls
+  `GET /runs/<run>` each minute until the VM writes `status`; the job fails unless it is `ok`,
+  or if the VM is gone with no status. Then `fetch-run.sh` downloads the run's files, uploaded
+  as the artifact `bench-<run>` (kept 90 days; the bucket keeps them too). The job summary
+  names the run, the commit, the duration and the file count. The `bench` concurrency group
+  queues a second dispatch behind the first, as the gateway allows one VM.
+- **Access to GCP:** Workload Identity Federation, no key in GitHub. Pool `github`, provider
+  `rizzdb-bench` (project `jsedlacek-nexdb-bench`); its condition admits only a token of this
+  repository (by id, so a re-created repository of the same name does not match), from
+  `.github/workflows/bench.yml` on `refs/heads/main`, started by `workflow_dispatch` (which
+  only users with write access can start). That identity may read the secret `bench-gw-key`
+  and nothing else; the workflow passes the key to the gateway, whose limits stay as they are.
+- **Results:** as for any run, the results document and `docs/experiments/runs.tsv`
+  (`manifest.sh`) are written by a session afterwards; the artifact is a convenience copy.
+
 ## Raw output and the run manifest
 
 Raw output stays in the bucket (Phase 28); the repository holds the results documents and

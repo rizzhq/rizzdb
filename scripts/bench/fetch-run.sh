@@ -16,7 +16,9 @@
 #        scripts/bench/fetch-run.sh --runs OUT
 #   writes the gateway's run list (`GET /runs`) to OUT, with the same retry and messages (used
 #   by manifest.sh and verify-raw.sh).
-#   RIZZDB_BENCH_GW overrides the gateway URL.
+#   RIZZDB_BENCH_GW overrides the gateway URL. RIZZDB_BENCH_KEY, if set, is sent as the
+#   `X-Bench-Key` header (from a file, never on curl's command line), for callers with no proxy
+#   that injects it (the bench workflow, .github/workflows/bench.yml).
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -24,6 +26,11 @@ gw="${RIZZDB_BENCH_GW:-https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app}"
 tmp="$(mktemp -d)" || exit 1
 part=""
 trap 'rm -rf "$tmp"; if [ -n "$part" ]; then rm -f "$part"; fi' EXIT
+auth=()
+if [ -n "${RIZZDB_BENCH_KEY:-}" ]; then
+  (umask 077 && printf 'X-Bench-Key: %s\n' "$RIZZDB_BENCH_KEY" >"$tmp/key.header") || exit 1
+  auth=(-H "@$tmp/key.header")
+fi
 
 # body_start FILE: the first 200 bytes of FILE on one line, unprintable bytes as spaces.
 body_start() {
@@ -36,7 +43,7 @@ get() {
   local url="$1" out="$2" codes code connect status attempt why=""
   part="$out.part"
   for attempt in 1 2; do
-    codes=$(curl -s -S -o "$part" -w '%{http_code} %{http_connect}' "$url" 2>"$tmp/curl.err")
+    codes=$(curl -s -S "${auth[@]}" -o "$part" -w '%{http_code} %{http_connect}' "$url" 2>"$tmp/curl.err")
     status=$?
     read -r code connect <<<"$codes"
     if [ "$status" -eq 0 ] && [ "$code" = 200 ]; then

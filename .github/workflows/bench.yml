@@ -1,0 +1,94 @@
+name: Bench
+
+# A measurement run on the GCP bench host (docs/bench-gcp.md), started by hand:
+#   gh workflow run bench.yml -f suite=smoke
+#   gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches \
+#     -f ref=main -f 'inputs[suite]=smoke'
+# The job launches the run through the gateway, waits for the VM to finish, and uploads the
+# raw output as the artifact `bench-<run>` (also kept in the bucket). It authenticates to GCP
+# through Workload Identity Federation (pool `github`, provider `rizzdb-bench`), whose condition
+# admits only this workflow on `main` of this repository, started by `workflow_dispatch`; that
+# identity can read the secret `bench-gw-key` and nothing else. No key is stored in GitHub.
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Suite of scripts/bench/gce-startup.sh (smoke, commit, ...)"
+        required: true
+        default: smoke
+      commit:
+        description: "Commit to measure (40 hex, pushed); empty = the head of main"
+        required: false
+        default: ""
+      run:
+        description: "Run id ([a-z0-9-], at most 40); empty = <suite>-<date>-<commit7>-<attempt>"
+        required: false
+        default: ""
+
+# The gateway runs one VM at a time; a second dispatch waits for the first.
+concurrency:
+  group: bench
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  RIZZDB_BENCH_GW: https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    # The gateway's per-run limit is 4 h; the build before the suite and the upload add some.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run id and commit
+        id: ids
+        env:
+          SUITE: ${{ inputs.suite }}
+          COMMIT: ${{ inputs.commit }}
+          RUN: ${{ inputs.run }}
+        run: |
+          commit="${COMMIT:-$GITHUB_SHA}"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be 40 hex"; exit 1; }
+          [[ "$SUITE" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || { echo "::error::bad suite"; exit 1; }
+          run="${RUN:-$SUITE-$(date -u +%Y%m%d)-${commit:0:7}-$GITHUB_RUN_ATTEMPT}"
+          run="${run:0:40}"
+          [[ "$run" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "::error::bad run id: $run"; exit 1; }
+          { echo "commit=$commit"; echo "run=$run"; echo "suite=$SUITE"; } >>"$GITHUB_OUTPUT"
+
+      - uses: google-github-actions/auth@v2
+        with:
+          project_id: jsedlacek-nexdb-bench
+          workload_identity_provider: projects/835638806236/locations/global/workloadIdentityPools/github/providers/rizzdb-bench
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Gateway key
+        run: |
+          key=$(gcloud secrets versions access latest --secret=bench-gw-key \
+            --project=jsedlacek-nexdb-bench)
+          echo "::add-mask::$key"
+          echo "RIZZDB_BENCH_KEY=$key" >>"$GITHUB_ENV"
+
+      - name: Launch and wait
+        env:
+          RUN: ${{ steps.ids.outputs.run }}
+          SUITE: ${{ steps.ids.outputs.suite }}
+          COMMIT: ${{ steps.ids.outputs.commit }}
+        run: python3 -I scripts/bench/gh-run.py
+
+      - name: Fetch the raw output
+        if: always() && steps.ids.outputs.run != ''
+        run: scripts/bench/fetch-run.sh "${{ steps.ids.outputs.run }}" "raw/${{ steps.ids.outputs.run }}"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.ids.outputs.run != ''
+        with:
+          name: bench-${{ steps.ids.outputs.run }}
+          path: raw/
+          if-no-files-found: warn
+          retention-days: 90
