@@ -32,10 +32,10 @@ use rizzdb_core::{
 };
 use rizzdb_txn::{Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn};
 
+use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
 use crate::kernels::{Layout, select};
 use crate::plan::{
-    BITMAP_MAX_FRACTION_COLUMN, BITMAP_MAX_FRACTION_ROW, BitmapCond, bitmap_index_on,
-    equality_condition, expr_text, literal, position_name, position_on,
+    BitmapCond, bitmap_index_on, equality_condition, expr_text, literal, position_name, position_on,
 };
 use crate::reader::Reader;
 
@@ -210,16 +210,6 @@ impl FacetPlan {
     }
 }
 
-/// The fraction for the path `Scan` uses on a table of this storage (spec "Facet paths"):
-/// the table-columns scan on a column-primary table, the row scan otherwise.
-fn scan_fraction(def: &TableDef) -> f64 {
-    if def.storage == TableStorage::Column {
-        BITMAP_MAX_FRACTION_COLUMN
-    } else {
-        BITMAP_MAX_FRACTION_ROW
-    }
-}
-
 fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
     let table = reader.table_id(&q.table)?;
     let def = reader.table_def(table)?;
@@ -381,9 +371,22 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         (None, Some(_)) if residual.is_none() => FacetPath::Bitmap,
         (None, Some(r)) => {
             estimate = reader.facet_candidates_estimate(r);
-            #[allow(clippy::cast_precision_loss)]
-            let within = estimate
-                .is_some_and(|e| e.candidates as f64 <= scan_fraction(&def) * e.rows as f64);
+            let mut filter_conjuncts = 0usize;
+            if let Some(f) = &filter {
+                f.for_each_conjunct(&mut |_| filter_conjuncts += 1);
+            }
+            let within = estimate.is_some_and(|e| {
+                choose_bitmap_vs_scan(BitmapCostInput {
+                    storage: def.storage,
+                    rows: e.rows,
+                    candidates: e.candidates,
+                    scan_cols: needed.len(),
+                    fetch_cols: needed.len(),
+                    filter_conjuncts,
+                    residual_conjuncts: filter_conjuncts,
+                    is_facet_fetch: true,
+                })
+            });
             if within {
                 FacetPath::Fetch
             } else {

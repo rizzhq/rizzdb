@@ -105,26 +105,73 @@ fn plan_text(e: &Engine, q: &Query) -> String {
     explain(&e.begin(), q).unwrap().to_string()
 }
 
-/// Phase 22 review (M1): literals of the new types (no column, so the schema gate does not
-/// apply) bind, explain with their text forms and execute on every access path.
+/// Phase 22 review (M1): literals of the new types bind, explain with their text forms and
+/// execute on every access path.
 #[test]
 fn explain_renders_new_type_literals() {
+    use rizzdb_core::{ColumnDef, DataType, TableDefInput};
+    let c = |name: &str, data_type, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
     let e = engine();
-    for (v, text) in [
-        (Value::decimal(1_250, 2).unwrap(), "decimal'12.50'"),
-        (Value::date_days(20_000).unwrap(), "date'2024-10-04'"),
+    let (typed, _) = e
+        .create_table(TableDefInput {
+            name: "typed".to_owned(),
+            columns: vec![
+                c("id", DataType::Int64, false),
+                c(
+                    "dec",
+                    DataType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                    true,
+                ),
+                c("dt", DataType::Date, true),
+                c("ts", DataType::Timestamp, true),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let mut tx = e.begin();
+    tx.insert(
+        typed,
+        Row::new(vec![
+            Value::Int64(1),
+            Value::decimal(1_250, 2).unwrap(),
+            Value::date_days(20_000).unwrap(),
+            Value::timestamp_micros(1).unwrap(),
+        ]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    for (col_name, v, text) in [
+        ("dec", Value::decimal(1_250, 2).unwrap(), "decimal'12.50'"),
+        ("dt", Value::date_days(20_000).unwrap(), "date'2024-10-04'"),
         (
+            "ts",
             Value::timestamp_micros(1).unwrap(),
             "timestamp'1970-01-01T00:00:00.000001'",
         ),
     ] {
-        let q = Query::table("items").filter(lit(v.clone()).eq(lit(v.clone())));
+        let q = Query::table("typed").filter(col(col_name).eq(lit(v.clone())));
         let plan = plan_text(&e, &q);
-        assert!(plan.contains(&format!("({text} = {text})")), "{plan}");
-        assert!(check_all_paths(&e.begin(), &q) > 0, "{q:?}");
-        let q = Query::table("items").filter(lit(v).is_null());
-        assert!(plan_text(&e, &q).contains(text));
-        assert!(check_all_paths(&e.begin(), &q) > 0, "{q:?}");
+        assert!(plan.contains(&format!("({col_name} = {text})")), "{plan}");
+        let ro = e.begin_read_only();
+        assert_eq!(execute(&ro, &q).unwrap().row_count(), 1, "{q:?}");
+        assert_eq!(
+            execute(&ro, &q.clone().force_access_path(AccessPath::TableColumns))
+                .unwrap()
+                .row_count(),
+            1
+        );
+        // Constant-folded literal-only expressions still execute on every path.
+        let lit_eq = Query::table("items").filter(lit(v.clone()).eq(lit(v.clone())));
+        assert!(check_all_paths(&e.begin(), &lit_eq) > 0, "{lit_eq:?}");
+        let lit_null = Query::table("items").filter(lit(v).is_null());
+        assert!(check_all_paths(&e.begin(), &lit_null) > 0, "{lit_null:?}");
     }
 }
 
@@ -184,14 +231,14 @@ fn selection_rules_and_explain() {
         plan_text(&e, &agg.force_access_path(AccessPath::TableColumns)),
         "Limit 2\n  Sort [sum(value) desc]\n    HashAggregate group=[category] aggs=[sum(value)]\n      Filter (value > 1.0)\n        TableColumnsScan items pushdown=value in (1.0, +∞) (forced)\n"
     );
-    // Rule 4: payload is not projected → row store; pk range intersected.
+    // Rule 4: payload is not projected → row store; pk range intersected and normalized.
     assert_eq!(
         plan_text(
             &e,
             &q.clone()
                 .filter(col("id").ge(lit(2)).and(lit(5).gt(col("id"))))
         ),
-        "Project [id, category, value, payload]\n  Filter ((id >= 2) AND (5 > id))\n    RowRangeScan items range=[2, 5)\n"
+        "Project [id, category, value, payload]\n  Filter ((id >= 2) AND (id < 5))\n    RowRangeScan items range=[2, 5)\n"
     );
     assert_eq!(
         plan_text(&e, &q.clone().force_access_path(AccessPath::Row)),
@@ -210,7 +257,7 @@ fn only_top_level_usable_conjuncts_narrow() {
             col("category").eq(lit("books")).or(col("id").eq(lit(2))),
             "RowScan items\n",
         ),
-        (col("id").eq(lit(Value::Null)), "RowScan items\n"),
+        (col("id").eq(lit(Value::Null)), "Empty items\n"),
         (col("id").ne(lit(5)), "RowScan items\n"),
         (lit(5).lt(col("id")), "RowRangeScan items range=(5, +∞)\n"),
     ] {
@@ -230,14 +277,9 @@ fn only_top_level_usable_conjuncts_narrow() {
         }
         assert!(check_all_paths(&tx, &q) >= 2);
     }
-    // An empty pk intersection returns no rows on every path.
+    // An empty pk intersection folds to Empty (automatic) and returns no rows on every path.
     let q = base.filter(col("id").gt(lit(4)).and(col("id").lt(lit(3))));
-    assert!(
-        explain(&tx, &q)
-            .unwrap()
-            .to_string()
-            .contains("RowRangeScan")
-    );
+    assert!(explain(&tx, &q).unwrap().to_string().contains("Empty"));
     let mut row = q.clone();
     row.force = Some(AccessPath::Row);
     assert!(execute(&tx, &row).unwrap().is_empty());
@@ -832,6 +874,7 @@ fn a_retained_plan_of_every_scan_kind_is_refused_after_a_drop_column() {
             rizzdb_query::Scan::Bitmap { .. } => "bitmap",
             rizzdb_query::Scan::OrderedIndex { .. } => "ordered",
             rizzdb_query::Scan::TableColumns { .. } => "table columns",
+            rizzdb_query::Scan::Empty => "empty",
         })
         .collect();
     assert_eq!(
