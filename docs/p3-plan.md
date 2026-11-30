@@ -1,6 +1,7 @@
 # P3 plan — consolidation
 
-- **Status:** Approved by the user (2026-11-26, P2 decision log rows 66, 69–71, 73–75): the
+- **Status:** **Closed on 2026-11-30** by the user (row 135; [milestone close](#milestone-close)).
+  Approved by the user (2026-11-26, P2 decision log rows 66, 69–71, 73–75): the
   milestone and its three blocks, the exit criteria, delegation, model roles and budget.
   **Started on 2026-11-26** (row 78), under delegation. The items inside Phases 29 and 30 are
   settled in each phase's spec. Every claim rests on local checks only until GitHub Actions
@@ -202,3 +203,29 @@ Every finding of the five post-P2 reviews is placed in [review-triage.md](review
 
 The close measurement is one launch under the limits decided for P4 (≤ ≈ $5 per launch, within
 P4's ≤ ≈ $15 total; rows 65, 75).
+
+## Milestone close
+
+**Closed on 2026-11-30** (the user's decision, row 135). The full matrix ran on GitHub Actions
+for the first time, on `ac7c74a`: run 46496597385: `full`, `lsm-tiny`, `differentials` and `storage-column` green, 24 min.
+
+| Criterion | Verdict |
+| --- | --- |
+| 1 Independent gate | Met. The short CI runs on code pushes (first hosted success on `2e3745b`, 2026-11-30); the full matrix is started by hand and passed on `ac7c74a`. Until 2026-11-30 every phase close rested on local checks only, and each phase's documents say so. |
+| 2 Process matches practice | Met: [development-process.md](development-process.md), rewritten twice during P3 (rows 72, 128, 129) to the process in use. |
+| 3 Smaller surface | Met as amended (row 116): the Phase 29 items are deleted or moved; test hooks are behind the `testing` feature. |
+| 4 The engine runs itself | Met ([Phase 30b outcome](specs/phase-30b-self-driving-engine.md#outcome-and-retro); ADR 0042). |
+| 5 Review defects closed | Met: 30a items 1–26, each fix with a test ([spec](specs/phase-30a-review-defects.md#outcome-and-retro)). |
+| 6 No regression | Met: differentials, crash campaign (seeds 3900–3949, 300 of 300) and loom pass; P2's criteria were re-measured once with maintenance on (`p3-close-1`, [results](experiments/phase-30b-results.md)), every P2 gate met. |
+
+**Accepted by the user at the close:** the figures worse than P2's with no gate missed
+([results, "Regressions against P2"](experiments/phase-30b-results.md#regressions-against-p2)),
+among them the half-load checkout p99 (4.789 ms against 4.514 ms) and the equal-work ratio at
+100 commits/s (4.451 against 4.159, one seed). They are reported, not tuned.
+
+**Carried to the [roadmap](roadmap.md):** the standing comparison table has no figures (its
+driver was not built; section 6); the current-DuckDB column and `SeededExecutor`'s wider use
+were cut (row 128); the engine-bounds and verification items of the review triage (section 5).
+
+**Production lines** (information only, row 116; `scripts/count-lines.sh`): 60 831 against the
+P3 baseline of 57 373. The growth is Phase 30b's maintenance driver and Phase 29c's crates.

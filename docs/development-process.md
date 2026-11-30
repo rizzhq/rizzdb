@@ -54,7 +54,8 @@ the code does not do.
 - **Before every push** (a few minutes): format, both clippy lines,
   `scripts/check-disallowed.sh` and the `ci` profile of the suite, as listed in `AGENTS.md`.
 - **At phase close, once:** the full checks of `AGENTS.md` and a crash campaign.
-- **Say which gate a claim rests on.** While CI does not run, claims say "local checks only".
+- **Say which gate a claim rests on:** the hosted run (short CI or full matrix) or "local
+  checks only".
 - No `unsafe` without an ADR. No new dependency without a note in the commit message.
 - README and ADRs agree with the code.
 

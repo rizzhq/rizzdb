@@ -3,8 +3,9 @@
 - Name: the project was called **nexdb** until 2026-11-30 (renamed to rizzdb). Older commit
   messages, logs and the GCP bench resources (`docs/bench-gcp.md`) still use the old name.
 - Status, architecture as built, invariants, direction: [README.md](README.md)
-- Prototype scope and phases: [docs/prototype-plan.md](docs/prototype-plan.md); current milestone:
-  [docs/p3-plan.md](docs/p3-plan.md) (consolidation); upcoming topics: [docs/roadmap.md](docs/roadmap.md)
+- Prototype scope and phases: [docs/prototype-plan.md](docs/prototype-plan.md); last milestone:
+  [docs/p3-plan.md](docs/p3-plan.md) (consolidation, closed 2026-11-30); next work is picked one
+  phase at a time from [docs/roadmap.md](docs/roadmap.md)
 - How work is done: [docs/development-process.md](docs/development-process.md)
 - Decisions: [docs/adr/](docs/adr/README.md) — template in `docs/adr/template.md`. An accepted
   ADR's body is not rewritten; cuts and changes are dated amendments in the same commit.

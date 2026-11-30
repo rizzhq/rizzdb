@@ -5,7 +5,7 @@
 - **How this is used:** Instead of committing to an eight-phase milestone up front, topics are
   picked from here one phase at a time. Detailed design, targets and open questions are settled
   in each phase's short spec ([development-process.md](development-process.md)).
-- **Baseline:** P0–P2 closed; P3 (consolidation, Phases 28–30b) implemented, with
+- **Baseline:** P0–P3 closed (P3, consolidation, Phases 28–30b, on 2026-11-30), with
   `p3-close-1` ([phase-30b-results.md](experiments/phase-30b-results.md)) as the current
   measured baseline on the GCE host (`c3-standard-4-lssd`).
 
@@ -133,7 +133,7 @@ become relevant for scale, long-running servers, or safety.
 - **Build & perf checks:** evaluate `lto = "thin"` on the measurement host (cross-crate
   inlining after `rizzdb-index` extraction); measure row-primary vs. column-primary on the same
   workload, single-commit-section scaling, and column-primary key-tree overhead (~43 B/row).
-- **CI:** verify the first hosted GitHub Actions run once free minutes reset (2026-12-01).
+- **Carried from the P3 close:** DuckDB at a current release in the analytics comparison.
 
 ---
 

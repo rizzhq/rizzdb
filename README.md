@@ -6,14 +6,16 @@ core and per-table physical storage.**
 > **Status: a working Rust library, not a database product.** RizzDB has a single-node storage
 > and transaction engine: snapshot-isolated transactions, a write-ahead log with group commit,
 > row-primary and column-primary LSM tables, ordered and bitmap/facet secondary indexes, a
-> rule-based query core, crash recovery and online backup. Milestones P0–P2 are closed; P3
-> (consolidation, no new features) was approved and has been in progress since 2026-11-26.
+> rule-based query core, crash recovery and online backup. Milestones P0–P3 are closed (P3,
+> consolidation with no new features, on 2026-11-30); next topics are picked from the
+> [roadmap](docs/roadmap.md).
 > There is no SQL frontend, no server, no stable on-disk format and no stable API. Nothing here
 > is claimed to be production-ready.
 >
-> **Which gate claims rest on.** Checks currently rest on local runs: GitHub Actions has started
-> no job during P2 or since (every run was refused for billing; see the [P3 plan](docs/p3-plan.md) and
-> [decision log](docs/p2-decision-log.md) rows 67 and 81). Performance figures come from the GCP
+> **Which gate claims rest on.** GitHub Actions runs a short CI on every code push and the full
+> matrix when started by hand, at least at every phase close. Hosted runs started on 2026-11-30;
+> everything closed before that (P2 and the phases of P3) rested on local checks only
+> ([decision log](docs/p2-decision-log.md) rows 67, 81 and 135). Performance figures come from the GCP
 > measurement host described in [docs/bench-gcp.md](docs/bench-gcp.md).
 
 ## Vision (direction, not built)
@@ -245,8 +247,8 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
   [review brief](docs/p2-review-brief.md)) is closed: all seven exit criteria met in Phase 27,
   criterion 7 with a proxy and a restatement; the joint review was held on 2026-11-26
   ([decision log](docs/p2-decision-log.md) rows 48–65).
-- **P3**, consolidation with no new features ([plan](docs/p3-plan.md)): approved, in progress
-  since 2026-11-26. Phases 28 (process and tooling), 29a (deletion), 29b (crate boundaries), 29c
+- **P3**, consolidation with no new features ([plan](docs/p3-plan.md)), is closed
+  (2026-11-30, [close](docs/p3-plan.md#milestone-close)). Phases 28 (process and tooling), 29a (deletion), 29b (crate boundaries), 29c
   (foundation and index crates), 30a (review defects) and 30b (a self-driving engine and the close
   measurement).
 - **Roadmap** ([docs/roadmap.md](docs/roadmap.md)): high-level backlog of upcoming topics (query
