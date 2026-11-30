@@ -449,7 +449,7 @@ impl RunHandle {
         hash: u64,
         at: Timestamp,
     ) -> Result<Option<(Timestamp, Option<RunValue>)>> {
-        self.get_as(key, hash, at, true)
+        self.get_as(key, hash, at, true, None)
     }
 
     /// [`RunHandle::get`] without the entry's timestamp (review of A5, 8; the design's step
@@ -466,7 +466,26 @@ impl RunHandle {
         hash: u64,
         at: Timestamp,
     ) -> Result<Option<Option<RunValue>>> {
-        Ok(self.get_as(key, hash, at, false)?.map(|(_, v)| v))
+        Ok(self.get_as(key, hash, at, false, None)?.map(|(_, v)| v))
+    }
+
+    /// Like [`RunHandle::get_value`], but decodes only the requested column `slots` (Phase 37):
+    /// a format-2 (column-primary) run reads only those slot chunks, and a format-1 (row-primary)
+    /// block decodes only those slots into a [`sparse_row`] without allocating unused columns.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::get`].
+    pub fn get_value_projected(
+        &self,
+        key: &[u8],
+        hash: u64,
+        at: Timestamp,
+        slots: &[usize],
+    ) -> Result<Option<Option<RunValue>>> {
+        Ok(self
+            .get_as(key, hash, at, false, Some(slots))?
+            .map(|(_, v)| v))
     }
 
     fn get_as(
@@ -475,6 +494,7 @@ impl RunHandle {
         hash: u64,
         at: Timestamp,
         need_ts: bool,
+        slots: Option<&[usize]>,
     ) -> Result<Option<(Timestamp, Option<RunValue>)>> {
         if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
             return Ok(None);
@@ -494,7 +514,7 @@ impl RunHandle {
                 let s = row_sequence(key).expect("row keys are 8 bytes");
                 let mut t = Touched::new(self, g, 1);
                 match t.find(s, at, need_ts)? {
-                    Some((i, ts)) => Some((ts, t.value(i, None)?)),
+                    Some((i, ts)) => Some((ts, t.value(i, slots)?)),
                     None => None,
                 }
             }
@@ -502,8 +522,17 @@ impl RunHandle {
                 let block = self.block(b)?;
                 let i = block.search(&before);
                 if i < block.len() && block.key(i) == key {
-                    let value = block.value(i).map_err(|r| self.corrupt_block(b, r))?;
-                    Some((block.ts(i), value.cloned()))
+                    let value = match slots {
+                        None => block
+                            .value(i)
+                            .map_err(|r| self.corrupt_block(b, r))?
+                            .cloned(),
+                        Some(slots) => block
+                            .value_columns(i, slots)
+                            .map_err(|r| self.corrupt_block(b, r))?
+                            .map(|v| RunValue::Row(sparse_row(slots, v))),
+                    };
+                    Some((block.ts(i), value))
                 } else {
                     None
                 }

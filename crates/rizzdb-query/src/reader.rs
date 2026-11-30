@@ -22,6 +22,20 @@ pub trait Reader {
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
     /// The row with this primary key (one value per key column, ADR 0025).
     fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>>;
+    /// Projected primary-key point read returning only `columns` (Phase 37).
+    fn get_by_pk_projected(
+        &self,
+        t: TableId,
+        key: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Option<(RowId, Vec<Value>)>> {
+        let def = self.table_def(t)?;
+        let Some((id, row)) = self.get_by_pk(t, key)? else {
+            return Ok(None);
+        };
+        let vals = columns.iter().map(|&c| row.slot(&def, c).clone()).collect();
+        Ok(Some((id, vals)))
+    }
     /// Rows with key in `range`, in key order.
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
     /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
@@ -186,6 +200,14 @@ impl Reader for Txn<'_> {
     }
     fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
         Txn::get_by_pk(self, t, key)
+    }
+    fn get_by_pk_projected(
+        &self,
+        t: TableId,
+        key: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Option<(RowId, Vec<Value>)>> {
+        Txn::get_by_pk_projected(self, t, key, columns)
     }
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         Txn::scan_range(self, t, range)

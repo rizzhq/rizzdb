@@ -154,6 +154,22 @@ pub trait TableReader: Send + Sync {
     /// versions a compaction dropped (Phase 13b spec, "Read paths").
     fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>>;
 
+    /// Like [`TableReader::get_by_key`], decoding only the requested column `slots` from storage
+    /// (Phase 37: avoids allocating unused columns such as wide `Text`/`Bytes` fields).
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::get_by_key`].
+    fn get_by_key_projected(
+        &self,
+        ts: Timestamp,
+        key: &Key,
+        slots: &[usize],
+    ) -> Result<Option<(RowId, Row)>> {
+        let _ = slots;
+        self.get_by_key(ts, key)
+    }
+
     /// The owner of `key` visible at `ts` (uniqueness), without the row.
     ///
     /// # Errors

@@ -603,13 +603,10 @@ fn try_exec_pk_select(
     if fp.limit_zero {
         return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
     }
-    let Some((_, row)) = reader.get_by_pk(table_id, &[key_val])? else {
+    let col_ids: Vec<ColumnId> = out_cols.iter().map(|(id, _, _)| *id).collect();
+    let Some((_, vals)) = reader.get_by_pk_projected(table_id, &[key_val], &col_ids)? else {
         return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
     };
-    let mut vals = Vec::with_capacity(out_cols.len());
-    for (col_id, _, _) in &out_cols {
-        vals.push(row.slot(&def, *col_id).clone());
-    }
     Ok(Some(ResultSet::from_rows(meta, vec![vals])))
 }
 

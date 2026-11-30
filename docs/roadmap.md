@@ -23,7 +23,7 @@ follow-ups remain) · `Done` (complete).
 | `Q1` | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [Phase 31](specs/phase-31-logical-plan-and-cost-model.md) |
 | `Q2` | Query Engine | Streaming physical operators & batch representation | `Q1` | **Partial** | [Phase 32](specs/phase-32-streaming-operators.md) |
 | `Q3` | Query Engine | Hash join & join planning | `Q2` | **Partial** | [Phase 33](specs/phase-33-hash-join-and-logical-exec.md) |
-| `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md) |
+| `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md) |
 | `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **Planned** | — |
 | `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Partial** | [Phase 34](specs/phase-34-sql-frontend.md) |
 | `S2` | SQL Frontend | `sqllogictest` corpus & DuckDB/model differentials | `S1` | **Planned** | — |
@@ -63,15 +63,15 @@ DataFusion, Arrow and DuckDB as design and performance references.
     nested-loop differential oracle.
   - *Remaining:* Multi-way join reordering, optional spill-to-disk above memory budget, DuckDB
     join differentials.
-- **`Q4` — Read path & point-read tuning** · **Partial** ([Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md)) · *(independent)*
+- **`Q4` — Read path & point-read tuning** · **Partial** ([Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md)) · *(independent)*
   - *Done:* O(1) intrusive-list `BlockCache` LRU with fast key hasher (no `BTreeMap` / `concat()`
     on hit); stack-slice memtable lookups and reverse-order `KeyLogRoot::newest_at` early-exit;
     bounded `KeyLogRoot::cursor_bounded` / `MergeCursor::with_bounds`; zero-clone `key_chunk` and
     zero-resort `scan_range` on clean reads; O(1) PK fast-paths for SQL `SELECT`/`UPDATE`/`DELETE`
-    and `PreparedSql` (2× prepared SQL point-read speedup).
-  - *Remaining:* Projected PK point reads (decoding only requested columns without full `Row`
-    allocations); closing the structural 2-tree (`key_tree → row_tree`) indirection gap vs. SQLite
-    (e.g. PK-clustered / inline-row layout or row cache); direct-to-batch row construction;
+    and `PreparedSql`; projected PK point reads (`point_read_value_projected` /
+    `Txn::get_by_pk_projected`) decoding only requested columns.
+  - *Remaining:* Closing the structural 2-tree (`key_tree → row_tree`) indirection gap vs. SQLite
+    (MVCC-safe PK row cache or PK-clustered layout); direct-to-batch row construction;
     descending ordered-index scan with `LIMIT`; point-read memtable bound on large memtables.
 
 ---
@@ -110,14 +110,15 @@ Optimizing for high-rate event marking and fast set-algebra analytics over user 
 
 ## 4. Embedding Facade, Server & Network Protocol
 
-- **`N1` — Public embedding facade crate (`rizzdb`)** · **Partial** ([Phase 35](specs/phase-35-facade-and-pgwire-server.md), [Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md))
+- **`N1` — Public embedding facade crate (`rizzdb`)** · **Partial** ([Phase 35](specs/phase-35-facade-and-pgwire-server.md), [Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md))
   - *Done:* Top-level `crates/rizzdb` hiding internal crates and `EngineInner`, exposing
-    `Database`, `DatabaseConfig`, `StorageKind`, `Connection`, `PreparedStatement`
-    (`Database::prepare` / `Connection::prepare`), `QueryRows`/`NamedRow` typed column access,
-    online `backup`, `settle`, and fallible `close`.
+    `Database`, `DatabaseConfig` (including `wal_segment_size` and `DatabaseConfig::embedded()`),
+    `StorageKind`, `Connection`, `PreparedStatement` (`Database::prepare` /
+    `Connection::prepare`), `QueryRows`/`NamedRow` typed column access, online `backup`, `settle`,
+    and fallible `close`.
   - *Remaining:* Per-table storage choice on `CREATE TABLE` / table definition rather than only
-    `DatabaseConfig`; expose `Session::read_at` and `Session::sync` on the facade; configurable
-    embedded WAL segment size; unified metrics and observability surface.
+    `DatabaseConfig`; expose `Session::read_at` and `Session::sync` on the facade; unified metrics
+    and observability surface.
 - **`N2` — Standalone server & PostgreSQL wire protocol** · **Partial** ([Phase 35](specs/phase-35-facade-and-pgwire-server.md)) · *(depends on: `S1`, `N1`)*
   - *Done:* Zero-dependency PostgreSQL v3.0 TCP server (`rizzdb::server`, `rizzdb-server` CLI)
     with Simple Query (`'Q'`), `SSLRequest` → `'N'`, multi-statement queries, `BEGIN`/`COMMIT`/
