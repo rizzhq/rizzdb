@@ -1,0 +1,400 @@
+//! Public embedding facade and standalone PostgreSQL-wire server for RizzDB (Phase 35).
+//!
+//! Hides internal crates (`rizzdb-lsm`, `rizzdb-base`, `rizzdb-index`) and `EngineInner`
+//! behind an ergonomic SQL + session API:
+//!
+//! ```
+//! use rizzdb::{Database, SqlResult};
+//!
+//! # fn main() -> rizzdb::Result<()> {
+//! let db = Database::in_memory()?;
+//! db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL)")?;
+//! db.execute("INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob')")?;
+//!
+//! let rows = db.query("SELECT id, name FROM users ORDER BY id ASC")?;
+//! assert_eq!(rows.len(), 2);
+//! assert_eq!(rows.row(0).get_i64("id")?, Some(1));
+//! assert_eq!(rows.row(0).get_str("name")?, Some("Alice"));
+//! db.close()?;
+//! # Ok(())
+//! # }
+//! ```
+
+pub mod server;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rizzdb_log::{SimVfs, StdVfs, Vfs};
+use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, RowStorage, Session};
+
+pub use rizzdb_core::{DataType, Error, Result, Value};
+pub use rizzdb_query::{ResultSet, SqlResult};
+pub use rizzdb_txn::BackupReport;
+
+/// Default physical storage layout for newly created tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StorageKind {
+    /// Row-primary LSM table (default).
+    #[default]
+    Row,
+    /// Column-primary LSM table.
+    Column,
+}
+
+/// Configuration for opening or creating a [`Database`].
+#[derive(Clone, Debug)]
+pub struct DatabaseConfig {
+    /// Physical storage layout for newly created tables.
+    pub storage: StorageKind,
+    /// Number of background maintenance workers (`0` disables background workers).
+    pub workers: usize,
+    /// Approximate memory budget in bytes (`None` uses engine default).
+    pub memory_budget: Option<u64>,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            storage: StorageKind::Row,
+            workers: 2,
+            memory_budget: None,
+        }
+    }
+}
+
+impl DatabaseConfig {
+    fn to_engine_config(&self) -> EngineConfig {
+        let mut cfg = EngineConfig {
+            row_storage: match self.storage {
+                StorageKind::Row => RowStorage::Lsm,
+                StorageKind::Column => RowStorage::Column,
+            },
+            maintenance: if self.workers == 0 {
+                Maintenance::Manual
+            } else {
+                Maintenance::Background {
+                    workers: self.workers,
+                }
+            },
+            ..Default::default()
+        };
+        if let Some(budget) = self.memory_budget {
+            cfg.lsm.memory_budget = budget;
+        }
+        cfg
+    }
+}
+
+/// An embedded RizzDB database handle.
+///
+/// Dropping a [`Database`] closes it; call [`Database::close`] to observe any finalization or
+/// background maintenance error.
+pub struct Database {
+    engine: Arc<Engine>,
+}
+
+impl Database {
+    /// Creates a new database in an empty directory at `path` with the default configuration.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create_with(path, DatabaseConfig::default())
+    }
+
+    /// Creates a new database at `path` with `config`.
+    pub fn create_with(path: impl AsRef<Path>, config: DatabaseConfig) -> Result<Self> {
+        let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(path)?);
+        let engine = Engine::create(vfs, config.to_engine_config())?;
+        Ok(Self {
+            engine: Arc::new(engine),
+        })
+    }
+
+    /// Opens an existing database at `path` with the default configuration.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, DatabaseConfig::default())
+    }
+
+    /// Opens an existing database at `path` with `config`.
+    pub fn open_with(path: impl AsRef<Path>, config: DatabaseConfig) -> Result<Self> {
+        let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(path)?);
+        let engine = Engine::open(vfs, config.to_engine_config())?;
+        Ok(Self {
+            engine: Arc::new(engine),
+        })
+    }
+
+    /// Opens the database at `path`, or creates it if the directory is empty.
+    pub fn open_or_create(path: impl AsRef<Path>, config: DatabaseConfig) -> Result<Self> {
+        let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(path)?);
+        let engine = match Engine::open(vfs.clone(), config.to_engine_config()) {
+            Ok(e) => e,
+            Err(Error::NotADatabase) => Engine::create(vfs, config.to_engine_config())?,
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            engine: Arc::new(engine),
+        })
+    }
+
+    /// Creates an ephemeral in-memory database (backed by `SimVfs`).
+    pub fn in_memory() -> Result<Self> {
+        Self::in_memory_with(DatabaseConfig::default())
+    }
+
+    /// Creates an ephemeral in-memory database with `config`.
+    pub fn in_memory_with(config: DatabaseConfig) -> Result<Self> {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(1));
+        let engine = Engine::create(vfs, config.to_engine_config())?;
+        Ok(Self {
+            engine: Arc::new(engine),
+        })
+    }
+
+    /// Executes any SQL statement (`SELECT`, `EXPLAIN`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`).
+    pub fn execute(&self, sql: &str) -> Result<SqlResult> {
+        rizzdb_query::execute_sql(&self.engine, sql)
+    }
+
+    /// Executes a SQL `SELECT` and returns named/typed [`QueryRows`].
+    pub fn query(&self, sql: &str) -> Result<QueryRows> {
+        let ro = self.engine.begin_read_only();
+        let rs = rizzdb_query::execute_sql_query(&ro, sql)?;
+        Ok(QueryRows::from_result_set(rs))
+    }
+
+    /// Opens a new owned [`Connection`] (session) for multi-statement transactions.
+    pub fn connect(&self) -> Connection {
+        Connection {
+            engine: Arc::clone(&self.engine),
+            session: self.engine.session(),
+            txn: None,
+        }
+    }
+
+    /// Takes a consistent online backup into an empty directory at `dest`.
+    pub fn backup(&self, dest: impl AsRef<Path>) -> Result<BackupReport> {
+        let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(dest)?);
+        self.engine.backup(vfs, BackupOptions::default())
+    }
+
+    /// Waits up to `timeout` for background maintenance tasks to go idle.
+    pub fn settle(&self, timeout: Duration) -> Result<bool> {
+        self.engine.settle(timeout)
+    }
+
+    /// Closes the database cleanly, returning any background or WAL-seal error.
+    ///
+    /// If any [`Connection`] still holds a reference to the database, this waits for background
+    /// maintenance to settle and returns `Ok(())`; when this is the last handle, it invokes
+    /// `Engine::close()`.
+    pub fn close(self) -> Result<()> {
+        match Arc::try_unwrap(self.engine) {
+            Ok(engine) => engine.close(),
+            Err(shared) => {
+                let _ = shared.settle(Duration::from_secs(30))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Accessor used by [`server::Server`] to share the underlying engine across connection threads.
+    pub(crate) fn engine_arc(&self) -> Arc<Engine> {
+        Arc::clone(&self.engine)
+    }
+}
+
+/// An owned client session supporting explicit `BEGIN` / `COMMIT` / `ROLLBACK` transactions.
+///
+/// Dropping a [`Connection`] while a transaction is active automatically rolls it back and
+/// releases its snapshot pin.
+pub struct Connection {
+    engine: Arc<Engine>,
+    session: Session,
+    txn: Option<OwnedTxn>,
+}
+
+impl Connection {
+    /// Whether an explicit transaction is currently open on this connection.
+    pub fn in_transaction(&self) -> bool {
+        self.txn.is_some()
+    }
+
+    /// Begins an explicit read-write transaction.
+    pub fn begin(&mut self) -> Result<()> {
+        if self.txn.is_some() {
+            return Err(Error::InvalidQuery {
+                message: "a transaction is already active on this connection".to_owned(),
+            });
+        }
+        self.txn = Some(self.session.begin()?);
+        Ok(())
+    }
+
+    /// Commits the active explicit transaction.
+    pub fn commit(&mut self) -> Result<()> {
+        let Some(tx) = self.txn.take() else {
+            return Err(Error::InvalidQuery {
+                message: "no active transaction to commit".to_owned(),
+            });
+        };
+        let _ = tx.commit()?;
+        Ok(())
+    }
+
+    /// Rolls back the active explicit transaction (releasing its snapshot pin).
+    pub fn rollback(&mut self) -> Result<()> {
+        let Some(tx) = self.txn.take() else {
+            return Err(Error::InvalidQuery {
+                message: "no active transaction to roll back".to_owned(),
+            });
+        };
+        drop(tx);
+        Ok(())
+    }
+
+    /// Executes a SQL statement on this connection.
+    ///
+    /// If an explicit transaction is active, DML and `SELECT` run inside it; otherwise each
+    /// statement auto-commits. DDL statements are rejected while inside an explicit transaction.
+    pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
+        if let Some(tx) = self.txn.as_mut() {
+            rizzdb_query::execute_sql_in_txn(tx, sql)
+        } else {
+            rizzdb_query::execute_sql(&self.engine, sql)
+        }
+    }
+
+    /// Executes a SQL `SELECT` on this connection and returns [`QueryRows`].
+    pub fn query(&mut self, sql: &str) -> Result<QueryRows> {
+        match self.execute(sql)? {
+            SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
+            _ => Err(Error::InvalidQuery {
+                message: "query() expects a SELECT statement".to_owned(),
+            }),
+        }
+    }
+}
+
+/// Materialized query result with column schema and named/typed row accessors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryRows {
+    columns: Vec<(String, DataType)>,
+    rows: Vec<Vec<Value>>,
+}
+
+impl QueryRows {
+    /// Builds [`QueryRows`] from a columnar [`ResultSet`].
+    pub fn from_result_set(rs: ResultSet) -> Self {
+        Self {
+            columns: rs.columns().to_vec(),
+            rows: rs.to_rows(),
+        }
+    }
+
+    /// Output column names and types.
+    pub fn columns(&self) -> &[(String, DataType)] {
+        &self.columns
+    }
+
+    /// Number of rows.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether there are zero rows.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Borrows row `index` with named/typed accessors.
+    pub fn row(&self, index: usize) -> NamedRow<'_> {
+        NamedRow {
+            columns: &self.columns,
+            values: &self.rows[index],
+        }
+    }
+
+    /// Iterates over all rows with named/typed accessors.
+    pub fn iter(&self) -> impl Iterator<Item = NamedRow<'_>> {
+        self.rows.iter().map(|values| NamedRow {
+            columns: &self.columns,
+            values,
+        })
+    }
+
+    /// Raw rows as `Vec<Vec<Value>>`.
+    pub fn into_raw(self) -> Vec<Vec<Value>> {
+        self.rows
+    }
+}
+
+/// A borrowed row with named and typed column accessors.
+#[derive(Clone, Copy, Debug)]
+pub struct NamedRow<'a> {
+    columns: &'a [(String, DataType)],
+    values: &'a [Value],
+}
+
+impl<'a> NamedRow<'a> {
+    /// Looks up a column value by name.
+    pub fn get(&self, name: &str) -> Result<&'a Value> {
+        let pos = self
+            .columns
+            .iter()
+            .position(|(n, _)| n == name)
+            .ok_or_else(|| Error::UnknownColumnName {
+                name: name.to_owned(),
+            })?;
+        Ok(&self.values[pos])
+    }
+
+    /// Looks up a column value by 0-based position.
+    pub fn at(&self, index: usize) -> Option<&'a Value> {
+        self.values.get(index)
+    }
+
+    /// Reads an `Int64` column by name (`Ok(None)` for SQL `NULL`).
+    pub fn get_i64(&self, name: &str) -> Result<Option<i64>> {
+        match self.get(name)? {
+            Value::Null => Ok(None),
+            Value::Int64(n) => Ok(Some(*n)),
+            other => Err(Error::InvalidQuery {
+                message: format!("column {name:?} is not Int64: {other:?}"),
+            }),
+        }
+    }
+
+    /// Reads a `Float64` column by name (`Ok(None)` for SQL `NULL`).
+    pub fn get_f64(&self, name: &str) -> Result<Option<f64>> {
+        match self.get(name)? {
+            Value::Null => Ok(None),
+            Value::Float64(f) => Ok(Some(f.get())),
+            other => Err(Error::InvalidQuery {
+                message: format!("column {name:?} is not Float64: {other:?}"),
+            }),
+        }
+    }
+
+    /// Reads a `Bool` column by name (`Ok(None)` for SQL `NULL`).
+    pub fn get_bool(&self, name: &str) -> Result<Option<bool>> {
+        match self.get(name)? {
+            Value::Null => Ok(None),
+            Value::Bool(b) => Ok(Some(*b)),
+            other => Err(Error::InvalidQuery {
+                message: format!("column {name:?} is not Bool: {other:?}"),
+            }),
+        }
+    }
+
+    /// Reads a `Text` column by name (`Ok(None)` for SQL `NULL`).
+    pub fn get_str(&self, name: &str) -> Result<Option<&'a str>> {
+        match self.get(name)? {
+            Value::Null => Ok(None),
+            Value::Text(s) => Ok(Some(s.as_ref())),
+            other => Err(Error::InvalidQuery {
+                message: format!("column {name:?} is not Text: {other:?}"),
+            }),
+        }
+    }
+}

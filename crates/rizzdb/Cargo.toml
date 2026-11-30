@@ -1,0 +1,20 @@
+[package]
+name = "rizzdb"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rizzdb-core = { workspace = true }
+rizzdb-log = { workspace = true }
+rizzdb-query = { workspace = true }
+rizzdb-txn = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
