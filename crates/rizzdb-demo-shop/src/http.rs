@@ -259,7 +259,16 @@ fn dispatch(
     body: &[u8],
 ) -> (u16, &'static str, ResponseBody) {
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => (
+        ("GET", "/")
+        | ("GET", "/index.html")
+        | ("GET", "/analytics")
+        | ("GET", "/sql")
+        | ("GET", "/orders") => (
+            200,
+            "OK",
+            ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
+        ),
+        ("GET", p) if p.starts_with("/c/") => (
             200,
             "OK",
             ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),

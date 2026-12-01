@@ -288,7 +288,6 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
             let cat_id = schema.id;
             let brand = BRANDS[rng.range(BRANDS.len())];
             let adj = ADJECTIVES[rng.range(ADJECTIVES.len())];
-            let noun = schema.nouns[rng.range(schema.nouns.len())];
             let color = COLORS[rng.range(COLORS.len())].name;
             let warranty = WARRANTIES[rng.range(WARRANTIES.len())];
 
@@ -307,10 +306,22 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
             let b3 = (rng.range(100) as u8) < schema.bool_facets[2].true_prob_pct;
 
             let rev = (i / CATEGORY_SCHEMAS.len()) % 9 + 1;
-            let name = format!("{brand} {adj} {noun} ({s1}, {s2}) G{rev}");
+            let name = match cat_id {
+                1 => format!("{brand} {adj} Book {n1}\" {s1}"),
+                2 => format!("{brand} {adj} {s1} {rev}00"),
+                3 => format!("{brand} {adj} {n1}\" {s2} Monitor"),
+                4 => format!("{brand} {adj} {s1} Mechanical"),
+                5 => format!("{brand} {adj} {s3} {s1}"),
+                6 => format!("{brand} {adj} {s1} {s2}"),
+                7 => format!("{brand} {adj} {s3} Mk{rev}"),
+                _ => format!("{brand} {adj} {s3} {rev}"),
+            };
             let sku = format!("RZ-{cat_id:02}-{id:06}");
-            let search_text = format!("{name} {sku} {} {color} {s3} {s4} {s5} {s6}", schema.name)
-                .to_ascii_lowercase();
+            let search_text = format!(
+                "{name} {sku} {} {color} {s1} {s2} {s3} {s4} {s5} {s6}",
+                schema.name
+            )
+            .to_ascii_lowercase();
 
             let (p_min, p_max) = schema.price_range_cents;
             let span = ((p_max - p_min) / 1_000).max(1) as usize;

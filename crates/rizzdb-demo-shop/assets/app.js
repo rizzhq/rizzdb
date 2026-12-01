@@ -1,19 +1,94 @@
 (() => {
   "use strict";
 
-  // ================= INLINE SVG ICONS =================
-  const ICONS = {
-    all: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
-    laptop: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>`,
-    audio: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>`,
-    monitor: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>`,
-    keyboard: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>`,
-    storage: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><circle cx="7" cy="7.5" r="1"/><circle cx="7" cy="16.5" r="1"/></svg>`,
-    network: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12.55a11 11 0 0 1 14.08 0M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19.5" r="1"/></svg>`,
-    camera: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`,
-    home: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>`,
-    chev: `<svg class="facet-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>`,
-  };
+  // ================= BESPOKE SHADED HARDWARE ILLUSTRATIONS =================
+  function hardwareArt(icon, hex) {
+    const body = hex === "#f8fafc" ? "#e5e7eb" : (hex || "#27272a");
+    const light = hex === "#f8fafc" ? "#ffffff" : "#f3f4f6";
+    const stroke = hex === "#f8fafc" ? "#cbd5e1" : body;
+    switch (icon) {
+      case "laptop":
+        return `<svg viewBox="0 0 140 110" fill="none">
+          <rect x="20" y="16" width="100" height="64" rx="7" fill="${body}" stroke="${stroke}" stroke-width="1.5"/>
+          <rect x="25" y="21" width="90" height="54" rx="4" fill="#1e293b"/>
+          <path d="M25 21h90v54L60 21z" fill="rgba(255,255,255,0.06)"/>
+          <circle cx="70" cy="18.5" r="1.2" fill="#94a3b8"/>
+          <path d="M10 82h120l-4 7a4 4 0 0 1-3.5 2H17.5a4 4 0 0 1-3.5-2l-4-7z" fill="${body}" opacity="0.9"/>
+          <rect x="56" y="82" width="28" height="3" rx="1.5" fill="${light}" opacity="0.5"/>
+        </svg>`;
+      case "audio":
+        return `<svg viewBox="0 0 140 110" fill="none">
+          <path d="M36 58v-6a34 34 0 0 1 68 0v6" stroke="${body}" stroke-width="7" stroke-linecap="round"/>
+          <path d="M40 58v-6a30 30 0 0 1 60 0v6" stroke="${light}" stroke-width="2" opacity="0.4"/>
+          <rect x="26" y="54" width="20" height="34" rx="9" fill="${body}"/>
+          <rect x="42" y="57" width="7" height="28" rx="3.5" fill="#1f2937"/>
+          <rect x="94" y="54" width="20" height="34" rx="9" fill="${body}"/>
+          <rect x="91" y="57" width="7" height="28" rx="3.5" fill="#1f2937"/>
+        </svg>`;
+      case "monitor":
+        return `<svg viewBox="0 0 140 110" fill="none">
+          <rect x="14" y="16" width="112" height="64" rx="6" fill="${body}"/>
+          <rect x="18" y="20" width="104" height="54" rx="3" fill="#0f172a"/>
+          <path d="M18 20h104L72 74H18V20z" fill="rgba(59,130,246,0.14)"/>
+          <rect x="64" y="80" width="12" height="14" fill="${body}" opacity="0.85"/>
+          <rect x="44" y="92" width="52" height="5" rx="2.5" fill="${body}"/>
+        </svg>`;
+      case "keyboard":
+        return `<svg viewBox="0 0 140 110" fill="none">
+          <rect x="14" y="30" width="112" height="52" rx="8" fill="${body}"/>
+          <rect x="20" y="36" width="100" height="40" rx="4" fill="rgba(255,255,255,0.08)"/>
+          <g fill="${light}" opacity="0.88">
+            <rect x="24" y="40" width="9" height="7" rx="1.5"/><rect x="36" y="40" width="9" height="7" rx="1.5"/>
+            <rect x="48" y="40" width="9" height="7" rx="1.5"/><rect x="60" y="40" width="9" height="7" rx="1.5"/>
+            <rect x="72" y="40" width="9" height="7" rx="1.5"/><rect x="84" y="40" width="9" height="7" rx="1.5"/>
+            <rect x="96" y="40" width="9" height="7" rx="1.5"/><rect x="108" y="40" width="8" height="7" rx="1.5"/>
+            <rect x="24" y="51" width="12" height="7" rx="1.5"/><rect x="39" y="51" width="9" height="7" rx="1.5"/>
+            <rect x="51" y="51" width="9" height="7" rx="1.5"/><rect x="63" y="51" width="9" height="7" rx="1.5"/>
+            <rect x="75" y="51" width="9" height="7" rx="1.5"/><rect x="87" y="51" width="9" height="7" rx="1.5"/>
+            <rect x="99" y="51" width="17" height="7" rx="1.5"/>
+            <rect x="24" y="62" width="14" height="7" rx="1.5"/><rect x="42" y="62" width="48" height="7" rx="1.5"/>
+            <rect x="94" y="62" width="10" height="7" rx="1.5"/><rect x="107" y="62" width="9" height="7" rx="1.5"/>
+          </g>
+        </svg>`;
+      case "storage":
+        return `<svg viewBox="0 0 140 110" fill="none">
+          <rect x="22" y="34" width="96" height="42" rx="7" fill="${body}"/>
+          <rect x="30" y="42" width="22" height="26" rx="3" fill="rgba(255,255,255,0.18)"/>
+          <rect x="58" y="42" width="22" height="26" rx="3" fill="rgba(255,255,255,0.18)"/>
+          <rect x="86" y="45" width="22" height="8" rx="2" fill="#60a5fa" opacity="0.8"/>
+          <rect x="86" y="57" width="14" height="4" rx="1.5" fill="${light}" opacity="0.5"/>
+          <rect x="118" y="44" width="6" height="22" rx="1.5" fill="#d97706"/>
+        </svg>`;
+      case "network":
+        return `<svg viewBox="0 0 140 110" fill="none">
+          <path d="M36 52l-6-26M104 52l6-26M70 52V22" stroke="${body}" stroke-width="4" stroke-linecap="round"/>
+          <rect x="20" y="52" width="100" height="32" rx="8" fill="${body}"/>
+          <circle cx="36" cy="68" r="3" fill="#10b981"/>
+          <circle cx="48" cy="68" r="3" fill="#3b82f6"/>
+          <circle cx="60" cy="68" r="3" fill="#3b82f6" opacity="0.5"/>
+          <rect x="86" y="64" width="22" height="8" rx="2" fill="rgba(255,255,255,0.18)"/>
+        </svg>`;
+      case "camera":
+        return `<svg viewBox="0 0 140 110" fill="none">
+          <path d="M46 30l6-10h26l6 10" fill="${body}"/>
+          <rect x="22" y="30" width="96" height="58" rx="10" fill="${body}"/>
+          <circle cx="72" cy="59" r="22" fill="#111827" stroke="${light}" stroke-width="2.5" opacity="0.9"/>
+          <circle cx="72" cy="59" r="14" fill="#1e293b"/>
+          <circle cx="72" cy="59" r="7" fill="#0f172a"/>
+          <circle cx="67" cy="54" r="3" fill="rgba(255,255,255,0.35)"/>
+          <circle cx="104" cy="41" r="3.5" fill="#ef4444" opacity="0.85"/>
+        </svg>`;
+      default:
+        return `<svg viewBox="0 0 140 110" fill="none">
+          <circle cx="70" cy="55" r="36" fill="${body}"/>
+          <circle cx="70" cy="55" r="29" fill="#0f172a"/>
+          <circle cx="70" cy="55" r="22" stroke="#3b82f6" stroke-width="3" stroke-dasharray="95 45" stroke-linecap="round"/>
+          <text x="70" y="61" text-anchor="middle" fill="#fff" font-size="16" font-weight="700" font-family="Inter,sans-serif">21°</text>
+        </svg>`;
+    }
+  }
+
+  const CHEV_SVG = `<svg class="facet-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>`;
 
   // ================= STATE =================
   const state = {
@@ -29,11 +104,14 @@
     total: 0,
     cart: [],
     logs: [],
-    collapsedGroups: new Set(),
+    customerId: 42,
+    collapsedGroups: new Set(["warranty", "rating"]),
     facetSearchText: {},
     suggestItems: [],
     suggestActiveIdx: -1,
     filter: makeEmptyFilter(),
+    analyticsLoaded: false,
+    ordersLoadedFor: null,
   };
 
   function makeEmptyFilter() {
@@ -59,9 +137,18 @@
   // ================= HELPERS =================
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const fmtMoney = (cents) => "$" + ((cents || 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtMoney = (cents) => "$" + ((cents || 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
   const fmtInt = (n) => (n || 0).toLocaleString("en-US");
-  const getUserId = () => Math.max(1, parseInt($("user-id-input").value, 10) || 42);
+
+  let progTimer = null;
+  function startProgress() {
+    clearTimeout(progTimer);
+    progTimer = setTimeout(() => $("top-progress").classList.add("active"), 80);
+  }
+  function stopProgress() {
+    clearTimeout(progTimer);
+    $("top-progress").classList.remove("active");
+  }
 
   function highlightMatch(text, query) {
     const safe = esc(text);
@@ -76,16 +163,14 @@
     return state.categories.find((c) => c.id === state.filter.category) || null;
   }
 
-  // ================= API & INSPECTOR LOG =================
+  // ================= API & ENGINE LOG =================
   async function api(url, opts) {
     const res = await fetch(url, opts);
     const data = await res.json();
     if (data && Array.isArray(data.queries)) {
       logTraces(data.queries);
     }
-    if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
   }
 
@@ -97,9 +182,7 @@
   }
 
   function logTraces(traces) {
-    for (const t of traces) {
-      state.logs.unshift(t);
-    }
+    for (const t of traces) state.logs.unshift(t);
     if (state.logs.length > 150) state.logs.length = 150;
     renderInspector();
   }
@@ -111,7 +194,7 @@
     el.innerHTML = state.logs
       .map((t) => {
         const tag = classifyTrace(t.sql);
-        const msCls = t.ms > 15 ? "insp-ms slow" : "insp-ms";
+        const msCls = t.ms > 20 ? "insp-ms slow" : "insp-ms";
         return `<div class="insp-row">
           <span class="insp-tag ${tag.cls}">${tag.label}</span>
           <span class="${msCls}">${t.ms.toFixed(2)} ms</span>
@@ -122,8 +205,8 @@
       .join("");
   }
 
-  // ================= URL SYNC =================
-  function buildQueryParams() {
+  // ================= REAL HISTORY API SPA ROUTER =================
+  function buildApiParams() {
     const f = state.filter;
     const p = new URLSearchParams();
     if (f.category) p.set("category", String(f.category));
@@ -153,10 +236,31 @@
     return p;
   }
 
-  function hydrateFromUrl() {
+  function buildStoreUrl() {
+    const sc = currentCatSchema();
+    const base = sc ? `/c/${sc.slug}` : "/";
+    const p = buildApiParams();
+    p.delete("limit");
+    p.delete("category");
+    const qs = p.toString();
+    return qs ? `${base}?${qs}` : base;
+  }
+
+  function parseRouteFromLocation() {
+    const path = window.location.pathname;
+    if (path === "/analytics") return { view: "analytics" };
+    if (path === "/sql") return { view: "sql" };
+    if (path === "/orders") return { view: "orders" };
+
     const p = new URLSearchParams(window.location.search);
     const f = makeEmptyFilter();
-    if (p.has("category")) f.category = parseInt(p.get("category"), 10) || null;
+    if (path.startsWith("/c/")) {
+      const slug = path.slice(3).replace(/\/$/, "");
+      const found = state.categories.find((c) => c.slug === slug);
+      if (found) f.category = found.id;
+    } else if (p.has("category")) {
+      f.category = parseInt(p.get("category"), 10) || null;
+    }
     if (p.has("brand")) p.get("brand").split(",").filter(Boolean).forEach((v) => f.brands.add(v));
     if (p.has("color")) p.get("color").split(",").filter(Boolean).forEach((v) => f.colors.add(v));
     if (p.has("warranty")) p.get("warranty").split(",").map(Number).filter(Boolean).forEach((v) => f.warranties.add(v));
@@ -177,26 +281,63 @@
     if (p.has("q")) f.q = p.get("q");
     if (p.has("sort")) f.sort = p.get("sort");
     if (p.has("page")) f.page = Math.max(1, parseInt(p.get("page"), 10) || 1);
-    state.filter = f;
-    $("search-input").value = f.q;
-    $("search-clear").classList.toggle("hidden", !f.q);
-    $("sort-select").value = f.sort;
+    return { view: "store", filter: f };
   }
 
-  function syncUrl() {
-    const p = buildQueryParams();
-    p.delete("limit");
-    const qs = p.toString();
-    const target = qs ? `?${qs}` : window.location.pathname;
-    window.history.replaceState(null, "", target);
+  function setVisibleView(name) {
+    state.view = name;
+    document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.route === name));
+    ["store", "analytics", "sql", "orders"].forEach((v) => {
+      $(`view-${v}`).classList.toggle("hidden", v !== name);
+    });
+    $("cat-strip-wrap").classList.toggle("hidden", name !== "store");
+  }
+
+  // Zero-flicker navigation: fetches data BEFORE swapping visible view!
+  async function navigate(view, { push = true } = {}) {
+    startProgress();
+    try {
+      if (view === "analytics") {
+        await loadAnalytics();
+        if (push && window.location.pathname !== "/analytics") {
+          window.history.pushState(null, "", "/analytics");
+        }
+        setVisibleView("analytics");
+      } else if (view === "orders") {
+        await loadOrders();
+        if (push && window.location.pathname !== "/orders") {
+          window.history.pushState(null, "", "/orders");
+        }
+        setVisibleView("orders");
+      } else if (view === "sql") {
+        if (push && window.location.pathname !== "/sql") {
+          window.history.pushState(null, "", "/sql");
+        }
+        setVisibleView("sql");
+      } else {
+        if (push) {
+          const url = buildStoreUrl();
+          if (window.location.pathname + window.location.search !== url) {
+            window.history.pushState(null, "", url);
+          }
+        }
+        await loadProducts({ syncUrl: false });
+        setVisibleView("store");
+      }
+    } finally {
+      stopProgress();
+    }
   }
 
   // ================= CATALOG FETCH & RENDER =================
   let fetchSeq = 0;
-  async function loadProducts() {
+  async function loadProducts({ syncUrl = true } = {}) {
     const seq = ++fetchSeq;
-    syncUrl();
-    const p = buildQueryParams();
+    if (syncUrl && state.view === "store") {
+      window.history.replaceState(null, "", buildStoreUrl());
+    }
+    startProgress();
+    const p = buildApiParams();
     try {
       const data = await api(`/api/products?${p.toString()}`);
       if (seq !== fetchSeq) return;
@@ -212,30 +353,34 @@
       renderPagination();
     } catch (err) {
       $("product-grid").innerHTML = `<div class="empty-state"><h3>Query Error</h3><p class="muted">${esc(err.message)}</p></div>`;
+    } finally {
+      stopProgress();
+    }
+  }
+
+  function applyCategoryCollapsedDefaults() {
+    state.collapsedGroups = new Set(["warranty", "rating"]);
+    const sc = currentCatSchema();
+    if (sc) {
+      sc.text_facets.forEach((tf) => { if (!tf.default_open) state.collapsedGroups.add(`text_${tf.key}`); });
+      sc.num_facets.forEach((nf) => { if (!nf.default_open) state.collapsedGroups.add(`num_${nf.key}`); });
     }
   }
 
   function selectCategory(catId) {
     if (state.filter.category !== catId) {
       state.filter.category = catId;
-      // Clear category-specific facets when switching categories
       state.filter.s = { s1: new Set(), s2: new Set(), s3: new Set(), s4: new Set(), s5: new Set(), s6: new Set() };
       state.filter.n = { n1: { min: null, max: null }, n2: { min: null, max: null } };
       state.filter.b = { b1: null, b2: null, b3: null };
       state.filter.min_price = null;
       state.filter.max_price = null;
       state.filter.page = 1;
-      state.collapsedGroups.clear();
-      const sc = currentCatSchema();
-      if (sc) {
-        sc.text_facets.forEach((tf) => { if (!tf.default_open) state.collapsedGroups.add(`text_${tf.key}`); });
-        sc.num_facets.forEach((nf) => { if (!nf.default_open) state.collapsedGroups.add(`num_${nf.key}`); });
-      }
-      state.collapsedGroups.add("warranty");
-      state.collapsedGroups.add("rating");
+      applyCategoryCollapsedDefaults();
     }
-    switchView("store");
-    loadProducts();
+    setVisibleView("store");
+    window.history.pushState(null, "", buildStoreUrl());
+    loadProducts({ syncUrl: false });
   }
 
   function resetAllFilters(keepCategory = true) {
@@ -257,23 +402,25 @@
       ? state.facetCounts.categories.reduce((acc, c) => acc + c.count, 0)
       : state.totalCatalog;
 
-    let html = `<button class="cat-pill ${state.filter.category === null ? "active" : ""}" data-cat="">
-      ${ICONS.all}<span>All Products</span><span class="cat-pill-cnt">${fmtInt(allTotal)}</span>
-    </button>`;
+    let html = `<a class="cat-pill ${state.filter.category === null ? "active" : ""}" href="/" data-cat="">
+      <span>All</span><span class="cat-pill-cnt">${fmtInt(allTotal)}</span>
+    </a>`;
     for (const c of state.categories) {
       const cnt = countsById.has(c.id) ? countsById.get(c.id) : c.product_count;
       const active = state.filter.category === c.id ? "active" : "";
-      html += `<button class="cat-pill ${active}" data-cat="${c.id}">
-        ${ICONS[c.icon] || ICONS.laptop}
-        <span>${esc(c.name)}</span>
+      const shortName = c.name.split(" & ")[0];
+      html += `<a class="cat-pill ${active}" href="/c/${c.slug}" data-cat="${c.id}">
+        <span>${esc(shortName)}</span>
         <span class="cat-pill-cnt">${fmtInt(cnt)}</span>
-      </button>`;
+      </a>`;
     }
     const strip = $("cat-strip");
     strip.innerHTML = html;
-    strip.querySelectorAll(".cat-pill").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const val = btn.dataset.cat;
+    strip.querySelectorAll(".cat-pill").forEach((link) => {
+      link.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey) return;
+        e.preventDefault();
+        const val = link.dataset.cat;
         selectCategory(val ? parseInt(val, 10) : null);
       });
     });
@@ -281,14 +428,14 @@
 
   function renderCatalogHeader() {
     const sc = currentCatSchema();
-    $("catalog-heading").textContent = sc ? sc.name : (state.filter.q ? `Search: "${state.filter.q}"` : "All Products");
+    $("catalog-heading").textContent = sc ? sc.name : (state.filter.q ? `Results for "${state.filter.q}"` : "All Products");
     $("catalog-sub").textContent = sc
-      ? `${sc.tagline} · ${sc.facet_count} parametric facets active (disjunctive OR within facet, AND across facets)`
-      : "Choose any category above to unlock 17 domain-specific parametric facets powered by RizzDB roaring bitmaps.";
-    $("result-count").textContent = `${fmtInt(state.total)} item${state.total === 1 ? "" : "s"}`;
+      ? sc.tagline
+      : `${fmtInt(state.totalCatalog)} products across 8 categories · select a category for 17 parametric facets`;
+    $("result-count").textContent = `${fmtInt(state.total)} items`;
 
     const pill = $("facet-engine-pill");
-    pill.textContent = `Disjunctive · ${state.facetPath}`;
+    pill.textContent = state.facetPath;
     pill.className = "engine-pill" + (state.facetPath === "Fetch" ? " fetch" : state.facetPath === "Bitmap" ? "" : " scan");
   }
 
@@ -299,33 +446,29 @@
     return `<div class="facet-group ${collapsed}" data-group="${id}">
       <button class="facet-head" type="button" data-toggle-group="${id}">
         <span class="facet-head-left">${esc(title)} ${badge}</span>
-        ${ICONS.chev}
+        ${CHEV_SVG}
       </button>
       <div class="facet-content">${bodyHtml}</div>
     </div>`;
   }
 
-  function rangeWidgetHtml(key, domainMin, domainMax, step, curMin, curMax, prefix, unit) {
+  function rangeWidgetHtml(key, domainMin, domainMax, step, curMin, curMax) {
     const lo = curMin !== null ? curMin : domainMin;
     const hi = curMax !== null ? curMax : domainMax;
     const span = Math.max(1, domainMax - domainMin);
     const leftPct = Math.max(0, Math.min(100, ((lo - domainMin) / span) * 100));
     const rightPct = Math.max(0, Math.min(100, ((hi - domainMin) / span) * 100));
     return `
-      <div class="range-inputs">
-        <input type="number" data-range-input="${key}:min" value="${lo}" min="${domainMin}" max="${domainMax}" step="${step}" aria-label="Min" />
-        <span class="muted">–</span>
-        <input type="number" data-range-input="${key}:max" value="${hi}" min="${domainMin}" max="${domainMax}" step="${step}" aria-label="Max" />
-      </div>
       <div class="dual-slider">
         <div class="dual-track"></div>
         <div class="dual-fill" style="left:${leftPct}%;right:${100 - rightPct}%"></div>
         <input type="range" data-range-slider="${key}:min" min="${domainMin}" max="${domainMax}" step="${step}" value="${lo}" />
         <input type="range" data-range-slider="${key}:max" min="${domainMin}" max="${domainMax}" step="${step}" value="${hi}" />
       </div>
-      <div class="prod-meta-row" style="margin-top:4px">
-        <span>${prefix}${fmtInt(domainMin)}${unit}</span>
-        <span>${prefix}${fmtInt(domainMax)}${unit}</span>
+      <div class="range-inputs">
+        <input type="number" data-range-input="${key}:min" value="${lo}" min="${domainMin}" max="${domainMax}" step="${step}" aria-label="Min" />
+        <span class="muted">–</span>
+        <input type="number" data-range-input="${key}:max" value="${hi}" min="${domainMin}" max="${domainMax}" step="${step}" aria-label="Max" />
       </div>`;
   }
 
@@ -334,13 +477,15 @@
     if (!fc) return;
     const f = state.filter;
     const sc = currentCatSchema();
+    const container = $("facet-list");
+    const savedScroll = container.scrollTop;
     const sections = [];
 
-    // 1. Availability + Category Boolean Toggles (Quick Features)
+    // 1. Availability & Category Feature Toggles
     const inStockCnt = fc.in_stock ? fc.in_stock.true : 0;
     let togglesHtml = `
       <label class="toggle-row ${inStockCnt === 0 && !f.in_stock ? "zero" : ""}">
-        <span>In Stock Only <span class="facet-cnt">(${fmtInt(inStockCnt)})</span></span>
+        <span>In Stock Only <span class="facet-cnt">${fmtInt(inStockCnt)}</span></span>
         <span class="switch">
           <input type="checkbox" data-bool="in_stock" ${f.in_stock === true ? "checked" : ""} />
           <span class="switch-slider"></span>
@@ -354,7 +499,7 @@
         if (checked) activeBools++;
         togglesHtml += `
           <label class="toggle-row ${cnt === 0 && !checked ? "zero" : ""}">
-            <span>${esc(bf.label)} <span class="facet-cnt">(${fmtInt(cnt)})</span></span>
+            <span>${esc(bf.label)} <span class="facet-cnt">${fmtInt(cnt)}</span></span>
             <span class="switch">
               <input type="checkbox" data-bool="${bf.key}" ${checked ? "checked" : ""} />
               <span class="switch-slider"></span>
@@ -370,12 +515,12 @@
     const priceActive = (f.min_price !== null || f.max_price !== null) ? 1 : 0;
     sections.push(facetGroupHtml(
       "price",
-      "Price (USD)",
+      "Price ($)",
       priceActive,
-      rangeWidgetHtml("price", pMin, pMax, 10, f.min_price, f.max_price, "$", "")
+      rangeWidgetHtml("price", pMin, pMax, 10, f.min_price, f.max_price)
     ));
 
-    // 3. Brand (multi-select checkboxes with search-within-facet)
+    // 3. Brand (multi-select checkboxes + search)
     const brandSearch = (state.facetSearchText.brand || "").toLowerCase();
     let brandHtml = `<input class="facet-filter-input" type="text" placeholder="Filter brands…" data-facet-search="brand" value="${esc(state.facetSearchText.brand || "")}" />`;
     for (const b of (fc.brands || [])) {
@@ -392,21 +537,19 @@
     }
     sections.push(facetGroupHtml("brand", "Brand", f.brands.size, brandHtml));
 
-    // 4. Category-Specific Text & Numeric Facets (11 more facets!)
+    // 4. Category-Specific Facets (6 text + 2 numeric range)
     if (sc) {
-      // Interleave first 3 text facets, then num facets, then remaining text facets
       sc.text_facets.slice(0, 3).forEach((tf) => {
         sections.push(renderCategoryTextFacet(tf, fc.text ? fc.text[tf.key] : [], f.s[tf.key]));
       });
       sc.num_facets.forEach((nf) => {
         const cur = f.n[nf.key];
         const active = (cur.min !== null || cur.max !== null) ? 1 : 0;
-        const unit = nf.unit === '"' ? '"' : ` ${nf.unit}`;
         sections.push(facetGroupHtml(
           `num_${nf.key}`,
           `${nf.label} (${nf.unit})`,
           active,
-          rangeWidgetHtml(nf.key, nf.min, nf.max, nf.step, cur.min, cur.max, "", unit)
+          rangeWidgetHtml(nf.key, nf.min, nf.max, nf.step, cur.min, cur.max)
         ));
       });
       sc.text_facets.slice(3).forEach((tf) => {
@@ -419,28 +562,28 @@
     for (const c of (fc.colors || [])) {
       const sel = f.colors.has(c.value);
       const zero = c.count === 0 && !sel ? "zero" : "";
-      swatchHtml += `<button type="button" class="swatch-btn ${sel ? "selected" : ""} ${zero}" data-swatch="${esc(c.value)}" title="${esc(c.value)} (${c.count})">
+      swatchHtml += `<button type="button" class="swatch-btn ${sel ? "selected" : ""} ${zero}" data-swatch="${esc(c.value)}" title="${esc(c.value)}">
         <span class="swatch-dot" style="background:${c.hex}"></span>
         <span class="swatch-name">${esc(c.value.split(" ")[0])}</span>
         <span class="facet-cnt">${c.count}</span>
       </button>`;
     }
     swatchHtml += `</div>`;
-    sections.push(facetGroupHtml("color", "Finish / Color", f.colors.size, swatchHtml));
+    sections.push(facetGroupHtml("color", "Finish", f.colors.size, swatchHtml));
 
-    // 6. Customer Rating Pills
+    // 6. Star Rating
     let ratingHtml = `<div class="rating-list">`;
     for (const r of (fc.ratings || [])) {
       const sel = f.min_rating === r.min;
       const fullStars = Math.floor(r.min / 10);
       const stars = "★".repeat(fullStars) + "☆".repeat(5 - fullStars);
       ratingHtml += `<button type="button" class="rating-btn ${sel ? "selected" : ""}" data-rating="${r.min}">
-        <span><span class="stars">${stars}</span> ${r.label} &amp; up</span>
+        <span><span class="stars">${stars}</span> ${r.label}+</span>
         <span class="facet-cnt">${fmtInt(r.count)}</span>
       </button>`;
     }
     ratingHtml += `</div>`;
-    sections.push(facetGroupHtml("rating", "Customer Rating", f.min_rating ? 1 : 0, ratingHtml));
+    sections.push(facetGroupHtml("rating", "Rating", f.min_rating ? 1 : 0, ratingHtml));
 
     // 7. Warranty Chips
     let wHtml = `<div class="chip-grid">`;
@@ -454,8 +597,8 @@
     wHtml += `</div>`;
     sections.push(facetGroupHtml("warranty", "Warranty", f.warranties.size, wHtml));
 
-    const container = $("facet-list");
     container.innerHTML = sections.join("");
+    container.scrollTop = savedScroll;
     bindSidebarEvents(container);
   }
 
@@ -490,7 +633,6 @@
 
   let rangeTimer = null;
   function bindSidebarEvents(root) {
-    // Accordion toggles
     root.querySelectorAll("[data-toggle-group]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const g = btn.dataset.toggleGroup;
@@ -500,7 +642,6 @@
       });
     });
 
-    // Search within facet (brand)
     root.querySelectorAll("[data-facet-search]").forEach((inp) => {
       inp.addEventListener("input", () => {
         state.facetSearchText[inp.dataset.facetSearch] = inp.value;
@@ -511,7 +652,6 @@
       });
     });
 
-    // Multi-select checkboxes
     root.querySelectorAll("input[data-multi]").forEach((cb) => {
       cb.addEventListener("change", () => {
         const key = cb.dataset.multi;
@@ -522,7 +662,6 @@
       });
     });
 
-    // Multi-select chips
     root.querySelectorAll("button[data-chip]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const set = state.filter.s[btn.dataset.chip];
@@ -533,7 +672,6 @@
       });
     });
 
-    // Color swatches
     root.querySelectorAll("button[data-swatch]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const val = btn.dataset.swatch;
@@ -544,7 +682,6 @@
       });
     });
 
-    // Warranty chips
     root.querySelectorAll("button[data-warranty]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const val = parseInt(btn.dataset.warranty, 10);
@@ -555,7 +692,6 @@
       });
     });
 
-    // Rating pills
     root.querySelectorAll("button[data-rating]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const val = parseInt(btn.dataset.rating, 10);
@@ -565,7 +701,6 @@
       });
     });
 
-    // Boolean toggles
     root.querySelectorAll("input[data-bool]").forEach((cb) => {
       cb.addEventListener("change", () => {
         const key = cb.dataset.bool;
@@ -576,7 +711,6 @@
       });
     });
 
-    // Dual-thumb range sliders + numeric inputs
     const applyRange = (key, bound, rawVal, immediate) => {
       const val = parseInt(rawVal, 10);
       if (Number.isNaN(val)) return;
@@ -588,7 +722,7 @@
       }
       state.filter.page = 1;
       clearTimeout(rangeTimer);
-      rangeTimer = setTimeout(loadProducts, immediate ? 0 : 140);
+      rangeTimer = setTimeout(loadProducts, immediate ? 0 : 120);
     };
 
     root.querySelectorAll("[data-range-slider]").forEach((sl) => {
@@ -615,50 +749,34 @@
     const chips = [];
 
     if (f.q.trim()) {
-      chips.push({ label: `Search: "${f.q.trim()}"`, remove: () => { f.q = ""; $("search-input").value = ""; $("search-clear").classList.add("hidden"); } });
+      chips.push({ label: `"${f.q.trim()}"`, remove: () => { f.q = ""; $("search-input").value = ""; $("search-clear").classList.add("hidden"); } });
     }
-    if (f.in_stock === true) {
-      chips.push({ label: "In Stock Only", remove: () => { f.in_stock = null; } });
-    }
+    if (f.in_stock === true) chips.push({ label: "In Stock", remove: () => { f.in_stock = null; } });
     if (f.min_price !== null || f.max_price !== null) {
-      chips.push({
-        label: `Price: $${f.min_price ?? "0"} – $${f.max_price ?? "∞"}`,
-        remove: () => { f.min_price = null; f.max_price = null; },
-      });
+      chips.push({ label: `$${f.min_price ?? "0"} – $${f.max_price ?? "∞"}`, remove: () => { f.min_price = null; f.max_price = null; } });
     }
-    for (const b of f.brands) chips.push({ label: `Brand: ${b}`, remove: () => f.brands.delete(b) });
-    for (const c of f.colors) chips.push({ label: `Color: ${c}`, remove: () => f.colors.delete(c) });
-    for (const w of f.warranties) chips.push({ label: `Warranty: ${w / 12} yr`, remove: () => f.warranties.delete(w) });
-    if (f.min_rating !== null) {
-      chips.push({ label: `Rating: ${(f.min_rating / 10).toFixed(1)}★+`, remove: () => { f.min_rating = null; } });
-    }
+    for (const b of f.brands) chips.push({ label: b, remove: () => f.brands.delete(b) });
+    for (const c of f.colors) chips.push({ label: c, remove: () => f.colors.delete(c) });
+    for (const w of f.warranties) chips.push({ label: `${w / 12} yr warranty`, remove: () => f.warranties.delete(w) });
+    if (f.min_rating !== null) chips.push({ label: `${(f.min_rating / 10).toFixed(1)}★+`, remove: () => { f.min_rating = null; } });
     if (sc) {
       sc.text_facets.forEach((tf) => {
-        for (const v of f.s[tf.key]) {
-          chips.push({ label: `${tf.label}: ${v}`, remove: () => f.s[tf.key].delete(v) });
-        }
+        for (const v of f.s[tf.key]) chips.push({ label: `${tf.label}: ${v}`, remove: () => f.s[tf.key].delete(v) });
       });
       sc.num_facets.forEach((nf) => {
         const cur = f.n[nf.key];
         if (cur.min !== null || cur.max !== null) {
-          chips.push({
-            label: `${nf.label}: ${cur.min ?? nf.min}–${cur.max ?? nf.max}${nf.unit}`,
-            remove: () => { cur.min = null; cur.max = null; },
-          });
+          chips.push({ label: `${nf.label}: ${cur.min ?? nf.min}–${cur.max ?? nf.max}${nf.unit}`, remove: () => { cur.min = null; cur.max = null; } });
         }
       });
       sc.bool_facets.forEach((bf) => {
-        if (f.b[bf.key] === true) {
-          chips.push({ label: bf.label, remove: () => { f.b[bf.key] = null; } });
-        }
+        if (f.b[bf.key] === true) chips.push({ label: bf.label, remove: () => { f.b[bf.key] = null; } });
       });
     }
 
     const bar = $("active-chips");
-    const clearBtn = $("btn-sidebar-clear");
-    const mobCnt = $("mobile-filter-count");
-    clearBtn.classList.toggle("hidden", chips.length === 0);
-    mobCnt.textContent = chips.length ? `(${chips.length})` : "";
+    $("btn-sidebar-clear").classList.toggle("hidden", chips.length === 0);
+    $("mobile-filter-count").textContent = chips.length ? `(${chips.length})` : "";
 
     if (!chips.length) {
       bar.classList.add("hidden");
@@ -680,13 +798,13 @@
     $("btn-chips-clear").addEventListener("click", () => resetAllFilters(true));
   }
 
-  // ================= PRODUCT GRID & PAGINATION =================
+  // ================= MINIMALIST PRODUCT GRID =================
   function renderProducts() {
     const grid = $("product-grid");
     if (!state.products.length) {
       grid.innerHTML = `<div class="empty-state">
-        <h3>No products match these filters</h3>
-        <p class="muted">Try removing one of the active filter chips or clearing your search.</p>
+        <h3>No matching products</h3>
+        <p class="muted">Try removing a filter or widening your price range.</p>
         <button class="btn-primary" id="btn-empty-reset">Reset Filters</button>
       </div>`;
       $("btn-empty-reset").addEventListener("click", () => resetAllFilters(true));
@@ -696,35 +814,25 @@
     grid.innerHTML = state.products
       .map((p) => {
         const rating = (p.rating_tenths / 10).toFixed(1);
-        const icon = ICONS[p.category_icon] || ICONS.laptop;
-        const pills = (p.highlights || [])
-          .map((h) => `<span class="spec-pill">${esc(h)}</span>`)
-          .join("");
-        const stockHtml = p.in_stock
-          ? `<span class="stock-tag in">In stock (${p.stock})</span>`
-          : `<span class="stock-tag out">Out of stock</span>`;
+        const specLine = (p.highlights || []).slice(0, 3).join(" · ");
         return `<article class="product-card" data-pid="${p.id}">
-          <div class="prod-art" style="color:${p.color_hex}">
-            ${icon}
-            <span class="prod-color-badge">
-              <span class="prod-color-dot" style="background:${p.color_hex}"></span>
-              ${esc(p.color.split(" ")[0])}
-            </span>
-            <span class="prod-rating-badge"><span>★</span> ${rating}</span>
+          <div class="prod-art">
+            ${hardwareArt(p.category_icon, p.color_hex)}
+            <span class="prod-finish-dot" style="background:${p.color_hex}" title="${esc(p.color)}"></span>
           </div>
-          <div class="prod-meta-row">
-            <span class="prod-brand">${esc(p.brand)}</span>
-            <span>${esc(p.sku)}</span>
-          </div>
-          <h3 class="prod-title">${esc(p.name)}</h3>
-          <div class="prod-highlights">${pills}</div>
-          <div class="prod-foot">
-            <div>
-              <div class="prod-price">${fmtMoney(p.price_cents)}</div>
-              ${stockHtml}
+          <div class="prod-body">
+            <h3 class="prod-title">${esc(p.name)}</h3>
+            <div class="prod-specs-line">${esc(specLine)}</div>
+            <div class="prod-rating-row">
+              <span class="star">★</span> <strong>${rating}</strong>
+              <span class="muted">· ${esc(p.category_name.split(" & ")[0])}</span>
+              <span class="prod-stock-dot ${p.in_stock ? "" : "out"}" title="${p.in_stock ? `In stock (${p.stock})` : "Out of stock"}"></span>
             </div>
-            <button class="btn-primary btn-add" type="button" data-add="${p.id}" ${p.in_stock ? "" : "disabled"}>
-              + Cart
+          </div>
+          <div class="prod-foot">
+            <span class="prod-price">${fmtMoney(p.price_cents)}</span>
+            <button class="btn-outline" type="button" data-add="${p.id}" ${p.in_stock ? "" : "disabled"}>
+              ${p.in_stock ? "+ Add" : "Sold out"}
             </button>
           </div>
         </article>`;
@@ -734,7 +842,9 @@
     grid.querySelectorAll(".product-card").forEach((card) => {
       card.addEventListener("click", (e) => {
         if (e.target.closest("[data-add]")) return;
-        openProductDetail(parseInt(card.dataset.pid, 10));
+        const pid = parseInt(card.dataset.pid, 10);
+        const cached = state.products.find((x) => x.id === pid);
+        openProductDetail(pid, cached);
       });
     });
     grid.querySelectorAll("[data-add]").forEach((btn) => {
@@ -752,14 +862,13 @@
     const cur = state.filter.page;
     const el = $("pagination");
     if (pages <= 1) { el.innerHTML = ""; return; }
-    let html = `<button class="page-btn" data-pg="${cur - 1}" ${cur <= 1 ? "disabled" : ""}>&larr; Prev</button>`;
+    let html = `<button class="page-btn" data-pg="${cur - 1}" ${cur <= 1 ? "disabled" : ""}>&larr;</button>`;
     const start = Math.max(1, cur - 2);
     const end = Math.min(pages, cur + 2);
     for (let i = start; i <= end; i++) {
       html += `<button class="page-btn ${i === cur ? "active" : ""}" data-pg="${i}">${i}</button>`;
     }
-    html += `<span class="muted" style="margin:0 6px">Page ${cur} of ${pages}</span>`;
-    html += `<button class="page-btn" data-pg="${cur + 1}" ${cur >= pages ? "disabled" : ""}>Next &rarr;</button>`;
+    html += `<button class="page-btn" data-pg="${cur + 1}" ${cur >= pages ? "disabled" : ""}>&rarr;</button>`;
     el.innerHTML = html;
     el.querySelectorAll("[data-pg]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -770,15 +879,11 @@
     });
   }
 
-  // ================= LIVE GROUPED TYPEAHEAD / AUTOCOMPLETE =================
+  // ================= GROUPED LIVE TYPEAHEAD =================
   let suggestTimer = null;
   async function fetchSuggestions(q) {
     const trimmed = q.trim();
-    const dd = $("suggest-dropdown");
-    if (!trimmed) {
-      closeSuggest();
-      return;
-    }
+    if (!trimmed) { closeSuggest(); return; }
     const qs = new URLSearchParams({ q: trimmed });
     if (state.filter.category) qs.set("category", String(state.filter.category));
     try {
@@ -800,7 +905,7 @@
         const idx = items.length;
         items.push({ type: "category", data: c });
         html += `<button class="sug-item" data-sug-idx="${idx}" role="option">
-          <span class="sug-left">${ICONS[c.icon] || ICONS.laptop}<span><div class="sug-name">${highlightMatch(c.name, q)}</div><div class="sug-meta">${esc(c.tagline)}</div></span></span>
+          <span class="sug-left"><span><div class="sug-name">${highlightMatch(c.name, q)}</div><div class="sug-meta">${esc(c.tagline)}</div></span></span>
           <span class="sug-pill">Category</span>
         </button>`;
       }
@@ -813,25 +918,25 @@
         items.push({ type: "brand", data: b });
         html += `<button class="sug-item" data-sug-idx="${idx}" role="option">
           <span class="sug-left"><span class="sug-name">${highlightMatch(b.brand, q)}</span></span>
-          <span class="sug-pill">Brand filter</span>
+          <span class="sug-pill">Brand</span>
         </button>`;
       }
     }
 
     if (data.specs && data.specs.length) {
-      html += `<div class="sug-section-title">Matching Specifications</div>`;
+      html += `<div class="sug-section-title">Filter by Spec</div>`;
       for (const s of data.specs) {
         const idx = items.length;
         items.push({ type: "spec", data: s });
         html += `<button class="sug-item" data-sug-idx="${idx}" role="option">
           <span class="sug-left"><span class="sug-name">${highlightMatch(`${s.facet_label}: ${s.value}`, q)}</span></span>
-          <span class="sug-pill">${esc(s.category_name)}</span>
+          <span class="sug-pill">${esc(s.category_name.split(" & ")[0])}</span>
         </button>`;
       }
     }
 
     if (data.products && data.products.length) {
-      html += `<div class="sug-section-title">Top Matching Products</div>`;
+      html += `<div class="sug-section-title">Products</div>`;
       for (const p of data.products) {
         const idx = items.length;
         items.push({ type: "product", data: p });
@@ -840,7 +945,7 @@
             <span class="sug-swatch" style="background:${p.color_hex}"></span>
             <span>
               <div class="sug-name">${highlightMatch(p.name, q)}</div>
-              <div class="sug-meta">${esc(p.category_name)} · ★ ${(p.rating_tenths / 10).toFixed(1)} · ${p.in_stock ? "In stock" : "Out of stock"}</div>
+              <div class="sug-meta">${esc(p.category_name.split(" & ")[0])} · ★ ${(p.rating_tenths / 10).toFixed(1)}</div>
             </span>
           </span>
           <span class="sug-price">${fmtMoney(p.price_cents)}</span>
@@ -849,7 +954,7 @@
     }
 
     if (!items.length) {
-      html = `<div class="sug-empty">No instant matches for "<strong>${esc(q)}</strong>". Press Enter to search full catalog.</div>`;
+      html = `<div class="sug-empty">No instant matches for "${esc(q)}". Press Enter to search all products.</div>`;
     }
 
     state.suggestItems = items;
@@ -879,17 +984,21 @@
       $("search-clear").classList.add("hidden");
       state.filter.brands.add(item.data.brand);
       state.filter.page = 1;
-      switchView("store");
+      setVisibleView("store");
       loadProducts();
     } else if (item.type === "spec") {
       state.filter.q = "";
       $("search-input").value = "";
       $("search-clear").classList.add("hidden");
-      selectCategory(item.data.category_id);
+      state.filter.category = item.data.category_id;
+      state.filter.s = { s1: new Set(), s2: new Set(), s3: new Set(), s4: new Set(), s5: new Set(), s6: new Set() };
       state.filter.s[item.data.facet_key].add(item.data.value);
+      state.filter.page = 1;
+      applyCategoryCollapsedDefaults();
+      setVisibleView("store");
       loadProducts();
     } else if (item.type === "product") {
-      openProductDetail(item.data.id);
+      openProductDetail(item.data.id, null);
     }
   }
 
@@ -905,52 +1014,68 @@
     });
   }
 
-  // ================= PRODUCT DETAIL MODAL =================
-  async function openProductDetail(productId) {
-    const modal = $("product-modal");
-    const body = $("product-modal-body");
-    modal.classList.remove("hidden");
-    body.innerHTML = `<div class="muted" style="padding:24px;text-align:center">Loading product #${productId}…</div>`;
-    try {
-      const data = await api(`/api/products/${productId}?user_id=${getUserId()}`);
-      const p = data.product;
-      const specRows = (p.specs || [])
-        .map((s) => `<tr><td>${esc(s.label)}</td><td><strong>${esc(s.value)}</strong></td></tr>`)
-        .join("");
-      body.innerHTML = `
-        <div class="detail-grid">
-          <div class="detail-art" style="color:${p.color_hex}">${ICONS[p.category_icon] || ICONS.laptop}</div>
-          <div>
-            <div class="prod-meta-row" style="margin-bottom:6px">
-              <span class="prod-brand">${esc(p.brand)} · ${esc(p.category_name)}</span>
-              <span>SKU ${esc(p.sku)}</span>
-            </div>
-            <h2 style="margin:0 0 8px;font-size:20px">${esc(p.name)}</h2>
-            <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;font-size:13px">
-              <span><span class="stars">★</span> <strong>${(p.rating_tenths / 10).toFixed(1)}</strong> / 5.0</span>
-              <span class="prod-color-badge" style="position:static">
-                <span class="prod-color-dot" style="background:${p.color_hex}"></span>${esc(p.color)}
-              </span>
-              <span class="muted">${p.warranty_months / 12}-year warranty</span>
-            </div>
-            <div style="display:flex;align-items:center;gap:16px;margin-top:14px">
-              <div>
-                <div class="prod-price" style="font-size:26px">${fmtMoney(p.price_cents)}</div>
-                <div class="stock-tag ${p.in_stock ? "in" : "out"}">${p.in_stock ? `In stock (${p.stock} available)` : "Out of stock"}</div>
+  // ================= ZERO-FLICKER PRODUCT DETAIL MODAL =================
+  function renderProductModal(p) {
+    const specRows = (p.specs || [])
+      .map((s) => `<tr><td>${esc(s.label)}</td><td><strong>${esc(s.value)}</strong></td></tr>`)
+      .join("");
+    $("product-modal-body").innerHTML = `
+      <div class="detail-grid">
+        <div class="detail-art">${hardwareArt(p.category_icon, p.color_hex)}</div>
+        <div>
+          <div class="muted" style="font-size:12.5px;margin-bottom:4px">${esc(p.brand)} · ${esc(p.category_name)}</div>
+          <h2 style="margin:0 0 10px;font-size:21px;letter-spacing:-0.02em">${esc(p.name)}</h2>
+          <div style="display:flex;align-items:center;gap:14px;margin-bottom:16px;font-size:13px;color:var(--text-2)">
+            <span><span class="stars">★</span> <strong>${(p.rating_tenths / 10).toFixed(1)}</strong></span>
+            <span style="display:inline-flex;align-items:center;gap:6px">
+              <span class="swatch-dot" style="background:${p.color_hex};width:11px;height:11px"></span>${esc(p.color)}
+            </span>
+            <span>${p.warranty_months / 12}-yr warranty</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:16px;margin-top:16px">
+            <div>
+              <div class="prod-price" style="font-size:26px">${fmtMoney(p.price_cents)}</div>
+              <div style="font-size:12px;color:${p.in_stock ? "var(--green)" : "var(--red)"};font-weight:500">
+                ${p.in_stock ? `In stock (${p.stock} units)` : "Out of stock"}
               </div>
-              <button class="btn-primary" id="btn-modal-add" ${p.in_stock ? "" : "disabled"}>Add to Cart</button>
             </div>
+            <button class="btn-primary" id="btn-modal-add" ${p.in_stock ? "" : "disabled"}>Add to Cart</button>
           </div>
         </div>
-        <h3 style="margin:0 0 8px;font-size:14px">Full Technical Specifications</h3>
-        <table class="spec-table"><tbody>${specRows}</tbody></table>
-      `;
-      $("btn-modal-add").addEventListener("click", () => {
-        addToCart(p);
-        modal.classList.add("hidden");
-      });
-    } catch (err) {
-      body.innerHTML = `<p class="muted">Error: ${esc(err.message)}</p>`;
+      </div>
+      <h3 style="margin:0 0 8px;font-size:13.5px;font-weight:700">Specifications</h3>
+      <table class="spec-table"><tbody>${specRows}</tbody></table>
+    `;
+    $("btn-modal-add").addEventListener("click", () => {
+      addToCart(p);
+      $("product-modal").classList.add("hidden");
+    });
+  }
+
+  async function openProductDetail(productId, cachedProduct) {
+    const modal = $("product-modal");
+    if (cachedProduct && Array.isArray(cachedProduct.specs)) {
+      // Instant 0ms render — ZERO flicker!
+      renderProductModal(cachedProduct);
+      modal.classList.remove("hidden");
+      // Fire background fetch to record EventStore::mark('view') & refresh stock
+      api(`/api/products/${productId}?user_id=${state.customerId}`)
+        .then((data) => {
+          if (!modal.classList.contains("hidden") && data.product) {
+            renderProductModal(data.product);
+          }
+        })
+        .catch(() => {});
+    } else {
+      // Coming from autocomplete (no full specs yet): wait ~3ms BEFORE opening modal (no flicker!)
+      startProgress();
+      try {
+        const data = await api(`/api/products/${productId}?user_id=${state.customerId}`);
+        renderProductModal(data.product);
+        modal.classList.remove("hidden");
+      } finally {
+        stopProgress();
+      }
     }
   }
 
@@ -963,25 +1088,27 @@
     api("/api/cart/event", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ user_id: getUserId() }),
+      body: JSON.stringify({ user_id: state.customerId }),
     }).catch(() => {});
   }
 
   function renderCart() {
     const count = state.cart.reduce((s, x) => s + x.qty, 0);
-    $("cart-count").textContent = String(count);
+    const badge = $("cart-count");
+    badge.textContent = String(count);
+    badge.classList.toggle("has-items", count > 0);
     const total = state.cart.reduce((s, x) => s + x.price_cents * x.qty, 0);
     $("cart-total").textContent = fmtMoney(total);
     const list = $("cart-items");
     if (!state.cart.length) {
-      list.innerHTML = `<p class="muted" style="text-align:center;margin-top:40px">Your cart is empty. Add products from the catalog!</p>`;
+      list.innerHTML = `<p class="muted" style="text-align:center;margin-top:48px">Your cart is empty.</p>`;
       return;
     }
     list.innerHTML = state.cart
       .map((item, idx) => `<div class="cart-item">
         <div>
           <div style="font-weight:600;font-size:13px">${esc(item.name)}</div>
-          <div class="muted" style="font-size:12px">${fmtMoney(item.price_cents)} each</div>
+          <div class="muted" style="font-size:12px">${fmtMoney(item.price_cents)}</div>
         </div>
         <div class="cart-qty">
           <button class="qty-btn" data-qdec="${idx}">-</button>
@@ -1011,16 +1138,16 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          user_id: getUserId(),
+          user_id: state.customerId,
           items: state.cart.map((x) => ({ product_id: x.id, qty: x.qty })),
         }),
       });
       state.cart = [];
       renderCart();
       msg.className = "checkout-msg ok";
-      msg.textContent = `Order #${res.order_id} committed atomically (${fmtMoney(res.total_cents)}) + purchase event recorded!`;
+      msg.textContent = `Order #${res.order_id} committed (${fmtMoney(res.total_cents)}).`;
       msg.classList.remove("hidden");
-      loadProducts();
+      if (state.view === "store") loadProducts({ syncUrl: false });
     } catch (err) {
       msg.className = "checkout-msg err";
       msg.textContent = `Rollback: ${err.message}`;
@@ -1031,23 +1158,24 @@
   // ================= ANALYTICS, SQL, ORDERS =================
   async function loadAnalytics() {
     const data = await api("/api/analytics");
+    state.analyticsLoaded = true;
     $("analytics-kpis").innerHTML = `
       <div class="kpi-card"><div class="kpi-label">Total Orders</div><div class="kpi-val">${fmtInt(data.kpis.total_orders)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Gross Revenue (Non-Cancelled)</div><div class="kpi-val">${fmtMoney(data.kpis.gross_revenue_cents)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Gross Revenue</div><div class="kpi-val">${fmtMoney(data.kpis.gross_revenue_cents)}</div></div>
       <div class="kpi-card"><div class="kpi-label">Catalog Products</div><div class="kpi-val">${fmtInt(state.totalCatalog)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Active Funnel Buyers</div><div class="kpi-val">${fmtInt(data.funnel[3]?.users || 0)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Converted Buyers</div><div class="kpi-val">${fmtInt(data.funnel[3]?.users || 0)}</div></div>
     `;
     const maxF = Math.max(1, data.funnel[0]?.users || 1);
     $("analytics-funnel").innerHTML = data.funnel.map((s) => {
       const pct = ((s.users / maxF) * 100).toFixed(1);
-      return `<div class="bar-row"><div class="bar-head"><strong>${esc(s.stage)}</strong><span>${fmtInt(s.users)} (${pct}%)</span></div>
+      return `<div class="bar-row"><div class="bar-head"><strong>${esc(s.stage)}</strong><span class="muted">${fmtInt(s.users)} (${pct}%)</span></div>
         <div class="bar-track"><div class="bar-fill violet" style="width:${pct}%"></div></div></div>`;
     }).join("");
 
     const maxRev = Math.max(1, ...data.by_category.map((c) => c.revenue_cents));
     $("analytics-categories").innerHTML = data.by_category.map((c) => {
       const pct = ((c.revenue_cents / maxRev) * 100).toFixed(1);
-      return `<div class="bar-row"><div class="bar-head"><strong>${esc(c.category)}</strong><span>${fmtMoney(c.revenue_cents)} · ${fmtInt(c.units)} units</span></div>
+      return `<div class="bar-row"><div class="bar-head"><strong>${esc(c.category)}</strong><span class="muted">${fmtMoney(c.revenue_cents)}</span></div>
         <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`;
     }).join("");
 
@@ -1056,15 +1184,15 @@
     for (const r of cRows) {
       cHtml += `<tr><td><strong>Week ${r.bucket}</strong></td><td>${fmtInt(r.base_count)}</td>` +
         r.pct.map((p) => {
-          const alpha = Math.max(0.06, Math.min(0.85, p / 100));
-          const fg = p > 55 ? "#fff" : "#0f172a";
+          const alpha = Math.max(0.06, Math.min(0.82, p / 100));
+          const fg = p > 55 ? "#fff" : "#111827";
           return `<td class="cohort-cell" style="background:rgba(37,99,235,${alpha});color:${fg}">${p.toFixed(0)}%</td>`;
         }).join("") + `</tr>`;
     }
     cHtml += `</tbody></table>`;
     $("analytics-cohort").innerHTML = cHtml;
 
-    $("analytics-top").innerHTML = `<table class="data-table"><thead><tr><th>Product</th><th>Brand</th><th>Units Sold</th><th>Revenue</th></tr></thead><tbody>` +
+    $("analytics-top").innerHTML = `<table class="data-table"><thead><tr><th>Product</th><th>Brand</th><th>Units</th><th>Revenue</th></tr></thead><tbody>` +
       data.top_products.map((p) => `<tr><td><strong>${esc(p.name)}</strong></td><td>${esc(p.brand)}</td><td>${fmtInt(p.units)}</td><td><strong>${fmtMoney(p.revenue_cents)}</strong></td></tr>`).join("") +
       `</tbody></table>`;
   }
@@ -1101,6 +1229,7 @@
   async function runSql() {
     const sql = $("sql-input").value;
     const card = $("sql-result-card");
+    startProgress();
     try {
       const data = await api("/api/sql", {
         method: "POST",
@@ -1108,60 +1237,82 @@
         body: JSON.stringify({ sql }),
       });
       const ms = data.queries?.[0]?.ms?.toFixed(2) || "0";
-      $("sql-meta").textContent = `${fmtInt(data.total_rows)} rows in ${ms} ms${data.truncated ? " (showing first 200)" : ""}`;
+      $("sql-meta").textContent = `${fmtInt(data.total_rows)} rows · ${ms} ms${data.truncated ? " (first 200)" : ""}`;
       let html = `<div class="table-scroll"><table class="data-table"><thead><tr>${data.columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>`;
       for (const row of data.rows) {
         html += `<tr>${row.map((v) => `<td>${esc(v === null ? "NULL" : v)}</td>`).join("")}</tr>`;
       }
       html += `</tbody></table></div>`;
       card.innerHTML = html;
+      card.classList.remove("hidden");
     } catch (err) {
       $("sql-meta").textContent = "Error";
       card.innerHTML = `<div class="checkout-msg err">${esc(err.message)}</div>`;
+      card.classList.remove("hidden");
+    } finally {
+      stopProgress();
     }
   }
 
   async function loadOrders() {
-    const uid = getUserId();
+    const uid = state.customerId;
     $("orders-user-label").textContent = String(uid);
+    $("orders-user-input").value = String(uid);
+    $("cart-user-input").value = String(uid);
     const data = await api(`/api/orders?user_id=${uid}&limit=30`);
+    state.ordersLoadedFor = uid;
     const list = $("orders-list");
     if (!data.orders.length) {
-      list.innerHTML = `<p class="muted">No orders yet for User #${uid}. Add items to your cart and run transactional checkout!</p>`;
+      list.innerHTML = `<p class="muted">No orders yet for Customer #${uid}.</p>`;
       return;
     }
-    list.innerHTML = `<div class="table-scroll"><table class="data-table"><thead><tr><th>Order ID</th><th>Status</th><th>Week</th><th>Total</th></tr></thead><tbody>` +
+    list.innerHTML = `<div class="table-scroll"><table class="data-table"><thead><tr><th>Order</th><th>Status</th><th>Week</th><th>Total</th></tr></thead><tbody>` +
       data.orders.map((o) => `<tr><td><strong>#${o.id}</strong></td><td>${esc(o.status)}</td><td>W${o.week}</td><td><strong>${fmtMoney(o.total_cents)}</strong></td></tr>`).join("") +
       `</tbody></table></div>`;
   }
 
-  // ================= NAVIGATION & EVENTS =================
-  function switchView(name) {
-    state.view = name;
-    document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.view === name));
-    ["store", "analytics", "sql", "orders"].forEach((v) => {
-      $(`view-${v}`).classList.toggle("hidden", v !== name);
-    });
-    $("cat-strip-wrap").classList.toggle("hidden", name !== "store");
-    if (name === "analytics") loadAnalytics();
-    if (name === "orders") loadOrders();
-  }
-
+  // ================= GLOBAL EVENTS =================
   function bindGlobalEvents() {
-    $("btn-home").addEventListener("click", () => {
+    $("btn-home").addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey) return;
+      e.preventDefault();
       state.filter = makeEmptyFilter();
       $("search-input").value = "";
       $("search-clear").classList.add("hidden");
       $("sort-select").value = "featured";
-      switchView("store");
-      loadProducts();
+      navigate("store", { push: true });
     });
 
-    document.querySelectorAll(".nav-tab").forEach((t) => {
-      t.addEventListener("click", () => switchView(t.dataset.view));
+    document.querySelectorAll(".nav-tab").forEach((link) => {
+      link.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey) return;
+        e.preventDefault();
+        navigate(link.dataset.route, { push: true });
+      });
     });
 
-    // Search input + debounced typeahead + keyboard nav
+    window.addEventListener("popstate", () => {
+      const route = parseRouteFromLocation();
+      if (route.view === "store" && route.filter) {
+        state.filter = route.filter;
+        $("search-input").value = route.filter.q;
+        $("search-clear").classList.toggle("hidden", !route.filter.q);
+        $("sort-select").value = route.filter.sort;
+        applyCategoryCollapsedDefaults();
+      }
+      navigate(route.view, { push: false });
+    });
+
+    const syncUser = (val) => {
+      const n = Math.max(1, parseInt(val, 10) || 42);
+      state.customerId = n;
+      $("orders-user-input").value = String(n);
+      $("cart-user-input").value = String(n);
+    };
+    $("cart-user-input").addEventListener("change", (e) => syncUser(e.target.value));
+    $("orders-user-input").addEventListener("change", (e) => { syncUser(e.target.value); loadOrders(); });
+
+    // Search + debounced grouped typeahead
     const sInp = $("search-input");
     const sClr = $("search-clear");
     sInp.addEventListener("input", () => {
@@ -1186,7 +1337,7 @@
           closeSuggest();
           state.filter.q = sInp.value.trim();
           state.filter.page = 1;
-          switchView("store");
+          setVisibleView("store");
           loadProducts();
         }
       } else if (e.key === "Escape") {
@@ -1207,11 +1358,13 @@
       sInp.focus();
     });
 
-    // Global "/" shortcut to focus search
     document.addEventListener("keydown", (e) => {
       if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
         e.preventDefault();
         sInp.focus();
+      } else if (e.key === "Escape") {
+        $("product-modal").classList.add("hidden");
+        $("cart-drawer").classList.add("hidden");
       }
     });
 
@@ -1223,7 +1376,6 @@
 
     $("btn-sidebar-clear").addEventListener("click", () => resetAllFilters(true));
 
-    // Mobile filter drawer
     const toggleDrawer = (open) => {
       $("facet-sidebar").classList.toggle("open", open);
       $("drawer-backdrop").classList.toggle("hidden", !open);
@@ -1232,7 +1384,6 @@
     $("btn-close-drawer").addEventListener("click", () => toggleDrawer(false));
     $("drawer-backdrop").addEventListener("click", () => toggleDrawer(false));
 
-    // Modals & Cart
     $("btn-close-modal").addEventListener("click", () => $("product-modal").classList.add("hidden"));
     $("product-modal").addEventListener("click", (e) => { if (e.target.id === "product-modal") $("product-modal").classList.add("hidden"); });
     $("btn-cart").addEventListener("click", () => { $("checkout-msg").classList.add("hidden"); $("cart-drawer").classList.remove("hidden"); });
@@ -1240,13 +1391,11 @@
     $("cart-drawer").addEventListener("click", (e) => { if (e.target.id === "cart-drawer") $("cart-drawer").classList.add("hidden"); });
     $("btn-checkout").addEventListener("click", doCheckout);
 
-    // Secondary views
-    $("btn-refresh-analytics").addEventListener("click", loadAnalytics);
-    $("btn-refresh-orders").addEventListener("click", loadOrders);
+    $("btn-refresh-analytics").addEventListener("click", async () => { startProgress(); await loadAnalytics(); stopProgress(); });
+    $("btn-refresh-orders").addEventListener("click", async () => { startProgress(); await loadOrders(); stopProgress(); });
     $("btn-run-sql").addEventListener("click", runSql);
     $("sql-input").addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") runSql(); });
 
-    // Persistent bottom Inspector controls
     $("btn-insp-clear").addEventListener("click", () => { state.logs = []; renderInspector(); });
     $("btn-insp-toggle").addEventListener("click", () => {
       const collapsed = document.body.classList.toggle("insp-collapsed");
@@ -1260,32 +1409,30 @@
     });
   }
 
-  // ================= BOOT =================
+  // ================= ZERO-FLICKER BOOT =================
   async function boot() {
     bindGlobalEvents();
     initSqlPresets();
     renderCart();
-    hydrateFromUrl();
 
-    const [health, cats] = await Promise.all([api("/api/health"), api("/api/categories")]);
+    const cats = await api("/api/categories");
     state.categories = cats.categories || [];
     state.brands = cats.brands || [];
     state.colors = cats.colors || [];
     state.warranties = cats.warranties || [];
-    state.totalCatalog = cats.total_products || health.stats.products;
+    state.totalCatalog = cats.total_products || 0;
 
-    $("hdr-stats").textContent = `${fmtInt(health.stats.products)} products · ${fmtInt(health.stats.orders)} orders · embedded`;
-
-    // Default collapsed state for secondary facet groups
-    state.collapsedGroups.add("warranty");
-    state.collapsedGroups.add("rating");
-    const sc = currentCatSchema();
-    if (sc) {
-      sc.text_facets.forEach((tf) => { if (!tf.default_open) state.collapsedGroups.add(`text_${tf.key}`); });
-      sc.num_facets.forEach((nf) => { if (!nf.default_open) state.collapsedGroups.add(`num_${nf.key}`); });
+    const route = parseRouteFromLocation();
+    if (route.view === "store" && route.filter) {
+      state.filter = route.filter;
+      $("search-input").value = route.filter.q;
+      $("search-clear").classList.toggle("hidden", !route.filter.q);
+      $("sort-select").value = route.filter.sort;
+      applyCategoryCollapsedDefaults();
     }
 
-    await loadProducts();
+    await navigate(route.view, { push: false });
+    document.body.classList.remove("booting");
   }
 
   boot();
