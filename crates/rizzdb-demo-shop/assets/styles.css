@@ -29,6 +29,10 @@
 
 * { box-sizing: border-box; }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 html, body {
   margin: 0;
   padding: 0;
@@ -283,7 +287,7 @@ body.insp-expanded { --insp-height: 380px; }
   transition: background 0.14s, color 0.14s;
 }
 .nav-tab:hover { background: var(--surface-subtle); color: var(--text); }
-.nav-tab.active { color: var(--text); font-weight: 600; background: var(--surface-subtle); }
+.nav-tab.active { color: var(--text); background: var(--surface-subtle); }
 
 .cart-btn {
   position: relative;
@@ -352,7 +356,6 @@ body.insp-expanded { --insp-height: 380px; }
 .cat-pill:hover { color: var(--text); }
 .cat-pill.active {
   color: var(--primary);
-  font-weight: 600;
 }
 .cat-pill.active::after {
   content: "";
