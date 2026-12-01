@@ -220,6 +220,110 @@ impl RunCursor {
         Ok(())
     }
 
+    /// Phase 55: a cursor positioned at the last entry whose key satisfies `upper` (or at the
+    /// end if no entry satisfies `upper`). Use [`RunCursor::retreat`] to walk backwards in
+    /// `(key DESC, ts ASC)` order.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn seek_last(run: Arc<RunHandle>, upper: std::ops::Bound<&[u8]>) -> Result<Self> {
+        let mut c = Self {
+            isolated: false,
+            block_index: run.index.count,
+            run,
+            block: None,
+            pos: 0,
+            row: std::cell::OnceCell::new(),
+            #[cfg(debug_assertions)]
+            scanned: None,
+        };
+        if c.run.index.count == 0 {
+            return Ok(c);
+        }
+        let target: Option<(usize, Option<usize>)> = match upper {
+            std::ops::Bound::Unbounded => Some((c.run.index.count - 1, None)),
+            std::ops::Bound::Included(hi) => {
+                let before = |k: &[u8], _ts: Timestamp| k <= hi;
+                match c.run.index.search(&before) {
+                    None => Some((c.run.index.count - 1, None)),
+                    Some(b) => {
+                        let block = c.run.block_for_cursor(b, false)?;
+                        let p = block.search(&before);
+                        if p > 0 {
+                            c.block_index = b;
+                            c.pos = p - 1;
+                            c.block = Some(block);
+                            c.check_value()?;
+                            return Ok(c);
+                        }
+                        b.checked_sub(1).map(|prev| (prev, None))
+                    }
+                }
+            }
+            std::ops::Bound::Excluded(hi) => {
+                let before = |k: &[u8], _ts: Timestamp| k < hi;
+                match c.run.index.search(&before) {
+                    None => Some((c.run.index.count - 1, None)),
+                    Some(b) => {
+                        let block = c.run.block_for_cursor(b, false)?;
+                        let p = block.search(&before);
+                        if p > 0 {
+                            c.block_index = b;
+                            c.pos = p - 1;
+                            c.block = Some(block);
+                            c.check_value()?;
+                            return Ok(c);
+                        }
+                        b.checked_sub(1).map(|prev| (prev, None))
+                    }
+                }
+            }
+        };
+        if let Some((b, pos_opt)) = target {
+            let block = c.run.block_for_cursor(b, false)?;
+            debug_assert!(!block.is_empty(), "run blocks are non-empty");
+            c.block_index = b;
+            c.pos = pos_opt.unwrap_or(block.len() - 1);
+            c.block = Some(block);
+            c.check_value()?;
+        }
+        Ok(c)
+    }
+
+    /// Moves to the previous entry (reading the previous block when the current one begins).
+    /// At the end it stays at the end.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn retreat(&mut self) -> Result<()> {
+        let Some(block) = &self.block else {
+            return Ok(());
+        };
+        if self.run.grouped() {
+            self.row = std::cell::OnceCell::new();
+        }
+        if self.pos > 0 {
+            self.pos -= 1;
+            if block.is_eager() {
+                return Ok(());
+            }
+            return self.check_value();
+        }
+        self.block = None;
+        self.pos = 0;
+        if self.block_index > 0 {
+            self.block_index -= 1;
+            let block = self.run.block_for_cursor(self.block_index, self.isolated)?;
+            debug_assert!(!block.is_empty(), "run blocks are non-empty");
+            self.pos = block.len() - 1;
+            self.block = Some(block);
+            self.check_value()?;
+        }
+        Ok(())
+    }
+
     /// The run.
     pub fn run(&self) -> &Arc<RunHandle> {
         &self.run

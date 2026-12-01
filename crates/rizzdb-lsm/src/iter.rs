@@ -20,7 +20,7 @@ use rizzdb_core::{Result, Row, Timestamp};
 
 use crate::bloom::key_hash;
 use crate::key::{entry_cmp, row_key, row_sequence};
-use crate::keylog::{KeyLogCursor, KeyLogRoot};
+use crate::keylog::{KeyLogCursor, KeyLogRevCursor, KeyLogRoot};
 use crate::run::{EntryRef, RunCursor, RunHandle, RunValue, Seek, Tree};
 use crate::version::{LEVELS, Levels};
 
@@ -594,6 +594,238 @@ impl MergeCursor {
             self.advance()?;
         }
         Ok(Some(version))
+    }
+}
+
+/// Phase 55: reverse cursor over a key-log memtable.
+#[derive(Debug)]
+struct MemRevCursor {
+    inner: KeyLogRevCursor,
+    current: Option<(Arc<[u8]>, Timestamp, Option<RunValue>)>,
+}
+
+impl MemRevCursor {
+    fn new(root: &KeyLogRoot, from: Bound<&[u8]>, upper: Bound<&[u8]>) -> Self {
+        let mut inner = root.cursor_rev(from, upper);
+        let current = inner
+            .next()
+            .map(|(k, ts, o)| (k, ts, o.map(RunValue::Owner)));
+        Self { inner, current }
+    }
+
+    fn entry(&self) -> Option<EntryRef<'_>> {
+        let (k, ts, v) = self.current.as_ref()?;
+        Some(EntryRef::new(k, *ts, v.as_ref()))
+    }
+
+    fn retreat(&mut self) {
+        self.current = self
+            .inner
+            .next()
+            .map(|(k, ts, o)| (k, ts, o.map(RunValue::Owner)));
+    }
+}
+
+/// Phase 55: reverse cursor over a non-overlapping sorted level's runs.
+#[derive(Debug)]
+struct RevLevelCursor {
+    runs: Vec<Arc<RunHandle>>,
+    /// Index of the current run in `runs` (walks downwards to 0).
+    idx: usize,
+    cursor: Option<RunCursor>,
+}
+
+impl RevLevelCursor {
+    fn new(runs: Vec<Arc<RunHandle>>, upper: Bound<&[u8]>) -> Result<Self> {
+        let mut idx = runs.len();
+        let mut cursor = None;
+        while idx > 0 {
+            idx -= 1;
+            let c = RunCursor::seek_last(runs[idx].clone(), upper)?;
+            if c.entry().is_some() {
+                cursor = Some(c);
+                break;
+            }
+        }
+        Ok(Self { runs, idx, cursor })
+    }
+
+    fn entry(&self) -> Option<EntryRef<'_>> {
+        self.cursor.as_ref()?.entry()
+    }
+
+    fn retreat(&mut self) -> Result<()> {
+        let Some(c) = &mut self.cursor else {
+            return Ok(());
+        };
+        c.retreat()?;
+        if c.entry().is_some() {
+            return Ok(());
+        }
+        self.cursor = None;
+        while self.idx > 0 {
+            self.idx -= 1;
+            let c = RunCursor::seek_last(self.runs[self.idx].clone(), Bound::Unbounded)?;
+            if c.entry().is_some() {
+                self.cursor = Some(c);
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+enum RevSource {
+    Mem(MemRevCursor),
+    Run(RunCursor),
+    Level(RevLevelCursor),
+}
+
+impl RevSource {
+    fn entry(&self) -> Option<EntryRef<'_>> {
+        match self {
+            RevSource::Mem(c) => c.entry(),
+            RevSource::Run(c) => c.entry(),
+            RevSource::Level(c) => c.entry(),
+        }
+    }
+
+    fn retreat(&mut self) -> Result<()> {
+        match self {
+            RevSource::Mem(c) => {
+                c.retreat();
+                Ok(())
+            }
+            RevSource::Run(c) => c.retreat(),
+            RevSource::Level(c) => c.retreat(),
+        }
+    }
+}
+
+/// Phase 55: reverse merge cursor over key-tree memtables and LSM levels, yielding keys in
+/// strictly descending key order with exact MVCC visibility at `at`.
+#[derive(Debug)]
+pub struct RevMergeCursor {
+    /// Newest first.
+    sources: Vec<RevSource>,
+}
+
+impl RevMergeCursor {
+    /// A reverse merge of key-tree `mems` (newest first) and `levels`, over keys in
+    /// `[from, upper]`, starting from the largest key satisfying `upper`.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn new(
+        mems: &[Mem<'_>],
+        levels: &Levels,
+        from: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<Self> {
+        let mut sources: Vec<RevSource> =
+            Vec::with_capacity(mems.len() + levels.level(0).len() + 2);
+        for m in mems {
+            if !m.is_empty()
+                && let Mem::Keys(root) = m
+            {
+                let c = MemRevCursor::new(root, from, upper);
+                if c.entry().is_some() {
+                    sources.push(RevSource::Mem(c));
+                }
+            }
+        }
+        let overlaps = |run: &RunHandle| {
+            let props = run.props();
+            let below_from = match from {
+                Bound::Included(lo) => *props.max_key < *lo,
+                Bound::Excluded(lo) => *props.max_key <= *lo,
+                Bound::Unbounded => false,
+            };
+            let above_upper = match upper {
+                Bound::Included(hi) => *props.min_key > *hi,
+                Bound::Excluded(hi) => *props.min_key >= *hi,
+                Bound::Unbounded => false,
+            };
+            !below_from && !above_upper
+        };
+        for run in levels.level(0) {
+            if overlaps(run) {
+                let c = RunCursor::seek_last(run.clone(), upper)?;
+                if c.entry().is_some() {
+                    sources.push(RevSource::Run(c));
+                }
+            }
+        }
+        for l in 1..LEVELS {
+            let level = levels.level(l);
+            if level.is_empty() {
+                continue;
+            }
+            let start = match from {
+                Bound::Unbounded => 0,
+                Bound::Included(k) => level.partition_point(|r| *r.props().max_key < *k),
+                Bound::Excluded(k) => level.partition_point(|r| *r.props().max_key <= *k),
+            };
+            if start >= level.len() {
+                continue;
+            }
+            let end = match upper {
+                Bound::Unbounded => level.len(),
+                Bound::Included(k) => level.partition_point(|r| *r.props().min_key <= *k),
+                Bound::Excluded(k) => level.partition_point(|r| *r.props().min_key < *k),
+            };
+            if end <= start {
+                continue;
+            }
+            if end - start == 1 {
+                let c = RunCursor::seek_last(level[start].clone(), upper)?;
+                if c.entry().is_some() {
+                    sources.push(RevSource::Run(c));
+                }
+            } else {
+                let c = RevLevelCursor::new(level[start..end].to_vec(), upper)?;
+                if c.entry().is_some() {
+                    sources.push(RevSource::Level(c));
+                }
+            }
+        }
+        Ok(Self { sources })
+    }
+
+    /// Passes every entry of the next-largest key and returns its deciding entry at `at`
+    /// (the newest version with `ts <= at` across all sources). `None` at the end.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn prev_key(&mut self, at: Timestamp) -> Result<Option<KeyVersion>> {
+        let mut max_key: Option<&[u8]> = None;
+        for src in &self.sources {
+            if let Some(e) = src.entry()
+                && max_key.is_none_or(|mk| e.key > mk)
+            {
+                max_key = Some(e.key);
+            }
+        }
+        let Some(mk) = max_key else {
+            return Ok(None);
+        };
+        let key: Box<[u8]> = mk.into();
+        let mut best: Option<(Timestamp, Option<RunValue>)> = None;
+        for src in &mut self.sources {
+            while let Some(e) = src.entry() {
+                if *e.key != *key {
+                    break;
+                }
+                if e.ts <= at && best.as_ref().is_none_or(|(bt, _)| e.ts > *bt) {
+                    best = Some((e.ts, e.value().cloned()));
+                }
+                src.retreat()?;
+            }
+        }
+        Ok(Some(KeyVersion { key, version: best }))
     }
 }
 

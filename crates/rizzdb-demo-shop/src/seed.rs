@@ -189,6 +189,7 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
         "CREATE INDEX idx_products_in_stock ON products USING BITMAP (in_stock)",
         "CREATE INDEX idx_products_rating ON products USING BITMAP (rating_tenths)",
         "CREATE INDEX idx_products_price ON products USING ORDERED (price_cents)",
+        "CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id, price_cents)",
         "CREATE INDEX idx_products_s1 ON products USING BITMAP (attr_s1)",
         "CREATE INDEX idx_products_s2 ON products USING BITMAP (attr_s2)",
         "CREATE INDEX idx_products_s3 ON products USING BITMAP (attr_s3)",

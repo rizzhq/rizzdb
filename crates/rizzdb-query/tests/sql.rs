@@ -1254,3 +1254,134 @@ fn per_table_storage_ddl_htap_and_reopen() {
         );
     }
 }
+
+#[test]
+fn descending_ordered_index_limit_and_unfiltered_pushdown() {
+    let vfs = Arc::new(SimVfs::new(5501));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (
+            id INT PRIMARY KEY,
+            cat INT NOT NULL,
+            price INT NOT NULL
+        )",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE INDEX idx_price ON items (price)").unwrap();
+    execute_sql(&engine, "CREATE INDEX idx_cat_price ON items (cat, price)").unwrap();
+
+    // Insert 2,000 rows in batches so multiple LSM runs/memtables are exercised, including ties.
+    for batch in 0..20 {
+        let mut vals = Vec::new();
+        for i in 0..100 {
+            let id = batch * 100 + i + 1;
+            let cat = (id % 4) + 1;
+            // Create deliberate ties every 3 rows.
+            let price = (id / 3) * 10;
+            vals.push(format!("({id}, {cat}, {price})"));
+        }
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO items VALUES {}", vals.join(", ")),
+        )
+        .unwrap();
+    }
+
+    // 1. Unfiltered ORDER BY price DESC LIMIT 5 must use OrderedIndex idx_price with keep=last(5).
+    let plan_text = match execute_sql(
+        &engine,
+        "EXPLAIN SELECT id, price FROM items ORDER BY price DESC LIMIT 5",
+    )
+    .unwrap()
+    {
+        SqlResult::Explain(s) => s,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        plan_text.contains("OrderedIndex idx_price") && plan_text.contains("keep=last(5)"),
+        "expected OrderedIndex idx_price keep=last(5), got:\n{plan_text}"
+    );
+
+    let top5 = query_rows(
+        &engine,
+        "SELECT id, price FROM items ORDER BY price DESC LIMIT 5",
+    );
+    assert_eq!(top5.len(), 5);
+    // Max id is 2000 -> price = (2000/3)*10 = 6660 (ids 1998, 1999, 2000), then 6650 (1995..1997).
+    assert_eq!(top5[0][1], Value::Int64(6660));
+    assert_eq!(top5[1][1], Value::Int64(6660));
+    assert_eq!(top5[2][1], Value::Int64(6660));
+    assert_eq!(top5[3][1], Value::Int64(6650));
+    assert_eq!(top5[4][1], Value::Int64(6650));
+
+    // 2. Prefix-filtered WHERE cat = 2 ORDER BY price DESC LIMIT 4 must use idx_cat_price keep=last(4).
+    let plan_cat = match execute_sql(
+        &engine,
+        "EXPLAIN SELECT id, price FROM items WHERE cat = 2 ORDER BY price DESC LIMIT 4",
+    )
+    .unwrap()
+    {
+        SqlResult::Explain(s) => s,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        plan_cat.contains("OrderedIndex idx_cat_price") && plan_cat.contains("keep=last(4)"),
+        "expected OrderedIndex idx_cat_price keep=last(4), got:\n{plan_cat}"
+    );
+
+    let cat2_top4 = query_rows(
+        &engine,
+        "SELECT id, price FROM items WHERE cat = 2 ORDER BY price DESC LIMIT 4",
+    );
+    // Compare against full scan (via non-indexed expression filter id > 0) to guarantee exact match.
+    let cat2_ref = query_rows(
+        &engine,
+        "SELECT id, price FROM items WHERE cat = 2 AND id > 0 ORDER BY price DESC LIMIT 4",
+    );
+    assert_eq!(cat2_top4, cat2_ref);
+
+    // 3. Verify uncommitted write-set overlay (insert new max, delete old max) with IndexKeep::Last.
+    let mut txn = engine.begin();
+    execute_sql_in_txn(&mut txn, "INSERT INTO items VALUES (9999, 2, 99999)").unwrap();
+    execute_sql_in_txn(&mut txn, "DELETE FROM items WHERE id = 2000").unwrap();
+    match execute_sql_in_txn(
+        &mut txn,
+        "SELECT id, price FROM items ORDER BY price DESC LIMIT 3",
+    )
+    .unwrap()
+    {
+        SqlResult::Query(rs) => {
+            let rows = rs.to_rows();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0], vec![Value::Int64(9999), Value::Int64(99999)]);
+            // id=2000 deleted, so next two are 6660 (ids 1998 and 1999).
+            assert_eq!(rows[1][1], Value::Int64(6660));
+            assert_eq!(rows[2][1], Value::Int64(6660));
+            assert_ne!(rows[1][0], Value::Int64(2000));
+            assert_ne!(rows[2][0], Value::Int64(2000));
+        }
+        other => panic!("expected Query, got {other:?}"),
+    }
+    txn.abort();
+
+    // 4. Verify work stays O(LIMIT), not O(table_size): compare ordered_entries_asked delta.
+    let before = engine
+        .index_stats()
+        .ordered_entries_asked
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let _ = query_rows(
+        &engine,
+        "SELECT id, price FROM items ORDER BY price DESC LIMIT 5",
+    );
+    let asked = engine
+        .index_stats()
+        .ordered_entries_asked
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - before;
+    assert!(
+        asked < 64,
+        "expected O(LIMIT) ordered_entries_asked (< 64), got {asked}"
+    );
+}

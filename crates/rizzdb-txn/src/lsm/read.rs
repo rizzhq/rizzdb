@@ -14,7 +14,9 @@ use rizzdb_lsm::colscan;
 use rizzdb_lsm::colscan::ColumnChunks;
 use rizzdb_lsm::key::row_key;
 use rizzdb_lsm::memtable::MemSchema;
-use rizzdb_lsm::{Levels, MergeCursor, RunValue, Tree, multi_point_read_projected, point_read};
+use rizzdb_lsm::{
+    Levels, MergeCursor, RevMergeCursor, RunValue, Tree, multi_point_read_projected, point_read,
+};
 
 use crate::authority::assert_outside_commit_section;
 use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk, RowIdRange, TableReader};
@@ -589,6 +591,52 @@ impl TableReader for LsmAuthority {
             let key = Key::from_bytes(&kv.key);
             if !range.contains(&key) {
                 break; // past the upper bound (the walk starts inside the range)
+            }
+            walked += 1;
+            if let Some(RunValue::Owner(seq)) = kv.visible() {
+                chunk.entries.push((key.clone(), row_id(*seq)));
+            }
+            chunk.last = Some(key);
+            if walked == max.max(1) {
+                chunk.more = true;
+                break;
+            }
+        }
+        Ok(chunk)
+    }
+
+    /// Phase 55: reverse mirror of [`Self::index_entries`], walking backwards from `before`
+    /// (or `range.upper`) using [`RevMergeCursor`].
+    fn index_entries_rev(
+        &self,
+        ts: Timestamp,
+        index: rizzdb_core::IndexId,
+        range: &rizzdb_core::KeyRange,
+        before: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        let root = self.load();
+        let tree = Tree::Index(index);
+        let levels = root
+            .version
+            .get(tree)
+            .ok_or(Error::UnknownIndex { index })?;
+        if range.is_empty() {
+            return Ok(chunk);
+        }
+        let lower = bound_key(range.lower.as_ref());
+        let upper = match before {
+            Some(key) => Bound::Excluded(key.as_bytes()),
+            None => bound_key(range.upper.as_ref()),
+        };
+        let mut cursor = RevMergeCursor::new(&root.log_mems(tree), levels, lower, upper)?;
+        let mut walked = 0;
+        while let Some(kv) = cursor.prev_key(ts)? {
+            let key = Key::from_bytes(&kv.key);
+            if !range.contains(&key) {
+                break; // below the lower bound (the walk starts inside the range)
             }
             walked += 1;
             if let Some(RunValue::Owner(seq)) = kv.visible() {

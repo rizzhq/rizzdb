@@ -620,6 +620,59 @@ impl TableReader for RefAuthority {
         Ok(chunk)
     }
 
+    /// Phase 55: reverse mirror of [`Self::index_entries`] on the reference BTreeMap.
+    fn index_entries_rev(
+        &self,
+        ts: Timestamp,
+        index: IndexId,
+        range: &KeyRange,
+        before: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        if range.is_empty() {
+            return Ok(chunk);
+        }
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
+        let upper = match before {
+            Some(b) => std::ops::Bound::Excluded(b),
+            None => range.upper.as_ref(),
+        };
+        let mut walked = 0;
+        for entry in idx
+            .entries
+            .range::<Key, _>((range.lower.as_ref(), upper))
+            .rev()
+        {
+            if walked == max.max(1) {
+                chunk.more = true;
+                break;
+            }
+            walked += 1;
+            chunk.last = Some(entry.clone());
+            if !range.contains(entry) {
+                continue;
+            }
+            let bytes = entry.as_bytes();
+            let suffix: [u8; 8] = bytes[bytes.len() - 8..]
+                .try_into()
+                .expect("an entry suffix");
+            let id = RowId::new(u64::from_be_bytes(suffix));
+            let holds = v
+                .rows
+                .get(&id)
+                .and_then(|chain| visible_in(chain, ts))
+                .is_some_and(|row| idx.prefix_of(row).as_bytes() == entry.index_prefix());
+            if holds {
+                chunk.entries.push((entry.clone(), id));
+            }
+        }
+        v.work(walked);
+        Ok(chunk)
+    }
+
     fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);

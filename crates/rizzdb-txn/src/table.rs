@@ -210,6 +210,24 @@ pub trait TableReader: Send + Sync {
         Err(Error::UnknownIndex { index })
     }
 
+    /// Phase 55: reverse mirror of [`TableReader::index_entries`], walking backwards from
+    /// `before` (or `range.upper`) in strictly descending key order. Default: `UnknownIndex`.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::index_probe`].
+    fn index_entries_rev(
+        &self,
+        ts: Timestamp,
+        index: IndexId,
+        range: &KeyRange,
+        before: Option<&Key>,
+        max: usize,
+    ) -> Result<IndexChunk> {
+        let _ = (ts, range, before, max);
+        Err(Error::UnknownIndex { index })
+    }
+
     /// The visible rows among `ids`, which must be strictly ascending (`debug_assert`); ids
     /// with no visible row are omitted. At most the table's work batch of ids per lock hold
     /// (implementations that lock chunk internally); the LSM table reads one root for the

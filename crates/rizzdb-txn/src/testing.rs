@@ -498,6 +498,17 @@ mod faulty {
             self.faults.check_read()?;
             self.reader.index_entries(ts, index, range, after, max)
         }
+        fn index_entries_rev(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            range: &rizzdb_core::KeyRange,
+            before: Option<&rizzdb_core::Key>,
+            max: usize,
+        ) -> Result<IndexChunk> {
+            self.faults.check_read()?;
+            self.reader.index_entries_rev(ts, index, range, before, max)
+        }
         fn multi_get(
             &self,
             ts: Timestamp,
