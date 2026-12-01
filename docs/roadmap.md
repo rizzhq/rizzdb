@@ -9,41 +9,31 @@
      the concise notes below, and update `README.md` if architecture or public capabilities changed.
   3. **Split:** promote a growing sub-scope to a new ID.
 
-## Up next (recommended candidates)
-
-- **`N2` (pgwire production readiness):** Extended Query Protocol (`Parse`/`Bind`/`Execute`) for
-  `psycopg`/`sqlx`/`tokio-postgres`, plus auth/TLS and connection timeouts.
-- **`R1` (engine robustness):** LSM open-fd bound (50 M load currently needs raised `ulimit -n`),
-  memory/format caps, and WAL tail trim on backup export.
-- **`B1` (standing GCE benchmark):** Run the first dated GCE host comparison column against
-  PostgreSQL, SQLite, and DuckDB ([comparison-table.md](experiments/comparison-table.md)).
-- **`Q4` (remaining OLTP gap):** Close the ~54 µs vs. ~18 µs 100-row range-scan gap vs. SQLite
-  (e.g. PK-clustered sorted cache) if OLTP range scans are a priority.
-
 ## Status overview
 
-Single source of truth for status and spec links. Statuses: `Planned` · `In progress` · `Partial` ·
-`Done`.
+Single source of truth for priority, status, and spec links.
+Priorities: `P1` (next up) · `P2` (next wave) · `P3` (long-term) · `—` (`Done`).
+Statuses: `Planned` · `In progress` · `Partial` · `Done`.
 
-| ID | Area | Topic | Depends on | Status | Phases / Specs |
-| --- | --- | --- | --- | --- | --- |
-| `Q1` | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [31](specs/phase-31-logical-plan-and-cost-model.md) |
-| `Q2` | Query Engine | Streaming physical operators & batch representation | `Q1` | **Partial** | [32](specs/phase-32-streaming-operators.md) |
-| `Q3` | Query Engine | Hash join & join planning | `Q2` | **Partial** | [33](specs/phase-33-hash-join-and-logical-exec.md) |
-| `Q4` | Query Engine | Read path & OLTP point/range tuning | — | **Partial** | [36](specs/phase-36-oltp-read-path-and-prepared-statements.md)–[40](specs/phase-40-reader-range-scan-and-batched-cache.md), [42](specs/phase-42-zero-alloc-pk-reads-and-direct-batch.md), [43](specs/phase-43-bulk-load-pk-uniqueness-fast-path.md) |
-| `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Done** | [34](specs/phase-34-sql-frontend.md), [36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [44](specs/phase-44-sql-expressions-and-pagination.md)–[47](specs/phase-47-ctes-and-subqueries.md) |
-| `S2` | SQL Frontend | `sqllogictest` corpus & SQLite/model differentials | `S1` | **Done** | [48](specs/phase-48-sqllogictest-and-differentials.md) |
-| `E1` | Event Analytics | `bitmapist`-style event/cohort crate & HTTP server | — | **Done** | [49](specs/phase-49-event-and-cohort-analytics.md), [50](specs/phase-50-event-store-chunk-persistence.md), [51](specs/phase-51-bytes-and-event-lru.md) |
-| `N1` | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Partial** | [35](specs/phase-35-facade-and-pgwire-server.md), [36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [37](specs/phase-37-projected-pk-reads-and-embedded-wal.md) |
-| `N2` | Facade & Server | Standalone server & PostgreSQL wire protocol | `S1`, `N1` | **Partial** | [35](specs/phase-35-facade-and-pgwire-server.md) |
-| `B1` | Benchmarks | Standing comparison table (PG, SQLite, DuckDB) | — | **Partial** | [41](specs/phase-41-embedded-oltp-benchmark.md) |
-| `B2` | Benchmarks | Query/scale benchmarks & build tuning (`lto = "thin"`) | `Q3` | **Planned** | — |
-| `R1` | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
-| `R2` | Robustness | Verification gaps (crash loops, fuzzing, loom, faults) | — | **Planned** | — |
-| `P1` | Scaling | Single-node partitions & partition pruning | — | **Planned** | — |
-| `P2` | Scaling | Primary-follower replication | `P1` | **Planned** | — |
-| `X1` | Extensions | Future index families (JSON-path, FTS, vector, geo) | — | **Planned** | — |
-| `X2` | Extensions | Extension framework & serializable isolation / savepoints | — | **Planned** | — |
+| ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
+| --- | --- | --- | --- | --- | --- | --- |
+| `N2` | **P1** | Facade & Server | Standalone server & PostgreSQL wire protocol | `S1`, `N1` | **Partial** | [35](specs/phase-35-facade-and-pgwire-server.md) |
+| `R1` | **P1** | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
+| `B1` | **P1** | Benchmarks | Standing comparison table (PG, SQLite, DuckDB) | — | **Partial** | [41](specs/phase-41-embedded-oltp-benchmark.md) |
+| `Q4` | **P2** | Query Engine | Read path & OLTP point/range tuning | — | **Partial** | [36](specs/phase-36-oltp-read-path-and-prepared-statements.md)–[40](specs/phase-40-reader-range-scan-and-batched-cache.md), [42](specs/phase-42-zero-alloc-pk-reads-and-direct-batch.md), [43](specs/phase-43-bulk-load-pk-uniqueness-fast-path.md) |
+| `N1` | **P2** | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Partial** | [35](specs/phase-35-facade-and-pgwire-server.md), [36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [37](specs/phase-37-projected-pk-reads-and-embedded-wal.md) |
+| `Q2` | **P2** | Query Engine | Streaming physical operators & batch representation | `Q1` | **Partial** | [32](specs/phase-32-streaming-operators.md) |
+| `Q3` | **P2** | Query Engine | Hash join & join planning | `Q2` | **Partial** | [33](specs/phase-33-hash-join-and-logical-exec.md) |
+| `R2` | **P2** | Robustness | Verification gaps (crash loops, fuzzing, loom, faults) | — | **Planned** | — |
+| `B2` | **P2** | Benchmarks | Query/scale benchmarks & build tuning (`lto = "thin"`) | `Q3` | **Planned** | — |
+| `P1` | **P3** | Scaling | Single-node partitions & partition pruning | — | **Planned** | — |
+| `P2` | **P3** | Scaling | Primary-follower replication | `P1` | **Planned** | — |
+| `X1` | **P3** | Extensions | Future index families (JSON-path, FTS, vector, geo) | — | **Planned** | — |
+| `X2` | **P3** | Extensions | Extension framework & serializable isolation / savepoints | — | **Planned** | — |
+| `Q1` | — | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [31](specs/phase-31-logical-plan-and-cost-model.md) |
+| `S1` | — | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Done** | [34](specs/phase-34-sql-frontend.md), [36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [44](specs/phase-44-sql-expressions-and-pagination.md)–[47](specs/phase-47-ctes-and-subqueries.md) |
+| `S2` | — | SQL Frontend | `sqllogictest` corpus & SQLite/model differentials | `S1` | **Done** | [48](specs/phase-48-sqllogictest-and-differentials.md) |
+| `E1` | — | Event Analytics | `bitmapist`-style event/cohort crate & HTTP server | — | **Done** | [49](specs/phase-49-event-and-cohort-analytics.md), [50](specs/phase-50-event-store-chunk-persistence.md), [51](specs/phase-51-bytes-and-event-lru.md) |
 
 ---
 
