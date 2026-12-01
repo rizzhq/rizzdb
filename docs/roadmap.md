@@ -1,7 +1,7 @@
 # RizzDB Roadmap
 
 - **Status:** Living backlog (created 2026-11-30). Replaces the fixed P4/P5 milestone plans
-  ([p4-plan.md](p4-plan.md) is kept as historical context).
+  ([archive/p4-plan.md](archive/p4-plan.md) is kept as historical context).
 - **Workflow** ([development-process.md](development-process.md#roadmap-workflow)):
   1. **Pick:** mark the item `In progress` in the **Status overview** table below and create
      `docs/specs/phase-NN-<slug>.md` citing its ID (`#N`).
@@ -51,7 +51,7 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and server-side prepared
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
     over the server; connection and idle-transaction timeouts; metrics endpoint.
-- **`#12` — Resource bounds, memory/fd caps & backpressure** *(from [review-triage.md](review-triage.md))*
+- **`#12` — Resource bounds, memory/fd caps & backpressure** *(from [archive/review-triage.md](archive/review-triage.md))*
   - LSM open-fd bound (fd cache or coalescing small runs; 50 M load currently needs raised
     `ulimit -n`).
   - Index-attach catch-up bound by work/time rather than rounds under write saturation.

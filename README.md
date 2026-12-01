@@ -26,7 +26,7 @@ distributed system without changing its logical data model or its semantics: tra
 access for application workloads, columnar scans for analytics, and secondary access paths for
 facets and search, on one transactional foundation instead of several synchronized systems. The
 working target is the database of an e-shop, transactional and analytical in one
-([P2 plan](docs/p2-plan.md#goal)). No claim of superiority over PostgreSQL, DuckDB or other
+([P2 plan](docs/archive/p2-plan.md#goal)). No claim of superiority over PostgreSQL, DuckDB or other
 systems is made; comparisons are measured and reported in a
 [standing comparison table](docs/experiments/comparison-table.md) (defined; no figures yet).
 
@@ -57,7 +57,7 @@ model under `tests/model` and the test seeds under `tests/seed`. Phase 29 moves 
 boundaries (in 29b `rizzdb-column` folded into `rizzdb-lsm` as `rizzdb_lsm::memtable`, and the
 query AST moved from `rizzdb-core` to `rizzdb-query`; in 29c the engine's concurrency foundation
 left `rizzdb-txn` as `rizzdb-base`, and indexes and facets left it as `rizzdb-index`;
-[P3 plan](docs/p3-plan.md)). Phase 35 adds the top-level `rizzdb` facade and server crate.
+[P3 plan](docs/archive/p3-plan.md)). Phase 35 adds the top-level `rizzdb` facade and server crate.
 
 | Crate | What it holds |
 | --- | --- |
@@ -242,15 +242,15 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
 
 **Plans.**
 
-- **P0** ([plan](docs/prototype-plan.md), [review](docs/p0-review.md)) and **P1**
-  ([plan](docs/p1-plan.md), [findings](docs/experiments/p1-findings.md),
-  [review brief](docs/p1-review-brief.md)) are closed.
-- **P2** ([plan](docs/p2-plan.md), [findings](docs/experiments/p2-findings.md),
-  [review brief](docs/p2-review-brief.md)) is closed: all seven exit criteria met in Phase 27,
+- **P0** ([plan](docs/archive/prototype-plan.md), [review](docs/archive/p0-review.md)) and **P1**
+  ([plan](docs/archive/p1-plan.md), [findings](docs/experiments/p1-findings.md),
+  [review brief](docs/archive/p1-review-brief.md)) are closed.
+- **P2** ([plan](docs/archive/p2-plan.md), [findings](docs/experiments/p2-findings.md),
+  [review brief](docs/archive/p2-review-brief.md)) is closed: all seven exit criteria met in Phase 27,
   criterion 7 with a proxy and a restatement; the joint review was held on 2026-11-26
   ([decision log](docs/p2-decision-log.md) rows 48–65).
-- **P3**, consolidation with no new features ([plan](docs/p3-plan.md)), is closed
-  (2026-11-30, [close](docs/p3-plan.md#milestone-close)). Phases 28 (process and tooling), 29a (deletion), 29b (crate boundaries), 29c
+- **P3**, consolidation with no new features ([plan](docs/archive/p3-plan.md)), is closed
+  (2026-11-30, [close](docs/archive/p3-plan.md#milestone-close)). Phases 28 (process and tooling), 29a (deletion), 29b (crate boundaries), 29c
   (foundation and index crates), 30a (review defects) and 30b (a self-driving engine and the close
   measurement).
 - **Roadmap** ([docs/roadmap.md](docs/roadmap.md)): high-level backlog of upcoming topics (query
