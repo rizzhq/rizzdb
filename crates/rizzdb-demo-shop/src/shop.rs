@@ -869,14 +869,18 @@ impl ShopApp {
             }));
         }
 
-        // 3. Top 10 best-selling products (JOIN + GROUP BY + ORDER BY + LIMIT).
-        let top_sql = "SELECT p.id, p.name, p.brand, SUM(oi.qty) AS units, \
-                       SUM(oi.line_total_cents) AS revenue_cents \
-                       FROM order_items oi \
-                       JOIN products p ON p.id = oi.product_id \
-                       GROUP BY p.id, p.name, p.brand \
-                       ORDER BY revenue_cents DESC \
-                       LIMIT 10";
+        // 3. Top 10 best-selling products (aggregate first in CTE, then join 10 rows).
+        let top_sql = "WITH top AS ( \
+                           SELECT product_id, SUM(qty) AS units, SUM(line_total_cents) AS revenue_cents \
+                           FROM order_items \
+                           GROUP BY product_id \
+                           ORDER BY revenue_cents DESC \
+                           LIMIT 10 \
+                       ) \
+                       SELECT p.id, p.name, p.brand, t.units, t.revenue_cents \
+                       FROM top t \
+                       JOIN products p ON p.id = t.product_id \
+                       ORDER BY t.revenue_cents DESC";
         let t0 = Instant::now();
         let top_rs = self.db.query(top_sql)?;
         traces.push(QueryTrace {
