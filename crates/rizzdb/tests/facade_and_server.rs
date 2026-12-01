@@ -644,7 +644,8 @@ fn prepared_sql_pk_range_fast_path_bounds_mvcc_and_fallbacks() {
 
 #[test]
 fn phase49_event_and_cohort_analytics_persistence() {
-    use rizzdb::events::{CohortQuery, EventExpr};
+    use rizzdb::Durability;
+    use rizzdb::events::{CohortQuery, EventExpr, TimeBucket};
 
     let dir = tempfile::tempdir().unwrap();
     {
@@ -693,7 +694,7 @@ fn phase49_event_and_cohort_analytics_persistence() {
         let retained_any: Vec<u64> = store.users(&s0.clone().and(active_any)).iter().collect();
         assert_eq!(retained_any, vec![1, 2]);
 
-        // Unmark removes durably from both table and bitmap.
+        // Unmark removes durably (and deletes now-empty chunk 1 for user 100_000).
         assert!(store.unmark("signup", 0, 100_000).unwrap());
         assert!(!store.unmark("signup", 0, 100_000).unwrap());
         assert_eq!(store.count(&s0), 3);
@@ -713,24 +714,52 @@ fn phase49_event_and_cohort_analytics_persistence() {
         assert_eq!(tbl.rows[1].retained, vec![2, 1, 0]);
         assert!((tbl.rows[1].retention_pct(1) - 50.0).abs() < 1e-9);
 
-        // SQL interoperability on the exact same underlying table.
+        // SQL interoperability on the compact roaring-chunk table.
         let sql_cnt = db
-            .query("SELECT COUNT(*) AS c FROM events WHERE event = 'signup' AND bucket = 0")
+            .query("SELECT SUM(card) AS c FROM events WHERE event = 'signup' AND bucket = 0")
             .unwrap();
         assert_eq!(sql_cnt.row(0).get_i64("c").unwrap(), Some(3));
 
+        // Async durability + explicit flush() + TimeBucket helpers.
+        let d_2026_12_01 = TimeBucket::day_ymd(2026, 12, 1);
+        let ts = d_2026_12_01 * 86_400 + 3_600;
+        assert_eq!(TimeBucket::day(ts), d_2026_12_01);
+        assert_eq!(TimeBucket::hour(ts), d_2026_12_01 * 24 + 1);
+        assert_eq!(TimeBucket::month(2026, 12), 2026 * 12 + 11);
+        assert_eq!(TimeBucket::week(ts + 7 * 86_400), TimeBucket::week(ts) + 1);
+
+        let async_store = db
+            .events("events_async")
+            .unwrap()
+            .with_durability(Durability::Async);
+        assert_eq!(
+            async_store
+                .mark_batch(&[("visit", d_2026_12_01, 7), ("visit", d_2026_12_01, 8)])
+                .unwrap(),
+            2
+        );
+        async_store.flush().unwrap();
+
+        drop(async_store);
         drop(store);
         db.close().unwrap();
     }
 
-    // Reopen database: EventStore rebuilds roaring bitmaps from durable table state.
+    // Reopen database: EventStore rebuilds roaring bitmaps from durable chunk rows.
     let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     let store = db.events("events").unwrap();
     assert_eq!(store.count(&EventExpr::event("signup", 0)), 3);
+    assert!(!store.contains(&EventExpr::event("signup", 0), 100_000));
     assert_eq!(
         store.count(&EventExpr::event("signup", 0).and(EventExpr::event("active", 1))),
         2
     );
+    let async_store = db.events("events_async").unwrap();
+    assert_eq!(
+        async_store.count(&EventExpr::event("visit", TimeBucket::day_ymd(2026, 12, 1))),
+        2
+    );
+    drop(async_store);
     drop(store);
     db.close().unwrap();
 }

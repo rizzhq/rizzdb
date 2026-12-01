@@ -14,7 +14,7 @@ use std::time::Instant;
 use rizzdb_log::StdVfs;
 use rizzdb_query::{SqlResult, execute_sql};
 use rizzdb_txn::cohort::{CohortQuery, EventExpr, EventStore};
-use rizzdb_txn::{Engine, EngineConfig, Maintenance, RowStorage};
+use rizzdb_txn::{Durability, Engine, EngineConfig, Maintenance, RowStorage};
 
 /// Configuration for `rizzdb-experiment events-cohort`.
 #[derive(Clone, Debug)]
@@ -54,8 +54,10 @@ impl Default for EventsCohortOpts {
 pub struct EventsCohortReport {
     /// Total distinct marks written durably.
     pub total_marks: usize,
-    /// Throughput of batched durable event marking (marks/sec).
+    /// Throughput of batched `Durability::Sync` event marking (marks/sec).
     pub mark_batch_ops_per_sec: f64,
+    /// Throughput of batched `Durability::Async` event marking + final `flush()` (marks/sec).
+    pub mark_batch_async_ops_per_sec: f64,
     /// Single-event `COUNT` median latency (µs).
     pub count_p50_us: f64,
     /// Two-event `AND` popcount median latency (µs).
@@ -70,8 +72,10 @@ pub struct EventsCohortReport {
     pub cohort_p50_us: f64,
     /// Full `cohorts × window` retention table p99 latency (µs).
     pub cohort_p99_us: f64,
-    /// Equivalent single-cell SQL cohort query latency (µs).
-    pub sql_single_cell_us: f64,
+    /// SQL `SUM(card)` query latency on the chunk table (µs).
+    pub sql_sum_card_us: f64,
+    /// Time to reopen `EventStore` from persisted roaring chunks (ms).
+    pub reopen_ms: f64,
     /// Checksum of cohort retained counts (prevents dead-code elimination).
     pub checksum: u64,
 }
@@ -88,8 +92,13 @@ impl EventsCohortReport {
         );
         let _ = writeln!(
             out,
-            "  mark_batch:        {:>10.0} marks/s",
+            "  mark_batch (Sync): {:>10.0} marks/s",
             self.mark_batch_ops_per_sec
+        );
+        let _ = writeln!(
+            out,
+            "  mark_batch (Async):{:>10.0} marks/s",
+            self.mark_batch_async_ops_per_sec
         );
         let _ = writeln!(out, "  count (p50):       {:>10.2} us", self.count_p50_us);
         let _ = writeln!(out, "  AND   (p50):       {:>10.2} us", self.and_p50_us);
@@ -103,8 +112,8 @@ impl EventsCohortReport {
         );
         let _ = writeln!(
             out,
-            "  sql 1-cell cohort: {:>10.2} us  (checksum={})",
-            self.sql_single_cell_us, self.checksum
+            "  sql SUM(card):     {:>10.2} us  (reopen: {:.2} ms, checksum={})",
+            self.sql_sum_card_us, self.reopen_ms, self.checksum
         );
         out
     }
@@ -132,7 +141,7 @@ fn bench_op(reps: usize, mut f: impl FnMut() -> u64) -> (f64, f64, u64) {
     (p50, p99, acc)
 }
 
-/// Runs the Phase 49 `events-cohort` benchmark in `opts.dir`.
+/// Runs the Phase 49/50 `events-cohort` benchmark in `opts.dir`.
 pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
     let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(StdVfs::new(&opts.dir).expect("StdVfs::new"));
     let mut cfg = EngineConfig {
@@ -141,7 +150,7 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
         ..EngineConfig::default()
     };
     cfg.durable.segment_size = 4 * 1024 * 1024;
-    let engine = Arc::new(Engine::create(vfs, cfg).expect("Engine::create"));
+    let engine = Arc::new(Engine::create(vfs, cfg.clone()).expect("Engine::create"));
     let store = EventStore::open(Arc::clone(&engine), "events").expect("EventStore::open");
 
     // Generate deterministic synthetic signup + active + paid marks across cohorts.
@@ -174,6 +183,21 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
     let load_secs = t_load.elapsed().as_secs_f64().max(1e-9);
     let mark_batch_ops_per_sec = total_marks as f64 / load_secs;
 
+    // Also measure Durability::Async + final flush() on a separate chunk table.
+    let store_async = EventStore::open(Arc::clone(&engine), "events_async")
+        .expect("EventStore::open async")
+        .with_durability(Durability::Async);
+    let t_async = Instant::now();
+    let mut async_marks = 0usize;
+    for chunk in all_marks.chunks(chunk_sz) {
+        async_marks += store_async.mark_batch(chunk).expect("mark_batch async");
+    }
+    store_async.flush().expect("store_async.flush");
+    let async_secs = t_async.elapsed().as_secs_f64().max(1e-9);
+    assert_eq!(async_marks, total_marks);
+    let mark_batch_async_ops_per_sec = async_marks as f64 / async_secs;
+    drop(store_async);
+
     let e_signup0 = EventExpr::event("signup", 0);
     let e_active1 = EventExpr::event("active", 1);
     let e_paid1 = EventExpr::event("paid", 1);
@@ -203,16 +227,14 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
             .sum::<u64>()
     });
 
-    // Compare against a single-cell SQL cohort query on the exact same underlying RizzDB table.
+    // Verify SQL interoperability on the compact chunk table.
     let t_sql = Instant::now();
     let sql_res = execute_sql(
         &engine,
-        "SELECT COUNT(*) FROM events
-         WHERE event = 'active' AND bucket = 1
-           AND user_id IN (SELECT user_id FROM events WHERE event = 'signup' AND bucket = 0)",
+        "SELECT SUM(card) FROM events WHERE event = 'signup' AND bucket = 0",
     )
-    .expect("SQL cohort cell");
-    let sql_single_cell_us = t_sql.elapsed().as_nanos() as f64 / 1_000.0;
+    .expect("SQL SUM(card)");
+    let sql_sum_card_us = t_sql.elapsed().as_nanos() as f64 / 1_000.0;
     let sql_cnt = match sql_res {
         SqlResult::Query(rs) => match rs.to_rows().first().and_then(|r| r.first()) {
             Some(rizzdb_core::Value::Int64(n)) => *n as u64,
@@ -220,10 +242,10 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
         },
         other => panic!("expected Query, got {other:?}"),
     };
+    let expected_signup0 = store.count(&e_signup0);
     assert_eq!(
-        sql_cnt,
-        store.count(&e_and),
-        "EventStore AND count must match SQL IN-subquery count"
+        sql_cnt, expected_signup0,
+        "EventStore count must match SQL SUM(card)"
     );
 
     drop(store);
@@ -232,9 +254,23 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
         .close()
         .expect("engine close");
 
+    // Measure EventStore::open rebuild latency from persisted roaring chunks.
+    let vfs2: Arc<dyn rizzdb_log::Vfs> = Arc::new(StdVfs::new(&opts.dir).expect("StdVfs::new"));
+    let engine2 = Arc::new(Engine::open(vfs2, cfg).expect("Engine::open"));
+    let t_reopen = Instant::now();
+    let reopened = EventStore::open(Arc::clone(&engine2), "events").expect("EventStore::open 2");
+    let reopen_ms = t_reopen.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(reopened.count(&e_signup0), expected_signup0);
+    drop(reopened);
+    Arc::try_unwrap(engine2)
+        .expect("sole engine owner")
+        .close()
+        .expect("engine2 close");
+
     EventsCohortReport {
         total_marks,
         mark_batch_ops_per_sec,
+        mark_batch_async_ops_per_sec,
         count_p50_us,
         and_p50_us,
         or_p50_us,
@@ -242,7 +278,8 @@ pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
         andnot_p50_us,
         cohort_p50_us,
         cohort_p99_us,
-        sql_single_cell_us,
+        sql_sum_card_us,
+        reopen_ms,
         checksum: c0 ^ c1 ^ c2 ^ c3 ^ c4 ^ c5,
     }
 }

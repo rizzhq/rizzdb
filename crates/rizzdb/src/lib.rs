@@ -31,8 +31,8 @@ use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, Row
 
 pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_query::{ResultSet, SqlResult};
-pub use rizzdb_txn::BackupReport;
 pub use rizzdb_txn::cohort as events;
+pub use rizzdb_txn::{BackupReport, Durability};
 
 /// Default physical storage layout for newly created tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
