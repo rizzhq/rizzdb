@@ -36,10 +36,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --lib --bins -- -D warnings   # no dev-dependency, so no `testing` feature
 cargo xtask check-disallowed
-cargo nextest run --workspace --profile ci   # leaves out tests of 10 s or more (.config/nextest.toml)
+cargo nextest run --workspace --profile ci   # fast tier: skips bench/stress/slow_ tests, fails tests > 15 s (.config/nextest.toml)
 ```
 
-Full checks, once at phase close (in CI: the hand-started matrix,
+Full checks, once at phase close (in CI: nightly schedule + hand-started matrix,
 `gh workflow run ci.yml`):
 
 ```bash

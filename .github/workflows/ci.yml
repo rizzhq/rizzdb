@@ -1,10 +1,10 @@
 name: CI
 
-# Two tiers (P2 decision log row 67), sized to the free Actions minutes:
+# Two tiers (P2 decision log row 67):
 # - `fast` runs on every push to `main` that changes code. A newer push cancels an older run.
-# - the full matrix (`full`, `lsm-tiny`, `differentials`, `storage-column`) runs only when the
-#   workflow is started by hand (Actions → CI → Run workflow, or `gh workflow run ci.yml`), at
-#   least at every phase close.
+# - the full matrix (`full`, `lsm-tiny`, `differentials`, `storage-column`) runs nightly on a
+#   schedule and whenever started by hand (Actions → CI → Run workflow, or `gh workflow run ci.yml`),
+#   at least at every phase close.
 on:
   push:
     branches: [main]
@@ -19,6 +19,8 @@ on:
       - "rust-toolchain.toml"
       - ".config/nextest.toml"
       - ".github/workflows/ci.yml"
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -27,12 +29,15 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Use mold to speed up linking across the workspace's integration test binaries.
+  # Individual steps that set `RUSTFLAGS` (such as `loom`) override this cleanly.
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
 
 jobs:
   fast:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
@@ -40,17 +45,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest, mold
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Phase 29a: builds no dev-dependency, so no `testing` feature.
       - run: cargo clippy --workspace --lib --bins -- -D warnings
       - run: cargo xtask check-disallowed
-      # The `ci` profile leaves out the slowest tests (`.config/nextest.toml`).
+      # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
+      # per-test slow-timeout guardrail (`.config/nextest.toml`).
       - run: cargo nextest run --workspace --profile ci
 
   full:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -60,7 +66,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest, mold
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --lib --bins -- -D warnings
@@ -96,7 +102,7 @@ jobs:
   # `LsmConfig::default()` tiny: memtable 4 KiB, run target 16 KiB, L0 trigger 2), threaded
   # stress tests included.
   lsm-tiny:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -106,7 +112,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest, mold
       - run: cargo nextest run --workspace
         env:
           RIZZDB_LSM_TINY: "1"
@@ -115,7 +121,7 @@ jobs:
   # the commit's debug-only cross-checks are compiled out and only the oracles compare
   # (`.config/nextest.toml`, profile `differentials`).
   differentials:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -125,13 +131,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest, mold
       - run: cargo nextest run --workspace --release --profile differentials
 
   # Phase 15 exit criterion 9: the workspace suite with new tables of `EngineConfig::default()`
   # column-primary (`RIZZDB_STORAGE=column`, read by builds with the `testing` feature).
   storage-column:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -139,9 +145,8 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest, mold
       - run: cargo nextest run --workspace
         env:
           RIZZDB_STORAGE: "column"

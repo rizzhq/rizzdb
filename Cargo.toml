@@ -43,6 +43,16 @@ dbg_macro = "deny"
 todo = "deny"
 unwrap_used = "deny"
 
+# Optimize third-party dependencies in dev/test builds (cached once per Cargo.lock) so tests run
+# much faster without slowing down incremental compilation of workspace crates.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Keep full file:line backtraces on test panics while cutting DWARF size and link time across
+# the workspace's integration test binaries.
+[profile.test]
+debug = "line-tables-only"
+
 # Phase 7 correctness run: optimized, with debug assertions.
 [profile.release-checked]
 inherits = "release"
