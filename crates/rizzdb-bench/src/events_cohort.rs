@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use rizzdb_events::{CohortQuery, EventExpr, EventStore};
 use rizzdb_log::StdVfs;
 use rizzdb_query::{SqlResult, execute_sql};
-use rizzdb_txn::cohort::{CohortQuery, EventExpr, EventStore};
 use rizzdb_txn::{Durability, Engine, EngineConfig, Maintenance, RowStorage};
 
 /// Configuration for `rizzdb-experiment events-cohort`.

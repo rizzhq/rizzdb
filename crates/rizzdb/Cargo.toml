@@ -15,6 +15,7 @@ rizzdb-core = { workspace = true }
 rizzdb-log = { workspace = true }
 rizzdb-query = { workspace = true }
 rizzdb-txn = { workspace = true }
+rizzdb-events = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

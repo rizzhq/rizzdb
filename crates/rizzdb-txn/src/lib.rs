@@ -21,7 +21,6 @@ mod checkpoint_capture;
 mod chunked;
 pub mod clock;
 mod close;
-pub mod cohort;
 #[cfg(feature = "testing")]
 mod columnar;
 mod config;

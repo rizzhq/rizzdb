@@ -30,8 +30,8 @@ use rizzdb_log::{SimVfs, StdVfs, Vfs};
 use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, RowStorage, Session};
 
 pub use rizzdb_core::{DataType, Error, Result, Value};
+pub use rizzdb_events as events;
 pub use rizzdb_query::{ResultSet, SqlResult};
-pub use rizzdb_txn::cohort as events;
 pub use rizzdb_txn::{BackupReport, Durability};
 
 /// Default physical storage layout for newly created tables.
