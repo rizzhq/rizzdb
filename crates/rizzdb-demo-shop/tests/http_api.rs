@@ -159,7 +159,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         &mut reader,
         &mut writer,
         "GET",
-        "/api/products?category=1&s2=32+GB,64+GB&min_n1=14&max_n1=16&b1=true&sort=price_asc&limit=5",
+        "/api/products?category=1&s2=32+GB,64+GB&min_n1=14&max_n1=16&b1=true&sort=price&limit=5",
         None,
     );
     assert_eq!(st, 200);
@@ -171,6 +171,49 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
                 <= items3[1]["price_cents"].as_i64().unwrap()
         );
     }
+
+    //    (d) Standard field / -field sort modes (-price, -rating, id).
+    let (st, v_pdesc) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?category=1&sort=-price&limit=5",
+        None,
+    );
+    assert_eq!(st, 200);
+    let pdesc_items = v_pdesc["items"].as_array().unwrap();
+    assert!(pdesc_items.len() >= 2);
+    assert!(
+        pdesc_items[0]["price_cents"].as_i64().unwrap()
+            >= pdesc_items[1]["price_cents"].as_i64().unwrap()
+    );
+
+    let (st, v_rdesc) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?category=1&sort=-rating&limit=5",
+        None,
+    );
+    assert_eq!(st, 200);
+    let rdesc_items = v_rdesc["items"].as_array().unwrap();
+    assert!(rdesc_items.len() >= 2);
+    assert!(
+        rdesc_items[0]["rating_tenths"].as_i64().unwrap()
+            >= rdesc_items[1]["rating_tenths"].as_i64().unwrap()
+    );
+
+    let (st, v_id) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?category=1&sort=id&limit=5",
+        None,
+    );
+    assert_eq!(st, 200);
+    let id_items = v_id["items"].as_array().unwrap();
+    assert!(id_items.len() >= 2);
+    assert!(id_items[0]["id"].as_i64().unwrap() < id_items[1]["id"].as_i64().unwrap());
     // Disjunctive check on s2: "16 GB" must still have a non-zero count even though 32 GB & 64 GB are selected!
     let s2_counts = v3["facets"]["text"]["s2"].as_array().unwrap();
     let cnt_16gb = s2_counts.iter().find(|x| x["value"] == "16 GB").unwrap()["count"]

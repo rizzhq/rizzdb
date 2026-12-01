@@ -64,7 +64,7 @@ pub struct ProductFilter {
     pub attr_b: [Option<bool>; 3],
     /// Optional case-insensitive multi-token search over `search_text`.
     pub q: Option<String>,
-    /// Sort mode: `"featured"`, `"price_asc"`, `"price_desc"`, `"rating_desc"`, `"id_asc"`.
+    /// Sort mode: `"featured"`, `"price"`, `"-price"`, `"rating"`, `"-rating"`, `"id"`, `"-id"`.
     pub sort: String,
     /// 1-based page number.
     pub page: usize,
@@ -337,10 +337,12 @@ impl ShopApp {
         // 2. Paginated products via SQL.
         let where_clause = build_product_where(f, &tokens);
         let order_by = match f.sort.as_str() {
-            "price_asc" => "price_cents ASC, id ASC",
-            "price_desc" => "price_cents DESC, id ASC",
-            "rating_desc" => "rating_tenths DESC, id ASC",
-            "id_asc" => "id ASC",
+            "price" => "price_cents ASC, id ASC",
+            "-price" => "price_cents DESC, id ASC",
+            "rating" => "rating_tenths ASC, id ASC",
+            "-rating" => "rating_tenths DESC, id ASC",
+            "id" => "id ASC",
+            "-id" => "id DESC",
             _ => "in_stock DESC, rating_tenths DESC, id ASC",
         };
 
