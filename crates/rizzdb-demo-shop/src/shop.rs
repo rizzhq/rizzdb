@@ -1,20 +1,23 @@
-//! Business logic, SQL queries, transactional checkout, and cohort analytics for the demo e-shop.
+//! Business logic, native roaring-bitmap disjunctive faceting, typeahead search,
+//! transactional checkout, and cohort analytics for the demo e-shop.
 #![allow(clippy::disallowed_methods)] // wall-clock latency measurements for the UI SQL inspector
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Instant;
 
 use rizzdb::events::{CohortQuery, EventExpr, EventStore};
-use rizzdb::{Database, Result, Value};
+use rizzdb::{Database, FacetPath, FacetQuery, Result, Value, col, lit};
 use serde_json::json;
 
-use crate::seed::CATEGORIES;
+use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES, category_by_id, color_hex};
+use crate::seed::{BRANDS, CATEGORIES};
 
-/// A single timed database operation recorded for the UI's SQL/Latency Inspector.
+/// A single timed database operation recorded for the UI's SQL/Engine Latency Inspector.
 #[derive(Clone, Debug)]
 pub struct QueryTrace {
-    /// SQL statement or EventStore operation description.
+    /// SQL statement, native `FacetQuery`, or `EventStore` operation description.
     pub sql: String,
     /// Execution duration in milliseconds.
     pub ms: f64,
@@ -32,28 +35,48 @@ impl QueryTrace {
     }
 }
 
-/// Filter & pagination parameters for `GET /api/products`.
+/// Multi-value disjunctive filter & pagination parameters for `GET /api/products`.
 #[derive(Clone, Debug, Default)]
 pub struct ProductFilter {
     /// Optional category ID (`1..=8`).
     pub category_id: Option<i64>,
-    /// Optional brand exact match.
-    pub brand: Option<String>,
+    /// Multi-select brand names (OR within brand).
+    pub brands: Vec<String>,
+    /// Multi-select finish/color names (OR within color).
+    pub colors: Vec<String>,
+    /// Multi-select warranty durations in months (OR within warranty).
+    pub warranties: Vec<i64>,
     /// Optional in-stock filter.
     pub in_stock: Option<bool>,
+    /// Optional minimum rating in tenths (e.g. `45` = `4.5★ & up`).
+    pub min_rating_tenths: Option<i64>,
     /// Optional minimum price in cents.
     pub min_price_cents: Option<i64>,
     /// Optional maximum price in cents.
     pub max_price_cents: Option<i64>,
-    /// Optional case-sensitive substring search (`LIKE`).
+    /// Multi-select category text attributes `attr_s1..attr_s6` (OR within each facet).
+    pub attr_s: [Vec<String>; 6],
+    /// Optional numeric range lower bounds for `attr_n1..attr_n2`.
+    pub attr_n_min: [Option<i64>; 2],
+    /// Optional numeric range upper bounds for `attr_n1..attr_n2`.
+    pub attr_n_max: [Option<i64>; 2],
+    /// Optional boolean feature toggles for `attr_b1..attr_b3`.
+    pub attr_b: [Option<bool>; 3],
+    /// Optional case-insensitive multi-token search over `search_text`.
     pub q: Option<String>,
-    /// Sort mode: `"price_asc"`, `"price_desc"`, `"rating_desc"`, `"id_asc"`.
+    /// Sort mode: `"featured"`, `"price_asc"`, `"price_desc"`, `"rating_desc"`, `"id_asc"`.
     pub sort: String,
     /// 1-based page number.
     pub page: usize,
     /// Page size (`1..=100`).
     pub limit: usize,
 }
+
+const ATTR_S_COLS: [&str; 6] = [
+    "attr_s1", "attr_s2", "attr_s3", "attr_s4", "attr_s5", "attr_s6",
+];
+const ATTR_N_COLS: [&str; 2] = ["attr_n1", "attr_n2"];
+const ATTR_B_COLS: [&str; 3] = ["attr_b1", "attr_b2", "attr_b3"];
 
 /// Shared application state for the demo e-shop.
 pub struct ShopApp {
@@ -113,121 +136,481 @@ impl ShopApp {
         }))
     }
 
-    /// Faceted catalog search, sorting, and pagination.
+    /// Returns all category schemas (17 facets each), color swatches, brands, and live counts.
+    pub fn categories(&self) -> Result<serde_json::Value> {
+        let mut traces = Vec::new();
+        let fq = FacetQuery::table("products").count("category_id");
+        let t0 = Instant::now();
+        let (fc, path) = self.db.facets(&fq)?;
+        traces.push(QueryTrace {
+            sql: format!("FACETS products [{path:?}] count(category_id)"),
+            ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            rows: fc.columns.first().map_or(0, Vec::len),
+        });
+
+        let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+        if let Some(col_counts) = fc.columns.first() {
+            for (val, cnt) in col_counts {
+                if let Value::Int64(id) = val {
+                    counts.insert(*id, *cnt);
+                }
+            }
+        }
+
+        let categories: Vec<serde_json::Value> = CATEGORY_SCHEMAS
+            .iter()
+            .map(|c| {
+                let mut v = c.to_json();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert(
+                        "product_count".to_owned(),
+                        json!(counts.get(&c.id).copied().unwrap_or(0)),
+                    );
+                }
+                v
+            })
+            .collect();
+
+        let colors: Vec<serde_json::Value> = COLORS
+            .iter()
+            .map(|c| json!({"name": c.name, "hex": c.hex}))
+            .collect();
+
+        Ok(json!({
+            "total_products": fc.matched,
+            "categories": categories,
+            "brands": BRANDS,
+            "colors": colors,
+            "warranties": WARRANTIES,
+            "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Live grouped typeahead / autocomplete (`GET /api/suggest?q=...&category=...`).
+    pub fn suggest(&self, raw_q: &str, category_id: Option<i64>) -> Result<serde_json::Value> {
+        let mut traces = Vec::new();
+        let q_lower = raw_q.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = q_lower.split_whitespace().collect();
+        if tokens.is_empty() {
+            return Ok(json!({
+                "query": raw_q,
+                "categories": [],
+                "brands": [],
+                "specs": [],
+                "products": [],
+                "queries": [],
+            }));
+        }
+
+        // 1. Matching categories (by name, slug, tagline, or noun).
+        let mut cat_matches = Vec::new();
+        for c in CATEGORY_SCHEMAS {
+            let hay = format!("{} {} {} {}", c.name, c.slug, c.tagline, c.nouns.join(" "))
+                .to_ascii_lowercase();
+            if tokens.iter().all(|t| hay.contains(t)) {
+                cat_matches.push(json!({
+                    "id": c.id,
+                    "slug": c.slug,
+                    "name": c.name,
+                    "tagline": c.tagline,
+                    "icon": c.icon,
+                }));
+            }
+        }
+
+        // 2. Matching brands.
+        let mut brand_matches = Vec::new();
+        for &b in BRANDS {
+            let bl = b.to_ascii_lowercase();
+            if tokens.iter().all(|t| bl.contains(t)) {
+                brand_matches.push(json!({"brand": b}));
+            }
+        }
+
+        // 3. Matching category-specific attribute values (jump directly into category + facet!).
+        let mut spec_matches = Vec::new();
+        for c in CATEGORY_SCHEMAS {
+            if let Some(cid) = category_id
+                && c.id != cid
+            {
+                continue;
+            }
+            for tf in &c.text_facets {
+                for &val in tf.values {
+                    let hay = format!("{} {} {}", tf.label, val, c.name).to_ascii_lowercase();
+                    if tokens.iter().all(|t| hay.contains(t)) {
+                        spec_matches.push(json!({
+                            "category_id": c.id,
+                            "category_name": c.name,
+                            "facet_key": tf.key,
+                            "facet_label": tf.label,
+                            "value": val,
+                        }));
+                        if spec_matches.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+                if spec_matches.len() >= 6 {
+                    break;
+                }
+            }
+            if spec_matches.len() >= 6 {
+                break;
+            }
+        }
+
+        // 4. Top 6 matching products from RizzDB.
+        let mut conds = Vec::new();
+        if let Some(cid) = category_id {
+            conds.push(format!("category_id = {cid}"));
+        }
+        for tok in &tokens {
+            conds.push(format!("search_text LIKE '%{}%'", sql_escape(tok)));
+        }
+        let sql = format!(
+            "SELECT id, sku, name, category_id, brand, color, price_cents, in_stock, rating_tenths \
+             FROM products WHERE {} ORDER BY rating_tenths DESC, id ASC LIMIT 6",
+            conds.join(" AND ")
+        );
+        let t0 = Instant::now();
+        let rs = self.db.query(&sql)?;
+        traces.push(QueryTrace {
+            sql,
+            ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            rows: rs.len(),
+        });
+
+        let mut products = Vec::with_capacity(rs.len());
+        for row in rs.iter() {
+            let cid = row.get_i64("category_id")?.unwrap_or(0);
+            let cname = category_by_id(cid).map_or("Other", |c| c.name);
+            let color = row.get_str("color")?.unwrap_or("Obsidian Black");
+            products.push(json!({
+                "id": row.get_i64("id")?,
+                "sku": row.get_str("sku")?,
+                "name": row.get_str("name")?,
+                "category_id": cid,
+                "category_name": cname,
+                "brand": row.get_str("brand")?,
+                "color": color,
+                "color_hex": color_hex(color),
+                "price_cents": row.get_i64("price_cents")?,
+                "in_stock": row.get_bool("in_stock")?,
+                "rating_tenths": row.get_i64("rating_tenths")?,
+            }));
+        }
+
+        Ok(json!({
+            "query": raw_q,
+            "categories": cat_matches,
+            "brands": brand_matches,
+            "specs": spec_matches,
+            "products": products,
+            "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Faceted catalog search, true disjunctive facet counts, sorting, and pagination.
     pub fn list_products(&self, f: &ProductFilter) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
         let limit = f.limit.clamp(1, 100);
         let page = f.page.max(1);
         let offset = (page - 1) * limit;
 
-        let where_clause = build_product_where(f);
+        let tokens: Vec<String> =
+            f.q.as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .split_whitespace()
+                .map(ToOwned::to_owned)
+                .collect();
+
+        // 1. Compute true disjunctive facet counts + total matched products.
+        let (total, facet_path_label, facets_json) = if tokens.is_empty() {
+            self.compute_facets_native(f, &mut traces)?
+        } else {
+            self.compute_facets_with_search(f, &tokens, &mut traces)?
+        };
+
+        // 2. Paginated products via SQL.
+        let where_clause = build_product_where(f, &tokens);
         let order_by = match f.sort.as_str() {
             "price_asc" => "price_cents ASC, id ASC",
             "price_desc" => "price_cents DESC, id ASC",
             "rating_desc" => "rating_tenths DESC, id ASC",
-            _ => "id ASC",
+            "id_asc" => "id ASC",
+            _ => "in_stock DESC, rating_tenths DESC, id ASC",
         };
 
-        // 1. Total matching products.
-        let count_sql = format!("SELECT COUNT(*) AS c FROM products{where_clause}");
-        let total = self.timed_count(&count_sql, &mut traces)?;
-
-        // 2. Paginated products.
         let list_sql = format!(
-            "SELECT id, sku, name, category_id, brand, price_cents, stock, in_stock, rating_tenths \
+            "SELECT id, sku, name, category_id, brand, color, warranty_months, \
+                    price_cents, stock, in_stock, rating_tenths, \
+                    attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, \
+                    attr_n1, attr_n2, attr_b1, attr_b2, attr_b3 \
              FROM products{where_clause} ORDER BY {order_by} LIMIT {limit} OFFSET {offset}"
         );
         let t0 = Instant::now();
         let rs = self.db.query(&list_sql)?;
-        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         traces.push(QueryTrace {
             sql: list_sql,
-            ms,
+            ms: t0.elapsed().as_secs_f64() * 1_000.0,
             rows: rs.len(),
         });
 
         let mut items = Vec::with_capacity(rs.len());
         for row in rs.iter() {
-            let cat_id = row.get_i64("category_id")?.unwrap_or(0);
-            let cat_name = CATEGORIES
-                .iter()
-                .find(|(id, _, _)| *id == cat_id)
-                .map_or("Other", |(_, _, n)| *n);
-            items.push(json!({
-                "id": row.get_i64("id")?,
-                "sku": row.get_str("sku")?,
-                "name": row.get_str("name")?,
-                "category_id": cat_id,
-                "category_name": cat_name,
-                "brand": row.get_str("brand")?,
-                "price_cents": row.get_i64("price_cents")?,
-                "stock": row.get_i64("stock")?,
-                "in_stock": row.get_bool("in_stock")?,
-                "rating_tenths": row.get_i64("rating_tenths")?,
-            }));
-        }
-
-        // 3. Facet counts (category, brand, in_stock) over the active filter.
-        let cat_sql = format!(
-            "SELECT category_id, COUNT(*) AS c FROM products{where_clause} GROUP BY category_id ORDER BY category_id ASC"
-        );
-        let t0 = Instant::now();
-        let cat_rs = self.db.query(&cat_sql)?;
-        traces.push(QueryTrace {
-            sql: cat_sql,
-            ms: t0.elapsed().as_secs_f64() * 1_000.0,
-            rows: cat_rs.len(),
-        });
-        let mut cat_facets = Vec::with_capacity(cat_rs.len());
-        for row in cat_rs.iter() {
-            let cid = row.get_i64("category_id")?.unwrap_or(0);
-            let cname = CATEGORIES
-                .iter()
-                .find(|(id, _, _)| *id == cid)
-                .map_or("Other", |(_, _, n)| *n);
-            cat_facets.push(json!({
-                "id": cid,
-                "name": cname,
-                "count": row.get_i64("c")?.unwrap_or(0),
-            }));
-        }
-
-        let brand_sql = format!(
-            "SELECT brand, COUNT(*) AS c FROM products{where_clause} GROUP BY brand ORDER BY c DESC"
-        );
-        let t0 = Instant::now();
-        let brand_rs = self.db.query(&brand_sql)?;
-        traces.push(QueryTrace {
-            sql: brand_sql,
-            ms: t0.elapsed().as_secs_f64() * 1_000.0,
-            rows: brand_rs.len(),
-        });
-        let mut brand_facets = Vec::with_capacity(brand_rs.len());
-        for row in brand_rs.iter() {
-            brand_facets.push(json!({
-                "brand": row.get_str("brand")?.unwrap_or(""),
-                "count": row.get_i64("c")?.unwrap_or(0),
-            }));
+            items.push(product_row_to_json(row)?);
         }
 
         Ok(json!({
             "total": total,
             "page": page,
             "limit": limit,
+            "facet_path": facet_path_label,
             "items": items,
-            "facets": {
-                "categories": cat_facets,
-                "brands": brand_facets,
-            },
+            "facets": facets_json,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
         }))
     }
 
-    /// Fetches a single product by PK and records a `view` event in [`EventStore`].
+    /// Native RizzDB roaring-bitmap disjunctive faceting (`Database::facets`).
+    fn compute_facets_native(
+        &self,
+        f: &ProductFilter,
+        traces: &mut Vec<QueryTrace>,
+    ) -> Result<(usize, &'static str, serde_json::Value)> {
+        let mut fq = FacetQuery::table("products");
+
+        // Non-disjunctive range filters (applied to all facet counts).
+        if let Some(min_p) = f.min_price_cents {
+            fq = fq.filter(col("price_cents").ge(lit(Value::Int64(min_p))));
+        }
+        if let Some(max_p) = f.max_price_cents {
+            fq = fq.filter(col("price_cents").le(lit(Value::Int64(max_p))));
+        }
+        for (i, col_name) in ATTR_N_COLS.iter().enumerate() {
+            if let Some(v) = f.attr_n_min[i] {
+                fq = fq.filter(col(col_name).ge(lit(Value::Int64(v))));
+            }
+            if let Some(v) = f.attr_n_max[i] {
+                fq = fq.filter(col(col_name).le(lit(Value::Int64(v))));
+            }
+        }
+
+        // Disjunctive selections (OR within each column, AND across columns; each counted
+        // column automatically excludes its own selection!).
+        if let Some(cid) = f.category_id {
+            fq = fq.select("category_id", vec![Value::Int64(cid)]);
+        }
+        if !f.brands.is_empty() {
+            fq = fq.select("brand", f.brands.iter().map(|s| Value::text(s)).collect());
+        }
+        if !f.colors.is_empty() {
+            fq = fq.select("color", f.colors.iter().map(|s| Value::text(s)).collect());
+        }
+        if !f.warranties.is_empty() {
+            fq = fq.select(
+                "warranty_months",
+                f.warranties.iter().map(|&w| Value::Int64(w)).collect(),
+            );
+        }
+        if let Some(in_stock) = f.in_stock {
+            fq = fq.select("in_stock", vec![Value::Bool(in_stock)]);
+        }
+        if let Some(min_r) = f.min_rating_tenths {
+            let vals: Vec<Value> = (min_r.clamp(30, 50)..=50).map(Value::Int64).collect();
+            fq = fq.select("rating_tenths", vals);
+        }
+
+        let has_cat = f.category_id.is_some();
+        if has_cat {
+            for (i, col_name) in ATTR_S_COLS.iter().enumerate() {
+                if !f.attr_s[i].is_empty() {
+                    fq = fq.select(
+                        col_name,
+                        f.attr_s[i].iter().map(|s| Value::text(s)).collect(),
+                    );
+                }
+            }
+            for (i, col_name) in ATTR_B_COLS.iter().enumerate() {
+                if let Some(bv) = f.attr_b[i] {
+                    fq = fq.select(col_name, vec![Value::Bool(bv)]);
+                }
+            }
+        }
+
+        // Counted columns: 6 shared + (when category selected) 9 category-specific = 15 facets!
+        fq = fq
+            .count("category_id")
+            .count("brand")
+            .count("color")
+            .count("warranty_months")
+            .count("in_stock")
+            .count("rating_tenths");
+        if has_cat {
+            for col_name in ATTR_S_COLS {
+                fq = fq.count(col_name);
+            }
+            for col_name in ATTR_B_COLS {
+                fq = fq.count(col_name);
+            }
+        }
+
+        let num_counted = fq.counts.len();
+        let num_sel = fq.selections.len();
+        let t0 = Instant::now();
+        let (fc, path) = self.db.facets(&fq)?;
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let path_label = match path {
+            FacetPath::Bitmap => "Bitmap",
+            FacetPath::Fetch => "Fetch",
+            FacetPath::Scan => "Scan",
+        };
+        traces.push(QueryTrace {
+            sql: format!(
+                "FACETS products [{path_label}] disjunctive({num_counted} facets, {num_sel} active selections)"
+            ),
+            ms,
+            rows: fc.matched,
+        });
+
+        let facets_json = format_facet_counts(&fc.columns, f.category_id);
+        Ok((fc.matched, path_label, facets_json))
+    }
+
+    /// Single-pass disjunctive facet aggregation when free-text `q` is active.
+    fn compute_facets_with_search(
+        &self,
+        f: &ProductFilter,
+        tokens: &[String],
+        traces: &mut Vec<QueryTrace>,
+    ) -> Result<(usize, &'static str, serde_json::Value)> {
+        let mut base_conds = Vec::new();
+        for tok in tokens {
+            base_conds.push(format!("search_text LIKE '%{}%'", sql_escape(tok)));
+        }
+        if let Some(min_p) = f.min_price_cents {
+            base_conds.push(format!("price_cents >= {min_p}"));
+        }
+        if let Some(max_p) = f.max_price_cents {
+            base_conds.push(format!("price_cents <= {max_p}"));
+        }
+        for (i, col_name) in ATTR_N_COLS.iter().enumerate() {
+            if let Some(v) = f.attr_n_min[i] {
+                base_conds.push(format!("{col_name} >= {v}"));
+            }
+            if let Some(v) = f.attr_n_max[i] {
+                base_conds.push(format!("{col_name} <= {v}"));
+            }
+        }
+
+        let sql = format!(
+            "SELECT category_id, brand, color, warranty_months, in_stock, rating_tenths, \
+                    attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, \
+                    attr_b1, attr_b2, attr_b3 \
+             FROM products WHERE {}",
+            base_conds.join(" AND ")
+        );
+        let t0 = Instant::now();
+        let rs = self.db.query(&sql)?;
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        traces.push(QueryTrace {
+            sql: format!("DISJUNCTIVE FACETS [SearchScan] over {sql}"),
+            ms,
+            rows: rs.len(),
+        });
+
+        let has_cat = f.category_id.is_some();
+        let num_cols = if has_cat { 15 } else { 6 };
+        let mut maps: Vec<BTreeMap<Value, usize>> = vec![BTreeMap::new(); num_cols];
+        let mut matched_total = 0usize;
+
+        for row in rs.iter() {
+            let cid = row.get_i64("category_id")?.unwrap_or(0);
+            let brand = row.get_str("brand")?.unwrap_or("");
+            let color = row.get_str("color")?.unwrap_or("");
+            let warranty = row.get_i64("warranty_months")?.unwrap_or(0);
+            let in_stock = row.get_bool("in_stock")?.unwrap_or(false);
+            let rating = row.get_i64("rating_tenths")?.unwrap_or(0);
+
+            let s_vals = [
+                row.get_str("attr_s1")?.unwrap_or(""),
+                row.get_str("attr_s2")?.unwrap_or(""),
+                row.get_str("attr_s3")?.unwrap_or(""),
+                row.get_str("attr_s4")?.unwrap_or(""),
+                row.get_str("attr_s5")?.unwrap_or(""),
+                row.get_str("attr_s6")?.unwrap_or(""),
+            ];
+            let b_vals = [
+                row.get_bool("attr_b1")?.unwrap_or(false),
+                row.get_bool("attr_b2")?.unwrap_or(false),
+                row.get_bool("attr_b3")?.unwrap_or(false),
+            ];
+
+            let mut pass = [true; 15];
+            pass[0] = f.category_id.is_none_or(|c| cid == c);
+            pass[1] = f.brands.is_empty() || f.brands.iter().any(|b| b == brand);
+            pass[2] = f.colors.is_empty() || f.colors.iter().any(|c| c == color);
+            pass[3] = f.warranties.is_empty() || f.warranties.contains(&warranty);
+            pass[4] = f.in_stock.is_none_or(|s| in_stock == s);
+            pass[5] = f.min_rating_tenths.is_none_or(|r| rating >= r);
+            if has_cat {
+                for i in 0..6 {
+                    pass[6 + i] =
+                        f.attr_s[i].is_empty() || f.attr_s[i].iter().any(|v| v == s_vals[i]);
+                }
+                for i in 0..3 {
+                    pass[12 + i] = f.attr_b[i].is_none_or(|b| b_vals[i] == b);
+                }
+            }
+
+            let fail_count = pass[..num_cols].iter().filter(|&&p| !p).count();
+            if fail_count == 0 {
+                matched_total += 1;
+            }
+            if fail_count <= 1 {
+                let row_vals: [Value; 15] = [
+                    Value::Int64(cid),
+                    Value::text(brand),
+                    Value::text(color),
+                    Value::Int64(warranty),
+                    Value::Bool(in_stock),
+                    Value::Int64(rating),
+                    Value::text(s_vals[0]),
+                    Value::text(s_vals[1]),
+                    Value::text(s_vals[2]),
+                    Value::text(s_vals[3]),
+                    Value::text(s_vals[4]),
+                    Value::text(s_vals[5]),
+                    Value::Bool(b_vals[0]),
+                    Value::Bool(b_vals[1]),
+                    Value::Bool(b_vals[2]),
+                ];
+                for idx in 0..num_cols {
+                    // Disjunctive rule: include row in facet `idx` iff all OTHER facets pass.
+                    if fail_count == 0 || !pass[idx] {
+                        *maps[idx].entry(row_vals[idx].clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let columns: Vec<Vec<(Value, usize)>> =
+            maps.into_iter().map(|m| m.into_iter().collect()).collect();
+        let facets_json = format_facet_counts(&columns, f.category_id);
+        Ok((matched_total, "SearchScan", facets_json))
+    }
+
+    /// Fetches a single product by PK with full decoded specs and records a `view` event.
     pub fn get_product(&self, product_id: i64, user_id: u64) -> Result<Option<serde_json::Value>> {
         let mut traces = Vec::new();
         let sql = format!(
-            "SELECT id, sku, name, category_id, brand, price_cents, stock, in_stock, rating_tenths \
+            "SELECT id, sku, name, category_id, brand, color, warranty_months, \
+                    price_cents, stock, in_stock, rating_tenths, \
+                    attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, \
+                    attr_n1, attr_n2, attr_b1, attr_b2, attr_b3 \
              FROM products WHERE id = {product_id}"
         );
         let t0 = Instant::now();
@@ -240,12 +623,7 @@ impl ShopApp {
         if rs.is_empty() {
             return Ok(None);
         }
-        let row = rs.row(0);
-        let cat_id = row.get_i64("category_id")?.unwrap_or(0);
-        let cat_name = CATEGORIES
-            .iter()
-            .find(|(id, _, _)| *id == cat_id)
-            .map_or("Other", |(_, _, n)| *n);
+        let product = product_row_to_json(rs.row(0))?;
 
         let te = Instant::now();
         let _ = self.events.mark("view", self.current_week, user_id)?;
@@ -259,18 +637,7 @@ impl ShopApp {
         });
 
         Ok(Some(json!({
-            "product": {
-                "id": row.get_i64("id")?,
-                "sku": row.get_str("sku")?,
-                "name": row.get_str("name")?,
-                "category_id": cat_id,
-                "category_name": cat_name,
-                "brand": row.get_str("brand")?,
-                "price_cents": row.get_i64("price_cents")?,
-                "stock": row.get_i64("stock")?,
-                "in_stock": row.get_bool("in_stock")?,
-                "rating_tenths": row.get_i64("rating_tenths")?,
-            },
+            "product": product,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
         })))
     }
@@ -296,9 +663,6 @@ impl ShopApp {
 
     /// Transactional multi-table checkout: verifies stock, decrements `products.stock`, inserts
     /// `orders` + `order_items`, commits atomically, and records `purchase` in [`EventStore`].
-    ///
-    /// Returns `Ok(Err(message))` on business validation failure (e.g. insufficient stock or
-    /// unknown product) after rolling back the transaction.
     pub fn checkout(
         &self,
         user_id: i64,
@@ -679,22 +1043,279 @@ impl ShopApp {
     }
 }
 
+fn format_facet_counts(
+    columns: &[Vec<(Value, usize)>],
+    category_id: Option<i64>,
+) -> serde_json::Value {
+    // 0: category_id
+    let mut cat_map: BTreeMap<i64, usize> = BTreeMap::new();
+    if let Some(col0) = columns.first() {
+        for (v, c) in col0 {
+            if let Value::Int64(id) = v {
+                cat_map.insert(*id, *c);
+            }
+        }
+    }
+    let cat_facets: Vec<serde_json::Value> = CATEGORIES
+        .iter()
+        .map(|&(id, _, name)| {
+            json!({
+                "id": id,
+                "name": name,
+                "count": cat_map.get(&id).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    // 1: brand
+    let brand_facets = text_counts_json(columns.get(1), BRANDS);
+
+    // 2: color
+    let mut color_map: BTreeMap<&str, usize> = BTreeMap::new();
+    if let Some(col2) = columns.get(2) {
+        for (v, c) in col2 {
+            if let Value::Text(s) = v {
+                color_map.insert(s.as_ref(), *c);
+            }
+        }
+    }
+    let color_facets: Vec<serde_json::Value> = COLORS
+        .iter()
+        .map(|cd| {
+            json!({
+                "value": cd.name,
+                "hex": cd.hex,
+                "count": color_map.get(cd.name).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    // 3: warranty_months
+    let mut w_map: BTreeMap<i64, usize> = BTreeMap::new();
+    if let Some(col3) = columns.get(3) {
+        for (v, c) in col3 {
+            if let Value::Int64(w) = v {
+                w_map.insert(*w, *c);
+            }
+        }
+    }
+    let warranty_facets: Vec<serde_json::Value> = WARRANTIES
+        .iter()
+        .map(|&w| {
+            json!({
+                "value": w,
+                "label": format!("{} yr{}", w / 12, if w > 12 { "s" } else { "" }),
+                "count": w_map.get(&w).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    // 4: in_stock
+    let mut in_stock_true = 0usize;
+    let mut in_stock_false = 0usize;
+    if let Some(col4) = columns.get(4) {
+        for (v, c) in col4 {
+            match v {
+                Value::Bool(true) => in_stock_true = *c,
+                Value::Bool(false) => in_stock_false = *c,
+                _ => {}
+            }
+        }
+    }
+
+    // 5: rating_tenths -> cumulative thresholds (>= 45, >= 40, >= 35, >= 30)
+    let mut rating_buckets = [0usize; 4]; // 45, 40, 35, 30
+    if let Some(col5) = columns.get(5) {
+        for (v, c) in col5 {
+            if let Value::Int64(r) = v {
+                if *r >= 45 {
+                    rating_buckets[0] += *c;
+                }
+                if *r >= 40 {
+                    rating_buckets[1] += *c;
+                }
+                if *r >= 35 {
+                    rating_buckets[2] += *c;
+                }
+                if *r >= 30 {
+                    rating_buckets[3] += *c;
+                }
+            }
+        }
+    }
+    let rating_facets = json!([
+        {"min": 45, "label": "4.5", "count": rating_buckets[0]},
+        {"min": 40, "label": "4.0", "count": rating_buckets[1]},
+        {"min": 35, "label": "3.5", "count": rating_buckets[2]},
+        {"min": 30, "label": "3.0", "count": rating_buckets[3]},
+    ]);
+
+    // 6..15: category-specific facets (when category_id is selected).
+    let mut cat_text = serde_json::Map::new();
+    let mut cat_bool = serde_json::Map::new();
+    if let Some(schema) = category_id.and_then(category_by_id) {
+        for (i, tf) in schema.text_facets.iter().enumerate() {
+            let vals = text_counts_json(columns.get(6 + i), tf.values);
+            cat_text.insert(tf.key.to_owned(), json!(vals));
+        }
+        for (i, bf) in schema.bool_facets.iter().enumerate() {
+            let mut t_cnt = 0usize;
+            let mut f_cnt = 0usize;
+            if let Some(col_b) = columns.get(12 + i) {
+                for (v, c) in col_b {
+                    match v {
+                        Value::Bool(true) => t_cnt = *c,
+                        Value::Bool(false) => f_cnt = *c,
+                        _ => {}
+                    }
+                }
+            }
+            cat_bool.insert(bf.key.to_owned(), json!({"true": t_cnt, "false": f_cnt}));
+        }
+    }
+
+    json!({
+        "categories": cat_facets,
+        "brands": brand_facets,
+        "colors": color_facets,
+        "warranties": warranty_facets,
+        "in_stock": {"true": in_stock_true, "false": in_stock_false},
+        "ratings": rating_facets,
+        "text": cat_text,
+        "bools": cat_bool,
+    })
+}
+
+fn text_counts_json(col: Option<&Vec<(Value, usize)>>, domain: &[&str]) -> Vec<serde_json::Value> {
+    let mut map: BTreeMap<&str, usize> = BTreeMap::new();
+    if let Some(entries) = col {
+        for (v, c) in entries {
+            if let Value::Text(s) = v {
+                map.insert(s.as_ref(), *c);
+            }
+        }
+    }
+    domain
+        .iter()
+        .map(|&val| {
+            json!({
+                "value": val,
+                "count": map.get(val).copied().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+fn product_row_to_json(row: rizzdb::NamedRow<'_>) -> Result<serde_json::Value> {
+    let cat_id = row.get_i64("category_id")?.unwrap_or(0);
+    let schema = category_by_id(cat_id);
+    let cat_name = schema.map_or("Other", |c| c.name);
+    let cat_icon = schema.map_or("laptop", |c| c.icon);
+    let color = row.get_str("color")?.unwrap_or("Obsidian Black");
+    let warranty = row.get_i64("warranty_months")?.unwrap_or(24);
+
+    let s_vals = [
+        row.get_str("attr_s1")?.unwrap_or(""),
+        row.get_str("attr_s2")?.unwrap_or(""),
+        row.get_str("attr_s3")?.unwrap_or(""),
+        row.get_str("attr_s4")?.unwrap_or(""),
+        row.get_str("attr_s5")?.unwrap_or(""),
+        row.get_str("attr_s6")?.unwrap_or(""),
+    ];
+    let n_vals = [
+        row.get_i64("attr_n1")?.unwrap_or(0),
+        row.get_i64("attr_n2")?.unwrap_or(0),
+    ];
+    let b_vals = [
+        row.get_bool("attr_b1")?.unwrap_or(false),
+        row.get_bool("attr_b2")?.unwrap_or(false),
+        row.get_bool("attr_b3")?.unwrap_or(false),
+    ];
+
+    let mut specs = Vec::new();
+    let mut highlights = Vec::new();
+    if let Some(sc) = schema {
+        for (i, tf) in sc.text_facets.iter().enumerate() {
+            specs.push(json!({"label": tf.label, "value": s_vals[i]}));
+            if i < 3 {
+                highlights.push(s_vals[i].to_owned());
+            }
+        }
+        for (i, nf) in sc.num_facets.iter().enumerate() {
+            let formatted = if nf.unit == "\"" {
+                format!("{}{}", n_vals[i], nf.unit)
+            } else {
+                format!("{} {}", n_vals[i], nf.unit)
+            };
+            specs.push(json!({"label": nf.label, "value": formatted}));
+            if i == 0 {
+                highlights.push(formatted);
+            }
+        }
+        for (i, bf) in sc.bool_facets.iter().enumerate() {
+            specs.push(json!({
+                "label": bf.label,
+                "value": if b_vals[i] { "Yes" } else { "No" },
+            }));
+        }
+    }
+
+    Ok(json!({
+        "id": row.get_i64("id")?,
+        "sku": row.get_str("sku")?,
+        "name": row.get_str("name")?,
+        "category_id": cat_id,
+        "category_name": cat_name,
+        "category_icon": cat_icon,
+        "brand": row.get_str("brand")?,
+        "color": color,
+        "color_hex": color_hex(color),
+        "warranty_months": warranty,
+        "price_cents": row.get_i64("price_cents")?,
+        "stock": row.get_i64("stock")?,
+        "in_stock": row.get_bool("in_stock")?,
+        "rating_tenths": row.get_i64("rating_tenths")?,
+        "highlights": highlights,
+        "specs": specs,
+    }))
+}
+
 fn sql_escape(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-fn build_product_where(f: &ProductFilter) -> String {
+fn sql_in_text(col_name: &str, vals: &[String]) -> String {
+    if vals.len() == 1 {
+        format!("{col_name} = '{}'", sql_escape(&vals[0]))
+    } else {
+        let list: Vec<String> = vals
+            .iter()
+            .map(|v| format!("'{}'", sql_escape(v)))
+            .collect();
+        format!("{col_name} IN ({})", list.join(", "))
+    }
+}
+
+fn build_product_where(f: &ProductFilter, tokens: &[String]) -> String {
     let mut conds: Vec<String> = Vec::new();
     if let Some(cid) = f.category_id {
         conds.push(format!("category_id = {cid}"));
     }
-    if let Some(ref b) = f.brand
-        && !b.is_empty()
-    {
-        conds.push(format!("brand = '{}'", sql_escape(b)));
+    if !f.brands.is_empty() {
+        conds.push(sql_in_text("brand", &f.brands));
+    }
+    if !f.colors.is_empty() {
+        conds.push(sql_in_text("color", &f.colors));
+    }
+    if !f.warranties.is_empty() {
+        let list: Vec<String> = f.warranties.iter().map(ToString::to_string).collect();
+        conds.push(format!("warranty_months IN ({})", list.join(", ")));
     }
     if let Some(in_stock) = f.in_stock {
         conds.push(format!("in_stock = {in_stock}"));
+    }
+    if let Some(min_r) = f.min_rating_tenths {
+        conds.push(format!("rating_tenths >= {min_r}"));
     }
     if let Some(min_p) = f.min_price_cents {
         conds.push(format!("price_cents >= {min_p}"));
@@ -702,10 +1323,28 @@ fn build_product_where(f: &ProductFilter) -> String {
     if let Some(max_p) = f.max_price_cents {
         conds.push(format!("price_cents <= {max_p}"));
     }
-    if let Some(ref q) = f.q
-        && !q.is_empty()
-    {
-        conds.push(format!("name LIKE '%{}%'", sql_escape(q)));
+    if f.category_id.is_some() {
+        for (i, col_name) in ATTR_S_COLS.iter().enumerate() {
+            if !f.attr_s[i].is_empty() {
+                conds.push(sql_in_text(col_name, &f.attr_s[i]));
+            }
+        }
+        for (i, col_name) in ATTR_N_COLS.iter().enumerate() {
+            if let Some(v) = f.attr_n_min[i] {
+                conds.push(format!("{col_name} >= {v}"));
+            }
+            if let Some(v) = f.attr_n_max[i] {
+                conds.push(format!("{col_name} <= {v}"));
+            }
+        }
+        for (i, col_name) in ATTR_B_COLS.iter().enumerate() {
+            if let Some(bv) = f.attr_b[i] {
+                conds.push(format!("{col_name} = {bv}"));
+            }
+        }
+    }
+    for tok in tokens {
+        conds.push(format!("search_text LIKE '%{}%'", sql_escape(tok)));
     }
     if conds.is_empty() {
         String::new()

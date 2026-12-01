@@ -31,8 +31,8 @@ use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, Row
 
 pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_events as events;
-pub use rizzdb_query::{ResultSet, SqlResult};
-pub use rizzdb_txn::{BackupReport, Durability};
+pub use rizzdb_query::{Expr, FacetBy, FacetPath, FacetQuery, ResultSet, SqlResult, col, lit};
+pub use rizzdb_txn::{BackupReport, Durability, FacetCounts};
 
 /// Default physical storage layout for newly created tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,6 +180,14 @@ impl Database {
         let ro = self.engine.begin_read_only();
         let rs = rizzdb_query::execute_sql_query(&ro, sql)?;
         Ok(QueryRows::from_result_set(rs))
+    }
+
+    /// Executes a disjunctive [`FacetQuery`] (OR within each selected column, AND across
+    /// columns, excluding each counted column's own selection) using RizzDB's automatic
+    /// `Bitmap` / `Fetch` / `Scan` planner.
+    pub fn facets(&self, query: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
+        let ro = self.engine.begin_read_only();
+        rizzdb_query::facets(&ro, query)
     }
 
     /// Prepares a SQL statement with optional positional parameters (`$1`, `$2`, ...) for

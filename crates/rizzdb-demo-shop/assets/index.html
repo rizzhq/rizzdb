@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RizzDB Store — Embedded SQL, Disjunctive Bitmap Facets &amp; Event Analytics</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Sticky Header -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <button class="brand" id="btn-home" title="Reset to All Products">
+        <span class="brand-mark">R</span>
+        <span class="brand-text">
+          <strong>RizzDB</strong> Store
+          <span class="brand-sub" id="hdr-stats">Loading…</span>
+        </span>
+      </button>
+
+      <!-- Live Search + Grouped Typeahead -->
+      <div class="search-wrap" id="search-wrap">
+        <div class="search-box">
+          <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/>
+          </svg>
+          <input
+            id="search-input"
+            type="text"
+            autocomplete="off"
+            placeholder="Search products, brands, specs (e.g. OLED, M4 Pro, Wi-Fi 7, 64 GB)…"
+            aria-label="Search catalog"
+          />
+          <button id="search-clear" class="search-clear hidden" title="Clear search" aria-label="Clear search">&times;</button>
+          <kbd class="search-kbd">/</kbd>
+        </div>
+        <div id="suggest-dropdown" class="suggest-dropdown hidden" role="listbox"></div>
+      </div>
+
+      <!-- Primary Mode Tabs & Cart -->
+      <nav class="top-nav">
+        <button class="nav-tab active" data-view="store">Store</button>
+        <button class="nav-tab" data-view="analytics">Analytics</button>
+        <button class="nav-tab" data-view="sql">SQL</button>
+        <button class="nav-tab" data-view="orders">Orders</button>
+        <div class="user-pill" title="Simulated Customer ID for checkout &amp; EventStore">
+          <span>User</span>
+          <input id="user-id-input" type="number" min="1" max="100000" value="42" />
+        </div>
+        <button class="cart-btn" id="btn-cart" title="Shopping Cart">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/>
+            <path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>
+          </svg>
+          <span>Cart</span>
+          <span class="cart-badge" id="cart-count">0</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Category Navigation Strip -->
+    <div class="cat-strip-wrap" id="cat-strip-wrap">
+      <div class="cat-strip" id="cat-strip"></div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="main-shell">
+    <!-- STORE VIEW -->
+    <section id="view-store" class="store-layout">
+      <!-- Parametric Disjunctive Facet Sidebar -->
+      <aside class="sidebar" id="facet-sidebar">
+        <div class="sidebar-head">
+          <div>
+            <h2>Filters</h2>
+            <span class="engine-pill" id="facet-engine-pill">Disjunctive · Bitmap</span>
+          </div>
+          <div class="sidebar-head-actions">
+            <button class="btn-link hidden" id="btn-sidebar-clear">Reset all</button>
+            <button class="btn-close-mobile" id="btn-close-drawer">&times;</button>
+          </div>
+        </div>
+        <div class="sidebar-body" id="facet-list"></div>
+      </aside>
+      <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+
+      <!-- Product Catalog Column -->
+      <div class="catalog-col">
+        <div class="catalog-header">
+          <div class="catalog-title-row">
+            <div>
+              <h1 id="catalog-heading">All Products</h1>
+              <p class="catalog-sub" id="catalog-sub">
+                Select any category to unlock 17 domain-specific parametric facets with disjunctive roaring-bitmap counts.
+              </p>
+            </div>
+            <div class="catalog-controls">
+              <button class="btn-mobile-filter" id="btn-open-drawer">
+                Filters <span id="mobile-filter-count"></span>
+              </button>
+              <span class="result-count" id="result-count">0 items</span>
+              <select id="sort-select" class="sort-select" aria-label="Sort products">
+                <option value="featured">Sort: Featured</option>
+                <option value="price_asc">Price: Low to High</option>
+                <option value="price_desc">Price: High to Low</option>
+                <option value="rating_desc">Customer Rating</option>
+                <option value="id_asc">Newest / SKU</option>
+              </select>
+            </div>
+          </div>
+          <!-- Active Filter Chips -->
+          <div class="active-chips hidden" id="active-chips"></div>
+        </div>
+
+        <div class="product-grid" id="product-grid"></div>
+        <div class="pagination" id="pagination"></div>
+      </div>
+    </section>
+
+    <!-- ANALYTICS VIEW -->
+    <section id="view-analytics" class="panel-view hidden">
+      <div class="panel-head">
+        <div>
+          <h1>Live OLAP &amp; Behavioral Cohort Analytics</h1>
+          <p class="muted">Real-time SQL aggregations + <code>rizzdb-events</code> roaring-bitmap funnel &amp; 12&times;8 retention cohorts.</p>
+        </div>
+        <button class="btn-primary" id="btn-refresh-analytics">Refresh Live Data</button>
+      </div>
+      <div class="kpi-grid" id="analytics-kpis"></div>
+      <div class="analytics-two-col">
+        <div class="card">
+          <h3>Conversion Funnel <span class="badge-violet">EventStore Roaring</span></h3>
+          <div id="analytics-funnel"></div>
+        </div>
+        <div class="card">
+          <h3>Revenue by Category <span class="badge-blue">SQL JOIN + GROUP BY</span></h3>
+          <div id="analytics-categories"></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h3>12&times;8 Weekly Retention Cohort (Signup &rarr; View) <span class="badge-violet">EventStore::cohort()</span></h3>
+        <div class="table-scroll" id="analytics-cohort"></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h3>Top 10 Best-Selling Products <span class="badge-blue">SQL JOIN + ORDER BY</span></h3>
+        <div class="table-scroll" id="analytics-top"></div>
+      </div>
+    </section>
+
+    <!-- SQL PLAYGROUND VIEW -->
+    <section id="view-sql" class="panel-view hidden">
+      <div class="panel-head">
+        <div>
+          <h1>Read-Only SQL Playground</h1>
+          <p class="muted">Run live <code>SELECT</code>, <code>WITH</code>, or <code>EXPLAIN</code> queries directly against embedded RizzDB.</p>
+        </div>
+      </div>
+      <div class="sql-presets" id="sql-presets"></div>
+      <div class="card">
+        <textarea id="sql-input" class="sql-editor" rows="5" spellcheck="false">SELECT c.name AS category, COUNT(*) AS products, MIN(p.price_cents)/100 AS min_usd, MAX(p.price_cents)/100 AS max_usd
+FROM products p
+JOIN categories c ON c.id = p.category_id
+GROUP BY c.name
+ORDER BY products DESC</textarea>
+        <div class="sql-actions">
+          <button class="btn-primary" id="btn-run-sql">Run Query (Ctrl+Enter)</button>
+          <span class="muted" id="sql-meta"></span>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px" id="sql-result-card">
+        <div class="muted">Run a query to inspect live rows and execution plan.</div>
+      </div>
+    </section>
+
+    <!-- ORDERS VIEW -->
+    <section id="view-orders" class="panel-view hidden">
+      <div class="panel-head">
+        <div>
+          <h1>Customer Orders</h1>
+          <p class="muted">Recent orders for User #<span id="orders-user-label">42</span> (indexed lookup on <code>orders.user_id</code>).</p>
+        </div>
+        <button class="btn-primary" id="btn-refresh-orders">Refresh Orders</button>
+      </div>
+      <div class="card" id="orders-list"></div>
+    </section>
+  </main>
+
+  <!-- Product Detail Modal -->
+  <div class="modal-backdrop hidden" id="product-modal">
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <button class="modal-close" id="btn-close-modal" aria-label="Close">&times;</button>
+      <div id="product-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Cart Slide-Over Drawer -->
+  <div class="modal-backdrop hidden" id="cart-drawer">
+    <div class="cart-panel" role="dialog" aria-modal="true">
+      <div class="cart-head">
+        <h2>Shopping Cart</h2>
+        <button class="modal-close" id="btn-close-cart" aria-label="Close">&times;</button>
+      </div>
+      <div class="cart-items" id="cart-items"></div>
+      <div class="cart-foot">
+        <div class="cart-total-row">
+          <span>Total</span>
+          <strong id="cart-total">$0.00</strong>
+        </div>
+        <div id="checkout-msg" class="checkout-msg hidden"></div>
+        <button class="btn-primary btn-block" id="btn-checkout">
+          Transactional Checkout (ACID + EventStore)
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Persistent Dark RizzDB SQL & Engine Latency Inspector -->
+  <section class="inspector" id="inspector">
+    <div class="inspector-bar" id="inspector-bar">
+      <div class="inspector-left">
+        <span class="inspector-dot"></span>
+        <strong>RizzDB Live Query &amp; Facet Engine Log</strong>
+        <span class="inspector-stat" id="inspector-summary">0 ops</span>
+      </div>
+      <div class="inspector-right">
+        <button class="insp-btn" id="btn-insp-clear">Clear</button>
+        <button class="insp-btn" id="btn-insp-size" title="Toggle height">Expand</button>
+        <button class="insp-btn" id="btn-insp-toggle">Hide</button>
+      </div>
+    </div>
+    <div class="inspector-body" id="inspector-log"></div>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>

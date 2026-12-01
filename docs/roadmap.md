@@ -42,6 +42,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#10` | — | Benchmarks | Embedded OLTP benchmark & SQLite comparison runner | — | **Done** | [41](specs/phase-41-embedded-oltp-benchmark.md) |
 | `#24` | — | Demo & Dogfooding | Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy) | `#5`, `#7`, `#8` | **Done** | [52](specs/phase-52-demo-eshop.md) |
 | `#25` | — | Demo & Dogfooding | Demo live on Cloud Run with CD from GitHub Actions | `#24` | **Done** | [deploy-demo-shop.md](deploy-demo-shop.md) |
+| `#26` | — | Demo & Dogfooding | Demo E-shop Super-UX: search/typeahead & disjunctive per-category faceting | `#24` | **Done** | [53](specs/phase-53-demo-eshop-super-ux.md) |
 
 ---
 
