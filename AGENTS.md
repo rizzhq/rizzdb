@@ -61,6 +61,10 @@ RIZZDB_STORAGE=column cargo nextest run --workspace   # new tables column-primar
 When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.py` (`bash -n`, `shellcheck`,
 `ruff`, `py_compile`).
 
+When `crates/rizzdb-demo-shop/assets/` changes: run `node --check crates/rizzdb-demo-shop/assets/app.js`
+and an interactive headless-browser walkthrough (Playwright + Chrome) capturing and visually
+inspecting screenshots of the key views/interactions with zero console/page errors before pushing.
+
 Source lints and the line count are Rust (`tools/xtask`, tested with the workspace):
 `cargo xtask check-disallowed`, `cargo xtask count-lines`. Scripts are Python; the only shell
 file is the bench VM's entry shim. **Do not add shell scripts or awk/sed over source code**
