@@ -199,7 +199,8 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
             product_id INT NOT NULL,
             category_id INT NOT NULL,
             qty INT NOT NULL,
-            unit_price_cents INT NOT NULL
+            unit_price_cents INT NOT NULL,
+            line_total_cents INT NOT NULL
         )",
     ];
     for ddl in tables {
@@ -360,7 +361,7 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
 
     // 4. Orders + Order Items
     let ins_order = db.prepare("INSERT INTO orders VALUES ($1, $2, $3, $4, $5)")?;
-    let ins_item = db.prepare("INSERT INTO order_items VALUES ($1, $2, $3, $4, $5, $6)")?;
+    let ins_item = db.prepare("INSERT INTO order_items VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
     let mut next_item_id = 1i64;
     let mut order_items_total = 0usize;
     let mut event_marks_buf: Vec<(&'static str, i64, u64)> =
@@ -385,7 +386,8 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
                 let prod_id = (prod_idx + 1) as i64;
                 let (cat_id, unit_price) = prod_meta[prod_idx];
                 let qty = (1 + rng.range(3)) as i64;
-                total_cents += unit_price * qty;
+                let line_total = unit_price * qty;
+                total_cents += line_total;
                 conn.execute_prepared(
                     &ins_item,
                     &[
@@ -395,6 +397,7 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
                         Value::Int64(cat_id),
                         Value::Int64(qty),
                         Value::Int64(unit_price),
+                        Value::Int64(line_total),
                     ],
                 )?;
                 next_item_id += 1;
