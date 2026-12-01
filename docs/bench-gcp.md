@@ -9,6 +9,9 @@ and deletes itself.
 The GCP resources below were created before the project was renamed and keep the name
 `nexdb` (project, bucket, service, secret, labels, metadata keys, VM paths).
 
+- **Also hosts** the Demo E-shop (Cloud Run `rizzdb-demo-shop` in `europe-west1`, Artifact
+  Registry `rizzdb-demo`, service accounts `rizzdb-demo-*`, WIF provider `rizzdb-demo`):
+  [deploy-demo-shop.md](deploy-demo-shop.md).
 - **Project:** `jsedlacek-nexdb-bench`, separate from the user's other projects. Its billing
   account is linked by the user.
 - **APIs:** Compute, Storage, Logging, Secret Manager.

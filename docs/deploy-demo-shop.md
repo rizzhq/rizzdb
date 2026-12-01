@@ -3,12 +3,14 @@
 `crates/rizzdb-demo-shop` is a self-contained Rust web app over embedded `rizzdb` + `rizzdb-events`
 (10k products, 10k users, 40k orders, ~100k order items, ~86k behavioral events; ~16 MiB on disk).
 
+**Live:** <https://rizzdb-demo-shop-nayc2yyo6a-ew.a.run.app>
+
 The multi-stage [Dockerfile](../crates/rizzdb-demo-shop/Dockerfile) pre-seeds the database during
 image build (`--seed-only --scale medium`), so:
 - **Cost when idle:** \$0/month (`--min-instances=0`, no persistent disk)
-- **Cold start:** ~1–2 s
+- **Cold start:** ~1–2 s (the database opens in ~0.5 s)
 - **Single-writer safety:** `--max-instances=1` (embedded RizzDB opens the directory read-write)
-- **Demo resets cleanly** whenever Cloud Run scales back to 0 after inactivity.
+- **Demo resets cleanly** whenever Cloud Run scales back to 0 after inactivity, and at every deploy.
 
 ## Local run
 
@@ -17,44 +19,92 @@ cargo run --release -p rizzdb-demo-shop -- --dir /tmp/rizzdb-demo --scale medium
 # Open http://127.0.0.1:8080
 ```
 
-## Deploy to Google Cloud Run
+Or the image itself: `docker build -f crates/rizzdb-demo-shop/Dockerfile -t rizzdb-demo-shop .`
+and `docker run --rm -p 8080:8080 rizzdb-demo-shop`.
 
-Pick your GCP project ID (e.g. existing `jsedlacek-nexdb-bench`, or a newly created
-`jsedlacek-rizzdb` project):
+## Continuous deployment (GitHub Actions)
+
+The workflow `Deploy demo` ([`.github/workflows/deploy-demo.yml`](../.github/workflows/deploy-demo.yml))
+deploys every commit of `main` that passed `CI`:
+
+1. It is started by `workflow_run` when a `CI` run of a push to `main` succeeds (CI runs only on
+   code changes, so a docs-only push does not deploy), or by hand:
+   `gh workflow run deploy-demo.yml`. A commit that is no longer the head of `main` is skipped.
+2. It builds the image on the runner (Docker layer cache in the GitHub Actions cache), runs it and
+   checks `/api/health` and `/` before anything reaches GCP.
+3. It pushes `europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo/rizzdb-demo-shop:<commit>`
+   and deploys it with `gcloud run deploy` (the revision is labelled with the commit), then checks
+   `/api/health` on the live URL. The run shows the URL as the `demo` environment.
+
+### GCP resources
+
+All in the project `jsedlacek-nexdb-bench` (shared with the [bench host](bench-gcp.md)), region
+`europe-west1`:
+
+| Resource | Purpose |
+| --- | --- |
+| Artifact Registry `rizzdb-demo` (Docker) | Images; cleanup keeps the 5 newest and deletes the rest after 7 days |
+| Cloud Run service `rizzdb-demo-shop` | The demo; 1 vCPU, 512 MiB, 0–1 instances, public (`allUsers` invoker) |
+| Service account `rizzdb-demo-run` | Runtime identity of the service; holds no role |
+| Service account `rizzdb-demo-deploy` | Used by the workflow: `artifactregistry.writer` on `rizzdb-demo`, `run.developer` on the service `rizzdb-demo-shop` only, `iam.serviceAccountUser` on `rizzdb-demo-run` only |
+| WIF provider `rizzdb-demo` (pool `github`) | Admits only `deploy-demo.yml` on `refs/heads/main` of this repository (by id), started by `workflow_run` or `workflow_dispatch`; only that workflow may impersonate `rizzdb-demo-deploy`. No key is stored in GitHub |
+
+### One-time setup (project owner)
+
+The agent's gcloud tool cannot create service accounts or change IAM, so these steps are the
+owner's (Cloud Shell, or a local gcloud logged in as the owner). The Artifact Registry repository
+and the service (first deployed with a placeholder image) already exist.
 
 ```bash
-export GCP_PROJECT="jsedlacek-nexdb-bench"   # or your new project ID
-export GCP_REGION="europe-west1"
-export SERVICE="rizzdb-demo-shop"
-export IMAGE="gcr.io/${GCP_PROJECT}/${SERVICE}:latest"
+P=jsedlacek-nexdb-bench
+R=europe-west1
+DEPLOY="rizzdb-demo-deploy@${P}.iam.gserviceaccount.com"
+RUN="rizzdb-demo-run@${P}.iam.gserviceaccount.com"
+WF="rizzhq/rizzdb/.github/workflows/deploy-demo.yml@refs/heads/main"
 
-# 1. Enable required APIs (once per project)
-gcloud services enable run.googleapis.com cloudbuild.googleapis.com --project "${GCP_PROJECT}"
+gcloud iam service-accounts create rizzdb-demo-run --project="$P" \
+  --display-name="RizzDB demo shop runtime (no roles)"
+gcloud iam service-accounts create rizzdb-demo-deploy --project="$P" \
+  --display-name="RizzDB demo shop deploy (GitHub Actions)"
 
-# 2. Build image remotely via Cloud Build (uses crates/rizzdb-demo-shop/Dockerfile)
-gcloud builds submit \
-  --project "${GCP_PROJECT}" \
-  --config - \
-  . <<EOF
+gcloud artifacts repositories add-iam-policy-binding rizzdb-demo --project="$P" --location="$R" \
+  --member="serviceAccount:${DEPLOY}" --role=roles/artifactregistry.writer
+gcloud run services add-iam-policy-binding rizzdb-demo-shop --project="$P" --region="$R" \
+  --member="serviceAccount:${DEPLOY}" --role=roles/run.developer
+gcloud iam service-accounts add-iam-policy-binding "$RUN" --project="$P" \
+  --member="serviceAccount:${DEPLOY}" --role=roles/iam.serviceAccountUser
+
+gcloud iam workload-identity-pools providers create-oidc rizzdb-demo --project="$P" \
+  --location=global --workload-identity-pool=github \
+  --issuer-uri=https://token.actions.githubusercontent.com \
+  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_id=assertion.repository_id,attribute.workflow_ref=assertion.workflow_ref" \
+  --attribute-condition="assertion.repository_id=='1441220809' && assertion.repository_owner_id=='351492939' && assertion.ref=='refs/heads/main' && assertion.workflow_ref=='${WF}' && assertion.event_name in ['workflow_run', 'workflow_dispatch']"
+gcloud iam service-accounts add-iam-policy-binding "$DEPLOY" --project="$P" \
+  --role=roles/iam.workloadIdentityUser \
+  --member="principalSet://iam.googleapis.com/projects/835638806236/locations/global/workloadIdentityPools/github/attribute.workflow_ref/${WF}"
+
+# Public demo: anyone may call the service.
+gcloud run services add-iam-policy-binding rizzdb-demo-shop --project="$P" --region="$R" \
+  --member=allUsers --role=roles/run.invoker
+```
+
+Then start the first deploy: `gh workflow run deploy-demo.yml` (or Actions → Deploy demo → Run
+workflow).
+
+## Manual deploy (fallback)
+
+Without GitHub Actions, as the project owner, from the repository root:
+
+```bash
+P=jsedlacek-nexdb-bench
+IMAGE="europe-west1-docker.pkg.dev/${P}/rizzdb-demo/rizzdb-demo-shop:manual-$(git rev-parse --short HEAD)"
+gcloud builds submit --project="$P" --config=- . <<EOF
 steps:
   - name: 'gcr.io/cloud-builders/docker'
     args: ['build', '-f', 'crates/rizzdb-demo-shop/Dockerfile', '-t', '${IMAGE}', '.']
 images: ['${IMAGE}']
 EOF
-
-# 3. Deploy to Cloud Run with scale-to-zero and single writer instance
-gcloud run deploy "${SERVICE}" \
-  --project "${GCP_PROJECT}" \
-  --region "${GCP_REGION}" \
-  --image "${IMAGE}" \
-  --platform managed \
-  --allow-unauthenticated \
-  --port 8080 \
-  --cpu 1 \
-  --memory 512Mi \
-  --min-instances 0 \
-  --max-instances 1 \
-  --concurrency 80
+gcloud run deploy rizzdb-demo-shop --project="$P" --region=europe-west1 --image="$IMAGE" \
+  --service-account="rizzdb-demo-run@${P}.iam.gserviceaccount.com" \
+  --port=8080 --cpu=1 --memory=512Mi --min-instances=0 --max-instances=1 --concurrency=80
 ```
-
-Cloud Run will output the public HTTPS URL (e.g. `https://rizzdb-demo-shop-xxxxx-ew.a.run.app`).

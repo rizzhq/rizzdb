@@ -41,6 +41,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#9` | — | Facade & Server | Standalone pgwire TCP server (Simple Query) | `#5`, `#8` | **Done** | [35](specs/phase-35-facade-and-pgwire-server.md) |
 | `#10` | — | Benchmarks | Embedded OLTP benchmark & SQLite comparison runner | — | **Done** | [41](specs/phase-41-embedded-oltp-benchmark.md) |
 | `#24` | — | Demo & Dogfooding | Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy) | `#5`, `#7`, `#8` | **Done** | [52](specs/phase-52-demo-eshop.md) |
+| `#25` | — | Demo & Dogfooding | Demo live on Cloud Run with CD from GitHub Actions | `#24` | **Done** | [deploy-demo-shop.md](deploy-demo-shop.md) |
 
 ---
 
@@ -158,6 +159,10 @@ Statuses: `Planned` · `In progress` · `Done`.
   events; `16 MiB` on disk), faceted storefront, ACID checkout, SQL OLAP + roaring funnel/cohort
   dashboard, read-only SQL playground, live SQL/Latency Inspector, and pre-seeded scale-to-zero
   Cloud Run `Dockerfile` + [deploy-demo-shop.md](deploy-demo-shop.md).
+- **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
+  `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
+  of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;
+  [deploy-demo-shop.md](deploy-demo-shop.md#continuous-deployment-github-actions)).
 
 ---
 
