@@ -32,6 +32,7 @@ use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, Row
 pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_query::{ResultSet, SqlResult};
 pub use rizzdb_txn::BackupReport;
+pub use rizzdb_txn::cohort as events;
 
 /// Default physical storage layout for newly created tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -197,6 +198,12 @@ impl Database {
             session: self.engine.session(),
             txn: None,
         }
+    }
+
+    /// Opens (or creates) a durable, `bitmapist`-style [`events::EventStore`] backed by
+    /// `table_name` (Phase 49, `E1`).
+    pub fn events(&self, table_name: &str) -> Result<events::EventStore> {
+        events::EventStore::open(Arc::clone(&self.engine), table_name)
     }
 
     /// Takes a consistent online backup into an empty directory at `dest`.

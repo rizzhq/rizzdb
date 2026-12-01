@@ -33,6 +33,20 @@ pub struct PBitmap {
     containers_copied: u64,
 }
 
+impl PartialEq for PBitmap {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self.chunks.len() == other.chunks.len()
+            && self
+                .chunks
+                .iter()
+                .zip(other.chunks.iter())
+                .all(|((ha, a), (hb, b))| ha == hb && (Arc::ptr_eq(a, b) || a == b))
+    }
+}
+
+impl Eq for PBitmap {}
+
 impl PBitmap {
     /// An empty bitmap.
     pub fn new() -> Self {
@@ -143,6 +157,157 @@ impl PBitmap {
             };
             both.into_iter().map(move |lo| (hi << 16) | u64::from(lo))
         })
+    }
+
+    /// `|self ∪ other|` without materializing the union (Phase 49).
+    #[inline]
+    pub fn or_len(&self, other: &PBitmap) -> u64 {
+        self.len + other.len - self.and_len(other)
+    }
+
+    /// `|self △ other|` without materializing the symmetric difference (Phase 49).
+    #[inline]
+    pub fn xor_len(&self, other: &PBitmap) -> u64 {
+        self.len + other.len - 2 * self.and_len(other)
+    }
+
+    /// `|self \ other|` without materializing the difference (Phase 49).
+    #[inline]
+    pub fn andnot_len(&self, other: &PBitmap) -> u64 {
+        self.len - self.and_len(other)
+    }
+
+    /// Materializes `self ∩ other` (Phase 49).
+    pub fn and(&self, other: &PBitmap) -> PBitmap {
+        let mut out = PBitmap::new();
+        for (hi, a, b) in self.chunk_pairs(other) {
+            if Arc::ptr_eq(a, b) {
+                out.len += a.len();
+                out.chunks.insert(hi, Arc::clone(a));
+            } else {
+                let c = &**a & &**b;
+                if !c.is_empty() {
+                    out.len += c.len();
+                    out.chunks.insert(hi, Arc::new(c));
+                }
+            }
+        }
+        out
+    }
+
+    /// Materializes `self ∪ other` (Phase 49).
+    pub fn or(&self, other: &PBitmap) -> PBitmap {
+        let mut out = PBitmap::new();
+        let mut ia = self.chunks.iter().peekable();
+        let mut ib = other.chunks.iter().peekable();
+        loop {
+            match (ia.peek(), ib.peek()) {
+                (Some(&(ha, a)), Some(&(hb, b))) => match ha.cmp(hb) {
+                    std::cmp::Ordering::Less => {
+                        out.len += a.len();
+                        out.chunks.insert(*ha, Arc::clone(a));
+                        ia.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        out.len += b.len();
+                        out.chunks.insert(*hb, Arc::clone(b));
+                        ib.next();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if Arc::ptr_eq(a, b) {
+                            out.len += a.len();
+                            out.chunks.insert(*ha, Arc::clone(a));
+                        } else {
+                            let c = &**a | &**b;
+                            out.len += c.len();
+                            out.chunks.insert(*ha, Arc::new(c));
+                        }
+                        ia.next();
+                        ib.next();
+                    }
+                },
+                (Some(&(ha, a)), None) => {
+                    out.len += a.len();
+                    out.chunks.insert(*ha, Arc::clone(a));
+                    ia.next();
+                }
+                (None, Some(&(hb, b))) => {
+                    out.len += b.len();
+                    out.chunks.insert(*hb, Arc::clone(b));
+                    ib.next();
+                }
+                (None, None) => break,
+            }
+        }
+        out
+    }
+
+    /// Materializes `self △ other` (symmetric difference, Phase 49).
+    pub fn xor(&self, other: &PBitmap) -> PBitmap {
+        let mut out = PBitmap::new();
+        let mut ia = self.chunks.iter().peekable();
+        let mut ib = other.chunks.iter().peekable();
+        loop {
+            match (ia.peek(), ib.peek()) {
+                (Some(&(ha, a)), Some(&(hb, b))) => match ha.cmp(hb) {
+                    std::cmp::Ordering::Less => {
+                        out.len += a.len();
+                        out.chunks.insert(*ha, Arc::clone(a));
+                        ia.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        out.len += b.len();
+                        out.chunks.insert(*hb, Arc::clone(b));
+                        ib.next();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if !Arc::ptr_eq(a, b) {
+                            let c = &**a ^ &**b;
+                            if !c.is_empty() {
+                                out.len += c.len();
+                                out.chunks.insert(*ha, Arc::new(c));
+                            }
+                        }
+                        ia.next();
+                        ib.next();
+                    }
+                },
+                (Some(&(ha, a)), None) => {
+                    out.len += a.len();
+                    out.chunks.insert(*ha, Arc::clone(a));
+                    ia.next();
+                }
+                (None, Some(&(hb, b))) => {
+                    out.len += b.len();
+                    out.chunks.insert(*hb, Arc::clone(b));
+                    ib.next();
+                }
+                (None, None) => break,
+            }
+        }
+        out
+    }
+
+    /// Materializes `self \ other` (`self AND NOT other`, Phase 49).
+    pub fn andnot(&self, other: &PBitmap) -> PBitmap {
+        let mut out = PBitmap::new();
+        for (&hi, a) in self.chunks.iter() {
+            match other.chunks.get(&hi) {
+                None => {
+                    out.len += a.len();
+                    out.chunks.insert(hi, Arc::clone(a));
+                }
+                Some(b) if Arc::ptr_eq(a, b) => {}
+                Some(b) => {
+                    let c = &**a - &**b;
+                    if !c.is_empty() {
+                        out.len += c.len();
+                        out.chunks.insert(hi, Arc::new(c));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The chunks in ascending key order: `(seq >> 16, the values seq & 0xFFFF)` (the index
@@ -613,5 +778,49 @@ mod tests {
         assert!(b.iter().eq([1, (2 << 16) + 9]));
         assert_eq!(shared.len(), 3);
         assert!(shared.contains((1 << 16) + 5));
+    }
+
+    #[test]
+    fn set_algebra_matches_btreeset() {
+        use std::collections::BTreeSet;
+        let a_vals: Vec<u64> = vec![1, 2, 10, (1 << 16) + 3, (1 << 16) + 7, (3 << 16) + 1];
+        let b_vals: Vec<u64> = vec![2, 3, 10, (1 << 16) + 7, (2 << 16) + 5, (3 << 16) + 1];
+        let mut a = PBitmap::new();
+        let mut b = PBitmap::new();
+        for &v in &a_vals {
+            a.insert(v);
+        }
+        for &v in &b_vals {
+            b.insert(v);
+        }
+        let sa: BTreeSet<u64> = a_vals.into_iter().collect();
+        let sb: BTreeSet<u64> = b_vals.into_iter().collect();
+
+        let and = a.and(&b);
+        let or = a.or(&b);
+        let xor = a.xor(&b);
+        let andnot = a.andnot(&b);
+        and.check_invariants();
+        or.check_invariants();
+        xor.check_invariants();
+        andnot.check_invariants();
+
+        assert!(and.iter().eq(sa.intersection(&sb).copied()));
+        assert!(or.iter().eq(sa.union(&sb).copied()));
+        assert!(xor.iter().eq(sa.symmetric_difference(&sb).copied()));
+        assert!(andnot.iter().eq(sa.difference(&sb).copied()));
+
+        assert_eq!(a.and_len(&b), and.len());
+        assert_eq!(a.or_len(&b), or.len());
+        assert_eq!(a.xor_len(&b), xor.len());
+        assert_eq!(a.andnot_len(&b), andnot.len());
+
+        // Self-identities (shared Arc pointers).
+        assert_eq!(a.and(&a), a);
+        assert_eq!(a.or(&a), a);
+        assert!(a.xor(&a).is_empty());
+        assert!(a.andnot(&a).is_empty());
+        assert_eq!(a.xor_len(&a), 0);
+        assert_eq!(a.andnot_len(&a), 0);
     }
 }
