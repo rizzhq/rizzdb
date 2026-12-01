@@ -80,6 +80,7 @@ fn value_heap_bytes(value: &RunValue) -> usize {
                     .map(|v| match v.physical() {
                         Physical::Text(s) => arc_str_bytes(s.len()),
                         Physical::Json(j) => arc_str_bytes(j.as_str().len()),
+                        Physical::Bytes(b) => arc_str_bytes(b.len()),
                         Physical::Null
                         | Physical::Bool(_)
                         | Physical::I64(_)

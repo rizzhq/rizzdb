@@ -1,8 +1,8 @@
-//! `bitmapist`-style event and retention-cohort analytics (Phase 49–50, `E1`).
+//! `bitmapist`-style event and retention-cohort analytics (Phase 49–51, `E1`).
 //!
 //! Each `(event, bucket)` pair is represented as a persistent 64-bit roaring bitmap ([`UserSet`])
-//! of user IDs, backed durably by a standard RizzDB table of roaring chunks:
-//! `(event TEXT NOT NULL, bucket INT NOT NULL, chunk INT NOT NULL, card INT NOT NULL, data TEXT NOT NULL)`
+//! of user IDs, backed durably by a standard RizzDB table of raw binary roaring chunks:
+//! `(event TEXT NOT NULL, bucket INT NOT NULL, chunk INT NOT NULL, card INT NOT NULL, data BLOB NOT NULL)`
 //! with composite primary key `(event, bucket, chunk)`.
 //!
 //! - Writes (`mark`, `mark_batch`, `unmark`) are idempotent, transactional, and durable across
@@ -12,14 +12,17 @@
 //!   `XOR`, `AND NOT`, multi-bucket unions) directly on the bitmaps in microseconds without
 //!   scanning table rows, while the underlying table remains directly queryable via SQL
 //!   (e.g. `SELECT bucket, SUM(card) FROM events WHERE event = 'signup' GROUP BY bucket`).
+//! - Long-history workloads can use [`EventStore::open_lazy`] or
+//!   [`EventStore::with_max_cached_buckets`] to bound in-memory bitmaps with LRU eviction and
+//!   on-demand PK prefix loading from LSM.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use rizzdb_base::sync::{RwLock, read, write};
 use rizzdb_core::{
-    ColumnDef, ColumnId, DataType, Error, Result, Row, TableDefInput, TableId, Value,
+    ColumnDef, ColumnId, DataType, Error, Key, KeyRange, Result, Row, TableDefInput, TableId, Value,
 };
 use rizzdb_index::pbitmap::PBitmap;
 
@@ -260,15 +263,83 @@ pub struct CohortTable {
     pub rows: Vec<CohortRow>,
 }
 
+struct BucketEntry {
+    bitmap: PBitmap,
+    last_access: u64,
+}
+
+struct BucketCache {
+    entries: BTreeMap<(String, i64), BucketEntry>,
+    clock: u64,
+    max_entries: Option<usize>,
+    may_have_cold: bool,
+    evictions: u64,
+}
+
+impl BucketCache {
+    fn new(max_entries: Option<usize>, may_have_cold: bool) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            clock: 0,
+            max_entries,
+            may_have_cold,
+            evictions: 0,
+        }
+    }
+
+    fn get(&self, key: &(String, i64)) -> Option<&PBitmap> {
+        self.entries.get(key).map(|e| &e.bitmap)
+    }
+
+    fn insert(&mut self, key: (String, i64), bitmap: PBitmap) {
+        self.clock += 1;
+        let tick = self.clock;
+        self.entries.insert(
+            key,
+            BucketEntry {
+                bitmap,
+                last_access: tick,
+            },
+        );
+        self.evict_if_needed();
+    }
+
+    fn touch(&mut self, key: &(String, i64)) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.clock += 1;
+            entry.last_access = self.clock;
+        }
+    }
+
+    fn evict_if_needed(&mut self) {
+        let Some(limit) = self.max_entries else {
+            return;
+        };
+        while self.entries.len() > limit {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_access)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+            self.evictions += 1;
+            self.may_have_cold = true;
+        }
+    }
+}
+
 /// Durable, `bitmapist`-style event & cohort store backed by a RizzDB roaring-chunk table
-/// `(event TEXT, bucket INT, chunk INT, card INT, data TEXT)` with composite primary key
+/// `(event TEXT, bucket INT, chunk INT, card INT, data BLOB)` with composite primary key
 /// `(event, bucket, chunk)`.
 pub struct EventStore {
     engine: Arc<Engine>,
     table_id: TableId,
     table_name: String,
     durability: Durability,
-    bitmaps: RwLock<BTreeMap<(String, i64), PBitmap>>,
+    cache: RwLock<BucketCache>,
 }
 
 impl EventStore {
@@ -277,14 +348,42 @@ impl EventStore {
     ///
     /// If `table_name` already exists, its roaring chunk rows are scanned once to reconstruct the
     /// in-memory roaring bitmaps. If it does not exist, a new table
-    /// `(event TEXT NOT NULL, bucket INT NOT NULL, chunk INT NOT NULL, card INT NOT NULL, data TEXT NOT NULL)`
+    /// `(event TEXT NOT NULL, bucket INT NOT NULL, chunk INT NOT NULL, card INT NOT NULL, data BLOB NOT NULL)`
     /// with composite primary key `(event, bucket, chunk)` is created.
+    ///
+    /// For long-history datasets where only a hot subset of `(event, bucket)` pairs should stay in
+    /// RAM, use [`EventStore::open_lazy`] or [`EventStore::with_max_cached_buckets`].
     ///
     /// # Errors
     ///
     /// Propagates DDL/scan errors or `Error::InvalidSchema` if an existing table with the same
     /// name has an incompatible schema.
     pub fn open(engine: Arc<Engine>, table_name: &str) -> Result<Self> {
+        Self::open_inner(engine, table_name, None, false)
+    }
+
+    /// Opens (or creates) an event store in O(1) without scanning existing chunks on startup,
+    /// loading cold `(event, bucket)` bitmaps on-demand via PK prefix range scans and evicting
+    /// least-recently-used entries once `max_cached_buckets` is exceeded.
+    ///
+    /// # Errors
+    ///
+    /// Propagates DDL errors or `Error::InvalidSchema` if an existing table with the same name
+    /// has an incompatible schema.
+    pub fn open_lazy(
+        engine: Arc<Engine>,
+        table_name: &str,
+        max_cached_buckets: usize,
+    ) -> Result<Self> {
+        Self::open_inner(engine, table_name, Some(max_cached_buckets.max(1)), true)
+    }
+
+    fn open_inner(
+        engine: Arc<Engine>,
+        table_name: &str,
+        max_cached_buckets: Option<usize>,
+        lazy: bool,
+    ) -> Result<Self> {
         let ro = engine.begin_read_only();
         let existing = ro.table(table_name);
         drop(ro);
@@ -317,7 +416,7 @@ impl EventStore {
                         },
                         ColumnDef {
                             name: "data".to_owned(),
-                            data_type: DataType::Text,
+                            data_type: DataType::Bytes,
                             nullable: false,
                         },
                     ],
@@ -328,22 +427,27 @@ impl EventStore {
             Err(e) => return Err(e),
         };
 
-        // Rebuild roaring bitmaps directly from persisted roaring chunks.
         let ro = engine.begin_read_only();
         let def = ro.table_def(table_id)?;
+        validate_chunk_schema(&def, table_name)?;
+        if lazy {
+            drop(ro);
+            return Ok(Self {
+                engine,
+                table_id,
+                table_name: table_name.to_owned(),
+                durability: Durability::Sync,
+                cache: RwLock::new(BucketCache::new(max_cached_buckets, true)),
+            });
+        }
+
+        // Eagerly rebuild roaring bitmaps directly from persisted binary roaring chunks.
         let rows = ro.scan(table_id)?;
         drop(ro);
 
-        let mut bitmaps: BTreeMap<(String, i64), PBitmap> = BTreeMap::new();
+        let mut raw_map: BTreeMap<(String, i64), PBitmap> = BTreeMap::new();
         for (_, row) in rows {
-            if def.columns.len() < 5 {
-                return Err(Error::InvalidSchema {
-                    message: format!(
-                        "table {table_name:?} does not match EventStore chunk schema (event, bucket, chunk, card, data)"
-                    ),
-                });
-            }
-            let (Value::Text(ev), Value::Int64(bucket), Value::Int64(chunk_hi), Value::Text(b64)) = (
+            let (Value::Text(ev), Value::Int64(bucket), Value::Int64(chunk_hi), Value::Bytes(raw)) = (
                 row.slot(&def, ColumnId::new(0)),
                 row.slot(&def, ColumnId::new(1)),
                 row.slot(&def, ColumnId::new(2)),
@@ -358,14 +462,16 @@ impl EventStore {
             let hi = u64::try_from(*chunk_hi).map_err(|_| Error::InvalidSchema {
                 message: format!("negative chunk key {chunk_hi} in EventStore {table_name:?}"),
             })?;
-            let bytes = base64_decode(b64).map_err(|msg| Error::InvalidSchema {
-                message: format!("corrupt chunk encoding in EventStore {table_name:?}: {msg}"),
-            })?;
-            bitmaps
+            raw_map
                 .entry((ev.to_string(), *bucket))
                 .or_default()
-                .set_chunk_bytes(hi, &bytes)
+                .set_chunk_bytes(hi, raw)
                 .map_err(|msg| Error::InvalidSchema { message: msg })?;
+        }
+
+        let mut cache = BucketCache::new(max_cached_buckets, false);
+        for (k, bm) in raw_map {
+            cache.insert(k, bm);
         }
 
         Ok(Self {
@@ -373,7 +479,7 @@ impl EventStore {
             table_id,
             table_name: table_name.to_owned(),
             durability: Durability::Sync,
-            bitmaps: RwLock::new(bitmaps),
+            cache: RwLock::new(cache),
         })
     }
 
@@ -389,6 +495,27 @@ impl EventStore {
         self.durability = durability;
     }
 
+    /// Configures the maximum number of `(event, bucket)` bitmaps kept hot in memory (`None` =
+    /// unlimited). Evicts least-recently-used entries immediately if currently over the limit.
+    pub fn with_max_cached_buckets(self, max_cached_buckets: Option<usize>) -> Self {
+        {
+            let mut guard = write(&self.cache);
+            guard.max_entries = max_cached_buckets.map(|n| n.max(1));
+            guard.evict_if_needed();
+        }
+        self
+    }
+
+    /// Number of `(event, bucket)` bitmaps currently resident in the in-memory cache.
+    pub fn cached_buckets(&self) -> usize {
+        read(&self.cache).entries.len()
+    }
+
+    /// Total number of cold LRU evictions performed since opening this handle.
+    pub fn evictions(&self) -> u64 {
+        read(&self.cache).evictions
+    }
+
     /// Flushes any buffered [`Durability::Async`] commits to durable WAL storage.
     pub fn flush(&self) -> Result<()> {
         let _ = self.engine.sync()?;
@@ -398,6 +525,93 @@ impl EventStore {
     /// Underlying RizzDB table name (queryable directly via SQL, e.g. `SUM(card)`).
     pub fn table_name(&self) -> &str {
         &self.table_name
+    }
+
+    /// Loads one cold `(event, bucket)` from LSM via PK prefix range scan on `(event, bucket, ..)`.
+    fn load_bucket_from_disk(&self, event: &str, bucket: i64) -> Result<PBitmap> {
+        let ro = self.engine.begin_read_only();
+        let def = ro.table_def(self.table_id)?;
+        let lo = Key::encode(
+            &def,
+            &[
+                Value::text(event),
+                Value::Int64(bucket),
+                Value::Int64(i64::MIN),
+            ],
+        )?;
+        let hi = Key::encode(
+            &def,
+            &[
+                Value::text(event),
+                Value::Int64(bucket),
+                Value::Int64(i64::MAX),
+            ],
+        )?;
+        let range = KeyRange {
+            lower: Bound::Included(lo),
+            upper: Bound::Included(hi),
+        };
+        let rows = ro.scan_range(self.table_id, &range)?;
+        drop(ro);
+
+        let mut bm = PBitmap::new();
+        for (_, row) in rows {
+            let (Value::Int64(chunk_hi), Value::Bytes(raw)) = (
+                row.slot(&def, ColumnId::new(2)),
+                row.slot(&def, ColumnId::new(4)),
+            ) else {
+                return Err(Error::InvalidSchema {
+                    message: format!("corrupt chunk row in EventStore {:?}", self.table_name),
+                });
+            };
+            let hi = u64::try_from(*chunk_hi).map_err(|_| Error::InvalidSchema {
+                message: format!(
+                    "negative chunk key {chunk_hi} in EventStore {:?}",
+                    self.table_name
+                ),
+            })?;
+            bm.set_chunk_bytes(hi, raw)
+                .map_err(|msg| Error::InvalidSchema { message: msg })?;
+        }
+        Ok(bm)
+    }
+
+    /// Ensures every `(event, bucket)` in `keys` is present in the hot cache when cold buckets
+    /// may exist on disk, returning any I/O or decode error.
+    fn ensure_loaded(&self, keys: &[(String, i64)]) -> Result<()> {
+        let missing: Vec<(String, i64)> = {
+            let guard = read(&self.cache);
+            if !guard.may_have_cold {
+                return Ok(());
+            }
+            keys.iter()
+                .filter(|k| !guard.entries.contains_key(*k))
+                .cloned()
+                .collect()
+        };
+        if missing.is_empty() {
+            // Update LRU recency only when bounded.
+            if read(&self.cache).max_entries.is_some() {
+                let mut guard = write(&self.cache);
+                for k in keys {
+                    guard.touch(k);
+                }
+            }
+            return Ok(());
+        }
+        let mut loaded = Vec::with_capacity(missing.len());
+        for (ev, b) in missing {
+            let bm = self.load_bucket_from_disk(&ev, b)?;
+            loaded.push(((ev, b), bm));
+        }
+        let mut guard = write(&self.cache);
+        for (k, bm) in loaded {
+            guard.insert(k, bm);
+        }
+        for k in keys {
+            guard.touch(k);
+        }
+        Ok(())
     }
 
     /// Durably marks `(event, bucket, user_id)`. Returns `true` if newly marked, `false` if
@@ -422,12 +636,23 @@ impl EventStore {
             return Ok(0);
         }
 
+        // If cold buckets may exist on disk, ensure touched (event, bucket) pairs are loaded first
+        // so we merge with existing chunks rather than overwriting them.
+        if read(&self.cache).may_have_cold {
+            let mut uniq: BTreeSet<(String, i64)> = BTreeSet::new();
+            for &(ev, b, _) in marks {
+                uniq.insert((ev.to_owned(), b));
+            }
+            let keys: Vec<(String, i64)> = uniq.into_iter().collect();
+            self.ensure_loaded(&keys)?;
+        }
+
         // Stage mutations on O(1)-cloned PBitmaps so a failed commit never mutates live state.
         let mut staged: BTreeMap<(String, i64), PBitmap> = BTreeMap::new();
         let mut dirty_chunks: BTreeSet<(String, i64, u64)> = BTreeSet::new();
         let mut inserted = 0usize;
         {
-            let guard = read(&self.bitmaps);
+            let guard = read(&self.cache);
             for &(event, bucket, user_id) in marks {
                 if user_id > i64::MAX as u64 {
                     return Err(Error::InvalidQuery {
@@ -448,7 +673,7 @@ impl EventStore {
             return Ok(0);
         }
 
-        // Persist only the dirty roaring chunks in a single RizzDB transaction.
+        // Persist only the dirty roaring chunks as raw binary BLOBs in one RizzDB transaction.
         let mut tx = self.engine.begin();
         tx.set_durability(self.durability);
         for (event, bucket, hi) in &dirty_chunks {
@@ -466,7 +691,7 @@ impl EventStore {
                 pk[1].clone(),
                 pk[2].clone(),
                 Value::Int64(card as i64),
-                Value::text(&base64_encode(&bytes)),
+                Value::bytes(bytes),
             ]);
             if let Some((row_id, _)) = tx.get_by_pk(self.table_id, &pk)? {
                 tx.update(self.table_id, row_id, row)?;
@@ -476,7 +701,7 @@ impl EventStore {
         }
         tx.commit()?;
 
-        let mut guard = write(&self.bitmaps);
+        let mut guard = write(&self.cache);
         for (key, bm) in staged {
             guard.insert(key, bm);
         }
@@ -495,8 +720,9 @@ impl EventStore {
             });
         }
         let key = (event.to_owned(), bucket);
+        self.ensure_loaded(std::slice::from_ref(&key))?;
         let mut updated_bm = {
-            let guard = read(&self.bitmaps);
+            let guard = read(&self.cache);
             let Some(bm) = guard.get(&key) else {
                 return Ok(false);
             };
@@ -522,7 +748,7 @@ impl EventStore {
                     pk[1].clone(),
                     pk[2].clone(),
                     Value::Int64(card as i64),
-                    Value::text(&base64_encode(&bytes)),
+                    Value::bytes(bytes),
                 ]);
                 if let Some((row_id, _)) = tx.get_by_pk(self.table_id, &pk)? {
                     tx.update(self.table_id, row_id, row)?;
@@ -538,38 +764,86 @@ impl EventStore {
         }
         tx.commit()?;
 
-        let mut guard = write(&self.bitmaps);
-        if updated_bm.is_empty() {
-            guard.remove(&key);
+        let mut guard = write(&self.cache);
+        if updated_bm.is_empty() && !guard.may_have_cold {
+            guard.entries.remove(&key);
         } else {
             guard.insert(key, updated_bm);
         }
         Ok(true)
     }
 
+    fn ensure_expr_loaded(&self, expr: &EventExpr) {
+        if !read(&self.cache).may_have_cold {
+            return;
+        }
+        let mut keys = Vec::new();
+        collect_expr_keys(expr, &mut keys);
+        let _ = self.ensure_loaded(&keys);
+    }
+
     /// Evaluates the cardinality (`COUNT`) of `expr`, using zero-materialization popcounts for
     /// single-event and two-event binary set operations.
     pub fn count(&self, expr: &EventExpr) -> u64 {
-        let guard = read(&self.bitmaps);
+        self.ensure_expr_loaded(expr);
+        let guard = read(&self.cache);
         eval_count(&guard, expr)
     }
 
     /// Evaluates whether `user_id` satisfies `expr` in O(1) per leaf without materializing sets.
     pub fn contains(&self, expr: &EventExpr, user_id: u64) -> bool {
-        let guard = read(&self.bitmaps);
+        self.ensure_expr_loaded(expr);
+        let guard = read(&self.cache);
         eval_contains(&guard, expr, user_id)
     }
 
     /// Materializes the roaring [`UserSet`] of all user IDs matching `expr`.
     pub fn users(&self, expr: &EventExpr) -> UserSet {
-        let guard = read(&self.bitmaps);
+        self.ensure_expr_loaded(expr);
+        let guard = read(&self.cache);
         UserSet(eval_bitmap(&guard, expr))
+    }
+
+    fn get_bitmap(&self, event: &str, bucket: i64) -> PBitmap {
+        let key = (event.to_owned(), bucket);
+        let _ = self.ensure_loaded(std::slice::from_ref(&key));
+        read(&self.cache).get(&key).cloned().unwrap_or_default()
     }
 
     /// Computes a full retention [`CohortTable`] using direct roaring `PBitmap::and_len`
     /// intersections (zero bitmap materialization).
     pub fn cohort(&self, query: &CohortQuery) -> CohortTable {
-        let guard = read(&self.bitmaps);
+        if read(&self.cache).may_have_cold {
+            let mut rows = Vec::with_capacity(query.num_cohorts);
+            for c in 0..query.num_cohorts {
+                let bucket = query.start_bucket + c as i64;
+                let base_bm = self.get_bitmap(&query.base_event, bucket);
+                let base_count = base_bm.len();
+                let mut retained = Vec::with_capacity(query.window);
+                for offset in 0..query.window {
+                    let target_bucket = bucket + offset as i64;
+                    let cnt = if base_count == 0 {
+                        0
+                    } else {
+                        let target_bm = self.get_bitmap(&query.target_event, target_bucket);
+                        base_bm.and_len(&target_bm)
+                    };
+                    retained.push(cnt);
+                }
+                rows.push(CohortRow {
+                    bucket,
+                    base_count,
+                    retained,
+                });
+            }
+            return CohortTable {
+                base_event: query.base_event.clone(),
+                target_event: query.target_event.clone(),
+                rows,
+            };
+        }
+
+        let guard = read(&self.cache);
         let mut rows = Vec::with_capacity(query.num_cohorts);
         for c in 0..query.num_cohorts {
             let bucket = query.start_bucket + c as i64;
@@ -601,10 +875,49 @@ impl EventStore {
     }
 }
 
-fn eval_count(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr) -> u64 {
+fn validate_chunk_schema(def: &rizzdb_core::TableDef, table_name: &str) -> Result<()> {
+    let ok = def.columns.len() >= 5
+        && def.columns[0].data_type == DataType::Text
+        && def.columns[1].data_type == DataType::Int64
+        && def.columns[2].data_type == DataType::Int64
+        && def.columns[3].data_type == DataType::Int64
+        && def.columns[4].data_type == DataType::Bytes;
+    if !ok {
+        return Err(Error::InvalidSchema {
+            message: format!(
+                "table {table_name:?} does not match EventStore chunk schema (event TEXT, bucket INT, chunk INT, card INT, data BLOB)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn collect_expr_keys(expr: &EventExpr, out: &mut Vec<(String, i64)>) {
+    match expr {
+        EventExpr::Event { event, bucket } => out.push((event.clone(), *bucket)),
+        EventExpr::AnyBucket {
+            event,
+            start_bucket,
+            end_bucket_exclusive,
+        } => {
+            for b in *start_bucket..*end_bucket_exclusive {
+                out.push((event.clone(), b));
+            }
+        }
+        EventExpr::And(a, b)
+        | EventExpr::Or(a, b)
+        | EventExpr::Xor(a, b)
+        | EventExpr::AndNot(a, b) => {
+            collect_expr_keys(a, out);
+            collect_expr_keys(b, out);
+        }
+    }
+}
+
+fn eval_count(cache: &BucketCache, expr: &EventExpr) -> u64 {
     match expr {
         EventExpr::Event { event, bucket } => {
-            map.get(&(event.clone(), *bucket)).map_or(0, PBitmap::len)
+            cache.get(&(event.clone(), *bucket)).map_or(0, PBitmap::len)
         }
         EventExpr::And(a, b) => match (a.as_ref(), b.as_ref()) {
             (
@@ -616,11 +929,11 @@ fn eval_count(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr) -> u64 {
                     event: eb,
                     bucket: bb,
                 },
-            ) => match (map.get(&(ea.clone(), *ba)), map.get(&(eb.clone(), *bb))) {
+            ) => match (cache.get(&(ea.clone(), *ba)), cache.get(&(eb.clone(), *bb))) {
                 (Some(x), Some(y)) => x.and_len(y),
                 _ => 0,
             },
-            _ => eval_bitmap(map, a).and_len(&eval_bitmap(map, b)),
+            _ => eval_bitmap(cache, a).and_len(&eval_bitmap(cache, b)),
         },
         EventExpr::Or(a, b) => match (a.as_ref(), b.as_ref()) {
             (
@@ -632,13 +945,13 @@ fn eval_count(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr) -> u64 {
                     event: eb,
                     bucket: bb,
                 },
-            ) => match (map.get(&(ea.clone(), *ba)), map.get(&(eb.clone(), *bb))) {
+            ) => match (cache.get(&(ea.clone(), *ba)), cache.get(&(eb.clone(), *bb))) {
                 (Some(x), Some(y)) => x.or_len(y),
                 (Some(x), None) => x.len(),
                 (None, Some(y)) => y.len(),
                 (None, None) => 0,
             },
-            _ => eval_bitmap(map, a).or_len(&eval_bitmap(map, b)),
+            _ => eval_bitmap(cache, a).or_len(&eval_bitmap(cache, b)),
         },
         EventExpr::Xor(a, b) => match (a.as_ref(), b.as_ref()) {
             (
@@ -650,13 +963,13 @@ fn eval_count(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr) -> u64 {
                     event: eb,
                     bucket: bb,
                 },
-            ) => match (map.get(&(ea.clone(), *ba)), map.get(&(eb.clone(), *bb))) {
+            ) => match (cache.get(&(ea.clone(), *ba)), cache.get(&(eb.clone(), *bb))) {
                 (Some(x), Some(y)) => x.xor_len(y),
                 (Some(x), None) => x.len(),
                 (None, Some(y)) => y.len(),
                 (None, None) => 0,
             },
-            _ => eval_bitmap(map, a).xor_len(&eval_bitmap(map, b)),
+            _ => eval_bitmap(cache, a).xor_len(&eval_bitmap(cache, b)),
         },
         EventExpr::AndNot(a, b) => match (a.as_ref(), b.as_ref()) {
             (
@@ -668,20 +981,20 @@ fn eval_count(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr) -> u64 {
                     event: eb,
                     bucket: bb,
                 },
-            ) => match (map.get(&(ea.clone(), *ba)), map.get(&(eb.clone(), *bb))) {
+            ) => match (cache.get(&(ea.clone(), *ba)), cache.get(&(eb.clone(), *bb))) {
                 (Some(x), Some(y)) => x.andnot_len(y),
                 (Some(x), None) => x.len(),
                 (None, _) => 0,
             },
-            _ => eval_bitmap(map, a).andnot_len(&eval_bitmap(map, b)),
+            _ => eval_bitmap(cache, a).andnot_len(&eval_bitmap(cache, b)),
         },
-        EventExpr::AnyBucket { .. } => eval_bitmap(map, expr).len(),
+        EventExpr::AnyBucket { .. } => eval_bitmap(cache, expr).len(),
     }
 }
 
-fn eval_contains(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr, user_id: u64) -> bool {
+fn eval_contains(cache: &BucketCache, expr: &EventExpr, user_id: u64) -> bool {
     match expr {
-        EventExpr::Event { event, bucket } => map
+        EventExpr::Event { event, bucket } => cache
             .get(&(event.clone(), *bucket))
             .is_some_and(|bm| bm.contains(user_id)),
         EventExpr::AnyBucket {
@@ -689,21 +1002,24 @@ fn eval_contains(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr, user_
             start_bucket,
             end_bucket_exclusive,
         } => (*start_bucket..*end_bucket_exclusive).any(|b| {
-            map.get(&(event.clone(), b))
+            cache
+                .get(&(event.clone(), b))
                 .is_some_and(|bm| bm.contains(user_id))
         }),
-        EventExpr::And(a, b) => eval_contains(map, a, user_id) && eval_contains(map, b, user_id),
-        EventExpr::Or(a, b) => eval_contains(map, a, user_id) || eval_contains(map, b, user_id),
-        EventExpr::Xor(a, b) => eval_contains(map, a, user_id) ^ eval_contains(map, b, user_id),
+        EventExpr::And(a, b) => {
+            eval_contains(cache, a, user_id) && eval_contains(cache, b, user_id)
+        }
+        EventExpr::Or(a, b) => eval_contains(cache, a, user_id) || eval_contains(cache, b, user_id),
+        EventExpr::Xor(a, b) => eval_contains(cache, a, user_id) ^ eval_contains(cache, b, user_id),
         EventExpr::AndNot(a, b) => {
-            eval_contains(map, a, user_id) && !eval_contains(map, b, user_id)
+            eval_contains(cache, a, user_id) && !eval_contains(cache, b, user_id)
         }
     }
 }
 
-fn eval_bitmap(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr) -> PBitmap {
+fn eval_bitmap(cache: &BucketCache, expr: &EventExpr) -> PBitmap {
     match expr {
-        EventExpr::Event { event, bucket } => map
+        EventExpr::Event { event, bucket } => cache
             .get(&(event.clone(), *bucket))
             .cloned()
             .unwrap_or_default(),
@@ -714,7 +1030,7 @@ fn eval_bitmap(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr) -> PBit
         } => {
             let mut acc = PBitmap::new();
             for b in *start_bucket..*end_bucket_exclusive {
-                if let Some(bm) = map.get(&(event.clone(), b)) {
+                if let Some(bm) = cache.get(&(event.clone(), b)) {
                     acc = if acc.is_empty() {
                         bm.clone()
                     } else {
@@ -724,70 +1040,9 @@ fn eval_bitmap(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr) -> PBit
             }
             acc
         }
-        EventExpr::And(a, b) => eval_bitmap(map, a).and(&eval_bitmap(map, b)),
-        EventExpr::Or(a, b) => eval_bitmap(map, a).or(&eval_bitmap(map, b)),
-        EventExpr::Xor(a, b) => eval_bitmap(map, a).xor(&eval_bitmap(map, b)),
-        EventExpr::AndNot(a, b) => eval_bitmap(map, a).andnot(&eval_bitmap(map, b)),
+        EventExpr::And(a, b) => eval_bitmap(cache, a).and(&eval_bitmap(cache, b)),
+        EventExpr::Or(a, b) => eval_bitmap(cache, a).or(&eval_bitmap(cache, b)),
+        EventExpr::Xor(a, b) => eval_bitmap(cache, a).xor(&eval_bitmap(cache, b)),
+        EventExpr::AndNot(a, b) => eval_bitmap(cache, a).andnot(&eval_bitmap(cache, b)),
     }
-}
-
-const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(input: &[u8]) -> String {
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_ENC[((triple >> 18) & 0x3F) as usize]);
-        out.push(B64_ENC[((triple >> 12) & 0x3F) as usize]);
-        out.push(if chunk.len() > 1 {
-            B64_ENC[((triple >> 6) & 0x3F) as usize]
-        } else {
-            b'='
-        });
-        out.push(if chunk.len() > 2 {
-            B64_ENC[(triple & 0x3F) as usize]
-        } else {
-            b'='
-        });
-    }
-    String::from_utf8(out).expect("base64 is valid ASCII/UTF-8")
-}
-
-fn b64_val(b: u8) -> std::result::Result<u32, String> {
-    match b {
-        b'A'..=b'Z' => Ok((b - b'A') as u32),
-        b'a'..=b'z' => Ok((b - b'a' + 26) as u32),
-        b'0'..=b'9' => Ok((b - b'0' + 52) as u32),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(format!("invalid base64 byte {b}")),
-    }
-}
-
-fn base64_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
-    let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return Err("base64 length must be a multiple of 4".to_owned());
-    }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for quad in bytes.as_chunks::<4>().0 {
-        let v0 = b64_val(quad[0])?;
-        let v1 = b64_val(quad[1])?;
-        let pad2 = quad[2] == b'=';
-        let pad3 = quad[3] == b'=';
-        let v2 = if pad2 { 0 } else { b64_val(quad[2])? };
-        let v3 = if pad3 { 0 } else { b64_val(quad[3])? };
-        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-        out.push(((triple >> 16) & 0xFF) as u8);
-        if !pad2 {
-            out.push(((triple >> 8) & 0xFF) as u8);
-        }
-        if !pad3 {
-            out.push((triple & 0xFF) as u8);
-        }
-    }
-    Ok(out)
 }

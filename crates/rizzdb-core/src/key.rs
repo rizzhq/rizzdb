@@ -445,7 +445,7 @@ fn push_component(out: &mut KeyBuf, v: &Value) {
             out.extend_from_slice(rest);
             out.extend_from_slice(&[0, TERMINATOR]);
         }
-        Physical::Null | Physical::F64(_) | Physical::Json(_) => {
+        Physical::Null | Physical::F64(_) | Physical::Json(_) | Physical::Bytes(_) => {
             panic!("{v:?} cannot be a key component (ADR 0025)")
         }
     }
@@ -547,7 +547,7 @@ fn decode_component(bytes: &[u8], t: DataType) -> Option<(Value, &[u8])> {
             let s = std::str::from_utf8(&text).ok()?;
             Some((Value::text(s), &bytes[i + 2..]))
         }
-        PhysicalType::F64 | PhysicalType::Json => None,
+        PhysicalType::F64 | PhysicalType::Json | PhysicalType::Bytes => None,
     }
 }
 

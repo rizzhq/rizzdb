@@ -213,6 +213,11 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             w.u8(8);
             w.i64(t.micros());
         }
+        Value::Bytes(b) => {
+            w.u8(9);
+            w.len(b.len());
+            w.raw(b);
+        }
     }
 }
 
@@ -250,6 +255,10 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
         }
         7 => Value::date_days(get_days(r)?).map_err(|e| e.to_string())?,
         8 => Value::timestamp_micros(r.i64()?).map_err(|e| e.to_string())?,
+        9 => {
+            let n = r.u32()? as usize;
+            Value::bytes(r.bytes(n)?)
+        }
         t => return Err(format!("invalid value tag {t}")),
     })
 }
@@ -273,6 +282,7 @@ pub fn value_len(v: &Value) -> usize {
         Value::Decimal(_) => 9,
         Value::Date(_) => 4,
         Value::Timestamp(_) => 8,
+        Value::Bytes(b) => 4 + b.len(),
     }
 }
 
@@ -324,7 +334,7 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
             }
             0
         }
-        4 | 5 => {
+        4 | 5 | 9 => {
             let n = r.count(1)?;
             r.bytes(n)?;
             arc_str_heap(n)
@@ -417,6 +427,7 @@ pub fn put_data_type(w: &mut Writer, t: DataType) {
         }
         DataType::Date => w.u8(6),
         DataType::Timestamp => w.u8(7),
+        DataType::Bytes => w.u8(8),
     }
 }
 
@@ -438,6 +449,7 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
         }
         6 => DataType::Date,
         7 => DataType::Timestamp,
+        8 => DataType::Bytes,
         t => return Err(format!("invalid data type tag {t}")),
     })
 }
@@ -1250,11 +1262,11 @@ mod tests {
         let mut ts = vec![8];
         ts.extend_from_slice(&(TimestampMicros::MIN.micros() - 1).to_le_bytes());
         reject(&ts);
-        reject(&[9]);
+        reject(&[10]);
         for bad in [[5, 0, 0], [5, 19, 2], [5, 4, 5]] {
             assert!(get_data_type(&mut Reader::new(&bad)).is_err(), "{bad:?}");
         }
-        assert!(get_data_type(&mut Reader::new(&[8])).is_err());
+        assert!(get_data_type(&mut Reader::new(&[9])).is_err());
     }
 
     #[test]

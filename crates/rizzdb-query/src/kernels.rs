@@ -48,8 +48,9 @@ pub(crate) fn cmp_slots(col: &Column, i: usize, j: usize) -> Ordering {
         ColumnVec::Float64(v) => v[i].cmp(&v[j]),
         ColumnVec::Bool(v) => v[i].cmp(&v[j]),
         ColumnVec::Text(v) => v[i].as_ref().cmp(v[j].as_ref()),
-        // `bind` rejects ORDER BY on JSON; compared like `Value` for totality.
+        // `bind` rejects ORDER BY on JSON/Bytes; compared like `Value` for totality.
         ColumnVec::Json(v) => v[i].cmp(&v[j]),
+        ColumnVec::Bytes(v) => v[i].as_ref().cmp(v[j].as_ref()),
         ColumnVec::Dict(d) => {
             let (a, b) = (d.codes[i], d.codes[j]);
             let n = d.dict.len();
@@ -836,7 +837,7 @@ mod tests {
                     ColumnVec::Bool(v) => v[i] = true,
                     ColumnVec::Text(v) => v[i] = Arc::from("junk"),
                     ColumnVec::Dict(d) => d.codes[i] = u32::MAX,
-                    ColumnVec::Json(_) => unreachable!("not orderable"),
+                    ColumnVec::Json(_) | ColumnVec::Bytes(_) => unreachable!("not orderable"),
                 }
             }
         }

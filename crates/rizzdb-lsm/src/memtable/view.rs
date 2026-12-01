@@ -31,10 +31,12 @@ pub struct DeltaRoot {
     pub(super) text_len: usize,
     pub(super) json: Arena<Json>,
     pub(super) json_len: usize,
+    pub(super) bytes: Arena<Arc<[u8]>>,
+    pub(super) bytes_len: usize,
     /// Rows that may have an entry below `len` (a superset; exact for absent rows): the
     /// writer's [`RowSet`] shared, see its publication rule.
     pub(super) rows: RowSet,
-    /// Bytes of the strings and JSON texts below the arenas' lengths.
+    /// Bytes of the strings, JSON texts, and byte payloads below the arenas' lengths.
     pub(super) value_bytes: usize,
 }
 
@@ -86,6 +88,12 @@ impl DeltaRoot {
         self.json.get(raw as usize)
     }
 
+    /// The raw byte value of arena index `raw`.
+    pub(super) fn bytes_value(&self, raw: u64) -> Arc<[u8]> {
+        debug_assert!((raw as usize) < self.bytes_len, "Bytes {raw} published");
+        self.bytes.get(raw as usize)
+    }
+
     /// Column `c` of entry `i` as a value.
     fn value(&self, c: usize, i: usize) -> Value {
         let Some(raw) = self.raw(c, i) else {
@@ -100,6 +108,7 @@ impl DeltaRoot {
             PhysicalType::Bool => Value::Bool(raw != 0),
             PhysicalType::Text => Value::Text(self.text(raw)),
             PhysicalType::Json => Value::Json(self.json_value(raw)),
+            PhysicalType::Bytes => Value::Bytes(self.bytes_value(raw)),
         }
     }
 
@@ -239,10 +248,12 @@ impl DeltaRoot {
         let columns = self.schema.types().len();
         let chunk = 16 * ce + 8 * words + columns * (8 * ce + 8 * words);
         let arena_slot = std::mem::size_of::<crate::memtable::sync::SetOnce<Arc<str>>>()
-            .max(std::mem::size_of::<crate::memtable::sync::SetOnce<Json>>());
-        let arenas = (self.text.chunks() + self.json.chunks()) * ce * arena_slot
-            + self.value_bytes
-            + 32 * self.text_len;
+            .max(std::mem::size_of::<crate::memtable::sync::SetOnce<Json>>())
+            .max(std::mem::size_of::<crate::memtable::sync::SetOnce<Arc<[u8]>>>());
+        let arenas =
+            (self.text.chunks() + self.json.chunks() + self.bytes.chunks()) * ce * arena_slot
+                + self.value_bytes
+                + 32 * self.text_len;
         let entry = std::mem::size_of::<RunEntry>();
         self.chunks.len() * chunk + arenas + self.len * entry + self.rows.heap_bytes()
     }
