@@ -10,9 +10,11 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+WORKERS = 6
 
 REPOS = [
     ("postgres", "https://github.com/postgres/postgres.git"),
@@ -34,33 +36,53 @@ REPOS = [
     ("clickhouse", "https://github.com/ClickHouse/ClickHouse.git"),
 ]
 
+# Giant monorepos where full checkout carries hundreds of MB of docs/tests we never read.
+SPARSE_PATHS: dict[str, tuple[str, ...]] = {
+    "clickhouse": ("src", "base", "programs"),
+}
+
 
 def git(*args: str) -> bool:
     try:
         return subprocess.run(["git", *args], check=False).returncode == 0
     except OSError as e:
-        print(f"fetch-refs: git: {e}", file=sys.stderr)
+        print(f"fetch-refs: git: {e}", file=sys.stderr, flush=True)
         return False
+
+
+def sync_repo(refs: Path, name: str, url: str) -> bool:
+    d = refs / name
+    sparse = SPARSE_PATHS.get(name)
+    if (d / ".git").is_dir():
+        print(f"updating {name}", flush=True)
+        if sparse and not git("-C", str(d), "sparse-checkout", "set", *sparse):
+            return False
+        fetch_args = ["-C", str(d), "fetch", "-q", "--depth", "1"]
+        if sparse:
+            fetch_args.append("--filter=blob:none")
+        fetch_args.extend(["origin", "HEAD"])
+        return git(*fetch_args) and git("-C", str(d), "reset", "-q", "--hard", "FETCH_HEAD")
+
+    shutil.rmtree(d, ignore_errors=True)
+    print(f"cloning {name}", flush=True)
+    clone_args = ["clone", "-q", "--depth", "1"]
+    if sparse:
+        clone_args.extend(["--filter=blob:none", "--sparse"])
+    clone_args.extend([url, str(d)])
+    ok = git(*clone_args) and (not sparse or git("-C", str(d), "sparse-checkout", "set", *sparse))
+    if not ok:
+        shutil.rmtree(d, ignore_errors=True)
+    return ok
 
 
 def main() -> int:
     refs = ROOT / "refs"
     refs.mkdir(exist_ok=True)
-    failed = []
-    for name, url in REPOS:
-        d = refs / name
-        if (d / ".git").is_dir():
-            print(f"updating {name}")
-            if not (git("-C", str(d), "fetch", "-q", "--depth", "1", "origin", "HEAD")
-                    and git("-C", str(d), "reset", "-q", "--hard", "FETCH_HEAD")):
-                failed.append(name)
-        else:
-            print(f"cloning {name}")
-            if not git("clone", "-q", "--depth", "1", url, str(d)):
-                shutil.rmtree(d, ignore_errors=True)
-                failed.append(name)
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        futures = [(name, pool.submit(sync_repo, refs, name, url)) for name, url in REPOS]
+        failed = [name for name, fut in futures if not fut.result()]
     if failed:
-        print(f"not fetched: {' '.join(failed)}", file=sys.stderr)
+        print(f"not fetched: {' '.join(failed)}", file=sys.stderr, flush=True)
     return 0
 
 

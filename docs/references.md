@@ -61,7 +61,7 @@ the spec or ADR.
 | sqlparser-rs | github.com/apache/datafusion-sqlparser-rs | Rust | Apache-2.0 | SQL parser and AST used by DataFusion (P4 SQL frontend) |
 | sqllogictest-rs | github.com/risinglightdb/sqllogictest-rs | Rust | MIT / Apache-2.0 | `sqllogictest` runner and file format (P4 SQL corpus) |
 | pgwire | github.com/sunng87/pgwire | Rust | MIT / Apache-2.0 | PostgreSQL wire protocol in Rust (P4 server) |
-| clickhouse | github.com/ClickHouse/ClickHouse | C++ | Apache-2.0 | Vectorized execution (`PREWHERE`, two-level `GROUP BY` hash tables), bitmap/cohort/funnel analytics (`E1`), MergeTree partition pruning and skipping indexes (`P1`, `X1`) |
+| clickhouse | github.com/ClickHouse/ClickHouse | C++ | Apache-2.0 | Vectorized execution (`PREWHERE`, two-level `GROUP BY` hash tables), bitmap/cohort/funnel analytics (`E1`), MergeTree partition pruning and skipping indexes (`P1`, `X1`); sparse checkout (`src`, `base`, `programs`) |
 
 Candidates for later, not cloned yet: FoundationDB (simulation testing at scale), CockroachDB
 and Pebble (distributed MVCC, a Go LSM; M8), Lance (versioned columnar format).
