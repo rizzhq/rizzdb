@@ -240,7 +240,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     assert_eq!(st, 200);
     assert_eq!(sug2["brands"][0]["brand"], "NordTech");
 
-    // 6. Free-text multi-token search with disjunctive facets.
+    // 6. Native FTS multi-token search (BM25 + hyphen folding + typo tolerance) with disjunctive facets.
     let (st, vs) = http_json(
         &mut reader,
         &mut writer,
@@ -249,8 +249,37 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         None,
     );
     assert_eq!(st, 200);
-    assert_eq!(vs["facet_path"], "SearchScan");
+    assert_eq!(vs["facet_path"], "FTS");
     assert!(vs["total"].as_u64().unwrap() > 0);
+
+    // Hyphen folding: "wifi" must match "Wi-Fi 7" / "Wi-Fi 6E" products!
+    let (st, v_wifi) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?q=wifi&limit=10",
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(v_wifi["facet_path"], "FTS");
+    assert!(
+        v_wifi["total"].as_u64().unwrap() > 0,
+        "FTS query 'wifi' must match hyphenated 'Wi-Fi' products"
+    );
+
+    // Typo tolerance: "nordtch" (1 missing char) must match "NordTech" products!
+    let (st, v_typo) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?q=nordtch&limit=10",
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(
+        v_typo["total"].as_u64().unwrap() > 0,
+        "FTS typo query 'nordtch' must match 'NordTech' products"
+    );
 
     // 7. Product detail (records view event) + transactional checkout decrements stock.
     let (st, stock_page) = http_json(
