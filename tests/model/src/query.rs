@@ -43,7 +43,42 @@ fn eval(e: &BoundExpr, row: &Row) -> Value {
             _ => Value::Null,
         },
         BoundExpr::IsNull(a) => Value::Bool(eval(a, row) == Value::Null),
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => match (eval(expr, row), eval(pattern, row)) {
+            (Value::Text(s), Value::Text(p)) => Value::Bool(like_dp(&s, &p) ^ *negated),
+            _ => Value::Null,
+        },
     }
+}
+
+/// Independent textbook DP SQL `LIKE` matcher (`%` = any sequence, `_` = any single char)
+/// for differential verification against the engine's two-pointer matcher.
+fn like_dp(text: &str, pattern: &str) -> bool {
+    let s: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let mut dp = vec![false; s.len() + 1];
+    dp[0] = true;
+    for &pc in &p {
+        let mut next = vec![false; s.len() + 1];
+        if pc == '%' {
+            let mut seen = false;
+            for i in 0..=s.len() {
+                seen |= dp[i];
+                next[i] = seen;
+            }
+        } else {
+            for i in 0..s.len() {
+                if dp[i] && (pc == '_' || pc == s[i]) {
+                    next[i + 1] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[s.len()]
 }
 
 #[derive(Clone, Debug)]

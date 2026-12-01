@@ -30,12 +30,12 @@ pub enum Statement {
         /// Rows of literal values or positional parameters.
         rows: Vec<Vec<SqlArg>>,
     },
-    /// `UPDATE table SET col = val, ... [WHERE expr]`
+    /// `UPDATE table SET col = expr, ... [WHERE expr]`
     Update {
         /// Target table name.
         table: String,
-        /// `(column_name, value_or_param)` assignments.
-        assignments: Vec<(String, SqlArg)>,
+        /// `(column_name, value_expr)` assignments.
+        assignments: Vec<(String, SqlUpdateExpr)>,
         /// Optional `WHERE` filter.
         filter: Option<SqlExpr>,
     },
@@ -78,6 +78,8 @@ pub enum Statement {
 /// A parsed `SELECT` statement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectStmt {
+    /// `SELECT DISTINCT`.
+    pub distinct: bool,
     /// Projection / aggregate items.
     pub items: Vec<SelectItem>,
     /// Base table in `FROM`.
@@ -92,6 +94,8 @@ pub struct SelectStmt {
     pub order_by: Vec<OrderItem>,
     /// Optional `LIMIT`.
     pub limit: Option<usize>,
+    /// Optional `OFFSET`.
+    pub offset: Option<usize>,
 }
 
 /// A table reference `table [AS alias]`.
@@ -155,13 +159,39 @@ pub struct OrderItem {
     pub order: Order,
 }
 
-/// A literal value or positional parameter (`$1`, `$2`, ...) in `INSERT` / `UPDATE`.
+/// A literal value or positional parameter (`$1`, `$2`, ...) in `INSERT`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SqlArg {
     /// Constant literal value.
     Literal(Value),
     /// Positional parameter (1-based).
     Param(usize),
+}
+
+/// Binary arithmetic operator in `UPDATE SET` expressions (Phase 44).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlArithOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+}
+
+/// Right-hand-side expression of an `UPDATE table SET col = <expr>` assignment (Phase 44).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SqlUpdateExpr {
+    /// Constant literal.
+    Literal(Value),
+    /// Positional parameter (`$1`, `$2`, ...; 1-based).
+    Param(usize),
+    /// Reference to a column of the row being updated.
+    Column(String),
+    /// Binary arithmetic (`+`, `-`, `*`, `/`).
+    BinOp(SqlArithOp, Box<SqlUpdateExpr>, Box<SqlUpdateExpr>),
 }
 
 /// A parsed SQL expression.
@@ -183,6 +213,15 @@ pub enum SqlExpr {
     Not(Box<SqlExpr>),
     /// `IS NULL`.
     IsNull(Box<SqlExpr>),
+    /// `[NOT] LIKE`.
+    Like {
+        /// Subject expression.
+        expr: Box<SqlExpr>,
+        /// Pattern expression.
+        pattern: Box<SqlExpr>,
+        /// `true` for `NOT LIKE`.
+        negated: bool,
+    },
 }
 
 /// Parses a single SQL statement (trailing `;` optional).
@@ -321,6 +360,7 @@ impl Parser {
 
     fn parse_select(&mut self) -> Result<SelectStmt> {
         self.expect_kw("SELECT")?;
+        let distinct = self.eat_kw("DISTINCT");
         let mut items = Vec::new();
         loop {
             items.push(self.parse_select_item()?);
@@ -417,7 +457,23 @@ impl Parser {
             None
         };
 
+        let offset = if self.eat_kw("OFFSET") {
+            match self.bump() {
+                Some(Token::Int(n)) if n >= 0 => {
+                    Some(usize::try_from(n).map_err(|_| self.err("OFFSET out of range"))?)
+                }
+                other => {
+                    return Err(self.err(format!(
+                        "expected non-negative integer after OFFSET, found {other:?}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(SelectStmt {
+            distinct,
             items,
             from,
             joins,
@@ -425,6 +481,7 @@ impl Parser {
             group_by,
             order_by,
             limit,
+            offset,
         })
     }
 
@@ -526,7 +583,7 @@ impl Parser {
         loop {
             let col = self.parse_ident()?;
             self.expect(&Token::Eq)?;
-            let val = self.parse_arg()?;
+            let val = self.parse_update_expr()?;
             assignments.push((col, val));
             if !self.consume_if(&Token::Comma) {
                 break;
@@ -542,6 +599,59 @@ impl Parser {
             assignments,
             filter,
         })
+    }
+
+    fn parse_update_expr(&mut self) -> Result<SqlUpdateExpr> {
+        self.enter_depth()?;
+        let res = self.parse_update_add();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_update_add(&mut self) -> Result<SqlUpdateExpr> {
+        let mut lhs = self.parse_update_mul()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Plus) => SqlArithOp::Add,
+                Some(Token::Minus) => SqlArithOp::Sub,
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_update_mul()?;
+            lhs = SqlUpdateExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_update_mul(&mut self) -> Result<SqlUpdateExpr> {
+        let mut lhs = self.parse_update_atom()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Star) => SqlArithOp::Mul,
+                Some(Token::Slash) => SqlArithOp::Div,
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_update_atom()?;
+            lhs = SqlUpdateExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_update_atom(&mut self) -> Result<SqlUpdateExpr> {
+        if self.consume_if(&Token::LParen) {
+            let inner = self.parse_update_expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(inner);
+        }
+        if let Some(&Token::Param(idx)) = self.peek() {
+            self.pos += 1;
+            return Ok(SqlUpdateExpr::Param(idx));
+        }
+        if self.is_literal_start() {
+            return Ok(SqlUpdateExpr::Literal(self.parse_literal()?));
+        }
+        Ok(SqlUpdateExpr::Column(self.parse_ident()?))
     }
 
     fn parse_delete(&mut self) -> Result<Statement> {
@@ -744,6 +854,32 @@ impl Parser {
                 is_null
             });
         }
+        // `[NOT] IN (e1, e2, ...)` and `[NOT] LIKE pattern`
+        if self.eat_kw("NOT") {
+            if self.eat_kw("IN") {
+                return self.parse_in_list(lhs, true);
+            }
+            if self.eat_kw("LIKE") {
+                let pattern = self.parse_primary()?;
+                return Ok(SqlExpr::Like {
+                    expr: Box::new(lhs),
+                    pattern: Box::new(pattern),
+                    negated: true,
+                });
+            }
+            return Err(self.err("expected IN or LIKE after NOT"));
+        }
+        if self.eat_kw("IN") {
+            return self.parse_in_list(lhs, false);
+        }
+        if self.eat_kw("LIKE") {
+            let pattern = self.parse_primary()?;
+            return Ok(SqlExpr::Like {
+                expr: Box::new(lhs),
+                pattern: Box::new(pattern),
+                negated: false,
+            });
+        }
         let op = match self.peek() {
             Some(Token::Eq) => Some(CmpOp::Eq),
             Some(Token::Ne) => Some(CmpOp::Ne),
@@ -760,6 +896,32 @@ impl Parser {
         } else {
             Ok(lhs)
         }
+    }
+
+    fn parse_in_list(&mut self, lhs: SqlExpr, negated: bool) -> Result<SqlExpr> {
+        self.expect(&Token::LParen)?;
+        if self.peek() == Some(&Token::RParen) {
+            return Err(self.err("empty IN (...) list is not supported"));
+        }
+        let mut combined: Option<SqlExpr> = None;
+        loop {
+            let item = self.parse_primary()?;
+            let eq = SqlExpr::Cmp(CmpOp::Eq, Box::new(lhs.clone()), Box::new(item));
+            combined = Some(match combined {
+                None => eq,
+                Some(prev) => SqlExpr::Or(Box::new(prev), Box::new(eq)),
+            });
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        let expr = combined.expect("non-empty IN list");
+        Ok(if negated {
+            SqlExpr::Not(Box::new(expr))
+        } else {
+            expr
+        })
     }
 
     fn parse_primary(&mut self) -> Result<SqlExpr> {
@@ -862,8 +1024,9 @@ impl Parser {
 
 fn is_clause_keyword(s: &str) -> bool {
     [
-        "FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "JOIN", "INNER", "LEFT", "RIGHT", "FULL",
-        "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND", "OR", "ASC", "DESC", "AS", "SET", "VALUES",
+        "FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "DISTINCT", "JOIN", "INNER", "LEFT",
+        "RIGHT", "FULL", "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND", "OR", "ASC", "DESC", "AS",
+        "SET", "VALUES", "IN", "LIKE",
     ]
     .iter()
     .any(|kw| s.eq_ignore_ascii_case(kw))

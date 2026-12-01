@@ -324,3 +324,283 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
         "{err:?}"
     );
 }
+
+#[test]
+fn phase44_update_arithmetic_expressions() {
+    let vfs = Arc::new(SimVfs::new(4401));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE accounts (
+            id INT PRIMARY KEY,
+            balance INT,
+            bonus INT,
+            rate DOUBLE
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO accounts VALUES
+            (1, 100, 0, 1.5),
+            (2, 200, 5, 2.0),
+            (3, NULL, 10, NULL)",
+    )
+    .unwrap();
+
+    // Prepared UPDATE on PK fast path with $1, $2 parameters.
+    let transfer =
+        rizzdb_query::prepare_sql("UPDATE accounts SET balance = balance + $1 WHERE id = $2")
+            .unwrap();
+    assert_eq!(
+        transfer
+            .execute(&engine, &[Value::Int64(-25), Value::Int64(1)])
+            .unwrap(),
+        SqlResult::Affected(1)
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT balance FROM accounts WHERE id = 1"),
+        vec![vec![Value::Int64(75)]]
+    );
+
+    // Operator precedence (* / before + -), parentheses, and cross-column reference.
+    // For id=1: balance = 75 -> (75 + 15) * 2 / 3 - 10 = 90 * 2 / 3 - 10 = 50; bonus reads original balance (75) / 5 = 15.
+    // For id=2: balance = 200 -> (200 + 15) * 2 / 3 - 10 = 430 / 3 - 10 = 133; bonus = 200 / 5 = 40.
+    // For id=3: NULL propagates -> balance = NULL, bonus = NULL.
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "UPDATE accounts
+             SET balance = (balance + 15) * 2 / 3 - 10,
+                 bonus = balance / 5,
+                 rate = rate * 2.0 + 0.5"
+        )
+        .unwrap(),
+        SqlResult::Affected(3)
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, balance, bonus, rate FROM accounts ORDER BY id ASC"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(50),
+                Value::Int64(15),
+                Value::from(3.5_f64)
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Int64(133),
+                Value::Int64(40),
+                Value::from(4.5_f64)
+            ],
+            vec![Value::Int64(3), Value::Null, Value::Null, Value::Null],
+        ]
+    );
+
+    // Division by zero and integer overflow fail cleanly with Error::InvalidQuery.
+    let err = execute_sql(
+        &engine,
+        "UPDATE accounts SET balance = balance / 0 WHERE id = 1",
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+
+    execute_sql(
+        &engine,
+        &format!("UPDATE accounts SET balance = {} WHERE id = 1", i64::MAX),
+    )
+    .unwrap();
+    let err = execute_sql(
+        &engine,
+        "UPDATE accounts SET balance = balance + 1 WHERE id = 1",
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+}
+
+#[test]
+fn phase44_in_like_distinct_and_offset() {
+    let vfs = Arc::new(SimVfs::new(4402));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE products (
+            id INT PRIMARY KEY,
+            category TEXT,
+            name TEXT,
+            tag INT
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO products VALUES
+            (1, 'books', 'Rust Guide', 10),
+            (2, 'books', 'rust_101', 20),
+            (3, 'music', 'Český Folk', 10),
+            (4, 'music', 'Ambient', 30),
+            (5, NULL, '', NULL),
+            (6, 'books', NULL, 20)",
+    )
+    .unwrap();
+
+    // IN and NOT IN with literals, parameters, and 3VL NULL semantics.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE tag IN (10, 30) ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(3)],
+            vec![Value::Int64(4)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE tag IN (10, NULL) ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]
+    );
+    // 3VL: x NOT IN (10, NULL) is FALSE for 10 and NULL (unknown) for everything else -> 0 rows.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE tag NOT IN (10, NULL) ORDER BY id ASC"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    // NOT IN without NULL excludes matching rows AND rows where tag IS NULL.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE tag NOT IN (10, 20) ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(4)]]
+    );
+    let in_stmt =
+        rizzdb_query::prepare_sql("SELECT id FROM products WHERE tag IN ($1, $2) ORDER BY id ASC")
+            .unwrap();
+    match in_stmt
+        .execute(&engine, &[Value::Int64(20), Value::Int64(30)])
+        .unwrap()
+    {
+        SqlResult::Query(rs) => assert_eq!(
+            rs.to_rows(),
+            vec![
+                vec![Value::Int64(2)],
+                vec![Value::Int64(4)],
+                vec![Value::Int64(6)],
+            ]
+        ),
+        other => panic!("expected Query, got {other:?}"),
+    }
+
+    // LIKE and NOT LIKE: %, _, Unicode, empty string, NULL, and $1 parameter.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE name LIKE 'Rust%' ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE name LIKE 'Č_sk%' ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE name LIKE '' ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(5)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products WHERE name NOT LIKE '%u%' ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(3)],
+            vec![Value::Int64(4)],
+            vec![Value::Int64(5)],
+        ]
+    );
+    let like_stmt =
+        rizzdb_query::prepare_sql("SELECT id FROM products WHERE name LIKE $1 ORDER BY id ASC")
+            .unwrap();
+    match like_stmt.execute(&engine, &[Value::text("%10_")]).unwrap() {
+        SqlResult::Query(rs) => assert_eq!(rs.to_rows(), vec![vec![Value::Int64(2)]]),
+        other => panic!("expected Query, got {other:?}"),
+    }
+    // LIKE on non-Text column fails with Error::InvalidQuery.
+    let err = execute_sql(&engine, "SELECT id FROM products WHERE id LIKE '1%'").unwrap_err();
+    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+
+    // SELECT DISTINCT (including NULL collapsing) + ORDER BY + LIMIT + OFFSET.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT DISTINCT category FROM products ORDER BY category ASC"
+        ),
+        vec![
+            vec![Value::Null],
+            vec![Value::text("books")],
+            vec![Value::text("music")],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT DISTINCT category FROM products ORDER BY category ASC LIMIT 1 OFFSET 1"
+        ),
+        vec![vec![Value::text("books")]]
+    );
+
+    // LIMIT + OFFSET pagination (full planner and PreparedSql PK range fast path).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products ORDER BY id ASC LIMIT 2 OFFSET 2"
+        ),
+        vec![vec![Value::Int64(3)], vec![Value::Int64(4)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM products ORDER BY id ASC OFFSET 4"),
+        vec![vec![Value::Int64(5)], vec![Value::Int64(6)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM products ORDER BY id ASC LIMIT 2 OFFSET 100"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+
+    let pk_page = rizzdb_query::prepare_sql(
+        "SELECT id, tag FROM products WHERE id >= $1 AND id < $2 ORDER BY id ASC LIMIT 2 OFFSET 1",
+    )
+    .unwrap();
+    match pk_page
+        .execute(&engine, &[Value::Int64(2), Value::Int64(6)])
+        .unwrap()
+    {
+        SqlResult::Query(rs) => assert_eq!(
+            rs.to_rows(),
+            vec![
+                vec![Value::Int64(3), Value::Int64(10)],
+                vec![Value::Int64(4), Value::Int64(30)],
+            ]
+        ),
+        other => panic!("expected Query, got {other:?}"),
+    }
+}
