@@ -23,6 +23,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: read
   id-token: write
 
@@ -50,16 +51,41 @@ jobs:
           # The commit CI checked (workflow_run), else the head of main.
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      - name: Skip a commit that is no longer the head of main
+      - name: Skip if superseded by a newer CI push run
         id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          CI_RUN_NUMBER: ${{ github.event.workflow_run.run_number || 0 }}
         run: |
-          head=$(git ls-remote origin refs/heads/main | cut -f1)
           sha=$(git rev-parse HEAD)
           echo "sha=$sha" >>"$GITHUB_OUTPUT"
-          if [[ "$head" != "$sha" ]]; then
-            echo "::notice::$sha is not the head of main ($head); a later run deploys"
-            echo "skip=true" >>"$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" != "workflow_run" ]]; then
+            exit 0
           fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=20" > ci_runs.json
+          python3 - "$CI_RUN_NUMBER" "$sha" <<'PY'
+          import json, os, sys
+
+          cur_num = int(sys.argv[1])
+          cur_sha = sys.argv[2]
+          runs = json.load(open("ci_runs.json")).get("workflow_runs", [])
+          newer = [
+              r for r in runs
+              if r.get("run_number", 0) > cur_num
+              and (r.get("status") != "completed" or r.get("conclusion") == "success")
+          ]
+          if newer:
+              top = max(newer, key=lambda r: r["run_number"])
+              print(
+                  f"::notice::CI run #{cur_num} ({cur_sha[:7]}) is superseded by "
+                  f"CI run #{top['run_number']} ({top['head_sha'][:7]}, "
+                  f"status={top['status']}, conclusion={top.get('conclusion')}); skipping deploy"
+              )
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("skip=true\n")
+          PY
+          rm -f ci_runs.json
 
       - uses: docker/setup-buildx-action@v3
         if: steps.latest.outputs.skip != 'true'
