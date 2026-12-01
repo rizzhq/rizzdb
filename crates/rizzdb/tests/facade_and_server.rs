@@ -641,3 +641,96 @@ fn prepared_sql_pk_range_fast_path_bounds_mvcc_and_fallbacks() {
     snap.rollback().unwrap();
     db.close().unwrap();
 }
+
+#[test]
+fn phase49_event_and_cohort_analytics_persistence() {
+    use rizzdb::events::{CohortQuery, EventExpr};
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        let store = db.events("events").unwrap();
+
+        // Idempotent single mark + batched marks (with duplicates).
+        assert!(store.mark("signup", 0, 1).unwrap());
+        assert!(!store.mark("signup", 0, 1).unwrap());
+        let added = store
+            .mark_batch(&[
+                ("signup", 0, 1), // duplicate
+                ("signup", 0, 2),
+                ("signup", 0, 3),
+                ("signup", 0, 100_000), // multi-chunk (> 2^16)
+                ("signup", 1, 4),
+                ("signup", 1, 5),
+                ("active", 0, 1),
+                ("active", 0, 2),
+                ("active", 0, 3),
+                ("active", 0, 100_000),
+                ("active", 1, 1),
+                ("active", 1, 2),
+                ("active", 1, 4),
+                ("active", 1, 5),
+                ("active", 2, 1),
+                ("active", 2, 5),
+                ("paid", 1, 2),
+            ])
+            .unwrap();
+        assert_eq!(added, 16);
+
+        // Set algebra: AND, OR, XOR, AND NOT, AnyBucket.
+        let s0 = EventExpr::event("signup", 0);
+        let a1 = EventExpr::event("active", 1);
+        let p1 = EventExpr::event("paid", 1);
+        assert_eq!(store.count(&s0), 4);
+        assert_eq!(store.count(&s0.clone().and(a1.clone())), 2); // users 1, 2
+        assert_eq!(store.count(&s0.clone().or(a1.clone())), 6); // 1,2,3,4,5,100000
+        assert_eq!(store.count(&s0.clone().xor(a1.clone())), 4); // 3,4,5,100000
+        assert_eq!(store.count(&s0.clone().and_not(p1.clone())), 3); // 1,3,100000
+        assert!(store.contains(&s0.clone().and(p1.clone()), 2));
+        assert!(!store.contains(&s0.clone().and(p1.clone()), 1));
+
+        let active_any = EventExpr::any_bucket("active", 1..3);
+        let retained_any: Vec<u64> = store.users(&s0.clone().and(active_any)).iter().collect();
+        assert_eq!(retained_any, vec![1, 2]);
+
+        // Unmark removes durably from both table and bitmap.
+        assert!(store.unmark("signup", 0, 100_000).unwrap());
+        assert!(!store.unmark("signup", 0, 100_000).unwrap());
+        assert_eq!(store.count(&s0), 3);
+
+        // Retention cohort table (2 cohorts x 3-week window).
+        let tbl = store.cohort(&CohortQuery {
+            base_event: "signup".to_owned(),
+            target_event: "active".to_owned(),
+            start_bucket: 0,
+            num_cohorts: 2,
+            window: 3,
+        });
+        assert_eq!(tbl.rows.len(), 2);
+        assert_eq!(tbl.rows[0].base_count, 3);
+        assert_eq!(tbl.rows[0].retained, vec![3, 2, 1]);
+        assert_eq!(tbl.rows[1].base_count, 2);
+        assert_eq!(tbl.rows[1].retained, vec![2, 1, 0]);
+        assert!((tbl.rows[1].retention_pct(1) - 50.0).abs() < 1e-9);
+
+        // SQL interoperability on the exact same underlying table.
+        let sql_cnt = db
+            .query("SELECT COUNT(*) AS c FROM events WHERE event = 'signup' AND bucket = 0")
+            .unwrap();
+        assert_eq!(sql_cnt.row(0).get_i64("c").unwrap(), Some(3));
+
+        drop(store);
+        db.close().unwrap();
+    }
+
+    // Reopen database: EventStore rebuilds roaring bitmaps from durable table state.
+    let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    let store = db.events("events").unwrap();
+    assert_eq!(store.count(&EventExpr::event("signup", 0)), 3);
+    assert_eq!(
+        store.count(&EventExpr::event("signup", 0).and(EventExpr::event("active", 1))),
+        2
+    );
+    drop(store);
+    db.close().unwrap();
+}

@@ -594,6 +594,26 @@ fn main() {
                 print!("{}", report.render());
             }
         }
+        Some("events-cohort") => {
+            let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
+            let args: Vec<String> = std::env::args().collect();
+            let storage_val = args
+                .iter()
+                .position(|a| a == "--storage")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str);
+            let opts = rizzdb_bench::events_cohort::EventsCohortOpts {
+                dir: std::path::PathBuf::from(dir),
+                users: usize::try_from(arg("--users", 20_000)).expect("users"),
+                cohorts: usize::try_from(arg("--cohorts", 12)).expect("cohorts"),
+                window: usize::try_from(arg("--window", 8)).expect("window"),
+                batch_size: usize::try_from(arg("--batch", 2_000)).expect("batch"),
+                reps: usize::try_from(arg("--reps", 200)).expect("reps"),
+                storage: rizzdb_bench::parse_storage(storage_val, rizzdb_txn::RowStorage::Lsm),
+            };
+            let report = rizzdb_bench::events_cohort::run_events_cohort(&opts);
+            print!("{}", report.render(&opts));
+        }
         Some("recovery") => recovery(),
         _ => {
             eprintln!(

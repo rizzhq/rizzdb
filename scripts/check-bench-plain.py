@@ -98,6 +98,9 @@ def run_checks(binaries: Path, scratch: Path) -> int:
     check("oltp-embedded", exp, "oltp-embedded", "--dir", scratch_dir("oltp-embedded"),
           "--rows", "300", "--reads", "100", "--scans", "20", "--sync-ops", "20",
           "--async-ops", "50", "--storage", "lsm")
+    check("events-cohort", exp, "events-cohort", "--dir", scratch_dir("events-cohort"),
+          "--users", "200", "--cohorts", "4", "--window", "4", "--batch", "100",
+          "--reps", "20", "--storage", "lsm")
 
     if failed:
         return 1
