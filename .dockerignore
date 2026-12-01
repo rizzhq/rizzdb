@@ -1,0 +1,5 @@
+target/
+refs/
+.git/
+*.db/
+*.log

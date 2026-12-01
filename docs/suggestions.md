@@ -184,3 +184,4 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   should answer this; worth a workload in `rizzdb-bench` that measures a cohort table (many
   intersections of large sets with cheap counts) and a high-rate append of marks against the
   bitmap index's write cost.
+- 2026-12-01 (Phase 52 demo e-shop dogfooding): SQL aggregates currently only accept a column reference inside `SUM(col)`/`AVG(col)` (not arithmetic expressions like `SUM(qty * unit_price_cents)`), and `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` would simplify idempotent app startup.

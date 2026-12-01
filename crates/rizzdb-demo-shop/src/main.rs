@@ -1,19 +1,27 @@
-//! CLI entry point for `rizzdb-demo-shop` (seeder + web server).
+//! CLI entry point for `rizzdb-demo-shop` (seeder + Cloud Run / local HTTP server).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
+use rizzdb_demo_shop::http::DemoHttpServer;
 use rizzdb_demo_shop::seed::{Scale, open_or_create, seed_database};
+use rizzdb_demo_shop::shop::ShopApp;
 
 #[allow(clippy::disallowed_methods)] // standalone CLI binary outside deterministic simulation
 fn main() {
-    let mut dir = PathBuf::from("rizzdb-demo-shop.db");
+    let default_port = std::env::var("PORT").unwrap_or_else(|_| "8080".to_owned());
+    let mut addr = format!("0.0.0.0:{default_port}");
+    let mut dir = PathBuf::from(
+        std::env::var("RIZZDB_DEMO_DIR").unwrap_or_else(|_| "rizzdb-demo-shop.db".to_owned()),
+    );
     let mut scale = Scale::Medium;
     let mut seed_only = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--addr" => addr = args.next().expect("missing --addr value"),
             "--dir" => dir = PathBuf::from(args.next().expect("missing --dir value")),
             "--scale" => {
                 let s = args.next().expect("missing --scale value");
@@ -22,7 +30,7 @@ fn main() {
             "--seed-only" => seed_only = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: rizzdb-demo-shop [--dir DIR] [--scale small|medium|large] [--seed-only]"
+                    "Usage: rizzdb-demo-shop [--addr 0.0.0.0:8080] [--dir DIR] [--scale small|medium|large] [--seed-only]"
                 );
                 return;
             }
@@ -36,7 +44,7 @@ fn main() {
     let summary = seed_database(&db, &events, scale).expect("seed_database");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
     println!(
-        "rizzdb-demo-shop ready ({elapsed_ms:.1} ms): categories={} products={} users={} orders={} order_items={} event_marks={}",
+        "rizzdb-demo-shop DB ready ({elapsed_ms:.1} ms): categories={} products={} users={} orders={} order_items={} event_marks={}",
         summary.categories,
         summary.products,
         summary.users,
@@ -48,5 +56,15 @@ fn main() {
     if seed_only {
         drop(events);
         db.close().expect("db.close");
+        return;
+    }
+
+    let app = Arc::new(ShopApp::new(db, events).expect("ShopApp::new"));
+    let srv = DemoHttpServer::bind(&addr, Arc::clone(&app)).expect("DemoHttpServer::bind");
+    println!("rizzdb-demo-shop listening on http://{}", srv.local_addr());
+
+    // Stay alive indefinitely (Cloud Run sends SIGTERM on scale-to-zero).
+    loop {
+        std::thread::park();
     }
 }

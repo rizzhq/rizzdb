@@ -17,7 +17,6 @@ Statuses: `Planned` · `In progress` · `Done`.
 
 | ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
 | --- | --- | --- | --- | --- | --- | --- |
-| `#24` | **P1** | Demo & Dogfooding | Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy) | `#5`, `#7`, `#8` | **In progress** | [52](specs/phase-52-demo-eshop.md) |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#12` | **P1** | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
@@ -41,6 +40,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#8` | — | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Done** | [35](specs/phase-35-facade-and-pgwire-server.md), [36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [37](specs/phase-37-projected-pk-reads-and-embedded-wal.md) |
 | `#9` | — | Facade & Server | Standalone pgwire TCP server (Simple Query) | `#5`, `#8` | **Done** | [35](specs/phase-35-facade-and-pgwire-server.md) |
 | `#10` | — | Benchmarks | Embedded OLTP benchmark & SQLite comparison runner | — | **Done** | [41](specs/phase-41-embedded-oltp-benchmark.md) |
+| `#24` | — | Demo & Dogfooding | Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy) | `#5`, `#7`, `#8` | **Done** | [52](specs/phase-52-demo-eshop.md) |
 
 ---
 
@@ -48,11 +48,6 @@ Statuses: `Planned` · `In progress` · `Done`.
 
 ### P1 — Next up
 
-- **`#24` — Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy)**
-  - Self-contained Rust web app (`crates/rizzdb-demo-shop`) over embedded `rizzdb` +
-    `rizzdb-events` with realistic catalog/orders/events seed data, faceted storefront,
-    transactional checkout, SQL + cohort analytics dashboard, SQL/Latency Inspector, and
-    pre-seeded scale-to-zero Cloud Run `Dockerfile`.
 - **`#11` — pgwire Extended Query Protocol, auth/TLS & timeouts**
   - Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and server-side prepared
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
@@ -158,6 +153,11 @@ Statuses: `Planned` · `In progress` · `Done`.
   graceful shutdown.
 - **`#10`:** Repeatable embedded OLTP benchmark (`rizzdb-experiment oltp-embedded`) and native
   `libsqlite3` comparison runner (`scripts/bench/oltp-compare-sqlite.py`).
+- **`#24`:** Self-contained Demo E-shop (`crates/rizzdb-demo-shop`) over embedded `rizzdb` +
+  `rizzdb-events` with deterministic seeder (`10k` products, `40k` orders, `100k` items, `86.5k`
+  events; `16 MiB` on disk), faceted storefront, ACID checkout, SQL OLAP + roaring funnel/cohort
+  dashboard, read-only SQL playground, live SQL/Latency Inspector, and pre-seeded scale-to-zero
+  Cloud Run `Dockerfile` + [deploy-demo-shop.md](deploy-demo-shop.md).
 
 ---
 

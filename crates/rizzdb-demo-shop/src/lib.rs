@@ -3,4 +3,6 @@
 //! Dogfoods RizzDB across OLTP (faceted catalog, transactional checkout), OLAP (SQL revenue and
 //! category analytics), and behavioral funnel/cohort analytics (`EventStore`).
 
+pub mod http;
 pub mod seed;
+pub mod shop;
