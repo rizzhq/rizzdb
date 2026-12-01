@@ -125,8 +125,8 @@ pub struct SelectStmt {
     pub distinct: bool,
     /// Projection / aggregate items.
     pub items: Vec<SelectItem>,
-    /// Base table in `FROM`.
-    pub from: TableRef,
+    /// Optional base table in `FROM` (`None` for constant/expression `SELECT`).
+    pub from: Option<TableRef>,
     /// Zero or more `JOIN` clauses.
     pub joins: Vec<JoinClause>,
     /// Optional `WHERE` expression.
@@ -173,7 +173,7 @@ pub struct ColRef {
 }
 
 /// One item in a `SELECT` list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SelectItem {
     /// `*` (all columns from all tables in `FROM`/`JOIN`).
     Wildcard,
@@ -190,6 +190,13 @@ pub enum SelectItem {
         func: AggFunc,
         /// Input column (`None` for `COUNT(*)`).
         col: Option<ColRef>,
+        /// Optional output alias.
+        alias: Option<String>,
+    },
+    /// General scalar/arithmetic/`CASE`/function expression `[AS alias]` (Phase 46).
+    Expr {
+        /// Expression to evaluate.
+        expr: SqlExpr,
         /// Optional output alias.
         alias: Option<String>,
     },
@@ -273,6 +280,26 @@ pub enum SqlExpr {
         pattern: Box<SqlExpr>,
         /// `true` for `NOT LIKE`.
         negated: bool,
+    },
+    /// Arithmetic binary operation `+`, `-`, `*`, `/` (Phase 46).
+    BinOp(SqlArithOp, Box<SqlExpr>, Box<SqlExpr>),
+    /// Unary negation `-expr` (Phase 46).
+    Neg(Box<SqlExpr>),
+    /// `CASE [operand] WHEN cond THEN val ... [ELSE val] END` (Phase 46).
+    Case {
+        /// Optional simple-CASE operand (`None` for searched `CASE WHEN ...`).
+        operand: Option<Box<SqlExpr>>,
+        /// `(when_expr, then_expr)` branches in order.
+        branches: Vec<(SqlExpr, SqlExpr)>,
+        /// Optional `ELSE` expression (defaults to `NULL`).
+        else_expr: Option<Box<SqlExpr>>,
+    },
+    /// Scalar function call `FUNC(arg1, ...)` (Phase 46).
+    Func {
+        /// Uppercase function name.
+        name: String,
+        /// Argument expressions.
+        args: Vec<SqlExpr>,
     },
 }
 
@@ -424,43 +451,48 @@ impl Parser {
                 break;
             }
         }
-        self.expect_kw("FROM")?;
-        let from = self.parse_table_ref()?;
+        let from = if self.eat_kw("FROM") {
+            Some(self.parse_table_ref()?)
+        } else {
+            None
+        };
         let mut joins = Vec::new();
-        loop {
-            let kind = if self.eat_kw("INNER") {
-                self.expect_kw("JOIN")?;
-                Some(JoinKind::Inner)
-            } else if self.eat_kw("JOIN") {
-                Some(JoinKind::Inner)
-            } else if self.eat_kw("LEFT") {
-                if self.eat_kw("SEMI") {
+        if from.is_some() {
+            loop {
+                let kind = if self.eat_kw("INNER") {
                     self.expect_kw("JOIN")?;
-                    Some(JoinKind::Semi)
-                } else if self.eat_kw("ANTI") {
+                    Some(JoinKind::Inner)
+                } else if self.eat_kw("JOIN") {
+                    Some(JoinKind::Inner)
+                } else if self.eat_kw("LEFT") {
+                    if self.eat_kw("SEMI") {
+                        self.expect_kw("JOIN")?;
+                        Some(JoinKind::Semi)
+                    } else if self.eat_kw("ANTI") {
+                        self.expect_kw("JOIN")?;
+                        Some(JoinKind::Anti)
+                    } else {
+                        let _ = self.eat_kw("OUTER");
+                        self.expect_kw("JOIN")?;
+                        Some(JoinKind::Left)
+                    }
+                } else if self.eat_kw("CROSS") {
                     self.expect_kw("JOIN")?;
-                    Some(JoinKind::Anti)
+                    Some(JoinKind::Inner)
                 } else {
-                    let _ = self.eat_kw("OUTER");
-                    self.expect_kw("JOIN")?;
-                    Some(JoinKind::Left)
-                }
-            } else if self.eat_kw("CROSS") {
-                self.expect_kw("JOIN")?;
-                Some(JoinKind::Inner)
-            } else {
-                None
-            };
-            let Some(kind) = kind else {
-                break;
-            };
-            let table = self.parse_table_ref()?;
-            let on = if self.eat_kw("ON") {
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
-            joins.push(JoinClause { kind, table, on });
+                    None
+                };
+                let Some(kind) = kind else {
+                    break;
+                };
+                let table = self.parse_table_ref()?;
+                let on = if self.eat_kw("ON") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                joins.push(JoinClause { kind, table, on });
+            }
         }
 
         let filter = if self.eat_kw("WHERE") {
@@ -552,33 +584,13 @@ impl Parser {
         if self.consume_if(&Token::Star) {
             return Ok(SelectItem::Wildcard);
         }
-        // Check aggregate function: `COUNT(...)`, `SUM(...)`, `AVG(...)`, `MIN(...)`, `MAX(...)`.
-        if let Some(Token::Ident(name)) = self.peek()
-            && self.peek_next() == Some(&Token::LParen)
-        {
-            let func = match name.to_ascii_uppercase().as_str() {
-                "COUNT" => Some(AggFunc::Count),
-                "SUM" => Some(AggFunc::Sum),
-                "AVG" => Some(AggFunc::Avg),
-                "MIN" => Some(AggFunc::Min),
-                "MAX" => Some(AggFunc::Max),
-                _ => None,
-            };
-            if let Some(func) = func {
-                self.pos += 2; // ident + '('
-                let col = if self.consume_if(&Token::Star) {
-                    None
-                } else {
-                    Some(self.parse_col_ref()?)
-                };
-                self.expect(&Token::RParen)?;
-                let alias = self.parse_optional_alias()?;
-                return Ok(SelectItem::Agg { func, col, alias });
-            }
-        }
-        let col = self.parse_col_ref()?;
+        let expr = self.parse_expr()?;
         let alias = self.parse_optional_alias()?;
-        Ok(SelectItem::Column { col, alias })
+        match expr {
+            SqlExpr::Column(col) => Ok(SelectItem::Column { col, alias }),
+            SqlExpr::Agg { func, col } => Ok(SelectItem::Agg { func, col, alias }),
+            other => Ok(SelectItem::Expr { expr: other, alias }),
+        }
     }
 
     fn parse_optional_alias(&mut self) -> Result<Option<String>> {
@@ -979,7 +991,7 @@ impl Parser {
     }
 
     fn parse_cmp(&mut self) -> Result<SqlExpr> {
-        let lhs = self.parse_primary()?;
+        let lhs = self.parse_additive()?;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             self.expect_kw("NULL")?;
@@ -990,26 +1002,32 @@ impl Parser {
                 is_null
             });
         }
-        // `[NOT] IN (e1, e2, ...)` and `[NOT] LIKE pattern`
+        // `[NOT] BETWEEN low AND high`, `[NOT] IN (e1, ...)`, `[NOT] LIKE pattern`
         if self.eat_kw("NOT") {
+            if self.eat_kw("BETWEEN") {
+                return self.parse_between(lhs, true);
+            }
             if self.eat_kw("IN") {
                 return self.parse_in_list(lhs, true);
             }
             if self.eat_kw("LIKE") {
-                let pattern = self.parse_primary()?;
+                let pattern = self.parse_additive()?;
                 return Ok(SqlExpr::Like {
                     expr: Box::new(lhs),
                     pattern: Box::new(pattern),
                     negated: true,
                 });
             }
-            return Err(self.err("expected IN or LIKE after NOT"));
+            return Err(self.err("expected BETWEEN, IN, or LIKE after NOT"));
+        }
+        if self.eat_kw("BETWEEN") {
+            return self.parse_between(lhs, false);
         }
         if self.eat_kw("IN") {
             return self.parse_in_list(lhs, false);
         }
         if self.eat_kw("LIKE") {
-            let pattern = self.parse_primary()?;
+            let pattern = self.parse_additive()?;
             return Ok(SqlExpr::Like {
                 expr: Box::new(lhs),
                 pattern: Box::new(pattern),
@@ -1027,11 +1045,30 @@ impl Parser {
         };
         if let Some(op) = op {
             self.pos += 1;
-            let rhs = self.parse_primary()?;
+            let rhs = self.parse_additive()?;
             Ok(SqlExpr::Cmp(op, Box::new(lhs), Box::new(rhs)))
         } else {
             Ok(lhs)
         }
+    }
+
+    fn parse_between(&mut self, lhs: SqlExpr, negated: bool) -> Result<SqlExpr> {
+        let low = self.parse_additive()?;
+        self.expect_kw("AND")?;
+        let high = self.parse_additive()?;
+        let pred = SqlExpr::And(
+            Box::new(SqlExpr::Cmp(
+                CmpOp::Ge,
+                Box::new(lhs.clone()),
+                Box::new(low),
+            )),
+            Box::new(SqlExpr::Cmp(CmpOp::Le, Box::new(lhs), Box::new(high))),
+        );
+        Ok(if negated {
+            SqlExpr::Not(Box::new(pred))
+        } else {
+            pred
+        })
     }
 
     fn parse_in_list(&mut self, lhs: SqlExpr, negated: bool) -> Result<SqlExpr> {
@@ -1041,7 +1078,7 @@ impl Parser {
         }
         let mut combined: Option<SqlExpr> = None;
         loop {
-            let item = self.parse_primary()?;
+            let item = self.parse_additive()?;
             let eq = SqlExpr::Cmp(CmpOp::Eq, Box::new(lhs.clone()), Box::new(item));
             combined = Some(match combined {
                 None => eq,
@@ -1060,11 +1097,97 @@ impl Parser {
         })
     }
 
+    fn parse_additive(&mut self) -> Result<SqlExpr> {
+        let mut lhs = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Plus) => Some(SqlArithOp::Add),
+                Some(Token::Minus) => Some(SqlArithOp::Sub),
+                _ => None,
+            };
+            let Some(op) = op else {
+                break;
+            };
+            self.pos += 1;
+            let rhs = self.parse_multiplicative()?;
+            lhs = SqlExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<SqlExpr> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Some(Token::Star) => Some(SqlArithOp::Mul),
+                Some(Token::Slash) => Some(SqlArithOp::Div),
+                _ => None,
+            };
+            let Some(op) = op else {
+                break;
+            };
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            lhs = SqlExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<SqlExpr> {
+        if self.peek() == Some(&Token::Minus)
+            && !matches!(self.peek_next(), Some(Token::Int(_) | Token::Float(_)))
+        {
+            self.pos += 1;
+            self.enter_depth()?;
+            let inner = self.parse_unary();
+            self.depth -= 1;
+            return Ok(SqlExpr::Neg(Box::new(inner?)));
+        }
+        self.parse_primary()
+    }
+
+    fn parse_case(&mut self) -> Result<SqlExpr> {
+        self.enter_depth()?;
+        let res = (|| {
+            let operand = if self.is_kw("WHEN") {
+                None
+            } else {
+                Some(Box::new(self.parse_expr()?))
+            };
+            let mut branches = Vec::new();
+            while self.eat_kw("WHEN") {
+                let cond = self.parse_expr()?;
+                self.expect_kw("THEN")?;
+                let val = self.parse_expr()?;
+                branches.push((cond, val));
+            }
+            if branches.is_empty() {
+                return Err(self.err("CASE requires at least one WHEN ... THEN branch"));
+            }
+            let else_expr = if self.eat_kw("ELSE") {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect_kw("END")?;
+            Ok(SqlExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            })
+        })();
+        self.depth -= 1;
+        res
+    }
+
     fn parse_primary(&mut self) -> Result<SqlExpr> {
         if self.consume_if(&Token::LParen) {
             let inner = self.parse_expr()?;
             self.expect(&Token::RParen)?;
             return Ok(inner);
+        }
+        if self.eat_kw("CASE") {
+            return self.parse_case();
         }
         if let Some(&Token::Param(idx)) = self.peek() {
             self.pos += 1;
@@ -1075,16 +1198,33 @@ impl Parser {
         }
         if let Some(Token::Ident(name)) = self.peek()
             && self.peek_next() == Some(&Token::LParen)
-            && let Some(func) = parse_agg_func_name(name)
         {
+            let name = name.clone();
+            if let Some(func) = parse_agg_func_name(&name) {
+                self.pos += 2; // consume func name and '('
+                let col = if func == AggFunc::Count && self.consume_if(&Token::Star) {
+                    None
+                } else {
+                    Some(self.parse_col_ref()?)
+                };
+                self.expect(&Token::RParen)?;
+                return Ok(SqlExpr::Agg { func, col });
+            }
             self.pos += 2; // consume func name and '('
-            let col = if func == AggFunc::Count && self.consume_if(&Token::Star) {
-                None
-            } else {
-                Some(self.parse_col_ref()?)
-            };
+            let mut args = Vec::new();
+            if self.peek() != Some(&Token::RParen) {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
             self.expect(&Token::RParen)?;
-            return Ok(SqlExpr::Agg { func, col });
+            return Ok(SqlExpr::Func {
+                name: name.to_ascii_uppercase(),
+                args,
+            });
         }
         Ok(SqlExpr::Column(self.parse_col_ref()?))
     }
@@ -1191,7 +1331,8 @@ fn is_clause_keyword(s: &str) -> bool {
     [
         "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "DISTINCT", "JOIN",
         "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND", "OR",
-        "ASC", "DESC", "AS", "SET", "VALUES", "IN", "LIKE",
+        "ASC", "DESC", "AS", "SET", "VALUES", "IN", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN",
+        "ELSE", "END",
     ]
     .iter()
     .any(|kw| s.eq_ignore_ascii_case(kw))

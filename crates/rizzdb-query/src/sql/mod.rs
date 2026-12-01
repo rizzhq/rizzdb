@@ -3,6 +3,7 @@
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX`.
 
 mod binder;
+mod expr_eval;
 mod lexer;
 mod parser;
 
@@ -403,6 +404,15 @@ fn contains_join(plan: &LogicalPlan) -> bool {
 }
 
 fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
+    if expr_eval::select_needs_expr_eval(select) {
+        return expr_eval::exec_select_with_exprs(reader, select, &|plain| {
+            exec_select_plain(reader, plain)
+        });
+    }
+    exec_select_plain(reader, select)
+}
+
+fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let logical = binder::bind_select(reader, select)?;
     let opt = optimize(logical);
     // Single-table queries without joins go through the fast physical planner when possible.
@@ -742,9 +752,11 @@ fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
         || !select.joins.is_empty()
         || !select.group_by.is_empty()
         || !select.order_by.is_empty()
+        || expr_eval::select_needs_expr_eval(select)
     {
         return None;
     }
+    let from = select.from.as_ref()?;
     let SqlExpr::Cmp(crate::CmpOp::Eq, lhs, rhs) = select.filter.as_ref()? else {
         return None;
     };
@@ -757,8 +769,8 @@ fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
             _ => return None,
         };
     if let Some(t) = &col_ref.table {
-        let alias = select.from.alias.as_deref().unwrap_or(&select.from.name);
-        if t != alias && t != &select.from.name {
+        let alias = from.alias.as_deref().unwrap_or(&from.name);
+        if t != alias && t != &from.name {
             return None;
         }
     }
@@ -770,8 +782,8 @@ fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
             match item {
                 SelectItem::Column { col, alias } => {
                     if let Some(t) = &col.table {
-                        let table_alias = select.from.alias.as_deref().unwrap_or(&select.from.name);
-                        if t != table_alias && t != &select.from.name {
+                        let table_alias = from.alias.as_deref().unwrap_or(&from.name);
+                        if t != table_alias && t != &from.name {
                             return None;
                         }
                     }
@@ -784,7 +796,7 @@ fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
         Some(cols)
     };
     Some(PkSelectFastPath {
-        table: select.from.name.clone(),
+        table: from.name.clone(),
         key_col: col_ref.column.clone(),
         key_arg,
         projection,
@@ -906,14 +918,16 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         || select.having.is_some()
         || !select.joins.is_empty()
         || !select.group_by.is_empty()
+        || expr_eval::select_needs_expr_eval(select)
     {
         return None;
     }
+    let from = select.from.as_ref()?;
     let filter = select.filter.as_ref()?;
     let (key_col, lower, upper) = match filter {
         SqlExpr::And(lhs, rhs) => {
-            let (c1, lo1, inc1, arg1) = extract_range_cmp(lhs, &select.from)?;
-            let (c2, lo2, inc2, arg2) = extract_range_cmp(rhs, &select.from)?;
+            let (c1, lo1, inc1, arg1) = extract_range_cmp(lhs, from)?;
+            let (c2, lo2, inc2, arg2) = extract_range_cmp(rhs, from)?;
             if c1 != c2 || lo1 == lo2 {
                 return None;
             }
@@ -931,7 +945,7 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
             }
         }
         other => {
-            let (col, is_lower, inc, arg) = extract_range_cmp(other, &select.from)?;
+            let (col, is_lower, inc, arg) = extract_range_cmp(other, from)?;
             let b = if inc {
                 ArgBound::Included(arg)
             } else {
@@ -950,7 +964,7 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         }
         let o = &select.order_by[0];
         if o.order != Order::Asc
-            || !col_matches_table(&o.target, &select.from)
+            || !col_matches_table(&o.target, from)
             || o.target.column != key_col
         {
             return None;
@@ -963,7 +977,7 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         for item in &select.items {
             match item {
                 SelectItem::Column { col, alias } => {
-                    if !col_matches_table(col, &select.from) {
+                    if !col_matches_table(col, from) {
                         return None;
                     }
                     let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
@@ -975,7 +989,7 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         Some(cols)
     };
     Some(PkRangeFastPath {
-        table: select.from.name.clone(),
+        table: from.name.clone(),
         key_col,
         lower,
         upper,
@@ -1117,13 +1131,26 @@ fn max_param_in_expr(expr: &SqlExpr) -> usize {
     match expr {
         SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Agg { .. } => 0,
         SqlExpr::Param(i) => *i,
-        SqlExpr::Cmp(_, a, b) | SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
-            max_param_in_expr(a).max(max_param_in_expr(b))
-        }
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => max_param_in_expr(a).max(max_param_in_expr(b)),
         SqlExpr::Like { expr, pattern, .. } => {
             max_param_in_expr(expr).max(max_param_in_expr(pattern))
         }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) => max_param_in_expr(a),
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => max_param_in_expr(a),
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let mut m = operand.as_deref().map_or(0, max_param_in_expr);
+            for (w, t) in branches {
+                m = m.max(max_param_in_expr(w)).max(max_param_in_expr(t));
+            }
+            m.max(else_expr.as_deref().map_or(0, max_param_in_expr))
+        }
+        SqlExpr::Func { args, .. } => args.iter().map(max_param_in_expr).max().unwrap_or(0),
     }
 }
 
@@ -1133,6 +1160,11 @@ fn max_param_in_select(select: &SelectStmt) -> usize {
         .as_ref()
         .map_or(0, max_param_in_expr)
         .max(select.having.as_ref().map_or(0, max_param_in_expr));
+    for item in &select.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            m = m.max(max_param_in_expr(expr));
+        }
+    }
     for j in &select.joins {
         if let Some(on) = &j.on {
             m = m.max(max_param_in_expr(on));
@@ -1211,12 +1243,53 @@ fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
             pattern: Box::new(subst_expr(pattern, params)?),
             negated: *negated,
         },
+        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
+            *op,
+            Box::new(subst_expr(a, params)?),
+            Box::new(subst_expr(b, params)?),
+        ),
+        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(subst_expr(a, params)?)),
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => SqlExpr::Case {
+            operand: operand
+                .as_deref()
+                .map(|e| subst_expr(e, params).map(Box::new))
+                .transpose()?,
+            branches: branches
+                .iter()
+                .map(|(w, t)| Ok((subst_expr(w, params)?, subst_expr(t, params)?)))
+                .collect::<Result<Vec<_>>>()?,
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| subst_expr(e, params).map(Box::new))
+                .transpose()?,
+        },
+        SqlExpr::Func { name, args } => SqlExpr::Func {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_expr(a, params))
+                .collect::<Result<Vec<_>>>()?,
+        },
     })
 }
 
 fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
     if params.is_empty() && max_param_in_select(select) == 0 {
         return Ok(select.clone());
+    }
+    let mut items = Vec::with_capacity(select.items.len());
+    for item in &select.items {
+        match item {
+            SelectItem::Expr { expr, alias } => items.push(SelectItem::Expr {
+                expr: subst_expr(expr, params)?,
+                alias: alias.clone(),
+            }),
+            other => items.push(other.clone()),
+        }
     }
     let mut joins = Vec::with_capacity(select.joins.len());
     for j in &select.joins {
@@ -1228,7 +1301,7 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
     }
     Ok(SelectStmt {
         distinct: select.distinct,
-        items: select.items.clone(),
+        items,
         from: select.from.clone(),
         joins,
         filter: select

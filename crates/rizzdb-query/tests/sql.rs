@@ -825,3 +825,145 @@ fn phase45_having_clause() {
         Err(Error::InvalidQuery { .. })
     ));
 }
+
+#[test]
+fn phase46_case_between_arithmetic_and_functions() {
+    let vfs = Arc::new(SimVfs::new(4601));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    // SELECT without FROM.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT 1 + 2 * 3, -(4 + 1), UPPER('ahoj'), LENGTH('český'), SUBSTR('rizzdb', 1, 4)"
+        ),
+        vec![vec![
+            Value::Int64(7),
+            Value::Int64(-5),
+            Value::text("AHOJ"),
+            Value::Int64(5),
+            Value::text("rizz"),
+        ]]
+    );
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE orders (
+            id INT PRIMARY KEY,
+            region TEXT,
+            item TEXT,
+            qty INT,
+            price INT,
+            note TEXT
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO orders VALUES
+            (1, 'eu', '  Book  ', 3, 20, NULL),
+            (2, 'eu', 'Vinyl', 10, 15, 'vip'),
+            (3, 'us', 'Poster', 1, 5, ''),
+            (4, 'us', 'CD', -2, 10, NULL)",
+    )
+    .unwrap();
+
+    // BETWEEN and NOT BETWEEN.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM orders WHERE qty BETWEEN 1 AND 5 ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM orders WHERE qty NOT BETWEEN 1 AND 5 ORDER BY id ASC"
+        ),
+        vec![vec![Value::Int64(2)], vec![Value::Int64(4)]]
+    );
+
+    // SELECT arithmetic + WHERE arithmetic + searched CASE WHEN + ORDER BY alias.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id,
+                    qty * price AS total,
+                    CASE
+                        WHEN qty * price >= 100 THEN 'large'
+                        WHEN qty * price >= 50 THEN 'medium'
+                        ELSE 'small'
+                    END AS tier
+             FROM orders
+             WHERE qty * price > 0
+             ORDER BY total DESC"
+        ),
+        vec![
+            vec![Value::Int64(2), Value::Int64(150), Value::text("large")],
+            vec![Value::Int64(1), Value::Int64(60), Value::text("medium")],
+            vec![Value::Int64(3), Value::Int64(5), Value::text("small")],
+        ]
+    );
+
+    // Simple CASE + scalar functions (COALESCE, NULLIF, ABS, LOWER, TRIM, SUBSTR).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id,
+                    CASE region WHEN 'eu' THEN 1 WHEN 'us' THEN 2 END AS code,
+                    COALESCE(NULLIF(note, ''), 'none') AS tag,
+                    LOWER(TRIM(item)) AS clean,
+                    ABS(qty) AS abs_qty
+             FROM orders
+             ORDER BY id ASC"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::text("none"),
+                Value::text("book"),
+                Value::Int64(3)
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Int64(1),
+                Value::text("vip"),
+                Value::text("vinyl"),
+                Value::Int64(10)
+            ],
+            vec![
+                Value::Int64(3),
+                Value::Int64(2),
+                Value::text("none"),
+                Value::text("poster"),
+                Value::Int64(1)
+            ],
+            vec![
+                Value::Int64(4),
+                Value::Int64(2),
+                Value::text("none"),
+                Value::text("cd"),
+                Value::Int64(2)
+            ],
+        ]
+    );
+
+    // Arithmetic over aggregates + computed HAVING + PreparedSql parameter.
+    let q = rizzdb_query::prepare_sql(
+        "SELECT region, SUM(price) * $1 AS scaled
+         FROM orders
+         GROUP BY region
+         HAVING SUM(price) + 10 > 30
+         ORDER BY scaled DESC",
+    )
+    .unwrap();
+    match q.execute(&engine, &[Value::Int64(2)]).unwrap() {
+        SqlResult::Query(rs) => assert_eq!(
+            rs.to_rows(),
+            vec![vec![Value::text("eu"), Value::Int64(70)]]
+        ),
+        other => panic!("expected Query, got {other:?}"),
+    }
+}
