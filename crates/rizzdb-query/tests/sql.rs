@@ -967,3 +967,176 @@ fn phase46_case_between_arithmetic_and_functions() {
         other => panic!("expected Query, got {other:?}"),
     }
 }
+
+#[test]
+fn phase47_ctes_and_subqueries() {
+    let vfs = Arc::new(SimVfs::new(4701));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status TEXT, amount INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO customers VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO orders VALUES
+            (10, 1, 'paid', 100),
+            (11, 1, 'paid', 50),
+            (12, 2, 'paid', 200),
+            (13, 2, 'cancelled', 999),
+            (14, NULL, 'paid', 10)",
+    )
+    .unwrap();
+
+    // Chained CTEs with explicit column names + JOIN against base table.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "WITH paid AS (
+                 SELECT customer_id, amount FROM orders WHERE status = 'paid' AND customer_id IS NOT NULL
+             ),
+             totals (cid, total) AS (
+                 SELECT customer_id, SUM(amount) FROM paid GROUP BY customer_id
+             )
+             SELECT c.name, totals.total
+             FROM customers c
+             INNER JOIN totals ON c.id = totals.cid
+             ORDER BY totals.total DESC"
+        ),
+        vec![
+            vec![Value::text("Bob"), Value::Int64(200)],
+            vec![Value::text("Alice"), Value::Int64(150)],
+        ]
+    );
+
+    // Derived tables in FROM and JOIN.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT sub.customer_id, sub.cnt
+             FROM (
+                 SELECT customer_id, COUNT(*) AS cnt
+                 FROM orders
+                 WHERE customer_id IS NOT NULL
+                 GROUP BY customer_id
+             ) AS sub
+             WHERE sub.cnt >= 2
+             ORDER BY sub.customer_id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(2), Value::Int64(2)],
+        ]
+    );
+
+    // IN (SELECT ...) and NOT IN (SELECT ...) with empty and NULL 3VL.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT name FROM customers
+             WHERE id IN (SELECT customer_id FROM orders WHERE status = 'paid')
+             ORDER BY name ASC"
+        ),
+        vec![vec![Value::text("Alice")], vec![Value::text("Bob")]]
+    );
+    // 3VL: subquery includes NULL -> NOT IN returns 0 rows.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT name FROM customers
+             WHERE id NOT IN (SELECT customer_id FROM orders WHERE status = 'paid')"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    // Excluding NULLs from subquery -> Carol matches NOT IN.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT name FROM customers
+             WHERE id NOT IN (SELECT customer_id FROM orders WHERE status = 'paid' AND customer_id IS NOT NULL)"
+        ),
+        vec![vec![Value::text("Carol")]]
+    );
+    // Empty IN subquery -> 0 rows; empty NOT IN subquery -> all rows.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE amount > 9999)"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM customers WHERE id NOT IN (SELECT customer_id FROM orders WHERE amount > 9999) ORDER BY id ASC"
+        ),
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(2)],
+            vec![Value::Int64(3)],
+        ]
+    );
+
+    // EXISTS and NOT EXISTS.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) FROM customers WHERE EXISTS (SELECT id FROM orders WHERE status = 'cancelled')"
+        ),
+        vec![vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*) FROM customers WHERE NOT EXISTS (SELECT id FROM orders WHERE status = 'refunded')"
+        ),
+        vec![vec![Value::Int64(3)]]
+    );
+
+    // Scalar subqueries: 1 row -> value, 0 rows -> NULL, >1 rows -> Error::InvalidQuery.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, amount - (SELECT MIN(amount) FROM orders WHERE status = 'paid') AS above_min
+             FROM orders
+             WHERE amount = (SELECT MAX(amount) FROM orders WHERE status = 'paid')"
+        ),
+        vec![vec![Value::Int64(12), Value::Int64(190)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT (SELECT amount FROM orders WHERE id = 9999) AS missing"
+        ),
+        vec![vec![Value::Null]]
+    );
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT id FROM orders WHERE amount = (SELECT amount FROM orders)"
+        ),
+        Err(Error::InvalidQuery { .. })
+    ));
+
+    // Parameterized CTE via PreparedSql.
+    let q = rizzdb_query::prepare_sql(
+        "WITH big AS (SELECT customer_id FROM orders WHERE amount >= $1 AND customer_id IS NOT NULL)
+         SELECT name FROM customers WHERE id IN (SELECT customer_id FROM big) ORDER BY name ASC",
+    )
+    .unwrap();
+    match q.execute(&engine, &[Value::Int64(150)]).unwrap() {
+        SqlResult::Query(rs) => assert_eq!(rs.to_rows(), vec![vec![Value::text("Bob")]]),
+        other => panic!("expected Query, got {other:?}"),
+    }
+}

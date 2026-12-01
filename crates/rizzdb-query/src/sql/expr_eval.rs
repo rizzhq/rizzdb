@@ -25,7 +25,13 @@ fn value_data_type(v: &Value) -> Option<DataType> {
 pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::BinOp(..) | SqlExpr::Neg(_) | SqlExpr::Case { .. } | SqlExpr::Func { .. } => true,
-        SqlExpr::Column(_) | SqlExpr::Agg { .. } | SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
+        SqlExpr::Column(_)
+        | SqlExpr::Agg { .. }
+        | SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_) => false,
         SqlExpr::Cmp(_, a, b) | SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
             expr_needs_row_eval(a) || expr_needs_row_eval(b)
         }
@@ -39,7 +45,12 @@ pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
 fn expr_contains_agg(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::Agg { .. } => true,
-        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
+        SqlExpr::Column(_)
+        | SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_) => false,
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
@@ -83,7 +94,12 @@ fn collect_aggs(expr: &SqlExpr, out: &mut Vec<(AggFunc, Option<ColRef>)>) {
                 out.push(key);
             }
         }
-        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => {}
+        SqlExpr::Column(_)
+        | SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_) => {}
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
@@ -282,6 +298,9 @@ pub(crate) fn eval_sql_expr(
             }
         }
         SqlExpr::Func { name, args } => eval_scalar_func(name, args, resolve_col, resolve_agg),
+        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
+            Err(invalid("unmaterialized subquery in expression evaluation"))
+        }
     }
 }
 
@@ -506,6 +525,7 @@ fn exec_scan_with_exprs(
     let post_filter = select.filter.as_ref().filter(|f| expr_needs_row_eval(f));
 
     let base_stmt = SelectStmt {
+        ctes: Vec::new(),
         distinct: false,
         items: vec![SelectItem::Wildcard],
         from: select.from.clone(),
@@ -659,6 +679,7 @@ fn exec_agg_with_exprs(
     }
 
     let base_stmt = SelectStmt {
+        ctes: Vec::new(),
         distinct: false,
         items: base_items,
         from: select.from.clone(),
