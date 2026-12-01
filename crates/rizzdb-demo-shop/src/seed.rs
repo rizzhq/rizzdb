@@ -283,10 +283,35 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
         conn.begin()?;
         for i in chunk_start..chunk_end {
             let id = (i + 1) as i64;
-            let cat_idx = i % CATEGORY_SCHEMAS.len();
+            // Realistic weighted category distribution (Laptops & Audio larger, Networking/Smart Home smaller).
+            let cat_roll = rng.range(100);
+            let cat_idx = match cat_roll {
+                0..=18 => 0,  // Laptops (~19%)
+                19..=35 => 1, // Audio (~17%)
+                36..=48 => 2, // Monitors (~13%)
+                49..=59 => 3, // Keyboards (~11%)
+                60..=71 => 4, // Storage (~12%)
+                72..=80 => 5, // Networking (~9%)
+                81..=90 => 6, // Cameras (~10%)
+                _ => 7,       // Smart Home (~9%)
+            };
             let schema = &CATEGORY_SCHEMAS[cat_idx];
             let cat_id = schema.id;
-            let brand = BRANDS[rng.range(BRANDS.len())];
+            // Realistic weighted brand popularity (top brands have more SKUs than boutique ones).
+            let brand_roll = rng.range(100);
+            let brand_idx = match brand_roll {
+                0..=16 => 0,  // NordTech (17%)
+                17..=31 => 1, // Aether (15%)
+                32..=44 => 2, // Kinetix (13%)
+                45..=55 => 3, // Solis (11%)
+                56..=65 => 4, // Vektor (10%)
+                66..=74 => 5, // PrismLab (9%)
+                75..=82 => 6, // Monolith (8%)
+                83..=89 => 7, // Stratos (7%)
+                90..=94 => 8, // Valkyrie (5%)
+                _ => 9,       // Halcyon (5%)
+            };
+            let brand = BRANDS[brand_idx];
             let adj = ADJECTIVES[rng.range(ADJECTIVES.len())];
             let color = COLORS[rng.range(COLORS.len())].name;
             let warranty = WARRANTIES[rng.range(WARRANTIES.len())];

@@ -252,6 +252,10 @@
     if (path === "/sql") return { view: "sql" };
     if (path === "/orders") return { view: "orders" };
 
+    if (path.startsWith("/p/")) {
+      const pid = parseInt(path.slice(3).replace(/\/$/, ""), 10);
+      if (pid > 0) return { view: "product", productId: pid };
+    }
     const p = new URLSearchParams(window.location.search);
     const f = makeEmptyFilter();
     if (path.startsWith("/c/")) {
@@ -286,18 +290,21 @@
 
   function setVisibleView(name) {
     state.view = name;
-    document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.route === name));
-    ["store", "analytics", "sql", "orders"].forEach((v) => {
+    const navMatch = name === "product" ? "store" : name;
+    document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.route === navMatch));
+    ["store", "product", "analytics", "sql", "orders"].forEach((v) => {
       $(`view-${v}`).classList.toggle("hidden", v !== name);
     });
-    $("cat-strip-wrap").classList.toggle("hidden", name !== "store");
+    $("cat-strip-wrap").classList.toggle("hidden", name !== "store" && name !== "product");
   }
 
   // Zero-flicker navigation: fetches data BEFORE swapping visible view!
-  async function navigate(view, { push = true } = {}) {
+  async function navigate(view, { push = true, productId = null, cachedProduct = null } = {}) {
     startProgress();
     try {
-      if (view === "analytics") {
+      if (view === "product" && productId) {
+        await openProductPage(productId, cachedProduct, { push });
+      } else if (view === "analytics") {
         await loadAnalytics();
         if (push && window.location.pathname !== "/analytics") {
           window.history.pushState(null, "", "/analytics");
@@ -331,26 +338,29 @@
 
   // ================= CATALOG FETCH & RENDER =================
   let fetchSeq = 0;
-  async function loadProducts({ syncUrl = true } = {}) {
+  async function loadProducts({ syncUrl = true, append = false, skipSidebar = false } = {}) {
     const seq = ++fetchSeq;
     if (syncUrl && state.view === "store") {
       window.history.replaceState(null, "", buildStoreUrl());
     }
-    startProgress();
+    if (!skipSidebar) startProgress();
     const p = buildApiParams();
     try {
       const data = await api(`/api/products?${p.toString()}`);
       if (seq !== fetchSeq) return;
-      state.products = data.items || [];
+      const incoming = data.items || [];
+      state.products = append ? state.products.concat(incoming) : incoming;
       state.total = data.total || 0;
       state.facetCounts = data.facets || null;
       state.facetPath = data.facet_path || "Bitmap";
       renderCategoryStrip();
-      renderSidebar();
+      if (!skipSidebar) renderSidebar();
       renderActiveChips();
       renderCatalogHeader();
       renderProducts();
-      renderPagination();
+      renderLoadMore();
+      const applyBtn = $("btn-drawer-apply");
+      if (applyBtn) applyBtn.textContent = `Show ${fmtInt(state.total)} results`;
     } catch (err) {
       $("product-grid").innerHTML = `<div class="empty-state"><h3>Query Error</h3><p class="muted">${esc(err.message)}</p></div>`;
     } finally {
@@ -717,7 +727,7 @@
       });
     });
 
-    const applyRange = (key, bound, rawVal, immediate) => {
+    const applyRange = (key, bound, rawVal, { skipSidebar = false, immediate = false } = {}) => {
       const val = parseInt(rawVal, 10);
       if (Number.isNaN(val)) return;
       if (key === "price") {
@@ -728,22 +738,47 @@
       }
       state.filter.page = 1;
       clearTimeout(rangeTimer);
-      rangeTimer = setTimeout(loadProducts, immediate ? 0 : 120);
+      rangeTimer = setTimeout(() => loadProducts({ skipSidebar }), immediate ? 0 : 120);
     };
 
     root.querySelectorAll("[data-range-slider]").forEach((sl) => {
-      sl.addEventListener("input", () => {
-        const [key, bound] = sl.dataset.rangeSlider.split(":");
+      const [key, bound] = sl.dataset.rangeSlider.split(":");
+      const updateVisuals = () => {
+        const minSl = root.querySelector(`[data-range-slider="${key}:min"]`);
+        const maxSl = root.querySelector(`[data-range-slider="${key}:max"]`);
+        const minVal = parseInt(minSl.value, 10);
+        const maxVal = parseInt(maxSl.value, 10);
+        if (bound === "min" && minVal > maxVal) sl.value = String(maxVal);
+        if (bound === "max" && maxVal < minVal) sl.value = String(minVal);
+        const lo = parseInt(minSl.value, 10);
+        const hi = parseInt(maxSl.value, 10);
+        const dMin = parseInt(minSl.min, 10);
+        const dMax = parseInt(minSl.max, 10);
+        const span = Math.max(1, dMax - dMin);
+        const fill = sl.closest(".dual-slider")?.querySelector(".dual-fill");
+        if (fill) {
+          fill.style.left = `${((lo - dMin) / span) * 100}%`;
+          fill.style.right = `${100 - ((hi - dMin) / span) * 100}%`;
+        }
         const inp = root.querySelector(`[data-range-input="${key}:${bound}"]`);
         if (inp) inp.value = sl.value;
-        applyRange(key, bound, sl.value, false);
+      };
+      // During drag: update grid live WITHOUT replacing the sidebar DOM (never kills drag!).
+      sl.addEventListener("input", () => {
+        updateVisuals();
+        applyRange(key, bound, sl.value, { skipSidebar: true, immediate: false });
+      });
+      // On release: refresh sidebar facet counts cleanly.
+      sl.addEventListener("change", () => {
+        updateVisuals();
+        applyRange(key, bound, sl.value, { skipSidebar: false, immediate: true });
       });
     });
 
     root.querySelectorAll("[data-range-input]").forEach((inp) => {
       inp.addEventListener("change", () => {
         const [key, bound] = inp.dataset.rangeInput.split(":");
-        applyRange(key, bound, inp.value, true);
+        applyRange(key, bound, inp.value, { skipSidebar: false, immediate: true });
       });
     });
   }
@@ -850,7 +885,7 @@
         if (e.target.closest("[data-add]")) return;
         const pid = parseInt(card.dataset.pid, 10);
         const cached = state.products.find((x) => x.id === pid);
-        openProductDetail(pid, cached);
+        navigate("product", { push: true, productId: pid, cachedProduct: cached });
       });
     });
     grid.querySelectorAll("[data-add]").forEach((btn) => {
@@ -863,26 +898,27 @@
     });
   }
 
-  function renderPagination() {
-    const pages = Math.max(1, Math.ceil(state.total / state.filter.limit));
-    const cur = state.filter.page;
-    const el = $("pagination");
-    if (pages <= 1) { el.innerHTML = ""; return; }
-    let html = `<button class="page-btn" data-pg="${cur - 1}" ${cur <= 1 ? "disabled" : ""}>&larr;</button>`;
-    const start = Math.max(1, cur - 2);
-    const end = Math.min(pages, cur + 2);
-    for (let i = start; i <= end; i++) {
-      html += `<button class="page-btn ${i === cur ? "active" : ""}" data-pg="${i}">${i}</button>`;
-    }
-    html += `<button class="page-btn" data-pg="${cur + 1}" ${cur >= pages ? "disabled" : ""}>&rarr;</button>`;
-    el.innerHTML = html;
-    el.querySelectorAll("[data-pg]").forEach((btn) => {
+  function renderLoadMore() {
+    const el = $("load-more-wrap");
+    if (!state.total) { el.innerHTML = ""; return; }
+    const shown = state.products.length;
+    const pct = Math.min(100, Math.round((shown / state.total) * 100));
+    const remaining = Math.max(0, state.total - shown);
+    const nextBatch = Math.min(state.filter.limit, remaining);
+    el.innerHTML = `
+      <div class="load-more-meta">Showing ${fmtInt(shown)} of ${fmtInt(state.total)} products</div>
+      <div class="load-more-bar"><div class="load-more-fill" style="width:${pct}%"></div></div>
+      ${remaining > 0 ? `<button type="button" class="btn-load-more" id="btn-load-more">Load ${nextBatch} more</button>` : ""}
+    `;
+    const btn = $("btn-load-more");
+    if (btn) {
       btn.addEventListener("click", () => {
-        state.filter.page = parseInt(btn.dataset.pg, 10);
-        loadProducts();
-        window.scrollTo({ top: 0, behavior: "smooth" });
+        btn.disabled = true;
+        btn.textContent = "Loading…";
+        state.filter.page += 1;
+        loadProducts({ syncUrl: false, append: true, skipSidebar: true });
       });
-    });
+    }
   }
 
   // ================= GROUPED LIVE TYPEAHEAD =================
@@ -1004,7 +1040,7 @@
       setVisibleView("store");
       loadProducts();
     } else if (item.type === "product") {
-      openProductDetail(item.data.id, null);
+      navigate("product", { push: true, productId: item.data.id });
     }
   }
 
@@ -1020,68 +1056,117 @@
     });
   }
 
-  // ================= ZERO-FLICKER PRODUCT DETAIL MODAL =================
-  function renderProductModal(p) {
+  // ================= DEDICATED PRODUCT DETAIL PAGE (/p/:id) =================
+  function renderProductPage(p) {
+    let qty = 1;
+    const catSchema = state.categories.find((c) => c.id === p.category_id);
+    const catHref = catSchema ? `/c/${catSchema.slug}` : "/";
     const specRows = (p.specs || [])
       .map((s) => `<tr><td>${esc(s.label)}</td><td><strong>${esc(s.value)}</strong></td></tr>`)
       .join("");
-    $("product-modal-body").innerHTML = `
-      <div class="detail-grid">
-        <div class="detail-art">${hardwareArt(p.category_icon, p.color_hex)}</div>
-        <div>
-          <div class="muted" style="font-size:12.5px;margin-bottom:4px">${esc(p.brand)} · ${esc(p.category_name)}</div>
-          <h2 style="margin:0 0 10px;font-size:21px;letter-spacing:-0.02em">${esc(p.name)}</h2>
-          <div style="display:flex;align-items:center;gap:14px;margin-bottom:16px;font-size:13px;color:var(--text-2)">
-            <span><span class="stars">★</span> <strong>${(p.rating_tenths / 10).toFixed(1)}</strong></span>
+    const hlPills = (p.highlights || [])
+      .map((h) => `<span class="pdp-hl">${esc(h)}</span>`)
+      .join("");
+
+    $("pdp-content").innerHTML = `
+      <div class="pdp-nav">
+        <button type="button" class="pdp-back" id="btn-pdp-back">&larr; Back to results</button>
+        <div class="pdp-crumb">
+          <a href="/" id="pdp-crumb-home">Store</a> /
+          <a href="${catHref}" id="pdp-crumb-cat">${esc(p.category_name)}</a> /
+          <span>${esc(p.sku)}</span>
+        </div>
+      </div>
+      <div class="pdp-hero">
+        <div class="pdp-stage">${hardwareArt(p.category_icon, p.color_hex)}</div>
+        <div class="pdp-info">
+          <div class="pdp-brand">${esc(p.brand)}</div>
+          <h1 class="pdp-title">${esc(p.name)}</h1>
+          <div class="pdp-meta-strip">
+            <span><span class="stars">★</span> <strong>${(p.rating_tenths / 10).toFixed(1)}</strong> / 5.0</span>
             <span style="display:inline-flex;align-items:center;gap:6px">
-              <span class="swatch-dot" style="background:${p.color_hex};width:11px;height:11px"></span>${esc(p.color)}
+              <span class="swatch-dot" style="background:${p.color_hex};width:12px;height:12px"></span>${esc(p.color)}
             </span>
-            <span>${p.warranty_months / 12}-yr warranty</span>
+            <span>${p.warranty_months / 12}-year warranty</span>
           </div>
-          <div style="display:flex;align-items:center;gap:16px;margin-top:16px">
+          <div class="pdp-highlights">${hlPills}</div>
+          <div class="pdp-buy-box">
             <div>
-              <div class="prod-price" style="font-size:26px">${fmtMoney(p.price_cents)}</div>
-              <div style="font-size:12px;color:${p.in_stock ? "var(--green)" : "var(--red)"};font-weight:500">
-                ${p.in_stock ? `In stock (${p.stock} units)` : "Out of stock"}
+              <div class="pdp-price">${fmtMoney(p.price_cents)}</div>
+              <div style="font-size:12.5px;color:${p.in_stock ? "var(--green)" : "var(--red)"};font-weight:500">
+                ${p.in_stock ? `In stock (${p.stock} available)` : "Out of stock"}
               </div>
             </div>
-            <button class="btn-primary" id="btn-modal-add" ${p.in_stock ? "" : "disabled"}>Add to Cart</button>
+            <div class="pdp-actions">
+              <div class="pdp-qty">
+                <button type="button" id="pdp-qty-dec" aria-label="Decrease">−</button>
+                <span id="pdp-qty-val">1</span>
+                <button type="button" id="pdp-qty-inc" aria-label="Increase">+</button>
+              </div>
+              <button type="button" class="btn-primary pdp-add-btn" id="btn-pdp-add" ${p.in_stock ? "" : "disabled"}>
+                Add to Cart
+              </button>
+            </div>
           </div>
         </div>
       </div>
-      <h3 style="margin:0 0 8px;font-size:13.5px;font-weight:700">Specifications</h3>
-      <table class="spec-table"><tbody>${specRows}</tbody></table>
+      <div class="card">
+        <div class="card-head"><h3>Technical Specifications</h3><span class="pill-blue">${esc(p.sku)}</span></div>
+        <table class="spec-table"><tbody>${specRows}</tbody></table>
+      </div>
     `;
-    $("btn-modal-add").addEventListener("click", () => {
-      addToCart(p);
-      $("product-modal").classList.add("hidden");
+
+    $("btn-pdp-back").addEventListener("click", () => {
+      if (window.history.length > 1) window.history.back();
+      else navigate("store", { push: true });
+    });
+    $("pdp-crumb-home").addEventListener("click", (e) => {
+      e.preventDefault();
+      selectCategory(null);
+    });
+    $("pdp-crumb-cat").addEventListener("click", (e) => {
+      e.preventDefault();
+      selectCategory(p.category_id);
+    });
+    $("pdp-qty-dec").addEventListener("click", () => {
+      qty = Math.max(1, qty - 1);
+      $("pdp-qty-val").textContent = String(qty);
+    });
+    $("pdp-qty-inc").addEventListener("click", () => {
+      qty = Math.min(Math.max(1, p.stock), qty + 1);
+      $("pdp-qty-val").textContent = String(qty);
+    });
+    $("btn-pdp-add").addEventListener("click", () => {
+      for (let i = 0; i < qty; i++) addToCart(p);
+      $("cart-drawer").classList.remove("hidden");
     });
   }
 
-  async function openProductDetail(productId, cachedProduct) {
-    const modal = $("product-modal");
+  async function openProductPage(productId, cachedProduct, { push = true } = {}) {
+    const targetUrl = `/p/${productId}`;
     if (cachedProduct && Array.isArray(cachedProduct.specs)) {
-      // Instant 0ms render — ZERO flicker!
-      renderProductModal(cachedProduct);
-      modal.classList.remove("hidden");
-      // Fire background fetch to record EventStore::mark('view') & refresh stock
+      renderProductPage(cachedProduct);
+      if (push && window.location.pathname !== targetUrl) {
+        window.history.pushState(null, "", targetUrl);
+      }
+      setVisibleView("product");
+      window.scrollTo({ top: 0 });
+      // Silently record EventStore::mark('view') & refresh stock
       api(`/api/products/${productId}?user_id=${state.customerId}`)
         .then((data) => {
-          if (!modal.classList.contains("hidden") && data.product) {
-            renderProductModal(data.product);
+          if (state.view === "product" && window.location.pathname === targetUrl && data.product) {
+            renderProductPage(data.product);
           }
         })
         .catch(() => {});
     } else {
-      // Coming from autocomplete (no full specs yet): wait ~3ms BEFORE opening modal (no flicker!)
-      startProgress();
-      try {
-        const data = await api(`/api/products/${productId}?user_id=${state.customerId}`);
-        renderProductModal(data.product);
-        modal.classList.remove("hidden");
-      } finally {
-        stopProgress();
+      const data = await api(`/api/products/${productId}?user_id=${state.customerId}`);
+      renderProductPage(data.product);
+      if (push && window.location.pathname !== targetUrl) {
+        window.history.pushState(null, "", targetUrl);
       }
+      setVisibleView("product");
+      window.scrollTo({ top: 0 });
     }
   }
 
@@ -1210,7 +1295,7 @@
     },
     {
       name: "Laptops by CPU & RAM",
-      sql: "SELECT attr_s1 AS processor, attr_s2 AS ram, COUNT(*) AS models, AVG(price_cents)/100 AS avg_usd\nFROM products\nWHERE category_id = 1 AND in_stock = true\nGROUP BY attr_s1, attr_s2\nORDER BY models DESC\nLIMIT 20",
+      sql: "SELECT attr_s1 AS processor, attr_s2 AS ram, COUNT(*) AS models, AVG(price_cents) / 100.0 AS avg_usd\nFROM products\nWHERE category_id = 1 AND in_stock = true\nGROUP BY attr_s1, attr_s2\nORDER BY models DESC\nLIMIT 20",
     },
     {
       name: "EXPLAIN Bitmap Filter",
@@ -1306,7 +1391,7 @@
         $("sort-select").value = route.filter.sort;
         applyCategoryCollapsedDefaults();
       }
-      navigate(route.view, { push: false });
+      navigate(route.view, { push: false, productId: route.productId || null });
     });
 
     const syncUser = (val) => {
@@ -1369,7 +1454,6 @@
         e.preventDefault();
         sInp.focus();
       } else if (e.key === "Escape") {
-        $("product-modal").classList.add("hidden");
         $("cart-drawer").classList.add("hidden");
       }
     });
@@ -1388,10 +1472,9 @@
     };
     $("btn-open-drawer").addEventListener("click", () => toggleDrawer(true));
     $("btn-close-drawer").addEventListener("click", () => toggleDrawer(false));
+    $("btn-drawer-apply").addEventListener("click", () => toggleDrawer(false));
     $("drawer-backdrop").addEventListener("click", () => toggleDrawer(false));
 
-    $("btn-close-modal").addEventListener("click", () => $("product-modal").classList.add("hidden"));
-    $("product-modal").addEventListener("click", (e) => { if (e.target.id === "product-modal") $("product-modal").classList.add("hidden"); });
     $("btn-cart").addEventListener("click", () => { $("checkout-msg").classList.add("hidden"); $("cart-drawer").classList.remove("hidden"); });
     $("btn-close-cart").addEventListener("click", () => $("cart-drawer").classList.add("hidden"));
     $("cart-drawer").addEventListener("click", (e) => { if (e.target.id === "cart-drawer") $("cart-drawer").classList.add("hidden"); });
@@ -1436,6 +1519,10 @@
 
   // ================= ZERO-FLICKER BOOT =================
   async function boot() {
+    if (window.innerWidth <= 768) {
+      document.body.classList.add("insp-collapsed");
+      $("btn-insp-toggle").textContent = "Show";
+    }
     bindGlobalEvents();
     initSqlPresets();
     renderCart();
@@ -1456,7 +1543,7 @@
       applyCategoryCollapsedDefaults();
     }
 
-    await navigate(route.view, { push: false });
+    await navigate(route.view, { push: false, productId: route.productId || null });
     document.body.classList.remove("booting");
   }
 

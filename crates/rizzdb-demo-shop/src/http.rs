@@ -268,7 +268,7 @@ fn dispatch(
             "OK",
             ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
         ),
-        ("GET", p) if p.starts_with("/c/") => (
+        ("GET", p) if p.starts_with("/c/") || p.starts_with("/p/") => (
             200,
             "OK",
             ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
