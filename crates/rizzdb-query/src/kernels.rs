@@ -187,6 +187,30 @@ pub(crate) fn eval(e: &BoundExpr, batch: &Batch, layout: &Layout<'_>) -> Vec<Tri
                 .map(|t| Some(t.is_none()))
                 .collect(),
         },
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let v = match expr.as_ref() {
+                    BoundExpr::Column(c, _) => layout.column(batch, *c).get(i),
+                    BoundExpr::Literal(v) => v.clone(),
+                    _ => Value::Null,
+                };
+                let p = match pattern.as_ref() {
+                    BoundExpr::Column(c, _) => layout.column(batch, *c).get(i),
+                    BoundExpr::Literal(v) => v.clone(),
+                    _ => Value::Null,
+                };
+                out.push(match crate::ast::eval_like(&v, &p, *negated) {
+                    Value::Bool(b) => Some(b),
+                    _ => None,
+                });
+            }
+            out
+        }
     }
 }
 

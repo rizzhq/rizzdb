@@ -19,8 +19,8 @@ use crate::rewrite::optimize;
 use crate::{CmpOp, Order, ResultSet, run};
 
 pub use parser::{
-    ColRef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt, SqlArg, SqlExpr,
-    Statement, TableRef, parse_sql,
+    ColRef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt, SqlArg, SqlArithOp,
+    SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
 };
 
 /// A pre-parsed SQL statement with optional positional parameters (`$1`, `$2`, ...).
@@ -62,8 +62,8 @@ enum ArgBound {
 }
 
 /// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> >= $1 AND <col> < $2 [ORDER BY
-/// <col> ASC] [LIMIT N]` (single-table, no joins/grouping) so repeated OLTP range scans skip
-/// binder, optimizer, and planner (Phase 40).
+/// <col> ASC] [LIMIT N] [OFFSET M]` (single-table, no joins/grouping/distinct) so repeated OLTP
+/// range scans skip binder, optimizer, and planner (Phase 40/44).
 #[derive(Clone, Debug)]
 struct PkRangeFastPath {
     table: String,
@@ -73,6 +73,7 @@ struct PkRangeFastPath {
     /// `None` for `*`, or `Some(vec![(col_name, output_name)])`.
     projection: Option<Vec<(String, String)>>,
     limit: Option<usize>,
+    offset: usize,
 }
 
 /// Parses and validates a SQL statement for repeated parameterized execution.
@@ -357,13 +358,54 @@ fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let logical = binder::bind_select(reader, select)?;
     let opt = optimize(logical);
     // Single-table queries without joins go through the fast physical planner when possible.
-    if !contains_join(&opt)
+    let rs = if !contains_join(&opt)
         && !matches!(opt, LogicalPlan::Empty { .. })
         && let Ok(physical) = plan_logical(reader, &opt)
     {
-        return run(reader, &physical);
+        run(reader, &physical)?
+    } else {
+        execute_logical(reader, &opt)?
+    };
+    if !select.distinct && select.offset.is_none() {
+        return Ok(rs);
     }
-    execute_logical(reader, &opt)
+    Ok(apply_distinct_and_offset(
+        rs,
+        select.distinct,
+        select.offset.unwrap_or(0),
+        select.limit,
+    ))
+}
+
+fn apply_distinct_and_offset(
+    rs: ResultSet,
+    distinct: bool,
+    offset: usize,
+    limit: Option<usize>,
+) -> ResultSet {
+    let meta = rs.columns().to_vec();
+    let mut rows = rs.to_rows();
+    if distinct {
+        let mut unique: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            if !unique.contains(&row) {
+                unique.push(row);
+            }
+        }
+        rows = unique;
+    }
+    if offset >= rows.len() {
+        return ResultSet::new(meta, Vec::new());
+    }
+    if offset > 0 {
+        rows.drain(..offset);
+    }
+    if let Some(lim) = limit
+        && rows.len() > lim
+    {
+        rows.truncate(lim);
+    }
+    ResultSet::from_rows(meta, rows)
 }
 
 fn exec_explain(reader: &impl Reader, select: &SelectStmt, logical_only: bool) -> Result<String> {
@@ -463,21 +505,118 @@ fn single_pk_eq_literal(def: &rizzdb_core::TableDef, filter: Option<&SqlExpr>) -
     }
 }
 
+fn eval_update_expr(
+    expr: &SqlUpdateExpr,
+    def: &rizzdb_core::TableDef,
+    row: &Row,
+    params: &[Value],
+) -> Result<Value> {
+    match expr {
+        SqlUpdateExpr::Literal(v) => Ok(v.clone()),
+        SqlUpdateExpr::Param(idx) => {
+            params
+                .get(*idx - 1)
+                .cloned()
+                .ok_or_else(|| Error::InvalidQuery {
+                    message: format!("missing parameter ${idx}"),
+                })
+        }
+        SqlUpdateExpr::Column(name) => {
+            let id = def
+                .live_column_named(name)
+                .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+            Ok(row.slot(def, id).clone())
+        }
+        SqlUpdateExpr::BinOp(op, lhs, rhs) => {
+            let lv = eval_update_expr(lhs, def, row, params)?;
+            let rv = eval_update_expr(rhs, def, row, params)?;
+            match (lv, rv) {
+                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                (Value::Int64(a), Value::Int64(b)) => {
+                    let res = match op {
+                        SqlArithOp::Add => a.checked_add(b).ok_or_else(|| Error::InvalidQuery {
+                            message: "integer overflow in UPDATE expression".to_owned(),
+                        })?,
+                        SqlArithOp::Sub => a.checked_sub(b).ok_or_else(|| Error::InvalidQuery {
+                            message: "integer overflow in UPDATE expression".to_owned(),
+                        })?,
+                        SqlArithOp::Mul => a.checked_mul(b).ok_or_else(|| Error::InvalidQuery {
+                            message: "integer overflow in UPDATE expression".to_owned(),
+                        })?,
+                        SqlArithOp::Div => {
+                            if b == 0 {
+                                return Err(Error::InvalidQuery {
+                                    message: "division by zero in UPDATE expression".to_owned(),
+                                });
+                            }
+                            a.checked_div(b).ok_or_else(|| Error::InvalidQuery {
+                                message: "integer overflow in UPDATE expression".to_owned(),
+                            })?
+                        }
+                    };
+                    Ok(Value::Int64(res))
+                }
+                (Value::Float64(a), Value::Float64(b)) => {
+                    let (fa, fb) = (a.get(), b.get());
+                    let res = match op {
+                        SqlArithOp::Add => fa + fb,
+                        SqlArithOp::Sub => fa - fb,
+                        SqlArithOp::Mul => fa * fb,
+                        SqlArithOp::Div => {
+                            if fb == 0.0 {
+                                return Err(Error::InvalidQuery {
+                                    message: "division by zero in UPDATE expression".to_owned(),
+                                });
+                            }
+                            fa / fb
+                        }
+                    };
+                    if !res.is_finite() {
+                        return Err(Error::InvalidQuery {
+                            message: "non-finite float result in UPDATE expression".to_owned(),
+                        });
+                    }
+                    Ok(Value::float(res))
+                }
+                (l, r) => Err(Error::InvalidQuery {
+                    message: format!("unsupported arithmetic operands {l:?} and {r:?} in UPDATE"),
+                }),
+            }
+        }
+    }
+}
+
+fn validate_update_expr_columns(expr: &SqlUpdateExpr, def: &rizzdb_core::TableDef) -> Result<()> {
+    match expr {
+        SqlUpdateExpr::Literal(_) | SqlUpdateExpr::Param(_) => Ok(()),
+        SqlUpdateExpr::Column(name) => {
+            def.live_column_named(name)
+                .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+            Ok(())
+        }
+        SqlUpdateExpr::BinOp(_, a, b) => {
+            validate_update_expr_columns(a, def)?;
+            validate_update_expr_columns(b, def)
+        }
+    }
+}
+
 fn exec_update(
     txn: &mut Txn<'_>,
     table: &str,
-    assignments: &[(String, SqlArg)],
+    assignments: &[(String, SqlUpdateExpr)],
     filter: Option<&SqlExpr>,
     params: &[Value],
 ) -> Result<SqlResult> {
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
-    let mut updates: Vec<(ColumnId, Value)> = Vec::with_capacity(assignments.len());
-    for (name, arg) in assignments {
+    let mut updates: Vec<(ColumnId, &SqlUpdateExpr)> = Vec::with_capacity(assignments.len());
+    for (name, expr) in assignments {
         let id = def
             .live_column_named(name)
             .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-        updates.push((id, resolve_arg(arg, params)?));
+        validate_update_expr_columns(expr, &def)?;
+        updates.push((id, expr));
     }
     if let Some(pk_val) = single_pk_eq_literal(&def, filter) {
         let Some((row_id, row)) = txn.get_by_pk(table_id, &[pk_val])? else {
@@ -489,8 +628,8 @@ fn exec_update(
                     .clone()
             })
             .collect();
-        for (id, val) in &updates {
-            values[id.index()] = val.clone();
+        for (id, expr) in &updates {
+            values[id.index()] = eval_update_expr(expr, &def, &row, params)?;
         }
         txn.update(table_id, row_id, Row::new(values))?;
         return Ok(SqlResult::Affected(1));
@@ -512,8 +651,8 @@ fn exec_update(
                     .clone()
             })
             .collect();
-        for (id, val) in &updates {
-            values[id.index()] = val.clone();
+        for (id, expr) in &updates {
+            values[id.index()] = eval_update_expr(expr, &def, &row, params)?;
         }
         txn.update(table_id, row_id, Row::new(values))?;
         affected += 1;
@@ -549,7 +688,12 @@ fn exec_delete(txn: &mut Txn<'_>, table: &str, filter: Option<&SqlExpr>) -> Resu
 }
 
 fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
-    if !select.joins.is_empty() || !select.group_by.is_empty() || !select.order_by.is_empty() {
+    if select.distinct
+        || select.offset.is_some()
+        || !select.joins.is_empty()
+        || !select.group_by.is_empty()
+        || !select.order_by.is_empty()
+    {
         return None;
     }
     let SqlExpr::Cmp(crate::CmpOp::Eq, lhs, rhs) = select.filter.as_ref()? else {
@@ -709,7 +853,7 @@ fn extract_range_cmp(expr: &SqlExpr, from: &TableRef) -> Option<(String, bool, b
 }
 
 fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
-    if !select.joins.is_empty() || !select.group_by.is_empty() {
+    if select.distinct || !select.joins.is_empty() || !select.group_by.is_empty() {
         return None;
     }
     let filter = select.filter.as_ref()?;
@@ -784,6 +928,7 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         upper,
         projection,
         limit: select.limit,
+        offset: select.offset.unwrap_or(0),
     })
 }
 
@@ -835,31 +980,35 @@ fn try_exec_pk_range(
         .map(|(_, name, dt)| (name.clone(), *dt))
         .collect();
     let (Some(lower), Some(upper)) = (lower_opt, upper_opt) else {
-        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+        return Ok(Some(ResultSet::new(meta, Vec::new())));
     };
     if fp.limit == Some(0) {
-        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+        return Ok(Some(ResultSet::new(meta, Vec::new())));
     }
     let range = KeyRange { lower, upper };
     if range.is_empty() {
-        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
-    }
-    let mut rows = reader.scan_range(table_id, &range)?;
-    if rows.is_empty() {
         return Ok(Some(ResultSet::new(meta, Vec::new())));
     }
-    if let Some(limit) = fp.limit
-        && rows.len() > limit
-    {
-        rows.truncate(limit);
+    let rows = reader.scan_range(table_id, &range)?;
+    if fp.offset >= rows.len() {
+        return Ok(Some(ResultSet::new(meta, Vec::new())));
+    }
+    let start = fp.offset;
+    let end = match fp.limit {
+        Some(limit) => start.saturating_add(limit).min(rows.len()),
+        None => rows.len(),
+    };
+    let slice = &rows[start..end];
+    if slice.is_empty() {
+        return Ok(Some(ResultSet::new(meta, Vec::new())));
     }
     // Phase 42: push directly into columnar `Column`s (zero intermediate `Vec<Vec<Value>>`
     // allocations and zero `Value::clone` on the range-scan SQL fast path).
     let mut cols: Vec<rizzdb_core::Column> = out_cols
         .iter()
-        .map(|(_, _, dt)| rizzdb_core::Column::with_capacity(*dt, rows.len()))
+        .map(|(_, _, dt)| rizzdb_core::Column::with_capacity(*dt, slice.len()))
         .collect();
-    for (_, row) in &rows {
+    for (_, row) in slice {
         for (col, (id, _, _)) in cols.iter_mut().zip(&out_cols) {
             col.push(row.slot(&def, *id));
         }
@@ -901,12 +1050,25 @@ fn max_param_in_arg(arg: &SqlArg) -> usize {
     }
 }
 
+fn max_param_in_update_expr(expr: &SqlUpdateExpr) -> usize {
+    match expr {
+        SqlUpdateExpr::Literal(_) | SqlUpdateExpr::Column(_) => 0,
+        SqlUpdateExpr::Param(i) => *i,
+        SqlUpdateExpr::BinOp(_, a, b) => {
+            max_param_in_update_expr(a).max(max_param_in_update_expr(b))
+        }
+    }
+}
+
 fn max_param_in_expr(expr: &SqlExpr) -> usize {
     match expr {
         SqlExpr::Column(_) | SqlExpr::Literal(_) => 0,
         SqlExpr::Param(i) => *i,
         SqlExpr::Cmp(_, a, b) | SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
             max_param_in_expr(a).max(max_param_in_expr(b))
+        }
+        SqlExpr::Like { expr, pattern, .. } => {
+            max_param_in_expr(expr).max(max_param_in_expr(pattern))
         }
         SqlExpr::Not(a) | SqlExpr::IsNull(a) => max_param_in_expr(a),
     }
@@ -937,7 +1099,7 @@ fn max_param_in_stmt(stmt: &Statement) -> usize {
             ..
         } => assignments
             .iter()
-            .map(|(_, a)| max_param_in_arg(a))
+            .map(|(_, a)| max_param_in_update_expr(a))
             .max()
             .unwrap_or(0)
             .max(filter.as_ref().map_or(0, max_param_in_expr)),
@@ -976,6 +1138,15 @@ fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
         ),
         SqlExpr::Not(a) => SqlExpr::Not(Box::new(subst_expr(a, params)?)),
         SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(subst_expr(a, params)?)),
+        SqlExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => SqlExpr::Like {
+            expr: Box::new(subst_expr(expr, params)?),
+            pattern: Box::new(subst_expr(pattern, params)?),
+            negated: *negated,
+        },
     })
 }
 
@@ -992,6 +1163,7 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
         });
     }
     Ok(SelectStmt {
+        distinct: select.distinct,
         items: select.items.clone(),
         from: select.from.clone(),
         joins,
@@ -1003,5 +1175,6 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
         group_by: select.group_by.clone(),
         order_by: select.order_by.clone(),
         limit: select.limit,
+        offset: select.offset,
     })
 }

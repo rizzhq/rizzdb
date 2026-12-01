@@ -28,8 +28,12 @@ pub(crate) enum Token {
     Semicolon,
     /// `*`
     Star,
+    /// `+`
+    Plus,
     /// `-`
     Minus,
+    /// `/`
+    Slash,
     /// `=`
     Eq,
     /// `<>` or `!=`
@@ -97,8 +101,16 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                 out.push(Token::Star);
                 i += 1;
             }
+            b'+' => {
+                out.push(Token::Plus);
+                i += 1;
+            }
             b'-' => {
                 out.push(Token::Minus);
+                i += 1;
+            }
+            b'/' => {
+                out.push(Token::Slash);
                 i += 1;
             }
             b'=' => {

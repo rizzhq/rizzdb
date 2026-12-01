@@ -113,6 +113,15 @@ fn eval_row_expr(e: &BoundExpr, row: &[Value]) -> Value {
             _ => Value::Null,
         },
         BoundExpr::IsNull(a) => Value::Bool(eval_row_expr(a, row) == Value::Null),
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => crate::ast::eval_like(
+            &eval_row_expr(expr, row),
+            &eval_row_expr(pattern, row),
+            *negated,
+        ),
     }
 }
 

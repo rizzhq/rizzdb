@@ -25,7 +25,7 @@ follow-ups remain) · `Done` (complete).
 | `Q3` | Query Engine | Hash join & join planning | `Q2` | **Partial** | [Phase 33](specs/phase-33-hash-join-and-logical-exec.md) |
 | `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 43](specs/phase-43-bulk-load-pk-uniqueness-fast-path.md) |
 | `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **Planned** | — |
-| `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Partial** | [Phase 34](specs/phase-34-sql-frontend.md) |
+| `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Partial** | [Phase 44](specs/phase-44-sql-expressions-and-pagination.md) |
 | `S2` | SQL Frontend | `sqllogictest` corpus & DuckDB/model differentials | `S1` | **Planned** | — |
 | `N1` | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
 | `N2` | Facade & Server | Standalone server & PostgreSQL wire protocol | `S1`, `N1` | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
@@ -103,14 +103,16 @@ Optimizing for high-rate event marking and fast set-algebra analytics over user 
 
 ## 3. SQL Frontend
 
-- **`S1` — Core SQL parser, binder, executor & DDL/DML** · **Partial** ([Phase 34](specs/phase-34-sql-frontend.md), [Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md)) · *(depends on: `Q1`, `Q3`)*
+- **`S1` — Core SQL parser, binder, executor & DDL/DML** · **Partial** ([Phase 34](specs/phase-34-sql-frontend.md), [Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 44](specs/phase-44-sql-expressions-and-pagination.md)) · *(depends on: `Q1`, `Q3`)*
   - *Done:* Zero-dependency SQL lexer, recursive-descent parser (`MAX_EXPR_DEPTH = 64`), binder
     (with ADR 0026 `Decimal`/`Date`/`Timestamp` support), positional `$1, $2, ...` parameters and
     `PreparedSql`, O(1) PK fast-paths for `SELECT`/`UPDATE`/`DELETE`, and executor for `SELECT`
-    (joins, aggregates, `GROUP BY`, `ORDER BY`, `LIMIT`), `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE`,
-    `DELETE`, `CREATE TABLE`, `CREATE [UNIQUE] INDEX [USING BITMAP|ORDERED]`, `DROP INDEX`.
-  - *Remaining:* `HAVING`, `DISTINCT`, `CASE WHEN`, `LIKE`, subqueries / CTEs, `DROP TABLE`,
-    `ALTER TABLE`, `TRUNCATE` / rename, expression arithmetic/functions.
+    (joins, aggregates, `GROUP BY`, `ORDER BY`, `DISTINCT`, `LIMIT`/`OFFSET`, `[NOT] IN`,
+    `[NOT] LIKE`), `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE` (with checked `+`/`-`/`*`/`/`
+    arithmetic expressions), `DELETE`, `CREATE TABLE`, `CREATE [UNIQUE] INDEX [USING BITMAP|ORDERED]`,
+    `DROP INDEX`.
+  - *Remaining:* `HAVING`, `CASE WHEN`, subqueries / CTEs, `DROP TABLE`, `ALTER TABLE`, `TRUNCATE`
+    / rename, `SELECT`-list arithmetic/scalar functions.
 - **`S2` — SQL verification corpus** · **Planned** · *(depends on: `S1`)*
   - `sqllogictest`-style corpus and differential testing against the reference model and DuckDB.
 

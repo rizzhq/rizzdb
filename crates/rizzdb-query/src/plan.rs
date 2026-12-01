@@ -1059,6 +1059,14 @@ pub(crate) fn expr_text(def: &TableDef, e: &BoundExpr) -> String {
         BoundExpr::Or(a, b) => format!("({} OR {})", x(a), x(b)),
         BoundExpr::Not(a) => format!("(NOT {})", x(a)),
         BoundExpr::IsNull(a) => format!("({} IS NULL)", x(a)),
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let op = if *negated { "NOT LIKE" } else { "LIKE" };
+            format!("({} {op} {})", x(expr), x(pattern))
+        }
     }
 }
 

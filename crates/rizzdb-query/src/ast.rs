@@ -509,6 +509,55 @@ pub enum BoundExpr {
     Not(Box<BoundExpr>),
     /// `IS NULL`.
     IsNull(Box<BoundExpr>),
+    /// SQL `[NOT] LIKE` (`%` matches any sequence of chars, `_` matches any single char).
+    Like {
+        /// Subject text expression.
+        expr: Box<BoundExpr>,
+        /// Pattern text expression.
+        pattern: Box<BoundExpr>,
+        /// `true` for `NOT LIKE`.
+        negated: bool,
+    },
+}
+
+/// Non-recursive O(N×M) SQL `LIKE` matcher (`%` = 0+ chars, `_` = 1 char; Unicode scalar values).
+pub(crate) fn sql_like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '%' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 3-valued SQL `[NOT] LIKE` evaluation over `Value`s.
+pub(crate) fn eval_like(val: &Value, pat: &Value, negated: bool) -> Value {
+    match (val, pat) {
+        (Value::Text(s), Value::Text(p)) => {
+            let matched = sql_like_match(s, p);
+            Value::Bool(if negated { !matched } else { matched })
+        }
+        _ => Value::Null,
+    }
 }
 
 impl BoundExpr {
@@ -578,6 +627,10 @@ impl BoundExpr {
                 a.columns(out);
                 b.columns(out);
             }
+            Self::Like { expr, pattern, .. } => {
+                expr.columns(out);
+                pattern.columns(out);
+            }
             Self::Not(a) | Self::IsNull(a) => a.columns(out),
         }
     }
@@ -593,6 +646,14 @@ impl std::fmt::Display for BoundExpr {
             Self::Or(a, b) => write!(f, "({a} OR {b})"),
             Self::Not(a) => write!(f, "(NOT {a})"),
             Self::IsNull(a) => write!(f, "({a} IS NULL)"),
+            Self::Like {
+                expr,
+                pattern,
+                negated,
+            } => {
+                let op = if *negated { "NOT LIKE" } else { "LIKE" };
+                write!(f, "({expr} {op} {pattern})")
+            }
         }
     }
 }

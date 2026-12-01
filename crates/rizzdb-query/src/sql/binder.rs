@@ -130,6 +130,26 @@ fn bind_sql_expr(expr: &SqlExpr, scope: &BindScope) -> Result<BoundExpr> {
             BoundExpr::Not(Box::new(x))
         }
         SqlExpr::IsNull(a) => BoundExpr::IsNull(Box::new(bind_sql_expr(a, scope)?)),
+        SqlExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let e = bind_sql_expr(expr, scope)?;
+            let p = bind_sql_expr(pattern, scope)?;
+            for (side, operand) in [("LIKE subject", &e), ("LIKE pattern", &p)] {
+                if let Some(dt) = operand.data_type()
+                    && dt != DataType::Text
+                {
+                    return Err(invalid(format!("{side} requires Text, found {dt:?}")));
+                }
+            }
+            BoundExpr::Like {
+                expr: Box::new(e),
+                pattern: Box::new(p),
+                negated: *negated,
+            }
+        }
     })
 }
 
@@ -405,9 +425,12 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
         };
     }
 
-    if let Some(count) = stmt.limit {
+    if !stmt.distinct
+        && let Some(count) = stmt.limit
+    {
+        let fetch = count.saturating_add(stmt.offset.unwrap_or(0));
         plan = LogicalPlan::Limit {
-            count,
+            count: fetch,
             input: Box::new(plan),
         };
     }
@@ -494,5 +517,14 @@ pub(crate) fn eval_table_row_expr(e: &BoundExpr, def: &TableDef, row: &rizzdb_co
             _ => Value::Null,
         },
         BoundExpr::IsNull(a) => Value::Bool(eval_table_row_expr(a, def, row) == Value::Null),
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => crate::ast::eval_like(
+            &eval_table_row_expr(expr, def, row),
+            &eval_table_row_expr(pattern, def, row),
+            *negated,
+        ),
     }
 }

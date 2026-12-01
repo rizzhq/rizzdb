@@ -33,6 +33,24 @@ pub fn simplify_expr(expr: BoundExpr) -> BoundExpr {
             BoundExpr::Literal(v) => BoundExpr::Literal(Value::Bool(v == Value::Null)),
             other => BoundExpr::IsNull(Box::new(other)),
         },
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let expr = simplify_expr(*expr);
+            let pattern = simplify_expr(*pattern);
+            match (&expr, &pattern) {
+                (BoundExpr::Literal(v), BoundExpr::Literal(p)) => {
+                    BoundExpr::Literal(crate::ast::eval_like(v, p, negated))
+                }
+                _ => BoundExpr::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    negated,
+                },
+            }
+        }
         BoundExpr::Cmp(op, a, b) => {
             let a = simplify_expr(*a);
             let b = simplify_expr(*b);
@@ -578,6 +596,15 @@ fn shift_columns(expr: &BoundExpr, offset: usize) -> BoundExpr {
         ),
         BoundExpr::Not(a) => BoundExpr::Not(Box::new(shift_columns(a, offset))),
         BoundExpr::IsNull(a) => BoundExpr::IsNull(Box::new(shift_columns(a, offset))),
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => BoundExpr::Like {
+            expr: Box::new(shift_columns(expr, offset)),
+            pattern: Box::new(shift_columns(pattern, offset)),
+            negated: *negated,
+        },
     }
 }
 
