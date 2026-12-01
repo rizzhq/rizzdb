@@ -1,0 +1,497 @@
+//! Schema definition and deterministic realistic e-shop data generator.
+
+use std::sync::Arc;
+
+use rizzdb::events::EventStore;
+use rizzdb::{Database, Durability, Result, Value};
+
+/// Preset dataset scale for the demo e-shop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scale {
+    /// Fast smoke/test preset: 1k products, 1k users, 3k orders.
+    Small,
+    /// Cloud Run default preset: 10k products, 10k users, 40k orders (~100k order items).
+    Medium,
+    /// Stress preset: 50k products, 20k users, 100k orders (~250k order items).
+    Large,
+}
+
+impl Scale {
+    /// Parses `"small"`, `"medium"`, or `"large"` (ASCII case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "small" => Some(Self::Small),
+            "medium" => Some(Self::Medium),
+            "large" => Some(Self::Large),
+            _ => None,
+        }
+    }
+
+    /// `(products, users, orders)` counts for this scale.
+    pub const fn counts(self) -> (usize, usize, usize) {
+        match self {
+            Self::Small => (1_000, 1_000, 3_000),
+            Self::Medium => (10_000, 10_000, 40_000),
+            Self::Large => (50_000, 20_000, 100_000),
+        }
+    }
+}
+
+/// Summary returned by [`seed_database`].
+#[derive(Clone, Debug)]
+pub struct SeedSummary {
+    /// Number of categories inserted.
+    pub categories: usize,
+    /// Number of products inserted.
+    pub products: usize,
+    /// Number of users inserted.
+    pub users: usize,
+    /// Number of orders inserted.
+    pub orders: usize,
+    /// Number of order line items inserted.
+    pub order_items: usize,
+    /// Number of distinct behavioral event marks recorded in `EventStore`.
+    pub event_marks: usize,
+}
+
+/// Categories in the demo store: `(id, slug, display_name)`.
+pub const CATEGORIES: &[(i64, &str, &str)] = &[
+    (1, "laptops", "Laptops & Ultrabooks"),
+    (2, "audio", "Headphones & Audio"),
+    (3, "monitors", "Monitors & Displays"),
+    (4, "keyboards", "Mechanical Keyboards"),
+    (5, "storage", "SSDs & Storage"),
+    (6, "networking", "Routers & Networking"),
+    (7, "cameras", "Cameras & Optics"),
+    (8, "smart-home", "Smart Home & IoT"),
+];
+
+const BRANDS: &[&str] = &[
+    "NordTech", "Aether", "Kinetix", "Solis", "Vektor", "PrismLab", "Monolith", "Stratos",
+    "Valkyrie", "Halcyon",
+];
+
+const ADJECTIVES: &[&str] = &[
+    "Pro", "Air", "Ultra", "Studio", "Core", "Apex", "Nano", "Prime", "Stealth", "Pulse", "Max",
+    "Lite",
+];
+
+const NOUNS_BY_CAT: &[&[&str]] = &[
+    &["Book 14", "Book 16", "Workstation", "Blade", "Zenbook"],
+    &["Headset", "Earbuds", "DAC Amp", "Studio Cans", "Speaker"],
+    &[
+        "4K IPS 27\"",
+        "OLED 32\"",
+        "Ultrawide 34\"",
+        "5K Studio",
+        "144Hz Gaming",
+    ],
+    &[
+        "65% Board",
+        "75% Aluminum",
+        "TKL Wireless",
+        "Split Ergo",
+        "Numpad",
+    ],
+    &[
+        "NVMe 1TB",
+        "NVMe 2TB",
+        "NVMe 4TB",
+        "Portable SSD",
+        "NAS Enclosure",
+    ],
+    &[
+        "WiFi 7 Router",
+        "10G Switch",
+        "Mesh Node",
+        "PoE Gateway",
+        "Fiber NIC",
+    ],
+    &[
+        "Mirrorless Body",
+        "35mm f/1.4",
+        "50mm Prime",
+        "Action Cam",
+        "Gimbal",
+    ],
+    &[
+        "Thermostat",
+        "Matter Hub",
+        "Smart Lock",
+        "Air Sensor",
+        "LED Strip",
+    ],
+];
+
+const CITIES: &[&str] = &[
+    "Prague",
+    "Brno",
+    "Berlin",
+    "Vienna",
+    "Zurich",
+    "London",
+    "Amsterdam",
+    "Warsaw",
+    "Munich",
+    "Stockholm",
+];
+
+const ORDER_STATUSES: &[&str] = &["paid", "shipped", "delivered", "delivered", "cancelled"];
+
+/// Deterministic xorshift64* PRNG (zero dependencies, reproducible across runs).
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn range(&mut self, n: usize) -> usize {
+        (self.next_u64() as usize) % n
+    }
+}
+
+/// Creates the demo e-shop schema (tables + secondary indexes) if not already present.
+pub fn ensure_schema(db: &Database) -> Result<()> {
+    let tables = [
+        "CREATE TABLE categories (
+            id INT PRIMARY KEY,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL
+        )",
+        "CREATE TABLE products (
+            id INT PRIMARY KEY,
+            sku TEXT NOT NULL,
+            name TEXT NOT NULL,
+            category_id INT NOT NULL,
+            brand TEXT NOT NULL,
+            price_cents INT NOT NULL,
+            stock INT NOT NULL,
+            in_stock BOOL NOT NULL,
+            rating_tenths INT NOT NULL
+        )",
+        "CREATE TABLE users (
+            id INT PRIMARY KEY,
+            email TEXT NOT NULL,
+            name TEXT NOT NULL,
+            city TEXT NOT NULL,
+            signup_week INT NOT NULL
+        )",
+        "CREATE TABLE orders (
+            id INT PRIMARY KEY,
+            user_id INT NOT NULL,
+            status TEXT NOT NULL,
+            total_cents INT NOT NULL,
+            week INT NOT NULL
+        )",
+        "CREATE TABLE order_items (
+            id INT PRIMARY KEY,
+            order_id INT NOT NULL,
+            product_id INT NOT NULL,
+            category_id INT NOT NULL,
+            qty INT NOT NULL,
+            unit_price_cents INT NOT NULL
+        )",
+    ];
+    for ddl in tables {
+        match db.execute(ddl) {
+            Ok(_) => {}
+            Err(rizzdb::Error::TableExists { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let indexes = [
+        "CREATE INDEX idx_products_cat ON products USING BITMAP (category_id)",
+        "CREATE INDEX idx_products_brand ON products USING BITMAP (brand)",
+        "CREATE INDEX idx_products_in_stock ON products USING BITMAP (in_stock)",
+        "CREATE INDEX idx_products_price ON products USING ORDERED (price_cents)",
+        "CREATE INDEX idx_orders_user ON orders USING ORDERED (user_id)",
+        "CREATE INDEX idx_orders_status ON orders USING BITMAP (status)",
+        "CREATE INDEX idx_items_order ON order_items USING ORDERED (order_id)",
+        "CREATE INDEX idx_items_cat ON order_items USING BITMAP (category_id)",
+    ];
+    for ddl in indexes {
+        match db.execute(ddl) {
+            Ok(_) => {}
+            Err(rizzdb::Error::TableExists { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Populates the demo e-shop database and returns [`SeedSummary`].
+///
+/// Idempotent: if `categories` already has rows, skips seeding and returns existing counts.
+pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> Result<SeedSummary> {
+    ensure_schema(db)?;
+
+    let existing = db
+        .query("SELECT COUNT(*) AS c FROM categories")?
+        .row(0)
+        .get_i64("c")?
+        .unwrap_or(0);
+    if existing > 0 {
+        let count_of = |tbl: &str| -> Result<usize> {
+            let c = db
+                .query(&format!("SELECT COUNT(*) AS c FROM {tbl}"))?
+                .row(0)
+                .get_i64("c")?
+                .unwrap_or(0);
+            Ok(usize::try_from(c).unwrap_or(0))
+        };
+        let event_marks = db
+            .query("SELECT SUM(card) AS c FROM events")?
+            .row(0)
+            .get_i64("c")?
+            .unwrap_or(0);
+        return Ok(SeedSummary {
+            categories: existing as usize,
+            products: count_of("products")?,
+            users: count_of("users")?,
+            orders: count_of("orders")?,
+            order_items: count_of("order_items")?,
+            event_marks: usize::try_from(event_marks).unwrap_or(0),
+        });
+    }
+
+    let (num_products, num_users, num_orders) = scale.counts();
+    let mut rng = Rng::new(0x5249_5A5A_4442_0052);
+    let mut conn = db.connect();
+
+    // 1. Categories
+    let ins_cat = db.prepare("INSERT INTO categories VALUES ($1, $2, $3)")?;
+    conn.begin()?;
+    for &(id, slug, name) in CATEGORIES {
+        conn.execute_prepared(
+            &ins_cat,
+            &[Value::Int64(id), Value::text(slug), Value::text(name)],
+        )?;
+    }
+    conn.commit()?;
+
+    // 2. Products (keep price + category in memory for order generation)
+    let ins_prod =
+        db.prepare("INSERT INTO products VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
+    let mut prod_meta: Vec<(i64, i64)> = Vec::with_capacity(num_products);
+    const BATCH: usize = 500;
+    for chunk_start in (0..num_products).step_by(BATCH) {
+        let chunk_end = (chunk_start + BATCH).min(num_products);
+        conn.begin()?;
+        for i in chunk_start..chunk_end {
+            let id = (i + 1) as i64;
+            let cat_idx = rng.range(CATEGORIES.len());
+            let cat_id = CATEGORIES[cat_idx].0;
+            let brand = BRANDS[rng.range(BRANDS.len())];
+            let adj = ADJECTIVES[rng.range(ADJECTIVES.len())];
+            let nouns = NOUNS_BY_CAT[cat_idx];
+            let noun = nouns[rng.range(nouns.len())];
+            let rev = (i % 9) + 1;
+            let name = format!("{brand} {adj} {noun} Gen{rev}");
+            let sku = format!("RZ-{cat_id:02}-{id:06}");
+            let base_price = match cat_id {
+                1 => 79_900,
+                3 | 7 => 34_900,
+                _ => 4_900,
+            };
+            let price_cents = base_price + ((rng.next_u64() % 180) as i64) * 1_000 + 90;
+            let stock = if rng.range(10) == 0 {
+                0
+            } else {
+                (rng.range(120) + 1) as i64
+            };
+            let in_stock = stock > 0;
+            let rating_tenths = (32 + rng.range(19)) as i64; // 3.2 .. 5.0
+            prod_meta.push((cat_id, price_cents));
+            conn.execute_prepared(
+                &ins_prod,
+                &[
+                    Value::Int64(id),
+                    Value::text(&sku),
+                    Value::text(&name),
+                    Value::Int64(cat_id),
+                    Value::text(brand),
+                    Value::Int64(price_cents),
+                    Value::Int64(stock),
+                    Value::Bool(in_stock),
+                    Value::Int64(rating_tenths),
+                ],
+            )?;
+        }
+        conn.commit()?;
+    }
+
+    // 3. Users (distributed across 12 signup weeks: 0..12)
+    let ins_user = db.prepare("INSERT INTO users VALUES ($1, $2, $3, $4, $5)")?;
+    let mut user_signup_week: Vec<i64> = Vec::with_capacity(num_users);
+    for chunk_start in (0..num_users).step_by(BATCH) {
+        let chunk_end = (chunk_start + BATCH).min(num_users);
+        conn.begin()?;
+        for i in chunk_start..chunk_end {
+            let id = (i + 1) as i64;
+            let week = (i % 12) as i64;
+            let city = CITIES[rng.range(CITIES.len())];
+            let email = format!("user{id}@demo.rizzdb.dev");
+            let name = format!("Customer #{id}");
+            user_signup_week.push(week);
+            conn.execute_prepared(
+                &ins_user,
+                &[
+                    Value::Int64(id),
+                    Value::text(&email),
+                    Value::text(&name),
+                    Value::text(city),
+                    Value::Int64(week),
+                ],
+            )?;
+        }
+        conn.commit()?;
+    }
+
+    // 4. Orders + Order Items
+    let ins_order = db.prepare("INSERT INTO orders VALUES ($1, $2, $3, $4, $5)")?;
+    let ins_item = db.prepare("INSERT INTO order_items VALUES ($1, $2, $3, $4, $5, $6)")?;
+    let mut next_item_id = 1i64;
+    let mut order_items_total = 0usize;
+    let mut event_marks_buf: Vec<(&'static str, i64, u64)> =
+        Vec::with_capacity(num_users * 5 + num_orders * 2);
+
+    for chunk_start in (0..num_orders).step_by(BATCH) {
+        let chunk_end = (chunk_start + BATCH).min(num_orders);
+        conn.begin()?;
+        for i in chunk_start..chunk_end {
+            let order_id = (i + 1) as i64;
+            let user_idx = rng.range(num_users);
+            let user_id = (user_idx + 1) as i64;
+            let signup_w = user_signup_week[user_idx];
+            let offset_w = (rng.range(8)) as i64;
+            let week = signup_w + offset_w;
+            let status = ORDER_STATUSES[rng.range(ORDER_STATUSES.len())];
+            let n_items = 1 + rng.range(4); // 1..=4 items
+            let mut total_cents = 0i64;
+
+            for _ in 0..n_items {
+                let prod_idx = rng.range(num_products);
+                let prod_id = (prod_idx + 1) as i64;
+                let (cat_id, unit_price) = prod_meta[prod_idx];
+                let qty = (1 + rng.range(3)) as i64;
+                total_cents += unit_price * qty;
+                conn.execute_prepared(
+                    &ins_item,
+                    &[
+                        Value::Int64(next_item_id),
+                        Value::Int64(order_id),
+                        Value::Int64(prod_id),
+                        Value::Int64(cat_id),
+                        Value::Int64(qty),
+                        Value::Int64(unit_price),
+                    ],
+                )?;
+                next_item_id += 1;
+                order_items_total += 1;
+            }
+
+            conn.execute_prepared(
+                &ins_order,
+                &[
+                    Value::Int64(order_id),
+                    Value::Int64(user_id),
+                    Value::text(status),
+                    Value::Int64(total_cents),
+                    Value::Int64(week),
+                ],
+            )?;
+            if status != "cancelled" {
+                event_marks_buf.push(("purchase", week, user_id as u64));
+            }
+        }
+        conn.commit()?;
+    }
+
+    // 5. Behavioral funnel + cohort events in EventStore (signup, view, cart, purchase)
+    for (idx, &sw) in user_signup_week.iter().enumerate() {
+        let uid = (idx + 1) as u64;
+        event_marks_buf.push(("signup", sw, uid));
+        event_marks_buf.push(("view", sw, uid));
+        if rng.range(100) < 62 {
+            event_marks_buf.push(("cart", sw, uid));
+        }
+        for w in 1..8i64 {
+            let ret_pct = 58usize.saturating_sub((w as usize) * 6);
+            if rng.range(100) < ret_pct {
+                event_marks_buf.push(("view", sw + w, uid));
+                if rng.range(100) < 42 {
+                    event_marks_buf.push(("cart", sw + w, uid));
+                }
+            }
+        }
+    }
+
+    let mut total_marks = 0usize;
+    for chunk in event_marks_buf.chunks(4_000) {
+        total_marks += events.mark_batch(chunk)?;
+    }
+    events.flush()?;
+
+    Ok(SeedSummary {
+        categories: CATEGORIES.len(),
+        products: num_products,
+        users: num_users,
+        orders: num_orders,
+        order_items: order_items_total,
+        event_marks: total_marks,
+    })
+}
+
+/// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`.
+pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore>)> {
+    let cfg = rizzdb::DatabaseConfig::embedded();
+    let db = match Database::open_with(dir, cfg.clone()) {
+        Ok(d) => d,
+        Err(_) => Database::create_with(dir, cfg)?,
+    };
+    let events = Arc::new(db.events("events")?.with_durability(Durability::Async));
+    Ok((db, events))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_small_and_reopen_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = {
+            let (db, events) = open_or_create(dir.path()).expect("create");
+            let s = seed_database(&db, &events, Scale::Small).expect("seed");
+            assert_eq!(s.categories, CATEGORIES.len());
+            assert_eq!(s.products, 1_000);
+            assert_eq!(s.users, 1_000);
+            assert_eq!(s.orders, 3_000);
+            assert!(s.order_items >= 3_000);
+            assert!(s.event_marks > 2_000);
+            drop(events);
+            db.close().expect("close");
+            s
+        };
+
+        // Reopen and verify idempotent seed returns identical counts.
+        let (db, events) = open_or_create(dir.path()).expect("reopen");
+        let second = seed_database(&db, &events, Scale::Small).expect("re-seed");
+        assert_eq!(second.products, first.products);
+        assert_eq!(second.orders, first.orders);
+        assert_eq!(second.event_marks, first.event_marks);
+        drop(events);
+        db.close().expect("close 2");
+    }
+}
