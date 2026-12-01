@@ -5,16 +5,17 @@
 - Status, architecture as built, invariants, direction: [README.md](README.md)
 - Prototype scope and phases: [docs/archive/prototype-plan.md](docs/archive/prototype-plan.md);
   last milestone: [docs/archive/p3-plan.md](docs/archive/p3-plan.md) (consolidation, closed
-  2026-11-30); next work is picked one phase at a time from [docs/roadmap.md](docs/roadmap.md) — mark the picked ID `In progress` when
-  starting, and update its status (`Done`/`Partial`), spec link, and `README.md` (if changed) at
-  phase close ([roadmap workflow](docs/development-process.md#roadmap-workflow))
+  2026-11-30); next work is picked one phase at a time from [docs/roadmap.md](docs/roadmap.md) —
+  mark the picked `#N` `In progress` when starting, mark it `Done` (splitting any follow-up into a
+  new `#N`) with its spec link, and update `README.md` (if changed) at phase close
+  ([roadmap workflow](docs/development-process.md#roadmap-workflow))
 - How work is done: [docs/development-process.md](docs/development-process.md)
 - Decisions: [docs/adr/](docs/adr/README.md) — template in `docs/adr/template.md`. An accepted
   ADR's body is not rewritten; cuts and changes are dated amendments in the same commit.
 - Phase specs (short, only when behaviour or public API changes): `docs/specs/`; optional notes
   in `docs/specs/logs/`
 - Scope cuts, accepted misses and the user's decisions: one row each in
-  [docs/p2-decision-log.md](docs/p2-decision-log.md)
+  [docs/decision-log.md](docs/decision-log.md) (P0–P3 history in `docs/archive/`)
 - Noticed friction or an improvement? Append a line to [docs/suggestions.md](docs/suggestions.md).
 - Stop and ask the user before: changing a milestone exit criterion, deferring a safety or
   resource-bound defect, spending above the plan's limits.

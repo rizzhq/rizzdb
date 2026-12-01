@@ -24,24 +24,24 @@ meanwhile. **A milestone close waits for the user.**
 
 | Kind | Location | When |
 | --- | --- | --- |
-| Roadmap | `docs/roadmap.md` | Living backlog after P3: stable IDs, status overview (`Planned`/`In progress`/`Partial`/`Done`), links to phase specs |
-| Milestone plan | `docs/pN-plan.md` | Historical (P0–P3); phases, scope, exit criteria |
+| Roadmap | `docs/roadmap.md` | Living backlog after P3: sequential `#N` IDs, `Priority` (`P1`/`P2`/`P3`), status (`Planned`/`In progress`/`Done`), links to phase specs |
+| Milestone plans | `docs/archive/pN-plan.md` | Historical (P0–P4); phases, scope, exit criteria |
 | Phase spec | `docs/specs/` | Only for a phase that changes behaviour or public API: goal, criteria, interfaces, work items. Short. Ends with the outcome |
 | Phase log | `docs/specs/logs/` | Optional: a few lines per work item when something is worth keeping |
 | ADR | `docs/adr/` | A decision that would be painful to reverse |
-| Decision log | `docs/p2-decision-log.md` | A scope cut, an accepted miss, or a decision of the user |
+| Decision log | `docs/decision-log.md` | A scope cut, an accepted miss, or a decision of the user (P0–P3 archived in `docs/archive/`) |
 | Suggestion box | `docs/suggestions.md` | Friction that cost real time |
 
 ### Roadmap workflow
 
 Keep the roadmap current in two small steps so no extra tracking files are needed:
 
-1. **When picking a phase:** set the item's status in `docs/roadmap.md` to
-   `In progress (Phase NN)` and create `docs/specs/phase-NN-<slug>.md` citing the roadmap ID.
+1. **When picking a phase:** set the item's status in `docs/roadmap.md` to `In progress` and
+   create `docs/specs/phase-NN-<slug>.md` citing its `#N` ID.
 2. **When closing a phase** (in the same commit or closing commit):
    - mark `docs/specs/phase-NN-<slug>.md` as `Closed (YYYY-MM-DD; <gate>)` with an `## Outcome`;
-   - update `docs/roadmap.md` to `Done` (or `Partial`, with a one-line *Done* / *Remaining* split)
-     and link the spec;
+   - mark the item `Done` (priority `—`) in `docs/roadmap.md`, link the spec, and split any
+     remaining follow-up into a new sequential `#N` (`Planned`) with its own priority;
    - update `README.md` if architecture, crates, or public capabilities changed.
 
 ### ADR lifecycle
