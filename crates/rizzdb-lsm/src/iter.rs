@@ -625,6 +625,9 @@ pub fn point_read(
             return Ok(Some(found));
         }
     }
+    if !levels.key_in_range(key) {
+        return Ok(None);
+    }
     levels.get(key, key_hash(key), at)
 }
 
@@ -645,6 +648,9 @@ pub fn point_read_value(
         if let Some((_, v)) = m.newest_at(key, at) {
             return Ok(Some(v));
         }
+    }
+    if !levels.key_in_range(key) {
+        return Ok(None);
     }
     levels.get_value(key, key_hash(key), at)
 }
@@ -667,6 +673,9 @@ pub fn point_read_value_projected(
         if let Some((_, v)) = m.newest_at(key, at) {
             return Ok(Some(v));
         }
+    }
+    if !levels.key_in_range(key) {
+        return Ok(None);
     }
     levels.get_value_projected(key, key_hash(key), at, slots)
 }

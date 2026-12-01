@@ -23,7 +23,7 @@ follow-ups remain) · `Done` (complete).
 | `Q1` | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [Phase 31](specs/phase-31-logical-plan-and-cost-model.md) |
 | `Q2` | Query Engine | Streaming physical operators & batch representation | `Q1` | **Partial** | [Phase 32](specs/phase-32-streaming-operators.md) |
 | `Q3` | Query Engine | Hash join & join planning | `Q2` | **Partial** | [Phase 33](specs/phase-33-hash-join-and-logical-exec.md) |
-| `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 42](specs/phase-42-zero-alloc-pk-reads-and-direct-batch.md) |
+| `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 43](specs/phase-43-bulk-load-pk-uniqueness-fast-path.md) |
 | `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **Planned** | — |
 | `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Partial** | [Phase 34](specs/phase-34-sql-frontend.md) |
 | `S2` | SQL Frontend | `sqllogictest` corpus & DuckDB/model differentials | `S1` | **Planned** | — |
@@ -63,23 +63,24 @@ DataFusion, Arrow and DuckDB as design and performance references.
     nested-loop differential oracle.
   - *Remaining:* Multi-way join reordering, optional spill-to-disk above memory budget, DuckDB
     join differentials.
-- **`Q4` — Read path & point-read tuning** · **Partial** ([Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md), [Phase 38](specs/phase-38-mvcc-pk-row-cache.md), [Phase 39](specs/phase-39-range-scan-fast-path.md), [Phase 40](specs/phase-40-reader-range-scan-and-batched-cache.md), [Phase 42](specs/phase-42-zero-alloc-pk-reads-and-direct-batch.md)) · *(independent)*
+- **`Q4` — Read path & point-read tuning** · **Partial** ([Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md), [Phase 38](specs/phase-38-mvcc-pk-row-cache.md), [Phase 39](specs/phase-39-range-scan-fast-path.md), [Phase 40](specs/phase-40-reader-range-scan-and-batched-cache.md), [Phase 42](specs/phase-42-zero-alloc-pk-reads-and-direct-batch.md), [Phase 43](specs/phase-43-bulk-load-pk-uniqueness-fast-path.md)) · *(independent)*
   - *Done:* O(1) intrusive-list `BlockCache` LRU with fast key hasher; stack-slice memtable
-    lookups and reverse-order `KeyLogRoot::newest_at` early-exit; bounded
+    lookups and reverse-order `KeyLogRoot::newest_at` early-exit; O(1) `[min_key, max_key]`
+    short-circuits on `KeyLogRoot`, `KeyRun`, and `Levels` + zero-`Arc::clone` `Txn::insert`
+    (bulk load 134–184k rows/s, Column-primary 0.98× parity with SQLite); bounded
     `KeyLogRoot::cursor_bounded` / `MergeCursor::with_bounds` (with L1+ bound pruning and
     single-source `find_min`); zero-alloc `KeyLogCursor::next` fast path, `MemKey` in `MemCursor`,
     and `MergeCursor::next_key_into`; intra-block sequential hint (`Block::search_from`) in
     `RunHandle::get_sorted`; inlined `Block`/`RunCursor` hot accessors; zero-clone `key_chunk`
     with shard-batched, scan-resistant `RowCache::get_batch` and zero-resort `scan_range` on
-    clean reads (100-row RO range scan p50 61.8–66.3 µs); zero-clone `Txn::get_by_pk_projected`
-    / `get_by_pk` (in-txn p50 0.8 µs, parity with SQLite); direct-to-`ResultBatch` `PreparedSql`
-    PK point (392.6k ops/s, p50 1.7 µs — 1.94× faster than SQLite) and range-scan (11.3k ops/s,
-    p50 80.0 µs) fast paths; MVCC-safe 16-shard O(1) LRU `RowCache` (`LsmConfig::row_cache_bytes`,
-    async mixed OLTP 2.6× faster than SQLite).
-  - *Remaining:* Bulk-load PK uniqueness fast path (closing the 0.74× bulk-load gap vs. SQLite);
-    closing the remaining ~66 µs vs ~20 µs 100-row range-scan gap vs. SQLite (e.g. PK-clustered
-    in-memory index); descending ordered-index scan with `LIMIT`; point-read memtable bound on
-    large memtables.
+    clean reads (100-row RO range scan p50 53–54 µs); zero-clone `Txn::get_by_pk_projected`
+    / `get_by_pk` (in-txn p50 0.6 µs, faster than SQLite's 0.7 µs; 903–940k ops/s);
+    direct-to-`ResultBatch` `PreparedSql` PK point (440–452k ops/s, p50 1.5 µs — 1.58× faster
+    than SQLite) and range-scan (13.4k ops/s, p50 66.7 µs) fast paths; MVCC-safe 16-shard O(1)
+    LRU `RowCache` (`LsmConfig::row_cache_bytes`, async mixed OLTP 7.2× faster than SQLite).
+  - *Remaining:* Closing the remaining ~54 µs vs ~18 µs 100-row range-scan gap vs. SQLite
+    (e.g. PK-clustered in-memory index / sorted PK cache); descending ordered-index scan with
+    `LIMIT`; point-read memtable bound on large memtables.
 
 ---
 

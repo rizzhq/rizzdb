@@ -82,6 +82,11 @@ impl KeyRun {
 
     /// The newest entry of `key` with `ts ≤ at`.
     fn newest(&self, key: &[u8], at: u64) -> Option<&KeyEntry> {
+        let first = self.entries.first()?;
+        let last = self.entries.last()?;
+        if key < &*first.0 || key > &*last.0 {
+            return None;
+        }
         let p = self
             .entries
             .partition_point(|e| (&*e.0, Reverse(e.1)) < (key, Reverse(at)));
@@ -142,6 +147,8 @@ pub struct KeyLogWriter {
     last_ts: u64,
     key_bytes: usize,
     seals: SealStats,
+    min_key: Option<Arc<[u8]>>,
+    max_key: Option<Arc<[u8]>>,
 }
 
 impl KeyLogWriter {
@@ -161,6 +168,8 @@ impl KeyLogWriter {
             last_ts: 0,
             key_bytes: 0,
             seals: SealStats::default(),
+            min_key: None,
+            max_key: None,
         }
     }
 
@@ -177,6 +186,12 @@ impl KeyLogWriter {
         debug_assert!(ts.get() >= self.last_ts, "log order is commit order");
         self.last_ts = ts.get();
         self.key_bytes += key.len();
+        if self.min_key.as_deref().is_none_or(|m| &*key < m) {
+            self.min_key = Some(Arc::clone(&key));
+        }
+        if self.max_key.as_deref().is_none_or(|m| &*key > m) {
+            self.max_key = Some(Arc::clone(&key));
+        }
         self.log.push((key, ts.get(), owner.unwrap_or(TOMBSTONE)));
         if self.log.len() - self.sealed >= self.tail_bound {
             self.seal();
@@ -203,6 +218,8 @@ impl KeyLogWriter {
             sealed: self.sealed,
             runs: self.runs.clone(),
             key_bytes: self.key_bytes,
+            min_key: self.min_key.clone(),
+            max_key: self.max_key.clone(),
         }
     }
 
@@ -254,6 +271,8 @@ pub struct KeyLogRoot {
     sealed: usize,
     runs: Arc<[Arc<KeyRun>]>,
     key_bytes: usize,
+    min_key: Option<Arc<[u8]>>,
+    max_key: Option<Arc<[u8]>>,
 }
 
 impl std::fmt::Debug for KeyLogRoot {
@@ -272,6 +291,13 @@ impl KeyLogRoot {
     /// `tail_bound` entries) and one binary search per run; a put wins over a tombstone at the
     /// same timestamp, in whichever sources they are.
     pub fn newest_at(&self, key: &[u8], at: Timestamp) -> Option<(Timestamp, Option<u64>)> {
+        // Phase 43: O(1) out-of-range skip (e.g. monotonic bulk-load uniqueness probes).
+        if self.len == 0
+            || self.max_key.as_deref().is_some_and(|m| key > m)
+            || self.min_key.as_deref().is_some_and(|m| key < m)
+        {
+            return None;
+        }
         let at = at.get();
         let better = |best: &Option<(u64, u64)>, (ts, _): (u64, u64)| match best {
             None => true,
