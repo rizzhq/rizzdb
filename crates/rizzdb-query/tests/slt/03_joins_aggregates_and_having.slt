@@ -1,0 +1,72 @@
+# 03_joins_aggregates_and_having.slt — INNER/LEFT/SEMI/ANTI joins, GROUP BY, HAVING
+
+statement ok
+CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, region TEXT)
+
+statement ok
+CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, status TEXT, amount INT)
+
+statement ok
+INSERT INTO users VALUES (1, 'Alice', 'eu'), (2, 'Bob', 'eu'), (3, 'Carol', 'us'), (4, 'Dave', 'us')
+
+statement ok
+INSERT INTO orders VALUES
+  (10, 1, 'paid', 100),
+  (11, 1, 'paid', 50),
+  (12, 2, 'paid', 200),
+  (13, 3, 'cancelled', 80)
+
+# INNER JOIN + GROUP BY + HAVING (with hidden COUNT(*) aggregate)
+query TI nosort
+SELECT u.name, SUM(o.amount) AS total
+FROM users u
+INNER JOIN orders o ON u.id = o.user_id
+WHERE o.status = 'paid'
+GROUP BY u.name
+HAVING COUNT(*) >= 1 AND SUM(o.amount) >= 150
+ORDER BY total DESC
+----
+Bob	200
+Alice	150
+
+# LEFT JOIN preserves unmatched users with NULLs
+query TI nosort
+SELECT u.name, o.amount
+FROM users u
+LEFT JOIN orders o ON u.id = o.user_id AND o.status = 'paid'
+ORDER BY u.name ASC, o.amount ASC
+----
+Alice	50
+Alice	100
+Bob	200
+Carol	NULL
+Dave	NULL
+
+# LEFT SEMI JOIN: users with at least one paid order
+query T nosort
+SELECT u.name
+FROM users u
+LEFT SEMI JOIN orders o ON u.id = o.user_id AND o.status = 'paid'
+ORDER BY u.name ASC
+----
+Alice
+Bob
+
+# LEFT ANTI JOIN: users with no paid order
+query T nosort
+SELECT u.name
+FROM users u
+LEFT ANTI JOIN orders o ON u.id = o.user_id AND o.status = 'paid'
+ORDER BY u.name ASC
+----
+Carol
+Dave
+
+# Ungrouped HAVING that filters out the single aggregate row
+query I nosort
+SELECT COUNT(*) FROM orders HAVING COUNT(*) > 100
+----
+
+# Aggregate in WHERE is refused
+statement error
+SELECT region FROM users WHERE COUNT(*) > 1

@@ -1,0 +1,95 @@
+# 02_predicates_and_3vl.slt — 3-valued logic, IN, BETWEEN, LIKE, DISTINCT, LIMIT/OFFSET
+
+statement ok
+CREATE TABLE items (id INT PRIMARY KEY, cat TEXT, name TEXT, score INT)
+
+statement ok
+INSERT INTO items VALUES
+  (1, 'a', 'Alpha', 10),
+  (2, 'a', 'alpha_2', 20),
+  (3, 'b', 'Beta', 30),
+  (4, 'b', 'Český', NULL),
+  (5, NULL, '', 10),
+  (6, 'a', NULL, 20)
+
+# 3VL IN and NOT IN with NULL
+query I nosort
+SELECT id FROM items WHERE score IN (10, NULL) ORDER BY id ASC
+----
+1
+5
+
+query I nosort
+SELECT id FROM items WHERE score NOT IN (10, NULL) ORDER BY id ASC
+----
+
+query I nosort
+SELECT id FROM items WHERE score NOT IN (10, 20) ORDER BY id ASC
+----
+3
+
+# BETWEEN and NOT BETWEEN (3VL excludes NULL score)
+query I nosort
+SELECT id FROM items WHERE score BETWEEN 10 AND 20 ORDER BY id ASC
+----
+1
+2
+5
+6
+
+query I nosort
+SELECT id FROM items WHERE score NOT BETWEEN 10 AND 20 ORDER BY id ASC
+----
+3
+
+# LIKE and NOT LIKE (%, _, Unicode, empty string, NULL)
+query I nosort
+SELECT id FROM items WHERE name LIKE 'Al%' ORDER BY id ASC
+----
+1
+
+query I nosort
+SELECT id FROM items WHERE name LIKE 'Č_sk%' ORDER BY id ASC
+----
+4
+
+query I nosort
+SELECT id FROM items WHERE name LIKE '' ORDER BY id ASC
+----
+5
+
+query I nosort
+SELECT id FROM items WHERE name NOT LIKE '%a%' ORDER BY id ASC
+----
+4
+5
+
+# Strict typing: LIKE on INT is an error, INT = DOUBLE is an error
+statement error
+SELECT id FROM items WHERE id LIKE '1%'
+
+statement error
+SELECT id FROM items WHERE id = 1.0
+
+# SELECT DISTINCT + ORDER BY + LIMIT + OFFSET
+query T nosort
+SELECT DISTINCT cat FROM items ORDER BY cat ASC
+----
+NULL
+a
+b
+
+query T nosort
+SELECT DISTINCT cat FROM items ORDER BY cat ASC LIMIT 1 OFFSET 1
+----
+a
+
+query I nosort
+SELECT id FROM items ORDER BY id ASC LIMIT 2 OFFSET 3
+----
+4
+5
+
+query I nosort
+SELECT id FROM items ORDER BY id ASC OFFSET 100
+----

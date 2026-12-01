@@ -1,0 +1,90 @@
+# 01_crud_and_ddl.slt — DDL, DML, UPDATE arithmetic, ALTER TABLE, TRUNCATE, DROP TABLE
+
+statement ok
+CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance INT)
+
+statement ok
+CREATE INDEX idx_owner ON accounts USING BITMAP (owner)
+
+statement ok
+CREATE UNIQUE INDEX idx_owner_bal ON accounts USING ORDERED (owner, balance)
+
+statement ok
+INSERT INTO accounts VALUES (1, 'Alice', 100), (2, 'Bob', 250), (3, 'Carol', NULL)
+
+query ITI nosort
+SELECT id, owner, balance FROM accounts ORDER BY id ASC
+----
+1	Alice	100
+2	Bob	250
+3	Carol	NULL
+
+# UPDATE arithmetic with operator precedence and NULL propagation
+statement ok
+UPDATE accounts SET balance = (balance + 50) * 2 / 3 WHERE id <= 3
+
+query II nosort
+SELECT id, balance FROM accounts ORDER BY id ASC
+----
+1	100
+2	200
+3	NULL
+
+# Division by zero fails cleanly
+statement error
+UPDATE accounts SET balance = balance / 0 WHERE id = 1
+
+# ALTER TABLE ADD / RENAME / DROP COLUMN
+statement ok
+ALTER TABLE accounts ADD COLUMN tier TEXT NOT NULL DEFAULT 'std'
+
+statement ok
+ALTER TABLE accounts RENAME COLUMN tier TO plan
+
+query IT nosort
+SELECT id, plan FROM accounts ORDER BY id ASC
+----
+1	std
+2	std
+3	std
+
+statement ok
+ALTER TABLE accounts DROP COLUMN plan
+
+# DELETE and TRUNCATE
+statement ok
+DELETE FROM accounts WHERE id = 3
+
+query I nosort
+SELECT COUNT(*) FROM accounts
+----
+2
+
+statement ok
+TRUNCATE TABLE accounts
+
+query I nosort
+SELECT COUNT(*) FROM accounts
+----
+0
+
+# DROP TABLE [IF EXISTS] and table-name reuse
+statement ok
+DROP TABLE accounts
+
+statement error
+SELECT * FROM accounts
+
+statement ok
+DROP TABLE IF EXISTS accounts
+
+statement ok
+CREATE TABLE accounts (k INT PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO accounts VALUES (9, 'reborn')
+
+query IT nosort
+SELECT k, v FROM accounts
+----
+9	reborn

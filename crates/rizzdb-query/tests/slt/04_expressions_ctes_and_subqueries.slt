@@ -1,0 +1,77 @@
+# 04_expressions_ctes_and_subqueries.slt — SELECT without FROM, CASE, functions, CTEs, subqueries
+
+# SELECT without FROM
+query IITIT nosort
+SELECT 2 + 3 * 4, -(10 - 3), UPPER('rizz'), LENGTH('český'), SUBSTR('database', 5, 4)
+----
+14	-7	RIZZ	5	base
+
+statement ok
+CREATE TABLE emp (id INT PRIMARY KEY, dept TEXT, name TEXT, salary INT, bonus INT)
+
+statement ok
+INSERT INTO emp VALUES
+  (1, 'eng', '  Ada  ', 120, 20),
+  (2, 'eng', 'Linus', 150, NULL),
+  (3, 'ops', 'Grace', 110, 10),
+  (4, 'ops', 'Ken', 90, 0)
+
+# CASE WHEN + scalar functions + arithmetic + ORDER BY alias
+query ITIT nosort
+SELECT id,
+       LOWER(TRIM(name)) AS clean,
+       salary + COALESCE(bonus, 0) AS comp,
+       CASE
+           WHEN salary >= 140 THEN 'senior'
+           WHEN salary >= 110 THEN 'mid'
+           ELSE 'junior'
+       END AS level
+FROM emp
+ORDER BY comp DESC, id ASC
+----
+2	linus	150	senior
+1	ada	140	mid
+3	grace	120	mid
+4	ken	90	junior
+
+# NULLIF and ABS
+query II nosort
+SELECT id, COALESCE(NULLIF(bonus, 0), -1) AS b FROM emp WHERE ABS(salary - 100) <= 20 ORDER BY id ASC
+----
+1	20
+3	10
+4	-1
+
+# Chained CTEs + derived table + scalar subquery + EXISTS + IN (SELECT ...)
+query TI nosort
+WITH dept_avg (d, total_sal) AS (
+    SELECT dept, SUM(salary) FROM emp GROUP BY dept
+),
+top_depts AS (
+    SELECT d, total_sal FROM dept_avg WHERE total_sal >= 200
+)
+SELECT t.d, t.total_sal
+FROM top_depts t
+WHERE EXISTS (SELECT id FROM emp WHERE dept = 'eng')
+ORDER BY t.total_sal DESC
+----
+eng	270
+ops	200
+
+query I nosort
+SELECT id FROM emp
+WHERE salary = (SELECT MAX(salary) FROM emp)
+----
+2
+
+query I nosort
+SELECT id FROM emp
+WHERE dept IN (SELECT dept FROM emp WHERE salary >= 140)
+ORDER BY id ASC
+----
+1
+2
+
+# Scalar subquery returning > 1 row fails cleanly
+statement error
+SELECT id FROM emp WHERE salary = (SELECT salary FROM emp)
