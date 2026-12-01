@@ -468,6 +468,7 @@ name = "rizzdb"
 version = "0.1.0"
 dependencies = [
  "rizzdb-core",
+ "rizzdb-events",
  "rizzdb-log",
  "rizzdb-query",
  "rizzdb-txn",
@@ -491,6 +492,7 @@ dependencies = [
  "rand_chacha",
  "rizzdb-bench",
  "rizzdb-core",
+ "rizzdb-events",
  "rizzdb-log",
  "rizzdb-lsm",
  "rizzdb-model",
@@ -508,6 +510,15 @@ dependencies = [
  "rizzdb-seed",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "rizzdb-events"
+version = "0.1.0"
+dependencies = [
+ "rizzdb-core",
+ "rizzdb-txn",
+ "roaring",
 ]
 
 [[package]]

@@ -1,123 +1,300 @@
-//! `bitmapist`-style event and retention-cohort analytics (Phase 49–51, `E1`).
+//! Experimental `bitmapist`-style event and retention-cohort analytics layered over RizzDB
+//! (`E1`, Phases 49–51).
 //!
-//! Each `(event, bucket)` pair is represented as a persistent 64-bit roaring bitmap ([`UserSet`])
+//! Each `(event, bucket)` pair is represented as a 64-bit chunked roaring bitmap ([`UserSet`])
 //! of user IDs, backed durably by a standard RizzDB table of raw binary roaring chunks:
 //! `(event TEXT NOT NULL, bucket INT NOT NULL, chunk INT NOT NULL, card INT NOT NULL, data BLOB NOT NULL)`
 //! with composite primary key `(event, bucket, chunk)`.
 //!
-//! - Writes (`mark`, `mark_batch`, `unmark`) are idempotent, transactional, and durable across
-//!   crash/reopen, persisting only dirty roaring chunks (up to 65 536 users per chunk row) instead
-//!   of one row per mark.
-//! - Reads (`count`, `contains`, `users`, `cohort`) evaluate roaring set algebra (`AND`, `OR`,
-//!   `XOR`, `AND NOT`, multi-bucket unions) directly on the bitmaps in microseconds without
-//!   scanning table rows, while the underlying table remains directly queryable via SQL
-//!   (e.g. `SELECT bucket, SUM(card) FROM events WHERE event = 'signup' GROUP BY bucket`).
-//! - Long-history workloads can use [`EventStore::open_lazy`] or
-//!   [`EventStore::with_max_cached_buckets`] to bound in-memory bitmaps with LRU eviction and
-//!   on-demand PK prefix loading from LSM.
+//! This crate intentionally lives above `rizzdb-txn` and uses only its public [`Engine`] API
+//! (`create_table`, `begin`, `begin_read_only`, `get_by_pk`, `scan_range`, `sync`), keeping the
+//! core transactional engine free of domain-specific event/cohort logic.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use rizzdb_base::sync::{RwLock, read, write};
 use rizzdb_core::{
-    ColumnDef, ColumnId, DataType, Error, Key, KeyRange, Result, Row, TableDefInput, TableId, Value,
+    ColumnDef, ColumnId, DataType, Error, Key, KeyRange, Result, Row, TableDef, TableDefInput,
+    TableId, Value,
 };
-use rizzdb_index::pbitmap::PBitmap;
+use rizzdb_txn::{Durability, Engine};
+use roaring::RoaringBitmap;
 
-use crate::{Durability, Engine};
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
 
-/// Calendar time-bucket helpers (`bitmapist`-style hour/day/week/month bucket indices, Phase 50).
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 64-bit chunked roaring bitmap (`hi = u64 >> 16`, `lo = u16`) with copy-on-write `Arc`
+/// chunks and zero-materialization set-algebra popcounts.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ChunkBitmap {
+    chunks: BTreeMap<u64, Arc<RoaringBitmap>>,
+}
+
+impl Eq for ChunkBitmap {}
+
+impl ChunkBitmap {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn len(&self) -> u64 {
+        self.chunks.values().map(|c| c.len()).sum()
+    }
+
+    fn contains(&self, value: u64) -> bool {
+        let hi = value >> 16;
+        let lo = u32::from(value as u16);
+        self.chunks.get(&hi).is_some_and(|c| c.contains(lo))
+    }
+
+    fn insert(&mut self, value: u64) -> bool {
+        let hi = value >> 16;
+        let lo = u32::from(value as u16);
+        let entry = self
+            .chunks
+            .entry(hi)
+            .or_insert_with(|| Arc::new(RoaringBitmap::new()));
+        Arc::make_mut(entry).insert(lo)
+    }
+
+    fn remove(&mut self, value: u64) -> bool {
+        let hi = value >> 16;
+        let lo = u32::from(value as u16);
+        let Some(entry) = self.chunks.get_mut(&hi) else {
+            return false;
+        };
+        let removed = Arc::make_mut(entry).remove(lo);
+        if entry.is_empty() {
+            self.chunks.remove(&hi);
+        }
+        removed
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.chunks
+            .iter()
+            .flat_map(|(&hi, bm)| bm.iter().map(move |lo| (hi << 16) | u64::from(lo)))
+    }
+
+    fn chunk_bytes(&self, hi: u64) -> Option<(u64, Vec<u8>)> {
+        let bm = self.chunks.get(&hi)?;
+        let mut buf = Vec::with_capacity(bm.serialized_size());
+        bm.serialize_into(&mut buf)
+            .expect("Vec<u8> write is infallible");
+        Some((bm.len(), buf))
+    }
+
+    fn set_chunk_bytes(&mut self, hi: u64, bytes: &[u8]) -> std::result::Result<(), String> {
+        let bm = RoaringBitmap::deserialize_from(bytes)
+            .map_err(|e| format!("corrupt roaring chunk {hi}: {e}"))?;
+        if bm.is_empty() {
+            self.chunks.remove(&hi);
+        } else {
+            self.chunks.insert(hi, Arc::new(bm));
+        }
+        Ok(())
+    }
+
+    fn and(&self, other: &Self) -> Self {
+        let mut out = BTreeMap::new();
+        let (small, large) = if self.chunks.len() <= other.chunks.len() {
+            (&self.chunks, &other.chunks)
+        } else {
+            (&other.chunks, &self.chunks)
+        };
+        for (&hi, a) in small {
+            if let Some(b) = large.get(&hi) {
+                let c = a.as_ref() & b.as_ref();
+                if !c.is_empty() {
+                    out.insert(hi, Arc::new(c));
+                }
+            }
+        }
+        Self { chunks: out }
+    }
+
+    fn or(&self, other: &Self) -> Self {
+        let mut out = self.chunks.clone();
+        for (&hi, b) in &other.chunks {
+            match out.get_mut(&hi) {
+                Some(a) => {
+                    *a = Arc::new(a.as_ref() | b.as_ref());
+                }
+                None => {
+                    out.insert(hi, Arc::clone(b));
+                }
+            }
+        }
+        Self { chunks: out }
+    }
+
+    fn xor(&self, other: &Self) -> Self {
+        let mut out = self.chunks.clone();
+        for (&hi, b) in &other.chunks {
+            match out.get(&hi) {
+                Some(a) => {
+                    let c = a.as_ref() ^ b.as_ref();
+                    if c.is_empty() {
+                        out.remove(&hi);
+                    } else {
+                        out.insert(hi, Arc::new(c));
+                    }
+                }
+                None => {
+                    out.insert(hi, Arc::clone(b));
+                }
+            }
+        }
+        Self { chunks: out }
+    }
+
+    fn andnot(&self, other: &Self) -> Self {
+        let mut out = BTreeMap::new();
+        for (&hi, a) in &self.chunks {
+            match other.chunks.get(&hi) {
+                Some(b) => {
+                    let c = a.as_ref() - b.as_ref();
+                    if !c.is_empty() {
+                        out.insert(hi, Arc::new(c));
+                    }
+                }
+                None => {
+                    out.insert(hi, Arc::clone(a));
+                }
+            }
+        }
+        Self { chunks: out }
+    }
+
+    fn and_len(&self, other: &Self) -> u64 {
+        let (small, large) = if self.chunks.len() <= other.chunks.len() {
+            (&self.chunks, &other.chunks)
+        } else {
+            (&other.chunks, &self.chunks)
+        };
+        let mut total = 0u64;
+        for (&hi, a) in small {
+            if let Some(b) = large.get(&hi) {
+                total += a.intersection_len(b);
+            }
+        }
+        total
+    }
+
+    fn or_len(&self, other: &Self) -> u64 {
+        self.len() + other.len() - self.and_len(other)
+    }
+
+    fn xor_len(&self, other: &Self) -> u64 {
+        self.len() + other.len() - 2 * self.and_len(other)
+    }
+
+    fn andnot_len(&self, other: &Self) -> u64 {
+        self.len() - self.and_len(other)
+    }
+}
+
+/// Calendar time-bucket helpers (`bitmapist`-style hour/day/week/month bucket indices).
 pub struct TimeBucket;
 
 impl TimeBucket {
-    /// Hour bucket index from Unix epoch seconds (floor division by 3 600).
+    /// Hourly bucket index (`unix_secs.div_euclid(3600)`).
     #[inline]
     pub const fn hour(unix_secs: i64) -> i64 {
         unix_secs.div_euclid(3_600)
     }
 
-    /// Day bucket index from Unix epoch seconds (floor division by 86 400).
+    /// UTC daily bucket index (`unix_secs.div_euclid(86_400)`).
     #[inline]
     pub const fn day(unix_secs: i64) -> i64 {
         unix_secs.div_euclid(86_400)
     }
 
-    /// Week bucket index from Unix epoch seconds (7-day buckets aligned to Monday 1970-01-05).
+    /// ISO-aligned UTC weekly bucket index (Monday-aligned; 1970-01-01 was a Thursday).
     #[inline]
     pub const fn week(unix_secs: i64) -> i64 {
-        // 1970-01-01 was Thursday (+3 days from Monday 1969-12-29).
         (Self::day(unix_secs) + 3).div_euclid(7)
     }
 
-    /// Month bucket index (`year * 12 + (month - 1)` for `month` in `1..=12`).
+    /// Monthly bucket index from calendar `(year, month)` (`1..=12`): `year * 12 + (month - 1)`.
     #[inline]
     pub const fn month(year: i32, month: u32) -> i64 {
         (year as i64) * 12 + (month as i64 - 1)
     }
 
-    /// Day bucket index (days since 1970-01-01) from a proleptic Gregorian `(year, month, day)`.
+    /// UTC daily bucket index from civil calendar `(year, month, day)` (Howard Hinnant algorithm).
+    #[inline]
     pub const fn day_ymd(year: i32, month: u32, day: u32) -> i64 {
-        let y = (year as i64) - if month <= 2 { 1 } else { 0 };
+        let y = year as i64 - if month <= 2 { 1 } else { 0 };
         let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let m = month as i64;
-        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
+        let yoe = (y - era * 400) as u64;
+        let m = month as u64;
+        let d = day as u64;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        era * 146_097 + doe as i64 - 719_468
     }
 }
 
-/// Persistent roaring bitmap of 64-bit user IDs.
+/// A 64-bit roaring bitmap of user IDs returned by [`EventStore::users`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UserSet(PBitmap);
+pub struct UserSet(ChunkBitmap);
 
 impl UserSet {
-    /// An empty user set.
+    /// Empty user set.
     pub fn new() -> Self {
-        Self(PBitmap::new())
+        Self(ChunkBitmap::new())
     }
 
-    /// Number of distinct user IDs in this set.
+    /// Cardinality (`COUNT`) of the user set.
     #[inline]
     pub fn len(&self) -> u64 {
         self.0.len()
     }
 
-    /// Whether the set is empty.
+    /// Whether the user set contains zero users.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Whether `user_id` is a member of this set.
+    /// Whether `user_id` is present in this set.
     #[inline]
     pub fn contains(&self, user_id: u64) -> bool {
         self.0.contains(user_id)
     }
 
-    /// Iterates user IDs in ascending order.
+    /// Iterates over all user IDs in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
         self.0.iter()
     }
 
-    /// `self ∩ other`.
+    /// Set intersection (`self ∩ other`).
     pub fn and(&self, other: &Self) -> Self {
         Self(self.0.and(&other.0))
     }
 
-    /// `self ∪ other`.
+    /// Set union (`self ∪ other`).
     pub fn or(&self, other: &Self) -> Self {
         Self(self.0.or(&other.0))
     }
 
-    /// `self △ other` (symmetric difference).
+    /// Symmetric difference (`self △ other`).
     pub fn xor(&self, other: &Self) -> Self {
         Self(self.0.xor(&other.0))
     }
 
-    /// `self \ other` (`self AND NOT other`).
+    /// Set difference (`self \ other`).
     pub fn andnot(&self, other: &Self) -> Self {
         Self(self.0.andnot(&other.0))
     }
@@ -264,7 +441,7 @@ pub struct CohortTable {
 }
 
 struct BucketEntry {
-    bitmap: PBitmap,
+    bitmap: ChunkBitmap,
     last_access: u64,
 }
 
@@ -287,11 +464,11 @@ impl BucketCache {
         }
     }
 
-    fn get(&self, key: &(String, i64)) -> Option<&PBitmap> {
+    fn get(&self, key: &(String, i64)) -> Option<&ChunkBitmap> {
         self.entries.get(key).map(|e| &e.bitmap)
     }
 
-    fn insert(&mut self, key: (String, i64), bitmap: PBitmap) {
+    fn insert(&mut self, key: (String, i64), bitmap: ChunkBitmap) {
         self.clock += 1;
         let tick = self.clock;
         self.entries.insert(
@@ -445,7 +622,7 @@ impl EventStore {
         let rows = ro.scan(table_id)?;
         drop(ro);
 
-        let mut raw_map: BTreeMap<(String, i64), PBitmap> = BTreeMap::new();
+        let mut raw_map: BTreeMap<(String, i64), ChunkBitmap> = BTreeMap::new();
         for (_, row) in rows {
             let (Value::Text(ev), Value::Int64(bucket), Value::Int64(chunk_hi), Value::Bytes(raw)) = (
                 row.slot(&def, ColumnId::new(0)),
@@ -528,7 +705,7 @@ impl EventStore {
     }
 
     /// Loads one cold `(event, bucket)` from LSM via PK prefix range scan on `(event, bucket, ..)`.
-    fn load_bucket_from_disk(&self, event: &str, bucket: i64) -> Result<PBitmap> {
+    fn load_bucket_from_disk(&self, event: &str, bucket: i64) -> Result<ChunkBitmap> {
         let ro = self.engine.begin_read_only();
         let def = ro.table_def(self.table_id)?;
         let lo = Key::encode(
@@ -554,7 +731,7 @@ impl EventStore {
         let rows = ro.scan_range(self.table_id, &range)?;
         drop(ro);
 
-        let mut bm = PBitmap::new();
+        let mut bm = ChunkBitmap::new();
         for (_, row) in rows {
             let (Value::Int64(chunk_hi), Value::Bytes(raw)) = (
                 row.slot(&def, ColumnId::new(2)),
@@ -590,7 +767,6 @@ impl EventStore {
                 .collect()
         };
         if missing.is_empty() {
-            // Update LRU recency only when bounded.
             if read(&self.cache).max_entries.is_some() {
                 let mut guard = write(&self.cache);
                 for k in keys {
@@ -636,8 +812,6 @@ impl EventStore {
             return Ok(0);
         }
 
-        // If cold buckets may exist on disk, ensure touched (event, bucket) pairs are loaded first
-        // so we merge with existing chunks rather than overwriting them.
         if read(&self.cache).may_have_cold {
             let mut uniq: BTreeSet<(String, i64)> = BTreeSet::new();
             for &(ev, b, _) in marks {
@@ -647,8 +821,7 @@ impl EventStore {
             self.ensure_loaded(&keys)?;
         }
 
-        // Stage mutations on O(1)-cloned PBitmaps so a failed commit never mutates live state.
-        let mut staged: BTreeMap<(String, i64), PBitmap> = BTreeMap::new();
+        let mut staged: BTreeMap<(String, i64), ChunkBitmap> = BTreeMap::new();
         let mut dirty_chunks: BTreeSet<(String, i64, u64)> = BTreeSet::new();
         let mut inserted = 0usize;
         {
@@ -673,7 +846,6 @@ impl EventStore {
             return Ok(0);
         }
 
-        // Persist only the dirty roaring chunks as raw binary BLOBs in one RizzDB transaction.
         let mut tx = self.engine.begin();
         tx.set_durability(self.durability);
         for (event, bucket, hi) in &dirty_chunks {
@@ -804,14 +976,14 @@ impl EventStore {
         UserSet(eval_bitmap(&guard, expr))
     }
 
-    fn get_bitmap(&self, event: &str, bucket: i64) -> PBitmap {
+    fn get_bitmap(&self, event: &str, bucket: i64) -> ChunkBitmap {
         let key = (event.to_owned(), bucket);
         let _ = self.ensure_loaded(std::slice::from_ref(&key));
         read(&self.cache).get(&key).cloned().unwrap_or_default()
     }
 
-    /// Computes a full retention [`CohortTable`] using direct roaring `PBitmap::and_len`
-    /// intersections (zero bitmap materialization).
+    /// Computes a full retention [`CohortTable`] using direct roaring `and_len` intersections
+    /// (zero bitmap materialization).
     pub fn cohort(&self, query: &CohortQuery) -> CohortTable {
         if read(&self.cache).may_have_cold {
             let mut rows = Vec::with_capacity(query.num_cohorts);
@@ -848,7 +1020,7 @@ impl EventStore {
         for c in 0..query.num_cohorts {
             let bucket = query.start_bucket + c as i64;
             let base_bm = guard.get(&(query.base_event.clone(), bucket));
-            let base_count = base_bm.map_or(0, PBitmap::len);
+            let base_count = base_bm.map_or(0, ChunkBitmap::len);
             let mut retained = Vec::with_capacity(query.window);
             for offset in 0..query.window {
                 let target_bucket = bucket + offset as i64;
@@ -875,7 +1047,7 @@ impl EventStore {
     }
 }
 
-fn validate_chunk_schema(def: &rizzdb_core::TableDef, table_name: &str) -> Result<()> {
+fn validate_chunk_schema(def: &TableDef, table_name: &str) -> Result<()> {
     let ok = def.columns.len() >= 5
         && def.columns[0].data_type == DataType::Text
         && def.columns[1].data_type == DataType::Int64
@@ -916,9 +1088,9 @@ fn collect_expr_keys(expr: &EventExpr, out: &mut Vec<(String, i64)>) {
 
 fn eval_count(cache: &BucketCache, expr: &EventExpr) -> u64 {
     match expr {
-        EventExpr::Event { event, bucket } => {
-            cache.get(&(event.clone(), *bucket)).map_or(0, PBitmap::len)
-        }
+        EventExpr::Event { event, bucket } => cache
+            .get(&(event.clone(), *bucket))
+            .map_or(0, ChunkBitmap::len),
         EventExpr::And(a, b) => match (a.as_ref(), b.as_ref()) {
             (
                 EventExpr::Event {
@@ -1017,7 +1189,7 @@ fn eval_contains(cache: &BucketCache, expr: &EventExpr, user_id: u64) -> bool {
     }
 }
 
-fn eval_bitmap(cache: &BucketCache, expr: &EventExpr) -> PBitmap {
+fn eval_bitmap(cache: &BucketCache, expr: &EventExpr) -> ChunkBitmap {
     match expr {
         EventExpr::Event { event, bucket } => cache
             .get(&(event.clone(), *bucket))
@@ -1028,7 +1200,7 @@ fn eval_bitmap(cache: &BucketCache, expr: &EventExpr) -> PBitmap {
             start_bucket,
             end_bucket_exclusive,
         } => {
-            let mut acc = PBitmap::new();
+            let mut acc = ChunkBitmap::new();
             for b in *start_bucket..*end_bucket_exclusive {
                 if let Some(bm) = cache.get(&(event.clone(), b)) {
                     acc = if acc.is_empty() {

@@ -1,0 +1,17 @@
+[package]
+name = "rizzdb-events"
+version = "0.1.0"
+description = "Experimental bitmapist-style event and retention-cohort analytics layered over RizzDB."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rizzdb-core.workspace = true
+rizzdb-txn.workspace = true
+roaring.workspace = true

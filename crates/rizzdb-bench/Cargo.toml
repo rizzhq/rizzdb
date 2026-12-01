@@ -15,6 +15,7 @@ rizzdb-txn.workspace = true
 rizzdb-query.workspace = true
 rizzdb-model.workspace = true
 rizzdb-lsm.workspace = true
+rizzdb-events.workspace = true
 stats_alloc = "0.1"
 
 rand.workspace = true
