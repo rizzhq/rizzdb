@@ -6,6 +6,7 @@ mod binder;
 mod expr_eval;
 mod lexer;
 mod parser;
+mod subquery;
 
 use std::ops::Bound;
 
@@ -20,8 +21,8 @@ use crate::rewrite::optimize;
 use crate::{CmpOp, Order, ResultSet, run};
 
 pub use parser::{
-    AlterTableOp, ColRef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt, SqlArg,
-    SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
+    AlterTableOp, ColRef, CteDef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt,
+    SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
 };
 
 /// A pre-parsed SQL statement with optional positional parameters (`$1`, `$2`, ...).
@@ -404,6 +405,13 @@ fn contains_join(plan: &LogicalPlan) -> bool {
 }
 
 fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
+    if subquery::select_has_subqueries(select) {
+        return subquery::exec_select_with_subqueries(reader, select);
+    }
+    exec_select_core(reader, select)
+}
+
+pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     if expr_eval::select_needs_expr_eval(select) {
         return expr_eval::exec_select_with_exprs(reader, select, &|plain| {
             exec_select_plain(reader, plain)
@@ -752,6 +760,7 @@ fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
         || !select.joins.is_empty()
         || !select.group_by.is_empty()
         || !select.order_by.is_empty()
+        || subquery::select_has_subqueries(select)
         || expr_eval::select_needs_expr_eval(select)
     {
         return None;
@@ -918,6 +927,7 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
         || select.having.is_some()
         || !select.joins.is_empty()
         || !select.group_by.is_empty()
+        || subquery::select_has_subqueries(select)
         || expr_eval::select_needs_expr_eval(select)
     {
         return None;
@@ -1151,6 +1161,12 @@ fn max_param_in_expr(expr: &SqlExpr) -> usize {
             m.max(else_expr.as_deref().map_or(0, max_param_in_expr))
         }
         SqlExpr::Func { args, .. } => args.iter().map(max_param_in_expr).max().unwrap_or(0),
+        SqlExpr::InSubquery { expr, subquery, .. } => {
+            max_param_in_expr(expr).max(max_param_in_select(subquery))
+        }
+        SqlExpr::Exists { subquery, .. } | SqlExpr::ScalarSubquery(subquery) => {
+            max_param_in_select(subquery)
+        }
     }
 }
 
@@ -1160,12 +1176,23 @@ fn max_param_in_select(select: &SelectStmt) -> usize {
         .as_ref()
         .map_or(0, max_param_in_expr)
         .max(select.having.as_ref().map_or(0, max_param_in_expr));
+    for cte in &select.ctes {
+        m = m.max(max_param_in_select(&cte.query));
+    }
+    if let Some(from) = &select.from
+        && let Some(sub) = &from.subquery
+    {
+        m = m.max(max_param_in_select(sub));
+    }
     for item in &select.items {
         if let SelectItem::Expr { expr, .. } = item {
             m = m.max(max_param_in_expr(expr));
         }
     }
     for j in &select.joins {
+        if let Some(sub) = &j.table.subquery {
+            m = m.max(max_param_in_select(sub));
+        }
         if let Some(on) = &j.on {
             m = m.max(max_param_in_expr(on));
         }
@@ -1274,12 +1301,48 @@ fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
                 .map(|a| subst_expr(a, params))
                 .collect::<Result<Vec<_>>>()?,
         },
+        SqlExpr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => SqlExpr::InSubquery {
+            expr: Box::new(subst_expr(expr, params)?),
+            subquery: Box::new(subst_select(subquery, params)?),
+            negated: *negated,
+        },
+        SqlExpr::Exists { subquery, negated } => SqlExpr::Exists {
+            subquery: Box::new(subst_select(subquery, params)?),
+            negated: *negated,
+        },
+        SqlExpr::ScalarSubquery(subquery) => {
+            SqlExpr::ScalarSubquery(Box::new(subst_select(subquery, params)?))
+        }
+    })
+}
+
+fn subst_table_ref(tr: &TableRef, params: &[Value]) -> Result<TableRef> {
+    Ok(TableRef {
+        name: tr.name.clone(),
+        alias: tr.alias.clone(),
+        subquery: tr
+            .subquery
+            .as_deref()
+            .map(|s| subst_select(s, params).map(Box::new))
+            .transpose()?,
     })
 }
 
 fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
     if params.is_empty() && max_param_in_select(select) == 0 {
         return Ok(select.clone());
+    }
+    let mut ctes = Vec::with_capacity(select.ctes.len());
+    for cte in &select.ctes {
+        ctes.push(CteDef {
+            name: cte.name.clone(),
+            columns: cte.columns.clone(),
+            query: subst_select(&cte.query, params)?,
+        });
     }
     let mut items = Vec::with_capacity(select.items.len());
     for item in &select.items {
@@ -1291,18 +1354,24 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
             other => items.push(other.clone()),
         }
     }
+    let from = select
+        .from
+        .as_ref()
+        .map(|tr| subst_table_ref(tr, params))
+        .transpose()?;
     let mut joins = Vec::with_capacity(select.joins.len());
     for j in &select.joins {
         joins.push(JoinClause {
             kind: j.kind,
-            table: j.table.clone(),
+            table: subst_table_ref(&j.table, params)?,
             on: j.on.as_ref().map(|e| subst_expr(e, params)).transpose()?,
         });
     }
     Ok(SelectStmt {
+        ctes,
         distinct: select.distinct,
         items,
-        from: select.from.clone(),
+        from,
         joins,
         filter: select
             .filter

@@ -118,9 +118,22 @@ pub enum AlterTableOp {
     },
 }
 
+/// One Common Table Expression (`name [(c1, c2)] AS (SELECT ...)`) (Phase 47).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CteDef {
+    /// CTE name.
+    pub name: String,
+    /// Optional explicit column rename list.
+    pub columns: Option<Vec<String>>,
+    /// CTE body query.
+    pub query: SelectStmt,
+}
+
 /// A parsed `SELECT` statement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectStmt {
+    /// Zero or more `WITH` Common Table Expressions (Phase 47).
+    pub ctes: Vec<CteDef>,
     /// `SELECT DISTINCT`.
     pub distinct: bool,
     /// Projection / aggregate items.
@@ -143,13 +156,15 @@ pub struct SelectStmt {
     pub offset: Option<usize>,
 }
 
-/// A table reference `table [AS alias]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A table reference `table [AS alias]` or derived table `(SELECT ...) [AS alias]`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct TableRef {
-    /// Table name.
+    /// Table name (or synthetic name for an unaliased derived table).
     pub name: String,
     /// Optional alias.
     pub alias: Option<String>,
+    /// Derived-table subquery when `FROM (SELECT ...)` or `JOIN (SELECT ...)` (Phase 47).
+    pub subquery: Option<Box<SelectStmt>>,
 }
 
 /// A `JOIN` clause.
@@ -301,6 +316,24 @@ pub enum SqlExpr {
         /// Argument expressions.
         args: Vec<SqlExpr>,
     },
+    /// `expr [NOT] IN (SELECT ...)` (Phase 47).
+    InSubquery {
+        /// Left-hand expression.
+        expr: Box<SqlExpr>,
+        /// Subquery returning a single column.
+        subquery: Box<SelectStmt>,
+        /// `true` for `NOT IN`.
+        negated: bool,
+    },
+    /// `[NOT] EXISTS (SELECT ...)` (Phase 47).
+    Exists {
+        /// Subquery tested for non-emptiness.
+        subquery: Box<SelectStmt>,
+        /// `true` for `NOT EXISTS`.
+        negated: bool,
+    },
+    /// Scalar subquery `(SELECT ...)` returning at most one row of one column (Phase 47).
+    ScalarSubquery(Box<SelectStmt>),
 }
 
 /// Parses a single SQL statement (trailing `;` optional).
@@ -416,7 +449,7 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Statement> {
-        if self.is_kw("SELECT") {
+        if self.is_kw("SELECT") || self.is_kw("WITH") {
             Ok(Statement::Select(self.parse_select()?))
         } else if self.eat_kw("EXPLAIN") {
             let logical = self.eat_kw("LOGICAL");
@@ -442,6 +475,44 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> Result<SelectStmt> {
+        self.enter_depth()?;
+        let res = self.parse_select_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_select_inner(&mut self) -> Result<SelectStmt> {
+        let mut ctes = Vec::new();
+        if self.eat_kw("WITH") {
+            loop {
+                let name = self.parse_ident()?;
+                let columns = if self.consume_if(&Token::LParen) {
+                    let mut cols = Vec::new();
+                    loop {
+                        cols.push(self.parse_ident()?);
+                        if !self.consume_if(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                    Some(cols)
+                } else {
+                    None
+                };
+                self.expect_kw("AS")?;
+                self.expect(&Token::LParen)?;
+                let query = self.parse_select()?;
+                self.expect(&Token::RParen)?;
+                ctes.push(CteDef {
+                    name,
+                    columns,
+                    query,
+                });
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
         self.expect_kw("SELECT")?;
         let distinct = self.eat_kw("DISTINCT");
         let mut items = Vec::new();
@@ -567,6 +638,7 @@ impl Parser {
         };
 
         Ok(SelectStmt {
+            ctes,
             distinct,
             items,
             from,
@@ -606,9 +678,26 @@ impl Parser {
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
+        if self.consume_if(&Token::LParen) {
+            let sub = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            let alias = self.parse_optional_alias()?;
+            let name = alias
+                .clone()
+                .unwrap_or_else(|| format!("__derived_{}", self.pos));
+            return Ok(TableRef {
+                name,
+                alias,
+                subquery: Some(Box::new(sub)),
+            });
+        }
         let name = self.parse_ident()?;
         let alias = self.parse_optional_alias()?;
-        Ok(TableRef { name, alias })
+        Ok(TableRef {
+            name,
+            alias,
+            subquery: None,
+        })
     }
 
     fn parse_insert(&mut self) -> Result<Statement> {
@@ -1073,6 +1162,15 @@ impl Parser {
 
     fn parse_in_list(&mut self, lhs: SqlExpr, negated: bool) -> Result<SqlExpr> {
         self.expect(&Token::LParen)?;
+        if self.is_kw("SELECT") || self.is_kw("WITH") {
+            let sub = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            return Ok(SqlExpr::InSubquery {
+                expr: Box::new(lhs),
+                subquery: Box::new(sub),
+                negated,
+            });
+        }
         if self.peek() == Some(&Token::RParen) {
             return Err(self.err("empty IN (...) list is not supported"));
         }
@@ -1182,9 +1280,23 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<SqlExpr> {
         if self.consume_if(&Token::LParen) {
+            if self.is_kw("SELECT") || self.is_kw("WITH") {
+                let sub = self.parse_select()?;
+                self.expect(&Token::RParen)?;
+                return Ok(SqlExpr::ScalarSubquery(Box::new(sub)));
+            }
             let inner = self.parse_expr()?;
             self.expect(&Token::RParen)?;
             return Ok(inner);
+        }
+        if self.eat_kw("EXISTS") {
+            self.expect(&Token::LParen)?;
+            let sub = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            return Ok(SqlExpr::Exists {
+                subquery: Box::new(sub),
+                negated: false,
+            });
         }
         if self.eat_kw("CASE") {
             return self.parse_case();
@@ -1332,7 +1444,7 @@ fn is_clause_keyword(s: &str) -> bool {
         "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "DISTINCT", "JOIN",
         "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND", "OR",
         "ASC", "DESC", "AS", "SET", "VALUES", "IN", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN",
-        "ELSE", "END",
+        "ELSE", "END", "WITH", "EXISTS",
     ]
     .iter()
     .any(|kw| s.eq_ignore_ascii_case(kw))

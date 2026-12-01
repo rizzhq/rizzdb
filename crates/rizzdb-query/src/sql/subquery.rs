@@ -1,0 +1,504 @@
+//! Phase 47 CTE (`WITH ... AS (...)`) and subquery materialization (`FROM (SELECT ...)`,
+//! `JOIN (SELECT ...)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, and scalar
+//! subqueries `(SELECT ...)`).
+
+use std::collections::BTreeMap;
+
+use rizzdb_core::{
+    Batch, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, KeyRange, Result, Row, RowId,
+    TableDef, TableId, TableStorage, Value, ValueRange,
+};
+
+use crate::CmpOp;
+use crate::ResultSet;
+use crate::reader::{Batches, Reader};
+
+use super::parser::{JoinClause, SelectItem, SelectStmt, SqlExpr, TableRef};
+
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidQuery {
+        message: msg.into(),
+    }
+}
+
+/// Returns `true` if `select` contains any CTE, derived table, or expression subquery.
+pub(crate) fn select_has_subqueries(select: &SelectStmt) -> bool {
+    !select.ctes.is_empty()
+        || select.from.as_ref().is_some_and(|t| t.subquery.is_some())
+        || select
+            .joins
+            .iter()
+            .any(|j| j.table.subquery.is_some() || j.on.as_ref().is_some_and(expr_has_subquery))
+        || select.filter.as_ref().is_some_and(expr_has_subquery)
+        || select.having.as_ref().is_some_and(expr_has_subquery)
+        || select.items.iter().any(|it| match it {
+            SelectItem::Expr { expr, .. } => expr_has_subquery(expr),
+            _ => false,
+        })
+}
+
+pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => true,
+        SqlExpr::Column(_) | SqlExpr::Agg { .. } | SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => expr_has_subquery(a) || expr_has_subquery(b),
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => expr_has_subquery(a),
+        SqlExpr::Like { expr, pattern, .. } => {
+            expr_has_subquery(expr) || expr_has_subquery(pattern)
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_subquery)
+                || branches
+                    .iter()
+                    .any(|(w, t)| expr_has_subquery(w) || expr_has_subquery(t))
+                || else_expr.as_deref().is_some_and(expr_has_subquery)
+        }
+        SqlExpr::Func { args, .. } => args.iter().any(expr_has_subquery),
+    }
+}
+
+struct VirtualTable {
+    def: TableDef,
+    rows: Vec<(RowId, Row)>,
+}
+
+/// Overlay [`Reader`] that exposes materialized CTEs and derived tables as virtual tables while
+/// delegating all real table/index reads to `inner`.
+struct VirtualReader<'a, R: Reader> {
+    inner: &'a R,
+    by_name: BTreeMap<String, TableId>,
+    by_id: BTreeMap<TableId, VirtualTable>,
+    next_id: u32,
+}
+
+impl<'a, R: Reader> VirtualReader<'a, R> {
+    fn new(inner: &'a R) -> Self {
+        Self {
+            inner,
+            by_name: BTreeMap::new(),
+            by_id: BTreeMap::new(),
+            next_id: u32::MAX,
+        }
+    }
+
+    fn register(
+        &mut self,
+        name: &str,
+        rename_cols: Option<&[String]>,
+        rs: ResultSet,
+    ) -> Result<()> {
+        let meta = rs.columns();
+        if let Some(cols) = rename_cols
+            && cols.len() != meta.len()
+        {
+            return Err(invalid(format!(
+                "CTE {name:?} specifies {} column names, but query returns {} columns",
+                cols.len(),
+                meta.len()
+            )));
+        }
+        let id = TableId::new(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_sub(1)
+            .ok_or_else(|| invalid("too many virtual tables"))?;
+
+        let columns: Vec<ColumnDef> = meta
+            .iter()
+            .enumerate()
+            .map(|(i, (col_name, dt))| ColumnDef {
+                name: rename_cols
+                    .map(|c| c[i].clone())
+                    .unwrap_or_else(|| col_name.clone()),
+                data_type: *dt,
+                nullable: true,
+            })
+            .collect();
+        let def = TableDef {
+            id,
+            name: name.to_owned(),
+            columns,
+            primary_key: Vec::new(),
+            storage: TableStorage::Reference,
+            evolution: Default::default(),
+        };
+        let rows: Vec<(RowId, Row)> = rs
+            .to_rows()
+            .into_iter()
+            .enumerate()
+            .map(|(i, vals)| (RowId::new(i as u64), Row::new(vals)))
+            .collect();
+        self.by_name.insert(name.to_ascii_lowercase(), id);
+        self.by_id.insert(id, VirtualTable { def, rows });
+        Ok(())
+    }
+}
+
+impl<R: Reader> Reader for VirtualReader<'_, R> {
+    fn table_id(&self, name: &str) -> Result<TableId> {
+        if let Some(&id) = self.by_name.get(&name.to_ascii_lowercase()) {
+            return Ok(id);
+        }
+        self.inner.table_id(name)
+    }
+
+    fn table_def(&self, t: TableId) -> Result<TableDef> {
+        if let Some(vt) = self.by_id.get(&t) {
+            return Ok(vt.def.clone());
+        }
+        self.inner.table_def(t)
+    }
+
+    fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
+        if self.by_id.contains_key(&t) {
+            return Vec::new();
+        }
+        self.inner.indexes_of(t)
+    }
+
+    fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
+        if let Some(vt) = self.by_id.get(&t) {
+            return Ok(vt.rows.clone());
+        }
+        self.inner.scan(t)
+    }
+
+    fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
+        if self.by_id.contains_key(&t) {
+            return Ok(None);
+        }
+        self.inner.get_by_pk(t, key)
+    }
+
+    fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        if self.by_id.contains_key(&t) {
+            return Ok(Vec::new());
+        }
+        self.inner.scan_range(t, range)
+    }
+
+    fn index_range_keep(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+    ) -> Result<Vec<(RowId, Row)>> {
+        self.inner.index_range_keep(i, range, keep)
+    }
+
+    fn index_readable(&self, i: IndexId) -> bool {
+        self.inner.index_readable(i)
+    }
+
+    fn bitmap_scan(&self, s: &rizzdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        self.inner.bitmap_scan(s, columns)
+    }
+
+    fn try_bitmap_scan(&self, s: &rizzdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        self.inner.try_bitmap_scan(s, columns)
+    }
+
+    fn bitmap_estimate(&self, s: &rizzdb_txn::BitmapScan) -> Option<rizzdb_txn::Estimate> {
+        self.inner.bitmap_estimate(s)
+    }
+
+    fn facet_counts_filtered(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<rizzdb_txn::FacetCounts> {
+        self.inner.facet_counts_filtered(r)
+    }
+
+    fn try_facet_counts_filtered(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<rizzdb_txn::FacetCounts> {
+        self.inner.try_facet_counts_filtered(r)
+    }
+
+    fn facet_candidates(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        self.inner.facet_candidates(r, columns)
+    }
+
+    fn try_facet_candidates(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        self.inner.try_facet_candidates(r, columns)
+    }
+
+    fn facet_candidates_estimate(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Option<rizzdb_txn::Estimate> {
+        self.inner.facet_candidates_estimate(r)
+    }
+
+    fn table_columns<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: Option<&'r ValueRange>,
+    ) -> Result<Batches<'r>> {
+        if self.by_id.contains_key(&t) {
+            return self.rows(t, columns);
+        }
+        self.inner.table_columns(t, columns, filter)
+    }
+}
+
+/// Materializes all CTEs, derived tables, and expression subqueries in `select` against `reader`
+/// and executes the resulting query.
+pub(crate) fn exec_select_with_subqueries(
+    reader: &impl Reader,
+    select: &SelectStmt,
+) -> Result<ResultSet> {
+    let mut vreader = VirtualReader::new(reader);
+    exec_in_virtual(&mut vreader, select)
+}
+
+fn exec_in_virtual<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    select: &SelectStmt,
+) -> Result<ResultSet> {
+    if !select_has_subqueries(select) {
+        return super::exec_select_core(vreader, select);
+    }
+    let saved_names = vreader.by_name.clone();
+    let res = (|| {
+        // 1. Materialize WITH CTEs in order (later CTEs can reference earlier ones).
+        for cte in &select.ctes {
+            let rs = exec_in_virtual(vreader, &cte.query)?;
+            vreader.register(&cte.name, cte.columns.as_deref(), rs)?;
+        }
+
+        // 2. Materialize derived tables in FROM and JOINs.
+        let from = match &select.from {
+            Some(tr) => Some(materialize_table_ref(vreader, tr)?),
+            None => None,
+        };
+        let mut joins = Vec::with_capacity(select.joins.len());
+        for jc in &select.joins {
+            let table = materialize_table_ref(vreader, &jc.table)?;
+            let on = jc
+                .on
+                .as_ref()
+                .map(|e| materialize_expr(vreader, e))
+                .transpose()?;
+            joins.push(JoinClause {
+                kind: jc.kind,
+                table,
+                on,
+            });
+        }
+
+        // 3. Materialize expression subqueries in SELECT items, WHERE, and HAVING.
+        let mut items = Vec::with_capacity(select.items.len());
+        for item in &select.items {
+            match item {
+                SelectItem::Expr { expr, alias } => items.push(SelectItem::Expr {
+                    expr: materialize_expr(vreader, expr)?,
+                    alias: alias.clone(),
+                }),
+                other => items.push(other.clone()),
+            }
+        }
+        let filter = select
+            .filter
+            .as_ref()
+            .map(|e| materialize_expr(vreader, e))
+            .transpose()?;
+        let having = select
+            .having
+            .as_ref()
+            .map(|e| materialize_expr(vreader, e))
+            .transpose()?;
+
+        let resolved = SelectStmt {
+            ctes: Vec::new(),
+            distinct: select.distinct,
+            items,
+            from,
+            joins,
+            filter,
+            group_by: select.group_by.clone(),
+            having,
+            order_by: select.order_by.clone(),
+            limit: select.limit,
+            offset: select.offset,
+        };
+
+        super::exec_select_core(vreader, &resolved)
+    })();
+    vreader.by_name = saved_names;
+    res
+}
+
+fn materialize_table_ref<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    tr: &TableRef,
+) -> Result<TableRef> {
+    let Some(sub) = &tr.subquery else {
+        return Ok(tr.clone());
+    };
+    let rs = exec_in_virtual(vreader, sub)?;
+    vreader.register(&tr.name, None, rs)?;
+    Ok(TableRef {
+        name: tr.name.clone(),
+        alias: tr.alias.clone(),
+        subquery: None,
+    })
+}
+
+fn materialize_expr<R: Reader>(
+    vreader: &mut VirtualReader<'_, R>,
+    expr: &SqlExpr,
+) -> Result<SqlExpr> {
+    Ok(match expr {
+        SqlExpr::Column(_) | SqlExpr::Agg { .. } | SqlExpr::Literal(_) | SqlExpr::Param(_) => {
+            expr.clone()
+        }
+        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
+            *op,
+            Box::new(materialize_expr(vreader, a)?),
+            Box::new(materialize_expr(vreader, b)?),
+        ),
+        SqlExpr::And(a, b) => SqlExpr::And(
+            Box::new(materialize_expr(vreader, a)?),
+            Box::new(materialize_expr(vreader, b)?),
+        ),
+        SqlExpr::Or(a, b) => SqlExpr::Or(
+            Box::new(materialize_expr(vreader, a)?),
+            Box::new(materialize_expr(vreader, b)?),
+        ),
+        SqlExpr::Not(a) => SqlExpr::Not(Box::new(materialize_expr(vreader, a)?)),
+        SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(materialize_expr(vreader, a)?)),
+        SqlExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => SqlExpr::Like {
+            expr: Box::new(materialize_expr(vreader, expr)?),
+            pattern: Box::new(materialize_expr(vreader, pattern)?),
+            negated: *negated,
+        },
+        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
+            *op,
+            Box::new(materialize_expr(vreader, a)?),
+            Box::new(materialize_expr(vreader, b)?),
+        ),
+        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(materialize_expr(vreader, a)?)),
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => SqlExpr::Case {
+            operand: operand
+                .as_deref()
+                .map(|e| materialize_expr(vreader, e).map(Box::new))
+                .transpose()?,
+            branches: branches
+                .iter()
+                .map(|(w, t)| Ok((materialize_expr(vreader, w)?, materialize_expr(vreader, t)?)))
+                .collect::<Result<Vec<_>>>()?,
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| materialize_expr(vreader, e).map(Box::new))
+                .transpose()?,
+        },
+        SqlExpr::Func { name, args } => SqlExpr::Func {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| materialize_expr(vreader, a))
+                .collect::<Result<Vec<_>>>()?,
+        },
+        SqlExpr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => {
+            let lhs = materialize_expr(vreader, expr)?;
+            let rs = exec_in_virtual(vreader, subquery)?;
+            if rs.columns().len() != 1 {
+                return Err(invalid(format!(
+                    "IN subquery must return 1 column, got {}",
+                    rs.columns().len()
+                )));
+            }
+            let rows = rs.to_rows();
+            if rows.is_empty() {
+                return Ok(SqlExpr::Literal(Value::Bool(*negated)));
+            }
+            let mut combined: Option<SqlExpr> = None;
+            for row in rows {
+                let eq = SqlExpr::Cmp(
+                    CmpOp::Eq,
+                    Box::new(lhs.clone()),
+                    Box::new(SqlExpr::Literal(
+                        row.into_iter().next().unwrap_or(Value::Null),
+                    )),
+                );
+                combined = Some(match combined {
+                    None => eq,
+                    Some(prev) => SqlExpr::Or(Box::new(prev), Box::new(eq)),
+                });
+            }
+            let pred = combined.expect("non-empty rows");
+            if *negated {
+                SqlExpr::Not(Box::new(pred))
+            } else {
+                pred
+            }
+        }
+        SqlExpr::Exists { subquery, negated } => {
+            let mut sub = (**subquery).clone();
+            if sub.limit.is_none() && sub.offset.is_none() {
+                sub.limit = Some(1);
+            }
+            let rs = exec_in_virtual(vreader, &sub)?;
+            let exists = !rs.to_rows().is_empty();
+            SqlExpr::Literal(Value::Bool(exists ^ *negated))
+        }
+        SqlExpr::ScalarSubquery(subquery) => {
+            let rs = exec_in_virtual(vreader, subquery)?;
+            if rs.columns().len() != 1 {
+                return Err(invalid(format!(
+                    "scalar subquery must return 1 column, got {}",
+                    rs.columns().len()
+                )));
+            }
+            let rows = rs.to_rows();
+            match rows.len() {
+                0 => SqlExpr::Literal(Value::Null),
+                1 => SqlExpr::Literal(
+                    rows.into_iter()
+                        .next()
+                        .expect("single row")
+                        .into_iter()
+                        .next()
+                        .expect("single column"),
+                ),
+                _ => return Err(invalid("scalar subquery returned more than one row")),
+            }
+        }
+    })
+}
+
+/// Ensures `Value::Null` columns in an empty `ResultSet` still have a valid `DataType`.
+#[allow(dead_code)]
+fn _default_type() -> DataType {
+    DataType::Int64
+}

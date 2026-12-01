@@ -239,7 +239,9 @@ fn tighter(a: Bound<Value>, b: Bound<Value>, lower: bool) -> Bound<Value> {
 /// As [`KeyRange::from_values`]; unreachable in practice (binding and [`usable_conjuncts`]
 /// keep only literals the column's type admits), so propagated, not unwrapped.
 fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Option<Scan>> {
-    let leading = def.primary_key[0];
+    let Some(&leading) = def.primary_key.first() else {
+        return Ok(None);
+    };
     let (mut lower_bound, mut upper_bound) = (Bound::Unbounded, Bound::Unbounded);
     let mut any = false;
     for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| *c == leading) {

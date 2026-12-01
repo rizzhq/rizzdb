@@ -217,9 +217,15 @@ where
                 negated: *negated,
             }
         }
-        SqlExpr::BinOp(..) | SqlExpr::Neg(_) | SqlExpr::Case { .. } | SqlExpr::Func { .. } => {
+        SqlExpr::BinOp(..)
+        | SqlExpr::Neg(_)
+        | SqlExpr::Case { .. }
+        | SqlExpr::Func { .. }
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_) => {
             return Err(invalid(
-                "arithmetic, CASE, and scalar functions are not supported in this clause",
+                "arithmetic, CASE, scalar functions, and subqueries are not supported in this clause",
             ));
         }
     })
@@ -230,6 +236,7 @@ pub(crate) fn bind_table_filter(def: &TableDef, expr: &SqlExpr) -> Result<BoundE
     let tr = TableRef {
         name: def.name.clone(),
         alias: None,
+        subquery: None,
     };
     let scope = BindScope::from_table(&tr, def, false);
     let bound = bind_sql_expr(expr, &scope)?;
