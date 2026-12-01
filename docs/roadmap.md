@@ -2,9 +2,6 @@
 
 - **Status:** Living backlog (created 2026-11-30). Replaces the fixed P4/P5 milestone plans
   ([p4-plan.md](p4-plan.md) is kept as historical context).
-- **Baseline:** P0–P3 closed (Phases 28–30b, 2026-11-30), with `p3-close-1`
-  ([phase-30b-results.md](experiments/phase-30b-results.md)) as the GCE baseline
-  (`c3-standard-4-lssd`).
 - **Workflow** ([development-process.md](development-process.md#roadmap-workflow)):
   1. **Pick:** mark the item `In progress` in the **Status overview** table below and create
      `docs/specs/phase-NN-<slug>.md` citing its ID.
