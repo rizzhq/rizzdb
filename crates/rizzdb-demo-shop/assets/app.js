@@ -394,11 +394,17 @@
   }
 
   function renderCategoryStrip() {
+    const f = state.filter;
+    const hasCatSpecific = f.category !== null && (
+      Object.values(f.s).some((set) => set.size > 0) ||
+      Object.values(f.n).some((r) => r.min !== null || r.max !== null) ||
+      Object.values(f.b).some((v) => v !== null)
+    );
     const countsById = new Map();
-    if (state.facetCounts && state.facetCounts.categories) {
+    if (!hasCatSpecific && state.facetCounts && state.facetCounts.categories) {
       for (const c of state.facetCounts.categories) countsById.set(c.id, c.count);
     }
-    const allTotal = state.facetCounts && state.facetCounts.categories
+    const allTotal = (!hasCatSpecific && state.facetCounts && state.facetCounts.categories)
       ? state.facetCounts.categories.reduce((acc, c) => acc + c.count, 0)
       : state.totalCatalog;
 
