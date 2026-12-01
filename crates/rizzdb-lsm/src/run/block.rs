@@ -328,6 +328,7 @@ impl Block {
     }
 
     /// Entries in the block (at least one).
+    #[inline]
     pub fn len(&self) -> usize {
         match &self.values {
             Values::Chunks { n, .. } => *n,
@@ -335,12 +336,20 @@ impl Block {
         }
     }
 
+    /// Whether the block holds eagerly decoded values (no lazy decode check needed per entry).
+    #[inline]
+    pub(super) fn is_eager(&self) -> bool {
+        matches!(self.values, Values::Eager(_))
+    }
+
     /// Whether the block is empty (never, for a decoded block).
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// The key of entry `i`.
+    #[inline]
     pub fn key(&self, i: usize) -> &[u8] {
         if self.key_ends.is_empty() {
             // A block of cached chunks: fixed 8-byte row keys.
@@ -355,6 +364,7 @@ impl Block {
     }
 
     /// The commit timestamp of entry `i`.
+    #[inline]
     pub fn ts(&self, i: usize) -> Timestamp {
         if let Values::Chunks { ts, .. } = &self.values {
             // A fully checked key chunk (G7: no `base + delta` overflows) reads every value.

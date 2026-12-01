@@ -147,6 +147,23 @@ impl Shard {
         Some(res)
     }
 
+    /// Scan-resistant read-only lookup: verifies `read_ts >= valid_from` and matching `seq`
+    /// without mutating LRU order (Phase 40).
+    #[inline]
+    fn get_no_lru(
+        &self,
+        key: &[u8],
+        read_ts: Timestamp,
+        expected_seq: u64,
+    ) -> Option<(RowId, Row)> {
+        let &idx = self.map.get(key)?;
+        let node = self.nodes[idx].as_ref().expect("mapped node exists");
+        if read_ts < node.valid_from || node.row_id.sequence != expected_seq {
+            return None;
+        }
+        Some((node.row_id, node.row.clone()))
+    }
+
     /// Inserts or updates `key` and returns the net delta in entry count (`-1`, `0`, or `+1` minus evictions).
     fn put(
         &mut self,
@@ -351,6 +368,72 @@ impl RowCache {
         self.shard(key).get(key, read_ts)
     }
 
+    /// Shard-batched, scan-resistant lookup for range scans (Phase 40): groups `specs`
+    /// `(key_start, key_len, expected_seq)` in `arena` by shard, locks each touched shard at most
+    /// once, and populates `out[i]` without mutating LRU order. Returns the number of cache hits.
+    pub(crate) fn get_batch(
+        &self,
+        arena: &[u8],
+        specs: &[(u32, u32, u64)],
+        read_ts: Timestamp,
+        out: &mut [Option<(RowId, Row)>],
+    ) -> usize {
+        debug_assert_eq!(specs.len(), out.len());
+        let n = specs.len();
+        if n == 0 || self.shard_capacity == 0 || self.entries.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        if n == 1 {
+            let (start, len, seq) = specs[0];
+            let key = &arena[start as usize..(start + len) as usize];
+            if let Some(hit) = self.shard(key).get_no_lru(key, read_ts, seq) {
+                out[0] = Some(hit);
+                return 1;
+            }
+            return 0;
+        }
+        let mut counts = [0usize; SHARDS];
+        let mut shard_of = Vec::with_capacity(n);
+        for &(start, len, _) in specs {
+            let key = &arena[start as usize..(start + len) as usize];
+            let s = shard_index(key);
+            counts[s] += 1;
+            shard_of.push(s as u8);
+        }
+        let mut starts = [0usize; SHARDS];
+        let mut sum = 0;
+        for s in 0..SHARDS {
+            starts[s] = sum;
+            sum += counts[s];
+        }
+        let mut cursor = starts;
+        let mut order = vec![0usize; n];
+        for (i, &s) in shard_of.iter().enumerate() {
+            let idx = s as usize;
+            order[cursor[idx]] = i;
+            cursor[idx] += 1;
+        }
+        let mut hits = 0;
+        for s in 0..SHARDS {
+            let end = cursor[s];
+            if starts[s] == end {
+                continue;
+            }
+            let shard = self.shards[s]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for &i in &order[starts[s]..end] {
+                let (start, len, seq) = specs[i];
+                let key = &arena[start as usize..(start + len) as usize];
+                if let Some(hit) = shard.get_no_lru(key, read_ts, seq) {
+                    out[i] = Some(hit);
+                    hits += 1;
+                }
+            }
+        }
+        hits
+    }
+
     /// Populates `key` on a read miss only if `write_gen` has not changed since before the
     /// miss read started.
     pub(crate) fn insert_if_clean(
@@ -445,5 +528,45 @@ mod tests {
         cache.update_if_present(k, Timestamp::new(11), None);
         assert!(cache.get(k, Timestamp::new(11)).is_none());
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn get_batch_respects_mvcc_seq_and_shards() {
+        let cache = RowCache::new(256 * 1024);
+        let wgen = AtomicU64::new(0);
+        let mut arena = Vec::new();
+        let mut specs = Vec::new();
+        for i in 0u64..40 {
+            let key = i.to_be_bytes();
+            let row = Row::new(vec![Value::Int64(i as i64)]);
+            if i.is_multiple_of(2) {
+                cache.insert_if_clean(
+                    &key,
+                    Timestamp::new(10 + i),
+                    RowId::new(i + 1),
+                    row,
+                    &wgen,
+                    0,
+                );
+            }
+            let start = arena.len() as u32;
+            arena.extend_from_slice(&key);
+            // Request wrong seq for i == 4 to verify seq check.
+            let expected_seq = if i == 4 { 999 } else { i + 1 };
+            specs.push((start, key.len() as u32, expected_seq));
+        }
+        // Snapshot ts = 25: even keys with 10 + i <= 25 (i in 0,2,4,6,8,10,12,14) except i==4 (wrong seq).
+        let mut out = vec![None; specs.len()];
+        let hits = cache.get_batch(&arena, &specs, Timestamp::new(25), &mut out);
+        assert_eq!(hits, 7);
+        for (i, slot) in out.iter().enumerate() {
+            let i_u64 = i as u64;
+            let expect_hit = i_u64.is_multiple_of(2) && i_u64 != 4 && 10 + i_u64 <= 25;
+            assert_eq!(slot.is_some(), expect_hit, "key {i}");
+            if let Some((rid, row)) = slot {
+                assert_eq!(*rid, RowId::new(i_u64 + 1));
+                assert_eq!(row.values()[0], Value::Int64(i_u64 as i64));
+            }
+        }
     }
 }

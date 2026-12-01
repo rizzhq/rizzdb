@@ -527,3 +527,117 @@ fn mvcc_row_cache_preserves_snapshot_isolation_across_updates_and_deletes() {
     snap.rollback().unwrap();
     db.close().unwrap();
 }
+
+#[test]
+fn prepared_sql_pk_range_fast_path_bounds_mvcc_and_fallbacks() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY, score INT, label TEXT)")
+        .unwrap();
+    let ins = db.prepare("INSERT INTO items VALUES ($1, $2, $3)").unwrap();
+    for i in 1..=50_i64 {
+        ins.execute(&[
+            Value::Int64(i),
+            Value::Int64(i * 10),
+            Value::text(&format!("item-{i}")),
+        ])
+        .unwrap();
+    }
+
+    // Warm RowCache via point reads on even keys.
+    let pt = db.prepare("SELECT score FROM items WHERE id = $1").unwrap();
+    for i in (2..=50_i64).step_by(2) {
+        assert_eq!(
+            pt.query(&[Value::Int64(i)])
+                .unwrap()
+                .row(0)
+                .get_i64("score")
+                .unwrap(),
+            Some(i * 10)
+        );
+    }
+
+    // Two-sided range with ORDER BY id ASC and LIMIT
+    let range_lim = db
+        .prepare("SELECT id, score FROM items WHERE id >= $1 AND id < $2 ORDER BY id ASC LIMIT 5")
+        .unwrap();
+    let rows = range_lim
+        .query(&[Value::Int64(10), Value::Int64(30)])
+        .unwrap();
+    assert_eq!(rows.len(), 5);
+    for (idx, expected_id) in (10..15_i64).enumerate() {
+        assert_eq!(rows.row(idx).get_i64("id").unwrap(), Some(expected_id));
+        assert_eq!(
+            rows.row(idx).get_i64("score").unwrap(),
+            Some(expected_id * 10)
+        );
+    }
+
+    // Flipped bounds, empty range, NULL bound, LIMIT 0
+    let flipped = db
+        .prepare("SELECT * FROM items WHERE $1 < id AND $2 >= id")
+        .unwrap();
+    let rows = flipped.query(&[Value::Int64(5), Value::Int64(8)]).unwrap();
+    assert_eq!(rows.len(), 3); // 6, 7, 8
+    assert_eq!(rows.row(0).get_i64("id").unwrap(), Some(6));
+    assert_eq!(rows.row(2).get_i64("id").unwrap(), Some(8));
+    assert!(
+        flipped
+            .query(&[Value::Int64(20), Value::Int64(10)])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        flipped
+            .query(&[Value::Null, Value::Int64(10)])
+            .unwrap()
+            .is_empty()
+    );
+    let lim_zero = db
+        .prepare("SELECT id FROM items WHERE id >= $1 AND id <= $2 LIMIT 0")
+        .unwrap();
+    assert!(
+        lim_zero
+            .query(&[Value::Int64(1), Value::Int64(10)])
+            .unwrap()
+            .is_empty()
+    );
+
+    // Non-PK range and ORDER BY id DESC fall back cleanly to the full planner.
+    let non_pk = db
+        .prepare("SELECT id FROM items WHERE score >= $1 AND score < $2 ORDER BY id")
+        .unwrap();
+    let rows = non_pk
+        .query(&[Value::Int64(100), Value::Int64(130)])
+        .unwrap();
+    assert_eq!(rows.len(), 3); // ids 10, 11, 12
+    let desc_q = db
+        .prepare("SELECT id FROM items WHERE id >= $1 AND id <= $2 ORDER BY id DESC LIMIT 2")
+        .unwrap();
+    let rows = desc_q.query(&[Value::Int64(1), Value::Int64(5)]).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.row(0).get_i64("id").unwrap(), Some(5));
+    assert_eq!(rows.row(1).get_i64("id").unwrap(), Some(4));
+
+    // MVCC snapshot isolation on batched RowCache range scan: pin before update, verify old & new.
+    let mut snap = db.connect();
+    snap.begin().unwrap();
+    let snap_rows = range_lim
+        .query(&[Value::Int64(10), Value::Int64(13)])
+        .unwrap();
+    assert_eq!(snap_rows.row(0).get_i64("score").unwrap(), Some(100));
+
+    db.execute("UPDATE items SET score = 9999 WHERE id = 10")
+        .unwrap();
+    let fresh = range_lim
+        .query(&[Value::Int64(10), Value::Int64(13)])
+        .unwrap();
+    assert_eq!(fresh.row(0).get_i64("score").unwrap(), Some(9999));
+    let old = snap
+        .query_prepared(&range_lim, &[Value::Int64(10), Value::Int64(13)])
+        .unwrap();
+    assert_eq!(old.row(0).get_i64("score").unwrap(), Some(100));
+
+    snap.rollback().unwrap();
+    db.close().unwrap();
+}
