@@ -66,6 +66,8 @@ pub enum DataType {
     /// Microseconds since 1970-01-01T00:00:00 without a time zone, over [`DataType::Date`]'s
     /// range.
     Timestamp,
+    /// Raw binary bytes (`BLOB` / `BYTEA`).
+    Bytes,
 }
 
 /// The physical type of a data type (ADR 0026 decision 2): what storage, kernels and the key
@@ -82,6 +84,8 @@ pub enum PhysicalType {
     Text,
     /// Normalized JSON.
     Json,
+    /// Raw binary bytes.
+    Bytes,
 }
 
 /// A data type without its parameters ([`Value::kind`], [`DataType::kind`]).
@@ -103,6 +107,8 @@ pub enum TypeKind {
     Date,
     /// [`DataType::Timestamp`].
     Timestamp,
+    /// [`DataType::Bytes`].
+    Bytes,
 }
 
 /// A borrowed physical value ([`Value::physical`]).
@@ -120,6 +126,8 @@ pub enum Physical<'a> {
     Text(&'a str),
     /// JSON.
     Json(&'a Json),
+    /// Raw binary bytes.
+    Bytes(&'a [u8]),
 }
 
 /// An exact decimal value: `units × 10^-scale`, at most 18 digits (ADR 0026 decision 1).
@@ -461,6 +469,7 @@ impl DataType {
             DataType::Bool => PhysicalType::Bool,
             DataType::Text => PhysicalType::Text,
             DataType::Json => PhysicalType::Json,
+            DataType::Bytes => PhysicalType::Bytes,
         }
     }
 
@@ -493,6 +502,7 @@ impl DataType {
             DataType::Decimal { .. } => TypeKind::Decimal,
             DataType::Date => TypeKind::Date,
             DataType::Timestamp => TypeKind::Timestamp,
+            DataType::Bytes => TypeKind::Bytes,
         }
     }
 
@@ -532,7 +542,8 @@ impl DataType {
             | (DataType::Text, Value::Text(_))
             | (DataType::Json, Value::Json(_))
             | (DataType::Date, Value::Date(_))
-            | (DataType::Timestamp, Value::Timestamp(_)) => true,
+            | (DataType::Timestamp, Value::Timestamp(_))
+            | (DataType::Bytes, Value::Bytes(_)) => true,
             (DataType::Decimal { precision, scale }, Value::Decimal(d)) => {
                 max_units(precision, scale)
                     .is_some_and(|m| d.scale == scale && d.units.unsigned_abs() <= m.unsigned_abs())
@@ -544,7 +555,7 @@ impl DataType {
     /// Whether the type can be a primary-key column (ADR 0025): `Int64`, `Bool`, `Text`,
     /// `Decimal`, `Date`, `Timestamp`.
     pub fn is_key_type(self) -> bool {
-        !matches!(self, DataType::Float64 | DataType::Json)
+        !matches!(self, DataType::Float64 | DataType::Json | DataType::Bytes)
     }
 
     /// Whether the type can be a bitmap-index column: the key types.
@@ -568,9 +579,9 @@ impl DataType {
     }
 
     /// Whether values of the type have an order queries may use (`<`, `ORDER BY`, `MIN`):
-    /// every type but `Json`.
+    /// every type but `Json` and `Bytes`.
     pub fn is_orderable(self) -> bool {
-        self != DataType::Json
+        !matches!(self, DataType::Json | DataType::Bytes)
     }
 
     /// Whether values of `a` and `b` may be compared when a query is built: same kind and,
@@ -598,6 +609,7 @@ impl DataType {
             },
             Value::Date(_) => DataType::Date,
             Value::Timestamp(_) => DataType::Timestamp,
+            Value::Bytes(_) => DataType::Bytes,
         })
     }
 
@@ -696,6 +708,22 @@ impl DataType {
             }
             DataType::Date => Value::Date(Date::parse(text)?),
             DataType::Timestamp => Value::Timestamp(TimestampMicros::parse(text)?),
+            DataType::Bytes => {
+                let hex = text
+                    .strip_prefix("\\x")
+                    .or_else(|| text.strip_prefix("0x"))
+                    .unwrap_or(text);
+                if !hex.len().is_multiple_of(2) {
+                    return Err(bad());
+                }
+                let mut out = Vec::with_capacity(hex.len() / 2);
+                for pair in hex.as_bytes().as_chunks::<2>().0 {
+                    let hi = hex_nibble(pair[0]).ok_or_else(bad)?;
+                    let lo = hex_nibble(pair[1]).ok_or_else(bad)?;
+                    out.push((hi << 4) | lo);
+                }
+                Value::bytes(out)
+            }
         })
     }
 
@@ -709,6 +737,7 @@ impl DataType {
             "JSON" => Some(Self::Json),
             "DATE" => Some(Self::Date),
             "TIMESTAMP" => Some(Self::Timestamp),
+            "BYTES" | "BLOB" | "BYTEA" | "BINARY" | "VARBINARY" => Some(Self::Bytes),
             _ => None,
         }
     }
@@ -717,6 +746,7 @@ impl DataType {
     pub fn pg_oid(self) -> i32 {
         match self {
             Self::Bool => 16,             // BOOLOID
+            Self::Bytes => 17,            // BYTEAOID
             Self::Int64 => 20,            // INT8OID
             Self::Text => 25,             // TEXTOID
             Self::Json => 114,            // JSONOID
@@ -726,6 +756,26 @@ impl DataType {
             Self::Decimal { .. } => 1700, // NUMERICOID
         }
     }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn bytes_to_pg_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("\\x");
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
 }
 
 impl Value {
@@ -742,6 +792,7 @@ impl Value {
             Value::Decimal(d) => Some(d.to_string()),
             Value::Date(d) => Some(d.to_string()),
             Value::Timestamp(t) => Some(t.to_string()),
+            Value::Bytes(b) => Some(bytes_to_pg_hex(b)),
         }
     }
 
@@ -758,6 +809,7 @@ impl Value {
             Value::Decimal(d) => Physical::I64(d.units),
             Value::Date(d) => Physical::I64(i64::from(d.0)),
             Value::Timestamp(t) => Physical::I64(t.0),
+            Value::Bytes(b) => Physical::Bytes(b),
         }
     }
 
@@ -796,6 +848,7 @@ impl Value {
             (DataType::Bool, Physical::Bool(b)) => Value::Bool(b),
             (DataType::Text, Physical::Text(s)) => Value::text(s),
             (DataType::Json, Physical::Json(j)) => Value::Json(j.clone()),
+            (DataType::Bytes, Physical::Bytes(b)) => Value::bytes(b),
             (t, p) => panic!("{p:?} is not a physical value of {t:?}"),
         }
     }
@@ -821,7 +874,8 @@ impl Value {
             | (DataType::Float64, Physical::F64(_))
             | (DataType::Bool, Physical::Bool(_))
             | (DataType::Text, Physical::Text(_))
-            | (DataType::Json, Physical::Json(_)) => Value::from_physical(t, p),
+            | (DataType::Json, Physical::Json(_))
+            | (DataType::Bytes, Physical::Bytes(_)) => Value::from_physical(t, p),
             _ => return None,
         };
         t.admits(&v).then_some(v)
@@ -829,7 +883,7 @@ impl Value {
 
     /// The value as a literal in a plan's text (`EXPLAIN`): `NULL`, `true`, `3`, the float's
     /// `Debug` form, `'text'`, `json'…'`, `decimal'12.50'`, `date'2024-10-04'`,
-    /// `timestamp'2024-10-04T12:00:00'`.
+    /// `timestamp'2024-10-04T12:00:00'`, `bytes'\x...'`.
     pub fn literal_text(&self) -> String {
         match self {
             Value::Null => "NULL".to_owned(),
@@ -841,6 +895,7 @@ impl Value {
             Value::Decimal(d) => format!("decimal'{d}'"),
             Value::Date(d) => format!("date'{d}'"),
             Value::Timestamp(t) => format!("timestamp'{t}'"),
+            Value::Bytes(b) => format!("bytes'{}'", bytes_to_pg_hex(b)),
         }
     }
 

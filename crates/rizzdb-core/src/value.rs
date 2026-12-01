@@ -130,6 +130,8 @@ pub enum Value {
     Date(Date),
     /// A timestamp in microseconds (ADR 0026).
     Timestamp(TimestampMicros),
+    /// Raw binary bytes (`BLOB` / `BYTEA`).
+    Bytes(Arc<[u8]>),
 }
 
 impl Value {
@@ -141,6 +143,11 @@ impl Value {
     /// Creates a text value.
     pub fn text(s: &str) -> Self {
         Self::Text(Arc::from(s))
+    }
+
+    /// Creates a raw binary bytes value.
+    pub fn bytes(b: impl Into<Arc<[u8]>>) -> Self {
+        Self::Bytes(b.into())
     }
 
     /// The kind of a non-NULL value (`None` for NULL). A value has no full
@@ -156,6 +163,7 @@ impl Value {
             Self::Decimal(_) => TypeKind::Decimal,
             Self::Date(_) => TypeKind::Date,
             Self::Timestamp(_) => TypeKind::Timestamp,
+            Self::Bytes(_) => TypeKind::Bytes,
         })
     }
 

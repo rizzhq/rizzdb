@@ -26,6 +26,8 @@ pub enum ColumnVec {
     Json(Vec<Json>),
     /// `Text` values as dictionary codes (Phase 7b spec, "ADR 0009 extension").
     Dict(Dict),
+    /// `Bytes` values.
+    Bytes(Vec<Arc<[u8]>>),
 }
 
 impl ColumnVec {
@@ -46,7 +48,7 @@ impl ColumnVec {
             (ColumnVec::Float64(v), Physical::Null) => v.push(F64::new(0.0)),
             (ColumnVec::Bool(v), Physical::Bool(x)) => v.push(x),
             (ColumnVec::Bool(v), Physical::Null) => v.push(false),
-            // Text and JSON share the value's `Arc` instead of copying `p`'s borrow.
+            // Text, JSON, and Bytes share the value's `Arc` instead of copying `p`'s borrow.
             (ColumnVec::Text(v), Physical::Text(_)) => {
                 let Value::Text(x) = value else {
                     unreachable!("physical text is a text value")
@@ -66,6 +68,13 @@ impl ColumnVec {
             (ColumnVec::Json(v), Physical::Null) => {
                 v.push(Json::parse("null").expect("valid JSON"));
             }
+            (ColumnVec::Bytes(v), Physical::Bytes(_)) => {
+                let Value::Bytes(x) = value else {
+                    unreachable!("physical bytes is a bytes value")
+                };
+                v.push(x.clone());
+            }
+            (ColumnVec::Bytes(v), Physical::Null) => v.push(Arc::from(&[][..])),
             (data, _) => panic!("{value:?} does not fit column {data:?}"),
         }
         p != Physical::Null
@@ -173,6 +182,7 @@ fn variant_name(data: &ColumnVec) -> &'static str {
         ColumnVec::Text(_) => "Text",
         ColumnVec::Dict(_) => "Dict",
         ColumnVec::Json(_) => "Json",
+        ColumnVec::Bytes(_) => "Bytes",
     }
 }
 
@@ -185,6 +195,7 @@ fn holds(data: &ColumnVec, p: PhysicalType) -> bool {
             | (ColumnVec::Bool(_), PhysicalType::Bool)
             | (ColumnVec::Text(_) | ColumnVec::Dict(_), PhysicalType::Text)
             | (ColumnVec::Json(_), PhysicalType::Json)
+            | (ColumnVec::Bytes(_), PhysicalType::Bytes)
     )
 }
 
@@ -197,6 +208,7 @@ fn data_len(data: &ColumnVec) -> usize {
         ColumnVec::Text(v) => v.len(),
         ColumnVec::Json(v) => v.len(),
         ColumnVec::Dict(d) => d.codes.len(),
+        ColumnVec::Bytes(v) => v.len(),
     }
 }
 
@@ -233,6 +245,7 @@ impl Column {
             ColumnVec::Bool(_) => DataType::Bool,
             ColumnVec::Text(_) | ColumnVec::Dict(_) => DataType::Text,
             ColumnVec::Json(_) => DataType::Json,
+            ColumnVec::Bytes(_) => DataType::Bytes,
         };
         Self::typed(data_type, data, validity)
     }
@@ -319,6 +332,7 @@ impl Column {
             PhysicalType::Bool => ColumnVec::Bool(Vec::with_capacity(n)),
             PhysicalType::Text => ColumnVec::Text(Vec::with_capacity(n)),
             PhysicalType::Json => ColumnVec::Json(Vec::with_capacity(n)),
+            PhysicalType::Bytes => ColumnVec::Bytes(Vec::with_capacity(n)),
         };
         Self {
             data,
@@ -355,8 +369,8 @@ impl Column {
         self.validity.push(valid);
     }
 
-    /// The value at `i`, built from its physical value by [`Value::from_physical`] (text and
-    /// JSON share the column's `Arc`).
+    /// The value at `i`, built from its physical value by [`Value::from_physical`] (text,
+    /// JSON, and bytes share the column's `Arc`).
     #[inline]
     pub fn get(&self, i: usize) -> Value {
         if !self.validity[i] {
@@ -370,6 +384,7 @@ impl Column {
             ColumnVec::Text(v) => Value::Text(v[i].clone()),
             ColumnVec::Json(v) => Value::Json(v[i].clone()),
             ColumnVec::Dict(d) => Value::Text(d.string(d.codes[i]).clone()),
+            ColumnVec::Bytes(v) => Value::Bytes(v[i].clone()),
         }
     }
 
@@ -388,6 +403,7 @@ impl Column {
             (ColumnVec::Float64(v), ColumnVec::Float64(s)) => v.push(s[i]),
             (ColumnVec::Bool(v), ColumnVec::Bool(s)) => v.push(s[i]),
             (ColumnVec::Text(v), ColumnVec::Text(s)) => v.push(s[i].clone()),
+            (ColumnVec::Bytes(v), ColumnVec::Bytes(s)) => v.push(s[i].clone()),
             (ColumnVec::Dict(d), ColumnVec::Dict(s))
                 if Arc::ptr_eq(&d.dict, &s.dict) && s.codes[i] < d.dict.len() as u32 =>
             {
@@ -433,6 +449,7 @@ impl Column {
                 };
             }
             (ColumnVec::Json(v), ColumnVec::Json(s)) => v[i] = s[j].clone(),
+            (ColumnVec::Bytes(v), ColumnVec::Bytes(s)) => v[i] = s[j].clone(),
             (t, s) => panic!(
                 "set_from of a {} column into a {} one",
                 variant_name(s),
@@ -486,6 +503,10 @@ impl Column {
                 v.extend_from_slice(&s[r.clone()]);
                 true
             }
+            (ColumnVec::Bytes(v), ColumnVec::Bytes(s)) => {
+                v.extend_from_slice(&s[r.clone()]);
+                true
+            }
             (ColumnVec::Dict(d), ColumnVec::Dict(s))
                 if Arc::ptr_eq(&d.dict, &s.dict)
                     && r.clone()
@@ -511,8 +532,8 @@ impl Column {
     }
 
     /// A new column with the values at `rows`, in that order (repeats allowed). Typed copy:
-    /// `Int64`/`Float64`/`Bool` copy values, `Text`/`Json` clone `Arc`s, `Dict` gathers codes
-    /// and shares `dict` (the `Arc`), with `extra`/`extra_codes` cloned. Logically equal to
+    /// `Int64`/`Float64`/`Bool` copy values, `Text`/`Json`/`Bytes` clone `Arc`s, `Dict` gathers
+    /// codes and shares `dict` (the `Arc`), with `extra`/`extra_codes` cloned. Logically equal to
     /// pushing `self.get(r)` for each `r`. Known cost: O(distinct extras) per gather of a
     /// `Dict` column (the extras are cloned whole, also when `rows` uses none of them); extras
     /// are rare (text outside the segment dictionary: delta and own-write rows).
@@ -530,6 +551,7 @@ impl Column {
             ColumnVec::Bool(v) => ColumnVec::Bool(pick(v, rows)),
             ColumnVec::Text(v) => ColumnVec::Text(pick(v, rows)),
             ColumnVec::Json(v) => ColumnVec::Json(pick(v, rows)),
+            ColumnVec::Bytes(v) => ColumnVec::Bytes(pick(v, rows)),
             // A NULL slot's code is copied as is (unspecified either way).
             ColumnVec::Dict(d) => ColumnVec::Dict(Dict {
                 dict: d.dict.clone(),
@@ -562,6 +584,7 @@ impl PartialEq for Column {
             (ColumnVec::Bool(a), ColumnVec::Bool(b)) => valid_eq(a, b, v),
             (ColumnVec::Text(a), ColumnVec::Text(b)) => valid_eq(a, b, v),
             (ColumnVec::Json(a), ColumnVec::Json(b)) => valid_eq(a, b, v),
+            (ColumnVec::Bytes(a), ColumnVec::Bytes(b)) => valid_eq(a, b, v),
             (ColumnVec::Dict(_) | ColumnVec::Text(_), ColumnVec::Dict(_) | ColumnVec::Text(_)) => {
                 (0..self.len()).all(|i| self.get(i) == other.get(i))
             }
@@ -888,6 +911,7 @@ pub(crate) mod testing {
                 ColumnVec::Bool(v) => v[i] = junk % 2 == 1,
                 ColumnVec::Text(v) => v[i] = Arc::from(format!("junk{junk}")),
                 ColumnVec::Json(v) => v[i] = Json::parse(&junk.to_string()).expect("valid"),
+                ColumnVec::Bytes(v) => v[i] = Arc::from([junk].as_slice()),
                 ColumnVec::Dict(d) => d.codes[i] = u32::MAX - u32::from(junk),
             }
         }

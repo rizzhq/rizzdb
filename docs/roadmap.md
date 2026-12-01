@@ -89,17 +89,17 @@ DataFusion, Arrow and DuckDB as design and performance references.
 Optimizing for high-rate event marking and fast set-algebra analytics over user sets
 ([suggestions.md](suggestions.md), 2026-11-29).
 
-- **`E1` — Event & cohort analytics** · **Done** ([Phase 49](specs/phase-49-event-and-cohort-analytics.md), [Phase 50](specs/phase-50-event-store-chunk-persistence.md))
-  - *Done:* Full roaring set-algebra on `PBitmap` (`and`, `or`, `xor`, `andnot`, zero-materialization
-    `or_len`/`xor_len`/`andnot_len`, per-chunk serialization); durable `EventStore`
-    (`rizzdb::events`, `Database::events`) persisted as compact roaring chunks
-    `(event, bucket, chunk, card, data)` with `Durability::Sync`/`Async` + `flush()`, `TimeBucket`
-    calendar helpers (`hour`/`day`/`week`/`month`/`day_ymd`), idempotent `mark`/`mark_batch`/
-    `unmark`, `EventExpr` algebra (`Event`, `AnyBucket`, `And`, `Or`, `Xor`, `AndNot`),
-    `count`/`contains`/`users`, and `CohortTable` retention matrices; repeatable
-    `rizzdb-experiment events-cohort` benchmark (**239k marks/s** Sync, **607k marks/s** Async +
-    flush, **2.64 ms** reopen for 100k marks, **< 0.1 µs** `COUNT`, **15 µs** `AND`/`OR`/`XOR`,
-    **787 µs** for a full 12×8 retention cohort table).
+- **`E1` — Event & cohort analytics** · **Done** ([Phase 49](specs/phase-49-event-and-cohort-analytics.md), [Phase 50](specs/phase-50-event-store-chunk-persistence.md), [Phase 51](specs/phase-51-bytes-and-event-lru.md))
+  - *Done:* Native `DataType::Bytes` (`BLOB`/`BYTEA`, WAL/LSM/SQL/pgwire); full roaring set-algebra
+    on `PBitmap` (`and`, `or`, `xor`, `andnot`, zero-materialization `or_len`/`xor_len`/`andnot_len`,
+    per-chunk serialization); durable `EventStore` (`rizzdb::events`, `Database::events`,
+    `Database::events_lazy`) persisted as raw binary roaring chunks
+    `(event, bucket, chunk, card, data BLOB)` with hot/cold LRU eviction + O(1) lazy PK-prefix
+    loading, `Durability::Sync`/`Async` + `flush()`, `TimeBucket` calendar helpers, idempotent
+    `mark`/`mark_batch`/`unmark`, `EventExpr` algebra, and `CohortTable` retention matrices;
+    repeatable `rizzdb-experiment events-cohort` benchmark (**272k marks/s** Sync, **791k marks/s**
+    Async + flush, **0.29 ms** eager reopen / O(1) lazy open, **751 µs** for a full 12×8 retention
+    cohort table).
 
 ---
 

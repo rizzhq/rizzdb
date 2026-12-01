@@ -763,3 +763,100 @@ fn phase49_event_and_cohort_analytics_persistence() {
     drop(store);
     db.close().unwrap();
 }
+
+#[test]
+fn phase51_bytes_type_and_event_store_lru_lazy_loading() {
+    use rizzdb::events::{CohortQuery, EventExpr};
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = vec![0x00, 0xFF, 0x10, 0x20, 0xFE, 0x42];
+    {
+        let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+
+        // Native DataType::Bytes via SQL BLOB / BYTEA + prepared parameters.
+        db.execute("CREATE TABLE blobs (id INT PRIMARY KEY, raw BLOB, tag BYTEA)")
+            .unwrap();
+        let ins = db.prepare("INSERT INTO blobs VALUES ($1, $2, $3)").unwrap();
+        ins.execute(&[Value::Int64(1), Value::bytes(payload.clone()), Value::Null])
+            .unwrap();
+        let rows = db
+            .query("SELECT id, raw, tag FROM blobs WHERE id = 1")
+            .unwrap();
+        assert_eq!(
+            rows.row(0).get_bytes("raw").unwrap(),
+            Some(payload.as_slice())
+        );
+        assert_eq!(rows.row(0).get_bytes("tag").unwrap(), None);
+        assert_eq!(
+            rows.row(0).get("raw").unwrap().pg_text().as_deref(),
+            Some("\\x00ff1020fe42")
+        );
+
+        // Populate 10 historical buckets in EventStore (persisted as raw binary BLOB chunks).
+        let store = db.events("events_lru").unwrap();
+        for b in 0..10i64 {
+            let batch: Vec<(&str, i64, u64)> = (0..20u64)
+                .map(|u| ("signup", b, u + (b as u64) * 5))
+                .chain((0..10u64).map(|u| ("active", b, u + (b as u64) * 5)))
+                .collect();
+            store.mark_batch(&batch).unwrap();
+        }
+        // Verify raw BLOB column in the underlying chunk table.
+        let chunk_rows = db
+            .query("SELECT data FROM events_lru WHERE event = 'signup' AND bucket = 0")
+            .unwrap();
+        assert!(
+            !chunk_rows
+                .row(0)
+                .get_bytes("data")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        drop(store);
+        db.close().unwrap();
+    }
+
+    // Reopen with O(1) lazy EventStore bounded to only 3 hot buckets!
+    let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    let rows = db.query("SELECT raw FROM blobs WHERE id = 1").unwrap();
+    assert_eq!(
+        rows.row(0).get_bytes("raw").unwrap(),
+        Some(payload.as_slice())
+    );
+
+    let lazy = db.events_lazy("events_lru", 3).unwrap();
+    // O(1) open loads 0 buckets into RAM until queried.
+    assert_eq!(lazy.cached_buckets(), 0);
+    assert_eq!(lazy.evictions(), 0);
+
+    // Querying across all 10 buckets loads on-demand and strictly bounds cache <= 3.
+    for b in 0..10i64 {
+        assert_eq!(lazy.count(&EventExpr::event("signup", b)), 20);
+        assert!(lazy.cached_buckets() <= 3);
+    }
+    assert!(lazy.evictions() >= 7);
+
+    // Cold bucket 0 was evicted; re-reading and mutating it merges cleanly with disk chunks.
+    assert!(lazy.mark("signup", 0, 999_999).unwrap());
+    assert_eq!(lazy.count(&EventExpr::event("signup", 0)), 21);
+    assert!(lazy.contains(&EventExpr::event("signup", 0), 0));
+    assert!(lazy.contains(&EventExpr::event("signup", 0), 999_999));
+
+    // Cohort query works accurately even when max_cached_buckets (3) < total buckets touched.
+    let tbl = lazy.cohort(&CohortQuery {
+        base_event: "signup".to_owned(),
+        target_event: "active".to_owned(),
+        start_bucket: 0,
+        num_cohorts: 5,
+        window: 3,
+    });
+    assert_eq!(tbl.rows.len(), 5);
+    assert_eq!(tbl.rows[0].base_count, 21);
+    assert_eq!(tbl.rows[0].retained[0], 10);
+    assert!(lazy.cached_buckets() <= 3);
+
+    drop(lazy);
+    db.close().unwrap();
+}

@@ -81,7 +81,7 @@ impl Encoding {
             PhysicalType::I64 => Encoding::For,
             PhysicalType::F64 => Encoding::Float,
             PhysicalType::Bool => Encoding::Bool,
-            PhysicalType::Text | PhysicalType::Json => Encoding::Plain,
+            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => Encoding::Plain,
         }
     }
 
@@ -94,9 +94,15 @@ impl Encoding {
                 | (Encoding::Bool, PhysicalType::Bool)
                 | (
                     Encoding::Dict,
-                    PhysicalType::I64 | PhysicalType::Text | PhysicalType::Json
+                    PhysicalType::I64
+                        | PhysicalType::Text
+                        | PhysicalType::Json
+                        | PhysicalType::Bytes
                 )
-                | (Encoding::Plain, PhysicalType::Text | PhysicalType::Json)
+                | (
+                    Encoding::Plain,
+                    PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes
+                )
         )
     }
 }
@@ -624,8 +630,11 @@ fn i64_ok(t: DataType, v: i64) -> bool {
     t.i64_range().is_some_and(|(lo, hi)| lo <= v && v <= hi)
 }
 
-/// A Text or Json value from its bytes, checked (G12).
+/// A Text, Json, or Bytes value from its bytes, checked (G12).
 fn text_value(t: DataType, raw: &[u8]) -> Result<Value, String> {
+    if t.physical() == PhysicalType::Bytes {
+        return Ok(Value::bytes(raw));
+    }
     let s = std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
     match t.physical() {
         PhysicalType::Text => Ok(Value::Text(Arc::from(s))),
@@ -1494,7 +1503,7 @@ fn candidates(t: PhysicalType, values: &Column) -> Vec<(Encoding, Vec<u8>)> {
             put_bitmap(present.iter().map(|i| v[*i]), &mut data);
             out.push((Encoding::Bool, data));
         }
-        (_, PhysicalType::Text | PhysicalType::Json) => {
+        (_, PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes) => {
             let strings: Vec<Value> = present.iter().map(|i| values.get(*i)).collect();
             let raw: Vec<&[u8]> = strings.iter().map(text_bytes).collect();
             out.push((Encoding::Plain, offsets_and_bytes(&raw)));
@@ -1523,6 +1532,7 @@ fn text_bytes(v: &Value) -> &[u8] {
     match v {
         Value::Text(s) => s.as_bytes(),
         Value::Json(j) => j.as_str().as_bytes(),
+        Value::Bytes(b) => b,
         other => unreachable!("text bytes of {other:?}"),
     }
 }

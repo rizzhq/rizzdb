@@ -206,6 +206,16 @@ impl Database {
         events::EventStore::open(Arc::clone(&self.engine), table_name)
     }
 
+    /// Opens (or creates) a lazy, LRU-bounded [`events::EventStore`] in O(1) without scanning
+    /// existing chunks on startup.
+    pub fn events_lazy(
+        &self,
+        table_name: &str,
+        max_cached_buckets: usize,
+    ) -> Result<events::EventStore> {
+        events::EventStore::open_lazy(Arc::clone(&self.engine), table_name, max_cached_buckets)
+    }
+
     /// Takes a consistent online backup into an empty directory at `dest`.
     pub fn backup(&self, dest: impl AsRef<Path>) -> Result<BackupReport> {
         let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(dest)?);
@@ -493,6 +503,17 @@ impl<'a> NamedRow<'a> {
             Value::Text(s) => Ok(Some(s.as_ref())),
             other => Err(Error::InvalidQuery {
                 message: format!("column {name:?} is not Text: {other:?}"),
+            }),
+        }
+    }
+
+    /// Reads a `Bytes` (`BLOB` / `BYTEA`) column by name (`Ok(None)` for SQL `NULL`).
+    pub fn get_bytes(&self, name: &str) -> Result<Option<&'a [u8]>> {
+        match self.get(name)? {
+            Value::Null => Ok(None),
+            Value::Bytes(b) => Ok(Some(b.as_ref())),
+            other => Err(Error::InvalidQuery {
+                message: format!("column {name:?} is not Bytes: {other:?}"),
             }),
         }
     }

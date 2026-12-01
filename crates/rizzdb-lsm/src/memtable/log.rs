@@ -400,7 +400,8 @@ pub struct DeltaWriter {
     /// Strings interned: arena index.
     text_codes: HashMap<Arc<str>, u64>,
     json: ArenaWriter<Json>,
-    /// Bytes of the strings and JSON texts stored (heap accounting).
+    bytes: ArenaWriter<Arc<[u8]>>,
+    /// Bytes of the strings, JSON texts, and byte payloads stored (heap accounting).
     value_bytes: usize,
     /// Rows with an entry in this generation (published with the root).
     rows: RowSet,
@@ -438,6 +439,7 @@ impl DeltaWriter {
             text: ArenaWriter::new(chunk_entries),
             text_codes: HashMap::new(),
             json: ArenaWriter::new(chunk_entries),
+            bytes: ArenaWriter::new(chunk_entries),
             value_bytes: 0,
             rows: RowSet::default(),
             last_ts: Timestamp::ZERO,
@@ -489,6 +491,13 @@ impl DeltaWriter {
             (PhysicalType::Json, Physical::Json(j)) => {
                 self.value_bytes += j.as_str().len();
                 Some(self.json.push(j.clone()) as u64)
+            }
+            (PhysicalType::Bytes, Physical::Bytes(_)) => {
+                let Value::Bytes(b) = v else {
+                    unreachable!("physical bytes is a bytes value")
+                };
+                self.value_bytes += b.len();
+                Some(self.bytes.push(b.clone()) as u64)
             }
             (t, v) => panic!("{v:?} does not fit column {c} of type {t:?}"),
         }
@@ -563,6 +572,8 @@ impl DeltaWriter {
             text_len: self.text.len,
             json: self.json.arena.clone(),
             json_len: self.json.len,
+            bytes: self.bytes.arena.clone(),
+            bytes_len: self.bytes.len,
             rows: self.rows.clone(),
             value_bytes: self.value_bytes,
         }

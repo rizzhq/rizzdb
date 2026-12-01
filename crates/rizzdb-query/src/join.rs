@@ -69,6 +69,7 @@ impl Hash for JoinKey {
                 Physical::Bool(b) => b.hash(state),
                 Physical::Text(s) => s.hash(state),
                 Physical::Json(j) => j.hash(state),
+                Physical::Bytes(b) => b.hash(state),
             }
         }
     }
@@ -83,6 +84,7 @@ fn estimate_row_bytes(row: &[Value]) -> usize {
         match v {
             Value::Text(s) => bytes += s.len(),
             Value::Json(j) => bytes += j.as_str().len(),
+            Value::Bytes(b) => bytes += b.len(),
             _ => {}
         }
     }

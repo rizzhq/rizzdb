@@ -730,7 +730,9 @@ impl GroupBuilder {
                 }
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
-                PhysicalType::Text | PhysicalType::Json => self.text_bytes[c] + 4 * q,
+                PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => {
+                    self.text_bytes[c] + 4 * q
+                }
             };
             if spec.nullable {
                 est += puts.div_ceil(8);
@@ -768,7 +770,7 @@ impl GroupBuilder {
                 }
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
-                PhysicalType::Text | PhysicalType::Json => {
+                PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => {
                     self.text_bytes[c] - self.last_text_bytes[c] + 4 * q
                 }
             };
@@ -947,6 +949,7 @@ impl GroupBuilder {
             }
             ColumnVec::Text(v) => self.text_bytes[c] += v[j].len(),
             ColumnVec::Json(v) => self.text_bytes[c] += v[j].as_str().len(),
+            ColumnVec::Bytes(v) => self.text_bytes[c] += v[j].len(),
             ColumnVec::Dict(d) => self.text_bytes[c] += d.string(d.codes[j]).len(),
             ColumnVec::Float64(_) | ColumnVec::Bool(_) => {}
         }
@@ -974,6 +977,7 @@ impl GroupBuilder {
             }
             Physical::Text(s) => self.text_bytes[c] += s.len(),
             Physical::Json(j) => self.text_bytes[c] += j.as_str().len(),
+            Physical::Bytes(b) => self.text_bytes[c] += b.len(),
             Physical::F64(_) | Physical::Bool(_) => {}
         }
         self.nonnull[c] += 1;
@@ -1400,6 +1404,10 @@ impl CheckedGroup {
                 ColumnVec::Json(v) => v
                     .iter()
                     .map(|j| 16 + (16 + j.as_str().len()).next_multiple_of(8))
+                    .sum(),
+                ColumnVec::Bytes(v) => v
+                    .iter()
+                    .map(|b| 16 + (16 + b.len()).next_multiple_of(8))
                     .sum(),
                 ColumnVec::Dict(d) => 4 * d.codes.len(),
             };
