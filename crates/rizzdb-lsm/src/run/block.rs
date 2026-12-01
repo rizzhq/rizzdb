@@ -497,7 +497,28 @@ impl Block {
 
     /// The first entry that is not `before` (`len()` if every entry is).
     pub(super) fn search(&self, before: &impl Fn(&[u8], Timestamp) -> bool) -> usize {
-        let (mut lo, mut hi) = (0, self.len());
+        self.search_from(0, before)
+    }
+
+    /// Like [`Block::search`], searching `[start, len())` (Phase 39: O(1) fast path when the
+    /// next sorted key sits at `start` or `start + 1`).
+    pub(super) fn search_from(
+        &self,
+        start: usize,
+        before: &impl Fn(&[u8], Timestamp) -> bool,
+    ) -> usize {
+        let len = self.len();
+        if start >= len {
+            return len;
+        }
+        if !before(self.key(start), self.ts(start)) {
+            return start;
+        }
+        let next = start + 1;
+        if next < len && !before(self.key(next), self.ts(next)) {
+            return next;
+        }
+        let (mut lo, mut hi) = (next.min(len), len);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if before(self.key(mid), self.ts(mid)) {
