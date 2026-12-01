@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>RizzDB Store — Disjunctive Facets &amp; Embedded SQL</title>
+  <title>RizzShop — Powered by RizzDB</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111827'/%3E%3Ctext x='16' y='22' text-anchor='middle' fill='white' font-family='sans-serif' font-size='18' font-weight='800'%3ER%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -16,7 +16,7 @@
     <div class="topbar-inner">
       <a class="brand" href="/" id="btn-home">
         <span class="brand-mark">R</span>
-        <span class="brand-name">RizzDB</span>
+        <span class="brand-name">RizzShop</span>
       </a>
 
       <!-- Centered Instant Search + Grouped Typeahead -->
@@ -44,7 +44,7 @@
         <a class="nav-tab" href="/analytics" data-route="analytics">Analytics</a>
         <a class="nav-tab" href="/sql" data-route="sql">SQL</a>
         <a class="nav-tab" href="/orders" data-route="orders">Orders</a>
-        <button class="cart-btn" id="btn-cart" title="Shopping Cart">
+        <button class="cart-btn" id="btn-cart" title="Shopping Cart" aria-label="Shopping Cart">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
             <circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/>
             <path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>
@@ -76,6 +76,9 @@
           </div>
         </div>
         <div class="sidebar-body" id="facet-list"></div>
+        <div class="sidebar-mobile-foot">
+          <button class="btn-primary btn-block" id="btn-drawer-apply">Show results</button>
+        </div>
       </aside>
       <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
 
@@ -88,6 +91,9 @@
             </div>
             <div class="catalog-controls">
               <button class="btn-mobile-filter" id="btn-open-drawer">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15">
+                  <path d="M4 6h16M7 12h10M10 18h4"/>
+                </svg>
                 Filters <span id="mobile-filter-count"></span>
               </button>
               <span class="result-count" id="result-count"></span>
@@ -104,8 +110,13 @@
         </div>
 
         <div class="product-grid" id="product-grid"></div>
-        <div class="pagination" id="pagination"></div>
+        <div class="load-more-wrap" id="load-more-wrap"></div>
       </div>
+    </section>
+
+    <!-- DEDICATED PRODUCT DETAIL PAGE (/p/:id) -->
+    <section id="view-product" class="panel-view hidden">
+      <div id="pdp-content"></div>
     </section>
 
     <!-- ANALYTICS VIEW -->
@@ -179,14 +190,6 @@ ORDER BY products DESC</textarea>
       <div class="card" id="orders-list"></div>
     </section>
   </main>
-
-  <!-- Product Detail Modal (zero-flicker instant open) -->
-  <div class="modal-backdrop hidden" id="product-modal">
-    <div class="modal-card" role="dialog" aria-modal="true">
-      <button class="modal-close" id="btn-close-modal" aria-label="Close">&times;</button>
-      <div id="product-modal-body"></div>
-    </div>
-  </div>
 
   <!-- Cart Slide-Over Drawer -->
   <div class="modal-backdrop hidden" id="cart-drawer">

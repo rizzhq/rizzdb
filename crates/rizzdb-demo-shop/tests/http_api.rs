@@ -79,10 +79,10 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     let mut reader = BufReader::new(stream);
 
     // 1. Static storefront assets & SPA routes load cleanly.
-    for spa_path in ["/", "/analytics", "/sql", "/orders", "/c/laptops"] {
+    for spa_path in ["/", "/analytics", "/sql", "/orders", "/c/laptops", "/p/1"] {
         let (st, html) = http_raw(&mut reader, &mut writer, "GET", spa_path, None);
         assert_eq!(st, 200, "SPA route {spa_path}");
-        assert!(html.contains("RizzDB Store"));
+        assert!(html.contains("RizzShop"));
     }
     let (st, css) = http_raw(&mut reader, &mut writer, "GET", "/styles.css", None);
     assert_eq!(st, 200);
