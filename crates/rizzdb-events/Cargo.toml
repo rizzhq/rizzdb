@@ -13,5 +13,10 @@ workspace = true
 
 [dependencies]
 rizzdb-core.workspace = true
+rizzdb-log.workspace = true
 rizzdb-txn.workspace = true
 roaring.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

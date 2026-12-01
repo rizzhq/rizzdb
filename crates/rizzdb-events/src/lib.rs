@@ -10,6 +10,8 @@
 //! (`create_table`, `begin`, `begin_read_only`, `get_by_pk`, `scan_range`, `sync`), keeping the
 //! core transactional engine free of domain-specific event/cohort logic.
 
+pub mod http;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
