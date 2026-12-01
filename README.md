@@ -16,7 +16,7 @@ core and per-table physical storage.**
 > **Which gate claims rest on.** GitHub Actions runs a short CI on every code push and the full
 > matrix when started by hand, at least at every phase close. Hosted runs started on 2026-11-30;
 > everything closed before that (P2 and the phases of P3) rested on local checks only
-> ([decision log](docs/p2-decision-log.md) rows 67, 81 and 135). Performance figures come from the GCP
+> ([decision log](docs/archive/p2-decision-log.md) rows 67, 81 and 135). Performance figures come from the GCP
 > measurement host described in [docs/bench-gcp.md](docs/bench-gcp.md).
 
 ## Vision (direction, not built)
@@ -52,23 +52,26 @@ consequences leave the covering index open.
 
 ## Architecture as built
 
-The workspace ([Cargo.toml](Cargo.toml)) has nine crates under `crates/` plus the reference
+The workspace ([Cargo.toml](Cargo.toml)) has eleven crates under `crates/` plus the reference
 model under `tests/model` and the test seeds under `tests/seed`. Phase 29 moves these
 boundaries (in 29b `rizzdb-column` folded into `rizzdb-lsm` as `rizzdb_lsm::memtable`, and the
 query AST moved from `rizzdb-core` to `rizzdb-query`; in 29c the engine's concurrency foundation
 left `rizzdb-txn` as `rizzdb-base`, and indexes and facets left it as `rizzdb-index`;
-[P3 plan](docs/archive/p3-plan.md)). Phase 35 adds the top-level `rizzdb` facade and server crate.
+[P3 plan](docs/archive/p3-plan.md)). Phase 35 adds the top-level `rizzdb` facade and server crate;
+Phases 49–52 add `rizzdb-events` and `rizzdb-demo-shop`.
 
 | Crate | What it holds |
 | --- | --- |
-| `rizzdb` | Public embedding facade (`Database`, `DatabaseConfig`, `StorageKind`, `Connection`, `QueryRows`, `NamedRow`), zero-dependency PostgreSQL v3.0 wire protocol server (`server::Server`, `ServerHandle`), and the standalone `rizzdb-server` CLI binary |
-| `rizzdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, query results (`ResultSet`), errors |
+| `rizzdb` | Public embedding facade (`Database`, `DatabaseConfig`, `StorageKind`, `Connection`, `PreparedStatement`, `QueryRows`, `RowRef`, `events`/`events_lazy`), zero-dependency PostgreSQL v3.0 wire protocol server (`server::Server`, `ServerHandle`), and the standalone `rizzdb-server` CLI binary |
+| `rizzdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types (including `Decimal`, `Date`, `Timestamp`, `Json`, `Bytes`), values, encoded keys, batches, query results (`ResultSet`), errors |
 | `rizzdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
 | `rizzdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction; the delta log (`memtable`), the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is the key log); the table-columns scan of an LSM table (`colscan`). It knows no transactions |
 | `rizzdb-base` | The concurrency foundation below the engine and its indexes (ADR 0041): the loom switch (`sync`), lock classes, statistics, rank checks and the commit-section flag with the WAL-rollover state it resets (`locks`), the clock seam (`clock`), the published-root cell (`RootCell`) and the commit stream (`Subscription`, `Published`, `publish_to`). Only `rizzdb-txn` (and `rizzdb-index`) depend on it |
 | `rizzdb-index` | Secondary indexes below the engine (ADR 0041; Phase 29c): the persistent structures of bitmap indexes, the path-copied B-tree map (`pmap`) and the chunked bitmap (`pbitmap`); the published roots and the representation contract (`rep`: `RepId`, `Root`, `RepControl`, `RepShared`); the synchronous framework (`sync_rep`: `SyncWriter`, `SyncReps` and the apply under `catch_unwind`, `SyncStats`) and the handover's catch-up and attach (`attach`); the bitmap index's root, value codes, shared state, writer with its prune install step, keep sets and row-source contract (`root`, `codes`, `shared`, `writer`, `keep`, `source`); the index file (`file`), the checkpoint decisions (`persist`) and the loading of persisted indexes at recovery (`recovery`); the facet request types and their set algebra (`facets`); the ordered-index key encoding, bookkeeping and deltas (`ordered`); gated checks and test support (`check`, `testing`). It names no engine type and does not depend on `rizzdb-lsm`; only `rizzdb-txn` depends on it |
 | `rizzdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, the engine glue of secondary indexes (the prune pass, the handover state machine, the transaction's index and facet reads, the online ordered-index build; ADR 0041 decision 4), checkpoints, backup |
-| `rizzdb-query` | The query engine and SQL frontend: query AST and binder (`Query`, `Expr`, `BoundQuery`), typed logical plan IR (`LogicalPlan`) with 3-valued rewrites (`optimize`), cost-based physical access-path selection (`cost`, `Plan`), pull-based streaming operators (`FilterProjectOp`, `TopKOp`, `SortOp`), typed `MIN`/`MAX` and `SUM`/`COUNT` kernels, memory-bounded hash joins (`Inner`/`Left`/`Semi`/`Anti`, `execute_logical`), SQL lexer/parser/binder/executor (`sql`), facet queries, plan printing |
+| `rizzdb-query` | The query engine and SQL frontend: query AST and binder (`Query`, `Expr`, `BoundQuery`), typed logical plan IR (`LogicalPlan`) with 3-valued rewrites (`optimize`), cost-based physical access-path selection (`cost`, `Plan`), pull-based streaming operators (`FilterProjectOp`, `TopKOp`, `SortOp`), typed `MIN`/`MAX` and `SUM`/`COUNT` kernels, memory-bounded hash joins (`Inner`/`Left`/`Semi`/`Anti`, `execute_logical`), SQL lexer/parser/binder/executor (`sql`, CTEs, subqueries, `CASE`, scalar functions, `sqllogictest` corpus), facet queries, plan printing |
+| `rizzdb-events` | Isolated `bitmapist`-style event & cohort analytics layered over `rizzdb-txn`: raw binary roaring-chunk `EventStore`, hot/cold LRU + O(1) `open_lazy`, `TimeBucket`, `EventExpr`, `CohortTable`, and zero-dependency HTTP/1.1 JSON server (`EventHttpServer`, `rizzdb-events-server`) |
+| `rizzdb-demo-shop` | Self-contained Demo E-shop over embedded `rizzdb` + `rizzdb-events` with realistic deterministic seeder, faceted storefront, ACID checkout, SQL OLAP + cohort dashboard, SQL playground, live latency inspector, and scale-to-zero Cloud Run `Dockerfile` |
 | `rizzdb-bench` | The experiment harness (`rizzdb-experiment`, `rizzdb-memory`): data generators, workloads, crash loops and measurements |
 | `tests/model` (`rizzdb-model`) | The reference MVCC model the engine is checked against; it evaluates bound queries and re-exports the AST |
 | `tests/seed` (`rizzdb-seed`) | Seeds for randomized tests (`RIZZDB_SEED`, ADR 0011), used by unit tests; the model re-exports it as `seed` |
@@ -236,8 +239,8 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
 - [x] **M3 — Row representation:** basic point lookup, mutation, and ordered scans.
 - [x] **M4 — Column representation:** done in P0 as projections (ADR 0007, superseded by ADR 0035); today column-primary tables.
 - [x] **M5 — Index framework:** lifecycle, bitmap/facet index, snapshot verification.
-- [ ] **M6 — Query core:** vectorized batches, filtering, aggregates, early cost-based planning. (P0 slice and P2's typed scans and selectivity-based path choice done; logical plan, streaming operators, joins and cost-based planning on the [roadmap](docs/roadmap.md))
-- [ ] **M7 — SQL frontend and single-node server:** minimal usable SQL subset, network protocol ([roadmap](docs/roadmap.md)).
+- [x] **M6 — Query core:** vectorized batches, typed logical plan IR, streaming operators, memory-bounded hash joins, and cost-based access-path selection (follow-ups on the [roadmap](docs/roadmap.md)).
+- [x] **M7 — SQL frontend and single-node server:** SQL parser/binder/executor (CRUD, DDL, CTEs, subqueries, `CASE`, functions), `sqllogictest` + SQLite/model differentials, `rizzdb` embedding facade, and PostgreSQL v3.0 TCP server (Extended Query/TLS on the [roadmap](docs/roadmap.md)).
 - [ ] **M8 — Distributed prototype:** sharding, durable replication, fault injection, consistent reads ([roadmap](docs/roadmap.md)).
 
 **Plans.**
@@ -248,14 +251,14 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
 - **P2** ([plan](docs/archive/p2-plan.md), [findings](docs/experiments/p2-findings.md),
   [review brief](docs/archive/p2-review-brief.md)) is closed: all seven exit criteria met in Phase 27,
   criterion 7 with a proxy and a restatement; the joint review was held on 2026-11-26
-  ([decision log](docs/p2-decision-log.md) rows 48–65).
+  ([decision log](docs/archive/p2-decision-log.md) rows 48–65).
 - **P3**, consolidation with no new features ([plan](docs/archive/p3-plan.md)), is closed
   (2026-11-30, [close](docs/archive/p3-plan.md#milestone-close)). Phases 28 (process and tooling), 29a (deletion), 29b (crate boundaries), 29c
   (foundation and index crates), 30a (review defects) and 30b (a self-driving engine and the close
   measurement).
-- **Roadmap** ([docs/roadmap.md](docs/roadmap.md)): high-level backlog of upcoming topics (query
-  engine, event/cohort analytics, SQL, server, engine bounds, benchmarks, partitions/replication),
-  picked one phase at a time.
+- **Roadmap** ([docs/roadmap.md](docs/roadmap.md)): prioritized living backlog (`#1`–`#24`) covering
+  query engine, SQL, event/cohort analytics, demo e-shop, server, engine bounds, benchmarks, and
+  partitions/replication.
 
 ## Open design questions
 
@@ -272,19 +275,18 @@ Answered by an ADR:
 Open:
 
 8. Which indexing contracts allow safe untrusted extensions?
-9. Which parts of Arrow/DataFusion can be adopted without constraining the storage model? RizzDB has its own batch type for now ([ADR 0009](docs/adr/0009-own-batch-type-arrow-later.md)); Arrow is an open question on the [roadmap](docs/roadmap.md#1-query-engine).
+9. Which parts of Arrow/DataFusion can be adopted without constraining the storage model? RizzDB has its own batch type for now ([ADR 0009](docs/adr/0009-own-batch-type-arrow-later.md)); Arrow is an open question on the [roadmap](docs/roadmap.md#active-backlog).
 10. How can embedded transaction semantics carry forward to sharded distributed operation?
 11. Can one column-primary layout serve point access and analytics on the same table (see [Core thesis](#core-thesis))?
 
 ## Project stage
 
-RizzDB is private and experimental. An implementation exists as a Rust workspace; it has no
-releases and no install instructions, and its APIs and on-disk formats change without
-migration (an older database is refused at open). No license or contribution policy has been
-chosen yet.
+RizzDB is experimental. An implementation exists as a Rust workspace; its APIs and on-disk formats
+still evolve without migration (an older database is refused at open).
 
-How work is done: [AGENTS.md](AGENTS.md) and the [development process](docs/development-process.md).
-The storage design before P1 is in [RFC 0001](docs/rfcs/0001-storage-engine.md) (historical).
+How work is done: [AGENTS.md](AGENTS.md), [docs/decision-log.md](docs/decision-log.md), and the
+[development process](docs/development-process.md). The storage design before P1 is in
+[RFC 0001](docs/rfcs/0001-storage-engine.md) (historical).
 
 ## License
 
