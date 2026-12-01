@@ -3,7 +3,7 @@
 `crates/rizzdb-demo-shop` is a self-contained Rust web app over embedded `rizzdb` + `rizzdb-events`
 (10k products, 10k users, 40k orders, ~100k order items, ~86k behavioral events; ~16 MiB on disk).
 
-**Live:** <https://rizzdb-demo-shop-nayc2yyo6a-ew.a.run.app>
+**Live:** <https://demo.rizzdb.com> (also <https://rizzdb-demo-shop-nayc2yyo6a-ew.a.run.app>)
 
 The multi-stage [Dockerfile](../crates/rizzdb-demo-shop/Dockerfile) pre-seeds the database during
 image build (`--seed-only --scale medium`), so:
@@ -90,6 +90,19 @@ gcloud run services add-iam-policy-binding rizzdb-demo-shop --project="$P" --reg
 
 Then start the first deploy: `gh workflow run deploy-demo.yml` (or Actions → Deploy demo → Run
 workflow).
+
+## Custom domain
+
+`demo.rizzdb.com` is a Cloud Run domain mapping (`gcloud beta run domain-mappings`, region
+`europe-west1`) of the service `rizzdb-demo-shop`:
+
+- `rizzdb.com` is verified in Google Search Console for the owner's account (TXT
+  `google-site-verification=…` at the apex in Cloudflare); only a verified owner may create or read
+  the mapping, so the agent's gcloud tool cannot.
+- Cloudflare DNS: `demo` CNAME `ghs.googlehosted.com`, **DNS only** (not proxied). Google issues
+  and renews the certificate itself and must reach the service directly; proxying would break it.
+- The certificate takes from minutes to hours after the mapping is created; until then HTTPS fails
+  and the console reports the mapping as not ready.
 
 ## Manual deploy (fallback)
 
