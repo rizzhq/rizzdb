@@ -6,10 +6,12 @@
 //! (`plan_bound` + `run`) so base scans keep full index/columnar pushdown and cost-based
 //! access-path selection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
-use rizzdb_core::{Batch, Column, ColumnId, DataType, Error, Result, ResultBatch, RowId, Value};
+use rizzdb_core::{
+    Batch, Column, ColumnId, ColumnVec, DataType, Error, Result, ResultBatch, RowId, Value,
+};
 
 use crate::exec::{Aggregator, emit, order_rows, run};
 use crate::kernels::{FxHasher, Layout, select};
@@ -188,6 +190,28 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
             schema,
             input,
         } => {
+            if let LogicalPlan::Join {
+                kind,
+                left,
+                right,
+                on,
+                filter: None,
+                schema: join_schema,
+            } = input.as_ref()
+            {
+                let needed_pos: Vec<usize> = columns.iter().map(|c| c.index()).collect();
+                let child = eval_join_projected(
+                    reader,
+                    *kind,
+                    left,
+                    right,
+                    on,
+                    join_schema,
+                    &needed_pos,
+                    config,
+                )?;
+                return Ok(ResultSet::new(schema.clone(), child.into_batches()));
+            }
             // If input is a TableScan, map table ColumnIds to its output positions.
             let pos_map = resolve_column_positions(input, columns);
             let child = eval_node(reader, input, config)?;
@@ -207,23 +231,76 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
             schema,
             input,
         } => {
-            // Map group_by and agg input columns to child's positional indices.
-            let child_schema = input.schema();
-            let col_pos = |c: ColumnId| resolve_one_position(input, c);
-            let mapped_group: Vec<ColumnId> = group_by
-                .iter()
-                .map(|c| ColumnId::new(u16::try_from(col_pos(*c)).expect("fits in u16")))
-                .collect();
-            let mapped_aggs = aggs
-                .iter()
-                .map(|a| crate::BoundAgg {
-                    func: a.func,
-                    column: a
-                        .column
-                        .map(|c| ColumnId::new(u16::try_from(col_pos(c)).expect("fits in u16"))),
-                    input: a.input,
-                })
-                .collect();
+            let (child, mapped_group, mapped_aggs, child_width) = if let LogicalPlan::Join {
+                kind,
+                left,
+                right,
+                on,
+                filter: None,
+                schema: join_schema,
+            } = input.as_ref()
+            {
+                let mut needed_pos: Vec<usize> = Vec::new();
+                for c in group_by
+                    .iter()
+                    .chain(aggs.iter().filter_map(|a| a.column.as_ref()))
+                {
+                    let p = c.index();
+                    if !needed_pos.contains(&p) {
+                        needed_pos.push(p);
+                    }
+                }
+                // For COUNT(*) with no group_by / agg columns, keep column 0 so row count is preserved.
+                if needed_pos.is_empty() && !join_schema.is_empty() {
+                    needed_pos.push(0);
+                }
+                let child = eval_join_projected(
+                    reader,
+                    *kind,
+                    left,
+                    right,
+                    on,
+                    join_schema,
+                    &needed_pos,
+                    config,
+                )?;
+                let remap = |c: ColumnId| {
+                    let new_pos = needed_pos
+                        .iter()
+                        .position(|&p| p == c.index())
+                        .expect("agg column present in needed_pos");
+                    ColumnId::new(u16::try_from(new_pos).expect("fits in u16"))
+                };
+                let mg = group_by.iter().map(|c| remap(*c)).collect();
+                let ma = aggs
+                    .iter()
+                    .map(|a| crate::BoundAgg {
+                        func: a.func,
+                        column: a.column.map(remap),
+                        input: a.input,
+                    })
+                    .collect();
+                (child, mg, ma, needed_pos.len())
+            } else {
+                let child_schema = input.schema();
+                let col_pos = |c: ColumnId| resolve_one_position(input, c);
+                let mg = group_by
+                    .iter()
+                    .map(|c| ColumnId::new(u16::try_from(col_pos(*c)).expect("fits in u16")))
+                    .collect();
+                let ma = aggs
+                    .iter()
+                    .map(|a| crate::BoundAgg {
+                        func: a.func,
+                        column: a.column.map(|c| {
+                            ColumnId::new(u16::try_from(col_pos(c)).expect("fits in u16"))
+                        }),
+                        input: a.input,
+                    })
+                    .collect();
+                let child = eval_node(reader, input, config)?;
+                (child, mg, ma, child_schema.len())
+            };
             let bound = BoundQuery {
                 filter: None,
                 select: Vec::new(),
@@ -233,8 +310,7 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                 limit: None,
                 output: schema.clone(),
             };
-            let child = eval_node(reader, input, config)?;
-            let needed: Vec<ColumnId> = (0..child_schema.len())
+            let needed: Vec<ColumnId> = (0..child_width)
                 .map(|i| ColumnId::new(u16::try_from(i).expect("fits in u16")))
                 .collect();
             let layout = Layout(&needed);
@@ -379,6 +455,522 @@ fn sort_result_set(
     Ok(ResultSet::new(schema, out.into_iter().collect()))
 }
 
+/// Evaluates a `Join` while pushing down `needed_out` column positions into `TableScan`
+/// children and skipping unused columns during columnar gather.
+#[allow(clippy::too_many_arguments)]
+fn eval_join_projected(
+    reader: &impl Reader,
+    kind: JoinKind,
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    on: &[(usize, usize)],
+    join_schema: &Schema,
+    needed_out: &[usize],
+    config: ExecConfig,
+) -> Result<ResultSet> {
+    let left_width = left.schema().len();
+    let emit_right = matches!(kind, JoinKind::Inner | JoinKind::Left);
+
+    let mut left_needed: Vec<usize> = Vec::new();
+    let mut right_needed: Vec<usize> = Vec::new();
+    for &(l_pos, r_pos) in on {
+        if !left_needed.contains(&l_pos) {
+            left_needed.push(l_pos);
+        }
+        if !right_needed.contains(&r_pos) {
+            right_needed.push(r_pos);
+        }
+    }
+    for &pos in needed_out {
+        if pos < left_width {
+            if !left_needed.contains(&pos) {
+                left_needed.push(pos);
+            }
+        } else if emit_right {
+            let r_pos = pos - left_width;
+            if !right_needed.contains(&r_pos) {
+                right_needed.push(r_pos);
+            }
+        }
+    }
+
+    let (left_rs, left_map) = eval_child_pruned(reader, left, &left_needed, config)?;
+    let (right_rs, right_map) = eval_child_pruned(reader, right, &right_needed, config)?;
+
+    let remapped_on: Vec<(usize, usize)> = on
+        .iter()
+        .map(|&(l, r)| (left_map[l], right_map[r]))
+        .collect();
+    let out_sources: Vec<(bool, usize)> = needed_out
+        .iter()
+        .map(|&pos| {
+            if pos < left_width {
+                (false, left_map[pos])
+            } else {
+                (true, right_map[pos - left_width])
+            }
+        })
+        .collect();
+    let out_schema: Schema = needed_out
+        .iter()
+        .map(|&pos| join_schema[pos].clone())
+        .collect();
+
+    if let Some(rs) = try_hash_join_i64_columnar(
+        kind,
+        &left_rs,
+        &right_rs,
+        &remapped_on,
+        &out_schema,
+        Some(&out_sources),
+        config.join_memory_budget,
+    )? {
+        return Ok(rs);
+    }
+
+    // Fallback to general row-based hash join on the pruned inputs, then project `out_sources`.
+    let mut pruned_schema = left_rs.columns().to_vec();
+    if emit_right {
+        pruned_schema.extend(right_rs.columns().iter().cloned());
+    }
+    let joined = hash_join(
+        kind,
+        &left_rs,
+        &right_rs,
+        &remapped_on,
+        None,
+        &pruned_schema,
+        config.join_memory_budget,
+    )?;
+    let pruned_left_w = left_rs.columns().len();
+    let pos_map: Vec<usize> = out_sources
+        .iter()
+        .map(|&(is_right, p)| if is_right { pruned_left_w + p } else { p })
+        .collect();
+    let mut out_batches = Vec::with_capacity(joined.batches().len());
+    for rb in joined.batches() {
+        if rb.is_empty() {
+            continue;
+        }
+        let cols: Vec<Column> = pos_map.iter().map(|&p| rb.columns()[p].clone()).collect();
+        out_batches.push(ResultBatch::new(cols));
+    }
+    Ok(ResultSet::new(out_schema, out_batches))
+}
+
+/// Evaluates `child`, pruning its projection if it is an unprojected `TableScan`.
+///
+/// Returns `(result_set, old_pos_to_new_pos)` where `old_pos_to_new_pos[p]` is valid for every
+/// `p` in `needed`.
+fn eval_child_pruned(
+    reader: &impl Reader,
+    child: &LogicalPlan,
+    needed: &[usize],
+    config: ExecConfig,
+) -> Result<(ResultSet, Vec<usize>)> {
+    let orig_width = child.schema().len();
+    if let LogicalPlan::TableScan {
+        table,
+        def,
+        projection: None,
+        filters,
+        force,
+    } = child
+        && !needed.is_empty()
+        && needed.len() < orig_width
+    {
+        let live_cols: Vec<ColumnId> = def.live_columns().map(|(c, _)| c).collect();
+        let mut proj: Vec<ColumnId> = needed.iter().map(|&p| live_cols[p]).collect();
+        for f in filters {
+            f.columns(&mut proj);
+        }
+        // Deduplicate while keeping `needed` columns at positions `0..needed.len()`.
+        let mut dedup: Vec<ColumnId> = Vec::with_capacity(proj.len());
+        for c in proj {
+            if !dedup.contains(&c) {
+                dedup.push(c);
+            }
+        }
+        let mut map = vec![0usize; orig_width];
+        for (new_idx, &old_pos) in needed.iter().enumerate() {
+            map[old_pos] = new_idx;
+        }
+        let pruned_scan = LogicalPlan::TableScan {
+            table: *table,
+            def: def.clone(),
+            projection: Some(dedup),
+            filters: filters.clone(),
+            force: *force,
+        };
+        let rs = eval_node(reader, &pruned_scan, config)?;
+        return Ok((rs, map));
+    }
+    let rs = eval_node(reader, child, config)?;
+    let identity: Vec<usize> = (0..orig_width).collect();
+    Ok((rs, identity))
+}
+
+/// Consolidates a [`ResultSet`]'s batches into one flat `Vec<Column>` without boxing `Value`s.
+fn consolidate_columns(rs: &ResultSet) -> (Vec<Column>, usize) {
+    let total = rs.row_count();
+    let schema = rs.columns();
+    if total == 0 {
+        return (schema.iter().map(|(_, dt)| Column::empty(*dt)).collect(), 0);
+    }
+    if rs.batches().len() == 1 {
+        return (rs.batches()[0].columns().to_vec(), total);
+    }
+    let mut cols: Vec<Column> = schema
+        .iter()
+        .map(|(_, dt)| Column::with_capacity(*dt, total))
+        .collect();
+    for rb in rs.batches() {
+        let n = rb.len();
+        if n == 0 {
+            continue;
+        }
+        for (dst, src) in cols.iter_mut().zip(rb.columns()) {
+            dst.append(src, 0..n);
+        }
+    }
+    (cols, total)
+}
+
+/// Estimates memory bytes of one build-side row stored in columnar form.
+fn estimate_columnar_build_bytes(cols: &[Column], rows: usize) -> usize {
+    let mut bytes = rows * (cols.len() * std::mem::size_of::<i64>() + std::mem::size_of::<usize>());
+    for col in cols {
+        match col.data() {
+            ColumnVec::Text(v) => {
+                for s in v {
+                    bytes += s.len();
+                }
+            }
+            ColumnVec::Dict(d) => {
+                for s in d.dict.iter().chain(d.extra().iter()) {
+                    bytes += s.len();
+                }
+            }
+            ColumnVec::Json(v) => {
+                for j in v {
+                    bytes += j.as_str().len();
+                }
+            }
+            ColumnVec::Bytes(v) => {
+                for b in v {
+                    bytes += b.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    bytes
+}
+
+/// Gathers `col` by optional row indices (`None` emits `NULL`), used for `LEFT JOIN`.
+fn gather_column_opt(col: &Column, rows: &[Option<usize>]) -> Column {
+    let mut out = Column::with_capacity(col.data_type(), rows.len());
+    for opt in rows {
+        match opt {
+            Some(idx) => out.push_from(col, *idx),
+            None => out.push(&Value::Null),
+        }
+    }
+    out
+}
+
+/// Columnar fast path for single-key `Int64`-backed equijoins (`Int64`, `Date`, `Timestamp`,
+/// `Decimal` with matching `DataType`) without residual `filter`.
+///
+/// Returns `Ok(None)` when the join does not qualify so the caller falls back to the general
+/// row-based hash join.
+fn try_hash_join_i64_columnar(
+    kind: JoinKind,
+    left_rs: &ResultSet,
+    right_rs: &ResultSet,
+    on: &[(usize, usize)],
+    out_schema: &Schema,
+    out_sources: Option<&[(bool, usize)]>,
+    memory_budget: usize,
+) -> Result<Option<ResultSet>> {
+    if on.len() != 1 {
+        return Ok(None);
+    }
+    let (l_key_pos, r_key_pos) = on[0];
+    let l_dt = left_rs.columns()[l_key_pos].1;
+    let r_dt = right_rs.columns()[r_key_pos].1;
+    if l_dt != r_dt || l_dt.physical() != rizzdb_core::PhysicalType::I64 {
+        return Ok(None);
+    }
+
+    let (left_cols, left_len) = consolidate_columns(left_rs);
+    let (right_cols, right_len) = consolidate_columns(right_rs);
+    if left_len == 0 {
+        return Ok(Some(ResultSet::new(out_schema.clone(), Vec::new())));
+    }
+
+    let build_sources = |out_src: Option<&[(bool, usize)]>| -> Vec<(bool, usize)> {
+        if let Some(s) = out_src {
+            s.to_vec()
+        } else {
+            let mut v: Vec<(bool, usize)> = (0..left_cols.len()).map(|i| (false, i)).collect();
+            if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                v.extend((0..right_cols.len()).map(|i| (true, i)));
+            }
+            v
+        }
+    };
+
+    if right_len == 0 {
+        return match kind {
+            JoinKind::Inner | JoinKind::Semi => {
+                Ok(Some(ResultSet::new(out_schema.clone(), Vec::new())))
+            }
+            JoinKind::Anti => {
+                let srcs = build_sources(out_sources);
+                let cols: Vec<Column> = srcs.iter().map(|&(_, p)| left_cols[p].clone()).collect();
+                Ok(Some(ResultSet::new(
+                    out_schema.clone(),
+                    vec![ResultBatch::new(cols)],
+                )))
+            }
+            JoinKind::Left => {
+                let srcs = build_sources(out_sources);
+                let nulls: Vec<Option<usize>> = vec![None; left_len];
+                let cols: Vec<Column> = srcs
+                    .iter()
+                    .map(|&(is_right, p)| {
+                        if is_right {
+                            gather_column_opt(&right_cols[p], &nulls)
+                        } else {
+                            left_cols[p].clone()
+                        }
+                    })
+                    .collect();
+                Ok(Some(ResultSet::new(
+                    out_schema.clone(),
+                    vec![ResultBatch::new(cols)],
+                )))
+            }
+        };
+    }
+
+    let (ColumnVec::Int64(l_keys), ColumnVec::Int64(r_keys)) =
+        (left_cols[l_key_pos].data(), right_cols[r_key_pos].data())
+    else {
+        return Ok(None);
+    };
+    let l_val = left_cols[l_key_pos].validity();
+    let r_val = right_cols[r_key_pos].validity();
+
+    let srcs = build_sources(out_sources);
+
+    match kind {
+        JoinKind::Inner => {
+            let swap_inner = left_len < right_len;
+            let (build_cols, build_keys, build_val, build_len, probe_keys, probe_val, probe_len) =
+                if swap_inner {
+                    (
+                        &left_cols, l_keys, l_val, left_len, r_keys, r_val, right_len,
+                    )
+                } else {
+                    (
+                        &right_cols,
+                        r_keys,
+                        r_val,
+                        right_len,
+                        l_keys,
+                        l_val,
+                        left_len,
+                    )
+                };
+
+            let mut used = estimate_columnar_build_bytes(build_cols, build_len);
+            if used > memory_budget {
+                return Err(Error::MemoryBudgetExceeded {
+                    used,
+                    budget: memory_budget,
+                });
+            }
+
+            let mut table: HashMap<i64, Vec<usize>, BuildHasherDefault<FxHasher>> =
+                HashMap::with_capacity_and_hasher(
+                    build_len,
+                    BuildHasherDefault::<FxHasher>::default(),
+                );
+            for idx in 0..build_len {
+                if !build_val[idx] {
+                    continue;
+                }
+                let entry = table.entry(build_keys[idx]);
+                if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
+                    used += std::mem::size_of::<i64>() + std::mem::size_of::<Vec<usize>>();
+                }
+                entry.or_default().push(idx);
+                used += std::mem::size_of::<usize>();
+                if used > memory_budget {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used,
+                        budget: memory_budget,
+                    });
+                }
+            }
+
+            let mut left_idx = Vec::with_capacity(probe_len);
+            let mut right_idx = Vec::with_capacity(probe_len);
+            for p_idx in 0..probe_len {
+                if !probe_val[p_idx] {
+                    continue;
+                }
+                if let Some(matches) = table.get(&probe_keys[p_idx]) {
+                    for &b_idx in matches {
+                        if swap_inner {
+                            left_idx.push(b_idx);
+                            right_idx.push(p_idx);
+                        } else {
+                            left_idx.push(p_idx);
+                            right_idx.push(b_idx);
+                        }
+                    }
+                }
+            }
+
+            if left_idx.is_empty() {
+                return Ok(Some(ResultSet::new(out_schema.clone(), Vec::new())));
+            }
+            let out_cols: Vec<Column> = srcs
+                .iter()
+                .map(|&(is_right, p)| {
+                    if is_right {
+                        right_cols[p].gather(&right_idx)
+                    } else {
+                        left_cols[p].gather(&left_idx)
+                    }
+                })
+                .collect();
+            Ok(Some(ResultSet::new(
+                out_schema.clone(),
+                vec![ResultBatch::new(out_cols)],
+            )))
+        }
+        JoinKind::Left => {
+            let mut used = estimate_columnar_build_bytes(&right_cols, right_len);
+            if used > memory_budget {
+                return Err(Error::MemoryBudgetExceeded {
+                    used,
+                    budget: memory_budget,
+                });
+            }
+            let mut table: HashMap<i64, Vec<usize>, BuildHasherDefault<FxHasher>> =
+                HashMap::with_capacity_and_hasher(
+                    right_len,
+                    BuildHasherDefault::<FxHasher>::default(),
+                );
+            for idx in 0..right_len {
+                if !r_val[idx] {
+                    continue;
+                }
+                let entry = table.entry(r_keys[idx]);
+                if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
+                    used += std::mem::size_of::<i64>() + std::mem::size_of::<Vec<usize>>();
+                }
+                entry.or_default().push(idx);
+                used += std::mem::size_of::<usize>();
+                if used > memory_budget {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used,
+                        budget: memory_budget,
+                    });
+                }
+            }
+
+            let mut left_idx = Vec::with_capacity(left_len);
+            let mut right_opt = Vec::with_capacity(left_len);
+            let mut any_null = false;
+            for l_idx in 0..left_len {
+                if l_val[l_idx]
+                    && let Some(matches) = table.get(&l_keys[l_idx])
+                {
+                    for &r_idx in matches {
+                        left_idx.push(l_idx);
+                        right_opt.push(Some(r_idx));
+                    }
+                } else {
+                    left_idx.push(l_idx);
+                    right_opt.push(None);
+                    any_null = true;
+                }
+            }
+
+            let right_dense: Vec<usize> = if any_null {
+                Vec::new()
+            } else {
+                right_opt.iter().map(|o| o.expect("no nulls")).collect()
+            };
+            let out_cols: Vec<Column> = srcs
+                .iter()
+                .map(|&(is_right, p)| {
+                    if !is_right {
+                        left_cols[p].gather(&left_idx)
+                    } else if !any_null {
+                        right_cols[p].gather(&right_dense)
+                    } else {
+                        gather_column_opt(&right_cols[p], &right_opt)
+                    }
+                })
+                .collect();
+            Ok(Some(ResultSet::new(
+                out_schema.clone(),
+                vec![ResultBatch::new(out_cols)],
+            )))
+        }
+        JoinKind::Semi | JoinKind::Anti => {
+            let mut used = estimate_columnar_build_bytes(&right_cols, right_len);
+            if used > memory_budget {
+                return Err(Error::MemoryBudgetExceeded {
+                    used,
+                    budget: memory_budget,
+                });
+            }
+            let mut set: HashSet<i64, BuildHasherDefault<FxHasher>> =
+                HashSet::with_capacity_and_hasher(
+                    right_len,
+                    BuildHasherDefault::<FxHasher>::default(),
+                );
+            for idx in 0..right_len {
+                if r_val[idx] && set.insert(r_keys[idx]) {
+                    used += std::mem::size_of::<i64>();
+                    if used > memory_budget {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used,
+                            budget: memory_budget,
+                        });
+                    }
+                }
+            }
+            let want_match = kind == JoinKind::Semi;
+            let mut left_idx = Vec::new();
+            for l_idx in 0..left_len {
+                let matched = l_val[l_idx] && set.contains(&l_keys[l_idx]);
+                if matched == want_match {
+                    left_idx.push(l_idx);
+                }
+            }
+            if left_idx.is_empty() {
+                return Ok(Some(ResultSet::new(out_schema.clone(), Vec::new())));
+            }
+            let out_cols: Vec<Column> = srcs
+                .iter()
+                .map(|&(_, p)| left_cols[p].gather(&left_idx))
+                .collect();
+            Ok(Some(ResultSet::new(
+                out_schema.clone(),
+                vec![ResultBatch::new(out_cols)],
+            )))
+        }
+    }
+}
+
 /// Converts a slice of output rows into a [`ResultSet`] with `schema`.
 fn rows_to_result_set(schema: &Schema, rows: &[Vec<Value>]) -> ResultSet {
     if rows.is_empty() {
@@ -410,6 +1002,12 @@ fn hash_join(
     schema: &Schema,
     memory_budget: usize,
 ) -> Result<ResultSet> {
+    if filter.is_none()
+        && let Some(rs) =
+            try_hash_join_i64_columnar(kind, left_rs, right_rs, on, schema, None, memory_budget)?
+    {
+        return Ok(rs);
+    }
     let left_rows = left_rs.to_rows();
     let right_rows = right_rs.to_rows();
     let left_width = left_rs.columns().len();
