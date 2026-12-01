@@ -37,6 +37,10 @@ pub struct Levels {
     /// the manifest through the current version is O(runs), not O(runs²) (it runs under the
     /// manifest mutex).
     index: HashMap<FileId, (usize, usize)>,
+    /// Tree-wide key bounds across all runs (Phase 43: O(1) out-of-range skip for point reads
+    /// and bulk-load uniqueness probes).
+    min_key: Option<Box<[u8]>>,
+    max_key: Option<Box<[u8]>>,
 }
 
 /// The fingerprint of the levels ≥ 1 of a tree given as `(level, run id)` pairs in level
@@ -120,7 +124,18 @@ impl Levels {
             table,
             levels: vec![Vec::new(); LEVELS],
             index: HashMap::new(),
+            min_key: None,
+            max_key: None,
         }
+    }
+
+    /// Whether `key` falls within `[min_key, max_key]` of any run in this tree (`false` if empty).
+    #[inline]
+    pub fn key_in_range(&self, key: &[u8]) -> bool {
+        let (Some(min), Some(max)) = (self.min_key.as_deref(), self.max_key.as_deref()) else {
+            return false;
+        };
+        key >= min && key <= max
     }
 
     /// Levels of open runs (level 0 first; fewer than [`LEVELS`] are padded with empty ones).
@@ -167,11 +182,26 @@ impl Levels {
             .enumerate()
             .flat_map(|(l, runs)| runs.iter().enumerate().map(move |(i, h)| (h.id(), (l, i))))
             .collect();
+        let mut min_key: Option<&[u8]> = None;
+        let mut max_key: Option<&[u8]> = None;
+        for run in levels.iter().flatten() {
+            let p = run.props();
+            if min_key.is_none_or(|m| &*p.min_key < m) {
+                min_key = Some(&p.min_key);
+            }
+            if max_key.is_none_or(|m| &*p.max_key > m) {
+                max_key = Some(&p.max_key);
+            }
+        }
+        let min_key = min_key.map(Box::<[u8]>::from);
+        let max_key = max_key.map(Box::<[u8]>::from);
         Ok(Self {
             tree,
             table,
             levels,
             index,
+            min_key,
+            max_key,
         })
     }
 

@@ -1121,8 +1121,8 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.insert_check(t, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let (authority, indexed, key) = checked?;
-        let id = RowId::new(authority.sink.allocate_sequence());
+        let (indexed, key) = checked?;
+        let id = RowId::new(self.catalog.table(t).sink.allocate_sequence());
         self.writes.insert((t, id), WriteOp::Insert(row));
         self.add_own_key(t, key);
         self.indexes.record(t, id, indexed);
@@ -1152,11 +1152,14 @@ impl<'e> Txn<'e> {
 
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
     /// `key_owner` (ADR 0017) and the own writes; returns the row's key too.
-    fn insert_check(&self, t: TableId, row: &Row) -> Result<(Arc<Table>, IndexWrite, Key)> {
-        let (key, authority) = self.resolve(t, |def| {
-            def.check_row(row)?;
-            Ok(def.key_of(row))
-        })?;
+    fn insert_check(&self, t: TableId, row: &Row) -> Result<(IndexWrite, Key)> {
+        // Phase 43: borrow `&TableDef` and `&Table` directly from `&*self.catalog` (zero
+        // `Arc<Table>` clone per inserted row).
+        let store = &*self.catalog;
+        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        def.check_row(row)?;
+        let key = def.key_of(row);
+        let authority = store.table(t);
         let committed = authority
             .reader
             .key_owner(self.snapshot.read_ts, &key)?
@@ -1171,8 +1174,8 @@ impl<'e> Txn<'e> {
         if committed.is_some() || own {
             return Err(Error::DuplicateKey { table: t });
         }
-        let indexed = self.index_check(t, None, None, false, Some(row), &authority)?;
-        Ok((authority, indexed, key))
+        let indexed = self.index_check(t, None, None, false, Some(row), authority)?;
+        Ok((indexed, key))
     }
 
     /// Replaces a visible row; the primary key must not change.
