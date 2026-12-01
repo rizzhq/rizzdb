@@ -624,7 +624,7 @@ impl RunHandle {
             return self.get_sorted_groups(keys, hashes, pending, at, slots, out);
         }
         let mut hint = 0;
-        let mut current: Option<(usize, Arc<Block>)> = None;
+        let mut current: Option<(usize, Arc<Block>, usize)> = None;
         for &k in pending {
             let key = keys[k];
             if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
@@ -639,22 +639,40 @@ impl RunHandle {
             }
             let seek = Seek::At(key, at);
             let before = seek.before();
-            let found = match self.index.search_from(hint, &before) {
-                None => {
-                    hint = self.index.count;
-                    None
+            // Phase 39: if the next sorted key still falls within the currently held block
+            // (its last entry is not before `(key, at)`), skip the run-index search and resume
+            // at `next_i` (O(1) for sequential RowIds).
+            let in_current = current.as_ref().is_some_and(|(_, blk, _)| {
+                let len = blk.len();
+                len > 0 && !before(blk.key(len - 1), blk.ts(len - 1))
+            });
+            let block_and_start = if in_current {
+                let (b, blk, next_i) = current.as_ref().expect("checked");
+                Some((*b, blk.clone(), *next_i))
+            } else {
+                match self.index.search_from(hint, &before) {
+                    None => {
+                        hint = self.index.count;
+                        None
+                    }
+                    Some(b) => {
+                        hint = b;
+                        let block = match &current {
+                            Some((i, blk, _)) if *i == b => blk.clone(),
+                            _ => self.block(b)?,
+                        };
+                        current = Some((b, block.clone(), 0));
+                        Some((b, block, 0))
+                    }
                 }
-                Some(b) => {
-                    hint = b;
-                    let block = match &current {
-                        Some((i, block)) if *i == b => block.clone(),
-                        _ => {
-                            let block = self.block(b)?;
-                            current = Some((b, block.clone()));
-                            block
-                        }
-                    };
-                    let i = block.search(&before);
+            };
+            let found = match block_and_start {
+                None => None,
+                Some((b, block, start_i)) => {
+                    let i = block.search_from(start_i, &before);
+                    if let Some((_, _, next_i)) = &mut current {
+                        *next_i = i;
+                    }
                     if i < block.len() && block.key(i) == key {
                         let value = match slots {
                             None => block

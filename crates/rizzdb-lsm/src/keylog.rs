@@ -440,17 +440,30 @@ impl KeyLogCursor {
         }
     }
 
+    /// Returns the index of a source whose next entry has the smallest key, or `None` at EOF.
+    fn min_source(&self) -> Option<usize> {
+        let mut best: Option<(usize, &[u8])> = None;
+        for s in 0..self.pos.len() {
+            let Some(e) = self.source(s).get(self.pos[s]) else {
+                continue;
+            };
+            let k = &*e.0;
+            if best.is_none_or(|(_, bk)| k < bk) {
+                best = Some((s, k));
+            }
+        }
+        best.map(|(s, _)| s)
+    }
+
     /// Gathers the next key's entries into `pending`; false at the end.
     fn fill(&mut self) -> bool {
         if !self.pending.is_empty() {
             return true;
         }
-        let key = (0..self.pos.len())
-            .filter_map(|s| self.source(s).get(self.pos[s]).map(|e| e.0.clone()))
-            .min();
-        let Some(key) = key else {
+        let Some(min_s) = self.min_source() else {
             return false;
         };
+        let key = Arc::clone(&self.source(min_s)[self.pos[min_s]].0);
         let mut entries = Vec::new();
         for s in 0..self.pos.len() {
             let src = self.source(s);
@@ -468,6 +481,31 @@ impl Iterator for KeyLogCursor {
     type Item = (Arc<[u8]>, Timestamp, Option<u64>);
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some((key, ts, owner)) = self.pending.pop_front() {
+            return Some((key, Timestamp::new(ts), owner_of(owner)));
+        }
+        let min_s = self.min_source()?;
+        let pos_min = self.pos[min_s];
+        let min_src = self.source(min_s);
+        let min_key: &[u8] = &min_src[pos_min].0;
+        // Fast path: the minimum key has a single entry in `min_s` and appears in no other
+        // source. Avoids Vec allocation, sort_resolved, and VecDeque push/pop.
+        let single_in_min = min_src
+            .get(pos_min + 1)
+            .is_none_or(|next| &*next.0 != min_key);
+        let in_other = (0..self.pos.len()).any(|s| {
+            s != min_s
+                && self
+                    .source(s)
+                    .get(self.pos[s])
+                    .is_some_and(|e| &*e.0 == min_key)
+        });
+        if single_in_min && !in_other {
+            let e = &self.source(min_s)[pos_min];
+            let out = (Arc::clone(&e.0), Timestamp::new(e.1), owner_of(e.2));
+            self.pos[min_s] = pos_min + 1;
+            return Some(out);
+        }
         if !self.fill() {
             return None;
         }

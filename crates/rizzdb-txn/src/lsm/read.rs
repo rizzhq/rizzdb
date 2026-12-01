@@ -251,15 +251,20 @@ impl LsmAuthority {
     ) -> Result<Vec<(RowId, Timestamp, Row)>> {
         let keys: Vec<[u8; 8]> = ids.iter().map(|id| row_key(id.sequence)).collect();
         let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
-        let mut found = Vec::new();
-        multi_point_read_projected(
-            &root.row_mems(),
-            root.version.rows(),
-            &refs,
-            ts,
-            slots,
-            &mut found,
-        )?;
+        let mut found = Vec::with_capacity(ids.len());
+        if root.frozen.is_empty() {
+            let mem = [rizzdb_lsm::Mem::Rows(&root.mem.rows)];
+            multi_point_read_projected(&mem, root.version.rows(), &refs, ts, slots, &mut found)?;
+        } else {
+            multi_point_read_projected(
+                &root.row_mems(),
+                root.version.rows(),
+                &refs,
+                ts,
+                slots,
+                &mut found,
+            )?;
+        }
         Ok(ids
             .iter()
             .zip(found)
@@ -839,84 +844,159 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         };
         // One root for both trees (review 13b-6).
         let root = self.load();
-        let mut cursor =
-            MergeCursor::with_bounds(&root.key_mems(), root.version.keys(), from, upper)?;
+        let mut cursor = if root.frozen.is_empty() {
+            if let Some(log) = root.mem.log(Tree::Keys) {
+                let mem = [rizzdb_lsm::Mem::Keys(log)];
+                MergeCursor::with_bounds(&mem, root.version.keys(), from, upper)?
+            } else {
+                MergeCursor::with_bounds(&[], root.version.keys(), from, upper)?
+            }
+        } else {
+            MergeCursor::with_bounds(&root.key_mems(), root.version.keys(), from, upper)?
+        };
         let mut chunk = crate::chunked::KeysChunk::default();
-        // Phase 21 item 7 / Phase 36: walk the keys first, then read their rows by one batched
-        // point read of the row tree in the same root, and emit in key order without cloning
-        // rows or keys.
-        let mut owner_seqs: Vec<u64> = Vec::new();
+        // Phase 39: walk keys into a reusable buffer (zero Box<[u8]> allocations per key),
+        // satisfy warm hits from RowCache without touching row_tree, and batch-fetch only misses.
+        let use_cache = !self.row_cache.is_empty();
+        enum Slot {
+            Hit((RowId, Timestamp, Row)),
+            Miss(u64),
+        }
+        let mut slots_plan: Vec<Slot> = Vec::new();
+        let mut miss_seqs: Vec<u64> = Vec::new();
         let mut ascending = true;
         let mut prev_seq: Option<u64> = None;
         let mut walked = 0;
-        let mut last = None;
+        let mut key_buf: Vec<u8> = Vec::with_capacity(32);
+        let mut last_key: Vec<u8> = Vec::new();
         let mut end = false;
         while walked < max {
-            let Some(kv) = cursor.next_key(ts)? else {
+            let Some(version) = cursor.next_key_into(ts, &mut key_buf)? else {
                 end = true;
                 break;
             };
-            if !below_upper(&kv.key) {
+            if !below_upper(&key_buf) {
                 end = true;
                 break;
             }
             walked += 1;
-            if let Some(RunValue::Owner(seq)) = kv.visible() {
-                if let Some(p) = prev_seq
-                    && *seq <= p
+            if let Some((_, Some(RunValue::Owner(seq)))) = version {
+                if use_cache
+                    && let Some((rid, row)) = self.row_cache.get(&key_buf, ts)
+                    && rid.sequence == seq
                 {
-                    ascending = false;
-                }
-                prev_seq = Some(*seq);
-                owner_seqs.push(*seq);
-            }
-            last = Some(kv.key);
-        }
-        if !owner_seqs.is_empty() {
-            if ascending {
-                let ids: Vec<RowId> = owner_seqs.iter().map(|s| row_id(*s)).collect();
-                let rows = Self::rows_in(&root, &ids, ts, slots)?;
-                if rows.len() == owner_seqs.len() {
-                    chunk.rows = rows;
+                    slots_plan.push(Slot::Hit((rid, ts, row)));
                 } else {
-                    // Find the first missing sequence for the exact corruption/horizon error.
-                    let missing_seq = owner_seqs
-                        .iter()
-                        .copied()
-                        .find(|s| {
-                            rows.binary_search_by_key(s, |(id, _, _)| id.sequence)
-                                .is_err()
-                        })
-                        .unwrap_or(owner_seqs[0]);
-                    return Err(self.missing_row_seq(ts, missing_seq));
-                }
-            } else {
-                let mut seqs = owner_seqs.clone();
-                seqs.sort_unstable();
-                seqs.dedup();
-                let ids: Vec<RowId> = seqs.iter().map(|s| row_id(*s)).collect();
-                let rows = Self::rows_in(&root, &ids, ts, slots)?;
-                let mut row_iter = rows.into_iter().peekable();
-                let mut slots_out: Vec<Option<(RowId, Timestamp, Row)>> =
-                    Vec::with_capacity(ids.len());
-                for id in &ids {
-                    if let Some(item) = row_iter.next_if(|(rid, _, _)| *rid == *id) {
-                        slots_out.push(Some(item));
-                    } else {
-                        slots_out.push(None);
+                    if let Some(p) = prev_seq
+                        && seq <= p
+                    {
+                        ascending = false;
+                    }
+                    prev_seq = Some(seq);
+                    miss_seqs.push(seq);
+                    if use_cache {
+                        slots_plan.push(Slot::Miss(seq));
                     }
                 }
-                chunk.rows.reserve(owner_seqs.len());
-                for seq in owner_seqs {
-                    match ids.binary_search_by_key(&seq, |id| id.sequence) {
-                        Ok(i) => {
-                            if let Some(item) = slots_out[i].take() {
-                                chunk.rows.push(item);
-                            } else {
-                                return Err(self.missing_row_seq(ts, seq));
-                            }
+            }
+            if walked == max {
+                last_key.clear();
+                last_key.extend_from_slice(&key_buf);
+            }
+        }
+        if !use_cache {
+            if !miss_seqs.is_empty() {
+                if ascending {
+                    let ids: Vec<RowId> = miss_seqs.iter().map(|s| row_id(*s)).collect();
+                    let rows = Self::rows_in(&root, &ids, ts, slots)?;
+                    if rows.len() == miss_seqs.len() {
+                        chunk.rows = rows;
+                    } else {
+                        let missing_seq = miss_seqs
+                            .iter()
+                            .copied()
+                            .find(|s| {
+                                rows.binary_search_by_key(s, |(id, _, _)| id.sequence)
+                                    .is_err()
+                            })
+                            .unwrap_or(miss_seqs[0]);
+                        return Err(self.missing_row_seq(ts, missing_seq));
+                    }
+                } else {
+                    let mut seqs = miss_seqs.clone();
+                    seqs.sort_unstable();
+                    seqs.dedup();
+                    let ids: Vec<RowId> = seqs.iter().map(|s| row_id(*s)).collect();
+                    let rows = Self::rows_in(&root, &ids, ts, slots)?;
+                    let mut row_iter = rows.into_iter().peekable();
+                    let mut slots_out: Vec<Option<(RowId, Timestamp, Row)>> =
+                        Vec::with_capacity(ids.len());
+                    for id in &ids {
+                        if let Some(item) = row_iter.next_if(|(rid, _, _)| *rid == *id) {
+                            slots_out.push(Some(item));
+                        } else {
+                            slots_out.push(None);
                         }
-                        Err(_) => return Err(self.missing_row_seq(ts, seq)),
+                    }
+                    chunk.rows.reserve(miss_seqs.len());
+                    for seq in miss_seqs {
+                        match ids.binary_search_by_key(&seq, |id| id.sequence) {
+                            Ok(i) => {
+                                if let Some(item) = slots_out[i].take() {
+                                    chunk.rows.push(item);
+                                } else {
+                                    return Err(self.missing_row_seq(ts, seq));
+                                }
+                            }
+                            Err(_) => return Err(self.missing_row_seq(ts, seq)),
+                        }
+                    }
+                }
+            }
+        } else if miss_seqs.is_empty() {
+            // 100% RowCache hit path: zero row_tree lookups.
+            chunk.rows.reserve(slots_plan.len());
+            for item in slots_plan {
+                if let Slot::Hit(row) = item {
+                    chunk.rows.push(row);
+                }
+            }
+        } else {
+            let ids: Vec<RowId> = if ascending {
+                miss_seqs.iter().map(|s| row_id(*s)).collect()
+            } else {
+                let mut seqs = miss_seqs.clone();
+                seqs.sort_unstable();
+                seqs.dedup();
+                seqs.into_iter().map(row_id).collect()
+            };
+            let rows = Self::rows_in(&root, &ids, ts, slots)?;
+            let mut row_iter = rows.into_iter().peekable();
+            let mut fetched: Vec<Option<(RowId, Timestamp, Row)>> = Vec::with_capacity(ids.len());
+            for id in &ids {
+                if let Some(item) = row_iter.next_if(|(rid, _, _)| *rid == *id) {
+                    fetched.push(Some(item));
+                } else {
+                    fetched.push(None);
+                }
+            }
+            chunk.rows.reserve(slots_plan.len());
+            let mut asc_cursor = 0;
+            for item in slots_plan {
+                match item {
+                    Slot::Hit(row) => chunk.rows.push(row),
+                    Slot::Miss(seq) => {
+                        let idx = if ascending {
+                            let i = asc_cursor;
+                            asc_cursor += 1;
+                            Some(i)
+                        } else {
+                            ids.binary_search_by_key(&seq, |id| id.sequence).ok()
+                        };
+                        match idx.and_then(|i| fetched.get_mut(i).and_then(Option::take)) {
+                            Some(row) => chunk.rows.push(row),
+                            None => return Err(self.missing_row_seq(ts, seq)),
+                        }
                     }
                 }
             }
@@ -924,18 +1004,19 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         if end {
             return Ok(chunk);
         }
-        chunk.resume = match last {
+        chunk.resume = if last_key.is_empty() {
+            None
+        } else {
             // A tree key that is no key of the table is corruption (checked once per chunk).
-            Some(k) => Some(
-                Some(Key::from_bytes(&k))
+            Some(
+                Some(Key::from_bytes(&last_key))
                     .filter(|key| key.decode(&self.def).is_some())
                     .ok_or_else(|| Error::StorageCorrupted {
                         file: format!("table {}", self.def.id),
                         offset: 0,
                         reason: "an undecodable primary key in the key tree".to_owned(),
                     })?,
-            ),
-            None => None,
+            )
         };
         Ok(chunk)
     }

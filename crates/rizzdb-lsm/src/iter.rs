@@ -140,16 +140,33 @@ enum MemInner {
     Keys(KeyLogCursor),
 }
 
+enum MemKey {
+    Row([u8; 8]),
+    Shared(Arc<[u8]>),
+}
+
+impl MemKey {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            MemKey::Row(b) => b,
+            MemKey::Shared(b) => b,
+        }
+    }
+}
+
 /// A cursor over one memtable's entries in entry order (owns clones of the root's parts).
 pub struct MemCursor {
     inner: MemInner,
-    current: Option<(Box<[u8]>, Timestamp, Option<RunValue>)>,
+    current: Option<(MemKey, Timestamp, Option<RunValue>)>,
 }
 
 impl std::fmt::Debug for MemCursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemCursor")
-            .field("current", &self.current.as_ref().map(|c| (&c.0, c.1)))
+            .field(
+                "current",
+                &self.current.as_ref().map(|c| (c.0.as_bytes(), c.1)),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -159,7 +176,7 @@ impl MemCursor {
     pub fn entry(&self) -> Option<EntryRef<'_>> {
         self.current
             .as_ref()
-            .map(|(key, ts, value)| EntryRef::new(key, *ts, value.as_ref()))
+            .map(|(key, ts, value)| EntryRef::new(key.as_bytes(), *ts, value.as_ref()))
     }
 
     /// Moves to the next entry.
@@ -169,11 +186,11 @@ impl MemCursor {
                 let (root, cursor) = &mut **rows;
                 cursor
                     .next()
-                    .map(|(seq, ts, e)| (row_key(seq).into(), ts, row_value(root, e)))
+                    .map(|(seq, ts, e)| (MemKey::Row(row_key(seq)), ts, row_value(root, e)))
             }
             MemInner::Keys(cursor) => cursor
                 .next()
-                .map(|(key, ts, o)| ((*key).into(), ts, o.map(RunValue::Owner))),
+                .map(|(key, ts, o)| (MemKey::Shared(key), ts, o.map(RunValue::Owner))),
         };
     }
 }
@@ -337,12 +354,16 @@ impl MergeCursor {
         from: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Result<Self> {
-        let mut sources: Vec<Source> = mems
-            .iter()
-            .filter(|m| !m.is_empty())
-            .map(|m| Source::Mem(m.cursor_bounded(from, upper)))
-            .collect();
-        for run in levels.level(0) {
+        let mut sources: Vec<Source> = Vec::with_capacity(mems.len() + levels.level(0).len() + 2);
+        for m in mems {
+            if !m.is_empty() {
+                let c = m.cursor_bounded(from, upper);
+                if c.entry().is_some() {
+                    sources.push(Source::Mem(c));
+                }
+            }
+        }
+        let overlaps = |run: &RunHandle| {
             let props = run.props();
             let below_from = match from {
                 Bound::Included(lo) => *props.max_key < *lo,
@@ -354,16 +375,47 @@ impl MergeCursor {
                 Bound::Excluded(hi) => *props.min_key >= *hi,
                 Bound::Unbounded => false,
             };
-            if !below_from && !above_upper {
-                sources.push(Source::Run(run_cursor(run.clone(), from)?));
+            !below_from && !above_upper
+        };
+        for run in levels.level(0) {
+            if overlaps(run) {
+                let c = run_cursor(run.clone(), from)?;
+                if c.entry().is_some() {
+                    sources.push(Source::Run(c));
+                }
             }
         }
         for l in 1..LEVELS {
-            if !levels.level(l).is_empty() {
-                sources.push(Source::Level(LevelCursor::new(
-                    levels.level(l).to_vec(),
-                    from,
-                )?));
+            let level = levels.level(l);
+            if level.is_empty() {
+                continue;
+            }
+            let start = match from {
+                Bound::Unbounded => 0,
+                Bound::Included(k) => level.partition_point(|r| *r.props().max_key < *k),
+                Bound::Excluded(k) => level.partition_point(|r| *r.props().max_key <= *k),
+            };
+            if start >= level.len() {
+                continue;
+            }
+            let end = match upper {
+                Bound::Unbounded => level.len(),
+                Bound::Included(k) => level.partition_point(|r| *r.props().min_key <= *k),
+                Bound::Excluded(k) => level.partition_point(|r| *r.props().min_key < *k),
+            };
+            if end <= start {
+                continue;
+            }
+            if end - start == 1 {
+                let c = run_cursor(level[start].clone(), from)?;
+                if c.entry().is_some() {
+                    sources.push(Source::Run(c));
+                }
+            } else {
+                let c = LevelCursor::new(level[start..end].to_vec(), from)?;
+                if c.entry().is_some() {
+                    sources.push(Source::Level(c));
+                }
             }
         }
         Ok(Self::from_sources(sources))
@@ -441,6 +493,10 @@ impl MergeCursor {
     }
 
     fn find_min(&mut self) {
+        if self.sources.len() == 1 {
+            self.min = self.sources[0].entry().map(|_| 0);
+            return;
+        }
         let mut min: Option<(usize, EntryRef<'_>)> = None;
         for (s, src) in self.sources.iter().enumerate() {
             let Some(e) = src.entry() else { continue };
@@ -507,6 +563,37 @@ impl MergeCursor {
             self.advance()?;
         }
         Ok(Some(KeyVersion { key, version }))
+    }
+
+    /// Like [`MergeCursor::next_key`], reusing `key_buf` to avoid allocating a `Box<[u8]>` per
+    /// key (Phase 39). Returns `Ok(None)` at EOF, else `Ok(Some(version))` with the key's bytes
+    /// written into `key_buf`.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    #[allow(clippy::type_complexity)]
+    pub fn next_key_into(
+        &mut self,
+        at: Timestamp,
+        key_buf: &mut Vec<u8>,
+    ) -> Result<Option<Option<(Timestamp, Option<RunValue>)>>> {
+        let Some(e) = self.entry() else {
+            return Ok(None);
+        };
+        key_buf.clear();
+        key_buf.extend_from_slice(e.key);
+        let mut version = None;
+        while let Some(e) = self.entry() {
+            if e.key != key_buf.as_slice() {
+                break;
+            }
+            if version.is_none() && e.ts <= at {
+                version = Some((e.ts, e.value().cloned()));
+            }
+            self.advance()?;
+        }
+        Ok(Some(version))
     }
 }
 
