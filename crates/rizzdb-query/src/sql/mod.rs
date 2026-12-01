@@ -274,6 +274,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             name,
             columns,
             primary_key,
+            storage,
         } => {
             let mut pk_ids = Vec::with_capacity(primary_key.len());
             for pk_name in primary_key {
@@ -287,11 +288,14 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                     u16::try_from(pos).expect("columns fit in u16"),
                 ));
             }
-            let _ = engine.create_table(TableDefInput {
-                name: name.clone(),
-                columns: columns.clone(),
-                primary_key: pk_ids,
-            })?;
+            let _ = engine.create_table_with_storage(
+                TableDefInput {
+                    name: name.clone(),
+                    columns: columns.clone(),
+                    primary_key: pk_ids,
+                },
+                *storage,
+            )?;
             Ok(SqlResult::Ddl)
         }
         Statement::CreateIndex {

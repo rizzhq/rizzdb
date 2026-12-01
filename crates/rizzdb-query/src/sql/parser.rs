@@ -46,7 +46,7 @@ pub enum Statement {
         /// Optional `WHERE` filter.
         filter: Option<SqlExpr>,
     },
-    /// `CREATE TABLE name (col type [NOT NULL], ..., PRIMARY KEY (cols))`
+    /// `CREATE TABLE name (col type [NOT NULL], ..., PRIMARY KEY (cols)) [WITH (storage = 'row'|'column')]`
     CreateTable {
         /// Table name.
         name: String,
@@ -54,6 +54,8 @@ pub enum Statement {
         columns: Vec<ColumnDef>,
         /// Primary-key column names.
         primary_key: Vec<String>,
+        /// Optional per-table physical storage override (`WITH (storage = 'row' | 'column')`).
+        storage: Option<rizzdb_core::TableStorage>,
     },
     /// `CREATE [UNIQUE] INDEX name ON table [USING BITMAP|ORDERED] (cols)`
     CreateIndex {
@@ -878,10 +880,45 @@ impl Parser {
             if primary_key.is_empty() {
                 return Err(self.err("CREATE TABLE requires a PRIMARY KEY"));
             }
+            let mut storage = None;
+            if self.eat_kw("WITH") {
+                self.expect(&Token::LParen)?;
+                loop {
+                    let opt = self.parse_ident()?;
+                    self.expect(&Token::Eq)?;
+                    let val = match self.bump() {
+                        Some(Token::Str(s)) => s,
+                        Some(Token::Ident(s)) => s,
+                        other => {
+                            return Err(self.err(format!(
+                                "expected option value for '{opt}', found {other:?}"
+                            )));
+                        }
+                    };
+                    if opt.eq_ignore_ascii_case("storage") {
+                        storage = match val.to_ascii_lowercase().as_str() {
+                            "row" | "lsm" => Some(rizzdb_core::TableStorage::Lsm),
+                            "column" | "col" => Some(rizzdb_core::TableStorage::Column),
+                            _ => {
+                                return Err(self.err(format!(
+                                    "unknown storage '{val}' (expected 'row' or 'column')"
+                                )));
+                            }
+                        };
+                    } else {
+                        return Err(self.err(format!("unknown table option '{opt}'")));
+                    }
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
             return Ok(Statement::CreateTable {
                 name,
                 columns,
                 primary_key,
+                storage,
             });
         }
         let unique = self.eat_kw("UNIQUE");

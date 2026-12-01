@@ -148,7 +148,7 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
             attr_b1 BOOL NOT NULL,
             attr_b2 BOOL NOT NULL,
             attr_b3 BOOL NOT NULL
-        )",
+        ) WITH (storage = 'column')",
         "CREATE TABLE users (
             id INT PRIMARY KEY,
             email TEXT NOT NULL,

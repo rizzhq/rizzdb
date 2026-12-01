@@ -78,6 +78,16 @@ impl EngineInner {
 
     /// Creates a table (auto-commit DDL).
     pub fn create_table(&self, input: TableDefInput) -> Result<(TableId, Timestamp)> {
+        self.create_table_with_storage(input, None)
+    }
+
+    /// Creates a table with an optional explicit [`rizzdb_core::TableStorage`] override
+    /// (Phase 54, `#15`: `CREATE TABLE ... WITH (storage = 'column' | 'row')`).
+    pub fn create_table_with_storage(
+        &self,
+        input: TableDefInput,
+        storage_override: Option<rizzdb_core::TableStorage>,
+    ) -> Result<(TableId, Timestamp)> {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
@@ -93,10 +103,10 @@ impl EngineInner {
                     message: "too many tables".to_owned(),
                 }
             })?);
-            // Chosen at creation from the configuration (Phase 13b, review 13b-3.3); the
-            // columnar test authority's tables stay full-state.
-            // Phase 15: column-primary under `RowStorage::Column` or by name.
-            let storage = if self.columnar_test_table(&input.name) {
+            // Chosen at creation from explicit DDL override or engine configuration (Phase 54).
+            let storage = if let Some(explicit) = storage_override {
+                explicit
+            } else if self.columnar_test_table(&input.name) {
                 rizzdb_core::TableStorage::Reference
             } else if self.config.row_storage == RowStorage::Column
                 || self.config.column_primary_tables.contains(&input.name)

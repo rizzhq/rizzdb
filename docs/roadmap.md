@@ -22,7 +22,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#27` | **P1** | Query & Index | Full-text search index (tokenization, prefix/typo tolerance, BM25 & facet integration) | `#2`, `#5` | **Planned** | — |
 | `#14` | **P2** | Query Engine | Range-scan clustering & descending `OrderedIndex` `LIMIT` | `#4` | **Planned** | — |
-| `#15` | **P2** | Facade & Server | Per-table storage DDL, `read_at`/`sync` & metrics surface | `#8` | **Planned** | — |
+| `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
 | `#16` | **P2** | Query Engine | Parallel (morsel) execution, packed validity & RLE/DICT filters | `#2` | **Planned** | — |
 | `#17` | **P2** | Robustness | Verification gaps (crash loops, fuzzing, loom, faults) | — | **Planned** | — |
 | `#18` | **P2** | Benchmarks | Query/scale benchmarks & build tuning (`lto = "thin"`) | `#3` | **Planned** | — |
@@ -44,6 +44,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#24` | — | Demo & Dogfooding | Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy) | `#5`, `#7`, `#8` | **Done** | [52](specs/phase-52-demo-eshop.md) |
 | `#25` | — | Demo & Dogfooding | Demo live on Cloud Run with CD from GitHub Actions | `#24` | **Done** | [deploy-demo-shop.md](deploy-demo-shop.md) |
 | `#26` | — | Demo & Dogfooding | Demo E-shop Super-UX: search/typeahead & disjunctive per-category faceting | `#24` | **Done** | [53](specs/phase-53-demo-eshop-super-ux.md) |
+| `#15` | — | Facade & Server | Per-table storage DDL (`WITH (storage = 'column' \| 'row')`) | `#8` | **Done** | [54](specs/phase-54-per-table-storage-ddl.md) |
 
 ---
 
@@ -81,9 +82,8 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Close the remaining ~54 µs vs. ~18 µs 100-row range-scan gap vs. SQLite (e.g. PK-clustered
     sorted cache); descending ordered-index scan with `LIMIT`; point-read memtable bound on large
     memtables.
-- **`#15` — Per-table storage DDL, `read_at`/`sync` & metrics surface**
-  - Per-table storage choice on `CREATE TABLE` (row vs. column) rather than only `DatabaseConfig`;
-    expose `Session::read_at` and `Session::sync` on `rizzdb`; unified metrics and observability
+- **`#28` — `Session::read_at`/`sync` & unified metrics surface** *(split from `#15`)*
+  - Expose `Session::read_at` and `Session::sync` on `rizzdb`; unified metrics and observability
     surface.
 - **`#16` — Parallel (morsel) execution, packed validity & RLE/DICT filters**
   - Single-threaded vs. parallel (morsel/partitioned) execution (closing the 4-thread DuckDB gap
