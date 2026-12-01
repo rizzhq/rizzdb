@@ -513,6 +513,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizzdb-demo-shop"
+version = "0.1.0"
+dependencies = [
+ "rizzdb",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rizzdb-events"
 version = "0.1.0"
 dependencies = [

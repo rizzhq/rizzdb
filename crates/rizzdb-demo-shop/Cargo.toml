@@ -1,0 +1,19 @@
+[package]
+name = "rizzdb-demo-shop"
+version = "0.1.0"
+description = "Interactive demo e-shop dogfooding RizzDB (OLTP, SQL analytics, and cohort events)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rizzdb.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

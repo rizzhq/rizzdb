@@ -17,6 +17,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 
 | ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
 | --- | --- | --- | --- | --- | --- | --- |
+| `#24` | **P1** | Demo & Dogfooding | Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy) | `#5`, `#7`, `#8` | **In progress** | [52](specs/phase-52-demo-eshop.md) |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#12` | **P1** | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
@@ -47,6 +48,11 @@ Statuses: `Planned` · `In progress` · `Done`.
 
 ### P1 — Next up
 
+- **`#24` — Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy)**
+  - Self-contained Rust web app (`crates/rizzdb-demo-shop`) over embedded `rizzdb` +
+    `rizzdb-events` with realistic catalog/orders/events seed data, faceted storefront,
+    transactional checkout, SQL + cohort analytics dashboard, SQL/Latency Inspector, and
+    pre-seeded scale-to-zero Cloud Run `Dockerfile`.
 - **`#11` — pgwire Extended Query Protocol, auth/TLS & timeouts**
   - Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and server-side prepared
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
