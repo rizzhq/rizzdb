@@ -20,6 +20,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#12` | **P1** | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
+| `#27` | **P1** | Query & Index | Full-text search index (tokenization, prefix/typo tolerance, BM25 & facet integration) | `#2`, `#5` | **Planned** | — |
 | `#14` | **P2** | Query Engine | Range-scan clustering & descending `OrderedIndex` `LIMIT` | `#4` | **Planned** | — |
 | `#15` | **P2** | Facade & Server | Per-table storage DDL, `read_at`/`sync` & metrics surface | `#8` | **Planned** | — |
 | `#16` | **P2** | Query Engine | Parallel (morsel) execution, packed validity & RLE/DICT filters | `#2` | **Planned** | — |
@@ -28,7 +29,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#19` | **P3** | Query Engine | Multi-way join reordering & spill-to-disk joins | `#3` | **Planned** | — |
 | `#20` | **P3** | Scaling | Single-node partitions & partition pruning | — | **Planned** | — |
 | `#21` | **P3** | Scaling | Primary-follower replication | `#20` | **Planned** | — |
-| `#22` | **P3** | Extensions | Future index families (JSON-path, FTS, vector, geo) | — | **Planned** | — |
+| `#22` | **P3** | Extensions | Future index families (JSON-path, vector, geo) | — | **Planned** | — |
 | `#23` | **P3** | Extensions | Extension framework & serializable isolation / savepoints | — | **Planned** | — |
 | `#1` | — | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [31](specs/phase-31-logical-plan-and-cost-model.md) |
 | `#2` | — | Query Engine | Pull-based streaming physical operators & typed kernels | `#1` | **Done** | [32](specs/phase-32-streaming-operators.md) |
@@ -68,6 +69,11 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Full GCE standing comparison table ([comparison-table.md](experiments/comparison-table.md))
     driver for PostgreSQL (4-thread OLTP), SQLite (1 M rows) and DuckDB (10 M analytics), and the
     first dated GCE host column.
+- **`#27` — Full-text search index (tokenization, prefix/typo tolerance, BM25 & facet integration)**
+  - Native inverted / trigram secondary index with exact MVCC visibility, text normalization
+    (case, diacritics, punctuation/hyphen folding so `"wifi"` matches `"Wi-Fi 7"`), prefix &
+    typo-tolerant matching, BM25 relevance ranking, and roaring-bitmap intersection with
+    `FacetQuery` (replacing full-table `LIKE` scans in the Demo E-shop).
 
 ### P2 — Next wave
 
@@ -111,7 +117,7 @@ Statuses: `Planned` · `In progress` · `Done`.
     reads on followers, leader/follower crash loops; revisit Quint/TLA+ for the protocol.
   - Later / exploratory: sharding, replicated logs, object storage, distributed transactions.
 - **`#22` — Future index families**
-  - JSON-path, full-text inverted, vector (ANN) with exact MVCC visibility, geospatial.
+  - JSON-path, vector (ANN) with exact MVCC visibility, geospatial.
 - **`#23` — Extension framework & isolation**
   - Versioned, capability-checked extension functions, types and index implementations.
   - Serializable isolation / predicate conflicts, savepoints (when SQL needs them).
