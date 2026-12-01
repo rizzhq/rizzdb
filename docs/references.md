@@ -36,6 +36,9 @@ the spec or ADR.
 | Distributed version GC with a safe point (ADR 0006, M8) | `tikv/src/server/gc_worker/` (`gc_manager.rs`, `compaction_filter.rs`) |
 | LSM operation: open-file bound, write stalls, compaction picking (ADR 0014, 0037) | `rocksdb/db/table_cache.cc`, `rocksdb/db/column_family.cc` (`RecalculateWriteStallConditions`), `rocksdb/db/compaction/compaction_picker_level.cc` |
 | SQL parsing, test corpus runner, wire protocol (P4) | `sqlparser-rs/src/parser/`, `sqllogictest-rs/sqllogictest/src/`, `pgwire/src/api/` |
+| Vectorized `PREWHERE`/lazy reads and `GROUP BY` hash tables (`Q2`) | `clickhouse/src/Storages/MergeTree/MergeTreeRangeReader.cpp`, `clickhouse/src/Interpreters/Aggregator.cpp`, `clickhouse/src/Common/HashTable/TwoLevelHashTable.h` |
+| Event, bitmap and cohort analytics (`E1`) | `clickhouse/src/AggregateFunctions/AggregateFunctionGroupBitmap.cpp`, `AggregateFunctionGroupBitmapData.h`, `AggregateFunctionRetention.cpp`, `AggregateFunctionWindowFunnel.cpp` |
+| Partition pruning and skipping indexes (`P1`, `X1`) | `clickhouse/src/Storages/MergeTree/PartitionPruner.cpp`, `MergeTreeIndexMinMax.cpp`, `MergeTreeIndexBloomFilter.cpp`, `MergeTreeIndexBloomFilterText.cpp` |
 | Overall architecture of a small Rust SQL database | `toydb/docs/architecture.md`, `toydb/docs/architecture/` |
 
 ## Repositories
@@ -53,12 +56,12 @@ the spec or ADR.
 | roaring-rs | github.com/RoaringBitmap/roaring-rs | Rust | MIT / Apache-2.0 | The bitmap library planned for ADR 0008 |
 | tikv | github.com/tikv/tikv | Rust | Apache-2.0 | Distributed transactional KV under TiDB: Percolator transactions, Raft, GC safe point (M8) |
 | tiflash | github.com/pingcap/tiflash | C++ | Apache-2.0 | TiDB's columnar replica: delta merge over a row store's change stream, learner reads; the closest analogue to RizzDB's hybrid bet |
-
 | rocksdb | github.com/facebook/rocksdb | C++ | Apache-2.0 / GPL-2.0 | The reference LSM: table cache and open-file bound, write stalls and slowdown, compaction picking, block format |
 | arrow-rs | github.com/apache/arrow-rs | Rust | Apache-2.0 | Arrow arrays, validity bitmaps and compute kernels (ADR 0009, P4 batches) |
 | sqlparser-rs | github.com/apache/datafusion-sqlparser-rs | Rust | Apache-2.0 | SQL parser and AST used by DataFusion (P4 SQL frontend) |
 | sqllogictest-rs | github.com/risinglightdb/sqllogictest-rs | Rust | MIT / Apache-2.0 | `sqllogictest` runner and file format (P4 SQL corpus) |
 | pgwire | github.com/sunng87/pgwire | Rust | MIT / Apache-2.0 | PostgreSQL wire protocol in Rust (P4 server) |
+| clickhouse | github.com/ClickHouse/ClickHouse | C++ | Apache-2.0 | Vectorized execution (`PREWHERE`, two-level `GROUP BY` hash tables), bitmap/cohort/funnel analytics (`E1`), MergeTree partition pruning and skipping indexes (`P1`, `X1`) |
 
 Candidates for later, not cloned yet: FoundationDB (simulation testing at scale), CockroachDB
 and Pebble (distributed MVCC, a Go LSM; M8), Lance (versioned columnar format).

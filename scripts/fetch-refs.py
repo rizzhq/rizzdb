@@ -31,6 +31,7 @@ REPOS = [
     ("sqlparser-rs", "https://github.com/apache/datafusion-sqlparser-rs.git"),
     ("sqllogictest-rs", "https://github.com/risinglightdb/sqllogictest-rs.git"),
     ("pgwire", "https://github.com/sunng87/pgwire.git"),
+    ("clickhouse", "https://github.com/ClickHouse/ClickHouse.git"),
 ]
 
 
