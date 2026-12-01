@@ -474,8 +474,9 @@ fn ordered_scan(
     bound: &BoundQuery,
     conjuncts: &[(ColumnId, CmpOp, Value)],
 ) -> Result<Option<Scan>> {
-    // (unique point read, equality prefix, a range, the lowest id): higher wins.
-    type Score = (bool, usize, bool, std::cmp::Reverse<u32>);
+    // (unique point read, equality prefix, a range, ORDER BY LIMIT pushdown, the lowest id):
+    // higher wins.
+    type Score = (bool, usize, bool, bool, std::cmp::Reverse<u32>);
     let mut best: Option<(Score, Scan)> = None;
     for index in indexes
         .iter()
@@ -509,7 +510,9 @@ fn ordered_scan(
                 upper = tighter(upper, u, false);
             }
         }
-        if m == 0 && !ranged {
+        let keep = keep_of(def, bound, cols, m, ranged, conjuncts);
+        let has_keep = !matches!(keep, rizzdb_txn::IndexKeep::All);
+        if m == 0 && !ranged && !has_keep {
             continue;
         }
         let index_cols: Vec<rizzdb_core::IndexColumn> = cols
@@ -519,17 +522,19 @@ fn ordered_scan(
         // Review of 8, 7b, 9 (H2): an equality prefix alone is the prefix range, NULLs of the
         // next columns included (`KeyRange::index_prefix`; `KeyRange::index` starts an
         // unbounded lower side above a nullable column's NULLs, which only a range conjunct
-        // may exclude).
+        // may exclude). Phase 55: unfiltered `ORDER BY ... LIMIT` scans the full index range.
         let range = if ranged {
             KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?
-        } else {
+        } else if m > 0 {
             KeyRange::index_prefix(&index_cols, &eq)?
+        } else {
+            KeyRange::all()
         };
-        let keep = keep_of(def, bound, cols, m, ranged, conjuncts);
         let score = (
             index.is_unique() && m == cols.len(),
             m,
             ranged,
+            has_keep,
             std::cmp::Reverse(index.id.get()),
         );
         if best.as_ref().is_none_or(|(b, _)| score > *b) {

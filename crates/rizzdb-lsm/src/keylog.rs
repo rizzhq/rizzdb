@@ -384,6 +384,50 @@ impl KeyLogRoot {
         }
     }
 
+    /// Phase 55: a reverse cursor over entries in `[from, upper]`, yielding keys in descending
+    /// key order (and within each key, newest timestamp first).
+    pub fn cursor_rev(&self, from: Bound<&[u8]>, upper: Bound<&[u8]>) -> KeyLogRevCursor {
+        let mut tail_entries = Vec::new();
+        if self.sealed < self.len {
+            self.log
+                .for_each_in(self.sealed, self.len, |(k, ts, owner)| {
+                    let above_lo = match from {
+                        Bound::Included(lo) => &**k >= lo,
+                        Bound::Excluded(lo) => &**k > lo,
+                        Bound::Unbounded => true,
+                    };
+                    if !above_lo {
+                        return;
+                    }
+                    let below_hi = match upper {
+                        Bound::Included(hi) => &**k <= hi,
+                        Bound::Excluded(hi) => &**k < hi,
+                        Bound::Unbounded => true,
+                    };
+                    if below_hi {
+                        tail_entries.push((Arc::clone(k), *ts, *owner));
+                    }
+                });
+        }
+        let tail = sort_resolved(tail_entries);
+        let mut end: Vec<usize> = self
+            .runs
+            .iter()
+            .map(|r| match upper {
+                Bound::Unbounded => r.entries.len(),
+                Bound::Included(hi) => r.entries.partition_point(|e| &*e.0 <= hi),
+                Bound::Excluded(hi) => r.entries.partition_point(|e| &*e.0 < hi),
+            })
+            .collect();
+        end.push(tail.len());
+        KeyLogRevCursor {
+            runs: self.runs.clone(),
+            tail: tail.into(),
+            end,
+            pending: VecDeque::new(),
+        }
+    }
+
     /// Entries published (`key_count` and `version_count` statistics).
     pub fn len(&self) -> usize {
         self.len
@@ -530,6 +574,103 @@ impl Iterator for KeyLogCursor {
             let e = &self.source(min_s)[pos_min];
             let out = (Arc::clone(&e.0), Timestamp::new(e.1), owner_of(e.2));
             self.pos[min_s] = pos_min + 1;
+            return Some(out);
+        }
+        if !self.fill() {
+            return None;
+        }
+        let (key, ts, owner) = self.pending.pop_front()?;
+        Some((key, Timestamp::new(ts), owner_of(owner)))
+    }
+}
+
+/// Phase 55: reverse cursor over a [`KeyLogRoot`], yielding `(key, ts, owner)` in
+/// `(key DESC, ts DESC)` order.
+pub struct KeyLogRevCursor {
+    runs: Arc<[Arc<KeyRun>]>,
+    tail: Box<[KeyEntry]>,
+    /// Per source (the runs, then the tail), the exclusive end index (`0` = exhausted).
+    end: Vec<usize>,
+    /// The current key's entries, newest first.
+    pending: VecDeque<KeyEntry>,
+}
+
+impl std::fmt::Debug for KeyLogRevCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyLogRevCursor")
+            .field("end", &self.end)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyLogRevCursor {
+    fn source(&self, s: usize) -> &[KeyEntry] {
+        match self.runs.get(s) {
+            Some(r) => &r.entries,
+            None => &self.tail,
+        }
+    }
+
+    fn max_source(&self) -> Option<usize> {
+        let mut best: Option<(usize, &[u8])> = None;
+        for s in 0..self.end.len() {
+            let e_idx = self.end[s];
+            if e_idx == 0 {
+                continue;
+            }
+            let k = &*self.source(s)[e_idx - 1].0;
+            if best.is_none_or(|(_, bk)| k > bk) {
+                best = Some((s, k));
+            }
+        }
+        best.map(|(s, _)| s)
+    }
+
+    fn fill(&mut self) -> bool {
+        if !self.pending.is_empty() {
+            return true;
+        }
+        let Some(max_s) = self.max_source() else {
+            return false;
+        };
+        let key = Arc::clone(&self.source(max_s)[self.end[max_s] - 1].0);
+        let mut entries = Vec::new();
+        for s in 0..self.end.len() {
+            let src = self.source(s);
+            let mut end = self.end[s];
+            let orig = end;
+            while end > 0 && src[end - 1].0 == key {
+                end -= 1;
+            }
+            if end < orig {
+                entries.extend(src[end..orig].iter().cloned());
+                self.end[s] = end;
+            }
+        }
+        self.pending.extend(sort_resolved(entries));
+        true
+    }
+}
+
+impl Iterator for KeyLogRevCursor {
+    type Item = (Arc<[u8]>, Timestamp, Option<u64>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some((key, ts, owner)) = self.pending.pop_front() {
+            return Some((key, Timestamp::new(ts), owner_of(owner)));
+        }
+        let max_s = self.max_source()?;
+        let last_idx = self.end[max_s] - 1;
+        let max_src = self.source(max_s);
+        let max_key: &[u8] = &max_src[last_idx].0;
+        let single_in_max = last_idx == 0 || &*max_src[last_idx - 1].0 != max_key;
+        let in_other = (0..self.end.len()).any(|s| {
+            s != max_s && self.end[s] > 0 && &*self.source(s)[self.end[s] - 1].0 == max_key
+        });
+        if single_in_max && !in_other {
+            let e = &self.source(max_s)[last_idx];
+            let out = (Arc::clone(&e.0), Timestamp::new(e.1), owner_of(e.2));
+            self.end[max_s] = last_idx;
             return Some(out);
         }
         if !self.fill() {

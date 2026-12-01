@@ -21,7 +21,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#12` | **P1** | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#27` | **P1** | Query & Index | Full-text search index (tokenization, prefix/typo tolerance, BM25 & facet integration) | `#2`, `#5` | **Planned** | — |
-| `#14` | **P2** | Query Engine | Range-scan clustering & descending `OrderedIndex` `LIMIT` | `#4` | **Planned** | — |
+| `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
 | `#16` | **P2** | Query Engine | Parallel (morsel) execution, packed validity & RLE/DICT filters | `#2` | **Planned** | — |
 | `#17` | **P2** | Robustness | Verification gaps (crash loops, fuzzing, loom, faults) | — | **Planned** | — |
@@ -45,6 +45,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#25` | — | Demo & Dogfooding | Demo live on Cloud Run with CD from GitHub Actions | `#24` | **Done** | [deploy-demo-shop.md](deploy-demo-shop.md) |
 | `#26` | — | Demo & Dogfooding | Demo E-shop Super-UX: search/typeahead & disjunctive per-category faceting | `#24` | **Done** | [53](specs/phase-53-demo-eshop-super-ux.md) |
 | `#15` | — | Facade & Server | Per-table storage DDL (`WITH (storage = 'column' \| 'row')`) | `#8` | **Done** | [54](specs/phase-54-per-table-storage-ddl.md) |
+| `#14` | — | Query Engine | Descending `OrderedIndex` `LIMIT` & unfiltered `ORDER BY ... LIMIT` pushdown | `#4` | **Done** | [55](specs/phase-55-descending-ordered-limit.md) |
 
 ---
 
@@ -78,10 +79,9 @@ Statuses: `Planned` · `In progress` · `Done`.
 
 ### P2 — Next wave
 
-- **`#14` — Range-scan clustering & descending `OrderedIndex` `LIMIT`**
+- **`#29` — PK-clustered range-scan cache & large-memtable point-read bound** *(split from `#14`)*
   - Close the remaining ~54 µs vs. ~18 µs 100-row range-scan gap vs. SQLite (e.g. PK-clustered
-    sorted cache); descending ordered-index scan with `LIMIT`; point-read memtable bound on large
-    memtables.
+    sorted cache); point-read memtable bound on large memtables.
 - **`#28` — `Session::read_at`/`sync` & unified metrics surface** *(split from `#15`)*
   - Expose `Session::read_at` and `Session::sync` on `rizzdb`; unified metrics and observability
     surface.

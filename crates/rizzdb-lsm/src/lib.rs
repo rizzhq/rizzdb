@@ -34,9 +34,9 @@ pub use compact::{
 };
 pub use flush::{FlushJob, FlushOutput, StepWork, WriteStats};
 pub use iter::{
-    ColumnFetch, KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, multi_point_read,
-    multi_point_read_columns, multi_point_read_projected, point_read, point_read_value,
-    point_read_value_projected, versions,
+    ColumnFetch, KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, RevMergeCursor,
+    multi_point_read, multi_point_read_columns, multi_point_read_projected, point_read,
+    point_read_value, point_read_value_projected, versions,
 };
 pub use keylog::{KeyLogCursor, KeyLogRoot, KeyLogWriter, MergedKeyRun, TOMBSTONE};
 pub use run::{

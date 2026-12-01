@@ -70,17 +70,27 @@ impl crate::Txn<'_> {
                 IndexKeep::All => self.index_read(i, range, None)?.1,
                 IndexKeep::First { n: 0, .. } | IndexKeep::Last { n: 0, .. } => Vec::new(),
                 IndexKeep::Last { n, tie } => {
-                    let (ix, mut read) = self.index_read(i, range, None)?;
-                    if read.len() > *n {
-                        let cut = read.len() - n;
-                        let at = ties(&ix, &read[cut].0, tie);
-                        let mut from = cut;
-                        while from > 0 && ties(&ix, &read[from - 1].0, tie) == at {
-                            from -= 1;
+                    // Phase 55: read `n + 1` entries backwards from the upper bound, doubling
+                    // while the entry past the cut ties (mirror of `IndexKeep::First`).
+                    let mut limit = n.saturating_add(1);
+                    loop {
+                        let (ix, mut read) = self.index_read_rev(i, range, Some(limit))?;
+                        if read.len() <= *n {
+                            read.reverse();
+                            break read;
                         }
-                        read.drain(..from);
+                        let at = ties(&ix, &read[*n - 1].0, tie);
+                        let mut to = *n;
+                        while to < read.len() && ties(&ix, &read[to].0, tie) == at {
+                            to += 1;
+                        }
+                        if to < read.len() || read.len() < limit {
+                            read.truncate(to);
+                            read.reverse();
+                            break read;
+                        }
+                        limit = limit.saturating_mul(2);
                     }
-                    read
                 }
                 IndexKeep::First { n, tie } => {
                     // Read `n + 1` entries, doubling while the entry after the cut ties.
@@ -305,6 +315,96 @@ impl crate::Txn<'_> {
             });
         let mut all: Vec<(Key, RowId, Option<Row>)> = committed.into_iter().chain(own).collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(n) = limit {
+            all.truncate(n);
+        }
+        Ok((ix, all))
+    }
+
+    /// Phase 55: reverse mirror of [`Self::index_read`], returning up to `limit` overlaid entries
+    /// in **descending** key order.
+    #[allow(clippy::type_complexity)]
+    fn index_read_rev(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        limit: Option<usize>,
+    ) -> rizzdb_core::Result<(OrderedIx, Vec<(Key, RowId, Option<Row>)>)> {
+        let version = self.snapshot.catalog_version;
+        let def = self.catalog.catalog.index_def(version, i)?;
+        let table = def.table;
+        let latest = self.engine.catalog_snapshot();
+        let dropped = latest
+            .catalog
+            .index_dropped(latest.catalog.latest_catalog_version(), i);
+        let not_covered = || rizzdb_core::Error::NotCovered {
+            table,
+            requested: self.snapshot.read_ts,
+            coverage: None,
+        };
+        if self.catalog.catalog.index_ready(version, i).is_none() || dropped {
+            return Err(not_covered());
+        }
+        let table_def = self.def_of(table)?;
+        let ix = OrderedIx::new(def, table_def);
+        if range.is_empty() || limit == Some(0) {
+            return Ok((ix, Vec::new()));
+        }
+        let reader = self.reader_of(table);
+        let batch = self.engine.work_batch();
+        let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
+        let mut before: Option<Key> = None;
+        let mut ask = 0;
+        loop {
+            let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
+            let max = need.max(ask).min(batch);
+            let chunk = match reader.index_entries_rev(
+                self.snapshot.read_ts,
+                i,
+                range,
+                before.as_ref(),
+                max,
+            ) {
+                Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
+                r => r?,
+            };
+            self.engine
+                .reps
+                .index_stats
+                .ordered_entries_asked
+                .fetch_add(max, std::sync::atomic::Ordering::Relaxed);
+            ask = if chunk.entries.len() < max {
+                max.saturating_mul(2)
+            } else {
+                0
+            };
+            committed.extend(
+                chunk
+                    .entries
+                    .into_iter()
+                    .filter(|(_, id)| !self.writes.contains_key(&(table, *id)))
+                    .map(|(key, id)| (key, id, None)),
+            );
+            if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
+                break;
+            }
+            before = chunk.last;
+        }
+        let own = self
+            .writes
+            .range((table, RowId::new(0))..)
+            .take_while(|((t, _), _)| *t == table)
+            .filter_map(|((_, id), op)| match op {
+                crate::txn::WriteOp::Insert(row)
+                | crate::txn::WriteOp::Update(row, _)
+                | crate::txn::WriteOp::Patch(row, ..) => {
+                    let key = ix.entry(table_def, row, *id);
+                    range.contains(&key).then(|| (key, *id, Some(row.clone())))
+                }
+                crate::txn::WriteOp::Delete(..) => None,
+            });
+        let mut all: Vec<(Key, RowId, Option<Row>)> = committed.into_iter().chain(own).collect();
+        all.sort_by(|a, b| b.0.cmp(&a.0));
         if let Some(n) = limit {
             all.truncate(n);
         }
