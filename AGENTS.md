@@ -14,8 +14,6 @@
   ADR's body is not rewritten; cuts and changes are dated amendments in the same commit.
 - Phase specs (short, only when behaviour or public API changes): `docs/specs/`; optional notes
   in `docs/specs/logs/`
-- Scope cuts, accepted misses and the user's decisions: one row each in
-  [docs/decision-log.md](docs/decision-log.md) (P0–P3 history in `docs/archive/`)
 - Noticed friction or an improvement? Append a line to [docs/suggestions.md](docs/suggestions.md).
 - Stop and ask the user before: changing a milestone exit criterion, deferring a safety or
   resource-bound defect, spending above the plan's limits.

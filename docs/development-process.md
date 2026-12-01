@@ -29,7 +29,6 @@ meanwhile. **A milestone close waits for the user.**
 | Phase spec | `docs/specs/` | Only for a phase that changes behaviour or public API: goal, criteria, interfaces, work items. Short. Ends with the outcome |
 | Phase log | `docs/specs/logs/` | Optional: a few lines per work item when something is worth keeping |
 | ADR | `docs/adr/` | A decision that would be painful to reverse |
-| Decision log | `docs/decision-log.md` | A scope cut, an accepted miss, or a decision of the user (P0–P3 archived in `docs/archive/`) |
 | Suggestion box | `docs/suggestions.md` | Friction that cost real time |
 
 ### Roadmap workflow
