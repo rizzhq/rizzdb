@@ -26,7 +26,7 @@ follow-ups remain) · `Done` (complete).
 | `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 43](specs/phase-43-bulk-load-pk-uniqueness-fast-path.md) |
 | `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **Planned** | — |
 | `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Done** | [Phase 47](specs/phase-47-ctes-and-subqueries.md) |
-| `S2` | SQL Frontend | `sqllogictest` corpus & DuckDB/model differentials | `S1` | **Planned** | — |
+| `S2` | SQL Frontend | `sqllogictest` corpus & SQLite/model differentials | `S1` | **Done** | [Phase 48](specs/phase-48-sqllogictest-and-differentials.md) |
 | `N1` | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
 | `N2` | Facade & Server | Standalone server & PostgreSQL wire protocol | `S1`, `N1` | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
 | `R1` | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
@@ -115,8 +115,12 @@ Optimizing for high-rate event marking and fast set-algebra analytics over user 
     `+`/`-`/`*`/`/` arithmetic expressions), `DELETE`, `TRUNCATE`, `CREATE TABLE`,
     `DROP TABLE [IF EXISTS]`, `ALTER TABLE ADD/DROP/RENAME COLUMN`,
     `CREATE [UNIQUE] INDEX [USING BITMAP|ORDERED]`, `DROP INDEX`.
-- **`S2` — SQL verification corpus** · **Planned** · *(depends on: `S1`)*
-  - `sqllogictest`-style corpus and differential testing against the reference model and DuckDB.
+- **`S2` — SQL verification corpus** · **Done** ([Phase 48](specs/phase-48-sqllogictest-and-differentials.md)) · *(depends on: `S1`)*
+  - *Done:* Zero-dependency `sqllogictest` (`.slt`) runner + 4 corpus files (`01_crud_and_ddl`,
+    `02_predicates_and_3vl`, `03_joins_aggregates_and_having`, `04_expressions_ctes_and_subqueries`)
+    verified across `Reference`, `Lsm`, and `Column` storage engines; seeded randomized SQL
+    differential against `rizzdb-model` (`RIZZDB_SEED` reproducible); 31-query cross-engine SQL
+    differential against SQLite 3.
 
 ---
 
