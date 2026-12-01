@@ -19,8 +19,8 @@ use crate::rewrite::optimize;
 use crate::{CmpOp, Order, ResultSet, run};
 
 pub use parser::{
-    ColRef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt, SqlArg, SqlArithOp,
-    SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
+    AlterTableOp, ColRef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt, SqlArg,
+    SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
 };
 
 /// A pre-parsed SQL statement with optional positional parameters (`$1`, `$2`, ...).
@@ -217,9 +217,12 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
             exec_delete(txn, table, bound_filter.as_ref())
         }
+        Statement::Truncate { table } => exec_delete(txn, table, None),
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
-        | Statement::DropIndex { .. } => Err(Error::InvalidQuery {
+        | Statement::DropIndex { .. }
+        | Statement::DropTable { .. }
+        | Statement::AlterTable { .. } => Err(Error::InvalidQuery {
             message: "DDL statements must be executed via execute_sql(&engine, sql)".to_owned(),
         }),
     }
@@ -338,6 +341,51 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             };
             let _ = engine.drop_index(idx_id)?;
             Ok(SqlResult::Ddl)
+        }
+        Statement::DropTable { name, if_exists } => {
+            let ro = engine.begin_read_only();
+            let found = ro.table(name);
+            drop(ro);
+            match found {
+                Ok(table_id) => {
+                    let _ = engine.drop_table(table_id)?;
+                    Ok(SqlResult::Ddl)
+                }
+                Err(Error::UnknownTableName { .. }) if *if_exists => Ok(SqlResult::Ddl),
+                Err(e) => Err(e),
+            }
+        }
+        Statement::AlterTable { table, op } => {
+            let ro = engine.begin_read_only();
+            let table_id = ro.table(table)?;
+            let def = ro.table_def(table_id)?;
+            drop(ro);
+            match op {
+                AlterTableOp::AddColumn { column, default } => {
+                    let _ = engine.add_column(table_id, column.clone(), default.clone())?;
+                }
+                AlterTableOp::DropColumn { name } => {
+                    let cid = def
+                        .live_column_named(name)
+                        .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+                    let _ = engine.drop_column(table_id, cid)?;
+                }
+                AlterTableOp::RenameColumn { old_name, new_name } => {
+                    let cid = def.live_column_named(old_name).ok_or_else(|| {
+                        Error::UnknownColumnName {
+                            name: old_name.clone(),
+                        }
+                    })?;
+                    let _ = engine.rename_column(table_id, cid, new_name)?;
+                }
+            }
+            Ok(SqlResult::Ddl)
+        }
+        Statement::Truncate { table } => {
+            let mut tx = engine.begin();
+            let res = exec_delete(&mut tx, table, None)?;
+            tx.commit()?;
+            Ok(res)
         }
     }
 }
@@ -690,6 +738,7 @@ fn exec_delete(txn: &mut Txn<'_>, table: &str, filter: Option<&SqlExpr>) -> Resu
 fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
     if select.distinct
         || select.offset.is_some()
+        || select.having.is_some()
         || !select.joins.is_empty()
         || !select.group_by.is_empty()
         || !select.order_by.is_empty()
@@ -853,7 +902,11 @@ fn extract_range_cmp(expr: &SqlExpr, from: &TableRef) -> Option<(String, bool, b
 }
 
 fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
-    if select.distinct || !select.joins.is_empty() || !select.group_by.is_empty() {
+    if select.distinct
+        || select.having.is_some()
+        || !select.joins.is_empty()
+        || !select.group_by.is_empty()
+    {
         return None;
     }
     let filter = select.filter.as_ref()?;
@@ -1062,7 +1115,7 @@ fn max_param_in_update_expr(expr: &SqlUpdateExpr) -> usize {
 
 fn max_param_in_expr(expr: &SqlExpr) -> usize {
     match expr {
-        SqlExpr::Column(_) | SqlExpr::Literal(_) => 0,
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Agg { .. } => 0,
         SqlExpr::Param(i) => *i,
         SqlExpr::Cmp(_, a, b) | SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
             max_param_in_expr(a).max(max_param_in_expr(b))
@@ -1075,7 +1128,11 @@ fn max_param_in_expr(expr: &SqlExpr) -> usize {
 }
 
 fn max_param_in_select(select: &SelectStmt) -> usize {
-    let mut m = select.filter.as_ref().map_or(0, max_param_in_expr);
+    let mut m = select
+        .filter
+        .as_ref()
+        .map_or(0, max_param_in_expr)
+        .max(select.having.as_ref().map_or(0, max_param_in_expr));
     for j in &select.joins {
         if let Some(on) = &j.on {
             m = m.max(max_param_in_expr(on));
@@ -1106,13 +1163,20 @@ fn max_param_in_stmt(stmt: &Statement) -> usize {
         Statement::Delete { filter, .. } => filter.as_ref().map_or(0, max_param_in_expr),
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
-        | Statement::DropIndex { .. } => 0,
+        | Statement::DropIndex { .. }
+        | Statement::DropTable { .. }
+        | Statement::AlterTable { .. }
+        | Statement::Truncate { .. } => 0,
     }
 }
 
 fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
     Ok(match expr {
         SqlExpr::Column(c) => SqlExpr::Column(c.clone()),
+        SqlExpr::Agg { func, col } => SqlExpr::Agg {
+            func: *func,
+            col: col.clone(),
+        },
         SqlExpr::Literal(v) => SqlExpr::Literal(v.clone()),
         SqlExpr::Param(idx) => {
             let v = params
@@ -1173,6 +1237,11 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
             .map(|e| subst_expr(e, params))
             .transpose()?,
         group_by: select.group_by.clone(),
+        having: select
+            .having
+            .as_ref()
+            .map(|e| subst_expr(e, params))
+            .transpose()?,
         order_by: select.order_by.clone(),
         limit: select.limit,
         offset: select.offset,

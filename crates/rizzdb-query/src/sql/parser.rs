@@ -73,6 +73,49 @@ pub enum Statement {
         /// Index name.
         name: String,
     },
+    /// `DROP TABLE [IF EXISTS] name` (Phase 45).
+    DropTable {
+        /// Table name.
+        name: String,
+        /// Suppress error if table does not exist.
+        if_exists: bool,
+    },
+    /// `ALTER TABLE name <op>` (Phase 45).
+    AlterTable {
+        /// Table name.
+        table: String,
+        /// Schema evolution operation.
+        op: AlterTableOp,
+    },
+    /// `TRUNCATE [TABLE] name` (Phase 45).
+    Truncate {
+        /// Table name.
+        table: String,
+    },
+}
+
+/// One `ALTER TABLE` operation (Phase 45).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterTableOp {
+    /// `ADD [COLUMN] name type [NOT NULL] [DEFAULT lit]`
+    AddColumn {
+        /// Column definition.
+        column: ColumnDef,
+        /// Default value for existing rows (`Value::Null` when omitted).
+        default: Value,
+    },
+    /// `DROP [COLUMN] name`
+    DropColumn {
+        /// Column name to drop.
+        name: String,
+    },
+    /// `RENAME [COLUMN] old TO new`
+    RenameColumn {
+        /// Current column name.
+        old_name: String,
+        /// New column name.
+        new_name: String,
+    },
 }
 
 /// A parsed `SELECT` statement.
@@ -90,6 +133,8 @@ pub struct SelectStmt {
     pub filter: Option<SqlExpr>,
     /// `GROUP BY` column references.
     pub group_by: Vec<ColRef>,
+    /// Optional `HAVING` expression (Phase 45).
+    pub having: Option<SqlExpr>,
     /// `ORDER BY` items.
     pub order_by: Vec<OrderItem>,
     /// Optional `LIMIT`.
@@ -199,6 +244,13 @@ pub enum SqlUpdateExpr {
 pub enum SqlExpr {
     /// Column reference.
     Column(ColRef),
+    /// Aggregate call in `HAVING` (Phase 45).
+    Agg {
+        /// Aggregate function.
+        func: AggFunc,
+        /// Input column (`None` for `COUNT(*)`).
+        col: Option<ColRef>,
+    },
     /// Constant literal.
     Literal(Value),
     /// Positional parameter (`$1`, `$2`, ...; 1-based).
@@ -353,6 +405,10 @@ impl Parser {
             self.parse_create()
         } else if self.eat_kw("DROP") {
             self.parse_drop()
+        } else if self.eat_kw("ALTER") {
+            self.parse_alter()
+        } else if self.eat_kw("TRUNCATE") {
+            self.parse_truncate()
         } else {
             Err(self.err(format!("unexpected start of statement: {:?}", self.peek())))
         }
@@ -424,6 +480,12 @@ impl Parser {
             }
         }
 
+        let having = if self.eat_kw("HAVING") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
         let mut order_by = Vec::new();
         if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
@@ -479,6 +541,7 @@ impl Parser {
             joins,
             filter,
             group_by,
+            having,
             order_by,
             limit,
             offset,
@@ -763,9 +826,82 @@ impl Parser {
             let name = self.parse_ident()?;
             return Ok(Statement::DropIndex { name });
         }
+        if self.eat_kw("TABLE") {
+            let if_exists = if self.eat_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_ident()?;
+            return Ok(Statement::DropTable { name, if_exists });
+        }
         Err(Error::Unsupported {
             message: format!("DROP {:?} is not supported yet", self.peek()),
         })
+    }
+
+    fn parse_alter(&mut self) -> Result<Statement> {
+        self.expect_kw("TABLE")?;
+        let table = self.parse_ident()?;
+        if self.eat_kw("ADD") {
+            let _ = self.eat_kw("COLUMN");
+            let name = self.parse_ident()?;
+            let data_type = self.parse_data_type()?;
+            let mut nullable = true;
+            let mut default = Value::Null;
+            loop {
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                    nullable = false;
+                } else if self.eat_kw("NULL") {
+                    nullable = true;
+                } else if self.eat_kw("DEFAULT") {
+                    default = self.parse_literal()?;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::AlterTable {
+                table,
+                op: AlterTableOp::AddColumn {
+                    column: ColumnDef {
+                        name,
+                        data_type,
+                        nullable,
+                    },
+                    default,
+                },
+            });
+        }
+        if self.eat_kw("DROP") {
+            let _ = self.eat_kw("COLUMN");
+            let name = self.parse_ident()?;
+            return Ok(Statement::AlterTable {
+                table,
+                op: AlterTableOp::DropColumn { name },
+            });
+        }
+        if self.eat_kw("RENAME") {
+            let _ = self.eat_kw("COLUMN");
+            let old_name = self.parse_ident()?;
+            self.expect_kw("TO")?;
+            let new_name = self.parse_ident()?;
+            return Ok(Statement::AlterTable {
+                table,
+                op: AlterTableOp::RenameColumn { old_name, new_name },
+            });
+        }
+        Err(self.err(format!(
+            "expected ADD, DROP, or RENAME after ALTER TABLE {table:?}, found {:?}",
+            self.peek()
+        )))
+    }
+
+    fn parse_truncate(&mut self) -> Result<Statement> {
+        let _ = self.eat_kw("TABLE");
+        let table = self.parse_ident()?;
+        Ok(Statement::Truncate { table })
     }
 
     fn parse_data_type(&mut self) -> Result<DataType> {
@@ -937,6 +1073,19 @@ impl Parser {
         if self.is_literal_start() {
             return Ok(SqlExpr::Literal(self.parse_literal()?));
         }
+        if let Some(Token::Ident(name)) = self.peek()
+            && self.peek_next() == Some(&Token::LParen)
+            && let Some(func) = parse_agg_func_name(name)
+        {
+            self.pos += 2; // consume func name and '('
+            let col = if func == AggFunc::Count && self.consume_if(&Token::Star) {
+                None
+            } else {
+                Some(self.parse_col_ref()?)
+            };
+            self.expect(&Token::RParen)?;
+            return Ok(SqlExpr::Agg { func, col });
+        }
         Ok(SqlExpr::Column(self.parse_col_ref()?))
     }
 
@@ -1022,11 +1171,27 @@ impl Parser {
     }
 }
 
+fn parse_agg_func_name(name: &str) -> Option<AggFunc> {
+    if name.eq_ignore_ascii_case("COUNT") {
+        Some(AggFunc::Count)
+    } else if name.eq_ignore_ascii_case("SUM") {
+        Some(AggFunc::Sum)
+    } else if name.eq_ignore_ascii_case("AVG") {
+        Some(AggFunc::Avg)
+    } else if name.eq_ignore_ascii_case("MIN") {
+        Some(AggFunc::Min)
+    } else if name.eq_ignore_ascii_case("MAX") {
+        Some(AggFunc::Max)
+    } else {
+        None
+    }
+}
+
 fn is_clause_keyword(s: &str) -> bool {
     [
-        "FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "DISTINCT", "JOIN", "INNER", "LEFT",
-        "RIGHT", "FULL", "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND", "OR", "ASC", "DESC", "AS",
-        "SET", "VALUES", "IN", "LIKE",
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "DISTINCT", "JOIN",
+        "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND", "OR",
+        "ASC", "DESC", "AS", "SET", "VALUES", "IN", "LIKE",
     ]
     .iter()
     .any(|kw| s.eq_ignore_ascii_case(kw))

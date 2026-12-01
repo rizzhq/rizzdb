@@ -115,7 +115,9 @@ impl CatalogView for DurableState {
         self.tables.get(&id).map(|t| (&t.def, t.created_at))
     }
     fn has_table_named(&self, name: &str) -> bool {
-        self.tables.values().any(|t| t.def.name == name)
+        self.tables
+            .iter()
+            .any(|(id, t)| t.def.name == name && !self.lifecycle.table_dropped.contains_key(id))
     }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.indexes

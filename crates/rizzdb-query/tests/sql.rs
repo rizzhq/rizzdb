@@ -604,3 +604,224 @@ fn phase44_in_like_distinct_and_offset() {
         other => panic!("expected Query, got {other:?}"),
     }
 }
+
+#[test]
+fn phase45_ddl_drop_alter_truncate() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(4501));
+    let engine = Engine::create(Arc::clone(&vfs), EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_items_name ON items USING BITMAP (name)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO items VALUES (1, 'a', 10), (2, 'b', 20)",
+    )
+    .unwrap();
+
+    // ALTER TABLE ADD / RENAME / DROP COLUMN.
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "ALTER TABLE items ADD COLUMN price INT NOT NULL DEFAULT 5"
+        )
+        .unwrap(),
+        SqlResult::Ddl
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, name, qty, price FROM items ORDER BY id ASC"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::text("a"),
+                Value::Int64(10),
+                Value::Int64(5)
+            ],
+            vec![
+                Value::Int64(2),
+                Value::text("b"),
+                Value::Int64(20),
+                Value::Int64(5)
+            ],
+        ]
+    );
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "ALTER TABLE items RENAME COLUMN price TO unit_price"
+        )
+        .unwrap(),
+        SqlResult::Ddl
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id, unit_price FROM items ORDER BY id ASC"),
+        vec![
+            vec![Value::Int64(1), Value::Int64(5)],
+            vec![Value::Int64(2), Value::Int64(5)],
+        ]
+    );
+    assert_eq!(
+        execute_sql(&engine, "ALTER TABLE items DROP COLUMN qty").unwrap(),
+        SqlResult::Ddl
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT * FROM items ORDER BY id ASC"),
+        vec![
+            vec![Value::Int64(1), Value::text("a"), Value::Int64(5)],
+            vec![Value::Int64(2), Value::text("b"), Value::Int64(5)],
+        ]
+    );
+
+    // TRUNCATE inside an aborted transaction rolls back; standalone TRUNCATE empties table.
+    {
+        let mut tx = engine.begin();
+        assert_eq!(
+            execute_sql_in_txn(&mut tx, "TRUNCATE TABLE items").unwrap(),
+            SqlResult::Affected(2)
+        );
+    }
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM items"),
+        vec![vec![Value::Int64(2)]]
+    );
+    assert_eq!(
+        execute_sql(&engine, "TRUNCATE items").unwrap(),
+        SqlResult::Affected(2)
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM items"),
+        vec![vec![Value::Int64(0)]]
+    );
+
+    // Re-insert a row, take an MVCC snapshot, then DROP TABLE (auto-drops idx_items_name).
+    execute_sql(&engine, "INSERT INTO items VALUES (10, 'old', 99)").unwrap();
+    let old_snap = engine.begin_read_only();
+
+    assert_eq!(
+        execute_sql(&engine, "DROP TABLE items").unwrap(),
+        SqlResult::Ddl
+    );
+    // Older snapshot still sees the dropped table.
+    assert_eq!(
+        execute_sql_query(&old_snap, "SELECT id, name FROM items")
+            .unwrap()
+            .to_rows(),
+        vec![vec![Value::Int64(10), Value::text("old")]]
+    );
+    drop(old_snap);
+
+    // New queries see UnknownTableName; DROP TABLE IF EXISTS succeeds.
+    assert!(matches!(
+        execute_sql(&engine, "SELECT * FROM items"),
+        Err(Error::UnknownTableName { .. })
+    ));
+    assert!(matches!(
+        execute_sql(&engine, "DROP TABLE items"),
+        Err(Error::UnknownTableName { .. })
+    ));
+    assert_eq!(
+        execute_sql(&engine, "DROP TABLE IF EXISTS items").unwrap(),
+        SqlResult::Ddl
+    );
+
+    // Table name can be reused with a fresh schema and survives engine reopen.
+    execute_sql(&engine, "CREATE TABLE items (k INT PRIMARY KEY, v TEXT)").unwrap();
+    execute_sql(&engine, "INSERT INTO items VALUES (42, 'reborn')").unwrap();
+    engine.close().unwrap();
+
+    let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+    assert_eq!(
+        query_rows(&reopened, "SELECT k, v FROM items"),
+        vec![vec![Value::Int64(42), Value::text("reborn")]]
+    );
+}
+
+#[test]
+fn phase45_having_clause() {
+    let vfs = Arc::new(SimVfs::new(4502));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE sales (id INT PRIMARY KEY, region TEXT, amount INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO sales VALUES
+            (1, 'eu', 10),
+            (2, 'eu', 25),
+            (3, 'us', 5),
+            (4, 'us', 10),
+            (5, 'us', 15),
+            (6, 'apac', 100)",
+    )
+    .unwrap();
+
+    // HAVING with aggregate in SELECT and another aggregate only in HAVING.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT region, SUM(amount) AS total
+             FROM sales
+             GROUP BY region
+             HAVING COUNT(*) >= 2 AND SUM(amount) >= 30
+             ORDER BY region ASC"
+        ),
+        vec![
+            vec![Value::text("eu"), Value::Int64(35)],
+            vec![Value::text("us"), Value::Int64(30)],
+        ]
+    );
+
+    // HAVING referencing a SELECT alias and parameterized $1 via PreparedSql.
+    let q = rizzdb_query::prepare_sql(
+        "SELECT region, COUNT(*) AS cnt
+         FROM sales
+         GROUP BY region
+         HAVING cnt >= $1
+         ORDER BY cnt DESC, region ASC",
+    )
+    .unwrap();
+    match q.execute(&engine, &[Value::Int64(2)]).unwrap() {
+        SqlResult::Query(rs) => assert_eq!(
+            rs.to_rows(),
+            vec![
+                vec![Value::text("us"), Value::Int64(3)],
+                vec![Value::text("eu"), Value::Int64(2)],
+            ]
+        ),
+        other => panic!("expected Query, got {other:?}"),
+    }
+
+    // HAVING on an aggregate-only query without SELECTing the aggregate.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT region FROM sales GROUP BY region HAVING MAX(amount) >= 25 ORDER BY region ASC"
+        ),
+        vec![vec![Value::text("apac")], vec![Value::text("eu")]]
+    );
+
+    // Ungrouped aggregate filtered out by HAVING -> 0 rows.
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(*) FROM sales HAVING COUNT(*) > 100"),
+        Vec::<Vec<Value>>::new()
+    );
+
+    // Aggregate function inside WHERE is cleanly refused.
+    assert!(matches!(
+        execute_sql(&engine, "SELECT region FROM sales WHERE COUNT(*) > 1"),
+        Err(Error::InvalidQuery { .. })
+    ));
+}

@@ -54,6 +54,8 @@ pub(crate) enum Lifecycle {
     IndexReady(IndexId),
     /// An index (either kind) was dropped.
     DropIndex(IndexId),
+    /// Phase 45: a table was dropped.
+    DropTable(TableId),
 }
 
 /// One `IndexReady` or `DropIndex` step.
@@ -222,9 +224,28 @@ impl Catalog {
         self.indexes.push(entry);
     }
 
+    /// Phase 45: whether table `table` is dropped at or below `version`.
+    pub fn table_dropped(&self, version: CatalogVersion, table: TableId) -> bool {
+        self.happened(version, Lifecycle::DropTable(table))
+            .is_some()
+    }
+
+    /// Phase 45: all live (not dropped) indexes belonging to `table` at `version`.
+    pub fn live_indexes_of(&self, version: CatalogVersion, table: TableId) -> Vec<IndexId> {
+        self.indexes
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| e.def.table == table && !self.index_dropped(version, e.def.id))
+            .map(|e| e.def.id)
+            .collect()
+    }
+
     /// Table `table`'s newest definition at or below `version` (Phase 16: a table has one
-    /// entry per definition).
+    /// entry per definition). Returns `UnknownTable` if the table is dropped at `version`.
     pub fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
+        if self.table_dropped(version, table) {
+            return Err(Error::UnknownTable { table });
+        }
         let n = self.tables.partition_point(|e| e.version <= version);
         self.tables[..n]
             .iter()
@@ -234,12 +255,13 @@ impl Catalog {
             .ok_or(Error::UnknownTable { table })
     }
 
-    /// The table named `name` at `version` (table names never change).
+    /// The live table named `name` at `version` (ignores tables dropped at or below `version`).
     pub fn table_by_name(&self, version: CatalogVersion, name: &str) -> Result<TableId> {
-        self.tables
+        let n = self.tables.partition_point(|e| e.version <= version);
+        self.tables[..n]
             .iter()
-            .take_while(|e| e.version <= version)
-            .find(|e| e.def.name == name)
+            .rev()
+            .find(|e| e.def.name == name && !self.table_dropped(version, e.def.id))
             .map(|e| e.def.id)
             .ok_or_else(|| Error::UnknownTableName {
                 name: name.to_owned(),
