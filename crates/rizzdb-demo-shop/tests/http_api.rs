@@ -1,4 +1,5 @@
-//! End-to-end HTTP integration tests for the Demo E-shop.
+//! End-to-end HTTP integration tests for the Demo E-shop (disjunctive faceting, typeahead,
+//! checkout, analytics, and SQL playground).
 #![allow(clippy::unwrap_used)]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -65,7 +66,7 @@ fn http_json(
 }
 
 #[test]
-fn demo_shop_end_to_end_storefront_checkout_analytics_and_sql() {
+fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     let dir = tempfile::tempdir().unwrap();
     let (db, events) = open_or_create(dir.path()).unwrap();
     seed_database(&db, &events, Scale::Small).unwrap();
@@ -77,10 +78,16 @@ fn demo_shop_end_to_end_storefront_checkout_analytics_and_sql() {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
 
-    // 1. UI HTML loads cleanly.
+    // 1. Static storefront assets load cleanly.
     let (st, html) = http_raw(&mut reader, &mut writer, "GET", "/", None);
     assert_eq!(st, 200);
-    assert!(html.contains("RizzDB Demo Shop"));
+    assert!(html.contains("RizzDB Store"));
+    let (st, css) = http_raw(&mut reader, &mut writer, "GET", "/styles.css", None);
+    assert_eq!(st, 200);
+    assert!(css.contains(".inspector"));
+    let (st, js) = http_raw(&mut reader, &mut writer, "GET", "/app.js", None);
+    assert_eq!(st, 200);
+    assert!(js.contains("/api/suggest"));
 
     // 2. Health endpoint.
     let (st, v) = http_json(&mut reader, &mut writer, "GET", "/api/health", None);
@@ -88,24 +95,129 @@ fn demo_shop_end_to_end_storefront_checkout_analytics_and_sql() {
     assert_eq!(v["stats"]["products"], 1000);
     assert_eq!(v["stats"]["orders"], 3000);
 
-    // 3. Faceted product catalog search + sort + pagination.
-    let (st, v) = http_json(
+    // 3. Categories endpoint: all 8 categories have 17 facets (>= 10) across mixed widget types.
+    let (st, cats) = http_json(&mut reader, &mut writer, "GET", "/api/categories", None);
+    assert_eq!(st, 200);
+    let cat_arr = cats["categories"].as_array().unwrap();
+    assert_eq!(cat_arr.len(), 8);
+    for c in cat_arr {
+        assert_eq!(c["facet_count"].as_u64().unwrap(), 17);
+        assert_eq!(c["text_facets"].as_array().unwrap().len(), 6);
+        assert_eq!(c["num_facets"].as_array().unwrap().len(), 2);
+        assert_eq!(c["bool_facets"].as_array().unwrap().len(), 3);
+        assert!(c["product_count"].as_u64().unwrap() > 0);
+    }
+
+    // 4. Native roaring-bitmap disjunctive faceting invariants:
+    //    (a) Selecting brand=NordTech in Laptops keeps Aether's count intact (disjunctive!)
+    //        and executes on RizzDB's native Bitmap path.
+    let (st, v1) = http_json(
         &mut reader,
         &mut writer,
         "GET",
-        "/api/products?category=1&in_stock=true&sort=price_asc&limit=5",
+        "/api/products?category=1&brand=NordTech&limit=24",
         None,
     );
     assert_eq!(st, 200);
-    let items = v["items"].as_array().unwrap();
-    assert_eq!(items.len(), 5);
-    assert!(items[0]["price_cents"].as_i64().unwrap() <= items[1]["price_cents"].as_i64().unwrap());
-    assert!(!v["facets"]["brands"].as_array().unwrap().is_empty());
-    assert!(!v["queries"].as_array().unwrap().is_empty());
+    assert_eq!(v1["facet_path"], "Bitmap");
+    let items1 = v1["items"].as_array().unwrap();
+    assert!(!items1.is_empty());
+    for it in items1 {
+        assert_eq!(it["category_id"], 1);
+        assert_eq!(it["brand"], "NordTech");
+        assert_eq!(it["specs"].as_array().unwrap().len(), 11);
+    }
+    let brands1 = v1["facets"]["brands"].as_array().unwrap();
+    let cnt_nord = brands1.iter().find(|b| b["value"] == "NordTech").unwrap()["count"]
+        .as_u64()
+        .unwrap();
+    let cnt_aether = brands1.iter().find(|b| b["value"] == "Aether").unwrap()["count"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(cnt_nord, v1["total"].as_u64().unwrap());
+    assert!(
+        cnt_aether > 0,
+        "disjunctive brand facet must retain non-zero sibling counts"
+    );
 
-    // 4. Product detail (records view event) + transactional checkout decrements stock.
-    let pid = items[0]["id"].as_i64().unwrap();
-    let stock_before = items[0]["stock"].as_i64().unwrap();
+    //    (b) Selecting brand=NordTech,Aether unions them (OR within facet) so total == cnt_nord + cnt_aether!
+    let (st, v2) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?category=1&brand=NordTech,Aether&limit=50",
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(v2["facet_path"], "Bitmap");
+    assert_eq!(v2["total"].as_u64().unwrap(), cnt_nord + cnt_aether);
+
+    //    (c) Cross-facet AND + multi-select chips (s2) + numeric range (min_n1/max_n1) + bool (b1).
+    let (st, v3) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?category=1&s2=32+GB,64+GB&min_n1=14&max_n1=16&b1=true&sort=price_asc&limit=5",
+        None,
+    );
+    assert_eq!(st, 200);
+    let items3 = v3["items"].as_array().unwrap();
+    assert!(!items3.is_empty());
+    if items3.len() >= 2 {
+        assert!(
+            items3[0]["price_cents"].as_i64().unwrap()
+                <= items3[1]["price_cents"].as_i64().unwrap()
+        );
+    }
+    // Disjunctive check on s2: "16 GB" must still have a non-zero count even though 32 GB & 64 GB are selected!
+    let s2_counts = v3["facets"]["text"]["s2"].as_array().unwrap();
+    let cnt_16gb = s2_counts.iter().find(|x| x["value"] == "16 GB").unwrap()["count"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        cnt_16gb > 0,
+        "disjunctive s2 facet must still count sibling RAM values"
+    );
+
+    // 5. Grouped typeahead / autocomplete (/api/suggest).
+    let (st, sug) = http_json(&mut reader, &mut writer, "GET", "/api/suggest?q=oled", None);
+    assert_eq!(st, 200);
+    assert!(!sug["specs"].as_array().unwrap().is_empty());
+    assert!(!sug["products"].as_array().unwrap().is_empty());
+
+    let (st, sug2) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/suggest?q=nordtech",
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(sug2["brands"][0]["brand"], "NordTech");
+
+    // 6. Free-text multi-token search with disjunctive facets.
+    let (st, vs) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?q=nordtech+oled&limit=10",
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(vs["facet_path"], "SearchScan");
+    assert!(vs["total"].as_u64().unwrap() > 0);
+
+    // 7. Product detail (records view event) + transactional checkout decrements stock.
+    let (st, stock_page) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?in_stock=true&limit=1",
+        None,
+    );
+    assert_eq!(st, 200);
+    let pid = stock_page["items"][0]["id"].as_i64().unwrap();
+    let stock_before = stock_page["items"][0]["stock"].as_i64().unwrap();
     assert!(stock_before >= 1);
 
     let (st, v) = http_json(
@@ -117,6 +229,7 @@ fn demo_shop_end_to_end_storefront_checkout_analytics_and_sql() {
     );
     assert_eq!(st, 200);
     assert_eq!(v["product"]["id"], pid);
+    assert_eq!(v["product"]["specs"].as_array().unwrap().len(), 11);
 
     let (st, v) = http_json(
         &mut reader,
@@ -129,7 +242,6 @@ fn demo_shop_end_to_end_storefront_checkout_analytics_and_sql() {
     let new_order_id = v["order_id"].as_i64().unwrap();
     assert!(new_order_id > 3000);
 
-    // Verify stock decremented by 1.
     let (st, v) = http_json(
         &mut reader,
         &mut writer,
@@ -140,7 +252,7 @@ fn demo_shop_end_to_end_storefront_checkout_analytics_and_sql() {
     assert_eq!(st, 200);
     assert_eq!(v["product"]["stock"].as_i64().unwrap(), stock_before - 1);
 
-    // 5. Insufficient stock rolls back cleanly with HTTP 409.
+    // 8. Insufficient stock rolls back cleanly with HTTP 409.
     let (st, _) = http_json(
         &mut reader,
         &mut writer,
@@ -150,7 +262,7 @@ fn demo_shop_end_to_end_storefront_checkout_analytics_and_sql() {
     );
     assert_eq!(st, 409);
 
-    // 6. User orders show the newly placed order.
+    // 9. User orders show the newly placed order.
     let (st, v) = http_json(
         &mut reader,
         &mut writer,
@@ -161,7 +273,7 @@ fn demo_shop_end_to_end_storefront_checkout_analytics_and_sql() {
     assert_eq!(st, 200);
     assert_eq!(v["orders"][0]["id"], new_order_id);
 
-    // 7. Analytics & 12x8 cohorts.
+    // 10. Analytics & 12x8 cohorts.
     let (st, v) = http_json(&mut reader, &mut writer, "GET", "/api/analytics", None);
     assert_eq!(st, 200, "analytics error: {v}");
     assert_eq!(v["by_category"].as_array().unwrap().len(), 8);
@@ -169,7 +281,7 @@ fn demo_shop_end_to_end_storefront_checkout_analytics_and_sql() {
     assert_eq!(v["funnel"].as_array().unwrap().len(), 4);
     assert_eq!(v["cohort"]["rows"].as_array().unwrap().len(), 12);
 
-    // 8. Read-only SQL playground allows SELECT/EXPLAIN and rejects writes.
+    // 11. Read-only SQL playground allows SELECT/EXPLAIN and rejects writes.
     let (st, v) = http_json(
         &mut reader,
         &mut writer,

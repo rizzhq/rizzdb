@@ -5,6 +5,8 @@ use std::sync::Arc;
 use rizzdb::events::EventStore;
 use rizzdb::{Database, Durability, Result, Value};
 
+use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES};
+
 /// Preset dataset scale for the demo e-shop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scale {
@@ -66,7 +68,8 @@ pub const CATEGORIES: &[(i64, &str, &str)] = &[
     (8, "smart-home", "Smart Home & IoT"),
 ];
 
-const BRANDS: &[&str] = &[
+/// Brands available across the catalog.
+pub const BRANDS: &[&str] = &[
     "NordTech", "Aether", "Kinetix", "Solis", "Vektor", "PrismLab", "Monolith", "Stratos",
     "Valkyrie", "Halcyon",
 ];
@@ -74,53 +77,6 @@ const BRANDS: &[&str] = &[
 const ADJECTIVES: &[&str] = &[
     "Pro", "Air", "Ultra", "Studio", "Core", "Apex", "Nano", "Prime", "Stealth", "Pulse", "Max",
     "Lite",
-];
-
-const NOUNS_BY_CAT: &[&[&str]] = &[
-    &["Book 14", "Book 16", "Workstation", "Blade", "Zenbook"],
-    &["Headset", "Earbuds", "DAC Amp", "Studio Cans", "Speaker"],
-    &[
-        "4K IPS 27\"",
-        "OLED 32\"",
-        "Ultrawide 34\"",
-        "5K Studio",
-        "144Hz Gaming",
-    ],
-    &[
-        "65% Board",
-        "75% Aluminum",
-        "TKL Wireless",
-        "Split Ergo",
-        "Numpad",
-    ],
-    &[
-        "NVMe 1TB",
-        "NVMe 2TB",
-        "NVMe 4TB",
-        "Portable SSD",
-        "NAS Enclosure",
-    ],
-    &[
-        "WiFi 7 Router",
-        "10G Switch",
-        "Mesh Node",
-        "PoE Gateway",
-        "Fiber NIC",
-    ],
-    &[
-        "Mirrorless Body",
-        "35mm f/1.4",
-        "50mm Prime",
-        "Action Cam",
-        "Gimbal",
-    ],
-    &[
-        "Thermostat",
-        "Matter Hub",
-        "Smart Lock",
-        "Air Sensor",
-        "LED Strip",
-    ],
 ];
 
 const CITIES: &[&str] = &[
@@ -172,12 +128,26 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
             id INT PRIMARY KEY,
             sku TEXT NOT NULL,
             name TEXT NOT NULL,
+            search_text TEXT NOT NULL,
             category_id INT NOT NULL,
             brand TEXT NOT NULL,
+            color TEXT NOT NULL,
+            warranty_months INT NOT NULL,
             price_cents INT NOT NULL,
             stock INT NOT NULL,
             in_stock BOOL NOT NULL,
-            rating_tenths INT NOT NULL
+            rating_tenths INT NOT NULL,
+            attr_s1 TEXT NOT NULL,
+            attr_s2 TEXT NOT NULL,
+            attr_s3 TEXT NOT NULL,
+            attr_s4 TEXT NOT NULL,
+            attr_s5 TEXT NOT NULL,
+            attr_s6 TEXT NOT NULL,
+            attr_n1 INT NOT NULL,
+            attr_n2 INT NOT NULL,
+            attr_b1 BOOL NOT NULL,
+            attr_b2 BOOL NOT NULL,
+            attr_b3 BOOL NOT NULL
         )",
         "CREATE TABLE users (
             id INT PRIMARY KEY,
@@ -214,8 +184,22 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
     let indexes = [
         "CREATE INDEX idx_products_cat ON products USING BITMAP (category_id)",
         "CREATE INDEX idx_products_brand ON products USING BITMAP (brand)",
+        "CREATE INDEX idx_products_color ON products USING BITMAP (color)",
+        "CREATE INDEX idx_products_warranty ON products USING BITMAP (warranty_months)",
         "CREATE INDEX idx_products_in_stock ON products USING BITMAP (in_stock)",
+        "CREATE INDEX idx_products_rating ON products USING BITMAP (rating_tenths)",
         "CREATE INDEX idx_products_price ON products USING ORDERED (price_cents)",
+        "CREATE INDEX idx_products_s1 ON products USING BITMAP (attr_s1)",
+        "CREATE INDEX idx_products_s2 ON products USING BITMAP (attr_s2)",
+        "CREATE INDEX idx_products_s3 ON products USING BITMAP (attr_s3)",
+        "CREATE INDEX idx_products_s4 ON products USING BITMAP (attr_s4)",
+        "CREATE INDEX idx_products_s5 ON products USING BITMAP (attr_s5)",
+        "CREATE INDEX idx_products_s6 ON products USING BITMAP (attr_s6)",
+        "CREATE INDEX idx_products_n1 ON products USING ORDERED (attr_n1)",
+        "CREATE INDEX idx_products_n2 ON products USING ORDERED (attr_n2)",
+        "CREATE INDEX idx_products_b1 ON products USING BITMAP (attr_b1)",
+        "CREATE INDEX idx_products_b2 ON products USING BITMAP (attr_b2)",
+        "CREATE INDEX idx_products_b3 ON products USING BITMAP (attr_b3)",
         "CREATE INDEX idx_orders_user ON orders USING ORDERED (user_id)",
         "CREATE INDEX idx_orders_status ON orders USING BITMAP (status)",
         "CREATE INDEX idx_items_order ON order_items USING ORDERED (order_id)",
@@ -267,23 +251,31 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
     }
 
     let (num_products, num_users, num_orders) = scale.counts();
-    let mut rng = Rng::new(0x5249_5A5A_4442_0052);
+    let mut rng = Rng::new(0x5249_5A5A_4442_0053);
     let mut conn = db.connect();
 
     // 1. Categories
     let ins_cat = db.prepare("INSERT INTO categories VALUES ($1, $2, $3)")?;
     conn.begin()?;
-    for &(id, slug, name) in CATEGORIES {
+    for schema in CATEGORY_SCHEMAS {
         conn.execute_prepared(
             &ins_cat,
-            &[Value::Int64(id), Value::text(slug), Value::text(name)],
+            &[
+                Value::Int64(schema.id),
+                Value::text(schema.slug),
+                Value::text(schema.name),
+            ],
         )?;
     }
     conn.commit()?;
 
-    // 2. Products (keep price + category in memory for order generation)
-    let ins_prod =
-        db.prepare("INSERT INTO products VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
+    // 2. Products with 17 realistic category-specific attributes each
+    let ins_prod = db.prepare(
+        "INSERT INTO products VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
+        )",
+    )?;
     let mut prod_meta: Vec<(i64, i64)> = Vec::with_capacity(num_products);
     const BATCH: usize = 500;
     for chunk_start in (0..num_products).step_by(BATCH) {
@@ -291,28 +283,46 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
         conn.begin()?;
         for i in chunk_start..chunk_end {
             let id = (i + 1) as i64;
-            let cat_idx = rng.range(CATEGORIES.len());
-            let cat_id = CATEGORIES[cat_idx].0;
+            let cat_idx = i % CATEGORY_SCHEMAS.len();
+            let schema = &CATEGORY_SCHEMAS[cat_idx];
+            let cat_id = schema.id;
             let brand = BRANDS[rng.range(BRANDS.len())];
             let adj = ADJECTIVES[rng.range(ADJECTIVES.len())];
-            let nouns = NOUNS_BY_CAT[cat_idx];
-            let noun = nouns[rng.range(nouns.len())];
-            let rev = (i % 9) + 1;
-            let name = format!("{brand} {adj} {noun} Gen{rev}");
+            let noun = schema.nouns[rng.range(schema.nouns.len())];
+            let color = COLORS[rng.range(COLORS.len())].name;
+            let warranty = WARRANTIES[rng.range(WARRANTIES.len())];
+
+            let s1 = schema.text_facets[0].values[rng.range(schema.text_facets[0].values.len())];
+            let s2 = schema.text_facets[1].values[rng.range(schema.text_facets[1].values.len())];
+            let s3 = schema.text_facets[2].values[rng.range(schema.text_facets[2].values.len())];
+            let s4 = schema.text_facets[3].values[rng.range(schema.text_facets[3].values.len())];
+            let s5 = schema.text_facets[4].values[rng.range(schema.text_facets[4].values.len())];
+            let s6 = schema.text_facets[5].values[rng.range(schema.text_facets[5].values.len())];
+
+            let n1 = schema.num_facets[0].values[rng.range(schema.num_facets[0].values.len())];
+            let n2 = schema.num_facets[1].values[rng.range(schema.num_facets[1].values.len())];
+
+            let b1 = (rng.range(100) as u8) < schema.bool_facets[0].true_prob_pct;
+            let b2 = (rng.range(100) as u8) < schema.bool_facets[1].true_prob_pct;
+            let b3 = (rng.range(100) as u8) < schema.bool_facets[2].true_prob_pct;
+
+            let rev = (i / CATEGORY_SCHEMAS.len()) % 9 + 1;
+            let name = format!("{brand} {adj} {noun} ({s1}, {s2}) G{rev}");
             let sku = format!("RZ-{cat_id:02}-{id:06}");
-            let base_price = match cat_id {
-                1 => 79_900,
-                3 | 7 => 34_900,
-                _ => 4_900,
-            };
-            let price_cents = base_price + ((rng.next_u64() % 180) as i64) * 1_000 + 90;
+            let search_text = format!("{name} {sku} {} {color} {s3} {s4} {s5} {s6}", schema.name)
+                .to_ascii_lowercase();
+
+            let (p_min, p_max) = schema.price_range_cents;
+            let span = ((p_max - p_min) / 1_000).max(1) as usize;
+            let price_cents = p_min + (rng.range(span) as i64) * 1_000;
             let stock = if rng.range(10) == 0 {
                 0
             } else {
                 (rng.range(120) + 1) as i64
             };
             let in_stock = stock > 0;
-            let rating_tenths = (32 + rng.range(19)) as i64; // 3.2 .. 5.0
+            let rating_tenths = (30 + rng.range(21)) as i64; // 3.0 .. 5.0
+
             prod_meta.push((cat_id, price_cents));
             conn.execute_prepared(
                 &ins_prod,
@@ -320,12 +330,26 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
                     Value::Int64(id),
                     Value::text(&sku),
                     Value::text(&name),
+                    Value::text(&search_text),
                     Value::Int64(cat_id),
                     Value::text(brand),
+                    Value::text(color),
+                    Value::Int64(warranty),
                     Value::Int64(price_cents),
                     Value::Int64(stock),
                     Value::Bool(in_stock),
                     Value::Int64(rating_tenths),
+                    Value::text(s1),
+                    Value::text(s2),
+                    Value::text(s3),
+                    Value::text(s4),
+                    Value::text(s5),
+                    Value::text(s6),
+                    Value::Int64(n1),
+                    Value::Int64(n2),
+                    Value::Bool(b1),
+                    Value::Bool(b2),
+                    Value::Bool(b3),
                 ],
             )?;
         }
@@ -447,7 +471,7 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
     events.flush()?;
 
     Ok(SeedSummary {
-        categories: CATEGORIES.len(),
+        categories: CATEGORY_SCHEMAS.len(),
         products: num_products,
         users: num_users,
         orders: num_orders,

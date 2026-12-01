@@ -14,7 +14,10 @@ use crate::shop::{ProductFilter, ShopApp};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 64;
-const UI_HTML: &str = include_str!("ui.html");
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const STYLES_CSS: &str = include_str!("../assets/styles.css");
+const APP_JS: &str = include_str!("../assets/app.js");
 
 /// Embedded HTTP/1.1 keep-alive server serving the Demo E-shop UI and `/api/*` endpoints.
 pub struct DemoHttpServer {
@@ -94,7 +97,7 @@ impl Drop for DemoHttpServer {
 }
 
 enum ResponseBody {
-    Html(&'static str),
+    Static(&'static str, &'static str),
     Json(serde_json::Value),
 }
 
@@ -207,12 +210,12 @@ fn write_resp(
     close: bool,
 ) -> io::Result<()> {
     let (ctype, bytes): (&str, Vec<u8>) = match body {
-        ResponseBody::Html(s) => ("text/html; charset=utf-8", s.as_bytes().to_vec()),
+        ResponseBody::Static(ct, s) => (ct, s.as_bytes().to_vec()),
         ResponseBody::Json(v) => ("application/json", v.to_string().into_bytes()),
     };
     let conn = if close { "close" } else { "keep-alive" };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: {conn}\r\n\r\n",
         bytes.len()
     );
     let mut frame = Vec::with_capacity(header.len() + bytes.len());
@@ -220,6 +223,32 @@ fn write_resp(
     frame.extend_from_slice(&bytes);
     w.write_all(&frame)?;
     w.flush()
+}
+
+fn parse_bool(s: Option<&String>) -> Option<bool> {
+    match s.map(String::as_str) {
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_csv_strings(s: Option<&String>) -> Vec<String> {
+    let Some(raw) = s else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn parse_csv_i64(s: Option<&String>) -> Vec<i64> {
+    parse_csv_strings(s)
+        .into_iter()
+        .filter_map(|v| v.parse::<i64>().ok())
+        .collect()
 }
 
 fn dispatch(
@@ -230,24 +259,64 @@ fn dispatch(
     body: &[u8],
 ) -> (u16, &'static str, ResponseBody) {
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => (200, "OK", ResponseBody::Html(UI_HTML)),
+        ("GET", "/") | ("GET", "/index.html") => (
+            200,
+            "OK",
+            ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
+        ),
+        ("GET", "/styles.css") => (
+            200,
+            "OK",
+            ResponseBody::Static("text/css; charset=utf-8", STYLES_CSS),
+        ),
+        ("GET", "/app.js") => (
+            200,
+            "OK",
+            ResponseBody::Static("application/javascript; charset=utf-8", APP_JS),
+        ),
         ("GET", "/api/health") => json_result(app.health()),
+        ("GET", "/api/categories") => json_result(app.categories()),
+        ("GET", "/api/suggest") => {
+            let q = query.get("q").map_or("", String::as_str);
+            let cat = query.get("category").and_then(|s| s.parse().ok());
+            json_result(app.suggest(q, cat))
+        }
         ("GET", "/api/products") => {
             let filter = ProductFilter {
                 category_id: query.get("category").and_then(|s| s.parse().ok()),
-                brand: query.get("brand").cloned(),
-                in_stock: query.get("in_stock").and_then(|s| match s.as_str() {
-                    "true" | "1" => Some(true),
-                    "false" | "0" => Some(false),
-                    _ => None,
-                }),
+                brands: parse_csv_strings(query.get("brand")),
+                colors: parse_csv_strings(query.get("color")),
+                warranties: parse_csv_i64(query.get("warranty")),
+                in_stock: parse_bool(query.get("in_stock")),
+                min_rating_tenths: query.get("min_rating").and_then(|s| s.parse().ok()),
                 min_price_cents: query.get("min_price").and_then(|s| s.parse().ok()),
                 max_price_cents: query.get("max_price").and_then(|s| s.parse().ok()),
+                attr_s: [
+                    parse_csv_strings(query.get("s1")),
+                    parse_csv_strings(query.get("s2")),
+                    parse_csv_strings(query.get("s3")),
+                    parse_csv_strings(query.get("s4")),
+                    parse_csv_strings(query.get("s5")),
+                    parse_csv_strings(query.get("s6")),
+                ],
+                attr_n_min: [
+                    query.get("min_n1").and_then(|s| s.parse().ok()),
+                    query.get("min_n2").and_then(|s| s.parse().ok()),
+                ],
+                attr_n_max: [
+                    query.get("max_n1").and_then(|s| s.parse().ok()),
+                    query.get("max_n2").and_then(|s| s.parse().ok()),
+                ],
+                attr_b: [
+                    parse_bool(query.get("b1")),
+                    parse_bool(query.get("b2")),
+                    parse_bool(query.get("b3")),
+                ],
                 q: query.get("q").cloned(),
                 sort: query
                     .get("sort")
                     .cloned()
-                    .unwrap_or_else(|| "id_asc".to_owned()),
+                    .unwrap_or_else(|| "featured".to_owned()),
                 page: query.get("page").and_then(|s| s.parse().ok()).unwrap_or(1),
                 limit: query
                     .get("limit")
@@ -375,7 +444,16 @@ fn parse_query(qs: &str) -> HashMap<String, String> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.insert(pct_decode(k), pct_decode(v));
+        let key = pct_decode(k);
+        let val = pct_decode(v);
+        out.entry(key)
+            .and_modify(|existing: &mut String| {
+                if !existing.is_empty() && !val.is_empty() {
+                    existing.push(',');
+                }
+                existing.push_str(&val);
+            })
+            .or_insert(val);
     }
     out
 }
