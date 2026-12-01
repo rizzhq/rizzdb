@@ -569,10 +569,35 @@ fn main() {
             #[cfg(feature = "verify")]
             crash();
         }
+        Some("oltp-embedded") => {
+            let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
+            let args: Vec<String> = std::env::args().collect();
+            let storage_val = args
+                .iter()
+                .position(|a| a == "--storage")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str);
+            let opts = rizzdb_bench::oltp_embedded::OltpEmbeddedOpts {
+                rows: usize::try_from(arg("--rows", 100_000)).expect("rows"),
+                reads: usize::try_from(arg("--reads", 100_000)).expect("reads"),
+                scans: usize::try_from(arg("--scans", 10_000)).expect("scans"),
+                sync_ops: usize::try_from(arg("--sync-ops", 3_000)).expect("sync-ops"),
+                async_ops: usize::try_from(arg("--async-ops", 30_000)).expect("async-ops"),
+                storage: rizzdb_bench::parse_storage(storage_val, rizzdb_txn::RowStorage::Lsm),
+                seed,
+            };
+            let report =
+                rizzdb_bench::oltp_embedded::run_oltp_embedded(std::path::Path::new(&dir), &opts);
+            if flag("--json") {
+                println!("{}", report.render_json());
+            } else {
+                print!("{}", report.render());
+            }
+        }
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: rizzdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--results R] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--no-backups]"
+                "usage: rizzdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install|oltp-embedded [--products P] [--clients C] [--lines N] [--csv F] [--results R] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--reads N] [--scans N] [--sync-ops N] [--async-ops N] [--json] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--no-backups]"
             );
             std::process::exit(2);
         }

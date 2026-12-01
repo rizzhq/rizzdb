@@ -15,6 +15,7 @@ pub mod eshop;
 pub mod experiments;
 pub mod ltm;
 pub mod manifest_install;
+pub mod oltp_embedded;
 pub mod peak;
 pub mod recovery;
 #[cfg(feature = "verify")]
