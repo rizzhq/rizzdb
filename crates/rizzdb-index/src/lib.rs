@@ -24,6 +24,7 @@ pub mod check;
 pub mod codes;
 pub mod facets;
 pub mod file;
+pub mod fts;
 pub mod keep;
 pub mod ordered;
 pub mod pbitmap;

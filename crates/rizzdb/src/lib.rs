@@ -32,7 +32,9 @@ use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, Row
 pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{Expr, FacetBy, FacetPath, FacetQuery, ResultSet, SqlResult, col, lit};
-pub use rizzdb_txn::{BackupReport, Durability, FacetCounts};
+pub use rizzdb_txn::{
+    BackupReport, Durability, FacetCounts, FtsIndex, FtsSearchResult, fts_tokenize,
+};
 
 /// Default physical storage layout for newly created tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -20,7 +20,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#12` | **P1** | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
-| `#27` | **P1** | Query & Index | Full-text search index (tokenization, prefix/typo tolerance, BM25 & facet integration) | `#2`, `#5` | **Planned** | — |
+| `#30` | **P2** | Query & Index | SQL `CREATE FULLTEXT INDEX` DDL & MVCC-persisted FTS segments | `#27` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
 | `#16` | **P2** | Query Engine | Parallel (morsel) execution, packed validity & RLE/DICT filters | `#2` | **Planned** | — |
@@ -46,6 +46,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#26` | — | Demo & Dogfooding | Demo E-shop Super-UX: search/typeahead & disjunctive per-category faceting | `#24` | **Done** | [53](specs/phase-53-demo-eshop-super-ux.md) |
 | `#15` | — | Facade & Server | Per-table storage DDL (`WITH (storage = 'column' \| 'row')`) | `#8` | **Done** | [54](specs/phase-54-per-table-storage-ddl.md) |
 | `#14` | — | Query Engine | Descending `OrderedIndex` `LIMIT` & unfiltered `ORDER BY ... LIMIT` pushdown | `#4` | **Done** | [55](specs/phase-55-descending-ordered-limit.md) |
+| `#27` | — | Query & Index | Native inverted roaring-bitmap Full-Text Search index (`FtsIndex`, BM25, typo & facet integration) | `#2`, `#5` | **Done** | [56](specs/phase-56-full-text-search-index.md) |
 
 ---
 
@@ -71,14 +72,12 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Full GCE standing comparison table ([comparison-table.md](experiments/comparison-table.md))
     driver for PostgreSQL (4-thread OLTP), SQLite (1 M rows) and DuckDB (10 M analytics), and the
     first dated GCE host column.
-- **`#27` — Full-text search index (tokenization, prefix/typo tolerance, BM25 & facet integration)**
-  - Native inverted / trigram secondary index with exact MVCC visibility, text normalization
-    (case, diacritics, punctuation/hyphen folding so `"wifi"` matches `"Wi-Fi 7"`), prefix &
-    typo-tolerant matching, BM25 relevance ranking, and roaring-bitmap intersection with
-    `FacetQuery` (replacing full-table `LIKE` scans in the Demo E-shop).
 
 ### P2 — Next wave
 
+- **`#30` — SQL `CREATE FULLTEXT INDEX` DDL & MVCC-persisted FTS segments** *(split from `#27`)*
+  - Integrate `FtsIndex` into `rizzdb-txn` MVCC lifecycle (WAL + checkpoint persistence + SQL
+    `CREATE FULLTEXT INDEX` / `MATCH(...)` planner integration).
 - **`#29` — PK-clustered range-scan cache & large-memtable point-read bound** *(split from `#14`)*
   - Close the remaining ~54 µs vs. ~18 µs 100-row range-scan gap vs. SQLite (e.g. PK-clustered
     sorted cache); point-read memtable bound on large memtables.

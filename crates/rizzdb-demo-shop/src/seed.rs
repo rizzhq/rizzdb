@@ -128,7 +128,6 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
             id INT PRIMARY KEY,
             sku TEXT NOT NULL,
             name TEXT NOT NULL,
-            search_text TEXT NOT NULL,
             category_id INT NOT NULL,
             brand TEXT NOT NULL,
             color TEXT NOT NULL,
@@ -274,7 +273,7 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
     let ins_prod = db.prepare(
         "INSERT INTO products VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
+            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
         )",
     )?;
     let mut prod_meta: Vec<(i64, i64)> = Vec::with_capacity(num_products);
@@ -343,11 +342,6 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
                 _ => format!("{brand} {adj} {s3} {rev}"),
             };
             let sku = format!("RZ-{cat_id:02}-{id:06}");
-            let search_text = format!(
-                "{name} {sku} {} {color} {s1} {s2} {s3} {s4} {s5} {s6}",
-                schema.name
-            )
-            .to_ascii_lowercase();
 
             let (p_min, p_max) = schema.price_range_cents;
             let span = ((p_max - p_min) / 1_000).max(1) as usize;
@@ -367,7 +361,6 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
                     Value::Int64(id),
                     Value::text(&sku),
                     Value::text(&name),
-                    Value::text(&search_text),
                     Value::Int64(cat_id),
                     Value::text(brand),
                     Value::text(color),
