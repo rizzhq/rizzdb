@@ -116,7 +116,8 @@ impl EngineInner {
                 evolution: Default::default(),
             };
             def.validate()?;
-            if store.catalog.tables.iter().any(|e| e.def.name == def.name) {
+            let latest = store.catalog.latest_catalog_version();
+            if store.catalog.table_by_name(latest, &def.name).is_ok() {
                 return Err(Error::TableExists { name: def.name });
             }
             // A column-primary name under a reference engine, after the schema and name checks
@@ -743,6 +744,74 @@ impl EngineInner {
         self.remove_rep(rep);
         self.end_dropped_build(i);
         self.lsm_env.progress.bump();
+        Ok(commit_ts)
+    }
+
+    /// Phase 45: drops a live table (auto-commit DDL). Any live indexes on the table are dropped
+    /// first. Older snapshots that began before the drop continue to read the table; newer
+    /// transactions see `UnknownTable` and may reuse the table name.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
+    pub fn drop_table(&self, table: TableId) -> Result<Timestamp> {
+        // Drop any live indexes on this table first so index representations and catalog
+        // invariants stay consistent across recovery.
+        let live_indexes = {
+            let store = self.catalog.load(&self.locks);
+            let latest = store.catalog.latest_catalog_version();
+            if store.catalog.table_def(latest, table).is_err() {
+                return Err(Error::UnknownTable { table });
+            }
+            store.catalog.live_indexes_of(latest, table)
+        };
+        for idx in live_indexes {
+            // Ignore `UnknownIndex` if a concurrent DDL already dropped it.
+            match self.drop_index(idx) {
+                Ok(_) | Err(Error::UnknownIndex { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        let Some(mut section) = self.committer_section() else {
+            return Err(Error::Poisoned);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let version = {
+            let store = &section.catalog;
+            let latest = store.catalog.latest_catalog_version();
+            store.catalog.table_def(latest, table)?;
+            latest.next()
+        };
+        let commit_ts = section.durable.meta().visible_ts.next();
+        let record = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change: CatalogChange::DropTable { table },
+        });
+        self.ddl_append(&mut section, &record, "drop table")?;
+        section.push_history(&record);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+        let lifecycle = crate::catalog::Lifecycle::DropTable(table);
+        let previous = self.publish_ddl(
+            &mut section,
+            commit_ts,
+            |next| {
+                next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
+                    commit_ts,
+                    version,
+                    change: lifecycle,
+                });
+            },
+            |section| {
+                section.publish(&record, &[]);
+            },
+        );
+        drop(section);
+        drop(previous);
         Ok(commit_ts)
     }
 }

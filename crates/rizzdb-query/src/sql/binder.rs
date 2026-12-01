@@ -79,6 +79,76 @@ fn is_boolean(e: &BoundExpr) -> bool {
 
 /// Binds a [`SqlExpr`] against `scope` with strict ADR 0010 / ADR 0026 typing (no implicit casts).
 fn bind_sql_expr(expr: &SqlExpr, scope: &BindScope) -> Result<BoundExpr> {
+    bind_expr_with(expr, &mut |leaf| match leaf {
+        SqlExpr::Column(r) => {
+            let c = scope.resolve(r)?;
+            Ok(BoundExpr::Column(c.col_id, c.data_type))
+        }
+        SqlExpr::Agg { .. } => Err(invalid("aggregate functions are not allowed in WHERE/ON")),
+        _ => unreachable!(),
+    })
+}
+
+/// Binds a `HAVING` [`SqlExpr`] against the post-`Aggregate` schema (`[group_by..., aggs...]`),
+/// appending any aggregate not yet in `aggs` as a hidden output column (stripped by `Project`).
+fn bind_having_expr(
+    expr: &SqlExpr,
+    scope: &BindScope,
+    group_by_ids: &[ColumnId],
+    aggs: &mut Vec<BoundAgg>,
+    agg_schema: &mut Schema,
+    proj_positions: &[usize],
+    output_meta: &[(String, Option<String>, DataType)],
+) -> Result<BoundExpr> {
+    bind_expr_with(expr, &mut |leaf| match leaf {
+        SqlExpr::Column(r) => {
+            // First try resolving against the input scope as a GROUP BY column.
+            if let Ok(sc) = scope.resolve(r)
+                && let Some(pos) = group_by_ids.iter().position(|id| *id == sc.col_id)
+            {
+                let cid = ColumnId::new(u16::try_from(pos).expect("fits in u16"));
+                return Ok(BoundExpr::Column(cid, sc.data_type));
+            }
+            // Fall back to SELECT output aliases (e.g. `HAVING cnt > 1`).
+            if r.table.is_none() {
+                let matches: Vec<usize> = output_meta
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (name, _, _))| name.eq_ignore_ascii_case(&r.column))
+                    .map(|(i, _)| i)
+                    .collect();
+                if let [idx] = matches.as_slice() {
+                    let agg_slot = proj_positions[*idx];
+                    let cid = ColumnId::new(u16::try_from(agg_slot).expect("fits in u16"));
+                    return Ok(BoundExpr::Column(cid, output_meta[*idx].2));
+                }
+            }
+            Err(invalid(format!(
+                "HAVING column {:?} must appear in GROUP BY or be an aggregate alias",
+                r.column
+            )))
+        }
+        SqlExpr::Agg { func, col } => {
+            let (bound_agg, default_name, out_type) = bind_agg_item(*func, col.as_ref(), scope)?;
+            let pos = if let Some(idx) = aggs.iter().position(|a| a == &bound_agg) {
+                group_by_ids.len() + idx
+            } else {
+                let p = group_by_ids.len() + aggs.len();
+                aggs.push(bound_agg);
+                agg_schema.push((default_name, out_type));
+                p
+            };
+            let cid = ColumnId::new(u16::try_from(pos).expect("fits in u16"));
+            Ok(BoundExpr::Column(cid, out_type))
+        }
+        _ => unreachable!(),
+    })
+}
+
+fn bind_expr_with<F>(expr: &SqlExpr, resolve_leaf: &mut F) -> Result<BoundExpr>
+where
+    F: FnMut(&SqlExpr) -> Result<BoundExpr>,
+{
     let boolean = |b: &BoundExpr, what: &str| {
         if is_boolean(b) {
             Ok(())
@@ -87,10 +157,7 @@ fn bind_sql_expr(expr: &SqlExpr, scope: &BindScope) -> Result<BoundExpr> {
         }
     };
     Ok(match expr {
-        SqlExpr::Column(r) => {
-            let c = scope.resolve(r)?;
-            BoundExpr::Column(c.col_id, c.data_type)
-        }
+        SqlExpr::Column(_) | SqlExpr::Agg { .. } => resolve_leaf(expr)?,
         SqlExpr::Literal(v) => BoundExpr::Literal(v.clone()),
         SqlExpr::Param(idx) => {
             return Err(Error::InvalidQuery {
@@ -98,8 +165,8 @@ fn bind_sql_expr(expr: &SqlExpr, scope: &BindScope) -> Result<BoundExpr> {
             });
         }
         SqlExpr::Cmp(op, a, b) => {
-            let a = bind_sql_expr(a, scope)?;
-            let b = bind_sql_expr(b, scope)?;
+            let a = bind_expr_with(a, resolve_leaf)?;
+            let b = bind_expr_with(b, resolve_leaf)?;
             match (a.data_type(), b.data_type()) {
                 (Some(x), Some(y)) if !DataType::comparable(x, y) => {
                     return Err(invalid(format!("comparison of {x:?} with {y:?}")));
@@ -114,8 +181,8 @@ fn bind_sql_expr(expr: &SqlExpr, scope: &BindScope) -> Result<BoundExpr> {
             BoundExpr::Cmp(*op, Box::new(a), Box::new(b))
         }
         SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
-            let x = bind_sql_expr(a, scope)?;
-            let y = bind_sql_expr(b, scope)?;
+            let x = bind_expr_with(a, resolve_leaf)?;
+            let y = bind_expr_with(b, resolve_leaf)?;
             boolean(&x, "AND/OR")?;
             boolean(&y, "AND/OR")?;
             if matches!(expr, SqlExpr::And(..)) {
@@ -125,18 +192,18 @@ fn bind_sql_expr(expr: &SqlExpr, scope: &BindScope) -> Result<BoundExpr> {
             }
         }
         SqlExpr::Not(a) => {
-            let x = bind_sql_expr(a, scope)?;
+            let x = bind_expr_with(a, resolve_leaf)?;
             boolean(&x, "NOT")?;
             BoundExpr::Not(Box::new(x))
         }
-        SqlExpr::IsNull(a) => BoundExpr::IsNull(Box::new(bind_sql_expr(a, scope)?)),
+        SqlExpr::IsNull(a) => BoundExpr::IsNull(Box::new(bind_expr_with(a, resolve_leaf)?)),
         SqlExpr::Like {
             expr,
             pattern,
             negated,
         } => {
-            let e = bind_sql_expr(expr, scope)?;
-            let p = bind_sql_expr(pattern, scope)?;
+            let e = bind_expr_with(expr, resolve_leaf)?;
+            let p = bind_expr_with(pattern, resolve_leaf)?;
             for (side, operand) in [("LIKE subject", &e), ("LIKE pattern", &p)] {
                 if let Some(dt) = operand.data_type()
                     && dt != DataType::Text
@@ -261,6 +328,7 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
     }
 
     let is_agg = !stmt.group_by.is_empty()
+        || stmt.having.is_some()
         || stmt
             .items
             .iter()
@@ -326,6 +394,24 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
             }
         }
 
+        let having_pred = if let Some(having_expr) = &stmt.having {
+            let pred = bind_having_expr(
+                having_expr,
+                &scope,
+                &group_by_ids,
+                &mut aggs,
+                &mut agg_schema,
+                &proj_positions,
+                &output_meta,
+            )?;
+            if !is_boolean(&pred) {
+                return Err(invalid("the HAVING predicate is not boolean"));
+            }
+            Some(pred)
+        } else {
+            None
+        };
+
         let identity_proj = proj_positions.len() == agg_schema.len()
             && proj_positions.iter().enumerate().all(|(i, &p)| i == p);
 
@@ -337,6 +423,12 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
                 schema: proj_schema,
                 input: Box::new(plan),
             };
+            if let Some(pred) = having_pred {
+                plan = LogicalPlan::Filter {
+                    predicate: pred,
+                    input: Box::new(plan),
+                };
+            }
         } else {
             plan = LogicalPlan::Aggregate {
                 group_by: group_by_ids,
@@ -344,6 +436,12 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
                 schema: agg_schema,
                 input: Box::new(plan),
             };
+            if let Some(pred) = having_pred {
+                plan = LogicalPlan::Filter {
+                    predicate: pred,
+                    input: Box::new(plan),
+                };
+            }
             plan = LogicalPlan::Project {
                 columns: proj_positions
                     .into_iter()

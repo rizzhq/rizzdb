@@ -696,6 +696,10 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                     w.u8(8);
                     w.u32(index.get());
                 }
+                CatalogChange::DropTable { table } => {
+                    w.u8(9);
+                    w.u32(table.get());
+                }
             }
         }
     }
@@ -802,6 +806,9 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                 },
                 8 => CatalogChange::IndexReady {
                     index: IndexId::new(r.u32()?),
+                },
+                9 => CatalogChange::DropTable {
+                    table: TableId::new(r.u32()?),
                 },
                 // Phase 25b (ADR 0035 decision 5): a column projection's create (1) and drop
                 // (7) are no longer catalog changes.
@@ -1484,12 +1491,21 @@ mod tests {
         expected.extend_from_slice(&[2, 0]);
         assert_eq!(encode_record(&drop), expected);
         assert_eq!(decode_record(&expected), Ok(drop));
-        let mut unknown = head(9);
+        let drop_tbl = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(2),
+            catalog_version: CatalogVersion::new(3),
+            change: CatalogChange::DropTable {
+                table: TableId::new(1),
+            },
+        });
+        assert_eq!(encode_record(&drop_tbl), head(9));
+        assert_eq!(decode_record(&head(9)), Ok(drop_tbl));
+        let mut unknown = head(10);
         unknown.extend_from_slice(&[2, 0]);
         assert!(
             decode_record(&unknown)
                 .unwrap_err()
-                .contains("invalid catalog change tag 9")
+                .contains("invalid catalog change tag 10")
         );
     }
 

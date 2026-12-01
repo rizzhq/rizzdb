@@ -52,6 +52,8 @@ pub struct CatalogLifecycle {
     pub index_ready: BTreeMap<IndexId, Timestamp>,
     /// Indexes dropped, with the `DropIndex` commit timestamp.
     pub index_dropped: BTreeMap<IndexId, Timestamp>,
+    /// Phase 45: tables dropped, with the `DropTable` commit timestamp.
+    pub table_dropped: BTreeMap<TableId, Timestamp>,
 }
 
 impl CatalogLifecycle {
@@ -60,6 +62,9 @@ impl CatalogLifecycle {
         match change {
             CatalogChange::DropIndex { index } => {
                 self.index_dropped.insert(*index, ts);
+            }
+            CatalogChange::DropTable { table } => {
+                self.table_dropped.insert(*table, ts);
             }
             CatalogChange::IndexReady { index } => {
                 self.index_ready.insert(*index, ts);
@@ -71,22 +76,29 @@ impl CatalogLifecycle {
 
     /// The changes at or before `ts` only.
     pub(crate) fn at(&self, ts: Timestamp) -> Self {
-        let keep = |m: &BTreeMap<IndexId, Timestamp>| {
+        let keep_idx = |m: &BTreeMap<IndexId, Timestamp>| {
             m.iter()
                 .filter(|(_, t)| **t <= ts)
                 .map(|(k, t)| (*k, *t))
                 .collect()
         };
+        let table_dropped = self
+            .table_dropped
+            .iter()
+            .filter(|(_, t)| **t <= ts)
+            .map(|(k, t)| (*k, *t))
+            .collect();
         Self {
-            index_ready: keep(&self.index_ready),
-            index_dropped: keep(&self.index_dropped),
+            index_ready: keep_idx(&self.index_ready),
+            index_dropped: keep_idx(&self.index_dropped),
+            table_dropped,
         }
     }
 
     /// Lifecycle changes recorded (each one a DDL statement; `DurableState`'s only).
     #[cfg(feature = "testing")]
     pub(crate) fn len(&self) -> usize {
-        self.index_ready.len() + self.index_dropped.len()
+        self.index_ready.len() + self.index_dropped.len() + self.table_dropped.len()
     }
 }
 
@@ -185,7 +197,9 @@ impl CatalogView for DurableMeta {
         self.tables.get(&id).map(|t| (&t.def, t.created_at))
     }
     fn has_table_named(&self, name: &str) -> bool {
-        self.tables.values().any(|t| t.def.name == name)
+        self.tables
+            .iter()
+            .any(|(id, t)| t.def.name == name && !self.lifecycle.table_dropped.contains_key(id))
     }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.indexes
@@ -335,6 +349,15 @@ pub(crate) fn validate_lifecycle(
 ) -> Result<(), String> {
     match change {
         CatalogChange::DropIndex { index } => live_index(view, *index).map(|_| ()),
+        CatalogChange::DropTable { table } => {
+            if view.table(*table).is_none() {
+                return Err(format!("unknown table {table}"));
+            }
+            if view.lifecycle().table_dropped.contains_key(table) {
+                return Err(format!("table {table} is dropped"));
+            }
+            Ok(())
+        }
         CatalogChange::IndexReady { index } => {
             let def = live_index(view, *index)?;
             if !def.is_ordered() {

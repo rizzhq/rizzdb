@@ -42,6 +42,7 @@ impl Record {
                         format!("alter table {table}: {change:?}")
                     }
                     CatalogChange::DropIndex { index } => format!("drop index {index}"),
+                    CatalogChange::DropTable { table } => format!("drop table {table}"),
                     CatalogChange::IndexReady { index } => format!("index {index} ready"),
                 };
                 format!("catalog record at commit_ts {} ({change})", c.commit_ts)
@@ -117,6 +118,11 @@ pub enum CatalogChange {
     DropIndex {
         /// The index.
         index: rizzdb_core::IndexId,
+    },
+    /// Phase 45: drop a table (change tag 9).
+    DropTable {
+        /// The table.
+        table: TableId,
     },
     /// Phase 23 (ADR 0030 decision 6): an ordered index becomes readable (change tag 8).
     IndexReady {

@@ -136,7 +136,8 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
             force,
         } => {
             let select_cols: Vec<ColumnId> = match projection {
-                Some(cols) => cols.clone(),
+                Some(cols) if !cols.is_empty() => cols.clone(),
+                Some(_) => def.live_columns().take(1).map(|(c, _)| c).collect(),
                 None => def.live_columns().map(|(c, _)| c).collect(),
             };
             let output: Schema = select_cols
