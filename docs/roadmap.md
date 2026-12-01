@@ -18,7 +18,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
-| `#12` | **P1** | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
+| `#31` | **P1** | Robustness | LSM open-fd cap, catch-up bounds, WAL backup trim & format caps | `#12` | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#30` | **P2** | Query & Index | SQL `CREATE FULLTEXT INDEX` DDL & MVCC-persisted FTS segments | `#27` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
@@ -47,6 +47,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#15` | — | Facade & Server | Per-table storage DDL (`WITH (storage = 'column' \| 'row')`) | `#8` | **Done** | [54](specs/phase-54-per-table-storage-ddl.md) |
 | `#14` | — | Query Engine | Descending `OrderedIndex` `LIMIT` & unfiltered `ORDER BY ... LIMIT` pushdown | `#4` | **Done** | [55](specs/phase-55-descending-ordered-limit.md) |
 | `#27` | — | Query & Index | Native inverted roaring-bitmap Full-Text Search index (`FtsIndex`, BM25, typo & facet integration) | `#2`, `#5` | **Done** | [56](specs/phase-56-full-text-search-index.md) |
+| `#12` | — | Robustness | Strict memory/row-cache caps, checkpoint/index-wait API & 1M products in 512 MiB RAM | `#15`, `#14`, `#27` | **Done** | [57](specs/phase-57-1m-products-512mb.md) |
 
 ---
 
@@ -58,7 +59,7 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and server-side prepared
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
     over the server; connection and idle-transaction timeouts; metrics endpoint.
-- **`#12` — Resource bounds, memory/fd caps & backpressure** *(from [archive/review-triage.md](archive/review-triage.md))*
+- **`#31` — LSM open-fd cap, catch-up bounds, WAL backup trim & format caps** *(split from `#12`)*
   - LSM open-fd bound (fd cache or coalescing small runs; 50 M load currently needs raised
     `ulimit -n`).
   - Index-attach catch-up bound by work/time rather than rounds under write saturation.

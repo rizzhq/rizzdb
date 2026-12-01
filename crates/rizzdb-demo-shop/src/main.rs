@@ -25,12 +25,13 @@ fn main() {
             "--dir" => dir = PathBuf::from(args.next().expect("missing --dir value")),
             "--scale" => {
                 let s = args.next().expect("missing --scale value");
-                scale = Scale::parse(&s).expect("invalid --scale (expected small|medium|large)");
+                scale =
+                    Scale::parse(&s).expect("invalid --scale (expected small|medium|large|xl|1m)");
             }
             "--seed-only" => seed_only = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: rizzdb-demo-shop [--addr 0.0.0.0:8080] [--dir DIR] [--scale small|medium|large] [--seed-only]"
+                    "Usage: rizzdb-demo-shop [--addr 0.0.0.0:8080] [--dir DIR] [--scale small|medium|large|xl|1m] [--seed-only]"
                 );
                 return;
             }

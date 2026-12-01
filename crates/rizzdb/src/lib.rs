@@ -55,6 +55,8 @@ pub struct DatabaseConfig {
     pub workers: usize,
     /// Approximate memory budget in bytes (`None` uses engine default).
     pub memory_budget: Option<u64>,
+    /// MVCC row-cache byte budget (`None` uses engine default).
+    pub row_cache_bytes: Option<u64>,
     /// WAL segment size in bytes (`None` uses engine default; smaller values keep small embedded
     /// databases compact on disk).
     pub wal_segment_size: Option<u64>,
@@ -66,6 +68,7 @@ impl Default for DatabaseConfig {
             storage: StorageKind::Row,
             workers: 2,
             memory_budget: None,
+            row_cache_bytes: None,
             wal_segment_size: None,
         }
     }
@@ -79,6 +82,7 @@ impl DatabaseConfig {
             storage: StorageKind::Row,
             workers: 1,
             memory_budget: None,
+            row_cache_bytes: None,
             wal_segment_size: Some(1024 * 1024),
         }
     }
@@ -100,6 +104,9 @@ impl DatabaseConfig {
         };
         if let Some(budget) = self.memory_budget {
             cfg.lsm.memory_budget = budget;
+        }
+        if let Some(rc) = self.row_cache_bytes {
+            cfg.lsm.row_cache_bytes = rc;
         }
         if let Some(seg) = self.wal_segment_size {
             cfg.durable.segment_size = seg;
@@ -208,6 +215,28 @@ impl Database {
             session: self.engine.session(),
             txn: None,
         }
+    }
+
+    /// Flushes all memtables and derived index representations to disk and reclaims covered WAL
+    /// segments.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.engine.checkpoint_flushing()
+    }
+
+    /// Waits up to `timeout` for every secondary index on `table` to finish building and become
+    /// readable at the current visible timestamp. Returns `true` if all indexes are ready.
+    pub fn wait_indexes_ready(&self, table: &str, timeout: Duration) -> Result<bool> {
+        let ro = self.engine.begin_read_only();
+        let table_id = ro.table(table)?;
+        let indexes = ro.indexes_of(table_id);
+        let ts = ro.snapshot().read_ts;
+        drop(ro);
+        for idx in indexes {
+            if !self.engine.wait_for_index(idx.id, ts, timeout) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Opens (or creates) a durable, `bitmapist`-style [`events::EventStore`] backed by

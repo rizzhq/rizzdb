@@ -16,15 +16,18 @@ pub enum Scale {
     Medium,
     /// Stress preset: 50k products, 20k users, 100k orders (~250k order items).
     Large,
+    /// 1M-product challenge preset: 1,000,000 products, 20k users, 50k orders (~125k order items).
+    Xl,
 }
 
 impl Scale {
-    /// Parses `"small"`, `"medium"`, or `"large"` (ASCII case-insensitive).
+    /// Parses `"small"`, `"medium"`, `"large"`, or `"xl"` / `"1m"` (ASCII case-insensitive).
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "small" => Some(Self::Small),
             "medium" => Some(Self::Medium),
             "large" => Some(Self::Large),
+            "xl" | "1m" => Some(Self::Xl),
             _ => None,
         }
     }
@@ -35,6 +38,7 @@ impl Scale {
             Self::Small => (1_000, 1_000, 3_000),
             Self::Medium => (10_000, 10_000, 40_000),
             Self::Large => (50_000, 20_000, 100_000),
+            Self::Xl => (1_000_000, 20_000, 50_000),
         }
     }
 }
@@ -116,8 +120,8 @@ impl Rng {
     }
 }
 
-/// Creates the demo e-shop schema (tables + secondary indexes) if not already present.
-pub fn ensure_schema(db: &Database) -> Result<()> {
+/// Creates the demo e-shop tables (without secondary indexes) if not already present.
+pub fn ensure_tables(db: &Database) -> Result<()> {
     let tables = [
         "CREATE TABLE categories (
             id INT PRIMARY KEY,
@@ -179,7 +183,11 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
             Err(e) => return Err(e),
         }
     }
+    Ok(())
+}
 
+/// Creates all secondary indexes (bitmap + ordered) if not already present.
+pub fn ensure_indexes(db: &Database) -> Result<()> {
     let indexes = [
         "CREATE INDEX idx_products_cat ON products USING BITMAP (category_id)",
         "CREATE INDEX idx_products_brand ON products USING BITMAP (brand)",
@@ -189,6 +197,8 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
         "CREATE INDEX idx_products_rating ON products USING BITMAP (rating_tenths)",
         "CREATE INDEX idx_products_price ON products USING ORDERED (price_cents)",
         "CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id, price_cents)",
+        "CREATE INDEX idx_products_rating_ord ON products USING ORDERED (rating_tenths)",
+        "CREATE INDEX idx_products_cat_rating ON products USING ORDERED (category_id, rating_tenths)",
         "CREATE INDEX idx_products_s1 ON products USING BITMAP (attr_s1)",
         "CREATE INDEX idx_products_s2 ON products USING BITMAP (attr_s2)",
         "CREATE INDEX idx_products_s3 ON products USING BITMAP (attr_s3)",
@@ -215,11 +225,17 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
     Ok(())
 }
 
+/// Creates the demo e-shop schema (tables + secondary indexes) if not already present.
+pub fn ensure_schema(db: &Database) -> Result<()> {
+    ensure_tables(db)?;
+    ensure_indexes(db)
+}
+
 /// Populates the demo e-shop database and returns [`SeedSummary`].
 ///
 /// Idempotent: if `categories` already has rows, skips seeding and returns existing counts.
 pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> Result<SeedSummary> {
-    ensure_schema(db)?;
+    ensure_tables(db)?;
 
     let existing = db
         .query("SELECT COUNT(*) AS c FROM categories")?
@@ -227,6 +243,7 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
         .get_i64("c")?
         .unwrap_or(0);
     if existing > 0 {
+        ensure_indexes(db)?;
         let count_of = |tbl: &str| -> Result<usize> {
             let c = db
                 .query(&format!("SELECT COUNT(*) AS c FROM {tbl}"))?
@@ -500,6 +517,16 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
     }
     events.flush()?;
 
+    // Build all secondary indexes AFTER bulk load (far faster and lower WAL/memtable churn),
+    // wait for all background index builds to attach, then checkpoint to persist .idx + .run
+    // files and reclaim WAL segments.
+    ensure_indexes(db)?;
+    let wait = std::time::Duration::from_secs(300);
+    let _ = db.wait_indexes_ready("products", wait)?;
+    let _ = db.wait_indexes_ready("orders", wait)?;
+    let _ = db.wait_indexes_ready("order_items", wait)?;
+    db.checkpoint()?;
+
     Ok(SeedSummary {
         categories: CATEGORY_SCHEMAS.len(),
         products: num_products,
@@ -512,7 +539,10 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
 
 /// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`.
 pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore>)> {
-    let cfg = rizzdb::DatabaseConfig::embedded();
+    let mut cfg = rizzdb::DatabaseConfig::embedded();
+    // Strict 512 MiB-safe cache caps (leaves ample headroom for bitmap/FTS indexes + OS).
+    cfg.memory_budget = Some(96 * 1024 * 1024);
+    cfg.row_cache_bytes = Some(16 * 1024 * 1024);
     let db = match Database::open_with(dir, cfg.clone()) {
         Ok(d) => d,
         Err(_) => Database::create_with(dir, cfg)?,
