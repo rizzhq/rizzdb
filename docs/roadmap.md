@@ -31,7 +31,7 @@ follow-ups remain) · `Done` (complete).
 | `N2` | Facade & Server | Standalone server & PostgreSQL wire protocol | `S1`, `N1` | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
 | `R1` | Robustness | Resource bounds, memory/fd caps & backpressure | — | **Planned** | — |
 | `R2` | Robustness | Verification gaps (crash loops, fuzzing, loom, faults) | — | **Planned** | — |
-| `B1` | Benchmarks | Standing comparison table (PG, SQLite, DuckDB) | — | **Planned** | — |
+| `B1` | Benchmarks | Standing comparison table (PG, SQLite, DuckDB) | — | **Partial** | [Phase 41](specs/phase-41-embedded-oltp-benchmark.md) |
 | `B2` | Benchmarks | Query/scale benchmarks & build tuning (`lto = "thin"`) | `Q3` | **Planned** | — |
 | `P1` | Scaling | Single-node partitions & partition pruning | — | **Planned** | — |
 | `P2` | Scaling | Primary-follower replication | `P1` | **Planned** | — |
@@ -167,10 +167,14 @@ become relevant for scale, long-running servers, or safety.
 
 ## 6. Benchmarks, Comparisons & Build Tuning
 
-- **`B1` — Standing comparison table** · **Planned**
-  - ([comparison-table.md](experiments/comparison-table.md)): build the driver for PostgreSQL
-    (OLTP), SQLite (embedded) and DuckDB (analytics, current release) and record the first
-    baseline column.
+- **`B1` — Standing comparison table** · **Partial** ([Phase 41](specs/phase-41-embedded-oltp-benchmark.md))
+  - *Done:* Repeatable embedded OLTP benchmark (`rizzdb-experiment oltp-embedded` in
+    `rizzdb-bench`, plain measurement build `testing: off`, smoke-checked in
+    `scripts/check-bench-plain.py`) and side-by-side native `libsqlite3` comparison runner
+    (`scripts/bench/oltp-compare-sqlite.py`).
+  - *Remaining:* Full GCE standing comparison table ([comparison-table.md](experiments/comparison-table.md))
+    driver for PostgreSQL (4-thread OLTP), SQLite (1 M rows) and DuckDB (10 M analytics) and the
+    first dated GCE host column.
 - **`B2` — Query/scale benchmarks & build tuning** · **Planned** · *(depends on: `Q3`)*
   - Add e-shop join queries, DataFusion comparison, the orders-shaped larger-than-memory run
     (replacing P2 criterion 7's proxy), and the `bitmapist`-style cohort workload.

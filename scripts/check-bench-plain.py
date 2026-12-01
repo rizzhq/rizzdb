@@ -95,6 +95,9 @@ def run_checks(binaries: Path, scratch: Path) -> int:
           "--budget-mib", "1", "--seconds", "1", "--representations", "--ordered")
     check("ltm-column", mem, "larger-than-memory", "--dir", scratch_dir("ltm-column"),
           "--budget-mib", "1", "--seconds", "1", "--storage", "column", "--ordered")
+    check("oltp-embedded", exp, "oltp-embedded", "--dir", scratch_dir("oltp-embedded"),
+          "--rows", "300", "--reads", "100", "--scans", "20", "--sync-ops", "20",
+          "--async-ops", "50", "--storage", "lsm")
 
     if failed:
         return 1
