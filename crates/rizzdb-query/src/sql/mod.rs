@@ -6,7 +6,9 @@ mod binder;
 mod lexer;
 mod parser;
 
-use rizzdb_core::{ColumnId, Error, Result, Row, TableDefInput, Value};
+use std::ops::Bound;
+
+use rizzdb_core::{ColumnId, Error, Key, KeyRange, Result, Row, TableDefInput, Value};
 use rizzdb_txn::{Engine, Txn};
 
 use crate::join::execute_logical;
@@ -14,7 +16,7 @@ use crate::logical::LogicalPlan;
 use crate::plan::plan_logical;
 use crate::reader::Reader;
 use crate::rewrite::optimize;
-use crate::{ResultSet, run};
+use crate::{CmpOp, Order, ResultSet, run};
 
 pub use parser::{
     ColRef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt, SqlArg, SqlExpr,
@@ -25,12 +27,19 @@ pub use parser::{
 ///
 /// Created once via [`prepare_sql`] and executed repeatedly with different parameter slices
 /// without re-lexing or re-parsing. Single-table primary-key point lookups (`SELECT`, `UPDATE`,
-/// `DELETE`) also take a direct `get_by_pk` fast path.
+/// `DELETE`) and primary-key range scans (`SELECT ... WHERE pk >= $1 AND pk < $2`) also take
+/// direct storage fast paths.
 #[derive(Clone, Debug)]
 pub struct PreparedSql {
     stmt: Statement,
     param_count: usize,
-    pk_select: Option<PkSelectFastPath>,
+    fast_path: Option<SelectFastPath>,
+}
+
+#[derive(Clone, Debug)]
+enum SelectFastPath {
+    PkPoint(PkSelectFastPath),
+    PkRange(PkRangeFastPath),
 }
 
 /// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> = $N | <lit>` (single-table,
@@ -45,18 +54,41 @@ struct PkSelectFastPath {
     limit_zero: bool,
 }
 
+#[derive(Clone, Debug)]
+enum ArgBound {
+    Unbounded,
+    Included(SqlArg),
+    Excluded(SqlArg),
+}
+
+/// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> >= $1 AND <col> < $2 [ORDER BY
+/// <col> ASC] [LIMIT N]` (single-table, no joins/grouping) so repeated OLTP range scans skip
+/// binder, optimizer, and planner (Phase 40).
+#[derive(Clone, Debug)]
+struct PkRangeFastPath {
+    table: String,
+    key_col: String,
+    lower: ArgBound,
+    upper: ArgBound,
+    /// `None` for `*`, or `Some(vec![(col_name, output_name)])`.
+    projection: Option<Vec<(String, String)>>,
+    limit: Option<usize>,
+}
+
 /// Parses and validates a SQL statement for repeated parameterized execution.
 pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
     let stmt = parse_sql(sql)?;
     let param_count = max_param_in_stmt(&stmt);
-    let pk_select = match &stmt {
-        Statement::Select(s) => analyze_pk_select(s),
+    let fast_path = match &stmt {
+        Statement::Select(s) => analyze_pk_select(s)
+            .map(SelectFastPath::PkPoint)
+            .or_else(|| analyze_pk_range(s).map(SelectFastPath::PkRange)),
         _ => None,
     };
     Ok(PreparedSql {
         stmt,
         param_count,
-        pk_select,
+        fast_path,
     })
 }
 
@@ -69,8 +101,8 @@ impl PreparedSql {
     /// Executes a prepared `SELECT` against `reader` with `params`.
     pub fn query(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         self.check_params(params)?;
-        if let Some(fp) = &self.pk_select
-            && let Some(rs) = try_exec_pk_select(reader, fp, params)?
+        if let Some(fp) = &self.fast_path
+            && let Some(rs) = try_exec_fast_path(reader, fp, params)?
         {
             return Ok(rs);
         }
@@ -86,8 +118,8 @@ impl PreparedSql {
     /// Executes the prepared statement inside an existing transaction with `params`.
     pub fn execute_in_txn(&self, txn: &mut Txn<'_>, params: &[Value]) -> Result<SqlResult> {
         self.check_params(params)?;
-        if let Some(fp) = &self.pk_select
-            && let Some(rs) = try_exec_pk_select(txn, fp, params)?
+        if let Some(fp) = &self.fast_path
+            && let Some(rs) = try_exec_fast_path(txn, fp, params)?
         {
             return Ok(SqlResult::Query(rs));
         }
@@ -97,9 +129,9 @@ impl PreparedSql {
     /// Executes the prepared statement against `engine` with `params` (autocommit for DML).
     pub fn execute(&self, engine: &Engine, params: &[Value]) -> Result<SqlResult> {
         self.check_params(params)?;
-        if let Some(fp) = &self.pk_select {
+        if let Some(fp) = &self.fast_path {
             let ro = engine.begin_read_only();
-            if let Some(rs) = try_exec_pk_select(&ro, fp, params)? {
+            if let Some(rs) = try_exec_fast_path(&ro, fp, params)? {
                 return Ok(SqlResult::Query(rs));
             }
         }
@@ -608,6 +640,223 @@ fn try_exec_pk_select(
         return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
     };
     Ok(Some(ResultSet::from_rows(meta, vec![vals])))
+}
+
+fn try_exec_fast_path(
+    reader: &impl Reader,
+    fp: &SelectFastPath,
+    params: &[Value],
+) -> Result<Option<ResultSet>> {
+    match fp {
+        SelectFastPath::PkPoint(p) => try_exec_pk_select(reader, p, params),
+        SelectFastPath::PkRange(r) => try_exec_pk_range(reader, r, params),
+    }
+}
+
+fn col_matches_table(col: &ColRef, from: &TableRef) -> bool {
+    match &col.table {
+        None => true,
+        Some(t) => {
+            let alias = from.alias.as_deref().unwrap_or(&from.name);
+            t == alias || t == &from.name
+        }
+    }
+}
+
+/// Extracts `(col_name, is_lower, inclusive, arg)` from a single range comparison.
+fn extract_range_cmp(expr: &SqlExpr, from: &TableRef) -> Option<(String, bool, bool, SqlArg)> {
+    let SqlExpr::Cmp(op, lhs, rhs) = expr else {
+        return None;
+    };
+    let (col_ref, arg, flipped) = match (lhs.as_ref(), rhs.as_ref()) {
+        (SqlExpr::Column(c), SqlExpr::Param(idx)) => (c, SqlArg::Param(*idx), false),
+        (SqlExpr::Column(c), SqlExpr::Literal(v)) => (c, SqlArg::Literal(v.clone()), false),
+        (SqlExpr::Param(idx), SqlExpr::Column(c)) => (c, SqlArg::Param(*idx), true),
+        (SqlExpr::Literal(v), SqlExpr::Column(c)) => (c, SqlArg::Literal(v.clone()), true),
+        _ => return None,
+    };
+    if !col_matches_table(col_ref, from) {
+        return None;
+    }
+    let effective = if flipped {
+        match op {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            CmpOp::Eq | CmpOp::Ne => return None,
+        }
+    } else {
+        *op
+    };
+    let (is_lower, inclusive) = match effective {
+        CmpOp::Ge => (true, true),
+        CmpOp::Gt => (true, false),
+        CmpOp::Le => (false, true),
+        CmpOp::Lt => (false, false),
+        CmpOp::Eq | CmpOp::Ne => return None,
+    };
+    Some((col_ref.column.clone(), is_lower, inclusive, arg))
+}
+
+fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
+    if !select.joins.is_empty() || !select.group_by.is_empty() {
+        return None;
+    }
+    let filter = select.filter.as_ref()?;
+    let (key_col, lower, upper) = match filter {
+        SqlExpr::And(lhs, rhs) => {
+            let (c1, lo1, inc1, arg1) = extract_range_cmp(lhs, &select.from)?;
+            let (c2, lo2, inc2, arg2) = extract_range_cmp(rhs, &select.from)?;
+            if c1 != c2 || lo1 == lo2 {
+                return None;
+            }
+            let make_bound = |inc: bool, arg: SqlArg| {
+                if inc {
+                    ArgBound::Included(arg)
+                } else {
+                    ArgBound::Excluded(arg)
+                }
+            };
+            if lo1 {
+                (c1, make_bound(inc1, arg1), make_bound(inc2, arg2))
+            } else {
+                (c1, make_bound(inc2, arg2), make_bound(inc1, arg1))
+            }
+        }
+        other => {
+            let (col, is_lower, inc, arg) = extract_range_cmp(other, &select.from)?;
+            let b = if inc {
+                ArgBound::Included(arg)
+            } else {
+                ArgBound::Excluded(arg)
+            };
+            if is_lower {
+                (col, b, ArgBound::Unbounded)
+            } else {
+                (col, ArgBound::Unbounded, b)
+            }
+        }
+    };
+    if !select.order_by.is_empty() {
+        if select.order_by.len() != 1 {
+            return None;
+        }
+        let o = &select.order_by[0];
+        if o.order != Order::Asc
+            || !col_matches_table(&o.target, &select.from)
+            || o.target.column != key_col
+        {
+            return None;
+        }
+    }
+    let projection = if select.items.len() == 1 && matches!(select.items[0], SelectItem::Wildcard) {
+        None
+    } else {
+        let mut cols = Vec::with_capacity(select.items.len());
+        for item in &select.items {
+            match item {
+                SelectItem::Column { col, alias } => {
+                    if !col_matches_table(col, &select.from) {
+                        return None;
+                    }
+                    let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
+                    cols.push((col.column.clone(), out_name));
+                }
+                _ => return None,
+            }
+        }
+        Some(cols)
+    };
+    Some(PkRangeFastPath {
+        table: select.from.name.clone(),
+        key_col,
+        lower,
+        upper,
+        projection,
+        limit: select.limit,
+    })
+}
+
+fn try_exec_pk_range(
+    reader: &impl Reader,
+    fp: &PkRangeFastPath,
+    params: &[Value],
+) -> Result<Option<ResultSet>> {
+    let table_id = reader.table_id(&fp.table)?;
+    let def = reader.table_def(table_id)?;
+    if def.primary_key.len() != 1 {
+        return Ok(None);
+    }
+    let pk_col = &def.columns[def.primary_key[0].index()];
+    if pk_col.name != fp.key_col {
+        return Ok(None);
+    }
+    let encode_bound = |b: &ArgBound| -> Result<Option<Option<Bound<Key>>>> {
+        // Outer Option: None => fallback to full planner (type mismatch / NaN).
+        // Inner Option: None => SQL NULL comparison => 0 rows.
+        let (arg, included) = match b {
+            ArgBound::Unbounded => return Ok(Some(Some(Bound::Unbounded))),
+            ArgBound::Included(a) => (a, true),
+            ArgBound::Excluded(a) => (a, false),
+        };
+        let val = resolve_arg(arg, params)?;
+        if matches!(val, Value::Null) {
+            return Ok(Some(None));
+        }
+        if matches!(val, Value::Float64(x) if x.get().is_nan()) || !pk_col.data_type.admits(&val) {
+            return Ok(None);
+        }
+        let key = Key::encode(&def, &[val])?;
+        Ok(Some(Some(if included {
+            Bound::Included(key)
+        } else {
+            Bound::Excluded(key)
+        })))
+    };
+    let Some(lower_opt) = encode_bound(&fp.lower)? else {
+        return Ok(None);
+    };
+    let Some(upper_opt) = encode_bound(&fp.upper)? else {
+        return Ok(None);
+    };
+    let out_cols = resolve_fast_path_columns(&def, fp.projection.as_deref())?;
+    let meta: Vec<(String, rizzdb_core::DataType)> = out_cols
+        .iter()
+        .map(|(_, name, dt)| (name.clone(), *dt))
+        .collect();
+    let (Some(lower), Some(upper)) = (lower_opt, upper_opt) else {
+        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+    };
+    if fp.limit == Some(0) {
+        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+    }
+    let range = KeyRange { lower, upper };
+    if range.is_empty() {
+        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+    }
+    let mut rows = reader.scan_range(table_id, &range)?;
+    if let Some(limit) = fp.limit
+        && rows.len() > limit
+    {
+        rows.truncate(limit);
+    }
+    let full_identity = fp.projection.is_none() && def.columns.len() == out_cols.len();
+    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    if full_identity {
+        for (_, row) in rows {
+            out_rows.push(row.values().to_vec());
+        }
+    } else {
+        for (_, row) in rows {
+            let mut vals = Vec::with_capacity(out_cols.len());
+            for (id, _, _) in &out_cols {
+                vals.push(row.slot(&def, *id).clone());
+            }
+            out_rows.push(vals);
+        }
+    }
+    Ok(Some(ResultSet::from_rows(meta, out_rows)))
 }
 
 fn resolve_fast_path_columns(

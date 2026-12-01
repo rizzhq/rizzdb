@@ -145,6 +145,7 @@ impl RunCursor {
     /// The current entry, `None` at the end. Its value was decoded when the cursor moved
     /// onto it ([`RunCursor::seek`], [`RunCursor::advance`] fail on a corrupt value); after
     /// such a failed move it is `None` as well.
+    #[inline]
     pub fn entry(&self) -> Option<EntryRef<'_>> {
         let block = self.block.as_ref()?;
         let (key, ts) = (block.key(self.pos), block.ts(self.pos));
@@ -166,6 +167,7 @@ impl RunCursor {
     fn check_value(&self) -> Result<()> {
         if let Some(block) = &self.block
             && !self.run.grouped()
+            && !block.is_eager()
         {
             block
                 .value(self.pos)
@@ -181,12 +183,17 @@ impl RunCursor {
             return Ok(());
         };
         self.pos += 1;
-        self.row = std::cell::OnceCell::new();
+        if self.run.grouped() {
+            self.row = std::cell::OnceCell::new();
+        }
         #[cfg(debug_assertions)]
         if let Some(n) = &mut self.scanned {
             *n += 1;
         }
         if self.pos < block.len() {
+            if block.is_eager() {
+                return Ok(());
+            }
             return self.check_value();
         }
         self.block = None;

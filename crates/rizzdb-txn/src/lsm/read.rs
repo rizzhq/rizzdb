@@ -855,14 +855,12 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             MergeCursor::with_bounds(&root.key_mems(), root.version.keys(), from, upper)?
         };
         let mut chunk = crate::chunked::KeysChunk::default();
-        // Phase 39: walk keys into a reusable buffer (zero Box<[u8]> allocations per key),
-        // satisfy warm hits from RowCache without touching row_tree, and batch-fetch only misses.
+        // Phase 39/40: walk keys into a reusable buffer (zero Box<[u8]> allocations per key),
+        // satisfy warm hits via a single shard-batched, scan-resistant RowCache::get_batch call
+        // without touching row_tree, and batch-fetch only misses.
         let use_cache = !self.row_cache.is_empty();
-        enum Slot {
-            Hit((RowId, Timestamp, Row)),
-            Miss(u64),
-        }
-        let mut slots_plan: Vec<Slot> = Vec::new();
+        let mut keys_arena: Vec<u8> = Vec::new();
+        let mut key_specs: Vec<(u32, u32, u64)> = Vec::new();
         let mut miss_seqs: Vec<u64> = Vec::new();
         let mut ascending = true;
         let mut prev_seq: Option<u64> = None;
@@ -881,11 +879,11 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             }
             walked += 1;
             if let Some((_, Some(RunValue::Owner(seq)))) = version {
-                if use_cache
-                    && let Some((rid, row)) = self.row_cache.get(&key_buf, ts)
-                    && rid.sequence == seq
-                {
-                    slots_plan.push(Slot::Hit((rid, ts, row)));
+                if use_cache {
+                    let start = u32::try_from(keys_arena.len()).unwrap_or(u32::MAX);
+                    let len = u32::try_from(key_buf.len()).unwrap_or(u32::MAX);
+                    keys_arena.extend_from_slice(&key_buf);
+                    key_specs.push((start, len, seq));
                 } else {
                     if let Some(p) = prev_seq
                         && seq <= p
@@ -894,9 +892,6 @@ impl crate::chunked::ChunkSource for LsmAuthority {
                     }
                     prev_seq = Some(seq);
                     miss_seqs.push(seq);
-                    if use_cache {
-                        slots_plan.push(Slot::Miss(seq));
-                    }
                 }
             }
             if walked == max {
@@ -953,47 +948,63 @@ impl crate::chunked::ChunkSource for LsmAuthority {
                     }
                 }
             }
-        } else if miss_seqs.is_empty() {
-            // 100% RowCache hit path: zero row_tree lookups.
-            chunk.rows.reserve(slots_plan.len());
-            for item in slots_plan {
-                if let Slot::Hit(row) = item {
-                    chunk.rows.push(row);
+        } else if !key_specs.is_empty() {
+            let mut cache_out: Vec<Option<(RowId, Row)>> = vec![None; key_specs.len()];
+            let hits = self
+                .row_cache
+                .get_batch(&keys_arena, &key_specs, ts, &mut cache_out);
+            if hits == key_specs.len() {
+                // 100% RowCache hit path: zero row_tree lookups.
+                chunk.rows.reserve(key_specs.len());
+                for (rid, row) in cache_out.into_iter().flatten() {
+                    chunk.rows.push((rid, ts, row));
                 }
-            }
-        } else {
-            let ids: Vec<RowId> = if ascending {
-                miss_seqs.iter().map(|s| row_id(*s)).collect()
             } else {
-                let mut seqs = miss_seqs.clone();
-                seqs.sort_unstable();
-                seqs.dedup();
-                seqs.into_iter().map(row_id).collect()
-            };
-            let rows = Self::rows_in(&root, &ids, ts, slots)?;
-            let mut row_iter = rows.into_iter().peekable();
-            let mut fetched: Vec<Option<(RowId, Timestamp, Row)>> = Vec::with_capacity(ids.len());
-            for id in &ids {
-                if let Some(item) = row_iter.next_if(|(rid, _, _)| *rid == *id) {
-                    fetched.push(Some(item));
-                } else {
-                    fetched.push(None);
+                for (i, &(_, _, seq)) in key_specs.iter().enumerate() {
+                    if cache_out[i].is_none() {
+                        if let Some(p) = prev_seq
+                            && seq <= p
+                        {
+                            ascending = false;
+                        }
+                        prev_seq = Some(seq);
+                        miss_seqs.push(seq);
+                    }
                 }
-            }
-            chunk.rows.reserve(slots_plan.len());
-            let mut asc_cursor = 0;
-            for item in slots_plan {
-                match item {
-                    Slot::Hit(row) => chunk.rows.push(row),
-                    Slot::Miss(seq) => {
+                let ids: Vec<RowId> = if ascending {
+                    miss_seqs.iter().map(|s| row_id(*s)).collect()
+                } else {
+                    let mut seqs = miss_seqs.clone();
+                    seqs.sort_unstable();
+                    seqs.dedup();
+                    seqs.into_iter().map(row_id).collect()
+                };
+                let rows = Self::rows_in(&root, &ids, ts, slots)?;
+                let mut row_iter = rows.into_iter().peekable();
+                let mut fetched: Vec<Option<(RowId, Timestamp, Row)>> =
+                    Vec::with_capacity(ids.len());
+                for id in &ids {
+                    if let Some(item) = row_iter.next_if(|(rid, _, _)| *rid == *id) {
+                        fetched.push(Some(item));
+                    } else {
+                        fetched.push(None);
+                    }
+                }
+                chunk.rows.reserve(key_specs.len());
+                let mut asc_cursor = 0;
+                for (i, hit) in cache_out.into_iter().enumerate() {
+                    if let Some((rid, row)) = hit {
+                        chunk.rows.push((rid, ts, row));
+                    } else {
+                        let seq = key_specs[i].2;
                         let idx = if ascending {
-                            let i = asc_cursor;
+                            let pos = asc_cursor;
                             asc_cursor += 1;
-                            Some(i)
+                            Some(pos)
                         } else {
                             ids.binary_search_by_key(&seq, |id| id.sequence).ok()
                         };
-                        match idx.and_then(|i| fetched.get_mut(i).and_then(Option::take)) {
+                        match idx.and_then(|j| fetched.get_mut(j).and_then(Option::take)) {
                             Some(row) => chunk.rows.push(row),
                             None => return Err(self.missing_row_seq(ts, seq)),
                         }

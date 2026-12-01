@@ -23,7 +23,7 @@ follow-ups remain) · `Done` (complete).
 | `Q1` | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [Phase 31](specs/phase-31-logical-plan-and-cost-model.md) |
 | `Q2` | Query Engine | Streaming physical operators & batch representation | `Q1` | **Partial** | [Phase 32](specs/phase-32-streaming-operators.md) |
 | `Q3` | Query Engine | Hash join & join planning | `Q2` | **Partial** | [Phase 33](specs/phase-33-hash-join-and-logical-exec.md) |
-| `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 39](specs/phase-39-range-scan-fast-path.md) |
+| `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 40](specs/phase-40-reader-range-scan-and-batched-cache.md) |
 | `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **Planned** | — |
 | `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Partial** | [Phase 34](specs/phase-34-sql-frontend.md) |
 | `S2` | SQL Frontend | `sqllogictest` corpus & DuckDB/model differentials | `S1` | **Planned** | — |
@@ -63,21 +63,21 @@ DataFusion, Arrow and DuckDB as design and performance references.
     nested-loop differential oracle.
   - *Remaining:* Multi-way join reordering, optional spill-to-disk above memory budget, DuckDB
     join differentials.
-- **`Q4` — Read path & point-read tuning** · **Partial** ([Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md), [Phase 38](specs/phase-38-mvcc-pk-row-cache.md), [Phase 39](specs/phase-39-range-scan-fast-path.md)) · *(independent)*
+- **`Q4` — Read path & point-read tuning** · **Partial** ([Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 37](specs/phase-37-projected-pk-reads-and-embedded-wal.md), [Phase 38](specs/phase-38-mvcc-pk-row-cache.md), [Phase 39](specs/phase-39-range-scan-fast-path.md), [Phase 40](specs/phase-40-reader-range-scan-and-batched-cache.md)) · *(independent)*
   - *Done:* O(1) intrusive-list `BlockCache` LRU with fast key hasher; stack-slice memtable
     lookups and reverse-order `KeyLogRoot::newest_at` early-exit; bounded
     `KeyLogRoot::cursor_bounded` / `MergeCursor::with_bounds` (with L1+ bound pruning and
     single-source `find_min`); zero-alloc `KeyLogCursor::next` fast path, `MemKey` in `MemCursor`,
     and `MergeCursor::next_key_into`; intra-block sequential hint (`Block::search_from`) in
-    `RunHandle::get_sorted`; zero-clone `key_chunk` (with scan-resistant `RowCache` probing) and
-    zero-resort `scan_range` on clean reads (100-row range scan 3.83–3.95× faster than baseline:
-    9.4k ops/s, p50 94.8 µs); O(1) PK fast-paths for SQL `SELECT`/`UPDATE`/`DELETE` and
-    `PreparedSql`; projected PK point reads (`point_read_value_projected` /
-    `Txn::get_by_pk_projected`); MVCC-safe 16-shard O(1) LRU `RowCache` (`LsmConfig::row_cache_bytes`,
-    prepared SQL point reads 1.25× faster than SQLite, warm p50 0.7–0.9 µs, async mixed OLTP 2.77×
-    faster than SQLite).
-  - *Remaining:* Closing the remaining 94.8 µs vs 19.6 µs 100-row range-scan gap vs. SQLite
-    (e.g. `Reader::scan_range` / batched cache lookup or PK-clustered in-memory index); descending
+    `RunHandle::get_sorted`; inlined `Block`/`RunCursor` hot accessors; zero-clone `key_chunk`
+    with shard-batched, scan-resistant `RowCache::get_batch` and zero-resort `scan_range` on
+    clean reads (100-row range scan 4.78–4.90× faster than baseline: 12.0k ops/s, p50 75.7 µs);
+    O(1) PK point and range-scan fast paths in `PreparedSql`; projected PK point reads
+    (`point_read_value_projected` / `Txn::get_by_pk_projected`); MVCC-safe 16-shard O(1) LRU
+    `RowCache` (`LsmConfig::row_cache_bytes`, prepared SQL point reads ~290k ops/s vs SQLite
+    241.7k, warm p50 0.8–0.9 µs, async mixed OLTP 2.7× faster than SQLite).
+  - *Remaining:* Closing the remaining 75.7 µs vs 19.6 µs 100-row range-scan gap vs. SQLite
+    (e.g. PK-clustered in-memory index / zero-copy `ResultSet` over `Batch`); descending
     ordered-index scan with `LIMIT`; point-read memtable bound on large memtables.
 
 ---
