@@ -1140,3 +1140,117 @@ fn phase47_ctes_and_subqueries() {
         other => panic!("expected Query, got {other:?}"),
     }
 }
+
+#[test]
+fn per_table_storage_ddl_htap_and_reopen() {
+    let vfs = Arc::new(SimVfs::new(5401));
+    let cfg = EngineConfig::default();
+
+    // Open persistent LSM-default engine, create a column-primary table alongside a row-primary table.
+    {
+        let engine = Engine::create(vfs.clone(), cfg.clone()).unwrap();
+        assert_eq!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE products (
+                    id INT PRIMARY KEY,
+                    brand TEXT NOT NULL,
+                    price INT NOT NULL
+                ) WITH (storage = 'column')"
+            )
+            .unwrap(),
+            SqlResult::Ddl
+        );
+        assert_eq!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE orders (
+                    id INT PRIMARY KEY,
+                    product_id INT NOT NULL,
+                    qty INT NOT NULL
+                ) WITH (storage = 'row')"
+            )
+            .unwrap(),
+            SqlResult::Ddl
+        );
+
+        // Verify catalog recorded distinct per-table storage backends.
+        {
+            let r = engine.begin();
+            let prod_def = r.table_def(r.table("products").unwrap()).unwrap();
+            let ord_def = r.table_def(r.table("orders").unwrap()).unwrap();
+            assert_eq!(prod_def.storage, rizzdb_core::TableStorage::Column);
+            assert_eq!(ord_def.storage, rizzdb_core::TableStorage::Lsm);
+        }
+
+        // Invalid options / values are rejected.
+        assert!(matches!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad1 (id INT PRIMARY KEY) WITH (storage = 'parquet')"
+            ),
+            Err(Error::InvalidQuery { .. })
+        ));
+        assert!(matches!(
+            execute_sql(
+                &engine,
+                "CREATE TABLE bad2 (id INT PRIMARY KEY) WITH (compression = 'zstd')"
+            ),
+            Err(Error::InvalidQuery { .. })
+        ));
+
+        // Insert into both tables, create secondary index on column-primary table, and join across them.
+        execute_sql(
+            &engine,
+            "INSERT INTO products VALUES (1, 'Acme', 100), (2, 'Beta', 250), (3, 'Acme', 180)",
+        )
+        .unwrap();
+        execute_sql(&engine, "INSERT INTO orders VALUES (10, 1, 2), (11, 3, 4)").unwrap();
+        execute_sql(&engine, "CREATE INDEX idx_brand ON products (brand)").unwrap();
+
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT p.brand, SUM(o.qty) AS total_qty
+                 FROM orders o
+                 JOIN products p ON o.product_id = p.id
+                 GROUP BY p.brand"
+            ),
+            vec![vec![Value::text("Acme"), Value::Int64(6)]]
+        );
+        engine.close().unwrap();
+    }
+
+    // Reopen and verify per-table storage metadata, data, and index queries survive restart.
+    {
+        let engine = Engine::open(vfs, cfg).unwrap();
+        {
+            let r = engine.begin();
+            assert_eq!(
+                r.table_def(r.table("products").unwrap()).unwrap().storage,
+                rizzdb_core::TableStorage::Column
+            );
+            assert_eq!(
+                r.table_def(r.table("orders").unwrap()).unwrap().storage,
+                rizzdb_core::TableStorage::Lsm
+            );
+        }
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT id FROM products WHERE brand = 'Acme' ORDER BY id ASC"
+            ),
+            vec![vec![Value::Int64(1)], vec![Value::Int64(3)]]
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT p.id, o.qty FROM orders o JOIN products p ON o.product_id = p.id ORDER BY p.id ASC"
+            ),
+            vec![
+                vec![Value::Int64(1), Value::Int64(2)],
+                vec![Value::Int64(3), Value::Int64(4)],
+            ]
+        );
+    }
+}
