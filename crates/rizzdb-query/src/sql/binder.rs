@@ -217,6 +217,11 @@ where
                 negated: *negated,
             }
         }
+        SqlExpr::BinOp(..) | SqlExpr::Neg(_) | SqlExpr::Case { .. } | SqlExpr::Func { .. } => {
+            return Err(invalid(
+                "arithmetic, CASE, and scalar functions are not supported in this clause",
+            ));
+        }
     })
 }
 
@@ -236,10 +241,14 @@ pub(crate) fn bind_table_filter(def: &TableDef, expr: &SqlExpr) -> Result<BoundE
 
 /// Binds a parsed [`SelectStmt`] into a typed [`LogicalPlan`].
 pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<LogicalPlan> {
+    let from = stmt
+        .from
+        .as_ref()
+        .ok_or_else(|| invalid("FROM clause is required for logical planning"))?;
     let has_joins = !stmt.joins.is_empty();
-    let base_id = reader.table_id(&stmt.from.name)?;
+    let base_id = reader.table_id(&from.name)?;
     let base_def = reader.table_def(base_id)?;
-    let mut scope = BindScope::from_table(&stmt.from, &base_def, has_joins);
+    let mut scope = BindScope::from_table(from, &base_def, has_joins);
     let mut plan = LogicalPlan::TableScan {
         table: base_id,
         def: base_def,
@@ -391,6 +400,11 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
                     proj_schema.push((out_name.clone(), out_type));
                     output_meta.push((out_name, None, out_type));
                 }
+                SelectItem::Expr { .. } => {
+                    return Err(invalid(
+                        "expression projection items are evaluated outside the plain planner",
+                    ));
+                }
             }
         }
 
@@ -475,6 +489,11 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
                     output_meta.push((out_name, Some(sc.qualifier.clone()), sc.data_type));
                 }
                 SelectItem::Agg { .. } => unreachable!("handled in is_agg branch"),
+                SelectItem::Expr { .. } => {
+                    return Err(invalid(
+                        "expression projection items are evaluated outside the plain planner",
+                    ));
+                }
             }
         }
         plan = LogicalPlan::Project {

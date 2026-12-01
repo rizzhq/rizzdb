@@ -25,7 +25,7 @@ follow-ups remain) · `Done` (complete).
 | `Q3` | Query Engine | Hash join & join planning | `Q2` | **Partial** | [Phase 33](specs/phase-33-hash-join-and-logical-exec.md) |
 | `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 43](specs/phase-43-bulk-load-pk-uniqueness-fast-path.md) |
 | `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **Planned** | — |
-| `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Partial** | [Phase 45](specs/phase-45-ddl-and-having.md) |
+| `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Partial** | [Phase 46](specs/phase-46-select-expressions-case-and-functions.md) |
 | `S2` | SQL Frontend | `sqllogictest` corpus & DuckDB/model differentials | `S1` | **Planned** | — |
 | `N1` | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
 | `N2` | Facade & Server | Standalone server & PostgreSQL wire protocol | `S1`, `N1` | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
@@ -103,16 +103,19 @@ Optimizing for high-rate event marking and fast set-algebra analytics over user 
 
 ## 3. SQL Frontend
 
-- **`S1` — Core SQL parser, binder, executor & DDL/DML** · **Partial** ([Phase 34](specs/phase-34-sql-frontend.md), [Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 44](specs/phase-44-sql-expressions-and-pagination.md), [Phase 45](specs/phase-45-ddl-and-having.md)) · *(depends on: `Q1`, `Q3`)*
+- **`S1` — Core SQL parser, binder, executor & DDL/DML** · **Partial** ([Phase 34](specs/phase-34-sql-frontend.md), [Phase 36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [Phase 44](specs/phase-44-sql-expressions-and-pagination.md), [Phase 45](specs/phase-45-ddl-and-having.md), [Phase 46](specs/phase-46-select-expressions-case-and-functions.md)) · *(depends on: `Q1`, `Q3`)*
   - *Done:* Zero-dependency SQL lexer, recursive-descent parser (`MAX_EXPR_DEPTH = 64`), binder
     (with ADR 0026 `Decimal`/`Date`/`Timestamp` support), positional `$1, $2, ...` parameters and
     `PreparedSql`, O(1) PK fast-paths for `SELECT`/`UPDATE`/`DELETE`, and executor for `SELECT`
-    (joins, aggregates, `GROUP BY`, `HAVING`, `ORDER BY`, `DISTINCT`, `LIMIT`/`OFFSET`, `[NOT] IN`,
-    `[NOT] LIKE`), `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE` (with checked `+`/`-`/`*`/`/`
-    arithmetic expressions), `DELETE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE [IF EXISTS]`,
+    (with or without `FROM`, joins, aggregates, `GROUP BY`, `HAVING`, `ORDER BY`, `DISTINCT`,
+    `LIMIT`/`OFFSET`, `[NOT] IN`, `[NOT] LIKE`, `[NOT] BETWEEN`, `CASE WHEN`, arithmetic
+    expressions, scalar functions `COALESCE`/`NULLIF`/`ABS`/`LOWER`/`UPPER`/`LENGTH`/`TRIM`/`SUBSTR`),
+    `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE` (with checked `+`/`-`/`*`/`/` arithmetic expressions),
+    `DELETE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE [IF EXISTS]`,
     `ALTER TABLE ADD/DROP/RENAME COLUMN`, `CREATE [UNIQUE] INDEX [USING BITMAP|ORDERED]`,
     `DROP INDEX`.
-  - *Remaining:* `CASE WHEN`, `SELECT`-list arithmetic/scalar functions, subqueries / CTEs.
+  - *Remaining:* Subqueries & CTEs (`WITH ... AS (...)`, derived tables, `IN (SELECT ...)`,
+    `EXISTS (SELECT ...)`, scalar subqueries).
 - **`S2` — SQL verification corpus** · **Planned** · *(depends on: `S1`)*
   - `sqllogictest`-style corpus and differential testing against the reference model and DuckDB.
 
