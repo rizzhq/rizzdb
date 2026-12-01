@@ -1409,9 +1409,28 @@
     });
     $("btn-insp-size").addEventListener("click", () => {
       document.body.classList.remove("insp-collapsed");
+      document.documentElement.style.removeProperty("--insp-height");
       $("btn-insp-toggle").textContent = "Hide";
       const expanded = document.body.classList.toggle("insp-expanded");
       $("btn-insp-size").textContent = expanded ? "Compact" : "Expand";
+    });
+
+    // Drag-to-resize top edge of Engine Log
+    const resizer = $("inspector-resize");
+    resizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      document.body.classList.remove("insp-collapsed", "insp-expanded");
+      $("btn-insp-toggle").textContent = "Hide";
+      const onMove = (ev) => {
+        const h = Math.max(96, Math.min(window.innerHeight - 180, window.innerHeight - ev.clientY));
+        document.documentElement.style.setProperty("--insp-height", `${h}px`);
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
     });
   }
 
