@@ -199,12 +199,18 @@ class Gateway(unittest.TestCase):
         gw.serial("t1")
 
     def test_no_session_is_shared_across_threads(self):
-        threads = [threading.Thread(target=self.exercise) for _ in range(3)]
+        barrier = threading.Barrier(4)
+
+        def run():
+            self.exercise()
+            barrier.wait(timeout=5)
+
+        threads = [threading.Thread(target=run) for _ in range(3)]
         for t in threads:
             t.start()
+        run()
         for t in threads:
             t.join()
-        self.exercise()
         by_thread = {}
         for thread, session, *_ in FakeSession.calls:
             by_thread.setdefault(thread, set()).add(session)
