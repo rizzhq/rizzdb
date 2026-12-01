@@ -637,9 +637,18 @@ fn try_exec_pk_select(
     }
     let col_ids: Vec<ColumnId> = out_cols.iter().map(|(id, _, _)| *id).collect();
     let Some((_, vals)) = reader.get_by_pk_projected(table_id, &[key_val], &col_ids)? else {
-        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+        return Ok(Some(ResultSet::new(meta, Vec::new())));
     };
-    Ok(Some(ResultSet::from_rows(meta, vec![vals])))
+    let mut cols: Vec<rizzdb_core::Column> = Vec::with_capacity(vals.len());
+    for ((_, _, dt), v) in out_cols.iter().zip(&vals) {
+        let mut col = rizzdb_core::Column::with_capacity(*dt, 1);
+        col.push(v);
+        cols.push(col);
+    }
+    Ok(Some(ResultSet::new(
+        meta,
+        vec![rizzdb_core::ResultBatch::new(cols)],
+    )))
 }
 
 fn try_exec_fast_path(
@@ -836,27 +845,29 @@ fn try_exec_pk_range(
         return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
     }
     let mut rows = reader.scan_range(table_id, &range)?;
+    if rows.is_empty() {
+        return Ok(Some(ResultSet::new(meta, Vec::new())));
+    }
     if let Some(limit) = fp.limit
         && rows.len() > limit
     {
         rows.truncate(limit);
     }
-    let full_identity = fp.projection.is_none() && def.columns.len() == out_cols.len();
-    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    if full_identity {
-        for (_, row) in rows {
-            out_rows.push(row.values().to_vec());
-        }
-    } else {
-        for (_, row) in rows {
-            let mut vals = Vec::with_capacity(out_cols.len());
-            for (id, _, _) in &out_cols {
-                vals.push(row.slot(&def, *id).clone());
-            }
-            out_rows.push(vals);
+    // Phase 42: push directly into columnar `Column`s (zero intermediate `Vec<Vec<Value>>`
+    // allocations and zero `Value::clone` on the range-scan SQL fast path).
+    let mut cols: Vec<rizzdb_core::Column> = out_cols
+        .iter()
+        .map(|(_, _, dt)| rizzdb_core::Column::with_capacity(*dt, rows.len()))
+        .collect();
+    for (_, row) in &rows {
+        for (col, (id, _, _)) in cols.iter_mut().zip(&out_cols) {
+            col.push(row.slot(&def, *id));
         }
     }
-    Ok(Some(ResultSet::from_rows(meta, out_rows)))
+    Ok(Some(ResultSet::new(
+        meta,
+        vec![rizzdb_core::ResultBatch::new(cols)],
+    )))
 }
 
 fn resolve_fast_path_columns(

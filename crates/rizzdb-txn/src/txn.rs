@@ -580,8 +580,11 @@ impl<'e> Txn<'e> {
         columns: &[ColumnId],
     ) -> Result<Option<(RowId, Vec<Value>)>> {
         self.guarded(Some(t), || {
-            let ((encoded, def), authority) =
-                self.resolve(t, |def| Ok((Key::encode(def, key)?, def.clone())))?;
+            // Phase 42: borrow `&TableDef` and `&dyn TableReader` directly from the transaction's
+            // immutable catalog snapshot (zero `TableDef::clone`, zero `Arc::clone`).
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let encoded = Key::encode(def, key)?;
             for c in columns {
                 if c.index() >= def.columns.len() {
                     return Err(Error::UnknownColumnName {
@@ -589,17 +592,30 @@ impl<'e> Txn<'e> {
                     });
                 }
             }
+            let reader = &*store.table(t).reader;
             if self.writes.is_empty() {
-                let stored: Vec<usize> = columns
-                    .iter()
-                    .filter(|c| !def.is_dropped(**c))
-                    .map(|c| c.index())
-                    .collect();
-                let Some((id, row)) = authority.reader.get_by_key_projected(
-                    self.snapshot.read_ts,
-                    &encoded,
-                    &stored,
-                )?
+                let mut stack_slots = [0usize; 8];
+                let mut heap_slots = Vec::new();
+                let stored: &[usize] = if columns.len() <= stack_slots.len() {
+                    let mut len = 0;
+                    for c in columns {
+                        if !def.is_dropped(*c) {
+                            stack_slots[len] = c.index();
+                            len += 1;
+                        }
+                    }
+                    &stack_slots[..len]
+                } else {
+                    heap_slots.reserve(columns.len());
+                    for c in columns {
+                        if !def.is_dropped(*c) {
+                            heap_slots.push(c.index());
+                        }
+                    }
+                    &heap_slots
+                };
+                let Some((id, row)) =
+                    reader.get_by_key_projected(self.snapshot.read_ts, &encoded, stored)?
                 else {
                     return Ok(None);
                 };
@@ -608,13 +624,12 @@ impl<'e> Txn<'e> {
                     if def.is_dropped(c) {
                         out.push(Value::Null);
                     } else {
-                        out.push(row.slot(&def, c).clone());
+                        out.push(row.slot(def, c).clone());
                     }
                 }
                 return Ok(Some((id, out)));
             }
-            let Some((id, row)) = self.overlaid_by_key(&*authority.reader, t, key, &encoded)?
-            else {
+            let Some((id, row)) = self.overlaid_by_key(reader, t, key, &encoded)? else {
                 return Ok(None);
             };
             let out = columns
@@ -623,7 +638,7 @@ impl<'e> Txn<'e> {
                     if def.is_dropped(c) {
                         Value::Null
                     } else {
-                        row.slot(&def, c).clone()
+                        row.slot(def, c).clone()
                     }
                 })
                 .collect();
@@ -1025,15 +1040,17 @@ impl<'e> Txn<'e> {
 
     /// The overlaid row with this primary key.
     fn get_by_pk_unguarded(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
-        let ((encoded, conform), authority) =
-            self.resolve(t, |def| Ok((Key::encode(def, key)?, Conformer::of(def))))?;
+        let store = &*self.catalog;
+        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        let encoded = Key::encode(def, key)?;
+        let reader = &*store.table(t).reader;
         if self.writes.is_empty() {
-            return Ok(authority
-                .reader
+            let conform = Conformer::of(def);
+            return Ok(reader
                 .get_by_key(self.snapshot.read_ts, &encoded)?
                 .map(|(id, row)| (id, conform.row(row))));
         }
-        self.overlaid_by_key(&*authority.reader, t, key, &encoded)
+        self.overlaid_by_key(reader, t, key, &encoded)
     }
 
     /// The overlaid view of a table, in `RowId` order.
@@ -1046,16 +1063,15 @@ impl<'e> Txn<'e> {
     /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
     /// then an empty range returns no rows.
     fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
+        let store = &*self.catalog;
+        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
         if range.is_empty() {
             return Ok(Vec::new());
         }
+        let reader = &*store.table(t).reader;
         // Phase 21: the table's key-range cursor, collected.
-        let mut cursor = authority.reader.key_range(
-            self.snapshot.read_ts,
-            range,
-            crate::table::Projection::Rows,
-        )?;
+        let mut cursor =
+            reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
         let mut found = Vec::new();
         loop {
             let chunk = cursor.next_chunk(self.engine.work_batch())?;
@@ -1070,6 +1086,7 @@ impl<'e> Txn<'e> {
                 break;
             }
         }
+        let conform = Conformer::of(def);
         let committed = conform.rows(found);
         // Phase 36: `key_range` already emits rows in primary-key order; when the transaction
         // has no buffered writes to `t`, skip both overlay and re-sorting.
