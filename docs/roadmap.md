@@ -24,7 +24,7 @@ follow-ups remain) · `Done` (complete).
 | `Q2` | Query Engine | Streaming physical operators & batch representation | `Q1` | **Partial** | [Phase 32](specs/phase-32-streaming-operators.md) |
 | `Q3` | Query Engine | Hash join & join planning | `Q2` | **Partial** | [Phase 33](specs/phase-33-hash-join-and-logical-exec.md) |
 | `Q4` | Query Engine | Read path & point-read tuning | — | **Partial** | [Phase 43](specs/phase-43-bulk-load-pk-uniqueness-fast-path.md) |
-| `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **Done** | [Phase 49](specs/phase-49-event-and-cohort-analytics.md) |
+| `E1` | Event Analytics | `bitmapist`-style event & cohort analytics | — | **In progress** | [Phase 50](specs/phase-50-event-store-chunk-persistence.md) |
 | `S1` | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `Q1`, `Q3` | **Done** | [Phase 47](specs/phase-47-ctes-and-subqueries.md) |
 | `S2` | SQL Frontend | `sqllogictest` corpus & SQLite/model differentials | `S1` | **Done** | [Phase 48](specs/phase-48-sqllogictest-and-differentials.md) |
 | `N1` | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Partial** | [Phase 35](specs/phase-35-facade-and-pgwire-server.md) |
@@ -89,14 +89,17 @@ DataFusion, Arrow and DuckDB as design and performance references.
 Optimizing for high-rate event marking and fast set-algebra analytics over user sets
 ([suggestions.md](suggestions.md), 2026-11-29).
 
-- **`E1` — Event & cohort analytics** · **Done** ([Phase 49](specs/phase-49-event-and-cohort-analytics.md))
+- **`E1` — Event & cohort analytics** · **Done** ([Phase 49](specs/phase-49-event-and-cohort-analytics.md), [Phase 50](specs/phase-50-event-store-chunk-persistence.md))
   - *Done:* Full roaring set-algebra on `PBitmap` (`and`, `or`, `xor`, `andnot`, zero-materialization
-    `or_len`/`xor_len`/`andnot_len`); durable `EventStore` (`rizzdb::events`, `Database::events`)
-    backed by `(event, bucket, user_id)` with idempotent `mark`/`mark_batch`/`unmark`,
-    `EventExpr` algebra (`Event`, `AnyBucket`, `And`, `Or`, `Xor`, `AndNot`), `count`/`contains`/
-    `users`, and `CohortTable` retention matrices; repeatable `rizzdb-experiment events-cohort`
-    benchmark (27.9k marks/s, 0.13 µs `COUNT`, 10 µs `AND`/`OR`/`XOR`, 759 µs for a full 12×8
-    retention cohort table).
+    `or_len`/`xor_len`/`andnot_len`, per-chunk serialization); durable `EventStore`
+    (`rizzdb::events`, `Database::events`) persisted as compact roaring chunks
+    `(event, bucket, chunk, card, data)` with `Durability::Sync`/`Async` + `flush()`, `TimeBucket`
+    calendar helpers (`hour`/`day`/`week`/`month`/`day_ymd`), idempotent `mark`/`mark_batch`/
+    `unmark`, `EventExpr` algebra (`Event`, `AnyBucket`, `And`, `Or`, `Xor`, `AndNot`),
+    `count`/`contains`/`users`, and `CohortTable` retention matrices; repeatable
+    `rizzdb-experiment events-cohort` benchmark (**239k marks/s** Sync, **607k marks/s** Async +
+    flush, **2.64 ms** reopen for 100k marks, **< 0.1 µs** `COUNT`, **15 µs** `AND`/`OR`/`XOR`,
+    **787 µs** for a full 12×8 retention cohort table).
 
 ---
 

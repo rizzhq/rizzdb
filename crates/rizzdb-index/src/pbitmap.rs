@@ -316,6 +316,41 @@ impl PBitmap {
         self.chunks.iter().map(|(hi, c)| (*hi, &**c))
     }
 
+    /// Serializes chunk `hi` into roaring portable bytes, returning `(chunk_len, bytes)` if the
+    /// chunk is present (Phase 50).
+    pub fn chunk_bytes(&self, hi: u64) -> Option<(u64, Vec<u8>)> {
+        let c = self.chunks.get(&hi)?;
+        let mut buf = Vec::with_capacity(c.serialized_size());
+        c.serialize_into(&mut buf)
+            .expect("Vec<u8> write cannot fail");
+        Some((c.len(), buf))
+    }
+
+    /// Inserts or replaces chunk `hi` from roaring portable bytes (Phase 50).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `bytes` is not a valid roaring container with values `< 2^16`.
+    pub fn set_chunk_bytes(&mut self, hi: u64, bytes: &[u8]) -> std::result::Result<(), String> {
+        let chunk = RoaringBitmap::deserialize_from(bytes)
+            .map_err(|e| format!("invalid roaring chunk {hi}: {e}"))?;
+        if chunk.is_empty() {
+            if let Some(old) = self.chunks.remove(&hi) {
+                self.len -= old.len();
+            }
+            return Ok(());
+        }
+        if chunk.max().is_some_and(|m| m >= 1 << 16) {
+            return Err(format!("roaring chunk {hi} has value >= 2^16"));
+        }
+        let new_len = chunk.len();
+        if let Some(old) = self.chunks.insert(hi, Arc::new(chunk)) {
+            self.len -= old.len();
+        }
+        self.len += new_len;
+        Ok(())
+    }
+
     /// The number of chunks.
     pub(crate) fn chunk_count(&self) -> usize {
         self.chunks.len()

@@ -1,17 +1,21 @@
-//! `bitmapist`-style event and retention-cohort analytics (Phase 49, `E1`).
+//! `bitmapist`-style event and retention-cohort analytics (Phase 49–50, `E1`).
 //!
 //! Each `(event, bucket)` pair is represented as a persistent 64-bit roaring bitmap ([`UserSet`])
-//! of user IDs, backed durably by a standard RizzDB table `(event TEXT, bucket INT, user_id INT)`
-//! with composite primary key `(event, bucket, user_id)`.
+//! of user IDs, backed durably by a standard RizzDB table of roaring chunks:
+//! `(event TEXT NOT NULL, bucket INT NOT NULL, chunk INT NOT NULL, card INT NOT NULL, data TEXT NOT NULL)`
+//! with composite primary key `(event, bucket, chunk)`.
 //!
 //! - Writes (`mark`, `mark_batch`, `unmark`) are idempotent, transactional, and durable across
-//!   crash/reopen (rebuilding bitmaps on [`EventStore::open`]).
+//!   crash/reopen, persisting only dirty roaring chunks (up to 65 536 users per chunk row) instead
+//!   of one row per mark.
 //! - Reads (`count`, `contains`, `users`, `cohort`) evaluate roaring set algebra (`AND`, `OR`,
 //!   `XOR`, `AND NOT`, multi-bucket unions) directly on the bitmaps in microseconds without
-//!   scanning table rows, while the underlying table remains fully queryable via SQL.
+//!   scanning table rows, while the underlying table remains directly queryable via SQL
+//!   (e.g. `SELECT bucket, SUM(card) FROM events WHERE event = 'signup' GROUP BY bucket`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use rizzdb_base::sync::{RwLock, read, write};
 use rizzdb_core::{
@@ -19,7 +23,48 @@ use rizzdb_core::{
 };
 use rizzdb_index::pbitmap::PBitmap;
 
-use crate::Engine;
+use crate::{Durability, Engine};
+
+/// Calendar time-bucket helpers (`bitmapist`-style hour/day/week/month bucket indices, Phase 50).
+pub struct TimeBucket;
+
+impl TimeBucket {
+    /// Hour bucket index from Unix epoch seconds (floor division by 3 600).
+    #[inline]
+    pub const fn hour(unix_secs: i64) -> i64 {
+        unix_secs.div_euclid(3_600)
+    }
+
+    /// Day bucket index from Unix epoch seconds (floor division by 86 400).
+    #[inline]
+    pub const fn day(unix_secs: i64) -> i64 {
+        unix_secs.div_euclid(86_400)
+    }
+
+    /// Week bucket index from Unix epoch seconds (7-day buckets aligned to Monday 1970-01-05).
+    #[inline]
+    pub const fn week(unix_secs: i64) -> i64 {
+        // 1970-01-01 was Thursday (+3 days from Monday 1969-12-29).
+        (Self::day(unix_secs) + 3).div_euclid(7)
+    }
+
+    /// Month bucket index (`year * 12 + (month - 1)` for `month` in `1..=12`).
+    #[inline]
+    pub const fn month(year: i32, month: u32) -> i64 {
+        (year as i64) * 12 + (month as i64 - 1)
+    }
+
+    /// Day bucket index (days since 1970-01-01) from a proleptic Gregorian `(year, month, day)`.
+    pub const fn day_ymd(year: i32, month: u32, day: u32) -> i64 {
+        let y = (year as i64) - if month <= 2 { 1 } else { 0 };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let m = month as i64;
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+}
 
 /// Persistent roaring bitmap of 64-bit user IDs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -215,28 +260,31 @@ pub struct CohortTable {
     pub rows: Vec<CohortRow>,
 }
 
-/// Durable, `bitmapist`-style event & cohort store backed by a RizzDB table
-/// `(event TEXT, bucket INT, user_id INT)` with composite primary key `(event, bucket, user_id)`.
+/// Durable, `bitmapist`-style event & cohort store backed by a RizzDB roaring-chunk table
+/// `(event TEXT, bucket INT, chunk INT, card INT, data TEXT)` with composite primary key
+/// `(event, bucket, chunk)`.
 pub struct EventStore {
-    engine: std::sync::Arc<Engine>,
+    engine: Arc<Engine>,
     table_id: TableId,
     table_name: String,
+    durability: Durability,
     bitmaps: RwLock<BTreeMap<(String, i64), PBitmap>>,
 }
 
 impl EventStore {
-    /// Opens (or creates) an event store backed by `table_name` in `engine`.
+    /// Opens (or creates) an event store backed by `table_name` in `engine` with default
+    /// [`Durability::Sync`].
     ///
-    /// If `table_name` already exists, its rows are scanned once to reconstruct the in-memory
-    /// roaring bitmaps. If it does not exist, a new table `(event TEXT NOT NULL, bucket INT NOT
-    /// NULL, user_id INT NOT NULL)` with composite primary key `(event, bucket, user_id)` is
-    /// created.
+    /// If `table_name` already exists, its roaring chunk rows are scanned once to reconstruct the
+    /// in-memory roaring bitmaps. If it does not exist, a new table
+    /// `(event TEXT NOT NULL, bucket INT NOT NULL, chunk INT NOT NULL, card INT NOT NULL, data TEXT NOT NULL)`
+    /// with composite primary key `(event, bucket, chunk)` is created.
     ///
     /// # Errors
     ///
     /// Propagates DDL/scan errors or `Error::InvalidSchema` if an existing table with the same
     /// name has an incompatible schema.
-    pub fn open(engine: std::sync::Arc<Engine>, table_name: &str) -> Result<Self> {
+    pub fn open(engine: Arc<Engine>, table_name: &str) -> Result<Self> {
         let ro = engine.begin_read_only();
         let existing = ro.table(table_name);
         drop(ro);
@@ -258,8 +306,18 @@ impl EventStore {
                             nullable: false,
                         },
                         ColumnDef {
-                            name: "user_id".to_owned(),
+                            name: "chunk".to_owned(),
                             data_type: DataType::Int64,
+                            nullable: false,
+                        },
+                        ColumnDef {
+                            name: "card".to_owned(),
+                            data_type: DataType::Int64,
+                            nullable: false,
+                        },
+                        ColumnDef {
+                            name: "data".to_owned(),
+                            data_type: DataType::Text,
                             nullable: false,
                         },
                     ],
@@ -270,7 +328,7 @@ impl EventStore {
             Err(e) => return Err(e),
         };
 
-        // Rebuild roaring bitmaps from durable table state.
+        // Rebuild roaring bitmaps directly from persisted roaring chunks.
         let ro = engine.begin_read_only();
         let def = ro.table_def(table_id)?;
         let rows = ro.scan(table_id)?;
@@ -278,34 +336,66 @@ impl EventStore {
 
         let mut bitmaps: BTreeMap<(String, i64), PBitmap> = BTreeMap::new();
         for (_, row) in rows {
-            let (Value::Text(ev), Value::Int64(bucket), Value::Int64(uid)) = (
+            if def.columns.len() < 5 {
+                return Err(Error::InvalidSchema {
+                    message: format!(
+                        "table {table_name:?} does not match EventStore chunk schema (event, bucket, chunk, card, data)"
+                    ),
+                });
+            }
+            let (Value::Text(ev), Value::Int64(bucket), Value::Int64(chunk_hi), Value::Text(b64)) = (
                 row.slot(&def, ColumnId::new(0)),
                 row.slot(&def, ColumnId::new(1)),
                 row.slot(&def, ColumnId::new(2)),
+                row.slot(&def, ColumnId::new(4)),
             ) else {
                 return Err(Error::InvalidSchema {
                     message: format!(
-                        "table {table_name:?} does not match EventStore schema (event TEXT, bucket INT, user_id INT)"
+                        "table {table_name:?} does not match EventStore chunk schema (event, bucket, chunk, card, data)"
                     ),
                 });
             };
-            if let Ok(u) = u64::try_from(*uid) {
-                bitmaps
-                    .entry((ev.to_string(), *bucket))
-                    .or_default()
-                    .insert(u);
-            }
+            let hi = u64::try_from(*chunk_hi).map_err(|_| Error::InvalidSchema {
+                message: format!("negative chunk key {chunk_hi} in EventStore {table_name:?}"),
+            })?;
+            let bytes = base64_decode(b64).map_err(|msg| Error::InvalidSchema {
+                message: format!("corrupt chunk encoding in EventStore {table_name:?}: {msg}"),
+            })?;
+            bitmaps
+                .entry((ev.to_string(), *bucket))
+                .or_default()
+                .set_chunk_bytes(hi, &bytes)
+                .map_err(|msg| Error::InvalidSchema { message: msg })?;
         }
 
         Ok(Self {
             engine,
             table_id,
             table_name: table_name.to_owned(),
+            durability: Durability::Sync,
             bitmaps: RwLock::new(bitmaps),
         })
     }
 
-    /// Underlying RizzDB table name (queryable directly via SQL).
+    /// Configures commit durability ([`Durability::Sync`] by default, or [`Durability::Async`]
+    /// for WAL-buffered high-rate marking).
+    pub fn with_durability(mut self, durability: Durability) -> Self {
+        self.durability = durability;
+        self
+    }
+
+    /// Updates commit durability for subsequent `mark`/`mark_batch`/`unmark` calls.
+    pub fn set_durability(&mut self, durability: Durability) {
+        self.durability = durability;
+    }
+
+    /// Flushes any buffered [`Durability::Async`] commits to durable WAL storage.
+    pub fn flush(&self) -> Result<()> {
+        let _ = self.engine.sync()?;
+        Ok(())
+    }
+
+    /// Underlying RizzDB table name (queryable directly via SQL, e.g. `SUM(card)`).
     pub fn table_name(&self) -> &str {
         &self.table_name
     }
@@ -317,38 +407,11 @@ impl EventStore {
     ///
     /// Returns `Error::InvalidQuery` if `user_id > i64::MAX as u64` or propagates commit errors.
     pub fn mark(&self, event: &str, bucket: i64, user_id: u64) -> Result<bool> {
-        let uid_i64 = i64::try_from(user_id).map_err(|_| Error::InvalidQuery {
-            message: format!("user_id {user_id} exceeds i64::MAX"),
-        })?;
-        {
-            let guard = read(&self.bitmaps);
-            if guard
-                .get(&(event.to_owned(), bucket))
-                .is_some_and(|bm| bm.contains(user_id))
-            {
-                return Ok(false);
-            }
-        }
-        let mut tx = self.engine.begin();
-        let key = [
-            Value::text(event),
-            Value::Int64(bucket),
-            Value::Int64(uid_i64),
-        ];
-        if tx.get_by_pk(self.table_id, &key)?.is_none() {
-            tx.insert(self.table_id, Row::new(key.to_vec()))?;
-            tx.commit()?;
-        }
-        let mut guard = write(&self.bitmaps);
-        Ok(guard
-            .entry((event.to_owned(), bucket))
-            .or_default()
-            .insert(user_id))
+        Ok(self.mark_batch(&[(event, bucket, user_id)])? == 1)
     }
 
     /// Durably marks a batch of `(event, bucket, user_id)` tuples in a single transaction,
-    /// deduplicating against both the batch and existing bitmaps. Returns the count of newly
-    /// inserted marks.
+    /// persisting only the dirty roaring chunks. Returns the count of newly inserted marks.
     ///
     /// # Errors
     ///
@@ -358,51 +421,64 @@ impl EventStore {
         if marks.is_empty() {
             return Ok(0);
         }
-        let mut pending: Vec<(String, i64, u64, i64)> = Vec::new();
+
+        // Stage mutations on O(1)-cloned PBitmaps so a failed commit never mutates live state.
+        let mut staged: BTreeMap<(String, i64), PBitmap> = BTreeMap::new();
+        let mut dirty_chunks: BTreeSet<(String, i64, u64)> = BTreeSet::new();
+        let mut inserted = 0usize;
         {
             let guard = read(&self.bitmaps);
-            let mut seen_in_batch: BTreeMap<(&str, i64), PBitmap> = BTreeMap::new();
             for &(event, bucket, user_id) in marks {
-                let uid_i64 = i64::try_from(user_id).map_err(|_| Error::InvalidQuery {
-                    message: format!("user_id {user_id} exceeds i64::MAX"),
-                })?;
-                let already = guard
-                    .get(&(event.to_owned(), bucket))
-                    .is_some_and(|bm| bm.contains(user_id));
-                if already {
-                    continue;
+                if user_id > i64::MAX as u64 {
+                    return Err(Error::InvalidQuery {
+                        message: format!("user_id {user_id} exceeds i64::MAX"),
+                    });
                 }
-                if seen_in_batch
-                    .entry((event, bucket))
-                    .or_default()
-                    .insert(user_id)
-                {
-                    pending.push((event.to_owned(), bucket, user_id, uid_i64));
+                let key = (event.to_owned(), bucket);
+                let bm = staged
+                    .entry(key.clone())
+                    .or_insert_with(|| guard.get(&key).cloned().unwrap_or_default());
+                if bm.insert(user_id) {
+                    inserted += 1;
+                    dirty_chunks.insert((key.0, key.1, user_id >> 16));
                 }
             }
         }
-        if pending.is_empty() {
+        if inserted == 0 {
             return Ok(0);
         }
+
+        // Persist only the dirty roaring chunks in a single RizzDB transaction.
         let mut tx = self.engine.begin();
-        for (event, bucket, _, uid_i64) in &pending {
-            tx.insert(
-                self.table_id,
-                Row::new(vec![
-                    Value::text(event),
-                    Value::Int64(*bucket),
-                    Value::Int64(*uid_i64),
-                ]),
-            )?;
+        tx.set_durability(self.durability);
+        for (event, bucket, hi) in &dirty_chunks {
+            let bm = staged
+                .get(&(event.clone(), *bucket))
+                .expect("dirty chunk has staged bitmap");
+            let (card, bytes) = bm.chunk_bytes(*hi).expect("inserted chunk is non-empty");
+            let pk = [
+                Value::text(event),
+                Value::Int64(*bucket),
+                Value::Int64(*hi as i64),
+            ];
+            let row = Row::new(vec![
+                pk[0].clone(),
+                pk[1].clone(),
+                pk[2].clone(),
+                Value::Int64(card as i64),
+                Value::text(&base64_encode(&bytes)),
+            ]);
+            if let Some((row_id, _)) = tx.get_by_pk(self.table_id, &pk)? {
+                tx.update(self.table_id, row_id, row)?;
+            } else {
+                tx.insert(self.table_id, row)?;
+            }
         }
         tx.commit()?;
 
         let mut guard = write(&self.bitmaps);
-        let mut inserted = 0;
-        for (event, bucket, user_id, _) in pending {
-            if guard.entry((event, bucket)).or_default().insert(user_id) {
-                inserted += 1;
-            }
+        for (key, bm) in staged {
+            guard.insert(key, bm);
         }
         Ok(inserted)
     }
@@ -413,26 +489,62 @@ impl EventStore {
     ///
     /// Returns `Error::InvalidQuery` if `user_id > i64::MAX as u64` or propagates commit errors.
     pub fn unmark(&self, event: &str, bucket: i64, user_id: u64) -> Result<bool> {
-        let uid_i64 = i64::try_from(user_id).map_err(|_| Error::InvalidQuery {
-            message: format!("user_id {user_id} exceeds i64::MAX"),
-        })?;
-        let key = [
+        if user_id > i64::MAX as u64 {
+            return Err(Error::InvalidQuery {
+                message: format!("user_id {user_id} exceeds i64::MAX"),
+            });
+        }
+        let key = (event.to_owned(), bucket);
+        let mut updated_bm = {
+            let guard = read(&self.bitmaps);
+            let Some(bm) = guard.get(&key) else {
+                return Ok(false);
+            };
+            if !bm.contains(user_id) {
+                return Ok(false);
+            }
+            bm.clone()
+        };
+        updated_bm.remove(user_id);
+
+        let hi = user_id >> 16;
+        let pk = [
             Value::text(event),
             Value::Int64(bucket),
-            Value::Int64(uid_i64),
+            Value::Int64(hi as i64),
         ];
         let mut tx = self.engine.begin();
-        let Some((row_id, _)) = tx.get_by_pk(self.table_id, &key)? else {
-            return Ok(false);
-        };
-        tx.delete(self.table_id, row_id)?;
+        tx.set_durability(self.durability);
+        match updated_bm.chunk_bytes(hi) {
+            Some((card, bytes)) => {
+                let row = Row::new(vec![
+                    pk[0].clone(),
+                    pk[1].clone(),
+                    pk[2].clone(),
+                    Value::Int64(card as i64),
+                    Value::text(&base64_encode(&bytes)),
+                ]);
+                if let Some((row_id, _)) = tx.get_by_pk(self.table_id, &pk)? {
+                    tx.update(self.table_id, row_id, row)?;
+                } else {
+                    tx.insert(self.table_id, row)?;
+                }
+            }
+            None => {
+                if let Some((row_id, _)) = tx.get_by_pk(self.table_id, &pk)? {
+                    tx.delete(self.table_id, row_id)?;
+                }
+            }
+        }
         tx.commit()?;
 
         let mut guard = write(&self.bitmaps);
-        let removed = guard
-            .get_mut(&(event.to_owned(), bucket))
-            .is_some_and(|bm| bm.remove(user_id));
-        Ok(removed)
+        if updated_bm.is_empty() {
+            guard.remove(&key);
+        } else {
+            guard.insert(key, updated_bm);
+        }
+        Ok(true)
     }
 
     /// Evaluates the cardinality (`COUNT`) of `expr`, using zero-materialization popcounts for
@@ -617,4 +729,65 @@ fn eval_bitmap(map: &BTreeMap<(String, i64), PBitmap>, expr: &EventExpr) -> PBit
         EventExpr::Xor(a, b) => eval_bitmap(map, a).xor(&eval_bitmap(map, b)),
         EventExpr::AndNot(a, b) => eval_bitmap(map, a).andnot(&eval_bitmap(map, b)),
     }
+}
+
+const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(input: &[u8]) -> String {
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ENC[((triple >> 18) & 0x3F) as usize]);
+        out.push(B64_ENC[((triple >> 12) & 0x3F) as usize]);
+        out.push(if chunk.len() > 1 {
+            B64_ENC[((triple >> 6) & 0x3F) as usize]
+        } else {
+            b'='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ENC[(triple & 0x3F) as usize]
+        } else {
+            b'='
+        });
+    }
+    String::from_utf8(out).expect("base64 is valid ASCII/UTF-8")
+}
+
+fn b64_val(b: u8) -> std::result::Result<u32, String> {
+    match b {
+        b'A'..=b'Z' => Ok((b - b'A') as u32),
+        b'a'..=b'z' => Ok((b - b'a' + 26) as u32),
+        b'0'..=b'9' => Ok((b - b'0' + 52) as u32),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(format!("invalid base64 byte {b}")),
+    }
+}
+
+fn base64_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("base64 length must be a multiple of 4".to_owned());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for quad in bytes.as_chunks::<4>().0 {
+        let v0 = b64_val(quad[0])?;
+        let v1 = b64_val(quad[1])?;
+        let pad2 = quad[2] == b'=';
+        let pad3 = quad[3] == b'=';
+        let v2 = if pad2 { 0 } else { b64_val(quad[2])? };
+        let v3 = if pad3 { 0 } else { b64_val(quad[3])? };
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if !pad2 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if !pad3 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
