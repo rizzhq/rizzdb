@@ -354,7 +354,9 @@ pub fn run_oltp_embedded(dir: &Path, opts: &OltpEmbeddedOpts) -> OltpEmbeddedRep
         let rs = prep_pt
             .query(&ro, &[Value::Int64(id)])
             .expect("query point");
-        if let Value::Int64(b) = rs.to_rows()[0][0] {
+        if let Some(row) = rs.rows().next()
+            && let Value::Int64(b) = row.get(0)
+        {
             sink = sink.wrapping_add(b);
         }
         *slot = u64::try_from(s0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -409,10 +411,9 @@ pub fn run_oltp_embedded(dir: &Path, opts: &OltpEmbeddedOpts) -> OltpEmbeddedRep
         let rs = prep_rng
             .query(&ro, &[Value::Int64(id), Value::Int64(id + 100)])
             .expect("query range");
-        let rows = rs.to_rows();
-        assert_eq!(rows.len(), 100);
-        for row in rows {
-            if let Value::Int64(b) = row[1] {
+        assert_eq!(rs.row_count(), 100);
+        for row in rs.rows() {
+            if let Value::Int64(b) = row.get(1) {
                 sink = sink.wrapping_add(b);
             }
         }
