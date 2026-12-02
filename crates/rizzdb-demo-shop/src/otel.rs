@@ -453,15 +453,31 @@ fn post_otlp(
         Err(_) => send().map_err(|e| format!("POST {url}: {e}"))?,
     };
     let status = resp.status().as_u16();
-    if (200..300).contains(&status) {
-        return Ok(());
-    }
+    // Always read the body to its end: only then does ureq return the connection to the pool
+    // (an unread body closes it, and every export would pay a new TLS handshake).
     let text = resp.body_mut().read_to_string().unwrap_or_default();
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    Err(format!(
-        "HTTP {status}: {}",
-        text.chars().take(500).collect::<String>()
-    ))
+    let text: String = text.chars().take(500).collect();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}: {text}"));
+    }
+    // OTLP partial success: HTTP 200 with `partialSuccess.rejectedSpans > 0` means some spans
+    // were dropped (the body is `{}` when all were accepted).
+    if let Ok(v) = serde_json::from_str::<Value>(&text)
+        && let Some(ps) = v.get("partialSuccess")
+    {
+        let rejected = match ps.get("rejectedSpans") {
+            Some(Value::String(n)) => n.parse::<u64>().unwrap_or(0),
+            Some(n) => n.as_u64().unwrap_or(0),
+            None => 0,
+        };
+        if rejected > 0 {
+            return Err(format!(
+                "partial success, {rejected} spans rejected: {text}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn fetch_gcp_token(
@@ -687,5 +703,37 @@ mod tests {
         server.join().expect("server join");
         assert!(err.starts_with("HTTP 400: "), "{err}");
         assert!(err.contains("bad span"), "{err}");
+    }
+
+    #[test]
+    fn export_reuses_the_connection_and_reports_partial_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock otlp");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            // One connection serves both requests: the client must reuse it.
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut seen = Vec::new();
+            for body in [
+                "{}",
+                r#"{"partialSuccess": {"rejectedSpans": "2", "errorMessage": "too old"}}"#,
+            ] {
+                seen.push(read_http_request(&mut sock));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).expect("write");
+            }
+            seen
+        });
+        let agent = http_agent();
+        let url = format!("http://{addr}/v1/traces");
+        let payload = json!({ "resourceSpans": [] });
+        let cache = Mutex::new(None);
+        post_otlp(&agent, &url, &payload, &cache).expect("first export ok");
+        let err = post_otlp(&agent, &url, &payload, &cache).expect_err("partial success");
+        assert!(err.contains("2 spans rejected"), "{err}");
+        assert!(err.contains("too old"), "{err}");
+        assert_eq!(server.join().expect("server join").len(), 2);
     }
 }
