@@ -1729,12 +1729,19 @@ mod tests {
         expected.extend_from_slice(&[2, 1, 2, 2, 0, 3, 1]);
         assert_eq!(encode_record(&ordered), expected);
         assert_eq!(decode_record(&expected), Ok(ordered));
+        let fulltext = rec(CatalogChange::CreateIndex(index(IndexKind::Fulltext {
+            columns: vec![ColumnId::new(2), ColumnId::new(0x0103)],
+        })));
+        let mut expected = def_head();
+        expected.extend_from_slice(&[3, 2, 2, 0, 3, 1]);
+        assert_eq!(encode_record(&fulltext), expected);
+        assert_eq!(decode_record(&expected), Ok(fulltext));
         let mut bad_kind = def_head();
-        bad_kind.extend_from_slice(&[3, 0]);
+        bad_kind.extend_from_slice(&[4, 0]);
         assert!(
             decode_record(&bad_kind)
                 .unwrap_err()
-                .contains("invalid index kind 3")
+                .contains("invalid index kind 4")
         );
         for (tag, change) in [
             (
