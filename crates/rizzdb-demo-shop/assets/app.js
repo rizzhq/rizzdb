@@ -165,14 +165,61 @@
 
   // ================= API & ENGINE LOG =================
   async function api(url, opts) {
-    const res = await fetch(url, opts);
-    const data = await res.json();
+    let res;
+    try {
+      res = await fetch(url, opts);
+    } catch (_) {
+      throw new Error("Network error: the demo server could not be reached. Check your connection and try again.");
+    }
+    // Errors from Cloud Run itself (an instance restarting, overloaded) are plain text, not JSON.
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) { data = null; }
     if (data && Array.isArray(data.queries)) {
       logTraces(data.queries);
     }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      if (data && data.error) throw new Error(data.error);
+      if (res.status === 503 || res.status === 502 || res.status === 504) {
+        throw new Error("The demo server is busy or restarting. Try again in a few seconds.");
+      }
+      throw new Error(`Request failed (HTTP ${res.status}).`);
+    }
+    if (data === null) throw new Error("The server sent an unreadable response. Try again.");
     return data;
   }
+
+  // An error in place of a view's content, with a retry button.
+  function showLoadError(containerId, err, retry) {
+    const el = $(containerId);
+    if (!el) return;
+    el.innerHTML = `<div class="empty-state load-error"><h3>Could not load this view</h3>
+      <p class="muted">${esc(err && err.message ? err.message : String(err))}</p>
+      <button type="button" class="btn-primary" data-retry>Try again</button></div>`;
+    const btn = el.querySelector("[data-retry]");
+    if (btn && retry) btn.addEventListener("click", () => retry());
+  }
+
+  // Last resort for failures no view handles: a dismissable toast.
+  function showToast(message) {
+    let t = $("toast");
+    if (!t) {
+      t = document.createElement("div");
+      t.id = "toast";
+      t.className = "toast";
+      t.setAttribute("role", "alert");
+      document.body.appendChild(t);
+    }
+    t.innerHTML = `<span>${esc(message)}</span><button type="button" aria-label="Dismiss">×</button>`;
+    t.querySelector("button").addEventListener("click", () => t.classList.remove("show"));
+    t.classList.add("show");
+    clearTimeout(showToast.timer);
+    showToast.timer = setTimeout(() => t.classList.remove("show"), 8000);
+  }
+  window.addEventListener("unhandledrejection", (e) => {
+    const r = e.reason;
+    showToast(r && r.message ? r.message : "Something went wrong. Try again.");
+  });
 
   function classifyTrace(sql) {
     if (sql.startsWith("FACETS ") && sql.includes("[Bitmap]")) return { cls: "bitmap", label: "BITMAP" };
@@ -313,7 +360,12 @@
     startProgress();
     try {
       if (view === "product" && productId) {
-        await openProductPage(productId, cachedProduct, { push });
+        try {
+          await openProductPage(productId, cachedProduct, { push });
+        } catch (err) {
+          setVisibleView("product");
+          showLoadError("pdp-content", err, () => navigate("product", { push: false, productId }));
+        }
       } else if (view === "analytics") {
         await loadAnalytics();
         if (push && window.location.pathname !== "/analytics") {
@@ -1278,6 +1330,16 @@
 
   // ================= ANALYTICS, SQL, ORDERS =================
   async function loadAnalytics() {
+    try {
+      await loadAnalyticsData();
+    } catch (err) {
+      state.analyticsLoaded = false;
+      ["analytics-funnel", "analytics-categories", "analytics-top", "analytics-cohort"].forEach((id) => { if ($(id)) $(id).innerHTML = ""; });
+      showLoadError("analytics-kpis", err, async () => { startProgress(); await loadAnalytics(); stopProgress(); });
+    }
+  }
+
+  async function loadAnalyticsData() {
     const data = await api("/api/analytics");
     state.analyticsLoaded = true;
     $("analytics-kpis").innerHTML = `
@@ -1388,6 +1450,15 @@
   }
 
   async function loadOrders() {
+    try {
+      await loadOrdersData();
+    } catch (err) {
+      state.ordersLoadedFor = null;
+      showLoadError("orders-list", err, async () => { startProgress(); await loadOrders(); stopProgress(); });
+    }
+  }
+
+  async function loadOrdersData() {
     const uid = state.customerId;
     $("orders-user-label").textContent = String(uid);
     $("orders-user-input").value = String(uid);
@@ -1569,7 +1640,14 @@
     initSqlPresets();
     renderCart();
 
-    const cats = await api("/api/categories");
+    let cats;
+    try {
+      cats = await api("/api/categories");
+    } catch (err) {
+      setVisibleView("store");
+      showLoadError("product-grid", err, () => window.location.reload());
+      return;
+    }
     state.categories = cats.categories || [];
     state.brands = cats.brands || [];
     state.colors = cats.colors || [];
