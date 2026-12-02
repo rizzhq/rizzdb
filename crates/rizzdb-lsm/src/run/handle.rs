@@ -493,6 +493,41 @@ impl RunHandle {
         &self.props
     }
 
+    /// Phase 61 (`#36`): about how many entries of this run have a key in `[lower, upper]`,
+    /// from its index alone (no I/O): the blocks whose key ranges meet the bounds times the
+    /// run's mean entries per block. Over by at most a block at each end; versions and
+    /// tombstones count as entries.
+    pub fn estimate_entries(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+    ) -> u64 {
+        use std::ops::Bound;
+        let n = self.index.count;
+        if n == 0 || self.props.entries == 0 {
+            return 0;
+        }
+        let below_lower = |key: &[u8]| match lower {
+            Bound::Included(l) => key < l,
+            Bound::Excluded(l) => key <= l,
+            Bound::Unbounded => false,
+        };
+        let above_upper = |key: &[u8]| match upper {
+            Bound::Included(u) => key > u,
+            Bound::Excluded(u) => key >= u,
+            Bound::Unbounded => false,
+        };
+        if below_lower(&self.props.max_key) || above_upper(&self.props.min_key) {
+            return 0;
+        }
+        // Block `b` holds the keys after block `b - 1`'s last key, up to its own last key.
+        let last = |b: usize| self.index.entry(b).last_key;
+        let first_block = partition(n, |b| below_lower(last(b)));
+        let end_block = partition(n, |b| !above_upper(last(b)));
+        let blocks = (end_block.min(n - 1) + 1).saturating_sub(first_block) as u64;
+        blocks.saturating_mul(self.props.entries).div_ceil(n as u64)
+    }
+
     /// The filter.
     pub fn filter(&self) -> &BloomFilter {
         &self.filter
@@ -572,4 +607,18 @@ impl Drop for RunHandle {
             retire(self.run.file.id);
         }
     }
+}
+
+/// The first `i` in `0..n` with `!pred(i)`, for a `pred` true on a prefix.
+fn partition(n: usize, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }

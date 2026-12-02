@@ -266,6 +266,18 @@ impl Levels {
             .flat_map(|(l, runs)| runs.iter().map(move |r| (l, r)))
     }
 
+    /// Phase 61 (`#36`): about how many entries of the tree's runs have a key in `[lower,
+    /// upper]` ([`RunHandle::estimate_entries`] summed; memtables not counted).
+    pub fn estimate_entries(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+    ) -> u64 {
+        self.runs()
+            .map(|(_, r)| r.estimate_entries(lower, upper))
+            .sum()
+    }
+
     /// Number of runs.
     pub fn run_count(&self) -> usize {
         self.levels.iter().map(Vec::len).sum()

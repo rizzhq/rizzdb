@@ -437,6 +437,28 @@ impl LsmAuthority {
 }
 
 impl TableReader for LsmAuthority {
+    fn index_entries_estimate(
+        &self,
+        index: rizzdb_core::IndexId,
+        range: &rizzdb_core::KeyRange,
+    ) -> Option<u64> {
+        if range.is_empty() {
+            return Some(0);
+        }
+        let root = self.load();
+        let levels = root.version.get(Tree::Index(index))?;
+        Some(levels.estimate_entries(
+            bound_key(range.lower.as_ref()),
+            bound_key(range.upper.as_ref()),
+        ))
+    }
+
+    fn rows_estimate(&self) -> Option<u64> {
+        let root = self.load();
+        let levels = root.version.get(Tree::Rows)?;
+        Some(levels.runs().map(|(_, r)| r.props().distinct_keys).sum())
+    }
+
     fn lower(&self) -> Timestamp {
         Timestamp::new(self.lower.load(Ordering::Acquire))
     }

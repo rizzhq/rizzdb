@@ -190,6 +190,20 @@ pub trait TableReader: Send + Sync {
         Err(Error::UnknownIndex { index })
     }
 
+    /// Phase 61 (`#36`): about how many entries of ordered index `index` lie in `range`, from
+    /// the storage's run metadata (no I/O, versions and tombstones included, memtables not);
+    /// `None` when the storage cannot tell. Default: `None`.
+    fn index_entries_estimate(&self, index: IndexId, range: &KeyRange) -> Option<u64> {
+        let _ = (index, range);
+        None
+    }
+
+    /// Phase 61 (`#36`): about how many rows the table holds (its row tree's distinct keys);
+    /// `None` when the storage cannot tell. Default: `None`.
+    fn rows_estimate(&self) -> Option<u64> {
+        None
+    }
+
     /// Phase 23 (ADR 0029): one chunk of ordered index `index`'s entries in `range` visible at
     /// `ts`, in entry order, after `after` (exclusive; `None`: from the range's start). At most
     /// `max ≥ 1` entries are walked (the work bound; invisible ones count), so a chunk may hold
