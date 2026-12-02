@@ -139,6 +139,9 @@ jobs:
         if: steps.latest.outputs.skip != 'true'
         env:
           TAG: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
+        # Instance-based billing (--no-cpu-throttling): the OTLP exporter sends spans in the
+        # background, after the response, which needs the CPU between requests
+        # (docs/deploy-demo-shop.md, "Observability").
         # Scale to zero, and a single instance: the embedded database is opened read-write by
         # one process. Public access (allUsers invoker) is granted once by hand, not here.
         run: |
@@ -148,6 +151,7 @@ jobs:
             --service-account="$RUN_SA" \
             --port=8080 --cpu=1 --memory=512Mi \
             --min-instances=0 --max-instances=1 --concurrency=80 \
+            --no-cpu-throttling \
             --set-env-vars="OTEL_SERVICE_NAME=${SERVICE},OTEL_EXPORTER_OTLP_ENDPOINT=https://telemetry.googleapis.com,GCP_PROJECT=${GCP_PROJECT}" \
             --labels=app=rizzdb-demo-shop,commit="${TAG##*:}" \
             --quiet

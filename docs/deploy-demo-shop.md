@@ -7,7 +7,9 @@
 
 The multi-stage [Dockerfile](../crates/rizzdb-demo-shop/Dockerfile) pre-seeds the database during
 image build (`--seed-only --scale medium`), so:
-- **Cost when idle:** \$0/month (`--min-instances=0`, no persistent disk)
+- **Cost when idle:** \$0/month (`--min-instances=0`, no persistent disk); while in use, the
+  instance is billed for its whole lifetime, including up to ~15 idle minutes before it scales to
+  zero (instance-based billing, see [Observability](#observability))
 - **Cold start:** ~1–2 s (the database opens in ~0.5 s)
 - **Single-writer safety:** `--max-instances=1` (embedded RizzDB opens the directory read-write)
 - **Demo resets cleanly** whenever Cloud Run scales back to 0 after inactivity, and at every deploy.
@@ -44,7 +46,7 @@ All in the project `jsedlacek-nexdb-bench` (shared with the [bench host](bench-g
 | Resource | Purpose |
 | --- | --- |
 | Artifact Registry `rizzdb-demo` (Docker) | Images; cleanup keeps the 5 newest and deletes the rest after 7 days |
-| Cloud Run service `rizzdb-demo-shop` | The demo; 1 vCPU, 512 MiB, 0–1 instances, public (`allUsers` invoker) |
+| Cloud Run service `rizzdb-demo-shop` | The demo; 1 vCPU, 512 MiB, 0–1 instances, instance-based billing, public (`allUsers` invoker) |
 | Service account `rizzdb-demo-run` | Runtime identity of the service; holds only `telemetry.tracesWriter` on the project (span export, see [Observability](#observability)) |
 | Service account `rizzdb-demo-deploy` | Used by the workflow: `artifactregistry.writer` on `rizzdb-demo`, `run.developer` on the service `rizzdb-demo-shop` only, `iam.serviceAccountUser` on `rizzdb-demo-run` only |
 | WIF provider `rizzdb-demo` (pool `github`) | Admits only `deploy-demo.yml` on `refs/heads/main` of this repository (by id), started by `workflow_run` or `workflow_dispatch`; only that workflow may impersonate `rizzdb-demo-deploy`. No key is stored in GitHub |
@@ -112,25 +114,29 @@ and `GCP_PROJECT`.
   server, for the service account `rizzdb-demo-run`, which needs `roles/telemetry.tracesWriter`. The
   APIs `telemetry.googleapis.com` and `cloudtrace.googleapis.com` must be enabled. Without Cloud
   Trace, the Telemetry API discards spans.
-- **The export is synchronous, inside the request, before the response is written.** With
-  request-based billing, Cloud Run throttles the CPU once a response is sent, so a background
-  exporter never runs (its connections time out). Instance-based billing (`--no-cpu-throttling`)
-  would fix that but costs money while the instance idles, so it is not used. Every API request
-  therefore pays one export round-trip (the first after a pause pays the TLS handshake too).
+- **The export runs in the background, after the response.** Requests go into a bounded queue
+  (1024; when full, spans are dropped rather than block a request), and one thread sends them in
+  batches of up to 64 over a kept-alive connection. A request does not wait for it; the Telemetry
+  API takes ~100 ms per call (measured 2026-12-02, almost all of it the API's response time).
+- **That needs instance-based billing** (`--no-cpu-throttling`, set by the workflow). With
+  request-based billing, Cloud Run throttles the CPU once a response is sent, so the exporter's
+  connections time out. Until 2026-12-02 the demo exported synchronously within each request
+  instead, which added ~100 ms to every API request. Instance-based billing bills the instance for
+  its whole lifetime, also while it idles after the last request (up to ~15 minutes before it scales
+  to zero); with `--min-instances=0` it still costs nothing while nobody uses the demo.
+  Cloudflare Containers would avoid this trade-off (CPU stays available between requests, idle CPU
+  is not billed); evaluated, not adopted.
 - **Logs:** each API request writes one structured JSON line with `httpRequest`, the RizzDB
   queries, and `logging.googleapis.com/trace` / `spanId`, so Logs Explorer shows it under its trace.
-  The field `otel_export` holds `ms` (duration of the export, split into `token_ms` for the
-  metadata-server token and `http_ms` for the POST; `retried` when a stale pooled connection was
-  replaced), `ok`, and `error` (transport error, or the HTTP
-  status and the API's error body).
+  A failed export writes a `WARNING` line with `otel_export` (`error`: the transport error or the
+  HTTP status and the API's error body; `token_ms`, `http_ms`, `retried`), at most once a minute
+  with the number of failures since the last one.
 
 Check the export:
 
 ```bash
-gcloud logging read 'resource.type=cloud_run_revision AND resource.labels.service_name=rizzdb-demo-shop AND jsonPayload.otel_export.ok=false' \
-  --project=jsedlacek-nexdb-bench --limit=5 --freshness=1h --format='value(jsonPayload.otel_export.error)'
 gcloud logging read 'resource.type=cloud_run_revision AND resource.labels.service_name=rizzdb-demo-shop AND jsonPayload.otel_export:*' \
-  --project=jsedlacek-nexdb-bench --limit=50 --freshness=1h --format='value(jsonPayload.otel_export.ms)'
+  --project=jsedlacek-nexdb-bench --limit=5 --freshness=1h --format='value(timestamp,jsonPayload.otel_export.error)'
 ```
 
 Traces: Cloud Console → Trace explorer, filter `service.name = rizzdb-demo-shop`.
@@ -163,5 +169,6 @@ images: ['${IMAGE}']
 EOF
 gcloud run deploy rizzdb-demo-shop --project="$P" --region=europe-west1 --image="$IMAGE" \
   --service-account="rizzdb-demo-run@${P}.iam.gserviceaccount.com" \
-  --port=8080 --cpu=1 --memory=512Mi --min-instances=0 --max-instances=1 --concurrency=80
+  --port=8080 --cpu=1 --memory=512Mi --min-instances=0 --max-instances=1 --concurrency=80 \
+  --no-cpu-throttling
 ```
