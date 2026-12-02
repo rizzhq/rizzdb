@@ -69,6 +69,7 @@ test code is recognised by its `cfg` at any depth and code inside a macro's inpu
 | [0040](0040-online-backup.md) | Online backup: a held manifest, exported immutable files and a sealed WAL tail | Accepted (Phase 26b); amended: the export always copies; amended in Phase 29a (`BackupOptions.mode`, `linked_bytes` removed); amended in Phase 30a (a failed cleanup may leave a complete backup) |
 | [0041](0041-foundation-crate-and-index-crate.md) | A foundation crate below the engine, and indexes in their own crate | Accepted (Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`) |
 | [0042](0042-maintenance-driver.md) | The engine drives its own maintenance | Accepted (Phase 30b; implementation pending) |
+| [0043](0043-bounded-open-run-files.md) | A bound on open run files | Accepted (Phase 65) |
 
 ## Reviews
 

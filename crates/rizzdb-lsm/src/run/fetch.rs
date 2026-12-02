@@ -224,7 +224,7 @@ impl RunHandle {
             return Err(corrupt("G1: the chunk is absent".into()));
         }
         let at = self.index.entry(g).offset + range.start as u64;
-        let bytes = self.file.read_at(at, range.len())?;
+        let bytes = self.file_read_at(at, range.len())?;
         if bytes.len() != range.len() {
             return Err(corrupt("G1: chunk truncated".into()));
         }
@@ -386,7 +386,7 @@ impl RunHandle {
     fn read_block_bytes(&self, i: usize) -> Result<Vec<u8>> {
         let e = self.index.entry(i);
         let mut bytes = vec![0; e.len as usize];
-        let n = self.file.read_into(e.offset, &mut bytes)?;
+        let n = self.file_read_into(e.offset, &mut bytes)?;
         if n != bytes.len() {
             return Err(self.corrupt_block(i, "block truncated".into()));
         }

@@ -264,6 +264,48 @@ fn checked_frame<'d>(
     Some((payload, FRAME_HEADER + len, Timestamp::new(synced)))
 }
 
+/// Phase 65 (`#31`): where segment `name`'s frames end, by their `len` fields alone (no CRC
+/// or decode; recovery checks them): the offset after the last frame that fits in the file,
+/// before a zero `len` (a preallocated segment's zero tail) or a frame running past the end.
+/// The whole length for a segment without a current header, which the caller keeps whole. An
+/// online backup exports a sealed segment up to here instead of its preallocated zeros;
+/// recovery reads the shorter file the same (zeros end the log as the end of the file does).
+///
+/// # Errors
+///
+/// I/O errors.
+pub fn frames_end(vfs: &dyn Vfs, name: &str) -> Result<u64> {
+    const WINDOW: u64 = 1 << 20;
+    let file = vfs.open_read(name)?;
+    let len = file.len()?;
+    let head = file.read_at(0, HEADER_LEN)?;
+    if !matches!(classify(&head), SegmentClass::Current(_)) {
+        return Ok(len);
+    }
+    let (mut window, mut window_at) = (Vec::new(), 0u64);
+    let mut pos = HEADER_LEN as u64;
+    while pos + FRAME_HEADER as u64 <= len {
+        if pos < window_at || pos + 4 > window_at + window.len() as u64 {
+            window_at = pos;
+            window = file.read_at(pos, usize::try_from(WINDOW.min(len - pos)).unwrap_or(0))?;
+        }
+        let at = usize::try_from(pos - window_at).unwrap_or(usize::MAX);
+        let Some(b) = window.get(at..at + 4) else {
+            break;
+        };
+        let frame = u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize;
+        if frame == 0 || frame > MAX_RECORD {
+            break;
+        }
+        let next = pos + (FRAME_HEADER + frame) as u64;
+        if next > len {
+            break;
+        }
+        pos = next;
+    }
+    Ok(pos)
+}
+
 /// Whether a segment's bytes may hold acknowledged data, by its class ([`classify`], Phase
 /// 29a): a current header followed by a CRC-valid frame (not decoded: any payload format,
 /// [`valid_frame_after`]); an older or newer segment, whatever follows (a header-only or

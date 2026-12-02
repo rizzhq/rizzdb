@@ -300,6 +300,12 @@ pub struct LsmStats {
     /// Phase 25 (item A0): the table-columns scans' and batch streams' counters, summed
     /// (Phase 25 spec, "Scan"; [`crate::capture_scan_stats`] for one query's).
     pub scan: crate::ScanStats,
+    /// Phase 65 (ADR 0043): run files open now (at most `LsmConfig::max_open_runs`).
+    pub open_run_files: usize,
+    /// Phase 65: reopens of run files the bound had closed.
+    pub run_file_reopens: u64,
+    /// Phase 65: run files closed to stay within the bound.
+    pub run_file_evictions: u64,
 }
 
 impl StorageCounters {
@@ -351,6 +357,10 @@ impl StorageCounters {
             entry_values_decoded: 0,
             point_values_decoded: 0,
             scan: self.scan.snapshot(),
+            // Filled from the open run files by `EngineInner::lsm_stats`.
+            open_run_files: 0,
+            run_file_reopens: 0,
+            run_file_evictions: 0,
         }
     }
 }
@@ -413,9 +423,13 @@ impl EngineInner {
     /// Engine-wide LSM storage counters.
     pub fn lsm_stats(&self) -> LsmStats {
         let cache = self.lsm_env.cache.stats();
+        let files = self.lsm_env.files.stats();
         LsmStats {
             entry_values_decoded: cache.entry_values_decoded,
             point_values_decoded: cache.column_values_decoded,
+            open_run_files: files.open,
+            run_file_reopens: files.reopens,
+            run_file_evictions: files.evictions,
             ..self.lsm_env.counters.snapshot()
         }
     }

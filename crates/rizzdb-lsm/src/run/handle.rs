@@ -11,12 +11,13 @@ use rizzdb_log::files::{FileId, FileKind, check_header, file_name};
 use rizzdb_log::manifest::RunRef;
 
 use super::{
-    FOOTER_LEN, Footer, MAX_BLOCK_ENTRIES, RUN_HEADER_LEN, RunHandle, RunProps, TRAILER_LEN, Tree,
-    get_bytes, u32_at,
+    FOOTER_LEN, Footer, MAX_BLOCK_ENTRIES, RUN_HEADER_LEN, RunFile, RunHandle, RunProps,
+    TRAILER_LEN, Tree, get_bytes, u32_at,
 };
 use crate::bloom::BloomFilter;
 use crate::cache::BlockCache;
 use crate::colblock::{BlockFormat, Zone};
+use crate::files::RunFiles;
 use crate::group::{GroupMeta, decode_directory};
 use crate::key::{entry_cmp, row_sequence};
 
@@ -426,7 +427,7 @@ impl RunHandle {
         }
         let schema_columns = props.schema_columns as usize;
         Ok(Self {
-            file,
+            file: RunFile::Own(file),
             name,
             run: run.clone(),
             tree,
@@ -454,6 +455,39 @@ impl RunHandle {
     pub fn with_cache(mut self, cache: Arc<BlockCache>) -> Self {
         self.cache = Some(cache);
         self
+    }
+
+    /// Phase 65 (ADR 0043): reads the run's file through `files`, the environment's bounded
+    /// cache of open run files, which takes the file this open checked (and may close it, and
+    /// reopen it by name on a later read).
+    #[must_use]
+    pub fn with_files(mut self, files: Arc<RunFiles>) -> Self {
+        if let RunFile::Own(file) =
+            std::mem::replace(&mut self.file, RunFile::Shared(files.clone()))
+        {
+            files.insert(self.id(), Arc::from(file));
+        }
+        self
+    }
+
+    /// Reads `len` bytes at `offset` of the run's file ([`rizzdb_log::VfsReadFile::read_at`]).
+    pub(super) fn file_read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        match &self.file {
+            RunFile::Own(f) => f.read_at(offset, len),
+            RunFile::Shared(files) => files
+                .get(self.id(), self.run.file.len)?
+                .read_at(offset, len),
+        }
+    }
+
+    /// Reads into `buf` at `offset` of the run's file ([`rizzdb_log::VfsReadFile::read_into`]).
+    pub(super) fn file_read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        match &self.file {
+            RunFile::Own(f) => f.read_into(offset, buf),
+            RunFile::Shared(files) => files
+                .get(self.id(), self.run.file.len)?
+                .read_into(offset, buf),
+        }
     }
 
     /// Calls `retire` with the run's id when the handle drops.
@@ -602,6 +636,9 @@ impl Drop for RunHandle {
                 });
                 cache.evict_file(self.id(), keys);
             }
+        }
+        if let RunFile::Shared(files) = &self.file {
+            files.forget(self.id());
         }
         if let Some(retire) = &self.retire {
             retire(self.run.file.id);

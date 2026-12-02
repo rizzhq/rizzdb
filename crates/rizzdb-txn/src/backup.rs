@@ -185,7 +185,8 @@ impl EngineInner {
             report.files += 1;
         }
         for name in &chosen {
-            let len = self.vfs.open_read(name)?.len()?;
+            // Phase 65 (`#31`): a sealed segment without its preallocated zero tail.
+            let len = rizzdb_log::wal::frames_end(&*self.vfs, name)?;
             export(name, len, &mut report)?;
             report.wal_segments += 1;
         }

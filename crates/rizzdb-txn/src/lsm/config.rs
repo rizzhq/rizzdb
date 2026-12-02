@@ -110,6 +110,9 @@ pub struct LsmConfig {
     /// Phase 38: per-table MVCC-safe primary-key row cache budget in bytes (`32 MiB` default;
     /// `0` disables the cache, as in [`LsmConfig::tiny`] or when `block_cache` is disabled).
     pub row_cache_bytes: u64,
+    /// Phase 65 (`#31`, ADR 0043): the most run files open at once across every LSM table of
+    /// the engine (512; tiny 8); a run the bound closed is reopened by name when read again.
+    pub max_open_runs: usize,
 }
 
 /// [`LsmConfig::memtable_bytes`]'s override (Phase 29a): its value is private to this module,
@@ -172,6 +175,7 @@ impl LsmConfig {
             backfill_buffer_bytes: 4 << 20,
             manifest_roll_min: rizzdb_log::checkpoint::MANIFEST_ROLL_MIN,
             row_cache_bytes: 32 << 20,
+            max_open_runs: rizzdb_lsm::DEFAULT_MAX_OPEN_RUNS,
         }
     }
 
@@ -191,6 +195,7 @@ impl LsmConfig {
             backfill_buffer_bytes: 4 << 10,
             manifest_roll_min: 4 << 10,
             row_cache_bytes: 0,
+            max_open_runs: 8,
             ..Self::standard()
         }
     }

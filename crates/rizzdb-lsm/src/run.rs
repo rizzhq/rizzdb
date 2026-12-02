@@ -38,6 +38,7 @@ use rizzdb_log::manifest::RunRef;
 use crate::bloom::BloomFilter;
 use crate::cache::BlockCache;
 use crate::colblock::BlockFormat;
+use crate::files::RunFiles;
 use crate::group::GroupMeta;
 
 mod block;
@@ -57,7 +58,7 @@ pub use writer::*;
 /// An open run: the file's shared read handle and its pinned metadata (index, filter,
 /// properties). Immutable; shared by every root that names the run.
 pub struct RunHandle {
-    file: Box<dyn VfsReadFile>,
+    file: RunFile,
     name: String,
     run: RunRef,
     tree: Tree,
@@ -71,4 +72,12 @@ pub struct RunHandle {
     format: BlockFormat,
     groups: Vec<GroupMeta>,
     dir_bytes: usize,
+}
+
+/// Where a [`RunHandle`] reads its file from (Phase 65, ADR 0043).
+enum RunFile {
+    /// Its own open file (a handle without [`RunHandle::with_files`]).
+    Own(Box<dyn VfsReadFile>),
+    /// The environment's bounded cache of open run files.
+    Shared(Arc<RunFiles>),
 }

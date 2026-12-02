@@ -15,6 +15,7 @@ pub mod colblock;
 pub mod colscan;
 pub mod compact;
 pub mod encoding;
+pub mod files;
 pub mod flush;
 pub mod group;
 pub mod hash;
@@ -32,6 +33,7 @@ pub use compact::{
     Compaction, CompactionConfig, CompactionKind, CompactionOutput, CompactionPlan, Level0Rule,
     Picker, TreeActivity,
 };
+pub use files::{DEFAULT_MAX_OPEN_RUNS, RunFiles, RunFilesStats};
 pub use flush::{FlushJob, FlushOutput, StepWork, WriteStats};
 pub use iter::{
     ColumnFetch, KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, RevMergeCursor,

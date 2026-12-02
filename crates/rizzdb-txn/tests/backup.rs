@@ -413,6 +413,23 @@ fn backup_prepares_a_spare() {
         0,
         "no other file operation in the section"
     );
+    // Phase 65 (`#31`): the exported segments end at their last frame, without the
+    // preallocated zeros (`segment_size` 8 KiB of each).
+    let wal: Vec<(u64, u64)> = dest
+        .list()
+        .unwrap()
+        .iter()
+        .filter(|n| n.starts_with("wal-"))
+        .map(|n| {
+            let len = dest.open_read(n).unwrap().len().unwrap();
+            (len, rizzdb_log::wal::frames_end(&*dest, n).unwrap())
+        })
+        .collect();
+    assert!(!wal.is_empty());
+    for &(len, end) in &wal {
+        assert_eq!(len, end, "{wal:?}");
+        assert!(len < 8 << 10, "{wal:?}");
+    }
     drop(e);
     let restored = Engine::open(dest, cfg).unwrap();
     assert_eq!(restored.visible_ts(), report.backup_ts);
