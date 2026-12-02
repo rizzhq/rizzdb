@@ -1602,9 +1602,11 @@
     $("btn-insp-toggle").addEventListener("click", () => {
       const collapsed = document.body.classList.toggle("insp-collapsed");
       $("btn-insp-toggle").textContent = collapsed ? "Show" : "Hide";
+      rememberInspector(collapsed ? "collapsed" : "open");
     });
     $("btn-insp-size").addEventListener("click", () => {
       document.body.classList.remove("insp-collapsed");
+      rememberInspector("open");
       document.documentElement.style.removeProperty("--insp-height");
       $("btn-insp-toggle").textContent = "Hide";
       const expanded = document.body.classList.toggle("insp-expanded");
@@ -1630,9 +1632,19 @@
     });
   }
 
+  // The Engine Log starts collapsed to its summary bar (it took ~23 % of a desktop screen over
+  // the content); "Show" opens it, and the choice is remembered on this device.
+  const INSPECTOR_KEY = "rizzshop.inspector";
+  function rememberInspector(value) {
+    try { window.localStorage.setItem(INSPECTOR_KEY, value); } catch (_) { /* storage unavailable */ }
+  }
+  function inspectorStartsOpen() {
+    try { return window.localStorage.getItem(INSPECTOR_KEY) === "open"; } catch (_) { return false; }
+  }
+
   // ================= ZERO-FLICKER BOOT =================
   async function boot() {
-    if (window.innerWidth <= 768) {
+    if (!inspectorStartsOpen()) {
       document.body.classList.add("insp-collapsed");
       $("btn-insp-toggle").textContent = "Show";
     }
