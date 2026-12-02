@@ -351,17 +351,29 @@ impl ShopApp {
 
         // 1. Compute true disjunctive facet counts + total matched products via native [Bitmap].
         let (total, facet_path_label, facets_json) = self.compute_facets_native(f, &mut traces)?;
+        if total == 0 {
+            return Ok(json!({
+                "total": 0,
+                "page": page,
+                "limit": limit,
+                "facet_path": facet_path_label,
+                "items": [],
+                "facets": facets_json,
+                "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
+            }));
+        }
 
-        // 2. Paginated products via SQL (hits OrderedIndex keep=first/last on price/rating sorts!).
+        // 2. Paginated products via SQL (hits OrderedIndex keep=first/last or chunked
+        //    early-stopping filter-limit with zero tie expansion thanks to trailing `id`).
         let where_clause = build_product_where(f);
         let order_by = match f.sort.as_str() {
-            "price" => "price_cents ASC",
-            "-price" => "price_cents DESC",
-            "rating" => "rating_tenths ASC",
-            "-rating" => "rating_tenths DESC",
+            "price" => "price_cents ASC, id ASC",
+            "-price" => "price_cents DESC, id DESC",
+            "rating" => "rating_tenths ASC, id ASC",
+            "-rating" => "rating_tenths DESC, id DESC",
             "id" => "id ASC",
             "-id" => "id DESC",
-            _ => "rating_tenths DESC",
+            _ => "rating_tenths DESC, id DESC",
         };
 
         let list_sql = format!(

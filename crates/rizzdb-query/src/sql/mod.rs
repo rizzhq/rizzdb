@@ -2,7 +2,7 @@
 //! `SELECT`, `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`,
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX`.
 
-mod binder;
+pub(crate) mod binder;
 mod expr_eval;
 mod lexer;
 mod parser;

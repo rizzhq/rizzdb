@@ -189,27 +189,15 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
 /// Creates all secondary indexes (bitmap + ordered) if not already present.
 pub fn ensure_indexes(db: &Database) -> Result<()> {
     let indexes = [
-        "CREATE INDEX idx_products_cat ON products USING BITMAP (category_id)",
-        "CREATE INDEX idx_products_brand ON products USING BITMAP (brand)",
-        "CREATE INDEX idx_products_color ON products USING BITMAP (color)",
-        "CREATE INDEX idx_products_warranty ON products USING BITMAP (warranty_months)",
-        "CREATE INDEX idx_products_in_stock ON products USING BITMAP (in_stock)",
-        "CREATE INDEX idx_products_rating ON products USING BITMAP (rating_tenths)",
-        "CREATE INDEX idx_products_price ON products USING ORDERED (price_cents)",
-        "CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id, price_cents)",
-        "CREATE INDEX idx_products_rating_ord ON products USING ORDERED (rating_tenths)",
-        "CREATE INDEX idx_products_cat_rating ON products USING ORDERED (category_id, rating_tenths)",
-        "CREATE INDEX idx_products_s1 ON products USING BITMAP (attr_s1)",
-        "CREATE INDEX idx_products_s2 ON products USING BITMAP (attr_s2)",
-        "CREATE INDEX idx_products_s3 ON products USING BITMAP (attr_s3)",
-        "CREATE INDEX idx_products_s4 ON products USING BITMAP (attr_s4)",
-        "CREATE INDEX idx_products_s5 ON products USING BITMAP (attr_s5)",
-        "CREATE INDEX idx_products_s6 ON products USING BITMAP (attr_s6)",
-        "CREATE INDEX idx_products_n1 ON products USING ORDERED (attr_n1)",
-        "CREATE INDEX idx_products_n2 ON products USING ORDERED (attr_n2)",
-        "CREATE INDEX idx_products_b1 ON products USING BITMAP (attr_b1)",
-        "CREATE INDEX idx_products_b2 ON products USING BITMAP (attr_b2)",
-        "CREATE INDEX idx_products_b3 ON products USING BITMAP (attr_b3)",
+        // Single 15-column bitmap index covers every shared + category-specific facet in one
+        // table scan at build time (MAX_BITMAP_COLUMNS = 16).
+        "CREATE INDEX idx_products_facets ON products USING BITMAP (category_id, brand, color, warranty_months, in_stock, rating_tenths, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, attr_b1, attr_b2, attr_b3)",
+        // Trailing PK `id` makes ordered-index keys unique so `ORDER BY ..., id` LIMIT pushdown
+        // never expands thousands of ties.
+        "CREATE INDEX idx_products_price ON products USING ORDERED (price_cents, id)",
+        "CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id, price_cents, id)",
+        "CREATE INDEX idx_products_rating_ord ON products USING ORDERED (rating_tenths, id)",
+        "CREATE INDEX idx_products_cat_rating ON products USING ORDERED (category_id, rating_tenths, id)",
         "CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand, color, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6)",
         "CREATE INDEX idx_orders_user ON orders USING ORDERED (user_id)",
         "CREATE INDEX idx_orders_status ON orders USING BITMAP (status)",
@@ -295,7 +283,7 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
         )",
     )?;
     let mut prod_meta: Vec<(i64, i64)> = Vec::with_capacity(num_products);
-    const BATCH: usize = 500;
+    const BATCH: usize = 2_000;
     for chunk_start in (0..num_products).step_by(BATCH) {
         let chunk_end = (chunk_start + BATCH).min(num_products);
         conn.begin()?;
@@ -523,9 +511,13 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
     // files and reclaim WAL segments.
     ensure_indexes(db)?;
     let wait = std::time::Duration::from_secs(300);
-    let _ = db.wait_indexes_ready("products", wait)?;
-    let _ = db.wait_indexes_ready("orders", wait)?;
-    let _ = db.wait_indexes_ready("order_items", wait)?;
+    for tbl in ["products", "orders", "order_items"] {
+        if !db.wait_indexes_ready(tbl, wait)? {
+            return Err(rizzdb::Error::InvalidQuery {
+                message: format!("timed out waiting for secondary indexes on `{tbl}`"),
+            });
+        }
+    }
     db.checkpoint()?;
 
     Ok(SeedSummary {
@@ -541,9 +533,9 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
 /// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`.
 pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore>)> {
     let mut cfg = rizzdb::DatabaseConfig::embedded();
-    // Strict 512 MiB-safe cache caps (leaves ample headroom for bitmap/FTS indexes + OS).
-    cfg.memory_budget = Some(96 * 1024 * 1024);
-    cfg.row_cache_bytes = Some(16 * 1024 * 1024);
+    // Strict 512 MiB-safe cache caps (leaves generous headroom for bitmap/FTS indexes + OS).
+    cfg.memory_budget = Some(64 * 1024 * 1024);
+    cfg.row_cache_bytes = Some(8 * 1024 * 1024);
     let db = match Database::open_with(dir, cfg.clone()) {
         Ok(d) => d,
         Err(_) => Database::create_with(dir, cfg)?,
