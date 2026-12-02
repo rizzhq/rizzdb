@@ -380,6 +380,25 @@ fn bitmap_conditions(
     out
 }
 
+/// Builds a [`rizzdb_txn::BitmapScan`] from all bitmap-indexed equality/IN conjuncts in `filter`,
+/// or `None` if no conjunct is covered by a bitmap index.
+pub(crate) fn bitmap_prefilter_scan(
+    table: TableId,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    filter: &BoundExpr,
+) -> Option<rizzdb_txn::BitmapScan> {
+    let conds: Vec<_> = bitmap_conditions(def, indexes, Some(filter))
+        .into_iter()
+        .map(|c| c.select())
+        .collect();
+    if conds.is_empty() {
+        None
+    } else {
+        Some(rizzdb_txn::BitmapScan { table, conds })
+    }
+}
+
 /// Counts top-level conjuncts in `filter` without allocating.
 fn conjunct_count(filter: Option<&BoundExpr>) -> usize {
     let mut n = 0;

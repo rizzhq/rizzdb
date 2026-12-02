@@ -128,6 +128,7 @@ impl crate::Txn<'_> {
     /// # Errors
     ///
     /// As [`crate::Txn::index_range`].
+    #[allow(clippy::too_many_arguments)]
     pub fn index_range_filter_limit(
         &self,
         i: IndexId,
@@ -135,6 +136,7 @@ impl crate::Txn<'_> {
         desc: bool,
         limit: usize,
         tie: &std::ops::Range<usize>,
+        prefilter: Option<&crate::BitmapScan>,
         mut predicate: impl FnMut(&Row) -> bool,
     ) -> rizzdb_core::Result<Vec<(RowId, Row)>> {
         let table = self.ordered_index_table(i)?;
@@ -142,17 +144,29 @@ impl crate::Txn<'_> {
             return Ok(Vec::new());
         }
         self.guarded(Some(table), || {
+            let allowed = prefilter.and_then(|s| self.bitmap_prefilter(s));
+            if let Some(ref c) = allowed
+                && c.is_empty()
+                && !self.writes.keys().any(|(t, _)| *t == table)
+            {
+                return Ok(Vec::new());
+            }
             let ties = |ix: &OrderedIx, key: &Key| {
                 ix.decode(key)
                     .map(|(tuple, _)| tuple[tie.clone()].to_vec())
                     .unwrap_or_default()
             };
             let mut cur_range = range.clone();
-            let mut chunk_size = limit.saturating_mul(4).clamp(64, 1024);
+            let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
+            let mut chunk_size = if allowed.is_some() {
+                limit.saturating_mul(16).clamp(256, 2048)
+            } else {
+                limit.saturating_mul(4).clamp(64, 1024)
+            };
             let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
             let mut cutoff_tie: Option<Vec<Value>> = None;
             loop {
-                let (ix, entries) = if desc {
+                let (ix, mut entries) = if desc {
                     self.index_read_rev(i, &cur_range, Some(chunk_size))?
                 } else {
                     self.index_read(i, &cur_range, Some(chunk_size))?
@@ -162,24 +176,36 @@ impl crate::Txn<'_> {
                     break;
                 }
                 let last_key = entries[fetched_count - 1].0.clone();
-                let keys: Vec<Key> = entries.iter().map(|(k, _, _)| k.clone()).collect();
-                let rows = self.index_rows(i, table, entries)?;
-                for (key, (id, row)) in keys.into_iter().zip(rows) {
-                    if let Some(ref at) = cutoff_tie {
-                        if ties(&ix, &key) != *at {
-                            return Ok(out);
-                        }
-                        if predicate(&row) {
+                let mut done_after_chunk = false;
+                if let Some(ref at) = cutoff_tie
+                    && let Some(pos) = entries.iter().position(|(k, _, _)| ties(&ix, k) != *at)
+                {
+                    entries.truncate(pos);
+                    done_after_chunk = true;
+                }
+                if let Some(ref c) = allowed {
+                    entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
+                }
+                if !entries.is_empty() {
+                    let keys: Vec<Key> = entries.iter().map(|(k, _, _)| k.clone()).collect();
+                    let rows = self.index_rows(i, table, entries)?;
+                    for (key, (id, row)) in keys.into_iter().zip(rows) {
+                        if let Some(ref at) = cutoff_tie {
+                            if ties(&ix, &key) != *at {
+                                return Ok(out);
+                            }
+                            if predicate(&row) {
+                                out.push((id, row));
+                            }
+                        } else if predicate(&row) {
                             out.push((id, row));
-                        }
-                    } else if predicate(&row) {
-                        out.push((id, row));
-                        if out.len() == limit {
-                            cutoff_tie = Some(ties(&ix, &key));
+                            if out.len() == limit {
+                                cutoff_tie = Some(ties(&ix, &key));
+                            }
                         }
                     }
                 }
-                if fetched_count < chunk_size {
+                if done_after_chunk || fetched_count < chunk_size {
                     break;
                 }
                 if desc {
@@ -187,7 +213,7 @@ impl crate::Txn<'_> {
                 } else {
                     cur_range.lower = std::ops::Bound::Excluded(last_key);
                 }
-                chunk_size = chunk_size.saturating_mul(2).min(2048);
+                chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
             }
             Ok(out)
         })

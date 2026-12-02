@@ -322,6 +322,12 @@ pub struct FacetSets<'p> {
 }
 
 impl<'p> FacetSets<'p> {
+    /// Consumes the precomputed sets and returns the conservative filter candidate superset
+    /// (`F`), or `None` when no filter conjunct constrained the request.
+    pub fn into_filter_candidates(self) -> Option<Candidates> {
+        self.f
+    }
+
     /// `F` and the selections' sets of `plan`'s request `r` from `roots`, one captured root per
     /// involved index (Phase 29c, B13: the transaction captures, the sets are built here).
     pub fn new(plan: &'p FacetPlan, r: &FacetRequest, roots: FacetRoots) -> Self {

@@ -19,7 +19,7 @@ RUN cargo build --release --locked -p rizzdb-demo-shop --bin rizzdb-demo-shop \
     && target/release/rizzdb-demo-shop --dir /data --scale 1m --seed-only
 
 FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/target/release/rizzdb-demo-shop /usr/local/bin/rizzdb-demo-shop
 COPY --from=builder /data /data
 ENV PORT=8080

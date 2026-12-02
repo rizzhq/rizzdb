@@ -255,6 +255,19 @@ impl Txn<'_> {
         bitmap_estimate(&roots, s, &own)
     }
 
+    /// Returns a conservative `Candidates` superset of committed `RowId` sequences matching `s`
+    /// (never false negatives; dirty rows remain included for the caller's row predicate), or
+    /// `None` if any index in `s` does not cover the snapshot now (non-blocking).
+    pub(crate) fn bitmap_prefilter(
+        &self,
+        s: &BitmapScan,
+    ) -> Option<rizzdb_index::pbitmap::Candidates> {
+        let r = s.as_request();
+        let (_, plan) = self.facet_plan(&r).ok()?;
+        let sets = self.facet_sets(&plan, &r, false).ok()?;
+        sets.into_filter_candidates()
+    }
+
     /// Phase 24 (spec review round 2, M1): the `Fetch` facet path's candidates, the visible
     /// rows of `⋃_c E_c ∪ E_all` (every row once, a superset of the rows any count or
     /// `matched` of `r` can take), as a batch of `columns`, `RowId` order: the committed

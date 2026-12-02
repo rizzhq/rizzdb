@@ -133,6 +133,8 @@ fn handle_connection(stream: TcpStream, app: Arc<ShopApp>, stop: Arc<AtomicBool>
         let mut content_len = 0usize;
         let mut header_count = 0usize;
         let mut bad_headers = false;
+        let mut traceparent_hdr: Option<String> = None;
+        let mut cloud_trace_hdr: Option<String> = None;
         loop {
             line.clear();
             match reader.read_line(&mut line) {
@@ -169,6 +171,10 @@ fn handle_connection(stream: TcpStream, app: Arc<ShopApp>, stop: Arc<AtomicBool>
                     } else if v.eq_ignore_ascii_case("keep-alive") {
                         close_conn = false;
                     }
+                } else if k.eq_ignore_ascii_case("traceparent") {
+                    traceparent_hdr = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("x-cloud-trace-context") {
+                    cloud_trace_hdr = Some(v.to_owned());
                 }
             }
         }
@@ -178,6 +184,7 @@ fn handle_connection(stream: TcpStream, app: Arc<ShopApp>, stop: Arc<AtomicBool>
                 400,
                 "Bad Request",
                 ResponseBody::Json(json!({"error": "invalid headers"})),
+                None,
                 true,
             );
             break;
@@ -191,9 +198,52 @@ fn handle_connection(stream: TcpStream, app: Arc<ShopApp>, stop: Arc<AtomicBool>
         let (path, query_str) = raw_target
             .split_once('?')
             .unwrap_or((raw_target.as_str(), ""));
+        let is_api = path.starts_with("/api/");
+        let trace_ctx = if is_api {
+            Some(crate::otel::TraceContext::from_headers(
+                traceparent_hdr.as_deref(),
+                cloud_trace_hdr.as_deref(),
+            ))
+        } else {
+            None
+        };
+        let start_ns = if is_api {
+            crate::otel::now_unix_ns()
+        } else {
+            0
+        };
         let query = parse_query(query_str);
         let (status, reason, resp_body) = dispatch(&app, &method, path, &query, &body);
-        if write_resp(&mut writer, status, reason, resp_body, close_conn).is_err() {
+        if let Some(ctx) = trace_ctx.as_ref() {
+            let end_ns = crate::otel::now_unix_ns();
+            let resp_json = match &resp_body {
+                ResponseBody::Json(v) => Some(v),
+                ResponseBody::Static(_, _) => None,
+            };
+            crate::otel::record_api_request(
+                ctx.clone(),
+                &method,
+                path,
+                query_str,
+                status,
+                start_ns,
+                end_ns,
+                resp_json,
+            );
+        }
+        let tp_out = trace_ctx
+            .as_ref()
+            .map(crate::otel::TraceContext::to_traceparent);
+        if write_resp(
+            &mut writer,
+            status,
+            reason,
+            resp_body,
+            tp_out.as_deref(),
+            close_conn,
+        )
+        .is_err()
+        {
             break;
         }
         if close_conn {
@@ -207,6 +257,7 @@ fn write_resp(
     status: u16,
     reason: &str,
     body: ResponseBody,
+    traceparent: Option<&str>,
     close: bool,
 ) -> io::Result<()> {
     let (ctype, bytes): (&str, Vec<u8>) = match body {
@@ -214,8 +265,11 @@ fn write_resp(
         ResponseBody::Json(v) => ("application/json", v.to_string().into_bytes()),
     };
     let conn = if close { "close" } else { "keep-alive" };
+    let tp_line = traceparent
+        .map(|tp| format!("traceparent: {tp}\r\n"))
+        .unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: {conn}\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n{tp_line}Connection: {conn}\r\n\r\n",
         bytes.len()
     );
     let mut frame = Vec::with_capacity(header.len() + bytes.len());
