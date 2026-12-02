@@ -452,6 +452,10 @@ values are recorded in an implementation note and committed before `p24-post-1` 
   and still be rejected). Statistics are P3.
 - The ordered-index rule keeps precedence even where a bitmap intersection would be more
   selective (Phase 23's rule, unchanged).
+  - *Amendment 2026-12-02 (Phase 59, `#32`):* lifted for an ordered read that is an equality
+    prefix alone (no range, no `ORDER BY ... LIMIT` pushdown) when the bitmap can estimate the
+    prefix's rows: the cost model then compares it with the bitmap scan and the full scan. It
+    still holds for a bounded ordered read and when no estimate exists (this section's test).
 
 **Facet paths:** `Bitmap` when the filter has no residual conjunct and every selection and
 counted column has a bitmap index: `facet_counts_filtered`. `Fetch` when a residual exists and

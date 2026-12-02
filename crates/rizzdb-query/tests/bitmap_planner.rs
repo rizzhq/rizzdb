@@ -15,7 +15,7 @@ use rizzdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexId, Row, TableDefInput, TableId, Value,
 };
 use rizzdb_log::SimVfs;
-use rizzdb_query::{AccessPath, Expr, Query, col, count_star, lit};
+use rizzdb_query::{AccessPath, Expr, Order, Query, col, count_star, lit};
 use rizzdb_query::{Reader, execute, execute_traced, explain};
 use rizzdb_txn::{Engine, EngineConfig, RowStorage, Txn};
 
@@ -664,5 +664,121 @@ fn an_automatic_bitmap_plan_falls_back_on_not_covered_at_run() {
         assert_eq!(result.row_count(), 2, "{t}: a = 6, b = 1, e <> 3");
         drop(tx);
         while e.maintain() != rizzdb_txn::Step::Idle {}
+    }
+}
+
+/// Phase 59 (`#32`): `t` (`id`, `c = id % 5`, `v = id % 97`, `u = id % 250`) with a bitmap
+/// index on `c`, an ordered index on `(c, v)` and an ordered index on `u` (no bitmap): as a
+/// column-primary table (`oc`) and a row-primary one (`or`).
+fn ordered_cost_engine() -> Engine {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(9)),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            column_primary_tables: vec!["oc".to_owned()],
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let col = |name: &str| ColumnDef {
+        name: name.to_owned(),
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    for name in ["oc", "or"] {
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: name.to_owned(),
+                columns: vec![col("id"), col("c"), col("v"), col("u")],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let mut tx = e.begin();
+        for id in 0..1_000_i64 {
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::Int64(id % 5),
+                    Value::Int64(id % 97),
+                    Value::Int64(id % 250),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let (i, _) = e
+            .create_index(&format!("{name}_c"), t, ColumnId::new(1))
+            .unwrap();
+        assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
+        for (index, cols) in [
+            ("cv", vec![ColumnId::new(1), ColumnId::new(2)]),
+            ("u", vec![ColumnId::new(3)]),
+        ] {
+            let (i, _) = e
+                .create_ordered_index(&format!("{name}_{index}"), t, cols, false)
+                .unwrap();
+            e.wait_index_ready(i, Duration::from_secs(60)).unwrap();
+        }
+    }
+    e
+}
+
+/// Phase 59 (`#32`): an ordered index whose equality prefix alone bounds no work (no range, no
+/// `ORDER BY ... LIMIT` pushdown) no longer wins by rule when the cost model can estimate its
+/// rows: a 20 % equality goes to the bitmap scan. A range, an `ORDER BY ... LIMIT` pushdown, or
+/// an ordered column without a bitmap estimate keeps the ordered read. Every plan returns the
+/// forced row path's result (`planned`).
+#[test]
+fn an_unbounded_ordered_prefix_competes_on_cost() {
+    let e = ordered_cost_engine();
+    let tx = e.begin_read_only();
+    for t in ["oc", "or"] {
+        let eq = Query::table(t)
+            .filter(col("c").eq(lit(1)))
+            .select(["id", "v"]);
+        let text = planned(&tx, &eq);
+        assert!(
+            text.contains(&format!("BitmapScan {t}_c in (1) est=200")),
+            "{t}: a 20 % equality prefix alone takes the bitmap: {text}"
+        );
+        let count = Query::table(t)
+            .filter(col("c").eq(lit(1)))
+            .group_by([])
+            .agg(count_star());
+        let text = planned(&tx, &count);
+        assert!(
+            !text.contains("OrderedIndex"),
+            "{t}: COUNT(*) over 20 %: {text}"
+        );
+
+        let top = Query::table(t)
+            .filter(col("c").eq(lit(1)))
+            .select(["id", "v"])
+            .order_by("v", Order::Asc)
+            .limit(5);
+        let text = planned(&tx, &top);
+        assert!(
+            text.contains(&format!("OrderedIndex {t}_cv")),
+            "{t}: ORDER BY LIMIT: {text}"
+        );
+
+        let ranged = Query::table(t)
+            .filter(col("c").eq(lit(1)))
+            .filter(col("v").lt(lit(10)))
+            .select(["id"]);
+        let text = planned(&tx, &ranged);
+        assert!(
+            text.contains(&format!("OrderedIndex {t}_cv")),
+            "{t}: range: {text}"
+        );
+
+        let no_estimate = Query::table(t).filter(col("u").eq(lit(7))).select(["id"]);
+        let text = planned(&tx, &no_estimate);
+        assert!(
+            text.contains(&format!("OrderedIndex {t}_u")),
+            "{t}: no bitmap on the prefix keeps the ordered read: {text}"
+        );
     }
 }

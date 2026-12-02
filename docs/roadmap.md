@@ -48,6 +48,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#27` | — | Query & Index | Native inverted roaring-bitmap Full-Text Search index (`FtsIndex`, BM25, typo & facet integration) | `#2`, `#5` | **Done** | [56](specs/phase-56-full-text-search-index.md) |
 | `#12` | — | Robustness | Strict memory/row-cache caps, checkpoint/index-wait API & 1M products in 512 MiB RAM | `#15`, `#14`, `#27` | **Done** | [57](specs/phase-57-1m-products-512mb.md) |
 | `#30` | — | Query & Index | Engine-managed persistent `FULLTEXT` index (`CREATE FULLTEXT INDEX`, `.fts` persistence & `Database::fts_search`) | `#27` | **Done** | [58](specs/phase-58-persistent-fulltext-index.md) |
+| `#32` | — | Query Engine | An unbounded ordered-index prefix competes on cost (bitmap / full scan) | `#1` | **Done** | [59](specs/phase-59-unbounded-ordered-prefix-cost.md) |
 
 ---
 
@@ -163,6 +164,9 @@ Statuses: `Planned` · `In progress` · `Done`.
   events; `16 MiB` on disk), faceted storefront, ACID checkout, SQL OLAP + roaring funnel/cohort
   dashboard, read-only SQL playground, live SQL/Latency Inspector, and pre-seeded scale-to-zero
   Cloud Run `Dockerfile` + [deploy-demo-shop.md](deploy-demo-shop.md).
+- **`#32`:** An ordered index whose equality prefix alone bounds no work no longer wins by rule:
+  the cost model compares it with the bitmap scan and the full scan when the bitmap can estimate
+  its rows (`COUNT(*)` over a 19 % category: 3.7 s → 5 ms on 1M products).
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;

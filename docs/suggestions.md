@@ -190,3 +190,12 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   but `lsm_status(t).frozen == 1`; flushes 32, compactions 24); 30/30 local reruns passed. Either
   `settle` can report settled while a freeze is still being installed, or the test reads status
   before the flush is visible. Worth a look: `rizzdb::Db::settle` is public API.
+- 2026-12-02 (full `cargo nextest run --workspace` at Phase 59 close): five `rizzdb-bench` tests
+  fail on `main` independently of Phase 59: `crash_loop` `crash_loop_recovers_every_time`,
+  `async_crash_loops_recover_a_prefix_on_{reference,lsm}_storage`,
+  `async_crash_loops_recover_a_prefix_with_preallocated_segments` (pinned seed 98 "recovered a torn
+  group") and `experiments` `item_8_harnesses_complete_at_small_scale`. `git bisect` (good
+  `ac7c74a`, the last green nightly of 2026-11-30) names `696b8e8` (Phase 38, MVCC primary-key
+  `RowCache`) as the first bad commit for the preallocated-segments crash loop. These are slow-tier
+  tests (not in the fast CI tier) and no full run happened since; a crash-recovery failure is a
+  safety question, so it needs a decision before it is deferred.
