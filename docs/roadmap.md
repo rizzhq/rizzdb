@@ -20,6 +20,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#31` | **P1** | Robustness | LSM open-fd cap, catch-up bounds, WAL backup trim & format caps | `#12` | **Planned** | — |
 | `#34` | **P1** | Robustness | Query memory under `memory_budget`: streaming join probe side, aggregation and input accounting | `#33` | **Planned** | — |
+| `#35` | **P2** | Query & Index | Faster disjunctive facet counts for a small `E` (value scoping, dense candidate sets) | — | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
@@ -91,6 +92,17 @@ Statuses: `Planned` · `In progress` · `Done`.
 - **`#28` — `Session::read_at`/`sync` & unified metrics surface** *(split from `#15`)*
   - Expose `Session::read_at` and `Session::sync` on `rizzdb`; unified metrics and observability
     surface.
+- **`#35` — Faster disjunctive facet counts for a small `E`** *(found in the demo walkthrough of
+  2026-12-02)*
+  - The demo's facets take 25 ms for a category (`E` = 170k of 1M rows) but 64–104 ms for a
+    category and a brand (`E` = 29k): gdb stack samples put all the time in
+    `Candidates::and_len` → roaring `intersection_len`. One request intersects `E` with ~276
+    value bitmaps (217 `attr_s` values of all eight categories) over 16 chunks; a smaller `E` has
+    array containers, whose intersection with the values' bitmap containers is element by element
+    (slower than the bitmap ∩ bitmap popcount of a large `E`).
+  - Options: count only given values of a position (`FacetQuery` value scoping: the category's own
+    ~36 `attr_s` values instead of 217), or a dense per-chunk form of `E` reused across a
+    request's intersections.
 - **`#16` — Parallel (morsel) execution, packed validity & RLE/DICT filters**
   - Single-threaded vs. parallel (morsel/partitioned) execution (closing the 4-thread DuckDB gap
     on 10 M analytics); batch validity representation (`Vec<bool>` vs. packed bitmaps, ADR 0009)
