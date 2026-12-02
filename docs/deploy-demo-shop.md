@@ -99,7 +99,8 @@ workflow).
 
 The service traces every `/api/*` request with OpenTelemetry
 ([`otel.rs`](../crates/rizzdb-demo-shop/src/otel.rs)). It uses no OpenTelemetry SDK; it sends with
-`ureq` (rustls) over a kept-alive connection. The workflow sets the
+`ureq` (rustls) over a kept-alive connection. The root certificates are compiled in
+(`webpki-roots`), so the runtime image installs no packages (no `ca-certificates`, no `curl`). The workflow sets the
 configuration: `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT=https://telemetry.googleapis.com`
 and `GCP_PROJECT`.
 

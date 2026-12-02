@@ -14,12 +14,14 @@ WORKDIR /app
 COPY rust-toolchain.toml ./
 RUN rustup show active-toolchain
 COPY . .
-RUN cargo build --release --locked -p rizzdb-demo-shop --bin rizzdb-demo-shop \
+# Stripped binary (~2.8 MB smaller); only the image's build sets this, local builds keep symbols.
+RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p rizzdb-demo-shop --bin rizzdb-demo-shop \
     && mkdir -p /data \
     && target/release/rizzdb-demo-shop --dir /data --scale 1m --seed-only
 
+# No extra packages: the only outbound TLS (OTLP export, `otel.rs`) is rustls with root
+# certificates compiled in (webpki-roots), so neither `ca-certificates` nor `curl` is needed.
 FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/target/release/rizzdb-demo-shop /usr/local/bin/rizzdb-demo-shop
 COPY --from=builder /data /data
 ENV PORT=8080
