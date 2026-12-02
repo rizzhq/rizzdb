@@ -225,6 +225,7 @@ fn requests(
     }
     let request = |at: &dyn Fn(usize) -> IndexColumn| FacetRequest {
         rows: None,
+        rows_not: None,
         table: t,
         filters: filters
             .iter()

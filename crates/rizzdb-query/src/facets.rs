@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::{BoundExpr, Expr, Query, ResultSet};
+use crate::{BoundExpr, CmpOp, Expr, Query, ResultSet};
 use rizzdb_core::{
     Bands, Batch, ColumnId, Error, IndexDef, Result, RowId, TableDef, TableId, TableStorage, Value,
 };
@@ -204,8 +204,11 @@ struct FacetPlan {
     forced: bool,
     /// The `Fetch` path's candidates estimate, when the automatic choice asked for one.
     estimate: Option<Estimate>,
-    /// Phase 63: the full-text match (row sequences), when the query has one.
+    /// Phase 63: the full-text match (row sequences), when the query has one; Phase 66: and
+    /// the rows of ordered ranges.
     rows: Option<Candidates>,
+    /// Phase 66: the rows outside ordered ranges, left out.
+    rows_not: Option<Candidates>,
 }
 
 fn invalid(message: String) -> Error {
@@ -301,6 +304,13 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
             None => rest.push(e.clone()),
         }
     }
+    // Phase 66 (`#35`): range conjuncts an ordered index answers become a row set (its
+    // entries in the range, no row read), so the request stays on the bitmap path.
+    let ranged = if q.force.is_none() {
+        ordered_ranges(reader, &def, &indexes, &conds, &mut rest)?
+    } else {
+        RangeRows::default()
+    };
     let residual = rest
         .into_iter()
         .reduce(|a, b| BoundExpr::And(Box::new(a), Box::new(b)));
@@ -354,9 +364,15 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         }
         None => None,
     };
+    let rows = match (rows, ranged.rows) {
+        (Some(a), Some(b)) => Some(a.and(&b)),
+        (a, b) => a.or(b),
+    };
+    let rows_not = ranged.rows_not;
     let request = (|| {
         Some(FacetRequest {
             rows: rows.clone(),
+            rows_not: rows_not.clone(),
             table,
             filters: conds.iter().map(BitmapCond::select).collect(),
             selections: selections
@@ -441,7 +457,162 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         forced: q.force.is_some(),
         estimate,
         rows,
+        rows_not,
     })
+}
+
+/// Phase 66 (`#35`): range conjuncts as row sets. [`ordered_ranges`]' answer: the rows meeting
+/// them (`rows`, intersected), and the rows of a non-nullable column outside its range when
+/// those are fewer (`rows_not`, united: the request leaves them out of the visible rows).
+#[derive(Default)]
+struct RangeRows {
+    rows: Option<Candidates>,
+    rows_not: Option<Candidates>,
+}
+
+/// Phase 66 (`#35`): the range conjuncts of `rest` that a readable ordered index answers
+/// exactly, taken out of `rest`. A column ranged by `<`, `<=`, `>`, `>=` (not `Float64`) is
+/// answered by the ordered index whose columns are an equality prefix (single-value equalities
+/// of `conds`) followed by it, the longest prefix first: the index entries in the range, read
+/// without their rows (an empty projection), with the transaction's own writes. NULLs meet no
+/// range, and `KeyRange::index` excludes them. For a non-nullable column whose range holds more
+/// than half of the prefix's entries (storage estimates), the entries outside it are read
+/// instead and left out (every row of the prefix has one entry).
+fn ordered_ranges(
+    reader: &impl Reader,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    conds: &[BitmapCond],
+    rest: &mut Vec<BoundExpr>,
+) -> Result<RangeRows> {
+    use std::ops::Bound;
+    let eq_of = |c: ColumnId| {
+        conds.iter().find_map(|cond| match cond.values.as_slice() {
+            [v] if cond.column() == c => Some(v.clone()),
+            _ => None,
+        })
+    };
+    let mut ranged: Vec<ColumnId> = Vec::new();
+    for e in rest.iter() {
+        if let Some((c, op, v)) = e.as_column_cmp()
+            && matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
+            && def.columns.get(c.index()).is_some_and(|d| {
+                d.data_type != rizzdb_core::DataType::Float64 && d.data_type.admits(v)
+            })
+            && !ranged.contains(&c)
+        {
+            ranged.push(c);
+        }
+    }
+    let read = |index: &IndexDef, range: &rizzdb_core::KeyRange| -> Result<Candidates> {
+        let batch = reader.index_range_keep_columns(
+            def.id,
+            index.id,
+            range,
+            &rizzdb_txn::IndexKeep::All,
+            &[],
+        )?;
+        crate::budget::charge_batch(&batch);
+        crate::budget::check()?;
+        Ok(Candidates::from_sorted(
+            batch.row_ids.iter().map(|id| id.sequence),
+        ))
+    };
+    let flip = |b: &Bound<Value>| match b {
+        Bound::Included(v) => Bound::Excluded(v.clone()),
+        Bound::Excluded(v) => Bound::Included(v.clone()),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    let mut out = RangeRows::default();
+    for c in ranged {
+        // The index with the longest equality prefix before `c`, then the lowest id.
+        let best = indexes
+            .iter()
+            .filter(|i| i.is_ordered() && reader.index_readable(i.id))
+            .filter_map(|i| {
+                let cols = i.ordered_columns();
+                let at = cols.iter().position(|x| *x == c)?;
+                let eq = cols[..at]
+                    .iter()
+                    .map(|x| eq_of(*x))
+                    .collect::<Option<Vec<_>>>()?;
+                Some((std::cmp::Reverse(eq.len()), i.id.get(), i, eq))
+            })
+            .min_by_key(|(len, id, ..)| (*len, *id));
+        let Some((_, _, index, eq)) = best else {
+            continue;
+        };
+        let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
+        rest.retain(|e| {
+            let Some((x, op, v)) = e.as_column_cmp() else {
+                return true;
+            };
+            if x != c {
+                return true;
+            }
+            let (l, u) = match op {
+                CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
+                CmpOp::Ge => (Bound::Included(v.clone()), Bound::Unbounded),
+                CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v.clone())),
+                CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
+                CmpOp::Eq | CmpOp::Ne => return true,
+            };
+            lower = crate::plan::tighter(lower.clone(), l, true);
+            upper = crate::plan::tighter(upper.clone(), u, false);
+            false
+        });
+        let index_cols: Vec<rizzdb_core::IndexColumn> = index
+            .ordered_columns()
+            .iter()
+            .map(|x| rizzdb_core::IndexColumn::of(def, *x))
+            .collect();
+        let range = rizzdb_core::KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?;
+        let prefix = if eq.is_empty() {
+            rizzdb_core::KeyRange::all()
+        } else {
+            rizzdb_core::KeyRange::index_prefix(&index_cols, &eq)?
+        };
+        let outside_fewer = !def.columns[c.index()].nullable
+            && match (
+                reader.ordered_range_estimate(index.id, &range),
+                reader.ordered_range_estimate(index.id, &prefix),
+            ) {
+                (Some(inside), Some(all)) => inside.saturating_mul(2) > all,
+                _ => false,
+            };
+        if outside_fewer {
+            let mut not = Candidates::new();
+            if !matches!(lower, Bound::Unbounded) {
+                let below = rizzdb_core::KeyRange::index(
+                    &index_cols,
+                    &eq,
+                    Bound::Unbounded,
+                    flip(&lower).as_ref(),
+                )?;
+                not = not.or(&read(index, &below)?);
+            }
+            if !matches!(upper, Bound::Unbounded) {
+                let above = rizzdb_core::KeyRange::index(
+                    &index_cols,
+                    &eq,
+                    flip(&upper).as_ref(),
+                    Bound::Unbounded,
+                )?;
+                not = not.or(&read(index, &above)?);
+            }
+            out.rows_not = Some(match out.rows_not.take() {
+                Some(prev) => prev.or(&not),
+                None => not,
+            });
+        } else {
+            let set = read(index, &range)?;
+            out.rows = Some(match out.rows.take() {
+                Some(prev) => prev.and(&set),
+                None => set,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The counts of the `Fetch` and `Scan` paths, folded batch by batch.
@@ -471,6 +642,9 @@ impl<'p> Counter<'p> {
         let mut rows = select(plan.filter.as_ref(), batch, &layout);
         if let Some(set) = &plan.rows {
             rows.retain(|&r| set.contains(batch.row_ids[r].sequence));
+        }
+        if let Some(not) = &plan.rows_not {
+            rows.retain(|&r| !not.contains(batch.row_ids[r].sequence));
         }
         let selected: Vec<_> = plan
             .selections
@@ -878,6 +1052,9 @@ fn plan_select(plan: &FacetPlan, batch: &Batch, layout: &Layout<'_>) -> Vec<usiz
     if let Some(set) = &plan.rows {
         rows.retain(|&r| set.contains(batch.row_ids[r].sequence));
     }
+    if let Some(not) = &plan.rows_not {
+        rows.retain(|&r| !not.contains(batch.row_ids[r].sequence));
+    }
     rows.retain(|&r| {
         plan.selections
             .iter()
@@ -896,6 +1073,7 @@ fn rows_request(reader: &impl Reader, plan: &FacetPlan, rows: Candidates) -> Opt
     Some(FacetRequest {
         table: plan.table,
         rows: Some(rows),
+        rows_not: None,
         filters: Vec::new(),
         selections: Vec::new(),
         counts: vec![IndexColumn::new(index.id, 0)],

@@ -194,7 +194,7 @@ fn usable_conjuncts(def: &TableDef, filter: Option<&BoundExpr>) -> Vec<(ColumnId
 }
 
 /// The tighter of two lower (`lower = true`) or upper bounds.
-fn tighter(a: Bound<Value>, b: Bound<Value>, lower: bool) -> Bound<Value> {
+pub(crate) fn tighter(a: Bound<Value>, b: Bound<Value>, lower: bool) -> Bound<Value> {
     use Bound::{Excluded, Included, Unbounded};
     match (a, b) {
         (Unbounded, x) | (x, Unbounded) => x,
