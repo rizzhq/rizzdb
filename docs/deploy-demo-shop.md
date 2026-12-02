@@ -45,7 +45,7 @@ All in the project `jsedlacek-nexdb-bench` (shared with the [bench host](bench-g
 | --- | --- |
 | Artifact Registry `rizzdb-demo` (Docker) | Images; cleanup keeps the 5 newest and deletes the rest after 7 days |
 | Cloud Run service `rizzdb-demo-shop` | The demo; 1 vCPU, 512 MiB, 0–1 instances, public (`allUsers` invoker) |
-| Service account `rizzdb-demo-run` | Runtime identity of the service; holds no role |
+| Service account `rizzdb-demo-run` | Runtime identity of the service; holds only `telemetry.tracesWriter` on the project (span export, see [Observability](#observability)) |
 | Service account `rizzdb-demo-deploy` | Used by the workflow: `artifactregistry.writer` on `rizzdb-demo`, `run.developer` on the service `rizzdb-demo-shop` only, `iam.serviceAccountUser` on `rizzdb-demo-run` only |
 | WIF provider `rizzdb-demo` (pool `github`) | Admits only `deploy-demo.yml` on `refs/heads/main` of this repository (by id), started by `workflow_run` or `workflow_dispatch`; only that workflow may impersonate `rizzdb-demo-deploy`. No key is stored in GitHub |
 
@@ -83,6 +83,10 @@ gcloud iam service-accounts add-iam-policy-binding "$DEPLOY" --project="$P" \
   --role=roles/iam.workloadIdentityUser \
   --member="principalSet://iam.googleapis.com/projects/835638806236/locations/global/workloadIdentityPools/github/attribute.workflow_ref/${WF}"
 
+# Tracing: the runtime identity may write spans to the Telemetry API (nothing else).
+gcloud projects add-iam-policy-binding "$P" \
+  --member="serviceAccount:${RUN}" --role=roles/telemetry.tracesWriter --condition=None
+
 # Public demo: anyone may call the service.
 gcloud run services add-iam-policy-binding rizzdb-demo-shop --project="$P" --region="$R" \
   --member=allUsers --role=roles/run.invoker
@@ -90,6 +94,42 @@ gcloud run services add-iam-policy-binding rizzdb-demo-shop --project="$P" --reg
 
 Then start the first deploy: `gh workflow run deploy-demo.yml` (or Actions → Deploy demo → Run
 workflow).
+
+## Observability
+
+The service traces every `/api/*` request with OpenTelemetry
+([`otel.rs`](../crates/rizzdb-demo-shop/src/otel.rs), no SDK dependency). The workflow sets the
+configuration: `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT=https://telemetry.googleapis.com`
+and `GCP_PROJECT`.
+
+- **Cloud Run itself** creates a span for each incoming request and passes the trace on in
+  `traceparent` / `X-Cloud-Trace-Context`. The app continues that trace.
+- **The app** sends a server span plus one child span per RizzDB operation (`rizzdb.sql`,
+  `rizzdb.facets`, ...: statement, plan, rows, `rows_fetched`) as OTLP/HTTP JSON to the Telemetry
+  API. The spans carry the resource attribute `gcp.project_id`. The token comes from the metadata
+  server, for the service account `rizzdb-demo-run`, which needs `roles/telemetry.tracesWriter`. The
+  APIs `telemetry.googleapis.com` and `cloudtrace.googleapis.com` must be enabled. Without Cloud
+  Trace, the Telemetry API discards spans.
+- **The export is synchronous, inside the request, before the response is written.** With
+  request-based billing, Cloud Run throttles the CPU once a response is sent, so a background
+  exporter never runs (its connections time out). Instance-based billing (`--no-cpu-throttling`)
+  would fix that but costs money while the instance idles, so it is not used. Every API request
+  therefore pays one export round-trip.
+- **Logs:** each API request writes one structured JSON line with `httpRequest`, the RizzDB
+  queries, and `logging.googleapis.com/trace` / `spanId`, so Logs Explorer shows it under its trace.
+  The field `otel_export` holds `ms` (duration of the export), `ok`, and `error` (curl error and the
+  API's error body).
+
+Check the export:
+
+```bash
+gcloud logging read 'resource.type=cloud_run_revision AND resource.labels.service_name=rizzdb-demo-shop AND jsonPayload.otel_export.ok=false' \
+  --project=jsedlacek-nexdb-bench --limit=5 --freshness=1h --format='value(jsonPayload.otel_export.error)'
+gcloud logging read 'resource.type=cloud_run_revision AND resource.labels.service_name=rizzdb-demo-shop AND jsonPayload.otel_export:*' \
+  --project=jsedlacek-nexdb-bench --limit=50 --freshness=1h --format='value(jsonPayload.otel_export.ms)'
+```
+
+Traces: Cloud Console → Trace explorer, filter `service.name = rizzdb-demo-shop`.
 
 ## Custom domain
 
