@@ -80,8 +80,8 @@ pub use plan::{BitmapCond, Plan, Scan, plan, plan_logical};
 pub use reader::{Batches, Reader};
 pub use rewrite::{optimize, simplify_expr};
 pub use sql::{
-    PreparedSql, SqlArg, SqlResult, execute_sql, execute_sql_in_txn, execute_sql_query, parse_sql,
-    prepare_sql,
+    PreparedSql, SqlArg, SqlQueryStats, SqlResult, execute_sql, execute_sql_in_txn,
+    execute_sql_query, execute_sql_query_with_stats, parse_sql, prepare_sql,
 };
 
 /// The plan a query would run with (the `EXPLAIN` form is its `Display`).

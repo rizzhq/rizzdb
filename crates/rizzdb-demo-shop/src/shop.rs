@@ -14,8 +14,8 @@ use serde_json::json;
 use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES, category_by_id, color_hex};
 use crate::seed::{BRANDS, CATEGORIES};
 
-/// A single timed database operation recorded for the UI's SQL/Engine Latency Inspector.
-#[derive(Clone, Debug)]
+/// A single timed database operation recorded for the UI's SQL/Engine Latency Inspector and OTel.
+#[derive(Clone, Debug, Default)]
 pub struct QueryTrace {
     /// SQL statement, native `FacetQuery`, or `EventStore` operation description.
     pub sql: String,
@@ -23,15 +23,33 @@ pub struct QueryTrace {
     pub ms: f64,
     /// Rows or items returned.
     pub rows: usize,
+    /// Optional physical scan plan summary (e.g. `OrderedIndex idx_products_cat_rating ...`).
+    pub plan: Option<String>,
+    /// Optional rows fetched from storage during an index scan.
+    pub rows_fetched: Option<usize>,
+    /// Optional ordered-index entries requested from storage.
+    pub ordered_entries_asked: Option<usize>,
 }
 
 impl QueryTrace {
     fn to_json(&self) -> serde_json::Value {
-        json!({
+        let mut v = json!({
             "sql": self.sql,
             "ms": (self.ms * 1000.0).round() / 1000.0,
             "rows": self.rows,
-        })
+        });
+        if let Some(obj) = v.as_object_mut() {
+            if let Some(plan) = &self.plan {
+                obj.insert("plan".to_owned(), serde_json::Value::String(plan.clone()));
+            }
+            if let Some(f) = self.rows_fetched {
+                obj.insert("rows_fetched".to_owned(), json!(f));
+            }
+            if let Some(a) = self.ordered_entries_asked {
+                obj.insert("ordered_entries_asked".to_owned(), json!(a));
+            }
+        }
+        v
     }
 }
 
@@ -154,6 +172,8 @@ impl ShopApp {
             sql: format!("FACETS products [{path:?}] count(category_id)"),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             rows: fc.columns.first().map_or(0, Vec::len),
+            plan: Some(format!("FacetPath::{path:?}")),
+            ..Default::default()
         });
 
         let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
@@ -293,6 +313,9 @@ impl ShopApp {
             ),
             ms: fts_ms,
             rows: fts_res.rows.len(),
+            plan: Some("FtsIndex idx_products_fts".to_owned()),
+            rows_fetched: Some(fts_res.rows.len()),
+            ..Default::default()
         });
 
         let mut products = Vec::new();
@@ -384,11 +407,14 @@ impl ShopApp {
              FROM products{where_clause} ORDER BY {order_by} LIMIT {limit} OFFSET {offset}"
         );
         let t0 = Instant::now();
-        let rs = self.db.query(&list_sql)?;
+        let (rs, stats) = self.db.query_with_stats(&list_sql)?;
         traces.push(QueryTrace {
             sql: list_sql,
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             rows: rs.len(),
+            plan: Some(stats.plan),
+            rows_fetched: Some(stats.rows_fetched),
+            ordered_entries_asked: Some(stats.ordered_entries_asked),
         });
 
         let mut items = Vec::with_capacity(rs.len());
@@ -506,6 +532,8 @@ impl ShopApp {
             ),
             ms,
             rows: fc.matched,
+            plan: Some(format!("FacetPath::{path_label}")),
+            ..Default::default()
         });
 
         let facets_json = format_facet_counts(&fc.columns, f.category_id);
@@ -542,6 +570,9 @@ impl ShopApp {
             ),
             ms: fts_ms,
             rows: fts_res.rows.len(),
+            plan: Some("FtsIndex idx_products_fts".to_owned()),
+            rows_fetched: Some(fts_res.rows.len()),
+            ..Default::default()
         });
 
         if fts_res.total_hits == 0 {
@@ -710,11 +741,14 @@ impl ShopApp {
              FROM products WHERE id = {product_id}"
         );
         let t0 = Instant::now();
-        let rs = self.db.query(&sql)?;
+        let (rs, stats) = self.db.query_with_stats(&sql)?;
         traces.push(QueryTrace {
             sql,
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             rows: rs.len(),
+            plan: Some(stats.plan),
+            rows_fetched: Some(stats.rows_fetched),
+            ordered_entries_asked: Some(stats.ordered_entries_asked),
         });
         if rs.is_empty() {
             return Ok(None);
@@ -730,6 +764,7 @@ impl ShopApp {
             ),
             ms: te.elapsed().as_secs_f64() * 1_000.0,
             rows: 1,
+            ..Default::default()
         });
 
         Ok(Some(json!({
@@ -749,6 +784,7 @@ impl ShopApp {
             ),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             rows: usize::from(added),
+            ..Default::default()
         };
         Ok(json!({
             "ok": true,
@@ -859,6 +895,7 @@ impl ShopApp {
             ),
             ms: t_tx.elapsed().as_secs_f64() * 1_000.0,
             rows: line_details.len() + 1,
+            ..Default::default()
         });
 
         let te = Instant::now();
@@ -872,6 +909,7 @@ impl ShopApp {
             ),
             ms: te.elapsed().as_secs_f64() * 1_000.0,
             rows: 1,
+            ..Default::default()
         });
 
         Ok(Ok(json!({
@@ -893,11 +931,14 @@ impl ShopApp {
              WHERE user_id = {user_id} ORDER BY id DESC LIMIT {lim}"
         );
         let t0 = Instant::now();
-        let rs = self.db.query(&sql)?;
+        let (rs, stats) = self.db.query_with_stats(&sql)?;
         traces.push(QueryTrace {
             sql,
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             rows: rs.len(),
+            plan: Some(stats.plan),
+            rows_fetched: Some(stats.rows_fetched),
+            ordered_entries_asked: Some(stats.ordered_entries_asked),
         });
         let mut orders = Vec::with_capacity(rs.len());
         for row in rs.iter() {
@@ -922,11 +963,14 @@ impl ShopApp {
         // 1. Order KPIs by status.
         let status_sql = "SELECT status, COUNT(*) AS cnt, SUM(total_cents) AS rev FROM orders GROUP BY status ORDER BY rev DESC";
         let t0 = Instant::now();
-        let status_rs = self.db.query(status_sql)?;
+        let (status_rs, stats) = self.db.query_with_stats(status_sql)?;
         traces.push(QueryTrace {
             sql: status_sql.to_owned(),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             rows: status_rs.len(),
+            plan: Some(stats.plan),
+            rows_fetched: Some(stats.rows_fetched),
+            ordered_entries_asked: Some(stats.ordered_entries_asked),
         });
         let mut by_status = Vec::new();
         let mut total_orders = 0i64;
@@ -950,11 +994,14 @@ impl ShopApp {
                        GROUP BY c.name \
                        ORDER BY revenue_cents DESC";
         let t0 = Instant::now();
-        let cat_rs = self.db.query(cat_sql)?;
+        let (cat_rs, stats) = self.db.query_with_stats(cat_sql)?;
         traces.push(QueryTrace {
             sql: cat_sql.to_owned(),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             rows: cat_rs.len(),
+            plan: Some(stats.plan),
+            rows_fetched: Some(stats.rows_fetched),
+            ordered_entries_asked: Some(stats.ordered_entries_asked),
         });
         let mut by_category = Vec::new();
         for row in cat_rs.iter() {
@@ -978,11 +1025,14 @@ impl ShopApp {
                        JOIN products p ON p.id = t.product_id \
                        ORDER BY t.revenue_cents DESC";
         let t0 = Instant::now();
-        let top_rs = self.db.query(top_sql)?;
+        let (top_rs, stats) = self.db.query_with_stats(top_sql)?;
         traces.push(QueryTrace {
             sql: top_sql.to_owned(),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             rows: top_rs.len(),
+            plan: Some(stats.plan),
+            rows_fetched: Some(stats.rows_fetched),
+            ordered_entries_asked: Some(stats.ordered_entries_asked),
         });
         let mut top_products = Vec::new();
         for row in top_rs.iter() {
@@ -1009,6 +1059,7 @@ impl ShopApp {
             sql: "EventStore::funnel(signup -> view -> cart -> purchase, weeks 0..20)".to_owned(),
             ms: tf.elapsed().as_secs_f64() * 1_000.0,
             rows: 4,
+            ..Default::default()
         });
 
         // 5. Live 12x8 retention cohort matrix via roaring EventStore.
@@ -1024,6 +1075,7 @@ impl ShopApp {
             sql: "EventStore::cohort(base='signup', target='view', 12x8)".to_owned(),
             ms: tc.elapsed().as_secs_f64() * 1_000.0,
             rows: cohort_tbl.rows.len(),
+            ..Default::default()
         });
         let cohort_rows: Vec<serde_json::Value> = cohort_tbl
             .rows
@@ -1102,6 +1154,7 @@ impl ShopApp {
                     sql: trimmed.to_owned(),
                     ms,
                     rows: total_rows,
+                    ..Default::default()
                 };
                 Ok(Ok(json!({
                     "columns": cols,
@@ -1116,6 +1169,7 @@ impl ShopApp {
                     sql: trimmed.to_owned(),
                     ms,
                     rows: 1,
+                    ..Default::default()
                 };
                 Ok(Ok(json!({
                     "columns": ["QUERY PLAN"],
@@ -1138,6 +1192,7 @@ impl ShopApp {
             sql: sql.to_owned(),
             ms,
             rows: 1,
+            ..Default::default()
         });
         Ok(val)
     }

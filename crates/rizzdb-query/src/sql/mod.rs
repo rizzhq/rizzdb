@@ -168,6 +168,24 @@ pub enum SqlResult {
     Ddl,
 }
 
+/// Execution summary captured alongside a SQL `SELECT` query.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SqlQueryStats {
+    /// One-line physical scan summary (e.g. `OrderedIndex idx_name ...`), or `"logical"` when
+    /// executed through the multi-table/expression logical executor.
+    pub plan: String,
+    /// Rows fetched from table storage by an index scan (0 for streaming table scans).
+    pub rows_fetched: usize,
+    /// Ordered-index entries requested from storage (populated by `Database::query_with_stats`).
+    pub ordered_entries_asked: usize,
+    /// Rows returned by the query.
+    pub rows_out: usize,
+}
+
+thread_local! {
+    static LAST_SQL_PLAN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 /// Parses, binds, optimizes, and executes a read-only SQL `SELECT` against `reader`.
 pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
     let Statement::Select(select) = parse_sql(sql)? else {
@@ -176,6 +194,31 @@ pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
         });
     };
     exec_select(reader, &select)
+}
+
+/// Executes a read-only SQL `SELECT` query and returns both the [`ResultSet`] and
+/// [`SqlQueryStats`] (physical plan line and fetched-row counter).
+pub fn execute_sql_query_with_stats(
+    reader: &impl Reader,
+    sql: &str,
+) -> Result<(ResultSet, SqlQueryStats)> {
+    LAST_SQL_PLAN.with(|p| p.borrow_mut().clear());
+    let rs = execute_sql_query(reader, sql)?;
+    let plan = LAST_SQL_PLAN.with(|p| {
+        let s = p.borrow();
+        if s.is_empty() {
+            "logical".to_owned()
+        } else {
+            s.clone()
+        }
+    });
+    let stats = SqlQueryStats {
+        plan,
+        rows_fetched: crate::exec::last_rows_fetched(),
+        ordered_entries_asked: 0,
+        rows_out: rs.row_count(),
+    };
+    Ok((rs, stats))
 }
 
 /// Executes a `SELECT`, `EXPLAIN`, `INSERT`, `UPDATE`, or `DELETE` inside an existing transaction.
@@ -435,8 +478,16 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
         && !matches!(opt, LogicalPlan::Empty { .. })
         && let Ok(physical) = plan_logical(reader, &opt)
     {
+        let scan_line = format!("{physical}")
+            .lines()
+            .last()
+            .unwrap_or("physical")
+            .trim()
+            .to_owned();
+        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
         run(reader, &physical)?
     } else {
+        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
         execute_logical(reader, &opt)?
     };
     if !select.distinct && select.offset.is_none() {

@@ -54,6 +54,7 @@ pub trait Reader {
     /// Chunked early-stopping ordered-index scan with a row predicate and `ORDER BY … LIMIT`
     /// pushdown (`Txn::index_range_filter_limit`). Default: falls back to `index_range_keep`
     /// with `IndexKeep::All` and filters in memory.
+    #[allow(clippy::too_many_arguments)]
     fn index_range_filter_limit(
         &self,
         i: IndexId,
@@ -61,9 +62,10 @@ pub trait Reader {
         desc: bool,
         limit: usize,
         tie: &std::ops::Range<usize>,
+        prefilter: Option<&rizzdb_txn::BitmapScan>,
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
-        let _ = (desc, limit, tie);
+        let _ = (desc, limit, tie, prefilter);
         let rows = self.index_range_keep(i, range, &rizzdb_txn::IndexKeep::All)?;
         Ok(rows.into_iter().filter(|(_, row)| predicate(row)).collect())
     }
@@ -243,9 +245,10 @@ impl Reader for Txn<'_> {
         desc: bool,
         limit: usize,
         tie: &std::ops::Range<usize>,
+        prefilter: Option<&rizzdb_txn::BitmapScan>,
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
-        Txn::index_range_filter_limit(self, i, range, desc, limit, tie, predicate)
+        Txn::index_range_filter_limit(self, i, range, desc, limit, tie, prefilter, predicate)
     }
     fn index_readable(&self, i: IndexId) -> bool {
         Txn::index_readable(self, i)

@@ -195,11 +195,21 @@
       .map((t) => {
         const tag = classifyTrace(t.sql);
         const msCls = t.ms > 20 ? "insp-ms slow" : "insp-ms";
+        const metaParts = [];
+        if (t.plan) metaParts.push(t.plan);
+        if (typeof t.rows_fetched === "number" && t.rows_fetched > 0) {
+          metaParts.push(`fetched=${fmtInt(t.rows_fetched)}`);
+        }
+        if (typeof t.ordered_entries_asked === "number" && t.ordered_entries_asked > 0) {
+          metaParts.push(`entries=${fmtInt(t.ordered_entries_asked)}`);
+        }
+        const metaStr = metaParts.length ? ` [${metaParts.join(" · ")}]` : "";
+        const fullText = `${t.sql}${metaStr}`;
         return `<div class="insp-row">
           <span class="insp-tag ${tag.cls}">${tag.label}</span>
           <span class="${msCls}">${t.ms.toFixed(2)} ms</span>
           <span class="insp-rows">${fmtInt(t.rows)} rows</span>
-          <span class="insp-sql" title="${esc(t.sql)}">${esc(t.sql)}</span>
+          <span class="insp-sql" title="${esc(fullText)}">${esc(fullText)}</span>
         </div>`;
       })
       .join("");

@@ -459,8 +459,7 @@ impl Candidates {
         self.chunks.entry(hi).or_default().insert(lo)
     }
 
-    /// Whether `seq` is present (tests; the reads walk sets, not single rows).
-    #[cfg(all(test, not(loom)))]
+    /// Whether `seq` is present in this candidate set.
     pub fn contains(&self, seq: u64) -> bool {
         let (hi, lo) = split(seq);
         self.chunks.get(&hi).is_some_and(|c| c.contains(lo))

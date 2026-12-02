@@ -140,13 +140,23 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 && let Some(res) = plan.residual.as_ref()
                 && let Some((desc, tie)) = ordered_filter_limit_match(plan, index, eq.len())
             {
+                let indexes = reader.indexes_of(t);
+                let prefilter = crate::plan::bitmap_prefilter_scan(t, &plan.def, &indexes, res);
                 let mut pred = |row: &rizzdb_core::Row| {
                     matches!(
                         crate::sql::binder::eval_table_row_expr(res, &plan.def, row),
                         rizzdb_core::Value::Bool(true)
                     )
                 };
-                reader.index_range_filter_limit(index.id, range, desc, limit, &tie, &mut pred)?
+                reader.index_range_filter_limit(
+                    index.id,
+                    range,
+                    desc,
+                    limit,
+                    &tie,
+                    prefilter.as_ref(),
+                    &mut pred,
+                )?
             } else {
                 reader.index_range_keep(index.id, range, keep)?
             };
@@ -603,6 +613,10 @@ fn drain_operator(op: &mut impl Operator) -> Result<(Vec<ResultBatch>, Moves, us
 thread_local! {
     /// Rows the last ordered-index scan of this thread fetched (`Trace::rows_fetched`).
     static FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn last_rows_fetched() -> usize {
+    FETCHED.with(std::cell::Cell::get)
 }
 
 /// Runs a plan to a result set, with how its output columns were built. The plan must have been

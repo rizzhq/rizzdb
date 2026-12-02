@@ -31,7 +31,9 @@ use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, Row
 
 pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_events as events;
-pub use rizzdb_query::{Expr, FacetBy, FacetPath, FacetQuery, ResultSet, SqlResult, col, lit};
+pub use rizzdb_query::{
+    Expr, FacetBy, FacetPath, FacetQuery, ResultSet, SqlQueryStats, SqlResult, col, lit,
+};
 pub use rizzdb_txn::{
     BackupReport, Durability, FacetCounts, FtsIndex, FtsSearchResult, FtsStats, fts_tokenize,
 };
@@ -189,6 +191,25 @@ impl Database {
         let ro = self.engine.begin_read_only();
         let rs = rizzdb_query::execute_sql_query(&ro, sql)?;
         Ok(QueryRows::from_result_set(rs))
+    }
+
+    /// Executes a read-only SQL `SELECT` query and returns both rows and [`SqlQueryStats`]
+    /// (physical scan plan, rows fetched, and ordered-index entries asked).
+    pub fn query_with_stats(&self, sql: &str) -> Result<(QueryRows, SqlQueryStats)> {
+        let before = self
+            .engine
+            .index_stats()
+            .ordered_entries_asked
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ro = self.engine.begin_read_only();
+        let (rs, mut stats) = rizzdb_query::execute_sql_query_with_stats(&ro, sql)?;
+        let after = self
+            .engine
+            .index_stats()
+            .ordered_entries_asked
+            .load(std::sync::atomic::Ordering::Relaxed);
+        stats.ordered_entries_asked = after.saturating_sub(before);
+        Ok((QueryRows::from_result_set(rs), stats))
     }
 
     /// Executes a disjunctive [`FacetQuery`] (OR within each selected column, AND across

@@ -148,6 +148,7 @@ jobs:
             --service-account="$RUN_SA" \
             --port=8080 --cpu=1 --memory=512Mi \
             --min-instances=0 --max-instances=1 --concurrency=80 \
+            --set-env-vars="OTEL_SERVICE_NAME=${SERVICE},OTEL_EXPORTER_OTLP_ENDPOINT=https://telemetry.googleapis.com,GCP_PROJECT=${GCP_PROJECT}" \
             --labels=app=rizzdb-demo-shop,commit="${TAG##*:}" \
             --quiet
           url=$(gcloud run services describe "$SERVICE" --project="$GCP_PROJECT" \
