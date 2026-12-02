@@ -1401,7 +1401,7 @@
   }
 
   // One playground query at a time: a preset click runs its query, so a Run click right after
-  // it would start the same heavy query twice (the server admits one heavy query at a time).
+  // it would start the same heavy query twice (running queries share the server's memory limit).
   let sqlRunning = false;
   function setSqlRunning(on) {
     sqlRunning = on;

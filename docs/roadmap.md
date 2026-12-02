@@ -19,7 +19,6 @@ Statuses: `Planned` · `In progress` · `Done`.
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#31` | **P1** | Robustness | LSM open-fd cap, catch-up bounds, WAL backup trim & format caps | `#12` | **Planned** | — |
-| `#37` | **P1** | Robustness | Query memory under `memory_budget`: materialized join inputs and aggregation state counted | `#34` | **Planned** | — |
 | `#35` | **P2** | Query & Index | Faster disjunctive facet counts for a small `E` (value scoping, dense candidate sets) | — | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
@@ -54,6 +53,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#33` | — | Query Engine | Key-lookup join for a small side (primary-key point reads instead of a table scan) | `#3` | **Done** | [60](specs/phase-60-key-lookup-join-for-small-sides.md) |
 | `#36` | — | Query Engine | Projected ordered-index reads and storage range estimates in the cost model | `#32` | **Done** | [61](specs/phase-61-projected-ordered-reads-and-range-costs.md) |
 | `#34` | — | Robustness | Streamed join probe side under an aggregate | `#33` | **Done** | [62](specs/phase-62-streamed-join-probe-side.md) |
+| `#37` | — | Robustness | Query memory pool: what read queries keep, shared limit, demo back on 512 MiB | `#34` | **Done** | [64](specs/phase-64-query-memory-pool.md) |
 | `#38` | — | Query & Index | Full-text matches in facet queries and listings, plural stemming | `#30` | **Done** | [63](specs/phase-63-full-text-facets-and-stemming.md) |
 
 ---
@@ -76,10 +76,6 @@ Statuses: `Planned` · `In progress` · `Done`.
     `memory_budget`, streaming WAL replay.
   - Backpressure & durability polish: slowdown stage before `WriteStalled`, durable failure state
     for failed ordered-index builds, long-snapshot GC/dirty-set handling.
-- **`#37` — Query memory under `memory_budget`** *(split from `#34`)*
-  - Count materialized join inputs (a join under `Project` or `Sort`) and aggregation state
-    against the budget; an aggregate over a join already streams its probe side (`#34`).
-  - The demo admits one heavy query at a time until this lands.
 - **`#13` — GCE standing comparison table (PG, SQLite, DuckDB)**
   - Full GCE standing comparison table ([comparison-table.md](experiments/comparison-table.md))
     driver for PostgreSQL (4-thread OLTP), SQLite (1 M rows) and DuckDB (10 M analytics), and the
@@ -200,6 +196,11 @@ Statuses: `Planned` · `In progress` · `Done`.
   match set is part of the bitmap request), and `facet_rows` lists its rows sorted, paged or by
   BM25; the full-text index stems plurals. The demo's search is exact (total, facets, every
   page) instead of a 400-row sample, and finds categories through a `tags` column.
+- **`#37`:** Read queries charge what they keep (scan batches held whole, sort input, output,
+  aggregate groups, join results) to a pool shared by concurrent queries
+  (`DatabaseConfig::query_memory_limit`); past it a query fails instead of growing the process.
+  The demo drops its one-heavy-query gate and runs on 512 MiB again (26 concurrent heavy queries
+  peak at ~470 MiB with tuned malloc).
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;

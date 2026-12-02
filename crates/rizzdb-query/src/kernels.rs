@@ -612,6 +612,7 @@ fn group_by<K>(
         };
         if g == next {
             keys.push(vec![col.get(r)]);
+            crate::budget::charge(crate::budget::GROUP_BYTES);
         }
         group_of.push(g);
     }
@@ -633,6 +634,7 @@ fn group_values(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u3
                 let g = u32::try_from(keys.len()).expect("groups fit in u32");
                 index.insert(key.clone(), g);
                 keys.push(key);
+                crate::budget::charge(crate::budget::GROUP_BYTES);
                 g
             }
         };

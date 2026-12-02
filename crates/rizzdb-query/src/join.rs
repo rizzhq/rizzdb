@@ -132,6 +132,16 @@ fn eval_row_expr(e: &BoundExpr, row: &[Value]) -> Value {
     }
 }
 
+/// Phase 64 (`#37`): `rs`, a materialized intermediate result, charged to the query memory
+/// pool.
+fn charged(rs: ResultSet) -> Result<ResultSet> {
+    for b in rs.batches() {
+        crate::budget::charge_result(b);
+    }
+    crate::budget::check()?;
+    Ok(rs)
+}
+
 fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Result<ResultSet> {
     match node {
         LogicalPlan::Empty { schema } => Ok(ResultSet::new(schema.clone(), Vec::new())),
@@ -186,7 +196,7 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                     &needed_pos,
                     config,
                 )?;
-                return Ok(ResultSet::new(schema.clone(), child.into_batches()));
+                return charged(ResultSet::new(schema.clone(), child.into_batches()));
             }
             // If input is a TableScan, map table ColumnIds to its output positions.
             let pos_map = resolve_column_positions(input, columns);
@@ -291,7 +301,7 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                     };
                     agg.fold_all(&layout, &batch);
                 }
-                Ok(())
+                crate::budget::check()
             };
             // Phase 62 (`#34`): the join's probe side streams into the aggregate.
             let streamed = match join_input {
@@ -321,6 +331,7 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                     )?,
                     None => eval_node(reader, input, config)?,
                 };
+                let child = charged(child)?;
                 for rb in child.batches() {
                     fold(rb.columns().to_vec(), rb.len())?;
                 }
@@ -378,7 +389,7 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
             let ((left_rs, _), (right_rs, _)) = eval_join_inputs(
                 reader, *kind, left, right, on, &all_left, &all_right, config,
             )?;
-            hash_join(
+            charged(hash_join(
                 *kind,
                 &left_rs,
                 &right_rs,
@@ -386,7 +397,7 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                 filter.as_ref(),
                 schema,
                 config.join_memory_budget,
-            )
+            )?)
         }
     }
 }
@@ -1215,6 +1226,15 @@ fn hash_join(
             try_hash_join_i64_columnar(kind, left_rs, right_rs, on, schema, None, memory_budget)?
     {
         return Ok(rs);
+    }
+    // Phase 64 (`#37`): the row form of both inputs.
+    if crate::budget::metered() {
+        let value = std::mem::size_of::<Value>();
+        crate::budget::charge(
+            left_rs.row_count() * (left_rs.columns().len() * value + 24)
+                + right_rs.row_count() * (right_rs.columns().len() * value + 24),
+        );
+        crate::budget::check()?;
     }
     let left_rows = left_rs.to_rows();
     let right_rows = right_rs.to_rows();

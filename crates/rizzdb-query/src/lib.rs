@@ -54,6 +54,7 @@
 //! ```
 
 mod ast;
+mod budget;
 pub mod cost;
 mod exec;
 mod facets;
@@ -67,6 +68,7 @@ mod rewrite;
 pub mod sql;
 
 pub use ast::*;
+pub use budget::QueryMemoryPool;
 pub use exec::{Trace, execute, execute_traced, run};
 pub use facets::{FacetBy, FacetPath, FacetQuery, FacetRows, explain_facets, facet_rows, facets};
 pub use join::{

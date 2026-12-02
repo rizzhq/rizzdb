@@ -538,12 +538,19 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
     })
 }
 
+/// The demo's query memory limit (`DatabaseConfig::query_memory_limit`).
+pub const QUERY_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
+
 /// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`.
 pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore>)> {
     let mut cfg = rizzdb::DatabaseConfig::embedded();
     // Strict 512 MiB-safe cache caps (leaves generous headroom for bitmap/FTS indexes + OS).
     cfg.memory_budget = Some(64 * 1024 * 1024);
     cfg.row_cache_bytes = Some(8 * 1024 * 1024);
+    // Phase 64: what the running read queries (storefront, analytics, SQL playground) may hold
+    // together; past it a query fails (503 "narrow it or retry") instead of the instance
+    // growing past Cloud Run's 512 MiB.
+    cfg.query_memory_limit = Some(QUERY_MEMORY_LIMIT);
     let db = match Database::open_with(dir, cfg.clone()) {
         Ok(d) => d,
         Err(_) => Database::create_with(dir, cfg)?,

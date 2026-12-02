@@ -1046,13 +1046,22 @@ impl ShopApp {
         match res {
             rizzdb::SqlResult::Query(rs) => {
                 let cols: Vec<String> = rs.columns().iter().map(|(n, _)| n.clone()).collect();
-                let all_rows = rs.to_rows();
-                let total_rows = all_rows.len();
-                let capped: Vec<Vec<serde_json::Value>> = all_rows
-                    .into_iter()
-                    .take(200)
-                    .map(|r| r.iter().map(value_to_json).collect())
-                    .collect();
+                let total_rows = rs.row_count();
+                // Only the shown rows become values (not the whole result).
+                let mut capped: Vec<Vec<serde_json::Value>> = Vec::new();
+                'batches: for b in rs.batches() {
+                    for r in 0..b.len() {
+                        if capped.len() == 200 {
+                            break 'batches;
+                        }
+                        capped.push(
+                            b.columns()
+                                .iter()
+                                .map(|c| value_to_json(&c.get(r)))
+                                .collect(),
+                        );
+                    }
+                }
                 let trace = QueryTrace {
                     sql: trimmed.to_owned(),
                     ms,
