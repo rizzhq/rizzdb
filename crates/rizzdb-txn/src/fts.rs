@@ -1,0 +1,511 @@
+//! Engine-managed persistent Full-Text Search indexes (Phase 58, `#30`).
+//!
+//! Each `IndexKind::Fulltext` index is maintained automatically on `INSERT`/`UPDATE`/`PATCH`/
+//! `DELETE` commits, persisted as a CRC32C-checked `fts-{id:08}.fts` file via the engine's
+//! [`Vfs`] on `CREATE FULLTEXT INDEX`, `checkpoint()`, and `close()`, and loaded directly from
+//! disk on `Engine::open()` when `persisted_ts >= visible_ts` (falling back to a full rebuild
+//! from the recovered table if missing, stale after a crash, or corrupted).
+
+use std::collections::HashMap;
+
+use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, read, write};
+use rizzdb_core::{
+    ColumnId, Error, IndexDef, IndexId, IndexKind, Result, Row, RowId, TableDef, TableId,
+    Timestamp, Value,
+};
+use rizzdb_index::fts::FtsIndex;
+use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, Vfs};
+
+use crate::catalog::IndexEntry;
+use crate::table::{Projection, RowIdRange};
+use crate::{Engine, EngineInner, anatomy};
+
+/// Summary statistics for a live [`IndexKind::Fulltext`] index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FtsStats {
+    /// Number of indexed live documents.
+    pub doc_count: u64,
+    /// Number of distinct normalized terms in the vocabulary.
+    pub vocab_size: usize,
+    /// Approximate heap memory footprint in bytes.
+    pub memory_bytes: usize,
+}
+
+/// Result of [`Engine::fts_search`]: BM25-ranked visible rows at the read snapshot.
+#[derive(Clone, Debug)]
+pub struct FtsHits {
+    /// Total matching documents in the inverted roaring bitmap.
+    pub total_hits: u64,
+    /// Whether any query token used edit-distance-1 typo fallback.
+    pub used_typo_fallback: bool,
+    /// Table definition at the read snapshot (for column name lookup).
+    pub table_def: TableDef,
+    /// Up to `limit` visible `(bm25_score, row)` pairs in descending score order.
+    pub rows: Vec<(f32, Row)>,
+}
+
+/// File name of a persisted full-text index in the database directory.
+pub(crate) fn fts_filename(id: IndexId) -> String {
+    format!("fts-{:08}.fts", id.get())
+}
+
+/// Extracts `(title, body)` text from `row` for `columns` (`columns[0]` = title, `columns[1..]` = body).
+fn extract_title_body(row: &Row, columns: &[ColumnId]) -> (String, String) {
+    let col_str = |c: ColumnId| -> &str {
+        match row.get(c) {
+            Some(Value::Text(s)) => s.as_ref(),
+            _ => "",
+        }
+    };
+    let title = columns.first().map_or("", |&c| col_str(c)).to_owned();
+    let mut body = String::new();
+    for (i, &c) in columns.iter().skip(1).enumerate() {
+        let s = col_str(c);
+        if !s.is_empty() {
+            if i > 0 && !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(s);
+        }
+    }
+    (title, body)
+}
+
+/// One live full-text index managed by the engine.
+pub(crate) struct LiveFts {
+    pub(crate) id: IndexId,
+    pub(crate) table: TableId,
+    pub(crate) columns: Vec<ColumnId>,
+    pub(crate) inner: RwLock<FtsIndex>,
+    pub(crate) dirty: AtomicBool,
+    pub(crate) last_ts: AtomicU64,
+}
+
+/// Registry of all live [`IndexKind::Fulltext`] indexes on an [`EngineInner`].
+pub(crate) struct FtsStore {
+    /// Fast-path count so commits on databases without fulltext indexes take zero locks.
+    count: AtomicU64,
+    by_index: RwLock<HashMap<IndexId, Arc<LiveFts>>>,
+    by_table: RwLock<HashMap<TableId, Vec<Arc<LiveFts>>>>,
+}
+
+impl Default for FtsStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FtsStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            by_index: RwLock::new(HashMap::new()),
+            by_table: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn register(
+        &self,
+        id: IndexId,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        index: FtsIndex,
+        dirty: bool,
+        ts: Timestamp,
+    ) -> Arc<LiveFts> {
+        let live = Arc::new(LiveFts {
+            id,
+            table,
+            columns,
+            inner: RwLock::new(index),
+            dirty: AtomicBool::new(dirty),
+            last_ts: AtomicU64::new(ts.get()),
+        });
+        {
+            let mut map = write(&self.by_index);
+            map.insert(id, Arc::clone(&live));
+            self.count.store(map.len() as u64, Ordering::Release);
+        }
+        {
+            let mut by_t = write(&self.by_table);
+            let list = by_t.entry(table).or_default();
+            list.retain(|x| x.id != id);
+            list.push(Arc::clone(&live));
+        }
+        live
+    }
+
+    pub(crate) fn get(&self, id: IndexId) -> Option<Arc<LiveFts>> {
+        read(&self.by_index).get(&id).cloned()
+    }
+
+    pub(crate) fn remove_index(&self, id: IndexId, vfs: &dyn Vfs) {
+        let removed = {
+            let mut map = write(&self.by_index);
+            let r = map.remove(&id);
+            self.count.store(map.len() as u64, Ordering::Release);
+            r
+        };
+        if let Some(live) = removed {
+            let mut by_t = write(&self.by_table);
+            if let Some(list) = by_t.get_mut(&live.table) {
+                list.retain(|x| x.id != id);
+                if list.is_empty() {
+                    by_t.remove(&live.table);
+                }
+            }
+        }
+        let name = fts_filename(id);
+        let _ = vfs.remove(&name);
+    }
+
+    /// Applies committed row mutations to any fulltext indexes on the touched tables.
+    pub(crate) fn apply_commit(&self, commit: &CommitRecord, images: &[Option<Row>]) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let by_t = read(&self.by_table);
+        if by_t.is_empty() {
+            return;
+        }
+        for (m, img) in commit.mutations.iter().zip(images.iter()) {
+            let Some(indexes) = by_t.get(&m.table) else {
+                continue;
+            };
+            let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                continue;
+            };
+            for live in indexes {
+                let mut fts = write(&live.inner);
+                match &m.op {
+                    MutationOp::Delete => {
+                        fts.remove_doc(doc_id);
+                    }
+                    MutationOp::Put(row) => {
+                        let (title, body) = extract_title_body(row, &live.columns);
+                        fts.insert_doc(doc_id, &title, &body);
+                    }
+                    MutationOp::Patch { .. } => {
+                        if let Some(row) = img {
+                            let (title, body) = extract_title_body(row, &live.columns);
+                            fts.insert_doc(doc_id, &title, &body);
+                        }
+                    }
+                }
+                live.dirty.store(true, Ordering::Release);
+                live.last_ts
+                    .fetch_max(commit.commit_ts.get(), Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Atomically persists a single [`LiveFts`] to `fts-{id:08}.fts` via `vfs`.
+    pub(crate) fn persist_one(live: &LiveFts, vfs: &dyn Vfs, through_ts: Timestamp) -> Result<()> {
+        let ts = through_ts.get().max(live.last_ts.load(Ordering::Acquire));
+        let bytes = {
+            let fts = read(&live.inner);
+            fts.encode_with_ts(ts)
+        };
+        let final_name = fts_filename(live.id);
+        let tmp_name = format!("{final_name}.tmp");
+        let _ = vfs.remove(&tmp_name);
+        {
+            let mut f = vfs.create(&tmp_name)?;
+            f.append(&bytes)?;
+            f.sync()?;
+        }
+        vfs.rename(&tmp_name, &final_name)?;
+        vfs.sync_dir()?;
+        live.dirty.store(false, Ordering::Release);
+        live.last_ts.fetch_max(ts, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Persists all dirty (or behind-`through_ts`) fulltext indexes to disk (called on
+    /// `checkpoint()` and `close()`), so clean reopens always hit the O(1) `.fts` fast path.
+    pub(crate) fn persist_dirty(&self, vfs: &dyn Vfs, through_ts: Timestamp) -> Result<()> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let all: Vec<Arc<LiveFts>> = read(&self.by_index).values().cloned().collect();
+        for live in all {
+            if live.dirty.load(Ordering::Acquire)
+                || live.last_ts.load(Ordering::Acquire) < through_ts.get()
+            {
+                Self::persist_one(&live, vfs, through_ts)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl EngineInner {
+    /// Builds an [`FtsIndex`] by scanning all visible rows of `table` at `ts`.
+    fn build_fts_from_table(
+        &self,
+        table: TableId,
+        columns: &[ColumnId],
+        ts: Timestamp,
+    ) -> Result<FtsIndex> {
+        let cat = self.catalog_snapshot();
+        let reader = cat.table(table).reader.clone();
+        let mut fts = FtsIndex::new();
+        let mut cursor = reader.scan(ts, RowIdRange::all(), Projection::Rows, None)?;
+        loop {
+            let chunk = cursor.next_chunk(4_096)?;
+            for (row_id, _vts, row) in chunk.fetched.into_rows() {
+                if let Ok(doc_id) = u32::try_from(row_id.sequence) {
+                    let (title, body) = extract_title_body(&row, columns);
+                    fts.insert_doc(doc_id, &title, &body);
+                }
+            }
+            if !chunk.more {
+                break;
+            }
+        }
+        fts.shrink_to_fit();
+        Ok(fts)
+    }
+
+    /// Called on `Engine::open()`: loads every live [`IndexKind::Fulltext`] index directly from
+    /// its persisted `fts-{id:08}.fts` file if present, CRC-valid, and `persisted_ts >= visible_ts`;
+    /// otherwise rebuilds it from the recovered table and persists it.
+    pub(crate) fn load_or_rebuild_fts(&self) -> Result<()> {
+        let cat = self.catalog_snapshot();
+        let latest = cat.catalog.latest_catalog_version();
+        let visible_ts = self.visible_ts();
+        let mut fulltext_defs: Vec<IndexDef> = Vec::new();
+        for entry in &cat.catalog.indexes {
+            if entry.def.is_fulltext() && !cat.catalog.index_dropped(latest, entry.def.id) {
+                fulltext_defs.push(entry.def.clone());
+            }
+        }
+        drop(cat);
+
+        for def in fulltext_defs {
+            let cols = def.fulltext_columns().to_vec();
+            let file_name = fts_filename(def.id);
+            let loaded = if self.vfs.exists(&file_name).unwrap_or(false) {
+                self.vfs
+                    .open(&file_name)
+                    .and_then(|f| f.read_all())
+                    .ok()
+                    .and_then(|bytes| FtsIndex::decode_with_ts(&file_name, &bytes).ok())
+                    .filter(|(persisted_ts, _)| *persisted_ts >= visible_ts.get())
+            } else {
+                None
+            };
+
+            if let Some((persisted_ts, fts)) = loaded {
+                self.fts.register(
+                    def.id,
+                    def.table,
+                    cols,
+                    fts,
+                    false,
+                    Timestamp::new(persisted_ts),
+                );
+            } else {
+                let fts = self.build_fts_from_table(def.table, &cols, visible_ts)?;
+                let live = self
+                    .fts
+                    .register(def.id, def.table, cols, fts, true, visible_ts);
+                FtsStore::persist_one(&live, self.vfs.as_ref(), visible_ts)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits `CREATE FULLTEXT INDEX`, builds the inverted roaring-bitmap index over existing
+    /// rows, and persists `fts-{id:08}.fts` to disk.
+    pub(crate) fn create_fulltext_index_inner(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: Vec<ColumnId>,
+    ) -> Result<(IndexId, Timestamp)> {
+        let Some(mut section) = self.committer_section() else {
+            return Err(Error::Poisoned);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let commit_ts = section.durable.meta().visible_ts.next();
+        let (def, version) =
+            {
+                let store = section.catalog.clone();
+                let latest = store.catalog.latest_catalog_version();
+                let table_def = store.catalog.table_def(latest, table)?.clone();
+                let id =
+                    IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
+                        Error::InvalidSchema {
+                            message: "too many indexes".to_owned(),
+                        }
+                    })?);
+                let def = IndexDef {
+                    id,
+                    name: name.to_owned(),
+                    table,
+                    kind: IndexKind::Fulltext {
+                        columns: columns.clone(),
+                    },
+                };
+                def.validate(&table_def)?;
+                if store.catalog.indexes.iter().any(|e| {
+                    e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id)
+                }) {
+                    return Err(Error::TableExists { name: def.name });
+                }
+                (def, latest.next())
+            };
+
+        let create = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change: CatalogChange::CreateIndex(def.clone()),
+        });
+        self.ddl_append(&mut section, &create, "create_fulltext_index")?;
+        section.push_history(&create);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+
+        let entry_def = def.clone();
+        let previous = self.publish_ddl(
+            &mut section,
+            commit_ts,
+            |next| {
+                next.catalog.add_index(IndexEntry {
+                    commit_ts,
+                    version,
+                    def: entry_def,
+                });
+            },
+            |section| section.publish(&create, &[]),
+        );
+        drop(section);
+        drop(previous);
+
+        // Build over existing rows at `commit_ts`, register live, and persist to disk.
+        let fts = self.build_fts_from_table(table, &columns, commit_ts)?;
+        let live = self
+            .fts
+            .register(def.id, table, columns, fts, true, commit_ts);
+        FtsStore::persist_one(&live, self.vfs.as_ref(), commit_ts)?;
+        Ok((def.id, commit_ts))
+    }
+}
+
+impl Engine {
+    /// Creates an engine-managed persistent [`IndexKind::Fulltext`] index over `columns` of
+    /// `table` (`columns[0]` receives 2× title boost in BM25).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `TableExists`, `InvalidSchema`, `Poisoned`, or VFS I/O errors.
+    pub fn create_fulltext_index(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: Vec<ColumnId>,
+    ) -> Result<(IndexId, Timestamp)> {
+        self.inner.create_fulltext_index_inner(name, table, columns)
+    }
+
+    /// Searches a live [`IndexKind::Fulltext`] index by name, returning up to `limit` BM25-ranked
+    /// visible rows at a consistent read-only MVCC snapshot.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` if `index_name` does not exist or is not a fulltext index.
+    pub fn fts_search(&self, index_name: &str, query: &str, limit: usize) -> Result<FtsHits> {
+        let ro = self.begin_read_only();
+        let idx_id = ro.index(index_name).ok_or_else(|| Error::InvalidQuery {
+            message: format!("unknown fulltext index {index_name:?}"),
+        })?;
+        let cat = self.inner.catalog_snapshot();
+        let def = cat
+            .catalog
+            .index_def(ro.snapshot().catalog_version, idx_id)?
+            .clone();
+        if !def.is_fulltext() {
+            return Err(Error::Unsupported {
+                message: format!("index {index_name:?} is not a fulltext index"),
+            });
+        }
+        let table_def = ro.table_def(def.table)?;
+        let live = self
+            .inner
+            .fts
+            .get(idx_id)
+            .ok_or(Error::UnknownIndex { index: idx_id })?;
+
+        let search_res = {
+            let fts = read(&live.inner);
+            fts.search(query, None, limit)
+        };
+
+        if search_res.top_docs.is_empty() {
+            return Ok(FtsHits {
+                total_hits: search_res.total_hits,
+                used_typo_fallback: search_res.used_typo_fallback,
+                table_def,
+                rows: Vec::new(),
+            });
+        }
+
+        // Batched sorted multi_get for exact MVCC snapshot visibility.
+        let mut sorted_ids: Vec<RowId> = search_res
+            .top_docs
+            .iter()
+            .map(|(doc_id, _)| RowId::new(u64::from(*doc_id)))
+            .collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+
+        let reader = cat.table(def.table).reader.clone();
+        let fetched = reader.multi_get(ro.snapshot().read_ts, &sorted_ids, Projection::Rows)?;
+        let by_id: HashMap<RowId, Row> = fetched
+            .into_rows()
+            .into_iter()
+            .map(|(id, _ts, row)| (id, row))
+            .collect();
+
+        let mut rows = Vec::with_capacity(search_res.top_docs.len());
+        for (doc_id, score) in search_res.top_docs {
+            let rid = RowId::new(u64::from(doc_id));
+            if let Some(row) = by_id.get(&rid) {
+                rows.push((score, row.clone()));
+            }
+        }
+
+        Ok(FtsHits {
+            total_hits: search_res.total_hits,
+            used_typo_fallback: search_res.used_typo_fallback,
+            table_def,
+            rows,
+        })
+    }
+
+    /// Returns statistics (`doc_count`, `vocab_size`, `memory_bytes`) for a live fulltext index.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` / `UnknownIndex` if `index_name` is not a live fulltext index.
+    pub fn fts_stats(&self, index_name: &str) -> Result<FtsStats> {
+        let ro = self.begin_read_only();
+        let idx_id = ro.index(index_name).ok_or_else(|| Error::InvalidQuery {
+            message: format!("unknown fulltext index {index_name:?}"),
+        })?;
+        let live = self
+            .inner
+            .fts
+            .get(idx_id)
+            .ok_or(Error::UnknownIndex { index: idx_id })?;
+        let fts = read(&live.inner);
+        Ok(FtsStats {
+            doc_count: fts.doc_count(),
+            vocab_size: fts.vocab_size(),
+            memory_bytes: fts.memory_bytes(),
+        })
+    }
+}

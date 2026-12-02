@@ -387,6 +387,13 @@ pub enum IndexKind {
         /// Whether the index enforces uniqueness of its non-NULL tuples.
         unique: bool,
     },
+    /// Phase 58 (`#30`): an inverted roaring-bitmap full-text index over 1 to 16 distinct live
+    /// `Text` columns (`columns[0]` receives 2× title boost in BM25; `columns[1..]` form the
+    /// body).
+    Fulltext {
+        /// The indexed `Text` columns (`columns[0]` is primary/title-boosted).
+        columns: Vec<ColumnId>,
+    },
 }
 
 /// Most columns of an ordered index (as of a composite primary key, ADR 0025).
@@ -454,24 +461,31 @@ impl IndexDef {
     pub fn columns(&self) -> Vec<ColumnId> {
         match &self.kind {
             IndexKind::Bitmap { columns } => columns.iter().map(|p| p.column).collect(),
-            IndexKind::Ordered { columns, .. } => columns.clone(),
+            IndexKind::Ordered { columns, .. } | IndexKind::Fulltext { columns } => columns.clone(),
         }
     }
 
-    /// An ordered index's columns, borrowed (empty for a bitmap index).
+    /// An ordered index's columns, borrowed (empty for a bitmap or fulltext index).
     pub fn ordered_columns(&self) -> &[ColumnId] {
         match &self.kind {
             IndexKind::Ordered { columns, .. } => columns,
-            IndexKind::Bitmap { .. } => &[],
+            IndexKind::Bitmap { .. } | IndexKind::Fulltext { .. } => &[],
         }
     }
 
-    /// A bitmap index's positions, borrowed (empty for an ordered index, as
-    /// [`IndexDef::ordered_columns`] is for a bitmap index).
+    /// A bitmap index's positions, borrowed (empty for an ordered or fulltext index).
     pub fn bitmap_positions(&self) -> &[BitmapColumn] {
         match &self.kind {
             IndexKind::Bitmap { columns } => columns,
-            IndexKind::Ordered { .. } => &[],
+            IndexKind::Ordered { .. } | IndexKind::Fulltext { .. } => &[],
+        }
+    }
+
+    /// A fulltext index's columns, borrowed (empty for a bitmap or ordered index).
+    pub fn fulltext_columns(&self) -> &[ColumnId] {
+        match &self.kind {
+            IndexKind::Fulltext { columns } => columns,
+            IndexKind::Bitmap { .. } | IndexKind::Ordered { .. } => &[],
         }
     }
 
@@ -483,6 +497,11 @@ impl IndexDef {
     /// Whether this is an ordered index.
     pub fn is_ordered(&self) -> bool {
         matches!(self.kind, IndexKind::Ordered { .. })
+    }
+
+    /// Whether this is a full-text search index.
+    pub fn is_fulltext(&self) -> bool {
+        matches!(self.kind, IndexKind::Fulltext { .. })
     }
 
     /// Whether this is a unique ordered index.
@@ -575,6 +594,20 @@ impl IndexDef {
                     return invalid(
                         "a unique index including every primary-key column is unique by construction",
                     );
+                }
+            }
+            IndexKind::Fulltext { columns } => {
+                if columns.is_empty() || columns.len() > MAX_INDEX_COLUMNS {
+                    return invalid("a fulltext index has 1 to 16 columns");
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for c in columns {
+                    if !seen.insert(*c) {
+                        return invalid("a fulltext index column is repeated");
+                    }
+                    if live(*c)?.data_type != DataType::Text {
+                        return invalid("a fulltext index column must be of type Text");
+                    }
                 }
             }
         }

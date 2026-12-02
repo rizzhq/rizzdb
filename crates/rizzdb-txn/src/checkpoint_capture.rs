@@ -86,7 +86,8 @@ impl EngineInner {
         if let Some(event) = recovered {
             self.send_event(&event);
         }
-        result
+        result?;
+        self.fts.persist_dirty(self.vfs.as_ref(), self.visible_ts())
     }
 
     /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one

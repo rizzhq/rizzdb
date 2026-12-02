@@ -116,7 +116,7 @@ impl Txn<'_> {
             .index_def(self.snapshot.catalog_version, i)?
             .clone();
         // Phase 23: the bitmap reads refuse an ordered index (its reads are `index_range`).
-        if def.is_ordered() {
+        if def.is_ordered() || def.is_fulltext() {
             return Err(Error::Unsupported {
                 message: format!(
                     "index {:?} is an ordered index, not a bitmap index",

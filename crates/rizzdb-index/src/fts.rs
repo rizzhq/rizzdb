@@ -338,6 +338,158 @@ impl FtsIndex {
             + self.doc_lengths.capacity() * std::mem::size_of::<u16>()
     }
 
+    /// Encodes this [`FtsIndex`] and its covered `persisted_ts` into a self-describing,
+    /// CRC32C-checked binary buffer (`RZFTS001` format v1).
+    pub fn encode_with_ts(&self, persisted_ts: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.memory_bytes().min(64 * 1024 * 1024));
+        out.extend_from_slice(b"RZFTS001");
+        out.extend_from_slice(&1u32.to_le_bytes()); // format version 1
+        out.extend_from_slice(&persisted_ts.to_le_bytes());
+        out.extend_from_slice(&self.doc_count.to_le_bytes());
+        out.extend_from_slice(&self.total_doc_len.to_le_bytes());
+
+        // Dense doc_lengths (2 B/doc; 1M docs = 2 MiB).
+        out.extend_from_slice(&(self.doc_lengths.len() as u32).to_le_bytes());
+        for &dl in &self.doc_lengths {
+            out.extend_from_slice(&dl.to_le_bytes());
+        }
+
+        let write_map = |out: &mut Vec<u8>, m: &BTreeMap<Box<str>, RoaringBitmap>| {
+            out.extend_from_slice(&(m.len() as u32).to_le_bytes());
+            for (term, bm) in m {
+                let tb = term.as_bytes();
+                out.extend_from_slice(&(tb.len() as u16).to_le_bytes());
+                out.extend_from_slice(tb);
+                let sz = bm.serialized_size();
+                out.extend_from_slice(&(sz as u32).to_le_bytes());
+                let start = out.len();
+                out.reserve(sz);
+                let _ = bm.serialize_into(&mut *out);
+                debug_assert_eq!(out.len() - start, sz);
+            }
+        };
+        write_map(&mut out, &self.postings);
+        write_map(&mut out, &self.title_postings);
+
+        let crc = crc32c::crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Decodes a CRC32C-checked `RZFTS001` buffer written by [`FtsIndex::encode_with_ts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`rizzdb_core::Error::StorageCorrupted`] on bad magic, unsupported version,
+    /// checksum mismatch, or truncated payload.
+    pub fn decode_with_ts(file: &str, bytes: &[u8]) -> rizzdb_core::Result<(u64, Self)> {
+        let corrupt = |offset: u64, reason: &str| rizzdb_core::Error::StorageCorrupted {
+            file: file.to_owned(),
+            offset,
+            reason: reason.to_owned(),
+        };
+        if bytes.len() < 8 + 4 + 8 + 8 + 8 + 4 + 4 {
+            return Err(corrupt(0, "truncated fts file header"));
+        }
+        if &bytes[..8] != b"RZFTS001" {
+            return Err(corrupt(0, "invalid fts magic"));
+        }
+        let body_len = bytes.len() - 4;
+        let expected_crc =
+            u32::from_le_bytes(bytes[body_len..bytes.len()].try_into().expect("4-byte crc"));
+        let actual_crc = crc32c::crc32c(&bytes[..body_len]);
+        if actual_crc != expected_crc {
+            return Err(corrupt(body_len as u64, "fts crc32c mismatch"));
+        }
+
+        let mut pos = 8usize;
+        let read_u16 = |p: &mut usize| -> rizzdb_core::Result<u16> {
+            if *p + 2 > body_len {
+                return Err(corrupt(*p as u64, "truncated u16"));
+            }
+            let v = u16::from_le_bytes(bytes[*p..*p + 2].try_into().expect("u16"));
+            *p += 2;
+            Ok(v)
+        };
+        let read_u32 = |p: &mut usize| -> rizzdb_core::Result<u32> {
+            if *p + 4 > body_len {
+                return Err(corrupt(*p as u64, "truncated u32"));
+            }
+            let v = u32::from_le_bytes(bytes[*p..*p + 4].try_into().expect("u32"));
+            *p += 4;
+            Ok(v)
+        };
+        let read_u64 = |p: &mut usize| -> rizzdb_core::Result<u64> {
+            if *p + 8 > body_len {
+                return Err(corrupt(*p as u64, "truncated u64"));
+            }
+            let v = u64::from_le_bytes(bytes[*p..*p + 8].try_into().expect("u64"));
+            *p += 8;
+            Ok(v)
+        };
+
+        let ver = read_u32(&mut pos)?;
+        if ver != 1 {
+            return Err(corrupt(8, "unsupported fts format version"));
+        }
+        let persisted_ts = read_u64(&mut pos)?;
+        let doc_count = read_u64(&mut pos)?;
+        let total_doc_len = read_u64(&mut pos)?;
+
+        let dl_len = read_u32(&mut pos)? as usize;
+        let dl_bytes = dl_len
+            .checked_mul(2)
+            .ok_or_else(|| corrupt(pos as u64, "doc_lengths overflow"))?;
+        if pos + dl_bytes > body_len {
+            return Err(corrupt(pos as u64, "truncated doc_lengths"));
+        }
+        let mut doc_lengths = Vec::with_capacity(dl_len);
+        for &chunk in bytes[pos..pos + dl_bytes].as_chunks::<2>().0 {
+            doc_lengths.push(u16::from_le_bytes(chunk));
+        }
+        pos += dl_bytes;
+
+        let read_map = |p: &mut usize| -> rizzdb_core::Result<BTreeMap<Box<str>, RoaringBitmap>> {
+            let count = read_u32(p)? as usize;
+            let mut map = BTreeMap::new();
+            for _ in 0..count {
+                let tlen = read_u16(p)? as usize;
+                if *p + tlen > body_len {
+                    return Err(corrupt(*p as u64, "truncated fts term"));
+                }
+                let term = std::str::from_utf8(&bytes[*p..*p + tlen])
+                    .map_err(|_| corrupt(*p as u64, "invalid utf8 in fts term"))?;
+                *p += tlen;
+                let blen = read_u32(p)? as usize;
+                if *p + blen > body_len {
+                    return Err(corrupt(*p as u64, "truncated fts roaring bitmap"));
+                }
+                let bm = RoaringBitmap::deserialize_from(&bytes[*p..*p + blen])
+                    .map_err(|_| corrupt(*p as u64, "corrupt roaring bitmap in fts file"))?;
+                *p += blen;
+                map.insert(term.into(), bm);
+            }
+            Ok(map)
+        };
+
+        let postings = read_map(&mut pos)?;
+        let title_postings = read_map(&mut pos)?;
+        if pos != body_len {
+            return Err(corrupt(pos as u64, "trailing bytes in fts file"));
+        }
+
+        Ok((
+            persisted_ts,
+            Self {
+                postings,
+                title_postings,
+                doc_lengths,
+                doc_count,
+                total_doc_len,
+            },
+        ))
+    }
+
     /// Returns up to `limit` vocabulary terms starting with the normalized `prefix`, ordered by
     /// descending document frequency.
     pub fn suggest_terms(&self, prefix: &str, limit: usize) -> Vec<(String, u64)> {
@@ -643,5 +795,31 @@ mod tests {
         let r_after = idx.search("wifi", None, 10);
         assert_eq!(r_after.total_hits, 1);
         assert_eq!(r_after.top_docs[0].0, 1);
+    }
+
+    #[test]
+    fn fts_binary_roundtrip_and_corruption_detection() {
+        let mut idx = FtsIndex::new();
+        idx.insert_doc(1, "Asus RT-BE96U Router", "Quad-band Wi-Fi 7 10GbE");
+        idx.insert_doc(2, "NordTech Ultrabook", "OLED 64GB USB-C");
+        let bytes = idx.encode_with_ts(42);
+        let (ts, decoded) = FtsIndex::decode_with_ts("test.fts", &bytes).unwrap();
+        assert_eq!(ts, 42);
+        assert_eq!(decoded.doc_count(), 2);
+        assert_eq!(decoded.search("wifi", None, 10).total_hits, 1);
+        assert_eq!(decoded.search("usbc", None, 10).total_hits, 1);
+
+        // Bit-flip detection via CRC32C.
+        let mut bad = bytes.clone();
+        bad[16] ^= 0x01;
+        assert!(matches!(
+            FtsIndex::decode_with_ts("test.fts", &bad),
+            Err(rizzdb_core::Error::StorageCorrupted { .. })
+        ));
+        // Truncation detection.
+        assert!(matches!(
+            FtsIndex::decode_with_ts("test.fts", &bytes[..bytes.len() - 5]),
+            Err(rizzdb_core::Error::StorageCorrupted { .. })
+        ));
     }
 }
