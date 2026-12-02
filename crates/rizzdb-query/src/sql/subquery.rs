@@ -198,6 +198,10 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
     }
 
     fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
+        // A virtual table's rows are known exactly (Phase 62: a join's probe-side choice).
+        if let Some(vt) = self.by_id.get(&t) {
+            return u64::try_from(vt.rows.len()).ok();
+        }
         self.inner.table_rows_estimate(t)
     }
 
