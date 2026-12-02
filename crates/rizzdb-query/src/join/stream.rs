@@ -135,6 +135,10 @@ pub(super) fn stream_join(
         &build_cols,
         config.join_memory_budget,
     )?;
+    // Phase 64 (`#37`): the build side's columns and table.
+    crate::budget::charge_checked(
+        estimate_columnar_build_bytes(&build_cols, build_len) + build_len * 24,
+    )?;
 
     let mut probe_batch = |cols: &[Column], len: usize, probe_map: &[usize]| -> Result<()> {
         let keys: Vec<&Column> = probe_keys.iter().map(|&p| &cols[probe_map[p]]).collect();

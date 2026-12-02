@@ -327,6 +327,9 @@ impl Operator for SortOp<'_> {
 
         while let Some(batch) = next_input(&mut self.input)? {
             self.batches += 1;
+            // Phase 64 (`#37`): the sort keeps its whole input.
+            crate::budget::charge_batch(&batch);
+            crate::budget::check()?;
             let sel = select(self.plan.residual.as_ref(), &batch, &layout);
             acc = match std::mem::replace(&mut acc, Acc::Empty) {
                 Acc::Empty => Acc::One(batch, sel),

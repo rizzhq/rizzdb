@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -13,56 +13,20 @@ use serde_json::json;
 use crate::shop::{ProductFilter, ShopApp};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-/// How long a heavy request waits for the one heavy slot before it is turned away.
-const HEAVY_WAIT: Duration = Duration::from_secs(10);
-
-/// Admits one heavy request (SQL playground, analytics) at a time.
-///
-/// A heavy query can take 50-200 MiB while it runs (aggregations and joins over 1M products);
-/// a few at once exceeded Cloud Run's 512 MiB limit and the instance was killed (2026-12-02).
-/// Storefront requests (listing, facets, search, product, checkout) are not gated.
-struct HeavyGate {
-    busy: Mutex<bool>,
-    freed: Condvar,
-}
-
-static HEAVY: HeavyGate = HeavyGate {
-    busy: Mutex::new(false),
-    freed: Condvar::new(),
-};
-
-/// The heavy slot, held until dropped.
-struct HeavyPermit(&'static HeavyGate);
-
-impl HeavyGate {
-    /// Waits up to `wait` for the slot; `None` when it stayed busy.
-    fn acquire(&'static self, wait: Duration) -> Option<HeavyPermit> {
-        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut busy, _) = self
-            .freed
-            .wait_timeout_while(busy, wait, |b| *b)
-            .unwrap_or_else(|e| e.into_inner());
-        if *busy {
-            return None;
-        }
-        *busy = true;
-        Some(HeavyPermit(self))
-    }
-}
-
-impl Drop for HeavyPermit {
-    fn drop(&mut self) {
-        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        self.0.freed.notify_one();
-    }
-}
-
-fn busy_resp() -> (u16, &'static str, ResponseBody) {
+/// Phase 64: a query past the database's query memory limit (`DatabaseConfig::
+/// query_memory_limit`, shared by the running queries) answers 503 with what to do, instead of
+/// the instance growing past Cloud Run's memory limit.
+fn over_budget_resp(used: usize, budget: usize) -> (u16, &'static str, ResponseBody) {
     (
         503,
         "Service Unavailable",
         ResponseBody::Json(json!({
-            "error": "The engine is busy with another analytics or SQL query. Try again in a few seconds."
+            "error": format!(
+                "The query needs more memory than the demo allows ({} MiB of {} MiB for all \
+                 running queries). Narrow it (a WHERE or LIMIT) or try again in a moment.",
+                used / (1024 * 1024),
+                budget / (1024 * 1024)
+            )
         })),
     )
 }
@@ -508,12 +472,7 @@ fn dispatch(
                 .unwrap_or(20);
             json_result(app.list_orders(user_id, limit))
         }
-        ("GET", "/api/analytics") => {
-            let Some(_permit) = HEAVY.acquire(HEAVY_WAIT) else {
-                return busy_resp();
-            };
-            json_result(app.analytics())
-        }
+        ("GET", "/api/analytics") => json_result(app.analytics()),
         ("POST", "/api/sql") => {
             let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
                 return bad_req("invalid JSON");
@@ -521,12 +480,12 @@ fn dispatch(
             let Some(sql) = val.get("sql").and_then(serde_json::Value::as_str) else {
                 return bad_req("missing string field 'sql'");
             };
-            let Some(_permit) = HEAVY.acquire(HEAVY_WAIT) else {
-                return busy_resp();
-            };
             match app.run_readonly_sql(sql) {
                 Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
                 Ok(Err(msg)) => bad_req(&msg),
+                Err(rizzdb::Error::MemoryBudgetExceeded { used, budget }) => {
+                    over_budget_resp(used, budget)
+                }
                 Err(e) => bad_req(&e.to_string()),
             }
         }
@@ -541,6 +500,7 @@ fn dispatch(
 fn json_result(res: rizzdb::Result<serde_json::Value>) -> (u16, &'static str, ResponseBody) {
     match res {
         Ok(v) => (200, "OK", ResponseBody::Json(v)),
+        Err(rizzdb::Error::MemoryBudgetExceeded { used, budget }) => over_budget_resp(used, budget),
         Err(e) => server_err(e),
     }
 }
@@ -610,35 +570,5 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // OS threads, like the server itself (not engine code)
-    fn heavy_gate_admits_one_and_frees_on_drop() {
-        static GATE: HeavyGate = HeavyGate {
-            busy: Mutex::new(false),
-            freed: Condvar::new(),
-        };
-        let first = GATE.acquire(Duration::ZERO).expect("free gate admits");
-        assert!(
-            GATE.acquire(Duration::from_millis(20)).is_none(),
-            "a second heavy request is turned away while the first runs"
-        );
-        drop(first);
-        let again = GATE
-            .acquire(Duration::ZERO)
-            .expect("dropping the permit frees the slot");
-        drop(again);
-        // A waiter is admitted as soon as the holder finishes.
-        let holder = GATE.acquire(Duration::ZERO).expect("free");
-        let waiter = thread::spawn(|| GATE.acquire(Duration::from_secs(5)).is_some());
-        thread::sleep(Duration::from_millis(30));
-        drop(holder);
-        assert!(waiter.join().expect("join"), "the waiter gets the slot");
     }
 }

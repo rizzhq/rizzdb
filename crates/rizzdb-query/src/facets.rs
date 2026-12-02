@@ -582,7 +582,12 @@ pub fn facets(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, Face
                 Err(e) if !plan.forced && not_covered(&e) => {
                     Ok((scan_counts(reader, &plan)?, FacetPath::Scan))
                 }
-                batch => Ok((fetch_counts(&plan, &batch?), FacetPath::Fetch)),
+                batch => {
+                    let batch = batch?;
+                    crate::budget::charge_batch(&batch);
+                    crate::budget::check()?;
+                    Ok((fetch_counts(&plan, &batch), FacetPath::Fetch))
+                }
             }
         }
         FacetPath::Scan => Ok((scan_counts(reader, &plan)?, FacetPath::Scan)),
@@ -663,6 +668,12 @@ pub fn facet_rows(
     };
     for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
         fold(&batch?);
+        // Phase 64 (`#37`): the selected rows and their sort keys.
+        crate::budget::check()?;
+    }
+    if crate::budget::metered() {
+        let per_row = 32 + keys.len() * std::mem::size_of::<Value>();
+        crate::budget::charge_checked(selected.len() * per_row)?;
     }
     selected.sort_by(|(a, ra), (b, rb)| {
         for ((x, y), (_, o)) in a.iter().zip(b).zip(&keys) {
@@ -806,7 +817,12 @@ fn candidate_batches_for<'r>(
 ) -> Result<BatchIter<'r>> {
     if let Some(r) = request {
         match reader.try_facet_candidates(r, columns) {
-            Ok(batch) => return Ok(Box::new(std::iter::once(Ok(batch)))),
+            Ok(batch) => {
+                // Phase 64 (`#37`): the candidates are one batch, held whole.
+                crate::budget::charge_batch(&batch);
+                crate::budget::check()?;
+                return Ok(Box::new(std::iter::once(Ok(batch))));
+            }
             Err(Error::NotCovered { .. }) => {}
             Err(e) => return Err(e),
         }

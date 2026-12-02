@@ -1055,3 +1055,40 @@ fn full_text_matches_restrict_facets_and_rows() {
     got.sort_unstable();
     assert_eq!(got, (0..400).step_by(20).collect::<Vec<i64>>());
 }
+
+/// Phase 64: read queries share a memory pool; a query that would hold more fails with
+/// `MemoryBudgetExceeded` and frees its share, and small queries keep running.
+#[test]
+fn read_queries_fail_past_the_query_memory_limit() {
+    use rizzdb::Error;
+    let db = Database::in_memory_with(DatabaseConfig {
+        query_memory_limit: Some(2 * 1024 * 1024),
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, s TEXT NOT NULL)")
+        .unwrap();
+    for chunk in (0..60_000).collect::<Vec<i64>>().chunks(10_000) {
+        let rows: Vec<String> = chunk
+            .iter()
+            .map(|i| format!("({i}, {}, 'row number {i} with some text')", i % 10))
+            .collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    let pool = db.query_memory_pool().unwrap();
+    let over = |r: rizzdb::Result<rizzdb::QueryRows>| matches!(r, Err(Error::MemoryBudgetExceeded { budget, .. }) if budget == 2 * 1024 * 1024);
+    // A sort of every row, a whole result, a group per row: each over 2 MiB.
+    assert!(over(db.query("SELECT id, s FROM t ORDER BY s DESC")));
+    assert!(over(db.query("SELECT id, s FROM t")));
+    assert!(over(db.query("SELECT id, COUNT(*) FROM t GROUP BY id")));
+    assert_eq!(pool.used(), 0, "a failed query frees its share");
+    // Streamed aggregates and small results stay within it.
+    let rows = db.query("SELECT g, COUNT(*) FROM t GROUP BY g").unwrap();
+    assert_eq!(rows.len(), 10);
+    let rows = db
+        .query("SELECT id FROM t ORDER BY id DESC LIMIT 5")
+        .unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(pool.used(), 0);
+}

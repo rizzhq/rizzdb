@@ -2,7 +2,7 @@
 #
 # Builds the release binary, pre-seeds the XL dataset (1,000,000 products, 20k users,
 # 50k orders, ~125k items, ~155k events; ~399 MiB on disk) during image build so
-# cold starts take a few seconds inside a 1 GiB Cloud Run container with $0 persistent disk cost.
+# cold starts take a few seconds inside a 512 MiB Cloud Run container with $0 persistent disk cost.
 #
 # Build from repository root:
 #   docker build -f crates/rizzdb-demo-shop/Dockerfile -t rizzdb-demo-shop .
@@ -26,5 +26,11 @@ COPY --from=builder /app/target/release/rizzdb-demo-shop /usr/local/bin/rizzdb-d
 COPY --from=builder /data /data
 ENV PORT=8080
 ENV RIZZDB_DEMO_DIR=/data
+# glibc malloc tuned for a small heap (Phase 64, measured on 1M products): two arenas instead of
+# eight per core, and buffers above 128 KiB (column vectors) in their own mappings, returned to
+# the OS when freed (the dynamic mmap threshold otherwise grows and puts them in the heap). With
+# the defaults the heap kept 560 MiB more after four bursts of concurrent heavy queries (818 vs
+# 389 MiB RSS); with these it stays under 512 MiB.
+ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=1048576
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/rizzdb-demo-shop", "--dir", "/data"]

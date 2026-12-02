@@ -32,7 +32,8 @@ use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, Row
 pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{
-    Expr, FacetBy, FacetPath, FacetQuery, Order, ResultSet, SqlQueryStats, SqlResult, col, lit,
+    Expr, FacetBy, FacetPath, FacetQuery, Order, QueryMemoryPool, ResultSet, SqlQueryStats,
+    SqlResult, col, lit,
 };
 pub use rizzdb_txn::{
     BackupReport, Durability, FacetCounts, FtsIndex, FtsSearchResult, FtsStats, fts_tokenize,
@@ -62,6 +63,11 @@ pub struct DatabaseConfig {
     /// WAL segment size in bytes (`None` uses engine default; smaller values keep small embedded
     /// databases compact on disk).
     pub wal_segment_size: Option<u64>,
+    /// Phase 64: the bytes the read queries of [`Database::execute`], [`Database::query`],
+    /// [`Database::query_with_stats`], [`Database::facets`] and [`Database::facet_rows`] may
+    /// hold at once, together ([`QueryMemoryPool`]); a query that would take more fails with
+    /// `MemoryBudgetExceeded`. `None`: no limit.
+    pub query_memory_limit: Option<usize>,
 }
 
 impl Default for DatabaseConfig {
@@ -72,6 +78,7 @@ impl Default for DatabaseConfig {
             memory_budget: None,
             row_cache_bytes: None,
             wal_segment_size: None,
+            query_memory_limit: None,
         }
     }
 }
@@ -86,6 +93,7 @@ impl DatabaseConfig {
             memory_budget: None,
             row_cache_bytes: None,
             wal_segment_size: Some(1024 * 1024),
+            query_memory_limit: None,
         }
     }
 
@@ -123,6 +131,8 @@ impl DatabaseConfig {
 /// background maintenance error.
 pub struct Database {
     engine: Arc<Engine>,
+    /// Phase 64: the read queries' memory pool (`DatabaseConfig::query_memory_limit`).
+    query_pool: Option<Arc<QueryMemoryPool>>,
 }
 
 impl Database {
@@ -135,9 +145,7 @@ impl Database {
     pub fn create_with(path: impl AsRef<Path>, config: DatabaseConfig) -> Result<Self> {
         let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(path)?);
         let engine = Engine::create(vfs, config.to_engine_config())?;
-        Ok(Self {
-            engine: Arc::new(engine),
-        })
+        Ok(Self::with_engine(engine, &config))
     }
 
     /// Opens an existing database at `path` with the default configuration.
@@ -149,9 +157,7 @@ impl Database {
     pub fn open_with(path: impl AsRef<Path>, config: DatabaseConfig) -> Result<Self> {
         let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(path)?);
         let engine = Engine::open(vfs, config.to_engine_config())?;
-        Ok(Self {
-            engine: Arc::new(engine),
-        })
+        Ok(Self::with_engine(engine, &config))
     }
 
     /// Opens the database at `path`, or creates it if the directory is empty.
@@ -162,9 +168,7 @@ impl Database {
             Err(Error::NotADatabase) => Engine::create(vfs, config.to_engine_config())?,
             Err(e) => return Err(e),
         };
-        Ok(Self {
-            engine: Arc::new(engine),
-        })
+        Ok(Self::with_engine(engine, &config))
     }
 
     /// Creates an ephemeral in-memory database (backed by `SimVfs`).
@@ -176,20 +180,38 @@ impl Database {
     pub fn in_memory_with(config: DatabaseConfig) -> Result<Self> {
         let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(1));
         let engine = Engine::create(vfs, config.to_engine_config())?;
-        Ok(Self {
+        Ok(Self::with_engine(engine, &config))
+    }
+
+    fn with_engine(engine: Engine, config: &DatabaseConfig) -> Self {
+        Self {
             engine: Arc::new(engine),
-        })
+            query_pool: config.query_memory_limit.map(QueryMemoryPool::new),
+        }
+    }
+
+    /// Runs `f` under the query memory pool, if any.
+    fn metered<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        match &self.query_pool {
+            Some(pool) => pool.run(f),
+            None => f(),
+        }
+    }
+
+    /// Phase 64: the read queries' memory pool, if the database has a limit.
+    pub fn query_memory_pool(&self) -> Option<&Arc<QueryMemoryPool>> {
+        self.query_pool.as_ref()
     }
 
     /// Executes any SQL statement (`SELECT`, `EXPLAIN`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`).
     pub fn execute(&self, sql: &str) -> Result<SqlResult> {
-        rizzdb_query::execute_sql(&self.engine, sql)
+        self.metered(|| rizzdb_query::execute_sql(&self.engine, sql))
     }
 
     /// Executes a SQL `SELECT` and returns named/typed [`QueryRows`].
     pub fn query(&self, sql: &str) -> Result<QueryRows> {
         let ro = self.engine.begin_read_only();
-        let rs = rizzdb_query::execute_sql_query(&ro, sql)?;
+        let rs = self.metered(|| rizzdb_query::execute_sql_query(&ro, sql))?;
         Ok(QueryRows::from_result_set(rs))
     }
 
@@ -202,7 +224,8 @@ impl Database {
             .ordered_entries_asked
             .load(std::sync::atomic::Ordering::Relaxed);
         let ro = self.engine.begin_read_only();
-        let (rs, mut stats) = rizzdb_query::execute_sql_query_with_stats(&ro, sql)?;
+        let (rs, mut stats) =
+            self.metered(|| rizzdb_query::execute_sql_query_with_stats(&ro, sql))?;
         let after = self
             .engine
             .index_stats()
@@ -217,7 +240,7 @@ impl Database {
     /// `Bitmap` / `Fetch` / `Scan` planner.
     pub fn facets(&self, query: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
         let ro = self.engine.begin_read_only();
-        rizzdb_query::facets(&ro, query)
+        self.metered(|| rizzdb_query::facets(&ro, query))
     }
 
     /// Phase 63: the rows a [`FacetQuery`] selects (its filter, selections and full-text match,
@@ -233,7 +256,8 @@ impl Database {
         limit: usize,
     ) -> Result<(usize, QueryRows)> {
         let ro = self.engine.begin_read_only();
-        let rows = rizzdb_query::facet_rows(&ro, query, columns, order_by, offset, limit)?;
+        let rows = self
+            .metered(|| rizzdb_query::facet_rows(&ro, query, columns, order_by, offset, limit))?;
         Ok((rows.total, QueryRows::from_result_set(rows.rows)))
     }
 

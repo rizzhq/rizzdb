@@ -357,6 +357,7 @@ impl<'q> Aggregator<'q> {
         }
         let g = u32::try_from(self.keys.len()).expect("groups fit in u32");
         crate::kernels::count_group_keys(1);
+        crate::budget::charge(crate::budget::GROUP_BYTES);
         self.index.insert(key.clone(), g);
         self.keys.push(key);
         self.counts.push(0);
@@ -609,6 +610,9 @@ pub(crate) fn append_selected(out: &mut Batch, batch: &Batch, sel: &[usize]) {
 fn drain_operator(op: &mut impl Operator) -> Result<(Vec<ResultBatch>, Moves, usize)> {
     let mut out = Vec::new();
     while let Some(batch) = op.next_batch()? {
+        // Phase 64 (`#37`): collected output counts against the query memory pool.
+        crate::budget::charge_result(&batch);
+        crate::budget::check()?;
         out.push(batch);
     }
     Ok((out, op.moves(), op.batches_consumed()))
@@ -631,6 +635,11 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
     let layout = Layout(&plan.needed);
     let q = &plan.query;
     let input = scan(reader, plan)?;
+    // Phase 64 (`#37`): a scan batch held whole counts against the query memory pool.
+    if let Input::One(Some(batch)) = &input {
+        crate::budget::charge_batch(batch);
+        crate::budget::check()?;
+    }
     let (out_batches, moves, batches) = if q.is_aggregate() {
         match input {
             Input::One(Some(batch)) => {
@@ -657,6 +666,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
                     } else {
                         a.fold_all(&layout, &batch);
                     }
+                    crate::budget::check()?;
                 }
                 let (out, moves) = a.finish()?;
                 (out.into_iter().collect(), moves, batches.max(1))
@@ -694,11 +704,16 @@ pub(crate) fn run_each(
     }
     debug_assert!(!plan.query.is_aggregate() && plan.query.order_by.is_empty());
     let input = scan(reader, plan)?;
+    if let Input::One(Some(batch)) = &input {
+        crate::budget::charge_batch(batch);
+        crate::budget::check()?;
+    }
     let mut op = FilterProjectOp::new(input, plan);
     while let Some(batch) = op.next_batch()? {
         if !batch.is_empty() {
             sink(batch)?;
         }
+        crate::budget::check()?;
     }
     Ok(())
 }
