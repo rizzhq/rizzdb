@@ -129,6 +129,9 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
             storage: TableStorage::Reference,
             evolution: Default::default(),
         };
+        if crate::budget::metered() {
+            crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
+        }
         let rows: Vec<(RowId, Row)> = rs
             .to_rows()
             .into_iter()
@@ -277,6 +280,30 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         limit: usize,
     ) -> Result<rizzdb_txn::FtsHits> {
         self.inner.fts_search(index, query, within, limit)
+    }
+
+    fn fts_rank(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<RowId>> {
+        self.inner.fts_rank(index, query, within, limit)
+    }
+
+    fn fetch_rows_columns(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
+        if let Some(vt) = self.by_id.get(&t) {
+            let set: std::collections::BTreeSet<RowId> = ids.iter().copied().collect();
+            let filtered: Vec<(RowId, Row)> = vt
+                .rows
+                .iter()
+                .filter(|(id, _)| set.contains(id))
+                .cloned()
+                .collect();
+            return Ok(crate::reader::rows_batch(&vt.def, &filtered, columns));
+        }
+        self.inner.fetch_rows_columns(t, ids, columns)
     }
 
     fn try_facet_candidates(

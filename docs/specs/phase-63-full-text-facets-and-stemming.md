@@ -31,10 +31,10 @@ table on open (Phase 58).
   on all three paths.
 - `facet_rows` / `Database::facet_rows(query, columns, order_by, offset, limit)`: the rows a facet
   query selects (filter, selections, match), sorted by `order_by` then `RowId` — or, with an empty
-  `order_by` and a match, by BM25 relevance within the selected rows — paged, with the total. The
-  candidates are the bitmap request's (`Txn::facet_candidates`, conditions and match), evaluated
-  with the conditions' and the sort's columns; the page's columns are then read for its rows only
-  (a request restricted to them). Without a bitmap index, or on `NotCovered`, the table's scan.
+  `order_by` and a match, by BM25 relevance within the selected rows (`Txn::fts_rank`, no full-row
+  decode) — paged, with the total. Bounded sorted pages (`offset + limit <= 4096`) keep a Top-K
+  heap instead of sorting all candidates; the page's columns are read directly via
+  `Txn::fetch_rows_columns` (no bitmap index required, never a full-table scan fallback).
 
 The full-text index holds the latest committed state (Phase 58), not the snapshot's: a row
 committed after the snapshot is not counted (it is outside the snapshot's bitmaps), and a row
@@ -44,8 +44,9 @@ deleted after it is missing from the match.
 `CategorySchema::tags`), full-text indexed with the name, brand, color and attributes. A search is
 the catalog's facet query with `matching("idx_products_fts", q)`: exact total and facet counts
 (`facet_path` `FTS+Bitmap`), and the page from `facet_rows` (relevance by default, or the chosen
-sort). The query parser (`category_from_query`, `query_category`) and the 400-row sample are
-gone.
+sort); category-scoped typeahead (`/api/suggest?category=...`) also uses `facet_rows` instead of
+post-filtering a global sample. The query parser (`category_from_query`, `query_category`) and the
+400-row sample are gone.
 
 ## Tests
 

@@ -12,19 +12,21 @@
 
 - `QueryMemoryPool` (`rizzdb-query`, `budget.rs`): a byte limit shared by concurrent queries.
   `pool.run(f)` meters one query on the calling thread; a nested run keeps the outer meter.
-- **Charges** (an estimate of the bytes kept, never refunded before the query ends): a scan
-  batch held whole (row ranges, ordered-index and bitmap reads), a sort's input batches, the
-  output batches a query collects, each new aggregate group (160 bytes), a materialized join
-  result and the row form of a row-based join's inputs, a streamed join's build side, facet
-  candidates and `facet_rows`' selected rows. Text, JSON and bytes values count their length
-  plus 48 bytes.
-- **Checks** at batch boundaries: once the pool's total passes its limit, the query fails with
-  `MemoryBudgetExceeded { used, budget }`. When the query ends, however it ends, its charges
-  return to the pool. Streaming work (a scan folded into an aggregate, a streamed join's probe
-  side) holds one batch and is not charged.
-- `DatabaseConfig::query_memory_limit` (facade): the pool of `Database::execute`, `query`,
-  `query_with_stats`, `facets` and `facet_rows` (not `Connection` / prepared statements, the
-  OLTP paths). `Database::query_memory_pool` exposes it.
+- **Charges** (an estimate of the bytes kept, reserved via atomic CAS so an oversized charge is
+  refused without pushing `pool.used` past the limit or poisoning concurrent queries, and returned
+  when the query ends): a scan batch held whole (row ranges, ordered-index and bitmap reads), a
+  sort's input batches (`SortOp` and `sort_result_set`), the output batches a query collects, each
+  new aggregate group (160 bytes), a materialized join result and the row form of a row-based
+  join's inputs, a streamed join's build side, CTE materialization, `exec_scan_with_exprs`,
+  `DISTINCT`/`OFFSET`, facet candidates and `facet_rows`' selected rows. Text, JSON and bytes
+  values count their length plus 48 bytes.
+- **Checks** at batch boundaries: once a charge would take the pool past its limit, the query
+  fails with `MemoryBudgetExceeded { used, budget }`. When the query ends, however it ends, its
+  charges return to the pool. Streaming work (a scan folded into an aggregate, a streamed join's
+  probe side) holds one batch and is not charged.
+- `DatabaseConfig::query_memory_limit` (facade): the pool shared by [`Database`], [`Connection`],
+  [`PreparedStatement`], and `server::Server` queries (zero-cost `None` branch when unset).
+  `Database::query_memory_pool` exposes it.
 
 **Demo:** `query_memory_limit` = 128 MiB; past it the request answers 503 ("narrow it or try
 again"); the playground converts only the 200 rows it shows. `HeavyGate` is removed. The image

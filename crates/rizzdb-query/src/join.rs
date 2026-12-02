@@ -482,6 +482,13 @@ fn sort_result_set(
     if total == 0 || limit == Some(0) {
         return Ok(ResultSet::new(schema, Vec::new()));
     }
+    if crate::budget::metered() {
+        let mut bytes = total * std::mem::size_of::<usize>();
+        for rb in rs.batches() {
+            bytes += crate::budget::columns_bytes(rb.columns(), rb.len());
+        }
+        crate::budget::charge_checked(bytes)?;
+    }
     let mut columns: Vec<Column> = schema
         .iter()
         .map(|(_, dt)| Column::with_capacity(*dt, total))
@@ -753,18 +760,20 @@ fn lookup_by_keys(
             (col.name.clone(), col.data_type)
         })
         .collect();
-    let mut seen: Vec<Value> = Vec::new();
+    let mut seen: std::collections::BTreeSet<Value> = std::collections::BTreeSet::new();
     let mut rows: Vec<Vec<Value>> = Vec::new();
-    for row in keys.to_rows() {
-        let key = &row[key_pos];
-        if *key == Value::Null || seen.contains(key) {
-            continue;
-        }
-        seen.push(key.clone());
-        if let Some((_, vals)) =
-            reader.get_by_pk_projected(target.table, std::slice::from_ref(key), &proj)?
-        {
-            rows.push(vals);
+    for rb in keys.batches() {
+        let key_col = &rb.columns()[key_pos];
+        for r in 0..rb.len() {
+            let key = key_col.get(r);
+            if key == Value::Null || !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some((_, vals)) =
+                reader.get_by_pk_projected(target.table, std::slice::from_ref(&key), &proj)?
+            {
+                rows.push(vals);
+            }
         }
     }
     Ok(Some((rows_to_result_set(&schema, &rows), map)))
