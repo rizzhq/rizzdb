@@ -358,6 +358,16 @@
     try {
       const data = await api(`/api/products?${p.toString()}`);
       if (seq !== fetchSeq) return;
+      // The search named a category ("laptop", "wireless keyboard"): show it as that category,
+      // with the other words as the search, so the strip, heading, facets and URL match.
+      if (data.query_category && state.filter.category === null) {
+        state.filter.category = data.query_category.id;
+        state.filter.q = data.query_category.rest || "";
+        $("search-input").value = state.filter.q;
+        $("search-clear").classList.toggle("hidden", !state.filter.q);
+        applyCategoryCollapsedDefaults();
+        if (syncUrl && state.view === "store") window.history.replaceState(null, "", buildStoreUrl());
+      }
       const incoming = data.items || [];
       state.products = append ? state.products.concat(incoming) : incoming;
       state.total = data.total || 0;
@@ -933,13 +943,23 @@
 
   // ================= GROUPED LIVE TYPEAHEAD =================
   let suggestTimer = null;
+  // Bumped when a search is submitted: a debounced or in-flight typeahead request answering
+  // after Enter must not reopen the dropdown over the results.
+  let suggestSeq = 0;
+  function cancelSuggest() {
+    clearTimeout(suggestTimer);
+    suggestSeq++;
+    closeSuggest();
+  }
   async function fetchSuggestions(q) {
     const trimmed = q.trim();
     if (!trimmed) { closeSuggest(); return; }
+    const seq = ++suggestSeq;
     const qs = new URLSearchParams({ q: trimmed });
     if (state.filter.category) qs.set("category", String(state.filter.category));
     try {
       const data = await api(`/api/suggest?${qs.toString()}`);
+      if (seq !== suggestSeq) return;
       renderSuggest(data, trimmed);
     } catch (_) {
       closeSuggest();
@@ -1023,7 +1043,7 @@
   }
 
   function applySuggestion(item) {
-    closeSuggest();
+    cancelSuggest();
     if (!item) return;
     if (item.type === "category") {
       state.filter.q = "";
@@ -1447,7 +1467,7 @@
         if (state.suggestActiveIdx >= 0 && state.suggestItems[state.suggestActiveIdx]) {
           applySuggestion(state.suggestItems[state.suggestActiveIdx]);
         } else {
-          closeSuggest();
+          cancelSuggest();
           state.filter.q = sInp.value.trim();
           state.filter.page = 1;
           setVisibleView("store");

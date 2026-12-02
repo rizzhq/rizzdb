@@ -281,6 +281,56 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         "FTS typo query 'nordtch' must match 'NordTech' products"
     );
 
+    // A search that names a category lists that category ("laptop" is in no product name),
+    // and the other words stay full text within it.
+    let (st, v_cat) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?q=Laptops&limit=10",
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(v_cat["query_category"]["id"], 1);
+    assert_eq!(v_cat["query_category"]["rest"], "");
+    assert!(
+        v_cat["total"].as_u64().unwrap() > 0,
+        "'laptops' lists the laptops"
+    );
+    assert!(
+        v_cat["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["category_id"] == 1)
+    );
+    let (st, v_cat_text) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?q=nordtech+keyboard&limit=10",
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(v_cat_text["query_category"]["id"], 4);
+    assert_eq!(v_cat_text["query_category"]["rest"], "nordtech");
+    assert!(v_cat_text["total"].as_u64().unwrap() > 0);
+    assert!(
+        v_cat_text["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| { p["category_id"] == 4 && p["brand"] == "NordTech" })
+    );
+    let (st, sug_cat) = http_json(&mut reader, &mut writer, "GET", "/api/suggest?q=ssd", None);
+    assert_eq!(st, 200);
+    let sug_products = sug_cat["products"].as_array().unwrap();
+    assert!(
+        !sug_products.is_empty(),
+        "typeahead for a category word shows its products"
+    );
+    assert!(sug_products.iter().all(|p| p["category_id"] == 5));
+
     // 7. Product detail (records view event) + transactional checkout decrements stock.
     let (st, stock_page) = http_json(
         &mut reader,

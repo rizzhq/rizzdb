@@ -62,6 +62,39 @@ impl QueryTrace {
     }
 }
 
+/// Splits a free-text query into the category it names and the rest of the text.
+///
+/// Product names do not contain the category ("Kinetix Apex Book 17" is a laptop), so the full-text
+/// index finds nothing for "laptop" or "keyboards". A query word in a category's `keywords`
+/// (`"smart home"` as two words) selects that category; the other words stay full-text. `None`
+/// when no word names a category, or when words name two different ones (then it stays text).
+pub(crate) fn category_from_query(raw_q: &str) -> Option<(i64, String)> {
+    let toks = fts_tokenize(raw_q, false);
+    let named = |word: &str| {
+        CATEGORY_SCHEMAS
+            .iter()
+            .find(|c| c.keywords.contains(&word))
+            .map(|c| c.id)
+    };
+    let mut found: Option<i64> = None;
+    let mut rest: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let pair = toks.get(i + 1).map(|next| format!("{} {next}", toks[i]));
+        let (cid, used) = match pair.as_deref().and_then(named) {
+            Some(cid) => (Some(cid), 2),
+            None => (named(&toks[i]), 1),
+        };
+        match cid {
+            Some(c) if found.is_none_or(|f| f == c) => found = Some(c),
+            Some(_) => return None,
+            None => rest.push(&toks[i]),
+        }
+        i += used;
+    }
+    found.map(|c| (c, rest.join(" ")))
+}
+
 /// Multi-value disjunctive filter & pagination parameters for `GET /api/products`.
 #[derive(Clone, Debug, Default)]
 pub struct ProductFilter {
@@ -302,37 +335,66 @@ impl ShopApp {
             }
         }
 
-        // 4. Top 6 BM25-ranked matching products via engine-managed FULLTEXT index + batched multi_get.
-        let t_fts = Instant::now();
-        let fts_res = self.db.fts_search(
-            "idx_products_fts",
-            raw_q,
-            if category_id.is_some() { 48 } else { 6 },
-        )?;
-        let fts_ms = t_fts.elapsed().as_secs_f64() * 1_000.0;
-        let typo_tag = if fts_res.used_typo_fallback {
-            ", typo-tolerant"
-        } else {
-            ""
+        // 4. Top 6 products. A query that names a category ("laptop") shows that category's
+        //    best-rated products (ordered index, no full text: product names do not contain
+        //    the category word), or full-text matches of its other words within the category.
+        let resolved =
+            category_from_query(raw_q).filter(|(cid, _)| category_id.is_none_or(|c| c == *cid));
+        let (text_q, want_cat) = match &resolved {
+            Some((cid, rest)) => (rest.as_str(), Some(*cid)),
+            None => (raw_q, category_id),
         };
-        traces.push(QueryTrace {
-            sql: format!(
-                "FTS INDEX idx_products_fts [Roaring+BM25{typo_tag}] \"{}\" -> {} hits",
-                raw_q.trim(),
-                fts_res.total_hits
-            ),
-            ms: fts_ms,
-            start_unix_ns: crate::otel::unix_ns_at(t_fts),
-            rows: fts_res.rows.len(),
-            plan: Some("FtsIndex idx_products_fts".to_owned()),
-            rows_fetched: Some(fts_res.rows.len()),
-            ..Default::default()
-        });
+        let rows = if text_q.trim().is_empty() {
+            let cid = want_cat.unwrap_or(0);
+            let sql = format!(
+                "SELECT id, sku, name, category_id, brand, color, price_cents, in_stock, rating_tenths \
+                 FROM products WHERE category_id = {cid} ORDER BY rating_tenths DESC, id DESC LIMIT 6"
+            );
+            let t0 = Instant::now();
+            let (rs, stats) = self.db.query_with_stats(&sql)?;
+            traces.push(QueryTrace {
+                sql,
+                ms: t0.elapsed().as_secs_f64() * 1_000.0,
+                start_unix_ns: crate::otel::unix_ns_at(t0),
+                rows: rs.len(),
+                plan: Some(stats.plan),
+                rows_fetched: Some(stats.rows_fetched),
+                ordered_entries_asked: Some(stats.ordered_entries_asked),
+            });
+            rs
+        } else {
+            let t_fts = Instant::now();
+            let fts_res = self.db.fts_search(
+                "idx_products_fts",
+                text_q,
+                if want_cat.is_some() { 48 } else { 6 },
+            )?;
+            let fts_ms = t_fts.elapsed().as_secs_f64() * 1_000.0;
+            let typo_tag = if fts_res.used_typo_fallback {
+                ", typo-tolerant"
+            } else {
+                ""
+            };
+            traces.push(QueryTrace {
+                sql: format!(
+                    "FTS INDEX idx_products_fts [Roaring+BM25{typo_tag}] \"{}\" -> {} hits",
+                    text_q.trim(),
+                    fts_res.total_hits
+                ),
+                ms: fts_ms,
+                start_unix_ns: crate::otel::unix_ns_at(t_fts),
+                rows: fts_res.rows.len(),
+                plan: Some("FtsIndex idx_products_fts".to_owned()),
+                rows_fetched: Some(fts_res.rows.len()),
+                ..Default::default()
+            });
+            fts_res.rows
+        };
 
         let mut products = Vec::new();
-        for row in fts_res.rows.iter() {
+        for row in rows.iter() {
             let cid = row.get_i64("category_id")?.unwrap_or(0);
-            if let Some(req_cid) = category_id
+            if let Some(req_cid) = want_cat
                 && cid != req_cid
             {
                 continue;
@@ -376,6 +438,24 @@ impl ShopApp {
 
         let raw_q = f.q.as_deref().unwrap_or("").trim();
         let tokens = fts_tokenize(raw_q, false);
+
+        // A query that names a category ("laptop", "wireless keyboard") lists that category, with
+        // the other words as full text; the response says so (`query_category`) for the UI.
+        if let Some((cid, rest)) = category_from_query(raw_q)
+            && f.category_id.is_none_or(|c| c == cid)
+        {
+            let mut narrowed = f.clone();
+            narrowed.category_id = Some(cid);
+            narrowed.q = (!rest.is_empty()).then_some(rest.clone());
+            let mut out = self.list_products(&narrowed)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "query_category".to_owned(),
+                    json!({ "id": cid, "rest": rest }),
+                );
+            }
+            return Ok(out);
+        }
 
         // 0. If free-text query is present, resolve via native roaring-bitmap FtsIndex + prepared
         //    PK point lookups (never a full-table LIKE or large IN scan!).
@@ -1541,5 +1621,32 @@ fn value_to_json(v: &Value) -> serde_json::Value {
         Value::Float64(f) => json!(f.get()),
         Value::Text(s) => json!(s.as_ref()),
         other => json!(other.pg_text().unwrap_or_default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::category_from_query;
+
+    #[test]
+    fn a_query_naming_a_category_resolves_to_it() {
+        assert_eq!(category_from_query("laptop"), Some((1, String::new())));
+        assert_eq!(category_from_query("Keyboards"), Some((4, String::new())));
+        assert_eq!(
+            category_from_query("wireless keyboard"),
+            Some((4, "wireless".to_owned()))
+        );
+        assert_eq!(
+            category_from_query("NordTech SSD 2 TB"),
+            Some((5, "nordtech 2 tb".to_owned()))
+        );
+        assert_eq!(
+            category_from_query("smart home hub"),
+            Some((8, "hub".to_owned()))
+        );
+        // No category word, or two different categories: stays full text.
+        assert_eq!(category_from_query("oled"), None);
+        assert_eq!(category_from_query("laptop monitor"), None);
+        assert_eq!(category_from_query(""), None);
     }
 }
