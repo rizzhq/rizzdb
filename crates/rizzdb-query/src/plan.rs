@@ -421,6 +421,30 @@ fn select_bitmap(
     bound: &BoundQuery,
     alternative: &Scan,
 ) -> Option<Scan> {
+    match bitmap_choice(reader, table, def, indexes, bound, alternative) {
+        BitmapChoice::Bitmap(scan) => Some(*scan),
+        BitmapChoice::ScanCheaper | BitmapChoice::NoEstimate => None,
+    }
+}
+
+/// The cost model's verdict between a bitmap scan and the full-scan alternative.
+enum BitmapChoice {
+    /// The bitmap scan of the covered conditions is at least as cheap.
+    Bitmap(Box<Scan>),
+    /// The full scan is cheaper.
+    ScanCheaper,
+    /// No condition has a bitmap estimate now: the cost model cannot compare.
+    NoEstimate,
+}
+
+fn bitmap_choice(
+    reader: &impl Reader,
+    table: TableId,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    bound: &BoundQuery,
+    alternative: &Scan,
+) -> BitmapChoice {
     let mut covered = Vec::new();
     let mut best: Option<rizzdb_txn::Estimate> = None;
     for cond in bitmap_conditions(def, indexes, bound.filter.as_ref()) {
@@ -439,7 +463,9 @@ fn select_bitmap(
             covered.push(cond);
         }
     }
-    let estimate = best?;
+    let Some(estimate) = best else {
+        return BitmapChoice::NoEstimate;
+    };
     let storage = match alternative {
         Scan::TableColumns { .. } => TableStorage::Column,
         _ => TableStorage::Lsm,
@@ -459,10 +485,14 @@ fn select_bitmap(
         residual_conjuncts,
         is_facet_fetch: false,
     });
-    prefer.then_some(Scan::Bitmap {
-        conds: covered,
-        estimate: Some(estimate.candidates),
-    })
+    if prefer {
+        BitmapChoice::Bitmap(Box::new(Scan::Bitmap {
+            conds: covered,
+            estimate: Some(estimate.candidates),
+        }))
+    } else {
+        BitmapChoice::ScanCheaper
+    }
 }
 
 /// Phase 24: the bitmap scan of every bitmap condition (their intersection), if there is one.
@@ -492,11 +522,11 @@ fn ordered_scan(
     indexes: &[IndexDef],
     bound: &BoundQuery,
     conjuncts: &[(ColumnId, CmpOp, Value)],
-) -> Result<Option<Scan>> {
+) -> Result<Option<OrderedChoice>> {
     // (unique point read, equality prefix, a range, ORDER BY LIMIT pushdown, ORDER BY LIMIT
     // tail match with residual filter, the lowest id): higher wins.
     type Score = (bool, usize, bool, bool, bool, std::cmp::Reverse<u32>);
-    let mut best: Option<(Score, Scan)> = None;
+    let mut best: Option<((Score, bool), Scan)> = None;
     for index in indexes
         .iter()
         .filter(|i| i.is_ordered() && reader.index_readable(i.id))
@@ -576,9 +606,10 @@ fn ordered_scan(
             ranged,
             std::cmp::Reverse(index.id.get()),
         );
-        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+        if best.as_ref().is_none_or(|((b, _), _)| score > *b) {
+            let bounded = score.0 || has_keep || matches_order_limit || ranged;
             best = Some((
-                score,
+                (score, bounded),
                 Scan::OrderedIndex {
                     index: index.clone(),
                     range,
@@ -590,7 +621,109 @@ fn ordered_scan(
             ));
         }
     }
-    Ok(best.map(|(_, scan)| scan))
+    Ok(best.map(|((_, bounded), scan)| OrderedChoice { scan, bounded }))
+}
+
+/// Rows an equality-prefix ordered read visits: the smallest bitmap estimate of its equality
+/// columns that have a bitmap index (`None` when none has one, or none covers the snapshot now).
+fn ordered_estimate(
+    reader: &impl Reader,
+    table: TableId,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    scan: &Scan,
+) -> Option<rizzdb_txn::Estimate> {
+    let Scan::OrderedIndex { index, eq, .. } = scan else {
+        return None;
+    };
+    let mut best: Option<rizzdb_txn::Estimate> = None;
+    for (c, v) in index.ordered_columns().iter().zip(eq) {
+        let Some((bitmap, position)) = bitmap_index_on(def, indexes, *c) else {
+            continue;
+        };
+        let cond = BitmapCond {
+            index: bitmap.clone(),
+            position,
+            values: vec![v.clone()],
+        };
+        let one = rizzdb_txn::BitmapScan {
+            table,
+            conds: vec![cond.select()],
+        };
+        if let Some(e) = reader.bitmap_estimate(&one) {
+            best = Some(match best {
+                None => e,
+                Some(b) => rizzdb_txn::Estimate {
+                    candidates: b.candidates.min(e.candidates),
+                    rows: b.rows.min(e.rows),
+                },
+            });
+        }
+    }
+    best
+}
+
+/// Phase 59 (`#32`): an ordered read whose index bounds no work (an equality prefix alone, no
+/// range or `ORDER BY ... LIMIT` pushdown) visits `visited.candidates` rows one index entry at a
+/// time. The bitmap scan wins when the cost model prefers it to the full scan and it fetches no
+/// more rows; otherwise the full scan wins when the cost model prefers it to fetching the
+/// ordered read's rows; else the ordered read stays.
+#[allow(clippy::too_many_arguments)]
+fn unbounded_ordered_or_cheaper(
+    reader: &impl Reader,
+    table: TableId,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    bound: &BoundQuery,
+    ordered: Scan,
+    visited: rizzdb_txn::Estimate,
+    alternative: Scan,
+) -> Scan {
+    if let BitmapChoice::Bitmap(bitmap) =
+        bitmap_choice(reader, table, def, indexes, bound, &alternative)
+        && let Scan::Bitmap {
+            estimate: Some(candidates),
+            ..
+        } = bitmap.as_ref()
+        && *candidates <= visited.candidates
+    {
+        return *bitmap;
+    }
+    let storage = match alternative {
+        Scan::TableColumns { .. } => TableStorage::Column,
+        _ => TableStorage::Lsm,
+    };
+    let eq_len = match &ordered {
+        Scan::OrderedIndex { eq, .. } => eq.len(),
+        _ => 0,
+    };
+    let filter_conjuncts = conjunct_count(bound.filter.as_ref());
+    let ordered_cheaper = choose_bitmap_vs_scan(BitmapCostInput {
+        storage,
+        rows: visited.rows,
+        candidates: visited.candidates,
+        scan_cols: bound.needed_columns().len(),
+        fetch_cols: bound
+            .needed_columns_with_filter(bound.filter.as_ref())
+            .len(),
+        filter_conjuncts,
+        residual_conjuncts: filter_conjuncts.saturating_sub(eq_len),
+        is_facet_fetch: false,
+    });
+    if ordered_cheaper {
+        ordered
+    } else {
+        alternative
+    }
+}
+
+/// The ordered-index read [`ordered_scan`] picked.
+struct OrderedChoice {
+    scan: Scan,
+    /// The index bounds the work: a unique point read, an `ORDER BY ... LIMIT` pushdown (kept
+    /// rows or a matching order with an early stop), or a range. `false` for an equality prefix
+    /// alone, which reads every matching row one index entry at a time.
+    bounded: bool,
 }
 
 /// The `ORDER BY … LIMIT` pushdown of an ordered read over `cols` with `m` equal columns and
@@ -927,6 +1060,7 @@ pub(crate) fn plan_bound(
             match bitmap_scan(&def, &indexes, bound.filter.as_ref()) {
                 Some(scan) => scan,
                 None => ordered_scan(reader, &def, &indexes, &bound, &conjuncts)?
+                    .map(|o| o.scan)
                     .ok_or_else(|| unavailable(AccessPath::Index))?,
             }
         }
@@ -936,14 +1070,39 @@ pub(crate) fn plan_bound(
             // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
             // seek; then the index, the table-columns scan.
             range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
-            // Ordered-index rule keeps priority and captures no bitmap root; then the bitmap
-            // scan if the cost model prefers it to the full-scan alternative.
+            // Ordered-index rule keeps priority when the index bounds the work, and captures no
+            // bitmap root; then the bitmap scan if the cost model prefers it to the full-scan
+            // alternative. An equality prefix alone (no range, no ORDER BY ... LIMIT pushdown)
+            // reads every matching row one index entry at a time: when the cost model can
+            // estimate the conditions, it competes like any other path (2026-12-02:
+            // `COUNT(*) WHERE category_id = 1` over 190k of 1M rows took 3.7 s through the
+            // ordered index, 4 ms through the bitmap).
             row => {
                 let indexes = reader.indexes_of(table);
+                let alternative = || full_scan(&def, &conjuncts).unwrap_or(row.clone());
                 match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
-                    Some(ordered) => ordered,
+                    Some(ordered) if ordered.bounded => ordered.scan,
+                    Some(ordered) => {
+                        match ordered_estimate(reader, table, &def, &indexes, &ordered.scan) {
+                            // The index's own rows cannot be estimated: today's rule.
+                            None => ordered.scan,
+                            Some(visited) => {
+                                let alternative = alternative();
+                                unbounded_ordered_or_cheaper(
+                                    reader,
+                                    table,
+                                    &def,
+                                    &indexes,
+                                    &bound,
+                                    ordered.scan,
+                                    visited,
+                                    alternative,
+                                )
+                            }
+                        }
+                    }
                     None => {
-                        let alternative = full_scan(&def, &conjuncts).unwrap_or(row);
+                        let alternative = alternative();
                         select_bitmap(reader, table, &def, &indexes, &bound, &alternative)
                             .unwrap_or(alternative)
                     }
