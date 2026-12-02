@@ -1499,3 +1499,105 @@ fn ordered_index_early_stop_filter_limit() {
     );
     assert!(empty.is_empty());
 }
+
+/// Phase 60 (`#33`): a small join side against a table joined on its primary key reads that table
+/// by key; the results equal the ones computed here (inner either way round, `LEFT` with missing
+/// and `NULL` keys, duplicate keys, and more keys than the lookup cap, which scans as before).
+#[test]
+fn small_side_joins_on_a_primary_key_read_by_key() {
+    let vfs = Arc::new(SimVfs::new(6001));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    for ddl in [
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE sales (id INT PRIMARY KEY, item_id INT, qty INT NOT NULL)",
+    ] {
+        assert_eq!(execute_sql(&engine, ddl).unwrap(), SqlResult::Ddl);
+    }
+    let items: Vec<String> = (0..3_000).map(|i| format!("({i}, 'item{i}')")).collect();
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO items VALUES {}", items.join(", ")),
+    )
+    .unwrap();
+    // Sale s sells item (s * 7) % 2500 (items 2500..3000 never sold), qty s % 5 + 1; sale 5000
+    // has a NULL item and sale 5001 an item that does not exist.
+    let mut sales: Vec<String> = (0..5_000)
+        .map(|s| format!("({s}, {}, {})", (s * 7) % 2_500, s % 5 + 1))
+        .collect();
+    sales.push("(5000, NULL, 1)".to_owned());
+    sales.push("(5001, 99999, 1)".to_owned());
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO sales VALUES {}", sales.join(", ")),
+    )
+    .unwrap();
+
+    let mut units = std::collections::BTreeMap::new();
+    for s in 0..5_000_i64 {
+        *units.entry((s * 7) % 2_500).or_insert(0_i64) += s % 5 + 1;
+    }
+    let mut ranked: Vec<(i64, i64)> = units.iter().map(|(k, v)| (*k, *v)).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let top10: Vec<Vec<Value>> = ranked[..10]
+        .iter()
+        .map(|(id, u)| {
+            vec![
+                Value::Int64(*id),
+                Value::text(&format!("item{id}")),
+                Value::Int64(*u),
+            ]
+        })
+        .collect();
+
+    // Small side (10 rows) on the left, items on the right.
+    let rows = query_rows(
+        &engine,
+        "WITH top AS (SELECT item_id, SUM(qty) AS units FROM sales WHERE item_id < 2500 \
+         GROUP BY item_id ORDER BY units DESC, item_id ASC LIMIT 10) \
+         SELECT i.id, i.name, t.units FROM top t JOIN items i ON i.id = t.item_id \
+         ORDER BY t.units DESC, i.id ASC",
+    );
+    assert_eq!(rows, top10);
+    // Items on the left, the small side on the right.
+    let rows = query_rows(
+        &engine,
+        "WITH top AS (SELECT item_id, SUM(qty) AS units FROM sales WHERE item_id < 2500 \
+         GROUP BY item_id ORDER BY units DESC, item_id ASC LIMIT 10) \
+         SELECT i.id, i.name, t.units FROM items i JOIN top t ON i.id = t.item_id \
+         ORDER BY t.units DESC, i.id ASC",
+    );
+    assert_eq!(rows, top10);
+    // LEFT join: duplicate keys, a NULL key and a missing key keep their left rows.
+    let rows = query_rows(
+        &engine,
+        "WITH few AS (SELECT id, item_id FROM sales WHERE id < 4 OR id >= 5000) \
+         SELECT f.id, f.item_id, i.name FROM few f LEFT JOIN items i ON i.id = f.item_id \
+         ORDER BY f.id",
+    );
+    let name = |id: i64| Value::text(&format!("item{id}"));
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(0), Value::Int64(0), name(0)],
+            vec![Value::Int64(1), Value::Int64(7), name(7)],
+            vec![Value::Int64(2), Value::Int64(14), name(14)],
+            vec![Value::Int64(3), Value::Int64(21), name(21)],
+            vec![Value::Int64(5000), Value::Null, Value::Null],
+            vec![Value::Int64(5001), Value::Int64(99999), Value::Null],
+        ]
+    );
+    // More keys than the lookup cap (2 500 distinct items sold): the scan path, same answer.
+    let rows = query_rows(
+        &engine,
+        "WITH sold AS (SELECT item_id, SUM(qty) AS units FROM sales WHERE item_id < 2500 \
+         GROUP BY item_id) \
+         SELECT COUNT(*) AS n, SUM(t.units) AS u FROM sold t JOIN items i ON i.id = t.item_id",
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Int64(2_500),
+            Value::Int64(units.values().sum())
+        ]]
+    );
+}

@@ -19,6 +19,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#31` | **P1** | Robustness | LSM open-fd cap, catch-up bounds, WAL backup trim & format caps | `#12` | **Planned** | — |
+| `#34` | **P1** | Robustness | Query memory under `memory_budget`: streaming join probe side, aggregation and input accounting | `#33` | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
@@ -49,6 +50,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#12` | — | Robustness | Strict memory/row-cache caps, checkpoint/index-wait API & 1M products in 512 MiB RAM | `#15`, `#14`, `#27` | **Done** | [57](specs/phase-57-1m-products-512mb.md) |
 | `#30` | — | Query & Index | Engine-managed persistent `FULLTEXT` index (`CREATE FULLTEXT INDEX`, `.fts` persistence & `Database::fts_search`) | `#27` | **Done** | [58](specs/phase-58-persistent-fulltext-index.md) |
 | `#32` | — | Query Engine | An unbounded ordered-index prefix competes on cost (bitmap / full scan) | `#1` | **Done** | [59](specs/phase-59-unbounded-ordered-prefix-cost.md) |
+| `#33` | — | Query Engine | Key-lookup join for a small side (primary-key point reads instead of a table scan) | `#3` | **Done** | [60](specs/phase-60-key-lookup-join-for-small-sides.md) |
 
 ---
 
@@ -70,6 +72,12 @@ Statuses: `Planned` · `In progress` · `Done`.
     `memory_budget`, streaming WAL replay.
   - Backpressure & durability polish: slowdown stage before `WriteStalled`, durable failure state
     for failed ordered-index builds, long-snapshot GC/dirty-set handling.
+- **`#34` — Query memory under `memory_budget`** *(split from `#33`, found in the demo walkthrough
+  of 2026-12-02)*
+  - A hash join materializes both inputs in full; only the build side's hash table counts against
+    `join_memory_budget`. Stream the probe side (a 1M-row table joined with 8 categories takes
+    +50–60 MiB today) and count materialized inputs and aggregation state against the budget.
+  - The demo admits one heavy query at a time and runs with 1 GiB until this lands.
 - **`#13` — GCE standing comparison table (PG, SQLite, DuckDB)**
   - Full GCE standing comparison table ([comparison-table.md](experiments/comparison-table.md))
     driver for PostgreSQL (4-thread OLTP), SQLite (1 M rows) and DuckDB (10 M analytics), and the
@@ -167,6 +175,8 @@ Statuses: `Planned` · `In progress` · `Done`.
 - **`#32`:** An ordered index whose equality prefix alone bounds no work no longer wins by rule:
   the cost model compares it with the bitmap scan and the full scan when the bitmap can estimate
   its rows (`COUNT(*)` over a 19 % category: 3.7 s → 5 ms on 1M products).
+- **`#33`:** A join of a small side (at most 1024 rows) with a table on its one-column primary key
+  reads that table by key instead of scanning it (analytics top-10 products: +169 → +10–37 MiB).
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;

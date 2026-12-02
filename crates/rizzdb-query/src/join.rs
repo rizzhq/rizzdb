@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use rizzdb_core::{
-    Batch, Column, ColumnId, ColumnVec, DataType, Error, Result, ResultBatch, RowId, Value,
+    Batch, Column, ColumnId, ColumnVec, DataType, Error, Result, ResultBatch, RowId, TableDef,
+    TableId, Value,
 };
 
 use crate::exec::{Aggregator, emit, order_rows, run};
@@ -373,8 +374,11 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
             filter,
             schema,
         } => {
-            let left_rs = eval_node(reader, left, config)?;
-            let right_rs = eval_node(reader, right, config)?;
+            let all_left: Vec<usize> = (0..left.schema().len()).collect();
+            let all_right: Vec<usize> = (0..right.schema().len()).collect();
+            let ((left_rs, _), (right_rs, _)) = eval_join_inputs(
+                reader, *kind, left, right, on, &all_left, &all_right, config,
+            )?;
             hash_join(
                 *kind,
                 &left_rs,
@@ -494,8 +498,16 @@ fn eval_join_projected(
         }
     }
 
-    let (left_rs, left_map) = eval_child_pruned(reader, left, &left_needed, config)?;
-    let (right_rs, right_map) = eval_child_pruned(reader, right, &right_needed, config)?;
+    let ((left_rs, left_map), (right_rs, right_map)) = eval_join_inputs(
+        reader,
+        kind,
+        left,
+        right,
+        on,
+        &left_needed,
+        &right_needed,
+        config,
+    )?;
 
     let remapped_on: Vec<(usize, usize)> = on
         .iter()
@@ -562,6 +574,155 @@ fn eval_join_projected(
 ///
 /// Returns `(result_set, old_pos_to_new_pos)` where `old_pos_to_new_pos[p]` is valid for every
 /// `p` in `needed`.
+/// Phase 60 (`#33`): a join side read by primary key takes at most this many keys from the
+/// other side; above it the side is scanned as before.
+const KEY_LOOKUP_MAX_KEYS: usize = 1024;
+
+/// One join input's result and its position map (see [`eval_child_pruned`]).
+type JoinInput = (ResultSet, Vec<usize>);
+
+/// Evaluates both join inputs, each pruned to its `needed` positions.
+///
+/// Phase 60 (`#33`): when exactly one side is a plain table scan (no filter) joined, with the
+/// join's only key pair, on its one-column primary key, the other side is evaluated first; if it has at most
+/// [`KEY_LOOKUP_MAX_KEYS`] rows, the scan side becomes point reads of those keys instead of a
+/// scan of the whole table (the analytics "top 10 products" joined 10 rows with 1M products by
+/// materializing all of them: +142 MiB, 350 ms). The hash join then runs on the read rows, so
+/// its result is the same. For a `Left`, `Semi` or `Anti` join only the right side is read by
+/// key (every left row must stay).
+#[allow(clippy::too_many_arguments)]
+fn eval_join_inputs(
+    reader: &impl Reader,
+    kind: JoinKind,
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    on: &[(usize, usize)],
+    left_needed: &[usize],
+    right_needed: &[usize],
+    config: ExecConfig,
+) -> Result<(JoinInput, JoinInput)> {
+    if let [(l_pos, r_pos)] = on {
+        // Only one side may be the key-read one: the other is evaluated first (a `WITH` query
+        // is a materialized virtual table here, so its scan is the small side).
+        let left_target = pk_lookup_target(left, *l_pos);
+        let right_target = pk_lookup_target(right, *r_pos);
+        if let Some(target) = right_target.as_ref()
+            && left_target.is_none()
+        {
+            let (left_rs, left_map) = eval_child_pruned(reader, left, left_needed, config)?;
+            let right_in = if left_rs.row_count() <= KEY_LOOKUP_MAX_KEYS {
+                lookup_by_keys(reader, target, right_needed, &left_rs, left_map[*l_pos])?
+            } else {
+                None
+            };
+            let right_in = match right_in {
+                Some(r) => r,
+                None => eval_child_pruned(reader, right, right_needed, config)?,
+            };
+            return Ok(((left_rs, left_map), right_in));
+        }
+        if kind == JoinKind::Inner
+            && let Some(target) = left_target
+            && right_target.is_none()
+        {
+            let (right_rs, right_map) = eval_child_pruned(reader, right, right_needed, config)?;
+            let left_in = if right_rs.row_count() <= KEY_LOOKUP_MAX_KEYS {
+                lookup_by_keys(reader, &target, left_needed, &right_rs, right_map[*r_pos])?
+            } else {
+                None
+            };
+            let left_in = match left_in {
+                Some(l) => l,
+                None => eval_child_pruned(reader, left, left_needed, config)?,
+            };
+            return Ok((left_in, (right_rs, right_map)));
+        }
+    }
+    Ok((
+        eval_child_pruned(reader, left, left_needed, config)?,
+        eval_child_pruned(reader, right, right_needed, config)?,
+    ))
+}
+
+/// A join side read by primary key: its table, definition and output columns.
+struct PkLookup<'p> {
+    table: TableId,
+    def: &'p TableDef,
+    columns: Vec<ColumnId>,
+}
+
+/// `side` as a [`PkLookup`] when it is a plain table scan (no filter, no forced path) whose
+/// output column at `pos` is its one-column primary key.
+fn pk_lookup_target(side: &LogicalPlan, pos: usize) -> Option<PkLookup<'_>> {
+    let LogicalPlan::TableScan {
+        table,
+        def,
+        projection,
+        filters,
+        force: None,
+    } = side
+    else {
+        return None;
+    };
+    if !filters.is_empty() || def.primary_key.len() != 1 {
+        return None;
+    }
+    let columns: Vec<ColumnId> = match projection {
+        Some(cols) if !cols.is_empty() => cols.clone(),
+        Some(_) => return None,
+        None => def.live_columns().map(|(c, _)| c).collect(),
+    };
+    (columns.get(pos) == Some(&def.primary_key[0])).then_some(PkLookup {
+        table: *table,
+        def,
+        columns,
+    })
+}
+
+/// The rows of `target` whose primary key is a value of column `key_pos` of `keys`, projected to
+/// the `needed` positions of the side's output, with the position map of [`eval_child_pruned`].
+/// `None` when the key column's type is not the primary key's (the caller scans instead).
+fn lookup_by_keys(
+    reader: &impl Reader,
+    target: &PkLookup<'_>,
+    needed: &[usize],
+    keys: &ResultSet,
+    key_pos: usize,
+) -> Result<Option<JoinInput>> {
+    let pk = target.def.primary_key[0];
+    let pk_type = target.def.columns[pk.index()].data_type;
+    if keys.columns().get(key_pos).map(|(_, t)| *t) != Some(pk_type) {
+        return Ok(None);
+    }
+    let proj: Vec<ColumnId> = needed.iter().map(|&p| target.columns[p]).collect();
+    let mut map = vec![0usize; target.columns.len()];
+    for (new_idx, &old_pos) in needed.iter().enumerate() {
+        map[old_pos] = new_idx;
+    }
+    let schema: Schema = proj
+        .iter()
+        .map(|c| {
+            let col = &target.def.columns[c.index()];
+            (col.name.clone(), col.data_type)
+        })
+        .collect();
+    let mut seen: Vec<Value> = Vec::new();
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for row in keys.to_rows() {
+        let key = &row[key_pos];
+        if *key == Value::Null || seen.contains(key) {
+            continue;
+        }
+        seen.push(key.clone());
+        if let Some((_, vals)) =
+            reader.get_by_pk_projected(target.table, std::slice::from_ref(key), &proj)?
+        {
+            rows.push(vals);
+        }
+    }
+    Ok(Some((rows_to_result_set(&schema, &rows), map)))
+}
+
 fn eval_child_pruned(
     reader: &impl Reader,
     child: &LogicalPlan,
