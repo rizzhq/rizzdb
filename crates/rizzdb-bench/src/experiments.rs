@@ -2140,13 +2140,15 @@ pub fn lsm_reads_with(
     let vfs = Arc::new(SimVfs::new(seed));
     let config = || {
         let executor = WorkerPool::new(2);
-        (
-            rizzdb_txn::EngineConfig {
-                row_storage: storage,
-                ..engine_config(Some(executor.clone()))
-            },
-            executor,
-        )
+        let mut cfg = rizzdb_txn::EngineConfig {
+            row_storage: storage,
+            ..engine_config(Some(executor.clone()))
+        };
+        // The primary-key row cache (Phase 38) is off: these kinds measure the LSM read path
+        // (blocks through the block cache, Bloom probes, values decoded per operation), and a
+        // warm point read by key answered from the row cache touches none of it.
+        cfg.lsm.row_cache_bytes = 0;
+        (cfg, executor)
     };
     let (cfg, executor) = config();
     let engine = Engine::create(vfs.clone(), cfg).expect("create");

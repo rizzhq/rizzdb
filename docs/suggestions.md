@@ -202,3 +202,6 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   `VfsReadFile::read_at`, shifting the `SimVfs` op counts so pinned seed 98 hit `torn_groups: 0`
   (and `item_8_harnesses_complete_at_small_scale` asserts `blocks_per_op >= 1.0` on warm point
   reads). The pinned crash seeds and `item_8` warm-read assert need updating for `RowCache`.
+  **accepted** (2026-12-02): seeds re-pinned by a `release-checked` search (`crash_loop.rs`),
+  `lsm_reads` runs without the row cache; the nightly full matrix moved to 03:17 UTC (the 03:00
+  schedule had not started on 2026-12-02).

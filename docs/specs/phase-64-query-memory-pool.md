@@ -55,3 +55,10 @@ Over-limit requests answer 503; storefront requests mostly succeed during a burs
 be refused while 20 heavy queries hold the pool). Not addressed: a refused query is not queued
 (it fails at once); a charge is checked after the batch is built, so a query can overshoot by
 one batch.
+
+## Amendment (2026-12-02)
+
+The first 256 KiB a query charges are free (`FREE_BYTES`, not counted in the pool): since the
+pool also meters `Connection`, prepared statements and the server, a point read or a checkout's
+statements must not fail because heavy queries hold the whole pool. The pool's slack is 256 KiB
+times the concurrent queries.

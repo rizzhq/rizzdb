@@ -20,7 +20,9 @@ on:
       - ".config/nextest.toml"
       - ".github/workflows/ci.yml"
   schedule:
-    - cron: "0 3 * * *"
+    # Off the hour: GitHub drops scheduled runs at busy times, and the hour marks are the
+    # busiest (the 03:00 schedule did not start on 2026-12-02).
+    - cron: "17 3 * * *"
   workflow_dispatch:
 
 concurrency:
