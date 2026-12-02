@@ -1,16 +1,16 @@
 # Deploying RizzDB Demo E-shop to Google Cloud Run (Scale-to-Zero)
 
 `crates/rizzdb-demo-shop` is a self-contained Rust web app over embedded `rizzdb` + `rizzdb-events`
-(10k products, 10k users, 40k orders, ~100k order items, ~86k behavioral events; ~16 MiB on disk).
+(1M products, 20k users, 50k orders, ~125k order items, ~155k behavioral events; ~399 MiB on disk).
 
 **Live:** <https://demo.rizzdb.com> (also <https://rizzdb-demo-shop-nayc2yyo6a-ew.a.run.app>)
 
 The multi-stage [Dockerfile](../crates/rizzdb-demo-shop/Dockerfile) pre-seeds the database during
-image build (`--seed-only --scale medium`), so:
+image build (`--seed-only --scale 1m`), so:
 - **Cost when idle:** \$0/month (`--min-instances=0`, no persistent disk); while in use, the
   instance is billed for its whole lifetime, including up to ~15 idle minutes before it scales to
   zero (instance-based billing, see [Observability](#observability))
-- **Cold start:** ~1–2 s (the database opens in ~0.5 s)
+- **Cold start:** ~4 s on Cloud Run gen2 (pre-seeded `.run`/`.idx`/`.fts` files open directly)
 - **Single-writer safety:** `--max-instances=1` (embedded RizzDB opens the directory read-write)
 - **Demo resets cleanly** whenever Cloud Run scales back to 0 after inactivity, and at every deploy.
 
