@@ -1102,7 +1102,8 @@ table.data-table th {
   color: var(--text-2);
   cursor: pointer;
 }
-.preset-btn:hover { border-color: var(--primary); color: var(--primary); }
+.preset-btn:hover:not(:disabled) { border-color: var(--primary); color: var(--primary); }
+.preset-btn:disabled { opacity: 0.5; cursor: wait; }
 .sql-editor {
   width: 100%;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
