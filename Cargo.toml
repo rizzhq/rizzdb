@@ -29,6 +29,7 @@ rand_chacha = "0.9"
 proptest = "1"
 loom = "0.7"
 roaring = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [workspace.lints.rust]
 # ADR 0028: `deny`, so that `rizzdb-bench`'s `peak` module alone can allow it

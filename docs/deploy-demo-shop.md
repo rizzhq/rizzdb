@@ -98,7 +98,8 @@ workflow).
 ## Observability
 
 The service traces every `/api/*` request with OpenTelemetry
-([`otel.rs`](../crates/rizzdb-demo-shop/src/otel.rs), no SDK dependency). The workflow sets the
+([`otel.rs`](../crates/rizzdb-demo-shop/src/otel.rs)). It uses no OpenTelemetry SDK; it sends with
+`ureq` (rustls) over a kept-alive connection. The workflow sets the
 configuration: `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT=https://telemetry.googleapis.com`
 and `GCP_PROJECT`.
 
@@ -114,11 +115,11 @@ and `GCP_PROJECT`.
   request-based billing, Cloud Run throttles the CPU once a response is sent, so a background
   exporter never runs (its connections time out). Instance-based billing (`--no-cpu-throttling`)
   would fix that but costs money while the instance idles, so it is not used. Every API request
-  therefore pays one export round-trip.
+  therefore pays one export round-trip (the first after a pause pays the TLS handshake too).
 - **Logs:** each API request writes one structured JSON line with `httpRequest`, the RizzDB
   queries, and `logging.googleapis.com/trace` / `spanId`, so Logs Explorer shows it under its trace.
-  The field `otel_export` holds `ms` (duration of the export), `ok`, and `error` (curl error and the
-  API's error body).
+  The field `otel_export` holds `ms` (duration of the export), `ok`, and `error` (transport error, or the HTTP
+  status and the API's error body).
 
 Check the export:
 

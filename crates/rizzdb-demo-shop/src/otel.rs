@@ -1,9 +1,10 @@
 //! Lightweight OpenTelemetry (OTLP/HTTP JSON) tracing & GCP Cloud Logging correlation.
 //!
-//! Zero extra crate dependencies: uses `std` + `serde_json` to keep binary size and Cloud Run
-//! memory footprint minimal while emitting standard W3C `traceparent` headers, structured JSON
-//! logs correlated with GCP Cloud Trace, and OTLP/HTTP JSON (`v1/traces`) spans exported
-//! synchronously within each API request (Cloud Run throttles CPU after the response).
+//! No OpenTelemetry SDK: `serde_json` builds the payload and `ureq` (rustls, keep-alive) sends
+//! it, keeping binary size and Cloud Run memory footprint small. Emits standard W3C `traceparent`
+//! headers, structured JSON logs correlated with GCP Cloud Trace, and OTLP/HTTP JSON
+//! (`v1/traces`) spans exported synchronously within each API request (Cloud Run throttles the
+//! CPU once the response is sent).
 //!
 //! Environment variables:
 //! - `OTEL_SERVICE_NAME`: service name in OTLP resource attributes (default: `"rizzdb-demo-shop"`).
@@ -17,9 +18,6 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -116,6 +114,8 @@ struct OtelRuntime {
     json_logs: bool,
     /// Full OTLP traces URL (`.../v1/traces`); `None` disables export.
     traces_url: Option<String>,
+    /// Keep-alive HTTP(S) client for the exporter.
+    agent: ureq::Agent,
     /// Cached GCE metadata-server access token and its refresh deadline.
     token_cache: Mutex<Option<(String, Instant)>>,
     /// Set after the first export failure was reported on stderr (non-JSON-log mode only).
@@ -160,6 +160,7 @@ fn runtime() -> &'static OtelRuntime {
             gcp_project,
             json_logs,
             traces_url,
+            agent: http_agent(),
             token_cache: Mutex::new(None),
             warned: AtomicBool::new(false),
         }
@@ -211,7 +212,7 @@ pub fn record_api_request(
         };
         let payload = build_otlp_payload(&[req], &rt.service_name, rt.gcp_project.as_deref());
         let t0 = Instant::now();
-        let error = post_otlp(url, &payload, &rt.token_cache).err();
+        let error = post_otlp(&rt.agent, url, &payload, &rt.token_cache).err();
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if let Some(err) = &error
             && !rt.json_logs
@@ -409,122 +410,96 @@ fn kv_double(key: &str, val: f64) -> Value {
     json!({ "key": key, "value": { "doubleValue": val } })
 }
 
+/// HTTP client for the exporter: rustls TLS, keep-alive connection pool, short timeouts (the
+/// export runs inside the request, so a slow collector must not stall the shop for long).
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .timeout_connect(Some(Duration::from_secs(2)))
+        // Keep the TLS connection to the collector across requests that come a while apart.
+        .max_idle_age(Duration::from_secs(60))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// POSTs one OTLP/HTTP JSON payload. For `*.googleapis.com` it authenticates with the service
+/// account's token from the GCE metadata server (Cloud Run / GCE). No `x-goog-user-project`
+/// header: a service account needs no quota project, and the spans carry `gcp.project_id`.
 fn post_otlp(
+    agent: &ureq::Agent,
     url: &str,
     payload: &Value,
     token_cache: &Mutex<Option<(String, Instant)>>,
 ) -> Result<(), String> {
-    let body = payload.to_string();
-    if let Some(rest) = url.strip_prefix("http://") {
-        let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let addr = if host_port.contains(':') {
-            host_port.to_owned()
-        } else {
-            format!("{host_port}:80")
-        };
-        let mut stream = TcpStream::connect(&addr).map_err(|e| format!("connect {addr}: {e}"))?;
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let req = format!(
-            "POST /{path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| format!("write: {e}"))?;
-        let mut resp = [0u8; 256];
-        let n = stream.read(&mut resp).unwrap_or(0);
-        let head = String::from_utf8_lossy(&resp[..n]);
-        if head.starts_with("HTTP/1.") && (head.contains(" 200 ") || head.contains(" 202 ")) {
-            return Ok(());
-        }
-        return Err(format!(
-            "unexpected response: {}",
-            head.lines().next().unwrap_or("")
-        ));
-    }
-
-    // HTTPS endpoint (e.g. GCP `https://telemetry.googleapis.com/v1/traces`): fetch the GCE
-    // metadata-server OAuth2 token of the service account when running on Cloud Run / GCE and
-    // send via `curl`. No `x-goog-user-project` header: a service account needs no quota
-    // project, and the spans carry the `gcp.project_id` resource attribute.
     let bearer = if url.contains("googleapis.com") {
         let mut cache = token_cache.lock().unwrap_or_else(|e| e.into_inner());
-        fetch_gcp_token(&mut cache)
+        Some(fetch_gcp_token(agent, &mut cache)?)
     } else {
         None
     };
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--fail-with-body",
-        "--max-time",
-        "5",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "--data-binary",
-        "@-",
-    ]);
-    if let Some(tok) = bearer {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
-    }
-    cmd.arg(url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| format!("spawn curl: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(body.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wait curl: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        // `--fail-with-body` puts the server's error body (e.g. a Google API error) on stdout.
-        let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        let resp: String = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !resp.is_empty() {
-            msg.push_str(": ");
-            msg.extend(resp.chars().take(500));
+    let body = payload.to_string();
+    let send = || {
+        let mut req = agent.post(url).header("Content-Type", "application/json");
+        if let Some(tok) = &bearer {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
         }
-        Err(msg)
+        req.send(body.as_str())
+    };
+    // A pooled keep-alive connection may have been closed by the server while the instance was
+    // idle; retry a transport error once on a fresh connection (a duplicate span is harmless).
+    let mut resp = match send() {
+        Ok(resp) => resp,
+        Err(_) => send().map_err(|e| format!("POST {url}: {e}"))?,
+    };
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        return Ok(());
     }
+    let text = resp.body_mut().read_to_string().unwrap_or_default();
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Err(format!(
+        "HTTP {status}: {}",
+        text.chars().take(500).collect::<String>()
+    ))
 }
 
-fn fetch_gcp_token(cache: &mut Option<(String, Instant)>) -> Option<String> {
+fn fetch_gcp_token(
+    agent: &ureq::Agent,
+    cache: &mut Option<(String, Instant)>,
+) -> Result<String, String> {
     if let Some((tok, exp)) = cache
         && Instant::now() < *exp
     {
-        return Some(tok.clone());
+        return Ok(tok.clone());
     }
-    let mut stream = TcpStream::connect("metadata.google.internal:80").ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let req = "GET /computeMetadata/v1/instance/service-accounts/default/token HTTP/1.1\r\n\
-               Host: metadata.google.internal\r\n\
-               Metadata-Flavor: Google\r\n\
-               Connection: close\r\n\r\n";
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).ok()?;
-    let (_, body) = raw.split_once("\r\n\r\n")?;
-    let val: Value = serde_json::from_str(body).ok()?;
-    let token = val.get("access_token")?.as_str()?.to_owned();
+    let raw = agent
+        .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+        .header("Metadata-Flavor", "Google")
+        .call()
+        .and_then(|mut r| {
+            let status = r.status().as_u16();
+            r.body_mut().read_to_string().map(|b| (status, b))
+        })
+        .map_err(|e| format!("metadata token: {e}"))?;
+    let (status, body) = raw;
+    if status != 200 {
+        return Err(format!("metadata token: HTTP {status}"));
+    }
+    let val: Value =
+        serde_json::from_str(&body).map_err(|e| format!("metadata token: bad JSON: {e}"))?;
+    let token = val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or("metadata token: no access_token")?
+        .to_owned();
     let expires_in = val
         .get("expires_in")
         .and_then(Value::as_u64)
         .unwrap_or(3000);
     let ttl = Duration::from_secs(expires_in.saturating_sub(120).max(60));
     *cache = Some((token.clone(), Instant::now() + ttl));
-    Some(token)
+    Ok(token)
 }
 
 fn parse_traceparent(header: &str) -> Option<(String, String, u8)> {
@@ -586,8 +561,37 @@ fn mix64(mut x: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    /// Reads one HTTP/1.1 request (headers + `Content-Length` body) from `sock`.
+    fn read_http_request(sock: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).expect("read");
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw);
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
 
     #[test]
     fn parses_w3c_traceparent_and_cloud_trace_context() {
@@ -616,9 +620,7 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().expect("accept");
-            let mut buf = vec![0u8; 8192];
-            let n = sock.read(&mut buf).expect("read");
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let req = read_http_request(&mut sock);
             let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
             req
         });
@@ -643,7 +645,13 @@ mod tests {
         };
         let payload = build_otlp_payload(&[req], "rizzdb-demo-shop", Some("demo-project"));
         let cache = Mutex::new(None);
-        post_otlp(&format!("http://{addr}/v1/traces"), &payload, &cache).expect("post_otlp ok");
+        post_otlp(
+            &http_agent(),
+            &format!("http://{addr}/v1/traces"),
+            &payload,
+            &cache,
+        )
+        .expect("post_otlp ok");
 
         let received = server.join().expect("server join");
         assert!(received.starts_with("POST /v1/traces HTTP/1.1"));
@@ -652,5 +660,32 @@ mod tests {
         assert!(received.contains("\"OrderedIndex idx_products_cat_rating\""));
         assert!(received.contains("\"gcp.project_id\""));
         assert!(received.contains("\"demo-project\""));
+    }
+
+    #[test]
+    fn export_error_reports_status_and_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock otlp");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let _ = read_http_request(&mut sock);
+            let body = r#"{"error": {"code": 400, "message": "bad span"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+        });
+        let payload = json!({ "resourceSpans": [] });
+        let err = post_otlp(
+            &http_agent(),
+            &format!("http://{addr}/v1/traces"),
+            &payload,
+            &Mutex::new(None),
+        )
+        .expect_err("400 must be an error");
+        server.join().expect("server join");
+        assert!(err.starts_with("HTTP 400: "), "{err}");
+        assert!(err.contains("bad span"), "{err}");
     }
 }
