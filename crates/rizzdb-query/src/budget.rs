@@ -28,9 +28,16 @@ pub struct QueryMemoryPool {
 /// The pool of the query running on this thread, and what that query charged.
 struct Meter {
     pool: Arc<QueryMemoryPool>,
+    /// What is left of the query's [`FREE_BYTES`].
+    free: usize,
     charged: usize,
     exceeded: Option<usize>,
 }
+
+/// The first bytes of every query are not charged to the pool: a point read, a checkout's
+/// statements or a page of a listing run even while heavy queries hold the whole pool (the
+/// pool bounds the heavy ones; `FREE_BYTES` times the concurrent queries is its slack).
+pub(crate) const FREE_BYTES: usize = 256 * 1024;
 
 thread_local! {
     static CURRENT: RefCell<Option<Meter>> = const { RefCell::new(None) };
@@ -79,6 +86,7 @@ impl QueryMemoryPool {
         CURRENT.with(|c| {
             *c.borrow_mut() = Some(Meter {
                 pool: Arc::clone(self),
+                free: FREE_BYTES,
                 charged: 0,
                 exceeded: None,
             });
@@ -100,6 +108,13 @@ pub(crate) fn charge(bytes: usize) {
     CURRENT.with(|c| {
         if let Some(m) = c.borrow_mut().as_mut() {
             if m.exceeded.is_some() {
+                return;
+            }
+            // The query's free allowance first: a small query never depends on the pool.
+            let from_free = bytes.min(m.free);
+            m.free -= from_free;
+            let bytes = bytes - from_free;
+            if bytes == 0 {
                 return;
             }
             let mut cur = m.pool.used.load(Ordering::Relaxed);
@@ -265,9 +280,16 @@ mod tests {
     #[test]
     fn charges_fail_past_the_limit_and_return_at_the_end() {
         let pool = QueryMemoryPool::new(1000);
-        assert!(pool.run(|| charge_checked(600)).is_ok());
+        assert!(
+            pool.run(|| {
+                charge(FREE_BYTES);
+                charge_checked(600)
+            })
+            .is_ok()
+        );
         assert_eq!(pool.used(), 0, "returned at the end");
         let err = pool.run(|| {
+            charge(FREE_BYTES);
             charge_checked(600)?;
             charge_checked(600)
         });
@@ -286,11 +308,13 @@ mod tests {
         let pool = QueryMemoryPool::new(1000);
         let p2 = Arc::clone(&pool);
         pool.run(|| {
+            charge(FREE_BYTES);
             charge_checked(600)?;
             // A concurrent runaway query tries to reserve 500 bytes (would exceed 1000),
             // fails without incrementing pool.used, and leaves our query unharmed.
             let other = std::thread::spawn(move || {
                 p2.run(|| {
+                    charge(FREE_BYTES);
                     charge(500);
                     check()
                 })
@@ -311,5 +335,22 @@ mod tests {
         })
         .expect("innocent query must succeed");
         assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn a_small_query_runs_while_the_pool_is_full() {
+        let pool = QueryMemoryPool::new(1000);
+        pool.run(|| {
+            charge(FREE_BYTES);
+            charge_checked(1000)?;
+            assert_eq!(pool.used(), 1000);
+            Ok(())
+        })
+        .expect("fills the pool");
+        // Held by another query: emulate with a pool already at its limit.
+        pool.used.store(1000, Ordering::Relaxed);
+        assert!(pool.run(|| charge_checked(FREE_BYTES)).is_ok());
+        assert!(pool.run(|| charge_checked(FREE_BYTES + 1)).is_err());
+        pool.used.store(0, Ordering::Relaxed);
     }
 }

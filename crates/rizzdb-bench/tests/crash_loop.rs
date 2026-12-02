@@ -100,7 +100,10 @@ fn crash_loop_recovers_every_time() {
     // 31–32 miss `A + 1`; seed 33 gives 7 at `A`, 1 at `A + 1`, 6 checkpoints, 8 re-persists,
     // 14 index creates, 12 drops, 2 failed unique builds, 8 recoveries loading both `items`
     // indexes (release-checked search from 31, 2026-11-21).
-    let stats = crash_loop(5_000, 8, 33);
+    // 2026-12-02 (between Phase 38 and Phase 64, first seen in a full run after Phase 61; not
+    // bisected for this loop): seeds 33–35 miss `A + 1`; seed 36 gives 7 at `A`, 1 at `A + 1`,
+    // 10 checkpoints (release-checked search from 33).
+    let stats = crash_loop(5_000, 8, 36);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");
@@ -233,8 +236,13 @@ struct Pinned {
 /// Phase 22 item 8d 3, item 2 24, Phase 21 item 4c 25).
 // Phase 26 item 26a/3 (the manifest edit log changes the operation counts): 4, the first of
 // a `release-checked` search from 0.
+// 2026-12-02: the operation counts moved again between Phase 38 and Phase 64 (first seen in
+// a full run after Phase 61; `git bisect` names `696b8e8`, the Phase 38 primary-key `RowCache`,
+// for the preallocated LSM loop; the reference-storage loops moved too, not bisected). Every
+// recovery still passed its content checks; only the pinned coverage was lost.
+// 7, the first of a `release-checked` search from 0 (4 no longer tears a group).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 4,
+    seed: 7,
     torn: true,
 };
 /// Reference storage, preallocated: seed 3 tears (inside the zeros' sectors), loses,
@@ -243,8 +251,9 @@ const PIN_REFERENCE: Pinned = Pinned {
 /// 24b items 5 and 6 had pinned 9, item 6 13, Phase 23 item 11 5, the code review of items 8c
 /// and 8d 11, item 8d 6, item 2 1, before it 18, and 0 before Phase 21 item 4c).
 // Phase 26 item 26a/3: 21, the first of a `release-checked` search from 0.
+// 2026-12-02 (as for `PIN_REFERENCE`): 0, the first of a `release-checked` search from 0.
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 21,
+    seed: 0,
     torn: true,
 };
 /// LSM storage: seed 132 tears a group, loses an `Async` suffix, checkpoints and loads
@@ -257,8 +266,10 @@ const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
 // no longer counts the removed shadow prefix and `shadows` bit array, so memtables flush at
 // other points; 195 no longer tears a group): 238, the first of a `release-checked` search
 // from 195 (of 0–800 only 192 and 238 tear a group).
+// 2026-12-02 (as for `PIN_REFERENCE`): 192, the first of a `release-checked` search from 0
+// (of 0–378 only 192 and 378 tear a group).
 const PIN_LSM: Pinned = Pinned {
-    seed: 238,
+    seed: 192,
     torn: true,
 };
 /// LSM storage, preallocated: seed 32 tears, loses, checkpoints, loads `side_v` (the review of
@@ -269,8 +280,9 @@ const PIN_LSM: Pinned = Pinned {
 // first of a `release-checked` search from 0. Phase 29a item 5 (`9867e73` and `a302a21`, as
 // for `PIN_LSM`; 63 no longer tears a group): 98, the first of a `release-checked` search
 // from 0.
+// 2026-12-02 (as for `PIN_REFERENCE`): 32, the first of a `release-checked` search from 0.
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 98,
+    seed: 32,
     torn: true,
 };
 
