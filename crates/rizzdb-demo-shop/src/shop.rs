@@ -490,28 +490,68 @@ impl ShopApp {
             _ => "rating_tenths DESC, id DESC",
         };
 
-        let list_sql = format!(
-            "SELECT id, sku, name, category_id, brand, color, warranty_months, \
-                    price_cents, stock, in_stock, rating_tenths, \
-                    attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, \
-                    attr_n1, attr_n2, attr_b1, attr_b2, attr_b3 \
-             FROM products{where_clause} ORDER BY {order_by} LIMIT {limit} OFFSET {offset}"
+        // "Featured" (the default sort) lists in-stock products first, then the sold-out ones,
+        // each by rating: the page is cut at the in-stock count (the facet count of
+        // `in_stock = true`), and each part is an early-stopping ordered read with `in_stock` as
+        // its filter, so no extra index is needed.
+        let featured = !matches!(
+            f.sort.as_str(),
+            "price" | "-price" | "rating" | "-rating" | "id" | "-id"
         );
-        let t0 = Instant::now();
-        let (rs, stats) = self.db.query_with_stats(&list_sql)?;
-        traces.push(QueryTrace {
-            sql: list_sql,
-            ms: t0.elapsed().as_secs_f64() * 1_000.0,
-            start_unix_ns: crate::otel::unix_ns_at(t0),
-            rows: rs.len(),
-            plan: Some(stats.plan),
-            rows_fetched: Some(stats.rows_fetched),
-            ordered_entries_asked: Some(stats.ordered_entries_asked),
-        });
+        let parts: Vec<(String, usize, usize)> = if featured && f.in_stock.is_none() {
+            let in_stock_total = facets_json["in_stock"]["true"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0);
+            let end = offset + limit;
+            let mut parts = Vec::new();
+            if offset < in_stock_total {
+                let mut g = f.clone();
+                g.in_stock = Some(true);
+                parts.push((
+                    build_product_where(&g),
+                    end.min(in_stock_total) - offset,
+                    offset,
+                ));
+            }
+            if end > in_stock_total {
+                let mut g = f.clone();
+                g.in_stock = Some(false);
+                let skip = offset.saturating_sub(in_stock_total);
+                parts.push((
+                    build_product_where(&g),
+                    end - offset.max(in_stock_total),
+                    skip,
+                ));
+            }
+            parts
+        } else {
+            vec![(where_clause, limit, offset)]
+        };
 
-        let mut items = Vec::with_capacity(rs.len());
-        for row in rs.iter() {
-            items.push(product_row_to_json(row)?);
+        let mut items = Vec::with_capacity(limit);
+        for (where_part, part_limit, part_offset) in parts {
+            let list_sql = format!(
+                "SELECT id, sku, name, category_id, brand, color, warranty_months, \
+                        price_cents, stock, in_stock, rating_tenths, \
+                        attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, \
+                        attr_n1, attr_n2, attr_b1, attr_b2, attr_b3 \
+                 FROM products{where_part} ORDER BY {order_by} LIMIT {part_limit} OFFSET {part_offset}"
+            );
+            let t0 = Instant::now();
+            let (rs, stats) = self.db.query_with_stats(&list_sql)?;
+            traces.push(QueryTrace {
+                sql: list_sql,
+                ms: t0.elapsed().as_secs_f64() * 1_000.0,
+                start_unix_ns: crate::otel::unix_ns_at(t0),
+                rows: rs.len(),
+                plan: Some(stats.plan),
+                rows_fetched: Some(stats.rows_fetched),
+                ordered_entries_asked: Some(stats.ordered_entries_asked),
+            });
+            for row in rs.iter() {
+                items.push(product_row_to_json(row)?);
+            }
         }
 
         Ok(json!({
