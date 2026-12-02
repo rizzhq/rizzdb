@@ -189,4 +189,4 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   settle_runs_until_no_task_has_work` failed once in the fast tier (`settle(WAIT)` returned `true`
   but `lsm_status(t).frozen == 1`; flushes 32, compactions 24); 30/30 local reruns passed. Either
   `settle` can report settled while a freeze is still being installed, or the test reads status
-  before the flush is visible. Worth a look: `settle` is the API the demo shop's index wait relies on.
+  before the flush is visible. Worth a look: `rizzdb::Db::settle` is public API.
