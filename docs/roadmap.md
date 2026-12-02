@@ -19,7 +19,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#31` | **P1** | Robustness | LSM open-fd cap, catch-up bounds, WAL backup trim & format caps | `#12` | **Planned** | — |
-| `#34` | **P1** | Robustness | Query memory under `memory_budget`: streaming join probe side, aggregation and input accounting | `#33` | **Planned** | — |
+| `#37` | **P1** | Robustness | Query memory under `memory_budget`: materialized join inputs and aggregation state counted | `#34` | **Planned** | — |
 | `#35` | **P2** | Query & Index | Faster disjunctive facet counts for a small `E` (value scoping, dense candidate sets) | — | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
@@ -53,6 +53,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#32` | — | Query Engine | An unbounded ordered-index prefix competes on cost (bitmap / full scan) | `#1` | **Done** | [59](specs/phase-59-unbounded-ordered-prefix-cost.md) |
 | `#33` | — | Query Engine | Key-lookup join for a small side (primary-key point reads instead of a table scan) | `#3` | **Done** | [60](specs/phase-60-key-lookup-join-for-small-sides.md) |
 | `#36` | — | Query Engine | Projected ordered-index reads and storage range estimates in the cost model | `#32` | **Done** | [61](specs/phase-61-projected-ordered-reads-and-range-costs.md) |
+| `#34` | — | Robustness | Streamed join probe side under an aggregate | `#33` | **Done** | [62](specs/phase-62-streamed-join-probe-side.md) |
 
 ---
 
@@ -74,12 +75,10 @@ Statuses: `Planned` · `In progress` · `Done`.
     `memory_budget`, streaming WAL replay.
   - Backpressure & durability polish: slowdown stage before `WriteStalled`, durable failure state
     for failed ordered-index builds, long-snapshot GC/dirty-set handling.
-- **`#34` — Query memory under `memory_budget`** *(split from `#33`, found in the demo walkthrough
-  of 2026-12-02)*
-  - A hash join materializes both inputs in full; only the build side's hash table counts against
-    `join_memory_budget`. Stream the probe side (a 1M-row table joined with 8 categories takes
-    +50–60 MiB today) and count materialized inputs and aggregation state against the budget.
-  - The demo admits one heavy query at a time and runs with 1 GiB until this lands.
+- **`#37` — Query memory under `memory_budget`** *(split from `#34`)*
+  - Count materialized join inputs (a join under `Project` or `Sort`) and aggregation state
+    against the budget; an aggregate over a join already streams its probe side (`#34`).
+  - The demo admits one heavy query at a time until this lands.
 - **`#13` — GCE standing comparison table (PG, SQLite, DuckDB)**
   - Full GCE standing comparison table ([comparison-table.md](experiments/comparison-table.md))
     driver for PostgreSQL (4-thread OLTP), SQLite (1 M rows) and DuckDB (10 M analytics), and the
@@ -193,6 +192,9 @@ Statuses: `Planned` · `In progress` · `Done`.
 - **`#36`:** Ordered-index reads fetch only the needed columns (projected `multi_get`), and a range
   without an `ORDER BY ... LIMIT` pushdown competes on cost with a storage estimate of its entries
   (run block index): `COUNT(*)` over a range of 190k of 1M rows 3.6 s → 18 ms.
+- **`#34`:** An aggregate over a join streams its probe side (a table scan) batch by batch into
+  the aggregate instead of materializing the join: "Category Price Stats" over 1M products +61 →
+  +0 MiB, four at once +109 → +1 MiB.
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;

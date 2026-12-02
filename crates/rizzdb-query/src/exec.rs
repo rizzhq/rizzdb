@@ -681,6 +681,28 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
     ))
 }
 
+/// Phase 62 (`#34`): runs a plain plan (no aggregate, no order) one output batch at a time
+/// into `sink`, holding one scan batch alive (a hash join's streamed probe side). Checks the
+/// plan's definition like [`run`].
+pub(crate) fn run_each(
+    reader: &impl Reader,
+    plan: &Plan,
+    mut sink: impl FnMut(ResultBatch) -> Result<()>,
+) -> Result<()> {
+    if reader.table_def(plan.table)? != plan.def {
+        return Err(Error::SchemaChanged { table: plan.table });
+    }
+    debug_assert!(!plan.query.is_aggregate() && plan.query.order_by.is_empty());
+    let input = scan(reader, plan)?;
+    let mut op = FilterProjectOp::new(input, plan);
+    while let Some(batch) = op.next_batch()? {
+        if !batch.is_empty() {
+            sink(batch)?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs a plan to a result set (columnar; one batch per non-empty result today, not
 /// guaranteed). A plan whose table's definition at `reader`'s snapshot differs from the one
 /// it was made under (a column added, dropped or renamed since) returns `SchemaChanged`: its

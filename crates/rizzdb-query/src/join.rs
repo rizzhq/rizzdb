@@ -22,6 +22,8 @@ use crate::reader::Reader;
 use crate::rewrite::{combine_conjuncts, optimize};
 use crate::{BoundExpr, BoundQuery, Order, ResultSet};
 
+mod stream;
+
 /// Default hash-join build-side memory budget (64 MiB).
 pub const DEFAULT_JOIN_MEMORY_BUDGET: usize = 64 * 1024 * 1024;
 
@@ -133,35 +135,8 @@ fn eval_row_expr(e: &BoundExpr, row: &[Value]) -> Value {
 fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Result<ResultSet> {
     match node {
         LogicalPlan::Empty { schema } => Ok(ResultSet::new(schema.clone(), Vec::new())),
-        LogicalPlan::TableScan {
-            table,
-            def,
-            projection,
-            filters,
-            force,
-        } => {
-            let select_cols: Vec<ColumnId> = match projection {
-                Some(cols) if !cols.is_empty() => cols.clone(),
-                Some(_) => def.live_columns().take(1).map(|(c, _)| c).collect(),
-                None => def.live_columns().map(|(c, _)| c).collect(),
-            };
-            let output: Schema = select_cols
-                .iter()
-                .map(|c| {
-                    let col = &def.columns[c.index()];
-                    (col.name.clone(), col.data_type)
-                })
-                .collect();
-            let bound = BoundQuery {
-                filter: combine_conjuncts(filters.clone()),
-                select: select_cols,
-                group_by: Vec::new(),
-                aggs: Vec::new(),
-                order_by: Vec::new(),
-                limit: None,
-                output,
-            };
-            let physical = plan_bound(reader, *table, def.clone(), bound, *force)?;
+        LogicalPlan::TableScan { .. } => {
+            let physical = scan_plan(reader, node)?.expect("a table scan");
             run(reader, &physical)
         }
         LogicalPlan::Filter { predicate, input } => {
@@ -232,76 +207,68 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
             schema,
             input,
         } => {
-            let (child, mapped_group, mapped_aggs, child_width) = if let LogicalPlan::Join {
-                kind,
-                left,
-                right,
-                on,
-                filter: None,
-                schema: join_schema,
-            } = input.as_ref()
-            {
-                let mut needed_pos: Vec<usize> = Vec::new();
-                for c in group_by
-                    .iter()
-                    .chain(aggs.iter().filter_map(|a| a.column.as_ref()))
-                {
-                    let p = c.index();
-                    if !needed_pos.contains(&p) {
-                        needed_pos.push(p);
-                    }
-                }
-                // For COUNT(*) with no group_by / agg columns, keep column 0 so row count is preserved.
-                if needed_pos.is_empty() && !join_schema.is_empty() {
-                    needed_pos.push(0);
-                }
-                let child = eval_join_projected(
-                    reader,
-                    *kind,
+            let join_input = match input.as_ref() {
+                LogicalPlan::Join {
+                    kind,
                     left,
                     right,
                     on,
-                    join_schema,
-                    &needed_pos,
-                    config,
-                )?;
-                let remap = |c: ColumnId| {
-                    let new_pos = needed_pos
-                        .iter()
-                        .position(|&p| p == c.index())
-                        .expect("agg column present in needed_pos");
-                    ColumnId::new(u16::try_from(new_pos).expect("fits in u16"))
-                };
-                let mg = group_by.iter().map(|c| remap(*c)).collect();
-                let ma = aggs
-                    .iter()
-                    .map(|a| crate::BoundAgg {
-                        func: a.func,
-                        column: a.column.map(remap),
-                        input: a.input,
-                    })
-                    .collect();
-                (child, mg, ma, needed_pos.len())
-            } else {
-                let child_schema = input.schema();
-                let col_pos = |c: ColumnId| resolve_one_position(input, c);
-                let mg = group_by
-                    .iter()
-                    .map(|c| ColumnId::new(u16::try_from(col_pos(*c)).expect("fits in u16")))
-                    .collect();
-                let ma = aggs
-                    .iter()
-                    .map(|a| crate::BoundAgg {
-                        func: a.func,
-                        column: a.column.map(|c| {
-                            ColumnId::new(u16::try_from(col_pos(c)).expect("fits in u16"))
-                        }),
-                        input: a.input,
-                    })
-                    .collect();
-                let child = eval_node(reader, input, config)?;
-                (child, mg, ma, child_schema.len())
+                    filter: None,
+                    schema: join_schema,
+                } => Some((*kind, left, right, on, join_schema)),
+                _ => None,
             };
+            let (needed_pos, mapped_group, mapped_aggs) =
+                if let Some((.., join_schema)) = join_input {
+                    let mut needed_pos: Vec<usize> = Vec::new();
+                    for c in group_by
+                        .iter()
+                        .chain(aggs.iter().filter_map(|a| a.column.as_ref()))
+                    {
+                        let p = c.index();
+                        if !needed_pos.contains(&p) {
+                            needed_pos.push(p);
+                        }
+                    }
+                    // For COUNT(*) with no group_by / agg columns, keep column 0 so row count is preserved.
+                    if needed_pos.is_empty() && !join_schema.is_empty() {
+                        needed_pos.push(0);
+                    }
+                    let remap = |c: ColumnId| {
+                        let new_pos = needed_pos
+                            .iter()
+                            .position(|&p| p == c.index())
+                            .expect("agg column present in needed_pos");
+                        ColumnId::new(u16::try_from(new_pos).expect("fits in u16"))
+                    };
+                    let mg = group_by.iter().map(|c| remap(*c)).collect();
+                    let ma = aggs
+                        .iter()
+                        .map(|a| crate::BoundAgg {
+                            func: a.func,
+                            column: a.column.map(remap),
+                            input: a.input,
+                        })
+                        .collect();
+                    (needed_pos, mg, ma)
+                } else {
+                    let col_pos = |c: ColumnId| resolve_one_position(input, c);
+                    let mg = group_by
+                        .iter()
+                        .map(|c| ColumnId::new(u16::try_from(col_pos(*c)).expect("fits in u16")))
+                        .collect();
+                    let ma = aggs
+                        .iter()
+                        .map(|a| crate::BoundAgg {
+                            func: a.func,
+                            column: a.column.map(|c| {
+                                ColumnId::new(u16::try_from(col_pos(c)).expect("fits in u16"))
+                            }),
+                            input: a.input,
+                        })
+                        .collect();
+                    ((0..input.schema().len()).collect(), mg, ma)
+                };
             let bound = BoundQuery {
                 filter: None,
                 select: Vec::new(),
@@ -311,20 +278,52 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                 limit: None,
                 output: schema.clone(),
             };
-            let needed: Vec<ColumnId> = (0..child_width)
+            let needed: Vec<ColumnId> = (0..needed_pos.len())
                 .map(|i| ColumnId::new(u16::try_from(i).expect("fits in u16")))
                 .collect();
             let layout = Layout(&needed);
             let mut agg = Aggregator::new(&bound);
-            for rb in child.batches() {
-                if rb.is_empty() {
-                    continue;
+            let mut fold = |columns: Vec<Column>, len: usize| -> Result<()> {
+                if len > 0 {
+                    let batch = Batch {
+                        row_ids: (0..len as u64).map(RowId::new).collect(),
+                        columns,
+                    };
+                    agg.fold_all(&layout, &batch);
                 }
-                let batch = Batch {
-                    row_ids: (0..rb.len() as u64).map(RowId::new).collect(),
-                    columns: rb.columns().to_vec(),
+                Ok(())
+            };
+            // Phase 62 (`#34`): the join's probe side streams into the aggregate.
+            let streamed = match join_input {
+                Some((kind, left, right, on, _)) => stream::stream_join(
+                    reader,
+                    kind,
+                    left,
+                    right,
+                    on,
+                    &needed_pos,
+                    config,
+                    &mut fold,
+                )?,
+                None => false,
+            };
+            if !streamed {
+                let child = match join_input {
+                    Some((kind, left, right, on, join_schema)) => eval_join_projected(
+                        reader,
+                        kind,
+                        left,
+                        right,
+                        on,
+                        join_schema,
+                        &needed_pos,
+                        config,
+                    )?,
+                    None => eval_node(reader, input, config)?,
                 };
-                agg.fold_all(&layout, &batch);
+                for rb in child.batches() {
+                    fold(rb.columns().to_vec(), rb.len())?;
+                }
             }
             let (out, _) = agg.finish()?;
             Ok(ResultSet::new(schema.clone(), out.into_iter().collect()))
@@ -390,6 +389,43 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
             )
         }
     }
+}
+
+/// The physical plan of a `TableScan` node (`None` for any other node).
+fn scan_plan(reader: &impl Reader, node: &LogicalPlan) -> Result<Option<crate::plan::Plan>> {
+    let LogicalPlan::TableScan {
+        table,
+        def,
+        projection,
+        filters,
+        force,
+    } = node
+    else {
+        return Ok(None);
+    };
+    let select_cols: Vec<ColumnId> = match projection {
+        Some(cols) if !cols.is_empty() => cols.clone(),
+        Some(_) => def.live_columns().take(1).map(|(c, _)| c).collect(),
+        None => def.live_columns().map(|(c, _)| c).collect(),
+    };
+    let output: Schema = select_cols
+        .iter()
+        .map(|c| {
+            let col = &def.columns[c.index()];
+            (col.name.clone(), col.data_type)
+        })
+        .collect();
+    let bound = BoundQuery {
+        filter: combine_conjuncts(filters.clone()),
+        select: select_cols,
+        group_by: Vec::new(),
+        aggs: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        output,
+    };
+    let physical = plan_bound(reader, *table, def.clone(), bound, *force)?;
+    Ok(Some(physical))
 }
 
 /// Resolves a `ColumnId` to its positional index in `input.schema()`.
@@ -729,46 +765,57 @@ fn eval_child_pruned(
     needed: &[usize],
     config: ExecConfig,
 ) -> Result<(ResultSet, Vec<usize>)> {
+    if let Some((pruned_scan, map)) = prune_scan(child, needed) {
+        let rs = eval_node(reader, &pruned_scan, config)?;
+        return Ok((rs, map));
+    }
+    let rs = eval_node(reader, child, config)?;
+    let identity: Vec<usize> = (0..child.schema().len()).collect();
+    Ok((rs, identity))
+}
+
+/// `child` with its projection narrowed to the `needed` positions (at `0..needed.len()`, then
+/// the filters' columns) when it is an unprojected `TableScan` that reads more than those,
+/// with `old_pos_to_new_pos` (valid for every `p` in `needed`).
+fn prune_scan(child: &LogicalPlan, needed: &[usize]) -> Option<(LogicalPlan, Vec<usize>)> {
     let orig_width = child.schema().len();
-    if let LogicalPlan::TableScan {
+    let LogicalPlan::TableScan {
         table,
         def,
         projection: None,
         filters,
         force,
     } = child
-        && !needed.is_empty()
-        && needed.len() < orig_width
-    {
-        let live_cols: Vec<ColumnId> = def.live_columns().map(|(c, _)| c).collect();
-        let mut proj: Vec<ColumnId> = needed.iter().map(|&p| live_cols[p]).collect();
-        for f in filters {
-            f.columns(&mut proj);
-        }
-        // Deduplicate while keeping `needed` columns at positions `0..needed.len()`.
-        let mut dedup: Vec<ColumnId> = Vec::with_capacity(proj.len());
-        for c in proj {
-            if !dedup.contains(&c) {
-                dedup.push(c);
-            }
-        }
-        let mut map = vec![0usize; orig_width];
-        for (new_idx, &old_pos) in needed.iter().enumerate() {
-            map[old_pos] = new_idx;
-        }
-        let pruned_scan = LogicalPlan::TableScan {
-            table: *table,
-            def: def.clone(),
-            projection: Some(dedup),
-            filters: filters.clone(),
-            force: *force,
-        };
-        let rs = eval_node(reader, &pruned_scan, config)?;
-        return Ok((rs, map));
+    else {
+        return None;
+    };
+    if needed.is_empty() || needed.len() >= orig_width {
+        return None;
     }
-    let rs = eval_node(reader, child, config)?;
-    let identity: Vec<usize> = (0..orig_width).collect();
-    Ok((rs, identity))
+    let live_cols: Vec<ColumnId> = def.live_columns().map(|(c, _)| c).collect();
+    let mut proj: Vec<ColumnId> = needed.iter().map(|&p| live_cols[p]).collect();
+    for f in filters {
+        f.columns(&mut proj);
+    }
+    // Deduplicate while keeping `needed` columns at positions `0..needed.len()`.
+    let mut dedup: Vec<ColumnId> = Vec::with_capacity(proj.len());
+    for c in proj {
+        if !dedup.contains(&c) {
+            dedup.push(c);
+        }
+    }
+    let mut map = vec![0usize; orig_width];
+    for (new_idx, &old_pos) in needed.iter().enumerate() {
+        map[old_pos] = new_idx;
+    }
+    let pruned_scan = LogicalPlan::TableScan {
+        table: *table,
+        def: def.clone(),
+        projection: Some(dedup),
+        filters: filters.clone(),
+        force: *force,
+    };
+    Some((pruned_scan, map))
 }
 
 /// Consolidates a [`ResultSet`]'s batches into one flat `Vec<Column>` without boxing `Value`s.

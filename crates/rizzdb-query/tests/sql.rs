@@ -1601,3 +1601,104 @@ fn small_side_joins_on_a_primary_key_read_by_key() {
         ]]
     );
 }
+
+/// Phase 62 (`#34`): an aggregate over a join streams the probe side batch by batch; the
+/// result equals the aggregate computed here, whichever side is the build side, for inner and
+/// left joins, `i64` and text keys, `NULL` and unmatched keys and duplicate build keys.
+#[test]
+fn aggregates_over_streamed_joins_match_brute_force() {
+    let vfs = Arc::new(SimVfs::new(6201));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    for ddl in [
+        "CREATE TABLE cats (id INT PRIMARY KEY, name TEXT NOT NULL, code TEXT)",
+        "CREATE TABLE lines (id INT PRIMARY KEY, cat_id INT, code TEXT, qty INT NOT NULL)",
+    ] {
+        assert_eq!(execute_sql(&engine, ddl).unwrap(), SqlResult::Ddl);
+    }
+    // Category c is named "g{c % 4}" (four groups) with code "k{c % 7}" (duplicate codes).
+    let cats: Vec<String> = (0..30)
+        .map(|c| format!("({c}, 'g{}', 'k{}')", c % 4, c % 7))
+        .collect();
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO cats VALUES {}", cats.join(", ")),
+    )
+    .unwrap();
+    // Line l: category l % 37 (30..37 do not exist), NULL every 11th; code "k{l % 9}".
+    let cat_of = |l: i64| (l % 11 != 0).then_some(l % 37);
+    let lines: Vec<String> = (0..20_000_i64)
+        .map(|l| {
+            let cat = cat_of(l).map_or("NULL".to_owned(), |c| c.to_string());
+            format!("({l}, {cat}, 'k{}', {})", l % 9, l % 5 + 1)
+        })
+        .collect();
+    for chunk in lines.chunks(5_000) {
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO lines VALUES {}", chunk.join(", ")),
+        )
+        .unwrap();
+    }
+
+    // Inner, both join orders: units per category name.
+    let mut inner = std::collections::BTreeMap::new();
+    let mut left_nulls = (0_i64, 0_i64);
+    for l in 0..20_000_i64 {
+        match cat_of(l).filter(|c| *c < 30) {
+            Some(c) => {
+                let e = inner.entry(format!("g{}", c % 4)).or_insert((0_i64, 0_i64));
+                e.0 += 1;
+                e.1 += l % 5 + 1;
+            }
+            None => {
+                left_nulls.0 += 1;
+                left_nulls.1 += l % 5 + 1;
+            }
+        }
+    }
+    let expected: Vec<Vec<Value>> = inner
+        .iter()
+        .map(|(n, (cnt, units))| vec![Value::text(n), Value::Int64(*cnt), Value::Int64(*units)])
+        .collect();
+    for sql in [
+        "SELECT c.name, COUNT(*), SUM(l.qty) FROM lines l JOIN cats c ON c.id = l.cat_id \
+         GROUP BY c.name ORDER BY c.name",
+        "SELECT c.name, COUNT(*), SUM(l.qty) FROM cats c JOIN lines l ON c.id = l.cat_id \
+         GROUP BY c.name ORDER BY c.name",
+    ] {
+        assert_eq!(query_rows(&engine, sql), expected, "{sql}");
+    }
+
+    // Left: unmatched and NULL-keyed lines form the NULL group.
+    let mut expected_left = vec![vec![
+        Value::Null,
+        Value::Int64(left_nulls.0),
+        Value::Int64(left_nulls.1),
+    ]];
+    expected_left.extend(expected.iter().cloned());
+    let mut rows = query_rows(
+        &engine,
+        "SELECT c.name, COUNT(*), SUM(l.qty) FROM lines l LEFT JOIN cats c ON c.id = l.cat_id \
+         GROUP BY c.name",
+    );
+    rows.sort_by_key(|r| (r[0] != Value::Null, format!("{:?}", r[0])));
+    assert_eq!(rows, expected_left);
+
+    // Text keys with duplicates on the build side: every line matches each category of its
+    // code (codes k7 and k8 have none).
+    let mut per_code = [0_i64; 9];
+    for c in 0..30 {
+        per_code[c % 7] += 1;
+    }
+    let (mut cnt, mut units) = (0_i64, 0_i64);
+    for l in 0..20_000_i64 {
+        let m = per_code[usize::try_from(l % 9).unwrap()];
+        cnt += m;
+        units += m * (l % 5 + 1);
+    }
+    let rows = query_rows(
+        &engine,
+        "SELECT COUNT(*), SUM(l.qty) FROM lines l JOIN cats c ON c.code = l.code",
+    );
+    assert_eq!(rows, vec![vec![Value::Int64(cnt), Value::Int64(units)]]);
+}
