@@ -2,7 +2,7 @@
 #
 # Builds the release binary, pre-seeds the XL dataset (1,000,000 products, 20k users,
 # 50k orders, ~125k items, ~155k events; ~399 MiB on disk) during image build so
-# cold starts take ~1.6s inside a 512 MiB Cloud Run container with $0 persistent disk cost.
+# cold starts take a few seconds inside a 1 GiB Cloud Run container with $0 persistent disk cost.
 #
 # Build from repository root:
 #   docker build -f crates/rizzdb-demo-shop/Dockerfile -t rizzdb-demo-shop .

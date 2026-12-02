@@ -1327,9 +1327,20 @@
     });
   }
 
+  // One playground query at a time: a preset click runs its query, so a Run click right after
+  // it would start the same heavy query twice (the server admits one heavy query at a time).
+  let sqlRunning = false;
+  function setSqlRunning(on) {
+    sqlRunning = on;
+    $("btn-run-sql").disabled = on;
+    $("sql-presets").querySelectorAll("[data-preset]").forEach((b) => { b.disabled = on; });
+  }
+
   async function runSql() {
+    if (sqlRunning) return;
     const sql = $("sql-input").value;
     const card = $("sql-result-card");
+    setSqlRunning(true);
     startProgress();
     try {
       const data = await api("/api/sql", {
@@ -1352,6 +1363,7 @@
       card.classList.remove("hidden");
     } finally {
       stopProgress();
+      setSqlRunning(false);
     }
   }
 

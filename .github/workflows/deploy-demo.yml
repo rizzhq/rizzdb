@@ -142,6 +142,9 @@ jobs:
         # Instance-based billing (--no-cpu-throttling): the OTLP exporter sends spans in the
         # background, after the response, which needs the CPU between requests
         # (docs/deploy-demo-shop.md, "Observability").
+        # 1 GiB: one analytics or SQL-playground query can take 200+ MiB over a ~420 MiB working
+        # set (2026-12-02: 512 MiB was exceeded and the instance killed); the server also admits
+        # one such query at a time.
         # Scale to zero, and a single instance: the embedded database is opened read-write by
         # one process. Public access (allUsers invoker) is granted once by hand, not here.
         run: |
@@ -149,7 +152,7 @@ jobs:
             --project="$GCP_PROJECT" --region="$GCP_REGION" \
             --image="$TAG" \
             --service-account="$RUN_SA" \
-            --port=8080 --cpu=1 --memory=512Mi \
+            --port=8080 --cpu=1 --memory=1Gi \
             --min-instances=0 --max-instances=1 --concurrency=80 \
             --no-cpu-throttling \
             --set-env-vars="OTEL_SERVICE_NAME=${SERVICE},OTEL_EXPORTER_OTLP_ENDPOINT=https://telemetry.googleapis.com,GCP_PROJECT=${GCP_PROJECT}" \
