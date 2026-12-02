@@ -145,6 +145,8 @@ jobs:
         # 1 GiB: one analytics or SQL-playground query can take 200+ MiB over a ~420 MiB working
         # set (2026-12-02: 512 MiB was exceeded and the instance killed); the server also admits
         # one such query at a time.
+        # gen2: the database opens in ~4 s instead of ~6.5 s on gen1 (2026-12-02, file reads of the
+        # pre-seeded image).
         # Scale to zero, and a single instance: the embedded database is opened read-write by
         # one process. Public access (allUsers invoker) is granted once by hand, not here.
         run: |
@@ -155,6 +157,7 @@ jobs:
             --port=8080 --cpu=1 --memory=1Gi \
             --min-instances=0 --max-instances=1 --concurrency=80 \
             --no-cpu-throttling \
+            --execution-environment=gen2 \
             --set-env-vars="OTEL_SERVICE_NAME=${SERVICE},OTEL_EXPORTER_OTLP_ENDPOINT=https://telemetry.googleapis.com,GCP_PROJECT=${GCP_PROJECT}" \
             --labels=app=rizzdb-demo-shop,commit="${TAG##*:}" \
             --quiet

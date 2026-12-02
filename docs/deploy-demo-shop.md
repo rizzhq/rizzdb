@@ -46,7 +46,7 @@ All in the project `jsedlacek-nexdb-bench` (shared with the [bench host](bench-g
 | Resource | Purpose |
 | --- | --- |
 | Artifact Registry `rizzdb-demo` (Docker) | Images; cleanup keeps the 5 newest and deletes the rest after 7 days |
-| Cloud Run service `rizzdb-demo-shop` | The demo; 1 vCPU, 1 GiB, 0–1 instances, instance-based billing, public (`allUsers` invoker) |
+| Cloud Run service `rizzdb-demo-shop` | The demo; 1 vCPU, 1 GiB, 0–1 instances, gen2, instance-based billing, public (`allUsers` invoker) |
 | Service account `rizzdb-demo-run` | Runtime identity of the service; holds only `telemetry.tracesWriter` on the project (span export, see [Observability](#observability)) |
 | Service account `rizzdb-demo-deploy` | Used by the workflow: `artifactregistry.writer` on `rizzdb-demo`, `run.developer` on the service `rizzdb-demo-shop` only, `iam.serviceAccountUser` on `rizzdb-demo-run` only |
 | WIF provider `rizzdb-demo` (pool `github`) | Admits only `deploy-demo.yml` on `refs/heads/main` of this repository (by id), started by `workflow_run` or `workflow_dispatch`; only that workflow may impersonate `rizzdb-demo-deploy`. No key is stored in GitHub |
@@ -170,5 +170,5 @@ EOF
 gcloud run deploy rizzdb-demo-shop --project="$P" --region=europe-west1 --image="$IMAGE" \
   --service-account="rizzdb-demo-run@${P}.iam.gserviceaccount.com" \
   --port=8080 --cpu=1 --memory=1Gi --min-instances=0 --max-instances=1 --concurrency=80 \
-  --no-cpu-throttling
+  --no-cpu-throttling --execution-environment=gen2
 ```
