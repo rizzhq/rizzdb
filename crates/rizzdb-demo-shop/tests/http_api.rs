@@ -331,6 +331,54 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     );
     assert!(sug_products.iter().all(|p| p["category_id"] == 5));
 
+    // "Featured" lists in-stock products first: the page that holds the boundary has in-stock
+    // products, then sold-out ones, each part by rating (descending).
+    let (st, first) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/products?limit=50",
+        None,
+    );
+    assert_eq!(st, 200);
+    let in_stock_total = first["facets"]["in_stock"]["true"].as_u64().unwrap();
+    let sold_out_total = first["facets"]["in_stock"]["false"].as_u64().unwrap();
+    assert!(
+        in_stock_total > 0 && sold_out_total > 0,
+        "the seed has both"
+    );
+    assert!(
+        first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["in_stock"] == true)
+    );
+    let page = in_stock_total / 50 + 1;
+    let (st, edge) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        &format!("/api/products?limit=50&page={page}"),
+        None,
+    );
+    assert_eq!(st, 200);
+    let items = edge["items"].as_array().unwrap();
+    let flags: Vec<bool> = items
+        .iter()
+        .map(|p| p["in_stock"].as_bool().unwrap())
+        .collect();
+    let in_stock_here = usize::try_from(in_stock_total % 50).unwrap();
+    assert!(flags[..in_stock_here].iter().all(|f| *f), "{flags:?}");
+    assert!(flags[in_stock_here..].iter().all(|f| !*f), "{flags:?}");
+    for part in [&items[..in_stock_here], &items[in_stock_here..]] {
+        let ratings: Vec<i64> = part
+            .iter()
+            .map(|p| p["rating_tenths"].as_i64().unwrap())
+            .collect();
+        assert!(ratings.windows(2).all(|w| w[0] >= w[1]), "{ratings:?}");
+    }
+
     // 7. Product detail (records view event) + transactional checkout decrements stock.
     let (st, stock_page) = http_json(
         &mut reader,
