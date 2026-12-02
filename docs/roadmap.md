@@ -18,8 +18,9 @@ Statuses: `Planned` · `In progress` · `Done`.
 | ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
-| `#31` | **P1** | Robustness | LSM open-fd cap, catch-up bounds, WAL backup trim & format caps | `#12` | **Planned** | — |
-| `#35` | **P2** | Query & Index | Faster disjunctive facet counts for a small `E` (value scoping, dense candidate sets) | — | **Planned** | — |
+| `#39` | **P1** | Robustness | Catch-up bound, format & memory caps, backpressure polish | `#31` | **Planned** | — |
+| `#35` | **P1** | Query & Index | Facet counts with a range filter (seconds on the `Fetch`/`Scan` path) & faster disjunctive counts for a small `E` | — | **Planned** | — |
+| `#40` | **P2** | Query Engine | Demo latencies from Cloud Trace: analytics joins, `facet_rows` sorted by a column, cold FTS | `#35` | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
@@ -55,6 +56,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#34` | — | Robustness | Streamed join probe side under an aggregate | `#33` | **Done** | [62](specs/phase-62-streamed-join-probe-side.md) |
 | `#37` | — | Robustness | Query memory pool: what read queries keep, shared limit, demo back on 512 MiB | `#34` | **Done** | [64](specs/phase-64-query-memory-pool.md) |
 | `#38` | — | Query & Index | Full-text matches in facet queries and listings, plural stemming | `#30` | **Done** | [63](specs/phase-63-full-text-facets-and-stemming.md) |
+| `#31` | — | Robustness | LSM open-fd cap & WAL backup trim | `#12` | **Done** | [65](specs/phase-65-open-run-files-and-wal-trim.md) |
 
 ---
 
@@ -66,16 +68,28 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and server-side prepared
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
     over the server; connection and idle-transaction timeouts; metrics endpoint.
-- **`#31` — LSM open-fd cap, catch-up bounds, WAL backup trim & format caps** *(split from `#12`)*
-  - LSM open-fd bound (fd cache or coalescing small runs; 50 M load currently needs raised
-    `ulimit -n`).
+- **`#39` — Catch-up bound, format & memory caps, backpressure polish** *(split from `#31`)*
   - Index-attach catch-up bound by work/time rather than rounds under write saturation.
-  - WAL tail trim on backup export (trim sealed segments instead of exporting full 4 MiB).
   - Memory & format caps: 64 MiB manifest snapshot limit, bitmap value-code reclamation/cap,
     per-row-group byte bound, conflict-table / index-root / key-log accounting under
     `memory_budget`, streaming WAL replay.
   - Backpressure & durability polish: slowdown stage before `WriteStalled`, durable failure state
     for failed ordered-index builds, long-snapshot GC/dirty-set handling.
+- **`#35` — Facet counts with a range filter & faster disjunctive counts for a small `E`**
+  *(found in the demo walkthrough and Cloud Trace of 2026-12-02)*
+  - A facet request with a price or numeric range (`max_price`, `min_n1`) takes
+    `FacetPath::Fetch` or `FacetPath::Scan`: 2.6–6 s on Cloud Run without load (e.g.
+    `category=4&brand=Aether,Kinetix&in_stock=true&s3=…&min_n1=2250`: 5.96 s for 8,385 rows),
+    10–20 s in a burst. The same request without the range answers from bitmaps in ~100 ms.
+  - The demo's facets take 25 ms for a category (`E` = 170k of 1M rows) but 64–104 ms for a
+    category and a brand (`E` = 29k): gdb stack samples put all the time in
+    `Candidates::and_len` → roaring `intersection_len`. One request intersects `E` with ~276
+    value bitmaps (217 `attr_s` values of all eight categories) over 16 chunks; a smaller `E` has
+    array containers, whose intersection with the values' bitmap containers is element by element
+    (slower than the bitmap ∩ bitmap popcount of a large `E`).
+  - Options: count only given values of a position (`FacetQuery` value scoping: the category's own
+    ~36 `attr_s` values instead of 217), or a dense per-chunk form of `E` reused across a
+    request's intersections.
 - **`#13` — GCE standing comparison table (PG, SQLite, DuckDB)**
   - Full GCE standing comparison table ([comparison-table.md](experiments/comparison-table.md))
     driver for PostgreSQL (4-thread OLTP), SQLite (1 M rows) and DuckDB (10 M analytics), and the
@@ -89,17 +103,12 @@ Statuses: `Planned` · `In progress` · `Done`.
 - **`#28` — `Session::read_at`/`sync` & unified metrics surface** *(split from `#15`)*
   - Expose `Session::read_at` and `Session::sync` on `rizzdb`; unified metrics and observability
     surface.
-- **`#35` — Faster disjunctive facet counts for a small `E`** *(found in the demo walkthrough of
-  2026-12-02)*
-  - The demo's facets take 25 ms for a category (`E` = 170k of 1M rows) but 64–104 ms for a
-    category and a brand (`E` = 29k): gdb stack samples put all the time in
-    `Candidates::and_len` → roaring `intersection_len`. One request intersects `E` with ~276
-    value bitmaps (217 `attr_s` values of all eight categories) over 16 chunks; a smaller `E` has
-    array containers, whose intersection with the values' bitmap containers is element by element
-    (slower than the bitmap ∩ bitmap popcount of a large `E`).
-  - Options: count only given values of a position (`FacetQuery` value scoping: the category's own
-    ~36 `attr_s` values instead of 217), or a dense per-chunk form of `E` reused across a
-    request's intersections.
+- **`#40` — Demo latencies from Cloud Trace** *(2026-12-02)*
+  - Analytics "top 10 products" (CTE over `order_items` + key-lookup join) 0.4–1.5 s; "revenue by
+    category" join 0.14–0.23 s; "Category Price Stats" (1M-row join + aggregate) 0.4–2 s.
+  - `FACET ROWS … MATCHING "headphones" ORDER BY price_cents LIMIT 24` over 170k matches: 4.4 s
+    in a burst (a Top-K over the match set instead of an ordered-index walk filtered by it).
+  - FTS "wireless" (27k hits) 0.5–1 s on the first queries of an instance (cold postings).
 - **`#16` — Parallel (morsel) execution, packed validity & RLE/DICT filters**
   - Single-threaded vs. parallel (morsel/partitioned) execution (closing the 4-thread DuckDB gap
     on 10 M analytics); batch validity representation (`Vec<bool>` vs. packed bitmaps, ADR 0009)
@@ -201,6 +210,9 @@ Statuses: `Planned` · `In progress` · `Done`.
   (`DatabaseConfig::query_memory_limit`); past it a query fails instead of growing the process.
   The demo drops its one-heavy-query gate and runs on 512 MiB again (26 concurrent heavy queries
   peak at ~470 MiB with tuned malloc).
+- **`#31`:** An engine keeps at most `LsmConfig::max_open_runs` (512) run files open, least
+  recently used closed and reopened on a read ([ADR 0043](adr/0043-bounded-open-run-files.md));
+  an online backup exports sealed WAL segments without their preallocated zeros.
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;

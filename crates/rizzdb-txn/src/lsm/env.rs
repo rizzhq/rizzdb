@@ -6,7 +6,7 @@ use rizzdb_log::checkpoint::RetireQueue;
 use rizzdb_log::files::FileKind;
 use rizzdb_log::manifest::RunRef;
 use rizzdb_lsm::colblock::BlockFormat;
-use rizzdb_lsm::{BlockCache, RunHandle, Tree};
+use rizzdb_lsm::{BlockCache, RunFiles, RunHandle, Tree};
 
 use crate::clock::Clock;
 use crate::storage::{StorageCounters, StorageProgress};
@@ -22,6 +22,8 @@ pub(crate) struct LsmEnv {
     pub vfs: std::sync::Arc<dyn Vfs>,
     pub retire: RetireQueue,
     pub cache: std::sync::Arc<BlockCache>,
+    /// Phase 65 (ADR 0043): the open run files, at most `LsmConfig::max_open_runs`.
+    pub files: std::sync::Arc<RunFiles>,
     pub clock: std::sync::Arc<dyn Clock>,
     /// `EngineConfig::rebuild_backoff`: the first retry delay after a failed flush or
     /// compaction (doubling per consecutive failure).
@@ -86,6 +88,7 @@ impl LsmEnv {
         counters: std::sync::Arc<StorageCounters>,
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
+            files: std::sync::Arc::new(RunFiles::new(vfs.clone(), config.lsm.max_open_runs)),
             vfs,
             retire,
             cache: std::sync::Arc::new(
@@ -115,7 +118,8 @@ impl LsmEnv {
             .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Opens a run named by a manifest or just written: cached reads, retired on drop.
+    /// Opens a run named by a manifest or just written: cached reads through the bounded open
+    /// files, retired on drop.
     pub(super) fn open_run(
         &self,
         run: &RunRef,
@@ -127,6 +131,7 @@ impl LsmEnv {
         Ok(std::sync::Arc::new(
             RunHandle::open_format(&*self.vfs, run, tree, table, format)?
                 .with_cache(self.cache.clone())
+                .with_files(self.files.clone())
                 .on_drop(std::sync::Arc::new(move |id| {
                     retire.retire(id, FileKind::Run)
                 })),
