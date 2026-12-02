@@ -232,6 +232,16 @@ impl Database {
         let ts = ro.snapshot().read_ts;
         drop(ro);
         for idx in indexes {
+            if idx.is_fulltext() {
+                continue;
+            }
+            if idx.is_ordered() {
+                match self.engine.wait_index_ready(idx.id, timeout) {
+                    Ok(_) => continue,
+                    Err(Error::NotCovered { .. }) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
             if !self.engine.wait_for_index(idx.id, ts, timeout) {
                 return Ok(false);
             }

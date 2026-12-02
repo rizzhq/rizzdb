@@ -474,9 +474,9 @@ fn ordered_scan(
     bound: &BoundQuery,
     conjuncts: &[(ColumnId, CmpOp, Value)],
 ) -> Result<Option<Scan>> {
-    // (unique point read, equality prefix, a range, ORDER BY LIMIT pushdown, the lowest id):
-    // higher wins.
-    type Score = (bool, usize, bool, bool, std::cmp::Reverse<u32>);
+    // (unique point read, equality prefix, a range, ORDER BY LIMIT pushdown, ORDER BY LIMIT
+    // tail match with residual filter, the lowest id): higher wins.
+    type Score = (bool, usize, bool, bool, bool, std::cmp::Reverse<u32>);
     let mut best: Option<(Score, Scan)> = None;
     for index in indexes
         .iter()
@@ -512,7 +512,26 @@ fn ordered_scan(
         }
         let keep = keep_of(def, bound, cols, m, ranged, conjuncts);
         let has_keep = !matches!(keep, rizzdb_txn::IndexKeep::All);
-        if m == 0 && !ranged && !has_keep {
+        let matches_order_limit = !bound.is_aggregate()
+            && bound.limit.is_some_and(|n| n <= 1024)
+            && !bound.order_by.is_empty()
+            && {
+                let order: Vec<(ColumnId, Order)> = bound
+                    .order_by
+                    .iter()
+                    .map(|(p, o)| (bound.select[*p], *o))
+                    .collect();
+                let first = order[0].1;
+                let j = order.len();
+                cols.get(m..m + j).is_some_and(|tail| {
+                    tail.iter().zip(&order).all(|(c, (o, _))| c == o)
+                        && order.iter().all(|(_, o)| *o == first)
+                        && tail
+                            .iter()
+                            .all(|c| def.columns[c.index()].data_type != DataType::Float64)
+                })
+            };
+        if m == 0 && !ranged && !has_keep && !matches_order_limit {
             continue;
         }
         let index_cols: Vec<rizzdb_core::IndexColumn> = cols
@@ -533,8 +552,9 @@ fn ordered_scan(
         let score = (
             index.is_unique() && m == cols.len(),
             m,
-            ranged,
             has_keep,
+            matches_order_limit,
+            ranged,
             std::cmp::Reverse(index.id.get()),
         );
         if best.as_ref().is_none_or(|(b, _)| score > *b) {

@@ -117,6 +117,82 @@ impl crate::Txn<'_> {
         })
     }
 
+    /// Chunked early-stopping ordered-index scan with a row predicate and `ORDER BY … LIMIT`
+    /// pushdown.
+    ///
+    /// Reads index entries in ascending (`!desc`) or descending (`desc`) order in bounded chunks
+    /// (keeping peak memory O(chunk)), fetches each chunk's rows via `multi_get`, keeps rows
+    /// matching `predicate`, and stops as soon as `limit` matching rows have been collected and
+    /// any trailing entries sharing the `tie` prefix at the cut have been inspected.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`].
+    pub fn index_range_filter_limit(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        mut predicate: impl FnMut(&Row) -> bool,
+    ) -> rizzdb_core::Result<Vec<(RowId, Row)>> {
+        let table = self.ordered_index_table(i)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.guarded(Some(table), || {
+            let ties = |ix: &OrderedIx, key: &Key| {
+                ix.decode(key)
+                    .map(|(tuple, _)| tuple[tie.clone()].to_vec())
+                    .unwrap_or_default()
+            };
+            let mut cur_range = range.clone();
+            let mut chunk_size = limit.saturating_mul(4).clamp(64, 1024);
+            let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
+            let mut cutoff_tie: Option<Vec<Value>> = None;
+            loop {
+                let (ix, entries) = if desc {
+                    self.index_read_rev(i, &cur_range, Some(chunk_size))?
+                } else {
+                    self.index_read(i, &cur_range, Some(chunk_size))?
+                };
+                let fetched_count = entries.len();
+                if fetched_count == 0 {
+                    break;
+                }
+                let last_key = entries[fetched_count - 1].0.clone();
+                let keys: Vec<Key> = entries.iter().map(|(k, _, _)| k.clone()).collect();
+                let rows = self.index_rows(i, table, entries)?;
+                for (key, (id, row)) in keys.into_iter().zip(rows) {
+                    if let Some(ref at) = cutoff_tie {
+                        if ties(&ix, &key) != *at {
+                            return Ok(out);
+                        }
+                        if predicate(&row) {
+                            out.push((id, row));
+                        }
+                    } else if predicate(&row) {
+                        out.push((id, row));
+                        if out.len() == limit {
+                            cutoff_tie = Some(ties(&ix, &key));
+                        }
+                    }
+                }
+                if fetched_count < chunk_size {
+                    break;
+                }
+                if desc {
+                    cur_range.upper = std::ops::Bound::Excluded(last_key);
+                } else {
+                    cur_range.lower = std::ops::Bound::Excluded(last_key);
+                }
+                chunk_size = chunk_size.saturating_mul(2).min(2048);
+            }
+            Ok(out)
+        })
+    }
+
     /// Phase 23 (ADR 0029): rows with their tuple of ordered index `i` in `range`, in index
     /// order (tuple, then `RowId`), at most `limit`, at the snapshot with the write set
     /// overlaid. `NotCovered` unless the index is ready at the snapshot and not dropped since

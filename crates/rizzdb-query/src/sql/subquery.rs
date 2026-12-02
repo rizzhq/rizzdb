@@ -193,6 +193,19 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.index_range_keep(i, range, keep)
     }
 
+    fn index_range_filter_limit(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        predicate: &mut dyn FnMut(&Row) -> bool,
+    ) -> Result<Vec<(RowId, Row)>> {
+        self.inner
+            .index_range_filter_limit(i, range, desc, limit, tie, predicate)
+    }
+
     fn index_readable(&self, i: IndexId) -> bool {
         self.inner.index_readable(i)
     }

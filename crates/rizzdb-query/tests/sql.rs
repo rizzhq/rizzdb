@@ -1385,3 +1385,117 @@ fn descending_ordered_index_limit_and_unfiltered_pushdown() {
         "expected O(LIMIT) ordered_entries_asked (< 64), got {asked}"
     );
 }
+
+#[test]
+fn ordered_index_early_stop_filter_limit() {
+    let vfs = Arc::new(SimVfs::new(59));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE products (
+            id INT PRIMARY KEY,
+            cat INT NOT NULL,
+            price INT NOT NULL,
+            rating INT NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_price ON products USING ORDERED (cat, price, id)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_rating ON products USING ORDERED (cat, rating, id)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_rating ON products USING ORDERED (rating, id)",
+    )
+    .unwrap();
+
+    let mut txn = engine.begin();
+    for id in 1..=1_500i64 {
+        let cat = (id % 3) + 1;
+        let price = ((id * 37) % 10_000) + 100;
+        let rating = (id % 20) + 31;
+        execute_sql_in_txn(
+            &mut txn,
+            &format!("INSERT INTO products VALUES ({id}, {cat}, {price}, {rating})"),
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+
+    // 1. Range filter + ORDER BY rating DESC, id DESC LIMIT 5 picks idx_cat_rating and stops early.
+    let plan = match execute_sql(
+        &engine,
+        "EXPLAIN SELECT id, price, rating FROM products \
+         WHERE cat = 2 AND price >= 2000 AND price <= 8000 \
+         ORDER BY rating DESC, id DESC LIMIT 5",
+    )
+    .unwrap()
+    {
+        SqlResult::Explain(s) => s,
+        other => panic!("expected Explain, got {other:?}"),
+    };
+    assert!(
+        plan.contains("OrderedIndex idx_cat_rating"),
+        "expected OrderedIndex idx_cat_rating, got:\n{plan}"
+    );
+
+    let before = engine
+        .index_stats()
+        .ordered_entries_asked
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let got = query_rows(
+        &engine,
+        "SELECT id, price, rating FROM products \
+         WHERE cat = 2 AND price >= 2000 AND price <= 8000 \
+         ORDER BY rating DESC, id DESC LIMIT 5",
+    );
+    let asked = engine
+        .index_stats()
+        .ordered_entries_asked
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - before;
+    assert_eq!(got.len(), 5);
+    assert!(
+        asked < 200,
+        "expected early stop (< 200 entries asked out of 500 in cat=2), got {asked}"
+    );
+
+    // Cross-check against unfiltered table scan in memory.
+    let mut expected: Vec<(i64, i64, i64)> = (1..=1_500i64)
+        .map(|id| (id, (id % 3) + 1, ((id * 37) % 10_000) + 100, (id % 20) + 31))
+        .filter(|&(_, cat, price, _)| cat == 2 && (2000..=8000).contains(&price))
+        .map(|(id, _, price, rating)| (id, price, rating))
+        .collect();
+    expected.sort_by_key(|&(id, _, rating)| (std::cmp::Reverse(rating), std::cmp::Reverse(id)));
+    expected.truncate(5);
+    let expected_vals: Vec<Vec<Value>> = expected
+        .into_iter()
+        .map(|(id, price, rating)| {
+            vec![Value::Int64(id), Value::Int64(price), Value::Int64(rating)]
+        })
+        .collect();
+    assert_eq!(got, expected_vals);
+
+    // 2. Ascending direction with residual filter + empty result case.
+    let got_asc = query_rows(
+        &engine,
+        "SELECT id, rating FROM products \
+         WHERE price >= 2000 AND price <= 8000 \
+         ORDER BY rating ASC, id ASC LIMIT 5",
+    );
+    assert_eq!(got_asc.len(), 5);
+    let empty = query_rows(
+        &engine,
+        "SELECT id, rating FROM products \
+         WHERE cat = 2 AND price >= 999999 \
+         ORDER BY rating DESC, id DESC LIMIT 5",
+    );
+    assert!(empty.is_empty());
+}

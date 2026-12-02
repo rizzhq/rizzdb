@@ -69,6 +69,38 @@ pub(crate) enum Input<'r> {
     Stream(Batches<'r>),
 }
 
+/// Checks whether an `OrderedIndex` scan with `m` equality-prefix columns matches `plan.query`'s
+/// `ORDER BY` direction so chunked early-stopping filter+limit pushdown can be used safely.
+fn ordered_filter_limit_match(
+    plan: &Plan,
+    index: &rizzdb_core::IndexDef,
+    m: usize,
+) -> Option<(bool, std::ops::Range<usize>)> {
+    let cols = index.ordered_columns();
+    let order: Vec<(rizzdb_core::ColumnId, Order)> = plan
+        .query
+        .order_by
+        .iter()
+        .map(|(p, o)| (plan.query.select[*p], *o))
+        .collect();
+    let first = order.first()?.1;
+    let j = order.len();
+    let tail = cols.get(m..m + j)?;
+    if !tail.iter().zip(&order).all(|(c, (o, _))| c == o) {
+        return None;
+    }
+    if order.iter().any(|(_, o)| *o != first) {
+        return None;
+    }
+    if tail
+        .iter()
+        .any(|c| plan.def.columns[c.index()].data_type == rizzdb_core::DataType::Float64)
+    {
+        return None;
+    }
+    Some((first == Order::Desc, m..m + j))
+}
+
 /// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied.
 fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
     let t = plan.table;
@@ -95,9 +127,29 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
         // the executor's own filter, order and limit (spec "Planner" 3).
         Scan::OrderedIndex { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::OrderedIndex {
-            index, range, keep, ..
+            index,
+            range,
+            eq,
+            keep,
+            ..
         } => {
-            let rows = reader.index_range_keep(index.id, range, keep)?;
+            let rows = if matches!(keep, rizzdb_txn::IndexKeep::All)
+                && !plan.query.is_aggregate()
+                && !plan.query.order_by.is_empty()
+                && let Some(limit) = plan.query.limit
+                && let Some(res) = plan.residual.as_ref()
+                && let Some((desc, tie)) = ordered_filter_limit_match(plan, index, eq.len())
+            {
+                let mut pred = |row: &rizzdb_core::Row| {
+                    matches!(
+                        crate::sql::binder::eval_table_row_expr(res, &plan.def, row),
+                        rizzdb_core::Value::Bool(true)
+                    )
+                };
+                reader.index_range_filter_limit(index.id, range, desc, limit, &tie, &mut pred)?
+            } else {
+                reader.index_range_keep(index.id, range, keep)?
+            };
             FETCHED.with(|f| f.set(rows.len()));
             rows_to_batch(plan, rows)
         }
