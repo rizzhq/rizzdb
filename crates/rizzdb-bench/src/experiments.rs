@@ -3477,6 +3477,7 @@ pub fn facet_sel(
         // Phase 24b item 10: by position (the one-index `facet_counts` reads position 0).
         let cardinality = |i: IndexColumn, v: i64| {
             tx.facet_counts_filtered(&rizzdb_txn::FacetRequest {
+                rows: None,
                 table: *t,
                 filters: Vec::new(),
                 selections: Vec::new(),
@@ -3522,6 +3523,7 @@ pub fn facet_sel(
                     SelQuery::Facets(counts.filter(col("r").eq(lit(0_i64)))),
                     // The `Fetch` path's estimate.
                     Some(SelEstimate::Request(rizzdb_txn::FacetRequest {
+                        rows: None,
                         table: *t,
                         filters: vec![condition.clone()],
                         selections: Vec::new(),

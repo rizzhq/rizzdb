@@ -545,6 +545,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             }
         }
         let request = rizzdb_txn::FacetRequest {
+            rows: None,
             table,
             filters: filters
                 .iter()

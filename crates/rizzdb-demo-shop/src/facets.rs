@@ -121,10 +121,10 @@ pub struct CategorySchema {
     pub price_range_cents: (i64, i64),
     /// Product model noun templates.
     pub nouns: &'static [&'static str],
-    /// Words that name the category in a search (normalized like `fts_tokenize`; two words for a
-    /// phrase). Product names do not contain them ("Kinetix Apex Book 17"), so a search for
-    /// "laptop" resolves to the category instead of the full-text index.
-    pub keywords: &'static [&'static str],
+    /// Words that name the category, seeded into every product's `tags` column with the
+    /// category name and full-text indexed (product names do not contain them: "Kinetix Apex
+    /// Book 17" is a laptop). Singular forms: the index stems plurals.
+    pub tags: &'static [&'static str],
     /// 6 categorical text facets (`attr_s1`..`attr_s6`).
     pub text_facets: [TextFacetDef; 6],
     /// 2 numeric range facets (`attr_n1`..`attr_n2`).
@@ -228,14 +228,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             "Ultrabook",
             "StudioBook",
         ],
-        keywords: &[
-            "laptop",
-            "laptops",
-            "notebook",
-            "notebooks",
-            "ultrabook",
-            "ultrabooks",
-        ],
+        tags: &["laptop", "notebook", "ultrabook", "computer"],
         text_facets: [
             TextFacetDef {
                 key: "s1",
@@ -356,15 +349,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             "Planar Monitor",
             "Reference Speaker",
         ],
-        keywords: &[
-            "headphone",
-            "headphones",
-            "headset",
-            "headsets",
-            "earbuds",
-            "earphones",
-            "audio",
-        ],
+        tags: &["headphone", "headset", "earbud", "earphone", "audio"],
         text_facets: [
             TextFacetDef {
                 key: "s1",
@@ -485,9 +470,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             "240Hz Gaming",
             "Creator 27\"",
         ],
-        keywords: &[
-            "monitor", "monitors", "display", "displays", "screen", "screens",
-        ],
+        tags: &["monitor", "display", "screen"],
         text_facets: [
             TextFacetDef {
                 key: "s1",
@@ -606,7 +589,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             "Hall-Effect 80%",
             "Low-Profile 60%",
         ],
-        keywords: &["keyboard", "keyboards"],
+        tags: &["keyboard"],
         text_facets: [
             TextFacetDef {
                 key: "s1",
@@ -726,7 +709,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             "Workstation Drive",
             "Rugged SSD",
         ],
-        keywords: &["ssd", "ssds", "storage", "drive", "drives", "nvme"],
+        tags: &["ssd", "storage", "drive", "nvme"],
         text_facets: [
             TextFacetDef {
                 key: "s1",
@@ -846,7 +829,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             "SFP+ Aggregation",
             "Fiber NIC",
         ],
-        keywords: &["router", "routers", "networking"],
+        tags: &["router", "networking", "wifi"],
         text_facets: [
             TextFacetDef {
                 key: "s1",
@@ -965,7 +948,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             "8K Cinema Cam",
             "Action Pro",
         ],
-        keywords: &["camera", "cameras", "lens", "lenses", "optics"],
+        tags: &["camera", "lens", "optics"],
         text_facets: [
             TextFacetDef {
                 key: "s1",
@@ -1102,7 +1085,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             "LED Light Strip",
             "PoE Security Cam",
         ],
-        keywords: &["smart home", "smarthome", "iot"],
+        tags: &["smart", "home", "smarthome", "iot", "hub"],
         text_facets: [
             TextFacetDef {
                 key: "s1",

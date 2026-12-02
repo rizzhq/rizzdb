@@ -71,10 +71,14 @@ impl FacetSelect {
 }
 
 /// A filtered, disjunctive facet request on one table (ADR 0032 decision 1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FacetRequest {
     /// The table.
     pub table: TableId,
+    /// Phase 63: a set of row sequences every count and `matched` is restricted to (a full-text
+    /// match); `None`: no restriction. Applied like a filter; a row outside the table's visible
+    /// rows at the snapshot is never counted.
+    pub rows: Option<Candidates>,
     /// Conditions applied to every counted column, its own included (spec review round 1,
     /// M2), and to `matched`.
     pub filters: Vec<FacetSelect>,
@@ -118,6 +122,7 @@ impl BitmapScan {
     #[doc(hidden)]
     pub fn as_request(&self) -> FacetRequest {
         FacetRequest {
+            rows: None,
             table: self.table,
             filters: self.conds.clone(),
             selections: Vec::new(),
@@ -336,7 +341,22 @@ impl<'p> FacetSets<'p> {
             let position = root.position(usize::from(s.position));
             Candidates::or_of(s.values.iter().filter_map(|v| position.bitmaps.get(v)))
         };
-        let mut f: Set = None;
+        // Phase 63: the row restriction, within the rows the snapshot can count: one involved
+        // position's bitmaps (every clean visible row has a bit there, ADR 0008) and every
+        // involved position's dirty rows (rechecked by value, so a row the snapshot does not
+        // see is not counted).
+        let mut f: Set = r.rows.as_ref().map(|rows| {
+            let at = |c: &IndexColumn| {
+                let root: &LiveRoot<IndexRoot> = &roots[&c.index];
+                root.position(usize::from(c.position))
+            };
+            let first = plan.positions.keys().next().expect("at least one position");
+            let mut visible = Candidates::or_of(at(first).bitmaps.iter().map(|(_, b)| b));
+            for c in plan.positions.keys() {
+                visible = visible.or(&Candidates::or_of([&at(c).dirty]));
+            }
+            rows.and(&visible)
+        });
         for s in &r.filters {
             f = and_set(f, &cond(s));
         }
@@ -532,7 +552,11 @@ pub fn facet_counts<R: RowSource + ?Sized>(
         }
     }
     for own in own {
-        if let Some(row) = own.row {
+        if let Some(row) = own.row
+            && r.rows
+                .as_ref()
+                .is_none_or(|rows| rows.contains(own.id.sequence))
+        {
             // slot: own rows have the snapshot's slot count
             evaluate(&|c| row.values()[c.index()].clone());
         }
@@ -684,6 +708,7 @@ pub fn facet_candidates_estimate(
             .map(|c| cardinality(roots, c))
             .min()
             .unwrap_or(rows)
+            .min(r.rows.as_ref().map_or(u64::MAX, Candidates::len))
     };
     // Item 9: an `E_c` whose column has no selection is `E_all` (the same conditions), so
     // only the counted columns with a selection of their own add a term.

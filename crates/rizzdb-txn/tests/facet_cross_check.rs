@@ -224,6 +224,7 @@ fn requests(
         counts.push(rng.random_range(0..7));
     }
     let request = |at: &dyn Fn(usize) -> IndexColumn| FacetRequest {
+        rows: None,
         table: t,
         filters: filters
             .iter()

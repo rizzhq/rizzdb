@@ -453,6 +453,30 @@ impl Candidates {
         out
     }
 
+    /// Phase 63: the set of `ids` (a full-text match's document ids, row sequences below
+    /// 2^32).
+    pub fn from_u32(ids: &RoaringBitmap) -> Self {
+        let mut chunks: std::collections::BTreeMap<u64, RoaringBitmap> =
+            std::collections::BTreeMap::new();
+        for id in ids {
+            let (hi, lo) = split(u64::from(id));
+            // Ascending ids: each chunk is appended to in order.
+            let chunk = chunks.entry(hi).or_default();
+            let _ = chunk.push(lo);
+        }
+        Self { chunks }
+    }
+
+    /// Phase 63: the sequences below 2^32 as one `RoaringBitmap` (a full-text filter).
+    pub fn to_u32(&self) -> RoaringBitmap {
+        let mut out = RoaringBitmap::new();
+        for (hi, c) in self.chunks.range(..1 << 16) {
+            let base = u32::try_from(*hi).expect("below 2^16") << 16;
+            out.extend(c.iter().map(|lo| base | lo));
+        }
+        out
+    }
+
     /// Adds `seq`; returns whether it was absent.
     pub fn insert(&mut self, seq: u64) -> bool {
         let (hi, lo) = split(seq);

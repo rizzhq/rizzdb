@@ -24,6 +24,10 @@ use roaring::RoaringBitmap;
 /// entire vocabulary).
 const MAX_PREFIX_EXPANSIONS: usize = 64;
 
+/// The `.fts` file format version: 2 since Phase 63's stemming (the file holds the terms, so a
+/// file of another tokenizer must not load; it is rebuilt from the table).
+const FORMAT_VERSION: u32 = 2;
+
 /// Maximum typo-matched vocabulary terms unioned per query token.
 const MAX_TYPO_EXPANSIONS: usize = 16;
 
@@ -119,7 +123,39 @@ pub fn tokenize(text: &str, emit_parts: bool) -> Vec<String> {
         }
     }
     flush(&mut out, &mut compound, &mut parts, &mut cur);
+    for t in &mut out {
+        stem(t);
+    }
     out
+}
+
+/// Phase 63: a light English plural stemmer (after Harman's S-stemmer), applied to every token
+/// at indexing and at query time, so `"laptops"` finds `"laptop"` and `"batteries"` finds
+/// `"battery"`. Only alphabetic tokens of at least 4 letters change (`"ssds"` → `"ssd"`; model
+/// numbers, units and `"gps"` stay):
+///
+/// - `-ies` → `-y`, except `-eies` and `-aies`;
+/// - `-sses`, `-xes`, `-zes`, `-ches`, `-shes` → drop `-es` (`"classes"`, `"boxes"`,
+///   `"switches"`);
+/// - `-s` → drop, except `-ss`, `-us` and `-is` (`"glass"`, `"bus"`, `"axis"` stay).
+///
+/// The same word always stems the same way, so an index and its queries agree; a query token is
+/// also expanded by prefix, so a partly typed word still finds the stemmed term.
+pub fn stem(t: &mut String) {
+    if t.len() < 4 || !t.bytes().all(|b| b.is_ascii_lowercase()) {
+        return;
+    }
+    if t.ends_with("ies") && !t.ends_with("eies") && !t.ends_with("aies") {
+        t.truncate(t.len() - 3);
+        t.push('y');
+    } else if ["sses", "xes", "zes", "ches", "shes"]
+        .iter()
+        .any(|e| t.ends_with(e))
+    {
+        t.truncate(t.len() - 2);
+    } else if t.ends_with('s') && !(t.ends_with("ss") || t.ends_with("us") || t.ends_with("is")) {
+        t.truncate(t.len() - 1);
+    }
 }
 
 /// Returns `true` if `a` and `b` are within Damerau-Levenshtein distance ≤ 1
@@ -339,11 +375,12 @@ impl FtsIndex {
     }
 
     /// Encodes this [`FtsIndex`] and its covered `persisted_ts` into a self-describing,
-    /// CRC32C-checked binary buffer (`RZFTS001` format v1).
+    /// CRC32C-checked binary buffer (`RZFTS001`, format version 2 since Phase 63).
     pub fn encode_with_ts(&self, persisted_ts: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.memory_bytes().min(64 * 1024 * 1024));
         out.extend_from_slice(b"RZFTS001");
-        out.extend_from_slice(&1u32.to_le_bytes()); // format version 1
+        // Format version 2 (Phase 63): stemmed terms; a version 1 file is rebuilt on open.
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&persisted_ts.to_le_bytes());
         out.extend_from_slice(&self.doc_count.to_le_bytes());
         out.extend_from_slice(&self.total_doc_len.to_le_bytes());
@@ -429,7 +466,7 @@ impl FtsIndex {
         };
 
         let ver = read_u32(&mut pos)?;
-        if ver != 1 {
+        if ver != FORMAT_VERSION {
             return Err(corrupt(8, "unsupported fts format version"));
         }
         let persisted_ts = read_u64(&mut pos)?;
@@ -729,6 +766,31 @@ impl FtsIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plurals_stem_to_their_singular_on_both_sides() {
+        let stemmed = |w: &str| tokenize(w, false);
+        for (plural, singular) in [
+            ("Laptops", "laptop"),
+            ("batteries", "battery"),
+            ("boxes", "box"),
+            ("switches", "switch"),
+            ("classes", "class"),
+            ("headphones", "headphone"),
+            ("SSDs", "ssd"),
+        ] {
+            assert_eq!(stemmed(plural), stemmed(singular), "{plural}");
+            assert_eq!(stemmed(plural), vec![singular.to_owned()], "{plural}");
+        }
+        // Short, numeric and `-ss` / `-us` / `-is` words stay.
+        for w in ["gps", "4ks", "glass", "bus", "axis"] {
+            assert_eq!(stemmed(w), vec![w.to_owned()], "{w}");
+        }
+        let mut idx = FtsIndex::default();
+        idx.insert_doc(7, "Kinetix Apex Book", "laptops notebook");
+        assert_eq!(idx.search("laptop", None, 10).total_hits, 1);
+        assert_eq!(idx.search("Notebooks", None, 10).total_hits, 1);
+    }
 
     #[test]
     fn tokenize_folds_diacritics_and_hyphen_compounds() {

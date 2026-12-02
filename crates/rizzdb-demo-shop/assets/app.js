@@ -410,16 +410,6 @@
     try {
       const data = await api(`/api/products?${p.toString()}`);
       if (seq !== fetchSeq) return;
-      // The search named a category ("laptop", "wireless keyboard"): show it as that category,
-      // with the other words as the search, so the strip, heading, facets and URL match.
-      if (data.query_category && state.filter.category === null) {
-        state.filter.category = data.query_category.id;
-        state.filter.q = data.query_category.rest || "";
-        $("search-input").value = state.filter.q;
-        $("search-clear").classList.toggle("hidden", !state.filter.q);
-        applyCategoryCollapsedDefaults();
-        if (syncUrl && state.view === "store") window.history.replaceState(null, "", buildStoreUrl());
-      }
       const incoming = data.items || [];
       state.products = append ? state.products.concat(incoming) : incoming;
       state.total = data.total || 0;
@@ -524,7 +514,8 @@
 
     const pill = $("facet-engine-pill");
     pill.textContent = state.facetPath;
-    pill.className = "engine-pill" + (state.facetPath === "Fetch" ? " fetch" : state.facetPath === "Bitmap" ? "" : " scan");
+    // "FTS+Bitmap": a full-text search answered as a facet query (the engine restricts the path).
+    pill.className = "engine-pill" + (state.facetPath.endsWith("Fetch") ? " fetch" : state.facetPath.endsWith("Bitmap") ? "" : " scan");
   }
 
   // ================= PARAMETRIC DISJUNCTIVE FACET SIDEBAR =================

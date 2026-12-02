@@ -68,7 +68,7 @@ pub mod sql;
 
 pub use ast::*;
 pub use exec::{Trace, execute, execute_traced, run};
-pub use facets::{FacetBy, FacetPath, FacetQuery, explain_facets, facets};
+pub use facets::{FacetBy, FacetPath, FacetQuery, FacetRows, explain_facets, facet_rows, facets};
 pub use join::{
     DEFAULT_JOIN_MEMORY_BUDGET, ExecConfig, execute_logical, execute_logical_with_config,
 };

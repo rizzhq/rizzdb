@@ -150,7 +150,8 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             attr_n2 INT NOT NULL,
             attr_b1 BOOL NOT NULL,
             attr_b2 BOOL NOT NULL,
-            attr_b3 BOOL NOT NULL
+            attr_b3 BOOL NOT NULL,
+            tags TEXT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE users (
             id INT PRIMARY KEY,
@@ -198,7 +199,7 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
         "CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id, price_cents, id)",
         "CREATE INDEX idx_products_rating_ord ON products USING ORDERED (rating_tenths, id)",
         "CREATE INDEX idx_products_cat_rating ON products USING ORDERED (category_id, rating_tenths, id)",
-        "CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand, color, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6)",
+        "CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand, color, tags, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6)",
         "CREATE INDEX idx_orders_user ON orders USING ORDERED (user_id)",
         "CREATE INDEX idx_orders_status ON orders USING BITMAP (status)",
         "CREATE INDEX idx_items_order ON order_items USING ORDERED (order_id)",
@@ -279,9 +280,15 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
     let ins_prod = db.prepare(
         "INSERT INTO products VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
         )",
     )?;
+    // Phase 63: the words that name a category ("laptop"), full-text indexed with each product,
+    // since product names do not contain them.
+    let category_tags: Vec<String> = CATEGORY_SCHEMAS
+        .iter()
+        .map(|c| format!("{} {}", c.name, c.tags.join(" ")))
+        .collect();
     let mut prod_meta: Vec<(i64, i64)> = Vec::with_capacity(num_products);
     const BATCH: usize = 2_000;
     for chunk_start in (0..num_products).step_by(BATCH) {
@@ -386,6 +393,7 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
                     Value::Bool(b1),
                     Value::Bool(b2),
                     Value::Bool(b3),
+                    Value::text(&category_tags[cat_idx]),
                 ],
             )?;
         }

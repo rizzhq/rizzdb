@@ -20,6 +20,9 @@
 //! ordered-index build.
 
 pub mod attach;
+
+/// Phase 63: the full-text match set type, for the crates above.
+pub use roaring::RoaringBitmap;
 pub mod check;
 pub mod codes;
 pub mod facets;
