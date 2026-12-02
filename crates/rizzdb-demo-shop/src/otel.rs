@@ -2,15 +2,16 @@
 //!
 //! Zero extra crate dependencies: uses `std` + `serde_json` to keep binary size and Cloud Run
 //! memory footprint minimal while emitting standard W3C `traceparent` headers, structured JSON
-//! logs correlated with GCP Cloud Trace, and batched OTLP/HTTP JSON (`v1/traces`) spans.
+//! logs correlated with GCP Cloud Trace, and OTLP/HTTP JSON (`v1/traces`) spans exported
+//! synchronously within each API request (Cloud Run throttles CPU after the response).
 //!
 //! Environment variables:
 //! - `OTEL_SERVICE_NAME`: service name in OTLP resource attributes (default: `"rizzdb-demo-shop"`).
 //! - `OTEL_EXPORTER_OTLP_ENDPOINT`: base OTLP/HTTP endpoint, e.g.
 //!   `"https://telemetry.googleapis.com"` (GCP Cloud Trace) or `"http://127.0.0.1:4318"`.
 //!   When unset or empty, OTLP export is disabled (local dev / tests stay silent).
-//! - `GCP_PROJECT`: GCP project ID for `logging.googleapis.com/trace` correlation and
-//!   `x-goog-user-project` header on `telemetry.googleapis.com`.
+//! - `GCP_PROJECT`: GCP project ID for `logging.googleapis.com/trace` correlation and the
+//!   `gcp.project_id` OTLP resource attribute (required by `telemetry.googleapis.com`).
 //! - `RIZZDB_JSON_LOGS`: set to `"1"` to force structured JSON request logs on stdout even
 //!   without `GCP_PROJECT`.
 
@@ -19,10 +20,8 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -112,9 +111,21 @@ struct CompletedRequest {
 }
 
 struct OtelRuntime {
+    service_name: String,
     gcp_project: Option<String>,
     json_logs: bool,
-    tx: Option<SyncSender<CompletedRequest>>,
+    /// Full OTLP traces URL (`.../v1/traces`); `None` disables export.
+    traces_url: Option<String>,
+    /// Cached GCE metadata-server access token and its refresh deadline.
+    token_cache: Mutex<Option<(String, Instant)>>,
+    /// Set after the first export failure was reported on stderr (non-JSON-log mode only).
+    warned: AtomicBool,
+}
+
+/// Outcome of the synchronous OTLP export of one request.
+struct ExportOutcome {
+    ms: f64,
+    error: Option<String>,
 }
 
 fn runtime() -> &'static OtelRuntime {
@@ -136,19 +147,21 @@ fn runtime() -> &'static OtelRuntime {
             .map(|s| s.trim().trim_end_matches('/').to_owned())
             .filter(|s| !s.is_empty());
 
-        let tx = endpoint.map(|ep| {
-            let (tx, rx) = mpsc::sync_channel::<CompletedRequest>(256);
-            let proj = gcp_project.clone();
-            let _ = thread::Builder::new()
-                .name("rizzdb-otel-exporter".to_owned())
-                .spawn(move || exporter_loop(rx, &ep, &service_name, proj.as_deref()));
-            tx
+        let traces_url = endpoint.map(|ep| {
+            if ep.ends_with("/v1/traces") {
+                ep
+            } else {
+                format!("{ep}/v1/traces")
+            }
         });
 
         OtelRuntime {
+            service_name,
             gcp_project,
             json_logs,
-            tx,
+            traces_url,
+            token_cache: Mutex::new(None),
+            warned: AtomicBool::new(false),
         }
     })
 }
@@ -160,8 +173,13 @@ pub fn now_unix_ns() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-/// Records a completed HTTP API request: emits a structured Cloud Logging JSON line (when enabled)
-/// and enqueues OTLP spans for background export (non-blocking, bounded).
+/// Records a completed HTTP API request: exports its OTLP spans (when an endpoint is set) and
+/// emits a structured Cloud Logging JSON line (when enabled).
+///
+/// The export is synchronous and must happen before the response is written: Cloud Run with
+/// request-based billing throttles the CPU once a response is sent, so a background exporter
+/// never gets to run (its connections time out). Every API request pays the export round-trip;
+/// the log line records it as `otel_export.ms`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_api_request(
     ctx: TraceContext,
@@ -174,11 +192,35 @@ pub fn record_api_request(
     response_json: Option<&Value>,
 ) {
     let rt = runtime();
-    if !rt.json_logs && rt.tx.is_none() {
+    if !rt.json_logs && rt.traces_url.is_none() {
         return;
     }
     let db_spans = response_json.map(extract_db_spans).unwrap_or_default();
     let total_ms = (end_unix_ns.saturating_sub(start_unix_ns) as f64) / 1_000_000.0;
+
+    let export = rt.traces_url.as_deref().map(|url| {
+        let req = CompletedRequest {
+            ctx: ctx.clone(),
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query_str: query_str.to_owned(),
+            status,
+            start_unix_ns,
+            end_unix_ns,
+            db_spans: db_spans.clone(),
+        };
+        let payload = build_otlp_payload(&[req], &rt.service_name, rt.gcp_project.as_deref());
+        let t0 = Instant::now();
+        let error = post_otlp(url, &payload, &rt.token_cache).err();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(err) = &error
+            && !rt.json_logs
+            && !rt.warned.swap(true, Ordering::Relaxed)
+        {
+            eprintln!("rizzdb-otel: export to {url} failed (suppressing further warnings): {err}");
+        }
+        ExportOutcome { ms, error }
+    });
 
     if rt.json_logs {
         let mut entry = json!({
@@ -205,28 +247,25 @@ pub fn record_api_request(
             "logging.googleapis.com/spanId": ctx.span_id,
             "logging.googleapis.com/trace_sampled": (ctx.flags & 1) != 0,
         });
-        if let Some(proj) = &rt.gcp_project
-            && let Some(obj) = entry.as_object_mut()
-        {
-            obj.insert(
-                "logging.googleapis.com/trace".to_owned(),
-                Value::String(format!("projects/{proj}/traces/{}", ctx.trace_id)),
-            );
+        if let Some(obj) = entry.as_object_mut() {
+            if let Some(proj) = &rt.gcp_project {
+                obj.insert(
+                    "logging.googleapis.com/trace".to_owned(),
+                    Value::String(format!("projects/{proj}/traces/{}", ctx.trace_id)),
+                );
+            }
+            if let Some(exp) = &export {
+                obj.insert(
+                    "otel_export".to_owned(),
+                    json!({
+                        "ms": (exp.ms * 1000.0).round() / 1000.0,
+                        "ok": exp.error.is_none(),
+                        "error": exp.error,
+                    }),
+                );
+            }
         }
         println!("{entry}");
-    }
-
-    if let Some(tx) = &rt.tx {
-        let _ = tx.try_send(CompletedRequest {
-            ctx,
-            method: method.to_owned(),
-            path: path.to_owned(),
-            query_str: query_str.to_owned(),
-            status,
-            start_unix_ns,
-            end_unix_ns,
-            db_spans,
-        });
     }
 }
 
@@ -271,7 +310,11 @@ fn extract_db_spans(v: &Value) -> Vec<DbSpan> {
         .collect()
 }
 
-fn build_otlp_payload(batch: &[CompletedRequest], service_name: &str) -> Value {
+fn build_otlp_payload(
+    batch: &[CompletedRequest],
+    service_name: &str,
+    gcp_project: Option<&str>,
+) -> Value {
     let mut spans = Vec::with_capacity(batch.len() * 3);
     for req in batch {
         let mut attrs = vec![
@@ -334,15 +377,18 @@ fn build_otlp_payload(batch: &[CompletedRequest], service_name: &str) -> Value {
         }
     }
 
+    let mut resource_attrs = vec![
+        kv_str("service.name", service_name),
+        kv_str("telemetry.sdk.name", "rizzdb-otel-lite"),
+        kv_str("telemetry.sdk.language", "rust"),
+    ];
+    // The Telemetry API (`telemetry.googleapis.com`) files spans under this project.
+    if let Some(proj) = gcp_project {
+        resource_attrs.push(kv_str("gcp.project_id", proj));
+    }
     json!({
         "resourceSpans": [{
-            "resource": {
-                "attributes": [
-                    kv_str("service.name", service_name),
-                    kv_str("telemetry.sdk.name", "rizzdb-otel-lite"),
-                    kv_str("telemetry.sdk.language", "rust"),
-                ]
-            },
+            "resource": { "attributes": resource_attrs },
             "scopeSpans": [{
                 "scope": { "name": "rizzdb-demo-shop", "version": env!("CARGO_PKG_VERSION") },
                 "spans": spans,
@@ -363,61 +409,10 @@ fn kv_double(key: &str, val: f64) -> Value {
     json!({ "key": key, "value": { "doubleValue": val } })
 }
 
-fn exporter_loop(
-    rx: mpsc::Receiver<CompletedRequest>,
-    base_endpoint: &str,
-    service_name: &str,
-    gcp_project: Option<&str>,
-) {
-    let url = if base_endpoint.ends_with("/v1/traces") {
-        base_endpoint.to_owned()
-    } else {
-        format!("{base_endpoint}/v1/traces")
-    };
-    let mut batch: Vec<CompletedRequest> = Vec::with_capacity(32);
-    let mut token_cache: Option<(String, Instant)> = None;
-    let mut warned = false;
-
-    loop {
-        match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(req) => {
-                batch.push(req);
-                while batch.len() < 32 {
-                    match rx.try_recv() {
-                        Ok(more) => batch.push(more),
-                        Err(_) => break,
-                    }
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if !batch.is_empty() {
-                    let payload = build_otlp_payload(&batch, service_name);
-                    let _ = post_otlp(&url, &payload, gcp_project, &mut token_cache);
-                }
-                return;
-            }
-        }
-        if !batch.is_empty() {
-            let payload = build_otlp_payload(&batch, service_name);
-            batch.clear();
-            if let Err(err) = post_otlp(&url, &payload, gcp_project, &mut token_cache)
-                && !warned
-            {
-                eprintln!(
-                    "rizzdb-otel: export to {url} failed (suppressing further warnings): {err}"
-                );
-                warned = true;
-            }
-        }
-    }
-}
-
 fn post_otlp(
     url: &str,
     payload: &Value,
-    gcp_project: Option<&str>,
-    token_cache: &mut Option<(String, Instant)>,
+    token_cache: &Mutex<Option<(String, Instant)>>,
 ) -> Result<(), String> {
     let body = payload.to_string();
     if let Some(rest) = url.strip_prefix("http://") {
@@ -449,10 +444,13 @@ fn post_otlp(
         ));
     }
 
-    // HTTPS endpoint (e.g. GCP `https://telemetry.googleapis.com/v1/traces`): fetch GCE metadata
-    // OAuth2 bearer token when running on Cloud Run / GCE and send via `curl`.
+    // HTTPS endpoint (e.g. GCP `https://telemetry.googleapis.com/v1/traces`): fetch the GCE
+    // metadata-server OAuth2 token of the service account when running on Cloud Run / GCE and
+    // send via `curl`. No `x-goog-user-project` header: a service account needs no quota
+    // project, and the spans carry the `gcp.project_id` resource attribute.
     let bearer = if url.contains("googleapis.com") {
-        fetch_gcp_token(token_cache)
+        let mut cache = token_cache.lock().unwrap_or_else(|e| e.into_inner());
+        fetch_gcp_token(&mut cache)
     } else {
         None
     };
@@ -472,14 +470,9 @@ fn post_otlp(
     if let Some(tok) = bearer {
         cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
     }
-    if let Some(proj) = gcp_project
-        && url.contains("googleapis.com")
-    {
-        cmd.arg("-H").arg(format!("x-goog-user-project: {proj}"));
-    }
     cmd.arg(url)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("spawn curl: {e}"))?;
@@ -492,7 +485,17 @@ fn post_otlp(
     if out.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+        // `--fail-with-body` puts the server's error body (e.g. a Google API error) on stdout.
+        let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let resp: String = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !resp.is_empty() {
+            msg.push_str(": ");
+            msg.extend(resp.chars().take(500));
+        }
+        Err(msg)
     }
 }
 
@@ -584,6 +587,7 @@ fn mix64(mut x: u64) -> u64 {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::thread;
 
     #[test]
     fn parses_w3c_traceparent_and_cloud_trace_context() {
@@ -637,20 +641,16 @@ mod tests {
                 ordered_entries_asked: Some(25),
             }],
         };
-        let payload = build_otlp_payload(&[req], "rizzdb-demo-shop");
-        let mut cache = None;
-        post_otlp(
-            &format!("http://{addr}/v1/traces"),
-            &payload,
-            None,
-            &mut cache,
-        )
-        .expect("post_otlp ok");
+        let payload = build_otlp_payload(&[req], "rizzdb-demo-shop", Some("demo-project"));
+        let cache = Mutex::new(None);
+        post_otlp(&format!("http://{addr}/v1/traces"), &payload, &cache).expect("post_otlp ok");
 
         let received = server.join().expect("server join");
         assert!(received.starts_with("POST /v1/traces HTTP/1.1"));
         assert!(received.contains("\"resourceSpans\""));
         assert!(received.contains("\"db.rizzdb.plan\""));
         assert!(received.contains("\"OrderedIndex idx_products_cat_rating\""));
+        assert!(received.contains("\"gcp.project_id\""));
+        assert!(received.contains("\"demo-project\""));
     }
 }
