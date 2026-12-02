@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
+use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{
     Batch, Column, ColumnId, ColumnVec, DataType, Error, Result, ResultBatch, RowId, TableDef,
     TableId, Value,
@@ -143,6 +144,16 @@ fn charged(rs: ResultSet) -> Result<ResultSet> {
 }
 
 fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Result<ResultSet> {
+    // Phase 67: the node's own work as its phase (a child's phases are taken out of it).
+    let _t = match node {
+        LogicalPlan::Empty { .. } | LogicalPlan::TableScan { .. } => None,
+        LogicalPlan::Filter { .. } | LogicalPlan::Project { .. } => {
+            Some(profile::timer(Phase::FilterProject))
+        }
+        LogicalPlan::Aggregate { .. } => Some(profile::timer(Phase::Aggregate)),
+        LogicalPlan::Sort { .. } | LogicalPlan::Limit { .. } => Some(profile::timer(Phase::Sort)),
+        LogicalPlan::Join { .. } => Some(profile::timer(Phase::JoinProbe)),
+    };
     match node {
         LogicalPlan::Empty { schema } => Ok(ResultSet::new(schema.clone(), Vec::new())),
         LogicalPlan::TableScan { .. } => {
@@ -295,6 +306,8 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
             let mut agg = Aggregator::new(&bound);
             let mut fold = |columns: Vec<Column>, len: usize| -> Result<()> {
                 if len > 0 {
+                    let _t = profile::timer(Phase::Aggregate);
+                    profile::count(Counter::AggregateRows, len as u64);
                     let batch = Batch {
                         row_ids: (0..len as u64).map(RowId::new).collect(),
                         columns,
@@ -477,6 +490,8 @@ fn sort_result_set(
     keys: &[(usize, Order)],
     limit: Option<usize>,
 ) -> Result<ResultSet> {
+    let _t = profile::timer(Phase::Sort);
+    profile::count(Counter::SortRows, rs.row_count() as u64);
     let schema = rs.columns().to_vec();
     let total = rs.row_count();
     if total == 0 || limit == Some(0) {
@@ -921,6 +936,33 @@ fn try_hash_join_i64_columnar(
     out_sources: Option<&[(bool, usize)]>,
     memory_budget: usize,
 ) -> Result<Option<ResultSet>> {
+    let _t = profile::timer(Phase::JoinProbe);
+    let joined = hash_join_i64_columnar(
+        kind,
+        left_rs,
+        right_rs,
+        on,
+        out_schema,
+        out_sources,
+        memory_budget,
+    )?;
+    if joined.is_some() {
+        profile::count(Counter::JoinProbeRows, left_rs.row_count() as u64);
+        profile::count(Counter::JoinBuildRows, right_rs.row_count() as u64);
+    }
+    Ok(joined)
+}
+
+/// [`try_hash_join_i64_columnar`], untimed.
+fn hash_join_i64_columnar(
+    kind: JoinKind,
+    left_rs: &ResultSet,
+    right_rs: &ResultSet,
+    on: &[(usize, usize)],
+    out_schema: &Schema,
+    out_sources: Option<&[(bool, usize)]>,
+    memory_budget: usize,
+) -> Result<Option<ResultSet>> {
     if on.len() != 1 {
         return Ok(None);
     }
@@ -1236,6 +1278,9 @@ fn hash_join(
     {
         return Ok(rs);
     }
+    let _t = profile::timer(Phase::JoinProbe);
+    profile::count(Counter::JoinProbeRows, left_rs.row_count() as u64);
+    profile::count(Counter::JoinBuildRows, right_rs.row_count() as u64);
     // Phase 64 (`#37`): the row form of both inputs.
     if crate::budget::metered() {
         let value = std::mem::size_of::<Value>();
@@ -1397,6 +1442,7 @@ fn build_hash_table(
     use_left_pos: bool,
     memory_budget: usize,
 ) -> Result<(JoinMap, usize)> {
+    let _t = profile::timer(Phase::JoinBuild);
     let mut table: JoinMap = HashMap::with_hasher(BuildHasherDefault::<FxHasher>::default());
     let mut used = 0usize;
     for (idx, row) in build_rows.iter().enumerate() {

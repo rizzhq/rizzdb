@@ -163,6 +163,11 @@ thread_local! {
 /// Adds `s` to every open capture of this thread. A scan dropped while the thread's locals are
 /// being destroyed records nothing (`try_with`).
 fn record(s: &ScanStats) {
+    use rizzdb_core::profile::{Counter, count};
+    count(Counter::ScanRowsExamined, s.rows_examined);
+    count(Counter::ScanChunksRead, s.chunks_read);
+    count(Counter::ScanValuesDecoded, s.values_decoded);
+    count(Counter::ScanGroupsSkipped, s.groups_skipped);
     let _ = CAPTURES.try_with(|c| {
         for open in c.borrow_mut().iter_mut() {
             open.add(s);

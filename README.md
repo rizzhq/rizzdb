@@ -74,8 +74,8 @@ CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand);
 
 | Crate | Role |
 | --- | --- |
-| `rizzdb` | Public embedding facade (`Database`, `Connection`, `PreparedStatement`, `QueryMemoryPool`) and standalone PostgreSQL v3.0 wire server (`rizzdb-server`) |
-| `rizzdb-core` | Core identifiers, schemas, types, values, encoded keys, columnar batches, and errors |
+| `rizzdb` | Public embedding facade (`Database`, `Connection`, `PreparedStatement`, `QueryMemoryPool`, `profile`) and standalone PostgreSQL v3.0 wire server (`rizzdb-server`) |
+| `rizzdb-core` | Core identifiers, schemas, types, values, encoded keys, columnar batches, errors, and the per-query profile (`profile`: counters and exclusive phase times behind `EXPLAIN ANALYZE`) |
 | `rizzdb-log` | Durability: `Vfs` / `SimVfs`, logical WAL, manifests, checkpointer, and crash recovery |
 | `rizzdb-lsm` | Row-primary and column-primary LSM trees, row groups, Bloom filters, sharded block cache, flushes, compaction, and columnar scans |
 | `rizzdb-base` | Concurrency primitives (`loom` switch, lock ranks, clocks, `RootCell`, commit stream) |

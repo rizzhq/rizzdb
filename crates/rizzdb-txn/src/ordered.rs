@@ -457,6 +457,10 @@ impl crate::Txn<'_> {
                 .index_stats
                 .ordered_entries_asked
                 .fetch_add(max, std::sync::atomic::Ordering::Relaxed);
+            rizzdb_core::profile::count(
+                rizzdb_core::profile::Counter::OrderedEntries,
+                chunk.entries.len() as u64,
+            );
             ask = if chunk.entries.len() < max {
                 max.saturating_mul(2)
             } else {
@@ -548,6 +552,10 @@ impl crate::Txn<'_> {
                 .index_stats
                 .ordered_entries_asked
                 .fetch_add(max, std::sync::atomic::Ordering::Relaxed);
+            rizzdb_core::profile::count(
+                rizzdb_core::profile::Counter::OrderedEntries,
+                chunk.entries.len() as u64,
+            );
             ask = if chunk.entries.len() < max {
                 max.saturating_mul(2)
             } else {

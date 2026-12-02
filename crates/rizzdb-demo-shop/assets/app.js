@@ -228,6 +228,29 @@
     return { cls: "sql", label: "SQL" };
   }
 
+  // A query's profile (Phase 67): its phases as bars of exclusive time, then its counters.
+  function profileHtml(p) {
+    if (!p || !Array.isArray(p.phases)) return "";
+    const total = p.phases.reduce((a, ph) => a + ph[1], 0) || 1;
+    const phases = p.phases
+      .filter((ph) => ph[0] !== "other" || ph[1] >= 0.001)
+      .map(([name, ms, calls]) => {
+        const pct = Math.max(1, Math.round((ms / total) * 100));
+        const callsStr = name === "other" ? "" : `×${fmtInt(calls)}`;
+        return `<div class="prof-phase">
+          <span class="prof-name">${esc(name)}</span>
+          <span class="prof-bar"><i style="width:${pct}%"></i></span>
+          <span class="prof-ms">${ms.toFixed(3)} ms</span>
+          <span class="prof-calls">${callsStr}</span>
+        </div>`;
+      })
+      .join("");
+    const counters = Object.entries(p.counters || {})
+      .map(([k, v]) => `<span class="prof-counter">${esc(k)} <b>${fmtInt(v)}</b></span>`)
+      .join("");
+    return `<div class="prof"><div class="prof-phases">${phases}</div><div class="prof-counters">${counters}</div></div>`;
+  }
+
   function logTraces(traces) {
     for (const t of traces) state.logs.unshift(t);
     if (state.logs.length > 150) state.logs.length = 150;
@@ -239,7 +262,7 @@
     const lastMs = state.logs.length ? state.logs[0].ms.toFixed(2) : "0.00";
     $("inspector-summary").textContent = `${state.logs.length} ops · latest ${lastMs} ms`;
     el.innerHTML = state.logs
-      .map((t) => {
+      .map((t, i) => {
         const tag = classifyTrace(t.sql);
         const msCls = t.ms > 20 ? "insp-ms slow" : "insp-ms";
         const metaParts = [];
@@ -252,14 +275,38 @@
         }
         const metaStr = metaParts.length ? ` [${metaParts.join(" · ")}]` : "";
         const fullText = `${t.sql}${metaStr}`;
-        return `<div class="insp-row">
+        const rowCls = t.profile ? `insp-row has-profile${t.open ? " open" : ""}` : "insp-row";
+        const toggle = t.profile
+          ? ` data-log="${i}" role="button" tabindex="0" aria-expanded="${t.open ? "true" : "false"}"`
+          : "";
+        return `<div class="${rowCls}"${toggle}>
           <span class="insp-tag ${tag.cls}">${tag.label}</span>
           <span class="${msCls}">${t.ms.toFixed(2)} ms</span>
           <span class="insp-rows">${fmtInt(t.rows)} rows</span>
           <span class="insp-sql" title="${esc(fullText)}">${esc(fullText)}</span>
-        </div>`;
+        </div>${t.open ? profileHtml(t.profile) : ""}`;
       })
       .join("");
+  }
+
+  // A click (or Enter) on an operation with a profile shows where its time went.
+  function initInspectorProfiles() {
+    const el = $("inspector-log");
+    const toggle = (target) => {
+      const row = target.closest("[data-log]");
+      if (!row) return;
+      const t = state.logs[parseInt(row.dataset.log, 10)];
+      if (!t) return;
+      t.open = !t.open;
+      renderInspector();
+    };
+    el.addEventListener("click", (e) => toggle(e.target));
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggle(e.target);
+      }
+    });
   }
 
   // ================= REAL HISTORY API SPA ROUTER =================
@@ -1385,6 +1432,10 @@
       sql: "EXPLAIN SELECT id, name, price_cents FROM products WHERE category_id = 1 AND brand = 'NordTech' AND attr_s2 = '64 GB'",
     },
     {
+      name: "EXPLAIN ANALYZE Join",
+      sql: "EXPLAIN ANALYZE SELECT c.name AS category, SUM(oi.qty) AS units, SUM(oi.line_total_cents)/100 AS revenue_usd\nFROM order_items oi\nJOIN categories c ON c.id = oi.category_id\nGROUP BY c.name\nORDER BY revenue_usd DESC",
+    },
+    {
       name: "Top Cities by Revenue",
       sql: "SELECT u.city, COUNT(*) AS orders, SUM(o.total_cents)/100 AS revenue_usd\nFROM orders o\nJOIN users u ON u.id = o.user_id\nWHERE o.status != 'cancelled'\nGROUP BY u.city\nORDER BY revenue_usd DESC",
     },
@@ -1423,11 +1474,21 @@
       });
       const ms = data.queries?.[0]?.ms?.toFixed(2) || "0";
       $("sql-meta").textContent = `${fmtInt(data.total_rows)} rows · ${ms} ms${data.truncated ? " (first 200)" : ""}`;
-      let html = `<div class="table-scroll"><table class="data-table"><thead><tr>${data.columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>`;
-      for (const row of data.rows) {
-        html += `<tr>${row.map((v) => `<td>${esc(v === null ? "NULL" : v)}</td>`).join("")}</tr>`;
+      let html;
+      if (data.columns.length === 1 && data.columns[0] === "QUERY PLAN") {
+        // An EXPLAIN [ANALYZE]: the plan (and profile) text as written.
+        html = `<pre class="plan-text">${esc(data.rows.map((r) => r[0]).join("\n"))}</pre>`;
+      } else {
+        html = `<div class="table-scroll"><table class="data-table"><thead><tr>${data.columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>`;
+        for (const row of data.rows) {
+          html += `<tr>${row.map((v) => `<td>${esc(v === null ? "NULL" : v)}</td>`).join("")}</tr>`;
+        }
+        html += `</tbody></table></div>`;
+        const profile = profileHtml(data.queries?.[0]?.profile);
+        if (profile) {
+          html += `<details class="sql-profile"><summary>Query profile</summary>${profile}</details>`;
+        }
       }
-      html += `</tbody></table></div>`;
       card.innerHTML = html;
       card.classList.remove("hidden");
     } catch (err) {
@@ -1641,6 +1702,7 @@
     }
     bindGlobalEvents();
     initSqlPresets();
+    initInspectorProfiles();
     renderCart();
 
     let cats;

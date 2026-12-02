@@ -14,10 +14,12 @@ pub const MAX_EXPR_DEPTH: usize = 64;
 pub enum Statement {
     /// `SELECT …`
     Select(SelectStmt),
-    /// `EXPLAIN [LOGICAL] <select>`
+    /// `EXPLAIN [LOGICAL | ANALYZE] <select>`
     Explain {
         /// `true` for `EXPLAIN LOGICAL`, `false` for physical `EXPLAIN`.
         logical: bool,
+        /// Phase 67: `true` for `EXPLAIN ANALYZE` (the query runs; its profile follows the plan).
+        analyze: bool,
         /// The explained query.
         query: SelectStmt,
     },
@@ -342,6 +344,7 @@ pub enum SqlExpr {
 
 /// Parses a single SQL statement (trailing `;` optional).
 pub fn parse_sql(sql: &str) -> Result<Statement> {
+    let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Plan);
     let tokens = tokenize(sql)?;
     let mut p = Parser {
         tokens,
@@ -456,9 +459,14 @@ impl Parser {
         if self.is_kw("SELECT") || self.is_kw("WITH") {
             Ok(Statement::Select(self.parse_select()?))
         } else if self.eat_kw("EXPLAIN") {
-            let logical = self.eat_kw("LOGICAL");
+            let analyze = self.eat_kw("ANALYZE");
+            let logical = !analyze && self.eat_kw("LOGICAL");
             let query = self.parse_select()?;
-            Ok(Statement::Explain { logical, query })
+            Ok(Statement::Explain {
+                logical,
+                analyze,
+                query,
+            })
         } else if self.eat_kw("INSERT") {
             self.parse_insert()
         } else if self.eat_kw("UPDATE") {

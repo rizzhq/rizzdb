@@ -8,6 +8,7 @@ use rizzdb_core::{
 
 /// A stream of batches ([`Reader::table_columns`], [`Reader::rows`]).
 pub type Batches<'r> = Box<dyn Iterator<Item = Result<Batch>> + 'r>;
+use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_txn::Txn;
 
 /// A snapshot to query: a read-write or read-only transaction (one type, ADR 0017).
@@ -329,10 +330,13 @@ impl Reader for Txn<'_> {
         Txn::indexes_of(self, t)
     }
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
-        Txn::scan(self, t)
+        let rows = profile::timed(Phase::Scan, || Txn::scan(self, t))?;
+        profile::count(Counter::ScanRows, rows.len() as u64);
+        Ok(rows)
     }
     fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
-        Txn::get_by_pk(self, t, key)
+        profile::count(Counter::PointReads, 1);
+        profile::timed(Phase::PointRead, || Txn::get_by_pk(self, t, key))
     }
     fn get_by_pk_projected(
         &self,
@@ -340,10 +344,15 @@ impl Reader for Txn<'_> {
         key: &[Value],
         columns: &[ColumnId],
     ) -> Result<Option<(RowId, Vec<Value>)>> {
-        Txn::get_by_pk_projected(self, t, key, columns)
+        profile::count(Counter::PointReads, 1);
+        profile::timed(Phase::PointRead, || {
+            Txn::get_by_pk_projected(self, t, key, columns)
+        })
     }
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        Txn::scan_range(self, t, range)
+        let rows = profile::timed(Phase::Scan, || Txn::scan_range(self, t, range))?;
+        profile::count(Counter::ScanRows, rows.len() as u64);
+        Ok(rows)
     }
     fn index_range_keep(
         &self,
@@ -351,7 +360,11 @@ impl Reader for Txn<'_> {
         range: &KeyRange,
         keep: &rizzdb_txn::IndexKeep,
     ) -> Result<Vec<(RowId, Row)>> {
-        Txn::index_range_keep(self, i, range, keep)
+        let rows = profile::timed(Phase::OrderedRead, || {
+            Txn::index_range_keep(self, i, range, keep)
+        })?;
+        profile::count(Counter::RowsFetched, rows.len() as u64);
+        Ok(rows)
     }
     fn ordered_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {
         Txn::ordered_range_estimate(self, i, range)
@@ -367,7 +380,13 @@ impl Reader for Txn<'_> {
         keep: &rizzdb_txn::IndexKeep,
         columns: &[ColumnId],
     ) -> Result<Batch> {
-        Txn::index_range_keep_columns(self, i, range, keep, columns)
+        let batch = profile::timed(Phase::OrderedRead, || {
+            Txn::index_range_keep_columns(self, i, range, keep, columns)
+        })?;
+        if !columns.is_empty() {
+            profile::count(Counter::RowsFetched, batch.len() as u64);
+        }
+        Ok(batch)
     }
     fn index_range_filter_limit(
         &self,
@@ -379,7 +398,9 @@ impl Reader for Txn<'_> {
         prefilter: Option<&rizzdb_txn::BitmapScan>,
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
-        Txn::index_range_filter_limit(self, i, range, desc, limit, tie, prefilter, predicate)
+        profile::timed(Phase::OrderedRead, || {
+            Txn::index_range_filter_limit(self, i, range, desc, limit, tie, prefilter, predicate)
+        })
     }
     fn index_readable(&self, i: IndexId) -> bool {
         Txn::index_readable(self, i)
@@ -390,16 +411,22 @@ impl Reader for Txn<'_> {
         columns: &'r [ColumnId],
         filter: Option<&'r ValueRange>,
     ) -> Result<Batches<'r>> {
-        Ok(Box::new(Txn::table_columns(self, t, columns, filter)?))
+        let scan = profile::timed(Phase::Scan, || Txn::table_columns(self, t, columns, filter))?;
+        Ok(Box::new(ProfiledScan(scan)))
     }
     fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
-        Ok(Box::new(Txn::rows_columns(self, t, columns)?))
+        let scan = profile::timed(Phase::Scan, || Txn::rows_columns(self, t, columns))?;
+        Ok(Box::new(ProfiledScan(scan)))
     }
     fn bitmap_scan(&self, s: &rizzdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
-        Txn::bitmap_scan(self, s, columns)
+        let batch = profile::timed(Phase::BitmapScan, || Txn::bitmap_scan(self, s, columns))?;
+        profile::count(Counter::RowsFetched, batch.len() as u64);
+        Ok(batch)
     }
     fn try_bitmap_scan(&self, s: &rizzdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
-        Txn::try_bitmap_scan(self, s, columns)
+        let batch = profile::timed(Phase::BitmapScan, || Txn::try_bitmap_scan(self, s, columns))?;
+        profile::count(Counter::RowsFetched, batch.len() as u64);
+        Ok(batch)
     }
     fn bitmap_estimate(&self, s: &rizzdb_txn::BitmapScan) -> Option<rizzdb_txn::Estimate> {
         Txn::bitmap_estimate(self, s)
@@ -408,27 +435,37 @@ impl Reader for Txn<'_> {
         &self,
         r: &rizzdb_txn::FacetRequest,
     ) -> Result<rizzdb_txn::FacetCounts> {
-        Txn::facet_counts_filtered(self, r)
+        profile::timed(Phase::FacetCount, || Txn::facet_counts_filtered(self, r))
     }
     fn try_facet_counts_filtered(
         &self,
         r: &rizzdb_txn::FacetRequest,
     ) -> Result<rizzdb_txn::FacetCounts> {
-        Txn::try_facet_counts_filtered(self, r)
+        profile::timed(Phase::FacetCount, || {
+            Txn::try_facet_counts_filtered(self, r)
+        })
     }
     fn facet_candidates(
         &self,
         r: &rizzdb_txn::FacetRequest,
         columns: &[ColumnId],
     ) -> Result<Batch> {
-        Txn::facet_candidates(self, r, columns)
+        let batch = profile::timed(Phase::FacetCandidates, || {
+            Txn::facet_candidates(self, r, columns)
+        })?;
+        profile::count(Counter::RowsFetched, batch.len() as u64);
+        Ok(batch)
     }
     fn try_facet_candidates(
         &self,
         r: &rizzdb_txn::FacetRequest,
         columns: &[ColumnId],
     ) -> Result<Batch> {
-        Txn::try_facet_candidates(self, r, columns)
+        let batch = profile::timed(Phase::FacetCandidates, || {
+            Txn::try_facet_candidates(self, r, columns)
+        })?;
+        profile::count(Counter::RowsFetched, batch.len() as u64);
+        Ok(batch)
     }
     fn facet_candidates_estimate(
         &self,
@@ -443,7 +480,11 @@ impl Reader for Txn<'_> {
         within: Option<&rizzdb_txn::RoaringBitmap>,
         limit: usize,
     ) -> Result<rizzdb_txn::FtsHits> {
-        Txn::fts_search(self, index, query, within, limit)
+        let hits = profile::timed(Phase::FtsMatch, || {
+            Txn::fts_search(self, index, query, within, limit)
+        })?;
+        profile::count(Counter::FtsMatches, hits.total_hits);
+        Ok(hits)
     }
     fn fts_rank(
         &self,
@@ -452,10 +493,32 @@ impl Reader for Txn<'_> {
         within: Option<&rizzdb_txn::RoaringBitmap>,
         limit: usize,
     ) -> Result<Vec<RowId>> {
-        Txn::fts_rank(self, index, query, within, limit)
+        profile::timed(Phase::FtsMatch, || {
+            Txn::fts_rank(self, index, query, within, limit)
+        })
     }
     fn fetch_rows_columns(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
-        Txn::fetch_rows_columns(self, t, ids, columns)
+        profile::count(Counter::RowsFetched, ids.len() as u64);
+        profile::timed(Phase::Fetch, || {
+            Txn::fetch_rows_columns(self, t, ids, columns)
+        })
+    }
+}
+
+/// A table scan's batches, each pull timed as [`Phase::Scan`] (Phase 67).
+struct ProfiledScan<I>(I);
+
+impl<I: Iterator<Item = Result<Batch>>> Iterator for ProfiledScan<I> {
+    type Item = Result<Batch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let _t = profile::timer(Phase::Scan);
+        let next = self.0.next();
+        if let Some(Ok(batch)) = &next {
+            profile::count(Counter::Batches, 1);
+            profile::count(Counter::ScanRows, batch.len() as u64);
+        }
+        next
     }
 }
 

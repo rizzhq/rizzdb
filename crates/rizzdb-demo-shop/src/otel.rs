@@ -99,7 +99,17 @@ pub struct DbSpan {
     pub ordered_entries_asked: Option<usize>,
     /// Wall-clock start (Unix nanoseconds), when the shop recorded it.
     pub start_unix_ns: Option<u64>,
+    /// Phase 67: the operation's profile phases `(name, exclusive ms, calls)`, longest first.
+    pub phases: Vec<(String, f64, u64)>,
+    /// Phase 67: the operation's non-zero profile counters.
+    pub counters: Vec<(String, u64)>,
 }
+
+/// An operation at least this long gets a child span per profile phase (Phase 67); a shorter
+/// one carries its phases as attributes only.
+const PHASE_SPANS_MIN_MS: f64 = 50.0;
+/// A phase shorter than this gets no child span.
+const PHASE_SPAN_MIN_MS: f64 = 1.0;
 
 struct CompletedRequest {
     ctx: TraceContext,
@@ -366,6 +376,31 @@ fn extract_db_spans(v: &Value) -> Vec<DbSpan> {
                 .get("start_unix_ns")
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<u64>().ok());
+            let profile = q.get("profile");
+            let phases = profile
+                .and_then(|p| p.get("phases"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| {
+                            Some((
+                                e.get(0)?.as_str()?.to_owned(),
+                                e.get(1)?.as_f64()?,
+                                e.get(2)?.as_u64()?,
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let counters = profile
+                .and_then(|p| p.get("counters"))
+                .and_then(Value::as_object)
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v.as_u64()?)))
+                        .collect()
+                })
+                .unwrap_or_default();
             let name = if sql.starts_with("FACETS ") {
                 "rizzdb.facets"
             } else if sql.starts_with("FTS ") {
@@ -385,6 +420,8 @@ fn extract_db_spans(v: &Value) -> Vec<DbSpan> {
                 rows_fetched,
                 ordered_entries_asked,
                 start_unix_ns,
+                phases,
+                counters,
             })
         })
         .collect()
@@ -447,9 +484,47 @@ fn build_otlp_payload(
             if let Some(asked) = db.ordered_entries_asked {
                 db_attrs.push(kv_int("db.rizzdb.ordered_entries_asked", asked as i64));
             }
+            for (name, n) in &db.counters {
+                let n = i64::try_from(*n).unwrap_or(i64::MAX);
+                db_attrs.push(kv_int(&format!("db.rizzdb.count.{name}"), n));
+            }
+            for (name, ms, _) in &db.phases {
+                db_attrs.push(kv_double(&format!("db.rizzdb.phase_ms.{name}"), *ms));
+            }
+            let db_span_id = gen_span_id();
+            // Phase 67: a slow operation's phases as child spans, longest first, one after
+            // another from its start: a phase's time is the sum of its calls, so the spans show
+            // where the time went, not when.
+            if db.ms >= PHASE_SPANS_MIN_MS {
+                let mut phase_start = start_ns;
+                for (name, ms, calls) in &db.phases {
+                    if *ms < PHASE_SPAN_MIN_MS {
+                        continue;
+                    }
+                    let phase_end = phase_start
+                        .saturating_add((ms * 1_000_000.0) as u64)
+                        .min(end_ns);
+                    spans.push(json!({
+                        "traceId": req.ctx.trace_id,
+                        "spanId": gen_span_id(),
+                        "parentSpanId": db_span_id,
+                        "name": format!("rizzdb.phase.{name}"),
+                        "kind": 1, // SPAN_KIND_INTERNAL
+                        "startTimeUnixNano": phase_start.to_string(),
+                        "endTimeUnixNano": phase_end.to_string(),
+                        "attributes": [
+                            kv_double("db.rizzdb.phase.exclusive_ms", *ms),
+                            kv_int("db.rizzdb.phase.calls", i64::try_from(*calls).unwrap_or(i64::MAX)),
+                            kv_str("db.rizzdb.phase.layout", "aggregated"),
+                        ],
+                        "status": { "code": 1 },
+                    }));
+                    phase_start = phase_end;
+                }
+            }
             spans.push(json!({
                 "traceId": req.ctx.trace_id,
-                "spanId": gen_span_id(),
+                "spanId": db_span_id,
                 "parentSpanId": req.ctx.span_id,
                 "name": db.name,
                 "kind": 3, // SPAN_KIND_CLIENT
@@ -753,6 +828,8 @@ mod tests {
                 rows_fetched: Some(24),
                 ordered_entries_asked: Some(25),
                 start_unix_ns: Some(1_004_000_000),
+                phases: vec![("ordered_read".to_owned(), 3.5, 1)],
+                counters: vec![("ordered_entries".to_owned(), 25)],
             }],
         };
         let payload = build_otlp_payload(&[req], "rizzdb-demo-shop", Some("demo-project"));
@@ -762,6 +839,10 @@ mod tests {
             "recorded start is kept"
         );
         assert_eq!(spans[1]["endTimeUnixNano"], "1008200000");
+        assert_eq!(spans.as_array().map(Vec::len), Some(2), "no phase spans");
+        let attrs = spans[1]["attributes"].to_string();
+        assert!(attrs.contains("db.rizzdb.count.ordered_entries"), "{attrs}");
+        assert!(attrs.contains("db.rizzdb.phase_ms.ordered_read"), "{attrs}");
         let cache = Mutex::new(None);
         post_otlp(
             &http_agent(),
@@ -779,6 +860,65 @@ mod tests {
         assert!(received.contains("\"OrderedIndex idx_products_cat_rating\""));
         assert!(received.contains("\"gcp.project_id\""));
         assert!(received.contains("\"demo-project\""));
+    }
+
+    /// Phase 67: a slow operation's profile phases become child spans of its span, laid out
+    /// from its start; a fast operation and a short phase get none.
+    #[test]
+    fn a_slow_operation_gets_a_child_span_per_phase() {
+        let response = json!({ "queries": [
+            {
+                "sql": "SELECT 1", "ms": 80.0, "rows": 1, "start_unix_ns": "1010000000",
+                "profile": {
+                    "phases": [["scan", 60.0, 12], ["aggregate", 15.5, 1], ["plan", 0.2, 1],
+                               ["other", 4.3, 1]],
+                    "counters": { "scan_rows": 1000 },
+                },
+            },
+            {
+                "sql": "SELECT 2", "ms": 5.0, "rows": 1,
+                "profile": { "phases": [["scan", 4.0, 1]], "counters": {} },
+            },
+        ]});
+        let db_spans = extract_db_spans(&response);
+        assert_eq!(db_spans[0].phases.len(), 4);
+        assert_eq!(db_spans[0].counters, vec![("scan_rows".to_owned(), 1000)]);
+        let req = CompletedRequest {
+            ctx: TraceContext::from_headers(None, None),
+            method: "GET".to_owned(),
+            path: "/api/analytics".to_owned(),
+            query_str: String::new(),
+            status: 200,
+            start_unix_ns: 1_000_000_000,
+            end_unix_ns: 1_200_000_000,
+            db_spans,
+        };
+        let payload = build_otlp_payload(&[req], "rizzdb-demo-shop", None);
+        let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .expect("spans")
+            .clone();
+        let names: Vec<&str> = spans.iter().filter_map(|s| s["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "GET /api/analytics",
+                "rizzdb.phase.scan",
+                "rizzdb.phase.aggregate",
+                "rizzdb.phase.other",
+                "rizzdb.sql",
+                "rizzdb.sql",
+            ]
+        );
+        let slow = &spans[4];
+        for phase in &spans[1..4] {
+            assert_eq!(phase["parentSpanId"], slow["spanId"]);
+        }
+        assert_eq!(spans[1]["startTimeUnixNano"], "1010000000");
+        assert_eq!(spans[1]["endTimeUnixNano"], "1070000000");
+        assert_eq!(spans[2]["startTimeUnixNano"], "1070000000");
+        assert_eq!(spans[2]["endTimeUnixNano"], "1085500000");
+        assert_eq!(spans[3]["endTimeUnixNano"], "1089800000");
     }
 
     #[test]

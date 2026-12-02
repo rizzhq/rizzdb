@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
+use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{Column, ColumnId, ColumnVec, DataType, Error, Physical, Result, Value};
 
 use super::{
@@ -131,19 +132,24 @@ pub(super) fn stream_join(
         .collect();
     let probe_schema = probe.schema();
     let probe_types: Vec<DataType> = probe_keys.iter().map(|&p| probe_schema[p].1).collect();
-    let table = BuildTable::new(
-        &build_key_cols,
-        build_len,
-        &probe_types,
-        &build_cols,
-        config.join_memory_budget,
-    )?;
+    profile::count(Counter::JoinBuildRows, build_len as u64);
+    let table = profile::timed(Phase::JoinBuild, || {
+        BuildTable::new(
+            &build_key_cols,
+            build_len,
+            &probe_types,
+            &build_cols,
+            config.join_memory_budget,
+        )
+    })?;
     // Phase 64 (`#37`): the build side's columns and table.
     crate::budget::charge_checked(
         estimate_columnar_build_bytes(&build_cols, build_len) + build_len * 24,
     )?;
 
     let mut probe_batch = |cols: &[Column], len: usize, probe_map: &[usize]| -> Result<()> {
+        let _t = profile::timer(Phase::JoinProbe);
+        profile::count(Counter::JoinProbeRows, len as u64);
         let keys: Vec<&Column> = probe_keys.iter().map(|&p| &cols[probe_map[p]]).collect();
         let (p_idx, b_idx) = table.probe(kind, &keys, len);
         if p_idx.is_empty() {

@@ -50,6 +50,10 @@ impl Drop for Release {
     fn drop(&mut self) {
         if let Some(m) = CURRENT.with(|c| c.borrow_mut().take()) {
             m.pool.used.fetch_sub(m.charged, Ordering::Relaxed);
+            rizzdb_core::profile::count(
+                rizzdb_core::profile::Counter::MemoryBytes,
+                (m.charged + FREE_BYTES - m.free) as u64,
+            );
         }
     }
 }

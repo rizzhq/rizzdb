@@ -31,6 +31,8 @@ pub struct QueryTrace {
     pub rows_fetched: Option<usize>,
     /// Optional ordered-index entries requested from storage.
     pub ordered_entries_asked: Option<usize>,
+    /// Phase 67: what the engine did for this operation (counters and exclusive phase times).
+    pub profile: Option<rizzdb::profile::QueryProfile>,
 }
 
 impl QueryTrace {
@@ -57,9 +59,30 @@ impl QueryTrace {
             if let Some(a) = self.ordered_entries_asked {
                 obj.insert("ordered_entries_asked".to_owned(), json!(a));
             }
+            if let Some(p) = &self.profile {
+                obj.insert("profile".to_owned(), profile_json(p));
+            }
         }
         v
     }
+}
+
+/// A profile as JSON: `phases` (`[name, ms, calls]`, longest first, with the uncovered rest as
+/// `other`) and the non-zero `counters`.
+fn profile_json(p: &rizzdb::profile::QueryProfile) -> serde_json::Value {
+    let ms = |nanos: u64| (nanos as f64 / 1_000.0).round() / 1_000.0;
+    let mut phases: Vec<_> = p.phases().collect();
+    phases.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let mut list: Vec<serde_json::Value> = phases
+        .into_iter()
+        .map(|(phase, nanos, calls)| json!([phase.name(), ms(nanos), calls]))
+        .collect();
+    list.push(json!(["other", ms(p.other_nanos()), 1]));
+    let counters: serde_json::Map<String, serde_json::Value> = p
+        .counters()
+        .map(|(c, n)| (c.name().to_owned(), json!(n)))
+        .collect();
+    json!({ "phases": list, "counters": counters })
 }
 
 /// Multi-value disjunctive filter & pagination parameters for `GET /api/products`.
@@ -176,11 +199,13 @@ impl ShopApp {
         let mut traces = Vec::new();
         let fq = FacetQuery::table("products").count("category_id");
         let t0 = Instant::now();
-        let (fc, path) = self.db.facets(&fq)?;
+        let (res, profile) = rizzdb::profile::capture(|| self.db.facets(&fq));
+        let (fc, path) = res?;
         traces.push(QueryTrace {
             sql: format!("FACETS products [{path:?}] count(category_id)"),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             start_unix_ns: crate::otel::unix_ns_at(t0),
+            profile: Some(profile),
             rows: fc.columns.first().map_or(0, Vec::len),
             plan: Some(format!("FacetPath::{path:?}")),
             ..Default::default()
@@ -328,7 +353,9 @@ impl ShopApp {
                 .select("category_id", vec![Value::Int64(cid)])
                 .matching("idx_products_fts", raw_q);
             let t0 = Instant::now();
-            let (total, rs) = self.db.facet_rows(&fq, SUGGEST_COLUMNS, &[], 0, 6)?;
+            let (res, profile) =
+                rizzdb::profile::capture(|| self.db.facet_rows(&fq, SUGGEST_COLUMNS, &[], 0, 6));
+            let (total, rs) = res?;
             traces.push(QueryTrace {
                 sql: format!(
                     "FACET ROWS products WHERE category_id = {cid} MATCHING idx_products_fts \"{}\" LIMIT 6 -> {total} hits",
@@ -336,6 +363,7 @@ impl ShopApp {
                 ),
                 ms: t0.elapsed().as_secs_f64() * 1_000.0,
                 start_unix_ns: crate::otel::unix_ns_at(t0),
+                profile: Some(profile),
                 rows: rs.len(),
                 plan: Some("FacetRows (category bitmap ∩ FTS match)".to_owned()),
                 rows_fetched: Some(rs.len()),
@@ -344,7 +372,9 @@ impl ShopApp {
             rs
         } else {
             let t_fts = Instant::now();
-            let fts_res = self.db.fts_search("idx_products_fts", raw_q, 6)?;
+            let (res, profile) =
+                rizzdb::profile::capture(|| self.db.fts_search("idx_products_fts", raw_q, 6));
+            let fts_res = res?;
             let fts_ms = t_fts.elapsed().as_secs_f64() * 1_000.0;
             let typo_tag = if fts_res.used_typo_fallback {
                 ", typo-tolerant"
@@ -359,6 +389,7 @@ impl ShopApp {
                 ),
                 ms: fts_ms,
                 start_unix_ns: crate::otel::unix_ns_at(t_fts),
+                profile: Some(profile),
                 rows: fts_res.rows.len(),
                 plan: Some("FtsIndex idx_products_fts".to_owned()),
                 rows_fetched: Some(fts_res.rows.len()),
@@ -493,11 +524,13 @@ impl ShopApp {
                  FROM products{where_part} ORDER BY {order_by} LIMIT {part_limit} OFFSET {part_offset}"
             );
             let t0 = Instant::now();
-            let (rs, stats) = self.db.query_with_stats(&list_sql)?;
+            let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(&list_sql));
+            let (rs, stats) = res?;
             traces.push(QueryTrace {
                 sql: list_sql,
                 ms: t0.elapsed().as_secs_f64() * 1_000.0,
                 start_unix_ns: crate::otel::unix_ns_at(t0),
+                profile: Some(profile),
                 rows: rs.len(),
                 plan: Some(stats.plan),
                 rows_fetched: Some(stats.rows_fetched),
@@ -549,7 +582,8 @@ impl ShopApp {
         let num_counted = fq.counts.len();
         let num_sel = fq.selections.len();
         let t0 = Instant::now();
-        let (fc, path) = self.db.facets(&fq)?;
+        let (res, profile) = rizzdb::profile::capture(|| self.db.facets(&fq));
+        let (fc, path) = res?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let path_label = match path {
             FacetPath::Bitmap => "Bitmap",
@@ -568,6 +602,7 @@ impl ShopApp {
             },
             ms,
             start_unix_ns: crate::otel::unix_ns_at(t0),
+            profile: Some(profile),
             rows: fc.matched,
             plan: Some(format!("FacetPath::{path_label}")),
             ..Default::default()
@@ -605,9 +640,11 @@ impl ShopApp {
             };
             let fq = product_facet_query(f, Some(raw_q));
             let t0 = Instant::now();
-            let (_, rows) = self
-                .db
-                .facet_rows(&fq, PRODUCT_COLUMNS, order_by, offset, limit)?;
+            let (res, profile) = rizzdb::profile::capture(|| {
+                self.db
+                    .facet_rows(&fq, PRODUCT_COLUMNS, order_by, offset, limit)
+            });
+            let (_, rows) = res?;
             let sort = if order_by.is_empty() {
                 "BM25".to_owned()
             } else {
@@ -624,6 +661,7 @@ impl ShopApp {
                 ),
                 ms: t0.elapsed().as_secs_f64() * 1_000.0,
                 start_unix_ns: crate::otel::unix_ns_at(t0),
+                profile: Some(profile),
                 rows: rows.len(),
                 plan: Some("FacetRows (bitmap candidates ∩ FTS match)".to_owned()),
                 ..Default::default()
@@ -654,11 +692,13 @@ impl ShopApp {
              FROM products WHERE id = {product_id}"
         );
         let t0 = Instant::now();
-        let (rs, stats) = self.db.query_with_stats(&sql)?;
+        let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(&sql));
+        let (rs, stats) = res?;
         traces.push(QueryTrace {
             sql,
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             start_unix_ns: crate::otel::unix_ns_at(t0),
+            profile: Some(profile),
             rows: rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -849,11 +889,13 @@ impl ShopApp {
              WHERE user_id = {user_id} ORDER BY id DESC LIMIT {lim}"
         );
         let t0 = Instant::now();
-        let (rs, stats) = self.db.query_with_stats(&sql)?;
+        let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(&sql));
+        let (rs, stats) = res?;
         traces.push(QueryTrace {
             sql,
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             start_unix_ns: crate::otel::unix_ns_at(t0),
+            profile: Some(profile),
             rows: rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -882,11 +924,13 @@ impl ShopApp {
         // 1. Order KPIs by status.
         let status_sql = "SELECT status, COUNT(*) AS cnt, SUM(total_cents) AS rev FROM orders GROUP BY status ORDER BY rev DESC";
         let t0 = Instant::now();
-        let (status_rs, stats) = self.db.query_with_stats(status_sql)?;
+        let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(status_sql));
+        let (status_rs, stats) = res?;
         traces.push(QueryTrace {
             sql: status_sql.to_owned(),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             start_unix_ns: crate::otel::unix_ns_at(t0),
+            profile: Some(profile),
             rows: status_rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -914,11 +958,13 @@ impl ShopApp {
                        GROUP BY c.name \
                        ORDER BY revenue_cents DESC";
         let t0 = Instant::now();
-        let (cat_rs, stats) = self.db.query_with_stats(cat_sql)?;
+        let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(cat_sql));
+        let (cat_rs, stats) = res?;
         traces.push(QueryTrace {
             sql: cat_sql.to_owned(),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             start_unix_ns: crate::otel::unix_ns_at(t0),
+            profile: Some(profile),
             rows: cat_rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -946,11 +992,13 @@ impl ShopApp {
                        JOIN products p ON p.id = t.product_id \
                        ORDER BY t.revenue_cents DESC";
         let t0 = Instant::now();
-        let (top_rs, stats) = self.db.query_with_stats(top_sql)?;
+        let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(top_sql));
+        let (top_rs, stats) = res?;
         traces.push(QueryTrace {
             sql: top_sql.to_owned(),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             start_unix_ns: crate::otel::unix_ns_at(t0),
+            profile: Some(profile),
             rows: top_rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -1062,7 +1110,8 @@ impl ShopApp {
         }
 
         let t0 = Instant::now();
-        let res = self.db.execute(trimmed)?;
+        let (res, profile) = rizzdb::profile::capture(|| self.db.execute(trimmed));
+        let res = res?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         match res {
             rizzdb::SqlResult::Query(rs) => {
@@ -1087,6 +1136,7 @@ impl ShopApp {
                     sql: trimmed.to_owned(),
                     ms,
                     start_unix_ns: crate::otel::unix_ns_at(t0),
+                    profile: Some(profile),
                     rows: total_rows,
                     ..Default::default()
                 };
@@ -1103,6 +1153,7 @@ impl ShopApp {
                     sql: trimmed.to_owned(),
                     ms,
                     start_unix_ns: crate::otel::unix_ns_at(t0),
+                    profile: Some(profile),
                     rows: 1,
                     ..Default::default()
                 };
@@ -1120,13 +1171,15 @@ impl ShopApp {
 
     fn timed_count(&self, sql: &str, traces: &mut Vec<QueryTrace>) -> Result<i64> {
         let t0 = Instant::now();
-        let rs = self.db.query(sql)?;
+        let (res, profile) = rizzdb::profile::capture(|| self.db.query(sql));
+        let rs = res?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let val = rs.row(0).get_i64("c")?.unwrap_or(0);
         traces.push(QueryTrace {
             sql: sql.to_owned(),
             ms,
             start_unix_ns: crate::otel::unix_ns_at(t0),
+            profile: Some(profile),
             rows: 1,
             ..Default::default()
         });
