@@ -336,6 +336,26 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     );
     assert!(sug_products.iter().all(|p| p["category_id"] == 5));
 
+    // Category-scoped typeahead intersects FTS with the category bitmap inside RizzDB.
+    let (st, sug_scoped) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        "/api/suggest?q=nordtech&category=8",
+        None,
+    );
+    assert_eq!(st, 200);
+    let scoped_products = sug_scoped["products"].as_array().unwrap();
+    assert!(
+        !scoped_products.is_empty(),
+        "category-scoped typeahead must find matching products in category 8"
+    );
+    assert!(
+        scoped_products
+            .iter()
+            .all(|p| p["category_id"] == 8 && p["brand"] == "NordTech")
+    );
+
     // "Featured" lists in-stock products first: the page that holds the boundary has in-stock
     // products, then sold-out ones, each part by rating (descending).
     let (st, first) = http_json(

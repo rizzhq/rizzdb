@@ -531,4 +531,50 @@ impl crate::Txn<'_> {
         }
         Ok(hits)
     }
+
+    /// Returns up to `limit` BM25-ranked [`RowId`]s from the `FULLTEXT` index `index_name`
+    /// restricted to `within`, without fetching row payloads from table storage.
+    ///
+    /// Callers that already filtered `within` to visible snapshot rows (e.g. `facet_rows`) can
+    /// fetch only the projected page columns directly instead of decoding full `Projection::Rows`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext index,
+    /// and catalog lookup errors.
+    pub fn fts_rank(
+        &self,
+        index_name: &str,
+        query: &str,
+        within: Option<&rizzdb_index::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<RowId>> {
+        let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
+            message: format!("unknown fulltext index {index_name:?}"),
+        })?;
+        let def = self
+            .catalog
+            .catalog
+            .index_def(self.snapshot().catalog_version, idx_id)?
+            .clone();
+        if !def.is_fulltext() {
+            return Err(Error::Unsupported {
+                message: format!("index {index_name:?} is not a fulltext index"),
+            });
+        }
+        let live = self
+            .engine
+            .fts
+            .get(idx_id)
+            .ok_or(Error::UnknownIndex { index: idx_id })?;
+        let search_res = {
+            let fts = read(&live.inner);
+            fts.search(query, within, limit)
+        };
+        Ok(search_res
+            .top_docs
+            .into_iter()
+            .map(|(doc_id, _)| RowId::new(u64::from(doc_id)))
+            .collect())
+    }
 }

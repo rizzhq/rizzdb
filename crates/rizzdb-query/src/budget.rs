@@ -90,15 +90,37 @@ impl QueryMemoryPool {
     }
 }
 
-/// Charges `bytes` to the running query's pool (no-op outside a pool). A charge past the
-/// limit is reported by the next [`check`].
+/// Charges `bytes` to the running query's pool (no-op outside a pool). A charge that would
+/// take the pool past its limit is refused without incrementing the shared counter (so an
+/// oversized query never poisons concurrent queries) and is reported by the next [`check`].
 pub(crate) fn charge(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
     CURRENT.with(|c| {
         if let Some(m) = c.borrow_mut().as_mut() {
-            m.charged += bytes;
-            let used = m.pool.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
-            if used > m.pool.limit && m.exceeded.is_none() {
-                m.exceeded = Some(used);
+            if m.exceeded.is_some() {
+                return;
+            }
+            let mut cur = m.pool.used.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_add(bytes);
+                if next > m.pool.limit {
+                    m.exceeded = Some(next);
+                    return;
+                }
+                match m.pool.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        m.charged += bytes;
+                        return;
+                    }
+                    Err(actual) => cur = actual,
+                }
             }
         }
     });
@@ -141,6 +163,52 @@ pub(crate) fn metered() -> bool {
 /// The heap bytes of one `Arc<str>` / `Arc<[u8]>` value beyond its length: the slice pointer
 /// in the column (16), the `Arc` header (16) and the allocator's rounding and header (~16).
 const VALUE_OVERHEAD: usize = 48;
+
+/// Approximate heap + inline bytes of a single [`rizzdb_core::Value`].
+pub(crate) fn value_bytes(v: &rizzdb_core::Value) -> usize {
+    let heap = match v {
+        rizzdb_core::Value::Text(s) => s.len() + VALUE_OVERHEAD,
+        rizzdb_core::Value::Json(j) => j.as_str().len() + VALUE_OVERHEAD,
+        rizzdb_core::Value::Bytes(b) => b.len() + VALUE_OVERHEAD,
+        _ => 0,
+    };
+    std::mem::size_of::<rizzdb_core::Value>() + heap
+}
+
+/// Approximate bytes of materializing `rs` into `Vec<Vec<Value>>` rows.
+pub(crate) fn result_rows_bytes(rs: &crate::ResultSet) -> usize {
+    let mut bytes = rs.row_count() * std::mem::size_of::<Vec<rizzdb_core::Value>>();
+    for b in rs.batches() {
+        let n = b.len();
+        bytes += n * b.columns().len() * std::mem::size_of::<rizzdb_core::Value>();
+        for col in b.columns() {
+            match col.data() {
+                ColumnVec::Text(v) => {
+                    bytes += v.iter().map(|s| s.len() + VALUE_OVERHEAD).sum::<usize>();
+                }
+                ColumnVec::Dict(d) => {
+                    bytes += d
+                        .dict
+                        .iter()
+                        .chain(d.extra().iter())
+                        .map(|s| s.len() + VALUE_OVERHEAD)
+                        .sum::<usize>();
+                }
+                ColumnVec::Json(v) => {
+                    bytes += v
+                        .iter()
+                        .map(|j| j.as_str().len() + VALUE_OVERHEAD)
+                        .sum::<usize>();
+                }
+                ColumnVec::Bytes(v) => {
+                    bytes += v.iter().map(|b| b.len() + VALUE_OVERHEAD).sum::<usize>();
+                }
+                _ => {}
+            }
+        }
+    }
+    bytes
+}
 
 /// About the heap and inline bytes of `rows` rows of `cols`.
 pub(crate) fn columns_bytes(cols: &[Column], rows: usize) -> usize {
@@ -210,5 +278,38 @@ mod tests {
         assert_eq!(pool.used(), 0, "returned after a failure");
         // Outside a pool, charges are free.
         assert!(charge_checked(usize::MAX / 2).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // OS thread to test cross-thread pool isolation
+    fn oversized_charge_does_not_poison_concurrent_queries() {
+        let pool = QueryMemoryPool::new(1000);
+        let p2 = Arc::clone(&pool);
+        pool.run(|| {
+            charge_checked(600)?;
+            // A concurrent runaway query tries to reserve 500 bytes (would exceed 1000),
+            // fails without incrementing pool.used, and leaves our query unharmed.
+            let other = std::thread::spawn(move || {
+                p2.run(|| {
+                    charge(500);
+                    check()
+                })
+            })
+            .join()
+            .expect("join");
+            assert!(matches!(
+                other,
+                Err(Error::MemoryBudgetExceeded {
+                    used: 1100,
+                    budget: 1000
+                })
+            ));
+            assert_eq!(pool.used(), 600);
+            charge_checked(300)?;
+            assert_eq!(pool.used(), 900);
+            Ok(())
+        })
+        .expect("innocent query must succeed");
+        assert_eq!(pool.used(), 0);
     }
 }

@@ -654,64 +654,129 @@ pub fn facet_rows(
         rows_request(reader, &plan, rows)
     });
 
-    // The selected rows with their sort keys.
-    let mut selected: Vec<(Vec<Value>, RowId)> = Vec::new();
+    // Choose the lowest-memory collection strategy for the requested sort and page window:
+    // - BM25 (full-text match with no explicit order_by): collect visible matching RowIds directly
+    //   into a RoaringBitmap and call `fts_rank` (no sort, no Vec<Vec<Value>>, no throwaway
+    //   Projection::Rows fetch).
+    // - Bounded sorted page (`offset + limit <= TOP_K_LIMIT`): keep a bounded max-heap of size
+    //   `offset + limit` (O(K) memory, O(N log K) time).
+    // - Unbounded / deep sorted page: collect into a Vec while charging QueryMemoryPool
+    //   incrementally per batch (including Value heap bytes).
+    const FACET_TOP_K_MAX: usize = 4_096;
     let layout = Layout(&needed);
-    let mut fold = |batch: &Batch| {
-        for r in plan_select(&plan, batch, &layout) {
-            let key = keys
-                .iter()
-                .map(|(c, _)| layout.column(batch, *c).get(r))
-                .collect();
-            selected.push((key, batch.row_ids[r]));
-        }
-    };
-    for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
-        fold(&batch?);
-        // Phase 64 (`#37`): the selected rows and their sort keys.
-        crate::budget::check()?;
-    }
-    if crate::budget::metered() {
-        let per_row = 32 + keys.len() * std::mem::size_of::<Value>();
-        crate::budget::charge_checked(selected.len() * per_row)?;
-    }
-    selected.sort_by(|(a, ra), (b, rb)| {
-        for ((x, y), (_, o)) in a.iter().zip(b).zip(&keys) {
-            let ord = x.cmp(y);
-            let ord = if *o == crate::Order::Desc {
-                ord.reverse()
-            } else {
-                ord
-            };
-            if ord.is_ne() {
-                return ord;
-            }
-        }
-        ra.cmp(rb)
-    });
-    let total = selected.len();
-    let page: Vec<RowId> = match &q.text {
-        // Without a sort, a full-text query's rows in BM25 order (ties by `RowId`).
-        Some((index, text)) if keys.is_empty() => {
-            let mut within = rizzdb_txn::RoaringBitmap::new();
-            for (_, id) in &selected {
-                if let Ok(doc) = u32::try_from(id.sequence) {
+    let take_n = offset.saturating_add(limit);
+    let mut total = 0usize;
+
+    let page: Vec<RowId> = if let Some((index, text)) = &q.text
+        && keys.is_empty()
+    {
+        let mut within = rizzdb_txn::RoaringBitmap::new();
+        for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
+            let batch = batch?;
+            for r in plan_select(&plan, &batch, &layout) {
+                total += 1;
+                if let Ok(doc) = u32::try_from(batch.row_ids[r].sequence) {
                     within.insert(doc);
                 }
             }
-            let hits =
-                reader.fts_search(index, text, Some(&within), offset.saturating_add(limit))?;
-            hits.ids.into_iter().skip(offset).take(limit).collect()
+            crate::budget::check()?;
         }
-        _ => selected
+        if total == 0 || limit == 0 || offset >= total {
+            Vec::new()
+        } else {
+            reader
+                .fts_rank(index, text, Some(&within), take_n)?
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .collect()
+        }
+    } else if take_n == 0 {
+        for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
+            let batch = batch?;
+            total += plan_select(&plan, &batch, &layout).len();
+            crate::budget::check()?;
+        }
+        Vec::new()
+    } else if take_n <= FACET_TOP_K_MAX {
+        let orders: std::sync::Arc<[crate::Order]> = keys.iter().map(|(_, o)| *o).collect();
+        let mut heap: std::collections::BinaryHeap<FacetSortItem> =
+            std::collections::BinaryHeap::with_capacity(take_n.min(256));
+        for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
+            let batch = batch?;
+            for r in plan_select(&plan, &batch, &layout) {
+                total += 1;
+                let key: Vec<Value> = keys
+                    .iter()
+                    .map(|(c, _)| layout.column(&batch, *c).get(r))
+                    .collect();
+                let cand = FacetSortItem {
+                    key,
+                    id: batch.row_ids[r],
+                    orders: std::sync::Arc::clone(&orders),
+                };
+                if heap.len() < take_n {
+                    heap.push(cand);
+                } else if let Some(worst) = heap.peek()
+                    && cand < *worst
+                {
+                    let _ = heap.pop();
+                    heap.push(cand);
+                }
+            }
+            crate::budget::check()?;
+        }
+        if crate::budget::metered() && !heap.is_empty() {
+            let bytes: usize = heap
+                .iter()
+                .map(|it| {
+                    std::mem::size_of::<FacetSortItem>()
+                        + it.key.iter().map(crate::budget::value_bytes).sum::<usize>()
+                })
+                .sum();
+            crate::budget::charge_checked(bytes)?;
+        }
+        heap.into_sorted_vec()
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|it| it.id)
+            .collect()
+    } else {
+        let mut selected: Vec<(Vec<Value>, RowId)> = Vec::new();
+        let metered = crate::budget::metered();
+        for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
+            let batch = batch?;
+            let mut batch_bytes = 0usize;
+            for r in plan_select(&plan, &batch, &layout) {
+                total += 1;
+                let key: Vec<Value> = keys
+                    .iter()
+                    .map(|(c, _)| layout.column(&batch, *c).get(r))
+                    .collect();
+                if metered {
+                    batch_bytes += std::mem::size_of::<(Vec<Value>, RowId)>()
+                        + key.iter().map(crate::budget::value_bytes).sum::<usize>();
+                }
+                selected.push((key, batch.row_ids[r]));
+            }
+            if metered && batch_bytes > 0 {
+                crate::budget::charge_checked(batch_bytes)?;
+            } else {
+                crate::budget::check()?;
+            }
+        }
+        selected.sort_by(|(a, ra), (b, rb)| cmp_sort_keys(a, *ra, b, *rb, &keys));
+        selected
             .into_iter()
             .skip(offset)
             .take(limit)
             .map(|(_, id)| id)
-            .collect(),
+            .collect()
     };
 
-    // The page's columns, read for its rows only.
+    // The page's columns, read directly for its rows only (no bitmap index required, never a
+    // full-table scan fallback).
     let schema: Vec<(String, rizzdb_core::DataType)> = out
         .iter()
         .map(|c| {
@@ -724,32 +789,23 @@ pub fn facet_rows(
         .map(|(_, t)| rizzdb_core::Column::with_capacity(*t, page.len()))
         .collect();
     if !page.is_empty() && !out.is_empty() {
-        let mut set = Candidates::new();
-        for id in &page {
-            set.insert(id.sequence);
-        }
-        let mut by_id: BTreeMap<RowId, (usize, usize)> = BTreeMap::new();
-        let request = rows_request(reader, &plan, set.clone());
         let mut fetched_cols = out.clone();
         fetched_cols.sort_unstable();
         fetched_cols.dedup();
-        let batches: Vec<Batch> =
-            candidate_batches_for(reader, &plan, request.as_ref(), &fetched_cols, Some(&set))?
-                .collect::<Result<_>>()?;
-        for (b, batch) in batches.iter().enumerate() {
-            for (r, id) in batch.row_ids.iter().enumerate() {
-                if set.contains(id.sequence) {
-                    by_id.insert(*id, (b, r));
-                }
-            }
+        let fetched = reader.fetch_rows_columns(plan.table, &page, &fetched_cols)?;
+        crate::budget::charge_batch(&fetched);
+        crate::budget::check()?;
+        let mut by_id: BTreeMap<RowId, usize> = BTreeMap::new();
+        for (r, id) in fetched.row_ids.iter().enumerate() {
+            by_id.insert(*id, r);
         }
         let fetched_layout = Layout(&fetched_cols);
         for id in &page {
-            let Some(&(b, r)) = by_id.get(id) else {
+            let Some(&r) = by_id.get(id) else {
                 continue;
             };
             for (dst, c) in cols.iter_mut().zip(&out) {
-                dst.push_from(fetched_layout.column(&batches[b], *c), r);
+                dst.push_from(fetched_layout.column(&fetched, *c), r);
             }
         }
     }
@@ -763,6 +819,57 @@ pub fn facet_rows(
         row_ids: page,
         rows,
     })
+}
+
+fn cmp_sort_keys(
+    a: &[Value],
+    ra: RowId,
+    b: &[Value],
+    rb: RowId,
+    keys: &[(ColumnId, crate::Order)],
+) -> std::cmp::Ordering {
+    for ((x, y), (_, o)) in a.iter().zip(b).zip(keys) {
+        let ord = x.cmp(y);
+        let ord = if *o == crate::Order::Desc {
+            ord.reverse()
+        } else {
+            ord
+        };
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+    ra.cmp(&rb)
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct FacetSortItem {
+    key: Vec<Value>,
+    id: RowId,
+    orders: std::sync::Arc<[crate::Order]>,
+}
+
+impl Ord for FacetSortItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        for ((x, y), o) in self.key.iter().zip(&other.key).zip(self.orders.iter()) {
+            let ord = x.cmp(y);
+            let ord = if *o == crate::Order::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            if ord.is_ne() {
+                return ord;
+            }
+        }
+        self.id.cmp(&other.id)
+    }
+}
+
+impl PartialOrd for FacetSortItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// The rows of `batch` the plan selects: the filter, every selection and the full-text match.
@@ -804,17 +911,6 @@ fn candidate_batches<'r>(
     request: Option<&FacetRequest>,
     columns: &'r [ColumnId],
 ) -> Result<BatchIter<'r>> {
-    candidate_batches_for(reader, plan, request, columns, None)
-}
-
-/// [`candidate_batches`]; a scan keeps only the rows of `only` (when given).
-fn candidate_batches_for<'r>(
-    reader: &'r impl Reader,
-    plan: &FacetPlan,
-    request: Option<&FacetRequest>,
-    columns: &'r [ColumnId],
-    only: Option<&Candidates>,
-) -> Result<BatchIter<'r>> {
     if let Some(r) = request {
         match reader.try_facet_candidates(r, columns) {
             Ok(batch) => {
@@ -827,33 +923,11 @@ fn candidate_batches_for<'r>(
             Err(e) => return Err(e),
         }
     }
-    let stream = if plan.def.storage == TableStorage::Column {
-        reader.table_columns(plan.table, columns, None)?
+    if plan.def.storage == TableStorage::Column {
+        reader.table_columns(plan.table, columns, None)
     } else {
-        reader.rows(plan.table, columns)?
-    };
-    let only = only.cloned();
-    Ok(Box::new(stream.map(move |batch| {
-        let batch = batch?;
-        Ok(match &only {
-            Some(set) => {
-                let keep: Vec<usize> = (0..batch.len())
-                    .filter(|&r| set.contains(batch.row_ids[r].sequence))
-                    .collect();
-                let mut out = Batch {
-                    row_ids: Vec::new(),
-                    columns: batch
-                        .columns
-                        .iter()
-                        .map(|c| rizzdb_core::Column::empty(c.data_type()))
-                        .collect(),
-                };
-                crate::exec::append_selected(&mut out, &batch, &keep);
-                out
-            }
-            None => batch,
-        })
-    })))
+        reader.rows(plan.table, columns)
+    }
 }
 
 /// The path a facet query would take and what it evaluates, one part per line:

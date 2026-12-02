@@ -310,15 +310,41 @@ impl ShopApp {
         }
 
         // 4. Top 6 products by full text (Phase 63: a category word such as "laptop" matches
-        //    the products' `tags`).
-        let want_cat = category_id;
-        let rows = {
+        //    the products' `tags`; when scoped to a category, intersect FTS with the category
+        //    bitmap inside RizzDB via `facet_rows` instead of post-filtering a global sample).
+        const SUGGEST_COLUMNS: &[&str] = &[
+            "id",
+            "sku",
+            "name",
+            "category_id",
+            "brand",
+            "color",
+            "price_cents",
+            "in_stock",
+            "rating_tenths",
+        ];
+        let rows = if let Some(cid) = category_id {
+            let fq = FacetQuery::table("products")
+                .select("category_id", vec![Value::Int64(cid)])
+                .matching("idx_products_fts", raw_q);
+            let t0 = Instant::now();
+            let (total, rs) = self.db.facet_rows(&fq, SUGGEST_COLUMNS, &[], 0, 6)?;
+            traces.push(QueryTrace {
+                sql: format!(
+                    "FACET ROWS products WHERE category_id = {cid} MATCHING idx_products_fts \"{}\" LIMIT 6 -> {total} hits",
+                    raw_q.trim()
+                ),
+                ms: t0.elapsed().as_secs_f64() * 1_000.0,
+                start_unix_ns: crate::otel::unix_ns_at(t0),
+                rows: rs.len(),
+                plan: Some("FacetRows (category bitmap ∩ FTS match)".to_owned()),
+                rows_fetched: Some(rs.len()),
+                ..Default::default()
+            });
+            rs
+        } else {
             let t_fts = Instant::now();
-            let fts_res = self.db.fts_search(
-                "idx_products_fts",
-                raw_q,
-                if want_cat.is_some() { 48 } else { 6 },
-            )?;
+            let fts_res = self.db.fts_search("idx_products_fts", raw_q, 6)?;
             let fts_ms = t_fts.elapsed().as_secs_f64() * 1_000.0;
             let typo_tag = if fts_res.used_typo_fallback {
                 ", typo-tolerant"
@@ -344,11 +370,6 @@ impl ShopApp {
         let mut products = Vec::new();
         for row in rows.iter() {
             let cid = row.get_i64("category_id")?.unwrap_or(0);
-            if let Some(req_cid) = want_cat
-                && cid != req_cid
-            {
-                continue;
-            }
             let cname = category_by_id(cid).map_or("Other", |c| c.name);
             let color = row.get_str("color")?.unwrap_or("Obsidian Black");
             products.push(json!({

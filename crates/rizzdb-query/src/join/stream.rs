@@ -122,6 +122,9 @@ pub(super) fn stream_join(
     };
     let (build_cols, build_len) = consolidate_columns(&build_rs);
     drop(build_rs);
+    if build_len == 0 && matches!(kind, JoinKind::Inner | JoinKind::Semi) {
+        return Ok(true);
+    }
     let build_key_cols: Vec<&Column> = build_keys
         .iter()
         .map(|&p| &build_cols[build_map[p]])

@@ -493,12 +493,12 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
     if !select.distinct && select.offset.is_none() {
         return Ok(rs);
     }
-    Ok(apply_distinct_and_offset(
+    apply_distinct_and_offset(
         rs,
         select.distinct,
         select.offset.unwrap_or(0),
         select.limit,
-    ))
+    )
 }
 
 fn apply_distinct_and_offset(
@@ -506,7 +506,10 @@ fn apply_distinct_and_offset(
     distinct: bool,
     offset: usize,
     limit: Option<usize>,
-) -> ResultSet {
+) -> Result<ResultSet> {
+    if crate::budget::metered() {
+        crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
+    }
     let meta = rs.columns().to_vec();
     let mut rows = rs.to_rows();
     if distinct {
@@ -519,7 +522,7 @@ fn apply_distinct_and_offset(
         rows = unique;
     }
     if offset >= rows.len() {
-        return ResultSet::new(meta, Vec::new());
+        return Ok(ResultSet::new(meta, Vec::new()));
     }
     if offset > 0 {
         rows.drain(..offset);
@@ -529,7 +532,7 @@ fn apply_distinct_and_offset(
     {
         rows.truncate(lim);
     }
-    ResultSet::from_rows(meta, rows)
+    Ok(ResultSet::from_rows(meta, rows))
 }
 
 fn exec_explain(reader: &impl Reader, select: &SelectStmt, logical_only: bool) -> Result<String> {

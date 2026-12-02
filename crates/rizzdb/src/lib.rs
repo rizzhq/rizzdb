@@ -63,10 +63,9 @@ pub struct DatabaseConfig {
     /// WAL segment size in bytes (`None` uses engine default; smaller values keep small embedded
     /// databases compact on disk).
     pub wal_segment_size: Option<u64>,
-    /// Phase 64: the bytes the read queries of [`Database::execute`], [`Database::query`],
-    /// [`Database::query_with_stats`], [`Database::facets`] and [`Database::facet_rows`] may
-    /// hold at once, together ([`QueryMemoryPool`]); a query that would take more fails with
-    /// `MemoryBudgetExceeded`. `None`: no limit.
+    /// Phase 64: the bytes the read queries of [`Database`], [`Connection`], [`PreparedStatement`],
+    /// and [`server::Server`] may hold at once, together ([`QueryMemoryPool`]); a query that would
+    /// take more fails with `MemoryBudgetExceeded`. `None`: no limit.
     pub query_memory_limit: Option<usize>,
 }
 
@@ -266,6 +265,7 @@ impl Database {
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
         Ok(PreparedStatement {
             engine: Arc::clone(&self.engine),
+            query_pool: self.query_pool.clone(),
             inner: rizzdb_query::prepare_sql(sql)?,
         })
     }
@@ -274,6 +274,7 @@ impl Database {
     pub fn connect(&self) -> Connection {
         Connection {
             engine: Arc::clone(&self.engine),
+            query_pool: self.query_pool.clone(),
             session: self.engine.session(),
             txn: None,
         }
@@ -398,10 +399,18 @@ impl Database {
 #[derive(Clone, Debug)]
 pub struct PreparedStatement {
     engine: Arc<Engine>,
+    query_pool: Option<Arc<QueryMemoryPool>>,
     inner: rizzdb_query::PreparedSql,
 }
 
 impl PreparedStatement {
+    fn metered<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        match &self.query_pool {
+            Some(pool) => pool.run(f),
+            None => f(),
+        }
+    }
+
     /// Number of positional parameters (`$1..=$N`) referenced by this statement.
     pub fn param_count(&self) -> usize {
         self.inner.param_count()
@@ -409,13 +418,13 @@ impl PreparedStatement {
 
     /// Executes the statement with `params` against the database (DML auto-commits).
     pub fn execute(&self, params: &[Value]) -> Result<SqlResult> {
-        self.inner.execute(&self.engine, params)
+        self.metered(|| self.inner.execute(&self.engine, params))
     }
 
     /// Executes a prepared `SELECT` with `params` and returns [`QueryRows`].
     pub fn query(&self, params: &[Value]) -> Result<QueryRows> {
         let ro = self.engine.begin_read_only();
-        let rs = self.inner.query(&ro, params)?;
+        let rs = self.metered(|| self.inner.query(&ro, params))?;
         Ok(QueryRows::from_result_set(rs))
     }
 }
@@ -426,6 +435,7 @@ impl PreparedStatement {
 /// releases its snapshot pin.
 pub struct Connection {
     engine: Arc<Engine>,
+    query_pool: Option<Arc<QueryMemoryPool>>,
     session: Session,
     txn: Option<OwnedTxn>,
 }
@@ -473,6 +483,7 @@ impl Connection {
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
         Ok(PreparedStatement {
             engine: Arc::clone(&self.engine),
+            query_pool: self.query_pool.clone(),
             inner: rizzdb_query::prepare_sql(sql)?,
         })
     }
@@ -482,10 +493,17 @@ impl Connection {
     /// If an explicit transaction is active, DML and `SELECT` run inside it; otherwise each
     /// statement auto-commits. DDL statements are rejected while inside an explicit transaction.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
-        if let Some(tx) = self.txn.as_mut() {
-            rizzdb_query::execute_sql_in_txn(tx, sql)
-        } else {
-            rizzdb_query::execute_sql(&self.engine, sql)
+        let pool = self.query_pool.clone();
+        let mut run = || {
+            if let Some(tx) = self.txn.as_mut() {
+                rizzdb_query::execute_sql_in_txn(tx, sql)
+            } else {
+                rizzdb_query::execute_sql(&self.engine, sql)
+            }
+        };
+        match &pool {
+            Some(p) => p.run(run),
+            None => run(),
         }
     }
 
@@ -496,10 +514,17 @@ impl Connection {
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Result<SqlResult> {
-        if let Some(tx) = self.txn.as_mut() {
-            stmt.inner.execute_in_txn(tx, params)
-        } else {
-            stmt.inner.execute(&self.engine, params)
+        let pool = self.query_pool.clone();
+        let mut run = || {
+            if let Some(tx) = self.txn.as_mut() {
+                stmt.inner.execute_in_txn(tx, params)
+            } else {
+                stmt.inner.execute(&self.engine, params)
+            }
+        };
+        match &pool {
+            Some(p) => p.run(run),
+            None => run(),
         }
     }
 

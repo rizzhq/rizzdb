@@ -539,6 +539,9 @@ fn exec_scan_with_exprs(
     };
     let base_rs = exec_plain(&base_stmt)?;
     let base_cols = base_rs.columns().to_vec();
+    if crate::budget::metered() {
+        crate::budget::charge_checked(crate::budget::result_rows_bytes(&base_rs))?;
+    }
     let base_rows = base_rs.to_rows();
 
     let no_agg = |_: AggFunc, _: Option<&ColRef>| -> Result<Value> {
@@ -547,6 +550,8 @@ fn exec_scan_with_exprs(
 
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut out_meta: Option<Vec<(String, DataType)>> = None;
+    let metered = crate::budget::metered();
+    let mut pending_bytes = 0usize;
 
     for row in &base_rows {
         let resolve_col = |c: &ColRef| -> Result<Value> {
@@ -598,7 +603,21 @@ fn exec_scan_with_exprs(
         if let Some(mb) = meta_builder {
             out_meta = Some(mb);
         }
+        if metered {
+            pending_bytes += std::mem::size_of::<Vec<Value>>()
+                + out_row
+                    .iter()
+                    .map(crate::budget::value_bytes)
+                    .sum::<usize>();
+            if pending_bytes >= 64 * 1024 {
+                crate::budget::charge_checked(pending_bytes)?;
+                pending_bytes = 0;
+            }
+        }
         out_rows.push(out_row);
+    }
+    if metered && pending_bytes > 0 {
+        crate::budget::charge_checked(pending_bytes)?;
     }
 
     let meta = match out_meta {

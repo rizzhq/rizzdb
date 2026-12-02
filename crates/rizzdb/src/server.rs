@@ -54,6 +54,7 @@ impl Server {
         let shutdown = Arc::new(AtomicBool::new(false));
         let next_pid = Arc::new(AtomicU32::new(1));
         let engine = db.engine_arc();
+        let query_pool = db.query_memory_pool().cloned();
 
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_thread = thread::Builder::new()
@@ -65,12 +66,18 @@ impl Server {
                         Ok((stream, _peer)) => {
                             let pid = next_pid.fetch_add(1, Ordering::Relaxed);
                             let client_engine = Arc::clone(&engine);
+                            let client_pool = query_pool.clone();
                             let client_shutdown = Arc::clone(&accept_shutdown);
                             if let Ok(h) = thread::Builder::new()
                                 .name(format!("rizzdb-conn-{pid}"))
                                 .spawn(move || {
-                                    let _ =
-                                        handle_client(stream, client_engine, pid, &client_shutdown);
+                                    let _ = handle_client(
+                                        stream,
+                                        client_engine,
+                                        client_pool,
+                                        pid,
+                                        &client_shutdown,
+                                    );
                                 })
                             {
                                 clients.push(h);
@@ -146,6 +153,7 @@ fn io_err(op: &'static str, err: io::Error) -> Error {
 fn handle_client(
     mut stream: TcpStream,
     engine: Arc<Engine>,
+    query_pool: Option<Arc<rizzdb_query::QueryMemoryPool>>,
     pid: u32,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
@@ -171,6 +179,7 @@ fn handle_client(
     let mut conn = Connection {
         session: engine.session(),
         engine,
+        query_pool,
         txn: None,
     };
 

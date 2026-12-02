@@ -206,6 +206,62 @@ pub trait Reader {
         let _ = (index, query, within, limit);
         Err(unsupported("fts_search"))
     }
+    /// Returns up to `limit` BM25-ranked [`RowId`]s from fulltext index `index` restricted to
+    /// `within`, without decoding full row payloads when supported (`Txn::fts_rank`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::fts_search`].
+    fn fts_rank(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<RowId>> {
+        Ok(self.fts_search(index, query, within, limit)?.ids)
+    }
+    /// Fetches visible rows of table `t` matching `ids`, projected to `columns`, in ascending
+    /// `RowId` order (`Txn::fetch_rows_columns`). Missing/deleted rows are omitted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::rows`].
+    fn fetch_rows_columns(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
+        let def = self.table_def(t)?;
+        if ids.is_empty() {
+            return Ok(Batch {
+                row_ids: Vec::new(),
+                columns: columns
+                    .iter()
+                    .map(|c| Column::empty(def.columns[c.index()].data_type))
+                    .collect(),
+            });
+        }
+        let mut set: std::collections::BTreeSet<RowId> = ids.iter().copied().collect();
+        let mut out = Batch {
+            row_ids: Vec::with_capacity(set.len()),
+            columns: columns
+                .iter()
+                .map(|c| Column::with_capacity(def.columns[c.index()].data_type, set.len()))
+                .collect(),
+        };
+        for batch in self.rows(t, columns)? {
+            let batch = batch?;
+            for (r, id) in batch.row_ids.iter().enumerate() {
+                if set.remove(id) {
+                    out.row_ids.push(*id);
+                    for (dst, src) in out.columns.iter_mut().zip(&batch.columns) {
+                        dst.push_from(src, r);
+                    }
+                    if set.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
     /// Phase 24: [`rizzdb_txn::Txn::facet_candidates_estimate`]. Default: `None`.
     fn facet_candidates_estimate(
         &self,
@@ -388,6 +444,18 @@ impl Reader for Txn<'_> {
         limit: usize,
     ) -> Result<rizzdb_txn::FtsHits> {
         Txn::fts_search(self, index, query, within, limit)
+    }
+    fn fts_rank(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<Vec<RowId>> {
+        Txn::fts_rank(self, index, query, within, limit)
+    }
+    fn fetch_rows_columns(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
+        Txn::fetch_rows_columns(self, t, ids, columns)
     }
 }
 

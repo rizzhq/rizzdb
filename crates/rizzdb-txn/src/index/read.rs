@@ -388,6 +388,70 @@ impl Txn<'_> {
         Ok(batch)
     }
 
+    /// Fetches the visible rows among `ids` at the transaction's snapshot with its write set
+    /// overlaid, projected to `columns`, in ascending `RowId` order. Missing/deleted rows are
+    /// skipped.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable` or storage read errors.
+    pub fn fetch_rows_columns(
+        &self,
+        table: rizzdb_core::TableId,
+        ids: &[RowId],
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        self.guarded(Some(table), || {
+            let def = self.table_def_unguarded(table)?;
+            if ids.is_empty() {
+                return Ok(Batch {
+                    row_ids: Vec::new(),
+                    columns: columns
+                        .iter()
+                        .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                        .collect(),
+                });
+            }
+            let mut sorted: Vec<RowId> = ids.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            let mut committed_ids = Vec::with_capacity(sorted.len());
+            let mut own: Vec<(RowId, &Row)> = Vec::new();
+            for id in sorted {
+                match self.writes.get(&(table, id)) {
+                    Some(
+                        crate::txn::WriteOp::Insert(row)
+                        | crate::txn::WriteOp::Update(row, _)
+                        | crate::txn::WriteOp::Patch(row, ..),
+                    ) => own.push((id, row)),
+                    Some(crate::txn::WriteOp::Delete(..)) => {}
+                    None => committed_ids.push(id),
+                }
+            }
+            let committed = if committed_ids.is_empty() {
+                Batch {
+                    row_ids: Vec::new(),
+                    columns: columns
+                        .iter()
+                        .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                        .collect(),
+                }
+            } else {
+                self.reader_of(table)
+                    .multi_get(
+                        self.snapshot.read_ts,
+                        &committed_ids,
+                        Projection::Columns { def: &def, columns },
+                    )?
+                    .into_batch()
+                    .expect("a projected read")
+            };
+            Ok(merge_batch(committed, &own, &def, columns))
+        })
+    }
+
     /// Number of visible rows per value of the indexed column (no zeros), in value order,
     /// through the bitmap index (Phase 7c spec, "Facet counts"): cardinalities for clean rows,
     /// rechecks for dirty ones, then the transaction's own writes.

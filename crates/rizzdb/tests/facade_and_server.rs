@@ -1090,5 +1090,73 @@ fn read_queries_fail_past_the_query_memory_limit() {
         .query("SELECT id FROM t ORDER BY id DESC LIMIT 5")
         .unwrap();
     assert_eq!(rows.len(), 5);
+    // Connection, PreparedStatement, expression scans, and DISTINCT are also metered.
+    let mut conn = db.connect();
+    assert!(over(conn.query("SELECT id, s FROM t")));
+    let stmt = db.prepare("SELECT id, s FROM t WHERE g >= $1").unwrap();
+    assert!(over(stmt.query(&[Value::Int64(0)])));
+    assert!(over(db.query("SELECT id + 1, s FROM t")));
+    assert!(over(db.query("SELECT DISTINCT id, s FROM t")));
     assert_eq!(pool.used(), 0);
+}
+
+#[test]
+fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
+    use rizzdb::{FacetQuery, Order};
+    let db = Database::in_memory().unwrap();
+    db.execute("CREATE TABLE docs (id INT PRIMARY KEY, grp INT NOT NULL, price INT NOT NULL, title TEXT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE FULLTEXT INDEX idx_docs_fts ON docs (title)")
+        .unwrap();
+    let mut vals = Vec::new();
+    for i in 1..=200i64 {
+        let title = if i % 2 == 0 {
+            format!("Wireless Gadget {i}")
+        } else {
+            format!("Wired Cable {i}")
+        };
+        vals.push(format!("({i}, {}, {}, '{title}')", i % 4, (i * 37) % 500));
+    }
+    db.execute(&format!("INSERT INTO docs VALUES {}", vals.join(", ")))
+        .unwrap();
+
+    // No bitmap index exists on `docs`: facet_rows must still return exact BM25 and Top-K sorted pages.
+    let q_bm25 = FacetQuery::table("docs")
+        .matching("idx_docs_fts", "wireless")
+        .select("grp", vec![Value::Int64(2)]);
+    let (total, bm25_page) = db
+        .facet_rows(&q_bm25, &["id", "grp", "title"], &[], 0, 5)
+        .unwrap();
+    assert_eq!(total, 50);
+    assert_eq!(bm25_page.len(), 5);
+    for r in bm25_page.iter() {
+        assert_eq!(r.get_i64("grp").unwrap(), Some(2));
+        assert!(r.get_str("title").unwrap().unwrap().contains("Wireless"));
+    }
+
+    let (total_sorted, sorted_page) = db
+        .facet_rows(
+            &q_bm25,
+            &["id", "price"],
+            &[("price", Order::Desc), ("id", Order::Asc)],
+            3,
+            5,
+        )
+        .unwrap();
+    assert_eq!(total_sorted, 50);
+    let mut expected: Vec<(i64, i64)> = (1..=200i64)
+        .filter(|&i| i % 2 == 0 && i % 4 == 2)
+        .map(|i| ((i * 37) % 500, i))
+        .collect();
+    expected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let got: Vec<(i64, i64)> = sorted_page
+        .iter()
+        .map(|r| {
+            (
+                r.get_i64("price").unwrap().unwrap(),
+                r.get_i64("id").unwrap().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(got, expected[3..8].to_vec());
 }
