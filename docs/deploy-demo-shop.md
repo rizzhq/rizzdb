@@ -107,7 +107,7 @@ and `GCP_PROJECT`.
 - **Cloud Run itself** creates a span for each incoming request and passes the trace on in
   `traceparent` / `X-Cloud-Trace-Context`. The app continues that trace.
 - **The app** sends a server span plus one child span per RizzDB operation (`rizzdb.sql`,
-  `rizzdb.facets`, ...: statement, plan, rows, `rows_fetched`) as OTLP/HTTP JSON to the Telemetry
+  `rizzdb.facets`, ...: statement, plan, rows, `rows_fetched`; start and duration as measured) as OTLP/HTTP JSON to the Telemetry
   API. The spans carry the resource attribute `gcp.project_id`. The token comes from the metadata
   server, for the service account `rizzdb-demo-run`, which needs `roles/telemetry.tracesWriter`. The
   APIs `telemetry.googleapis.com` and `cloudtrace.googleapis.com` must be enabled. Without Cloud
@@ -119,7 +119,9 @@ and `GCP_PROJECT`.
   therefore pays one export round-trip (the first after a pause pays the TLS handshake too).
 - **Logs:** each API request writes one structured JSON line with `httpRequest`, the RizzDB
   queries, and `logging.googleapis.com/trace` / `spanId`, so Logs Explorer shows it under its trace.
-  The field `otel_export` holds `ms` (duration of the export), `ok`, and `error` (transport error, or the HTTP
+  The field `otel_export` holds `ms` (duration of the export, split into `token_ms` for the
+  metadata-server token and `http_ms` for the POST; `retried` when a stale pooled connection was
+  replaced), `ok`, and `error` (transport error, or the HTTP
   status and the API's error body).
 
 Check the export:

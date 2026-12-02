@@ -21,6 +21,8 @@ pub struct QueryTrace {
     pub sql: String,
     /// Execution duration in milliseconds.
     pub ms: f64,
+    /// Wall-clock start (Unix nanoseconds) for the OTel span; `0` = unknown.
+    pub start_unix_ns: u64,
     /// Rows or items returned.
     pub rows: usize,
     /// Optional physical scan plan summary (e.g. `OrderedIndex idx_products_cat_rating ...`).
@@ -39,6 +41,13 @@ impl QueryTrace {
             "rows": self.rows,
         });
         if let Some(obj) = v.as_object_mut() {
+            if self.start_unix_ns > 0 {
+                // A string: the value exceeds the integer precision of JavaScript numbers.
+                obj.insert(
+                    "start_unix_ns".to_owned(),
+                    serde_json::Value::String(self.start_unix_ns.to_string()),
+                );
+            }
             if let Some(plan) = &self.plan {
                 obj.insert("plan".to_owned(), serde_json::Value::String(plan.clone()));
             }
@@ -171,6 +180,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql: format!("FACETS products [{path:?}] count(category_id)"),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: fc.columns.first().map_or(0, Vec::len),
             plan: Some(format!("FacetPath::{path:?}")),
             ..Default::default()
@@ -312,6 +322,7 @@ impl ShopApp {
                 fts_res.total_hits
             ),
             ms: fts_ms,
+            start_unix_ns: crate::otel::unix_ns_at(t_fts),
             rows: fts_res.rows.len(),
             plan: Some("FtsIndex idx_products_fts".to_owned()),
             rows_fetched: Some(fts_res.rows.len()),
@@ -411,6 +422,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql: list_sql,
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -531,6 +543,7 @@ impl ShopApp {
                 "FACETS products [{path_label}] disjunctive({num_counted} facets, {num_sel} active selections)"
             ),
             ms,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: fc.matched,
             plan: Some(format!("FacetPath::{path_label}")),
             ..Default::default()
@@ -569,6 +582,7 @@ impl ShopApp {
                 fts_res.total_hits
             ),
             ms: fts_ms,
+            start_unix_ns: crate::otel::unix_ns_at(t_fts),
             rows: fts_res.rows.len(),
             plan: Some("FtsIndex idx_products_fts".to_owned()),
             rows_fetched: Some(fts_res.rows.len()),
@@ -745,6 +759,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql,
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -763,6 +778,7 @@ impl ShopApp {
                 self.current_week
             ),
             ms: te.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(te),
             rows: 1,
             ..Default::default()
         });
@@ -783,6 +799,7 @@ impl ShopApp {
                 self.current_week
             ),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: usize::from(added),
             ..Default::default()
         };
@@ -894,6 +911,7 @@ impl ShopApp {
                 line_details.len()
             ),
             ms: t_tx.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t_tx),
             rows: line_details.len() + 1,
             ..Default::default()
         });
@@ -908,6 +926,7 @@ impl ShopApp {
                 self.current_week
             ),
             ms: te.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(te),
             rows: 1,
             ..Default::default()
         });
@@ -935,6 +954,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql,
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -967,6 +987,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql: status_sql.to_owned(),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: status_rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -998,6 +1019,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql: cat_sql.to_owned(),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: cat_rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -1029,6 +1051,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql: top_sql.to_owned(),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: top_rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
@@ -1058,6 +1081,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql: "EventStore::funnel(signup -> view -> cart -> purchase, weeks 0..20)".to_owned(),
             ms: tf.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(tf),
             rows: 4,
             ..Default::default()
         });
@@ -1074,6 +1098,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql: "EventStore::cohort(base='signup', target='view', 12x8)".to_owned(),
             ms: tc.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(tc),
             rows: cohort_tbl.rows.len(),
             ..Default::default()
         });
@@ -1153,6 +1178,7 @@ impl ShopApp {
                 let trace = QueryTrace {
                     sql: trimmed.to_owned(),
                     ms,
+                    start_unix_ns: crate::otel::unix_ns_at(t0),
                     rows: total_rows,
                     ..Default::default()
                 };
@@ -1168,6 +1194,7 @@ impl ShopApp {
                 let trace = QueryTrace {
                     sql: trimmed.to_owned(),
                     ms,
+                    start_unix_ns: crate::otel::unix_ns_at(t0),
                     rows: 1,
                     ..Default::default()
                 };
@@ -1191,6 +1218,7 @@ impl ShopApp {
         traces.push(QueryTrace {
             sql: sql.to_owned(),
             ms,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
             rows: 1,
             ..Default::default()
         });
