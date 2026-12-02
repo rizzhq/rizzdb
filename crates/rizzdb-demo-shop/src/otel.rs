@@ -95,6 +95,8 @@ pub struct DbSpan {
     pub rows_fetched: Option<usize>,
     /// Ordered-index entries asked (when available).
     pub ordered_entries_asked: Option<usize>,
+    /// Wall-clock start (Unix nanoseconds), when the shop recorded it.
+    pub start_unix_ns: Option<u64>,
 }
 
 struct CompletedRequest {
@@ -125,7 +127,19 @@ struct OtelRuntime {
 /// Outcome of the synchronous OTLP export of one request.
 struct ExportOutcome {
     ms: f64,
+    phases: ExportPhases,
     error: Option<String>,
+}
+
+/// Where an export's time went (logged as `otel_export.token_ms` / `http_ms` / `retried`).
+#[derive(Default)]
+struct ExportPhases {
+    /// Getting the metadata-server token (near 0 while cached).
+    token_ms: f64,
+    /// The POST until the response body is read, both attempts included.
+    http_ms: f64,
+    /// The first attempt failed on transport (e.g. a stale pooled connection) and was retried.
+    retried: bool,
 }
 
 fn runtime() -> &'static OtelRuntime {
@@ -174,6 +188,12 @@ pub fn now_unix_ns() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// Wall-clock time (Unix nanoseconds) of the monotonic instant `t`, which lies in the past.
+pub fn unix_ns_at(t: Instant) -> u64 {
+    let ago = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    now_unix_ns().saturating_sub(ago)
+}
+
 /// Records a completed HTTP API request: exports its OTLP spans (when an endpoint is set) and
 /// emits a structured Cloud Logging JSON line (when enabled).
 ///
@@ -212,7 +232,8 @@ pub fn record_api_request(
         };
         let payload = build_otlp_payload(&[req], &rt.service_name, rt.gcp_project.as_deref());
         let t0 = Instant::now();
-        let error = post_otlp(&rt.agent, url, &payload, &rt.token_cache).err();
+        let mut phases = ExportPhases::default();
+        let error = post_otlp(&rt.agent, url, &payload, &rt.token_cache, &mut phases).err();
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if let Some(err) = &error
             && !rt.json_logs
@@ -220,7 +241,7 @@ pub fn record_api_request(
         {
             eprintln!("rizzdb-otel: export to {url} failed (suppressing further warnings): {err}");
         }
-        ExportOutcome { ms, error }
+        ExportOutcome { ms, phases, error }
     });
 
     if rt.json_logs {
@@ -260,6 +281,9 @@ pub fn record_api_request(
                     "otel_export".to_owned(),
                     json!({
                         "ms": (exp.ms * 1000.0).round() / 1000.0,
+                        "token_ms": (exp.phases.token_ms * 1000.0).round() / 1000.0,
+                        "http_ms": (exp.phases.http_ms * 1000.0).round() / 1000.0,
+                        "retried": exp.phases.retried,
                         "ok": exp.error.is_none(),
                         "error": exp.error,
                     }),
@@ -288,6 +312,10 @@ fn extract_db_spans(v: &Value) -> Vec<DbSpan> {
                 .get("ordered_entries_asked")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
+            let start_unix_ns = q
+                .get("start_unix_ns")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok());
             let name = if sql.starts_with("FACETS ") {
                 "rizzdb.facets"
             } else if sql.starts_with("FTS ") {
@@ -306,6 +334,7 @@ fn extract_db_spans(v: &Value) -> Vec<DbSpan> {
                 rows,
                 rows_fetched,
                 ordered_entries_asked,
+                start_unix_ns,
             })
         })
         .collect()
@@ -344,10 +373,15 @@ fn build_otlp_payload(
         }
         spans.push(root);
 
+        // Operations without a recorded start are laid out one after another from the request
+        // start (their durations are exact, their positions approximate).
         let mut cursor_ns = req.start_unix_ns;
         for db in &req.db_spans {
             let dur_ns = (db.ms.max(0.0) * 1_000_000.0) as u64;
-            let end_ns = cursor_ns.saturating_add(dur_ns).min(req.end_unix_ns);
+            let start_ns = db
+                .start_unix_ns
+                .map_or(cursor_ns, |s| s.clamp(req.start_unix_ns, req.end_unix_ns));
+            let end_ns = start_ns.saturating_add(dur_ns).min(req.end_unix_ns);
             let mut db_attrs = vec![
                 kv_str("db.system", "rizzdb"),
                 kv_str("db.statement", &db.statement),
@@ -369,7 +403,7 @@ fn build_otlp_payload(
                 "parentSpanId": req.ctx.span_id,
                 "name": db.name,
                 "kind": 3, // SPAN_KIND_CLIENT
-                "startTimeUnixNano": cursor_ns.to_string(),
+                "startTimeUnixNano": start_ns.to_string(),
                 "endTimeUnixNano": end_ns.to_string(),
                 "attributes": db_attrs,
                 "status": { "code": 1 },
@@ -431,13 +465,18 @@ fn post_otlp(
     url: &str,
     payload: &Value,
     token_cache: &Mutex<Option<(String, Instant)>>,
+    phases: &mut ExportPhases,
 ) -> Result<(), String> {
+    let t_token = Instant::now();
     let bearer = if url.contains("googleapis.com") {
         let mut cache = token_cache.lock().unwrap_or_else(|e| e.into_inner());
-        Some(fetch_gcp_token(agent, &mut cache)?)
+        let tok = fetch_gcp_token(agent, &mut cache);
+        phases.token_ms = t_token.elapsed().as_secs_f64() * 1000.0;
+        Some(tok?)
     } else {
         None
     };
+    let t_http = Instant::now();
     let body = payload.to_string();
     let send = || {
         let mut req = agent.post(url).header("Content-Type", "application/json");
@@ -450,12 +489,18 @@ fn post_otlp(
     // idle; retry a transport error once on a fresh connection (a duplicate span is harmless).
     let mut resp = match send() {
         Ok(resp) => resp,
-        Err(_) => send().map_err(|e| format!("POST {url}: {e}"))?,
+        Err(_) => {
+            phases.retried = true;
+            let r = send();
+            phases.http_ms = t_http.elapsed().as_secs_f64() * 1000.0;
+            r.map_err(|e| format!("POST {url}: {e}"))?
+        }
     };
     let status = resp.status().as_u16();
     // Always read the body to its end: only then does ureq return the connection to the pool
     // (an unread body closes it, and every export would pay a new TLS handshake).
     let text = resp.body_mut().read_to_string().unwrap_or_default();
+    phases.http_ms = t_http.elapsed().as_secs_f64() * 1000.0;
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text: String = text.chars().take(500).collect();
     if !(200..300).contains(&status) {
@@ -657,15 +702,23 @@ mod tests {
                 rows: 24,
                 rows_fetched: Some(24),
                 ordered_entries_asked: Some(25),
+                start_unix_ns: Some(1_004_000_000),
             }],
         };
         let payload = build_otlp_payload(&[req], "rizzdb-demo-shop", Some("demo-project"));
+        let spans = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"];
+        assert_eq!(
+            spans[1]["startTimeUnixNano"], "1004000000",
+            "recorded start is kept"
+        );
+        assert_eq!(spans[1]["endTimeUnixNano"], "1008200000");
         let cache = Mutex::new(None);
         post_otlp(
             &http_agent(),
             &format!("http://{addr}/v1/traces"),
             &payload,
             &cache,
+            &mut ExportPhases::default(),
         )
         .expect("post_otlp ok");
 
@@ -698,6 +751,7 @@ mod tests {
             &format!("http://{addr}/v1/traces"),
             &payload,
             &Mutex::new(None),
+            &mut ExportPhases::default(),
         )
         .expect_err("400 must be an error");
         server.join().expect("server join");
@@ -730,8 +784,10 @@ mod tests {
         let url = format!("http://{addr}/v1/traces");
         let payload = json!({ "resourceSpans": [] });
         let cache = Mutex::new(None);
-        post_otlp(&agent, &url, &payload, &cache).expect("first export ok");
-        let err = post_otlp(&agent, &url, &payload, &cache).expect_err("partial success");
+        post_otlp(&agent, &url, &payload, &cache, &mut ExportPhases::default())
+            .expect("first export ok");
+        let err = post_otlp(&agent, &url, &payload, &cache, &mut ExportPhases::default())
+            .expect_err("partial success");
         assert!(err.contains("2 spans rejected"), "{err}");
         assert!(err.contains("too old"), "{err}");
         assert_eq!(server.join().expect("server join").len(), 2);
