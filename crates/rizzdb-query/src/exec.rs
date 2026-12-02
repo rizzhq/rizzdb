@@ -158,7 +158,11 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     &mut pred,
                 )?
             } else {
-                reader.index_range_keep(index.id, range, keep)?
+                // Phase 61 (`#36`): only the needed columns, from the storage's projected read.
+                let batch =
+                    reader.index_range_keep_columns(t, index.id, range, keep, &plan.needed)?;
+                FETCHED.with(|f| f.set(batch.row_ids.len()));
+                return Ok(Input::One(Some(batch)));
             };
             FETCHED.with(|f| f.set(rows.len()));
             rows_to_batch(plan, rows)

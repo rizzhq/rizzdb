@@ -61,6 +61,79 @@ impl crate::Txn<'_> {
     ) -> rizzdb_core::Result<Vec<(RowId, Row)>> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
+            let read = self.index_keep_read(i, range, keep)?;
+            self.index_rows(i, table, read)
+        })
+    }
+
+    /// Phase 61 (`#36`): [`crate::Txn::index_range_keep`] as a batch of `columns` (table columns, in
+    /// this order), in `RowId` order: the committed rows by one projected `multi_get`
+    /// (`Projection::Columns`, the storage decodes only `columns`; none for `COUNT(*)`), the
+    /// write set's images merged in. An ordered read over 190k of the demo's 1M products
+    /// materialized every column of every row (~350 MB of small allocations for a
+    /// `COUNT(*)`, most of it then held by the allocator).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`].
+    pub fn index_range_keep_columns(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        keep: &IndexKeep,
+        columns: &[rizzdb_core::ColumnId],
+    ) -> rizzdb_core::Result<rizzdb_core::Batch> {
+        let table = self.ordered_index_table(i)?;
+        self.guarded(Some(table), || {
+            let read = self.index_keep_read(i, range, keep)?;
+            if cfg!(debug_assertions) {
+                // The Phase 30a recheck of every committed row against its entry.
+                drop(self.index_rows(i, table, read.clone())?);
+            }
+            let def = self.def_of(table)?.clone();
+            let mut own: Vec<(RowId, &Row)> = read
+                .iter()
+                .filter_map(|(_, id, row)| row.as_ref().map(|r| (*id, r)))
+                .collect();
+            own.sort_unstable_by_key(|(id, _)| *id);
+            let mut ids: Vec<RowId> = read
+                .iter()
+                .filter(|(_, _, row)| row.is_none())
+                .map(|(_, id, _)| *id)
+                .collect();
+            ids.sort_unstable();
+            let authority = self.reader_of(table);
+            let committed = self.fetch_from_store(&*authority, &def, &ids, columns)?;
+            Ok(crate::index::merge_batch(committed, &own, &def, columns))
+        })
+    }
+
+    /// Phase 61 (`#36`): about how many entries of ordered index `i` lie in `range` (committed
+    /// runs' metadata, no I/O; the write set and memtables not counted), for the planner's cost
+    /// model; `None` when the index is not readable or its storage cannot tell.
+    pub fn ordered_range_estimate(&self, i: IndexId, range: &rizzdb_core::KeyRange) -> Option<u64> {
+        if !self.index_readable(i) {
+            return None;
+        }
+        let table = self.ordered_index_table(i).ok()?;
+        self.reader_of(table).index_entries_estimate(i, range)
+    }
+
+    /// Phase 61 (`#36`): about how many committed rows table `t` holds (its row tree's run
+    /// metadata), for the planner's cost model; `None` when its storage cannot tell.
+    pub fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
+        self.reader_of(t).rows_estimate()
+    }
+
+    /// The entries of ordered index `i` in `range` that `keep` selects, in index order, with
+    /// the write set overlaid (own rows carry their image).
+    fn index_keep_read(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        keep: &IndexKeep,
+    ) -> rizzdb_core::Result<Vec<(Key, RowId, Option<Row>)>> {
+        {
             let ties = |ix: &OrderedIx, key: &Key, tie: &std::ops::Range<usize>| {
                 ix.decode(key)
                     .map(|(tuple, _)| tuple[tie.clone()].to_vec())
@@ -113,8 +186,8 @@ impl crate::Txn<'_> {
                     }
                 }
             };
-            self.index_rows(i, table, read)
-        })
+            Ok(read)
+        }
     }
 
     /// Chunked early-stopping ordered-index scan with a row predicate and `ORDER BY … LIMIT`

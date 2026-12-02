@@ -733,7 +733,61 @@ on_storages!(
     replayed_entries_equal_live_ones,
     index_reads_equal_a_filtered_scan,
     unique_gets_and_refusals,
+    projected_keep_reads_equal_projected_rows,
 );
+
+/// Phase 61 (`#36`): `index_range_keep_columns` returns the columns `index_range_keep`'s rows
+/// hold, in `RowId` order, for every `keep`, with the write set's inserts, updates and deletes
+/// overlaid, and only the row ids when no column is asked (`COUNT(*)`).
+fn projected_keep_reads_equal_projected_rows() {
+    let vfs = SimVfs::new(61);
+    let (e, t, _) = engine(&vfs, false);
+    let (team_ix, _) = e
+        .create_ordered_index_empty("people_team", t, vec![TEAM], false)
+        .unwrap();
+    let mut ids = Vec::new();
+    for k in 0..60_i64 {
+        let email = format!("p{k}@x");
+        ids.push(insert(&e, t, row(k, Some(&email), k % 4)).unwrap());
+    }
+    let mut tx = e.begin();
+    tx.insert(t, row(100, Some("new1@x"), 2)).unwrap();
+    tx.insert(t, row(101, None, 0)).unwrap();
+    tx.update(t, ids[3], row(3, Some("moved@x"), 0)).unwrap();
+    tx.update(t, ids[8], row(8, Some("p8@x"), 3)).unwrap();
+    tx.delete(t, ids[5]).unwrap();
+    tx.delete(t, ids[12]).unwrap();
+    let all = rizzdb_core::KeyRange::all();
+    let keeps = [
+        rizzdb_txn::IndexKeep::All,
+        rizzdb_txn::IndexKeep::First { n: 7, tie: 0..1 },
+        rizzdb_txn::IndexKeep::Last { n: 9, tie: 0..1 },
+        rizzdb_txn::IndexKeep::First { n: 0, tie: 0..1 },
+    ];
+    let def = tx.table_def(t).unwrap();
+    for keep in &keeps {
+        for columns in [vec![EMAIL, TEAM], vec![TEAM], Vec::new()] {
+            let mut rows = tx.index_range_keep(team_ix, &all, keep).unwrap();
+            rows.sort_by_key(|(id, _)| *id);
+            let batch = tx
+                .index_range_keep_columns(team_ix, &all, keep, &columns)
+                .unwrap();
+            assert_eq!(
+                batch.row_ids,
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                "{keep:?} {columns:?}"
+            );
+            assert_eq!(batch.columns.len(), columns.len());
+            for (j, c) in columns.iter().enumerate() {
+                let want: Vec<Value> = rows.iter().map(|(_, r)| r.slot(&def, *c).clone()).collect();
+                let got: Vec<Value> = (0..batch.row_ids.len())
+                    .map(|r| batch.columns[j].get(r))
+                    .collect();
+                assert_eq!(got, want, "{keep:?} column {c:?}");
+            }
+        }
+    }
+}
 
 /// Item 13 (found by the `lsm-reads` index kinds): a limited index read over a long prefix
 /// reads about the blocks its `limit` entries need, not a work batch of entries (it asked

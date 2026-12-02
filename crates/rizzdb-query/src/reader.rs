@@ -51,6 +51,50 @@ pub trait Reader {
             message: format!("this reader has no ordered index {i}"),
         })
     }
+    /// Phase 61 (`#36`): about how many entries of ordered index `i` lie in `range`
+    /// (`Txn::ordered_range_estimate`). Default: `None` (no estimate).
+    fn ordered_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {
+        let _ = (i, range);
+        None
+    }
+    /// Phase 61 (`#36`): about how many rows table `t` holds (`Txn::table_rows_estimate`).
+    /// Default: `None`.
+    fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
+        let _ = t;
+        None
+    }
+    /// Phase 61 (`#36`): [`Reader::index_range_keep`] as a batch of `columns` of table `t`, in
+    /// `RowId` order (`Txn::index_range_keep_columns`: the storage decodes only `columns`).
+    /// Default: the full rows of `index_range_keep`, projected.
+    fn index_range_keep_columns(
+        &self,
+        t: TableId,
+        i: IndexId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        let def = self.table_def(t)?;
+        let mut rows = self.index_range_keep(i, range, keep)?;
+        rows.sort_by_key(|(id, _)| *id);
+        let mut out: Vec<rizzdb_core::Column> = columns
+            .iter()
+            .map(|c| {
+                rizzdb_core::Column::with_capacity(def.columns[c.index()].data_type, rows.len())
+            })
+            .collect();
+        let mut row_ids = Vec::with_capacity(rows.len());
+        for (id, row) in &rows {
+            row_ids.push(*id);
+            for (col, c) in out.iter_mut().zip(columns) {
+                col.push(row.slot(&def, *c));
+            }
+        }
+        Ok(Batch {
+            row_ids,
+            columns: out,
+        })
+    }
     /// Chunked early-stopping ordered-index scan with a row predicate and `ORDER BY … LIMIT`
     /// pushdown (`Txn::index_range_filter_limit`). Default: falls back to `index_range_keep`
     /// with `IndexKeep::All` and filters in memory.
@@ -237,6 +281,22 @@ impl Reader for Txn<'_> {
         keep: &rizzdb_txn::IndexKeep,
     ) -> Result<Vec<(RowId, Row)>> {
         Txn::index_range_keep(self, i, range, keep)
+    }
+    fn ordered_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {
+        Txn::ordered_range_estimate(self, i, range)
+    }
+    fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
+        Txn::table_rows_estimate(self, t)
+    }
+    fn index_range_keep_columns(
+        &self,
+        _t: TableId,
+        i: IndexId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        Txn::index_range_keep_columns(self, i, range, keep, columns)
     }
     fn index_range_filter_limit(
         &self,

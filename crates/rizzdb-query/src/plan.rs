@@ -607,7 +607,9 @@ fn ordered_scan(
             std::cmp::Reverse(index.id.get()),
         );
         if best.as_ref().is_none_or(|((b, _), _)| score > *b) {
-            let bounded = score.0 || has_keep || matches_order_limit || ranged;
+            // Phase 61 (`#36`): a range alone no longer bounds the work (a range over 1M entries
+            // read them all); with an estimate it competes on cost like an equality prefix.
+            let bounded = score.0 || has_keep || matches_order_limit;
             best = Some((
                 (score, bounded),
                 Scan::OrderedIndex {
@@ -624,8 +626,17 @@ fn ordered_scan(
     Ok(best.map(|((_, bounded), scan)| OrderedChoice { scan, bounded }))
 }
 
-/// Rows an equality-prefix ordered read visits: the smallest bitmap estimate of its equality
-/// columns that have a bitmap index (`None` when none has one, or none covers the snapshot now).
+/// Phase 61 (`#36`): a range estimate below this many entries does not override the ordered
+/// rule. The storage counts whole blocks (an index block holds a few hundred entries), so a
+/// small read's estimate can be off by a block at each end; below this an ordered read is cheap
+/// whatever the alternative.
+const RANGE_ESTIMATE_MIN_ENTRIES: u64 = 4096;
+
+/// Rows an unbounded ordered read visits, or `None` (today's rule). An equality prefix alone
+/// takes the smallest bitmap estimate of its equality columns (Phase 59), else the storage's
+/// range estimate; a range takes the storage's estimate of the entries in its range first
+/// (Phase 61: the prefix's bitmap would count the whole prefix). A range estimate counts only
+/// from [`RANGE_ESTIMATE_MIN_ENTRIES`] entries, against the table's row estimate.
 fn ordered_estimate(
     reader: &impl Reader,
     table: TableId,
@@ -633,9 +644,42 @@ fn ordered_estimate(
     indexes: &[IndexDef],
     scan: &Scan,
 ) -> Option<rizzdb_txn::Estimate> {
-    let Scan::OrderedIndex { index, eq, .. } = scan else {
+    let Scan::OrderedIndex {
+        index,
+        eq,
+        range,
+        lower,
+        upper,
+        ..
+    } = scan
+    else {
         return None;
     };
+    let from_range = || {
+        let entries = reader.ordered_range_estimate(index.id, range)?;
+        let rows = reader.table_rows_estimate(table)?;
+        (entries >= RANGE_ESTIMATE_MIN_ENTRIES && rows > 0).then(|| rizzdb_txn::Estimate {
+            candidates: entries.min(rows),
+            rows,
+        })
+    };
+    let ranged = !matches!(lower, Bound::Unbounded) || !matches!(upper, Bound::Unbounded);
+    if ranged {
+        return from_range();
+    }
+    prefix_bitmap_estimate(reader, table, def, indexes, index, eq).or_else(from_range)
+}
+
+/// Phase 59 (`#32`): the smallest bitmap estimate of an ordered read's equality columns that
+/// have a bitmap index.
+fn prefix_bitmap_estimate(
+    reader: &impl Reader,
+    table: TableId,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    index: &IndexDef,
+    eq: &[Value],
+) -> Option<rizzdb_txn::Estimate> {
     let mut best: Option<rizzdb_txn::Estimate> = None;
     for (c, v) in index.ordered_columns().iter().zip(eq) {
         let Some((bitmap, position)) = bitmap_index_on(def, indexes, *c) else {
@@ -663,9 +707,9 @@ fn ordered_estimate(
     best
 }
 
-/// Phase 59 (`#32`): an ordered read whose index bounds no work (an equality prefix alone, no
-/// range or `ORDER BY ... LIMIT` pushdown) visits `visited.candidates` rows one index entry at a
-/// time. The bitmap scan wins when the cost model prefers it to the full scan and it fetches no
+/// Phase 59 (`#32`), Phase 61 (`#36`): an ordered read whose index bounds no work (an
+/// equality prefix or a range without an `ORDER BY ... LIMIT` pushdown) visits
+/// `visited.candidates` entries and fetches their rows' needed columns. The bitmap scan wins when the cost model prefers it to the full scan and it fetches no
 /// more rows; otherwise the full scan wins when the cost model prefers it to fetching the
 /// ordered read's rows; else the ordered read stays.
 #[allow(clippy::too_many_arguments)]
@@ -693,8 +737,14 @@ fn unbounded_ordered_or_cheaper(
         Scan::TableColumns { .. } => TableStorage::Column,
         _ => TableStorage::Lsm,
     };
-    let eq_len = match &ordered {
-        Scan::OrderedIndex { eq, .. } => eq.len(),
+    let answered = match &ordered {
+        Scan::OrderedIndex {
+            eq, lower, upper, ..
+        } => {
+            eq.len()
+                + usize::from(!matches!(lower, Bound::Unbounded))
+                + usize::from(!matches!(upper, Bound::Unbounded))
+        }
         _ => 0,
     };
     let filter_conjuncts = conjunct_count(bound.filter.as_ref());
@@ -707,7 +757,7 @@ fn unbounded_ordered_or_cheaper(
             .needed_columns_with_filter(bound.filter.as_ref())
             .len(),
         filter_conjuncts,
-        residual_conjuncts: filter_conjuncts.saturating_sub(eq_len),
+        residual_conjuncts: filter_conjuncts.saturating_sub(answered),
         is_facet_fetch: false,
     });
     if ordered_cheaper {
@@ -720,9 +770,9 @@ fn unbounded_ordered_or_cheaper(
 /// The ordered-index read [`ordered_scan`] picked.
 struct OrderedChoice {
     scan: Scan,
-    /// The index bounds the work: a unique point read, an `ORDER BY ... LIMIT` pushdown (kept
-    /// rows or a matching order with an early stop), or a range. `false` for an equality prefix
-    /// alone, which reads every matching row one index entry at a time.
+    /// The index bounds the work: a unique point read or an `ORDER BY ... LIMIT` pushdown (kept
+    /// rows or a matching order with an early stop). `false` for an equality prefix or a range
+    /// without one, which reads every entry in its range (Phase 61: ranges too).
     bounded: bool,
 }
 

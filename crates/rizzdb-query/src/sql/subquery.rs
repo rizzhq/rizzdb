@@ -193,6 +193,26 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.index_range_keep(i, range, keep)
     }
 
+    fn ordered_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {
+        self.inner.ordered_range_estimate(i, range)
+    }
+
+    fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
+        self.inner.table_rows_estimate(t)
+    }
+
+    fn index_range_keep_columns(
+        &self,
+        t: TableId,
+        i: IndexId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+        columns: &[rizzdb_core::ColumnId],
+    ) -> Result<rizzdb_core::Batch> {
+        self.inner
+            .index_range_keep_columns(t, i, range, keep, columns)
+    }
+
     fn index_range_filter_limit(
         &self,
         i: IndexId,

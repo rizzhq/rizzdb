@@ -782,3 +782,123 @@ fn an_unbounded_ordered_prefix_competes_on_cost() {
         );
     }
 }
+
+/// Phase 61 (`#36`): `big` (`id`, `c = id % 5`, `v = id`) with 20 000 rows flushed to runs, a
+/// bitmap index on `c` and an ordered index on `v`, column-primary.
+fn range_cost_engine() -> Engine {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(10)),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            column_primary_tables: vec!["big".to_owned()],
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let col = |name: &str| ColumnDef {
+        name: name.to_owned(),
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "big".to_owned(),
+            columns: vec![col("id"), col("c"), col("v")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let mut tx = e.begin();
+    for id in 0..20_000_i64 {
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(id),
+                Value::Int64(id % 5),
+                Value::Int64(id),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let (i, _) = e.create_index("big_c", t, ColumnId::new(1)).unwrap();
+    assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
+    let (i, _) = e
+        .create_ordered_index("big_v", t, vec![ColumnId::new(2)], false)
+        .unwrap();
+    e.wait_index_ready(i, Duration::from_secs(60)).unwrap();
+    e.checkpoint_flushing().unwrap();
+    e
+}
+
+/// Phase 61 (`#36`): the storage estimates an ordered range from its runs' block index, and a
+/// range without an `ORDER BY ... LIMIT` pushdown competes on cost: the whole table goes to the
+/// column scan, a range with a selective bitmap condition to the bitmap, while a narrow range
+/// (under the estimate's floor) and an `ORDER BY ... LIMIT` keep the ordered read. Results equal
+/// the forced row path's (`planned`).
+#[test]
+fn an_unbounded_ordered_range_competes_on_cost() {
+    let e = range_cost_engine();
+    let tx = e.begin_read_only();
+    let t = tx.table_id("big").unwrap();
+    let v_index = tx
+        .indexes_of(t)
+        .into_iter()
+        .find(|i| i.name == "big_v")
+        .unwrap();
+    let est = |lo: i64| {
+        let range = rizzdb_core::KeyRange::index(
+            &[rizzdb_core::IndexColumn::of(
+                &tx.table_def(t).unwrap(),
+                ColumnId::new(2),
+            )],
+            &[],
+            std::ops::Bound::Excluded(&Value::Int64(lo)),
+            std::ops::Bound::Unbounded,
+        )
+        .unwrap();
+        Reader::ordered_range_estimate(&tx, v_index.id, &range).unwrap()
+    };
+    let all = est(-1);
+    assert!((20_000..=24_000).contains(&all), "the whole index: {all}");
+    let tail = est(19_900);
+    assert!(
+        tail < 2_000,
+        "the last 100 entries, within a block or two: {tail}"
+    );
+    assert_eq!(Reader::table_rows_estimate(&tx, t), Some(20_000));
+
+    let whole = Query::table("big")
+        .filter(col("v").gt(lit(-1)))
+        .group_by([])
+        .agg(count_star());
+    let text = planned(&tx, &whole);
+    assert!(text.contains("TableColumnsScan big"), "whole range: {text}");
+
+    let with_bitmap = Query::table("big")
+        .filter(col("v").gt(lit(-1)))
+        .filter(col("c").eq(lit(3)))
+        .select(["id"]);
+    let text = planned(&tx, &with_bitmap);
+    assert!(
+        text.contains("BitmapScan big_c in (3)"),
+        "range and a 20 % bitmap: {text}"
+    );
+
+    let narrow = Query::table("big")
+        .filter(col("v").gt(lit(19_900)))
+        .select(["id"]);
+    let text = planned(&tx, &narrow);
+    assert!(text.contains("OrderedIndex big_v"), "narrow range: {text}");
+
+    let top = Query::table("big")
+        .filter(col("v").gt(lit(-1)))
+        .select(["id", "v"])
+        .order_by("v", Order::Asc)
+        .limit(5);
+    let text = planned(&tx, &top);
+    assert!(
+        text.contains("OrderedIndex big_v"),
+        "ORDER BY LIMIT: {text}"
+    );
+}

@@ -52,6 +52,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#30` | — | Query & Index | Engine-managed persistent `FULLTEXT` index (`CREATE FULLTEXT INDEX`, `.fts` persistence & `Database::fts_search`) | `#27` | **Done** | [58](specs/phase-58-persistent-fulltext-index.md) |
 | `#32` | — | Query Engine | An unbounded ordered-index prefix competes on cost (bitmap / full scan) | `#1` | **Done** | [59](specs/phase-59-unbounded-ordered-prefix-cost.md) |
 | `#33` | — | Query Engine | Key-lookup join for a small side (primary-key point reads instead of a table scan) | `#3` | **Done** | [60](specs/phase-60-key-lookup-join-for-small-sides.md) |
+| `#36` | — | Query Engine | Projected ordered-index reads and storage range estimates in the cost model | `#32` | **Done** | [61](specs/phase-61-projected-ordered-reads-and-range-costs.md) |
 
 ---
 
@@ -189,6 +190,9 @@ Statuses: `Planned` · `In progress` · `Done`.
   its rows (`COUNT(*)` over a 19 % category: 3.7 s → 5 ms on 1M products).
 - **`#33`:** A join of a small side (at most 1024 rows) with a table on its one-column primary key
   reads that table by key instead of scanning it (analytics top-10 products: +169 → +10–37 MiB).
+- **`#36`:** Ordered-index reads fetch only the needed columns (projected `multi_get`), and a range
+  without an `ORDER BY ... LIMIT` pushdown competes on cost with a storage estimate of its entries
+  (run block index): `COUNT(*)` over a range of 190k of 1M rows 3.6 s → 18 ms.
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;
