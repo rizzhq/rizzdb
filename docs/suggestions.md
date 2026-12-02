@@ -185,3 +185,8 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   intersections of large sets with cheap counts) and a high-rate append of marks against the
   bitmap index's write cost.
 - 2026-12-01 (Phase 52 demo e-shop dogfooding): SQL aggregates currently only accept a column reference inside `SUM(col)`/`AVG(col)` (not arithmetic expressions like `SUM(qty * unit_price_cents)`), and `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` would simplify idempotent app startup.
+- 2026-12-02 (CI run 46883883124, commit 10fbd3b): `rizzdb-txn::maintenance_driver
+  settle_runs_until_no_task_has_work` failed once in the fast tier (`settle(WAIT)` returned `true`
+  but `lsm_status(t).frozen == 1`; flushes 32, compactions 24); 30/30 local reruns passed. Either
+  `settle` can report settled while a freeze is still being installed, or the test reads status
+  before the flush is visible. Worth a look: `settle` is the API the demo shop's index wait relies on.
