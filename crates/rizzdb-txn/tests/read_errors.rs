@@ -351,6 +351,7 @@ fn failed_facet_reads_count_no_index_scan() {
     tx.commit().unwrap();
     let counts = FacetRequest {
         rows: None,
+        rows_not: None,
         table: f,
         filters: vec![],
         selections: vec![],

@@ -110,6 +110,20 @@ fn engine(storage: RowStorage, seed: u64, test: rizzdb_txn::TestHooks) -> (Engin
     (e, t)
 }
 
+/// Phase 66 (`#35`): ordered indexes on `e`, `(a, e)` and the nullable `h` of the empty table
+/// (ready at once), so the automatic path answers their range conjuncts as row sets (none on
+/// the reference storage).
+fn add_ordered(e: &Engine, t: TableId) {
+    for (name, cols) in [("t_oe", vec![4]), ("t_oae", vec![1, 4]), ("t_oh", vec![6])] {
+        let cols = cols.into_iter().map(ColumnId::new).collect();
+        match e.create_ordered_index_empty(name, t, cols, false) {
+            Ok((i, _)) => assert!(e.begin_read_only().index_readable(i)),
+            Err(Error::Unsupported { .. }) => {}
+            Err(err) => panic!("{err:?}"),
+        }
+    }
+}
+
 fn write(tx: &mut Txn<'_>, t: TableId, rng: &mut ChaCha8Rng, k: i64) {
     match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
         None => {
@@ -144,7 +158,14 @@ fn conjunct(rng: &mut ChaCha8Rng) -> Expr {
     let c = INDEXED[rng.random_range(0..INDEXED.len())];
     let v = |rng: &mut ChaCha8Rng| lit(value(c, rng.random_range(0..5)));
     let h = |rng: &mut ChaCha8Rng| lit(rng.random_range(0..5_i64));
-    match rng.random_range(0..13) {
+    match rng.random_range(0..17) {
+        // Phase 66: ranges an ordered index answers (`e`, `h`; with `a = v` a prefix).
+        13 => col("e").ge(lit(rng.random_range(0..5_i64))),
+        14 => col("e")
+            .gt(lit(rng.random_range(0..3_i64)))
+            .and(col("e").le(lit(rng.random_range(1..5_i64)))),
+        15 => col("h").ge(h(rng)),
+        16 => lit(rng.random_range(0..5_i64)).gt(col("e")),
         0..=3 => col(NAMES[c]).eq(v(rng)),
         4..=5 => col(NAMES[c]).eq(v(rng)).or(col(NAMES[c]).eq(v(rng))),
         6 => col("e").lt(lit(rng.random_range(1..5_i64))),
@@ -378,6 +399,7 @@ macro_rules! on_storages {
 fn facet_paths_equal_the_oracle(storage: RowStorage) {
     rizzdb_model::seed::for_each_seed(4, |seed| {
         let (e, t) = engine(storage, seed, rizzdb_txn::TestHooks::default());
+        add_ordered(&e, t);
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         for _ in 0..40 {
             commit_random(&e, t, &mut rng);
@@ -728,3 +750,58 @@ fn a_column_primary_table_takes_the_automatic_fetch() {
 /// Automatic `Fetch` answers in [`a_column_primary_table_takes_the_automatic_fetch`] (20 in
 /// local runs).
 const FETCH_ON_COLUMN_TABLES: usize = 15;
+
+/// Phase 66 (`#35`): a range holding most of an ordered index's entries (by the storage's
+/// estimate, so on committed runs) is answered by the entries outside it, left out; the counts
+/// equal the oracle's, with own writes too.
+fn wide_ranges_equal_the_oracle(storage: RowStorage) {
+    let (e, t) = engine(storage, 9, rizzdb_txn::TestHooks::default());
+    add_ordered(&e, t);
+    let mut rng = ChaCha8Rng::seed_from_u64(9);
+    for chunk in 0..6 {
+        let mut tx = e.begin();
+        for k in chunk * 500..(chunk + 1) * 500 {
+            tx.insert(t, random_row(&mut rng, k)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    e.maintain();
+    e.checkpoint().unwrap();
+    let queries = [
+        FacetQuery::table("t").filter(col("e").ge(lit(1_i64))),
+        FacetQuery::table("t")
+            .filter(col("e").gt(lit(0_i64)).and(col("e").le(lit(3_i64))))
+            .select("b", vec![value(2, 1)]),
+        FacetQuery::table("t")
+            .filter(col("a").eq(lit(2_i64)).and(col("e").lt(lit(4_i64))))
+            .count("b"),
+        FacetQuery::table("t").filter(col("h").ge(lit(1_i64))),
+        FacetQuery::table("t")
+            .filter(col("e").ge(lit(1_i64)).and(col("b").eq(lit(value(2, 3)))))
+            .select("a", vec![Value::Int64(1), Value::Int64(4)]),
+    ];
+    let mut tx = e.begin();
+    for _ in 0..20 {
+        let k = rng.random_range(0..3_100);
+        write(&mut tx, t, &mut rng, k);
+    }
+    let current = e.begin_read_only();
+    for (n, q) in queries.iter().enumerate() {
+        let q = q.clone().count("a").count("c");
+        for (txn, what) in [(&current, "current"), (&tx, "own")] {
+            let auto = check(txn, &q, &format!("{storage:?} q {n} {what}"));
+            assert_eq!(auto, FacetPath::Bitmap, "{storage:?} q {n} {what}");
+        }
+    }
+}
+
+mod wide_ranges {
+    #[test]
+    fn lsm() {
+        super::wide_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Lsm);
+    }
+    #[test]
+    fn column() {
+        super::wide_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Column);
+    }
+}

@@ -1081,6 +1081,7 @@ fn facet_global(engine: &Engine, s: &Eshop) {
     let tx = engine.begin_read_only();
     let request = rizzdb_txn::FacetRequest {
         rows: None,
+        rows_not: None,
         table: s.products,
         filters: Vec::new(),
         selections: Vec::new(),
@@ -1897,6 +1898,7 @@ pub fn facet_plan_measure(
     );
     let request = |at: rizzdb_txn::IndexColumn| rizzdb_txn::FacetRequest {
         rows: None,
+        rows_not: None,
         table: s.products,
         filters: Vec::new(),
         selections: Vec::new(),
@@ -1955,6 +1957,7 @@ fn in_stock_fraction(engine: &Engine, s: &Eshop) -> f64 {
     let counts = tx
         .facet_counts_filtered(&rizzdb_txn::FacetRequest {
             rows: None,
+            rows_not: None,
             table: s.products,
             filters: Vec::new(),
             selections: Vec::new(),

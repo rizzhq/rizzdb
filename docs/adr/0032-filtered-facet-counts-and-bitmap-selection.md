@@ -137,3 +137,14 @@ against the alternative scan cost (`RowScan` or `TableColumnsScan`), accounting 
 scanned vs. fetched column counts, eliminated filter conjuncts, and facet fetch overhead. On a
 column-primary table at 50 % selectivity, query bitmap lookups now choose `Scan::Bitmap` (closing
 P2 decision log row 59) while facet `Fetch` with a residual filter chooses `FacetPath::Scan`.
+
+### 2026-12-02, Phase 66: range conjuncts as row sets from ordered indexes
+
+In Phase 66 ([spec](../specs/phase-66-range-facets-from-ordered-indexes.md)), an automatic facet
+query answers a `<`, `<=`, `>`, `>=` conjunct whose column an ordered index holds after an
+equality prefix of single-value filter conditions as a set of row sequences (the index entries
+in the range, no row read): `FacetRequest::rows` (intersected with the full-text match), or,
+for a non-nullable column whose range holds more than half of the prefix's entries, the
+entries outside it as the new `FacetRequest::rows_not` (left out of the visible rows). The
+conjunct leaves the residual, so a request whose other conjuncts are conditions takes the
+`Bitmap` path instead of `Fetch` or `Scan`. A forced path keeps the conjunct residual.

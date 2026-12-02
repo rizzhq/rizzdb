@@ -199,6 +199,9 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
         "CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id, price_cents, id)",
         "CREATE INDEX idx_products_rating_ord ON products USING ORDERED (rating_tenths, id)",
         "CREATE INDEX idx_products_cat_rating ON products USING ORDERED (category_id, rating_tenths, id)",
+        // Phase 66 (`#35`): the facet requests' `attr_n` range filters as row sets (no fetch).
+        "CREATE INDEX idx_products_n1 ON products USING ORDERED (attr_n1, id)",
+        "CREATE INDEX idx_products_n2 ON products USING ORDERED (attr_n2, id)",
         "CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand, color, tags, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6)",
         "CREATE INDEX idx_orders_user ON orders USING ORDERED (user_id)",
         "CREATE INDEX idx_orders_status ON orders USING BITMAP (status)",

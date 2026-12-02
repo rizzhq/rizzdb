@@ -399,6 +399,7 @@ fn check_filtered_counts(
     let got = tx
         .facet_counts_filtered(&rizzdb_txn::FacetRequest {
             rows: None,
+            rows_not: None,
             table,
             filters: vec![rizzdb_txn::FacetSelect::new(index, 0, filter.clone())],
             selections: vec![rizzdb_txn::FacetSelect::new(index, 0, selection.clone())],
@@ -583,6 +584,7 @@ fn check_items_id_index(
         .begin_read_only()
         .facet_counts_filtered(&rizzdb_txn::FacetRequest {
             rows: None,
+            rows_not: None,
             table: ITEMS,
             filters: Vec::new(),
             selections: Vec::new(),
@@ -792,6 +794,7 @@ fn check_side_band_counts(tx: &rizzdb_txn::Txn<'_>, t: SideTables, seed: u64) {
     let got = tx
         .facet_counts_filtered(&rizzdb_txn::FacetRequest {
             rows: None,
+            rows_not: None,
             table: t.side,
             filters: vec![rizzdb_txn::FacetSelect::new(i, 0, ints(&filter))],
             selections: vec![rizzdb_txn::FacetSelect::new(i, 1, ints(&bands))],

@@ -3480,6 +3480,7 @@ pub fn facet_sel(
         let cardinality = |i: IndexColumn, v: i64| {
             tx.facet_counts_filtered(&rizzdb_txn::FacetRequest {
                 rows: None,
+                rows_not: None,
                 table: *t,
                 filters: Vec::new(),
                 selections: Vec::new(),
@@ -3526,6 +3527,7 @@ pub fn facet_sel(
                     // The `Fetch` path's estimate.
                     Some(SelEstimate::Request(rizzdb_txn::FacetRequest {
                         rows: None,
+                        rows_not: None,
                         table: *t,
                         filters: vec![condition.clone()],
                         selections: Vec::new(),

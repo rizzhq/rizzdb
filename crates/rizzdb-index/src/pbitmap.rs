@@ -426,6 +426,72 @@ impl fmt::Debug for PBitmap {
     }
 }
 
+/// Phase 66 (`#35`): [`Candidates`] prepared for many [`DenseCandidates::and_len`] calls (a
+/// facet request's clean counts: one `E` against every value bitmap of a position). A sparse
+/// chunk of `E` (an array container, at most [`DENSE_PROBE`] values) is also kept as a 64 Kib
+/// bitset, and a value chunk of at most [`DENSE_PROBE`] values is counted by probing it, one
+/// bit test per value, instead of merging two arrays (`|E| + |V|` steps per value: a small `E`
+/// against 200 values cost the demo's facets ~80 ms). At most [`DENSE_MAX_CHUNKS`] chunks are
+/// made dense (8 KiB each); the others count as [`Candidates::and_len`] does.
+pub struct DenseCandidates {
+    chunks: std::collections::BTreeMap<u64, DenseChunk>,
+}
+
+/// A chunk of [`DenseCandidates`]: its values, and their bitset when the chunk is sparse.
+type DenseChunk = (RoaringBitmap, Option<Box<[u64; 1024]>>);
+
+/// [`DenseCandidates`]: the largest chunk probed bit by bit (roaring's array container limit).
+pub const DENSE_PROBE: u64 = 4096;
+
+/// [`DenseCandidates`]: the most chunks of one set made dense (8 MiB).
+pub const DENSE_MAX_CHUNKS: usize = 1024;
+
+impl DenseCandidates {
+    /// `set`, its sparse chunks also as bitsets.
+    pub fn new(set: &Candidates) -> Self {
+        let mut dense_left = DENSE_MAX_CHUNKS;
+        let chunks = set
+            .chunks
+            .iter()
+            .map(|(hi, c)| {
+                let bits = (c.len() <= DENSE_PROBE && dense_left > 0).then(|| {
+                    dense_left -= 1;
+                    let mut words = Box::new([0u64; 1024]);
+                    for lo in c {
+                        words[(lo >> 6) as usize] |= 1 << (lo & 63);
+                    }
+                    words
+                });
+                (*hi, (c.clone(), bits))
+            })
+            .collect();
+        Self { chunks }
+    }
+
+    /// `|b ∩ self|`, as [`Candidates::and_len`].
+    pub fn and_len(&self, b: &PBitmap) -> u64 {
+        let pair =
+            |c: &RoaringBitmap, (e, bits): &(RoaringBitmap, Option<Box<[u64; 1024]>>)| match bits {
+                Some(words) if c.len() <= DENSE_PROBE => c
+                    .iter()
+                    .map(|lo| (words[(lo >> 6) as usize] >> (lo & 63)) & 1)
+                    .sum(),
+                _ => c.intersection_len(e),
+            };
+        if self.chunks.len() <= b.chunk_count() {
+            self.chunks
+                .iter()
+                .filter_map(|(hi, e)| Some(pair(b.chunks.get(hi)?, e)))
+                .sum()
+        } else {
+            b.chunks
+                .iter()
+                .filter_map(|(hi, c)| Some(pair(c, self.chunks.get(hi)?)))
+                .sum()
+        }
+    }
+}
+
 /// Phase 24 (ADR 0032, "Filtered counts"): a transient set of row sequences, chunked like
 /// [`PBitmap`] (chunk key `seq >> 16` → one `RoaringBitmap` of `seq & 0xFFFF`), owned by one
 /// read and never published, so it needs no sharing: the unions and intersections of a facet
@@ -465,6 +531,37 @@ impl Candidates {
             let _ = chunk.push(lo);
         }
         Self { chunks }
+    }
+
+    /// Phase 66 (`#35`): the set of `seqs`, ascending (an ordered index range's rows in `RowId`
+    /// order): each chunk built at once from its sorted values. A value out of order is
+    /// inserted, not appended.
+    pub fn from_sorted(seqs: impl IntoIterator<Item = u64>) -> Self {
+        let mut out = Self::new();
+        let mut hi_now = None;
+        let mut los: Vec<u32> = Vec::new();
+        let flush = |out: &mut Self, hi: Option<u64>, los: &mut Vec<u32>| {
+            if let Some(hi) = hi
+                && !los.is_empty()
+            {
+                let chunk = out.chunks.entry(hi).or_default();
+                match RoaringBitmap::from_sorted_iter(los.iter().copied()) {
+                    Ok(b) if chunk.is_empty() => *chunk = b,
+                    _ => chunk.extend(los.iter().copied()),
+                }
+                los.clear();
+            }
+        };
+        for seq in seqs {
+            let (hi, lo) = split(seq);
+            if hi_now != Some(hi) {
+                flush(&mut out, hi_now, &mut los);
+                hi_now = Some(hi);
+            }
+            los.push(lo);
+        }
+        flush(&mut out, hi_now, &mut los);
+        out
     }
 
     /// Phase 63: the sequences below 2^32 as one `RoaringBitmap` (a full-text filter).
@@ -773,9 +870,14 @@ mod tests {
             check_candidates(&x.and_not(&y), &sx.difference(&sb).copied().collect());
             check_candidates(&y.and_not(&x), &sb.difference(&sx).copied().collect());
             check_candidates(&x.or(&y), &sx.union(&sb).copied().collect());
+            // Phase 66: the dense form counts the same, and `from_sorted` builds the same set.
+            let (dx, dor) = (DenseCandidates::new(&x), DenseCandidates::new(&or_of));
+            check_candidates(&Candidates::from_sorted(sx.iter().copied()), &sx);
             for p in [&pa, &pb, &pab] {
                 let want = p.iter().filter(|v| sx.contains(v)).count() as u64;
                 prop_assert_eq!(x.and_len(p), want);
+                prop_assert_eq!(dx.and_len(p), want);
+                prop_assert_eq!(dor.and_len(p), or_of.and_len(p));
                 let want = p.iter().filter(|v| union.contains(v)).count() as u64;
                 prop_assert_eq!(or_of.and_len(p), want);
             }
@@ -880,5 +982,27 @@ mod tests {
         assert!(a.andnot(&a).is_empty());
         assert_eq!(a.xor_len(&a), 0);
         assert_eq!(a.andnot_len(&a), 0);
+    }
+
+    /// Phase 66: sparse and dense chunks on both sides (array and bitmap containers): the
+    /// dense form counts like `Candidates::and_len`.
+    #[test]
+    fn dense_candidates_count_sparse_and_dense_chunks() {
+        let e = Candidates::from_sorted(
+            (0..3_000u64)
+                .map(|i| i * 7)
+                .chain((1 << 16..(1 << 16) + 20_000).step_by(2))
+                .chain((3 << 16..(3 << 16) + 100).map(|i| i * 3)),
+        );
+        let dense = DenseCandidates::new(&e);
+        for step in [1u64, 2, 5, 13, 40] {
+            let mut b = PBitmap::new();
+            for v in (0..(4 << 16)).step_by(usize::try_from(step).unwrap()) {
+                b.insert(v);
+            }
+            let want = b.iter().filter(|v| e.contains(*v)).count() as u64;
+            assert_eq!(e.and_len(&b), want);
+            assert_eq!(dense.and_len(&b), want, "step {step}");
+        }
     }
 }

@@ -19,8 +19,8 @@ Statuses: `Planned` · `In progress` · `Done`.
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#39` | **P1** | Robustness | Catch-up bound, format & memory caps, backpressure polish | `#31` | **Planned** | — |
-| `#35` | **P1** | Query & Index | Facet counts with a range filter (seconds on the `Fetch`/`Scan` path) & faster disjunctive counts for a small `E` | — | **Planned** | — |
-| `#40` | **P2** | Query Engine | Demo latencies from Cloud Trace: analytics joins, `facet_rows` sorted by a column, cold FTS | `#35` | **Planned** | — |
+| `#40` | **P2** | Query Engine | Demo latencies from Cloud Trace: analytics joins, `facet_rows` sorted by a column, cold FTS, wide ordered ranges | `#35` | **Planned** | — |
+| `#41` | **P2** | Observability | Per-query profile: phase timers and counters (PerfContext-style), span detail for slow queries, `EXPLAIN ANALYZE` | `#28` | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
@@ -57,6 +57,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#37` | — | Robustness | Query memory pool: what read queries keep, shared limit, demo back on 512 MiB | `#34` | **Done** | [64](specs/phase-64-query-memory-pool.md) |
 | `#38` | — | Query & Index | Full-text matches in facet queries and listings, plural stemming | `#30` | **Done** | [63](specs/phase-63-full-text-facets-and-stemming.md) |
 | `#31` | — | Robustness | LSM open-fd cap & WAL backup trim | `#12` | **Done** | [65](specs/phase-65-open-run-files-and-wal-trim.md) |
+| `#35` | — | Query & Index | Range facets from ordered indexes & dense counts for a small `E` | — | **Done** | [66](specs/phase-66-range-facets-from-ordered-indexes.md) |
 
 ---
 
@@ -75,21 +76,6 @@ Statuses: `Planned` · `In progress` · `Done`.
     `memory_budget`, streaming WAL replay.
   - Backpressure & durability polish: slowdown stage before `WriteStalled`, durable failure state
     for failed ordered-index builds, long-snapshot GC/dirty-set handling.
-- **`#35` — Facet counts with a range filter & faster disjunctive counts for a small `E`**
-  *(found in the demo walkthrough and Cloud Trace of 2026-12-02)*
-  - A facet request with a price or numeric range (`max_price`, `min_n1`) takes
-    `FacetPath::Fetch` or `FacetPath::Scan`: 2.6–6 s on Cloud Run without load (e.g.
-    `category=4&brand=Aether,Kinetix&in_stock=true&s3=…&min_n1=2250`: 5.96 s for 8,385 rows),
-    10–20 s in a burst. The same request without the range answers from bitmaps in ~100 ms.
-  - The demo's facets take 25 ms for a category (`E` = 170k of 1M rows) but 64–104 ms for a
-    category and a brand (`E` = 29k): gdb stack samples put all the time in
-    `Candidates::and_len` → roaring `intersection_len`. One request intersects `E` with ~276
-    value bitmaps (217 `attr_s` values of all eight categories) over 16 chunks; a smaller `E` has
-    array containers, whose intersection with the values' bitmap containers is element by element
-    (slower than the bitmap ∩ bitmap popcount of a large `E`).
-  - Options: count only given values of a position (`FacetQuery` value scoping: the category's own
-    ~36 `attr_s` values instead of 217), or a dense per-chunk form of `E` reused across a
-    request's intersections.
 - **`#13` — GCE standing comparison table (PG, SQLite, DuckDB)**
   - Full GCE standing comparison table ([comparison-table.md](experiments/comparison-table.md))
     driver for PostgreSQL (4-thread OLTP), SQLite (1 M rows) and DuckDB (10 M analytics), and the
@@ -109,6 +95,15 @@ Statuses: `Planned` · `In progress` · `Done`.
   - `FACET ROWS … MATCHING "headphones" ORDER BY price_cents LIMIT 24` over 170k matches: 4.4 s
     in a burst (a Top-K over the match set instead of an ordered-index walk filtered by it).
   - FTS "wireless" (27k hits) 0.5–1 s on the first queries of an instance (cold postings).
+  - A facet range over a large share of the table reads its ordered entries (~400 ns each, a key
+    allocation per entry): `category=2&min_price=10000&max_price=90000` 178 ms (Phase 66).
+- **`#41` — Per-query profile** *(2026-12-02)*
+  - A thread-local profile per query (like RocksDB `PerfContext` / ClickHouse `ProfileEvents`):
+    counters always on, timers per phase or batch (never per row): ordered-index reads, set
+    building, bitmap intersections, fetches, scans, rechecks, block-cache and file reads.
+  - Exported as span attributes, with child spans only above a latency threshold; `EXPLAIN
+    ANALYZE` in SQL and the demo's playground. Builds on `capture_scan_stats` and the query
+    memory pool's meter.
 - **`#16` — Parallel (morsel) execution, packed validity & RLE/DICT filters**
   - Single-threaded vs. parallel (morsel/partitioned) execution (closing the 4-thread DuckDB gap
     on 10 M analytics); batch validity representation (`Vec<bool>` vs. packed bitmaps, ADR 0009)
@@ -213,6 +208,10 @@ Statuses: `Planned` · `In progress` · `Done`.
 - **`#31`:** An engine keeps at most `LsmConfig::max_open_runs` (512) run files open, least
   recently used closed and reopened on a read ([ADR 0043](adr/0043-bounded-open-run-files.md));
   an online backup exports sealed WAL segments without their preallocated zeros.
+- **`#35`:** A facet range conjunct an ordered index answers becomes a row set (or the rows
+  outside it, `FacetRequest::rows_not`), so the request stays on bitmaps; sparse chunks of `E`
+  are counted against a dense bitset. Demo range facets 1.7 s → 46 ms (`Scan`) and 240 ms →
+  73 ms (`Fetch`) locally, a category and brand 82 → 36 ms.
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;

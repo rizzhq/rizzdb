@@ -79,6 +79,10 @@ pub struct FacetRequest {
     /// match); `None`: no restriction. Applied like a filter; a row outside the table's visible
     /// rows at the snapshot is never counted.
     pub rows: Option<Candidates>,
+    /// Phase 66 (`#35`): a set of row sequences every count and `matched` leaves out (the rows
+    /// outside a range an ordered index answers, when they are fewer than the rows inside);
+    /// `None`: none left out. Applied like a filter, after `rows`.
+    pub rows_not: Option<Candidates>,
     /// Conditions applied to every counted column, its own included (spec review round 1,
     /// M2), and to `matched`.
     pub filters: Vec<FacetSelect>,
@@ -123,6 +127,7 @@ impl BitmapScan {
     pub fn as_request(&self) -> FacetRequest {
         FacetRequest {
             rows: None,
+            rows_not: None,
             table: self.table,
             filters: self.conds.clone(),
             selections: Vec::new(),
@@ -345,7 +350,8 @@ impl<'p> FacetSets<'p> {
         // position's bitmaps (every clean visible row has a bit there, ADR 0008) and every
         // involved position's dirty rows (rechecked by value, so a row the snapshot does not
         // see is not counted).
-        let mut f: Set = r.rows.as_ref().map(|rows| {
+        // Phase 66: `rows_not` is taken out of the same visible rows.
+        let mut f: Set = (r.rows.is_some() || r.rows_not.is_some()).then(|| {
             let at = |c: &IndexColumn| {
                 let root: &LiveRoot<IndexRoot> = &roots[&c.index];
                 root.position(usize::from(c.position))
@@ -355,7 +361,14 @@ impl<'p> FacetSets<'p> {
             for c in plan.positions.keys() {
                 visible = visible.or(&Candidates::or_of([&at(c).dirty]));
             }
-            rows.and(&visible)
+            let visible = match &r.rows {
+                Some(rows) => rows.and(&visible),
+                None => visible,
+            };
+            match &r.rows_not {
+                Some(not) => visible.and_not(not),
+                None => visible,
+            }
         });
         for s in &r.filters {
             f = and_set(f, &cond(s));
@@ -467,7 +480,10 @@ pub fn facet_counts<R: RowSource + ?Sized>(
     // Clean counts: `|bitmaps_c[v] ∩ (E_c − X)|` per value, `|E_all − X|`.
     let mut columns: Vec<BTreeMap<Value, usize>> = Vec::with_capacity(r.counts.len());
     for (c, e) in r.counts.iter().zip(&e_counts) {
-        let clean = e.as_ref().map(|e| e.and_not(&x));
+        // Phase 66: `E_c − X` prepared once for its position's every value.
+        let clean = e
+            .as_ref()
+            .map(|e| crate::pbitmap::DenseCandidates::new(&e.and_not(&x)));
         let mut counts = BTreeMap::new();
         for (v, bits) in sets.position(*c).bitmaps.iter() {
             let n = match &clean {
@@ -556,6 +572,9 @@ pub fn facet_counts<R: RowSource + ?Sized>(
             && r.rows
                 .as_ref()
                 .is_none_or(|rows| rows.contains(own.id.sequence))
+            && r.rows_not
+                .as_ref()
+                .is_none_or(|not| !not.contains(own.id.sequence))
         {
             // slot: own rows have the snapshot's slot count
             evaluate(&|c| row.values()[c.index()].clone());
