@@ -249,8 +249,17 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         None,
     );
     assert_eq!(st, 200);
-    assert_eq!(vs["facet_path"], "FTS");
+    // Phase 63: the full-text match restricts the bitmap facet request itself.
+    assert_eq!(vs["facet_path"], "FTS+Bitmap");
     assert!(vs["total"].as_u64().unwrap() > 0);
+    // The total is exact: the brand counts add up to it (one brand per product).
+    let brand_sum: u64 = vs["facets"]["brands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(brand_sum, vs["total"].as_u64().unwrap());
 
     // Hyphen folding: "wifi" must match "Wi-Fi 7" / "Wi-Fi 6E" products!
     let (st, v_wifi) = http_json(
@@ -261,7 +270,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         None,
     );
     assert_eq!(st, 200);
-    assert_eq!(v_wifi["facet_path"], "FTS");
+    assert_eq!(v_wifi["facet_path"], "FTS+Bitmap");
     assert!(
         v_wifi["total"].as_u64().unwrap() > 0,
         "FTS query 'wifi' must match hyphenated 'Wi-Fi' products"
@@ -281,8 +290,8 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         "FTS typo query 'nordtch' must match 'NordTech' products"
     );
 
-    // A search that names a category lists that category ("laptop" is in no product name),
-    // and the other words stay full text within it.
+    // A search that names a category finds it in the products' full-text indexed `tags`
+    // ("laptop" is in no product name; Phase 63: plurals are stemmed).
     let (st, v_cat) = http_json(
         &mut reader,
         &mut writer,
@@ -291,8 +300,6 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         None,
     );
     assert_eq!(st, 200);
-    assert_eq!(v_cat["query_category"]["id"], 1);
-    assert_eq!(v_cat["query_category"]["rest"], "");
     assert!(
         v_cat["total"].as_u64().unwrap() > 0,
         "'laptops' lists the laptops"
@@ -312,8 +319,6 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         None,
     );
     assert_eq!(st, 200);
-    assert_eq!(v_cat_text["query_category"]["id"], 4);
-    assert_eq!(v_cat_text["query_category"]["rest"], "nordtech");
     assert!(v_cat_text["total"].as_u64().unwrap() > 0);
     assert!(
         v_cat_text["items"]

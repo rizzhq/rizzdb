@@ -32,3 +32,9 @@
 
 - Verified with `fts_binary_roundtrip_and_corruption_detection` (`rizzdb-index`), `phase58_persistent_fulltext_index_ddl_dml_reopen_and_crash_rebuild` (`rizzdb`), and `rizzdb-demo-shop` end-to-end HTTP tests.
 
+
+## Amendment (2026-12-02, Phase 63)
+
+The `.fts` format is version 2: terms are stemmed (plural stemmer in `tokenize`). A version 1
+file no longer decodes, so the index is rebuilt from its table on open
+([Phase 63](phase-63-full-text-facets-and-stemming.md)).

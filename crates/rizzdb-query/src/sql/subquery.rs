@@ -269,6 +269,16 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.facet_candidates(r, columns)
     }
 
+    fn fts_search(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<rizzdb_txn::FtsHits> {
+        self.inner.fts_search(index, query, within, limit)
+    }
+
     fn try_facet_candidates(
         &self,
         r: &rizzdb_txn::FacetRequest,

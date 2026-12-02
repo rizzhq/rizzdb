@@ -954,3 +954,104 @@ fn phase58_persistent_fulltext_index_ddl_dml_reopen_and_crash_rebuild() {
         .collect();
     assert!(remaining_fts.is_empty(), "DROP INDEX must remove .fts file");
 }
+
+/// Phase 63: a facet query restricted to a full-text match counts exactly the matching rows
+/// on every path, and `facet_rows` lists them sorted, paged, or by relevance.
+#[test]
+fn full_text_matches_restrict_facets_and_rows() {
+    use rizzdb::{FacetPath, FacetQuery, Order, col, lit};
+    let db = Database::in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, tags TEXT NOT NULL, \
+         brand TEXT NOT NULL, price INT NOT NULL)",
+    )
+    .unwrap();
+    // Item i: brand b{i % 3}, price i * 7 % 100; tags "laptops" for i % 4 == 0, "keyboards"
+    // otherwise; name "Apex {i}" or, every 10th, "Apex Pro {i}".
+    let rows: Vec<String> = (0..400)
+        .map(|i| {
+            let tags = if i % 4 == 0 { "laptops" } else { "keyboards" };
+            let name = if i % 10 == 0 {
+                format!("Apex Pro {i}")
+            } else {
+                format!("Apex {i}")
+            };
+            format!("({i}, '{name}', '{tags}', 'b{}', {})", i % 3, i * 7 % 100)
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO items VALUES {}", rows.join(", ")))
+        .unwrap();
+    db.execute("CREATE INDEX idx_items_facets ON items USING BITMAP (brand)")
+        .unwrap();
+    db.execute("CREATE FULLTEXT INDEX idx_items_fts ON items (name, tags)")
+        .unwrap();
+    assert!(
+        db.wait_indexes_ready("items", Duration::from_secs(10))
+            .unwrap()
+    );
+
+    let laptop = |i: &i64| i % 4 == 0;
+    let brand_counts = |keep: &dyn Fn(&i64) -> bool| {
+        let mut c = [0usize; 3];
+        for i in (0..400_i64).filter(|i| keep(i)) {
+            c[usize::try_from(i % 3).unwrap()] += 1;
+        }
+        c.iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(b, n)| (Value::text(&format!("b{b}")), *n))
+            .collect::<Vec<_>>()
+    };
+
+    // "laptop" (stemmed: the tags say "laptops"), by brand, on the bitmap and scan paths.
+    let base = FacetQuery::table("items")
+        .matching("idx_items_fts", "laptop")
+        .count("brand");
+    for path in [None, Some(FacetPath::Fetch), Some(FacetPath::Scan)] {
+        let q = match path {
+            Some(p) => base.clone().force(p),
+            None => base.clone(),
+        };
+        let (counts, used) = db.facets(&q).unwrap();
+        assert_eq!(counts.matched, 100, "{path:?}");
+        assert_eq!(counts.columns[0], brand_counts(&laptop), "{path:?}");
+        if path.is_none() {
+            assert_eq!(used, FacetPath::Bitmap);
+        }
+    }
+    // With a residual filter and a selection.
+    let q = FacetQuery::table("items")
+        .matching("idx_items_fts", "laptops")
+        .filter(col("price").lt(lit(Value::Int64(50))))
+        .select("brand", vec![Value::text("b1")])
+        .count("brand");
+    let (counts, _) = db.facets(&q).unwrap();
+    let keep = |i: &i64| laptop(i) && i * 7 % 100 < 50;
+    assert_eq!(counts.columns[0], brand_counts(&keep));
+    let expected: Vec<i64> = (0..400_i64).filter(|i| keep(i) && i % 3 == 1).collect();
+    assert_eq!(counts.matched, expected.len());
+
+    // The same rows, by price then id, paged.
+    let (total, page) = db
+        .facet_rows(&q, &["id", "price"], &[("price", Order::Asc)], 2, 5)
+        .unwrap();
+    assert_eq!(total, expected.len());
+    let mut sorted = expected.clone();
+    sorted.sort_by_key(|i| (i * 7 % 100, *i));
+    let got: Vec<i64> = page
+        .iter()
+        .map(|r| r.get_i64("id").unwrap().unwrap())
+        .collect();
+    assert_eq!(got, sorted[2..7].to_vec());
+
+    // By relevance: "pro laptop" matches the laptops named "Apex Pro" only (every 20th).
+    let q = FacetQuery::table("items").matching("idx_items_fts", "pro laptop");
+    let (total, page) = db.facet_rows(&q, &["id", "name"], &[], 0, 100).unwrap();
+    assert_eq!(total, 20);
+    let mut got: Vec<i64> = page
+        .iter()
+        .map(|r| r.get_i64("id").unwrap().unwrap())
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, (0..400).step_by(20).collect::<Vec<i64>>());
+}

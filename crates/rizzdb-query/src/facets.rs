@@ -26,11 +26,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::{BoundExpr, Expr, Query};
+use crate::{BoundExpr, Expr, Query, ResultSet};
 use rizzdb_core::{
-    Bands, Batch, ColumnId, Error, IndexDef, Result, TableDef, TableId, TableStorage, Value,
+    Bands, Batch, ColumnId, Error, IndexDef, Result, RowId, TableDef, TableId, TableStorage, Value,
 };
-use rizzdb_txn::{Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn};
+use rizzdb_txn::{Candidates, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn};
 
 use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
 use crate::kernels::{Layout, select};
@@ -66,6 +66,9 @@ pub struct FacetQuery {
     pub counts: Vec<(String, FacetBy)>,
     /// A forced path (no fallback); `None` chooses by rule.
     pub force: Option<FacetPath>,
+    /// Phase 63: `(fulltext index, query)`: only the rows the full-text query matches are
+    /// counted (ANDed with the filter and the selections). See [`FacetQuery::matching`].
+    pub text: Option<(String, String)>,
 }
 
 impl FacetQuery {
@@ -77,7 +80,19 @@ impl FacetQuery {
             selections: Vec::new(),
             counts: Vec::new(),
             force: None,
+            text: None,
         }
+    }
+
+    /// Phase 63: counts only the rows that the full-text `query` matches in the `FULLTEXT`
+    /// index `index` (of this table). The match set restricts the bitmap request itself
+    /// (`FacetRequest::rows`), so the counts and `matched` are exact on every path. The
+    /// full-text index holds the latest committed state: a row committed or deleted after the
+    /// snapshot is counted by its state at the snapshot, if at all.
+    #[must_use]
+    pub fn matching(mut self, index: &str, query: &str) -> Self {
+        self.text = Some((index.to_owned(), query.to_owned()));
+        self
     }
 
     /// Adds a filter (combined with an existing one by `AND`).
@@ -189,6 +204,8 @@ struct FacetPlan {
     forced: bool,
     /// The `Fetch` path's candidates estimate, when the automatic choice asked for one.
     estimate: Option<Estimate>,
+    /// Phase 63: the full-text match (row sequences), when the query has one.
+    rows: Option<Candidates>,
 }
 
 fn invalid(message: String) -> Error {
@@ -323,8 +340,23 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         Some((index, p, _)) => Some(IndexColumn::new(index.id, *p)),
         None => bitmap_index_on(&def, &indexes, c).map(|(i, p)| IndexColumn::new(i.id, p)),
     };
+    // Phase 63: the full-text match, as row sequences.
+    let rows = match &q.text {
+        Some((index, text)) => {
+            let hits = reader.fts_search(index, text, None, 0)?;
+            if hits.table_def.id != table {
+                return Err(invalid(format!(
+                    "fulltext index {index:?} is not an index of {:?}",
+                    def.name
+                )));
+            }
+            Some(Candidates::from_u32(&hits.matched))
+        }
+        None => None,
+    };
     let request = (|| {
         Some(FacetRequest {
+            rows: rows.clone(),
             table,
             filters: conds.iter().map(BitmapCond::select).collect(),
             selections: selections
@@ -408,6 +440,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         path,
         forced: q.force.is_some(),
         estimate,
+        rows,
     })
 }
 
@@ -435,7 +468,10 @@ impl<'p> Counter<'p> {
         let plan = self.plan;
         self.rows += batch.len();
         let layout = Layout(&plan.needed);
-        let rows = select(plan.filter.as_ref(), batch, &layout);
+        let mut rows = select(plan.filter.as_ref(), batch, &layout);
+        if let Some(set) = &plan.rows {
+            rows.retain(|&r| set.contains(batch.row_ids[r].sequence));
+        }
         let selected: Vec<_> = plan
             .selections
             .iter()
@@ -551,6 +587,257 @@ pub fn facets(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, Face
         }
         FacetPath::Scan => Ok((scan_counts(reader, &plan)?, FacetPath::Scan)),
     }
+}
+
+/// Phase 63: the rows of a facet query, sorted and paged ([`facet_rows`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FacetRows {
+    /// Rows under the filter, every selection and the full-text match.
+    pub total: usize,
+    /// The page's rows, in order.
+    pub row_ids: Vec<RowId>,
+    /// The page's rows: the asked columns, in order.
+    pub rows: ResultSet,
+}
+
+/// Phase 63: the rows a facet query selects — its filter, every selection (its counts and
+/// path are ignored) and its full-text match ([`FacetQuery::matching`]) — sorted by
+/// `order_by` (then `RowId`; with an empty `order_by` and a full-text match, by BM25
+/// relevance), skipping `offset` and keeping at most `limit`, with `columns`.
+///
+/// The candidates are the bitmap request's rows (`Txn::facet_candidates`: the conditions a
+/// bitmap index answers and the full-text match), read with the conditions' and the sort's
+/// columns and evaluated; without a bitmap index, or on `NotCovered`, the table's scan. The
+/// page's `columns` are then read for its rows only.
+///
+/// # Errors
+///
+/// As [`facets`], and `UnknownColumnName` for an unknown asked or sort column.
+pub fn facet_rows(
+    reader: &impl Reader,
+    q: &FacetQuery,
+    columns: &[&str],
+    order_by: &[(&str, crate::Order)],
+    offset: usize,
+    limit: usize,
+) -> Result<FacetRows> {
+    let mut query = q.clone();
+    query.counts.clear();
+    query.force = None;
+    let plan = plan_facets(reader, &query)?;
+    let column = |name: &str| {
+        plan.def
+            .live_column_named(name)
+            .ok_or_else(|| Error::UnknownColumnName {
+                name: name.to_owned(),
+            })
+    };
+    let out = columns
+        .iter()
+        .map(|c| column(c))
+        .collect::<Result<Vec<_>>>()?;
+    let keys = order_by
+        .iter()
+        .map(|(c, o)| Ok((column(c)?, *o)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut needed = plan.needed.clone();
+    needed.extend(keys.iter().map(|(c, _)| *c));
+    needed.sort_unstable();
+    needed.dedup();
+    let request = plan.request.clone().or_else(|| {
+        let rows = plan.rows.clone()?;
+        rows_request(reader, &plan, rows)
+    });
+
+    // The selected rows with their sort keys.
+    let mut selected: Vec<(Vec<Value>, RowId)> = Vec::new();
+    let layout = Layout(&needed);
+    let mut fold = |batch: &Batch| {
+        for r in plan_select(&plan, batch, &layout) {
+            let key = keys
+                .iter()
+                .map(|(c, _)| layout.column(batch, *c).get(r))
+                .collect();
+            selected.push((key, batch.row_ids[r]));
+        }
+    };
+    for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
+        fold(&batch?);
+    }
+    selected.sort_by(|(a, ra), (b, rb)| {
+        for ((x, y), (_, o)) in a.iter().zip(b).zip(&keys) {
+            let ord = x.cmp(y);
+            let ord = if *o == crate::Order::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            if ord.is_ne() {
+                return ord;
+            }
+        }
+        ra.cmp(rb)
+    });
+    let total = selected.len();
+    let page: Vec<RowId> = match &q.text {
+        // Without a sort, a full-text query's rows in BM25 order (ties by `RowId`).
+        Some((index, text)) if keys.is_empty() => {
+            let mut within = rizzdb_txn::RoaringBitmap::new();
+            for (_, id) in &selected {
+                if let Ok(doc) = u32::try_from(id.sequence) {
+                    within.insert(doc);
+                }
+            }
+            let hits =
+                reader.fts_search(index, text, Some(&within), offset.saturating_add(limit))?;
+            hits.ids.into_iter().skip(offset).take(limit).collect()
+        }
+        _ => selected
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, id)| id)
+            .collect(),
+    };
+
+    // The page's columns, read for its rows only.
+    let schema: Vec<(String, rizzdb_core::DataType)> = out
+        .iter()
+        .map(|c| {
+            let col = &plan.def.columns[c.index()];
+            (col.name.clone(), col.data_type)
+        })
+        .collect();
+    let mut cols: Vec<rizzdb_core::Column> = schema
+        .iter()
+        .map(|(_, t)| rizzdb_core::Column::with_capacity(*t, page.len()))
+        .collect();
+    if !page.is_empty() && !out.is_empty() {
+        let mut set = Candidates::new();
+        for id in &page {
+            set.insert(id.sequence);
+        }
+        let mut by_id: BTreeMap<RowId, (usize, usize)> = BTreeMap::new();
+        let request = rows_request(reader, &plan, set.clone());
+        let mut fetched_cols = out.clone();
+        fetched_cols.sort_unstable();
+        fetched_cols.dedup();
+        let batches: Vec<Batch> =
+            candidate_batches_for(reader, &plan, request.as_ref(), &fetched_cols, Some(&set))?
+                .collect::<Result<_>>()?;
+        for (b, batch) in batches.iter().enumerate() {
+            for (r, id) in batch.row_ids.iter().enumerate() {
+                if set.contains(id.sequence) {
+                    by_id.insert(*id, (b, r));
+                }
+            }
+        }
+        let fetched_layout = Layout(&fetched_cols);
+        for id in &page {
+            let Some(&(b, r)) = by_id.get(id) else {
+                continue;
+            };
+            for (dst, c) in cols.iter_mut().zip(&out) {
+                dst.push_from(fetched_layout.column(&batches[b], *c), r);
+            }
+        }
+    }
+    let rows = if cols.first().is_some_and(|c| !c.is_empty()) {
+        ResultSet::new(schema, vec![rizzdb_core::ResultBatch::new(cols)])
+    } else {
+        ResultSet::new(schema, Vec::new())
+    };
+    Ok(FacetRows {
+        total,
+        row_ids: page,
+        rows,
+    })
+}
+
+/// The rows of `batch` the plan selects: the filter, every selection and the full-text match.
+fn plan_select(plan: &FacetPlan, batch: &Batch, layout: &Layout<'_>) -> Vec<usize> {
+    let mut rows = select(plan.filter.as_ref(), batch, layout);
+    if let Some(set) = &plan.rows {
+        rows.retain(|&r| set.contains(batch.row_ids[r].sequence));
+    }
+    rows.retain(|&r| {
+        plan.selections
+            .iter()
+            .all(|(c, values)| values.contains(&plan.code(*c, layout.column(batch, *c).get(r))))
+    });
+    rows
+}
+
+/// A bitmap request for the rows `rows` of the plan's table alone: the lowest position of its
+/// first bitmap index counted, so the engine captures a root (`None`: no bitmap index).
+fn rows_request(reader: &impl Reader, plan: &FacetPlan, rows: Candidates) -> Option<FacetRequest> {
+    let index = reader
+        .indexes_of(plan.table)
+        .into_iter()
+        .find(|i| !i.bitmap_positions().is_empty())?;
+    Some(FacetRequest {
+        table: plan.table,
+        rows: Some(rows),
+        filters: Vec::new(),
+        selections: Vec::new(),
+        counts: vec![IndexColumn::new(index.id, 0)],
+    })
+}
+
+type BatchIter<'r> = Box<dyn Iterator<Item = Result<Batch>> + 'r>;
+
+/// The candidate batches of `columns`: the request's candidates, or the table's scan.
+fn candidate_batches<'r>(
+    reader: &'r impl Reader,
+    plan: &FacetPlan,
+    request: Option<&FacetRequest>,
+    columns: &'r [ColumnId],
+) -> Result<BatchIter<'r>> {
+    candidate_batches_for(reader, plan, request, columns, None)
+}
+
+/// [`candidate_batches`]; a scan keeps only the rows of `only` (when given).
+fn candidate_batches_for<'r>(
+    reader: &'r impl Reader,
+    plan: &FacetPlan,
+    request: Option<&FacetRequest>,
+    columns: &'r [ColumnId],
+    only: Option<&Candidates>,
+) -> Result<BatchIter<'r>> {
+    if let Some(r) = request {
+        match reader.try_facet_candidates(r, columns) {
+            Ok(batch) => return Ok(Box::new(std::iter::once(Ok(batch)))),
+            Err(Error::NotCovered { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let stream = if plan.def.storage == TableStorage::Column {
+        reader.table_columns(plan.table, columns, None)?
+    } else {
+        reader.rows(plan.table, columns)?
+    };
+    let only = only.cloned();
+    Ok(Box::new(stream.map(move |batch| {
+        let batch = batch?;
+        Ok(match &only {
+            Some(set) => {
+                let keep: Vec<usize> = (0..batch.len())
+                    .filter(|&r| set.contains(batch.row_ids[r].sequence))
+                    .collect();
+                let mut out = Batch {
+                    row_ids: Vec::new(),
+                    columns: batch
+                        .columns
+                        .iter()
+                        .map(|c| rizzdb_core::Column::empty(c.data_type()))
+                        .collect(),
+                };
+                crate::exec::append_selected(&mut out, &batch, &keep);
+                out
+            }
+            None => batch,
+        })
+    })))
 }
 
 /// The path a facet query would take and what it evaluates, one part per line:

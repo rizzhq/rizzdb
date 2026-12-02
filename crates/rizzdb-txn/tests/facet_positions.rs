@@ -246,6 +246,7 @@ impl Req {
 
     fn to_request(&self, t: TableId, indexes: &[IndexId; 2]) -> FacetRequest {
         FacetRequest {
+            rows: None,
             table: t,
             filters: self
                 .filters
@@ -493,6 +494,7 @@ fn a_band_crossing_fetches_only_for_its_position() {
     let tx = e.begin_read_only();
     let colors = tx
         .facet_counts_filtered(&FacetRequest {
+            rows: None,
             table: t,
             filters: vec![FacetSelect::new(i, 1, vec![Value::Int64(0)])],
             selections: vec![],
@@ -503,6 +505,7 @@ fn a_band_crossing_fetches_only_for_its_position() {
     assert_eq!(colors.matched, 7, "c = 0: keys 0, 3, …, 18");
     let bands = tx
         .facet_counts_filtered(&FacetRequest {
+            rows: None,
             table: t,
             filters: vec![],
             selections: vec![],
@@ -535,6 +538,7 @@ fn seven_positions_are_one_capture() {
     let before = captures(&e);
     let got = tx
         .facet_counts_filtered(&FacetRequest {
+            rows: None,
             table: t,
             filters: vec![FacetSelect::new(
                 i,
@@ -566,6 +570,7 @@ fn invalid_position_requests_are_refused() {
     let other = index(&e, t, "wc", &[3, 2]);
     let tx = e.begin_read_only();
     let base = FacetRequest {
+        rows: None,
         table: t,
         filters: vec![],
         selections: vec![],
@@ -580,6 +585,7 @@ fn invalid_position_requests_are_refused() {
     };
     refused(
         FacetRequest {
+            rows: None,
             counts: vec![IndexColumn::new(i, 2)],
             ..base.clone()
         },
@@ -587,6 +593,7 @@ fn invalid_position_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             filters: vec![FacetSelect::new(i, 1, vec![Value::Int64(3)])],
             ..base.clone()
         },
@@ -594,6 +601,7 @@ fn invalid_position_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             filters: vec![FacetSelect::new(i, 1, vec![Value::Int64(-1)])],
             ..base.clone()
         },
@@ -601,6 +609,7 @@ fn invalid_position_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             filters: vec![FacetSelect::new(i, 1, vec![Value::text("1")])],
             ..base.clone()
         },
@@ -608,6 +617,7 @@ fn invalid_position_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             selections: vec![
                 FacetSelect::new(i, 1, vec![Value::Int64(0)]),
                 FacetSelect::new(i, 1, vec![Value::Int64(1)]),
@@ -618,6 +628,7 @@ fn invalid_position_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             counts: vec![IndexColumn::new(i, 1), IndexColumn::new(other, 0)],
             ..base.clone()
         },
@@ -625,6 +636,7 @@ fn invalid_position_requests_are_refused() {
     );
     // The highest band and two selections on two positions of one index are valid.
     tx.facet_counts_filtered(&FacetRequest {
+        rows: None,
         selections: vec![
             FacetSelect::new(i, 0, vec![Value::Int64(1)]),
             FacetSelect::new(i, 1, vec![Value::Int64(2)]),

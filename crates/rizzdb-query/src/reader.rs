@@ -191,6 +191,21 @@ pub trait Reader {
     ) -> Result<Batch> {
         self.facet_candidates(r, columns)
     }
+    /// Phase 63: [`rizzdb_txn::Txn::fts_search`]. Default: `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::fts_search`.
+    fn fts_search(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<rizzdb_txn::FtsHits> {
+        let _ = (index, query, within, limit);
+        Err(unsupported("fts_search"))
+    }
     /// Phase 24: [`rizzdb_txn::Txn::facet_candidates_estimate`]. Default: `None`.
     fn facet_candidates_estimate(
         &self,
@@ -364,6 +379,15 @@ impl Reader for Txn<'_> {
         r: &rizzdb_txn::FacetRequest,
     ) -> Option<rizzdb_txn::Estimate> {
         Txn::facet_candidates_estimate(self, r)
+    }
+    fn fts_search(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<rizzdb_txn::FtsHits> {
+        Txn::fts_search(self, index, query, within, limit)
     }
 }
 

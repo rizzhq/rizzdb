@@ -152,6 +152,7 @@ impl Req {
             values: vs.iter().map(|v| value(*c, *v)).collect(),
         };
         FacetRequest {
+            rows: None,
             table: t,
             filters: self.filters.iter().map(select).collect(),
             selections: self.selections.iter().map(select).collect(),
@@ -496,6 +497,7 @@ fn invalid_requests_are_refused() {
     let tx = e.begin_read_only();
     let sel = |index, values: Vec<Value>| FacetSelect::new(index, 0, values);
     let base = FacetRequest {
+        rows: None,
         table: t,
         filters: vec![],
         selections: vec![],
@@ -510,6 +512,7 @@ fn invalid_requests_are_refused() {
     };
     refused(
         FacetRequest {
+            rows: None,
             counts: vec![ordered.into()],
             ..base.clone()
         },
@@ -517,6 +520,7 @@ fn invalid_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             counts: vec![other_index.into()],
             ..base.clone()
         },
@@ -524,6 +528,7 @@ fn invalid_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             filters: vec![sel(indexes[1], vec![Value::Int64(1)])],
             ..base.clone()
         },
@@ -531,6 +536,7 @@ fn invalid_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             selections: vec![
                 sel(indexes[0], vec![Value::Int64(1)]),
                 sel(indexes[0], vec![Value::Int64(2)]),
@@ -541,6 +547,7 @@ fn invalid_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             counts: vec![indexes[0].into(), second.into()],
             ..base.clone()
         },
@@ -548,6 +555,7 @@ fn invalid_requests_are_refused() {
     );
     refused(
         FacetRequest {
+            rows: None,
             counts: vec![],
             ..base.clone()
         },
@@ -556,6 +564,7 @@ fn invalid_requests_are_refused() {
     // An empty value list selects nothing; it is not an error.
     let none = tx
         .facet_counts_filtered(&FacetRequest {
+            rows: None,
             selections: vec![sel(indexes[2], vec![])],
             ..base.clone()
         })
@@ -792,6 +801,7 @@ fn estimates_are_none_for_an_uncovered_index() {
         }],
     };
     let request = FacetRequest {
+        rows: None,
         table: t,
         filters: vec![],
         selections: vec![],
@@ -1026,6 +1036,7 @@ fn a_request_covered_for_one_index_only_is_not_covered() {
     })));
     let tx = e.begin_read_only();
     let request = FacetRequest {
+        rows: None,
         table: t,
         filters: vec![],
         selections: vec![],
@@ -1112,6 +1123,7 @@ fn an_index_on_a_column_added_later_reads_the_default() {
     let read = e.begin_read_only();
     for (filters, selections, counts) in &cases {
         let request = FacetRequest {
+            rows: None,
             table: t,
             filters: filters
                 .iter()
@@ -1145,6 +1157,7 @@ fn an_index_on_a_column_added_later_reads_the_default() {
     // The default is counted: the first case's counts hold 7 for the unpatched old rows.
     let all = read
         .facet_counts_filtered(&FacetRequest {
+            rows: None,
             table: t,
             filters: vec![],
             selections: vec![],
@@ -1250,6 +1263,7 @@ fn index_scans_count_candidates_rechecks_and_false_positives() {
         }],
     };
     let counts = FacetRequest {
+        rows: None,
         table: t,
         filters: vec![],
         selections: vec![],
@@ -1308,6 +1322,7 @@ fn index_scans_count_candidates_rechecks_and_false_positives() {
 fn candidates_without_a_condition_column_panic_in_debug_builds() {
     let (e, t, indexes) = engine(12);
     let request = FacetRequest {
+        rows: None,
         table: t,
         filters: vec![FacetSelect {
             index: indexes[0],
@@ -1342,6 +1357,7 @@ fn a_bitmap_estimate_of_an_invalid_scan_panics_in_debug_builds() {
 fn a_candidates_estimate_of_an_invalid_request_panics_in_debug_builds() {
     let (e, t, _) = engine(14);
     let request = FacetRequest {
+        rows: None,
         table: t,
         filters: vec![],
         selections: vec![],

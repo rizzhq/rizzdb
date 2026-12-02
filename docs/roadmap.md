@@ -54,6 +54,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#33` | — | Query Engine | Key-lookup join for a small side (primary-key point reads instead of a table scan) | `#3` | **Done** | [60](specs/phase-60-key-lookup-join-for-small-sides.md) |
 | `#36` | — | Query Engine | Projected ordered-index reads and storage range estimates in the cost model | `#32` | **Done** | [61](specs/phase-61-projected-ordered-reads-and-range-costs.md) |
 | `#34` | — | Robustness | Streamed join probe side under an aggregate | `#33` | **Done** | [62](specs/phase-62-streamed-join-probe-side.md) |
+| `#38` | — | Query & Index | Full-text matches in facet queries and listings, plural stemming | `#30` | **Done** | [63](specs/phase-63-full-text-facets-and-stemming.md) |
 
 ---
 
@@ -195,6 +196,10 @@ Statuses: `Planned` · `In progress` · `Done`.
 - **`#34`:** An aggregate over a join streams its probe side (a table scan) batch by batch into
   the aggregate instead of materializing the join: "Category Price Stats" over 1M products +61 →
   +0 MiB, four at once +109 → +1 MiB.
+- **`#38`:** A facet query can be restricted to a full-text match (`FacetQuery::matching`; the
+  match set is part of the bitmap request), and `facet_rows` lists its rows sorted, paged or by
+  BM25; the full-text index stems plurals. The demo's search is exact (total, facets, every
+  page) instead of a 400-row sample, and finds categories through a `tags` column.
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;

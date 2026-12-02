@@ -42,6 +42,10 @@ pub struct FtsHits {
     pub table_def: TableDef,
     /// Up to `limit` visible `(bm25_score, row)` pairs in descending score order.
     pub rows: Vec<(f32, Row)>,
+    /// Phase 63: every matching document (row sequence), exact (latest committed state).
+    pub matched: rizzdb_index::RoaringBitmap,
+    /// Phase 63: the row of each of `rows`, in the same order.
+    pub ids: Vec<RowId>,
 }
 
 /// File name of a persisted full-text index in the database directory.
@@ -418,72 +422,8 @@ impl Engine {
     ///
     /// `UnknownIndex` if `index_name` does not exist or is not a fulltext index.
     pub fn fts_search(&self, index_name: &str, query: &str, limit: usize) -> Result<FtsHits> {
-        let ro = self.begin_read_only();
-        let idx_id = ro.index(index_name).ok_or_else(|| Error::InvalidQuery {
-            message: format!("unknown fulltext index {index_name:?}"),
-        })?;
-        let cat = self.inner.catalog_snapshot();
-        let def = cat
-            .catalog
-            .index_def(ro.snapshot().catalog_version, idx_id)?
-            .clone();
-        if !def.is_fulltext() {
-            return Err(Error::Unsupported {
-                message: format!("index {index_name:?} is not a fulltext index"),
-            });
-        }
-        let table_def = ro.table_def(def.table)?;
-        let live = self
-            .inner
-            .fts
-            .get(idx_id)
-            .ok_or(Error::UnknownIndex { index: idx_id })?;
-
-        let search_res = {
-            let fts = read(&live.inner);
-            fts.search(query, None, limit)
-        };
-
-        if search_res.top_docs.is_empty() {
-            return Ok(FtsHits {
-                total_hits: search_res.total_hits,
-                used_typo_fallback: search_res.used_typo_fallback,
-                table_def,
-                rows: Vec::new(),
-            });
-        }
-
-        // Batched sorted multi_get for exact MVCC snapshot visibility.
-        let mut sorted_ids: Vec<RowId> = search_res
-            .top_docs
-            .iter()
-            .map(|(doc_id, _)| RowId::new(u64::from(*doc_id)))
-            .collect();
-        sorted_ids.sort_unstable();
-        sorted_ids.dedup();
-
-        let reader = cat.table(def.table).reader.clone();
-        let fetched = reader.multi_get(ro.snapshot().read_ts, &sorted_ids, Projection::Rows)?;
-        let by_id: HashMap<RowId, Row> = fetched
-            .into_rows()
-            .into_iter()
-            .map(|(id, _ts, row)| (id, row))
-            .collect();
-
-        let mut rows = Vec::with_capacity(search_res.top_docs.len());
-        for (doc_id, score) in search_res.top_docs {
-            let rid = RowId::new(u64::from(doc_id));
-            if let Some(row) = by_id.get(&rid) {
-                rows.push((score, row.clone()));
-            }
-        }
-
-        Ok(FtsHits {
-            total_hits: search_res.total_hits,
-            used_typo_fallback: search_res.used_typo_fallback,
-            table_def,
-            rows,
-        })
+        self.begin_read_only()
+            .fts_search(index_name, query, None, limit)
     }
 
     /// Returns statistics (`doc_count`, `vocab_size`, `memory_bytes`) for a live fulltext index.
@@ -507,5 +447,88 @@ impl Engine {
             vocab_size: fts.vocab_size(),
             memory_bytes: fts.memory_bytes(),
         })
+    }
+}
+
+impl crate::Txn<'_> {
+    /// Searches the `FULLTEXT` index `index_name` (Phase 63: from a transaction): the exact
+    /// match set and up to `limit` BM25-ranked rows visible at the snapshot. With `within`,
+    /// only those documents (row sequences) match: ranked search inside a facet query's rows.
+    ///
+    /// The index holds the latest committed state, not the snapshot's (Phase 58): `matched`
+    /// and `total_hits` may include a row committed after the snapshot or miss one deleted
+    /// after it; the returned rows are read at the snapshot. The write set is not searched.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext
+    /// index, and the read's errors.
+    pub fn fts_search(
+        &self,
+        index_name: &str,
+        query: &str,
+        within: Option<&rizzdb_index::RoaringBitmap>,
+        limit: usize,
+    ) -> Result<FtsHits> {
+        let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
+            message: format!("unknown fulltext index {index_name:?}"),
+        })?;
+        let def = self
+            .catalog
+            .catalog
+            .index_def(self.snapshot().catalog_version, idx_id)?
+            .clone();
+        if !def.is_fulltext() {
+            return Err(Error::Unsupported {
+                message: format!("index {index_name:?} is not a fulltext index"),
+            });
+        }
+        let table_def = self.table_def(def.table)?;
+        let live = self
+            .engine
+            .fts
+            .get(idx_id)
+            .ok_or(Error::UnknownIndex { index: idx_id })?;
+        let search_res = {
+            let fts = read(&live.inner);
+            fts.search(query, within, limit)
+        };
+        let mut hits = FtsHits {
+            total_hits: search_res.total_hits,
+            used_typo_fallback: search_res.used_typo_fallback,
+            table_def,
+            rows: Vec::new(),
+            matched: search_res.matched,
+            ids: Vec::new(),
+        };
+        if search_res.top_docs.is_empty() {
+            return Ok(hits);
+        }
+        // Batched sorted multi_get for exact MVCC snapshot visibility.
+        let mut sorted_ids: Vec<RowId> = search_res
+            .top_docs
+            .iter()
+            .map(|(doc_id, _)| RowId::new(u64::from(*doc_id)))
+            .collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        let fetched = self.reader_of(def.table).multi_get(
+            self.snapshot().read_ts,
+            &sorted_ids,
+            Projection::Rows,
+        )?;
+        let by_id: HashMap<RowId, Row> = fetched
+            .into_rows()
+            .into_iter()
+            .map(|(id, _ts, row)| (id, row))
+            .collect();
+        for (doc_id, score) in search_res.top_docs {
+            let id = RowId::new(u64::from(doc_id));
+            if let Some(row) = by_id.get(&id) {
+                hits.rows.push((score, row.clone()));
+                hits.ids.push(id);
+            }
+        }
+        Ok(hits)
     }
 }

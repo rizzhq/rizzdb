@@ -32,7 +32,7 @@ use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, Row
 pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{
-    Expr, FacetBy, FacetPath, FacetQuery, ResultSet, SqlQueryStats, SqlResult, col, lit,
+    Expr, FacetBy, FacetPath, FacetQuery, Order, ResultSet, SqlQueryStats, SqlResult, col, lit,
 };
 pub use rizzdb_txn::{
     BackupReport, Durability, FacetCounts, FtsIndex, FtsSearchResult, FtsStats, fts_tokenize,
@@ -218,6 +218,23 @@ impl Database {
     pub fn facets(&self, query: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
         let ro = self.engine.begin_read_only();
         rizzdb_query::facets(&ro, query)
+    }
+
+    /// Phase 63: the rows a [`FacetQuery`] selects (its filter, selections and full-text match,
+    /// [`FacetQuery::matching`]), sorted by `order_by` (empty, with a full-text match: by BM25
+    /// relevance), the page `offset..offset + limit` with `columns`, and the total, at one
+    /// snapshot.
+    pub fn facet_rows(
+        &self,
+        query: &FacetQuery,
+        columns: &[&str],
+        order_by: &[(&str, Order)],
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, QueryRows)> {
+        let ro = self.engine.begin_read_only();
+        let rows = rizzdb_query::facet_rows(&ro, query, columns, order_by, offset, limit)?;
+        Ok((rows.total, QueryRows::from_result_set(rows.rows)))
     }
 
     /// Prepares a SQL statement with optional positional parameters (`$1`, `$2`, ...) for

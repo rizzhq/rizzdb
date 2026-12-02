@@ -90,11 +90,13 @@ pub(crate) use retention::RetentionCounters;
 pub use retention::RetentionStats;
 pub use rizzdb_base::locks::WaitHistogram;
 pub use rizzdb_base::stream::{Published, Subscription};
+pub use rizzdb_index::RoaringBitmap;
 pub use rizzdb_index::facets::{
     BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn,
 };
 pub use rizzdb_index::fts::{FtsIndex, FtsSearchResult, tokenize as fts_tokenize};
 pub use rizzdb_index::ordered::IndexKeep;
+pub use rizzdb_index::pbitmap::Candidates;
 pub use rizzdb_index::rep::Lifecycle;
 /// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
 /// callers of Phase 11 item 7).
