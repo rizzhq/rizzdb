@@ -19,8 +19,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#39` | **P1** | Robustness | Catch-up bound, format & memory caps, backpressure polish | `#31` | **Planned** | — |
-| `#40` | **P2** | Query Engine | Demo latencies from Cloud Trace: analytics joins, `facet_rows` sorted by a column, cold FTS, wide ordered ranges | `#35` | **Planned** | — |
-| `#41` | **P2** | Observability | Per-query profile: phase timers and counters (PerfContext-style), span detail for slow queries, `EXPLAIN ANALYZE` | `#28` | **Planned** | — |
+| `#40` | **P1** | Query Engine | Demo latencies from Cloud Trace: analytics joins, `facet_rows` sorted by a column, cold FTS, wide ordered ranges | `#35`, `#41` | **In progress** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
@@ -58,6 +57,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#38` | — | Query & Index | Full-text matches in facet queries and listings, plural stemming | `#30` | **Done** | [63](specs/phase-63-full-text-facets-and-stemming.md) |
 | `#31` | — | Robustness | LSM open-fd cap & WAL backup trim | `#12` | **Done** | [65](specs/phase-65-open-run-files-and-wal-trim.md) |
 | `#35` | — | Query & Index | Range facets from ordered indexes & dense counts for a small `E` | — | **Done** | [66](specs/phase-66-range-facets-from-ordered-indexes.md) |
+| `#41` | — | Observability | Per-query profile: counters and exclusive phase times, span detail for slow queries, `EXPLAIN ANALYZE` | — | **Done** | [67](specs/phase-67-query-profile.md) |
 
 ---
 
@@ -97,13 +97,6 @@ Statuses: `Planned` · `In progress` · `Done`.
   - FTS "wireless" (27k hits) 0.5–1 s on the first queries of an instance (cold postings).
   - A facet range over a large share of the table reads its ordered entries (~400 ns each, a key
     allocation per entry): `category=2&min_price=10000&max_price=90000` 178 ms (Phase 66).
-- **`#41` — Per-query profile** *(2026-12-02)*
-  - A thread-local profile per query (like RocksDB `PerfContext` / ClickHouse `ProfileEvents`):
-    counters always on, timers per phase or batch (never per row): ordered-index reads, set
-    building, bitmap intersections, fetches, scans, rechecks, block-cache and file reads.
-  - Exported as span attributes, with child spans only above a latency threshold; `EXPLAIN
-    ANALYZE` in SQL and the demo's playground. Builds on `capture_scan_stats` and the query
-    memory pool's meter.
 - **`#16` — Parallel (morsel) execution, packed validity & RLE/DICT filters**
   - Single-threaded vs. parallel (morsel/partitioned) execution (closing the 4-thread DuckDB gap
     on 10 M analytics); batch validity representation (`Vec<bool>` vs. packed bitmaps, ADR 0009)
@@ -212,6 +205,10 @@ Statuses: `Planned` · `In progress` · `Done`.
   outside it, `FacetRequest::rows_not`), so the request stays on bitmaps; sparse chunks of `E`
   are counted against a dense bitset. Demo range facets 1.7 s → 46 ms (`Scan`) and 240 ms →
   73 ms (`Fetch`) locally, a category and brand 82 → 36 ms.
+- **`#41`:** A query reports what it read and where its time went (`rizzdb::profile::capture`:
+  counters and exclusive phase times, thread-local, a load and a branch when off); `EXPLAIN
+  ANALYZE` prints the plans that ran with the profile; the demo shows it in its engine log and
+  playground and exports it on each operation's span (child spans per phase from 50 ms).
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;

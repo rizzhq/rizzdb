@@ -109,7 +109,11 @@ and `GCP_PROJECT`.
 - **Cloud Run itself** creates a span for each incoming request and passes the trace on in
   `traceparent` / `X-Cloud-Trace-Context`. The app continues that trace.
 - **The app** sends a server span plus one child span per RizzDB operation (`rizzdb.sql`,
-  `rizzdb.facets`, ...: statement, plan, rows, `rows_fetched`; start and duration as measured) as OTLP/HTTP JSON to the Telemetry
+  `rizzdb.facets`, ...: statement, plan, rows, `rows_fetched`; start and duration as measured;
+  since Phase 67 the operation's profile as `db.rizzdb.count.<counter>` and
+  `db.rizzdb.phase_ms.<phase>`, and for an operation of 50 ms or more a child span per phase of
+  1 ms or more, `rizzdb.phase.<name>`, laid out one after another: where the time went, not
+  when) as OTLP/HTTP JSON to the Telemetry
   API. The spans carry the resource attribute `gcp.project_id`. The token comes from the metadata
   server, for the service account `rizzdb-demo-run`, which needs `roles/telemetry.tracesWriter`. The
   APIs `telemetry.googleapis.com` and `cloudtrace.googleapis.com` must be enabled. Without Cloud

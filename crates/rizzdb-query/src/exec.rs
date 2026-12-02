@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::{AccessPath, AggFunc, BoundQuery, Order, Query, ResultSet};
+use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{
     Batch, Column, ColumnId, ColumnVec, DataType, Error, F64, PhysicalType, Result, ResultBatch,
     Row, RowId, Value,
@@ -641,8 +642,10 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
         crate::budget::check()?;
     }
     let (out_batches, moves, batches) = if q.is_aggregate() {
+        let _t = profile::timer(Phase::Aggregate);
         match input {
             Input::One(Some(batch)) => {
+                profile::count(Counter::AggregateRows, batch.len() as u64);
                 let (out, moves) = if plan.residual.is_some() {
                     let sel = select(plan.residual.as_ref(), &batch, &layout);
                     aggregate(q, &layout, &batch, &sel)?
@@ -660,6 +663,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
                 for batch in stream {
                     let batch = batch?;
                     batches += 1;
+                    profile::count(Counter::AggregateRows, batch.len() as u64);
                     if plan.residual.is_some() {
                         let sel = select(plan.residual.as_ref(), &batch, &layout);
                         a.fold(&layout, &batch, &sel);
@@ -731,7 +735,7 @@ pub fn run(reader: &impl Reader, plan: &Plan) -> Result<ResultSet> {
 
 /// Plans and runs a query; automatic selection falls back to the row store on `NotCovered`.
 pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet, Trace)> {
-    let plan = plan(reader, query)?;
+    let plan = profile::timed(Phase::Plan, || plan(reader, query))?;
     let path = plan.scan.path();
     let trace = |path, fallback, m: Moves, batches| Trace {
         path,

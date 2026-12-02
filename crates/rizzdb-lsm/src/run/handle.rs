@@ -472,6 +472,10 @@ impl RunHandle {
 
     /// Reads `len` bytes at `offset` of the run's file ([`rizzdb_log::VfsReadFile::read_at`]).
     pub(super) fn file_read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        use rizzdb_core::profile::{self, Counter, Phase};
+        let _t = profile::timer(Phase::FileRead);
+        profile::count(Counter::FileReads, 1);
+        profile::count(Counter::FileReadBytes, len as u64);
         match &self.file {
             RunFile::Own(f) => f.read_at(offset, len),
             RunFile::Shared(files) => files
@@ -482,6 +486,10 @@ impl RunHandle {
 
     /// Reads into `buf` at `offset` of the run's file ([`rizzdb_log::VfsReadFile::read_into`]).
     pub(super) fn file_read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        use rizzdb_core::profile::{self, Counter, Phase};
+        let _t = profile::timer(Phase::FileRead);
+        profile::count(Counter::FileReads, 1);
+        profile::count(Counter::FileReadBytes, buf.len() as u64);
         match &self.file {
             RunFile::Own(f) => f.read_into(offset, buf),
             RunFile::Shared(files) => files

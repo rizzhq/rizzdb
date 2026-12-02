@@ -1367,6 +1367,49 @@ body.insp-collapsed .inspector-body { display: none; }
   border-bottom: 1px solid #f1f3f5;
   align-items: center;
 }
+.insp-row.has-profile { cursor: pointer; }
+.insp-row.has-profile:hover, .insp-row.has-profile:focus-visible { background: #f8fafc; outline: none; }
+.insp-row.has-profile .insp-sql::before { content: "▸ "; color: var(--text-muted); }
+.insp-row.has-profile.open .insp-sql::before { content: "▾ "; }
+
+/* Query profile (Phase 67): phases as bars of exclusive time, then counters. */
+.prof {
+  padding: 8px 0 10px 82px;
+  border-bottom: 1px solid #f1f3f5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.prof-phase {
+  display: grid;
+  grid-template-columns: 130px minmax(60px, 260px) 96px 70px;
+  gap: 10px;
+  align-items: center;
+  padding: 1px 0;
+}
+.prof-name { color: var(--text-2); }
+.prof-bar { height: 8px; background: #eef1f4; border-radius: 4px; overflow: hidden; }
+.prof-bar i { display: block; height: 100%; background: var(--primary); border-radius: 4px; }
+.prof-ms { text-align: right; font-variant-numeric: tabular-nums; color: var(--text); }
+.prof-calls { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.prof-counters { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; color: var(--text-muted); }
+.prof-counter b { color: var(--text-2); font-weight: 600; }
+.sql-profile { padding: 10px 14px 12px; border-top: 1px solid var(--border); }
+.sql-profile summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.sql-profile .prof { padding-left: 0; border-bottom: 0; }
+.plan-text {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+}
+@media (max-width: 720px) {
+  .prof { padding-left: 0; }
+  .prof-phase { grid-template-columns: 104px 1fr 84px 52px; gap: 6px; }
+}
+
 .insp-tag {
   font-size: 10.5px;
   font-weight: 700;

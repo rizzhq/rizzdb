@@ -412,12 +412,16 @@ impl BlockCache {
             };
             (found, evicted)
         };
-        let counter = if found.is_some() {
-            &self.hits
+        let (counter, profiled) = if found.is_some() {
+            (&self.hits, rizzdb_core::profile::Counter::BlockCacheHits)
         } else {
-            &self.misses
+            (
+                &self.misses,
+                rizzdb_core::profile::Counter::BlockCacheMisses,
+            )
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        rizzdb_core::profile::count(profiled, 1);
         if !evicted.is_empty() {
             self.evictions
                 .fetch_add(evicted.len() as u64, Ordering::Relaxed);

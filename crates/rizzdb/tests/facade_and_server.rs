@@ -1160,3 +1160,154 @@ fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
         .collect();
     assert_eq!(got, expected[3..8].to_vec());
 }
+
+/// Phase 67 (`#41`): a captured profile names the phases and counters of what a query did, and
+/// `EXPLAIN ANALYZE` prints the plan with the profile of a real run.
+#[test]
+fn query_profile_and_explain_analyze() {
+    use rizzdb::profile::{self, Counter, Phase};
+
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.execute("CREATE TABLE cats (id INT PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, price INT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE INDEX items_price ON items (price, id)")
+        .unwrap();
+    db.execute("INSERT INTO cats VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        .unwrap();
+    let mut conn = db.connect();
+    conn.begin().unwrap();
+    for i in 0..3000 {
+        conn.execute(&format!(
+            "INSERT INTO items VALUES ({i}, {}, {})",
+            i % 3 + 1,
+            i * 7 % 1000
+        ))
+        .unwrap();
+    }
+    conn.commit().unwrap();
+    drop(conn);
+    // Rows in run files, so a read after the reopen below goes to the files.
+    db.checkpoint().unwrap();
+    assert!(
+        db.wait_indexes_ready("items", Duration::from_secs(30))
+            .unwrap()
+    );
+
+    // Nothing is captured outside `capture`.
+    db.query("SELECT COUNT(*) AS c FROM items").unwrap();
+    let ((), idle) = profile::capture(|| {});
+    assert_eq!(idle.counters().count() + idle.phases().count(), 0);
+
+    // A point read.
+    let (rows, p) = profile::capture(|| db.query("SELECT price FROM items WHERE id = 7"));
+    assert_eq!(rows.unwrap().len(), 1);
+    assert_eq!(p.counter(Counter::PointReads), 1);
+    assert_eq!(p.phase_calls(Phase::PointRead), 1);
+    assert!(p.phase_calls(Phase::Plan) >= 1);
+
+    // An ordered-index page: entries read, rows fetched.
+    let (rows, p) = profile::capture(|| {
+        db.query("SELECT id, price FROM items WHERE price >= 990 ORDER BY price ASC, id ASC")
+    });
+    let n = rows.unwrap().len() as u64;
+    assert_eq!(n, 30);
+    assert!(p.counter(Counter::OrderedEntries) >= n, "{p}");
+    assert_eq!(p.counter(Counter::RowsFetched), n, "{p}");
+    assert!(p.phase_calls(Phase::OrderedRead) >= 1, "{p}");
+
+    // An aggregate over a join: a scan, a build, a probe, an aggregate; the phases are exclusive.
+    let sql = "SELECT c.name, COUNT(*) AS n, SUM(i.price) AS total \
+               FROM items i JOIN cats c ON i.cat = c.id GROUP BY c.name ORDER BY c.name ASC";
+    let (rows, p) = profile::capture(|| db.query(sql));
+    assert_eq!(rows.unwrap().len(), 3);
+    for phase in [
+        Phase::Scan,
+        Phase::JoinBuild,
+        Phase::JoinProbe,
+        Phase::Aggregate,
+    ] {
+        assert!(p.phase_calls(phase) >= 1, "{}: {p}", phase.name());
+    }
+    assert_eq!(p.counter(Counter::JoinProbeRows), 3000, "{p}");
+    assert_eq!(p.counter(Counter::AggregateRows), 3000, "{p}");
+    assert_eq!(p.counter(Counter::ScanRows), 3003, "{p}");
+    let phases: u64 = p.phases().map(|(_, nanos, _)| nanos).sum();
+    assert!(phases <= p.total_nanos(), "{p}");
+    assert_eq!(p.other_nanos(), p.total_nanos() - phases);
+
+    // After a reopen the first scan reads the run files: cache misses and file reads.
+    db.close().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let (rows, cold) = profile::capture(|| db.query("SELECT SUM(price) AS s FROM items"));
+    assert_eq!(rows.unwrap().len(), 1);
+    assert!(cold.counter(Counter::FileReads) >= 1, "{cold}");
+    assert!(cold.counter(Counter::FileReadBytes) > 0, "{cold}");
+    assert!(cold.counter(Counter::BlockCacheMisses) >= 1, "{cold}");
+    assert_eq!(
+        cold.phase_calls(Phase::FileRead),
+        cold.counter(Counter::FileReads)
+    );
+
+    // `EXPLAIN ANALYZE`: the plan, the row count and the profile; plain `EXPLAIN` runs nothing.
+    let SqlResult::Explain(text) = db.execute(&format!("EXPLAIN ANALYZE {sql}")).unwrap() else {
+        panic!("an explain result");
+    };
+    for part in [
+        "Join",
+        "Rows: 3\n",
+        "Total: ",
+        "Phases (exclusive):",
+        "join_probe",
+        "aggregate",
+        "(other)",
+        "Counters:",
+        "join_probe_rows",
+        "scan_rows",
+    ] {
+        assert!(text.contains(part), "{part:?} in\n{text}");
+    }
+    let SqlResult::Explain(plain) = db.execute(&format!("EXPLAIN {sql}")).unwrap() else {
+        panic!("an explain result");
+    };
+    assert!(text.starts_with(&plain), "{plain}\n---\n{text}");
+    assert!(!plain.contains("Total: "));
+    println!("{text}");
+}
+
+/// Phase 67: `EXPLAIN ANALYZE` also covers the query forms evaluated above the planner
+/// (expressions over aggregates, CTEs): it prints the plan of each plain select that ran.
+#[test]
+fn explain_analyze_covers_expressions_and_ctes() {
+    let db = Database::in_memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 1, 100), (2, 1, 300), (3, 2, 500)")
+        .unwrap();
+    let explain = |sql: &str| match db.execute(sql).unwrap() {
+        SqlResult::Explain(text) => text,
+        other => panic!("{other:?}"),
+    };
+    let text = explain("EXPLAIN ANALYZE SELECT g, SUM(v) / 100 AS hundreds FROM t GROUP BY g");
+    assert!(
+        text.contains("Rows: 2\n") && text.contains("aggregate_rows"),
+        "{text}"
+    );
+    let text = explain(
+        "EXPLAIN ANALYZE WITH top AS (SELECT g, SUM(v) AS s FROM t GROUP BY g) \
+         SELECT t.id, top.s FROM top JOIN t ON t.g = top.g ORDER BY t.id ASC",
+    );
+    assert!(text.contains("Rows: 3\n"), "{text}");
+    assert!(
+        text.contains("Join") && text.contains("join_probe"),
+        "{text}"
+    );
+    // A failing query fails the statement, and the next statement is not an analyze.
+    assert!(db.execute("EXPLAIN ANALYZE SELECT nope FROM t").is_err());
+    assert!(matches!(
+        db.execute("SELECT id FROM t").unwrap(),
+        SqlResult::Query(_)
+    ));
+}

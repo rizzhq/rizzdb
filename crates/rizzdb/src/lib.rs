@@ -29,6 +29,9 @@ use std::time::Duration;
 use rizzdb_log::{SimVfs, StdVfs, Vfs};
 use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, RowStorage, Session};
 
+/// Phase 67: the profile of a query — counters and exclusive phase times of what a closure
+/// did on the calling thread ([`profile::capture`]); `EXPLAIN ANALYZE` prints one.
+pub use rizzdb_core::profile;
 pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{
@@ -576,6 +579,7 @@ pub struct QueryRows {
 impl QueryRows {
     /// Builds [`QueryRows`] from a columnar [`ResultSet`].
     pub fn from_result_set(rs: ResultSet) -> Self {
+        let _t = profile::timer(profile::Phase::Materialize);
         Self {
             columns: rs.columns().to_vec(),
             rows: rs.to_rows(),

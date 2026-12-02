@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::{BoundExpr, CmpOp, Expr, Query, ResultSet};
+use rizzdb_core::profile::{self, Phase};
 use rizzdb_core::{
     Bands, Batch, ColumnId, Error, IndexDef, Result, RowId, TableDef, TableId, TableStorage, Value,
 };
@@ -514,9 +515,9 @@ fn ordered_ranges(
         )?;
         crate::budget::charge_batch(&batch);
         crate::budget::check()?;
-        Ok(Candidates::from_sorted(
-            batch.row_ids.iter().map(|id| id.sequence),
-        ))
+        Ok(profile::timed(Phase::SetBuild, || {
+            Candidates::from_sorted(batch.row_ids.iter().map(|id| id.sequence))
+        }))
     };
     let flip = |b: &Bound<Value>| match b {
         Bound::Included(v) => Bound::Excluded(v.clone()),
@@ -700,6 +701,7 @@ fn scan_counts(reader: &impl Reader, plan: &FacetPlan) -> Result<FacetCounts> {
     } else {
         reader.rows(plan.table, &plan.needed)?
     };
+    let _t = profile::timer(Phase::FacetCount);
     for batch in stream {
         counter.fold(&batch?);
     }
@@ -707,6 +709,7 @@ fn scan_counts(reader: &impl Reader, plan: &FacetPlan) -> Result<FacetCounts> {
 }
 
 fn fetch_counts(plan: &FacetPlan, batch: &Batch) -> FacetCounts {
+    let _t = profile::timer(Phase::FacetCount);
     let mut counter = Counter::new(plan);
     counter.fold(batch);
     counter.finish()
@@ -727,7 +730,17 @@ fn fetch_counts(plan: &FacetPlan, batch: &Batch) -> FacetCounts {
 /// a filter conjunct no bitmap index answers, and the engine's request checks; on a forced
 /// path, `NotCovered` after the engine's wait; the reads' errors.
 pub fn facets(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
-    let plan = plan_facets(reader, q)?;
+    let (counts, path) = facets_on_path(reader, q)?;
+    profile::count(profile::Counter::FacetCandidates, counts.matched as u64);
+    profile::count(
+        profile::Counter::FacetValues,
+        counts.columns.iter().map(|c| c.len() as u64).sum(),
+    );
+    Ok((counts, path))
+}
+
+fn facets_on_path(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
+    let plan = profile::timed(Phase::Plan, || plan_facets(reader, q))?;
     let request = plan.request.as_ref();
     let not_covered = |e: &Error| matches!(e, Error::NotCovered { .. });
     match plan.path {
@@ -803,7 +816,7 @@ pub fn facet_rows(
     let mut query = q.clone();
     query.counts.clear();
     query.force = None;
-    let plan = plan_facets(reader, &query)?;
+    let plan = profile::timed(Phase::Plan, || plan_facets(reader, &query))?;
     let column = |name: &str| {
         plan.def
             .live_column_named(name)
@@ -841,6 +854,8 @@ pub fn facet_rows(
     let take_n = offset.saturating_add(limit);
     let mut total = 0usize;
 
+    // Phase 67: choosing the page is the sort (the reads inside have their own phases).
+    let sort_timer = profile::timer(Phase::Sort);
     let page: Vec<RowId> = if let Some((index, text)) = &q.text
         && keys.is_empty()
     {
@@ -948,6 +963,8 @@ pub fn facet_rows(
             .map(|(_, id)| id)
             .collect()
     };
+    profile::count(profile::Counter::SortRows, total as u64);
+    drop(sort_timer);
 
     // The page's columns, read directly for its rows only (no bitmap index required, never a
     // full-table scan fallback).

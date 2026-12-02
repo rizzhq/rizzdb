@@ -184,6 +184,10 @@ pub struct SqlQueryStats {
 
 thread_local! {
     static LAST_SQL_PLAN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Phase 67: the plans of the plain selects an `EXPLAIN ANALYZE` on this thread has run
+    /// (`None`: no `EXPLAIN ANALYZE` is running).
+    static ANALYZE_PLANS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Parses, binds, optimizes, and executes a read-only SQL `SELECT` against `reader`.
@@ -241,9 +245,15 @@ fn exec_stmt_in_txn(txn: &mut Txn<'_>, stmt: &Statement, params: &[Value]) -> Re
             let bound = subst_select(select, params)?;
             Ok(SqlResult::Query(exec_select(txn, &bound)?))
         }
-        Statement::Explain { logical, query } => {
+        Statement::Explain {
+            logical,
+            analyze,
+            query,
+        } => {
             let bound = subst_select(query, params)?;
-            Ok(SqlResult::Explain(exec_explain(txn, &bound, *logical)?))
+            Ok(SqlResult::Explain(exec_explain(
+                txn, &bound, *logical, *analyze,
+            )?))
         }
         Statement::Insert {
             table,
@@ -280,10 +290,16 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             let bound = subst_select(select, params)?;
             Ok(SqlResult::Query(exec_select(&ro, &bound)?))
         }
-        Statement::Explain { logical, query } => {
+        Statement::Explain {
+            logical,
+            analyze,
+            query,
+        } => {
             let ro = engine.begin_read_only();
             let bound = subst_select(query, params)?;
-            Ok(SqlResult::Explain(exec_explain(&ro, &bound, *logical)?))
+            Ok(SqlResult::Explain(exec_explain(
+                &ro, &bound, *logical, *analyze,
+            )?))
         }
         Statement::Insert {
             table,
@@ -471,13 +487,26 @@ pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Res
 }
 
 fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    let logical = binder::bind_select(reader, select)?;
-    let opt = optimize(logical);
+    use rizzdb_core::profile::{self, Phase};
     // Single-table queries without joins go through the fast physical planner when possible.
-    let rs = if !contains_join(&opt)
-        && !matches!(opt, LogicalPlan::Empty { .. })
-        && let Ok(physical) = plan_logical(reader, &opt)
-    {
+    let (opt, physical) = profile::timed(Phase::Plan, || {
+        let opt = optimize(binder::bind_select(reader, select)?);
+        let physical = if !contains_join(&opt) && !matches!(opt, LogicalPlan::Empty { .. }) {
+            plan_logical(reader, &opt).ok()
+        } else {
+            None
+        };
+        Ok::<_, Error>((opt, physical))
+    })?;
+    ANALYZE_PLANS.with(|p| {
+        if let Some(plans) = p.borrow_mut().as_mut() {
+            plans.push(match &physical {
+                Some(physical) => physical.to_string(),
+                None => opt.to_string(),
+            });
+        }
+    });
+    let rs = if let Some(physical) = physical {
         let scan_line = format!("{physical}")
             .lines()
             .last()
@@ -507,6 +536,7 @@ fn apply_distinct_and_offset(
     offset: usize,
     limit: Option<usize>,
 ) -> Result<ResultSet> {
+    let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Materialize);
     if crate::budget::metered() {
         crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
     }
@@ -535,7 +565,24 @@ fn apply_distinct_and_offset(
     Ok(ResultSet::from_rows(meta, rows))
 }
 
-fn exec_explain(reader: &impl Reader, select: &SelectStmt, logical_only: bool) -> Result<String> {
+fn exec_explain(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    logical_only: bool,
+    analyze: bool,
+) -> Result<String> {
+    if analyze {
+        // Phase 67 (`#41`): `EXPLAIN ANALYZE` runs the query and reports the plan of every
+        // plain select it ran (one per CTE, subquery or expression layer, in execution order)
+        // and what the run did.
+        ANALYZE_PLANS.with(|p| *p.borrow_mut() = Some(Vec::new()));
+        let (rs, profile) = rizzdb_core::profile::capture(|| exec_select(reader, select));
+        let plans = ANALYZE_PLANS
+            .with(|p| p.borrow_mut().take())
+            .unwrap_or_default();
+        let rows = rs?.row_count();
+        return Ok(format!("{}\nRows: {rows}\n{profile}", plans.join("\n")));
+    }
     let logical = optimize(binder::bind_select(reader, select)?);
     if logical_only || contains_join(&logical) {
         return Ok(logical.to_string());

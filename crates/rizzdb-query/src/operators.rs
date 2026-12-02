@@ -11,6 +11,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{Batch, Column, ColumnVec, Physical, Result, ResultBatch, RowId, Value};
 
 use crate::exec::{Input, Moves, append_selected, emit, project};
@@ -74,6 +75,7 @@ impl<'r> FilterProjectOp<'r> {
 
 impl Operator for FilterProjectOp<'_> {
     fn next_batch(&mut self) -> Result<Option<ResultBatch>> {
+        let _t = profile::timer(Phase::FilterProject);
         let layout = Layout(&self.plan.needed);
         loop {
             if self.remaining == Some(0) {
@@ -203,6 +205,7 @@ impl Operator for TopKOp<'_> {
             return Ok(None);
         }
         self.done = true;
+        let _t = profile::timer(Phase::Sort);
 
         let q = &self.plan.query;
         let layout = Layout(&self.plan.needed);
@@ -219,6 +222,7 @@ impl Operator for TopKOp<'_> {
         while let Some(batch) = next_input(&mut self.input)? {
             self.batches += 1;
             let sel = select(self.plan.residual.as_ref(), &batch, &layout);
+            profile::count(Counter::SortRows, sel.len() as u64);
             for &r in &sel {
                 let row_id = batch.row_ids[r];
                 if heap.len() == self.k {
@@ -314,6 +318,7 @@ impl Operator for SortOp<'_> {
             return Ok(None);
         }
         self.done = true;
+        let _t = profile::timer(Phase::Sort);
 
         enum Acc {
             Empty,
@@ -331,6 +336,7 @@ impl Operator for SortOp<'_> {
             crate::budget::charge_batch(&batch);
             crate::budget::check()?;
             let sel = select(self.plan.residual.as_ref(), &batch, &layout);
+            profile::count(Counter::SortRows, sel.len() as u64);
             acc = match std::mem::replace(&mut acc, Acc::Empty) {
                 Acc::Empty => Acc::One(batch, sel),
                 Acc::One(first, first_sel) => {
