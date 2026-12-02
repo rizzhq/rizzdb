@@ -345,7 +345,7 @@ pub(crate) fn position_on(
 ) -> Option<(&IndexDef, u8)> {
     indexes
         .iter()
-        .filter(|i| !i.is_ordered())
+        .filter(|i| !i.bitmap_positions().is_empty())
         .filter_map(|i| {
             let p = i
                 .bitmap_positions()

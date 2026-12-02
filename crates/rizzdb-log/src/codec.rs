@@ -569,6 +569,13 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
                 w.u16(c.get());
             }
         }
+        IndexKind::Fulltext { columns } => {
+            w.u8(3);
+            w.u8(u8::try_from(columns.len()).expect("a validated index has at most 16 columns"));
+            for c in columns {
+                w.u16(c.get());
+            }
+        }
     }
 }
 
@@ -589,6 +596,13 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
                     .map(|_| r.u16().map(ColumnId::new))
                     .collect::<DecodeResult<Vec<_>>>()?;
                 IndexKind::Ordered { columns, unique }
+            }
+            3 => {
+                let n = r.u8()?;
+                let columns = (0..n)
+                    .map(|_| r.u16().map(ColumnId::new))
+                    .collect::<DecodeResult<Vec<_>>>()?;
+                IndexKind::Fulltext { columns }
             }
             t => return Err(format!("invalid index kind {t}")),
         },

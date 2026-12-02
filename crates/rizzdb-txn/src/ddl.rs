@@ -31,7 +31,7 @@ impl EngineInner {
     /// (`schema_changed`, representation maps, the commit stream); then `visible_ts` is
     /// published. Returns the previous snapshot: the caller drops it after the section.
     #[must_use]
-    fn publish_ddl(
+    pub(crate) fn publish_ddl(
         &self,
         section: &mut crate::CommitGuard<'_>,
         commit_ts: Timestamp,
@@ -51,7 +51,7 @@ impl EngineInner {
 
     /// Appends a DDL record durably in a drained section (append and sync: DDL drains, ADR
     /// 0023 scope), then lets the watermarks follow the WAL. An unknown outcome poisons.
-    fn ddl_append(
+    pub(crate) fn ddl_append(
         &self,
         section: &mut crate::CommitGuard<'_>,
         record: &Record,
@@ -753,6 +753,7 @@ impl EngineInner {
         }
         self.remove_rep(rep);
         self.end_dropped_build(i);
+        self.fts.remove_index(i, self.vfs.as_ref());
         self.lsm_env.progress.bump();
         Ok(commit_ts)
     }

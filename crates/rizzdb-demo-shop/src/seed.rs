@@ -210,6 +210,7 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
         "CREATE INDEX idx_products_b1 ON products USING BITMAP (attr_b1)",
         "CREATE INDEX idx_products_b2 ON products USING BITMAP (attr_b2)",
         "CREATE INDEX idx_products_b3 ON products USING BITMAP (attr_b3)",
+        "CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand, color, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6)",
         "CREATE INDEX idx_orders_user ON orders USING ORDERED (user_id)",
         "CREATE INDEX idx_orders_status ON orders USING BITMAP (status)",
         "CREATE INDEX idx_items_order ON order_items USING ORDERED (order_id)",

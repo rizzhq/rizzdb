@@ -33,7 +33,7 @@ pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{Expr, FacetBy, FacetPath, FacetQuery, ResultSet, SqlResult, col, lit};
 pub use rizzdb_txn::{
-    BackupReport, Durability, FacetCounts, FtsIndex, FtsSearchResult, fts_tokenize,
+    BackupReport, Durability, FacetCounts, FtsIndex, FtsSearchResult, FtsStats, fts_tokenize,
 };
 
 /// Default physical storage layout for newly created tables.
@@ -239,6 +239,38 @@ impl Database {
         Ok(true)
     }
 
+    /// Searches a live engine-managed `FULLTEXT` index by name, returning up to `limit`
+    /// BM25-ranked visible rows at a consistent MVCC snapshot.
+    pub fn fts_search(&self, index_name: &str, query: &str, limit: usize) -> Result<FtsRows> {
+        let hits = self.engine.fts_search(index_name, query, limit)?;
+        let columns: Vec<(String, DataType)> = hits
+            .table_def
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), c.data_type))
+            .collect();
+        let mut scores = Vec::with_capacity(hits.rows.len());
+        let mut raw_rows = Vec::with_capacity(hits.rows.len());
+        for (score, row) in hits.rows {
+            scores.push(score);
+            raw_rows.push(row.values().to_vec());
+        }
+        Ok(FtsRows {
+            total_hits: hits.total_hits,
+            used_typo_fallback: hits.used_typo_fallback,
+            scores,
+            rows: QueryRows {
+                columns,
+                rows: raw_rows,
+            },
+        })
+    }
+
+    /// Returns live statistics (`doc_count`, `vocab_size`, `memory_bytes`) for a `FULLTEXT` index.
+    pub fn fts_stats(&self, index_name: &str) -> Result<FtsStats> {
+        self.engine.fts_stats(index_name)
+    }
+
     /// Opens (or creates) a durable, `bitmapist`-style [`events::EventStore`] backed by
     /// `table_name` (Phase 49, `E1`).
     pub fn events(&self, table_name: &str) -> Result<events::EventStore> {
@@ -422,6 +454,19 @@ impl Connection {
             }),
         }
     }
+}
+
+/// Result of [`Database::fts_search`]: BM25-ranked visible rows plus total hit count.
+#[derive(Clone, Debug)]
+pub struct FtsRows {
+    /// Exact total matching documents in the inverted roaring bitmap.
+    pub total_hits: u64,
+    /// Whether edit-distance-1 typo tolerance was used for any query token.
+    pub used_typo_fallback: bool,
+    /// BM25 score for each returned row (same length & order as `rows`).
+    pub scores: Vec<f32>,
+    /// Returned rows in descending BM25 score order.
+    pub rows: QueryRows,
 }
 
 /// Materialized query result with column schema and named/typed row accessors.

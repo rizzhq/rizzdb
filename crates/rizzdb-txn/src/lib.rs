@@ -29,6 +29,7 @@ mod ddl;
 mod events;
 mod executor;
 mod facets;
+pub mod fts;
 mod handover;
 mod index;
 pub mod locks;
@@ -75,6 +76,7 @@ pub use events::{BackgroundError, Event, EventSink, StderrSink};
 #[cfg(feature = "testing")]
 pub use executor::SeededExecutor;
 pub use executor::{DEFAULT_TICK, Executor, PoolStats, Step, TaskHandle, TaskName, WorkerPool};
+pub use fts::{FtsHits, FtsStats};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
@@ -450,7 +452,9 @@ impl Engine {
         let dir_lock = vfs.lock()?;
         config.lsm.validate()?;
         config.resolve_preallocation(vfs.as_ref());
-        Ok(Self::start(recovery::open(vfs, config)?, dir_lock))
+        let engine = Self::start(recovery::open(vfs, config)?, dir_lock);
+        engine.inner.load_or_rebuild_fts()?;
+        Ok(engine)
     }
 }
 
@@ -485,6 +489,8 @@ pub struct EngineInner {
     pub(crate) lsm_env: std::sync::Arc<lsm::LsmEnv>,
     /// Phase 23: the ordered-index builds (`IndexBuilds`).
     builds: IndexBuilds,
+    /// Phase 58: engine-managed persistent full-text search indexes (`FtsStore`).
+    pub(crate) fts: fts::FtsStore,
     /// The close's `closed` flag and storage gate (Phase 26, ADR 0039 decision 3;
     /// `crate::close`).
     pub(crate) close: close::CloseState,
@@ -883,6 +889,9 @@ impl EngineInner {
                 section
                     .sync
                     .apply(&record, &images, &self.locks, &self.reps.sync_stats);
+                if let Record::Commit(c) = &record {
+                    self.fts.apply_commit(c, &images);
+                }
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.publish(&record, &images);
                 section.mark(anatomy::CommitPhase::Subscription);
@@ -1030,6 +1039,9 @@ impl EngineInner {
             executor.shutdown();
         }
         // (4)
+        if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), self.visible_ts()) {
+            first.get_or_insert(e);
+        }
         if let Err(e) = self.seal_on_close() {
             first.get_or_insert(e);
         }

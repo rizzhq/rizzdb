@@ -860,3 +860,97 @@ fn phase51_bytes_type_and_event_store_lru_lazy_loading() {
     drop(lazy);
     db.close().unwrap();
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // inspects persisted .fts files on disk directly
+fn phase58_persistent_fulltext_index_ddl_dml_reopen_and_crash_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        db.execute(
+            "CREATE TABLE articles (
+                id INT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO articles VALUES
+                (1, 'Asus RT-BE96U Router', 'Quad-band Wi-Fi 7 10GbE USB-C'),
+                (2, 'NordTech Ultrabook', 'OLED 64GB USB-C laptop')",
+        )
+        .unwrap();
+
+        // Create persistent engine-managed FULLTEXT index over existing rows.
+        db.execute("CREATE FULLTEXT INDEX idx_art_fts ON articles (title, body)")
+            .unwrap();
+
+        // Search existing rows: hyphen folding ("wifi" -> "Wi-Fi 7") & typo tolerance.
+        let r1 = db.fts_search("idx_art_fts", "wifi", 10).unwrap();
+        assert_eq!(r1.total_hits, 1);
+        assert_eq!(r1.rows.row(0).get_i64("id").unwrap(), Some(1));
+
+        // Live DML: INSERT, UPDATE, and DELETE automatically maintain the FULLTEXT index!
+        db.execute("INSERT INTO articles VALUES (3, 'Wi-Fi 7 Mesh Pro', 'Tri-band wireless')")
+            .unwrap();
+        let r2 = db.fts_search("idx_art_fts", "wifi", 10).unwrap();
+        assert_eq!(r2.total_hits, 2);
+        // Title match (id=3) ranks above body match (id=1).
+        assert_eq!(r2.rows.row(0).get_i64("id").unwrap(), Some(3));
+
+        db.execute("UPDATE articles SET body = 'Bluetooth only' WHERE id = 1")
+            .unwrap();
+        let r3 = db.fts_search("idx_art_fts", "wifi", 10).unwrap();
+        assert_eq!(r3.total_hits, 1);
+        assert_eq!(r3.rows.row(0).get_i64("id").unwrap(), Some(3));
+
+        db.execute("DELETE FROM articles WHERE id = 2").unwrap();
+        assert_eq!(
+            db.fts_search("idx_art_fts", "oled", 10).unwrap().total_hits,
+            0
+        );
+
+        let st = db.fts_stats("idx_art_fts").unwrap();
+        assert_eq!(st.doc_count, 2);
+
+        db.close().unwrap();
+    }
+
+    // Verify a persisted .fts file exists on disk!
+    let fts_files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".fts"))
+        .collect();
+    assert_eq!(fts_files.len(), 1, "expected 1 persisted .fts file on disk");
+
+    // Reopen 1: fast-path load directly from .fts file (zero table scan).
+    {
+        let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        let r = db.fts_search("idx_art_fts", "wifi", 10).unwrap();
+        assert_eq!(r.total_hits, 1);
+        assert_eq!(r.rows.row(0).get_i64("id").unwrap(), Some(3));
+        db.close().unwrap();
+    }
+
+    // Simulate crash/corruption by deleting the .fts file: Engine::open() must rebuild automatically!
+    std::fs::remove_file(fts_files[0].path()).unwrap();
+    {
+        let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        let r = db.fts_search("idx_art_fts", "wifi", 10).unwrap();
+        assert_eq!(r.total_hits, 1);
+        assert_eq!(r.rows.row(0).get_i64("id").unwrap(), Some(3));
+
+        // DROP INDEX cleans up live index and removes the .fts file.
+        db.execute("DROP INDEX idx_art_fts").unwrap();
+        assert!(db.fts_search("idx_art_fts", "wifi", 10).is_err());
+        db.close().unwrap();
+    }
+    let remaining_fts: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".fts"))
+        .collect();
+    assert!(remaining_fts.is_empty(), "DROP INDEX must remove .fts file");
+}

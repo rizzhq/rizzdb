@@ -304,6 +304,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             columns,
             unique,
             bitmap,
+            fulltext,
         } => {
             let ro = engine.begin_read_only();
             let table_id = ro.table(table)?;
@@ -318,7 +319,9 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                         })?;
                 col_ids.push(id);
             }
-            if *bitmap {
+            if *fulltext {
+                let _ = engine.create_fulltext_index(name, table_id, col_ids)?;
+            } else if *bitmap {
                 if col_ids.len() == 1 {
                     let _ = engine.create_index(name, table_id, col_ids[0])?;
                 } else {

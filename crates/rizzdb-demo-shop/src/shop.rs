@@ -3,15 +3,12 @@
 #![allow(clippy::disallowed_methods)] // wall-clock latency measurements for the UI SQL inspector
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use rizzdb::events::{CohortQuery, EventExpr, EventStore};
-use rizzdb::{
-    Database, FacetPath, FacetQuery, FtsIndex, PreparedStatement, Result, Value, col, fts_tokenize,
-    lit,
-};
+use rizzdb::{Database, FacetPath, FacetQuery, Result, Value, col, fts_tokenize, lit};
 use serde_json::json;
 
 use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES, category_by_id, color_hex};
@@ -85,16 +82,16 @@ const ATTR_B_COLS: [&str; 3] = ["attr_b1", "attr_b2", "attr_b3"];
 pub struct ShopApp {
     db: Database,
     events: Arc<EventStore>,
-    fts: RwLock<FtsIndex>,
-    prod_by_id: PreparedStatement,
     next_order_id: AtomicI64,
     next_item_id: AtomicI64,
     current_week: i64,
 }
 
 impl ShopApp {
-    /// Wraps an opened & seeded [`Database`] + [`EventStore`], building the in-memory
-    /// roaring-bitmap [`FtsIndex`] over `products`.
+    /// Wraps an opened & seeded [`Database`] + [`EventStore`].
+    ///
+    /// The `idx_products_fts` full-text index is managed and persisted by RizzDB itself
+    /// (`CREATE FULLTEXT INDEX`), so startup requires zero table scans.
     pub fn new(db: Database, events: Arc<EventStore>) -> Result<Self> {
         let max_order = db
             .query("SELECT MAX(id) AS m FROM orders")?
@@ -107,59 +104,9 @@ impl ShopApp {
             .get_i64("m")?
             .unwrap_or(0);
 
-        let prod_by_id = db.prepare(
-            "SELECT id, sku, name, category_id, brand, color, warranty_months, \
-                    price_cents, stock, in_stock, rating_tenths, \
-                    attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, \
-                    attr_n1, attr_n2, attr_b1, attr_b2, attr_b3 \
-             FROM products WHERE id = $1",
-        )?;
-
-        // Build FtsIndex in bounded PK-range chunks (25k rows at a time) to avoid materializing
-        // a 1M-row ResultSet in RAM during startup. Omit unique SKUs from the inverted vocab
-        // (exact SKU queries like "RZ-01-000042" resolve in O(1) via PK lookup), keeping 1M-doc
-        // FtsIndex vocabulary ~400 terms and RAM ~15 MiB instead of ~185 MiB!
-        let max_product = db
-            .query("SELECT MAX(id) AS m FROM products")?
-            .row(0)
-            .get_i64("m")?
-            .unwrap_or(0);
-        let mut fts = FtsIndex::new();
-        const FTS_CHUNK: i64 = 25_000;
-        let mut lo = 1_i64;
-        while lo <= max_product {
-            let hi = lo + FTS_CHUNK;
-            let rs = db.query(&format!(
-                "SELECT id, name, category_id, brand, color, \
-                        attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6 \
-                 FROM products WHERE id >= {lo} AND id < {hi}"
-            ))?;
-            for row in rs.iter() {
-                let id = row.get_i64("id")?.unwrap_or(0) as u32;
-                let name = row.get_str("name")?.unwrap_or("");
-                let cid = row.get_i64("category_id")?.unwrap_or(0);
-                let cname = category_by_id(cid).map_or("", |c| c.name);
-                let brand = row.get_str("brand")?.unwrap_or("");
-                let color = row.get_str("color")?.unwrap_or("");
-                let s1 = row.get_str("attr_s1")?.unwrap_or("");
-                let s2 = row.get_str("attr_s2")?.unwrap_or("");
-                let s3 = row.get_str("attr_s3")?.unwrap_or("");
-                let s4 = row.get_str("attr_s4")?.unwrap_or("");
-                let s5 = row.get_str("attr_s5")?.unwrap_or("");
-                let s6 = row.get_str("attr_s6")?.unwrap_or("");
-                let title = format!("{name} {brand}");
-                let body = format!("{cname} {color} {s1} {s2} {s3} {s4} {s5} {s6}");
-                fts.insert_doc(id, &title, &body);
-            }
-            lo = hi;
-        }
-        fts.shrink_to_fit();
-
         Ok(Self {
             db,
             events,
-            fts: RwLock::new(fts),
-            prod_by_id,
             next_order_id: AtomicI64::new(max_order + 1),
             next_item_id: AtomicI64::new(max_item + 1),
             current_week: 11,
@@ -180,10 +127,7 @@ impl ShopApp {
         let orders = self.timed_count("SELECT COUNT(*) AS c FROM orders", &mut traces)?;
         let users = self.timed_count("SELECT COUNT(*) AS c FROM users", &mut traces)?;
         let event_marks = self.timed_count("SELECT SUM(card) AS c FROM events", &mut traces)?;
-        let (fts_docs, fts_vocab, fts_memory_kb) = {
-            let fts = self.fts.read().expect("fts lock");
-            (fts.doc_count(), fts.vocab_size(), fts.memory_bytes() / 1024)
-        };
+        let fts_stats = self.db.fts_stats("idx_products_fts").unwrap_or_default();
         Ok(json!({
             "ok": true,
             "stats": {
@@ -192,9 +136,9 @@ impl ShopApp {
                 "users": users,
                 "event_marks": event_marks,
                 "cached_event_buckets": self.events.cached_buckets(),
-                "fts_docs": fts_docs,
-                "fts_vocab": fts_vocab,
-                "fts_memory_kb": fts_memory_kb,
+                "fts_docs": fts_stats.doc_count,
+                "fts_vocab": fts_stats.vocab_size,
+                "fts_memory_kb": fts_stats.memory_bytes / 1024,
             },
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
         }))
@@ -328,13 +272,13 @@ impl ShopApp {
             }
         }
 
-        // 4. Top 6 BM25-ranked matching products via native FtsIndex + O(1) prepared PK lookups.
+        // 4. Top 6 BM25-ranked matching products via engine-managed FULLTEXT index + batched multi_get.
         let t_fts = Instant::now();
-        let fts_res = self.fts.read().expect("fts lock").search(
+        let fts_res = self.db.fts_search(
+            "idx_products_fts",
             raw_q,
-            None,
             if category_id.is_some() { 48 } else { 6 },
-        );
+        )?;
         let fts_ms = t_fts.elapsed().as_secs_f64() * 1_000.0;
         let typo_tag = if fts_res.used_typo_fallback {
             ", typo-tolerant"
@@ -343,55 +287,40 @@ impl ShopApp {
         };
         traces.push(QueryTrace {
             sql: format!(
-                "FTS [Roaring+BM25{typo_tag}] \"{}\" -> {} hits",
+                "FTS INDEX idx_products_fts [Roaring+BM25{typo_tag}] \"{}\" -> {} hits",
                 raw_q.trim(),
                 fts_res.total_hits
             ),
             ms: fts_ms,
-            rows: fts_res.top_docs.len(),
+            rows: fts_res.rows.len(),
         });
 
         let mut products = Vec::new();
-        if !fts_res.top_docs.is_empty() {
-            let t0 = Instant::now();
-            let mut fetched = 0usize;
-            for &(doc_id, _) in &fts_res.top_docs {
-                let rs = self.prod_by_id.query(&[Value::Int64(i64::from(doc_id))])?;
-                fetched += 1;
-                if rs.is_empty() {
-                    continue;
-                }
-                let row = rs.row(0);
-                let cid = row.get_i64("category_id")?.unwrap_or(0);
-                if let Some(req_cid) = category_id
-                    && cid != req_cid
-                {
-                    continue;
-                }
-                let cname = category_by_id(cid).map_or("Other", |c| c.name);
-                let color = row.get_str("color")?.unwrap_or("Obsidian Black");
-                products.push(json!({
-                    "id": row.get_i64("id")?,
-                    "sku": row.get_str("sku")?,
-                    "name": row.get_str("name")?,
-                    "category_id": cid,
-                    "category_name": cname,
-                    "brand": row.get_str("brand")?,
-                    "color": color,
-                    "color_hex": color_hex(color),
-                    "price_cents": row.get_i64("price_cents")?,
-                    "in_stock": row.get_bool("in_stock")?,
-                    "rating_tenths": row.get_i64("rating_tenths")?,
-                }));
-                if products.len() >= 6 {
-                    break;
-                }
+        for row in fts_res.rows.iter() {
+            let cid = row.get_i64("category_id")?.unwrap_or(0);
+            if let Some(req_cid) = category_id
+                && cid != req_cid
+            {
+                continue;
             }
-            traces.push(QueryTrace {
-                sql: format!("PK LOOKUP products WHERE id = $1 (x{fetched} BM25 candidates)"),
-                ms: t0.elapsed().as_secs_f64() * 1_000.0,
-                rows: products.len(),
-            });
+            let cname = category_by_id(cid).map_or("Other", |c| c.name);
+            let color = row.get_str("color")?.unwrap_or("Obsidian Black");
+            products.push(json!({
+                "id": row.get_i64("id")?,
+                "sku": row.get_str("sku")?,
+                "name": row.get_str("name")?,
+                "category_id": cid,
+                "category_name": cname,
+                "brand": row.get_str("brand")?,
+                "color": color,
+                "color_hex": color_hex(color),
+                "price_cents": row.get_i64("price_cents")?,
+                "in_stock": row.get_bool("in_stock")?,
+                "rating_tenths": row.get_i64("rating_tenths")?,
+            }));
+            if products.len() >= 6 {
+                break;
+            }
         }
 
         Ok(json!({
@@ -571,9 +500,8 @@ impl ShopApp {
         Ok((fc.matched, path_label, facets_json))
     }
 
-    /// Single-pass FTS + prepared PK point lookups: resolves BM25 candidates in O(K) point reads,
-    /// computes true disjunctive facet counts AND returns the sorted, paginated items with zero
-    /// full-table `LIKE` or large `IN` scans.
+    /// Single-pass engine-managed `FULLTEXT` search (roaring bitmap + BM25 + batched MVCC
+    /// `multi_get`), computing true disjunctive facet counts and sorted pagination in one pass.
     fn list_products_fts(
         &self,
         f: &ProductFilter,
@@ -587,10 +515,8 @@ impl ShopApp {
 
         let t_fts = Instant::now();
         let fts_res = self
-            .fts
-            .read()
-            .expect("fts lock")
-            .search(raw_q, None, MAX_FTS_FETCH);
+            .db
+            .fts_search("idx_products_fts", raw_q, MAX_FTS_FETCH)?;
         let fts_ms = t_fts.elapsed().as_secs_f64() * 1_000.0;
         let typo_tag = if fts_res.used_typo_fallback {
             ", typo-tolerant"
@@ -599,11 +525,11 @@ impl ShopApp {
         };
         traces.push(QueryTrace {
             sql: format!(
-                "FTS [Roaring+BM25{typo_tag}] \"{raw_q}\" -> {} hits",
+                "FTS INDEX idx_products_fts [Roaring+BM25{typo_tag}] \"{raw_q}\" -> {} hits",
                 fts_res.total_hits
             ),
             ms: fts_ms,
-            rows: fts_res.top_docs.len(),
+            rows: fts_res.rows.len(),
         });
 
         if fts_res.total_hits == 0 {
@@ -624,17 +550,9 @@ impl ShopApp {
         let mut maps: Vec<BTreeMap<Value, usize>> = vec![BTreeMap::new(); num_cols];
         let mut matched_rows: Vec<(usize, i64, i64, i64, serde_json::Value)> = Vec::new();
         let mut matched_in_sample = 0usize;
+        let fetched_rows = fts_res.rows.len();
 
-        let t_pk = Instant::now();
-        let mut fetched_rows = 0usize;
-        for (rank, &(doc_id, _)) in fts_res.top_docs.iter().enumerate() {
-            let rs = self.prod_by_id.query(&[Value::Int64(i64::from(doc_id))])?;
-            if rs.is_empty() {
-                continue;
-            }
-            fetched_rows += 1;
-            let row = rs.row(0);
-
+        for (rank, row) in fts_res.rows.iter().enumerate() {
             let price = row.get_i64("price_cents")?.unwrap_or(0);
             if f.min_price_cents.is_some_and(|p| price < p)
                 || f.max_price_cents.is_some_and(|p| price > p)
@@ -729,11 +647,6 @@ impl ShopApp {
                 }
             }
         }
-        traces.push(QueryTrace {
-            sql: format!("PK LOOKUP products WHERE id = $1 (x{fetched_rows} BM25 candidates)"),
-            ms: t_pk.elapsed().as_secs_f64() * 1_000.0,
-            rows: matched_in_sample,
-        });
 
         match f.sort.as_str() {
             "price" => matched_rows.sort_by_key(|&(_, p, _, id, _)| (p, id)),

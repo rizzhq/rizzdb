@@ -107,7 +107,7 @@ impl DurableMeta {
     /// dropped (ordered indexes are trees of their table, ADR 0029 decision 1).
     pub fn bitmap_indexes(&self) -> impl Iterator<Item = (&IndexId, &(IndexDef, Timestamp))> + '_ {
         self.indexes.iter().filter(|(id, (def, _))| {
-            !def.is_ordered() && !self.lifecycle.index_dropped.contains_key(id)
+            !def.bitmap_positions().is_empty() && !self.lifecycle.index_dropped.contains_key(id)
         })
     }
 

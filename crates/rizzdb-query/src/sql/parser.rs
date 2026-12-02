@@ -57,7 +57,7 @@ pub enum Statement {
         /// Optional per-table physical storage override (`WITH (storage = 'row' | 'column')`).
         storage: Option<rizzdb_core::TableStorage>,
     },
-    /// `CREATE [UNIQUE] INDEX name ON table [USING BITMAP|ORDERED] (cols)`
+    /// `CREATE [UNIQUE | FULLTEXT] INDEX name ON table [USING BITMAP|ORDERED|FULLTEXT] (cols)`
     CreateIndex {
         /// Index name.
         name: String,
@@ -67,8 +67,10 @@ pub enum Statement {
         columns: Vec<String>,
         /// `UNIQUE` ordered index.
         unique: bool,
-        /// `true` for bitmap index, `false` for ordered index.
+        /// `true` for bitmap index.
         bitmap: bool,
+        /// `true` for full-text search index.
+        fulltext: bool,
     },
     /// `DROP INDEX name`
     DropIndex {
@@ -922,6 +924,7 @@ impl Parser {
             });
         }
         let unique = self.eat_kw("UNIQUE");
+        let mut fulltext = !unique && self.eat_kw("FULLTEXT");
         if self.eat_kw("INDEX") {
             let name = self.parse_ident()?;
             self.expect_kw("ON")?;
@@ -930,10 +933,15 @@ impl Parser {
             if self.eat_kw("USING") {
                 if self.eat_kw("BITMAP") {
                     bitmap = true;
+                    fulltext = false;
                 } else if self.eat_kw("ORDERED") {
                     bitmap = false;
+                    fulltext = false;
+                } else if self.eat_kw("FULLTEXT") {
+                    bitmap = false;
+                    fulltext = true;
                 } else {
-                    return Err(self.err("expected BITMAP or ORDERED after USING"));
+                    return Err(self.err("expected BITMAP, ORDERED, or FULLTEXT after USING"));
                 }
             }
             self.expect(&Token::LParen)?;
@@ -948,12 +956,16 @@ impl Parser {
             if bitmap && unique {
                 return Err(self.err("BITMAP index cannot be UNIQUE"));
             }
+            if fulltext && unique {
+                return Err(self.err("FULLTEXT index cannot be UNIQUE"));
+            }
             return Ok(Statement::CreateIndex {
                 name,
                 table,
                 columns,
                 unique,
                 bitmap,
+                fulltext,
             });
         }
         Err(self.err(format!("unexpected token after CREATE: {:?}", self.peek())))

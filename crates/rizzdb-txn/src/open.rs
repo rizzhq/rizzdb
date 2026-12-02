@@ -299,6 +299,7 @@ impl EngineInner {
                 builds: std::sync::Mutex::default(),
                 build_failures: std::sync::Mutex::default(),
             },
+            fts: crate::fts::FtsStore::new(),
             close: crate::close::CloseState::default(),
             dir_lock: None,
         }
