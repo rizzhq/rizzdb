@@ -1002,6 +1002,15 @@ enum Probe {
     PerKey,
 }
 
+/// `k` against the row key of `s` (`row_key`, big-endian: an 8-byte key compares as its
+/// number, without a byte comparison).
+fn cmp_row_key(k: &[u8], s: u64) -> std::cmp::Ordering {
+    match <[u8; 8]>::try_from(k) {
+        Ok(k) => u64::from_be_bytes(k).cmp(&s),
+        Err(_) => k.cmp(&row_key(s)[..]),
+    }
+}
+
 /// Probes `run` for sequence `s` from its group cursor `g` (advanced; the keys ascend).
 fn probe(run: &RunHandle, g: &mut usize, s: u64, at: Timestamp, slots: &[usize]) -> Probe {
     let groups = run.groups();
@@ -1118,7 +1127,7 @@ pub fn multi_point_read_columns(
                 let runs = levels.level(l);
                 let (ri, gi) = cursor;
                 let before = *ri;
-                while *ri < runs.len() && *runs[*ri].props().max_key < key[..] {
+                while *ri < runs.len() && cmp_row_key(&runs[*ri].props().max_key, s).is_lt() {
                     *ri += 1;
                 }
                 if *ri != before {
@@ -1127,7 +1136,7 @@ pub fn multi_point_read_columns(
                 let Some(run) = runs.get(*ri) else {
                     continue;
                 };
-                if *run.props().min_key > key[..] {
+                if cmp_row_key(&run.props().min_key, s).is_gt() {
                     continue;
                 }
                 match probe(run, gi, s, at, slots) {
@@ -1264,4 +1273,29 @@ pub fn versions(
         "versions newest first across sources"
     );
     Ok(out)
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    /// `cmp_row_key` orders as the byte comparison with the row key, for 8-byte keys and others.
+    #[test]
+    fn cmp_row_key_is_the_byte_order() {
+        let keys: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0],
+            vec![0, 0, 0, 0, 0, 0, 0, 5],
+            vec![0, 0, 0, 0, 0, 0, 0, 5, 0],
+            vec![0, 0, 0, 0, 0, 0, 1, 0],
+            vec![1],
+            u64::MAX.to_be_bytes().to_vec(),
+            vec![0xFF; 9],
+        ];
+        for k in &keys {
+            for s in [0, 4, 5, 6, 255, 256, 1 << 56, u64::MAX] {
+                assert_eq!(cmp_row_key(k, s), k[..].cmp(&row_key(s)[..]), "{k:?} {s}");
+            }
+        }
+    }
 }

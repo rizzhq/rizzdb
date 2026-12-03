@@ -1165,13 +1165,27 @@ fn page_of_set(
         }
         batch.row_ids[a].cmp(&batch.row_ids[b])
     };
-    let mut rows: Vec<u32> =
-        (0..u32::try_from(batch.row_ids.len()).expect("a batch's rows")).collect();
-    crate::budget::charge_checked(std::mem::size_of_val(rows.as_slice()))?;
-    profile::count(profile::Counter::SortRows, rows.len() as u64);
-    if take_n < rows.len() {
-        rows.select_nth_unstable_by(take_n, by_position);
-        rows.truncate(take_n);
+    // The first `take_n` rows in one pass: a buffer of at most `2 · take_n` rows, cut to the
+    // best `take_n` when full; a row after the kept `take_n`-th is passed over with one
+    // comparison.
+    let n = u32::try_from(batch.row_ids.len()).expect("a batch's rows");
+    profile::count(profile::Counter::SortRows, u64::from(n));
+    let cap = take_n.saturating_mul(2).min(n as usize);
+    let mut rows: Vec<u32> = Vec::with_capacity(cap);
+    crate::budget::charge_checked(cap * std::mem::size_of::<u32>())?;
+    let mut worst: Option<u32> = None;
+    for r in 0..n {
+        if let Some(w) = worst
+            && by_position(&r, &w).is_gt()
+        {
+            continue;
+        }
+        rows.push(r);
+        if rows.len() == cap && take_n < n as usize {
+            rows.select_nth_unstable_by(take_n - 1, by_position);
+            rows.truncate(take_n);
+            worst = Some(rows[take_n - 1]);
+        }
     }
     rows.sort_by(by_position);
     Ok(rows
@@ -1299,9 +1313,17 @@ fn walk_sorted(
         return Ok(None);
     };
     // The rows kept may all lie late in the order (headphones are not the dearest products):
-    // the walk stops after an eighth of the set's size in entries, a fraction of what reading
-    // the set's sort column then costs (measured: an entry ~0.2 µs, a row's column ~0.12 µs).
-    let bound = usize::try_from((kept / 8).max(4_096)).unwrap_or(usize::MAX);
+    // the walk stops after four times the entries a uniform spread needs (at least 4,096, at
+    // most an eighth of the set's size), so a walk that fails costs a fraction of reading the
+    // set's sort column, which follows (measured warm: an entry ~0.3 µs, a row's column
+    // ~0.06 µs).
+    let bound = usize::try_from(
+        expected
+            .saturating_mul(4)
+            .max(4_096)
+            .min((kept / 8).max(4_096)),
+    )
+    .unwrap_or(usize::MAX);
     let walk = reader.index_entries_within(
         index.id,
         first == crate::Order::Desc,
