@@ -26,3 +26,26 @@ known.
 
 When it closes, the cause is known and fixed in the engine or in the demo's configuration
 (not a larger instance), and E5 is met on the deployed service by the protocol.
+
+## Behavior
+
+- **Diagnosis** (`measure` run 47219026566, 2026-12-03, revision of `a8e1743`; `/api/memory`
+  sampled every 250 ms during E5): Cloud Run counts the container's cgroup (v1, limit 512 MiB),
+  which held, right after the start, 61 MiB of `shmem` beside the process (RSS 142 MiB) and the
+  page cache (172 MiB). Under the bursts RSS reached 332 MiB, and the cgroup 512 MiB at the
+  sampled peak (the cache was reclaimed; that run was not killed). The 61 MiB are the
+  database's index files (19 MB), its full-text file (42 MB) and its manifest: files of the
+  image that the engine opened for writing (`Vfs::open`, read and append) only to read them,
+  so the overlay filesystem copied each whole into its memory-backed upper layer.
+- **The engine reads the files a manifest references read-only:** `open_small_file` (index,
+  table and system files), the full-text index's load and the manifest's read use
+  `Vfs::open_read`; `VfsReadFile::read_all` reads a whole file. Only the WAL (and files
+  being written) is opened for writing.
+
+## Tests
+
+- `persisted_recovery::an_open_writes_no_referenced_file` (both row storages): after a
+  checkpoint with persisted indexes, an open and the attaches open nothing but WAL segments
+  for writing (a recording `Vfs`). Mutation-checked: an extra `Vfs::open` in
+  `open_small_file` fails it.
+

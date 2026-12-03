@@ -207,7 +207,8 @@ pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<M
         .collect();
     manifests.sort();
     for (_, name) in manifests.into_iter().rev() {
-        let file = vfs.open(name)?;
+        // Read-only: a handle opened for writing makes an overlay filesystem copy the file.
+        let file = vfs.open_read(name)?;
         let len = file.len()?;
         let outcome = if len > MAX_MANIFEST_LEN as u64 {
             // Not read: a writer never makes a file this long.
