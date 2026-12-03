@@ -398,6 +398,15 @@ impl<'p> FacetSets<'p> {
         })
     }
 
+    /// Which `E` a counted column has: `Some(c)` if a selection is on its column `c`, else
+    /// `None` (its `E` is `E_all`).
+    fn e_key(&self, column: ColumnId) -> Option<ColumnId> {
+        self.selections
+            .iter()
+            .any(|(c, _)| *c == column)
+            .then_some(column)
+    }
+
     /// `E` for a counted column `skip` (`None`: `E_all`).
     fn e(&self, skip: Option<ColumnId>) -> Set {
         self.selections
@@ -470,20 +479,30 @@ pub fn facet_counts<R: RowSource + ?Sized>(
     // of an involved index).
     let w = own_set(own);
     let x = sets.dirty(w.clone());
-    // E_c per counted position (filters, and the selections not on its column), and E_all.
-    let e_counts: Vec<Set> = r
+    // E_c per counted position (filters, and the selections not on its column), and E_all:
+    // built once per distinct set (a position without a selection on its column has E_all),
+    // with `E_c − X` prepared once for every position that has it (Phase 66).
+    let keys: Vec<Option<ColumnId>> = r
         .counts
         .iter()
-        .map(|c| sets.e(Some(plan.column(*c))))
+        .map(|c| sets.e_key(plan.column(*c)))
         .collect();
-    let e_all = sets.e(None);
+    let mut e_by_key: BTreeMap<Option<ColumnId>, (Set, Option<crate::pbitmap::DenseCandidates>)> =
+        BTreeMap::new();
+    for key in keys.iter().copied().chain(std::iter::once(None)) {
+        e_by_key.entry(key).or_insert_with(|| {
+            let e = sets.e(key);
+            let clean = e
+                .as_ref()
+                .map(|e| crate::pbitmap::DenseCandidates::new(&e.and_not(&x)));
+            (e, clean)
+        });
+    }
+    let e_all = &e_by_key[&None].0;
     // Clean counts: `|bitmaps_c[v] ∩ (E_c − X)|` per value, `|E_all − X|`.
     let mut columns: Vec<BTreeMap<Value, usize>> = Vec::with_capacity(r.counts.len());
-    for (c, e) in r.counts.iter().zip(&e_counts) {
-        // Phase 66: `E_c − X` prepared once for its position's every value.
-        let clean = e
-            .as_ref()
-            .map(|e| crate::pbitmap::DenseCandidates::new(&e.and_not(&x)));
+    for (c, key) in r.counts.iter().zip(&keys) {
+        let clean = &e_by_key[key].1;
         let mut counts = BTreeMap::new();
         for (v, bits) in sets.position(*c).bitmaps.iter() {
             let n = match &clean {
@@ -496,7 +515,7 @@ pub fn facet_counts<R: RowSource + ?Sized>(
         }
         columns.push(counts);
     }
-    let mut matched = match &e_all {
+    let mut matched = match e_all {
         Some(e) => e.and_not(&x).len(),
         // No condition: every clean row has exactly one bit at any involved position.
         None => {
@@ -510,10 +529,11 @@ pub fn facet_counts<R: RowSource + ?Sized>(
     };
     // R − W = (X − W) ∩ (⋃_c E_c ∪ E_all), read once with every involved column.
     let x_committed = x.and_not(&w);
-    let reach: Set = e_counts
-        .iter()
-        .chain(std::iter::once(&e_all))
-        .try_fold(Candidates::new(), |acc, e| e.as_ref().map(|e| acc.or(e)));
+    let reach: Set = e_by_key
+        .values()
+        .try_fold(Candidates::new(), |acc, (e, _)| {
+            e.as_ref().map(|e| acc.or(e))
+        });
     let recheck = match reach {
         Some(reach) => x_committed.and(&reach),
         None => x_committed,

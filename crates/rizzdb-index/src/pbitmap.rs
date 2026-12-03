@@ -426,43 +426,46 @@ impl fmt::Debug for PBitmap {
     }
 }
 
-/// Phase 66 (ISS-0035): [`Candidates`] prepared for many [`DenseCandidates::and_len`] calls (a
-/// facet request's clean counts: one `E` against every value bitmap of a position). A sparse
-/// chunk of `E` (an array container, at most [`DENSE_PROBE`] values) is also kept as a 64 Kib
-/// bitset, and a value chunk of at most [`DENSE_PROBE`] values is counted by probing it, one
-/// bit test per value, instead of merging two arrays (`|E| + |V|` steps per value: a small `E`
-/// against 200 values cost the demo's facets ~80 ms). At most [`DENSE_MAX_CHUNKS`] chunks are
-/// made dense (8 KiB each); the others count as [`Candidates::and_len`] does.
+/// Phase 66: [`Candidates`] prepared for many [`DenseCandidates::and_len`] calls (a facet
+/// request's clean counts: one `E` against every value bitmap of a position). A sparse chunk
+/// of `E` (an array container, at most [`DENSE_PROBE`] values) is also kept as its complement
+/// in the chunk, `ē` (at least 61,440 values, so a bitmap container), and a value chunk `c` of
+/// at most [`DENSE_PROBE`] values is counted as `|c| − |c ∩ ē|`: roaring's array-against-bitmap
+/// count, one bit test per value of `c` in a loop over its array, instead of merging two arrays
+/// (`|E| + |V|` steps per value: a small `E` against 200 values cost the demo's facets ~80 ms)
+/// or a bit test per value through the bitmap's iterator (about four times the instructions).
+/// At most [`DENSE_MAX_CHUNKS`] chunks are prepared (8 KiB each); the others count as
+/// [`Candidates::and_len`] does.
 pub struct DenseCandidates {
     chunks: std::collections::BTreeMap<u64, DenseChunk>,
 }
 
-/// A chunk of [`DenseCandidates`]: its values, and their bitset when the chunk is sparse.
-type DenseChunk = (RoaringBitmap, Option<Box<[u64; 1024]>>);
+/// A chunk of [`DenseCandidates`]: its values, and their complement in the chunk when the
+/// chunk is sparse.
+type DenseChunk = (RoaringBitmap, Option<RoaringBitmap>);
 
-/// [`DenseCandidates`]: the largest chunk probed bit by bit (roaring's array container limit).
+/// [`DenseCandidates`]: the largest chunk counted against a complement (roaring's array
+/// container limit).
 pub const DENSE_PROBE: u64 = 4096;
 
-/// [`DenseCandidates`]: the most chunks of one set made dense (8 MiB).
+/// [`DenseCandidates`]: the most chunks of one set prepared (8 MiB).
 pub const DENSE_MAX_CHUNKS: usize = 1024;
 
 impl DenseCandidates {
-    /// `set`, its sparse chunks also as bitsets.
+    /// `set`, its sparse chunks also as their complements.
     pub fn new(set: &Candidates) -> Self {
         let mut dense_left = DENSE_MAX_CHUNKS;
         let chunks = set
             .chunks
             .iter()
             .map(|(hi, c)| {
-                let bits = (c.len() <= DENSE_PROBE && dense_left > 0).then(|| {
+                let complement = (c.len() <= DENSE_PROBE && dense_left > 0).then(|| {
                     dense_left -= 1;
-                    let mut words = Box::new([0u64; 1024]);
-                    for lo in c {
-                        words[(lo >> 6) as usize] |= 1 << (lo & 63);
-                    }
-                    words
+                    let mut all = RoaringBitmap::new();
+                    all.insert_range(0..=u32::from(u16::MAX));
+                    all - c
                 });
-                (*hi, (c.clone(), bits))
+                (*hi, (c.clone(), complement))
             })
             .collect();
         Self { chunks }
@@ -470,14 +473,10 @@ impl DenseCandidates {
 
     /// `|b ∩ self|`, as [`Candidates::and_len`].
     pub fn and_len(&self, b: &PBitmap) -> u64 {
-        let pair =
-            |c: &RoaringBitmap, (e, bits): &(RoaringBitmap, Option<Box<[u64; 1024]>>)| match bits {
-                Some(words) if c.len() <= DENSE_PROBE => c
-                    .iter()
-                    .map(|lo| (words[(lo >> 6) as usize] >> (lo & 63)) & 1)
-                    .sum(),
-                _ => c.intersection_len(e),
-            };
+        let pair = |c: &RoaringBitmap, (e, complement): &DenseChunk| match complement {
+            Some(not_e) if c.len() <= DENSE_PROBE => c.len() - c.intersection_len(not_e),
+            _ => c.intersection_len(e),
+        };
         if self.chunks.len() <= b.chunk_count() {
             self.chunks
                 .iter()
