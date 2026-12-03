@@ -1199,6 +1199,69 @@ impl Lint<'_> {
     }
 }
 
+impl Lint<'_> {
+    /// References name what exists, and code cites history no more than before
+    /// ([`crate::refs`]).
+    fn references(&self) -> Res<()> {
+        let known = crate::refs::Known::read(self.root)?;
+        let dangling = |src: &Source| -> BTreeSet<usize> {
+            (1..=src.lines.len())
+                .filter(|&l| {
+                    crate::refs::refs(&src.lines[l - 1])
+                        .iter()
+                        .any(|r| !known.exists(r))
+                })
+                .collect()
+        };
+        let fixture = self.fixture("reference", &["refs/refs.txt"], &dangling)?;
+        let fixtures = self.root.join("tests/fixtures");
+        let archive = self.root.join("docs/archive");
+        let code = files(&[self.root.join("crates"), self.root.join("tests")], &|p| {
+            is_rust(p) && !p.starts_with(&fixtures)
+        })?;
+        let mut docs = files(&[self.root.join("docs")], &|p| {
+            p.extension().is_some_and(|e| e == "md") && !p.starts_with(&archive)
+        })?;
+        docs.extend(["README.md", "AGENTS.md"].map(|f| self.root.join(f)));
+        let (mut report, mut history) = (Vec::new(), 0);
+        for path in code.iter().chain(&docs) {
+            let src = Source::text(self.root, path)?;
+            report.extend(dangling(&src).into_iter().map(|l| src.report(l)));
+            if is_rust(path) {
+                history += src
+                    .lines
+                    .iter()
+                    .map(|l| crate::refs::history_refs(l))
+                    .sum::<usize>();
+            }
+        }
+        if !report.is_empty() {
+            return Err(format!(
+                "a reference to an ADR, issue or phase that does not exist ({}):\n{}",
+                known.summary(),
+                report.join("\n")
+            ));
+        }
+        let limit = crate::refs::HISTORY_REFS;
+        if history > limit {
+            return Err(format!(
+                "{history} 'Phase N' and '`#N`' references in Rust under crates/ and tests/, above {limit}: a comment cites the decision (ADR NNNN) or rule, not the issue or phase that wrote it (docs/development-process.md#identifiers)"
+            ));
+        }
+        if history < limit {
+            return Err(format!(
+                "{history} 'Phase N' and '`#N`' references in Rust under crates/ and tests/, below {limit}: lower HISTORY_REFS in tools/xtask/src/refs.rs to {history}"
+            ));
+        }
+        println!(
+            "check-disallowed: references ok ({} files, {}; history references {history}; fixture: {fixture} flagged)",
+            code.len() + docs.len(),
+            known.summary()
+        );
+        Ok(())
+    }
+}
+
 /// Runs every rule; the error is the first failing rule's report.
 pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     let lint = Lint { root };
@@ -1212,6 +1275,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.testing_feature()?;
     lint.index_gates()?;
     lint.model()?;
+    lint.references()?;
     lint.foundation()
 }
 

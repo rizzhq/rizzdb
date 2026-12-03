@@ -3,7 +3,7 @@
 - **Status:** Approved (2026-11-02, agent judgment; the user delegated P1 through implementation
   on 2026-11-02, with a joint review at the end)
 - **Design:** [RFC 0001](rfcs/0001-storage-engine.md) (accepted), ADR 0013–0022
-- **Process:** [development-process.md](development-process.md): spec → agent review →
+- **Process:** [development-process.md](../development-process.md): spec → agent review →
   implementation per work item → agent code review → close; definition of done before every
   push (`AGENTS.md`)
 
@@ -130,8 +130,8 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
   compaction in bounded steps, key index LSM, decoded-block cache, checkpoints as flushes
   (since 13b work item 9 a checkpoint keeps a small memtable in the WAL, ADR 0014 amendment 13).
 - Exit: crash loop 20/20 with LSM tables; data 4× the memory budget; differential suite.
-- Split into [13a](specs/phase-13a-manifest-v2-and-recovery-v2.md) (manifest v2, recovery v2,
-  reference authority) and [13b](specs/phase-13b-lsm-row-store.md) (LSM), agent judgment,
+- Split into [13a](phases/phase-13a-manifest-v2-and-recovery-v2.md) (manifest v2, recovery v2,
+  reference authority) and [13b](phases/phase-13b-lsm-row-store.md) (LSM), agent judgment,
   2026-11-03. **Narrowing of exit criterion 2 for Phase 13** (13b review finding 15): the 4×
   memory run covers the LSM authority's data without projections or indexes, which stay in
   memory until Phase 14; Phase 14 repeats the run with one projection and one index.
@@ -149,7 +149,7 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 - Exit: recovery loads representations (exit criterion 6); WAL retention tests; the Phase 13b
   4× memory run (real file system) repeated with one projection and one index on the LSM table
   (completes P1 exit criterion 2 for row-primary tables).
-- Spec: [Phase 14](specs/phase-14-persisted-representations.md) (approved 2026-11-03, agent
+- Spec: [Phase 14](phases/phase-14-persisted-representations.md) (approved 2026-11-03, agent
   judgment; size L). **Narrowing of exit criterion 2 for representations** (decided by agent
   judgment (delegated 2026-11-02), flagged for the P1 joint review): projections and indexes stay
   resident in memory in P1 (their files are loaded whole; paging comes with or after Phase 15's
@@ -172,7 +172,7 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 - 15b: updates and deletes, timestamped delete bitmaps, generation retention to the version
   horizon.
 - Exit: exit criteria 1 and 2 for column-primary tables.
-- Implemented 2026-11-14 ([spec](specs/phase-15-column-primary-tables.md), decision 1: a
+- Implemented 2026-11-14 ([spec](phases/phase-15-column-primary-tables.md), decision 1: a
   column-primary table is an LSM table whose row-tree runs use column-format blocks, so 15a and
   15b became one phase; decided by agent judgment under the 2026-11-13 delegation, flagged for
   the P1 joint review). P1 exit criteria 1 and 2 met for column-primary tables: the model and
@@ -185,7 +185,7 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 
 - `ADD COLUMN` with default, `RENAME COLUMN`, `DROP COLUMN` as catalog records; schema versions
   in runs and segments; compaction drops dropped columns.
-- Implemented 2026-11-14 ([spec](specs/phase-16-schema-evolution.md), size L): `ADD COLUMN`
+- Implemented 2026-11-14 ([spec](phases/phase-16-schema-evolution.md), size L): `ADD COLUMN`
   with a default, `RENAME` and `DROP COLUMN` on reference, LSM and column tables; the model and
   query differentials with DDL; a dropped payload leaves the runs (LSM 0.83×, column 0.49× of
   the row-tree bytes); the crash campaign and DDL crashed at every operation pass; results in
@@ -199,7 +199,7 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 - V1–V4, latency run, write amplification, recovery, larger-than-memory scans and lookups, LSM
   vs. P0 point and range reads; findings; P1 review brief with the decisions taken by agent
   judgment.
-- Implemented 2026-11-14 ([spec](specs/phase-17-p1-measurements.md)): all eight P1 exit
+- Implemented 2026-11-14 ([spec](phases/phase-17-p1-measurements.md)): all eight P1 exit
   criteria met or met with a recorded narrowing; criterion 5's rate dependence open (58.4× at
   100 commits/s); V1, V2, V4 confirmed, V3 falsified at 0.97 % for lookups that fetch rows;
   [findings](experiments/p1-findings.md), [review brief](p1-review-brief.md),

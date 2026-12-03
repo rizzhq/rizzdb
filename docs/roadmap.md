@@ -2,11 +2,16 @@
 
 - **Status:** Living backlog (created 2026-11-30). Replaces the fixed P4/P5 milestone plans
   ([archive/p4-plan.md](archive/p4-plan.md) is kept as historical context).
-- **Workflow** ([development-process.md](development-process.md#roadmap-workflow)):
-  1. **Pick:** mark the item `In progress` in the **Status overview** table below and create
-     `docs/specs/phase-NN-<slug>.md` citing its ID (`#N`).
-  2. **Close:** close the spec with its `## Outcome`, mark the item `Done` (priority `—`), and
-     split any remaining follow-up into a new sequential `#N` (`Planned`) with its own priority.
+- **Issues:** this file is the issue tracker. An issue is one deliverable with a checkable goal,
+  identified by `#N` (the next free number; never reused). Until 2026-12-03 work was also
+  numbered by phase (Phases 0–71, specs in [archive/phases/](archive/phases/)); a phase number
+  is now history only.
+- **Workflow** ([development-process.md](development-process.md#issue-workflow)):
+  1. **Pick:** mark the issue `In progress` in the **Status overview** table below; if it
+     changes behaviour or public API, create `docs/specs/issue-N-<slug>.md`
+     ([template](templates/issue-spec.md)).
+  2. **Close:** close the spec with its `## Outcome`, mark the issue `Done` (priority `—`) with
+     its spec link, and file each follow-up as a new issue (`Planned`) with its own priority.
      Update `README.md` if architecture or public capabilities changed.
 
 ## Status overview
@@ -15,11 +20,17 @@ Single source of truth for priority, status, and spec links.
 Priorities: `P1` (next up) · `P2` (next wave) · `P3` (long-term) · `—` (`Done`).
 Statuses: `Planned` · `In progress` · `Done`.
 
-| ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
+| Issue | Priority | Area | Topic | Depends on | Status | Specs (phases up to #44) |
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
-| `#44` | **P1** | Query Engine | Demo latencies, continued: row scans past the block cache, late sets, narrow-range facet counts, aggregate output, block cache size, the slow cold start | `#42` | **In progress** | [71](specs/phase-71-coalesced-chunk-reads.md) |
-| `#43` | **P1** | Robustness | Format & memory caps, backpressure & durability polish | `#39` | **Planned** | — |
+| `#45` | **P1** | Query Engine | The demo's block cache share: a bulk read's chunks evicted by other requests | `#44` | **Planned** | — |
+| `#46` | **P1** | Robustness | Demo cold start: 4–5 s open, once in 40 starts 16.6 s | — | **Planned** | — |
+| `#47` | **P1** | Query Engine | A streamed scan of a small row table through the block cache | — | **Planned** | — |
+| `#48` | **P1** | Query Engine | `facet_rows` by an ordered index for a set whose rows lie late in the order | `#40` | **Planned** | — |
+| `#49` | **P1** | Query Engine | Facet counts of a narrow range within a category | `#35` | **Planned** | — |
+| `#50` | **P1** | Query Engine | Order and limit pushed into a grouped aggregate | — | **Planned** | — |
+| `#43` | **P1** | Robustness | Format & memory caps | `#39` | **Planned** | — |
+| `#51` | **P1** | Robustness | Backpressure & durability polish | `#39` | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
@@ -31,36 +42,37 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#21` | **P3** | Scaling | Primary-follower replication | `#20` | **Planned** | — |
 | `#22` | **P3** | Extensions | Future index families (JSON-path, vector, geo) | — | **Planned** | — |
 | `#23` | **P3** | Extensions | Extension framework & serializable isolation / savepoints | — | **Planned** | — |
-| `#1` | — | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [31](specs/phase-31-logical-plan-and-cost-model.md) |
-| `#2` | — | Query Engine | Pull-based streaming physical operators & typed kernels | `#1` | **Done** | [32](specs/phase-32-streaming-operators.md) |
-| `#3` | — | Query Engine | Memory-bounded hash joins & `execute_logical` | `#2` | **Done** | [33](specs/phase-33-hash-join-and-logical-exec.md) |
-| `#4` | — | Query Engine | Point-read, MVCC `RowCache` & bulk-load fast paths | — | **Done** | [36](specs/phase-36-oltp-read-path-and-prepared-statements.md)–[40](specs/phase-40-reader-range-scan-and-batched-cache.md), [42](specs/phase-42-zero-alloc-pk-reads-and-direct-batch.md), [43](specs/phase-43-bulk-load-pk-uniqueness-fast-path.md) |
-| `#5` | — | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `#1`, `#3` | **Done** | [34](specs/phase-34-sql-frontend.md), [36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [44](specs/phase-44-sql-expressions-and-pagination.md)–[47](specs/phase-47-ctes-and-subqueries.md) |
-| `#6` | — | SQL Frontend | `sqllogictest` corpus & SQLite/model differentials | `#5` | **Done** | [48](specs/phase-48-sqllogictest-and-differentials.md) |
-| `#7` | — | Event Analytics | `bitmapist`-style event/cohort crate & HTTP server | — | **Done** | [49](specs/phase-49-event-and-cohort-analytics.md), [50](specs/phase-50-event-store-chunk-persistence.md), [51](specs/phase-51-bytes-and-event-lru.md) |
-| `#8` | — | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Done** | [35](specs/phase-35-facade-and-pgwire-server.md), [36](specs/phase-36-oltp-read-path-and-prepared-statements.md), [37](specs/phase-37-projected-pk-reads-and-embedded-wal.md) |
-| `#9` | — | Facade & Server | Standalone pgwire TCP server (Simple Query) | `#5`, `#8` | **Done** | [35](specs/phase-35-facade-and-pgwire-server.md) |
-| `#10` | — | Benchmarks | Embedded OLTP benchmark & SQLite comparison runner | — | **Done** | [41](specs/phase-41-embedded-oltp-benchmark.md) |
-| `#24` | — | Demo & Dogfooding | Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy) | `#5`, `#7`, `#8` | **Done** | [52](specs/phase-52-demo-eshop.md) |
+| `#1` | — | Query Engine | Logical plan, rewrites & cost-based access paths | — | **Done** | [31](archive/phases/phase-31-logical-plan-and-cost-model.md) |
+| `#2` | — | Query Engine | Pull-based streaming physical operators & typed kernels | `#1` | **Done** | [32](archive/phases/phase-32-streaming-operators.md) |
+| `#3` | — | Query Engine | Memory-bounded hash joins & `execute_logical` | `#2` | **Done** | [33](archive/phases/phase-33-hash-join-and-logical-exec.md) |
+| `#4` | — | Query Engine | Point-read, MVCC `RowCache` & bulk-load fast paths | — | **Done** | [36](archive/phases/phase-36-oltp-read-path-and-prepared-statements.md)–[40](archive/phases/phase-40-reader-range-scan-and-batched-cache.md), [42](archive/phases/phase-42-zero-alloc-pk-reads-and-direct-batch.md), [43](archive/phases/phase-43-bulk-load-pk-uniqueness-fast-path.md) |
+| `#5` | — | SQL Frontend | Core SQL parser, binder, executor & DDL/DML | `#1`, `#3` | **Done** | [34](archive/phases/phase-34-sql-frontend.md), [36](archive/phases/phase-36-oltp-read-path-and-prepared-statements.md), [44](archive/phases/phase-44-sql-expressions-and-pagination.md)–[47](archive/phases/phase-47-ctes-and-subqueries.md) |
+| `#6` | — | SQL Frontend | `sqllogictest` corpus & SQLite/model differentials | `#5` | **Done** | [48](archive/phases/phase-48-sqllogictest-and-differentials.md) |
+| `#7` | — | Event Analytics | `bitmapist`-style event/cohort crate & HTTP server | — | **Done** | [49](archive/phases/phase-49-event-and-cohort-analytics.md), [50](archive/phases/phase-50-event-store-chunk-persistence.md), [51](archive/phases/phase-51-bytes-and-event-lru.md) |
+| `#8` | — | Facade & Server | Public embedding facade crate (`rizzdb`) | — | **Done** | [35](archive/phases/phase-35-facade-and-pgwire-server.md), [36](archive/phases/phase-36-oltp-read-path-and-prepared-statements.md), [37](archive/phases/phase-37-projected-pk-reads-and-embedded-wal.md) |
+| `#9` | — | Facade & Server | Standalone pgwire TCP server (Simple Query) | `#5`, `#8` | **Done** | [35](archive/phases/phase-35-facade-and-pgwire-server.md) |
+| `#10` | — | Benchmarks | Embedded OLTP benchmark & SQLite comparison runner | — | **Done** | [41](archive/phases/phase-41-embedded-oltp-benchmark.md) |
+| `#24` | — | Demo & Dogfooding | Demo E-shop (seed data, HTTP API, UI & Cloud Run deploy) | `#5`, `#7`, `#8` | **Done** | [52](archive/phases/phase-52-demo-eshop.md) |
 | `#25` | — | Demo & Dogfooding | Demo live on Cloud Run with CD from GitHub Actions | `#24` | **Done** | [deploy-demo-shop.md](deploy-demo-shop.md) |
-| `#26` | — | Demo & Dogfooding | Demo E-shop Super-UX: search/typeahead & disjunctive per-category faceting | `#24` | **Done** | [53](specs/phase-53-demo-eshop-super-ux.md) |
-| `#15` | — | Facade & Server | Per-table storage DDL (`WITH (storage = 'column' \| 'row')`) | `#8` | **Done** | [54](specs/phase-54-per-table-storage-ddl.md) |
-| `#14` | — | Query Engine | Descending `OrderedIndex` `LIMIT` & unfiltered `ORDER BY ... LIMIT` pushdown | `#4` | **Done** | [55](specs/phase-55-descending-ordered-limit.md) |
-| `#27` | — | Query & Index | Native inverted roaring-bitmap Full-Text Search index (`FtsIndex`, BM25, typo & facet integration) | `#2`, `#5` | **Done** | [56](specs/phase-56-full-text-search-index.md) |
-| `#12` | — | Robustness | Strict memory/row-cache caps, checkpoint/index-wait API & 1M products in 512 MiB RAM | `#15`, `#14`, `#27` | **Done** | [57](specs/phase-57-1m-products-512mb.md) |
-| `#30` | — | Query & Index | Engine-managed persistent `FULLTEXT` index (`CREATE FULLTEXT INDEX`, `.fts` persistence & `Database::fts_search`) | `#27` | **Done** | [58](specs/phase-58-persistent-fulltext-index.md) |
-| `#32` | — | Query Engine | An unbounded ordered-index prefix competes on cost (bitmap / full scan) | `#1` | **Done** | [59](specs/phase-59-unbounded-ordered-prefix-cost.md) |
-| `#33` | — | Query Engine | Key-lookup join for a small side (primary-key point reads instead of a table scan) | `#3` | **Done** | [60](specs/phase-60-key-lookup-join-for-small-sides.md) |
-| `#36` | — | Query Engine | Projected ordered-index reads and storage range estimates in the cost model | `#32` | **Done** | [61](specs/phase-61-projected-ordered-reads-and-range-costs.md) |
-| `#34` | — | Robustness | Streamed join probe side under an aggregate | `#33` | **Done** | [62](specs/phase-62-streamed-join-probe-side.md) |
-| `#37` | — | Robustness | Query memory pool: what read queries keep, shared limit, demo back on 512 MiB | `#34` | **Done** | [64](specs/phase-64-query-memory-pool.md) |
-| `#38` | — | Query & Index | Full-text matches in facet queries and listings, plural stemming | `#30` | **Done** | [63](specs/phase-63-full-text-facets-and-stemming.md) |
-| `#31` | — | Robustness | LSM open-fd cap & WAL backup trim | `#12` | **Done** | [65](specs/phase-65-open-run-files-and-wal-trim.md) |
-| `#35` | — | Query & Index | Range facets from ordered indexes & dense counts for a small `E` | — | **Done** | [66](specs/phase-66-range-facets-from-ordered-indexes.md) |
-| `#41` | — | Observability | Per-query profile: counters and exclusive phase times, span detail for slow queries, `EXPLAIN ANALYZE` | — | **Done** | [67](specs/phase-67-query-profile.md) |
-| `#40` | — | Query Engine | Demo latencies from the query profile: `facet_rows` pages from the row set, wide ranges from the column, two-step ordered pages, typed sparse aggregation | `#35`, `#41` | **Done** | [68](specs/phase-68-demo-latencies.md) |
-| `#39` | — | Robustness | Index-attach catch-up bounded by work and time, committers slowed while it is behind | `#31` | **Done** | [69](specs/phase-69-catch-up-bound.md) |
-| `#42` | — | Query Engine | A column chunk checked in one pass at the cache insert: bulk reads by a bitmap and first reads after a start | `#40` | **Done** | [70](specs/phase-70-one-pass-chunk-check.md) |
+| `#26` | — | Demo & Dogfooding | Demo E-shop Super-UX: search/typeahead & disjunctive per-category faceting | `#24` | **Done** | [53](archive/phases/phase-53-demo-eshop-super-ux.md) |
+| `#15` | — | Facade & Server | Per-table storage DDL (`WITH (storage = 'column' \| 'row')`) | `#8` | **Done** | [54](archive/phases/phase-54-per-table-storage-ddl.md) |
+| `#14` | — | Query Engine | Descending `OrderedIndex` `LIMIT` & unfiltered `ORDER BY ... LIMIT` pushdown | `#4` | **Done** | [55](archive/phases/phase-55-descending-ordered-limit.md) |
+| `#27` | — | Query & Index | Native inverted roaring-bitmap Full-Text Search index (`FtsIndex`, BM25, typo & facet integration) | `#2`, `#5` | **Done** | [56](archive/phases/phase-56-full-text-search-index.md) |
+| `#12` | — | Robustness | Strict memory/row-cache caps, checkpoint/index-wait API & 1M products in 512 MiB RAM | `#15`, `#14`, `#27` | **Done** | [57](archive/phases/phase-57-1m-products-512mb.md) |
+| `#30` | — | Query & Index | Engine-managed persistent `FULLTEXT` index (`CREATE FULLTEXT INDEX`, `.fts` persistence & `Database::fts_search`) | `#27` | **Done** | [58](archive/phases/phase-58-persistent-fulltext-index.md) |
+| `#32` | — | Query Engine | An unbounded ordered-index prefix competes on cost (bitmap / full scan) | `#1` | **Done** | [59](archive/phases/phase-59-unbounded-ordered-prefix-cost.md) |
+| `#33` | — | Query Engine | Key-lookup join for a small side (primary-key point reads instead of a table scan) | `#3` | **Done** | [60](archive/phases/phase-60-key-lookup-join-for-small-sides.md) |
+| `#36` | — | Query Engine | Projected ordered-index reads and storage range estimates in the cost model | `#32` | **Done** | [61](archive/phases/phase-61-projected-ordered-reads-and-range-costs.md) |
+| `#34` | — | Robustness | Streamed join probe side under an aggregate | `#33` | **Done** | [62](archive/phases/phase-62-streamed-join-probe-side.md) |
+| `#37` | — | Robustness | Query memory pool: what read queries keep, shared limit, demo back on 512 MiB | `#34` | **Done** | [64](archive/phases/phase-64-query-memory-pool.md) |
+| `#38` | — | Query & Index | Full-text matches in facet queries and listings, plural stemming | `#30` | **Done** | [63](archive/phases/phase-63-full-text-facets-and-stemming.md) |
+| `#31` | — | Robustness | LSM open-fd cap & WAL backup trim | `#12` | **Done** | [65](archive/phases/phase-65-open-run-files-and-wal-trim.md) |
+| `#35` | — | Query & Index | Range facets from ordered indexes & dense counts for a small `E` | — | **Done** | [66](archive/phases/phase-66-range-facets-from-ordered-indexes.md) |
+| `#41` | — | Observability | Per-query profile: counters and exclusive phase times, span detail for slow queries, `EXPLAIN ANALYZE` | — | **Done** | [67](archive/phases/phase-67-query-profile.md) |
+| `#40` | — | Query Engine | Demo latencies from the query profile: `facet_rows` pages from the row set, wide ranges from the column, two-step ordered pages, typed sparse aggregation | `#35`, `#41` | **Done** | [68](archive/phases/phase-68-demo-latencies.md) |
+| `#39` | — | Robustness | Index-attach catch-up bounded by work and time, committers slowed while it is behind | `#31` | **Done** | [69](archive/phases/phase-69-catch-up-bound.md) |
+| `#42` | — | Query Engine | A column chunk checked in one pass at the cache insert: bulk reads by a bitmap and first reads after a start | `#40` | **Done** | [70](archive/phases/phase-70-one-pass-chunk-check.md) |
+| `#44` | — | Query Engine | A bulk fetch reads a group's missing chunks in one file read | `#42` | **Done** | [71](archive/phases/phase-71-coalesced-chunk-reads.md) |
 
 ---
 
@@ -72,33 +84,37 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and server-side prepared
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
     over the server; connection and idle-transaction timeouts; metrics endpoint.
-- **`#44` — Demo latencies, continued** *(split from `#42`, 2026-12-03)*
-  - First reads on the deployed instance are now mostly file reads: one small read per column
-    chunk (9,903 reads of ~700 bytes: 366 ms on Cloud Run, 13 ms locally; "Laptops by CPU/RAM"
-    614 ms first, 382 ms after other requests, 140–170 ms repeated). Read a group's or adjacent
-    chunks in one read.
+- **`#45` — The demo's block cache share** *(split from `#44`, 2026-12-03)*
   - The demo's block cache (16 MiB) does not hold a bulk read's chunks beside the other
-    requests' (two thirds evicted within a minute); decide its share of the budget.
-  - Cold start: the database opens in 4–5 s, once in 40 starts in 16.6 s (cause unknown; not
-    changed by Phases 67–69).
+    requests' ("Laptops by CPU/RAM" after other requests: 6,496 of 9,903 chunks missed,
+    231 ms against 125–152 ms repeated); decide its share of the memory budget.
+- **`#46` — Demo cold start** *(split from `#44`, 2026-12-03)*
+  - The database opens in 4–5 s, once in 40 starts in 16.6 s (cause unknown; not changed by
+    Phases 67–69).
+- **`#47` — A streamed scan of a small row table through the block cache** *(split from `#44`,
+  2026-12-03)*
   - A streamed scan of a row table (`Txn::rows_columns`) does not fill the block cache and
     re-reads and re-decodes its blocks every time: the demo's `order_items` (125k rows) takes
     ~75 ms streamed against ~26 ms collected through the cache; the analytics request's scans
     are now most of its time. Decide what a streamed scan of a small table may cache.
+- **`#48` — `facet_rows` for a late set** *(split from `#44`, 2026-12-03)*
   - `facet_rows` by an ordered index abandons the walk when the set's rows lie late in the
     order ("headphones" by price descending: 25k entries walked, then the sort column of
     170k rows, ~27 ms against ~5 ms ascending). Start the walk at the set's extreme key (zone
     maps, or the bitmap of a banded position).
+- **`#49` — Facet counts of a narrow range** *(split from `#44`, 2026-12-03)*
   - The facet counts of a narrow price range within a category (2,391 rows) take 32 ms; profile
     the range conjunct's ordered read.
+- **`#50` — Order and limit pushed into a grouped aggregate** *(split from `#44`, 2026-12-03)*
   - A grouped aggregate under `Sort` + `Limit` nodes (a CTE) builds every group's output row
     (100k groups, ~50 ms) before ten are kept: push the order and limit into the aggregate.
-- **`#43` — Format & memory caps, backpressure & durability polish** *(split from `#39`, 2026-12-03)*
-  - Memory & format caps: 64 MiB manifest snapshot limit, bitmap value-code reclamation/cap,
-    per-row-group byte bound, conflict-table / index-root / key-log accounting under
-    `memory_budget`, streaming WAL replay.
-  - Backpressure & durability polish: slowdown stage before `WriteStalled`, durable failure state
-    for failed ordered-index builds, long-snapshot GC/dirty-set handling.
+- **`#43` — Format & memory caps** *(split from `#39`, 2026-12-03)*
+  - 64 MiB manifest snapshot limit, bitmap value-code reclamation/cap, per-row-group byte bound,
+    conflict-table / index-root / key-log accounting under `memory_budget`, streaming WAL
+    replay.
+- **`#51` — Backpressure & durability polish** *(split from `#43`, 2026-12-03)*
+  - Slowdown stage before `WriteStalled`, durable failure state for failed ordered-index builds,
+    long-snapshot GC/dirty-set handling.
 - **`#13` — GCE standing comparison table (PG, SQLite, DuckDB)**
   - Full GCE standing comparison table ([comparison-table.md](experiments/comparison-table.md))
     driver for PostgreSQL (4-thread OLTP), SQLite (1 M rows) and DuckDB (10 M analytics), and the
@@ -234,6 +250,9 @@ Statuses: `Planned` · `In progress` · `Done`.
 - **`#42`:** A column chunk entering the block cache from a point read is checked in one
   decode instead of two, and a DICT Text chunk without building its values: the first read of
   many rows by a bitmap 633 → 128 ms locally, first sorted pages after a start about half.
+- **`#44`:** A bulk fetch by a bitmap reads a group's missing column chunks in one file read
+  (at most 64 KiB) instead of one read each: "Laptops by CPU/RAM" on the deployed demo first
+  after a start 614 → 435 ms (9,903 → 3,301 reads), after other requests 382 → 231 ms.
 - **`#39`:** A handover's catch-up applies what its build left queued, then runs with
   committers slowed (the priority gate held, up to 2 ms per commit) for at most
   `catch_up_slowdown` (200 ms) before the attach takes what is left: a handover step is

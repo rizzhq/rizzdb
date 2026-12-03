@@ -51,7 +51,7 @@ representations with recovery reconciliation the first P1 item.
 
 ## Amendments (Phase 14 spec, 2026-11-03)
 
-Accepted with these clarifications ([Phase 14 spec](../specs/phase-14-persisted-representations.md);
+Accepted with these clarifications ([Phase 14 spec](../archive/phases/phase-14-persisted-representations.md);
 decided by agent judgment, delegated 2026-11-02):
 
 1. **Persisted at the checkpoint timestamp from the covered root** (decision 1): a checkpoint

@@ -9,7 +9,7 @@
   as `rizzdb_lsm::memtable`; the oracle is behind `rizzdb-lsm`'s `testing` feature
   ([Amendments](#2026-11-26-phase-29b)).
 - **Date:** 2026-11-19
-- **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../specs/phase-25-column-format-v2-and-projections-retired.md) (Part B, Phase 25b)
+- **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../archive/phases/phase-25-column-format-v2-and-projections-retired.md) (Part B, Phase 25b)
 - **Related:** P2 plan decision D4 (the user, 2026-11-14) and D2 (no compatibility); supersedes
   ADR 0007 on acceptance; amends ADR 0016, 0022, 0030 and 0032; ADR 0015, 0029, 0034; README
   invariants 1, 5 and 7; architecture review P4
@@ -121,14 +121,14 @@ The body above is unchanged. What it says that is no longer true:
 
 Decision 5's "refused at open with `Unsupported`" no longer holds: a manifest or record payload
 of an older format is refused with `Error::UnsupportedFormat { file, kind, found, expected }`,
-and nothing is deleted ([Phase 29a spec](../specs/phase-29a-deletion.md), "Format check"; see
+and nothing is deleted ([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see
 ADR 0036 and 0018).
 
 ### 2026-11-26, Phase 29b
 
 Decision 3's "What stays in `rizzdb-column`" now reads "what stays in `rizzdb_lsm::memtable`": the
 crate `rizzdb-column` is folded into `rizzdb-lsm` as the module `memtable`
-(`crates/rizzdb-lsm/src/memtable/`), unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md),
+(`crates/rizzdb-lsm/src/memtable/`), unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md),
 M1). The delta log, its writer, roots, runs, arenas, `RowSet` and `SetOnce` are there; the P0 delta
 store, the delta log's test oracle (`memtable::oracle`, the gated `mod delta`), is compiled only
 with `rizzdb-lsm`'s `testing` feature, which `rizzdb-txn`'s `testing` enables.
@@ -139,7 +139,7 @@ Decision 4's framework, which kept its writers as trait objects that never named
 representation type, now names the bitmap index writer in one place: a provided,
 `#[doc(hidden)]` method `SyncWriter::index_writer` (`None` for every other writer) replaces the
 downcast `as_any_mut`, for the prune install step and the engine's gated test support ([Phase
-29c spec](../specs/phase-29c-index-crate.md), cut B8; ADR 0041 decision 3). Bitmap indexes stay
+29c spec](../archive/phases/phase-29c-index-crate.md), cut B8; ADR 0041 decision 3). Bitmap indexes stay
 the framework's only synchronous representation; the framework and the index writer move
 together to `rizzdb-index` (ADR 0041), so the trait naming the writer creates no dependency
 between crates.

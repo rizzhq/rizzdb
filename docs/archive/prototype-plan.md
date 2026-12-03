@@ -70,7 +70,7 @@ authoritative store, because both change the WAL retention rules.
 ## 2. Design decisions for P0
 
 Each decision is recorded in full as an ADR: D*n* corresponds to
-[`docs/adr/000n-…`](adr/README.md) (D10 = ADR 0010, D11 = ADR 0011, D12 = ADR 0012). The ADRs are
+[`docs/adr/000n-…`](../adr/README.md) (D10 = ADR 0010, D11 = ADR 0011, D12 = ADR 0012). The ADRs are
 authoritative; this section is a short summary and the ADRs contain the exact rules.
 
 **[D1] Authoritative state = in-memory version chains + logical WAL + checkpoints.**
@@ -297,11 +297,11 @@ executions in the suite must be covered, so the criterion cannot pass vacuously.
 - *Outcome (2026-11-01):* V1 falsified (column path 0.61–0.67× the row path, caused by row
   materialization in the query path), V2–V4 confirmed; one-hour run instead of multi-hour.
   See [phase-7-findings.md](experiments/phase-7-findings.md).
-- *Phase 7b re-run (2026-11-01, [spec](specs/phase-7b-column-execution.md)):* with the column
+- *Phase 7b re-run (2026-11-01, [spec](phases/phase-7b-column-execution.md)):* with the column
   path executing on encoded segments, V1 reaches 7.6× / 6.4× / 4.6× at 0 / 1 / 5 % delta
   (still falsified at 5 %, by the row-shaped delta), and V3 flips to falsified at 0.5–1 %
   selectivity (2.5× / 1.4×): the index path now materializes rows against a fast column scan.
-- *Phase 7c re-run (2026-11-01, [spec](specs/phase-7c-columnar-delta-and-exact-index.md)):*
+- *Phase 7c re-run (2026-11-01, [spec](phases/phase-7c-columnar-delta-and-exact-index.md)):*
   columnar delta and exact index answers: V1 confirmed (7.8× / 6.6× / 5.6×), V3 lookups 8.2× /
   12.2× / 55.4× at 1 / 0.5 / 0.1 % (falsified narrowly at 1 %; counts 51–214×), V2 and V4
   confirmed (V4 1.07).
@@ -340,7 +340,7 @@ Every failing random test must print its seed and be reproducible with
 - Working embedded library with the builder API.
 - Reference model and differential/recovery suites, runnable in CI.
 - End-to-end experiment harness and recorded measurements.
-- Storage-engine RFC (`docs/rfcs/0001-storage-engine.md`) updated with what P0 learned:
+- Storage-engine RFC (`docs/archive/rfcs/0001-storage-engine.md`) updated with what P0 learned:
   version encoding, WAL/checkpoint formats, `read(snapshot)`, `commit()`, `compact()` and
   recovery state machines.
 - Input for the P1 plan. It starts from the high-risk areas P0 does not validate
@@ -352,11 +352,11 @@ Every failing random test must print its seed and be reproducible with
 
 ## 8. Immediate next steps
 
-Each phase follows the cycle in [development-process.md](development-process.md):
+Each phase follows the cycle in [development-process.md](../development-process.md):
 design spec + ADRs → agent implementation per work item → review → phase close.
 
 1. ~~Convert D1–D11 into ADRs with status `Proposed` (`docs/adr/`).~~ Done: ADR 0001–0011, plus ADR 0012 from the first agent review.
-2. Phase 0 design: write `docs/specs/phase-0-foundations.md`, resolve its open questions, and
+2. Phase 0 design: write `docs/archive/phases/phase-0-foundations.md`, resolve its open questions, and
    accept the ADRs it relies on.
 3. Phase 0 implementation: workspace skeleton, build commands in `AGENTS.md`, CI and the reference model.
 4. Draft RFC 0001 in parallel with Phase 1, since the WAL/checkpoint formats are its core.

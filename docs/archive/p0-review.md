@@ -20,8 +20,8 @@ details live in the specs, ADRs and experiment documents it links.
   History: Phase 7 had V1 at 0.61–0.67× and V3 apparently confirmed against a slow column
   path; Phase 7b fixed the column path (V1 4.6× at 5 %, V3 1.4×); Phase 7c made the delta
   columnar and index answers exact.
-- [Phase 7b](specs/phase-7b-column-execution.md) and
-  [Phase 7c](specs/phase-7c-columnar-delta-and-exact-index.md), added at the review's request:
+- [Phase 7b](phases/phase-7b-column-execution.md) and
+  [Phase 7c](phases/phase-7c-columnar-delta-and-exact-index.md), added at the review's request:
   the column path executes on encoded segments; the delta store is columnar; the index keeps
   a dirty set and answers clean candidates without the row store (ADR 0008 amended).
   10-minute correctness re-runs with 0 divergences after each.
@@ -30,16 +30,16 @@ details live in the specs, ADRs and experiment documents it links.
 
 | Phase | Spec reviews (findings) | Code review findings | Key result |
 | --- | --- | --- | --- |
-| [0 Foundations](specs/phase-0-foundations.md) | 2 rounds (29) | 14 | Workspace, types, reference MVCC model with random histories |
-| [1 Log and recovery](specs/phase-1-log-and-recovery.md) | 2 rounds (25) | 15 | Logical WAL, checkpoints, manifest, `SimVfs` crash harness |
-| [2 MVCC transactions](specs/phase-2-mvcc-transactions.md) | 1 round (12) | 10 | SI with first-committer-wins, registry, GC, loom models |
-| [3 Row representation](specs/phase-3-row-representation.md) | 1 round (10) | 8 | Range scans, historical reads, `Representation` trait |
-| [4 Column representation](specs/phase-4-column-representation.md) | 2 rounds (33) | 12 | Segments, delta merge, two-step compaction, executor |
-| [5 Bitmap index](specs/phase-5-bitmap-index.md) | 1 round (12) | 10 | Roaring candidate superset with recheck, decoupled pruning |
-| [6 Query core](specs/phase-6-query-core.md) | 1 round (15) | 7 | Logical query, rule-based planner, typed kernels, differential test |
-| [7 Experiment](specs/phase-7-experiment.md) | 1 round (17) | 14 | 1M-row workload, shadow oracle, crash loop, V1–V4 |
-| [7b Column execution](specs/phase-7b-column-execution.md) | 1 round (14) | 9 | Typed block decode, `Dict` batches, one-pass merge; V1 12 → 7.6×, V3 flips |
-| [7c Columnar delta, exact index](specs/phase-7c-columnar-delta-and-exact-index.md) | 1 round (7, one high) | 9 | Typed delta, dirty set, index scans from projections; V1 confirmed, V3 8.2× at 1 % |
+| [0 Foundations](phases/phase-0-foundations.md) | 2 rounds (29) | 14 | Workspace, types, reference MVCC model with random histories |
+| [1 Log and recovery](phases/phase-1-log-and-recovery.md) | 2 rounds (25) | 15 | Logical WAL, checkpoints, manifest, `SimVfs` crash harness |
+| [2 MVCC transactions](phases/phase-2-mvcc-transactions.md) | 1 round (12) | 10 | SI with first-committer-wins, registry, GC, loom models |
+| [3 Row representation](phases/phase-3-row-representation.md) | 1 round (10) | 8 | Range scans, historical reads, `Representation` trait |
+| [4 Column representation](phases/phase-4-column-representation.md) | 2 rounds (33) | 12 | Segments, delta merge, two-step compaction, executor |
+| [5 Bitmap index](phases/phase-5-bitmap-index.md) | 1 round (12) | 10 | Roaring candidate superset with recheck, decoupled pruning |
+| [6 Query core](phases/phase-6-query-core.md) | 1 round (15) | 7 | Logical query, rule-based planner, typed kernels, differential test |
+| [7 Experiment](phases/phase-7-experiment.md) | 1 round (17) | 14 | 1M-row workload, shadow oracle, crash loop, V1–V4 |
+| [7b Column execution](phases/phase-7b-column-execution.md) | 1 round (14) | 9 | Typed block decode, `Dict` batches, one-pass merge; V1 12 → 7.6×, V3 flips |
+| [7c Columnar delta, exact index](phases/phase-7c-columnar-delta-and-exact-index.md) | 1 round (7, one high) | 9 | Typed delta, dirty set, index scans from projections; V1 confirmed, V3 8.2× at 1 % |
 
 ## Decisions taken by agent judgment
 
@@ -69,7 +69,7 @@ limitation, a torn frame embedding a valid frame).
 - Phase 7 exit asks for a multi-hour run; one hour was run (on demand, not in CI), writers
   paced at 2 000 commits/s, workload mix 15 / 15 / 70.
 - M6 is a slice: rule-based planning, no cost model; README milestone M6 left open.
-- The storage-engine RFC (`docs/rfcs/0001-storage-engine.md`, plan step 4 and section 7) was
+- The storage-engine RFC (`docs/archive/rfcs/0001-storage-engine.md`, plan step 4 and section 7) was
   not drafted; the Phase 7 findings are written as its input.
 - Retros were written at P0 close for all phases rather than at each phase close.
 

@@ -5,7 +5,7 @@
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
-- **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
+- **Phase / spec:** [phase-22-keys-and-types](../archive/phases/phase-22-keys-and-types.md)
 - **Related:** extends ADR 0010 (P0 data types; its rules stay for the five P0 types); ADR 0009
   (batches), 0021 (columnar results), 0025 (key encoding); README invariant 1
 
@@ -109,4 +109,4 @@ The body above is unchanged. What it says that is no longer true:
 
 - Decision 6 (resident projections reject the three types) is moot: projections are removed (ADR 0035).
 - The predicate `is_projectable` no longer exists; `types.rs` gained `is_bandable`, `is_ordered_index_type` and others (ADR 0033 decision 3, ADR 0029).
-- 2026-11-26, Phase 29b: the crate `rizzdb-column` named in the context and in decision 6 is folded into `rizzdb-lsm`; the delta log is `rizzdb_lsm::memtable` ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M1).
+- 2026-11-26, Phase 29b: the crate `rizzdb-column` named in the context and in decision 6 is folded into `rizzdb-lsm`; the delta log is `rizzdb_lsm::memtable` ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M1).

@@ -179,7 +179,7 @@ other, and 24b follows 24. The order in the table is the default.
 - **Representations:** off the commit section's path copy where measurement shows it matters
   (the spec measures the section's index work per commit and moves nothing).
 - **Split (2026-11-18):** multi-column definitions and numeric bands moved to Phase 24b, so
-  Phase 24 stays within L ([spec](specs/phase-24-facets-v2.md#deferred-to-phase-24b)).
+  Phase 24 stays within L ([spec](phases/phase-24-facets-v2.md#deferred-to-phase-24b)).
 
 ### Phase 24b — facet indexes over several columns, numeric bands
 
@@ -195,7 +195,7 @@ other, and 24b follows 24. The order in the table is the default.
   split, so one pre/post measurement is kept (a second pair would cost about $3). A
   projected-total cut rule after the prune item may move multi-column support to a later phase,
   with bands shipping on single-column indexes. Scope unchanged.
-  [Spec](specs/phase-24b-multi-column-facets-and-bands.md), ADR 0033 (Accepted); decision log row 24.
+  [Spec](phases/phase-24b-multi-column-facets-and-bands.md), ADR 0033 (Accepted); decision log row 24.
 
 ### Phase 25 — column format v2, vectorized scan, projections retired
 
@@ -226,7 +226,7 @@ other, and 24b follows 24. The order in the table is the default.
 - **Measurements:** the e-shop benchmark and the P1 measurements on the decision-grade host,
   three runs each for the criteria.
 - **Records:** the findings and the review brief.
-- Done 2026-11-24 ([spec](specs/phase-27-p2-measurements.md),
+- Done 2026-11-24 ([spec](phases/phase-27-p2-measurements.md),
   [results](experiments/phase-27-results.md)): the bounded Q3 item brought Q3 from 3.16 × to
   2.37 × DuckDB; every P2 criterion met on `p27-p2-1..3` at `556a9e3`, criterion 7 with a proxy and a
   restatement accepted at the joint review; [findings](experiments/p2-findings.md),
@@ -250,7 +250,7 @@ host is **a cloud VM with a local NVMe SSD, created per run and deleted after**:
 
 - **Machine:** `c3-standard-4-lssd` as a Spot VM (4 vCPU, 16 GB, Titanium local NVMe), with a
   `pd-balanced` volume for comparison with network block storage; set up in
-  [bench-gcp.md](bench-gcp.md). Larger machines for scaling tests (Phases 20 and 27) only after
+  [bench-gcp.md](../bench-gcp.md). Larger machines for scaling tests (Phases 20 and 27) only after
   a discussion with the user; no ARM run (the user, 2026-11-14).
 - **Run flow:**
   1. A startup script clones a given commit, builds release binaries and runs the suite.

@@ -5,7 +5,7 @@
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Date:** 2026-11-16
-- **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
+- **Phase / spec:** [phase-23-ordered-secondary-indexes](../archive/phases/phase-23-ordered-secondary-indexes.md)
 - **Related:** ADR 0029 (ordered indexes as table trees), ADR 0012 (catalog DDL and the
   manifest), ADR 0016 (synchronous maintenance, non-blocking reads), ADR 0019 (lock-hold
   invariant), ADR 0020 (schema evolution: `ColumnInUse`), ADR 0022 (persisted

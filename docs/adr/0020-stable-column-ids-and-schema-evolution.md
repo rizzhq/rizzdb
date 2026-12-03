@@ -54,7 +54,7 @@ the DDL part in Phase 16). NOT NULL applies to the slots a block holds.
 
 ## Amendment note (Phase 16 spec, 2026-11-14)
 
-Accepted as specified in the [Phase 16 spec](../specs/phase-16-schema-evolution.md), with:
+Accepted as specified in the [Phase 16 spec](../archive/phases/phase-16-schema-evolution.md), with:
 runs and representation files record their slot count (`schema_columns`) as the schema
 version, and the drop state lives in the catalog (`TableDef::evolution`); stored rows keep
 their slot count and readers conform them to their snapshot's definition; a column a

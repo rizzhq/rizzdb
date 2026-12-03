@@ -4,7 +4,7 @@
 - **Audit (2026-11-26):** Amended (implementation notes in this file; P2 decision log rows 43(c), 61). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-22
-- **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
+- **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26a)
 - **Related:** amends ADR 0014 decisions 4 (level-0 compaction) and 9 (size- and age-based
   flushes) and ADR 0017's flushing bullet on acceptance; ADR 0018 (WAL retention); ADR 0022
   (persisted representations, already volume-driven); P1 exit criterion 5 and P2 exit

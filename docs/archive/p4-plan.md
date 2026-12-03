@@ -1,6 +1,6 @@
 # P4 plan — query engine and server (superseded)
 
-> **Superseded (2026-11-30):** Replaced by the high-level living [roadmap](roadmap.md), from
+> **Superseded (2026-11-30):** Replaced by the high-level living [roadmap](../roadmap.md), from
 > which work is picked one phase at a time instead of locking in P4/P5 milestones up front. Kept
 > here for historical links from the decision log and review triage.
 
@@ -41,7 +41,7 @@ database:
 - **Order follows D3 and the P2 plan:** query engine first, then server and protocol. Replication
   and partitions move to P5 (the user at the joint review, P2 row 63; [Later (P5)](#later-p5)).
 - **The development process** is the one revised on 2026-11-26
-  ([process](development-process.md)): every phase delegated, short specs with phase logs, a
+  ([process](../development-process.md)): every phase delegated, short specs with phase logs, a
   two-tier definition of done, the phase-close report.
 
 ## P4 exit criteria (proposals; targets set by the baseline phase)
@@ -161,7 +161,7 @@ settle points and a close that settles, moved to [P3 Phase 30b](p3-plan.md) (P2 
   `sqlparser` crate DataFusion uses is an [open question](#open-questions).
 - **Statements:** the subset of criterion 2; transactions map to the owned sessions of Phase 26.
 - **Coverage:** a `sqllogictest`-style corpus (DataFusion's `sqllogictest` and SQLite's tests as
-  references, [references.md](references.md)); SQL histories in the model differentials.
+  references, [references.md](../references.md)); SQL histories in the model differentials.
 
 ### Phase 37 — server and protocol
 
@@ -224,7 +224,7 @@ links cut from backup (row 41).
 
 Unchanged from [P2](p2-plan.md#measurement-environment): GCE `c3-standard-4-lssd` Spot (4 vCPU,
 16 GB, local NVMe, a `pd-balanced` volume), created per run through the bench gateway (P2 row 1;
-[bench-gcp.md](bench-gcp.md)), one VM at a time, the kernel recorded per run. DuckDB stays at
+[bench-gcp.md](../bench-gcp.md)), one VM at a time, the kernel recorded per run. DuckDB stays at
 1.1.3 so P2's figures remain comparable; DataFusion is pinned in Phase 31. P2's statistic applies:
 the median of three runs at one commit, bound gates in every run, ratio gates within a run
 (Phase 27 decision 3).

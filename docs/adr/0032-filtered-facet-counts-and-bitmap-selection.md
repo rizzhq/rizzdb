@@ -100,7 +100,7 @@ The body above is unchanged. What it says that is no longer true:
 
 ### 2026-11-27, Phase 29b
 
-- `rizzdb-txn`'s `index.rs` is split by ownership: the body of `Txn::facet_counts` (the Context's `index.rs:2183`) is `Txn::facet_counts_unguarded` in `crates/rizzdb-txn/src/index/read.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `rizzdb-txn`'s `index.rs` is split by ownership: the body of `Txn::facet_counts` (the Context's `index.rs:2183`) is `Txn::facet_counts_unguarded` in `crates/rizzdb-txn/src/index/read.rs`, unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M6).
 
 ### 2026-11-29, Phase 29c I4: the facet algebra is in `rizzdb-index`
 
@@ -118,7 +118,7 @@ the write-set walk, the fetch from the store and the merge.
 
 ### 2026-11-29, Phase 29c item 7 review: a correction of the amendment above
 
-Review of item 7, F6 ([phase log](../specs/logs/phase-29c-log.md)). The amendment above says
+Review of item 7, F6 ([phase log](../archive/phases/logs/phase-29c-log.md)). The amendment above says
 that the Context's `Txn::facet_counts` is "now `Txn::facet_counts_filtered`". It is not a
 renaming: the Context's `Txn::facet_counts` (one index) still exists under that name in
 `crates/rizzdb-txn/src/txn.rs`, with its body `Txn::facet_counts_unguarded` in
@@ -130,7 +130,7 @@ renaming: the Context's `Txn::facet_counts` (one index) still exists under that 
 
 ### 2026-11-30, Phase 31: cost-based access-path selection replaces fixed selectivity fractions
 
-In Phase 31 ([spec](../specs/phase-31-logical-plan-and-cost-model.md)), `BITMAP_MAX_FRACTION_ROW`
+In Phase 31 ([spec](../archive/phases/phase-31-logical-plan-and-cost-model.md)), `BITMAP_MAX_FRACTION_ROW`
 and `BITMAP_MAX_FRACTION_COLUMN` are removed and replaced by `rizzdb_query::cost::choose_bitmap_vs_scan`.
 Both `Scan::Bitmap` and `FacetPath::Fetch` now compare an explicit per-row / per-column fetch cost
 against the alternative scan cost (`RowScan` or `TableColumnsScan`), accounting for storage format,
@@ -140,7 +140,7 @@ P2 decision log row 59) while facet `Fetch` with a residual filter chooses `Face
 
 ### 2026-12-02, Phase 66: range conjuncts as row sets from ordered indexes
 
-In Phase 66 ([spec](../specs/phase-66-range-facets-from-ordered-indexes.md)), an automatic facet
+In Phase 66 ([spec](../archive/phases/phase-66-range-facets-from-ordered-indexes.md)), an automatic facet
 query answers a `<`, `<=`, `>`, `>=` conjunct whose column an ordered index holds after an
 equality prefix of single-value filter conditions as a set of row sequences (the index entries
 in the range, no row read): `FacetRequest::rows` (intersected with the full-text match), or,
@@ -151,7 +151,7 @@ conjunct leaves the residual, so a request whose other conjuncts are conditions 
 
 ### 2026-12-02, Phase 68: the matched rows as a set; a wide range from the column
 
-In Phase 68 ([spec](../specs/phase-68-demo-latencies.md)):
+In Phase 68 ([spec](../archive/phases/phase-68-demo-latencies.md)):
 
 - `Txn::try_facet_matched_rows` returns the rows a request matches (the rows `matched` counts)
   as a set of row sequences: `E_all − ⋃D` from the captured bitmaps, and the rows of

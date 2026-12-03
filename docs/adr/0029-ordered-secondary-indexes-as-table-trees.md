@@ -7,7 +7,7 @@
 - **Amended:** 2026-11-26, Phase 29a: databases of an earlier format are refused with
   `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
 - **Date:** 2026-11-16
-- **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
+- **Phase / spec:** [phase-23-ordered-secondary-indexes](../archive/phases/phase-23-ordered-secondary-indexes.md)
 - **Related:** ADR 0025 (encoded keys; its reserved nullable and float components are
   implemented here), ADR 0014 (LSM row store, the key tree), ADR 0017 (recent-change table),
   ADR 0005 (first-committer-wins), ADR 0024 (table traits), ADR 0019 (lock-hold invariant),
@@ -162,14 +162,14 @@ The body above is unchanged. What it says that is no longer true:
 
 A database of a format before this one is refused with `Error::UnsupportedFormat { file,
 kind, found, expected }` naming the manifest, WAL segment or record payload ([Phase 29a
-spec](../specs/phase-29a-deletion.md), "Format check"; see ADR 0036 and 0018). Decision 6's
+spec](../archive/phases/phase-29a-deletion.md), "Format check"; see ADR 0036 and 0018). Decision 6's
 `Unsupported` of the columnar test authority for ordered indexes is not a format refusal and
 is unchanged.
 
 ### 2026-11-26, Phase 29b
 
-- `run.rs` is split by ownership: `Tree` (the Context's `crates/rizzdb-lsm/src/run.rs:63`) is in `crates/rizzdb-lsm/src/run/format.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
-- `rizzdb-txn`'s `lsm.rs` is split by ownership: the commit's apply step (the Context's `lsm.rs:2617`) is `impl ApplySink`'s `apply` in `crates/rizzdb-txn/src/lsm/apply.rs`, the read from one root (`lsm.rs:2285`) is `impl TableReader` in `crates/rizzdb-txn/src/lsm/read.rs`, both unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `run.rs` is split by ownership: `Tree` (the Context's `crates/rizzdb-lsm/src/run.rs:63`) is in `crates/rizzdb-lsm/src/run/format.rs`, unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M6).
+- `rizzdb-txn`'s `lsm.rs` is split by ownership: the commit's apply step (the Context's `lsm.rs:2617`) is `impl ApplySink`'s `apply` in `crates/rizzdb-txn/src/lsm/apply.rs`, the read from one root (`lsm.rs:2285`) is `impl TableReader` in `crates/rizzdb-txn/src/lsm/read.rs`, both unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M6).
 
 ### 2026-11-29, Phase 29c I4: the ordered core is in `rizzdb-index`
 

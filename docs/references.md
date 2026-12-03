@@ -1,6 +1,6 @@
 # Reference implementations
 
-Open-source databases we study when designing a phase. They are shallow clones in `refs/`
+Open-source databases we study when designing an issue. They are shallow clones in `refs/`
 (gitignored), fetched or updated with:
 
 ```bash

@@ -96,7 +96,7 @@ named above as the user's. "Spec" means that phase's spec; "results" its results
 
 | # | Phase | Decision | Reason, short | Recorded in |
 | --- | --- | --- | --- | --- |
-| 1 | infra | GCP only through a Cloud Run gateway keyed by a network secret | no "always allow" on the GCP connector; the gateway limits machines and launches | [bench-gcp.md](bench-gcp.md) |
+| 1 | infra | GCP only through a Cloud Run gateway keyed by a network secret | no "always allow" on the GCP connector; the gateway limits machines and launches | [bench-gcp.md](../bench-gcp.md) |
 | 2 | 18 | Measure the P1 engine unchanged; emulate what the API cannot express | the baseline must describe P2's start; the emulations are the gap list | Phase 18 spec |
 | 3 | 18 | Spec approved after one review round (18 findings) | fixes were clarifications, not redesign | Phase 18 spec |
 | 4 | 18 | Latency, WA, read and recovery runs stay on `SimVfs`; only commit, e-shop and analytics on real disks | byte ratios and CPU baselines are host-independent | Phase 18 spec |
@@ -178,7 +178,7 @@ named above as the user's. "Spec" means that phase's spec; "results" its results
 - **The 50-consecutive-runs rule** (row 37): the rule for a replaced load-sensitive test cost
   about 10 h per series. **Proposed cheaper equivalent:** the test alone under synthetic load,
   plus a few full workspace runs. **Adopted by the user (row 54)** as a standing rule in
-  [development-process.md](development-process.md#definition-of-done-every-push-to-main).
+  [development-process.md](../development-process.md#definition-of-done-every-push-to-main).
 - **Phase 25a retro:** measure the gate's ratio where the gate is read before the post runs
   (local 2.34 ×, GCP 3.02 ×); escalations to named costs worked better than levers but doubled
   Part A's items; a single constant serving two paths leaves a known miss; long loads need an fd

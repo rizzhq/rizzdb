@@ -4,7 +4,7 @@
 - **Audit (2026-11-26):** Amended: RLE and the per-entry DICT filter were cut (P2 decision log rows 30(a), 58); a FOR code-domain filter was added (rows 45, 51). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-19
-- **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../specs/phase-25-column-format-v2-and-projections-retired.md) (Part A, Phase 25a)
+- **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../archive/phases/phase-25-column-format-v2-and-projections-retired.md) (Part A, Phase 25a)
 - **Related:** ADR 0014 (LSM row store; the Phase 15 amendment: run header byte 17), ADR 0015
   (column-primary tables), ADR 0018 (run files in the manifest), ADR 0019 (lock-hold invariant
   and work bound), ADR 0026 (one type-dispatch point); README invariants 1, 4, 5 and 6;
@@ -229,4 +229,4 @@ The body above is unchanged. What it says that is no longer true:
 
 ### 2026-11-27, Phase 29b
 
-- The columnar scan (the Context's `crates/rizzdb-txn/src/lsm/colscan.rs`) is `rizzdb_lsm::colscan`, in `crates/rizzdb-lsm/src/colscan.rs`, its decisions unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M2).
+- The columnar scan (the Context's `crates/rizzdb-txn/src/lsm/colscan.rs`) is `rizzdb_lsm::colscan`, in `crates/rizzdb-lsm/src/colscan.rs`, its decisions unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M2).

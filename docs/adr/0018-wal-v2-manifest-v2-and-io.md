@@ -112,7 +112,7 @@ measurement.
 
 ## Amendments (Phase 13a spec, 2026-11-03)
 
-Manifest part accepted with these clarifications ([Phase 13a spec](../specs/phase-13a-manifest-v2-and-recovery-v2.md)):
+Manifest part accepted with these clarifications ([Phase 13a spec](../archive/phases/phase-13a-manifest-v2-and-recovery-v2.md)):
 
 1. **Id lease:** `next_file_id` is the end of a lease of `FILE_ID_LEASE` ids, extended by a
    manifest write before any id beyond it is used; hence every id-named file has an id below
@@ -137,7 +137,7 @@ Manifest part accepted with these clarifications ([Phase 13a spec](../specs/phas
 10. **Replay streams** one segment at a time.
 11. A format 1 database always gets a format 2 manifest at its first recovery (forced
     re-persist), after which its P0 files are deleted.
-12. The storage kind of a table is recorded in `CreateTable` (`kind_version` 2) from Phase 13b on; version 1 records mean the reference authority ([Phase 13b spec](../specs/phase-13b-lsm-row-store.md)).
+12. The storage kind of a table is recorded in `CreateTable` (`kind_version` 2) from Phase 13b on; version 1 records mean the reference authority ([Phase 13b spec](../archive/phases/phase-13b-lsm-row-store.md)).
 13. A CRC-valid manifest with an unknown format byte, entry kind or `kind_version` is
     unsupported: recovery fails with `Unsupported` instead of falling back past a manifest a
     newer binary wrote (Phase 13a code review of item 1).
@@ -151,7 +151,7 @@ memtable stays in the WAL and the table's `replay_from` stays below the manifest
 `checkpoint_ts`. With the checkpoint task the WAL held back for LSM memtables stays below `1.5 ×
 checkpoint_wal_bytes` plus a segment. Carry-forward (amendment 6) raises `replay_from` only for
 components whose ticket does not keep the WAL. Decided by agent judgment (delegated
-2026-11-02), [Phase 13b spec](../specs/phase-13b-lsm-row-store.md) "Write amplification with
+2026-11-02), [Phase 13b spec](../archive/phases/phase-13b-lsm-row-store.md) "Write amplification with
 checkpoints".
 
 ### Amendment note (Phase 14 spec, 2026-11-03)
@@ -167,13 +167,13 @@ a checkpoint becomes `rebuild-required` at that install. A stalled committer's h
 while it holds back less than `2 × max(checkpoint_wal_bytes / 2, F)` of WAL and turns it
 `rebuild-required` from there, releasing that WAL (code review of Phase 14 item 6, M1). Decided
 by agent judgment (delegated 2026-11-02), [Phase 14
-spec](../specs/phase-14-persisted-representations.md).
+spec](../archive/phases/phase-14-persisted-representations.md).
 
 ### Amendment note (Phase 19, 2026-11-14)
 
 The P0 upgrade ("Upgrade and replay details", first rule, and amendment 11) was removed in Phase
-19 by decision D2 ([P2 plan](../p2-plan.md), "Decisions"; [Phase 19
-spec](../specs/phase-19-engine-decomposition.md)): manifest v1, P0 checkpoints and WAL format 1
+19 by decision D2 ([P2 plan](../archive/p2-plan.md), "Decisions"; [Phase 19
+spec](../archive/phases/phase-19-engine-decomposition.md)): manifest v1, P0 checkpoints and WAL format 1
 are no longer read. `open` refuses such a database with `Unsupported` naming the file and its
 format (the manifest checked first), and `create` refuses its directory as one holding data; no
 file is removed. A format 2 header whose format byte is corrupted to 1 stays `WalCorrupted`, and
@@ -183,7 +183,7 @@ entry types keep `file` optional (no manifest format change).
 ### Amendment note (Phase 25a spec, accepted 2026-11-19)
 
 Amendment 2's "orphan deletion runs at recovery only" gains one runtime case
-([Phase 25 spec](../specs/phase-25-column-format-v2-and-projections-retired.md), item A1; P2
+([Phase 25 spec](../archive/phases/phase-25-column-format-v2-and-projections-retired.md), item A1; P2
 decision log row 22).
 
 - **When.** A recovery that wrote no manifest, and saw no manifest numbered above the chosen
@@ -224,7 +224,7 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-26, Phase 29a: manifests
 
 One typed error replaces per-version recognition ([Phase 29a
-spec](../specs/phase-29a-deletion.md), "Format check"; ADR 0036's amendment of the same date).
+spec](../archive/phases/phase-29a-deletion.md), "Format check"; ADR 0036's amendment of the same date).
 The "Amendment note (Phase 19, 2026-11-14)" no longer holds for manifests and manifest-less
 directories:
 
@@ -242,7 +242,7 @@ directories:
 ### 2026-11-26, Phase 29a: WAL segments and record payloads
 
 One classifier of a segment's first bytes replaces per-version recognition ([Phase 29a
-spec](../specs/phase-29a-deletion.md), "Format check"; `wal::classify`,
+spec](../archive/phases/phase-29a-deletion.md), "Format check"; `wal::classify`,
 `wal::segment_format_error`). Every reader runs it before the name and contiguity checks:
 
 - Magic, format byte 6, a valid 28-byte header CRC: current, read as before.

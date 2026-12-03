@@ -98,8 +98,8 @@ missing from the original set and came up in the first agent review.
 ## Amendment note (Phase 19, 2026-11-14)
 
 Manifest format 1 (one P0 checkpoint) is no longer read: the format 1 upgrade (ADR 0018) was
-removed in Phase 19 by decision D2 ([P2 plan](../p2-plan.md), "Decisions"; [Phase 19
-spec](../specs/phase-19-engine-decomposition.md)). A CRC-valid format 1 manifest is unsupported
+removed in Phase 19 by decision D2 ([P2 plan](../archive/p2-plan.md), "Decisions"; [Phase 19
+spec](../archive/phases/phase-19-engine-decomposition.md)). A CRC-valid format 1 manifest is unsupported
 like a newer binary's (recovery never falls back past it): `open` fails with `Unsupported`
 naming it and `create` refuses the directory; no file is removed. The manifest rules of this ADR
 hold for manifest v2 as ADR 0018 amends them.
@@ -122,4 +122,4 @@ The body above is unchanged. What it says that is no longer true:
 The Amendment note (Phase 19)'s "`open` fails with `Unsupported`" no longer holds: a manifest
 of another format is refused with `Error::UnsupportedFormat { file, kind, found, expected }`
 (format byte 0 only when CRC-valid), and `create` says `DatabaseExists` for an older one
-([Phase 29a spec](../specs/phase-29a-deletion.md), "Format check"; see ADR 0036 and 0018).
+([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see ADR 0036 and 0018).

@@ -74,11 +74,11 @@ cloud environment's setup script installs `cargo-nextest` and fetches `refs/`, w
 RocksDB, arrow-rs, sqlparser-rs, sqllogictest-rs and pgwire.
 
 Done on 2026-11-26 (row 72): the development process rewritten for delegation
-([process](development-process.md), with a table of what P2 taught us): two-tier definition of
+([process](../development-process.md), with a table of what P2 taught us): two-tier definition of
 done, spec size and phase logs, review rules, cut rules, stop rules and the phase-close report,
 model roles, the suggestion box (`docs/suggestions.md`), the ADR lifecycle. The ADR audit is done:
 all 40 ADRs checked against the code, 35 with an amendments section, the
-[index](adr/README.md) updated.
+[index](../adr/README.md) updated.
 
 Remaining:
 
@@ -91,11 +91,11 @@ Remaining:
   workload per comparison on the P2 host, including DuckDB at its default thread count and a
   current DuckDB release; every later phase with a measurement reports the table.
 - **Check commands:** the loom filter and warnings, the empty doctest run
-  ([suggestions](suggestions.md)).
+  ([suggestions](../suggestions.md)).
 - **First hosted CI run** after 2026-12-01, with the fast job's duration recorded.
 
-**Closed on 2026-11-26** (row 89; [spec](specs/phase-28-process-and-tooling.md),
-[log](specs/logs/phase-28-log.md)) with everything above done except the first hosted runs,
+**Closed on 2026-11-26** (row 89; [spec](phases/phase-28-process-and-tooling.md),
+[log](phases/logs/phase-28-log.md)) with everything above done except the first hosted runs,
 which stay open until Actions starts jobs (row 81). Local checks only. Added beyond the list:
 a script lint with its workflow, a slot-rule and a loom-name fixture, and a lint check that a
 missing fixture fails. One load-sensitive harness test failed under load in the tiny-LSM run
@@ -121,22 +121,22 @@ and is placed in Phase 30a (row 88).
 - **Facade:** the embedding crate (`rizzdb`) that hides the internals is built with P4's server,
   not here (row 71).
 
-**29a (deletion) closed on 2026-11-26** (row 97; [spec](specs/phase-29a-deletion.md),
-[log](specs/logs/phase-29a-log.md)): one format check with a typed error; the export,
+**29a (deletion) closed on 2026-11-26** (row 97; [spec](phases/phase-29a-deletion.md),
+[log](phases/logs/phase-29a-log.md)): one format check with a typed error; the export,
 shadow, `Representation` and `Reader` vestiges and the two single-implementor traits gone;
 test machinery behind a `testing` feature and benchmarks built without it; validated
 constructors. Local checks only. **29b (moves and splits) closed on 2026-11-27** (row 106;
-[spec](specs/phase-29b-crate-boundaries.md), [log](specs/logs/phase-29b-log.md)):
+[spec](phases/phase-29b-crate-boundaries.md), [log](phases/logs/phase-29b-log.md)):
 `rizzdb-column` folded into `rizzdb-lsm`, the column scan in `rizzdb-lsm`, the query AST in
 `rizzdb-query`, four files split, the probe lint replaced by visibility; every move checked by
 `check-move.py` and `check-mir.sh`. Production lines 57 913 (+540 against the P3 baseline).
 Local checks only. **29c** (the foundation and index crates,
-[spec](specs/phase-29c-index-crate.md), ADR 0041) follows; its expected total is about
+[spec](phases/phase-29c-index-crate.md), ADR 0041) follows; its expected total is about
 58 620, above the baseline; the user answered on 2026-11-28 (row 116, amendment below), so
 item 1 starts.
 
 **30a: items 1–11 and 13–26 closed on 2026-11-28** (row 112;
-[spec](specs/phase-30a-review-defects.md), [log](specs/logs/phase-30a-log.md)); item 12 (the
+[spec](phases/phase-30a-review-defects.md), [log](phases/logs/phase-30a-log.md)); item 12 (the
 attach mutation cap) follows 29c, so the phase is open. Production lines 58 274. Local checks
 only.
 
@@ -173,7 +173,7 @@ Each item is a failing test first, then the fix. The full list is in the
 - **Maintenance driver:** the engine owns GC, flush, compaction and checkpoint scheduling; the
   default configuration has an executor; one shared worker pool woken by work replaces one thread
   per task polling every millisecond. ADR 0011's seeded deterministic executor is built here or
-  that decision is superseded ([suggestions](suggestions.md)).
+  that decision is superseded ([suggestions](../suggestions.md)).
 - **Errors and logging:** background errors are surfaced, not mapped to idle; structured logging.
 - **Settle points and close** (moved from the former engine-bounds phase, row 69; P2 row 43(e)):
   `maintain_storage` tells idle from busy (`CompactStep::Busy`), close does not abandon a
@@ -212,10 +212,10 @@ for the first time, on `ac7c74a`: run 46496597385: `full`, `lsm-tiny`, `differen
 | Criterion | Verdict |
 | --- | --- |
 | 1 Independent gate | Met. The short CI runs on code pushes (first hosted success on `2e3745b`, 2026-11-30); the full matrix is started by hand and passed on `ac7c74a`. Until 2026-11-30 every phase close rested on local checks only, and each phase's documents say so. |
-| 2 Process matches practice | Met: [development-process.md](development-process.md), rewritten twice during P3 (rows 72, 128, 129) to the process in use. |
+| 2 Process matches practice | Met: [development-process.md](../development-process.md), rewritten twice during P3 (rows 72, 128, 129) to the process in use. |
 | 3 Smaller surface | Met as amended (row 116): the Phase 29 items are deleted or moved; test hooks are behind the `testing` feature. |
-| 4 The engine runs itself | Met ([Phase 30b outcome](specs/phase-30b-self-driving-engine.md#outcome-and-retro); ADR 0042). |
-| 5 Review defects closed | Met: 30a items 1–26, each fix with a test ([spec](specs/phase-30a-review-defects.md#outcome-and-retro)). |
+| 4 The engine runs itself | Met ([Phase 30b outcome](phases/phase-30b-self-driving-engine.md#outcome-and-retro); ADR 0042). |
+| 5 Review defects closed | Met: 30a items 1–26, each fix with a test ([spec](phases/phase-30a-review-defects.md#outcome-and-retro)). |
 | 6 No regression | Met: differentials, crash campaign (seeds 3900–3949, 300 of 300) and loom pass; P2's criteria were re-measured once with maintenance on (`p3-close-1`, [results](experiments/phase-30b-results.md)), every P2 gate met. |
 
 **Accepted by the user at the close:** the figures worse than P2's with no gate missed
@@ -223,7 +223,7 @@ for the first time, on `ac7c74a`: run 46496597385: `full`, `lsm-tiny`, `differen
 among them the half-load checkout p99 (4.789 ms against 4.514 ms) and the equal-work ratio at
 100 commits/s (4.451 against 4.159, one seed). They are reported, not tuned.
 
-**Carried to the [roadmap](roadmap.md):** the standing comparison table has no figures (its
+**Carried to the [roadmap](../roadmap.md):** the standing comparison table has no figures (its
 driver was not built; section 6); the current-DuckDB column and `SeededExecutor`'s wider use
 were cut (row 128); the engine-bounds and verification items of the review triage (section 5).
 

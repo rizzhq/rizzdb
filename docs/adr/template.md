@@ -2,7 +2,7 @@
 
 - **Status:** Proposed | Accepted | Superseded by NNNN | Deprecated
 - **Date:** YYYY-MM-DD
-- **Phase / spec:** phase-N-<slug>
+- **Issue / spec:** `#N`, issue-N-<slug>
 - **Related:** ADR NNNN, README invariant N
 
 ## Context
@@ -25,6 +25,6 @@ What becomes easier, what becomes harder, what we must revisit and when (for exa
 
 ## Amendments
 
-Added after acceptance, never before: one dated entry per change (`### YYYY-MM-DD, Phase N`),
+Added after acceptance, never before: one dated entry per change (`### YYYY-MM-DD, #N`),
 saying what no longer holds and where the change is recorded. The header gets an `Amended:` or
 `Superseded in part by:` line. Cite symbols, not line numbers.

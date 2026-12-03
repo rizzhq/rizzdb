@@ -7,7 +7,7 @@
 - **Amended:** 2026-11-26, Phase 29a: databases of an earlier format are refused with
   `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
 - **Date:** 2026-11-15
-- **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
+- **Phase / spec:** [phase-22-keys-and-types](../archive/phases/phase-22-keys-and-types.md)
 - **Related:** replaces the key-tree key encoding of the Phase 13b spec ("Entries and key
   encoding", ADR 0014) and the single-column primary-key rule of ADR 0010; amends the key
   signatures of ADR 0024 (`get_by_key`, `key_owner`, `key_range`) and the key part of ADR 0017's
@@ -128,5 +128,5 @@ The body above is unchanged. What it says that is no longer true:
 
 Decision 6's "refused at open with `Unsupported`" no longer holds: a manifest, WAL segment or
 record payload of another format is refused with `Error::UnsupportedFormat { file, kind, found,
-expected }` ([Phase 29a spec](../specs/phase-29a-deletion.md), "Format check"; see ADR 0036 and
+expected }` ([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see ADR 0036 and
 0018).

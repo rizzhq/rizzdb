@@ -4,7 +4,7 @@
   2026-11-26, before any data). **No figures yet:** the driver is built in Phase 30b and the
   first column is P3's close measurement.
 - **Purpose:** RizzDB's long-term goal is parity with PostgreSQL on OLTP, SQLite on embedded use
-  and DuckDB on analytics ([P3 plan](../p3-plan.md#phase-28--process-and-tooling)). This table
+  and DuckDB on analytics ([P3 plan](../archive/p3-plan.md#phase-28--process-and-tooling)). This table
   says how far it is, on one small workload per comparison. It is **reported, never gated**
   ([process](../development-process.md#measurements)).
 - **Rule:** this protocol is fixed before any of its data exists. A change after the first

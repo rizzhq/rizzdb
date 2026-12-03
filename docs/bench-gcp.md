@@ -1,6 +1,6 @@
 # Measurement host on Google Cloud
 
-The decision-grade measurement host of P2 ([plan](p2-plan.md#measurement-environment),
+The decision-grade measurement host of P2 ([plan](archive/p2-plan.md#measurement-environment),
 decision D1): a one-shot VM per run that builds a given commit, measures, uploads the results
 and deletes itself.
 
@@ -206,7 +206,7 @@ error line, or unless its output holds exactly one `Run Time` line per timed que
 
 ## Suite `p3-close` (Phase 30b close measurement)
 
-The close protocol in `docs/specs/phase-30b-self-driving-engine.md`, as amended by decision
+The close protocol in `docs/archive/phases/phase-30b-self-driving-engine.md`, as amended by decision
 row 114. The suite runs these commands in order:
 
 1. The four fio gates, once.

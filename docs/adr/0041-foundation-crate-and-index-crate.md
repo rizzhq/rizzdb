@@ -1,8 +1,8 @@
 # 0041. A foundation crate below the engine, and indexes in their own crate
 
-- **Status:** Accepted (2026-11-26, by the coordinator under delegation, P2 decision log row 91; two review rounds, [log](../specs/logs/phase-29c-log.md))
+- **Status:** Accepted (2026-11-26, by the coordinator under delegation, P2 decision log row 91; two review rounds, [log](../archive/phases/logs/phase-29c-log.md))
 - **Date:** 2026-11-26
-- **Phase / spec:** [phase-29c-index-crate](../specs/phase-29c-index-crate.md)
+- **Phase / spec:** [phase-29c-index-crate](../archive/phases/phase-29c-index-crate.md)
 - **Related:** ADR 0016 (synchronous maintenance, non-blocking reads), ADR 0019 (lock-hold
   invariant), ADR 0022 (persisted representations), ADR 0024 (narrow table traits), ADR 0029
   and 0030 (ordered indexes and their build), ADR 0035 (bitmap indexes are the only
@@ -170,7 +170,7 @@ index code reads rows through a generic parameter.
 
 ### 2026-11-28, Phase 29c items 4–5 review: the lint as built
 
-Review of items 4–5, findings 1, 4, 5 and 12 ([phase log](../specs/logs/phase-29c-log.md)).
+Review of items 4–5, findings 1, 4, 5 and 12 ([phase log](../archive/phases/logs/phase-29c-log.md)).
 The body is unchanged; what it says differently from the lint as built:
 
 - **Decision 2 says `cargo tree`;** the lint reads the direct edges of every workspace member

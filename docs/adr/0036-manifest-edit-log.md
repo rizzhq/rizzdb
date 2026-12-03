@@ -6,7 +6,7 @@
   `UnsupportedFormat` on its magic alone, never a fallback or a leftover; format byte 0 keeps
   the CRC-first rule (decisions 4 and 7; [Amendments](#amendments)).
 - **Date:** 2026-11-22
-- **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
+- **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26a)
 - **Related:** amends ADR 0012 ("Manifest") and ADR 0018 ("Manifest v2 and components", the
   install order) on acceptance; ADR 0019 (the manifest mutex, rank 6); ADR 0040 (backups write a
   snapshot); README invariants 3 and 6; architecture review P9
@@ -138,7 +138,7 @@ a change of one entry, because flushes and checkpoints race on the same entry.
 ### 2026-11-26, Phase 29a
 
 One typed error replaces per-version recognition ([Phase 29a
-spec](../specs/phase-29a-deletion.md), "Format check"; decision-log row 86). A file whose first
+spec](../archive/phases/phase-29a-deletion.md), "Format check"; decision-log row 86). A file whose first
 seven bytes are the manifest magic and whose format byte (byte 7) is 1 to 7 or above 8 is
 refused with `Error::UnsupportedFormat { kind: FormatKind::Manifest, found, expected: 8 }` on
 the magic alone, with no CRC check, older and newer alike (`ManifestV2::decode_outcome`,
@@ -169,5 +169,5 @@ What no longer holds:
 
 ### 2026-11-26, Phase 29b
 
-- `manifest.rs` is split by ownership: `ComponentEdit` (the Context's `manifest.rs:1229` and decision 1's `manifest.rs:1229-1295`) is in `crates/rizzdb-log/src/manifest/component_edit.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
-- `rizzdb-txn`'s `lsm.rs` is split by ownership: the install that built `next` (the Context's `crates/rizzdb-txn/src/lsm.rs:2208`) is `LsmAuthority::install_edit` in `crates/rizzdb-txn/src/lsm/durable.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `manifest.rs` is split by ownership: `ComponentEdit` (the Context's `manifest.rs:1229` and decision 1's `manifest.rs:1229-1295`) is in `crates/rizzdb-log/src/manifest/component_edit.rs`, unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M6).
+- `rizzdb-txn`'s `lsm.rs` is split by ownership: the install that built `next` (the Context's `crates/rizzdb-txn/src/lsm.rs:2208`) is `LsmAuthority::install_edit` in `crates/rizzdb-txn/src/lsm/durable.rs`, unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M6).

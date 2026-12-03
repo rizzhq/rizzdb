@@ -3,22 +3,22 @@
 - Name: the project was called **nexdb** until 2026-11-30 (renamed to rizzdb). Older commit
   messages, logs and the GCP bench resources (`docs/bench-gcp.md`) still use the old name.
 - Status, architecture as built, invariants, direction: [README.md](README.md)
-- Prototype scope and phases: [docs/archive/prototype-plan.md](docs/archive/prototype-plan.md);
-  last milestone: [docs/archive/p3-plan.md](docs/archive/p3-plan.md) (consolidation, closed
-  2026-11-30); next work is picked one phase at a time from [docs/roadmap.md](docs/roadmap.md) —
-  mark the picked `#N` `In progress` when starting, mark it `Done` (splitting any follow-up into a
-  new `#N`) with its spec link, and update `README.md` (if changed) at phase close
-  ([roadmap workflow](docs/development-process.md#roadmap-workflow))
+- Work is tracked as issues `#N` in [docs/roadmap.md](docs/roadmap.md) (no GitHub Issues), picked
+  one at a time: mark it `In progress` when starting, mark it `Done` with its spec link at close
+  (each follow-up a new issue, the next free `#N`), and update `README.md` if changed
+  ([issue workflow](docs/development-process.md#issue-workflow)). Commit subjects end with
+  `(#N)`. History (milestones P0–P4, Phases 0–71, old reviews and results): `docs/archive/`.
 - How work is done: [docs/development-process.md](docs/development-process.md)
 - Decisions: [docs/adr/](docs/adr/README.md) — template in `docs/adr/template.md`. An accepted
   ADR's body is not rewritten; cuts and changes are dated amendments in the same commit.
-- Phase specs (short, only when behaviour or public API changes): `docs/specs/`; optional notes
-  in `docs/specs/logs/`
+- Issue specs (short, only when behaviour or public API changes): `docs/specs/issue-N-<slug>.md`
+- Identifiers: issue `#N`, decision `ADR NNNN`, rule `G7`; code comments cite decisions and
+  rules, not issues or phases ([identifiers](docs/development-process.md#identifiers))
 - Noticed friction or an improvement? Append a line to [docs/suggestions.md](docs/suggestions.md).
 - Stop and ask the user before: changing a milestone exit criterion, deferring a safety or
   resource-bound defect, spending above the plan's limits.
-- Independent reviews: `docs/reviews/` — do not read existing files there when writing your own
-  review unless explicitly asked.
+- Independent reviews: `docs/reviews/` (past ones in `docs/archive/reviews/`) — do not read
+  existing files in either when writing your own review unless explicitly asked.
 - Reference databases: [docs/references.md](docs/references.md), sources in `refs/` (`./scripts/fetch-refs.py`)
 - Mainline development: commit and push directly to `main`, also from cloud sessions (no
   feature or session branches). Docs are in English.
@@ -39,7 +39,7 @@ cargo xtask check-disallowed
 cargo nextest run --workspace --profile ci   # fast tier: skips bench/stress/slow_ tests, fails tests > 15 s (.config/nextest.toml)
 ```
 
-Full checks, once at phase close (in CI: `nightly.yml`, every night and by hand,
+Full checks, once at issue close (in CI: `nightly.yml`, every night and by hand,
 `gh workflow run nightly.yml`):
 
 ```bash

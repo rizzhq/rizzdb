@@ -9,7 +9,7 @@
   barrier, so it may leave a complete backup behind; no barrier when the manifest was never
   created ([Amendments (Phase 30a)](#amendments-phase-30a-2026-11-27)).
 - **Date:** 2026-11-22
-- **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
+- **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0012 and 0036 (manifest), ADR 0018 (WAL retention), ADR 0023 (sealing the WAL),
   ADR 0038 (lock and export); README invariants 2, 3 and 6; architecture review P11
 
@@ -95,7 +95,7 @@ The body above is unchanged. What it says that is no longer true:
 
 ### 2026-11-26, Phase 29a: export mode and linked bytes removed
 
-With ADR 0038's amendment of the same date ([Phase 29a spec](../specs/phase-29a-deletion.md),
+With ADR 0038's amendment of the same date ([Phase 29a spec](../archive/phases/phase-29a-deletion.md),
 "Vestiges"; work item 4): `BackupOptions` has no field (`mode` is gone; the struct stays, so
 `Engine::backup(dest, options)` keeps its signature), and `BackupReport.linked_bytes` is gone:
 `copied_bytes` counts every byte the backup wrote. The bench's `backup` subcommand loses its
@@ -108,7 +108,7 @@ With ADR 0038's amendment of the same date ([Phase 29a spec](../specs/phase-29a-
 Decision 4's "on an error without a crash, the backup drops the hold and removes what it
 created" holds only while the manifest's removal is durable. The cleanup removes the manifest
 first and syncs `dest`; if that removal or that `sync_dir` fails, it removes nothing else
-([Phase 30a spec](../specs/phase-30a-review-defects.md), item 5): the manifest may survive, so
+([Phase 30a spec](../archive/phases/phase-30a-review-defects.md), item 5): the manifest may survive, so
 its files stay. A failed backup may then leave a complete backup behind, which `open` recovers
 to its `T`; after a crash the directory may instead hold no manifest (an interrupted backup).
 A manifest that was never created (its `create` failed) counts as removed.

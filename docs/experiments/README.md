@@ -1,7 +1,8 @@
 # Experiments
 
-Results documents (`phase-N-results.md`, `pN-findings.md`), host notes (`hosts/`) and the
-standing comparison table ([comparison-table.md](comparison-table.md)) live here. Raw benchmark
+Results documents (`issue-N-results.md`), host notes (`hosts/`) and the standing comparison
+table ([comparison-table.md](comparison-table.md)) live here; the results of Phases 7–30b
+(`phase-N-results.md`, `pN-findings.md`) are in [archive/experiments/](../archive/experiments/). Raw benchmark
 output does not (Phase 28; the process document's "Measurements").
 
 ## Raw output

@@ -4,7 +4,7 @@
 - **Audit (2026-11-26):** Superseded in part: `Session::read_at`, `Session::sync` and the `sealed` flag were cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-22
-- **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
+- **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0003 (single commit sequencer), ADR 0017 (pin age limits), ADR 0019 (lock
   hold), ADR 0023 (sealing the WAL on close), ADR 0038 (the lock's lifetime); README invariants 2
   and 3; architecture review P11

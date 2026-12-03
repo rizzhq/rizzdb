@@ -117,5 +117,5 @@ The body above is unchanged. What it says that is no longer true:
 
 Decision 5's "Older databases are refused with `Unsupported`" no longer holds: a manifest, WAL
 segment or record payload of another format is refused with `Error::UnsupportedFormat { file,
-kind, found, expected }` ([Phase 29a spec](../specs/phase-29a-deletion.md), "Format check"; see
+kind, found, expected }` ([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see
 ADR 0036 and 0018).
