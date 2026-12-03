@@ -19,8 +19,8 @@ Statuses: `Planned` · `In progress` · `Done`.
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
 | `#39` | **P1** | Robustness | Catch-up bound, format & memory caps, backpressure polish | `#31` | **Planned** | — |
-| `#40` | **P1** | Query Engine | Demo latencies from Cloud Trace: analytics joins, `facet_rows` sorted by a column, cold FTS, wide ordered ranges | `#35`, `#41` | **In progress** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
+| `#42` | **P2** | Query Engine | Streamed row scans past the block cache, sorted pages of a set that lies late in the order, aggregate output for `ORDER BY … LIMIT` | `#40` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
 | `#16` | **P2** | Query Engine | Parallel (morsel) execution, packed validity & RLE/DICT filters | `#2` | **Planned** | — |
@@ -58,6 +58,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#31` | — | Robustness | LSM open-fd cap & WAL backup trim | `#12` | **Done** | [65](specs/phase-65-open-run-files-and-wal-trim.md) |
 | `#35` | — | Query & Index | Range facets from ordered indexes & dense counts for a small `E` | — | **Done** | [66](specs/phase-66-range-facets-from-ordered-indexes.md) |
 | `#41` | — | Observability | Per-query profile: counters and exclusive phase times, span detail for slow queries, `EXPLAIN ANALYZE` | — | **Done** | [67](specs/phase-67-query-profile.md) |
+| `#40` | — | Query Engine | Demo latencies from the query profile: `facet_rows` pages from the row set, wide ranges from the column, two-step ordered pages, typed sparse aggregation | `#35`, `#41` | **Done** | [68](specs/phase-68-demo-latencies.md) |
 
 ---
 
@@ -89,14 +90,19 @@ Statuses: `Planned` · `In progress` · `Done`.
 - **`#28` — `Session::read_at`/`sync` & unified metrics surface** *(split from `#15`)*
   - Expose `Session::read_at` and `Session::sync` on `rizzdb`; unified metrics and observability
     surface.
-- **`#40` — Demo latencies from Cloud Trace** *(2026-12-02)*
-  - Analytics "top 10 products" (CTE over `order_items` + key-lookup join) 0.4–1.5 s; "revenue by
-    category" join 0.14–0.23 s; "Category Price Stats" (1M-row join + aggregate) 0.4–2 s.
-  - `FACET ROWS … MATCHING "headphones" ORDER BY price_cents LIMIT 24` over 170k matches: 4.4 s
-    in a burst (a Top-K over the match set instead of an ordered-index walk filtered by it).
-  - FTS "wireless" (27k hits) 0.5–1 s on the first queries of an instance (cold postings).
-  - A facet range over a large share of the table reads its ordered entries (~400 ns each, a key
-    allocation per entry): `category=2&min_price=10000&max_price=90000` 178 ms (Phase 66).
+- **`#42` — Row scans, late sets, aggregate output** *(split from `#40`, 2026-12-03)*
+  - A streamed scan of a row table (`Txn::rows_columns`) does not fill the block cache and
+    re-reads and re-decodes its blocks every time: the demo's `order_items` (125k rows) takes
+    ~75 ms streamed against ~26 ms collected through the cache; the analytics request's scans
+    are now most of its time. Decide what a streamed scan of a small table may cache.
+  - `facet_rows` by an ordered index abandons the walk when the set's rows lie late in the
+    order ("headphones" by price descending: 25k entries walked, then the sort column of
+    170k rows, ~27 ms against ~5 ms ascending). Start the walk at the set's extreme key (zone
+    maps, or the bitmap of a banded position).
+  - The facet counts of a narrow price range within a category (2,391 rows) take 32 ms; profile
+    the range conjunct's ordered read.
+  - A grouped aggregate under `Sort` + `Limit` nodes (a CTE) builds every group's output row
+    (100k groups, ~50 ms) before ten are kept: push the order and limit into the aggregate.
 - **`#16` — Parallel (morsel) execution, packed validity & RLE/DICT filters**
   - Single-threaded vs. parallel (morsel/partitioned) execution (closing the 4-thread DuckDB gap
     on 10 M analytics); batch validity representation (`Vec<bool>` vs. packed bitmaps, ADR 0009)
@@ -209,6 +215,13 @@ Statuses: `Planned` · `In progress` · `Done`.
   counters and exclusive phase times, thread-local, a load and a branch when off); `EXPLAIN
   ANALYZE` prints the plans that ran with the profile; the demo shows it in its engine log and
   playground and exports it on each operation's span (child spans per phase from 50 ms).
+- **`#40`:** `facet_rows` pages from the query's row set without reading the matching rows (BM25
+  within it, the sort column's bitmap values, an ordered index walked within it, or the rows'
+  sort column alone); a wide facet range of a column table is read from the column; an ordered
+  page under a filter reads whole rows only for the entries that pass; one integer `GROUP BY`
+  key of any span folds typed. Demo, locally (warm medians): a sorted search page 37 → 6 ms, a wide
+  range's facets 138–175 → 43–50 ms, an ordered page under a price range 34 → 3 ms, "top 10
+  products" 238 → 113 ms.
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;

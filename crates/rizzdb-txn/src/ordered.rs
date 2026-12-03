@@ -19,6 +19,9 @@ use rizzdb_index::ordered::{IndexKeep, OrderedIx};
 
 mod probe;
 
+/// Entries of an ordered index: each entry's tuple and row.
+pub type IndexEntries = Vec<(Vec<Value>, RowId)>;
+
 /// The table's ordered indexes at `version` that are not dropped there (id order), with their
 /// columns as `def` (the table at `version`) encodes them (Phase 29c, B14: the engine's, as it
 /// names the catalog; formerly `OrderedIx::of_table`).
@@ -197,6 +200,9 @@ impl crate::Txn<'_> {
     /// (keeping peak memory O(chunk)), fetches each chunk's rows via `multi_get`, keeps rows
     /// matching `predicate`, and stops as soon as `limit` matching rows have been collected and
     /// any trailing entries sharing the `tie` prefix at the cut have been inspected.
+    /// `predicate_columns`: every column `predicate` reads, or none (the predicate then sees
+    /// whole rows only). With them, a row that fails is rejected from those columns alone
+    /// (the other slots of the row it is shown are NULL).
     ///
     /// # Errors
     ///
@@ -210,6 +216,7 @@ impl crate::Txn<'_> {
         limit: usize,
         tie: &std::ops::Range<usize>,
         prefilter: Option<&crate::BitmapScan>,
+        predicate_columns: &[rizzdb_core::ColumnId],
         mut predicate: impl FnMut(&Row) -> bool,
     ) -> rizzdb_core::Result<Vec<(RowId, Row)>> {
         let table = self.ordered_index_table(i)?;
@@ -259,6 +266,48 @@ impl crate::Txn<'_> {
                 if let Some(ref c) = allowed {
                     entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
                 }
+                // Phase 68 (`#40`): with the predicate's columns named, a chunk's committed
+                // rows are read in two steps: those columns, then the whole rows of the entries
+                // that pass, and of those only up to the limit and its ties (a chunk of 384
+                // whole rows of a column table cost ~100 ms to keep 24).
+                if !predicate_columns.is_empty() && !entries.is_empty() {
+                    let def = self.def_of(table)?.clone();
+                    let mut ids: Vec<RowId> = entries
+                        .iter()
+                        .filter(|(_, _, own)| own.is_none())
+                        .map(|(_, id, _)| *id)
+                        .collect();
+                    ids.sort_unstable();
+                    let authority = self.reader_of(table);
+                    let batch =
+                        self.fetch_from_store(&*authority, &def, &ids, predicate_columns)?;
+                    let mut pass: std::collections::HashSet<RowId> =
+                        std::collections::HashSet::with_capacity(batch.row_ids.len());
+                    let mut values = vec![Value::Null; def.columns.len()];
+                    for r in 0..batch.row_ids.len() {
+                        for (column, c) in batch.columns.iter().zip(predicate_columns) {
+                            values[c.index()] = column.get(r);
+                        }
+                        if predicate(&Row::new(values.clone())) {
+                            pass.insert(batch.row_ids[r]);
+                        }
+                    }
+                    entries.retain(|(_, id, own)| match own {
+                        Some(row) => predicate(row),
+                        None => pass.contains(id),
+                    });
+                    let need = limit.saturating_sub(out.len());
+                    if cutoff_tie.is_none() && need > 0 && entries.len() > need {
+                        let at = ties(&ix, &entries[need - 1].0);
+                        if let Some(end) = entries[need..]
+                            .iter()
+                            .position(|(k, _, _)| ties(&ix, k) != at)
+                        {
+                            entries.truncate(need + end);
+                            done_after_chunk = true;
+                        }
+                    }
+                }
                 if !entries.is_empty() {
                     let keys: Vec<Key> = entries.iter().map(|(k, _, _)| k.clone()).collect();
                     let rows = self.index_rows(i, table, entries)?;
@@ -289,6 +338,93 @@ impl crate::Txn<'_> {
                 chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
             }
             Ok(out)
+        })
+    }
+
+    /// Phase 68 (`#40`): the first `limit` entries of ordered index `i` whose row is in
+    /// `allowed`, in index order (`desc`: reversed), and every later one that shares their last
+    /// entry's first `tie` tuple values: each entry's tuple and row, no row read. The caller
+    /// orders within the ties itself.
+    ///
+    /// `None` if this transaction has writes on the table (`allowed` holds committed rows), or
+    /// after `max_entries` entries walked without an end (the caller then reads the rows of
+    /// `allowed` instead: a walk pays only while the allowed rows are dense in index order).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`].
+    pub fn index_entries_within(
+        &self,
+        i: IndexId,
+        desc: bool,
+        limit: usize,
+        tie: usize,
+        allowed: &rizzdb_index::pbitmap::Candidates,
+        max_entries: usize,
+    ) -> rizzdb_core::Result<Option<IndexEntries>> {
+        let table = self.ordered_index_table(i)?;
+        if self.writes.keys().any(|(t, _)| *t == table) {
+            return Ok(None);
+        }
+        if limit == 0 || allowed.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        self.guarded(Some(table), || {
+            let mut range = rizzdb_core::KeyRange::all();
+            let mut chunk = limit.saturating_mul(8).clamp(256, 8192);
+            let mut out: Vec<(Vec<Value>, RowId)> = Vec::with_capacity(limit.min(1024));
+            let mut cut: Option<Vec<Value>> = None;
+            let mut walked = 0usize;
+            loop {
+                let (ix, entries) = if desc {
+                    self.index_read_rev(i, &range, Some(chunk))?
+                } else {
+                    self.index_read(i, &range, Some(chunk))?
+                };
+                let read = entries.len();
+                walked += read;
+                for (key, id, _) in &entries {
+                    let within = allowed.contains(id.sequence);
+                    if cut.is_none() && !within {
+                        continue;
+                    }
+                    let Some((tuple, _)) = ix.decode(key) else {
+                        return Err(rizzdb_core::Error::StorageCorrupted {
+                            file: format!("table {table}"),
+                            offset: 0,
+                            reason: format!("index {i}: entry {key:?} is not one of its entries"),
+                        });
+                    };
+                    match &cut {
+                        Some(at) if tuple[..tie] != at[..] => return Ok(Some(out)),
+                        Some(_) if !within => {}
+                        Some(_) => out.push((tuple, *id)),
+                        None => {
+                            if out.len() + 1 == limit {
+                                cut = Some(tuple[..tie].to_vec());
+                            }
+                            out.push((tuple, *id));
+                        }
+                    }
+                }
+                let Some((last, _, _)) = entries.into_iter().next_back() else {
+                    return Ok(Some(out));
+                };
+                if read < chunk {
+                    return Ok(Some(out));
+                }
+                if walked >= max_entries {
+                    return Ok(None);
+                }
+                if desc {
+                    range.upper = std::ops::Bound::Excluded(last);
+                } else {
+                    range.lower = std::ops::Bound::Excluded(last);
+                }
+                chunk = chunk.saturating_mul(2).min(8192);
+            }
         })
     }
 

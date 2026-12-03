@@ -596,6 +596,48 @@ pub fn facet_counts<R: RowSource + ?Sized>(
     })
 }
 
+/// Phase 68 (`#40`): the rows `r` matches (the rows [`facet_counts`]' `matched` counts), as a
+/// set, for a transaction without writes on the table: `E_all − ⋃D` from the captured bitmaps,
+/// and the rows of `E_all ∩ ⋃D` that meet every filter and selection at `read_ts` (read once
+/// with the involved columns, as the counts' recheck). `None` without a condition (every row
+/// matches: there is no set to build). The second value is the number of rows rechecked.
+///
+/// # Errors
+///
+/// `rows`' and the recheck read's.
+pub fn facet_matched_rows<R: RowSource + ?Sized>(
+    plan: &FacetPlan,
+    sets: &FacetSets<'_>,
+    r: &FacetRequest,
+    table: &TableDef,
+    read_ts: Timestamp,
+    rows: &dyn Fn() -> Result<std::sync::Arc<R>>,
+) -> Result<Option<(Candidates, usize)>> {
+    let Some(e_all) = sets.e(None) else {
+        return Ok(None);
+    };
+    let x = sets.dirty(Candidates::new());
+    let mut matched = e_all.and_not(&x);
+    let recheck = x.and(&e_all);
+    if recheck.is_empty() {
+        return Ok(Some((matched, 0)));
+    }
+    let ids: Vec<RowId> = recheck.iter().map(RowId::new).collect();
+    let batch = rows()?.columns(read_ts, &ids, table, &plan.columns)?;
+    let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
+    for j in 0..batch.row_ids.len() {
+        let meets = |s: &FacetSelect| {
+            let c = s.at();
+            s.values
+                .contains(&plan.code(c, &batch.columns[at(plan.column(c))].get(j)))
+        };
+        if r.filters.iter().chain(&r.selections).all(meets) {
+            matched.insert(batch.row_ids[j].sequence);
+        }
+    }
+    Ok(Some((matched, ids.len())))
+}
+
 /// Phase 29c (B13): what `Txn::bitmap_scan` returns, before the fetch from the store.
 pub struct ScanRows<'a> {
     /// The committed rows that meet every condition at the snapshot, outside the write set,

@@ -25,7 +25,7 @@ use crate::txn::{Txn, WriteOp};
 use rizzdb_index::facets::{
     BitmapScan, Estimate, FacetCounts, FacetPlan, FacetRequest, FacetRoots, FacetSets, OwnRow,
     bitmap_estimate, bitmap_scan, facet_candidates, facet_candidates_estimate, facet_counts,
-    images,
+    facet_matched_rows, images,
 };
 
 impl Txn<'_> {
@@ -331,6 +331,43 @@ impl Txn<'_> {
             self.count_index_scan(ids.len(), 0, 0);
             Ok(merge_batch(committed, &own, &table, columns))
         }
+    }
+
+    /// Phase 68 (`#40`): the rows `r` matches, as a set of row sequences, without reading them:
+    /// the captured bitmaps' answer, with the rows changed since their capture rechecked by
+    /// value (as [`Txn::facet_counts_filtered`]'s `matched`, whose count is this set's size).
+    /// `None` if this transaction has writes on the table (their images are not in a set of
+    /// committed rows) or `r` has no condition. Does not wait for a re-attach.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::try_facet_counts_filtered`].
+    pub fn try_facet_matched_rows(
+        &self,
+        r: &FacetRequest,
+    ) -> Result<Option<rizzdb_index::pbitmap::Candidates>> {
+        if !self.own_rows(r.table).is_empty() {
+            return Ok(None);
+        }
+        self.guarded(Some(r.table), || {
+            let (table, plan) = self.facet_plan(r)?;
+            let sets = self.facet_sets(&plan, r, false)?;
+            let Some((rows, rechecked)) = facet_matched_rows::<dyn TableReader>(
+                &plan,
+                &sets,
+                r,
+                &table,
+                self.snapshot.read_ts,
+                &|| Ok(self.reader_of(r.table)),
+            )?
+            else {
+                return Ok(None);
+            };
+            self.count_index_scan(0, rechecked, 0);
+            Ok(Some(rows))
+        })
     }
 
     /// Phase 24: the bound of [`Txn::facet_candidates`]' rows, `min(rows, Σ over the distinct

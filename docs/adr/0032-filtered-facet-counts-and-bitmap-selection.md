@@ -148,3 +148,18 @@ for a non-nullable column whose range holds more than half of the prefix's entri
 entries outside it as the new `FacetRequest::rows_not` (left out of the visible rows). The
 conjunct leaves the residual, so a request whose other conjuncts are conditions takes the
 `Bitmap` path instead of `Fetch` or `Scan`. A forced path keeps the conjunct residual.
+
+### 2026-12-02, Phase 68: the matched rows as a set; a wide range from the column
+
+In Phase 68 ([spec](../specs/phase-68-demo-latencies.md)):
+
+- `Txn::try_facet_matched_rows` returns the rows a request matches (the rows `matched` counts)
+  as a set of row sequences: `E_all − ⋃D` from the captured bitmaps, and the rows of
+  `E_all ∩ ⋃D` that meet every condition at the snapshot (the counts' recheck read). It answers
+  only a transaction without writes on the table (`None` otherwise: the set holds committed
+  rows). `facet_rows` pages from this set when the request is the whole query (decision 4's
+  candidates read, `Txn::facet_candidates`, stays for a query with a residual).
+- A range conjunct of the Phase 66 amendment above is read from the column instead of the
+  ordered index when the table is column-primary and the entries to read are more than an
+  eighth of its rows: one filtered scan of the column (`Txn::table_columns` with the range),
+  whose rows are the same set.
