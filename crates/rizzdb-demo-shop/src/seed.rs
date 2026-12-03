@@ -554,8 +554,11 @@ pub const QUERY_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
 /// Opens (or creates) the demo e-shop database and its async-buffered [`EventStore`] at `dir`.
 pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore>)> {
     let mut cfg = rizzdb::DatabaseConfig::embedded();
-    // Strict 512 MiB-safe cache caps (leaves generous headroom for bitmap/FTS indexes + OS).
-    cfg.memory_budget = Some(64 * 1024 * 1024);
+    // Cache caps safe in 512 MiB beside the query memory limit. The budget's half, a 64 MiB
+    // block cache, holds the storefront's, the analytics page's and a playground preset's
+    // chunks together (MS-0006 E3: at 32 or 48 MiB a preset after the other requests re-reads
+    // most of its chunks, ~2x its warm time).
+    cfg.memory_budget = Some(128 * 1024 * 1024);
     cfg.row_cache_bytes = Some(8 * 1024 * 1024);
     // Phase 64: what the running read queries (storefront, analytics, SQL playground) may hold
     // together; past it a query fails (503 "narrow it or retry") instead of the instance
