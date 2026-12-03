@@ -1,7 +1,7 @@
 ---
 id: ISS-0053
 title: "The deployed demo is killed for memory under 26 concurrent heavy queries"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0006
 depends: []

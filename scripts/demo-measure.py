@@ -7,9 +7,9 @@ run. Standard library only.
 
 Where the instance is and how a fresh one is made (`--target`):
 
-- `cloudrun`: the deployed service. A fresh instance is a new revision (`gcloud run services
-  update --update-env-vars=RIZZDB_MEASURE_START=...`), so the host needs gcloud with the right
-  to update the service; each new instance reports its open time (E1) in /api/memory. The
+- `cloudrun`: the deployed service. A fresh instance is a new revision (`gcloud run deploy` of
+  its own image with `--update-env-vars=RIZZDB_MEASURE_START=...`), so the host needs gcloud
+  with the right to deploy the service; each new instance reports its open time (E1) in /api/memory. The
   workflow `deploy-demo.yml` runs it so when started with `measure` (docs/deploy-demo-shop.md).
 - `local`: a binary this program starts itself (`--bin`, `--dir` with a seeded database), each
   start after a page-cache drop (`--drop-caches`) and, with `--limit`, under a cgroup of 1 CPU
@@ -139,6 +139,7 @@ E2_MS = 300.0
 E3_RATIO = 1.3
 E4_MS = {"storefront": 40.0, "preset": 150.0}
 E5_PEAK = 480 * MIB
+SAMPLE_S = 0.25  # E5: /api/memory sampled this often during the bursts
 STARTS = 3  # E2: one reading of each first request per start, three starts
 E3_READINGS = 3
 E4_RUNS = 5
@@ -336,7 +337,12 @@ class CloudRunTarget:
         except (OSError, RuntimeError):
             pass
         nonce = f"{int(time.time())}-{os.getpid()}"
-        self._gcloud("run", "services", "update", self.service, f"--region={self.region}",
+        # `run deploy` of the service's own image, as the deploy workflow does: its identity may
+        # deploy the service but not list the project's revisions, which `services update` needs.
+        image = self._gcloud("run", "services", "describe", self.service,
+                             f"--region={self.region}",
+                             "--format=value(spec.template.spec.containers[0].image)").strip()
+        self._gcloud("run", "deploy", self.service, f"--region={self.region}", f"--image={image}",
                      f"--update-env-vars=RIZZDB_MEASURE_START={nonce}", "--quiet")
         rev = self._gcloud("run", "services", "describe", self.service,
                            f"--region={self.region}",
@@ -426,6 +432,23 @@ def run_e5(target, res):
         target.start()
     before = target.http.memory()
     outcomes = []
+    samples, stop = [], threading.Event()
+
+    def sample():
+        t0 = time.time()
+        while not stop.is_set():
+            try:
+                m = target.http.memory()
+                cg = m.get("cgroup") or {}
+                samples.append({"t": round(time.time() - t0, 2), "instance": m.get("instance"),
+                                "rss": m.get("rss_bytes"), "cgroup": cg.get("current"),
+                                "stat": cg.get("stat")})
+            except (OSError, RuntimeError, ValueError):
+                samples.append({"t": round(time.time() - t0, 2), "error": True})
+            stop.wait(SAMPLE_S)
+
+    sampler = threading.Thread(target=sample, daemon=True)
+    sampler.start()
     for b in range(BURSTS):
         with concurrent.futures.ThreadPoolExecutor(len(BURST)) as pool:
             futs = [pool.submit(target.http.call, req) for req in BURST]
@@ -441,10 +464,19 @@ def run_e5(target, res):
                                  "wall_ms": round(wall, 1) if wall else None})
         say(f"E5 burst {b + 1}: {sum(o['status'] == 200 for o in outcomes[-len(BURST):])} "
             f"answered, {sum(o['status'] == 503 for o in outcomes[-len(BURST):])} refused")
+    stop.set()
+    sampler.join()
     after = target.http.memory()
+    cg = [x for x in samples if x.get("cgroup") is not None]
+    top = max(cg, key=lambda x: x["cgroup"]) if cg else None
     res["E5"] = {"instance_before": before["instance"], "instance_after": after["instance"],
                  "rss_before": before.get("rss_bytes"), "rss_after": after.get("rss_bytes"),
-                 "peak_rss": after.get("peak_rss_bytes"), "requests": outcomes}
+                 "peak_rss": after.get("peak_rss_bytes"), "cpus": before.get("cpus"),
+                 "cgroup_before": before.get("cgroup"), "cgroup_after": after.get("cgroup"),
+                 "cgroup_peak_sampled": top, "samples": samples, "requests": outcomes}
+    if top:
+        say(f"E5 sampled cgroup peak {top['cgroup'] / MIB:.1f} MiB at {top['t']} s: "
+            f"{top.get('stat')}")
 
 
 # ---- tables --------------------------------------------------------------------------------
@@ -523,7 +555,9 @@ def criteria(res):
             len(reqs), sum(r["status"] == 200 for r in reqs),
             sum(r["status"] == 503 and r["ok"] for r in reqs), len(bad),
             "yes" if restarted else "no",
-            None if peak is None else round(peak / MIB, 1), verdict(ok)]])
+            None if peak is None else round(peak / MIB, 1),
+            round(cgp["cgroup"] / MIB, 1) if (cgp := e5.get("cgroup_peak_sampled")) else None,
+            verdict(ok)]])
     return out
 
 
@@ -533,7 +567,7 @@ HEADS = {
     "E3": ["preset", "readings (ms)", "median", "warm median (E4)", "ratio", "verdict"],
     "E4": ["request", "kind", "readings (ms)", "median", "target", "verdict"],
     "E5": ["requests", "answered", "refused (memory)", "other", "restart", "peak RSS (MiB)",
-           "verdict"],
+           "cgroup peak, sampled (MiB)", "verdict"],
 }
 
 

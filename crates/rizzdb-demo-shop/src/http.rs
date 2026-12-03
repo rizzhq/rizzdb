@@ -67,7 +67,64 @@ fn memory_json() -> serde_json::Value {
         "peak_rss_bytes": kib("VmHWM:"),
         "instance": format!("{}-{started}", std::process::id()),
         "open_ms": OPEN_MS.get().copied(),
+        "cpus": std::thread::available_parallelism().map(|n| n.get()).ok(),
+        "cgroup": cgroup_memory(),
     })
+}
+
+/// The parts of `memory.stat` reported: cgroup v2's, then v1's.
+const STAT_KEYS: [&str; 12] = [
+    "anon",
+    "file",
+    "shmem",
+    "file_dirty",
+    "kernel",
+    "sock",
+    "rss",
+    "cache",
+    "mapped_file",
+    "total_rss",
+    "total_cache",
+    "total_shmem",
+];
+
+/// What the container's memory limit counts: the cgroup's usage and its parts (`anon`,
+/// `file`, `shmem`, ...) from cgroup v2 (`memory.current`, `memory.peak`, `memory.stat`) or v1
+/// (`memory.usage_in_bytes`, `memory.max_usage_in_bytes`, `memory.stat`); null outside a
+/// cgroup that exposes them.
+#[allow(clippy::disallowed_methods)] // procfs/cgroupfs of this process, not database storage (ADR-0011)
+fn cgroup_memory() -> serde_json::Value {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let num = |path: &str| read(path).and_then(|t| t.trim().parse::<u64>().ok());
+    let stat = |path: &str| -> serde_json::Map<String, serde_json::Value> {
+        read(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(' ')?;
+                STAT_KEYS
+                    .contains(&k)
+                    .then(|| (k.to_owned(), json!(v.trim().parse::<u64>().ok())))
+            })
+            .collect()
+    };
+    if let Some(current) = num("/sys/fs/cgroup/memory.current") {
+        return json!({
+            "current": current,
+            "peak": num("/sys/fs/cgroup/memory.peak"),
+            "max": read("/sys/fs/cgroup/memory.max").map(|t| t.trim().to_owned()),
+            "stat": stat("/sys/fs/cgroup/memory.stat"),
+        });
+    }
+    if let Some(current) = num("/sys/fs/cgroup/memory/memory.usage_in_bytes") {
+        return json!({
+            "current": current,
+            "peak": num("/sys/fs/cgroup/memory/memory.max_usage_in_bytes"),
+            "max": num("/sys/fs/cgroup/memory/memory.limit_in_bytes").map(|v| v.to_string()),
+            "stat": stat("/sys/fs/cgroup/memory/memory.stat"),
+        });
+    }
+    serde_json::Value::Null
 }
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
