@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rizzdb_demo_shop::http::DemoHttpServer;
+use rizzdb_demo_shop::http::{DemoHttpServer, record_open_ms};
 use rizzdb_demo_shop::seed::{Scale, open_or_create, seed_database};
 use rizzdb_demo_shop::shop::ShopApp;
 
@@ -44,6 +44,7 @@ fn main() {
     let (db, events) = open_or_create(&dir).expect("open_or_create");
     let summary = seed_database(&db, &events, scale).expect("seed_database");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    record_open_ms(elapsed_ms);
     println!(
         "rizzdb-demo-shop DB ready ({elapsed_ms:.1} ms): categories={} products={} users={} orders={} order_items={} event_marks={}",
         summary.categories,

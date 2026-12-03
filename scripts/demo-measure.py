@@ -9,8 +9,8 @@ Where the instance is and how a fresh one is made (`--target`):
 
 - `cloudrun`: the deployed service. A fresh instance is a new revision (`gcloud run services
   update --update-env-vars=RIZZDB_MEASURE_START=...`), so the host needs gcloud with the right
-  to update the service; the open times (E1) come from the service's log afterwards. The
-  bench VM's suite `demo-deployed` runs it so.
+  to update the service; each new instance reports its open time (E1) in /api/memory. The
+  workflow `deploy-demo.yml` runs it so when started with `measure` (docs/deploy-demo-shop.md).
 - `local`: a binary this program starts itself (`--bin`, `--dir` with a seeded database), each
   start after a page-cache drop (`--drop-caches`) and, with `--limit`, under a cgroup of 1 CPU
   and 512 MiB like the deployed instance (`systemd-run --scope`). The bench VM's suite
@@ -309,7 +309,8 @@ class LocalTarget:
 
 
 class CloudRunTarget:
-    """The deployed service: a fresh instance is a new revision."""
+    """The deployed service: a fresh instance is a new revision; its open time is the one the
+    instance reports in /api/memory."""
 
     fresh = True
 
@@ -317,7 +318,6 @@ class CloudRunTarget:
         self.http = Http(base)
         self.service, self.region, self.project = service, region, project
         self.extra = gcloud_extra
-        self.since = None
 
     def _gcloud(self, *args):
         argv = ["gcloud", *args, f"--project={self.project}", *self.extra]
@@ -327,8 +327,6 @@ class CloudRunTarget:
         return p.stdout
 
     def start(self):
-        if self.since is None:
-            self.since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
         before = None
         try:
             before = self.http.memory().get("instance")
@@ -345,7 +343,8 @@ class CloudRunTarget:
             try:
                 mem = self.http.memory()
                 if mem.get("instance") != before:
-                    return {"instance": mem["instance"], "revision": rev, "open_ms": None}
+                    return {"instance": mem["instance"], "revision": rev,
+                            "open_ms": mem.get("open_ms")}
             except (OSError, RuntimeError):
                 pass
             if time.time() > deadline:
@@ -356,25 +355,6 @@ class CloudRunTarget:
         pass
 
     def open_times(self, starts):
-        """Each start's open time from its revision's "DB ready" log line."""
-        if not any(s.get("revision") for s in starts):
-            return starts
-        flt = (f'resource.type="cloud_run_revision" AND resource.labels.service_name='
-               f'"{self.service}" AND textPayload:"DB ready" AND timestamp>="{self.since}"')
-        by_rev = {}
-        for _ in range(12):
-            out = self._gcloud("logging", "read", flt, "--limit=1000", "--format=json")
-            by_rev = {}
-            for e in json.loads(out or "[]"):
-                m = re.search(r"DB ready \(([0-9.]+) ms\)", e.get("textPayload", ""))
-                rev = e.get("resource", {}).get("labels", {}).get("revision_name")
-                if m and rev:
-                    by_rev.setdefault(rev, float(m.group(1)))
-            if all(s.get("revision") in by_rev for s in starts if s.get("revision")):
-                break
-            time.sleep(10)
-        for s in starts:
-            s["open_ms"] = by_rev.get(s.get("revision"))
         return starts
 
 
