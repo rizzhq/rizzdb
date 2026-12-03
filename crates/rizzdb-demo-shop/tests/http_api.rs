@@ -503,3 +503,26 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     srv.shutdown();
     Arc::try_unwrap(app).ok().unwrap().close().unwrap();
 }
+
+#[test]
+fn memory_endpoint_reports_rss_and_a_stable_instance_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, events) = open_or_create(dir.path()).unwrap();
+    seed_database(&db, &events, Scale::Small).unwrap();
+    let app = Arc::new(ShopApp::new(db, events).unwrap());
+    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    let stream = TcpStream::connect(srv.local_addr()).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+
+    let (st, a) = http_json(&mut reader, &mut writer, "GET", "/api/memory", None);
+    assert_eq!(st, 200);
+    let (_, b) = http_json(&mut reader, &mut writer, "GET", "/api/memory", None);
+    assert_eq!(a["instance"], b["instance"]);
+    assert!(a["instance"].as_str().unwrap().contains('-'));
+    if cfg!(target_os = "linux") {
+        let rss = b["rss_bytes"].as_u64().unwrap();
+        let peak = b["peak_rss_bytes"].as_u64().unwrap();
+        assert!(rss > 0 && peak >= rss, "{b}");
+    }
+}
