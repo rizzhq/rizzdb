@@ -1926,3 +1926,49 @@ fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
     assert_eq!(got.rows(), want(&h.r, t, &KV, None));
     assert_eq!(got.row_ids.len(), 47, "the deleted id is absent");
 }
+
+/// Phase 71: a fetch reads a group's missing chunks in one file read (the span covering them),
+/// answers as the per-key path does, and still fully checks each chunk at cache insert. With
+/// one chunk cached, the other is read alone. (A debug build also reads the group's sequences
+/// for its cross-check, uncached: one more file read per fetch.)
+#[test]
+fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
+    use rizzdb_core::profile::{self, Counter};
+    let reads = |n: u64| n + u64::from(cfg!(debug_assertions));
+    let h = checked_table();
+    let first = h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq;
+    let ids: Vec<RowId> = (0..40).map(|i| row_id(first + i * 70)).collect();
+    let def = h.f.def.clone();
+    let projection = Projection::Columns {
+        def: &def,
+        columns: &KV,
+    };
+    let t = ts(h.now);
+    let (got, p) = profile::capture(|| h.f.lsm.multi_get(t, &ids, projection).unwrap());
+    assert_eq!(p.counter(Counter::FileReads), reads(1), "{p}");
+    let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
+    let (got, per_key) = (got.into_batch().unwrap(), per_key.into_batch().unwrap());
+    assert_eq!(got.rows(), per_key.rows());
+    assert_eq!(got.row_ids.len(), 40);
+
+    // One slot cached: the other slot's chunk is read alone.
+    let h = checked_table();
+    let only_k = Projection::Columns {
+        def: &def,
+        columns: &K,
+    };
+    let (_, p) = profile::capture(|| h.f.lsm.multi_get(t, &ids, only_k).unwrap());
+    assert_eq!(p.counter(Counter::FileReads), reads(1), "{p}");
+    let (got, p) = profile::capture(|| h.f.lsm.multi_get(t, &ids, projection).unwrap());
+    assert_eq!(p.counter(Counter::FileReads), reads(1), "{p}");
+    assert_eq!(got.into_batch().unwrap().rows(), per_key.rows());
+
+    // A chunk read in the coalesced span is fully checked: the planted G7 fails the fetch.
+    let h = checked_table();
+    plant_low_base(&h);
+    let e = h.f.lsm.multi_get(t, &ids, projection).unwrap_err();
+    let rizzdb_core::Error::StorageCorrupted { reason, .. } = &e else {
+        panic!("{e:?}")
+    };
+    assert!(reason.contains("G7"), "{reason}");
+}

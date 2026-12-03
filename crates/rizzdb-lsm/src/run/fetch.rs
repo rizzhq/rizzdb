@@ -27,6 +27,10 @@ enum ChunkMode {
     Unaccounted,
 }
 
+/// The widest span of a group's file [`RunHandle::chunks`] reads at once for the chunks the
+/// cache misses (Phase 71).
+pub const COALESCE_SPAN: usize = 64 * 1024;
+
 /// The cache part of chunk `c` (`1 +` its index; part 0 is an entries block).
 fn part_of(c: ChunkId) -> u16 {
     match c {
@@ -216,7 +220,7 @@ impl RunHandle {
     /// every mode but `Scan`).
     fn read_chunk(&self, g: usize, c: ChunkId, mode: ChunkMode) -> Result<CheckedChunk> {
         let corrupt = |r: String| self.corrupt_block(g, format!("{r} (chunk {c:?})"));
-        let (Some(m), BlockFormat::Columns(specs)) = (self.groups.get(g), &self.format) else {
+        let (Some(m), BlockFormat::Columns(_)) = (self.groups.get(g), &self.format) else {
             return Err(self.corrupt_block(g, "a chunk of a run without groups".into()));
         };
         let range = m.chunk_range(c);
@@ -228,7 +232,83 @@ impl RunHandle {
         if bytes.len() != range.len() {
             return Err(corrupt("G1: chunk truncated".into()));
         }
-        let bytes: Arc<[u8]> = bytes.into();
+        self.check_chunk(g, c, mode, bytes.into())
+    }
+
+    /// Chunks `cs` of group `g` (distinct), cached or read, fully checked and inserted, in the
+    /// order asked: [`RunHandle::chunk`] for each, but the chunks the cache misses are read
+    /// from the file in one read of the span from the first to the last of them, when that
+    /// span is at most [`COALESCE_SPAN`] bytes (Phase 71: on Cloud Run a file read costs
+    /// ~37 µs whatever its size below a few KiB; a group's chunks lie next to each other).
+    /// Each counted in `CacheStats::chunks_read`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::chunk`].
+    pub fn chunks(&self, g: usize, cs: &[ChunkId]) -> Result<Vec<Arc<CheckedChunk>>> {
+        let offset = self.index.entry(g).offset;
+        let mut out: Vec<Option<Arc<CheckedChunk>>> = Vec::with_capacity(cs.len());
+        for &c in cs {
+            let hit = self.cache.as_ref().and_then(|cache| {
+                cache.count_chunk_read();
+                cache.get_chunk(self.id(), offset, part_of(c))
+            });
+            out.push(hit);
+        }
+        let missed: Vec<usize> = (0..cs.len()).filter(|&i| out[i].is_none()).collect();
+        let span = match (self.groups.get(g), missed.len()) {
+            (Some(m), 2..) => {
+                let ranges = missed.iter().map(|&i| m.chunk_range(cs[i]));
+                let start = ranges.clone().map(|r| r.start).min().unwrap_or(0);
+                let end = ranges.map(|r| r.end).max().unwrap_or(0);
+                (end - start <= COALESCE_SPAN
+                    && missed.iter().all(|&i| !m.chunk_range(cs[i]).is_empty()))
+                .then_some(start..end)
+            }
+            _ => None,
+        };
+        if let Some(span) = span {
+            let m = &self.groups[g];
+            let bytes = self.file_read_at(offset + span.start as u64, span.len())?;
+            if bytes.len() != span.len() {
+                return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
+            }
+            for &i in &missed {
+                let r = m.chunk_range(cs[i]);
+                let own: Arc<[u8]> = bytes[r.start - span.start..r.end - span.start].into();
+                let chunk = Arc::new(self.check_chunk(g, cs[i], ChunkMode::Cached, own)?);
+                if let Some(cache) = &self.cache {
+                    cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
+                }
+                out[i] = Some(chunk);
+            }
+        } else {
+            for &i in &missed {
+                out[i] = Some(self.chunk_as(g, cs[i], false)?);
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|c| c.expect("every chunk read"))
+            .collect())
+    }
+
+    /// Checks chunk `c` of group `g` from its `bytes` (rules G1, G3–G14 by chunk; the full
+    /// check in every mode but `Scan`).
+    fn check_chunk(
+        &self,
+        g: usize,
+        c: ChunkId,
+        mode: ChunkMode,
+        bytes: Arc<[u8]>,
+    ) -> Result<CheckedChunk> {
+        let corrupt = |r: String| self.corrupt_block(g, format!("{r} (chunk {c:?})"));
+        let (Some(m), BlockFormat::Columns(specs)) = (self.groups.get(g), &self.format) else {
+            return Err(self.corrupt_block(g, "a chunk of a run without groups".into()));
+        };
+        if bytes.len() != m.chunk_range(c).len() {
+            return Err(corrupt("G1: chunk truncated".into()));
+        }
         let full = mode != ChunkMode::Scan;
         let n = m.entries as usize;
         let keys = |bytes: Arc<[u8]>| {

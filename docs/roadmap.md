@@ -18,7 +18,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
-| `#44` | **P1** | Query Engine | Demo latencies, continued: row scans past the block cache, late sets, narrow-range facet counts, aggregate output, block cache size, the slow cold start | `#42` | **Planned** | — |
+| `#44` | **P1** | Query Engine | Demo latencies, continued: row scans past the block cache, late sets, narrow-range facet counts, aggregate output, block cache size, the slow cold start | `#42` | **In progress** | [71](specs/phase-71-coalesced-chunk-reads.md) |
 | `#43` | **P1** | Robustness | Format & memory caps, backpressure & durability polish | `#39` | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |

@@ -1204,8 +1204,12 @@ pub fn multi_point_read_columns(
             new_columns(positions.len())
         };
         let outs = if in_order { &mut columns } else { &mut part };
-        for (out, &c) in outs.iter_mut().zip(slots) {
-            let chunk = run.chunk(*g, ChunkId::Slot(u16::try_from(c).expect("slots fit")))?;
+        let ids: Vec<ChunkId> = slots
+            .iter()
+            .map(|&c| ChunkId::Slot(u16::try_from(c).expect("slots fit")))
+            .collect();
+        let chunks = run.chunks(*g, &ids)?;
+        for ((out, &c), chunk) in outs.iter_mut().zip(slots).zip(chunks) {
             chunk
                 .slot()
                 .gather(positions, out)
