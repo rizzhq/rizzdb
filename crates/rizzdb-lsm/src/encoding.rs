@@ -1271,6 +1271,68 @@ impl ValueChunk {
         } else {
             self.q
         };
+        // A DICT Int64 slot over at least as many slots as entries: each entry used is decoded
+        // and checked (G12) once, its value shared by the slots holding it.
+        if let (
+            Data::DictI64 {
+                k,
+                entries,
+                width,
+                codes,
+            },
+            ColumnVec::Int64(v),
+        ) = (&self.data, &mut *data)
+            && *k <= r.len()
+        {
+            let b = self.body();
+            let t = self.spec.data_type;
+            let mut memo: Vec<Option<i64>> = vec![None; *k];
+            v.reserve(r.len());
+            validity.reserve(r.len());
+            let mut result = Ok(());
+            for i in r {
+                if !self.is_valid(i) {
+                    if folding && let Some(f) = fused.as_deref_mut() {
+                        f.nulls += 1;
+                    }
+                    v.push(0); // a NULL slot's placeholder, as `ColumnVec::push_value`
+                    validity.push(false);
+                    continue;
+                }
+                let x = self.code(b, *codes, *width, j, *k).and_then(|code| {
+                    if folding && let Some(f) = fused.as_deref_mut() {
+                        f.fold_code(code);
+                    }
+                    match memo[code] {
+                        Some(x) => Ok(x),
+                        None => {
+                            let x = unbias(entries.get(b, code, "DICT entries")?);
+                            if !i64_ok(t, x) {
+                                return Err(format!("G12: {x} is not a value of {t:?}"));
+                            }
+                            memo[code] = Some(x);
+                            Ok(x)
+                        }
+                    }
+                });
+                match x {
+                    Ok(x) => {
+                        v.push(x);
+                        validity.push(true);
+                        j += 1;
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            if folding && let Some(f) = fused {
+                f.folded(end, result.is_ok());
+            }
+            out.debug_assert_parts();
+            return result;
+        }
         let mut result = Ok(());
         for i in r {
             let valid = self.is_valid(i);
@@ -1399,6 +1461,8 @@ impl ValueChunk {
             // guard of the two equivalent ones).
             Some(dhi) if dlo <= dhi => {
                 let span = dhi - dlo;
+                kept.reserve(r.len());
+                v.reserve(r.len());
                 self.unpack_for(h, r, f, |i, d, x| {
                     if d.wrapping_sub(dlo) <= span {
                         kept.push(i - start);

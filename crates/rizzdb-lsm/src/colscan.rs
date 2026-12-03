@@ -252,7 +252,10 @@ struct GroupSource {
 /// A loaded group: the chunks the scan has needed so far (read once each, released when the
 /// source leaves the group) and the merge winners waiting for their gather.
 struct Loaded {
-    meta: GroupMeta,
+    /// The group's run and its index there (the meta is read in place, not copied: its zones
+    /// are a heap slice).
+    run: Handle,
+    g: usize,
     /// The sequences chunk (`None` for a dense group: positions are computed).
     seqs: Option<Arc<CheckedChunk>>,
     ts: Option<Arc<CheckedChunk>>,
@@ -267,6 +270,12 @@ struct Loaded {
     last_start: Option<usize>,
     counted_bulk: bool,
     counted_local: bool,
+}
+
+impl Loaded {
+    fn meta(&self) -> &GroupMeta {
+        &self.run.groups()[self.g]
+    }
 }
 
 /// The check of one slot chunk of a loaded group across the scan's contiguous slices (item
@@ -308,7 +317,7 @@ impl GroupSource {
             return Ok(None);
         };
         match &self.loaded {
-            Some(l) if self.pos < l.meta.entries as usize => {
+            Some(l) if self.pos < l.meta().entries as usize => {
                 Ok(Some(seq_at(h, self.g, l, self.pos)?))
             }
             // At a loaded group's end: the next group's head (settled before it is used).
@@ -345,7 +354,7 @@ impl GroupSource {
 /// The sequence at position `i` of loaded group `g` of `h`.
 fn seq_at(h: &RunHandle, g: usize, l: &Loaded, i: usize) -> Result<u64> {
     match &l.seqs {
-        None => Ok(l.meta.first_seq + i as u64),
+        None => Ok(l.meta().first_seq + i as u64),
         Some(c) => c.keys().get(i).map_err(|r| corrupt(h, g, &r)),
     }
 }
@@ -584,7 +593,7 @@ impl LsmColumnScan {
             };
             if g.loaded
                 .as_ref()
-                .is_some_and(|l| g.pos >= l.meta.entries as usize)
+                .is_some_and(|l| g.pos >= l.meta().entries as usize)
             {
                 self.flush(i, out)?;
                 let Source::Groups(g) = &mut self.sources[i] else {
@@ -639,7 +648,7 @@ impl LsmColumnScan {
         if *dropped {
             return Ok(SlotRead::Constant(Value::Null));
         }
-        if c >= usize::from(l.meta.slots) {
+        if c >= usize::from(l.meta().slots) {
             return Ok(SlotRead::Constant(default.clone()));
         }
         if let Some(chunk) = &l.chunks[k] {
@@ -648,7 +657,7 @@ impl LsmColumnScan {
         let h = &g.runs[g.run];
         let id = ChunkId::Slot(u16::try_from(c).expect("slots fit u16"));
         let (chunk, read) = h.chunk_for_scan_read(g.g, id)?;
-        let len = l.meta.chunk_range(id).len() as u64;
+        let len = l.meta().chunk_range(id).len() as u64;
         self.stats.scan.chunks_read += 1;
         self.stats.bytes_read += len;
         if read {
@@ -691,10 +700,10 @@ impl LsmColumnScan {
         };
         debug_assert!(g.loaded.is_none(), "a group loaded at its boundary");
         let h = g.runs[g.run].clone();
-        let meta = h.groups()[g.g].clone();
-        let dense = meta.dense();
+        let dense = h.groups()[g.g].dense();
         g.loaded = Some(Loaded {
-            meta,
+            run: h.clone(),
+            g: g.g,
             seqs: None,
             ts: None,
             kinds: None,
@@ -727,9 +736,9 @@ impl LsmColumnScan {
             unreachable!("a format-2 source")
         };
         let l = g.loaded.as_ref().expect("a loaded group");
-        let n = l.meta.entries as usize;
+        let n = l.meta().entries as usize;
         match &l.seqs {
-            None => Ok(usize::try_from(v.saturating_sub(l.meta.first_seq))
+            None => Ok(usize::try_from(v.saturating_sub(l.meta().first_seq))
                 .unwrap_or(usize::MAX)
                 .clamp(from, n)),
             Some(c) => c
@@ -753,7 +762,7 @@ impl LsmColumnScan {
             let Source::Groups(g) = &self.sources[i] else {
                 unreachable!()
             };
-            let m = &g.loaded.as_ref().expect("loaded").meta;
+            let m = g.loaded.as_ref().expect("loaded").meta();
             (m.clean, m.max_ts, m.min_ts)
         };
         let ts = if clean && min_ts == max_ts {
@@ -888,7 +897,7 @@ impl LsmColumnScan {
                 .loaded
                 .as_ref()
                 .filter(|l| l.seqs.is_none())
-                .map(|l| l.meta.first_seq),
+                .map(|l| l.meta().first_seq),
             _ => None,
         };
         match (&kept, dense_first) {
@@ -1033,7 +1042,7 @@ impl LsmColumnScan {
                         unreachable!()
                     };
                     let specs = self.specs.as_ref().expect("a column table");
-                    let meta = &g.loaded.as_ref().expect("loaded").meta;
+                    let meta = g.loaded.as_ref().expect("loaded").meta();
                     meta.zone(specs, self.slots[k]).cloned()
                 };
                 *self.fold_mut(i, k) = Fold::Done;
@@ -1230,7 +1239,7 @@ impl LsmColumnScan {
                 let Source::Groups(g) = &self.sources[i] else {
                     unreachable!()
                 };
-                let m = &g.loaded.as_ref().expect("loaded").meta;
+                let m = g.loaded.as_ref().expect("loaded").meta();
                 (m.entries as usize, m.continued, self.excludes(m))
             };
             loop {
@@ -1450,8 +1459,10 @@ impl LsmColumnScan {
             let Source::Groups(g) = &self.sources[i] else {
                 unreachable!()
             };
-            (g.pos, g.loaded.as_ref().expect("loaded").meta.clone())
+            let l = g.loaded.as_ref().expect("loaded");
+            (g.pos, (l.run.clone(), l.g))
         };
+        let meta = &meta.0.groups()[meta.1];
         let n = meta.entries as usize;
         let mut q = self.position(i, p, b)?.min(n);
         if meta.continued {
@@ -1488,7 +1499,7 @@ impl LsmColumnScan {
             );
             (end, seqs.len(), *seqs.last().expect("a sequence"))
         };
-        if self.excludes(&meta) {
+        if self.excludes(meta) {
             // Excluded slice (finding L1): nothing emitted, no further chunk read.
             self.stats.scan.rows_skipped += distinct as u64;
             self.stats.values_skipped += (q - p) as u64 * self.slots.len() as u64;
@@ -1561,7 +1572,7 @@ impl LsmColumnScan {
                 unreachable!()
             };
             let l = g.loaded.as_ref().expect("loaded");
-            (l.last_start, l.meta.last_seq)
+            (l.last_start, l.meta().last_seq)
         };
         if let Some(x) = cached {
             return Ok(x);
@@ -1595,10 +1606,10 @@ impl LsmColumnScan {
             }
             Some(l) => {
                 debug_assert!(
-                    !(l.meta.continues && s == l.meta.first_seq),
+                    !(l.meta().continues && s == l.meta().first_seq),
                     "a continues group's first sequence as a head"
                 );
-                l.meta.continued && s == l.meta.last_seq
+                l.meta().continued && s == l.meta().last_seq
             }
         }
     }

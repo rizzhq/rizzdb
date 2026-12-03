@@ -1522,3 +1522,43 @@ fn dict_text_gather_shares_entries_and_checks_codes() {
         .unwrap_err();
     assert!(err.starts_with("G8"), "{err}");
 }
+
+/// A DICT Int64 decode over at least as many slots as entries shares each entry; it equals the
+/// values on both sides of that cutoff, NULLs included; a code ≥ k is G8 there too.
+#[test]
+fn dict_i64_decode_shares_entries_and_checks_codes() {
+    let s = spec(DataType::Int64, true);
+    let vals: Vec<Value> = (0..64)
+        .map(|n| {
+            if n % 7 == 0 {
+                Value::Null
+            } else {
+                i((n % 10) * 1_000_000_007)
+            }
+        })
+        .collect();
+    let (e, bytes) = encode(s, &vals);
+    assert_eq!(e, Encoding::Dict);
+    let c = ValueChunk::structural(bytes, s, 64).unwrap();
+    // k = 10: ranges of ten slots or more take the shared path, shorter ones the per-slot one.
+    for r in [0..64, 3..13, 20..41, 5..9, 63..64, 7..7] {
+        let mut col = Column::with_capacity(DataType::Int64, r.len());
+        c.decode_range(r.clone(), &mut col, None).unwrap();
+        let got: Vec<Value> = (0..col.len()).map(|j| col.get(j)).collect();
+        assert_eq!(got, vals[r.clone()].to_vec(), "{r:?}");
+    }
+    // Non-nullable over {0, 1e9, 2e9}: 2-bit codes; 0xFF makes the last four 3 (k = 3).
+    let s = spec(DataType::Int64, false);
+    let vals: Vec<Value> = (0..8).map(|n| i((n % 3) * 1_000_000_000)).collect();
+    let (e, bytes) = encode(s, &vals);
+    assert_eq!(e, Encoding::Dict);
+    let bad = resealed(&bytes, |b| {
+        let n = b.len();
+        b[n - 1] = 0xFF;
+    });
+    let c = ValueChunk::structural(bad, s, 8).unwrap();
+    let err = c
+        .decode_range(0..8, &mut Column::with_capacity(DataType::Int64, 8), None)
+        .unwrap_err();
+    assert!(err.starts_with("G8"), "{err}");
+}
