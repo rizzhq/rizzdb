@@ -1427,6 +1427,11 @@ impl ValueChunk {
     ///
     /// If a slot is out of range.
     pub fn gather(&self, sel: &[u32], out: &mut Column) -> Result<(), String> {
+        if let Data::DictText { k, .. } = &self.data
+            && *k <= sel.len().saturating_mul(4)
+        {
+            return self.gather_dict_text(sel, *k, out);
+        }
         // Phase 29a: the parts in place; the column is checked (debug builds) before the return.
         let (data, validity) = out.raw_parts_mut();
         let mut result = Ok(());
@@ -1439,6 +1444,41 @@ impl ValueChunk {
                 }
             } else {
                 validity.push(data.push_value(&Value::Null));
+            }
+        }
+        out.debug_assert_parts();
+        result
+    }
+
+    /// [`ValueChunk::gather`] of a DICT Text chunk whose `k` entries are few against the
+    /// slots asked: each entry used is decoded (and checked, G9 and G12) once and its value
+    /// shared by the slots that hold it, instead of a string made per slot.
+    fn gather_dict_text(&self, sel: &[u32], k: usize, out: &mut Column) -> Result<(), String> {
+        let Data::DictText { width, codes, .. } = &self.data else {
+            unreachable!("a DICT Text chunk");
+        };
+        let b = self.body();
+        let mut entries: Vec<Option<Value>> = vec![None; k];
+        let (data, validity) = out.raw_parts_mut();
+        let mut result = Ok(());
+        for &i in sel {
+            let i = i as usize;
+            if !self.is_valid(i) {
+                validity.push(data.push_value(&Value::Null));
+                continue;
+            }
+            let entry = self
+                .code(b, *codes, *width, self.data_index(i), k)
+                .and_then(|code| match &mut entries[code] {
+                    Some(v) => Ok(&*v),
+                    slot => Ok(&*slot.insert(self.dict_entry(b, code)?)),
+                });
+            match entry {
+                Ok(v) => validity.push(data.push_value(v)),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
         }
         out.debug_assert_parts();

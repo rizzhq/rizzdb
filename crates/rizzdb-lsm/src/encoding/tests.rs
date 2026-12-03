@@ -1473,3 +1473,52 @@ fn select_i64_abandons_the_fused_check_after_a_gap() {
     assert_eq!(kept, vec![0, 1, 0]);
     f.finish(&c, None).unwrap();
 }
+
+/// A DICT Text gather shares each entry among the slots that hold it (when the entries are few
+/// against the slots asked) and equals the per-slot values on both paths, NULLs included; a
+/// code ≥ k is G8 on the shared path too.
+#[test]
+fn dict_text_gather_shares_entries_and_checks_codes() {
+    let words = ["a0", "b1", "c2", "d3", "e4", "f5", "g6", "h7", "i8", "j9"];
+    let vals: Vec<Value> = (0..64)
+        .map(|n| {
+            if n % 7 == 0 {
+                Value::Null
+            } else {
+                Value::text(words[n % 10])
+            }
+        })
+        .collect();
+    let s = spec(DataType::Text, true);
+    let (e, bytes) = encode(s, &vals);
+    assert_eq!(e, Encoding::Dict);
+    let c = ValueChunk::structural(bytes, s, 64).unwrap();
+    // k = 10: three slots or more take the shared path, one or two the per-slot one.
+    for sel in [
+        (0..64).collect::<Vec<u32>>(),
+        vec![1, 9, 33],
+        vec![7],
+        vec![3, 60],
+    ] {
+        let mut col = Column::with_capacity(DataType::Text, sel.len());
+        c.gather(&sel, &mut col).unwrap();
+        let got: Vec<Value> = (0..col.len()).map(|i| col.get(i)).collect();
+        let want: Vec<Value> = sel.iter().map(|i| vals[*i as usize].clone()).collect();
+        assert_eq!(got, want, "{sel:?}");
+    }
+    // Non-nullable: the last code byte holds four 2-bit codes; 0xFF makes them 3 (k = 3).
+    let s = spec(DataType::Text, false);
+    let vals: Vec<Value> = (0..8).map(|n| Value::text(words[n % 3])).collect();
+    let (e, bytes) = encode(s, &vals);
+    assert_eq!(e, Encoding::Dict);
+    let bad = resealed(&bytes, |b| {
+        let n = b.len();
+        b[n - 1] = 0xFF;
+    });
+    let c = ValueChunk::structural(bad, s, 8).unwrap();
+    let all: Vec<u32> = (0..8).collect();
+    let err = c
+        .gather(&all, &mut Column::with_capacity(DataType::Text, 8))
+        .unwrap_err();
+    assert!(err.starts_with("G8"), "{err}");
+}
