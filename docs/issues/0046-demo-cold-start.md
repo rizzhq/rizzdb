@@ -35,6 +35,15 @@ a dirty-set lookup per row and position (15M rows × ~450 instructions).
   bytes, the narrowest that holds every code the table was given (each width keeps its own
   two sentinels); the first code past a width widens every page once. At 4 bytes a row per
   position these tables were 60 MiB of the demo's 150-200 MiB resident at start.
+- **The fill by container** (second step, every bitmap index loaded from its file): a
+  value's clean rows are written into the latest-value pages container by container: per
+  page of rows one page lookup and one width dispatch, the container's own iteration inside
+  (was: a per-row iterator, a slot list and a width match per row; 48 % of the open's
+  instructions after the first step).
+- **The demo's start counts no table** (its own code): on an already seeded database
+  `seed_database` returns `None` instead of counting every table for the start-up line
+  (`count_rows` counts on request); the counts scanned the row tables, 27 % of the open's
+  instructions.
 - Not changed: the file format, what a writer does with the table, the open's other work.
 
 ## Tests
@@ -42,5 +51,10 @@ a dirty-set lookup per row and position (15M rows × ~450 instructions).
 - `codes::tests::latest_values_keep_codes_and_sentinels_across_widenings`: set, cleared,
   unresolved and filled rows keep their codes through both widenings; `rows` counts them.
 - `codes::tests::a_width_holds_its_codes_below_its_sentinels`: the bounds of each width.
+- `codes::tests::fill_sets_its_rows_at_every_width`: the fill by container across page and
+  container edges, a dense run and a far chunk, at each width (mutation-checked: a wrong
+  page fails it).
+- `seed::tests::seed_small_and_reopen_idempotent`: a reopen does not seed, and the counts
+  equal the seeded ones.
 - The index file's load tests (`file_tests`: X9 and X10 at one and at several positions, D
   rows, the round trip) and the engine's reopen tests cover the inversion unchanged.

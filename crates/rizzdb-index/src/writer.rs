@@ -903,7 +903,7 @@ impl LoadedIndexWriter {
                         w.positions[p].codes.value(other)
                     ));
                 }
-                w.positions[p].latest.fill_sorted(code, clean.iter());
+                w.positions[p].latest.fill(code, &clean);
                 clean_with_bit += clean.len();
                 clean_seen = clean_seen.or(&clean);
                 w.positions[p].bits += bitmap.len();
