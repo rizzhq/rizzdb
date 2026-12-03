@@ -6,7 +6,7 @@
   "\"run\", \"run_failing\", \"run_noprof\", \"run_perffail\": the script sourced with RIZZDB_STARTUP_LIB=1, its path variables pointed into a scratch directory ({root}: OUT={root}/out, MNT={root}/mnt, BIN={root}/bin, VBIN={root}/vbin, REPO={root}/repo, DUCKDB_DIR={root}/opt; job test-bucket, test-run, test-vm, test-zone, test-project), then suite_SUITE run with these shell functions in place of the tools: TIME (event \"cmd NAME ARGV...\": the measured command is not run; it prints \"1234.5 ops/s\", \" caches_dropped: true,\" and \"Q1-Q3 warm median: 1.5 s\" and exits 0), fio (event \"fio ARGV...\", a JSON with an fdatasync p50 of 812999 ns), gcloud (\"upload\" for `storage cp`, else \"gcloud ARGV...\"), apt-get, sysctl, perf and du (an event each, one line of output), duckdb_side (event \"duckdb_side SUFFIX VERSION SHA256 TAG\" with the arguments it got, nothing run). One change to the sourced copy: q3_perf's `local prof=/opt/nexdb/target/prof` became `local prof=$REPO/target/prof`, so the profiling build's path is in the scratch directory too. \"run\": every tool succeeds and the profiling build exists. \"run_failing\": every measured command exits 3 without output, apt-get and perf fail, no profiling build. \"run_noprof\" (q3-profile): as \"run\" without the profiling build. \"run_perffail\" (q3-profile): as \"run\" with apt-get and perf failing.",
   "In a run: \"exit\" is the exit code (1: the script's die), \"events\" the calls in order (\"returned 0\": the suite function returned), \"files\" the files left in OUT (the text of the small ones the script writes itself, null for the others), \"stdout\" the script's output without the \"== NAME: ...\" and \"finished: ...\" lines (they hold the time)."
  ],
- "suites": ["analytics", "analytics-50m", "baseline", "columns", "commit", "facets", "facets-multi", "indexes", "ops", "ops-pre", "ops-reads", "p2", "p2-wa", "p3-close", "q3-profile", "reads", "smoke"],
+ "suites": ["analytics", "analytics-50m", "baseline", "columns", "commit", "demo-deployed", "demo-local", "facets", "facets-multi", "indexes", "ops", "ops-pre", "ops-reads", "p2", "p2-wa", "p3-close", "q3-profile", "reads", "smoke"],
  "cases": [
  {
   "suite": "analytics",
@@ -1759,6 +1759,8 @@
    "baseline",
    "columns",
    "commit",
+   "demo-deployed",
+   "demo-local",
    "facets",
    "facets-multi",
    "indexes",
@@ -2814,6 +2816,8 @@
    "baseline",
    "columns",
    "commit",
+   "demo-deployed",
+   "demo-local",
    "facets",
    "facets-multi",
    "indexes",
@@ -2827,6 +2831,128 @@
    "reads",
    "smoke"
   ]
+ },
+ {
+  "suite": "demo-local",
+  "env": {},
+  "dry": [
+   "demo-seed: /opt/nexdb/target/release/rizzdb-demo-shop --seed-only --scale 1m --dir /mnt/nvme/demo",
+   "demo-local: python3 /opt/nexdb/scripts/demo-measure.py run --only E1,E2,E3,E4,E5 --label vm --target local --bin /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo --drop-caches --limit --out /tmp/dry/demo-local.json --report /tmp/dry/demo-local.md --server-log /tmp/dry/demo-server.log"
+  ],
+  "run": {
+   "exit": 0,
+   "events": [
+    ["cmd", "demo-seed", "{root}/bin/rizzdb-demo-shop", "--seed-only", "--scale", "1m", "--dir", "{root}/mnt/nvme/demo"],
+    ["upload"],
+    ["cmd", "demo-local", "python3", "{root}/repo/scripts/demo-measure.py", "run", "--only", "E1,E2,E3,E4,E5", "--label", "vm", "--target", "local", "--bin", "{root}/bin/rizzdb-demo-shop", "--dir", "{root}/mnt/nvme/demo", "--drop-caches", "--limit", "--out", "{root}/out/demo-local.json", "--report", "{root}/out/demo-local.md", "--server-log", "{root}/out/demo-server.log"],
+    ["upload"],
+    ["returned", "0"]
+   ],
+   "files": {
+    "demo-local.time": null,
+    "demo-local.txt": null,
+    "demo-seed.time": null,
+    "demo-seed.txt": null
+   },
+   "stdout": []
+  },
+  "run_failing": {
+   "exit": 0,
+   "events": [
+    ["cmd", "demo-seed", "{root}/bin/rizzdb-demo-shop", "--seed-only", "--scale", "1m", "--dir", "{root}/mnt/nvme/demo"],
+    ["upload"],
+    ["cmd", "demo-local", "python3", "{root}/repo/scripts/demo-measure.py", "run", "--only", "E1,E2,E3,E4,E5", "--label", "vm", "--target", "local", "--bin", "{root}/bin/rizzdb-demo-shop", "--dir", "{root}/mnt/nvme/demo", "--drop-caches", "--limit", "--out", "{root}/out/demo-local.json", "--report", "{root}/out/demo-local.md", "--server-log", "{root}/out/demo-server.log"],
+    ["upload"],
+    ["returned", "0"]
+   ],
+   "files": {
+    "demo-local.time": null,
+    "demo-local.txt": null,
+    "demo-seed.time": null,
+    "demo-seed.txt": null,
+    "failures.txt": "demo-seed exit 3\ndemo-local exit 3\n"
+   },
+   "stdout": []
+  }
+ },
+ {
+  "suite": "demo-local",
+  "env": {"RIZZDB_LINES": "123456", "RIZZDB_RATE": "77", "RIZZDB_PACED_SECONDS": "33", "RIZZDB_FACET_SEL_MULTI": "1", "RIZZDB_DUCKDB_CURRENT": "1", "RIZZDB_DEMO_ONLY": "E4", "RIZZDB_DEMO_LABEL": "label-x"},
+  "dry": [
+   "demo-seed: /opt/nexdb/target/release/rizzdb-demo-shop --seed-only --scale 1m --dir /mnt/nvme/demo",
+   "demo-local: python3 /opt/nexdb/scripts/demo-measure.py run --only E4 --label label-x --target local --bin /opt/nexdb/target/release/rizzdb-demo-shop --dir /mnt/nvme/demo --drop-caches --limit --out /tmp/dry/demo-local.json --report /tmp/dry/demo-local.md --server-log /tmp/dry/demo-server.log"
+  ],
+  "run": {
+   "exit": 0,
+   "events": [
+    ["cmd", "demo-seed", "{root}/bin/rizzdb-demo-shop", "--seed-only", "--scale", "1m", "--dir", "{root}/mnt/nvme/demo"],
+    ["upload"],
+    ["cmd", "demo-local", "python3", "{root}/repo/scripts/demo-measure.py", "run", "--only", "E4", "--label", "label-x", "--target", "local", "--bin", "{root}/bin/rizzdb-demo-shop", "--dir", "{root}/mnt/nvme/demo", "--drop-caches", "--limit", "--out", "{root}/out/demo-local.json", "--report", "{root}/out/demo-local.md", "--server-log", "{root}/out/demo-server.log"],
+    ["upload"],
+    ["returned", "0"]
+   ],
+   "files": {
+    "demo-local.time": null,
+    "demo-local.txt": null,
+    "demo-seed.time": null,
+    "demo-seed.txt": null
+   },
+   "stdout": []
+  }
+ },
+ {
+  "suite": "demo-deployed",
+  "env": {},
+  "dry": [
+   "demo-deployed: python3 /opt/nexdb/scripts/demo-measure.py run --only E1,E2,E3,E4,E5 --label vm --target cloudrun --out /tmp/dry/demo-deployed.json --report /tmp/dry/demo-deployed.md"
+  ],
+  "run": {
+   "exit": 0,
+   "events": [
+    ["cmd", "demo-deployed", "python3", "{root}/repo/scripts/demo-measure.py", "run", "--only", "E1,E2,E3,E4,E5", "--label", "vm", "--target", "cloudrun", "--out", "{root}/out/demo-deployed.json", "--report", "{root}/out/demo-deployed.md"],
+    ["upload"],
+    ["returned", "0"]
+   ],
+   "files": {
+    "demo-deployed.time": null,
+    "demo-deployed.txt": null
+   },
+   "stdout": []
+  },
+  "run_failing": {
+   "exit": 0,
+   "events": [
+    ["cmd", "demo-deployed", "python3", "{root}/repo/scripts/demo-measure.py", "run", "--only", "E1,E2,E3,E4,E5", "--label", "vm", "--target", "cloudrun", "--out", "{root}/out/demo-deployed.json", "--report", "{root}/out/demo-deployed.md"],
+    ["upload"],
+    ["returned", "0"]
+   ],
+   "files": {
+    "demo-deployed.time": null,
+    "demo-deployed.txt": null,
+    "failures.txt": "demo-deployed exit 3\n"
+   },
+   "stdout": []
+  }
+ },
+ {
+  "suite": "demo-deployed",
+  "env": {"RIZZDB_LINES": "123456", "RIZZDB_RATE": "77", "RIZZDB_PACED_SECONDS": "33", "RIZZDB_FACET_SEL_MULTI": "1", "RIZZDB_DUCKDB_CURRENT": "1", "RIZZDB_DEMO_ONLY": "E4", "RIZZDB_DEMO_LABEL": "label-x"},
+  "dry": [
+   "demo-deployed: python3 /opt/nexdb/scripts/demo-measure.py run --only E4 --label label-x --target cloudrun --out /tmp/dry/demo-deployed.json --report /tmp/dry/demo-deployed.md"
+  ],
+  "run": {
+   "exit": 0,
+   "events": [
+    ["cmd", "demo-deployed", "python3", "{root}/repo/scripts/demo-measure.py", "run", "--only", "E4", "--label", "label-x", "--target", "cloudrun", "--out", "{root}/out/demo-deployed.json", "--report", "{root}/out/demo-deployed.md"],
+    ["upload"],
+    ["returned", "0"]
+   ],
+   "files": {
+    "demo-deployed.time": null,
+    "demo-deployed.txt": null
+   },
+   "stdout": []
+  }
  }
  ]
 }

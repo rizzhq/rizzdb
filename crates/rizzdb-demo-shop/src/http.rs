@@ -32,6 +32,35 @@ fn over_budget_resp(used: usize, budget: usize) -> (u16, &'static str, ResponseB
 }
 const MAX_HEADER_LINES: usize = 64;
 
+/// When this process's server started (Unix ns), set by the first [`DemoHttpServer::bind`]:
+/// with the process id it names the instance, so a measurement tells a restart apart.
+static STARTED_UNIX_NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// `GET /api/memory`: the process's resident memory now and at its peak (`VmRSS`, `VmHWM` of
+/// `/proc/self/status`; null where there is none) and the instance's id. No database work, so
+/// a measurement can read it without touching the caches.
+#[allow(clippy::disallowed_methods)] // procfs of this process, not database storage (ADR-0011)
+fn memory_json() -> serde_json::Value {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kib = |key: &str| {
+        status.lines().find_map(|l| {
+            l.strip_prefix(key)?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|v| v * 1024)
+        })
+    };
+    let started = STARTED_UNIX_NS.get().copied().unwrap_or(0);
+    json!({
+        "rss_bytes": kib("VmRSS:"),
+        "peak_rss_bytes": kib("VmHWM:"),
+        "instance": format!("{}-{started}", std::process::id()),
+    })
+}
+
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const STYLES_CSS: &str = include_str!("../assets/styles.css");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -51,6 +80,7 @@ impl DemoHttpServer {
     /// Propagates TCP bind errors.
     #[allow(clippy::disallowed_methods)] // OS TCP server threads live outside deterministic simulation
     pub fn bind(addr: &str, app: Arc<ShopApp>) -> io::Result<Self> {
+        STARTED_UNIX_NS.get_or_init(crate::otel::now_unix_ns);
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -355,6 +385,7 @@ fn dispatch(
             ResponseBody::Static("application/javascript; charset=utf-8", APP_JS),
         ),
         ("GET", "/api/health") => json_result(app.health()),
+        ("GET", "/api/memory") => (200, "OK", ResponseBody::Json(memory_json())),
         ("GET", "/api/categories") => json_result(app.categories()),
         ("GET", "/api/suggest") => {
             let q = query.get("q").map_or("", String::as_str);
