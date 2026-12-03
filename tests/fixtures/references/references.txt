@@ -1,13 +1,14 @@
-Fixture of `cargo xtask check-disallowed` (the reference rule): every ADR-NNNN, ISS-NNNN and
-Phase N names an ADR file, an issue file or an archived phase spec, and the old forms are
+Fixture of `cargo xtask check-disallowed` (the reference rule): every MS-NNNN, ADR-NNNN, ISS-NNNN
+and Phase N names a milestone file, an ADR file, an issue file or an archived phase spec, and the old forms are
 refused. The rule must report exactly the lines that end with a VIOLATION comment.
 
 See ADR-0034 decision 5 and ADR-0001.
-Delivered by ISS-0044 after ISS-0001.
+Delivered by ISS-0044 after ISS-0001, toward MS-0006.
 Phase 25b, Phase 13, Phases 67–69 and Phase 0.
 Not references: ADR-12, ISS-00451, XPhase 999, "#9999", {closure#0}, Phase N, ADR-NNNN.
 See ADR-0999. // VIOLATION: no such ADR
 Filed as ISS-9999. // VIOLATION: no such issue
+Toward MS-0999. // VIOLATION: no such milestone
 Phase 72 // VIOLATION: no such phase (they end at 71)
 See ADR 0034. // VIOLATION: the old form of ADR-0034
 ADRs 0013–0021 // VIOLATION: the old form
