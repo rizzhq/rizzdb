@@ -1702,3 +1702,70 @@ fn aggregates_over_streamed_joins_match_brute_force() {
     );
     assert_eq!(rows, vec![vec![Value::Int64(cnt), Value::Int64(units)]]);
 }
+
+/// ADR-0044: `BANDS (...)` on a bitmap index's column creates a banded position with those
+/// bounds (one column alone, or among others); bounds that are not ascending values of the
+/// column's type, and `BANDS` on an ordered index, are refused.
+#[test]
+fn create_index_with_bands() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(4502));
+    let engine = Engine::create(Arc::clone(&vfs), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, price INT NOT NULL, \
+         made DATE NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_items_price ON items USING BITMAP (price BANDS (100, 200, 500))",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_items_facets ON items USING BITMAP \
+         (cat, made BANDS (DATE '2026-01-01', DATE '2026-07-01'))",
+    )
+    .unwrap();
+    let tx = engine.begin_read_only();
+    let t = tx.table("items").unwrap();
+    let positions = |name: &str| -> Vec<(u16, Option<Vec<Value>>)> {
+        let index = tx
+            .indexes_of(t)
+            .into_iter()
+            .find(|i| i.name == name)
+            .unwrap();
+        index
+            .bitmap_positions()
+            .iter()
+            .map(|p| {
+                (
+                    p.column.get(),
+                    p.bands.as_ref().map(|b| b.bounds().to_vec()),
+                )
+            })
+            .collect()
+    };
+    let ints = |v: &[i64]| v.iter().map(|x| Value::Int64(*x)).collect::<Vec<_>>();
+    assert_eq!(
+        positions("idx_items_price"),
+        vec![(2, Some(ints(&[100, 200, 500])))]
+    );
+    let days = |d: &str| rizzdb_core::DataType::Date.parse_value(d).unwrap();
+    assert_eq!(
+        positions("idx_items_facets"),
+        vec![
+            (1, None),
+            (3, Some(vec![days("2026-01-01"), days("2026-07-01")]))
+        ]
+    );
+    for bad in [
+        "CREATE INDEX b1 ON items USING BITMAP (price BANDS (200, 100))",
+        "CREATE INDEX b2 ON items USING BITMAP (price BANDS ('x'))",
+        "CREATE INDEX b3 ON items USING BITMAP (made BANDS (5))",
+        "CREATE INDEX b4 ON items USING ORDERED (price BANDS (100))",
+        "CREATE INDEX b5 ON items USING BITMAP (price BANDS ())",
+    ] {
+        assert!(execute_sql(&engine, bad).is_err(), "{bad}");
+    }
+}

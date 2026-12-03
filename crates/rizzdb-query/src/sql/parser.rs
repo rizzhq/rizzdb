@@ -59,7 +59,8 @@ pub enum Statement {
         /// Optional per-table physical storage override (`WITH (storage = 'row' | 'column')`).
         storage: Option<rizzdb_core::TableStorage>,
     },
-    /// `CREATE [UNIQUE | FULLTEXT] INDEX name ON table [USING BITMAP|ORDERED|FULLTEXT] (cols)`
+    /// `CREATE [UNIQUE | FULLTEXT] INDEX name ON table [USING BITMAP|ORDERED|FULLTEXT] (cols)`;
+    /// a bitmap index's column may carry `BANDS (bound, ...)` (ADR-0033).
     CreateIndex {
         /// Index name.
         name: String,
@@ -67,6 +68,8 @@ pub enum Statement {
         table: String,
         /// Indexed column names.
         columns: Vec<String>,
+        /// Per column, its band bounds (`BANDS (...)`, bitmap indexes only).
+        bands: Vec<Option<Vec<Value>>>,
         /// `UNIQUE` ordered index.
         unique: bool,
         /// `true` for bitmap index.
@@ -954,13 +957,28 @@ impl Parser {
             }
             self.expect(&Token::LParen)?;
             let mut columns = Vec::new();
+            let mut bands = Vec::new();
             loop {
                 columns.push(self.parse_ident()?);
+                bands.push(if self.eat_kw("BANDS") {
+                    self.expect(&Token::LParen)?;
+                    let mut bounds = vec![self.parse_literal()?];
+                    while self.consume_if(&Token::Comma) {
+                        bounds.push(self.parse_literal()?);
+                    }
+                    self.expect(&Token::RParen)?;
+                    Some(bounds)
+                } else {
+                    None
+                });
                 if !self.consume_if(&Token::Comma) {
                     break;
                 }
             }
             self.expect(&Token::RParen)?;
+            if !bitmap && bands.iter().any(Option::is_some) {
+                return Err(self.err("BANDS only on a BITMAP index's column"));
+            }
             if bitmap && unique {
                 return Err(self.err("BITMAP index cannot be UNIQUE"));
             }
@@ -971,6 +989,7 @@ impl Parser {
                 name,
                 table,
                 columns,
+                bands,
                 unique,
                 bitmap,
                 fulltext,

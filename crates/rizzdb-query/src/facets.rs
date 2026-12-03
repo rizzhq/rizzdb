@@ -23,7 +23,7 @@
 //! and `Scan` paths apply (`Bands::band_value`), so the three paths count the same bands. A
 //! banded position never answers a filter conjunct on the raw column.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::{BoundExpr, CmpOp, Expr, Query, ResultSet};
@@ -307,11 +307,38 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
     }
     // Phase 66 (ISS-0035): range conjuncts an ordered index answers become a row set (its
     // entries in the range, no row read), so the request stays on the bitmap path.
-    let ranged = if q.force.is_none() {
+    // ADR-0044: range conjuncts on a column a banded position holds become a condition on
+    // the bands they touch, and the edge bands' rows outside the range are left out.
+    let (band_conds, band_out) = if q.force.is_none() {
+        // A column the request reaches by value (an equality, a selection, a count) keeps
+        // its range off the bands: one column through two positions is not one request.
+        let mut taken: BTreeSet<ColumnId> = conds.iter().map(BitmapCond::column).collect();
+        for (name, b) in q
+            .selections
+            .iter()
+            .map(|(c, _, b)| (c, *b))
+            .chain(q.counts.iter().map(|(c, b)| (c, *b)))
+        {
+            if b == FacetBy::Value {
+                taken.insert(column(name)?);
+            }
+        }
+        banded_ranges(reader, &def, &indexes, &taken, &mut rest)?
+    } else {
+        (Vec::new(), None)
+    };
+    let mut ranged = if q.force.is_none() {
         ordered_ranges(reader, &def, &indexes, &conds, &mut rest)?
     } else {
         RangeRows::default()
     };
+    conds.extend(band_conds);
+    if let Some(out) = band_out {
+        ranged.rows_not = Some(match ranged.rows_not.take() {
+            Some(prev) => prev.or(&out),
+            None => out,
+        });
+    }
     let residual = rest
         .into_iter()
         .reduce(|a, b| BoundExpr::And(Box::new(a), Box::new(b)));
@@ -462,6 +489,186 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
     })
 }
 
+/// The range conjuncts (`<`, `<=`, `>`, `>=`) of `rest` on `c`, taken out: their bounds,
+/// tightened.
+fn take_range(
+    rest: &mut Vec<BoundExpr>,
+    c: ColumnId,
+) -> (std::ops::Bound<Value>, std::ops::Bound<Value>) {
+    use std::ops::Bound;
+    let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
+    rest.retain(|e| {
+        let Some((x, op, v)) = e.as_column_cmp() else {
+            return true;
+        };
+        if x != c {
+            return true;
+        }
+        let (l, u) = match op {
+            CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
+            CmpOp::Ge => (Bound::Included(v.clone()), Bound::Unbounded),
+            CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v.clone())),
+            CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
+            CmpOp::Eq | CmpOp::Ne => return true,
+        };
+        lower = crate::plan::tighter(lower.clone(), l, true);
+        upper = crate::plan::tighter(upper.clone(), u, false);
+        false
+    });
+    (lower, upper)
+}
+
+/// The columns ranged by `<`, `<=`, `>`, `>=` in `rest` (not `Float64`, a value of the
+/// column's type), in order of first use.
+fn ranged_columns(def: &TableDef, rest: &[BoundExpr]) -> Vec<ColumnId> {
+    let mut ranged: Vec<ColumnId> = Vec::new();
+    for e in rest {
+        if let Some((c, op, v)) = e.as_column_cmp()
+            && matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
+            && def.columns.get(c.index()).is_some_and(|d| {
+                d.data_type != rizzdb_core::DataType::Float64 && d.data_type.admits(v)
+            })
+            && !ranged.contains(&c)
+        {
+            ranged.push(c);
+        }
+    }
+    ranged
+}
+
+/// How band `b` of `bands` (its values `[bounds[b−1], bounds[b])`, unbounded at the ends)
+/// stands to the range `(lower, upper)`: `Some(true)` wholly inside, `Some(false)` partly
+/// (an edge band), `None` outside. Decided on the bounds alone, so a band whose values all
+/// lie in the range but not provably so is an edge band (its rows are checked).
+fn band_in_range(
+    bands: &Bands,
+    b: usize,
+    lower: &std::ops::Bound<Value>,
+    upper: &std::ops::Bound<Value>,
+) -> Option<bool> {
+    use std::ops::Bound;
+    let bounds = bands.bounds();
+    let lo = b.checked_sub(1).map(|i| &bounds[i]); // `None`: unbounded below
+    let hi = bounds.get(b); // `None`: unbounded above
+    // Outside: every value below the lower bound or above the upper one.
+    let below = match (lower, hi) {
+        (Bound::Included(l) | Bound::Excluded(l), Some(h)) => h <= l,
+        _ => false,
+    };
+    let above = match (upper, lo) {
+        (Bound::Included(u), Some(lo)) => lo > u,
+        (Bound::Excluded(u), Some(lo)) => lo >= u,
+        _ => false,
+    };
+    if below || above {
+        return None;
+    }
+    let from_lower = match (lower, lo) {
+        (Bound::Unbounded, _) => true,
+        (Bound::Included(l), Some(lo)) => lo >= l,
+        (Bound::Excluded(l), Some(lo)) => lo > l,
+        (_, None) => false,
+    };
+    let to_upper = match (upper, hi) {
+        (Bound::Unbounded, _) => true,
+        // Every value `< h ≤ u` is in the range.
+        (Bound::Included(u) | Bound::Excluded(u), Some(h)) => h <= u,
+        (_, None) => false,
+    };
+    Some(from_lower && to_upper)
+}
+
+/// ADR-0044: the range conjuncts of `rest` on a column that a banded bitmap position holds,
+/// taken out of `rest`: per column, a condition on the bands the range touches (exact as a
+/// bitmap condition: the engine rechecks rows changed since its capture), and the rows of its
+/// edge bands (partly in the range) whose value lies outside it, read by row and returned to
+/// be left out of the request. A column stays in `rest` (for the ordered index or the scan)
+/// when the engine gives no set of the edge bands' rows (this transaction's own writes, an
+/// index not covering the snapshot), when those rows are more than half the table's (reading
+/// them would cost more than a scan of the column), or when the range touches no band.
+fn banded_ranges(
+    reader: &impl Reader,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    taken: &BTreeSet<ColumnId>,
+    rest: &mut Vec<BoundExpr>,
+) -> Result<(Vec<BitmapCond>, Option<Candidates>)> {
+    let mut conds = Vec::new();
+    let mut out: Option<Candidates> = None;
+    for c in ranged_columns(def, rest) {
+        if taken.contains(&c) {
+            continue;
+        }
+        let Some((index, position)) = position_on(indexes, c, true) else {
+            continue;
+        };
+        let bands = index.bitmap_positions()[usize::from(position)]
+            .bands
+            .clone()
+            .expect("a banded position");
+        let mut trial = rest.clone();
+        let (lower, upper) = take_range(&mut trial, c);
+        let (mut touched, mut edges) = (Vec::new(), Vec::new());
+        for b in 0..=bands.len() {
+            if let Some(inside) = band_in_range(&bands, b, &lower, &upper) {
+                let v = Value::Int64(i64::try_from(b).expect("at most 255 bands"));
+                if !inside {
+                    edges.push(v.clone());
+                }
+                touched.push(v);
+            }
+        }
+        if touched.is_empty() {
+            continue;
+        }
+        let mut outside = Candidates::new();
+        if !edges.is_empty() {
+            let request = FacetRequest {
+                table: def.id,
+                rows: None,
+                rows_not: None,
+                filters: vec![FacetSelect::new(index.id, position, edges)],
+                selections: Vec::new(),
+                counts: vec![IndexColumn::new(index.id, position)],
+            };
+            let edge_rows = match reader.try_facet_matched_rows(&request) {
+                Ok(Some(rows)) => rows,
+                Ok(None) | Err(Error::NotCovered { .. }) => continue,
+                Err(e) => return Err(e),
+            };
+            let table_rows = reader.table_rows_estimate(def.id).unwrap_or(u64::MAX);
+            if edge_rows.len().saturating_mul(2) > table_rows {
+                continue;
+            }
+            let ids: Vec<RowId> = edge_rows.iter().map(RowId::new).collect();
+            let batch = reader.fetch_rows_columns(def.id, &ids, &[c])?;
+            crate::budget::charge_batch(&batch);
+            crate::budget::check()?;
+            let range = rizzdb_core::ValueRange {
+                column: c,
+                lower: lower.clone(),
+                upper: upper.clone(),
+            };
+            let column = &batch.columns[0];
+            let seqs = (0..batch.row_ids.len())
+                .filter(|r| !range.matches(&column.get(*r)))
+                .map(|r| batch.row_ids[r].sequence);
+            outside = Candidates::from_sorted(seqs);
+        }
+        *rest = trial;
+        conds.push(BitmapCond {
+            index: index.clone(),
+            position,
+            values: touched,
+        });
+        out = Some(match out.take() {
+            Some(prev) => prev.or(&outside),
+            None => outside,
+        });
+    }
+    Ok((conds, out))
+}
+
 /// Phase 66 (ISS-0035): range conjuncts as row sets. [`ordered_ranges`]' answer: the rows meeting
 /// them (`rows`, intersected), and the rows of a non-nullable column outside its range when
 /// those are fewer (`rows_not`, united: the request leaves them out of the visible rows).
@@ -489,22 +696,11 @@ fn ordered_ranges(
     use std::ops::Bound;
     let eq_of = |c: ColumnId| {
         conds.iter().find_map(|cond| match cond.values.as_slice() {
-            [v] if cond.column() == c => Some(v.clone()),
+            [v] if cond.column() == c && !cond.banded() => Some(v.clone()),
             _ => None,
         })
     };
-    let mut ranged: Vec<ColumnId> = Vec::new();
-    for e in rest.iter() {
-        if let Some((c, op, v)) = e.as_column_cmp()
-            && matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
-            && def.columns.get(c.index()).is_some_and(|d| {
-                d.data_type != rizzdb_core::DataType::Float64 && d.data_type.admits(v)
-            })
-            && !ranged.contains(&c)
-        {
-            ranged.push(c);
-        }
-    }
+    let ranged = ranged_columns(def, rest);
     let read = |index: &IndexDef, range: &rizzdb_core::KeyRange| -> Result<Candidates> {
         let batch = reader.index_range_keep_columns(
             def.id,
@@ -543,25 +739,7 @@ fn ordered_ranges(
         let Some((_, _, index, eq)) = best else {
             continue;
         };
-        let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
-        rest.retain(|e| {
-            let Some((x, op, v)) = e.as_column_cmp() else {
-                return true;
-            };
-            if x != c {
-                return true;
-            }
-            let (l, u) = match op {
-                CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
-                CmpOp::Ge => (Bound::Included(v.clone()), Bound::Unbounded),
-                CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v.clone())),
-                CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
-                CmpOp::Eq | CmpOp::Ne => return true,
-            };
-            lower = crate::plan::tighter(lower.clone(), l, true);
-            upper = crate::plan::tighter(upper.clone(), u, false);
-            false
-        });
+        let (lower, upper) = take_range(rest, c);
         let index_cols: Vec<rizzdb_core::IndexColumn> = index
             .ordered_columns()
             .iter()
@@ -594,7 +772,7 @@ fn ordered_ranges(
                 lower: lower.clone(),
                 upper: upper.clone(),
             };
-            let columns = [c];
+            let columns: [ColumnId; 0] = [];
             let mut seqs: Vec<u64> = Vec::new();
             for batch in reader.table_columns(def.id, &columns, Some(&filter))? {
                 let batch = batch?;

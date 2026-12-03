@@ -3,7 +3,7 @@ id: ADR-0033
 title: "Bitmap indexes over several columns, and numeric bands"
 status: accepted
 created: 2026-11-18
-amended-by: [ADR-0035, ADR-0036]
+amended-by: [ADR-0035, ADR-0036, ADR-0044]
 note: "(Phase 24b); amended in Phase 29a (another format is `UnsupportedFormat`)"
 ---
 
@@ -128,3 +128,11 @@ Decision 5's "Older databases are refused with `Unsupported`" no longer holds: a
 segment or record payload of another format is refused with `Error::UnsupportedFormat { file,
 kind, found, expected }` ([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see
 ADR-0036 and ADR-0018).
+
+### 2026-12-03, ISS-0056
+
+Decision 4 is amended by ADR-0044: in a facet request, range conjuncts (`<`, `<=`, `>`, `>=`)
+on the raw column are answered by its banded position (the bands the range touches, the edge
+bands' rows outside the range left out). Equality conditions still resolve to an unbanded
+position only. SQL declares bands with `BANDS (...)` on a bitmap index's column.
+

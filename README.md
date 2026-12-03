@@ -32,10 +32,12 @@ synchronized systems.
   - **Ordered indexes** (1–16 columns, optional `UNIQUE`) stored as table trees with online builds
     and `ORDER BY ... LIMIT` pushdown ([ADR-0029](docs/adr/0029-ordered-secondary-indexes-as-table-trees.md),
     [ADR-0030](docs/adr/0030-online-index-build-and-representation-drops.md)).
-  - **Bitmap / facet indexes** (1–16 positions, optional numeric bands) for disjunctive faceted
-    counts and bitmap-prefiltered scans ([ADR-0008](docs/adr/0008-bitmap-index-candidate-superset.md),
+  - **Bitmap / facet indexes** (1–16 positions, optional numeric bands, `BANDS (...)`) for
+    disjunctive faceted counts and bitmap-prefiltered scans; a facet request's range on a banded
+    column is answered by its bands ([ADR-0008](docs/adr/0008-bitmap-index-candidate-superset.md),
     [ADR-0032](docs/adr/0032-filtered-facet-counts-and-bitmap-selection.md),
-    [ADR-0033](docs/adr/0033-multi-column-bitmap-indexes-and-bands.md)).
+    [ADR-0033](docs/adr/0033-multi-column-bitmap-indexes-and-bands.md),
+    [ADR-0044](docs/adr/0044-a-facet-request-s-range-answered-by-a-banded.md)).
   - **Persistent full-text indexes** (`CREATE FULLTEXT INDEX`) backed by roaring bitmaps, BM25
     ranking, plural stemming, hyphen folding, typo fallback, and facet-query integration.
 
@@ -49,7 +51,8 @@ CREATE TABLE products (
 ) WITH (storage = 'column');
 
 CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id, price_cents, id);
-CREATE INDEX idx_products_facets    ON products USING BITMAP (category_id, brand);
+CREATE INDEX idx_products_facets    ON products USING BITMAP
+    (category_id, brand, price_cents BANDS (2000, 5000, 10000, 20000));
 CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand);
 ```
 
