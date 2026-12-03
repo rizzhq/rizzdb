@@ -1213,7 +1213,7 @@ impl Lint<'_> {
                 })
                 .collect()
         };
-        let fixture = self.fixture("reference", &["refs/refs.txt"], &dangling)?;
+        let fixture = self.fixture("reference", &["references/references.txt"], &dangling)?;
         let fixtures = self.root.join("tests/fixtures");
         let archive = self.root.join("docs/archive");
         let code = files(&[self.root.join("crates"), self.root.join("tests")], &|p| {
