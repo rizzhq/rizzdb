@@ -805,3 +805,93 @@ mod wide_ranges {
         super::wide_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Column);
     }
 }
+
+/// ADR-0044: a range on a column a banded position holds (`e` in bands `{0} {1, 2} {3, 4}`) is
+/// a condition on the bands it touches, its edge bands' rows outside it left out; the counts
+/// equal the oracle's on every path, with rows changed since the index's install (rechecked)
+/// and with own writes (the edge rows' set is refused: the range stays residual).
+fn banded_ranges_equal_the_oracle(storage: RowStorage) {
+    use rizzdb_core::{Bands, BitmapColumn};
+    let (e, t) = engine(storage, 13, rizzdb_txn::TestHooks::default());
+    let bands = Bands::new(DataType::Int64, vec![Value::Int64(1), Value::Int64(3)]).unwrap();
+    let (i, _) = e
+        .create_bitmap_index(
+            "t_eb",
+            t,
+            &[BitmapColumn {
+                column: ColumnId::new(4),
+                bands: Some(bands),
+            }],
+        )
+        .unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(13);
+    for chunk in 0..4 {
+        let mut tx = e.begin();
+        for k in chunk * 400..(chunk + 1) * 400 {
+            tx.insert(t, random_row(&mut rng, k)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
+    e.maintain();
+    e.checkpoint().unwrap();
+    // Committed after the install: rows the bitmaps answer by recheck.
+    for _ in 0..3 {
+        commit_random(&e, t, &mut rng);
+    }
+    let int = |v: i64| lit(v);
+    let queries = [
+        FacetQuery::table("t").filter(col("e").ge(int(1))),
+        FacetQuery::table("t").filter(col("e").gt(int(1))),
+        FacetQuery::table("t").filter(col("e").lt(int(4))),
+        FacetQuery::table("t").filter(col("e").gt(int(0)).and(col("e").lt(int(3)))),
+        FacetQuery::table("t").filter(col("e").ge(int(1)).and(col("e").le(int(2)))),
+        FacetQuery::table("t")
+            .filter(col("e").ge(int(3)))
+            .select("b", vec![value(2, 1)]),
+        FacetQuery::table("t").filter(col("e").gt(int(10))),
+        FacetQuery::table("t").filter(col("e").lt(int(0))),
+        FacetQuery::table("t")
+            .filter(col("e").ge(int(1)).and(col("a").eq(int(2))))
+            .select("c", vec![value(3, 0), value(3, 4)]),
+    ];
+    // Edge bands holding more than half the rows (`{0}` and `{1, 2}`): not by bands.
+    let wide_edges = FacetQuery::table("t")
+        .filter(col("e").gt(int(0)).and(col("e").le(int(2))))
+        .count("a");
+    let mut own = e.begin();
+    for _ in 0..10 {
+        let k = rng.random_range(0..1_700);
+        write(&mut own, t, &mut rng, k);
+    }
+    let current = e.begin_read_only();
+    check(&current, &wide_edges, "wide edges");
+    let plan = explain_facets(&current, &wide_edges).unwrap();
+    assert!(!plan.contains("bands("), "{plan}");
+    let mut banded = 0;
+    for (n, q) in queries.iter().enumerate() {
+        let q = q.clone().count("a").count("b");
+        for (txn, what) in [(&current, "current"), (&own, "own")] {
+            let what = format!("{storage:?} q {n} {what}");
+            let auto = check(txn, &q, &what);
+            if what.ends_with("current") {
+                assert_eq!(auto, FacetPath::Bitmap, "{what}");
+                let plan = explain_facets(txn, &q).unwrap();
+                assert!(plan.contains("e bands(3) in ("), "{what}: {plan}");
+                banded += 1;
+            }
+        }
+    }
+    assert_eq!(banded, queries.len());
+}
+
+mod banded_ranges {
+    #[test]
+    fn lsm() {
+        super::banded_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Lsm);
+    }
+    #[test]
+    fn column() {
+        super::banded_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Column);
+    }
+}

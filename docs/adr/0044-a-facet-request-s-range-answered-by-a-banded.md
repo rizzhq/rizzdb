@@ -1,0 +1,70 @@
+---
+id: ADR-0044
+title: "A facet request's range answered by a banded position"
+status: accepted
+created: 2026-12-03
+issues: [ISS-0056]
+---
+
+# ADR-0044 — A facet request's range answered by a banded position
+
+- **Status:** Accepted (2026-12-03, ISS-0056)
+- **Related:** amends ADR-0033 decision 4; ADR-0008 (superset with recheck), ADR-0032
+  (filtered facet counts)
+
+## Context
+
+A facet request with a range conjunct (`price BETWEEN a AND b`) is answered by an ordered
+index's entries or, past an eighth of a column table, by a filtered scan of the column
+(ISS-0035, ISS-0040). When the range holds a large share of the table, both read in
+proportion to it: the demo's wide price range within a selected category needs the range over
+the whole table (the category facet's counts are disjunctive), 480k of 1M rows, ~35 ms on a
+laptop and ~90 ms on the deployed instance, against a storefront limit of 40 ms.
+
+ADR-0033 introduced banded positions (fixed bounds, the position's value is the band) and
+decided (decision 4) that a predicate on the raw column is never answered by a banded
+position: bands answered only explicit band selections and counts. A binned bitmap index
+with a candidate check (FastBit) answers a range by the bins it covers and checks the rows
+of the two partly covered bins.
+
+## Decision
+
+1. **A range by bands.** In a facet request (`rizzdb_query::facets`, automatic path), the
+   range conjuncts (`<`, `<=`, `>`, `>=`) on a column that a banded bitmap position holds
+   become a bitmap condition on that position: the bands the range touches. A band whose
+   bounds lie within the range is wholly inside; a band only partly inside (an *edge band*,
+   at most two per range) is in the condition too, and its rows whose value lies outside the
+   range are left out of the request (`FacetRequest::rows_not`). Those rows are found by
+   reading the edge bands' rows (`try_facet_matched_rows`, exact) and their column values.
+   Inside or partly inside is decided on the bounds alone, conservatively (a band that is
+   wholly inside but not provably so is checked as an edge band).
+2. **When not.** The conjuncts stay for the ordered index or the scan (ISS-0035, ISS-0040)
+   when the engine gives no set of the edge bands' rows (the transaction's own writes on the
+   table, an index not covering the snapshot), when the edge bands hold more than half the
+   table's rows (reading them by row would cost more than a scan of the column), or when the
+   range touches no band. A forced path is unchanged.
+3. **Exactness.** The condition is exact as any bitmap condition is (ADR-0008: rows changed
+   since the capture are rechecked by value), and the left-out rows are read at the request's
+   snapshot, so every path answers alike (invariant 1).
+4. **SQL.** `CREATE INDEX … USING BITMAP (col BANDS (b1, b2, …), …)` declares a banded
+   position: literals of the column's type, strictly ascending, 1 to 255 (ADR-0033 decision
+   3's rules, `Bands::new`). `BANDS` on another kind of index is refused.
+
+## Alternatives considered
+
+- **Faster column scans only:** the scan of a range over a large share of a 1M-row column
+  stays proportional to the table; ISS-0055 took it from ~50 to ~35 ms, not below the limit.
+- **Bit-sliced or range-encoded indexes** (ADR-0033's alternative): any range without fixed
+  bounds, but a new index kind; bands exist, and a storefront's price filter moves in fixed
+  steps, so the edge bands are small or absent.
+- **The inside bands' rows as a set** (`rows`) instead of a condition: the same answer with
+  an extra set of up to the whole table built per request; as a condition the engine
+  intersects it with the other conditions it already captures.
+
+## Consequences
+
+- A range over a banded column costs bitmap work and the edge bands' rows, not the range's
+  rows: the demo's wide range 35 → 16 ms on a laptop (ISS-0056).
+- Bands are a schema choice: their bounds decide which ranges are exact without a check.
+  A range across fine bands touches many bands (up to 256 bitmaps OR-ed per counted set).
+- Own writes on the table keep the previous paths for such a request.

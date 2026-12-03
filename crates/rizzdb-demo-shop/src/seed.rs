@@ -189,10 +189,17 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
 
 /// Creates all secondary indexes (bitmap + ordered) if not already present.
 pub fn ensure_indexes(db: &Database) -> Result<()> {
+    // The price in $20 bands up to $5,000 (250 bounds, of at most 255): a price range filter is
+    // answered by the bands it covers, and only its edge bands' rows are read (ADR-0044).
+    let price_bands: Vec<String> = (1..=250).map(|k| (k * 2_000).to_string()).collect();
+    let facets = format!(
+        "CREATE INDEX idx_products_facets ON products USING BITMAP (category_id, brand, color, warranty_months, in_stock, rating_tenths, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, attr_b1, attr_b2, attr_b3, price_cents BANDS ({}))",
+        price_bands.join(", ")
+    );
     let indexes = [
-        // Single 15-column bitmap index covers every shared + category-specific facet in one
-        // table scan at build time (MAX_BITMAP_COLUMNS = 16).
-        "CREATE INDEX idx_products_facets ON products USING BITMAP (category_id, brand, color, warranty_months, in_stock, rating_tenths, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, attr_b1, attr_b2, attr_b3)",
+        // Single 16-position bitmap index covers every shared + category-specific facet and the
+        // price bands in one table scan at build time (MAX_BITMAP_COLUMNS = 16).
+        facets.as_str(),
         // Trailing PK `id` makes ordered-index keys unique so `ORDER BY ..., id` LIMIT pushdown
         // never expands thousands of ties.
         "CREATE INDEX idx_products_price ON products USING ORDERED (price_cents, id)",

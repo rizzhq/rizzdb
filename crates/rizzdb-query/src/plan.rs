@@ -80,7 +80,8 @@ pub enum Scan {
 pub struct BitmapCond {
     /// The index.
     pub index: IndexDef,
-    /// Its position holding the column, unbanded.
+    /// Its position holding the column: unbanded, or banded for a range's bands (ADR-0044;
+    /// `values` are then band numbers).
     pub position: u8,
     /// The values (OR).
     pub values: Vec<Value>,
@@ -95,6 +96,13 @@ impl BitmapCond {
     /// position out of range): a condition the planner builds always holds one.
     pub fn column(&self) -> ColumnId {
         self.index.bitmap_positions()[usize::from(self.position)].column
+    }
+
+    /// Whether the position is banded (`values` are band numbers, ADR-0044).
+    pub fn banded(&self) -> bool {
+        self.index.bitmap_positions()[usize::from(self.position)]
+            .bands
+            .is_some()
     }
 
     /// The engine's condition.

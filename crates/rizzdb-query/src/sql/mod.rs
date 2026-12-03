@@ -361,6 +361,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             name,
             table,
             columns,
+            bands,
             unique,
             bitmap,
             fulltext,
@@ -381,16 +382,23 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             if *fulltext {
                 let _ = engine.create_fulltext_index(name, table_id, col_ids)?;
             } else if *bitmap {
-                if col_ids.len() == 1 {
+                if col_ids.len() == 1 && bands[0].is_none() {
                     let _ = engine.create_index(name, table_id, col_ids[0])?;
                 } else {
-                    let cols: Vec<rizzdb_core::BitmapColumn> = col_ids
+                    let cols = col_ids
                         .into_iter()
-                        .map(|column| rizzdb_core::BitmapColumn {
-                            column,
-                            bands: None,
+                        .zip(bands)
+                        .map(|(column, bounds)| {
+                            let bands = bounds
+                                .as_ref()
+                                .map(|b| {
+                                    let ty = def.columns[column.index()].data_type;
+                                    rizzdb_core::Bands::new(ty, b.clone())
+                                })
+                                .transpose()?;
+                            Ok(rizzdb_core::BitmapColumn { column, bands })
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>>>()?;
                     let _ = engine.create_bitmap_index(name, table_id, &cols)?;
                 }
             } else {
