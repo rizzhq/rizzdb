@@ -98,7 +98,8 @@ pub trait Reader {
     }
     /// Chunked early-stopping ordered-index scan with a row predicate and `ORDER BY … LIMIT`
     /// pushdown (`Txn::index_range_filter_limit`). Default: falls back to `index_range_keep`
-    /// with `IndexKeep::All` and filters in memory.
+    /// with `IndexKeep::All` and filters in memory. `predicate_columns`: every column the
+    /// predicate reads (Phase 68: rows that fail are then rejected from those columns alone).
     #[allow(clippy::too_many_arguments)]
     fn index_range_filter_limit(
         &self,
@@ -108,9 +109,10 @@ pub trait Reader {
         limit: usize,
         tie: &std::ops::Range<usize>,
         prefilter: Option<&rizzdb_txn::BitmapScan>,
+        predicate_columns: &[ColumnId],
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
-        let _ = (desc, limit, tie, prefilter);
+        let _ = (desc, limit, tie, prefilter, predicate_columns);
         let rows = self.index_range_keep(i, range, &rizzdb_txn::IndexKeep::All)?;
         Ok(rows.into_iter().filter(|(_, row)| predicate(row)).collect())
     }
@@ -191,6 +193,37 @@ pub trait Reader {
         columns: &[ColumnId],
     ) -> Result<Batch> {
         self.facet_candidates(r, columns)
+    }
+    /// Phase 68: the rows a facet request matches, as a set, without reading them
+    /// (`Txn::try_facet_matched_rows`). Default: `None` (the caller reads the candidates).
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::try_facet_matched_rows`.
+    fn try_facet_matched_rows(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<Option<rizzdb_txn::Candidates>> {
+        let _ = r;
+        Ok(None)
+    }
+    /// Phase 68: the first `limit` entries of ordered index `i` whose row is in `allowed`, with
+    /// their ties (`Txn::index_entries_within`). Default: `None` (no such walk).
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::index_entries_within`.
+    fn index_entries_within(
+        &self,
+        i: IndexId,
+        desc: bool,
+        limit: usize,
+        tie: usize,
+        allowed: &rizzdb_txn::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<rizzdb_txn::IndexEntries>> {
+        let _ = (i, desc, limit, tie, allowed, max_entries);
+        Ok(None)
     }
     /// Phase 63: [`rizzdb_txn::Txn::fts_search`]. Default: `Unsupported`.
     ///
@@ -396,10 +429,21 @@ impl Reader for Txn<'_> {
         limit: usize,
         tie: &std::ops::Range<usize>,
         prefilter: Option<&rizzdb_txn::BitmapScan>,
+        predicate_columns: &[ColumnId],
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
         profile::timed(Phase::OrderedRead, || {
-            Txn::index_range_filter_limit(self, i, range, desc, limit, tie, prefilter, predicate)
+            Txn::index_range_filter_limit(
+                self,
+                i,
+                range,
+                desc,
+                limit,
+                tie,
+                prefilter,
+                predicate_columns,
+                predicate,
+            )
         })
     }
     fn index_readable(&self, i: IndexId) -> bool {
@@ -472,6 +516,31 @@ impl Reader for Txn<'_> {
         r: &rizzdb_txn::FacetRequest,
     ) -> Option<rizzdb_txn::Estimate> {
         Txn::facet_candidates_estimate(self, r)
+    }
+    fn try_facet_matched_rows(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<Option<rizzdb_txn::Candidates>> {
+        let rows = profile::timed(Phase::FacetCandidates, || {
+            Txn::try_facet_matched_rows(self, r)
+        })?;
+        if let Some(rows) = &rows {
+            profile::count(Counter::FacetCandidates, rows.len());
+        }
+        Ok(rows)
+    }
+    fn index_entries_within(
+        &self,
+        i: IndexId,
+        desc: bool,
+        limit: usize,
+        tie: usize,
+        allowed: &rizzdb_txn::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<rizzdb_txn::IndexEntries>> {
+        profile::timed(Phase::OrderedRead, || {
+            Txn::index_entries_within(self, i, desc, limit, tie, allowed, max_entries)
+        })
     }
     fn fts_search(
         &self,

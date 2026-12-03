@@ -524,11 +524,18 @@ impl Candidates {
     pub fn from_u32(ids: &RoaringBitmap) -> Self {
         let mut chunks: std::collections::BTreeMap<u64, RoaringBitmap> =
             std::collections::BTreeMap::new();
-        for id in ids {
-            let (hi, lo) = split(u64::from(id));
-            // Ascending ids: each chunk is appended to in order.
-            let chunk = chunks.entry(hi).or_default();
-            let _ = chunk.push(lo);
+        let (Some(min), Some(max)) = (ids.min(), ids.max()) else {
+            return Self { chunks };
+        };
+        // Phase 68: each chunk built at once from its ascending ids (a per-id map lookup and
+        // push cost ~10 ms for a 170k-row match).
+        for hi in (min >> 16)..=(max >> 16) {
+            let base = hi << 16;
+            let los = ids.range(base..=base | 0xFFFF).map(|id| id & 0xFFFF);
+            let chunk = RoaringBitmap::from_sorted_iter(los).expect("ascending ids");
+            if !chunk.is_empty() {
+                chunks.insert(u64::from(hi), chunk);
+            }
         }
         Self { chunks }
     }

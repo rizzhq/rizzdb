@@ -1161,6 +1161,295 @@ fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
     assert_eq!(got, expected[3..8].to_vec());
 }
 
+/// Phase 68 (`#40`): `facet_rows` pages from the query's row set (an ordered index walked
+/// within it, the sort column's bitmap values, BM25 within it, or the rows' sort column alone)
+/// and returns what sorting every matching row by the keys and then `RowId` returns: every
+/// query shape, order, direction and page, before and after rows change; and a page from the
+/// set reads only its own rows.
+#[test]
+fn facet_rows_pages_from_the_row_set_equal_the_sorted_rows() {
+    facet_rows_pages_equal_the_sorted_rows(rizzdb::StorageKind::Row);
+}
+
+/// The same on a column table, where a wide range is read from the column.
+#[test]
+fn facet_rows_pages_of_a_column_table_equal_the_sorted_rows() {
+    facet_rows_pages_equal_the_sorted_rows(rizzdb::StorageKind::Column);
+}
+
+#[allow(clippy::unwrap_used)] // a test's body, shared by the two tests above
+fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
+    use rizzdb::profile::{self, Counter};
+    use rizzdb::{FacetQuery, Order, col, lit};
+
+    /// A row as the test's model holds it; `pos` is its insertion order (its `RowId` order).
+    #[derive(Clone, Debug)]
+    struct Item {
+        pos: i64,
+        id: i64,
+        cat: i64,
+        rating: i64,
+        price: i64,
+        w: i64,
+        red: bool,
+    }
+    impl Item {
+        fn new(pos: i64, id: i64) -> Self {
+            Self {
+                pos,
+                id,
+                cat: id % 5,
+                rating: (id * 3) % 10,
+                price: (id * 37) % 200,
+                w: (id * 13) % 50,
+                red: id % 2 == 0,
+            }
+        }
+        fn tier(&self) -> i64 {
+            i64::from(self.price >= 180)
+        }
+        fn values(&self) -> String {
+            let name = if self.red { "red item" } else { "blue item" };
+            format!(
+                "({}, {}, {}, {}, {}, {}, '{name}')",
+                self.id,
+                self.cat,
+                self.rating,
+                self.price,
+                self.w,
+                self.tier()
+            )
+        }
+    }
+
+    const N: i64 = 6_000;
+    let dir = tempdir().unwrap();
+    let config = rizzdb::DatabaseConfig {
+        storage,
+        ..Default::default()
+    };
+    let db = Database::create_with(dir.path(), config).unwrap();
+    db.execute(
+        "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, rating INT NOT NULL, \
+         price INT NOT NULL, w INT NOT NULL, tier INT NOT NULL, name TEXT NOT NULL)",
+    )
+    .unwrap();
+    // Ids in a scrambled order, so `RowId` order is not id order.
+    let mut model: Vec<Item> = (0..N)
+        .map(|pos| Item::new(pos, (pos * 7_919) % N))
+        .collect();
+    for chunk in model.chunks(1_000) {
+        let rows: Vec<String> = chunk.iter().map(Item::values).collect();
+        db.execute(&format!("INSERT INTO items VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    db.execute("CREATE INDEX idx_items_bits ON items USING BITMAP (cat, rating, tier)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_items_price ON items USING ORDERED (price, id)")
+        .unwrap();
+    db.execute("CREATE FULLTEXT INDEX idx_items_fts ON items (name)")
+        .unwrap();
+    assert!(
+        db.wait_indexes_ready("items", Duration::from_secs(30))
+            .unwrap()
+    );
+    db.checkpoint().unwrap();
+
+    type Keep = fn(&Item) -> bool;
+    let ints = |v: &[i64]| v.iter().map(|x| Value::Int64(*x)).collect::<Vec<_>>();
+    let queries: Vec<(&str, FacetQuery, Keep)> = vec![
+        (
+            "two categories",
+            FacetQuery::table("items").select("cat", ints(&[1, 2])),
+            |i| i.cat == 1 || i.cat == 2,
+        ),
+        (
+            "the dearest tenth",
+            FacetQuery::table("items").select("tier", ints(&[1])),
+            |i| i.tier() == 1,
+        ),
+        (
+            "a match and categories",
+            FacetQuery::table("items")
+                .matching("idx_items_fts", "red")
+                .select("cat", ints(&[0, 1, 3])),
+            |i| i.red && [0, 1, 3].contains(&i.cat),
+        ),
+        (
+            "a price range and a category",
+            FacetQuery::table("items")
+                .filter(col("price").lt(lit(Value::Int64(100))))
+                .select("cat", ints(&[2])),
+            |i| i.price < 100 && i.cat == 2,
+        ),
+        (
+            "a match alone",
+            FacetQuery::table("items").matching("idx_items_fts", "blue"),
+            |i| !i.red,
+        ),
+        (
+            "a rating",
+            FacetQuery::table("items").select("rating", ints(&[3])),
+            |i| i.rating == 3,
+        ),
+        (
+            "a filter no index answers",
+            FacetQuery::table("items")
+                .filter(col("w").lt(lit(Value::Int64(25))))
+                .select("cat", ints(&[4])),
+            |i| i.w < 25 && i.cat == 4,
+        ),
+    ];
+    let key_of = |column: &str| -> fn(&Item) -> i64 {
+        match column {
+            "price" => |i| i.price,
+            "rating" => |i| i.rating,
+            _ => |i| i.w,
+        }
+    };
+    let ids = |page: &rizzdb::QueryRows| -> Vec<i64> {
+        page.iter()
+            .map(|r| r.get_i64("id").unwrap().unwrap())
+            .collect()
+    };
+    let check = |model: &[Item], when: &str| {
+        for (name, q, keep) in &queries {
+            let matching: Vec<&Item> = model.iter().filter(|i| keep(i)).collect();
+            let total = matching.len();
+            assert!(total > 100, "{name}: {total}");
+            for column in ["price", "rating", "w"] {
+                for order in [Order::Asc, Order::Desc] {
+                    let key = key_of(column);
+                    let mut sorted = matching.clone();
+                    sorted.sort_by(|a, b| {
+                        let o = key(a).cmp(&key(b));
+                        let o = if order == Order::Desc { o.reverse() } else { o };
+                        o.then(a.pos.cmp(&b.pos))
+                    });
+                    for (offset, limit) in [
+                        (0, 10),
+                        (5, 7),
+                        (30, 100),
+                        (0, 700),
+                        (total - 3, 10),
+                        (total + 5, 10),
+                        (3, 0),
+                    ] {
+                        let (got_total, page) = db
+                            .facet_rows(q, &["id"], &[(column, order)], offset, limit)
+                            .unwrap();
+                        let want: Vec<i64> = sorted
+                            .iter()
+                            .skip(offset)
+                            .take(limit)
+                            .map(|i| i.id)
+                            .collect();
+                        let at = format!("{when}, {name}, {column} {order:?}, {offset}+{limit}");
+                        assert_eq!(got_total, total, "{at}");
+                        assert_eq!(ids(&page), want, "{at}");
+                    }
+                }
+            }
+            // Without a sort: by relevance for a match (any order of the matching rows),
+            // else by `RowId`.
+            let (got_total, page) = db.facet_rows(q, &["id"], &[], 2, 9).unwrap();
+            assert_eq!(got_total, total, "{when}, {name}");
+            let got = ids(&page);
+            assert_eq!(got.len(), 9, "{when}, {name}");
+            if name.contains("match") {
+                assert!(
+                    got.iter().all(|id| matching.iter().any(|i| i.id == *id)),
+                    "{when}, {name}"
+                );
+            } else {
+                let want: Vec<i64> = matching.iter().skip(2).take(9).map(|i| i.id).collect();
+                assert_eq!(got, want, "{when}, {name}");
+            }
+        }
+        // An ordered page under a filter the index does not answer (the rows are read in two
+        // steps: the filter's columns, then the page's rows).
+        for (direction, limit) in [("ASC", 7), ("DESC", 7), ("ASC", 400), ("DESC", 1)] {
+            let (rows, read) = profile::capture(|| {
+                db.query(&format!(
+                    "SELECT id, price FROM items WHERE w < 25 AND rating >= 2 \
+                     ORDER BY price {direction}, id {direction} LIMIT {limit}"
+                ))
+                .unwrap()
+            });
+            assert!(read.counter(Counter::OrderedEntries) > 0, "{read}");
+            let mut want: Vec<&Item> = model.iter().filter(|i| i.w < 25 && i.rating >= 2).collect();
+            want.sort_by_key(|i| (i.price, i.id));
+            if direction == "DESC" {
+                want.reverse();
+            }
+            let want: Vec<i64> = want.iter().take(limit).map(|i| i.id).collect();
+            assert_eq!(ids(&rows), want, "{when}, {direction} {limit}");
+            // By price alone: equal prices in `RowId` order (the read keeps the limit's ties).
+            let rows = db
+                .query(&format!(
+                    "SELECT id, price FROM items WHERE w < 25 AND rating >= 2 \
+                     ORDER BY price {direction} LIMIT {limit}"
+                ))
+                .unwrap();
+            let mut want: Vec<&Item> = model.iter().filter(|i| i.w < 25 && i.rating >= 2).collect();
+            want.sort_by_key(|i| {
+                let price = if direction == "DESC" {
+                    -i.price
+                } else {
+                    i.price
+                };
+                (price, i.pos)
+            });
+            let want: Vec<i64> = want.iter().take(limit).map(|i| i.id).collect();
+            assert_eq!(ids(&rows), want, "{when}, price {direction} {limit}");
+        }
+    };
+    check(&model, "as loaded");
+
+    // A page from the set reads its own rows only: by the ordered index, by the bitmap
+    // values, and by relevance.
+    for (q, order) in [
+        (&queries[0].1, vec![("price", Order::Asc)]),
+        (&queries[0].1, vec![("rating", Order::Desc)]),
+        (&queries[4].1, Vec::new()),
+    ] {
+        let ((_, page), read) =
+            profile::capture(|| db.facet_rows(q, &["id"], &order, 20, 10).unwrap());
+        assert_eq!(page.len(), 10);
+        assert_eq!(read.counter(Counter::RowsFetched), 10, "{order:?}\n{read}");
+    }
+
+    // Rows change: some move between categories, prices and ratings, some go, some come.
+    let mut next_pos = N;
+    for id in (0..N).step_by(97) {
+        let item = model.iter_mut().find(|i| i.id == id).unwrap();
+        item.cat = (item.cat + 1) % 5;
+        item.price = (item.price + 111) % 200;
+        item.rating = (item.rating + 4) % 10;
+        db.execute(&format!(
+            "UPDATE items SET cat = {}, price = {}, rating = {}, tier = {} WHERE id = {id}",
+            item.cat,
+            item.price,
+            item.rating,
+            item.tier()
+        ))
+        .unwrap();
+    }
+    for id in (5..N).step_by(131) {
+        model.retain(|i| i.id != id);
+        db.execute(&format!("DELETE FROM items WHERE id = {id}"))
+            .unwrap();
+    }
+    for id in N..N + 60 {
+        let item = Item::new(next_pos, id);
+        next_pos += 1;
+        db.execute(&format!("INSERT INTO items VALUES {}", item.values()))
+            .unwrap();
+        model.push(item);
+    }
+    check(&model, "after changes");
+}
+
 /// Phase 67 (`#41`): a captured profile names the phases and counters of what a query did, and
 /// `EXPLAIN ANALYZE` prints the plan with the profile of a real run.
 #[test]

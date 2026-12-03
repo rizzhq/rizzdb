@@ -506,3 +506,61 @@ fn growth_is_clamped_at_the_i64_extremes() {
         assert_eq!(folded, batches.len() as u64, "every key by the kernel");
     }
 }
+
+/// Phase 68 (`#40`): keys beyond the typed array's span fold typed too (the sparse groups),
+/// and equal today's fold: keys in the kernel's window and in the sparse groups (one key in
+/// both), over several batches, with every group's key built once; a batch with a NULL takes
+/// today's path and the three merge.
+#[test]
+fn keys_beyond_the_span_fold_typed() {
+    let q = summed(true);
+    let far = 10 * i64::try_from(MAX_SPAN).unwrap();
+    let wide: Vec<(Batch, Vec<usize>)> = (0..4_i64)
+        .map(|b| {
+            let mut rows = vec![r(1, 1), r(2, 2)];
+            // From here on the batch is past the span: 300 distinct far keys, and the
+            // window's keys 1 and 2 again.
+            rows.extend((0..300).map(|i| r(far + 7 * i, i + b)));
+            rows.extend([r(1, 10), r(2, 20), r(-far, 5)]);
+            all(rows)
+        })
+        .collect();
+    let before = group_key_values();
+    let (got, folded) = run(&q, &wide, false);
+    assert_eq!(group_key_values() - before, 303, "one key per group");
+    assert_eq!(
+        folded,
+        4 * 2,
+        "the kernel stops at each batch's first far key"
+    );
+    assert_eq!(got, run(&q, &wide, true).0);
+    assert_eq!(got.len(), 303);
+    assert_eq!(got[0][0], Value::Int64(-far), "groups in key order");
+
+    let mut mixed = wide;
+    mixed.push(all(vec![
+        r(1, 1),
+        (None, Some(1), Some(0), Some(0), Some(0)),
+        r(far, 3),
+    ]));
+    assert_eq!(run(&q, &mixed, false).0, run(&q, &mixed, true).0);
+}
+
+/// Phase 68 (`#40`): an aggregate's `ORDER BY … LIMIT` selects its first groups instead of
+/// sorting every group, with the same result: ties in key order, any limit.
+#[test]
+fn a_limited_order_selects_the_same_groups_as_the_sort() {
+    // 500 groups whose sums tie in runs of five.
+    let rows: Vec<R> = (0..500).map(|k| r(k * 1_000, (k / 5) % 40)).collect();
+    let batches = vec![all(rows)];
+    for order in [Order::Asc, Order::Desc] {
+        let sorted = run(&summed(true).order_by("sum(v)", order), &batches, false).0;
+        assert_eq!(sorted.len(), 500);
+        for limit in [0, 1, 4, 5, 6, 37, 499, 500, 501] {
+            let q = summed(true).order_by("sum(v)", order).limit(limit);
+            let got = run(&q, &batches, false).0;
+            assert_eq!(got, sorted[..limit.min(500)].to_vec(), "{order:?} {limit}");
+            assert_eq!(got, run(&q, &batches, true).0);
+        }
+    }
+}

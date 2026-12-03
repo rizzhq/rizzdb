@@ -228,10 +228,19 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         limit: usize,
         tie: &std::ops::Range<usize>,
         prefilter: Option<&rizzdb_txn::BitmapScan>,
+        predicate_columns: &[ColumnId],
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
-        self.inner
-            .index_range_filter_limit(i, range, desc, limit, tie, prefilter, predicate)
+        self.inner.index_range_filter_limit(
+            i,
+            range,
+            desc,
+            limit,
+            tie,
+            prefilter,
+            predicate_columns,
+            predicate,
+        )
     }
 
     fn index_readable(&self, i: IndexId) -> bool {

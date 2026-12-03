@@ -149,6 +149,8 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                         rizzdb_core::Value::Bool(true)
                     )
                 };
+                let mut pred_columns = Vec::new();
+                res.columns(&mut pred_columns);
                 reader.index_range_filter_limit(
                     index.id,
                     range,
@@ -156,6 +158,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     limit,
                     &tie,
                     prefilter.as_ref(),
+                    &pred_columns,
                     &mut pred,
                 )?
             } else {
@@ -206,6 +209,40 @@ pub(crate) fn order_rows(
         Ordering::Equal
     });
     sel
+}
+
+/// The first `limit` rows of [`order_rows`] (`limit < sel.len()`): the same order, ties by
+/// their place in `sel`, found by selection instead of a sort of every row.
+pub(crate) fn top_rows(
+    outputs: &[&Column],
+    order_by: &[(usize, Order)],
+    sel: Vec<usize>,
+    limit: usize,
+) -> Vec<usize> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let keys: Vec<(&Column, Order)> = order_by.iter().map(|(p, o)| (outputs[*p], *o)).collect();
+    // Each row with its place in `sel`, which breaks ties as the stable sort does.
+    let mut placed: Vec<(usize, usize)> = sel.into_iter().enumerate().collect();
+    let cmp = |x: &(usize, usize), y: &(usize, usize)| {
+        for (col, order) in &keys {
+            let o = cmp_slots(col, x.1, y.1);
+            let o = if *order == Order::Desc {
+                o.reverse()
+            } else {
+                o
+            };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        x.0.cmp(&y.0)
+    };
+    placed.select_nth_unstable_by(limit - 1, cmp);
+    placed.truncate(limit);
+    placed.sort_unstable_by(cmp);
+    placed.into_iter().map(|(_, row)| row).collect()
 }
 
 /// The output batch: `columns[positions[k]]` for every output position `k`, at the rows of
@@ -304,6 +341,74 @@ pub(crate) struct Aggregator<'q> {
     /// summed inputs in kernel order, and every aggregated column once (its NULL check).
     summed_columns: Vec<ColumnId>,
     counted_columns: Vec<ColumnId>,
+    /// Phase 68 (`#40`): the kernel's shape for keys beyond its span ([`SparseGroups`]).
+    sparse: SparseGroups,
+}
+
+/// Phase 68 (`#40`): typed groups for one `I64` key whose values span more than the kernel's
+/// arrays (`MAX_SPAN`): a key's slot from a hash map, slots in first-seen order, per slot
+/// its rows and exact `i128` sums. It folds the rows the kernel leaves of a batch the kernel
+/// accepts (integers, no NULLs), and its totals merge into the groups as the kernel's do.
+/// Before it those rows took the per-row fold: ~1.4 µs a row for the demo's
+/// `GROUP BY product_id` (125k rows, ~100k groups, 170 ms).
+#[derive(Default)]
+struct SparseGroups {
+    slot_of: std::collections::HashMap<i64, u32, std::hash::BuildHasherDefault<KeyHasher>>,
+    keys: Vec<i64>,
+    rows: Vec<u64>,
+    /// Per summed aggregate, per slot.
+    sums: Vec<Vec<i128>>,
+}
+
+/// A multiplicative hash of one `i64` key (`SparseGroups`; the map's order is never read).
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.0 = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl SparseGroups {
+    /// Folds rows `from..` of `keys` and the summed columns `inputs`.
+    fn fold(&mut self, keys: &[i64], inputs: &[&[i64]], from: usize) {
+        self.sums.resize_with(inputs.len(), Vec::new);
+        for (j, &key) in keys[from..].iter().enumerate() {
+            let next = u32::try_from(self.keys.len()).expect("groups fit in u32");
+            let slot = *self.slot_of.entry(key).or_insert(next) as usize;
+            if slot == self.keys.len() {
+                self.keys.push(key);
+                self.rows.push(0);
+                for s in &mut self.sums {
+                    s.push(0);
+                }
+            }
+            self.rows[slot] += 1;
+            for (s, v) in self.sums.iter_mut().zip(inputs) {
+                s[slot] += i128::from(v[from + j]);
+            }
+        }
+    }
+
+    /// The slots' totals, in first-seen order.
+    fn totals(self) -> Vec<SlotTotals> {
+        (0..self.keys.len())
+            .map(|slot| SlotTotals {
+                key: self.keys[slot],
+                rows: self.rows[slot],
+                sums: self.sums.iter().map(|s| s[slot]).collect(),
+            })
+            .collect()
+    }
 }
 
 impl<'q> Aggregator<'q> {
@@ -319,6 +424,7 @@ impl<'q> Aggregator<'q> {
             summed: Vec::new(),
             summed_columns: Vec::new(),
             counted_columns: Vec::new(),
+            sparse: SparseGroups::default(),
         };
         if q.group_by.is_empty() {
             a.group_index(Vec::new());
@@ -387,49 +493,55 @@ impl<'q> Aggregator<'q> {
     pub(crate) fn fold_all(&mut self, layout: &Layout<'_>, batch: &Batch) {
         let n = batch.len();
         let mut flushed: Vec<Vec<SlotTotals>> = Vec::new();
-        let done = match &mut self.kernel {
-            Some(kernel) if n > 0 => {
-                let q = self.q;
-                let int = |c| match layout.column(batch, c).data() {
-                    ColumnVec::Int64(v) => Some(v.as_slice()),
-                    _ => None,
-                };
-                let no_nulls = |c| crate::kernels::all_valid(layout.column(batch, c).validity());
-                let key = q.group_by.first().copied();
-                // Each aggregated column once (`COUNT(v)` and `SUM(v)` read one column).
-                let counted_ok = self.counted_columns.iter().copied().all(no_nulls);
-                let keys = key.map(int);
-                let inputs: Option<Vec<&[i64]>> =
-                    self.summed_columns.iter().map(|c| int(*c)).collect();
-                match (keys, inputs) {
-                    (Some(None), _) | (_, None) => 0,
-                    (keys, Some(inputs)) if counted_ok && key.is_none_or(no_nulls) => {
-                        let keys = keys.flatten();
-                        let mut from = 0;
-                        loop {
-                            match kernel.fold(keys, &inputs, n, from) {
-                                Step::Done => break n,
-                                Step::Rest { from } => break from,
-                                Step::Rebase { from: at, lo, hi } => {
-                                    // The window's integer totals go to the groups (as at
-                                    // `finish`), and new slots cover the rest of the batch.
-                                    let totals = kernel.take_totals();
-                                    kernel.rebase(lo, hi);
-                                    flushed.push(totals);
-                                    from = at;
-                                }
+        let mut done = 0;
+        if let Some(kernel) = &mut self.kernel
+            && n > 0
+        {
+            let q = self.q;
+            let int = |c| match layout.column(batch, c).data() {
+                ColumnVec::Int64(v) => Some(v.as_slice()),
+                _ => None,
+            };
+            let no_nulls = |c| crate::kernels::all_valid(layout.column(batch, c).validity());
+            let key = q.group_by.first().copied();
+            // Each aggregated column once (`COUNT(v)` and `SUM(v)` read one column).
+            let counted_ok = self.counted_columns.iter().copied().all(no_nulls);
+            let keys = key.map(int);
+            let inputs: Option<Vec<&[i64]>> = self.summed_columns.iter().map(|c| int(*c)).collect();
+            match (keys, inputs) {
+                (Some(None), _) | (_, None) => {}
+                (keys, Some(inputs)) if counted_ok && key.is_none_or(no_nulls) => {
+                    let keys = keys.flatten();
+                    let mut from = 0;
+                    done = loop {
+                        match kernel.fold(keys, &inputs, n, from) {
+                            Step::Done => break n,
+                            Step::Rest { from } => break from,
+                            Step::Rebase { from: at, lo, hi } => {
+                                // The window's integer totals go to the groups (as at
+                                // `finish`), and new slots cover the rest of the batch.
+                                let totals = kernel.take_totals();
+                                kernel.rebase(lo, hi);
+                                flushed.push(totals);
+                                from = at;
                             }
                         }
+                    };
+                    crate::kernels::count_kernel_rows(done);
+                    // Phase 68: the rows beyond the kernel's span, still typed.
+                    if let Some(keys) = keys
+                        && done < n
+                    {
+                        self.sparse.fold(keys, &inputs, done);
+                        done = n;
                     }
-                    _ => 0,
                 }
+                _ => {}
             }
-            _ => 0,
-        };
+        }
         for totals in flushed {
             self.merge_totals(totals);
         }
-        crate::kernels::count_kernel_rows(done);
         if done < n {
             let rest: Vec<usize> = (done..n).collect();
             self.fold_rows(layout, batch, &rest);
@@ -470,8 +582,72 @@ impl<'q> Aggregator<'q> {
 
     /// Adds the kernel's slots to their groups (each typed key becomes a `Value` once, here).
     fn merge_kernel(&mut self) {
-        if let Some(kernel) = self.kernel.take() {
-            self.merge_totals(kernel.totals());
+        let kernel = match self.kernel.take() {
+            Some(kernel) => kernel.totals(),
+            None => Vec::new(),
+        };
+        let sparse = std::mem::take(&mut self.sparse);
+        if self.q.group_by.is_empty() || !self.keys.is_empty() {
+            self.merge_totals(kernel);
+            self.merge_totals(sparse.totals());
+            return;
+        }
+        // Phase 68 (`#40`): no group yet (every row was typed), so the groups are the totals
+        // in key order, built at once: a group per total through the key index cost ~1 µs
+        // (two lookups of a `Vec<Value>` key and its copies; 100 ms for 100k groups).
+        let mut slots: Vec<u32> = (0..u32::try_from(sparse.keys.len()).expect("fits")).collect();
+        slots.sort_unstable_by_key(|s| sparse.keys[*s as usize]);
+        let n = kernel.len() + slots.len();
+        crate::budget::charge(n.saturating_mul(crate::budget::GROUP_BYTES));
+        self.keys.reserve(n);
+        self.counts.reserve(n);
+        let mut kernel = kernel.into_iter().peekable();
+        for slot in slots {
+            let slot = slot as usize;
+            let key = sparse.keys[slot];
+            while let Some(t) = kernel.next_if(|t| t.key < key) {
+                self.push_group(t.key, t.rows, |a| t.sums[a]);
+            }
+            // A key in the kernel's window and, later in its batch, in the sparse groups.
+            let both = kernel.next_if(|t| t.key == key);
+            let (rows, more) = match &both {
+                Some(t) => (t.rows, Some(&t.sums)),
+                None => (0, None),
+            };
+            self.push_group(key, sparse.rows[slot] + rows, |a| {
+                sparse.sums[a][slot] + more.map_or(0, |m| m[a])
+            });
+        }
+        for t in kernel {
+            self.push_group(t.key, t.rows, |a| t.sums[a]);
+        }
+    }
+
+    /// A new group of key `key` with `rows` rows and the summed aggregates' sums `sum_at`
+    /// (by kernel order), without the key index: only for the last groups made
+    /// ([`Aggregator::merge_kernel`]), distinct keys.
+    fn push_group(&mut self, key: i64, rows: u64, sum_at: impl Fn(usize) -> i128) {
+        let q = self.q;
+        crate::kernels::count_group_keys(1);
+        let key = Value::from_physical(q.output[0].1, rizzdb_core::Physical::I64(key));
+        self.keys.push(vec![key]);
+        self.counts
+            .push(usize::try_from(rows).expect("rows fit usize"));
+        let rows = i64::try_from(rows).expect("rows fit i64");
+        let mut summed = 0;
+        for (a, agg) in q.aggs.iter().enumerate() {
+            let mut s = Sums::default();
+            if agg.column.is_some() {
+                s.non_null = rows;
+                if matches!(agg.func, AggFunc::Sum | AggFunc::Avg) {
+                    s.int = sum_at(summed);
+                    summed += 1;
+                }
+            }
+            self.sums[a].push(s);
+        }
+        for e in &mut self.extremes {
+            e.push_group();
         }
     }
 
@@ -575,7 +751,14 @@ impl<'q> Aggregator<'q> {
         perm.sort_by(|&a, &b| self.keys[a].cmp(&self.keys[b]));
         let mut perm = {
             let outputs: Vec<&Column> = columns.iter().collect();
-            order_rows(&outputs, &q.order_by, perm)
+            match q.limit {
+                // Phase 68: the first `limit` groups of the order (ties in key order), not a
+                // sort of every group.
+                Some(limit) if limit < n && !q.order_by.is_empty() => {
+                    top_rows(&outputs, &q.order_by, perm, limit)
+                }
+                _ => order_rows(&outputs, &q.order_by, perm),
+            }
         };
         if let Some(limit) = q.limit {
             perm.truncate(limit);

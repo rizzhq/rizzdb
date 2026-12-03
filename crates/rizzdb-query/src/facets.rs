@@ -573,6 +573,42 @@ fn ordered_ranges(
         } else {
             rizzdb_core::KeyRange::index_prefix(&index_cols, &eq)?
         };
+        // Phase 68 (`#40`): a wide range of a column table is read from the column (one
+        // filtered scan, ~0.03 µs a row) rather than from the index (an entry and its row's
+        // visibility, ~0.3 µs): past an eighth of the table in entries.
+        let entries = match (
+            reader.ordered_range_estimate(index.id, &range),
+            reader.ordered_range_estimate(index.id, &prefix),
+        ) {
+            (Some(inside), Some(all)) if !def.columns[c.index()].nullable => {
+                Some(inside.min(all.saturating_sub(inside)))
+            }
+            (inside, _) => inside,
+        };
+        if def.storage == TableStorage::Column
+            && let (Some(entries), Some(rows)) = (entries, reader.table_rows_estimate(def.id))
+            && entries.saturating_mul(8) > rows
+        {
+            let filter = rizzdb_core::ValueRange {
+                column: c,
+                lower: lower.clone(),
+                upper: upper.clone(),
+            };
+            let columns = [c];
+            let mut seqs: Vec<u64> = Vec::new();
+            for batch in reader.table_columns(def.id, &columns, Some(&filter))? {
+                let batch = batch?;
+                seqs.extend(batch.row_ids.iter().map(|id| id.sequence));
+                crate::budget::check()?;
+            }
+            crate::budget::charge_checked(std::mem::size_of_val(seqs.as_slice()))?;
+            let set = profile::timed(Phase::SetBuild, || Candidates::from_sorted(seqs));
+            out.rows = Some(match out.rows.take() {
+                Some(prev) => prev.and(&set),
+                None => set,
+            });
+            continue;
+        }
         let outside_fewer = !def.columns[c.index()].nullable
             && match (
                 reader.ordered_range_estimate(index.id, &range),
@@ -854,9 +890,27 @@ pub fn facet_rows(
     let take_n = offset.saturating_add(limit);
     let mut total = 0usize;
 
+    // Phase 68 (`#40`): when the engine request is the whole query, its rows as a set (no row
+    // read), and the page from the set: BM25 within it, or the sort column's ordered index
+    // walked within it, or the rows' sort columns alone.
+    let whole = match (&plan.request, &request) {
+        (Some(r), _) if plan.residual.is_none() => Some(r),
+        (None, Some(r)) if plan.filter.is_none() && plan.selections.is_empty() => Some(r),
+        _ => None,
+    };
+    let matched = match whole.map(|r| reader.try_facet_matched_rows(r)) {
+        Some(Ok(set)) => set,
+        Some(Err(Error::NotCovered { .. })) | None => None,
+        Some(Err(e)) => return Err(e),
+    };
+
     // Phase 67: choosing the page is the sort (the reads inside have their own phases).
     let sort_timer = profile::timer(Phase::Sort);
-    let page: Vec<RowId> = if let Some((index, text)) = &q.text
+    let page: Vec<RowId> = if let Some(set) = &matched {
+        total = usize::try_from(set.len()).unwrap_or(usize::MAX);
+        let whole = whole.expect("the set's request");
+        page_of_set(reader, q, &plan, whole, &keys, set, (offset, limit))?
+    } else if let Some((index, text)) = &q.text
         && keys.is_empty()
     {
         let mut within = rizzdb_txn::RoaringBitmap::new();
@@ -963,7 +1017,9 @@ pub fn facet_rows(
             .map(|(_, id)| id)
             .collect()
     };
-    profile::count(profile::Counter::SortRows, total as u64);
+    if matched.is_none() {
+        profile::count(profile::Counter::SortRows, total as u64);
+    }
     drop(sort_timer);
 
     // The page's columns, read directly for its rows only (no bitmap index required, never a
@@ -1010,6 +1066,263 @@ pub fn facet_rows(
         row_ids: page,
         rows,
     })
+}
+
+/// Phase 68: the most rows a sorted page may skip and keep for the ordered-index walk.
+const WALK_PAGE_MAX: usize = 4_096;
+
+/// Phase 68 (`#40`): the page `(offset, limit)` of the rows `set` (the query's rows, exact),
+/// ordered by `keys` then `RowId`; without keys, by BM25 relevance for a full-text query, else
+/// by `RowId`.
+fn page_of_set(
+    reader: &impl Reader,
+    q: &FacetQuery,
+    plan: &FacetPlan,
+    whole: &FacetRequest,
+    keys: &[(ColumnId, crate::Order)],
+    set: &Candidates,
+    (offset, limit): (usize, usize),
+) -> Result<Vec<RowId>> {
+    let take_n = offset.saturating_add(limit);
+    let total = usize::try_from(set.len()).unwrap_or(usize::MAX);
+    if limit == 0 || offset >= total {
+        return Ok(Vec::new());
+    }
+    if keys.is_empty() {
+        return Ok(match &q.text {
+            Some((index, text)) => reader
+                .fts_rank(index, text, Some(&set.to_u32()), take_n)?
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .collect(),
+            None => set
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(RowId::new)
+                .collect(),
+        });
+    }
+    if let Some(page) = page_by_values(reader, plan, whole, keys, offset, limit)? {
+        return Ok(page);
+    }
+    let by_keys = |a: &(Vec<Value>, RowId), b: &(Vec<Value>, RowId)| {
+        cmp_sort_keys(&a.0, a.1, &b.0, b.1, keys)
+    };
+    if let Some(mut entries) = walk_sorted(reader, plan, keys, set, take_n)? {
+        profile::count(profile::Counter::SortRows, entries.len() as u64);
+        entries.sort_by(by_keys);
+        return Ok(entries
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, id)| id)
+            .collect());
+    }
+    // The rows' sort columns alone.
+    let mut columns: Vec<ColumnId> = keys.iter().map(|(c, _)| *c).collect();
+    columns.sort_unstable();
+    columns.dedup();
+    let ids: Vec<RowId> = set.iter().map(RowId::new).collect();
+    let batch = reader.fetch_rows_columns(plan.table, &ids, &columns)?;
+    crate::budget::charge_batch(&batch);
+    crate::budget::check()?;
+    let layout = Layout(&columns);
+    // The rows by position: a comparison reads the sort columns in place (no key per row).
+    // A sort column of integers without NULLs compares its stored values (their order is
+    // the values').
+    let ints: Vec<Option<&[i64]>> = keys
+        .iter()
+        .map(|(c, _)| {
+            let column = layout.column(&batch, *c);
+            match column.data() {
+                rizzdb_core::ColumnVec::Int64(v) if column.validity().iter().all(|x| *x) => {
+                    Some(v.as_slice())
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let by_position = |a: &u32, b: &u32| {
+        let (a, b) = (*a as usize, *b as usize);
+        for ((c, o), ints) in keys.iter().zip(&ints) {
+            let ord = match ints {
+                Some(v) => v[a].cmp(&v[b]),
+                None => {
+                    let column = layout.column(&batch, *c);
+                    column.get(a).cmp(&column.get(b))
+                }
+            };
+            let ord = if *o == crate::Order::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            if ord.is_ne() {
+                return ord;
+            }
+        }
+        batch.row_ids[a].cmp(&batch.row_ids[b])
+    };
+    let mut rows: Vec<u32> =
+        (0..u32::try_from(batch.row_ids.len()).expect("a batch's rows")).collect();
+    crate::budget::charge_checked(std::mem::size_of_val(rows.as_slice()))?;
+    profile::count(profile::Counter::SortRows, rows.len() as u64);
+    if take_n < rows.len() {
+        rows.select_nth_unstable_by(take_n, by_position);
+        rows.truncate(take_n);
+    }
+    rows.sort_by(by_position);
+    Ok(rows
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|r| batch.row_ids[r as usize])
+        .collect())
+}
+
+/// Phase 68: the most values of the sort column a page may span for [`page_by_values`].
+const PAGE_VALUES_MAX: usize = 64;
+
+/// Phase 68 (`#40`): the page of `whole`'s rows ordered by one column that has a bitmap index
+/// and no condition in the query, from the bitmaps alone: the column's counts under `whole`
+/// say which values the page spans, and each such value's rows (`whole` and the value, as a
+/// set) are its rows in `RowId` order. No row is read (but a recheck's). `None` when the sort
+/// is not such a column, the page spans more than [`PAGE_VALUES_MAX`] values, or an index does
+/// not cover the snapshot.
+fn page_by_values(
+    reader: &impl Reader,
+    plan: &FacetPlan,
+    whole: &FacetRequest,
+    keys: &[(ColumnId, crate::Order)],
+    offset: usize,
+    limit: usize,
+) -> Result<Option<Vec<RowId>>> {
+    let &[(c, order)] = keys else {
+        return Ok(None);
+    };
+    // A condition on the column (a selection, a filter conjunct, a range) reads it.
+    if plan.needed.contains(&c) || plan.banded.contains_key(&c) {
+        return Ok(None);
+    }
+    let indexes = reader.indexes_of(plan.table);
+    let Some((index, position)) = bitmap_index_on(&plan.def, &indexes, c) else {
+        return Ok(None);
+    };
+    let at = IndexColumn::new(index.id, position);
+    let not_covered = |e: Error| match e {
+        Error::NotCovered { .. } => Ok(None),
+        e => Err(e),
+    };
+    let mut counted = whole.clone();
+    counted.counts = vec![at];
+    let counts = match reader.try_facet_counts_filtered(&counted) {
+        Ok(counts) => counts,
+        Err(e) => return not_covered(e),
+    };
+    let mut values = counts.columns.into_iter().next().unwrap_or_default();
+    if order == crate::Order::Desc {
+        values.reverse();
+    }
+    // The values the page spans, each with the rows to skip and to keep of it.
+    let mut spans: Vec<(Value, usize, usize)> = Vec::new();
+    let (mut before, mut left) = (0usize, limit);
+    for (value, n) in values {
+        if left == 0 {
+            break;
+        }
+        let skip = offset.saturating_sub(before).min(n);
+        let keep = (n - skip).min(left);
+        if keep > 0 {
+            spans.push((value, skip, keep));
+            left -= keep;
+        }
+        before += n;
+    }
+    if spans.len() > PAGE_VALUES_MAX {
+        return Ok(None);
+    }
+    let mut page = Vec::with_capacity(limit.min(1024));
+    for (value, skip, keep) in spans {
+        let mut of_value = counted.clone();
+        of_value
+            .filters
+            .push(FacetSelect::new(at.index, at.position, vec![value]));
+        match reader.try_facet_matched_rows(&of_value) {
+            Ok(Some(rows)) => page.extend(rows.iter().skip(skip).take(keep).map(RowId::new)),
+            Ok(None) => return Ok(None),
+            Err(e) => return not_covered(e),
+        }
+        crate::budget::check()?;
+    }
+    Ok(Some(page))
+}
+
+/// Phase 68 (`#40`): the first `take_n` rows of `set` in the order of `keys`, with their ties,
+/// from an ordered index that starts with the sort columns: each row's sort values and id,
+/// unsorted within ties. `None` when no index fits (the sort columns in one direction, not
+/// nullable, not `Float64`, as the planner's `ORDER BY … LIMIT` pushdown), when the set is too
+/// sparse for a walk to pay (a walk passes `rows / |set|` entries per row kept; reading the
+/// set's rows instead costs `|set|`), or when the walk ran past its bound (large ties).
+fn walk_sorted(
+    reader: &impl Reader,
+    plan: &FacetPlan,
+    keys: &[(ColumnId, crate::Order)],
+    set: &Candidates,
+    take_n: usize,
+) -> Result<Option<rizzdb_txn::IndexEntries>> {
+    let (_, first) = keys[0];
+    if take_n > WALK_PAGE_MAX || keys.iter().any(|(_, o)| *o != first) {
+        return Ok(None);
+    }
+    let plain = keys.iter().all(|(c, _)| {
+        let column = &plan.def.columns[c.index()];
+        !column.nullable && column.data_type != rizzdb_core::DataType::Float64
+    });
+    let Some(rows) = reader.table_rows_estimate(plan.table) else {
+        return Ok(None);
+    };
+    let (n, kept) = (take_n as u64, set.len());
+    let expected = n.saturating_mul(rows) / kept.max(1);
+    if !plain || expected.saturating_mul(16) > kept {
+        return Ok(None);
+    }
+    let Some(index) = reader.indexes_of(plan.table).into_iter().find(|i| {
+        i.ordered_columns()
+            .iter()
+            .take(keys.len())
+            .eq(keys.iter().map(|(c, _)| c))
+            && i.ordered_columns().len() >= keys.len()
+            && reader.index_readable(i.id)
+    }) else {
+        return Ok(None);
+    };
+    // The rows kept may all lie late in the order (headphones are not the dearest products):
+    // the walk stops after an eighth of the set's size in entries, a fraction of what reading
+    // the set's sort column then costs (measured: an entry ~0.2 µs, a row's column ~0.12 µs).
+    let bound = usize::try_from((kept / 8).max(4_096)).unwrap_or(usize::MAX);
+    let walk = reader.index_entries_within(
+        index.id,
+        first == crate::Order::Desc,
+        take_n,
+        keys.len(),
+        set,
+        bound,
+    );
+    match walk {
+        Ok(Some(entries)) => Ok(Some(
+            entries
+                .into_iter()
+                .map(|(mut tuple, id)| {
+                    tuple.truncate(keys.len());
+                    (tuple, id)
+                })
+                .collect(),
+        )),
+        Ok(None) | Err(Error::NotCovered { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn cmp_sort_keys(
