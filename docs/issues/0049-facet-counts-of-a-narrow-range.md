@@ -15,3 +15,4 @@ created: 2026-12-03
 
 - The facet counts of a narrow price range within a category (2,391 rows) take 32 ms; profile
   the range conjunct's ordered read.
+- General case: a selective range conjunct combined with an equality, in any table.

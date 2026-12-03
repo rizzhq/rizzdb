@@ -15,3 +15,5 @@ created: 2026-12-03
 
 - The database opens in 4–5 s, once in 40 starts in 16.6 s (cause unknown; not changed by
   Phases 67–69).
+- General case: the open time of any database of this size (manifest, indexes, statistics),
+  and its variance on a slow disk; not a shortcut for the demo's data.

@@ -105,6 +105,13 @@ the code does not do.
 ## Measurements
 
 - Only where an exit criterion is a measured figure.
+- **An engine change must help every user, not the measurement.** A figure (the demo's, a
+  benchmark's) shows where a cost is; the change removes that cost for the class of workloads
+  that has it. Its spec names that class without the measured case, its tests include a case
+  that is not the measured data, and it is on by default. Not allowed: a special case for one
+  query, schema or dataset, a default tuned to one deployment, a flag only the measurement
+  sets. A deployment's own settings (cache size, memory budget) belong to its configuration,
+  not to the engine's defaults. A target only reachable otherwise is reported as missed.
 - Targets and the protocol are fixed before the data; a missed target is reported, not moved.
 - The engine is measured as it would be deployed (maintenance, preallocation and GC on).
 

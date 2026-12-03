@@ -18,8 +18,7 @@ within its memory under concurrent heavy queries.
 
 ## Exit criteria
 
-**Proposed on 2026-12-03, awaiting the user's approval.** Once approved, changing a criterion is
-the user's decision (`AGENTS.md`). Baselines are the deployed revision `e237267` (ISS-0044)
+**Approved by the user on 2026-12-03.** Changing a criterion is the user's decision (`AGENTS.md`). Baselines are the deployed revision `e237267` (ISS-0044)
 unless noted; ISS-0052 measures all of them by the protocol below before other code changes.
 
 | # | Criterion | Target | Baseline |
@@ -50,6 +49,13 @@ unless noted; ISS-0052 measures all of them by the protocol below before other c
 In: the engine paths the demo's requests use (reads, facets, aggregates, scans, the cache,
 open), the demo's configuration, and the robustness caps a long-running instance needs
 (ISS-0043, ISS-0051). Out: new demo features, the UI, other deployments.
+
+The demo shows where costs are; it is not what the engine is tuned for. Every engine change of
+this milestone helps the class of workloads that has the cost, not the demo's requests alone
+([development process, "Measurements"](../development-process.md#measurements)): no special
+case for the demo's schema, data or queries, no default tuned to its instance. The demo's own
+settings change in its configuration. A criterion only reachable by a demo-specific change is
+reported as missed at the close.
 
 ## Outcome
 

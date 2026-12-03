@@ -39,6 +39,11 @@ Set `status: in-progress` and commit that with the first work. If the issue chan
 or public API, write `## Behavior` and `## Tests` into its file before the code: that is its
 spec. Commit subjects end with `(ISS-NNNN)`.
 
+An engine change helps every user, not a measurement: its spec names the class of workloads
+with the cost (not the demo's or a benchmark's query), its tests include data other than the
+measured case, and it is on by default; no special case for one query, schema or dataset and no
+default tuned to one deployment (`docs/development-process.md#measurements`).
+
 ## Close an issue
 
 In the closing commit: `status: done`, `closed: <date>`, a `## Outcome` (delivered as

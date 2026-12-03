@@ -18,6 +18,9 @@
   comments cite decisions and rules, not issues or phases
   ([identifiers](docs/development-process.md#identifiers))
 - Noticed friction or an improvement? Append a line to [docs/suggestions.md](docs/suggestions.md).
+- Engine changes help every user, not a benchmark or the demo: no special case for one query,
+  schema or dataset, no default tuned to one deployment
+  ([process, "Measurements"](docs/development-process.md#measurements)).
 - Stop and ask the user before: changing a milestone exit criterion, deferring a safety or
   resource-bound defect, spending above the plan's limits.
 - Independent reviews: `docs/reviews/` (past ones in `docs/archive/reviews/`) — do not read

@@ -25,7 +25,8 @@ closed: 2026-12-05         # once done
 ## Goal
 
 What is wrong or missing now, with the figure or case that shows it, and what will be true when
-the issue closes.
+the issue closes. For an engine change: the class of workloads that has the cost, stated
+without the case that showed it (an engine change helps every user, not one measurement).
 
 ## Behavior
 

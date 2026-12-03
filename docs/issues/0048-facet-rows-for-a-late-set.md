@@ -17,3 +17,4 @@ created: 2026-12-03
   order ("headphones" by price descending: 25k entries walked, then the sort column of
   170k rows, ~27 ms against ~5 ms ascending). Start the walk at the set's extreme key (zone
   maps, or the bitmap of a banded position).
+- General case: an ordered walk filtered by a set whose rows cluster anywhere in the order.
