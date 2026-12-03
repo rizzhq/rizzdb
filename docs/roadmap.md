@@ -73,6 +73,10 @@ Statuses: `Planned` · `In progress` · `Done`.
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
     over the server; connection and idle-transaction timeouts; metrics endpoint.
 - **`#44` — Demo latencies, continued** *(split from `#42`, 2026-12-03)*
+  - First reads on the deployed instance are now mostly file reads: one small read per column
+    chunk (9,903 reads of ~700 bytes: 366 ms on Cloud Run, 13 ms locally; "Laptops by CPU/RAM"
+    614 ms first, 382 ms after other requests, 140–170 ms repeated). Read a group's or adjacent
+    chunks in one read.
   - The demo's block cache (16 MiB) does not hold a bulk read's chunks beside the other
     requests' (two thirds evicted within a minute); decide its share of the budget.
   - Cold start: the database opens in 4–5 s, once in 40 starts in 16.6 s (cause unknown; not

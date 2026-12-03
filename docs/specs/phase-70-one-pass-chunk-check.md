@@ -54,8 +54,15 @@
   | `category=2&min_price=10000&max_price=90000` | 74 ms | 55 ms | 46 ms | 45 ms |
 
   The same query after other requests had evicted two thirds of its chunks: 588 → 163 ms.
+- The deployed demo (revision `3316a8a`, a new instance, engine time): "Laptops by CPU/RAM"
+  first 614 ms (`file_read` 366 ms, `bitmap_scan` 208 ms; before 1.26 s with `bitmap_scan`
+  840 ms), after other requests 382 ms (before 1.22 s), repeated 139–171 ms; the first sorted
+  pages 132 and 126 ms (before 338 and 226 ms). One reading each; warm times varied more
+  than between the two revisions.
 - **Not done** (`#44` unless noted):
-  - The deployed demo was not measured at this commit (see the roadmap entry once it is).
+  - What is left of a first read on the deployed instance is the file reads: 9,903 reads of
+    about 700 bytes take 366 ms there (13 ms locally). Read a group's chunks, or adjacent
+    chunks, in one read.
   - The block cache of the demo (16 MiB, a quarter of its 64 MiB budget) still does not hold
     one such query's chunks beside the other requests'; a miss is now cheaper, not rarer.
   - The cold start that took 16.6 s once in 40 starts is unexplained.
