@@ -203,5 +203,6 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   (and `item_8_harnesses_complete_at_small_scale` asserts `blocks_per_op >= 1.0` on warm point
   reads). The pinned crash seeds and `item_8` warm-read assert need updating for `RowCache`.
   **accepted** (2026-12-02): seeds re-pinned by a `release-checked` search (`crash_loop.rs`),
-  `lsm_reads` runs without the row cache; the nightly full matrix moved to 03:17 UTC (the 03:00
-  schedule had not started on 2026-12-02).
+  `lsm_reads` runs without the row cache. The `ci.yml` schedule never started (03:00 on
+  2026-12-02, 03:17 on 2026-12-03; hand-started runs fine, the schedule's actor a user); the
+  nightly matrix moved to its own `nightly.yml` (02:41 UTC) calling `ci.yml`.
