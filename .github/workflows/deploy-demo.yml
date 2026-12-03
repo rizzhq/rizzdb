@@ -10,12 +10,28 @@ name: Deploy demo
 # `rizzdb-demo`), whose condition admits only this workflow on `main` of this repository,
 # started by `workflow_run` or `workflow_dispatch`; it impersonates `rizzdb-demo-deploy`, which
 # may push to the `rizzdb-demo` repository and deploy Cloud Run services, nothing else.
+#
+# Started by hand with `measure`, it deploys nothing: it measures the deployed service by
+# MS-0006's protocol (scripts/demo-measure.py, a fresh instance per start as a new revision)
+# and uploads the readings as the artifact `demo-measure-<run id>`:
+#   gh api -X POST repos/rizzhq/rizzdb/actions/workflows/deploy-demo.yml/dispatches \
+#     -f ref=main -F 'inputs[measure]=true' [-f 'inputs[only]=E3,E4']
+# It shares the deploys' concurrency group, so no deploy replaces the service while it runs.
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      measure:
+        description: "Measure the deployed service (MS-0006's protocol) instead of deploying"
+        type: boolean
+        default: false
+      only:
+        description: "measure: the criteria (e.g. E3,E4); empty = E1-E5"
+        required: false
+        default: ""
 
 # Deploys run one at a time, in order; a queued one replaces an older queued one.
 concurrency:
@@ -37,7 +53,7 @@ env:
 jobs:
   deploy:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.measure) ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
@@ -177,3 +193,37 @@ jobs:
           done
           echo "::error::$URL/api/health did not answer 200"
           exit 1
+
+  measure:
+    if: github.event_name == 'workflow_dispatch' && inputs.measure
+    runs-on: ubuntu-latest
+    # 20 requests x 3 fresh starts (E2) at about a minute each, then E3-E5.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT }}
+          workload_identity_provider: projects/835638806236/locations/global/workloadIdentityPools/github/providers/rizzdb-demo
+          service_account: rizzdb-demo-deploy@jsedlacek-nexdb-bench.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Measure
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          python3 scripts/demo-measure.py run --target cloudrun \
+            --service "$SERVICE" --region "$GCP_REGION" --project "$GCP_PROJECT" \
+            --only "${ONLY:-E1,E2,E3,E4,E5}" --label "deployed ${GITHUB_SHA:0:7}" \
+            --out demo-measure.json --report demo-measure.md
+          cat demo-measure.md >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demo-measure-${{ github.run_id }}
+          path: |
+            demo-measure.json
+            demo-measure.md

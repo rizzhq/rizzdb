@@ -35,10 +35,18 @@ const MAX_HEADER_LINES: usize = 64;
 /// When this process's server started (Unix ns), set by the first [`DemoHttpServer::bind`]:
 /// with the process id it names the instance, so a measurement tells a restart apart.
 static STARTED_UNIX_NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static OPEN_MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+
+/// Records how long this process took to open (and check) its database, for `GET /api/memory`.
+/// The first call wins.
+pub fn record_open_ms(ms: f64) {
+    OPEN_MS.get_or_init(|| ms);
+}
 
 /// `GET /api/memory`: the process's resident memory now and at its peak (`VmRSS`, `VmHWM` of
-/// `/proc/self/status`; null where there is none) and the instance's id. No database work, so
-/// a measurement can read it without touching the caches.
+/// `/proc/self/status`; null where there is none), the instance's id and its open time
+/// (`record_open_ms`; null if not recorded). No database work, so a measurement can read it
+/// without touching the caches.
 #[allow(clippy::disallowed_methods)] // procfs of this process, not database storage (ADR-0011)
 fn memory_json() -> serde_json::Value {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -58,6 +66,7 @@ fn memory_json() -> serde_json::Value {
         "rss_bytes": kib("VmRSS:"),
         "peak_rss_bytes": kib("VmHWM:"),
         "instance": format!("{}-{started}", std::process::id()),
+        "open_ms": OPEN_MS.get().copied(),
     })
 }
 

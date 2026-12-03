@@ -38,6 +38,25 @@ deploys every commit of `main` that passed `CI`:
    and deploys it with `gcloud run deploy` (the revision is labelled with the commit), then checks
    `/api/health` on the live URL. The run shows the URL as the `demo` environment.
 
+### Measuring the deployed demo (MS-0006's protocol)
+
+The same workflow started by hand with `measure` deploys nothing: it runs
+`scripts/demo-measure.py run --target cloudrun` on the runner and measures the live service by
+MS-0006's protocol (each fresh start is a new revision; about an hour for E1–E5). It uses the
+deploy's identity (which may update the service) and its concurrency group (no deploy replaces
+the service meanwhile). The tables are in the run's summary; the readings are the artifact
+`demo-measure-<run id>`:
+
+```bash
+gh api -X POST repos/rizzhq/rizzdb/actions/workflows/deploy-demo.yml/dispatches -f ref=main -F 'inputs[measure]=true'
+gh api -X POST repos/rizzhq/rizzdb/actions/workflows/deploy-demo.yml/dispatches -f ref=main -F 'inputs[measure]=true' -f 'inputs[only]=E3,E4'
+gh api 'repos/rizzhq/rizzdb/actions/artifacts?name=demo-measure-<run id>'   # then .../artifacts/<id>/zip
+```
+
+`scripts/demo-measure.py report demo-measure.json --before <earlier>.json` compares two runs.
+The bench VM's suite `demo-local` measures a build of a commit on a VM instead
+([bench-gcp.md](bench-gcp.md)): a development signal, not the criteria's figure.
+
 ### GCP resources
 
 All in the project `jsedlacek-nexdb-bench` (shared with the [bench host](bench-gcp.md)), region

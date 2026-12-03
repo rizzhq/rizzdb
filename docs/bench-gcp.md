@@ -63,10 +63,7 @@ nothing has to be approved.
   never see the key. Run sessions on the `rizzdb` environment; the Default environment has no
   key.
 - **Limits enforced by the gateway:**
-  - machines from `BENCH_MACHINES` only: `c3-standard-4-lssd` (the default) and `e2-medium`
-    (since 2026-12-03, for a suite that measures something else and uses no local NVMe SSD,
-    such as `demo-deployed`: `"machine": "e2-medium"`; `NO_NVME_SUITES` in
-    `gce_startup.py`; any other suite fails at setup there);
+  - machines from `BENCH_MACHINES` only (`c3-standard-4-lssd`);
   - at most 1 VM at a time;
   - at most 12 launches a day;
   - at most 4 h per run;
@@ -77,7 +74,7 @@ nothing has to be approved.
   | Request | Does |
   | --- | --- |
   | `GET /runs` | Lists active VMs, the run ids so far and the limits |
-  | `POST /runs` with `{"run", "commit" (40 hex, pushed to GitHub), "suite"}`, optional `"machine"` | Launches a VM; returns 202 |
+  | `POST /runs` with `{"run", "commit" (40 hex, pushed to GitHub), "suite"}` | Launches a VM; returns 202 |
   | `GET /runs/<run>` | Returns the VM state, `status` (`ok`, `failed` or missing while running) and the file list |
   | `GET /runs/<run>/files/<name>` | Returns one result file |
   | `GET /runs/<run>/serial` | Returns the serial console while the VM runs |

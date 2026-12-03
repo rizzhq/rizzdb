@@ -505,18 +505,23 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
 }
 
 #[test]
-fn memory_endpoint_reports_rss_and_a_stable_instance_id() {
+fn memory_endpoint_reports_rss_the_open_time_and_a_stable_instance_id() {
     let dir = tempfile::tempdir().unwrap();
     let (db, events) = open_or_create(dir.path()).unwrap();
     seed_database(&db, &events, Scale::Small).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    // The first recorded open time is the one reported (the only test of this binary that
+    // records one).
+    rizzdb_demo_shop::http::record_open_ms(12.5);
+    rizzdb_demo_shop::http::record_open_ms(99.0);
     let stream = TcpStream::connect(srv.local_addr()).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
 
     let (st, a) = http_json(&mut reader, &mut writer, "GET", "/api/memory", None);
     assert_eq!(st, 200);
+    assert_eq!(a["open_ms"], 12.5);
     let (_, b) = http_json(&mut reader, &mut writer, "GET", "/api/memory", None);
     assert_eq!(a["instance"], b["instance"]);
     assert!(a["instance"].as_str().unwrap().contains('-'));

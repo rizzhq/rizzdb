@@ -302,18 +302,15 @@ def _q3_perf(k):
 # MS-0006's protocol for the demo e-shop (scripts/demo-measure.py). demo-local: the demo built
 # from the commit, seeded on the local NVMe SSD and started by the script under a cgroup of
 # 1 CPU and 512 MiB (the deployed instance's size), each start after a page-cache drop; a
-# development signal. demo-deployed: the deployed service, a fresh instance per start as a new
-# revision (the VM's account updates the service): the criteria's figures.
+# development signal. The criteria's figures are measured on the deployed service by the
+# workflow deploy-demo.yml (docs/deploy-demo-shop.md).
 DEMO = "{bin}/rizzdb-demo-shop"
 DEMO_MEASURE = ("python3", "{repo}/scripts/demo-measure.py", "run",
                 "--only", Env("RIZZDB_DEMO_ONLY", "E1,E2,E3,E4,E5"),
                 "--label", Env("RIZZDB_DEMO_LABEL", "vm"))
 # What setup builds for a suite (packages of `cargo build --release -p`); every other suite
 # builds rizzdb-bench and its `verify` build.
-SUITE_BUILDS = {"demo-local": ("rizzdb-demo-shop",), "demo-deployed": ()}
-# Suites that use no local NVMe SSD: setup does not mount one, so they also run on a machine
-# without it (`"machine": "e2-medium"` at the gateway; docs/bench-gcp.md).
-NO_NVME_SUITES = frozenset({"demo-deployed"})
+SUITE_BUILDS = {"demo-local": ("rizzdb-demo-shop",)}
 
 
 def _close_seed(seed):
@@ -483,11 +480,6 @@ SUITES = {
                            "--dir", "{nvme}/demo", "--drop-caches", "--limit",
                            "--out", "{out}/demo-local.json", "--report", "{out}/demo-local.md",
                            "--server-log", "{out}/demo-server.log")),
-    ),
-    "demo-deployed": (
-        Cmd("demo-deployed", (*DEMO_MEASURE, "--target", "cloudrun",
-                              "--out", "{out}/demo-deployed.json",
-                              "--report", "{out}/demo-deployed.md")),
     ),
     "p3-close": (
         *FIO_GATES,
@@ -1161,11 +1153,10 @@ def setup(vm):
     if vm.suite != "list" and vm.suite not in SUITES:
         raise SetupError(f"unknown suite {vm.suite}")
     raise_open_files()
-    # Disks: the local NVMe SSD (unless the suite uses none) and the pd-balanced disk.
+    # Disks: the local NVMe SSD and the pd-balanced comparison disk.
     must(run(["apt-get", "update", "-qq"]))
     must(run(["apt-get", "install", "-y", "-qq", *PACKAGES], stdout=subprocess.DEVNULL))
-    if vm.suite not in NO_NVME_SUITES:
-        mount_disk(NVME_DEVICE, vm.nvme)
+    mount_disk(NVME_DEVICE, vm.nvme)
     mount_disk(PD_DEVICE, vm.pd)
     host_info(vm)
     # Source: the gateway's bootstrap has already cloned the commit to /opt/nexdb; a VM
