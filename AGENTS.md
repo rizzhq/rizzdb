@@ -39,8 +39,8 @@ cargo xtask check-disallowed
 cargo nextest run --workspace --profile ci   # fast tier: skips bench/stress/slow_ tests, fails tests > 15 s (.config/nextest.toml)
 ```
 
-Full checks, once at phase close (in CI: `nightly.yml` every night + hand-started matrix,
-`gh workflow run ci.yml`):
+Full checks, once at phase close (in CI: `nightly.yml`, every night and by hand,
+`gh workflow run nightly.yml`):
 
 ```bash
 cargo nextest run --workspace

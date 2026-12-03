@@ -205,4 +205,4 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   **accepted** (2026-12-02): seeds re-pinned by a `release-checked` search (`crash_loop.rs`),
   `lsm_reads` runs without the row cache. The `ci.yml` schedule never started (03:00 on
   2026-12-02, 03:17 on 2026-12-03; hand-started runs fine, the schedule's actor a user); the
-  nightly matrix moved to its own `nightly.yml` (02:41 UTC) calling `ci.yml`.
+  full matrix moved to its own workflow, `nightly.yml` (02:41 UTC); `ci.yml` is the fast tier only.
