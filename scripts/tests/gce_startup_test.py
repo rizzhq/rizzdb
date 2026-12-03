@@ -951,6 +951,16 @@ class VmRun(Case):
         self.assertIn("setup failed: unknown suite nope", self.stdout)
         self.assertEqual(self.fake.logged("apt-get"), [])
 
+    def test_a_suite_without_nvme_mounts_only_the_pd(self):
+        self.flags["md"]["instance/attributes/nexdb-suite"] = "demo-deployed"
+        self.main()
+        pd = f"{self.tmp}/mnt/pd"
+        log = [line for line in self.fake.log if "/computeMetadata/v1/" not in line]
+        self.assertEqual(log[2:5], ["mkfs.ext4 -q -F /dev/disk/by-id/google-nexdb-pd",
+                                    f"mount -o noatime /dev/disk/by-id/google-nexdb-pd {pd}",
+                                    "lscpu"])
+        self.assertEqual([line for line in log if "nvme-ssd" in line], [])
+
     def test_no_suite_is_smoke(self):
         self.flags["md-missing"] = ("nexdb-suite",)
         self.main()

@@ -311,6 +311,9 @@ DEMO_MEASURE = ("python3", "{repo}/scripts/demo-measure.py", "run",
 # What setup builds for a suite (packages of `cargo build --release -p`); every other suite
 # builds rizzdb-bench and its `verify` build.
 SUITE_BUILDS = {"demo-local": ("rizzdb-demo-shop",), "demo-deployed": ()}
+# Suites that use no local NVMe SSD: setup does not mount one, so they also run on a machine
+# without it (`"machine": "e2-medium"` at the gateway; docs/bench-gcp.md).
+NO_NVME_SUITES = frozenset({"demo-deployed"})
 
 
 def _close_seed(seed):
@@ -1158,10 +1161,11 @@ def setup(vm):
     if vm.suite != "list" and vm.suite not in SUITES:
         raise SetupError(f"unknown suite {vm.suite}")
     raise_open_files()
-    # Disks: the local NVMe SSD and the pd-balanced comparison disk.
+    # Disks: the local NVMe SSD (unless the suite uses none) and the pd-balanced disk.
     must(run(["apt-get", "update", "-qq"]))
     must(run(["apt-get", "install", "-y", "-qq", *PACKAGES], stdout=subprocess.DEVNULL))
-    mount_disk(NVME_DEVICE, vm.nvme)
+    if vm.suite not in NO_NVME_SUITES:
+        mount_disk(NVME_DEVICE, vm.nvme)
     mount_disk(PD_DEVICE, vm.pd)
     host_info(vm)
     # Source: the gateway's bootstrap has already cloned the commit to /opt/nexdb; a VM
