@@ -1,7 +1,7 @@
 ---
 id: ISS-0046
 title: "Demo cold start"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0006
 depends: [ISS-0052]
@@ -17,3 +17,30 @@ created: 2026-12-03
   Phases 67–69).
 - General case: the open time of any database of this size (manifest, indexes, statistics),
   and its variance on a slow disk; not a shortcut for the demo's data.
+
+## Behavior
+
+Profile of the open of the demo's database (1M products, callgrind): 92 % of its instructions
+were the load of the 15-position bitmap index (`LoadedIndexWriter::from_loaded`), which
+inverts every bitmap into the per-row table of latest value codes with two map lookups and
+a dirty-set lookup per row and position (15M rows × ~450 instructions).
+
+- **The inversion by containers** (any bitmap index loaded from its file): the dirty rows of
+  a value's bitmap are taken with one intersection, rule X9 (a clean row with bits for two
+  values) is an intersection with the clean rows seen so far, and the latest values are
+  filled page by page (`LatestValues::fill_sorted`). The same rows, codes, D and errors as
+  before (X9 names the same row and values: the first value whose clean rows meet an
+  earlier one's, at their smallest common row).
+- **Narrow latest-value tables** (every bitmap index writer): a code is stored in 1, 2 or 4
+  bytes, the narrowest that holds every code the table was given (each width keeps its own
+  two sentinels); the first code past a width widens every page once. At 4 bytes a row per
+  position these tables were 60 MiB of the demo's 150-200 MiB resident at start.
+- Not changed: the file format, what a writer does with the table, the open's other work.
+
+## Tests
+
+- `codes::tests::latest_values_keep_codes_and_sentinels_across_widenings`: set, cleared,
+  unresolved and filled rows keep their codes through both widenings; `rows` counts them.
+- `codes::tests::a_width_holds_its_codes_below_its_sentinels`: the bounds of each width.
+- The index file's load tests (`file_tests`: X9 and X10 at one and at several positions, D
+  rows, the round trip) and the engine's reopen tests cover the inversion unchanged.

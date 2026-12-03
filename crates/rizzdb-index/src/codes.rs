@@ -51,7 +51,8 @@ fn value_hash(v: &Value) -> u64 {
 
 impl ValueCodes {
     /// No codes; at most `limit`, capped at `u32::MAX − 1` so that no code is one of the
-    /// sentinels of [`LatestValues`] (`NONE = u32::MAX`, `UNKNOWN = u32::MAX − 1`).
+    /// sentinels of [`LatestValues`] (`NONE = u32::MAX`, `UNKNOWN = u32::MAX − 1`; stored
+    /// narrower, each width keeps its own two).
     pub fn new(limit: u32) -> Self {
         Self {
             pages: Vec::new(),
@@ -144,19 +145,120 @@ const UNKNOWN: u32 = u32::MAX - 1;
 /// Rows per page of [`LatestValues`].
 const PAGE: usize = 4_096;
 
-/// `RowId.sequence` → code of the row's latest value, in fixed pages of 4 096 (4 B per row;
-/// the commit section never reallocates row data: a new page adds one entry to the page map).
+/// `RowId.sequence` → code of the row's latest value, in fixed pages of 4 096 rows (the
+/// commit section never reallocates row data: a new page adds one entry to the page map; the
+/// one exception is a widening, below).
+///
+/// **Width.** A code is held in the narrowest of 1, 2 or 4 bytes that holds every code the
+/// table was given and its two sentinels (a width's `MAX` is `NONE`, `MAX − 1` is
+/// `UNKNOWN`): a bitmap index's columns usually have few values, and at 4 bytes a row per
+/// position these tables were most of an index's memory (15 positions of a 1M-row table:
+/// 60 MiB). A code past the width widens every page once (the first code ≥ 254, then ≥
+/// 65 534): O(rows) at most twice in an index's life.
 ///
 /// The pages are **sparse** (a map by page number): only pages holding a row exist, so the
-/// memory is bounded by the rows present (at most one 16 KiB page per row, the footprint the
-/// writer that wrote an index file held), not by the highest sequence. A crafted index file
-/// that passes X8 with one row at `2^40` therefore costs one page, not `2^28` (code review of
-/// item 4, L2).
+/// memory is bounded by the rows present (at most one page per row, the footprint the writer
+/// that wrote an index file held), not by the highest sequence. A crafted index file that
+/// passes X8 with one row at `2^40` therefore costs one page, not `2^28` (code review of item
+/// 4, L2).
 #[derive(Default)]
 pub struct LatestValues {
-    pages: BTreeMap<u64, Box<[u32]>>,
+    pages: BTreeMap<u64, Page>,
+    width: Width,
     /// Rows with a known latest value (neither `NONE` nor `UNKNOWN`).
     rows: u64,
+}
+
+/// The bytes of a stored code ([`LatestValues`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Width {
+    #[default]
+    W8,
+    W16,
+    W32,
+}
+
+impl Width {
+    /// The narrowest width that holds `code` (a code or a sentinel).
+    fn of(code: u32) -> Width {
+        if code == NONE || code == UNKNOWN || code < u32::from(u8::MAX) - 1 {
+            Width::W8
+        } else if code < u32::from(u16::MAX) - 1 {
+            Width::W16
+        } else {
+            Width::W32
+        }
+    }
+
+    fn bytes(self) -> usize {
+        match self {
+            Width::W8 => 1,
+            Width::W16 => 2,
+            Width::W32 => 4,
+        }
+    }
+}
+
+/// One page of codes at the table's width.
+enum Page {
+    W8(Box<[u8]>),
+    W16(Box<[u16]>),
+    W32(Box<[u32]>),
+}
+
+impl Page {
+    fn new(width: Width) -> Self {
+        match width {
+            Width::W8 => Page::W8(vec![u8::MAX; PAGE].into_boxed_slice()),
+            Width::W16 => Page::W16(vec![u16::MAX; PAGE].into_boxed_slice()),
+            Width::W32 => Page::W32(vec![u32::MAX; PAGE].into_boxed_slice()),
+        }
+    }
+
+    /// The code at `i` (sentinels as `NONE` and `UNKNOWN`).
+    #[inline]
+    fn get(&self, i: usize) -> u32 {
+        let (v, none) = match self {
+            Page::W8(p) => (u32::from(p[i]), u32::from(u8::MAX)),
+            Page::W16(p) => (u32::from(p[i]), u32::from(u16::MAX)),
+            Page::W32(p) => return p[i],
+        };
+        if v == none {
+            NONE
+        } else if v == none - 1 {
+            UNKNOWN
+        } else {
+            v
+        }
+    }
+
+    /// Stores `code` (a code the page's width holds, or a sentinel) at `i`.
+    #[inline]
+    fn set(&mut self, i: usize, code: u32) {
+        let stored = |none: u32| match code {
+            NONE => none,
+            UNKNOWN => none - 1,
+            c => c,
+        };
+        match self {
+            Page::W8(p) => {
+                p[i] = u8::try_from(stored(u32::from(u8::MAX))).expect("a code of the width");
+            }
+            Page::W16(p) => {
+                p[i] = u16::try_from(stored(u32::from(u16::MAX))).expect("a code of the width");
+            }
+            Page::W32(p) => p[i] = code,
+        }
+    }
+
+    /// The page at `width` (wider), the same codes.
+    fn widened(&self, width: Width) -> Page {
+        let mut out = Page::new(width);
+        for i in 0..PAGE {
+            out.set(i, self.get(i));
+        }
+        out
+    }
 }
 
 impl LatestValues {
@@ -167,7 +269,19 @@ impl LatestValues {
 
     fn raw(&self, seq: u64) -> u32 {
         let (page, i) = Self::slot(seq);
-        self.pages.get(&page).map_or(NONE, |p| p[i])
+        self.pages.get(&page).map_or(NONE, |p| p.get(i))
+    }
+
+    /// Widens every page to hold `code`, if it does not already.
+    fn hold(&mut self, code: u32) {
+        let need = Width::of(code);
+        if need <= self.width {
+            return;
+        }
+        self.width = need;
+        for page in self.pages.values_mut() {
+            *page = page.widened(need);
+        }
     }
 
     /// The code of `seq`'s latest value (`None` also while it is unresolved).
@@ -199,17 +313,56 @@ impl LatestValues {
         if new == NONE && !self.pages.contains_key(&page) {
             return;
         }
-        let slot = &mut self
-            .pages
-            .entry(page)
-            .or_insert_with(|| vec![NONE; PAGE].into_boxed_slice())[i];
+        self.hold(new);
+        let width = self.width;
+        let slots = self.pages.entry(page).or_insert_with(|| Page::new(width));
+        let old = slots.get(i);
         let known = |c: u32| c != NONE && c != UNKNOWN;
-        match (known(*slot), known(new)) {
+        match (known(old), known(new)) {
             (false, true) => self.rows += 1,
             (true, false) => self.rows -= 1,
             _ => {}
         }
-        *slot = new;
+        slots.set(i, new);
+    }
+
+    /// Sets the code of each of `seqs` (ascending, each without a value yet) to `code`: the
+    /// index file's inversion, one page lookup per page of rows instead of per row.
+    pub(crate) fn fill_sorted(&mut self, code: u32, seqs: impl IntoIterator<Item = u64>) {
+        debug_assert!(code < UNKNOWN, "a code, not a sentinel");
+        fn flush(
+            pages: &mut BTreeMap<u64, Page>,
+            width: Width,
+            page: u64,
+            slots: &mut Vec<usize>,
+            code: u32,
+        ) {
+            if slots.is_empty() {
+                return;
+            }
+            let row = pages.entry(page).or_insert_with(|| Page::new(width));
+            for &i in slots.iter() {
+                debug_assert_eq!(row.get(i), NONE, "a row without a value yet");
+                row.set(i, code);
+            }
+            slots.clear();
+        }
+        self.hold(code);
+        let width = self.width;
+        let mut page_now = 0;
+        let mut slots: Vec<usize> = Vec::with_capacity(PAGE);
+        let mut filled = 0_u64;
+        for seq in seqs {
+            let (page, i) = Self::slot(seq);
+            if page != page_now {
+                flush(&mut self.pages, width, page_now, &mut slots, code);
+                page_now = page;
+            }
+            slots.push(i);
+            filled += 1;
+        }
+        flush(&mut self.pages, width, page_now, &mut slots, code);
+        self.rows += filled;
     }
 
     /// Rows with a known latest value.
@@ -219,7 +372,7 @@ impl LatestValues {
 
     /// Heap bytes: the pages and the page map (about 32 bytes per entry).
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.pages.len() * (PAGE * 4 + 32)
+        self.pages.len() * (PAGE * self.width.bytes() + 32)
     }
 
     /// **Test support** (Phase 29c, B16): one past the last row of the highest page (0 with no
@@ -230,5 +383,80 @@ impl LatestValues {
             .keys()
             .next_back()
             .map_or(0, |page| (page + 1) * PAGE as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every row's code through the widths: set, cleared, unresolved and filled rows keep their
+    /// codes and sentinels across both widenings, and `rows` counts the known ones.
+    #[test]
+    fn latest_values_keep_codes_and_sentinels_across_widenings() {
+        let mut l = LatestValues::default();
+        let mut want: BTreeMap<u64, Option<u32>> = BTreeMap::new();
+        let unknown = [7_u64, 9_000];
+        for seq in 0..10_000_u64 {
+            let code = u32::try_from(seq % 200).unwrap();
+            l.set(seq, Some(code));
+            want.insert(seq, Some(code));
+        }
+        l.set(5, None);
+        want.insert(5, None);
+        for &u in &unknown {
+            l.set_unknown(u);
+            want.insert(u, None);
+        }
+        l.fill_sorted(17, (20_000..20_100).step_by(3));
+        for seq in (20_000..20_100).step_by(3) {
+            want.insert(seq, Some(17));
+        }
+        assert_eq!(l.width, Width::W8);
+        let narrow = l.heap_bytes();
+        l.set(40_000, Some(254));
+        want.insert(40_000, Some(254));
+        assert_eq!(l.width, Width::W16);
+        assert!(l.heap_bytes() > narrow);
+        l.set(1, Some(70_000));
+        want.insert(1, Some(70_000));
+        assert_eq!(l.width, Width::W32);
+        for (&seq, &code) in &want {
+            assert_eq!(l.get(seq), code, "row {seq}");
+        }
+        for &u in &unknown {
+            assert!(l.is_unknown(u));
+        }
+        assert!(!l.is_unknown(5));
+        assert_eq!(l.get(123_456), None);
+        let known = want.values().filter(|c| c.is_some()).count() as u64;
+        assert_eq!(l.rows(), known);
+        // An unresolved row resolves to a code, then clears.
+        l.set(7, Some(3));
+        assert_eq!((l.get(7), l.rows()), (Some(3), known + 1));
+        l.set(7, None);
+        assert_eq!((l.get(7), l.rows()), (None, known));
+    }
+
+    /// The widths' bounds: 253 fits one byte, 254 needs two; 65 533 fits two, 65 534 needs
+    /// four.
+    #[test]
+    fn a_width_holds_its_codes_below_its_sentinels() {
+        assert_eq!(Width::of(253), Width::W8);
+        assert_eq!(Width::of(254), Width::W16);
+        assert_eq!(Width::of(65_533), Width::W16);
+        assert_eq!(Width::of(65_534), Width::W32);
+        assert_eq!(Width::of(NONE), Width::W8);
+        assert_eq!(Width::of(UNKNOWN), Width::W8);
+        for (code, width) in [
+            (253, Width::W8),
+            (65_533, Width::W16),
+            (UNKNOWN - 1, Width::W32),
+        ] {
+            let mut p = Page::new(width);
+            p.set(0, code);
+            p.set(1, UNKNOWN);
+            assert_eq!((p.get(0), p.get(1), p.get(2)), (code, UNKNOWN, NONE));
+        }
     }
 }
