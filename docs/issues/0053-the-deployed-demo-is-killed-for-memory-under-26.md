@@ -1,7 +1,8 @@
 ---
 id: ISS-0053
 title: "The deployed demo is killed for memory under 26 concurrent heavy queries"
-status: in-progress
+status: done
+closed: 2026-12-03
 priority: P1
 milestone: MS-0006
 depends: []
@@ -49,3 +50,15 @@ When it closes, the cause is known and fixed in the engine or in the demo's conf
   for writing (a recording `Vfs`). Mutation-checked: an extra `Vfs::open` in
   `open_small_file` fails it.
 
+
+## Outcome
+
+Delivered as specified. On the deployed service (`measure` run 47222197712, revision of
+`c61feb4`, E3–E5 by MS-0006's protocol; the report's label names the dispatching commit
+`a849d38`, whose deploy waited behind the run): `shmem` right after the start 61 → 2 MiB,
+and so through the whole E5 burst; E5 **met**: 104 requests, 56 answered, 48 refused with the
+query-memory 503, no other failure, no restart, peak RSS 429 MiB (limit 480). The cgroup still
+reaches its 512 MiB limit at the sampled peak (511.7 MiB), all of it page cache beyond the
+RSS, which the kernel reclaims (it fell from 166 to 94 MiB during the burst) rather than kill
+the process. The gate: E5 on the deployed demo and
+`persisted_recovery::an_open_writes_no_referenced_file`.
