@@ -54,8 +54,9 @@ gh api 'repos/rizzhq/rizzdb/actions/artifacts?name=demo-measure-<run id>'   # th
 ```
 
 `scripts/demo-measure.py report demo-measure.json --before <earlier>.json` compares two runs.
-The bench VM's suite `demo-local` measures a build of a commit on a VM instead
-([bench-gcp.md](bench-gcp.md)): a development signal, not the criteria's figure.
+The quick check of a change before it is pushed is the same protocol against a local build in
+the session (`--target local --drop-caches --cpus 1`, a seeded `--dir`): a development signal,
+not the criteria's figure.
 
 ### GCP resources
 

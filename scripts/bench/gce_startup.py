@@ -109,13 +109,13 @@ class Vm:
         return _PLACEHOLDER.sub(lambda m: getattr(self, m.group(1)), text)
 
 
-_PLACEHOLDER = re.compile(r"\{(bin|vbin|prof|mnt|nvme|pd|out|repo)\}")
+_PLACEHOLDER = re.compile(r"\{(bin|vbin|prof|mnt|nvme|pd|out)\}")
 
 
 # ---- suites (data) ------------------------------------------------------------------------
 #
-# A suite is a tuple of steps. In a string, {bin}, {vbin}, {prof}, {mnt}, {nvme}, {pd}, {out}
-# and {repo} stand for the `Vm` fields of that name.
+# A suite is a tuple of steps. In a string, {bin}, {vbin}, {prof}, {mnt}, {nvme}, {pd} and
+# {out} stand for the `Vm` fields of that name.
 
 
 @dataclass(frozen=True)
@@ -299,20 +299,6 @@ def _q3_perf(k):
     )
 
 
-# MS-0006's protocol for the demo e-shop (scripts/demo-measure.py). demo-local: the demo built
-# from the commit, seeded on the local NVMe SSD and started by the script under a cgroup of
-# 1 CPU and 512 MiB (the deployed instance's size), each start after a page-cache drop; a
-# development signal. The criteria's figures are measured on the deployed service by the
-# workflow deploy-demo.yml (docs/deploy-demo-shop.md).
-DEMO = "{bin}/rizzdb-demo-shop"
-DEMO_MEASURE = ("python3", "{repo}/scripts/demo-measure.py", "run",
-                "--only", Env("RIZZDB_DEMO_ONLY", "E1,E2,E3,E4,E5"),
-                "--label", Env("RIZZDB_DEMO_LABEL", "vm"))
-# What setup builds for a suite (packages of `cargo build --release -p`); every other suite
-# builds rizzdb-bench and its `verify` build.
-SUITE_BUILDS = {"demo-local": ("rizzdb-demo-shop",)}
-
-
 def _close_seed(seed):
     """One of the close launch's three runs (Phase 30b item 10): P2's criteria 1-3 and
     criterion 6's run at 100 commits/s, every file with the suffix -s<seed>. The e-shop's
@@ -474,13 +460,6 @@ SUITES = {
     # cut, row 128); then P2's criterion-6 equal-work pair once, with seed 1: three of them do
     # not fit the four-hour limit. The longest command (wa-eq-100, about 6 100 s at P2's 97.8
     # commits/s) runs last, so a run that reaches the limit loses only it.
-    "demo-local": (
-        Cmd("demo-seed", (DEMO, "--seed-only", "--scale", "1m", "--dir", "{nvme}/demo")),
-        Cmd("demo-local", (*DEMO_MEASURE, "--target", "local", "--bin", DEMO,
-                           "--dir", "{nvme}/demo", "--drop-caches", "--limit",
-                           "--out", "{out}/demo-local.json", "--report", "{out}/demo-local.md",
-                           "--server-log", "{out}/demo-server.log")),
-    ),
     "p3-close": (
         *FIO_GATES,
         *_close_seed(1),
@@ -1177,12 +1156,6 @@ def setup(vm):
     must(run(["rustup", "toolchain", "install", toolchain("rust-toolchain.toml"),
               "--profile", "minimal"], stdout=subprocess.DEVNULL))
     t0 = int(time.time())
-    if vm.suite in SUITE_BUILDS:
-        for package in SUITE_BUILDS[vm.suite]:
-            must(run(["cargo", "build", "--release", "-q", "-p", package]))
-        append(f"{vm.out}/host.txt", f"build_seconds: {int(time.time()) - t0}\n")
-        upload(vm)
-        return
     must(run(["cargo", "build", "--release", "-q", "-p", "rizzdb-bench"]))
     append(f"{vm.out}/host.txt", f"build_seconds: {int(time.time()) - t0}\n")
     must(run(["cargo", "build", "--release", "-q", "-p", "rizzdb-bench", "--features", "verify"],

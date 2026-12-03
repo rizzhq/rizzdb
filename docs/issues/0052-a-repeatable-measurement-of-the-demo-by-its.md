@@ -93,5 +93,9 @@ recorded here before another issue of the milestone changes code.
   reading is a direction, not a verdict; the criteria are read on the service.
 - **Follow-up:** ISS-0053 (E5: the deployed instance is killed for memory under the burst).
   The other misses are the milestone's planned issues (ISS-0045 to ISS-0050).
+- Amended 2026-12-03 after the close: the bench VM suite `demo-local` is removed (a VM's boot,
+  toolchain, build and seed take tens of minutes, too slow for a quick check); the quick check
+  is `--target local --drop-caches --cpus 1` in the session (`--cpus`: `taskset`, where there
+  is no cgroup for `--limit`).
 - Gate: `scripts/tests/demo_measure_test.py`, `scripts/tests/gce_startup_test.py`,
   `http_api` tests; the two runs above.

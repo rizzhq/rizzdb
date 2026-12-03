@@ -13,8 +13,8 @@ Where the instance is and how a fresh one is made (`--target`):
   workflow `deploy-demo.yml` runs it so when started with `measure` (docs/deploy-demo-shop.md).
 - `local`: a binary this program starts itself (`--bin`, `--dir` with a seeded database), each
   start after a page-cache drop (`--drop-caches`) and, with `--limit`, under a cgroup of 1 CPU
-  and 512 MiB like the deployed instance (`systemd-run --scope`). The bench VM's suite
-  `demo-local` runs it so: a development signal, not the criteria's figure.
+  and 512 MiB like the deployed instance (`systemd-run --scope`), or `--cpus 1` pins it to one CPU (`taskset`) where there is no cgroup, as in a cloud session:
+  the quick check of a change, not the criteria's figure.
 - `url`: an instance already running (`--base`): no fresh starts, so only E3, E4 and E5.
 
 Engine time is the sum of the response's `queries[].ms` (each operation's own measured time,
@@ -246,9 +246,10 @@ class LocalTarget:
     ENV = (("MALLOC_ARENA_MAX", "2"), ("MALLOC_MMAP_THRESHOLD_", "131072"),
            ("MALLOC_TRIM_THRESHOLD_", "1048576"))
 
-    def __init__(self, binary, directory, port, drop_caches, limit, log):
+    def __init__(self, binary, directory, port, drop_caches, limit, log, cpus=None):
         self.binary, self.dir, self.port = binary, directory, port
         self.drop_caches, self.limit, self.log = drop_caches, limit, log
+        self.cpus = cpus
         self.http = Http(f"http://127.0.0.1:{port}")
         self.proc = None
         self.n = 0
@@ -268,6 +269,8 @@ class LocalTarget:
             unit = f"demo-measure-{os.getpid()}-{self.n}"
             argv = ["systemd-run", "--scope", "--quiet", f"--unit={unit}", "-p", "MemoryMax=512M", "-p", "MemorySwapMax=0",
                     "-p", "CPUQuota=100%", *argv]
+        if self.cpus:
+            argv = ["taskset", "-c", f"0-{self.cpus - 1}", *argv]
         env = dict(os.environ, **dict(self.ENV))
         t0 = time.time()
         self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -571,7 +574,7 @@ def make_target(a):
         return UrlTarget(a.base)
     if a.target == "local":
         log = open(a.server_log, "a", encoding="utf-8") if a.server_log else None  # noqa: SIM115 (open for the run's lifetime)
-        return LocalTarget(a.bin, a.dir, a.port, a.drop_caches, a.limit, log)
+        return LocalTarget(a.bin, a.dir, a.port, a.drop_caches, a.limit, log, a.cpus)
     extra = [f"--billing-project={a.billing_project}"] if a.billing_project else []
     return CloudRunTarget(a.base, a.service, a.region, a.project, extra)
 
@@ -655,6 +658,8 @@ def parse(argv):
     r.add_argument("--drop-caches", action="store_true", help="local: before each start")
     r.add_argument("--limit", action="store_true", help="local: 1 CPU, 512 MiB (systemd-run)")
     r.add_argument("--server-log", help="local: append the server's output here")
+    r.add_argument("--cpus", type=int, help="local: pin the server to this many CPUs (taskset), "
+                   "where --limit has no cgroup")
     r.add_argument("--service", default="rizzdb-demo-shop")
     r.add_argument("--region", default="europe-west1")
     r.add_argument("--project", default="jsedlacek-nexdb-bench")
