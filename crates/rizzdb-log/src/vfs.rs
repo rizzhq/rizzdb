@@ -199,6 +199,11 @@ pub trait VfsReadFile: Send + Sync {
     /// `len` bytes at `offset`, with [`VfsFile::read_at`]'s rules: short if the content ends
     /// earlier, empty if `offset` is past the end, allocating only for the bytes available.
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
+    /// The whole content (its current length, then one read).
+    fn read_all(&self) -> Result<Vec<u8>> {
+        let len = usize::try_from(self.len()?).unwrap_or(usize::MAX);
+        self.read_at(0, len)
+    }
     /// Reads up to `buf.len()` bytes at `offset` into `buf`; returns the bytes read (short at
     /// the end of the content, 0 past it). Default: [`VfsReadFile::read_at`] and a copy.
     fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {

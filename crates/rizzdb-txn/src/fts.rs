@@ -290,8 +290,9 @@ impl EngineInner {
             let cols = def.fulltext_columns().to_vec();
             let file_name = fts_filename(def.id);
             let loaded = if self.vfs.exists(&file_name).unwrap_or(false) {
+                // Read-only: the file is replaced, never written in place.
                 self.vfs
-                    .open(&file_name)
+                    .open_read(&file_name)
                     .and_then(|f| f.read_all())
                     .ok()
                     .and_then(|bytes| FtsIndex::decode_with_ts(&file_name, &bytes).ok())

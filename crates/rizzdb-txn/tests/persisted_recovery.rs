@@ -1239,3 +1239,76 @@ fn derived_only_patches_keep_both_indexes() {
     assert_eq!(rizzdb_txn::testing::content_fallbacks(&r), []);
     check(&e, t, Some(P), Some(I), &model, "loaded indexes");
 }
+
+/// A [`Vfs`] that records the names it opens for writing ([`Vfs::open`]).
+struct RecordWriteOpens(SimVfs, Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Vfs for RecordWriteOpens {
+    fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+        self.0.create(name)
+    }
+    fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+        self.1.lock().unwrap().push(name.to_owned());
+        self.0.open(name)
+    }
+    fn open_read(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsReadFile>> {
+        self.0.open_read(name)
+    }
+    fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+        self.0.list()
+    }
+    fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+        self.0.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+        self.0.remove(name)
+    }
+    fn sync_dir(&self) -> rizzdb_core::Result<()> {
+        self.0.sync_dir()
+    }
+    fn random_u64(&self) -> u64 {
+        self.0.random_u64()
+    }
+    fn lock(&self) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsLock>> {
+        self.0.lock()
+    }
+    fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+        self.0.exists(name)
+    }
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn rizzdb_log::Vfs,
+        to: &str,
+    ) -> rizzdb_core::Result<u64> {
+        self.0.export(name, len, dest, to)
+    }
+}
+
+/// An open reads the files the manifest references (indexes, system files) read-only: a
+/// handle opened for writing makes an overlay filesystem copy the whole file (into memory in a
+/// container) to be read. Only the WAL is opened for writing.
+#[test]
+fn an_open_writes_no_referenced_file() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm] {
+        let vfs = SimVfs::new(13);
+        let (e, _t, _u) = fixture(&vfs, config(storage));
+        attach(&e);
+        e.checkpoint_flushing().unwrap();
+        assert!(matches!(derived(&e, KI), DerivedState::Persisted(_)));
+        drop(e);
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let e = Engine::open(
+            Arc::new(RecordWriteOpens(vfs.clone(), opened.clone())),
+            config(storage),
+        )
+        .unwrap();
+        attach(&e);
+        let opened = opened.lock().unwrap().clone();
+        assert!(
+            opened.iter().all(|n| n.starts_with("wal-")),
+            "{storage:?}: opened for writing: {opened:?}"
+        );
+    }
+}

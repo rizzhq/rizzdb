@@ -11,7 +11,7 @@
 
 use rizzdb_core::{Error, Result};
 
-use crate::vfs::{Vfs, VfsFile};
+use crate::vfs::{Vfs, VfsFile, VfsReadFile};
 
 /// A data file's identity; the file is named `<id:020>.<ext>`. Ids are never reused, and every
 /// id-named file that exists has an id below the `next_file_id` of a durable manifest (the id
@@ -301,8 +301,10 @@ impl SmallFileWriter {
 
 /// A small file whose reference, footer and header were verified; the body is not read yet.
 pub struct VerifiedSmallFile {
-    /// The open file.
-    pub file: Box<dyn VfsFile>,
+    /// The open file, read-only: a file the manifest references is never written again, and a
+    /// handle opened for writing would make some filesystems copy it whole (an overlay's
+    /// copy-up, into memory in a container) to be read.
+    pub file: Box<dyn VfsReadFile>,
     /// Its name.
     pub name: String,
     /// Its footer.
@@ -357,7 +359,7 @@ pub fn open_small_file(
     if names.binary_search(&name).is_err() {
         return Err(corrupted(&name, "file missing"));
     }
-    let file = vfs.open(&name)?;
+    let file = vfs.open_read(&name)?;
     let len = file.len()?;
     if len != r.len {
         return Err(corrupted(
