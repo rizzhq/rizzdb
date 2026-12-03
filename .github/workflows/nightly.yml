@@ -1,0 +1,23 @@
+name: Nightly
+
+# The full CI matrix every night (`ci.yml`'s `full`, `lsm-tiny`, `differentials` and
+# `storage-column` jobs, called as a reusable workflow so the matrix is defined once).
+#
+# Its own workflow file, not a `schedule` in `ci.yml`: that schedule (added 2026-12-01, moved to
+# 03:17 UTC) never started a run, while hand-started runs worked. GitHub registers a schedule per
+# workflow file, and the community reports of the same symptom (2026-09 to 2026-11) have no
+# answer from GitHub, so a fresh registration is the remedy within GitHub. If this one does not
+# start either, the next step is a GitHub Support ticket.
+on:
+  schedule:
+    # Off the hour: scheduled runs are delayed or dropped at busy times, the hour marks busiest.
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml

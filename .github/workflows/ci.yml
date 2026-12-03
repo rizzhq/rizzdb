@@ -2,9 +2,9 @@ name: CI
 
 # Two tiers (P2 decision log row 67):
 # - `fast` runs on every push to `main` that changes code. A newer push cancels an older run.
-# - the full matrix (`full`, `lsm-tiny`, `differentials`, `storage-column`) runs nightly on a
-#   schedule and whenever started by hand (Actions → CI → Run workflow, or `gh workflow run ci.yml`),
-#   at least at every phase close.
+# - the full matrix (`full`, `lsm-tiny`, `differentials`, `storage-column`) runs nightly (the
+#   `Nightly` workflow calls this one, `nightly.yml`) and whenever started by hand (Actions → CI →
+#   Run workflow, or `gh workflow run ci.yml`), at least at every phase close.
 on:
   push:
     branches: [main]
@@ -19,11 +19,10 @@ on:
       - "rust-toolchain.toml"
       - ".config/nextest.toml"
       - ".github/workflows/ci.yml"
-  schedule:
-    # Off the hour: GitHub drops scheduled runs at busy times, and the hour marks are the
-    # busiest (the 03:00 schedule did not start on 2026-12-02).
-    - cron: "17 3 * * *"
   workflow_dispatch:
+  # The nightly schedule lives in `nightly.yml` (this workflow's own schedule never started,
+  # 2026-12-02 and 2026-12-03); the called jobs see the caller's event (`schedule`).
+  workflow_call:
 
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name }}
