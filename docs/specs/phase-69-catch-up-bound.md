@@ -1,6 +1,6 @@
 # Phase 69 — The Index-Attach Catch-up Is Bounded by Work and Time (`#39`)
 
-- **Status:** Closed (2026-12-03; fast tier, local checks only; the full phase-close checks were still running at this commit)
+- **Status:** Closed (2026-12-03; fast tier and full checks, local checks only)
 - **Roadmap item:** `#39` (the catch-up bound; the format and memory caps and the backpressure
   and durability items are split into `#43`)
 - **Goal:** A handover (an index or another synchronous representation attaching to the commit
