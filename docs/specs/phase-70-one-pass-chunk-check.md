@@ -1,7 +1,7 @@
 # Phase 70 — A Column Chunk Is Checked in One Pass at the Cache Insert (`#42`)
 
-- **Status:** Closed (2026-12-03; fast tier, local checks only; the full phase-close checks were
-  still running at this commit)
+- **Status:** Closed (2026-12-03; fast tier and the full phase-close checks, local checks
+  only)
 - **Roadmap item:** `#42` (bulk row reads by a bitmap and the first reads after a start; its
   other items are split into `#44`)
 - **Goal:** On the deployed demo (Cloud Run, 1 vCPU / 512 MiB) the playground's "Laptops by
