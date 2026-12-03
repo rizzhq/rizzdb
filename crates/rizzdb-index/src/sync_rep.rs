@@ -191,6 +191,11 @@ pub struct SyncStats {
     /// Handovers restarted (after `rebuild_backoff`) because the last attach attempt found more
     /// than 4 N mutations queued (code review of item 8, finding 1).
     pub attach_overflows: StdAtomicU64,
+    /// Handover attempts whose catch-up slowed committers: after applying what was queued,
+    /// more than N records had arrived (Phase 69).
+    pub catch_up_slowdowns: StdAtomicU64,
+    /// Slowed catch-ups that reached `catch_up_slowdown` still more than N records behind.
+    pub catch_up_timeouts: StdAtomicU64,
     /// Most mutations one forced attach applied under the commit section (≤ 4 N).
     pub max_forced_attach_mutations: StdAtomicU64,
     /// Committers that waited for a maintenance install (maintenance priority).

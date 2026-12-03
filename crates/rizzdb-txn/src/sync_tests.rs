@@ -950,6 +950,123 @@ mod handover {
         assert_exact(&e, &b);
     }
 
+    /// An engine whose committers pass a raised priority gate at once (the hooks below commit
+    /// on the handover's own thread).
+    fn saturated(clock: &std::sync::Arc<SimClock>) -> Engine {
+        engine(EngineConfig {
+            clock: clock.clone(),
+            maintenance_priority_wait: Duration::ZERO,
+            test: crate::TestHooks {
+                work_batch: 3,
+                ..crate::TestHooks::default()
+            },
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        })
+    }
+
+    /// Phase 69: commits that arrive twice as fast as the catch-up applies them. After the
+    /// build's backlog the catch-up slows committers (the priority gate stays raised) and
+    /// goes on until at most N records are behind; the attach is an ordinary one, and the
+    /// gate is lowered when the attempt ends.
+    #[test]
+    fn a_catch_up_behind_its_writers_slows_them_and_attaches() {
+        let clock = SimClock::new();
+        let e = saturated(&clock);
+        let _hold = e.begin_read_only(); // keeps every snapshot readable
+        put(&e, 1);
+        let b = LogBuild::new(rep(), A);
+        *b.during_build.lock().unwrap() = Some(Box::new(|e, _| {
+            for k in 10..13 {
+                put(e, k); // the build's backlog: one batch
+            }
+        }));
+        let (mut calls, mut next) = (0, 100);
+        *b.after_catch_up.lock().unwrap() = Some(Box::new(move |e, _| {
+            calls += 1;
+            if calls <= 5 {
+                for _ in 0..6 {
+                    put(e, next); // two batches arrive per batch applied
+                    next += 1;
+                }
+            }
+        }));
+        assert_eq!(e.handover_step(&b), Step::Progress);
+        assert_eq!(b.shared.lifecycle(), Lifecycle::Attached);
+        let s = e.sync_stats();
+        assert_eq!(stat(&s.catch_up_slowdowns), 1);
+        assert_eq!(stat(&s.catch_up_timeouts), 0);
+        // The first six commits came before the gate was raised; the other 24 waited at it.
+        assert_eq!(stat(&s.priority_waits), 24);
+        assert_eq!(stat(&s.attach_retries), 0);
+        assert_eq!(stat(&s.forced_attaches), 0);
+        assert!(stat(&s.max_attach_records) <= 3);
+        assert_eq!(e.commit.maintenance_waiting.load(Relaxed), 0);
+        assert_exact(&e, &b);
+        // A catch-up that keeps up does not slow anyone.
+        e.request_sync_rebuild(rep(), &b.shared).unwrap();
+        *b.after_catch_up.lock().unwrap() = None;
+        *b.during_build.lock().unwrap() = None;
+        attach(&e, &b, 4);
+        assert_eq!(stat(&s.catch_up_slowdowns), 1);
+        assert_exact(&e, &b);
+    }
+
+    /// Phase 69: under commits that never let the catch-up close the gap, the slowed catch-up
+    /// ends at `catch_up_slowdown`: the handover step returns (three attach attempts, each
+    /// after one round of what was queued; then the restart after a backoff), and attaches
+    /// once the writers let it.
+    #[test]
+    fn a_slowed_catch_up_ends_at_its_deadline() {
+        let clock = SimClock::new();
+        let e = saturated(&clock);
+        let _hold = e.begin_read_only(); // keeps every snapshot readable
+        put(&e, 1);
+        let b = LogBuild::new(rep(), A);
+        *b.during_build.lock().unwrap() = Some(Box::new(|e, _| {
+            for k in 10..13 {
+                put(e, k); // the build's backlog: one batch
+            }
+        }));
+        let (mut calls, mut next) = (0u32, 100);
+        let hook_clock = clock.clone();
+        let slowdown = e.config.catch_up_slowdown;
+        let batches = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = batches.clone();
+        *b.after_catch_up.lock().unwrap() = Some(Box::new(move |e, _| {
+            calls += 1;
+            counted.fetch_add(1, Relaxed);
+            for _ in 0..6 {
+                put(e, next);
+                next += 1;
+            }
+            if calls == 4 {
+                hook_clock.advance(slowdown);
+            }
+        }));
+        assert_eq!(e.handover_step(&b), Step::Progress);
+        let s = e.sync_stats();
+        assert_eq!(stat(&s.catch_up_slowdowns), 1);
+        assert_eq!(
+            stat(&s.catch_up_timeouts),
+            3,
+            "once before each attach attempt"
+        );
+        assert_eq!(stat(&s.attach_retries), 2);
+        assert_eq!(stat(&s.attach_overflows), 1);
+        assert_eq!(stat(&s.forced_attaches), 0);
+        assert_eq!(b.shared.lifecycle(), Lifecycle::Registered);
+        assert_eq!(b.shared.rebuilds(), 0, "not a failed attempt");
+        assert_eq!(e.commit.maintenance_waiting.load(Relaxed), 0);
+        // 1 + 3 batches to the deadline, then two rounds of the 15 and 30 records queued.
+        assert_eq!(batches.load(Relaxed), 4 + 5 + 10);
+        *b.during_build.lock().unwrap() = None;
+        *b.after_catch_up.lock().unwrap() = None;
+        clock.advance(e.config.rebuild_backoff);
+        attach(&e, &b, 10);
+        assert_exact(&e, &b);
+    }
+
     /// Maintenance priority: while an install waits for the commit mutex, a committer waits
     /// for it, at most `maintenance_priority_wait` on the clock seam.
     #[test]

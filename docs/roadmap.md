@@ -18,7 +18,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
-| `#39` | **P1** | Robustness | Catch-up bound, format & memory caps, backpressure polish | `#31` | **Planned** | — |
+| `#43` | **P1** | Robustness | Format & memory caps, backpressure & durability polish | `#39` | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#42` | **P2** | Query Engine | Streamed row scans past the block cache, sorted pages of a set that lies late in the order, aggregate output for `ORDER BY … LIMIT` | `#40` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
@@ -59,6 +59,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#35` | — | Query & Index | Range facets from ordered indexes & dense counts for a small `E` | — | **Done** | [66](specs/phase-66-range-facets-from-ordered-indexes.md) |
 | `#41` | — | Observability | Per-query profile: counters and exclusive phase times, span detail for slow queries, `EXPLAIN ANALYZE` | — | **Done** | [67](specs/phase-67-query-profile.md) |
 | `#40` | — | Query Engine | Demo latencies from the query profile: `facet_rows` pages from the row set, wide ranges from the column, two-step ordered pages, typed sparse aggregation | `#35`, `#41` | **Done** | [68](specs/phase-68-demo-latencies.md) |
+| `#39` | — | Robustness | Index-attach catch-up bounded by work and time, committers slowed while it is behind | `#31` | **Done** | [69](specs/phase-69-catch-up-bound.md) |
 
 ---
 
@@ -70,8 +71,7 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and server-side prepared
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
     over the server; connection and idle-transaction timeouts; metrics endpoint.
-- **`#39` — Catch-up bound, format & memory caps, backpressure polish** *(split from `#31`)*
-  - Index-attach catch-up bound by work/time rather than rounds under write saturation.
+- **`#43` — Format & memory caps, backpressure & durability polish** *(split from `#39`, 2026-12-03)*
   - Memory & format caps: 64 MiB manifest snapshot limit, bitmap value-code reclamation/cap,
     per-row-group byte bound, conflict-table / index-root / key-log accounting under
     `memory_budget`, streaming WAL replay.
@@ -222,6 +222,10 @@ Statuses: `Planned` · `In progress` · `Done`.
   key of any span folds typed. Demo, locally (warm medians): a sorted search page 37 → 6 ms, a wide
   range's facets 138–175 → 43–50 ms, an ordered page under a price range 34 → 3 ms, "top 10
   products" 238 → 113 ms.
+- **`#39`:** A handover's catch-up applies what its build left queued, then runs with
+  committers slowed (the priority gate held, up to 2 ms per commit) for at most
+  `catch_up_slowdown` (200 ms) before the attach takes what is left: a handover step is
+  bounded by work and time, and an index attaches under a load that outran the old rounds.
 - **`#25`:** The demo runs on Cloud Run (`rizzdb-demo-shop`, `europe-west1`, project
   `jsedlacek-nexdb-bench`); the workflow `Deploy demo` builds, smoke-tests and deploys every commit
   of `main` that passed `CI` (Workload Identity Federation, no key in GitHub;
