@@ -551,8 +551,8 @@ impl Candidates {
                 && !los.is_empty()
             {
                 let chunk = out.chunks.entry(hi).or_default();
-                match RoaringBitmap::from_sorted_iter(los.iter().copied()) {
-                    Ok(b) if chunk.is_empty() => *chunk = b,
+                match sorted_to_roaring(los) {
+                    Some(b) if chunk.is_empty() => *chunk = b,
                     _ => chunk.extend(los.iter().copied()),
                 }
                 los.clear();
@@ -699,6 +699,27 @@ impl PBitmap {
     }
 }
 
+/// Strictly ascending `los` as a bitmap (`None` if not strictly ascending). A dense set (more
+/// values than a container's array, and at least one per 16 of its span) is built through its
+/// bits, `span / 8` bytes, instead of one push per value.
+fn sorted_to_roaring(los: &[u32]) -> Option<RoaringBitmap> {
+    let (&first, &last) = (los.first()?, los.last()?);
+    let base = first & !0xFFFF;
+    let span = (last - base) as usize + 1;
+    if los.len() > 4096 && los.len().saturating_mul(16) >= span {
+        if !los.windows(2).all(|w| w[0] < w[1]) {
+            return None;
+        }
+        let mut bytes = vec![0u8; span.div_ceil(8)];
+        for &lo in los {
+            let at = (lo - base) as usize;
+            bytes[at / 8] |= 1 << (at % 8);
+        }
+        return Some(RoaringBitmap::from_lsb0_bytes(base, &bytes));
+    }
+    RoaringBitmap::from_sorted_iter(los.iter().copied()).ok()
+}
+
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
@@ -833,6 +854,34 @@ mod tests {
     }
 
     /// No chunk of a `Candidates` is empty, and its values are its model's.
+    /// `from_sorted` builds the same set for dense runs (through their bits: several
+    /// containers, a partial first and last one, a whole 2^32 chunk's top), for sparse ones,
+    /// and for values out of order or repeated (inserted).
+    #[test]
+    fn from_sorted_builds_dense_and_sparse_sets() {
+        use std::collections::BTreeSet;
+        let hi = 3u64 << 32;
+        let cases: Vec<Vec<u64>> = vec![
+            (0..300_000u64).filter(|v| v % 3 != 1).collect(),
+            (70_000..200_000u64).step_by(7).map(|v| hi + v).collect(),
+            ((1u64 << 32) - 9_000..(1u64 << 32) + 9_000).collect(),
+            (0..50_000u64).step_by(40).collect(),
+            vec![5, 9, 9, 3, 70_000, 70_001],
+        ];
+        for mut seqs in cases {
+            if seqs.len() > 20_000 {
+                // An out-of-order value inside a dense run.
+                let mid = seqs.len() / 2;
+                seqs.swap(mid, mid + 1);
+            }
+            let model: BTreeSet<u64> = seqs.iter().copied().collect();
+            check_candidates(&Candidates::from_sorted(seqs.iter().copied()), &model);
+            seqs.sort_unstable();
+            seqs.dedup();
+            check_candidates(&Candidates::from_sorted(seqs), &model);
+        }
+    }
+
     fn check_candidates(c: &Candidates, model: &std::collections::BTreeSet<u64>) {
         assert!(c.chunks.values().all(|b| !b.is_empty()), "an empty chunk");
         assert!(c.iter().eq(model.iter().copied()));
