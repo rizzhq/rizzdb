@@ -192,6 +192,20 @@ def engine_ms(body):
     return round(sum(float(q.get("ms", 0.0)) for q in qs), 3)
 
 
+def profile_sum(body):
+    """The operations' profiles added up: {"phases": {name: ms}, "counters": {name: n}}."""
+    phases, counters = {}, {}
+    for q in body.get("queries", []):
+        prof = q.get("profile") or {}
+        for ph in prof.get("phases", []):
+            if isinstance(ph, list) and len(ph) >= 2:
+                phases[ph[0]] = round(phases.get(ph[0], 0.0) + float(ph[1]), 3)
+        for k, v in (prof.get("counters") or {}).items():
+            if isinstance(v, (int, float)):
+                counters[k] = counters.get(k, 0) + v
+    return {"phases": phases, "counters": counters}
+
+
 def reading(http, req):
     st, body, wall = http.call(req)
     if st != 200:
@@ -200,7 +214,7 @@ def reading(http, req):
     ms = engine_ms(body)
     if ms is None:
         raise RuntimeError(f"{req.name}: the response has no queries[]")
-    return {"engine_ms": ms, "wall_ms": round(wall, 3)}
+    return {"engine_ms": ms, "wall_ms": round(wall, 3), **profile_sum(body)}
 
 
 # ---- fresh instances -----------------------------------------------------------------------
