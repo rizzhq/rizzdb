@@ -18,9 +18,9 @@ Statuses: `Planned` · `In progress` · `Done`.
 | ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
+| `#42` | **P1** | Query Engine | Demo latencies on the deployed instance: bulk row reads by a bitmap, row scans past the block cache, first reads after a start, late sets, aggregate output | `#40` | **In progress** | — |
 | `#43` | **P1** | Robustness | Format & memory caps, backpressure & durability polish | `#39` | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
-| `#42` | **P2** | Query Engine | Streamed row scans past the block cache, sorted pages of a set that lies late in the order, aggregate output for `ORDER BY … LIMIT` | `#40` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
 | `#28` | **P2** | Facade & Server | `Session::read_at`/`sync` & unified metrics surface | `#8`, `#15` | **Planned** | — |
 | `#16` | **P2** | Query Engine | Parallel (morsel) execution, packed validity & RLE/DICT filters | `#2` | **Planned** | — |
@@ -71,6 +71,28 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and server-side prepared
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
     over the server; connection and idle-transaction timeouts; metrics endpoint.
+- **`#42` — Demo latencies on the deployed instance** *(split from `#40`, 2026-12-03; raised to P1
+  after the live reading of 2026-12-03, Cloud Run 1 vCPU / 512 MiB, revision `37a3894`)*
+  - A query that reads many rows by a bitmap: the playground's "Laptops by CPU/RAM" (170,627
+    rows of `products`, `GROUP BY attr_s1, attr_s2`) took 1.26 s, 1.22 s again a minute later
+    and 157 ms only when repeated at once (`bitmap_scan` 840 ms, `file_read` 336 ms): the
+    block cache does not keep its blocks between queries.
+  - The first reads after a start: a sorted page by price descending 338 ms and by id 226 ms
+    (file reads), the first range facets 100–133 ms; warm 25–34 ms.
+  - Cold start: the database opens in 4–5 s, once in 40 starts in 16.6 s (cause unknown; not
+    changed by Phases 67–69).
+  - A streamed scan of a row table (`Txn::rows_columns`) does not fill the block cache and
+    re-reads and re-decodes its blocks every time: the demo's `order_items` (125k rows) takes
+    ~75 ms streamed against ~26 ms collected through the cache; the analytics request's scans
+    are now most of its time. Decide what a streamed scan of a small table may cache.
+  - `facet_rows` by an ordered index abandons the walk when the set's rows lie late in the
+    order ("headphones" by price descending: 25k entries walked, then the sort column of
+    170k rows, ~27 ms against ~5 ms ascending). Start the walk at the set's extreme key (zone
+    maps, or the bitmap of a banded position).
+  - The facet counts of a narrow price range within a category (2,391 rows) take 32 ms; profile
+    the range conjunct's ordered read.
+  - A grouped aggregate under `Sort` + `Limit` nodes (a CTE) builds every group's output row
+    (100k groups, ~50 ms) before ten are kept: push the order and limit into the aggregate.
 - **`#43` — Format & memory caps, backpressure & durability polish** *(split from `#39`, 2026-12-03)*
   - Memory & format caps: 64 MiB manifest snapshot limit, bitmap value-code reclamation/cap,
     per-row-group byte bound, conflict-table / index-root / key-log accounting under
@@ -90,19 +112,6 @@ Statuses: `Planned` · `In progress` · `Done`.
 - **`#28` — `Session::read_at`/`sync` & unified metrics surface** *(split from `#15`)*
   - Expose `Session::read_at` and `Session::sync` on `rizzdb`; unified metrics and observability
     surface.
-- **`#42` — Row scans, late sets, aggregate output** *(split from `#40`, 2026-12-03)*
-  - A streamed scan of a row table (`Txn::rows_columns`) does not fill the block cache and
-    re-reads and re-decodes its blocks every time: the demo's `order_items` (125k rows) takes
-    ~75 ms streamed against ~26 ms collected through the cache; the analytics request's scans
-    are now most of its time. Decide what a streamed scan of a small table may cache.
-  - `facet_rows` by an ordered index abandons the walk when the set's rows lie late in the
-    order ("headphones" by price descending: 25k entries walked, then the sort column of
-    170k rows, ~27 ms against ~5 ms ascending). Start the walk at the set's extreme key (zone
-    maps, or the bitmap of a banded position).
-  - The facet counts of a narrow price range within a category (2,391 rows) take 32 ms; profile
-    the range conjunct's ordered read.
-  - A grouped aggregate under `Sort` + `Limit` nodes (a CTE) builds every group's output row
-    (100k groups, ~50 ms) before ten are kept: push the order and limit into the aggregate.
 - **`#16` — Parallel (morsel) execution, packed validity & RLE/DICT filters**
   - Single-threaded vs. parallel (morsel/partitioned) execution (closing the 4-thread DuckDB gap
     on 10 M analytics); batch validity representation (`Vec<bool>` vs. packed bitmaps, ADR 0009)
