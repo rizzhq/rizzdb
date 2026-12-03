@@ -22,7 +22,7 @@
 //! - **per row** (`stream_rows_per_row`): a chunk with an own write in range, and every row
 //!   chunk, merged row by row as before.
 //!
-//! No engine lock is held between `next()` calls (ADR 0019). The stream borrows the `Txn`,
+//! No engine lock is held between `next()` calls (ADR-0019). The stream borrows the `Txn`,
 //! whose pin keeps the snapshot readable; an LSM cursor keeps its root (and so the files of
 //! runs retired meanwhile) until the stream is dropped.
 

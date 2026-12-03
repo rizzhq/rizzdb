@@ -39,7 +39,7 @@
     format 2 with row groups and typed encodings, a chunk cache, fused and structural chunk
     checks, and a scan that merges only overlaps.
   - [0035](../../adr/0035-resident-projections-retired.md) (new, Proposed): resident projections
-    retired, conditional on D4's measurement. On acceptance it supersedes 0007 and amends 0016,
+    retired, conditional on D4's measurement. On acceptance it supersedes ADR-0007 and amends ADR-0016,
     0022, 0030 and 0032.
   - [0018](../../adr/0018-wal-v2-manifest-v2-and-io.md): a new amendment note (proposed) for the
     runtime orphan scan (finding H1).
@@ -114,7 +114,7 @@ Following row 23's lesson:
 
 ### Part A (Phase 25a): format, scan, executor
 
-1. **Run format 2 and encodings** (ADR 0034 decisions 1–5; local tests).
+1. **Run format 2 and encodings** (ADR-0034 decisions 1–5; local tests).
    - **Format.** The row tree of a column-primary table writes runs of format 2 (header byte 17 =
      2), with the layout and the decode rules G0–G16 under ["Data formats"](#data-formats).
      Golden bytes are written by hand for:
@@ -173,11 +173,11 @@ Following row 23's lesson:
      - a v7 or newer manifest is refused with `Unsupported`;
      - the WAL segment and payload formats do not change in Phase 25a;
      - the format-gate tests follow Phase 24b item 2's.
-2. **The scan merges only overlaps** (ADR 0034 decisions 6–7; local, deterministic).
+2. **The scan merges only overlaps** (ADR-0034 decisions 6–7; local, deterministic).
    - **The `ChunkedRead` contract changes** (finding H2). A zone-skipped group counts as one unit
      of `max`, so `examined_through` no longer equals the full merge's chunk by chunk. Item A6
      amends the trait's documentation (`crates/rizzdb-txn/src/table.rs:102–121`, the rule "examines
-     at most `max` row chains"; ADR 0019's work bound) to the text under
+     at most `max` row chains"; ADR-0019's work bound) to the text under
      ["Scan"](#scan-cratesrizzdb-txnsrclsmcolscanrs-items-a6a7).
    - **Equivalence.** A property test runs the new scan against the Phase 15 scan, kept as an
      oracle (`LsmColumnScan::merge_all`, `#[doc(hidden)]`).
@@ -353,7 +353,7 @@ Following row 23's lesson:
      touched` on a clean table, for both settled and shallow layouts.
    - **Reported at every point** (finding R2-M7): the `sel_col` forced table-columns lookup
      against the `sel_proj` projection scan, and the ratio.
-   - **D4's precondition for Phase 25b** (finding H5; ADR 0035 decision 0). The column-primary
+   - **D4's precondition for Phase 25b** (finding H5; ADR-0035 decision 0). The column-primary
      forced bitmap lookup p50 must be **≤ 3 ×** the row-with-projection table's forced bitmap
      lookup p50, in the same post runs' medians, at the 0.1 %, 1 % and 3 % points.
      - Cost model (R2-L1, one set of figures everywhere): 0.9–1.3 × at 0.1 %, 0.55–0.75 × at
@@ -369,7 +369,7 @@ Following row 23's lesson:
      - Missed: Phase 25b goes back to the user with the figures. The miss is recorded, the gate is
        not moved, and Phase 25a still closes on its other exits.
 6. **Carry-overs** (see [the table](#open-items-carried-into-this-phase)).
-   - **Orphans after a quiet reopen** (decision log row 22; finding H1; the ADR 0018 amendment
+   - **Orphans after a quiet reopen** (decision log row 22; finding H1; the ADR-0018 amendment
      note).
      - A recovery that writes no manifest and sees no newer manifest **freezes** the names it
        reports as `orphans_kept`.
@@ -408,7 +408,7 @@ Following row 23's lesson:
      - **If it fires,** `facet_plan` stops cloning the `TableDef` and the `IndexDef`
        (`crates/rizzdb-txn/src/txn.rs:310`, `crates/rizzdb-txn/src/facets.rs:239`) and keeps
        borrowed positions. Its gate is deterministic: **allocations per `facet_plan` call ≤ 4**
-       (counting allocator, ADR 0028; today one per cloned name, column and band vector; fails
+       (counting allocator, ADR-0028; today one per cloned name, column and band vector; fails
        before).
      - **Latency, either way:** paced facet_global p50 ≤ 1.1 × pre.
      - **Closing row 27(a):** if post's paced facet_global p50 is ≤ 1.1 × `p24b-pre`'s 34.4 µs (≤
@@ -454,7 +454,7 @@ Following row 23's lesson:
 **Precondition:** exit 5's D4 gate is met in `p25-post-1..3`, and Phase 25a is closed. Otherwise
 Part B is not started and goes back to the user.
 
-10. **Removal is complete** (ADR 0035 decisions 1, 3, 4).
+10. **Removal is complete** (ADR-0035 decisions 1, 3, 4).
     - These identifiers no longer exist in `crates/`, outside the refusal messages of old formats:
       `ProjectionDef`, `ProjectionId`, `create_projection`, `drop_projection`,
       `CatalogChange::CreateProjection`, `CatalogChange::DropProjection`, `Scan::Column`,
@@ -529,7 +529,7 @@ Part B is not started and goes back to the user.
 ## Scope
 
 **In:**
-- exits 1–13; ADRs 0034 and 0035, and the ADR 0018 amendment note;
+- exits 1–13; ADR-0034 and ADR-0035, and the ADR-0018 amendment note;
 - run format 2 with row groups and six encodings; the chunk cache; the three check modes;
 - row cursors, point reads, `multi_get` and fetches over format 2;
 - the scan with bulk slices, zone skips and local resolution; late materialization and filters
@@ -541,7 +541,7 @@ Part B is not started and goes back to the user.
 - deleting projections, conditional on D4, with two format generations, one per part.
 
 **Out:**
-- **Pages inside chunks** (ADR 0034, alternatives): cold point reads on column-primary tables
+- **Pages inside chunks** (ADR-0034, alternatives): cold point reads on column-primary tables
   read whole chunks. Known limit.
 - **Regrouping on trivial moves:** deep levels may hold shallow groups (known limit; finding M5).
 - **Row-tree (entries) runs** keep their format: the key tree, ordered-index trees and the row
@@ -553,9 +553,9 @@ Part B is not started and goes back to the user.
 - **Parallel scans.** The comparison is single-threaded (row 5).
 - **SIMD unpacking.** It is a lever if Q2 misses (Risks), not part of the plan.
 - **Statistics and a cost model over groups:** P3. The directory makes them available.
-- **Converting a table's storage** (row ↔ column-primary): still deferred (ADR 0014 amendment 10,
-  ADR 0035 decision 2).
-- **Covering ordered indexes** (ADR 0029 excluded covering columns): P3, if a workload needs them
+- **Converting a table's storage** (row ↔ column-primary): still deferred (ADR-0014 amendment 10,
+  ADR-0035 decision 2).
+- **Covering ordered indexes** (ADR-0029 excluded covering columns): P3, if a workload needs them
   after projections go.
 - **Change-driven checkpoints** (P2 criterion 6): Phase 26.
 
@@ -567,7 +567,7 @@ Part B is not started and goes back to the user.
 | Row build: warm key range of 100 at 0.82 × (gate 0.5 ×) | Row 14(a), Phase 21 results | Re-deferred to P3 (decision 6); exit 6 adds the ids-only kind as a measurement |
 | Warm point by key 1.13 × its control, carried "with Phase 21's row materialization" | Rows 16, 18 | Re-deferred with the row build (decision 6); exit 8 keeps the no-regression gate |
 | Paced history p50 (the query layer's fixed cost) | Rows 18, 23 | Re-deferred to P3 (D3, decision 6); exit 4 keeps history p50 ≤ 1.1 × |
-| Kept orphans after a reopen that writes no manifest | Row 22, Phase 24 results ("Correctness") | Exit 6, item A1, ADR 0018 amendment note |
+| Kept orphans after a reopen that writes no manifest | Row 22, Phase 24 results ("Correctness") | Exit 6, item A1, ADR-0018 amendment note |
 | `swaps_install_under_saturation` fails under load | Row 26 | Exit 12, item B5 |
 | `facet_global` p50 at 1.135 × after Phase 24b; measure `facet_plan` over seven positions | Row 27(a) | Exit 6, item A2 |
 | Forced bitmap lookup, row table, 1 % at 1.196 × | Row 27(b) | Exit 6 (`p25-pre` repeats it), exit 5 (post) |
@@ -605,12 +605,12 @@ Part B is not started and goes back to the user.
 #### Encodings (`crates/rizzdb-lsm/src/encoding.rs`, new; item A3, RLE in A8)
 
 ```rust
-/// The encoding byte of a value chunk (ADR 0034 decision 4; rule G6).
+/// The encoding byte of a value chunk (ADR-0034 decision 4; rule G6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Encoding { For = 1, Float = 2, Bool = 3, Dict = 4, Plain = 5, Rle = 6 }
 
-/// How much of a chunk has been checked (ADR 0034 decision 5; finding H4).
+/// How much of a chunk has been checked (ADR-0034 decision 5; finding H4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checked {
     /// G1 and the header rules: CRC, encoding byte, widths ≤ 64, every length and offset
@@ -709,7 +709,7 @@ the zone's tightness.
 #### Row groups (`crates/rizzdb-lsm/src/colblock.rs`, rewritten; item A4)
 
 ```rust
-/// One group's directory entry (ADR 0034 decision 2), pinned in the `RunHandle`.
+/// One group's directory entry (ADR-0034 decision 2), pinned in the `RunHandle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMeta {
     pub first_seq: u64,
@@ -1110,7 +1110,7 @@ In debug builds `finish` re-decodes every group and asserts the directory.
 entries, but the step that reaches a new input group decodes that group's keys and needed slots.
 The step that closes an output group encodes it. So a step's work is bounded by **one input
 group per source plus one output group**: ≤ 65 536 entries each at the deep target, and ≤ 2^20
-for a continued sequence. Steps hold no engine lock (the `rizzdb-lsm` crate takes none; ADR 0019
+for a continued sequence. Steps hold no engine lock (the `rizzdb-lsm` crate takes none; ADR-0019
 is unaffected). The bound affects maintenance pacing only, and `StepWork` reports the groups.
 
 The flush (`crates/rizzdb-lsm/src/flush.rs`) and the compaction (`compact.rs`) both write through
@@ -1425,7 +1425,7 @@ recovery paths, which calls `write_manifest` directly. On the first successful i
 chosen manifest. The next manifest does not reference them, but live readers' roots still hold
 them until their retire callbacks run. A fresh `orphans()` at the install would list them, with
 ids below `chosen_next_file_id`, and delete them under the readers. That breaks README invariant
-6, ADR 0015's readable old roots and ADR 0018 amendment 2. The frozen set cannot contain them:
+6, ADR-0015's readable old roots and ADR-0018 amendment 2. The frozen set cannot contain them:
 they were referenced by the chosen manifest, so recovery did not report them. LevelDB's
 obsolete-file removal likewise spares `pending_outputs_` and every file of every live version.
 
@@ -1462,7 +1462,7 @@ Crash points: before the first remove, between removes, before `sync_dir`.
 
 - **Scans** hold their root `Arc` for their life (unchanged), and chunks are immutable `Arc`s. A
   scan never inserts into the cache; each peek takes one shard lock (the shards stay untimed
-  leaves outside ADR 0019). No lock is held across `next_chunk` calls. The commit section never
+  leaves outside ADR-0019). No lock is held across `next_chunk` calls. The commit section never
   reads runs.
 - **Point reads, fetches and cursors** insert chunks under one shard lock each, as blocks today.
   A chunk inserted twice by two readers is a benign race: the charge is reconciled as today.
@@ -1741,7 +1741,7 @@ Read for this draft:
 Cited from general knowledge, not in the local `refs/` (only `duckdb` is cloned); the reviewer
 should check them against the sources:
 - **Parquet**'s data pages and dictionary page, as the alternative of pages inside chunks
-  (ADR 0034).
+  (ADR-0034).
 - **LevelDB** `db/db_impl.cc`, `DBImpl::RemoveObsoleteFiles` (listed in `docs/references.md`).
   Obsolete files are removed after compactions install a version, and the live set is
   `pending_outputs_` plus every file of every live version. That is why item A1 deletes only the
@@ -1978,7 +1978,7 @@ They are to be summarized in a P2 decision-log row on approval.
    committed before `p25-post-1` (coordinator). *With finding L6:* if a post run shows the
    automatic choice above 1.25 ×, the fraction may be re-set **once** from that run's sweep, in a
    note, with one re-run of the suite. Both are budgeted. A second miss is recorded, not chased.
-10. **Projections are deleted, not migrated** (D2, D4; ADR 0035), and only if decision 11's
+10. **Projections are deleted, not migrated** (D2, D4; ADR-0035), and only if decision 11's
     precondition holds.
 11. **D4's precondition gates Phase 25b** (coordinator, reversing the draft; finding H5). Exit 5's
     gate: column-primary forced bitmap lookup ≤ 3 × the projection's at 0.1 %, 1 % and 3 %. If it
@@ -2159,7 +2159,7 @@ separate a format from its reader.
   outside this plan:
   - SIMD unpacking;
   - a cheaper fused check for NOT NULL `I64` chunks (minimum and maximum only);
-  - a column-scan `work_batch` above 1 024, which needs an ADR 0019 decision.
+  - a column-scan `work_batch` above 1 024, which needs an ADR-0019 decision.
 
   A gateway miss is recorded and taken back to design with the counters, not chased inside A11.
 - **D4's tightest point is 0.1 %.** There the per-group work is about half the fetch. The
@@ -2348,7 +2348,7 @@ Clarifications made during implementation (added by implementation commits).
    - **A9's spec** gains the kernel ("Executor", the A9 row, the size table at 500 lines, the cut
      list's note), decision 20 and a review-log row.
 
-2. **Item A1: the runtime orphan scan over a frozen set** (exit 6, row 22; finding H1; the ADR 0018
+2. **Item A1: the runtime orphan scan over a frozen set** (exit 6, row 22; finding H1; the ADR-0018
    amendment note).
    - **Checkpointer** (`crates/rizzdb-log/src/checkpoint.rs`): `defer_orphans(names)` adds to a
      frozen `deferred` set (`deferred_orphans()` reads it, for tests). `install` calls the scan
@@ -3132,7 +3132,7 @@ Clarifications made during implementation (added by implementation commits).
       `t`'s own type (a `Decimal` of the same scale) is its raw value, a strict one moved by
       one (`checked_add` / `checked_sub`: past the end of `i64` the range is empty); a bound is
       of `t` when `Value::try_from_physical(t, ..)` of its integer gives it back (no typed
-      variant named: ADR 0026's dispatch check). Any other bound (another type or scale, NULL,
+      variant named: ADR-0026's dispatch check). Any other bound (another type or scale, NULL,
       a value of the type outside `t`'s range) is decided once: the derived order ranks the
       type (and a decimal's scale) first, and an out-of-range bound lies beyond every value,
       so one sample decides every value of `t`. The
@@ -3209,7 +3209,7 @@ Clarifications made during implementation (added by implementation commits).
       `the_selectivity_rule_chooses_by_fraction_and_alternative` checks the boundary (20
       candidates the bitmap scan, 21 the table-columns scan, on `tc` and on `tcp` without
       covering); `a_column_primary_table_takes_the_automatic_fetch` keeps its 10 candidates at
-      the fraction on 500 rows (`a = id % 100`) instead of 5 000. ADR 0032's 0.002 is Phase
+      the fraction on 500 rows (`a = id % 100`) instead of 5 000. ADR-0032's 0.002 is Phase
       24's value; the ADR is not edited.
     - **Deviations.** D4's goal is missed (above). The proptest regressions file of
       `rizzdb-core` gains five cases found while mutating `i64_bounds` (they pass on the real
@@ -3315,7 +3315,7 @@ Clarifications made during implementation (added by implementation commits).
       storages × 0 % and 50 % async): 300 passed, 0 failed.
 
 15. **Item B1: projections out of the query layer** (`crates/rizzdb-query`, `AccessPath` in
-    `crates/rizzdb-core/src/query.rs`; ADR 0035 decisions 1 and 6; exit 10).
+    `crates/rizzdb-core/src/query.rs`; ADR-0035 decisions 1 and 6; exit 10).
     - **Deleted:** `Scan::Column`, `column_scan`, `AccessPath::Column`, the `ColumnScan` explain
       line, the forced `Column` arm, and from `Reader` `projections_of`, `scan_projection_columns`,
       `try_scan_projection_columns` and `projection_covers` with their `Txn` forwards.
@@ -3354,7 +3354,7 @@ Clarifications made during implementation (added by implementation commits).
       B2 (note 16). The bench's 45 tests pass.
 
 16. **Item B2: projections out of the engine** (`crates/rizzdb-txn`, the model `tests/model`, and
-    the bench by compilation; ADR 0035 decisions 1 and 4; exits 10 and 12).
+    the bench by compilation; ADR-0035 decisions 1 and 4; exits 10 and 12).
     - **Deleted files:** `projection.rs`, with the writer, `ProjectionShared`, `ProjectionRoot`,
       `ProjectionStats`, the task step, both generation swaps (compaction and rewrite), the
       `Txn` read paths, `fetch_from_projections` and `projection_covers`. Also
@@ -3382,7 +3382,7 @@ Clarifications made during implementation (added by implementation commits).
         projections read. `run_merge_policy` stays: the LSM memtables use it.
     - **Kept for indexes:** the handover, `SyncWriter`/`SyncReps`, `RepShared`/`RepControl`,
       the failure semantics, `RepPersist` and the checkpoint decisions, and the loaded writers.
-      `Txn::bitmap_scan` and `index_scan` fetch from the table's store only (ADR 0035
+      `Txn::bitmap_scan` and `index_scan` fetch from the table's store only (ADR-0035
       decision 6).
     - **Choices the spec left open** (by the ADR):
       - `RepId` stays an enum with the one variant `Index`. This is the smallest change; a later
@@ -3462,7 +3462,7 @@ Clarifications made during implementation (added by implementation commits).
       runs 200 times as fast once the device halted; Review log.)
 
 17. **Item B3: `rizzdb-column` reduced to the delta log** (`crates/rizzdb-column`, the LSM's
-    `SchemaSnapshot` in `crates/rizzdb-txn/src/lsm.rs`; ADR 0035 decision 3; exit 10).
+    `SchemaSnapshot` in `crates/rizzdb-txn/src/lsm.rs`; ADR-0035 decision 3; exit 10).
     - **Deleted files:** `file.rs` with `file/tests.rs` (segment files), `generation.rs`
       (`GenerationBuild`, `SwapKind`, `Stale`), `merge.rs` (`Overlay`, `ScanStats`, the
       segment merge) and `segment.rs` (`Segment`, `SegmentBuilder`, `BLOCK_ROWS`, the blocks,
@@ -3516,7 +3516,7 @@ Clarifications made during implementation (added by implementation commits).
       segment file writer is deleted.
 
 18. **Item B4: format generation B** (`crates/rizzdb-log`, `crates/rizzdb-core`, the engine's
-    recovery in `crates/rizzdb-txn`; decision 13; ADR 0035 decisions 1 and 5; exits 10 and 11).
+    recovery in `crates/rizzdb-txn`; decision 13; ADR-0035 decisions 1 and 5; exits 10 and 11).
     - **Manifest v7** (`MANIFEST_V7_MAGIC`, format 2's layout). A CRC-valid v6 manifest is
       `Unsupported` with `MANIFEST_V6_UNSUPPORTED` ("manifest v6, a database written before
       Phase 25b, …"), named by its file, and recovery never falls back past it; `bootstrap`
@@ -3627,7 +3627,7 @@ Clarifications made during implementation (added by implementation commits).
 
 19. **Item B5: tests, bench and README rewired; the saturation test, the identifier rule, P1
     criterion 3** (`crates/rizzdb-txn/src/index.rs`, `crates/rizzdb-query/tests/differential.rs`,
-    `scripts/check-disallowed.sh`, `README.md`, and comments across `crates/`; ADR 0035; exits
+    `scripts/check-disallowed.sh`, `README.md`, and comments across `crates/`; ADR-0035; exits
     10 and 12; decision-log rows 26, 35 and 37).
     - **The bench** was rewired in items B1 and B2 (row 35(a); notes 15 and 16). B5 checked it
       against "Phase 25b: what goes, in order": `latency` is index-only in every mode
@@ -3694,8 +3694,8 @@ Clarifications made during implementation (added by implementation commits).
       (about 19 000 snapshots per storage locally, at least 10 000 asserted). The forced-index
       coverage test `fresh_snapshots_are_covered_index` is unchanged.
     - **README** (exit 10, M13): "Authority and redundancy" describes secondary indexes as
-      what can lag and the table's storage (row- or column-primary, ADR 0015 and 0034) as its
-      only column layout, with the retirement (ADR 0035); the SQL sketch creates a
+      what can lag and the table's storage (row- or column-primary, ADR-0015 and ADR-0034) as its
+      only column layout, with the retirement (ADR-0035); the SQL sketch creates a
       column-primary table with an ordered and a bitmap index in place of `CREATE PROJECTION`;
       the first end-to-end experiment runs row- and column-primary tables with the category
       index; the workspace tree's `rizzdb-column` is the delta log. The vision sections on
@@ -3797,11 +3797,11 @@ the work item becomes `Reviewed`.
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
-| spec | agent review round 1 (H1, high) | The runtime orphan scan recomputed orphans at the first install and would delete runs that this process's compactions retired from the chosen manifest while live readers' roots still hold them (README invariant 6, ADR 0015, ADR 0018 amendment 2) | Frozen set of recovery's `orphans_kept` names, deleted only at the first `install` (not `extend_lease`) after a per-name re-check against the current manifest, `stranded` and the id bound; kept while deletions are suspended or after a failed remove ("The runtime orphan scan", Checkpointer API `defer_orphans`). ADR 0018 amendment note added (proposed). Test `runtime_orphan_scan_spares_runs_a_reader_holds`; LevelDB's live set cited |
-| spec | agent review round 1 (H2, high) | "Equal `examined_through` after every chunk" cannot hold once a skipped group is one unit | `ChunkedRead` contract amended (`table.rs:102–121`, ADR 0019's work bound named): units, `examined_through` as a valid overlay point. Property: equal concatenated rows, final `more`, every `examined_through` monotone and a valid overlay point (exit 2) |
+| spec | agent review round 1 (H1, high) | The runtime orphan scan recomputed orphans at the first install and would delete runs that this process's compactions retired from the chosen manifest while live readers' roots still hold them (README invariant 6, ADR-0015, ADR-0018 amendment 2) | Frozen set of recovery's `orphans_kept` names, deleted only at the first `install` (not `extend_lease`) after a per-name re-check against the current manifest, `stranded` and the id bound; kept while deletions are suspended or after a failed remove ("The runtime orphan scan", Checkpointer API `defer_orphans`). ADR-0018 amendment note added (proposed). Test `runtime_orphan_scan_spares_runs_a_reader_holds`; LevelDB's live set cited |
+| spec | agent review round 1 (H2, high) | "Equal `examined_through` after every chunk" cannot hold once a skipped group is one unit | `ChunkedRead` contract amended (`table.rs:102–121`, ADR-0019's work bound named): units, `examined_through` as a valid overlay point. Property: equal concatenated rows, final `more`, every `examined_through` monotone and a valid overlay point (exit 2) |
 | spec | agent review round 1 (H3, high) | Counter definitions were ambiguous; `groups` undefined; the bulk gate was unreadable under the e-shop's filter | `rows_bulk`/`rows_local` count sequences before visibility and the filter; `rows_examined` with the sum rule, `rows_skipped`, `rows_emitted`; `groups_total`, `groups_loaded`, `groups_reached`. Exit 4's gate is `(rows_bulk + rows_skipped) / rows_examined ≥ 0.9`; exit 3 uses `groups_bulk + groups_skipped = groups_total` |
 | spec | agent review round 1 (H4, high) | Checks on chunks a scan reads were unspecified; their cost was missing from the cost model | Three modes: structural (every read), fused into `decode_range`/`select` over a whole chunk, full at cache insert; gathered values checked individually; the trust boundary documented (`Checked`, rule table with modes, G15). Counters `values_checked_fused`, `chunks_checked_structural`, `crc_bytes`. Cost model: Q2 85–100 ms (2.4–2.8 ×), Q3 ≈ 35 ms; Risks list the levers |
-| spec | agent review round 1 (H5, high) | Decision 11 contradicted D4's text ("retired if the Phase 18 and Phase 25 measurements support it"); ADR 0035 cited an unsourced user agreement | Coordinator reversed decision 11: exit 5's D4 precondition (column-primary forced bitmap lookup ≤ 3 × the projection's at 0.1/1/3 %) gates B1; a miss returns Phase 25b to the user. ADR 0035 cites D4 verbatim and gains decision 0; the sentence is removed |
+| spec | agent review round 1 (H5, high) | Decision 11 contradicted D4's text ("retired if the Phase 18 and Phase 25 measurements support it"); ADR-0035 cited an unsourced user agreement | Coordinator reversed decision 11: exit 5's D4 precondition (column-primary forced bitmap lookup ≤ 3 × the projection's at 0.1/1/3 %) gates B1; a miss returns Phase 25b to the user. ADR-0035 cites D4 verbatim and gains decision 0; the sentence is removed |
 | spec | agent review round 1 (M1, medium) | Row cursors, row scans, compaction/GC inputs and `block_for_scan` over format 2 were unspecified; the step bound and the open check at `run.rs:1733` were out of date | "Row cursors over format 2" (one decoded group per cursor, memory bound ≈ 5 MB deep, ≈ 15 MB per compaction at the defaults); step bound restated as one input group per source plus one output group (no lock held); open checks `Σ entries = props.entries` and the `distinct` rule; `block_for_scan` unchanged for entries runs |
 | spec | agent review round 1 (M2, medium) | The scan over entries-format runs (row-primary LSM tables) and memtables was unstated | They always use the per-entry typed merge (step 1); added to the property test and a counter test (`row_primary_lsm_table_merges_every_entry`) |
 | spec | agent review round 1 (M3, medium) | The cache charge of decoded key chunks contradicted the 16 MiB test bound | Key chunks held encoded and searched in place (`PackedU64`); charge defined per `CheckedChunk` variant; the bound holds (≈ 6 + 3 MB) |
@@ -3818,14 +3818,14 @@ the work item becomes `Reviewed`.
 | spec | agent review round 1 (M14, medium) | The `facet_plan` latency gate (1.05 ×) was below the noise; no rule closed row 27(a) | Deterministic gate: ≤ 4 allocations per `facet_plan` call; latency ≤ 1.1 ×; row 27(a) closed if post ≤ 1.1 × `p24b-pre`'s 34.4 µs on the same kernel, else left open for Phase 27 |
 | spec | agent review round 1 (L1, low) | An isolated zone-excluded slice should emit nothing without decoding the filter | Step 4 "Excluded slice"; test `excluded_slice_reads_no_filter_chunk` |
 | spec | agent review round 1 (L2, low) | Point read on a clean group with `max_ts ≤ T` | Skips the timestamps and kinds chunks; test `point_read_on_a_clean_group_reads_no_timestamps` |
-| spec | agent review round 1 (L3, low) | Generation B bumped the WAL segment format without a layout change | Generation B is manifest v7 and payload 6 only; `SEGMENT_FORMAT` stays 6 (decision 13; ADR 0035 decision 5 updated) |
+| spec | agent review round 1 (L3, low) | Generation B bumped the WAL segment format without a layout change | Generation B is manifest v7 and payload 6 only; `SEGMENT_FORMAT` stays 6 (decision 13; ADR-0035 decision 5 updated) |
 | spec | agent review round 1 (L4, low) | The cut rule's 1.19 × bias; cutting the 50 M run saves no lines | The bias is stated as intended (conservative); the 50 M run is removed from the cut list |
 | spec | agent review round 1 (L5, low) | "Row table code unchanged" was wrong | Reworded: not meant to change; touched through the cache key and the colscan restructure; gated at ≤ 1.15 × |
 | spec | agent review round 1 (L6, low) | Decision 9's fraction re-set had no budget for a re-run | One re-set from a post run and one re-run, budgeted (decision 9, Budget) |
 | spec | agent review round 1 (L7, low) | A2's rule lacked a case for a zero or negative local difference | `D ≤ 0`: the rule does not fire, the numbers are recorded, and row 27(a) is read on the gateway (exit 6) |
 | spec | agent review round 1 (external, DuckDB compression) | `DetectBestCompressionMethod` chooses per column per row-group checkpoint, not "per column segment" | Corrected in References |
-| spec | agent review round 1 (external, DuckDB vectors) | DuckDB's 2 048-value vectors are its processing unit; storage is `ColumnSegment` in 256 KiB blocks | Corrected in References and ADR 0034's alternatives |
-| spec | agent review round 1 (external, LevelDB) | LevelDB's live set is `pending_outputs_` plus all live versions | Cited under H1 (References, "The runtime orphan scan", ADR 0018 note) |
+| spec | agent review round 1 (external, DuckDB vectors) | DuckDB's 2 048-value vectors are its processing unit; storage is `ColumnSegment` in 256 KiB blocks | Corrected in References and ADR-0034's alternatives |
+| spec | agent review round 1 (external, LevelDB) | LevelDB's live set is `pending_outputs_` plus all live versions | Cited under H1 (References, "The runtime orphan scan", ADR-0018 note) |
 | spec | agent review round 2 (R2-H1, high) | The fused check never ran: at `work_batch` = 1 024 no `decode_range` covers a whole chunk | Every value handed out is checked, a partial slice included. A per-scan `FusedCheck` per (source, group, slot) folds contiguous slices across `next_chunk` calls and verifies G7, G8, G10 and padding at the chunk's last slice; a gap abandons it (`fused_abandoned`). Test `scan_fuses_the_check_across_slices`; exit 3 gates `values_checked_fused` per row (Q1 1, Q2 2, Q3 1). The ≈ 9 800 `next_chunk` calls (15 ms) and the stream copy (10 ms) are in the Q2/Q3 models |
 | spec | agent review round 2 (R2-H2, high) | D4's 0.1 % point fails on a shallow `sel_col` layout; the per-group fetch cost was only modelled | Coordinator: A0 makes `facet-sel` call `lsm_compact_all` on `sel_col` and `sel_proj`'s row tree in pre and post (`sel_row` untouched for row 27(b)); the fetch holds chunk `Arc`s per touched group, with `fetch_reads_at_most_three_chunks_per_touched_group`; the model is re-derived from `sel_col`'s real layout, `pad` included (≈ 66 deep groups); A10 measures the 0.1 % ratio locally and escalates above 3 × (decision 17) |
 | spec | agent review round 2 (R2-H3, high) | The 17-bytes-an-entry key estimate closed deep groups at about 30 000 entries; the group counts and models built on it were wrong | Coordinator: FOR-width key estimator. Group counts recomputed (table in "Writing a group"), together with Q2, Q3, the e-shop, `facet-sel`, the cache test (≤ 8 MiB lookup chunks, ≤ 48 MiB in all) and the writer, cursor and scan memory. `lsm_compact_all` rewrites every run (`lsm.rs:2311–2315`), so exit 3 runs deep groups (≈ 260) |
@@ -3837,28 +3837,28 @@ the work item becomes `Reviewed`.
 | spec | agent review round 2 (R2-M6, medium) | Scan memory was unbounded with up to 21 sources decoding whole slots for the merge | The merge records `(source, group, put index)` and gathers at chunk end, so no slot is decoded whole. Bound `21 × 512 KiB + 2 × max × slots × 16 B` (≈ 10.5 MB), checked by `scan_memory_is_bounded` |
 | spec | agent review round 2 (R2-M7, medium) | The table-columns lookup against the projection scan was not reported; no rationale for 3 × | Reported at every point (exit 5). Rationale: the projection is a resident, decoded, merge-free upper bound; within 3 × of it the column table still beats the row store by an order of magnitude, and 3 × is P2's own factor for analytics |
 | spec | agent review round 2 (R2-L1, low) | The D4 ratios disagreed across sections | One set everywhere: 0.9–1.3 × (0.1 %), 0.55–0.75 × (1 %), 0.6–0.75 × (3 %) |
-| spec | agent review round 2 (R2-L2, low) | ADR 0034 decision 2 adjusted the `distinct` sum per sequence | Per group with `continues` (ADR 0034 and the open checks) |
+| spec | agent review round 2 (R2-L2, low) | ADR-0034 decision 2 adjusted the `distinct` sum per sequence | Per group with `continues` (ADR-0034 and the open checks) |
 | spec | agent review round 2 (R2-L3, low) | `ValueChunk` was immutable but marked `Full` | Its `Checked` level is fixed at construction; the fused result is held in the scan's `FusedCheck` |
 | spec | agent review round 2 (R2-L4, low) | Structural chunks lacked an overflow-safe addition | New rule G16 (V): checked `base + delta` on chunks not fully checked; an overflow is G7; test `structural_reads_use_checked_addition` |
 | spec | agent review round 2 (R2-L5, low) | Q3's model missed G3's structural pass | Added (≈ 10 ms without lever 2, 0 with it) |
 | spec | agent review round 2 (R2-L6, low) | The excluded slice counted positions | It counts the slice's distinct sequences, as units and in `rows_skipped`; test `excluded_slice_counts_sequences` |
 | spec | agent review round 2 (R2-L7, low) | The cut list's A2 entry could not apply after A6; no re-estimate rule; DICT per-entry `select` was split across items | A2 dropped from the list; each cut lowers the projection by its estimate × 3.1; DICT per-entry `select` belongs to A7 only, and A10's pass-through lever is the new third entry |
 | spec | agent review round 2 (R2-L8, low) | Compaction memory figures were inconsistent | ≈ 15 MB of cursors plus ≤ 5.3 MB of builder, ≈ 20 MB in all, everywhere |
-| spec | agent review round 2 (R2-L9, low) | ADR 0019's compaction-block item had no amendment | An amendment note (proposed) in ADR 0019: compaction counted in groups, outside the per-hold invariant; a skipped group is one read-hold unit |
+| spec | agent review round 2 (R2-L9, low) | ADR-0019's compaction-block item had no amendment | An amendment note (proposed) in ADR-0019: compaction counted in groups, outside the per-hold invariant; a skipped group is one read-hold unit |
 | spec | agent review round 2 (R2-L10, low) | The analytics pacing rule when behind was unstated; exit 4's ratio could include `check_stock` | A late query skips to the next slot (`analytics skipped` reported); exit 4 reads per-query captures (`capture_scan_stats`) |
 | spec | agent review round 2 (R2-L11, low) | New counters landing with their items make "fails before" a compile error | Every counter lands in A0 on today's code, so each test fails on an assertion at its parent commit |
 | spec | agent review round 2 (R2-L12, low) | Exit 13's Q2/Q3 gate of 1.05 × was below the noise | ≤ 1.1 × (coordinator) |
 | spec | agent review round 2 (R2-L13, low) | "The size of 24b" was wrong | Phase 25a's 10 500–15 400 inserted lines are 1.3–1.8 × 24b's 8 368 |
 | spec | agent review round 3 (R3-H1, high) | `BatchStream::pull` copies row by row (the reviewer's replica: 10–21 ns a row against 0.4–0.7 ns for a bulk extend), which the cost models missed | Coordinator: the bulk append (`Column::append` per column, row ids included, when no own write falls in the chunk's id range) is mandatory, in A6b (own-write merging belongs under the scan's `ultra` review), and off the cut list. Q1, Q2 and the table-columns lookup's output re-derived. A0 measures `pull`, the executor's `rows`/`group_of` and the per-call cost locally, and the model is updated before A3. A10 escalates if local Q2 or Q3 is above 2.8 × after the levers. Test `bulk_append_equals_per_row_pull` |
-| spec | agent review round 3 (R3-H2, high) | Lever 2 could not apply: slices are bounded at `work_batch`, and bounds, `examined_through` and row ids need sequences | Lever 2 redefined via dense clean groups (`clean ∧ last_seq − first_seq + 1 = entries` ⇒ `seq[i] = first_seq + i`). Bounds and ids are computed, the sequences chunk is not read, and there is no `row_ids` flag. G3 for dense groups moves to G15 and is listed under "What is trusted" (ADR 0034 decision 5). Tests `dense_group_reads_no_sequences_chunk` and `non_dense_clean_group_reads_its_sequences`; fetches use dense positions too |
+| spec | agent review round 3 (R3-H2, high) | Lever 2 could not apply: slices are bounded at `work_batch`, and bounds, `examined_through` and row ids need sequences | Lever 2 redefined via dense clean groups (`clean ∧ last_seq − first_seq + 1 = entries` ⇒ `seq[i] = first_seq + i`). Bounds and ids are computed, the sequences chunk is not read, and there is no `row_ids` flag. G3 for dense groups moves to G15 and is listed under "What is trusted" (ADR-0034 decision 5). Tests `dense_group_reads_no_sequences_chunk` and `non_dense_clean_group_reads_its_sequences`; fetches use dense positions too |
 | spec | agent review round 3 (R3-M1, medium) | `FusedCheck::fold(…, out: &Column)` could not fold `select` or DICT | `decode_range` and `select` take `Option<&mut FusedCheck>` and fold inside their decode loops from the raw values (FOR deltas, DICT codes, RLE runs, offsets, NULLs). `fused_check_folds_contiguous_slices` covers `select` slices, mixed slices, DICT and NULLs |
 | spec | agent review round 3 (R3-M2, medium) | The F-mode definition was stale; `finish` lacked G9 and G13; the fused test was too narrow; dropped streams and cached chunks were unaccounted | F mode now names the fused completion. `finish` adds G9 and G13 (from the folded minimum, maximum and NULLs). `scan_fuses_the_check_across_slices` covers a chunk spanning ≥ 2 calls with earlier `Ok`s, DICT with an unused entry (G8), a filter-column error through `select`, and a gathered chunk ending with `fused_abandoned = 1`. A dropped stream counts live checks as abandoned. Cached `Full` chunks count in `values_checked_cached`, and exit 3 gates the sum |
-| spec | agent review round 3 (R3-M3, medium) | Scan memory: winners were held to chunk end, and the per-source bound ignored long last sequences and the output's heap | Winners are flushed when a source leaves a group and at chunk end. Per source: one group's needed chunks (≤ `group_bytes` plus the last sequence's encoded bytes), plus the output's heap, text included. `scan_memory_is_bounded` adds a long last sequence and tiny groups; ADR 0034 decision 8 updated |
+| spec | agent review round 3 (R3-M3, medium) | Scan memory: winners were held to chunk end, and the per-source bound ignored long last sequences and the output's heap | Winners are flushed when a source leaves a group and at chunk end. Per source: one group's needed chunks (≤ `group_bytes` plus the last sequence's encoded bytes), plus the output's heap, text included. `scan_memory_is_bounded` adds a long last sequence and tiny groups; ADR-0034 decision 8 updated |
 | spec | agent review round 3 (R3-M4, medium) | The orphan hook's position and error handling were ambiguous | Runs after `write_manifest` returns `Ok` and before `install` returns ("after `retire_replaced`" removed). Errors are swallowed: deletions suspended, names kept, `install` returns `Ok`. `deferred_scan_keeps_names_after_a_failed_remove` asserts `Ok` from `install` and `install_edit` and the swapped version |
 | spec | agent review round 3 (R3-M5, medium) | `max_group_entries` was not a hard cap, could be below the deep target, and was missing from `LsmConfig` | A hard cap (a boundary close, or continuation flags inside a sequence); validated ≥ the deep `group_entries`; tiny 128; an `LsmConfig` field. Tests `no_group_exceeds_max_group_entries`, `max_group_entries_below_the_deep_target_is_refused`; `a_sequence_above_the_bound_continues` kept at a lowered bound (64 with targets 16/64) |
 | spec | agent review round 3 (R3-M6, medium) | Exit 3 kept a stale "Q2 2.4–2.9 ×, Q3 ≈ 1.1 ×"; the cut rule had two thresholds | Stale figures removed; one figure set (≈ 2.8 × / 1.7 × without the levers, ≈ 1.8 × / 1.3 × with them). One threshold, 18 500; above it, after the list, the coordinator decides |
 | spec | agent review round 3 (R3-L1, low) | The estimator and the `sel_col` table disagreed on `pad` | `pad` counted at 30 bytes (26 + 4 for PLAIN at most), giving ≈ 14 600–14 900 rows and ≈ 67–69 deep groups; the text, the model and the goldens follow |
-| spec | agent review round 3 (R3-L2, low) | Writer memory wording | A group can exceed `group_entries` only by its last sequence; the bound is `max_group_entries` (spec and ADR 0019 note) |
+| spec | agent review round 3 (R3-L2, low) | Writer memory wording | A group can exceed `group_entries` only by its last sequence; the bound is `max_group_entries` (spec and ADR-0019 note) |
 | spec | agent review round 3 (R3-L3, low) | Step 3 left a non-isolated boundary group unhandled | Such a group is loaded and goes to step 4, which bounds its slice at `b` |
 | spec | agent review round 3 (R3-L4, low) | Wrong test location | `checkpoints_flushes_and_compactions_run_concurrently` is at `crates/rizzdb-txn/tests/lsm.rs:499` |
 | spec | agent review round 3 (R3-L5, low) | The interim scan over format 2 between A4 and A6 was unlisted | A4 adapts `merge_all` to format 2 (≈ 120 lines; whole slots, no `FusedCheck`), so `scan_fuses_the_check_across_slices` fails at A6b's parent commit |
@@ -3866,7 +3866,7 @@ the work item becomes `Reviewed`.
 | spec | agent review round 3 (R3-L7, low) | A9's typed MIN/MAX and the Fx fallback were not cuttable | Third entry of the cut list (≈ −370) (coordinator); the pass-through left the list (now mandatory, R3-H1) |
 | spec | agent review round 3 (R3-L8, low) | Exit 5 compared with `p24b-pre`'s figures although pre is now compacted | Gates read `p25-pre`; the `p24b-pre` ratios in the cost model are context only |
 | spec | agent review round 4 (R4-H1, high) | The bulk-append cost was 10 × too low (1.5 ms for 3 × 10 M values at 0.5 ns) | Re-derived at 0.5 ns a value: the copy case is 15 ms for Q2 and 10 ms for Q1. A6b adds a mandatory move-through (an empty `current`, no own write, a chunk of ≥ `stream_batch_rows / 8` rows: the batch is handed over, capped at `stream_batch_rows`). Both cases are modelled: Q1 and Q2 move through, and Q3 is bulk-appended. Q2: 94 / 82 ms (copy case 95.5 / 83.5). Q1: 58.5 / 52.5 ms (copy 63.6 / 57.6). Propagated to exit 3, Risks, decision 18 and A10 |
-| spec | agent review round 4 (R4-H2, high) | Dense groups were both baseline (ADR 0034) and A10's lever 2 | Coordinator: dense groups are baseline in A5/A6a, and their ≈ 80 lines moved from A10 to A6a (A5 keeps only the +10 for positions, so nothing is counted twice). Word-wise unpacking is the only lever. Decision 18, A10, the size table and the cost tables are restated |
+| spec | agent review round 4 (R4-H2, high) | Dense groups were both baseline (ADR-0034) and A10's lever 2 | Coordinator: dense groups are baseline in A5/A6a, and their ≈ 80 lines moved from A10 to A6a (A5 keeps only the +10 for positions, so nothing is counted twice). Word-wise unpacking is the only lever. Decision 18, A10, the size table and the cost tables are restated |
 | spec | agent review round 4 (R4-M1, medium) | Q3's rows summed to 61 ms, not the stated 55 | Rows re-derived with dense groups (no sequences read): 15 + 5 + 9 + 1.5 + 1 + 15 + 0.5 + 3 = **50 ms** (1.6 ×); 44 ms (1.4 ×) with word-wise unpacking. Exit 3 updated; the R3-M6 row's figures are superseded by this one |
 | spec | agent review round 4 (R4-M2, medium) | Stale Q1 figures in exit 3's Reported bullet; the R2 memory formula in exit 2 | Q1 is 58.5 ms (5.9 ×) and 52.5 ms (5.3 ×). Exit 2 states the R3-M3 bound, with numeric limits per case: ≈ 11.11 MB (21 deep sources), ≈ 200 KB (long last sequence), ≈ 153 KB (tiny groups, with the tiny `group_bytes` 4 KiB) |
 | spec | agent review round 4 (R4-M3, medium) | Escalation rules and the per-call measurement were undefined | A0 escalates before A3 if the updated model exceeds 2.8 × with the lever. The per-call cost is measured as the time difference between `work_batch` 1 024 and 65 536, divided by the call difference, which excludes per-row work. A0 times an `extend_from_slice` replica (`i64` plus `Vec<bool>`) |
@@ -3878,7 +3878,7 @@ the work item becomes `Reviewed`.
 | spec | agent review round 4 (R4-L4, low) | The fold tests were unpinned | `fused_check_folds_contiguous_slices` is in A6b, with the R3-M1 cases and one planted violation per F rule (G7, G8 use and sort, G9, G10, G13 including a non-tight zone). RLE fold cases are in A8 and a per-entry `select` fold case is in A7 |
 | spec | agent review round 4 (R4-L5, low) | Dense fetches and point reads | A5 asserts `chunks_read` = needed slots for a dense group (or 1 + needed slots when timestamps are read; the "1 +" of the finding is the non-dense or `max_ts > T` case). Point reads compute dense positions; in release builds G3 is then checked when a `RunCursor` decodes the sequences, and always in debug builds |
 | spec | agent review round 4 (R4-L6, low) | The memory bound's chunk overhead, and its figure | `≤ group_bytes + 6 × (3 + slots) + L` per source. 21 × 512 KiB is 10.5 MiB, about 11.0 MB; with the per-chunk overhead and the output, the deep case's limit is ≈ 11.11 MB (the finding's 11.3 MB is not reproduced by this arithmetic) |
-| spec | agent review round 4 (R4-L7, low) | ADR 0034 gaps | Decision 5 adds the release check on decode; Consequences lists density's trusted fields; G2 (and ADR decision 2) add `first_seq ≤ last_key` and `last_key − first_seq + 1 ≥ distinct` |
+| spec | agent review round 4 (R4-L7, low) | ADR-0034 gaps | Decision 5 adds the release check on decode; Consequences lists density's trusted fields; G2 (and ADR decision 2) add `first_seq ≤ last_key` and `last_key − first_seq + 1 ≥ distinct` |
 | spec | agent review round 4 (R4-L8, low) | A10's protocol was loose | The median of 5 warm runs against DuckDB 1.1.3 on one thread on the same CSV; word-wise unpacking above 2.6 ×; escalation above 2.8 × after it |
 | spec | agent review round 4 (R4-L9, low) | The tiny-group memory case and the merge's output positions | The tiny case moves to A6a with the flush. The merge reserves output positions (a placeholder value and its validity), and the flush fills them |
 | A0 | A0 escalation (coordinator) | A0's measured executor fold (5.3–6.2 ns a row without grouping, 3.7 ns in a post-A9 replica for Q2) put Q2 at ≈ 2.9 × DuckDB with word-wise unpacking, above A0's 2.8 × escalation line (note 1) | Coordinator: the scan is unchanged; A9 gains a mandatory per-batch typed aggregation kernel (lanes, `i64` sums merged before overflow, counts by batch length), not on the cut list (decision 20). Its replica reached ≈ 1.3 ns a row on Q2's shape (gate 1.6 ns), so the model is back at 94 / 82 ms (2.6 × / 2.3 ×); the bulk append is 1.2 ns a value, the copy case 116.5 / 104.5 ms; `next_chunk` stays 1.5 µs. The four measurement-only additions are accepted |
@@ -3892,7 +3892,7 @@ the work item becomes `Reviewed`.
 | A0 | review of A0 (L7, low) | `record()` could panic during thread-local destruction | `try_with` |
 | A0 | review of A0 (L8, low) | The 50 M run's RSS projection was taken on pre code | Note 1: rechecked on A10's code before the run; the run requests `hours: 4` |
 | A0 | review of A0 (L9, low) | A1's fails-before test would fail on a compile error | `CheckpointStats::runtime_orphans_deleted` lands in A0 (always 0) |
-| A1 | review of A1–A2 (M1, medium) | A persistently unremovable frozen name suspended every deletion for good (`checkpoint.rs` `remove_deferred` with the engine's cleanup): 10 checkpoints left 12 manifests, `deleted = 0` | The scan is attempted once: a failed remove drops the remaining names (left to the next recovery) and never suspends the general deletions. Spec "The runtime orphan scan" step 4, exit 6, the ADR 0018 note and note 2 amended; `deferred_scan_drops_names_after_a_failed_remove` (ten installs under the fault, old manifests deleted, the next recovery reports the name) and `an_unremovable_frozen_orphan_does_not_stop_cleanup` |
+| A1 | review of A1–A2 (M1, medium) | A persistently unremovable frozen name suspended every deletion for good (`checkpoint.rs` `remove_deferred` with the engine's cleanup): 10 checkpoints left 12 manifests, `deleted = 0` | The scan is attempted once: a failed remove drops the remaining names (left to the next recovery) and never suspends the general deletions. Spec "The runtime orphan scan" step 4, exit 6, the ADR-0018 note and note 2 amended; `deferred_scan_drops_names_after_a_failed_remove` (ten installs under the fault, old manifests deleted, the next recovery reports the name) and `an_unremovable_frozen_orphan_does_not_stop_cleanup` |
 | A1 | review of A1–A2 (M2, medium) | The tightened concurrent test failed about 1 in 300 tiny runs: a quiet reopen's orphans waited for a real install, which a checkpoint with nothing dirty never made (also L1) | The engine's no-op rule calls `Checkpointer::install_for_deferred`: with frozen names waiting it installs a copy of the current manifest; spec step 1 and note 2; tests `install_for_deferred_runs_the_scan_without_other_changes` and `a_checkpoint_without_commits_deletes_the_frozen_orphans`; 300 tiny runs of the concurrent test, 0 failures (note 2) |
 | A1 | review of A1–A2 (L2, low) | The `!stranded` check is dead under the bound; `install_edit`'s `Ok` unasserted; the crash test's assertion was tautological; test locations differed from the plan | The check stays as defense in depth with a comment, and the test plan records why no stranded case is built; `an_unremovable_frozen_orphan_does_not_stop_cleanup` asserts the flush's `Ok` and swap; the crash test requires every surviving frozen name in the reopen's `orphans_kept` or `orphans_deleted`; the test plan lists the tests where they are |
 | A2 | review of A1–A2 (L3, low) | `facet_plan_only` could let the plan be optimized away and skipped the guard silently | The plan is `black_box`ed; the doc says it skips the read guard and is measurement only |

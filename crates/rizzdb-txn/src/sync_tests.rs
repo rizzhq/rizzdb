@@ -272,7 +272,7 @@ mod synchronous {
 }
 
 /// The lifecycle handover (formerly `handover::tests`).
-#[allow(clippy::unwrap_used, clippy::disallowed_methods)] // ADR 0011: real committer threads
+#[allow(clippy::unwrap_used, clippy::disallowed_methods)] // ADR-0011: real committer threads
 mod handover {
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::Duration;

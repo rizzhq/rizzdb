@@ -38,7 +38,7 @@ impl EngineInner {
 
     /// Subscribes to the commit stream at the current snapshot: returns `Tb = visible_ts`, a pin
     /// at `Tb`, and a subscription whose first record is `Tb + 1`. Taken under the commit lock,
-    /// so no record is published between choosing `Tb` and registering (ADR 0003); with
+    /// so no record is published between choosing `Tb` and registering (ADR-0003); with
     /// maintenance priority, so a handover cannot starve before its build starts.
     pub fn subscribe_at_current(
         &self,
@@ -158,7 +158,7 @@ impl EngineInner {
     }
 
     /// **Measurement only:** mutations the writer of index `i` skipped because they keep the
-    /// row's indexed value (ADR 0031), since it was registered, rebuilds included (`None`: no
+    /// row's indexed value (ADR-0031), since it was registered, rebuilds included (`None`: no
     /// such index; Phase 24 exit 1).
     #[doc(hidden)]
     pub fn index_unchanged_skips(&self, i: IndexId) -> Option<u64> {
@@ -172,13 +172,13 @@ impl EngineInner {
         &self.reps.index_stats
     }
 
-    /// Begins a read-write transaction at the current snapshot (ADR 0017).
+    /// Begins a read-write transaction at the current snapshot (ADR-0017).
     pub fn begin(&self) -> Txn<'_> {
         let (pin, txn_id) = self.read_write_pin();
         Txn::new(EngineRef::Borrowed(self), pin, txn_id)
     }
 
-    /// Begins a read-only transaction at the current snapshot (ADR 0017): it holds only the
+    /// Begins a read-only transaction at the current snapshot (ADR-0017): it holds only the
     /// version horizon, rejects writes and never takes the commit mutex.
     pub fn begin_read_only(&self) -> Txn<'_> {
         Txn::new(EngineRef::Borrowed(self), self.read_only_pin(), TxnId::ZERO)
@@ -219,7 +219,7 @@ impl EngineInner {
         )
     }
 
-    /// Both GC horizons, computed now (ADR 0017).
+    /// Both GC horizons, computed now (ADR-0017).
     pub fn horizons(&self) -> Horizons {
         self.snapshots.registry.horizons(
             &self.commit.visible_ts,
@@ -233,12 +233,12 @@ impl EngineInner {
         self.horizons().version
     }
 
-    /// The oldest pin age and the pin count per kind and maintenance purpose (ADR 0017).
+    /// The oldest pin age and the pin count per kind and maintenance purpose (ADR-0017).
     pub fn pin_ages(&self) -> PinAges {
         self.snapshots.registry.ages(self.clock().now())
     }
 
-    /// The coverage of a table: `[lower, visible_ts]` (ADR 0024 decision 3: a table no commit
+    /// The coverage of a table: `[lower, visible_ts]` (ADR-0024 decision 3: a table no commit
     /// in `(applied_through, visible_ts]` touched has no version there).
     pub fn coverage(&self, table: TableId) -> Option<rizzdb_core::SnapshotInterval> {
         // `visible_ts` first: the lower bound only rises, and never above it.
@@ -296,7 +296,7 @@ impl RepresentationBytes {
 }
 
 /// A checkpoint's rows: each table's authority read at the checkpoint pin, one chunk of at most
-/// `work_batch` row chains per authority hold (ADR 0019).
+/// `work_batch` row chains per authority hold (ADR-0019).
 #[cfg(feature = "testing")]
 pub(crate) struct EngineSource<'a> {
     pub engine: &'a EngineInner,
@@ -323,14 +323,14 @@ impl CheckpointSource for EngineSource<'_> {
     }
 }
 
-/// A handle for transactions that does not borrow the engine (Phase 26, ADR 0039 decision 2):
+/// A handle for transactions that does not borrow the engine (Phase 26, ADR-0039 decision 2):
 /// `Clone + Send + Sync + 'static`, from [`crate::Engine::session`]. Its transactions are
 /// [`OwnedTxn`]s. DDL and maintenance stay on `Engine`.
 ///
 /// A session keeps the engine's shared state alive, not the engine open: once the `Engine`
 /// handle drops (the close), `begin*` and every commit return `Error::Closed`, while the reads
 /// of a live transaction keep working until it drops. The directory lock is released when the
-/// last session and transaction drop (ADR 0039 decision 4). Its transactions' pins follow ADR
+/// last session and transaction drop (ADR-0039 decision 4). Its transactions' pins follow ADR
 /// 0017's age limits unchanged (invariant 6: a pin keeps its snapshot readable).
 #[derive(Clone)]
 pub struct Session {
@@ -351,7 +351,7 @@ impl Session {
         Self { inner }
     }
 
-    /// Begins a read-write transaction at the current snapshot (ADR 0017), as
+    /// Begins a read-write transaction at the current snapshot (ADR-0017), as
     /// `Engine::begin`.
     ///
     /// # Errors
@@ -363,7 +363,7 @@ impl Session {
         Ok(Txn::new(EngineRef::Shared(self.inner.clone()), pin, txn_id))
     }
 
-    /// Begins a read-only transaction at the current snapshot (ADR 0017), as
+    /// Begins a read-only transaction at the current snapshot (ADR-0017), as
     /// `Engine::begin_read_only`.
     ///
     /// # Errors
@@ -392,7 +392,7 @@ impl Session {
     }
 }
 
-// ADR 0039: a session and its transactions leave the engine's borrow.
+// ADR-0039: a session and its transactions leave the engine's borrow.
 const _: () = {
     const fn owned<T: Send + Sync + Clone + 'static>() {}
     const fn sendable<T: Send + 'static>() {}

@@ -4,8 +4,8 @@
 - **Plan section:** [`docs/prototype-plan.md` → Phase 4](../prototype-plan.md#phase-4--m4-column-representation-3-weeks-largest-risk)
 - **ADRs accepted with this spec:** 0007 (column segments with delta merge), 0009 (own batch
   type). Implemented here and already accepted: the commit-stream part of 0003, the `Executor`
-  part of 0011, the projection DDL part of 0012. ADR 0008's lifecycle is shared by projections
-  (ADR 0007, "Column projections use the same lifecycle"); 0008 itself is accepted in Phase 5.
+  part of 0011, the projection DDL part of 0012. ADR-0008's lifecycle is shared by projections
+  (ADR-0007, "Column projections use the same lifecycle"); 0008 itself is accepted in Phase 5.
 
 ## Goal and exit criteria
 
@@ -34,8 +34,8 @@ Exit criteria:
 
 ## Scope
 
-**In scope:** `Batch`/`ColumnVec` (ADR 0009); the commit stream (ADR 0003) and the `Executor`
-trait with a manual (deterministic) and a thread executor (ADR 0011); `create_projection` DDL end
+**In scope:** `Batch`/`ColumnVec` (ADR-0009); the commit stream (ADR-0003) and the `Executor`
+trait with a manual (deterministic) and a thread executor (ADR-0011); `create_projection` DDL end
 to end (record, codec, `DurableState`, checkpoint, recovery, engine catalog); crate
 `rizzdb-column` with segments, encodings, zone maps, delta store, merge-on-read, coverage,
 lifecycle, delta retention and compaction; projection scans on `Txn`/`ReadTxn` with the
@@ -50,7 +50,7 @@ sort orders; bitmap indexes (Phase 5).
 - `refs/duckdb/src/storage/table/row_group.cpp`, `row_version_manager.cpp`,
   `update_segment.cpp`: column segments with per-row version information and updates kept
   beside the base data; RizzDB keeps the base segment immutable and puts every newer version in
-  a delta store merged by `RowId` (ADR 0007).
+  a delta store merged by `RowId` (ADR-0007).
 - `refs/duckdb/src/storage/compression/` (RLE, bit-packing, dictionary): encoding shapes; P0
   uses the three simplest (frame-of-reference bit-packing, dictionary, plain).
 - `refs/postgres/src/backend/access/brin/README`: block-range min/max summaries that may only
@@ -58,7 +58,7 @@ sort orders; bitmap indexes (Phase 5).
 
 ## Design
 
-### Batches (ADR 0009, `rizzdb-core`)
+### Batches (ADR-0009, `rizzdb-core`)
 
 ```rust
 pub enum ColumnVec {
@@ -75,7 +75,7 @@ impl Batch {
 NULL slots hold a type default in `data`. Rows are in `RowId` order. Batches are immutable once
 built.
 
-### Commit stream (ADR 0003)
+### Commit stream (ADR-0003)
 
 - The engine keeps a list of subscriptions. **Inside the commit section, after applying to the
   store and before `visible_ts.store`**, it pushes `Arc<Record>` to every subscription (row
@@ -92,7 +92,7 @@ built.
   dropped from the list; the committer never blocks.
 - A consumer asserts that received timestamps are dense (`prev + 1`).
 
-### Engine shape and executor (ADR 0011)
+### Engine shape and executor (ADR-0011)
 
 - `Engine` becomes a handle around `Arc<EngineInner>` (it derefs to the inner state, so existing
   code is unchanged); background tasks hold a `Weak<EngineInner>` and stop when it is gone.
@@ -104,19 +104,19 @@ built.
 - The `Engine` handle owns the executor and stops it (joining its threads) before releasing the
   inner state, so the last `Arc<EngineInner>` is never dropped on a maintenance thread;
   `ThreadExecutor::drop` never joins the current thread.
-- ADR 0011's "engine code must not spawn threads" is amended: `ThreadExecutor` is the one
+- ADR-0011's "engine code must not spawn threads" is amended: `ThreadExecutor` is the one
   allowed exception.
 - Deterministic tests call `maintain()` themselves; no thread exists unless asked for.
 - `pub trait Executor { fn spawn(&self, task: Box<dyn FnMut() -> Step + Send>); }` with one
   implementation, `ThreadExecutor`, which loops the task on a thread, sleeps 1 ms after `Idle`,
   catches a panic in the task and keeps it (`ThreadExecutor::panics()`), and stops on drop. It is
-  the only engine code allowed to spawn threads (module-level allow citing ADR 0011).
+  the only engine code allowed to spawn threads (module-level allow citing ADR-0011).
   `EngineConfig::executor: Option<Arc<dyn Executor>>` (default `None`); if set, the engine spawns
   one maintenance task calling `maintain()`.
 - A density violation (gap in the stream) is a bug: `maintain` panics. Under `ThreadExecutor`
   the panic is recorded and the stress test fails on it.
 
-### Projection DDL (ADR 0012)
+### Projection DDL (ADR-0012)
 
 ```rust
 pub struct ProjectionId(u32);                      // rizzdb-core, assigned sequentially from 0
@@ -134,7 +134,7 @@ CatalogChange::CreateProjection(ProjectionDef)     // codec tag 1
   DDL by `created_at` (replacing Phase 2's "version `i + 1` is table `i`").
 - A projection is visible in a snapshot's catalog like a table; a projection id not in the
   snapshot's catalog is `UnknownProjection { projection }` (new error). Projection contents are
-  never persisted: after recovery every projection starts `Registered` (ADR 0012).
+  never persisted: after recovery every projection starts `Registered` (ADR-0012).
 - Validation (DDL, `DurableState`, checkpoint load): projection ids dense from 0; names unique;
   table exists and was created earlier; columns non-empty, in range, distinct; all DDL
   `created_at` distinct and `<= visible_ts`; `catalog_version == tables + projections`. The engine's
@@ -169,7 +169,7 @@ three-valued logic: NULL never matches). Values order by `Value`'s total order: 
 projection's columns (`InvalidSchema` otherwise). Error order, identical for both scans:
 projection in the snapshot's catalog, then filter column and type, then coverage. Type checks like `KeyRange` (`TypeMismatch`). A block is
 skipped if its zone map shows no non-NULL value could be in range. Zone maps prune **segment
-rows only**; delta versions are always evaluated (ADR 0007).
+rows only**; delta versions are always evaluated (ADR-0007).
 
 ### Locks
 
@@ -229,7 +229,7 @@ compaction and epoch, because they need the engine's commit stream, registry and
   `complete_through`, `last_received`, pending compaction all cleared; epoch bumped.
 - Reads use the projection whenever `T` is covered, in `CatchingUp` or `Ready`.
 
-### Delta retention (ADR 0007)
+### Delta retention (ADR-0007)
 
 `prune(H)` (called by `Engine::gc` for every projection with the same horizon): for each row,
 drop delta versions that have a newer delta version with `commit_ts <= H`. The newest version
@@ -374,7 +374,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 1 | M4 zone maps vacuous with 16 rows | Configurable block size, 4 in tests |
 | spec | agent round 1 | M5 executor does not fit `Engine`; default thread; silent panics | `Arc`/`Weak` handle; no executor by default; panics captured |
 | spec | agent round 1 | M6 builds stall commits | Accepted for P0, stated, measured in Phase 7 |
-| spec | agent round 1 | L1 ADR 0007 compaction text differs | ADR 0007 amended before acceptance |
+| spec | agent round 1 | L1 ADR-0007 compaction text differs | ADR-0007 amended before acceptance |
 | spec | agent round 1 | L2 coverage lower bound after prune | `max(T0, pruned)` |
 | spec | agent round 1 | L3 rebuild must reset state | Stated |
 | spec | agent round 1 | L4 DDL and recovery validation | Listed; catalog entries become an enum |
@@ -407,7 +407,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 2 | L3 poisoned engine in `wait_for_coverage` | Returns `false` |
 | spec | agent round 2 | L4 compaction request semantics | Begin only when connected; flag cleared at Finish; steps also pump |
 | spec | agent round 2 | L5 test 3 "during compaction" | Scans between Begin and Finish |
-| spec | agent round 2 | L6 executor text vs ADR 0011 | One implementation; ADR 0011 amended for the exception |
+| spec | agent round 2 | L6 executor text vs ADR-0011 | One implementation; ADR-0011 amended for the exception |
 | spec | agent round 2 | L7 90 % target inconsistent | Target with recorded observed value; the test asserts the observed-based minimum |
 | spec | agent round 2 | L8 item order for DDL-time state insertion | Item 3 only the stream; insertion arrives with item 5 |
 

@@ -1,4 +1,4 @@
-//! The commit pipeline (Phase 20 spec; ADR 0023): durability modes, the publish queue's
+//! The commit pipeline (Phase 20 spec; ADR-0023): durability modes, the publish queue's
 //! entries, the durability leader and the flat-combining wait loop.
 //!
 //! The engine's three watermarks (`EngineInner::{assigned_ts, durable_ts, visible_ts}`):
@@ -25,7 +25,7 @@ use rizzdb_log::recovery::OwnedPrev;
 use rizzdb_base::locks::{LockClass, LockStats};
 use rizzdb_base::sync::{AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
 
-/// When `commit()` returns (ADR 0023 decision 4).
+/// When `commit()` returns (ADR-0023 decision 4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Durability {
     /// `commit()` returns once the commit is durable and visible (the default; invariant 2).
@@ -54,7 +54,7 @@ pub(crate) struct Pending {
     /// Phase 23: per mutation, its ordered-index deltas (`Applied::index`; empty for DDL and
     /// for tables without ordered indexes).
     pub deltas: Vec<Vec<crate::authority::IndexDelta>>,
-    /// The tables the commit mutates, in `TableId` order (Phase 21, ADR 0024 decision 3;
+    /// The tables the commit mutates, in `TableId` order (Phase 21, ADR-0024 decision 3;
     /// none for DDL): the publish step applies exactly these, without a catalog lookup.
     pub tables: Vec<std::sync::Arc<crate::Table>>,
     /// The transaction's durability.
@@ -169,7 +169,7 @@ impl<P: Clone> DurabilityLeader<P> {
         self.wake.notify_all();
     }
 
-    /// Returns once `durable ≥ target` or the engine is poisoned (ADR 0023 decision 2.3): the
+    /// Returns once `durable ≥ target` or the engine is poisoned (ADR-0023 decision 2.3): the
     /// first caller that finds no sync in progress becomes the leader, reads the sync point,
     /// runs `sync` with no lock held (`Some(through)` on success, `None` on failure) and raises
     /// `durable` with `fetch_max` (or poisons on failure), then wakes the waiters; the others
@@ -232,7 +232,7 @@ pub(crate) struct Watermarks<'a> {
     pub poisoned: &'a AtomicBool,
 }
 
-/// Step 3 of the commit (ADR 0023 decision 2.3 and 2.4): waits until `visible ≥ ts`. Each
+/// Step 3 of the commit (ADR-0023 decision 2.3 and 2.4): waits until `visible ≥ ts`. Each
 /// iteration re-checks poison; if the queue's oldest `Sync` commit is not durable, it runs the
 /// durability step ([`DurabilityLeader::await_durable`]); then `publish` takes the section and
 /// publishes while the head is publishable (`false`: the section's mutex is poisoned). Returns

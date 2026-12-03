@@ -8,7 +8,7 @@
 //! O(log n). Eviction drops the cache's `Arc`: a reader holding the block keeps it. Only data
 //! blocks are cached (index, filter and properties are pinned in their run handle); a file's
 //! blocks are evicted when its handle drops, one shard hold per block. The commit section never
-//! takes a shard lock (it does not read), so shards are untimed leaves outside ADR 0019.
+//! takes a shard lock (it does not read), so shards are untimed leaves outside ADR-0019.
 //!
 //! **Growing charges** (Phase 21 review of item 9). A lazy entries block is charged what it
 //! holds ([`Block::charge`]): its raw bytes and framing at insert, plus each value's heap at

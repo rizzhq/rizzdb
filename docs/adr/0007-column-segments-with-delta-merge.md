@@ -1,10 +1,18 @@
-# 0007. Column representation: segments at T0 with delta merge by RowId
+---
+id: ADR-0007
+title: "Column segments at T0 with delta merge by RowId"
+status: superseded
+created: 2026-10-31
+superseded-by: [ADR-0035]
+---
 
-- **Status:** Superseded by [ADR 0035](0035-resident-projections-retired.md) (2026-11-22); accepted 2026-11-01, with the Phase 4 spec
-- **Audit (2026-11-26):** checked against the code and later ADRs: superseded by ADR 0035 (header already says so).
+# ADR-0007 — Column representation: segments at T0 with delta merge by RowId
+
+- **Status:** Superseded by [ADR-0035](0035-resident-projections-retired.md) (2026-11-22); accepted 2026-11-01, with the Phase 4 spec
+- **Audit (2026-11-26):** checked against the code and later ADRs: superseded by ADR-0035 (header already says so).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-4
-- **Related:** ADR 0003, ADR 0005, ADR 0006, ADR 0012, README invariants 1 and 5, README "Snapshot-aware column reads", open questions 4 and 5
+- **Related:** ADR-0003, ADR-0005, ADR-0006, ADR-0012, README invariants 1 and 5, README "Snapshot-aware column reads", open questions 4 and 5
 
 ## Context
 
@@ -17,7 +25,7 @@ be a contiguous applied prefix. We need an exact merge rule and an exact coverag
 ### Structure
 
 - A **segment** is built from a consistent snapshot `T0` of one partition. The builder
-  attaches with `subscribe_at_current()` (ADR 0003), which gives `T0`, a pin at `T0` and the
+  attaches with `subscribe_at_current()` (ADR-0003), which gives `T0`, a pin at `T0` and the
   commit stream from `T0 + 1`. The segment stores the projected columns, plus a `RowId`
   column, for every row visible at `T0`. The build pin is released when the segment is
   complete; the delta store keeps everything needed after `T0`.
@@ -40,7 +48,7 @@ be a contiguous applied prefix. We need an exact merge rule and an exact coverag
 - For `T` outside coverage, the projection returns `NotCovered`. The planner falls back to the
   row store, unless the access path is forced, in which case the query fails with
   `NotCovered`. The projection never returns stale data.
-- The transaction's own uncommitted writes are added by the executor's overlay (ADR 0005),
+- The transaction's own uncommitted writes are added by the executor's overlay (ADR-0005),
   not by the projection.
 
 ### Compaction
@@ -59,7 +67,7 @@ projection's structure.
   behind `T0'` does not apply commits the new segment already contains.
 - Readers capture `(segment, delta, complete_through)` under the projection's read lock.
 - **Delta retention:** a delta version of a row may be dropped only if a newer delta version of
-  the same row has `commit_ts <= H` (ADR 0006). The newest delta version visible at `H`,
+  the same row has `commit_ts <= H` (ADR-0006). The newest delta version visible at `H`,
   tombstones included, is kept until compaction replaces the segment with one built at
   `T0' >= ` its `commit_ts`. This prevents a deleted row from reappearing from the old segment.
   Delta GC runs under the apply lock, and the coverage lower bound becomes `max(T0, H)`.
@@ -69,7 +77,7 @@ projection's structure.
 ### Durability
 
 - In P0, segments and delta stores are **in memory only**. After recovery every projection
-  is rebuilt from the recovered row store (ADR 0012).
+  is rebuilt from the recovered row store (ADR-0012).
 
 ### Encodings
 

@@ -4,7 +4,7 @@
 - **Log:** `docs/archive/phases/logs/phase-29b-log.md`
 - **Plan section:** [P3 plan, Phase 29](../p3-plan.md#phase-29--deletion-and-crate-boundaries)
   (29a deletion; 29b moves and splits; 29c the foundation and index crates, rows 82 and 90)
-- **ADRs:** amends 0035 (decision 3 names `rizzdb-column` and its test oracle) and 0024
+- **ADRs:** amends ADR-0035 (decision 3 names `rizzdb-column` and its test oracle) and 0024
   (decision 1's `// probe:` lint); no new ADR. An ADR that cites a split or moved file by
   path or line (0031 and 0032 cite `index.rs`, 0034 the column scan) gets a dated note in the
   commit that moves the file.
@@ -143,7 +143,7 @@ with its pin named below.
   modules); the
   13 import sites change path (`EngineConfig.run_merge_policy`'s type is then
   `rizzdb_lsm::memtable::RunMergePolicy`); `rizzdb-column` leaves the workspace; the README's
-  crate table; ADR 0035's dated amendment.
+  crate table; ADR-0035's dated amendment.
 - Commit 2: the moved files' `pub(crate)` items (53) become `pub(super)`, so the fold does not
   widen them to all of `rizzdb-lsm`.
 - The oracle (`delta.rs`: the P0 delta store, a test oracle) is already behind the `testing`
@@ -226,7 +226,7 @@ unwrapped production traits included. `Table` gets named delegates for the backg
 storage calls the engine makes today (the storage task, the checkpoint capture, the build's
 backfill, the `lsm_*` wrappers), and nothing else of `LsmAuthority` is reachable through a
 `Table`. The awk probe rule, its fixture and the `// probe:`
-markers are deleted in the same commit, with ADR 0024's dated amendment (its decision 1 says
+markers are deleted in the same commit, with ADR-0024's dated amendment (its decision 1 says
 the lint enforces the marker).
 
 ## Test plan
@@ -252,13 +252,13 @@ blocks, repeated `impl` headers and re-export globs count as production).
 | # | Item | Acceptance criteria | Est. moved / prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `scripts/check-move.py` and its fixtures; `scripts/check-mir.sh`; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases; the review's adversarial cases fail; MIR equality on the moves already made | 0 / 650 (Python) / 300 | — | Reviewed | `b3624c2` |
-| 2 | M1: the fold; visibility; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Reviewed | `f09c316`, `0c2c729` (script fix `b650b14`) |
+| 2 | M1: the fold; visibility; ADR-0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Reviewed | `f09c316`, `0c2c729` (script fix `b650b14`) |
 | 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Reviewed | `83f3d95`, `7d351ec` |
 | 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Reviewed | `ee4f204` (`count-lines.sh` fixes `a205156`) |
 | 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Reviewed | `0bab2ae` (C1), `76cf20b`, `9aa3724` (C2), `929b74d` (C3), `27800a4` (C4), `b08ed1a` (doc cut), `252808e` (C5; MIR equal in dev, test and `testing`, in release with inlining off, row 100) |
 | 6 | Split of `index.rs` | Criterion 4 | 5 750 / +200 / 0 | 1 | Reviewed | `29ab08f` (production), `ff2c632` (test modules); MIR equal for both |
 | 7 | M4: Q1–Q5; the single-crate checks | Criterion 3 | 900 / +50 / +30 | 1 | Reviewed | `03c08b9` (Q1), `1ce790d` (Q2, a cut: `macro_rules!` in the source), `be79935` (Q3), `18936b3` (the schema-test cut), `c402add`, `68dc1a2` (cuts), `e59ccf2` (Q4 with Q5's import sites), `af87405` (the single-crate checks); script fix `deaed48`; verdicts: Q1 `03c08b9` and Q4 `e59ccf2` MOVE, MIR equal with `--no-mir-inline` (tool at `72f5527`, confirmed by the batch 3 review; re-run with the final tools at `90459db`: equal, release with MIR inlining 0 and 4 differences, explained in the log) |
-| 8 | Probe lint → visibility; `Table.storage` private; ADR 0024 | Criterion 5 | 0 / +80 / −60 | 4 | Reviewed | `ce96619`; review fixes `2a153ad` (13), `0babbbb` (11), `6934bff` (12), `9a2d29c` (17), `24e3bf9` (15), `4350e73` (14) |
+| 8 | Probe lint → visibility; `Table.storage` private; ADR-0024 | Criterion 5 | 0 / +80 / −60 | 4 | Reviewed | `ce96619`; review fixes `2a153ad` (13), `0babbbb` (11), `6934bff` (12), `9a2d29c` (17), `24e3bf9` (15), `4350e73` (14) |
 
 Expected net: about +800 production lines, nearly all import blocks of the 31 new files.
 
@@ -289,7 +289,7 @@ Closed on 2026-11-27 (decision-log row 106). **Every claim rests on local checks
 | 2 The column scan lives in `rizzdb-lsm` | Met | Cuts C1–C4 and the move `252808e`; the differentials in the default, tiny and column runs; batch 2 review (its mutations of the scan input each fail a test) |
 | 3 The query AST lives in `rizzdb-query` | Met | `e59ccf2`; no `rizzdb_core::query`; the loom build holds no model or query crate (43 tests); the four single-crate checks; batch 3 review |
 | 4 Four files split by ownership | Met | `83f3d95`, `7d351ec`, `ee4f204`, `29ab08f`, `ff2c632`; reviews of batches 1–3 with a token-level comparison of their own |
-| 5 The probe lint is replaced by visibility | Met | `ce96619`: `Table.probe` and `Table.storage` are private, no path leads from a `Table` to `&LsmAuthority`; the awk rule is gone; ADR 0024 amended; item 8 review |
+| 5 The probe lint is replaced by visibility | Met | `ce96619`: `Table.probe` and `Table.storage` are private, no path leads from a `Table` to `&LsmAuthority`; the awk rule is gone; ADR-0024 amended; item 8 review |
 | 6 Every move passes both tools; suite, loom and campaign unchanged | **Met, with one accepted verdict and one qualified one** | Table below. `f09c316` is NOT A MOVE by one line, the `pub mod memtable` the fold needs (accepted in batch 1). The two moves between crates and `252808e` are equal with MIR inlining off (rows 100, 103) |
 
 **Verdicts with the final tools (`90459db`).** MOVE and EQUAL as built: `83f3d95`, `7d351ec`,

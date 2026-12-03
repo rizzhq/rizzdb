@@ -67,7 +67,7 @@ impl ApplySink for LsmAuthority {
         std_lock(&self.complete).contains(&index)
     }
 
-    /// Phase 23 (ADR 0029 decision 1): the index's tree joins the table. A tree the version
+    /// Phase 23 (ADR-0029 decision 1): the index's tree joins the table. A tree the version
     /// has already (opened from the manifest entry) is kept, with its state; else an empty
     /// one is added (`Building`) with a key log in the active memtable, published in one
     /// root. Later commits write its entries (`apply`); the next install or checkpoint lists
@@ -204,7 +204,7 @@ impl ApplySink for LsmAuthority {
                     }
                 }
             }
-            // Phase 23 (ADR 0029 decision 5): the index entries, a tombstone of the old one and
+            // Phase 23 (ADR-0029 decision 5): the index entries, a tombstone of the old one and
             // a put of the new; a delta of an index the table does not hold is skipped.
             for d in a.index {
                 let tree = Tree::Index(d.index);

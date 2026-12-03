@@ -23,7 +23,7 @@ and a `write_gen: AtomicU64` generation counter:
    - Increments `write_gen` (odd) before updating storage/cache, updates/evicts any **already-cached** keys via `update_if_present(key, commit_ts, Some((rid, row)) | None)` (no cold bulk-load insertion overhead), publishes the new `LsmRoot` and `applied`, then increments `write_gen` (even).
    - Because `visible_ts` advances only after `apply` returns, no reader can ever observe `read_ts >= commit_ts` while a stale entry remains in `RowCache`.
 4. **DDL (`schema_changed`):** clears `RowCache` so dropped/added columns always conform cleanly.
-5. **Locking (ADR 0019):** `RowCache` shards are untimed leaf mutexes never acquired in the commit section (`assert_outside_commit_section`) and never nesting any other lock.
+5. **Locking (ADR-0019):** `RowCache` shards are untimed leaf mutexes never acquired in the commit section (`assert_outside_commit_section`) and never nesting any other lock.
 
 ## Exit criteria
 

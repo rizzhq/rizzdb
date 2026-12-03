@@ -1,4 +1,4 @@
-//! Seeds for randomized tests (ADR 0011).
+//! Seeds for randomized tests (ADR-0011).
 //!
 //! `RIZZDB_SEED` is always the seed of **one** history. Without it, a run picks a random master
 //! seed and history `i` uses `splitmix64(master ^ i)`. A failing history prints its own seed.

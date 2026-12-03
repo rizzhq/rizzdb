@@ -1,7 +1,7 @@
-# Phase 58 — Engine-Managed Persistent Full-Text Search Index (`CREATE FULLTEXT INDEX`) (`#30`)
+# Phase 58 — Engine-Managed Persistent Full-Text Search Index (`CREATE FULLTEXT INDEX`) (ISS-0030)
 
 - **Status:** Done (2026-12-02)
-- **Roadmap item:** `#30`
+- **Roadmap item:** ISS-0030
 - **Goal:** Promote `FtsIndex` from an application-managed in-memory structure to a first-class, engine-managed, durable secondary index in RizzDB: SQL DDL (`CREATE FULLTEXT INDEX ... ON table (col1, ...)` / `USING FULLTEXT`), automatic maintenance on `INSERT`/`UPDATE`/`DELETE`, CRC32C-checked binary `.fts` file persistence on `checkpoint()`/`close()`, instant cold-start loading (< 1 s even for 1M products), automatic crash-recovery rebuild fallback, and `Database::fts_search(...)` with MVCC-consistent batched `RowId` fetches.
 
 ## Scope

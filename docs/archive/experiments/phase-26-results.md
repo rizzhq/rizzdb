@@ -141,8 +141,8 @@ accepted for P2 in decision log row 43.
 Counts of each kind are in parentheses. In `p26-pre-1`, every 60 s the age rule froze a memtable
 at 100 commits/s (102 flushes of ≈ 0.47 MB). Each flush let a tombstone push-down from level 0
 take all of level 0 and the overlapping level 1 (50 push-downs, 1.37 GB). Phase 26 removes the age
-rule and the run-count trigger (ADR 0037). Both rates now make the same 4 flushes, 1 intra-L0
-merge and 1–3 L0 → L1 merges. The manifest bytes fall 58 × (the edit log, ADR 0036).
+rule and the run-count trigger (ADR-0037). Both rates now make the same 4 flushes, 1 intra-L0
+merge and 1–3 L0 → L1 merges. The manifest bytes fall 58 × (the edit log, ADR-0036).
 
 ### Level 0 over time and stalls (reported)
 
@@ -513,4 +513,4 @@ times at `960f5cb` (suite `ops-reads`); these runs replace `p26-post-1..3`'s `ls
    `p26-pre-2`, on the pre commit, has a commit p50 of 73.8 µs in `wa-eq-100`, above every post
    run. It is recorded as VM spread (decision log row 43).
 5. **The column-primary table no longer settles to its Phase 25b shape** (`[2, 12]` against
-   `[0, 2]`). Its reads are within the gate. Reported for ADR 0037's review.
+   `[0, 2]`). Its reads are within the gate. Reported for ADR-0037's review.

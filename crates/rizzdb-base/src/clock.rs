@@ -1,4 +1,4 @@
-//! The clock seam (ADR 0017, amends ADR 0011; Phase 10 spec, "Clock seam"): monotonic time for
+//! The clock seam (ADR-0017, amends ADR-0011; Phase 10 spec, "Clock seam"): monotonic time for
 //! pin ages and timeouts. Production uses [`SystemClock`]; deterministic tests use [`SimClock`],
 //! which moves only when the test moves it. `Instant::now` is disallowed elsewhere in engine
 //! code (clippy `disallowed-methods`), so nothing that decides anything bypasses this seam.

@@ -373,7 +373,7 @@ fn a_gc_compaction_crashed_at_every_operation() {
         let (t, _) = e.create_table(table("t")).unwrap();
         e.checkpoint().unwrap();
         insert(&e, t, 0..20, "v0");
-        // Phase 26 (ADR 0037 rule 1): a level 1 under the level-0 run, so level 0 is not
+        // Phase 26 (ADR-0037 rule 1): a level 1 under the level-0 run, so level 0 is not
         // merged into level 1 (`O = 0`) but rewritten in place.
         assert!(e.lsm_freeze(t).unwrap());
         assert!(e.lsm_flush(t).unwrap());
@@ -411,7 +411,7 @@ fn a_gc_compaction_crashed_at_every_operation() {
     );
 }
 
-/// Phase 26 (review of 26a/4): an intra-L0 merge (ADR 0037 rule 2) crashed at every operation.
+/// Phase 26 (review of 26a/4): an intra-L0 merge (ADR-0037 rule 2) crashed at every operation.
 /// Three similar level-0 runs (updates and deletes) over a large level 1, below the byte rule:
 /// `lsm_compact` merges them into one level-0 run; every crash recovers the table's rows.
 #[test]

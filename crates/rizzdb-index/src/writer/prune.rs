@@ -107,7 +107,7 @@ pub enum InstallOutcome {
     Disconnected,
 }
 
-/// Step 3 of the per-row prune of position `position` (Phase 29c, B8; ADR 0041 decision 4):
+/// Step 3 of the per-row prune of position `position` (Phase 29c, B8; ADR-0041 decision 4):
 /// everything a prune pass does between taking the maintenance section and leaving it, on the
 /// section's synchronous set `sync`. Takes the retired list out of the set; under
 /// `catch_unwind`, the writer of `rep` if the index's epoch is still `epoch`
@@ -116,11 +116,11 @@ pub enum InstallOutcome {
 /// containers), and a publication if the install changed the root; then puts the retired list
 /// back. On success it records the install in `sync_stats`. A panic disconnects the writer,
 /// retires it and counts the disconnect, as a failed apply does, instead of unwinding into the
-/// commit section (ADR 0016: only an authority failure poisons).
+/// commit section (ADR-0016: only an authority failure poisons).
 ///
 /// It never drops a retired root, the keep-sets or the section guard: `keeps` and `rows` are
 /// borrowed, and old roots go back into `sync.retired`, which the commit guard frees after the
-/// mutex (ADR 0016, amendment 6). The caller keeps its own counters.
+/// mutex (ADR-0016, amendment 6). The caller keeps its own counters.
 #[allow(clippy::too_many_arguments)]
 pub fn install_step(
     sync: &mut SyncReps,

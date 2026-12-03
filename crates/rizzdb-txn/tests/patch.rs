@@ -1,4 +1,4 @@
-//! Phase 22 item 8b2 (ADR 0027): `Txn::update_columns` on the reference, LSM and column-primary
+//! Phase 22 item 8b2 (ADR-0027): `Txn::update_columns` on the reference, LSM and column-primary
 //! storages: every cell of the write-set merge table, the own-write overlay, row-level conflicts
 //! with `update` and with patches of other slots, a patch of a row stored before an `ADD`
 //! (its image carries the default), `SchemaChanged`, the argument errors, the insert-only
@@ -503,7 +503,7 @@ fn patches_skip_indexes_on_other_columns() {
         assert_eq!(tx.index_lookup(ia, &int(3)).unwrap().len(), 1);
         assert_eq!(tx.index_lookup(ib, &int(4)).unwrap().len(), 1);
         drop(tx);
-        // Phase 24 (ADR 0031): a full-row update that keeps every indexed value (row 9 written
+        // Phase 24 (ADR-0031): a full-row update that keeps every indexed value (row 9 written
         // back as it is) dirties no index; each index counts it as an unchanged skip.
         let skips = |i| e.index_unchanged_skips(i).unwrap();
         let skips0 = (skips(ia), skips(ib), skips(ic));

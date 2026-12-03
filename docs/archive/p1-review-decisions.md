@@ -61,7 +61,7 @@ log does not hold them. **[FLAGGED]**: the docs put the decision to the joint re
   `rizzdb-txn` — `specs/phase-11` OQ 1–16, 18–20.
 - [CRITERION] P1 exit criterion 3 narrowed: never `NotCovered` while `Attached` at or above
   the lower bound; after a disconnect, forced queries wait `reattach_wait` (100 ms) then return
-  `NotCovered`; five failed rebuilds stop at `Failed` — OQ 17, ADR 0016 amendment 8.
+  `NotCovered`; five failed rebuilds stop at `Failed` — OQ 17, ADR-0016 amendment 8.
 - [CRITERION] `read_at` below `T0` may return `NotCovered` — review finding 11.
 - [CRITERION] Forced registration and attach tails above N are accepted commit-section work —
   code review of items 6–7, finding 2.
@@ -112,7 +112,7 @@ log does not hold them. **[FLAGGED]**: the docs put the decision to the joint re
 - **[FLAGGED][CRITERION] P1 exit criterion 5 judged met at the L1 workload's rate** (5.6–7.4×);
   rate (100 commits/s: 36.5×) and size (8.7× at 2 M rows) dependence left to Phase 17.
 - A stalled helper may run an engine checkpoint inside `commit()` (at most once per `l0_stop`
-  flushes) — ADR 0014 amendment 12.
+  flushes) — ADR-0014 amendment 12.
 - `RIZZDB_LSM_TINY` only in debug builds; a dead checkpoint task's work goes to the storage
   tasks; residual `Commit` maxima (2–17 ms) and an oversized reopen (160.6 MB above
   `budget + 64 MiB`) recorded as open findings.

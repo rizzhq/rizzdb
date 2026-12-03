@@ -1,7 +1,7 @@
-# Phase 57 — Strict Memory Bounds & 1,000,000 Products in 512 MiB RAM (`#12`)
+# Phase 57 — Strict Memory Bounds & 1,000,000 Products in 512 MiB RAM (ISS-0012)
 
 - **Status:** Done (2026-12-01)
-- **Roadmap item:** `#12` (memory/row-cache bounds, checkpoint/WAL reclamation, index-build wait, and 1M-product 512 MiB RAM proof; remaining LSM open-fd cache, catch-up & format caps split into `#31`)
+- **Roadmap item:** ISS-0012 (memory/row-cache bounds, checkpoint/WAL reclamation, index-build wait, and 1M-product 512 MiB RAM proof; remaining LSM open-fd cache, catch-up & format caps split into ISS-0031)
 - **Goal:** Prove and ship RizzDB running **1,000,000 e-shop products** (with 25 secondary indexes, disjunctive roaring-bitmap faceting, native BM25 FTS, and transactional OLTP orders) comfortably inside **512 MiB RAM** (`VmRSS` + `VmHWM` < 512 MiB).
 
 ## Scope
@@ -29,5 +29,5 @@
 | `/api/products?q=wifi` (1M, 86k hits) | **`913.0 ms`** | Hyphen folding (`Wi-Fi 7`) + BM25 (down from `15,100 ms`) |
 | `/api/analytics` (1M products + 50k orders + 12×8 cohorts) | `1,643.5 ms` | Columnar hash join + EventStore cohorts |
 
-- Split remaining `#12` robustness items (LSM open-fd cap, index catch-up work/time bound, WAL tail trim on backup, manifest/bitmap/row-group format caps) into `#31`.
+- Split remaining ISS-0012 robustness items (LSM open-fd cap, index catch-up work/time bound, WAL tail trim on backup, manifest/bitmap/row-group format caps) into ISS-0031.
 

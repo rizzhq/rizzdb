@@ -9,7 +9,7 @@
   Approved (2026-11-18, agent judgment under the P2 delegation, two review rounds).
   The draft's five open questions were decided by the coordinator (decisions 10–14). Round 1
   had 19 findings (3 high, 9 medium, 7 low) and round 2 had 7 (1 high, 2 medium, 4 low), all
-  resolved in the [Review log](#review-log). ADR 0033 is Accepted. Decision log row 24.
+  resolved in the [Review log](#review-log). ADR-0033 is Accepted. Decision log row 24.
 - **Plan section:** [`docs/p2-plan.md#phase-24b--facet-indexes-over-several-columns-numeric-bands`](../p2-plan.md)
 - **ADRs:** [0033](../../adr/0033-multi-column-bitmap-indexes-and-bands.md) (new, Accepted:
   bitmap indexes over several columns with one root, one writer and one dirty set per
@@ -47,12 +47,12 @@ Following Phase 24's retro (decision log row 23), **every count gate is per oper
 paced run**, where pre and post do the same work. Absolute counts over a time window are
 reported only.
 
-1. **Bands (ADR 0033 decisions 3–4).**
+1. **Bands (ADR-0033 decisions 3–4).**
    - `Bands` holds 1–255 strictly ascending bounds of the column's type: `Int64`, `Decimal`,
      `Date` or `Timestamp`. `Float64` and `Text` are refused. The band of a value `v` is the
      number of bounds `≤ v`, in `0..=len`. It is stored as `Value::Int64`, and a position's
      bitmaps, codes, latest values, dirty set and counts all use band numbers.
-   - Dirty on change (ADR 0031) compares bands. A put or patch that keeps the band leaves the
+   - Dirty on change (ADR-0031) compares bands. A put or patch that keeps the band leaves the
      position's D, codes and `dirty_inserts` unchanged, even when the raw value changes. Unit
      test per storage: a model of D over random sequences of in-band changes, band crossings,
      patches of other columns, deletes and re-inserts equals the writer's D exactly after every
@@ -74,7 +74,7 @@ reported only.
      | the handover build (`IndexBuild`, `:1606`) | build equals the band oracle |
      | `IndexShared::default` (`:102`) | a column added with a default and banded gives short rows the default's band |
      | `rizzdb-query`'s caller evaluation (`Counter::fold`, `crates/rizzdb-query/src/facets.rs:299`; the `Fetch` and `Scan` paths) | the three facet paths equal on band selections and counts |
-2. **Multi-column indexes (ADR 0033 decisions 1–2).**
+2. **Multi-column indexes (ADR-0033 decisions 1–2).**
    - `IndexKind::Bitmap { columns: Vec<BitmapColumn> }` with 1–16 distinct, live, NOT NULL
      columns of a bitmap type. Each column appears at most once per index (L5's rule; the crash
      loop's side table therefore gains a column). The one-column, unbanded form is today's index.
@@ -103,7 +103,7 @@ reported only.
      build.
    - The prune runs per position, with its own cursor and keep-sets. An install publishes the one
      root.
-3. **Reads over positions (ADR 0032 as extended).**
+3. **Reads over positions (ADR-0032 as extended).**
    - `FacetSelect` and `FacetRequest.counts` address `(index, position)`. `X = W ∪ ⋃ D_{i,p}`
      over every involved position, and `R` and `rows_fetched = |R − W|` are defined as in Phase
      24. Recheck rows are evaluated by band where the position is banded.
@@ -124,7 +124,7 @@ reported only.
      `bands: Vec<Option<Bands>>`, one entry per counted column in request order, so a caller can
      map a band number to its bounds. `explain_facets` names positions and bands, with a golden
      for a non-first position (`products_facets[5] price bands(9)`).
-4. **Format generation (ADR 0033 decision 5; carried rules M3 and L8).**
+4. **Format generation (ADR-0033 decision 5; carried rules M3 and L8).**
    - `MANIFEST_V5_MAGIC`, WAL `SEGMENT_FORMAT = 6` and record payload `FORMAT_VERSION = 5`, with
      the index file's magic `NXIDX\0\0\x02`. A v4 manifest or a format-5 segment is refused with
      `Unsupported` at open, and nothing is deleted (format-gate tests, as Phase 23 item 1;
@@ -284,7 +284,7 @@ reported only.
 
 ## Scope
 
-**In:** exits 1–8; ADR 0033; bands; multi-column bitmap indexes; per-position reads, planner
+**In:** exits 1–8; ADR-0033; bands; multi-column bitmap indexes; per-position reads, planner
 resolution and band selections; the format generation and index file v2; the e-shop's
 `products_facets`, the in-stock selection and the removal of the derived columns; `facet-sel`'s
 harness fix and multi-column variant; the model, crash-loop and loom extensions.
@@ -295,7 +295,7 @@ harness fix and multi-column variant; the model, crash-loop and loom extensions.
   otherwise). That is planner work, left for P3's statistics and rewrite rules. Band selections
   are explicit in `FacetQuery`.
 - **Bit-sliced or range-encoded numeric indexes** (arbitrary ranges without fixed bounds); see
-  ADR 0033's alternatives.
+  ADR-0033's alternatives.
 - **Changing a definition's bounds in place.** A new definition is a drop and a create (a
   rebuild).
 - Nullable facet columns, facets over ordered indexes, counts per value tuple (unchanged from
@@ -341,13 +341,13 @@ harness fix and multi-column variant; the model, crash-loop and loom extensions.
 #### Core (`crates/rizzdb-core`)
 
 ```rust
-/// Most columns of a bitmap index (ADR 0033 decision 1).
+/// Most columns of a bitmap index (ADR-0033 decision 1).
 pub const MAX_BITMAP_COLUMNS: usize = 16;
 /// Most bounds of a band definition: bands 0..=255 fit a u8.
 pub const MAX_BAND_BOUNDS: usize = 255;
 
-/// Strictly ascending bounds of one type (Int64, Decimal, Date or Timestamp; ADR 0033
-/// decision 3). `Value` order is SQL order for these types (ADR 0026).
+/// Strictly ascending bounds of one type (Int64, Decimal, Date or Timestamp; ADR-0033
+/// decision 3). `Value` order is SQL order for these types (ADR-0026).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bands { bounds: Vec<Value> }
 
@@ -488,7 +488,7 @@ For each mutation of the indexed table, in `IndexWriter::apply_mutation`:
 3. The writer counts one apply per commit record, whatever its positions did. It publishes the
    root once per commit, copying only the touched positions' maps.
 
-The exactness argument of ADR 0031 holds per position. The superset rule (ADR 0008) holds per
+The exactness argument of ADR-0031 holds per position. The superset rule (ADR-0008) holds per
 position over its codes. A band is a function of the visible value, so "the row's bit is
 exactly its latest band" is the same statement as for a value.
 
@@ -528,10 +528,10 @@ over seven positions of one index makes one capture.
 
 ### Concurrency
 
-There is no new lock or publication point. The writer stays in the commit section (ADR 0016),
+There is no new lock or publication point. The writer stays in the commit section (ADR-0016),
 and one root cell per index is published by the commit or a prune install. Readers capture each
 involved index's root once, lock-free. Several positions in one root are always one commit's
-state, which is stronger than Phase 24's per-index rule needs (ADR 0032 decision 3). The prune
+state, which is stronger than Phase 24's per-index rule needs (ADR-0032 decision 3). The prune
 of position `p` reads keep-sets outside the section as today, and installs `p` only, raising the
 index-wide `lower`. The loom model of exit 7 checks that position `q ≠ p` is never changed by
 `p`'s install, and that a reader whose snapshot lies between the old and the new `lower`
@@ -625,7 +625,7 @@ Read for this draft (not in `refs/`); the reviewer should check the citations:
   materializes the range as the position's value, so the count is a bitmap length.
 - **Bit-sliced indexes** (O'Neil and Quass, "Improved Query Performance with Variant Indexes",
   SIGMOD 1997), with Pilosa/FeatureBase's BSI fields as an implementation, as the alternative for
-  arbitrary ranges (ADR 0033).
+  arbitrary ranges (ADR-0033).
 - Phase 23's format generation (`docs/archive/phases/phase-23-ordered-secondary-indexes.md`, "Data
   formats") as the pattern for the gate and its fixtures.
 
@@ -691,9 +691,9 @@ disjunctive counts with their own loops. The golden bytes are written by hand.
 These are taken by agent judgment under the P2 delegation unless marked, and are to be
 summarized in a P2 decision log row on approval.
 
-1. **One root, one writer, one dirty set per position** (ADR 0033 decision 2), as the Phase 24
+1. **One root, one writer, one dirty set per position** (ADR-0033 decision 2), as the Phase 24
    stub says. A shared D would make every price change a recheck for color counts.
-2. **Bands are the position's value** (ADR 0033 decision 3): band numbers are what the bitmaps,
+2. **Bands are the position's value** (ADR-0033 decision 3): band numbers are what the bitmaps,
    codes, D and counts hold. Rows are never stored with the band, and a band is recomputed from
    the column at every site that reads a value (M5).
 3. **Bands answer only band selections and counts.** A raw predicate on a banded column is never
@@ -764,13 +764,13 @@ summarized in a P2 decision log row on approval.
     exit 8's no-regression record.
 
 15. **Decision log row** (added as row 24 on approval) (review round 1 L7; draft): "24b / spec | Phase 24b
-    spec approved after two agent review rounds; ADR 0033 accepted: bitmap indexes over 1–16
+    spec approved after two agent review rounds; ADR-0033 accepted: bitmap indexes over 1–16
     columns with one root, one writer and one dirty set per position (patch rule per position);
     numeric bands as a position's value (Int64, Decimal, Date, Timestamp; 1–255 bounds); one
     format generation (manifest v5, segment 6, payload 5, index file v2); size above L, not
     split (a second pre/post pair ≈ $3); projected-total cut rule after item 4c (`A ÷ 5 230 × 12 100` above ≈ 14 500);
     e-shop pre gains `stock_band` and 10 % out-of-stock products, post one `products_facets`
-    without derived columns; count gates per operation | … | Phase 24b spec, ADR 0033"."
+    without derived columns; count gates per operation | … | Phase 24b spec, ADR-0033"."
 
 ## Open questions
 
@@ -1624,7 +1624,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review round 1 (L3, low) | Post's crossings should be reported next to pre's | Reported per operation against `f_price_band` and `f_stock_band` (exit 5) |
 | spec | agent review round 1 (L4, low) | No banded `Timestamp` in the model (`at` is nullable) | `lines.placed` NOT NULL `Timestamp`, banded in the model's facet index (exit 7, item 9) |
 | spec | agent review round 1 (L5, low) | Band counts did not carry their bounds; `explain` only for the first position | `FacetCounts::bands`; `explain_facets` golden for a non-first position (exit 3) |
-| spec | agent review round 1 (L6, low) | ADR 0033 did not say what it amends; no schema-evolution note | ADR 0033 lists its amendments of ADRs 0031 and 0032 and a schema-evolution section |
+| spec | agent review round 1 (L6, low) | ADR-0033 did not say what it amends; no schema-evolution note | ADR-0033 lists its amendments of ADR-0031 and ADR-0032 and a schema-evolution section |
 | spec | agent review round 1 (L7, low) | Plan update, decision-log row, column-id shift | `docs/p2-plan.md` 24b row and section updated; the decision-log row drafted as decision 15 (added on approval); the post column-id shift stated (exit 5) |
 | spec | agent review round 2 (H1, high) | Decision 10's baseline miscounted items 1–4c (1 700 non-mechanical + 300 mechanical, not 1 400) | Baseline ≈ 5 230; projection `A ÷ 5 230 × 12 100`, fires above ≈ 14 500, at `A` ≈ 6 270; expected `A` 4 700–5 600 and projection 10 900–13 000, so the rule does not fire (decision 10) |
 | spec | agent review round 2 (M1, medium) | A newer WAL segment refusal could swallow torn or junk headers | Unsupported only with a valid 28-byte header CRC under the format-6 layout and a format byte above 6; otherwise the torn/junk handling; torn-header test with a high format byte (exit 4, item 2) |
@@ -1633,7 +1633,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review round 2 (L2, low) | Index-wide `lower` narrowing coverage was not a limit; fallbacks unreported | Known limit added; e-shop reports facet `NotCovered` fallbacks (exit 5) |
 | spec | agent review round 2 (L3, low) | Item 6 lifted only the multi-column half of the unpersisted rule | Item 6 lifts both: several positions and banded one-position indexes (exit 4, item 6) |
 | spec | agent review round 2 (L4, low) | (no change requested) | No change |
-| spec | agent review round 2 (ADR) | ADR 0033 decision 2 said only "own cursor and keep-sets" | Decision 2 now reads: each position has its own cursor and keep-sets; `lower` and the prune point are index-wide |
+| spec | agent review round 2 (ADR) | ADR-0033 decision 2 said only "own cursor and keep-sets" | Decision 2 now reads: each position has its own cursor and keep-sets; `lower` and the prune point are index-wide |
 | 1 | agent review (low) | `tests/index.rs` refusal loop asserted `contains("m")` (vacuous) | Asserts `"m"` in quotes and "not supported yet" (note 2) |
 | 1 | agent review (low) | `plan.rs:428` allocated an ordered index's columns through `columns()` | `IndexDef::ordered_columns()` borrows (note 2) |
 | 1 | agent review (low) | `Bands::decoded` public and unchecked: `band_of` could panic past 255 bounds, wrong when unsorted | Documented unchecked, `band_of` saturates, `admits` tests with bad decoded bounds; replay test reaches `admits` (note 2) |

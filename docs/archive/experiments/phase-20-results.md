@@ -48,7 +48,7 @@ With preallocation (the default for real files since item 4, `WalPreallocation::
   it. `over_100ms` and LSM stalls are 0 everywhere.
 - **Two writers do not group** (group size 1.0, +6–8 % throughput): the second writer arrives
   while the first one's sync runs and becomes the next leader alone. Grouping starts at W = 4,
-  where the group size tracks W / 2. This is the leader handoff ADR 0023 chose (no waiting
+  where the group size tracks W / 2. This is the leader handoff ADR-0023 chose (no waiting
   window); a delay to collect followers would trade W = 1 latency for it and is not proposed (the
   optional leader loop of the item 1–3 review, spec note 13 g, stays undone).
 - **W = 1 without preallocation is 6 % below Phase 18** (3 869 vs 4 136 commits/s). The sync

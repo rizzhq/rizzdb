@@ -19,7 +19,7 @@ O(tables touched). The LSM reads in batches and decodes lazily. Full scans strea
 results.
 
 1. **Traits.** `Authority` is deleted. `TableReader`, `ApplySink`, `DurableComponent` and `Gc`
-   (ADR 0024), plus the optional `TableStorage` and the test-only `TableProbe`, have the
+   (ADR-0024), plus the optional `TableStorage` and the test-only `TableProbe`, have the
    signatures below. The reference, LSM and columnar authorities implement them;
    `FaultyAuthority` implements `TableReader`, `ApplySink`, `Gc` and `DurableComponent` (not
    `TableStorage` or `TableProbe`). Every one of today's 29 trait methods has the destination
@@ -97,7 +97,7 @@ results.
 
 ## Scope
 
-**In:** exits 1–8, ADR 0024, the gateway suite `reads`, and the touched-only apply of the
+**In:** exits 1–8, ADR-0024, the gateway suite `reads`, and the touched-only apply of the
 synchronous representations (review finding 2).
 
 **Out:**
@@ -110,7 +110,7 @@ synchronous representations (review finding 2).
   merge (`colscan`) only gains the chunk position it reports.
 - **Streaming `ResultSet` to the caller, and streaming index or projection scans.** Index
   results are bounded by the bitmap; projections retire in Phase 25.
-- **Parallel apply** (ADR 0023 alternatives), an LSM read-ahead or prefetch, `io_uring`.
+- **Parallel apply** (ADR-0023 alternatives), an LSM read-ahead or prefetch, `io_uring`.
 - **Facet dirtiness** (Phase 24).
 - **Owned sessions** (Phase 26). Streams borrow the `Txn`.
 
@@ -120,7 +120,7 @@ synchronous representations (review finding 2).
 
 | Today (`Authority`) | Phase 21 | Notes |
 | --- | --- | --- |
-| `coverage` | `TableReader::lower` + engine `visible_ts` | Upper bound is `visible_ts` (ADR 0024 decision 3); `Engine::coverage(t)` composes them; the per-table `check_covered` upper asserts go, replaced by `debug_assert!(read_ts <= visible_ts)` in `Txn::guarded` |
+| `coverage` | `TableReader::lower` + engine `visible_ts` | Upper bound is `visible_ts` (ADR-0024 decision 3); `Engine::coverage(t)` composes them; the per-table `check_covered` upper asserts go, replaced by `debug_assert!(read_ts <= visible_ts)` in `Txn::guarded` |
 | `schema_changed` | `ApplySink::schema_changed` | Freezes at its `ts` argument (today it freezes at `applied`, which equals `ts` there) |
 | `checkpoint_installed` | `DurableComponent::checkpoint_installed` | |
 | `allocate_sequence` | `ApplySink::allocate_sequence` | |
@@ -168,7 +168,7 @@ helpers). They are `pub` and re-exported, as `Authority` is today, except `Table
 `LsmProbe`, which are `pub(crate)`.
 
 ```rust
-/// Which columns a read returns (ADR 0024 decision 1).
+/// Which columns a read returns (ADR-0024 decision 1).
 #[derive(Clone, Copy, Debug)]
 pub enum Projection<'a> {
     /// Whole stored rows (the caller conforms them to its definition, Phase 16).
@@ -206,7 +206,7 @@ pub struct ReadChunk {
     pub more: bool,
 }
 
-/// A chunked read at one snapshot. Holds no engine lock between calls (ADR 0019).
+/// A chunked read at one snapshot. Holds no engine lock between calls (ADR-0019).
 pub trait ChunkedRead {
     /// Examines at most `max` row chains (`scan`) or keys (`key_range`) under at most one
     /// lock hold of the table and returns the visible rows among them that pass the filter.
@@ -222,7 +222,7 @@ pub trait ChunkedRead {
 /// happen at a loaded `visible_ts` or at a pin below it). The commit section never calls these
 /// methods (`assert_outside_commit_section`, unchanged).
 pub trait TableReader: Send + Sync {
-    /// The coverage lower bound: never above the version horizon (ADR 0017); rises in
+    /// The coverage lower bound: never above the version horizon (ADR-0017); rises in
     /// `Gc::prune` and `DurableComponent::end_replay`.
     fn lower(&self) -> Timestamp;
 
@@ -286,7 +286,7 @@ pub trait ApplySink: Send + Sync {
     fn schema_changed(&self, def: &TableDef, ts: Timestamp) { let _ = (def, ts); }
 }
 
-/// The table's manifest component (ADR 0018). Unchanged contracts, moved from `Authority`.
+/// The table's manifest component (ADR-0018). Unchanged contracts, moved from `Authority`.
 pub trait DurableComponent: Send + Sync {
     fn component(&self) -> Option<TableComponent>;
     fn needs_write(&self) -> bool;
@@ -306,7 +306,7 @@ pub trait DurableComponent: Send + Sync {
     fn end_replay(&self, visible_ts: Timestamp);
 }
 
-/// Version GC of one table (ADR 0006, 0017). Unchanged contracts.
+/// Version GC of one table (ADR-0006, ADR-0017). Unchanged contracts.
 pub trait Gc: Send + Sync {
     fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep;
     fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64;
@@ -457,7 +457,7 @@ catalog: Arc<CatalogSnapshot>,                    // the section's copy, equal t
   `RecoveredTable` map (holding `Table`s) before that; nothing reads the cell during replay.
 - `Store`, `apply_and_publish`, `apply_ddl_and_publish` and `Store::apply_commit` are deleted.
   `Store::last_mutation` moves to `Table::last_mutation`. `rank::STORE` and `LockClass::Store`
-  are removed, and so is the `assert_not_held` entry in `lock_manifest`. The ADR 0019 lock-class
+  are removed, and so is the `assert_not_held` entry in `lock_manifest`. The ADR-0019 lock-class
   list is updated in the work-bound test.
 
 ### Every `lsm_tables` bypass and its replacement
@@ -480,7 +480,7 @@ catalog: Arc<CatalogSnapshot>,                    // the section's copy, equal t
 
 ### Publish-step invariants
 
-Commit apply runs inside `publish_one`, in the flat-combining publish step (ADR 0023 decision
+Commit apply runs inside `publish_one`, in the flat-combining publish step (ADR-0023 decision
 2.4). Phase 21 changes only *which* tables are applied. These must hold, and each is tested:
 
 - **P1 Order.** Commits publish in `commit_ts` order (`debug_assert` `commit_ts == visible + 1`,
@@ -504,7 +504,7 @@ Commit apply runs inside `publish_one`, in the flat-combining publish step (ADR 
   still uses `applied` as its position. `projection_loom.rs` and the `root.rs` loom models
   are adapted.
 - **P4 Infallible, poison on unwind.** `PoisonOnUnwind` wraps the table applies, as today. A
-  synchronous representation's unwind disconnects only that representation (ADR 0016).
+  synchronous representation's unwind disconnects only that representation (ADR-0016).
 - **P5 No reads in the section.** `assert_outside_commit_section` is unchanged. The only
   storage calls in the section are `apply`, `schema_changed`, `begin_checkpoint`, `freeze` and
   the probes on `// probe:` lines.
@@ -668,7 +668,7 @@ fn rows<'r>(&'r self, t: TableId) -> Result<Box<dyn Iterator<Item = Result<Batch
 - **Batch size.** A chunk can return more rows than the batch still needs. The stream keeps
   the surplus (and the own rows merged with it) in a carry-over buffer and starts the next
   batch from it, so every batch has at most `stream_batch_rows` rows.
-- **Locks, pins and retained files.** No engine lock is held between `next()` calls (ADR 0019).
+- **Locks, pins and retained files.** No engine lock is held between `next()` calls (ADR-0019).
   The stream keeps the `Txn`'s pin (the `Txn` is borrowed). An LSM stream holds its
   `Arc<LsmRoot>` and its merge cursors for the stream's life (`colscan` and the row merge,
   `LsmRowScan`, keep their position in them), so runs retired by flushes or compactions
@@ -824,7 +824,7 @@ decision log, row 11.
    `version_count` and the LSM hooks, and decision log row 9 rejected a feature flag for the
    same reason. The marker check gives the "test-only" guarantee for engine code.
 3. **The coverage upper bound becomes `visible_ts`** instead of a per-table watermark raised
-   for every table. That is the only way the apply is O(touched) (ADR 0024 decision 3). The
+   for every table. That is the only way the apply is O(touched) (ADR-0024 decision 3). The
    per-table read upper-bound `debug_assert`s are dropped: reads happen at a loaded
    `visible_ts` or below by construction, and `Txn::guarded`'s lower-bound check stays.
 4. **Projection returns a `Batch`, not sparse `Row`s.** Rows with unrequested slots set to NULL
@@ -848,7 +848,7 @@ decision log, row 11.
    tree.
 10. **Synchronous representations get the same touched-only rule** (review finding 2): their
     coverage upper bound is `visible_ts`, and the dense `advance` goes. Leaving it would keep
-    O(attached representations) per commit in the section and the hidden read bound ADR 0024
+    O(attached representations) per commit in the section and the hidden read bound ADR-0024
     removes for tables.
 11. **The sequence step's schema check reads the section's catalog snapshot** (review finding
     1): it must see DDL newer than the `Txn`.
@@ -1284,7 +1284,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review | 3 (high) `with_faults` wrapped only reader and sink; faults in `retained_values` and the full-state checkpoint read would be lost | It wraps `gc` and `durable` too; `read_errors.rs` unchanged (item 1c) |
 | spec | agent review | 4 (high) The LSM column stream holds its root and cursors for its life; batches could exceed `stream_batch_rows` | Stated: retired runs stay alive until the stream drops, bounded by the `Txn`; carry-over buffer bounds every batch (Streaming) |
 | spec | agent review | 5 (med) Lazy decode in flush and compaction; cache charge unstated | Decode failure fails the job into `corruption()`, never re-encoded, no panic; compaction case in the corrupt-value test; charge = decoded upper bound + raw, guarded by warm no-regression rows |
-| spec | agent review | 6 (med) Cold-table WAL test would not roll the WAL; freeze-point claim overstated | Test uses `checkpoint_flushing` and enough WAL volume; asserts flush-installed `replay_from` = drained `visible_ts`; `make_durable(freeze_ts)` noted; P7 and ADR 0024 decision 4 toned down |
+| spec | agent review | 6 (med) Cold-table WAL test would not roll the WAL; freeze-point claim overstated | Test uses `checkpoint_flushing` and enough WAL volume; asserts flush-installed `replay_from` = drained `visible_ts`; `make_durable(freeze_ts)` noted; P7 and ADR-0024 decision 4 toned down |
 | spec | agent review | 7 (med) One pre run; ops/s without tolerance; cold-latency target an estimate; facet/history targets unfounded; block bound's load-order assumption implicit | Three pre and three post runs, medians; ops/s ≥ 0.95 × pre; cold point reads gated by deterministic counters (values decoded ≤ blocks touched; blocks unchanged) plus latency ≤ 1.05 ×; facet and history reported with no-regression only; load-order assumption stated; open question removed |
 | spec | agent review | 8 (low) Who builds the first snapshot and the section copy; `lsm_freeze`'s `at` | Construction after recovery builds both; `lsm_freeze` reads `visible_ts` in its drained maintenance section |
 | spec | agent review | 9 (low) 29 methods, not 30; `latest` read at `coverage().upper`; recovery.rs:396 and :44/:57 missing; dropped `check_covered` asserts not replaced | Fixed counts (spec and ADR); `latest` at `applied_through`; recovery rows added to the bypass table and exit 2; `debug_assert!(read_ts <= visible_ts)` in `Txn::guarded` |

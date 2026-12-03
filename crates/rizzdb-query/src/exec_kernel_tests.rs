@@ -507,7 +507,7 @@ fn growth_is_clamped_at_the_i64_extremes() {
     }
 }
 
-/// Phase 68 (`#40`): keys beyond the typed array's span fold typed too (the sparse groups),
+/// Phase 68 (ISS-0040): keys beyond the typed array's span fold typed too (the sparse groups),
 /// and equal today's fold: keys in the kernel's window and in the sparse groups (one key in
 /// both), over several batches, with every group's key built once; a batch with a NULL takes
 /// today's path and the three merge.
@@ -546,7 +546,7 @@ fn keys_beyond_the_span_fold_typed() {
     assert_eq!(run(&q, &mixed, false).0, run(&q, &mixed, true).0);
 }
 
-/// Phase 68 (`#40`): an aggregate's `ORDER BY … LIMIT` selects its first groups instead of
+/// Phase 68 (ISS-0040): an aggregate's `ORDER BY … LIMIT` selects its first groups instead of
 /// sorting every group, with the same result: ties in key order, any limit.
 #[test]
 fn a_limited_order_selects_the_same_groups_as_the_sort() {

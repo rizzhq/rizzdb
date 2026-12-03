@@ -1,4 +1,4 @@
-//! WAL record types (ADR 0002, 0012).
+//! WAL record types (ADR-0002, ADR-0012).
 
 use rizzdb_core::{
     CatalogVersion, ColumnId, IndexDef, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
@@ -82,7 +82,7 @@ pub enum MutationOp {
     Put(Row),
     /// Delete.
     Delete,
-    /// Phase 22 (ADR 0027): an update of some slots of a live row. The after-image is the
+    /// Phase 22 (ADR-0027): an update of some slots of a live row. The after-image is the
     /// version committed at `base_ts` (the one the patch supersedes), conformed to the
     /// definition at the record's catalog version, with `slots` replaced; replay checks that
     /// the live version is that one.
@@ -112,9 +112,9 @@ pub struct CatalogRecord {
 pub enum CatalogChange {
     /// Create a table.
     CreateTable(TableDef),
-    /// Create an index: a bitmap index (ADR 0008) or an ordered index (ADR 0029).
+    /// Create an index: a bitmap index (ADR-0008) or an ordered index (ADR-0029).
     CreateIndex(IndexDef),
-    /// Phase 23 (ADR 0030): drop an index of either kind (change tag 6).
+    /// Phase 23 (ADR-0030): drop an index of either kind (change tag 6).
     DropIndex {
         /// The index.
         index: rizzdb_core::IndexId,
@@ -124,12 +124,12 @@ pub enum CatalogChange {
         /// The table.
         table: TableId,
     },
-    /// Phase 23 (ADR 0030 decision 6): an ordered index becomes readable (change tag 8).
+    /// Phase 23 (ADR-0030 decision 6): an ordered index becomes readable (change tag 8).
     IndexReady {
         /// The index.
         index: rizzdb_core::IndexId,
     },
-    /// Phase 16 (ADR 0020): `ADD`, `RENAME` or `DROP COLUMN` of a table (change tags 3–5).
+    /// Phase 16 (ADR-0020): `ADD`, `RENAME` or `DROP COLUMN` of a table (change tags 3–5).
     AlterTable {
         /// The table.
         table: TableId,

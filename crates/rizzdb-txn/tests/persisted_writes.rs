@@ -3,7 +3,7 @@
 //! as they are on disk while two threads commit; `Engine::representation_bytes` reports the
 //! attached representations. Content equality (exit criterion 2) is checked here after every
 //! checkpoint with concurrent commits, in `checkpoint.rs` (randomized histories, commits
-//! interleaved with the writes) and in `persisted_decisions.rs`. Phase 25b (ADR 0035): the
+//! interleaved with the writes) and in `persisted_decisions.rs`. Phase 25b (ADR-0035): the
 //! second representation is a bitmap index on `s` in place of the projection.
 
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)] // test threads commit

@@ -18,24 +18,24 @@ search, and event/cohort analytics on **one MVCC transactional core** instead of
 synchronized systems.
 
 **The transaction commits logical changes; physical storage materializes them**
-([ADR 0035](docs/adr/0035-resident-projections-retired.md)):
+([ADR-0035](docs/adr/0035-resident-projections-retired.md)):
 
 - **One transactional core:** snapshot isolation with first-committer-wins
-  ([ADR 0005](docs/adr/0005-snapshot-isolation-first-committer-wins.md)), a logical WAL with group
-  commit ([ADR 0023](docs/adr/0023-group-commit-and-watermarks.md)), and online backup
-  ([ADR 0040](docs/adr/0040-online-backup.md)).
+  ([ADR-0005](docs/adr/0005-snapshot-isolation-first-committer-wins.md)), a logical WAL with group
+  commit ([ADR-0023](docs/adr/0023-group-commit-and-watermarks.md)), and online backup
+  ([ADR-0040](docs/adr/0040-online-backup.md)).
 - **Per-table authoritative storage:** chosen at table creation (`row` or `column` LSM;
-  [ADR 0014](docs/adr/0014-lsm-row-store.md), [ADR 0015](docs/adr/0015-column-primary-tables.md),
-  [ADR 0034](docs/adr/0034-column-run-format-v2-and-no-merge-scan.md)). A table is its own
+  [ADR-0014](docs/adr/0014-lsm-row-store.md), [ADR-0015](docs/adr/0015-column-primary-tables.md),
+  [ADR-0034](docs/adr/0034-column-run-format-v2-and-no-merge-scan.md)). A table is its own
   authority and is not stored twice.
 - **Secondary access paths:**
   - **Ordered indexes** (1–16 columns, optional `UNIQUE`) stored as table trees with online builds
-    and `ORDER BY ... LIMIT` pushdown ([ADR 0029](docs/adr/0029-ordered-secondary-indexes-as-table-trees.md),
-    [ADR 0030](docs/adr/0030-online-index-build-and-representation-drops.md)).
+    and `ORDER BY ... LIMIT` pushdown ([ADR-0029](docs/adr/0029-ordered-secondary-indexes-as-table-trees.md),
+    [ADR-0030](docs/adr/0030-online-index-build-and-representation-drops.md)).
   - **Bitmap / facet indexes** (1–16 positions, optional numeric bands) for disjunctive faceted
-    counts and bitmap-prefiltered scans ([ADR 0008](docs/adr/0008-bitmap-index-candidate-superset.md),
-    [ADR 0032](docs/adr/0032-filtered-facet-counts-and-bitmap-selection.md),
-    [ADR 0033](docs/adr/0033-multi-column-bitmap-indexes-and-bands.md)).
+    counts and bitmap-prefiltered scans ([ADR-0008](docs/adr/0008-bitmap-index-candidate-superset.md),
+    [ADR-0032](docs/adr/0032-filtered-facet-counts-and-bitmap-selection.md),
+    [ADR-0033](docs/adr/0033-multi-column-bitmap-indexes-and-bands.md)).
   - **Persistent full-text indexes** (`CREATE FULLTEXT INDEX`) backed by roaring bitmaps, BM25
     ranking, plural stemming, hyphen folding, typo fallback, and facet-query integration.
 
@@ -102,8 +102,9 @@ Commands and CI gates are documented in [AGENTS.md](AGENTS.md).
 
 ## Documentation Map
 
-- **Roadmap & specs (single source of truth):** [docs/roadmap.md](docs/roadmap.md) (the issue
-  tracker) and [docs/specs/](docs/specs/); history in [docs/archive/](docs/archive/)
+- **Roadmap, issues and decisions:** [docs/roadmap.md](docs/roadmap.md) (the milestones),
+  [docs/issues/](docs/issues/README.md), [docs/adr/](docs/adr/README.md); history in
+  [docs/archive/](docs/archive/)
 - **Architecture decisions:** [docs/adr/README.md](docs/adr/README.md)
 - **Development process & workflows:** [docs/development-process.md](docs/development-process.md)
   and [AGENTS.md](AGENTS.md)

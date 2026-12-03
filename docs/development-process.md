@@ -24,48 +24,56 @@ meanwhile. **A milestone close waits for the user.**
 
 | Kind | Location | When |
 | --- | --- | --- |
-| Roadmap (issue tracker) | `docs/roadmap.md` | Issues `#N` (one deliverable each), `Priority` (`P1`/`P2`/`P3`), status (`Planned`/`In progress`/`Done`), links to specs |
-| Issue spec | `docs/specs/issue-N-<slug>.md` | Only for an issue that changes behaviour or public API: goal, behaviour, tests. Short. Ends with the outcome ([template](templates/issue-spec.md)) |
-| ADR | `docs/adr/` | A decision that would be painful to reverse |
+| Roadmap | `docs/roadmap.md` | The strategic plan: the milestone now, the next ones, the long-term direction. Changed when the user moves the focus |
+| Issue | `docs/issues/NNNN-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
+| ADR | `docs/adr/NNNN-<slug>.md` | A decision that would be painful to reverse ([rules](adr/README.md)) |
 | Suggestion box | `docs/suggestions.md` | Friction that cost real time |
 | Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
 
+Issues and ADRs are records of the same shape: one file each, named `NNNN-<slug>.md`, its state
+in a front matter, its heading `# <ID> — <title>`. `scripts/records.py` lists, filters, creates
+and checks them (`scripts/records.py check` runs before every push); the `records` skill
+(`.claude/skills/records/`) says how to work with them.
+
 ### Identifiers
 
-Each kind of identifier has one form, so a reference says what it points to:
+Each kind of identifier has one form, used everywhere (prose, code comments, front matter):
 
 | Kind | Form | Example |
 | --- | --- | --- |
-| Issue | `#N` | `#45` |
-| Decision | `ADR NNNN` | `ADR 0034 decision 5` |
+| Issue | `ISS-NNNN` | `ISS-0045` |
+| Decision | `ADR-NNNN` | `ADR-0034 decision 5` |
 | Format and check rules | letter and number | `G7` |
 | Phase (history, up to 2026-12-03) | `Phase N` | `Phase 40` |
 
-A code comment says why the code is so and cites a decision (`ADR NNNN`) or a rule, not the
+A code comment says why the code is so and cites a decision (`ADR-NNNN`) or a rule, not the
 issue or phase that wrote it: that history is in `git blame` and the commit's issue. Existing
-`Phase N` references stay; `cargo xtask check-disallowed` fails on a new one in `crates/` or
-`tests/` and on a reference to an ADR, issue or phase that does not exist.
+`Phase N` and `ISS-NNNN` references in code stay; `cargo xtask check-disallowed` fails on a
+new one in `crates/` or `tests/`, on a reference to a record or phase that does not exist, and
+on the old forms (an ADR number after a space, an issue as a hash and its number).
 
 ### Issue workflow
 
-Keep the roadmap current in two small steps so no extra tracking files are needed:
+The next issue is the one in progress, else the highest priority of the roadmap's current
+milestone (`scripts/records.py issue list --milestone <key>`).
 
-1. **When picking an issue:** set its status in `docs/roadmap.md` to `In progress`; if it
-   changes behaviour or public API, create `docs/specs/issue-N-<slug>.md`.
-2. **When closing an issue** (in the same commit or closing commit):
-   - mark the spec `Closed (YYYY-MM-DD; <gate>)` with an `## Outcome`;
-   - mark the issue `Done` (priority `—`) in `docs/roadmap.md` with its spec link, and file each
-     follow-up as a new issue (the next free `#N`, `Planned`) with its own priority;
-   - update `README.md` if architecture, crates, or public capabilities changed.
+1. **When picking an issue:** set its `status: in-progress`. If it changes behaviour or public
+   API, add `## Behavior` and `## Tests` to its file (that is its spec, written before the code).
+2. **When closing an issue** (in the closing commit): set `status: done` and `closed: <date>`,
+   add `## Outcome` (delivered as specified or what differed, measurements with their protocol,
+   the gate the claim rests on), file each follow-up as a new issue
+   (`scripts/records.py issue new`), and update `README.md` if architecture, crates or public
+   capabilities changed.
 
 An issue is one deliverable with a checkable goal; a list of loosely related items is several
-issues. Commits of an issue end their subject with its number:
-`A bulk fetch reads a group's chunks in one file read (#44)`.
+issues. Commits of an issue end their subject with its ID:
+`A bulk fetch reads a group's chunks in one file read (ISS-0044)`.
 
 ### ADR lifecycle
 
-The body of an accepted ADR is not rewritten. A reversed decision gets a new ADR; anything
-smaller is a dated amendment in the same commit as the change. An ADR never promises what
+The body of an accepted ADR is not rewritten. A reversed decision gets a new ADR
+(`superseded-by` in the old one's front matter); anything smaller is a dated amendment in the
+same commit as the change (`amended-by` when another ADR amends it). An ADR never promises what
 the code does not do.
 
 ## Work
@@ -117,4 +125,4 @@ twice and one refused to run at a milestone close.
 ## Conventions
 
 Documents and commits are in English. A commit subject says what changed and ends with its
-issue (`(#N)`) when it belongs to one.
+issue (`(ISS-NNNN)`) when it belongs to one.

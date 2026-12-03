@@ -1,8 +1,8 @@
-# Phase 69 — The Index-Attach Catch-up Is Bounded by Work and Time (`#39`)
+# Phase 69 — The Index-Attach Catch-up Is Bounded by Work and Time (ISS-0039)
 
 - **Status:** Closed (2026-12-03; fast tier and full checks, local checks only)
-- **Roadmap item:** `#39` (the catch-up bound; the format and memory caps and the backpressure
-  and durability items are split into `#43`)
+- **Roadmap item:** ISS-0039 (the catch-up bound; the format and memory caps and the backpressure
+  and durability items are split into ISS-0043)
 - **Goal:** A handover (an index or another synchronous representation attaching to the commit
   path) caught up in at most eight rounds per attach attempt, each round applying what was
   queued when it started. Rounds bound their number, not their size: when commits arrive
@@ -14,7 +14,7 @@
 ## Behavior
 
 - **Catch-up by work, then by time** (`EngineInner::handover_attempt`,
-  [ADR 0016 amendment](../../adr/0016-synchronous-maintenance-and-non-blocking-reads.md#2026-12-03-phase-69-the-catch-up-is-bounded-by-work-and-time-and-slows-committers)):
+  [ADR-0016 amendment](../../adr/0016-synchronous-maintenance-and-non-blocking-reads.md#2026-12-03-phase-69-the-catch-up-is-bounded-by-work-and-time-and-slows-committers)):
   the catch-up first applies what the build left queued (one round, at most
   `stream_capacity` records). If more than N records (`work_batch`, 1,024) arrived
   meanwhile, the rest of the attempt runs with **committers slowed**: the maintenance
@@ -60,7 +60,7 @@
     `SyncLine` does not print the two new counters.
   - A load that outruns the catch-up even with every commit delayed still restarts the
     handover after each third attach (counted; see the ADR amendment).
-  - The rest of `#39` is `#43`: the manifest snapshot limit, bitmap value-code
+  - The rest of ISS-0039 is ISS-0043: the manifest snapshot limit, bitmap value-code
     reclamation, the per-row-group byte bound, accounting under `memory_budget`, streaming
     WAL replay, a slowdown stage before `WriteStalled`, a durable failure state for failed
     ordered-index builds, long-snapshot GC.

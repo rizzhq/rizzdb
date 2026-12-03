@@ -110,7 +110,7 @@ fn engine(storage: RowStorage, seed: u64, test: rizzdb_txn::TestHooks) -> (Engin
     (e, t)
 }
 
-/// Phase 66 (`#35`): ordered indexes on `e`, `(a, e)` and the nullable `h` of the empty table
+/// Phase 66 (ISS-0035): ordered indexes on `e`, `(a, e)` and the nullable `h` of the empty table
 /// (ready at once), so the automatic path answers their range conjuncts as row sets (none on
 /// the reference storage).
 fn add_ordered(e: &Engine, t: TableId) {
@@ -751,7 +751,7 @@ fn a_column_primary_table_takes_the_automatic_fetch() {
 /// local runs).
 const FETCH_ON_COLUMN_TABLES: usize = 15;
 
-/// Phase 66 (`#35`): a range holding most of an ordered index's entries (by the storage's
+/// Phase 66 (ISS-0035): a range holding most of an ordered index's entries (by the storage's
 /// estimate, so on committed runs) is answered by the entries outside it, left out; the counts
 /// equal the oracle's, with own writes too.
 fn wide_ranges_equal_the_oracle(storage: RowStorage) {

@@ -1,7 +1,7 @@
-# Phase 63 — Full-Text Matches in Facet Queries, Plural Stemming (`#38`)
+# Phase 63 — Full-Text Matches in Facet Queries, Plural Stemming (ISS-0038)
 
 - **Status:** Done (2026-12-02)
-- **Roadmap item:** `#38`
+- **Roadmap item:** ISS-0038
 - **Goal:** The demo answered a full-text search by taking the 400 best BM25 rows and counting
   facets, filtering, sorting and paging in Rust over that sample: totals and facet counts were
   wrong for any broad query, and later pages did not exist. A search for a category word
@@ -66,4 +66,4 @@ post-filtering a global sample. The query parser (`category_from_query`, `query_
 | "laptop", sort by price, page 50 | not reachable (sample) | **87–90 ms** |
 
 Not addressed: no phrase search (the index has no positions); the facet counts of a category
-with selections are still the slow disjunctive case (`#35`).
+with selections are still the slow disjunctive case (ISS-0035).

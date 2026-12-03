@@ -29,7 +29,7 @@ pub(crate) enum CheckpointKind {
     Plain,
     /// `Engine::checkpoint_flushing`: every changed attached representation is written.
     Flushing,
-    /// A stalled committer's help checkpoint (ADR 0014 amendment 12): no representation file
+    /// A stalled committer's help checkpoint (ADR-0014 amendment 12): no representation file
     /// is written ([`rizzdb_index::persist::decide_capture`]).
     Help,
 }
@@ -48,7 +48,7 @@ impl EngineInner {
     /// `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL with the checkpoint task, plus a
     /// segment, the frames appended during a checkpoint and those in flight when the WAL
     /// position is read; Phase 26's WAL-retention rule freezes a memtable whose first entry is
-    /// `checkpoint_wal_bytes` of WAL old, ADR 0037; [`Self::checkpoint_flushing`] flushes every
+    /// `checkpoint_wal_bytes` of WAL old, ADR-0037; [`Self::checkpoint_flushing`] flushes every
     /// memtable). Every bitmap index of the catalog at `C` gets its
     /// derived entry by the Phase 14 decision table ("Checkpoint decisions"): an attached one
     /// is written at `C` from its root, raised to `C` (its table unchanged since the entry) or
@@ -56,7 +56,7 @@ impl EngineInner {
     /// not attached at the capture becomes `rebuild-required` and releases the WAL it held
     /// (Phase 14 invariant P2). A no-op when the current manifest is at `C`, no table is dirty
     /// and no derived entry would change. An error leaves the engine usable and the previous
-    /// manifest in force (ADR 0012); the files the attempt created are retired. A checkpoint
+    /// manifest in force (ADR-0012); the files the attempt created are retired. A checkpoint
     /// entry point (Phase 26, `crate::close`): `Closed` after the close, and one in flight at
     /// the close finishes before the WAL is sealed.
     pub fn checkpoint(&self) -> Result<()> {
@@ -102,10 +102,10 @@ impl EngineInner {
     /// freeze on. A plain checkpoint keeps small memtables in the WAL
     /// (Phase 13b work item 9; a reopen then replays at most about `1.5 ×
     /// LsmConfig::checkpoint_wal_bytes` of WAL for them, which the WAL-retention rule bounds
-    /// by volume; ADR 0037). Afterwards every LSM tree without traffic counts as idle until
+    /// by volume; ADR-0037). Afterwards every LSM tree without traffic counts as idle until
     /// its next flush, write or idle push-down from level 0, so a quiet tree's tombstone-heavy
     /// level 0 is pushed down by the next storage steps without the volume interval and the
-    /// cost limit, once per call (ADR 0037 rule 4; spec note 70).
+    /// cost limit, once per call (ADR-0037 rule 4; spec note 70).
     ///
     /// # Errors
     ///
@@ -121,7 +121,7 @@ impl EngineInner {
             lsm.freeze_at(self.drained_visible_ts(&section));
         }
         self.checkpoint_run_with(true)?;
-        // Spec note 70 (ADR 0037 rule 4): an explicit flushing checkpoint marks the quiet trees
+        // Spec note 70 (ADR-0037 rule 4): an explicit flushing checkpoint marks the quiet trees
         // idle, so the next storage step may push their tombstone-heavy level 0 down (its own
         // flushes just reset the volume mark). The index build's checkpoint (`build.rs`) counts
         // too: it is rare (an install waiting for a table entry or `replay_from`), and costs at
@@ -135,7 +135,7 @@ impl EngineInner {
         Ok(())
     }
 
-    /// A stalled helper's checkpoint (ADR 0014 amendment 12): runs only if the checkpoint-run
+    /// A stalled helper's checkpoint (ADR-0014 amendment 12): runs only if the checkpoint-run
     /// mutex is free and `still_needed` holds under it; `None` when skipped. A held mutex
     /// means a checkpoint is running (it, or the next one, names the runs; the helper waits on
     /// storage progress instead), possibly on this very thread (a checkpoint hook's commit),
@@ -627,7 +627,7 @@ fn install_capture(
 
     let (mut manifest, _rank) = lock_manifest(manifest_mutex);
     manifest.note_buffered(files.max_buffered());
-    // Phase 26 (ADR 0036 decision 2): the checkpoint is one edit computed against the current
+    // Phase 26 (ADR-0036 decision 2): the checkpoint is one edit computed against the current
     // manifest, O(tables + representations + the dirty entries), without a clone of it.
     let created: std::collections::BTreeSet<_> =
         files.created().iter().map(|(id, _)| *id).collect();

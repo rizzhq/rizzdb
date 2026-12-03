@@ -1,4 +1,4 @@
-//! The engine's close (Phase 26 spec, "Close"; ADR 0039 decision 3): the `closed` flag and the
+//! The engine's close (Phase 26 spec, "Close"; ADR-0039 decision 3): the `closed` flag and the
 //! **storage gate**.
 //!
 //! `Engine::drop` sets `closed`, then takes the gate's exclusive side and releases it at once

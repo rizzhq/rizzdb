@@ -16,7 +16,7 @@
 //! without memtable or WAL) at its replay point must equal the shadow validator's state there
 //! (`ShadowValidator::state_at`).
 //!
-//! Phase 21 (ADR 0024: a commit applies only to the tables it touches): besides `items`, the
+//! Phase 21 (ADR-0024: a commit applies only to the tables it touches): besides `items`, the
 //! database has a hot side table that about a third of the driver's commits also write (a
 //! multi-table transaction, one row keyed by the commit's timestamp), with an index of its
 //! own, and a cold table written once at setup and never again. Every recovery checks both:
@@ -75,7 +75,7 @@ pub struct CrashStats {
     pub flushes: u64,
     /// Compactions installed (LSM storage only).
     pub compactions: u64,
-    /// Phase 26 (review of 26a/4): of `compactions`, intra-L0 merges (ADR 0037 rules 2 and 3).
+    /// Phase 26 (review of 26a/4): of `compactions`, intra-L0 merges (ADR-0037 rules 2 and 3).
     pub intra_l0_merges: u64,
     /// Crash/recover iterations.
     pub iterations: usize,
@@ -1185,7 +1185,7 @@ fn durable_holds(
     let shared: Arc<dyn Vfs> = Arc::new(vfs.crash(0));
     let (m, state, tables) = manifest_contents(&shared).map_err(|e| format!("{e:?}"))?;
     // Phase 26: the manifest file may end in an unsynced edit frame (a halted append). A crash
-    // may drop it (a torn tail) or keep it (ADR 0036 decision 5: both states are consistent),
+    // may drop it (a torn tail) or keep it (ADR-0036 decision 5: both states are consistent),
     // so the file's durable bytes must decode on their own and be a prefix of what the crash
     // kept.
     let name = manifest_name(m.n);

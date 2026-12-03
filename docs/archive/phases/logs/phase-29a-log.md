@@ -34,7 +34,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   `shellcheck scripts/count-lines.sh` is clean); suggestion box.
 - **2026-11-26, item 1 committed** as `63c28dd`.
 - **2026-11-26, item 2 (manifest format check).** Commits `c8cecc5` (the error), `5475b61`
-  (code, unit tests, ADR 0036 and 0018 amendments), `89b89e2` and `cda40ce` (table tests, log
+  (code, unit tests, ADR-0036 and ADR-0018 amendments), `89b89e2` and `cda40ce` (table tests, log
   layer and engine). `scripts/count-lines.sh` at `cda40ce`: production 57 238 (−135 against
   the baseline), support 2 837 (−11), test 68 444 (+14); `rizzdb-log` production 8 431 → 8 274,
   `rizzdb-core` 3 262 → 3 284 (the new variant and `FormatKind`).
@@ -79,7 +79,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
     removing `AnyManifest` and the test encoders breaks every test file that used them, so the
     code and their adaptations land together; the table tests are separate commits.
 - **2026-11-26, item 3 (WAL segment and payload format check).** Commits `b58991f` (code,
-  unit tests, ADR 0018's second amendment), `6c7b4d3` and `39e297d` (table tests).
+  unit tests, ADR-0018's second amendment), `6c7b4d3` and `39e297d` (table tests).
   `count-lines.sh` at `39e297d`: production 57 058 (−180 against item 2, −315 against the
   baseline), support 2 816 (−21; −32), test 68 380 (−64; −50); `rizzdb-log` production 8 094.
   - Deleted: `FORMAT_2..5`, `FORMAT_3/4/5_UNSUPPORTED`, `HEADER_LEN_V1`, `FRAME_HEADER_V2`,
@@ -169,7 +169,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   The full tier (tiny-LSM, column-primary, doctests, docs) was not run for items 2–3; it is
   the batch's done gate after the review.
 
-- **2026-11-26, item 4 (export vestiges).** Commit `1cbb8ea` (code, tests, ADR 0038 and 0040
+- **2026-11-26, item 4 (export vestiges).** Commit `1cbb8ea` (code, tests, ADR-0038 and ADR-0040
   amendments, the index notes). `count-lines.sh` at `1cbb8ea`: production 56 987 (−71 against
   item 3), support 2 816 (0), test 68 325 (−55); `rizzdb-log` production 8 094 → 8 045.
   - Removed: `ExportMode`, `Exported` and `Vfs::local_dir` from the trait, `StdVfs`, `SimVfs`,
@@ -234,8 +234,8 @@ checks only** until GitHub Actions starts jobs again (row 81).
     `index_complete` are the in-memory completion flag (set in the build's O(1) commit-section
     hold for unique indexes, at open for `Ready` ones and on the empty create; read by the
     unique probe and by `commit`). Both exist because the tree state changes outside the commit
-    section and commits are ordered against the flag (ADR 0030 decisions 3–4). No code change.
-- **2026-11-26, item 6 (`TableStorage`, `LsmProbe`).** Commit `503c3b3` (code, ADR 0024
+    section and commits are ordered against the flag (ADR-0030 decisions 3–4). No code change.
+- **2026-11-26, item 6 (`TableStorage`, `LsmProbe`).** Commit `503c3b3` (code, ADR-0024
   amendment, the index note). `count-lines.sh` at `503c3b3`: production 56 656 (−211 against
   item 5; −717 against the baseline), support 2 816 (0), test 68 285 (0); `rizzdb-txn`
   production 21 940 → 21 729.
@@ -259,7 +259,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
     `LsmAuthority` fails `private_interfaces` under `-D warnings`. `LsmAuthority` is now
     `#[doc(hidden)] pub` in its private module (not nameable outside the crate), as `LsmProbe`
     was `#[doc(hidden)] pub` for the same reason; its fields and methods keep their
-    visibility. ADR 0024 decision 2's "outside its own module and `open.rs` the engine never
+    visibility. ADR-0024 decision 2's "outside its own module and `open.rs` the engine never
     names `LsmAuthority`" no longer holds (`table.rs`, `storage.rs`, `lsm_control.rs` name
     it); the amendment says so.
   - Kept single-implementor traits, with the spec's reasons: `SyncWriter`, `SyncBuild`,
@@ -416,7 +416,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
     named in `.config/nextest.toml` or `scripts/count-lines.sh`.
   - **ADRs.** Besides 0036's amendment (the rule stated precisely: 1–7 never a fallback,
     byte 0 CRC-first and why), 0018's Phase 29a manifest bullet said "any format byte but 8"
-    on the magic alone and was corrected the same way. ADR 0029 has no sentence saying older
+    on the magic alone and was corrected the same way. ADR-0029 has no sentence saying older
     databases are refused with `Unsupported` (its only `Unsupported` is the columnar test
     authority's for ordered indexes); its entry states the format refusal and that this one is
     unchanged. The entries are `###` headings at the end of each ADR, inside its last
@@ -772,7 +772,7 @@ segment classification.
 | spec | round 1, 8 (major) | Hook-only code missing from the table (`columnar.rs`, `with_apply_checks`); `SimVfs`, `CheckedVfs` unclassified; `config.test` read before an engine exists | Fixed: each classified; accessors on `EngineConfig`; item 8 re-estimated |
 | spec | round 1, 9 (major) | Entry-level `Unsupported` of a format 8 manifest cannot be `UnsupportedFormat`; removing `REP_RETIRED_PROJECTION` changes an outcome; where `decode` lives | Fixed: `Error::Unsupported` kept for entry-level cases; the constant stays (out of scope); `ManifestV2::decode` |
 | spec | round 1, 10 (major) | Moving the `ApplySink` row to P4 narrows exit criterion 3 (the triage rows extend the plan's list): a stop-and-ask | Fixed without moving it: the pairs are two states, documented on the trait, the finding closed in 29a as "not a duplicate". Row 85 withdraws row 83 |
-| spec | round 1, 11 (major) | Promoting `load_representations` (destructive) and `work_batch` (ADR 0019's bound) to public configuration | Fixed: no promotion |
+| spec | round 1, 11 (major) | Promoting `load_representations` (destructive) and `work_batch` (ADR-0019's bound) to public configuration | Fixed: no promotion |
 | spec | round 1, 12 (major) | `Column`: about 90 sites, hot-loop appends, `new`/`typed` unchecked, estimate off | Fixed: `append_with`, checked constructors, a before/after figure with a 3 % stop, +150 / +80 |
 | spec | round 1, 13 (major) | `Bands::from_decoded` cannot apply the typed rules | Fixed: type-free rules named; the typed check stays in `IndexDef::validate` |
 | spec | round 1, 14–15 (major, minor) | The documentation build without features breaks on links to gated items; `cargo tree` includes dev edges | Fixed: documentation in both configurations; `-e features,no-dev` as a lint rule |
@@ -781,7 +781,7 @@ segment classification.
 | spec | round 1, 19 (minor) | Duplicate trait methods cannot keep "the same names and bodies" | Fixed: duplicates collapse to one inherent method |
 | spec | round 1, 20 (minor) | A typed `index_writer` accessor on `SyncWriter` would point against `rizzdb-index`'s dependency direction | Fixed: `as_any_mut` is 29b's (still Phase 29) |
 | spec | round 1, 21 (minor) | `Reader::scan` is used by a test as its oracle; `shadow_prefix` changes a heap-bytes figure | Fixed: `scan` stays; the accounting change is named |
-| spec | round 1, 22 (minor) | Rows 82–83 not yet in the log; no `refs/` statement; ADR amendments | Rows are committed; "References: none" stated; ADR 0036 and 0018 amended in item 2 |
+| spec | round 1, 22 (minor) | Rows 82–83 not yet in the log; no `refs/` statement; ADR amendments | Rows are committed; "References: none" stated; ADR-0036 and ADR-0018 amended in item 2 |
 
 Spec review, round 2 (a second fresh agent, 2026-11-26): "approvable with listed fixes"; 1
 blocking rule fix, 6 major, 8 minor. All fixed in the spec; no third round (the process
@@ -833,9 +833,9 @@ the basis of the resolutions below.
 | Item | Source | Finding (symbol or file) | Resolution |
 | --- | --- | --- | --- |
 | 3 | review, `ultra`, 1 (major) | The documentation build fails on `rizzdb-log`: two public items link to private ones (`SEGMENT_FORMAT` → `segment_format_error`, `SegmentHeader::parse` → `classify`) | Fixed in `22c7fe2`: both names in plain backticks; `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes |
-| 2 | review, `ultra`, 2 (minor) | The stricter manifest rule made a database unopenable for a file that is the magic's first bytes followed by zeros (bytes 5 and 6 of the magic are zero, so the prefix matches with byte 7 = 0); the spec's "a tear cannot produce it" did not cover this | **Contract change:** byte 7 = 0 keeps the CRC-first rule (torn unless CRC-valid). Spec and ADR 0036's amendment changed; a test row added. The reviewer rated it minor because `SimVfs` tears by sector; the coordinator treats it as a liveness defect of the new rule and fixes it. Fixed in `1dc305d` (`decode_outcome` checks the whole-file CRC first for byte 7 = 0; tests first, see the implementation note) |
+| 2 | review, `ultra`, 2 (minor) | The stricter manifest rule made a database unopenable for a file that is the magic's first bytes followed by zeros (bytes 5 and 6 of the magic are zero, so the prefix matches with byte 7 = 0); the spec's "a tear cannot produce it" did not cover this | **Contract change:** byte 7 = 0 keeps the CRC-first rule (torn unless CRC-valid). Spec and ADR-0036's amendment changed; a test row added. The reviewer rated it minor because `SimVfs` tears by sector; the coordinator treats it as a liveness defect of the new rule and fixes it. Fixed in `1dc305d` (`decode_outcome` checks the whole-file CRC first for byte 7 = 0; tests first, see the implementation note) |
 | 2, 3 | review, `ultra`, 3 (minor) | Doc comments of `plan`, `Engine::open` and `holds_data` describe the old places and omit the new error | Fixed in `22c7fe2`: `plan` (classifies every segment it will read through `replay_bytes`; `UnsupportedFormat` for WAL segments under `# Errors`), `Engine::open` (`UnsupportedFormat` for a manifest, a WAL segment or a record payload), `holds_data` (an older or newer segment holds data even header-only) |
-| 2, 3 | review, `ultra`, 4 (minor) | ADRs 0002, 0012, 0025, 0029, 0033, 0035 still say older databases are refused with `Unsupported` | Fixed in `678b77f`: a dated `### 2026-11-26, Phase 29a` entry, an `Amended:` line and an index note in each |
+| 2, 3 | review, `ultra`, 4 (minor) | ADR-0002, ADR-0012, ADR-0025, ADR-0029, ADR-0033, ADR-0035 still say older databases are refused with `Unsupported` | Fixed in `678b77f`: a dated `### 2026-11-26, Phase 29a` entry, an `Amended:` line and an index note in each |
 | 3 | review, `ultra`, 5 (minor) | The row "the only (preallocated, frameless) segment" is tested with a bare 28-byte header, not a zero tail, and never through `plan` | Fixed in `22c7fe2`: the only segment with a zero tail to the segment size, formats 2–5, 7, 255 and byte 1, at `plan` and `open` (log layer) and through the engine; the engine helper's "(preallocated)" corrected (`SimVfs` does not prefer preallocation) |
 | 3 | review, `ultra`, 6 (minor) | No test covers "a covered segment of another format is skipped unread" at `plan` level (removing the skip passes the format tests) | Fixed in `22c7fe2`: `a_covered_segment_of_another_format_is_not_read` (log, `plan` and `open`) and `…_through_the_engine` (every storage); both fail with the skip removed or made strict (implementation note) |
 | 3 | review, `ultra`, 7 (nit) | The `create` column of the "under a current manifest" rows cannot fail (the manifest check answers first) | Recorded: only the manifest-less rows exercise `segment_holds_data`, and they are complete and mutation-sensitive |
@@ -851,8 +851,8 @@ of current behaviour deleted or weakened.** 4 minor, 5 nits.
 | --- | --- | --- | --- |
 | 5 | review, `high`, 1 (minor) | `DeltaRoot::heap_bytes`'s per-chunk term still counts two bit arrays (over-count of 8 bytes per 64 entry slots; conservative) | **Fixed, reversing the coordinator's earlier "kept":** the figure becomes exact before the crash-loop seeds are re-pinned, so they are pinned once; a unit test pins the formula (the re-pin agent's commits) |
 | 5 | review, `high`, 2 (minor) | An effect of `9867e73` nobody named: an empty generation reports 0 bytes, not 8, so the budget-freeze gate `active_bytes > 0` is false for an empty active memtable | Recorded: harmless (8 bytes could never be the largest memtable above half the write buffer); no under-count, no lost stall |
-| 6 | review, `high`, 3 (minor) | `Table.storage` hands engine code the whole `LsmAuthority`: hooks and inspection without the probe marker, and the unwrapped production traits | ADR 0024's amendment says so; closed by visibility in Phase 29b item 8 (contract change in the 29b spec) |
-| 4 | review, `high`, 4 (minor) | ADR 0011's audit amendment still lists `Vfs::local_dir` | Fixed: a dated entry in ADR 0011 |
+| 6 | review, `high`, 3 (minor) | `Table.storage` hands engine code the whole `LsmAuthority`: hooks and inspection without the probe marker, and the unwrapped production traits | ADR-0024's amendment says so; closed by visibility in Phase 29b item 8 (contract change in the 29b spec) |
+| 4 | review, `high`, 4 (minor) | ADR-0011's audit amendment still lists `Vfs::local_dir` | Fixed: a dated entry in ADR-0011 |
 | 6 | review, `high`, 5 (nit) | `freeze_at` lost the sentence that explains the drained freeze point | Fixed in `b5ad759` (the old sentence on `LsmAuthority::freeze_at`) |
 | 5 | review, `high`, 6–7 (nit) | An over-long doc line; `RowSet::insert`'s return value is orphaned | To fix (the re-pin agent, in the column files) |
 | 5 | review, `high`, 8 (nit) | `Txn::try_index_scan` has no production caller | Fixed in `e509c7e`: deleted; its test `index::tests::panic_injection_disconnects_and_rebuilds_the_index` calls the crate-private `index_scan_unguarded(.., false)`, the body the method had (without the read guard), so it still asserts `NotCovered` without a wait |

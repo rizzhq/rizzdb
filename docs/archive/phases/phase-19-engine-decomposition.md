@@ -3,8 +3,8 @@
 - **Status:** Done (2026-11-15; code review: 3 low findings, resolved below). Approved
   2026-11-14 by agent judgment after one agent review round with 9 findings, all resolved below; [P2 decision log](../p2-decision-log.md) row 9)
 - **Plan section:** [`docs/p2-plan.md#phase-19--engine-decomposition-and-legacy-removal`](../p2-plan.md)
-- **ADRs:** none new. Decision D2 (no compatibility) removes the P0 upgrade, which ADR 0018
-  decided ("Upgrade and replay details", rule 11), and WAL format 1 (ADR 0002). ADRs 0002, 0012
+- **ADRs:** none new. Decision D2 (no compatibility) removes the P0 upgrade, which ADR-0018
+  decided ("Upgrade and replay details", rule 11), and WAL format 1 (ADR-0002). ADR-0002, ADR-0012
   and 0018 get an amendment note.
 - **Size:** M
 
@@ -305,7 +305,7 @@ None.
 | spec | agent review | 2 Removing format-1 recognition lets `bootstrap` delete P0 data | `holds_data` keeps detection; refusal on `open` and `create`, no file removed (exit 1) |
 | spec | agent review | 3 Format branches ambiguous (disguised header) | Rule stated in exit 1 and "Removal order" |
 | spec | agent review | 4 Refusal test needs deleted fixtures | Fixtures kept (exit 2) |
-| spec | agent review | 5 `Option<FileRef>`, unlisted consumers, ADR 0018 | Stay `Option`; full writer path listed as kept; ADR 0018 amended |
+| spec | agent review | 5 `Option<FileRef>`, unlisted consumers, ADR-0018 | Stay `Option`; full writer path listed as kept; ADR-0018 amended |
 | spec | agent review | 6 ≤ 1 200 lines not reachable as specified | `open.rs`, `accessors.rs`, `lib_tests.rs`; target counts non-test code |
 | spec | agent review | 7 `TestHooks` types and defaults wrong; plan deviation; bench uses | Types kept, hand-written `Default`, deviation recorded (row 9) |
 | spec | agent review | 8 Performance criterion not checkable | Commands, runs, statistic named; `nextest list` diff |

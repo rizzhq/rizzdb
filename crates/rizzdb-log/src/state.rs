@@ -1,4 +1,4 @@
-//! The durable state: catalog, latest committed rows and high-water marks (ADR 0001, 0004).
+//! The durable state: catalog, latest committed rows and high-water marks (ADR-0001, ADR-0004).
 
 use std::collections::BTreeMap;
 
@@ -27,7 +27,7 @@ pub struct TableState {
     pub next_sequence: u64,
     /// Live rows: latest version and its commit timestamp.
     pub rows: BTreeMap<RowId, (Timestamp, Row)>,
-    /// Primary key index (encoded keys, ADR 0025), derived from `rows` and never persisted.
+    /// Primary key index (encoded keys, ADR-0025), derived from `rows` and never persisted.
     pk: BTreeMap<Key, RowId>,
 }
 
@@ -286,7 +286,7 @@ impl DurableState {
                     let old_key = key_of(&old);
                     table.pk.remove(&old_key);
                 }
-                // Phase 22 (ADR 0027): the base is the live version (validated: its commit
+                // Phase 22 (ADR-0027): the base is the live version (validated: its commit
                 // timestamp is `base_ts`), the key unchanged (patches name no key column).
                 MutationOp::Patch { slots, .. } => {
                     let (_, base) = table.rows.get(&m.row_id).expect("validated row");
@@ -726,7 +726,7 @@ mod tests {
         );
     }
 
-    /// Phase 23 (ADR 0030): ordered indexes, `IndexReady` and `DropIndex` are validated, applied, counted as DDL statements and checkpointed; a dropped column's
+    /// Phase 23 (ADR-0030): ordered indexes, `IndexReady` and `DropIndex` are validated, applied, counted as DDL statements and checkpointed; a dropped column's
     /// representation no longer blocks `DROP COLUMN`.
     #[test]
     fn lifecycle_changes_are_validated_and_checkpointed() {
@@ -906,7 +906,7 @@ mod tests {
         );
     }
 
-    /// Phase 22 item 8a (ADR 0027): a patch of the live version resolves to its after-image
+    /// Phase 22 item 8a (ADR-0027): a patch of the live version resolves to its after-image
     /// (`ResolvedRows`) and applies; a patch of a missing row, of another version or breaking a
     /// slot rule is a violation naming the mutation; a patch of a row stored before an `ADD`
     /// carries the added slot's default.

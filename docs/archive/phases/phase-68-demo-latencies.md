@@ -1,7 +1,7 @@
-# Phase 68 — Demo Latencies from the Query Profile (`#40`)
+# Phase 68 — Demo Latencies from the Query Profile (ISS-0040)
 
 - **Status:** Closed (2026-12-03; fast tier and full checks, local checks only)
-- **Roadmap item:** `#40`
+- **Roadmap item:** ISS-0040
 - **Goal:** Cloud Trace of the demo (2026-12-02) showed a sorted search page at 4.4 s in a
   burst, the first full-text queries of an instance at 0.5–1 s, a facet request with a wide
   price range at ~180 ms and the analytics queries at 0.14–2 s. The Phase 67 profile says where
@@ -12,7 +12,7 @@
 
 - **`facet_rows` pages from the row set.** When the engine request is the whole query (no
   residual filter), the rows it matches come as a set without a row read
-  (`Txn::try_facet_matched_rows`, [ADR 0032 amendment](../../adr/0032-filtered-facet-counts-and-bitmap-selection.md#2026-12-02-phase-68-the-matched-rows-as-a-set-a-wide-range-from-the-column));
+  (`Txn::try_facet_matched_rows`, [ADR-0032 amendment](../../adr/0032-filtered-facet-counts-and-bitmap-selection.md#2026-12-02-phase-68-the-matched-rows-as-a-set-a-wide-range-from-the-column));
   the total is its size. The page is then, in this order of preference:
   - *by relevance* (a full-text query without a sort): BM25 within the set;
   - *by one column with a bitmap index and no condition in the query*: the column's counts
@@ -87,7 +87,7 @@
 
   The Phase 67 outcome's first readings (117 ms for the sorted page, 30 ms for BM25) were taken
   on a loaded machine; the table's "before" is the same code measured quietly.
-- **Not done** (`#42` unless noted):
+- **Not done** (ISS-0042 unless noted):
   - The facet counts of a narrow range (`min_price=10000&max_price=12000`, 2,391 rows) still take
     32 ms; not profiled further in this phase.
   - "Revenue by category" (102 ms) and "orders by status" (41 ms) are unchanged: their time is

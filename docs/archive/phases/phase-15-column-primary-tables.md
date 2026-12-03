@@ -124,7 +124,7 @@ path; harness switches (`--storage column` for the crash loop, latency, write am
 the 4× run; process kill); `RIZZDB_STORAGE` for the CI job; measurements.
 
 **Out (recorded for Phase 17 or P2):** segment-scale column files (row groups of 100 k rows or
-more), timestamped delete bitmaps, a row locator and segment generations as ADR 0015 first
+more), timestamped delete bitmaps, a row locator and segment generations as ADR-0015 first
 proposed them (decision 1); paging of projections and indexes (the Phase 14 narrowing expected
 it "with or after Phase 15's segment reader"; decision 1 builds no segment reader, so it moves
 to P2, recorded in `p1-plan.md`); compression beyond FOR, dictionaries and bit-packing; I/O
@@ -157,7 +157,7 @@ pushes down Json, `rizzdb-query/src/plan.rs:184`).
 
 ### Overview
 
-A column table is an LSM table (ADR 0014, Phase 13b) whose **row-tree runs store their data
+A column table is an LSM table (ADR-0014, Phase 13b) whose **row-tree runs store their data
 blocks column-wise** (a PAX layout: the entries of a block grouped by column). Everything above
 the block is the LSM's: the memtable is the Phase 11 `DeltaWriter`; freezes, flushes, the
 leveled compaction, rule A, the help path, the storage task, checkpoints, the manifest entry
@@ -176,7 +176,7 @@ value decode of blocks whose zone maps exclude the filter.
 ### Decisions taken by agent judgment (delegated 2026-11-13)
 
 1. **Column-format runs inside the LSM, instead of segments with timestamped delete bitmaps and
-   generations (ADR 0015 as proposed).** The proposal is a second storage engine: persisted
+   generations (ADR-0015 as proposed).** The proposal is a second storage engine: persisted
    segments, per-segment delete bitmaps carrying `commit_ts`, a delta, a row locator for updates
    (an update must find the segment and position of the row's current version to mark it
    deleted), a delete-bitmap compaction beside the segment compaction, generation lists in the
@@ -196,14 +196,14 @@ value decode of blocks whose zone maps exclude the filter.
    narrowing counted on for paging representations (moved to P2, Scope). P1 has no performance
    exit criterion for column-primary scans; criterion 5 measures the gain over row-primary
    tables and Phase 17 records what a segment-scale layout would add. **Flagged for the P1 joint
-   review.** ADR 0015 is rewritten (it was `Proposed`, never accepted), keeping the proposal as
+   review.** ADR-0015 is rewritten (it was `Proposed`, never accepted), keeping the proposal as
    its first alternative.
 2. **One phase, not 15a and 15b.** Updates and deletes come with the LSM.
 3. **Storage selection** (details under "Storage selection"): `TableStorage::Column` (catalog
    tag 3); `RowStorage::Column` makes new tables column-primary;
    `EngineConfig::column_primary_tables` names tables created column-primary under
    `RowStorage::Lsm` (mixed databases); under `RowStorage::Reference` both are `Unsupported`,
-   like LSM tables (ADR 0013: a reference engine runs on references only). The Phase 8 in-memory
+   like LSM tables (ADR-0013: a reference engine runs on references only). The Phase 8 in-memory
    test authority (`columnar_tables`) is unchanged and unrelated. `RIZZDB_STORAGE=column` makes
    `RowStorage::Column` the default of `EngineConfig::default()` in debug builds (like
    `RIZZDB_LSM_TINY`).
@@ -281,7 +281,7 @@ pub enum BlockFormat {
     /// 13b: entries (key, ts, kind, value), row images as `put_row`.
     Entries,
     /// Phase 15: column-wise, for the row tree of a table with these columns (type and
-    /// nullability; the `TableDef` the rows were encoded with, ADR 0020).
+    /// nullability; the `TableDef` the rows were encoded with, ADR-0020).
     Columns(Arc<[ColumnSpec]>),
 }
 pub struct ColumnSpec { pub data_type: DataType, pub nullable: bool }
@@ -441,7 +441,7 @@ bytes` with `len = min(value length, 16)` for `min` and as C11 for `max`.
   choice); dictionaries sorted, unique, every entry used, codes `< k`.
 - **C8** validity bitmaps of `p` bits, padding 0; `q_c` = its ones; a slot of a NOT NULL column
   has `q_c = p`; a Bool data bitmap has `q_c` bits, padding 0.
-- **C9** Text valid UTF-8; Json valid and canonical (ADR 0010); Float64 canonical; lengths
+- **C9** Text valid UTF-8; Json valid and canonical (ADR-0010); Float64 canonical; lengths
   inside the section.
 - **C10** each section is consumed exactly.
 - **C11** (zone block: the layout at open, the values per checked block) one zone per block and
@@ -454,7 +454,7 @@ bytes` with `len = min(value length, 16)` for `min` and as C11 for `max`.
 - **C12** (open) the zone block's length is `block_count × Σ (5 + min/max sizes)` as encoded;
   every byte consumed.
 
-**Schema changes (ADR 0020, for Phase 16):** a block records its slot count `s`; a run may
+**Schema changes (ADR-0020, for Phase 16):** a block records its slot count `s`; a run may
 hold blocks of different `s` (a writer closes the block when a row's slot count differs); a
 reader returns a missing slot (`c ≥ s`) as the column's default (Phase 16 defines defaults;
 in Phase 15 every block has the format's count, C2). NOT NULL (C8) applies to present slots
@@ -549,12 +549,12 @@ B plus the requested columns), ≤ 21 sources (criterion 4), plus one output chu
 
 ### ADR changes on acceptance
 
-**ADR 0015** is rewritten and accepted: its decision becomes decision 1 (column-format runs in
+**ADR-0015** is rewritten and accepted: its decision becomes decision 1 (column-format runs in
 the LSM, the key tree, `column_scan` with zone-map decode skipping); the proposal (segments,
 timestamped delete bitmaps, generations, row locator) becomes its first alternative, with why it
-was not chosen; consequences: decision 1's "gives up" list. **ADR 0013:** the trait gains
-`column_scan` with a default; `AccessPath::TableColumns`. **ADR 0014:** run header byte 17 is the
-block format; footer bytes 24–28 the zone block length. **ADR 0020:** column blocks record their
+was not chosen; consequences: decision 1's "gives up" list. **ADR-0013:** the trait gains
+`column_scan` with a default; `AccessPath::TableColumns`. **ADR-0014:** run header byte 17 is the
+block format; footer bytes 24–28 the zone block length. **ADR-0020:** column blocks record their
 slot count (above).
 
 ## Test plan
@@ -812,7 +812,7 @@ running (the results file says which).
 | spec | agent review 1 | 15-4 (high) no section offsets for lazy partial decode; the cache holds decoded blocks, not bytes; C10 untestable for partial decodes | Section directory; `read_raw` / `decode_keys` / `decode_column`; rules per decode path; cached column `Block` keeps the raw bytes (decision 9) |
 | spec | agent review 1 | 15-5 (high) `open` reads the footer first, so a format mismatch would fail on the footer, not C1; 80-byte footer unspecified | 64-byte footer kept, reserved bytes 24–28 = `zones_len`, zones after the properties, layout check extended; C1 after the footer as the header is read; tests expect C1 |
 | spec | agent review 1 | 15-6 (high) LSM branches not listed (`codec.rs:432–450` would write a column table as version 1 → replayed as Reference; `lib.rs:517`, `recovery.rs:326`, `lsm_unsupported`) | "Storage selection" lists every site, `is_lsm()`; column tables `Unsupported` under `Reference` and `FORMAT_1`; codec test |
-| spec | agent review 1 | 15-7 (high) decision 1's costs understated (projection paging, weak differential, scan cost, point reads; amending replaces the whole ADR) | "What it gives up" (a)–(d); paging moved to P2 in Scope and `p1-plan.md`; criterion 2 names the primary evidence; ADR 0015 rewritten (it was `Proposed`) |
+| spec | agent review 1 | 15-7 (high) decision 1's costs understated (projection paging, weak differential, scan cost, point reads; amending replaces the whole ADR) | "What it gives up" (a)–(d); paging moved to P2 in Scope and `p1-plan.md`; criterion 2 names the primary evidence; ADR-0015 rewritten (it was `Proposed`) |
 | spec | agent review 1 | 15-8 (medium) canonical encoding under-specified | FOR base and empty case, bitmap bit order and padding, sections for `q_c = 0`, the dictionary rule, zone layouts: C5–C8, C11 |
 | spec | agent review 1 | 15-9 (medium) NOT NULL not checkable from types; C8's key part not a rule; zones of skipped blocks unchecked | `ColumnSpec { data_type, nullable }`; key part removed; debug check of skipped blocks |
 | spec | agent review 1 | 15-10 (medium) tiny settings give one or two blocks per column run | `max_block_entries` (tiny 16) and `column_block_bytes` (tiny 1 KiB) in `LsmConfig` |
@@ -846,7 +846,7 @@ running (the results file says which).
 | spec | agent review 2 | 15-38 (low) missing sites (`Reader`, `exec.rs`, fault wrapper `testing.rs:351`, `Block::decode`, `crash.rs:401`) | Listed (Planner, Reading rows, Storage selection) |
 | spec | agent review 2 | 15-39 (low) selection precedence and component/storage mismatch | `columnar_tables` wins; `open_authority` checks the component against `def.storage` |
 | spec | agent review 2 | 15-40 (low) overlay wording | "every `RowId` the write set holds for the table" |
-| spec | agent review 2 | 15-41 (low) ADR 0015 "Accepted" before the spec is approved; decision log wording | ADR status "Proposed (rewritten)" until approval; log row 10 reworded |
+| spec | agent review 2 | 15-41 (low) ADR-0015 "Accepted" before the spec is approved; decision log wording | ADR status "Proposed (rewritten)" until approval; log row 10 reworded |
 | spec | agent review 2 | 15-42 (low) items 2 and 3 too large; the full-suite column run too late; warm or cold measurement | Items 2a/2b and 3a/3b; `RIZZDB_STORAGE=column` nextest in 2a; criterion 5 warm |
 | 1a, 1b | agent code review | H1 (high) `read_raw` did not check the block's slot count against the format, so `decode_column` could index past the directory (`run.rs` `read_raw`) | Fixed (commit "items 1a–1b review fixes"): C2 slot check in `read_raw` |
 | 1a, 1b | agent code review | M1 (medium) C2's run context (`schema_columns`) never checked | Fixed: `open_format` rejects a column run whose `schema_columns` differs from the format's column count (C2); test |

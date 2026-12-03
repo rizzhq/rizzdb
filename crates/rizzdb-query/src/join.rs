@@ -133,7 +133,7 @@ fn eval_row_expr(e: &BoundExpr, row: &[Value]) -> Value {
     }
 }
 
-/// Phase 64 (`#37`): `rs`, a materialized intermediate result, charged to the query memory
+/// Phase 64 (ISS-0037): `rs`, a materialized intermediate result, charged to the query memory
 /// pool.
 fn charged(rs: ResultSet) -> Result<ResultSet> {
     for b in rs.batches() {
@@ -316,7 +316,7 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                 }
                 crate::budget::check()
             };
-            // Phase 62 (`#34`): the join's probe side streams into the aggregate.
+            // Phase 62 (ISS-0034): the join's probe side streams into the aggregate.
             let streamed = match join_input {
                 Some((kind, left, right, on, _)) => stream::stream_join(
                     reader,
@@ -643,7 +643,7 @@ fn eval_join_projected(
 ///
 /// Returns `(result_set, old_pos_to_new_pos)` where `old_pos_to_new_pos[p]` is valid for every
 /// `p` in `needed`.
-/// Phase 60 (`#33`): a join side read by primary key takes at most this many keys from the
+/// Phase 60 (ISS-0033): a join side read by primary key takes at most this many keys from the
 /// other side; above it the side is scanned as before.
 const KEY_LOOKUP_MAX_KEYS: usize = 1024;
 
@@ -652,7 +652,7 @@ type JoinInput = (ResultSet, Vec<usize>);
 
 /// Evaluates both join inputs, each pruned to its `needed` positions.
 ///
-/// Phase 60 (`#33`): when exactly one side is a plain table scan (no filter) joined, with the
+/// Phase 60 (ISS-0033): when exactly one side is a plain table scan (no filter) joined, with the
 /// join's only key pair, on its one-column primary key, the other side is evaluated first; if it has at most
 /// [`KEY_LOOKUP_MAX_KEYS`] rows, the scan side becomes point reads of those keys instead of a
 /// scan of the whole table (the analytics "top 10 products" joined 10 rows with 1M products by
@@ -1281,7 +1281,7 @@ fn hash_join(
     let _t = profile::timer(Phase::JoinProbe);
     profile::count(Counter::JoinProbeRows, left_rs.row_count() as u64);
     profile::count(Counter::JoinBuildRows, right_rs.row_count() as u64);
-    // Phase 64 (`#37`): the row form of both inputs.
+    // Phase 64 (ISS-0037): the row form of both inputs.
     if crate::budget::metered() {
         let value = std::mem::size_of::<Value>();
         crate::budget::charge(

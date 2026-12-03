@@ -89,7 +89,7 @@ crash campaign).
    one checkpoint and the frames in flight when a position is read (`F` = its current file's
    length; 13b's bound terms), measured in a single-writer test that writes 4 ×
    `checkpoint_wal_bytes` with tiny settings and asserts the held bytes at every checkpoint.
-   Without an executor (help checkpoints only, ADR 0014 amendment 12) a help checkpoint keeps
+   Without an executor (help checkpoints only, ADR-0014 amendment 12) a help checkpoint keeps
    an entry only while it holds back less than `2 × max(checkpoint_wal_bytes / 2, F)` since the
    entry's checkpoint and installs `rebuild-required` from there (code review of item 6, M1;
    test `help_checkpoints_hold_the_wal_at_most_twice_the_threshold`, checked at every help
@@ -173,9 +173,9 @@ recovery-time, write-amplification and latency re-runs.
   `LsmConfig::memory_budget`. The segment file is block-structured with per-block CRCs and a
   block index so that a paged reader can be added later (Phase 15's column-primary segments are
   the first candidate); Phase 14 reads it whole. Recorded for the P1 joint review (decision 2).
-- Persisting the delta (ADR 0022: the WAL is replayed into it).
+- Persisting the delta (ADR-0022: the WAL is replayed into it).
 - Column-primary tables (Phase 15), schema evolution (Phase 16): the files record `ColumnId`s
-  and `schema_columns` (ADR 0020) so Phase 16 can tell a stale projection; dropping a
+  and `schema_columns` (ADR-0020) so Phase 16 can tell a stale projection; dropping a
   projected column is Phase 16's problem.
 - `DROP PROJECTION`/`DROP INDEX` (the catalog has no drops in P1).
 - Changes to the generation-swap protocol, the prune, the handover or the follower tail (Phase
@@ -186,7 +186,7 @@ recovery-time, write-amplification and latency re-runs.
 
 ## References studied
 
-- **ADR 0022 and RFC 8.6** (the decision being refined), **13b "Write amplification with
+- **ADR-0022 and RFC 8.6** (the decision being refined), **13b "Write amplification with
   checkpoints"** (rule A: hold a component's state in the WAL until it holds back enough WAL; the
   retention bound; `checkpoint_flushing`) — the derived rule below is the same shape.
 - **TiFlash** `dbms/src/Storages/KVStore/MultiRaft/Persistence.cpp` (`canFlushRegionDataImpl`): a
@@ -217,10 +217,10 @@ recovery-time, write-amplification and latency re-runs.
 Invariants (cited by the code as `// Phase 14 invariant P<n>`):
 
 - **P1 — a derived file is a valid state at its entry's `replay_from`.** Decoding it gives a
-  representation that answers every snapshot `T = replay_from` as ADR 0007 (projection) and
-  ADR 0008 with its Phase 7c amendment (index: superset; exact outside D) require; together with
+  representation that answers every snapshot `T = replay_from` as ADR-0007 (projection) and
+  ADR-0008 with its Phase 7c amendment (index: superset; exact outside D) require; together with
   the WAL after `replay_from` it gives the representation at any later point.
-- **P2 — persisted entries hold the WAL; `rebuild-required` entries do not** (ADR 0018 as
+- **P2 — persisted entries hold the WAL; `rebuild-required` entries do not** (ADR-0018 as
   amended below).
 - **P3 — derived components never fail an open on their own content.** A derived file that
   fails its checks or a replay apply that panics makes that representation rebuild instead
@@ -238,7 +238,7 @@ Each one is decided by agent judgment (delegated 2026-11-02); those marked † a
 P1 joint review.
 
 1. **Persist at the checkpoint timestamp from the covered root, not the in-memory segment at
-   `T0`.** ADR 0022 said "the current segment at its `T0`; compaction writes a new segment
+   `T0`.** ADR-0022 said "the current segment at its `T0`; compaction writes a new segment
    file". A projection's `T0` advances only with compactions, which are bounded below by the
    version horizon (Phase 11: `T' = max(H, T0)`), and read-only snapshots are guaranteed 24
    hours (Phase 10). A `T0`-bound file would hold the WAL for a day behind one long reader, or
@@ -295,13 +295,13 @@ P1 joint review.
    unopenable. Tests assert `derived_rebuilt` is empty wherever no corruption was injected, so
    the fallback cannot hide crash bugs (13b retro: harness error paths accepted only after
    `halted()`).
-7. **Loaded representations attach at open without the handover** (P4); ADR 0016's handover
+7. **Loaded representations attach at open without the handover** (P4); ADR-0016's handover
    stays the path for new and rebuilt ones.
 8. **Recovery's re-persist writes every changed representation** (forced, like 13b's re-persist
    freezes every memtable): every component reaches `visible_ts`, so the torn last segment is
    covered and a second open replays nothing. Cost: one write of each representation per
    recovery that replayed anything (≈ 9 MB at the L1 size; reported in `RecoveryReport`).
-9. **Index replay is exact, D is settled at the end of replay.** ADR 0022 said "rows touched
+9. **Index replay is exact, D is settled at the end of replay.** ADR-0022 said "rows touched
    during replay are dirty until a prune settles them". After recovery no snapshot below
    `visible_ts` exists (the registry starts at `visible_ts`; authorities end replay pruned at
    it), so replay applies mutations exactly (old bit removed) and the end of replay settles the
@@ -319,7 +319,7 @@ P1 joint review.
     have partition 0 only, RFC section 7).
 11. **Manifest kind 5** (`persisted derived`) beside kind 4 (`rebuild-required`), rather than a
     `kind_version` 2 of kind 4: a 13b binary meets kind 5 as unknown and refuses the manifest as
-    `Unsupported` (ADR 0018 amendment 13), and 13b manifests decode unchanged.
+    `Unsupported` (ADR-0018 amendment 13), and 13b manifests decode unchanged.
 12. **4× run shape:** † projection `(k, ver)`, index on `ver` (low cardinality: ≈ 10 values; an
     index on the unique `k` would hold 1.2 M one-row bitmaps, ≈ 250 MB resident under decision
     2), both created after the load; heap ceiling `budget + 96 MiB` (13b's 64 MiB allowance plus
@@ -521,7 +521,7 @@ The manifest's `FileRef::footer_crc` is `footer_crc` (crc32c of footer bytes 0..
 - S3 `meta_offset + meta_len == len − 32` (no byte outside a CRC) and `meta_crc`;
 - S4 meta fully consumed; `projection` and `table` equal the manifest entry's representation;
 - S5 column ids and types equal the projection's definition in the catalog; `schema_columns`
-  ≤ the table's column slots (ADR 0020);
+  ≤ the table's column slots (ADR-0020);
 - S6 `written_at ≤` the entry's `replay_from`; `block_rows ≥ 1` and equal to the engine's
   `block_rows` (review of item 2, L1: a database reopened with another block size rebuilds);
 - S7 block offsets contiguous from 16 and ending at `meta_offset`; every block `rows` in
@@ -560,7 +560,7 @@ written_at u64 | index u32 | table u32 | next_sequence u64 | column ColumnId u32
 lower u64            ≤ written_at
 rows u64             the root's row count (rows whose latest version is a row)
 value_count u32 = footer count, then value_count × {            // strictly ascending values
-  value                codec tagged Value of the column's type (NULL allowed, ADR 0008)
+  value                codec tagged Value of the column's type (NULL allowed, ADR-0008)
   bitmap               PBitmap: chunk_count u32 | chunk_count × (key u64 | len u32 | portable Roaring bytes)
 }
 dirty                  PBitmap of the D row sequences (no timestamps: decision 3)
@@ -657,7 +657,7 @@ visible_ts = C`) and reads its `RepShared::epoch`, its
 - `wal_now` is the engine's WAL appended-bytes counter (13b `Durable::appended_counter`), read
   once per capture.
 - **Help checkpoints write no representation file** (code review of item 5b, M1; decided by
-  agent judgment, delegated 2026-11-02): a stalled committer's checkpoint (ADR 0014 amendment
+  agent judgment, delegated 2026-11-02): a stalled committer's checkpoint (ADR-0014 amendment
   12, inside `commit()`) turns a `Write` into `Keep` when the entry is a persisted one
   (`RepPersist::replay_from > 0`, of any epoch: code review of item 6, L5 — a kept entry is
   sound across incarnations, see below, and the stored old epoch makes the next regular capture
@@ -870,7 +870,7 @@ the 13b ceiling (128 MiB) the worst point would leave 2 MiB, which is why the ce
 
 ### ADR amendments on acceptance
 
-ADR 0022 is accepted with these clarifications (recorded in its `Amendments` section in the
+ADR-0022 is accepted with these clarifications (recorded in its `Amendments` section in the
 approval commit):
 
 1. **Persisted at the checkpoint timestamp from the covered root** (decision 1): a checkpoint
@@ -891,11 +891,11 @@ approval commit):
 6. **Loaded representations attach at open** without the handover (decision 7).
 7. **Resident in P1** (decision 2); the segment format is pageable; paging is later.
 8. Formats: `<id>.seg` (blocks with CRCs, meta region, footer), `<id>.idx` (small-file envelope,
-   portable Roaring), manifest kind 5; `ColumnId`s and `schema_columns` recorded (ADR 0020).
+   portable Roaring), manifest kind 5; `ColumnId`s and `schema_columns` recorded (ADR-0020).
 
-ADR 0018 gets an amendment note: persisted derived components hold the WAL (`min_replay_from`
+ADR-0018 gets an amendment note: persisted derived components hold the WAL (`min_replay_from`
 includes them); the retention bound of decision 4; `rebuild-required` stays the only state that
-does not hold it. ADR 0016 gets an amendment note: a representation loaded at recovery attaches
+does not hold it. ADR-0016 gets an amendment note: a representation loaded at recovery attaches
 at open without the handover (amendment 7's lifecycle gains the path `Attached` at open).
 
 ## Test plan
@@ -1209,7 +1209,7 @@ agent judgment (delegated 2026-11-02) where the finding left a choice.
   `LoadedSegment::header.next_sequence` (the expectation has none).
 - **L4:** `rizzdb_log::codec::data_type_tag` replaces the local `type_tag`. The block and
   `Json` length `expect`s became `Unsupported` errors: no row-size limit rules them out (a
-  committed row is bounded by the 16 MiB record limit, ADR 0002, but a block holds
+  committed row is bounded by the 16 MiB record limit, ADR-0002, but a block holds
   `block_rows` rows, so 1 024 large `Json` values exceed a `u32` block length). The remaining
   `expect`s (block rows and NULL counts in a `u32`) are bounded by `block_rows: u32`.
 - **Must-fail checks** (a script disabled one check at a time, reverted): the base check fails
@@ -1399,7 +1399,7 @@ unless the spec fixed it.
     settle); `debug_check_row` asserts them equal for any index size, so an extra bit is
     caught even where the per-row walk is skipped (> 256 values).
   - **Tests (L5):** NULL values are not reachable from engine histories (indexed columns are
-    NOT NULL, ADR 0008, `schema.rs:218`), so `null_values_round_trip_and_replay` covers them
+    NOT NULL, ADR-0008, `schema.rs:218`), so `null_values_round_trip_and_replay` covers them
     on a crafted root (round trip, replayed NULL puts on a clean row and a row of D, settle);
     the replay proptest asserts `scanned == (resolved > max(work_batch, rows / 64))` for
     `Auto`, `resolved` = the D rows replay left unresolved, and `scanned == (scan_chunks > 0)`
@@ -1680,7 +1680,7 @@ Each is decided by agent judgment (delegated 2026-11-02) where the finding left 
   manifest at the same `C` with its own crash points and no-op rule — a protocol change, not a
   fix. So with an executor, runs flushed meanwhile are named after the representation writes;
   item 7's latency run measures that path (with the large L1 projection), and the help path
-  without an executor is covered by the downgrade. ADR 0014 gets an amendment note. Tests:
+  without an executor is covered by the downgrade. ADR-0014 gets an amendment note. Tests:
   `persist::tests::a_help_checkpoint_never_writes`;
   `lsm_storage::a_help_checkpoint_writes_no_representation_file` (no executor, tiny memtables:
   (a) the representations on the stalled entry-less table, never persisted: help checkpoints
@@ -1718,7 +1718,7 @@ Each is decided by agent judgment (delegated 2026-11-02) where the finding left 
   (it needs the capture surgery of item 5b's hand check): such a row's only version above
   `lower` is the update after `C`, so it has none in `(lower, written_at]` and is rejected. If
   the row also changed in `(lower, C]`, the extra bit stays undetected, and is harmless: a row
-  of D may hold a superset of bits (ADR 0008, Phase 7c amendment), so the file is still a
+  of D may hold a superset of bits (ADR-0008, Phase 7c amendment), so the file is still a
   valid state at `C` (P1).
 - **L5:** stated under "Checkpoint decisions", Write: the maintenance pin is held for the whole
   write.
@@ -1882,7 +1882,7 @@ where the finding left a choice.
   at three help checkpoints, released at 147 667 B of a 131 072 B cap, three help checkpoints
   after it stay `rebuild-required`, no segment or index bytes written, both writers attached, a
   regular checkpoint writes both). Must-fail: an uncapped keep fails both tests. Criterion 4c,
-  "Checkpoint decisions", "Retention bound", the ADR 0018 note and the ADR 0014 note updated.
+  "Checkpoint decisions", "Retention bound", the ADR-0018 note and the ADR-0014 note updated.
 - **M2:** `crash_every_operation` takes a `check` run on the crashed recovery and the second
   one; the derived matrix's asserts `derived_loaded == case.loaded` and
   `check_loaded_representations` (forced projection scans and index lookups equal the row store,
@@ -2067,7 +2067,7 @@ README has no P1 milestone to tick; the P1 plan's Phase 14 section records the c
 | spec | agent review 1 | 14-3 (medium) the derived `StopBefore` clause was unreachable (kind 5 `replay_from ≤ checkpoint_ts = system replay_from`, `rizzdb-log/src/recovery.rs:631`) | Clause and its test removed; P3 states why derived points never exceed the system's; WAL gaps stay corruption as for other components |
 | spec | agent review 1 | 14-4 (medium) settle cost unestimated; D not bounded by the prune trigger under long snapshots | Settle by point reads up to `max(work_batch, rows/64)` rows, else one ordered scan merged with D; `settle_rows`/`settle_nanos` reported; criterion 3 estimate includes it; a large-D run (snapshot held) is measured; the "bounded by the prune trigger" claim removed |
 | spec | agent review 1 | 14-5 (medium) a stateless `scan_chunk` over `newest(ts)` makes the checkpoint write quadratic (`view.rs:141`) | Replaced by a stateful `DeltaRoot::merge_cursor` over `DeltaCursor`; memory restated |
-| spec | agent review 1 | 14-6 (medium) decode rules incomplete: index identity, types, chunk values `< 2^16`, sequences `< next_sequence`, code limit (panicking `intern`), no `schema_columns` in the index file (ADR 0020); segment bytes between meta and footer outside every CRC; ids vs entry; block rows; all-NULL zones | Enumerated rules S1–S12 and X1–X10, each tested; `schema_columns` added to the index file; `meta_offset + meta_len == len − 32`; `has_values` flag for all-NULL zones; the code limit checked before interning |
+| spec | agent review 1 | 14-6 (medium) decode rules incomplete: index identity, types, chunk values `< 2^16`, sequences `< next_sequence`, code limit (panicking `intern`), no `schema_columns` in the index file (ADR-0020); segment bytes between meta and footer outside every CRC; ids vs entry; block rows; all-NULL zones | Enumerated rules S1–S12 and X1–X10, each tested; `schema_columns` added to the index file; `meta_offset + meta_len == len − 32`; `has_values` flag for all-NULL zones; the code limit checked before interning |
 | spec | agent review 1 | 14-7 (medium) item 5 depended on recovery (test 4d) and was too large; size M understated | 4d moved to item 6; item 5 split into 5a (decisions, install) and 5b (file writes, stats); size L |
 | spec | agent review 1 | 14-8 (medium-low) `UNKNOWN` encoding and `rows` unspecified; codes cannot compare equal after prunes (`index.rs:315`) | Sentinel `u32::MAX − 1`, `rows` counts known codes, `root.rows` recomputed at the settle; round-trip compares codes restricted to values with bits |
 | spec | agent review 1 | 14-9 (low-medium) D re-sorted by `seq` "in chunks" needs all of D in memory; `since` unused after the settle | D stored as a `PBitmap` of sequences (already ordered); loaded D rows get no `dirty_since`/`dirty_by_ts` |
@@ -2107,13 +2107,13 @@ README has no P1 milestone to tick; the P1 plan's Phase 14 section records the c
 | 2 | agent code review | L1 (low) non-canonical encodings accepted: packed width above the minimum, `Int64` base below the minimum or nonzero in an all-NULL block, any `block_rows`, unused dictionary entries | Verified. Fixed in f5c2635: S11 checks minimal widths (row ids, `Int64`, `Text`), `Int64` base = minimum (0 if all NULL) and dictionary coverage (all cheap in the fused pass); S6 requires `block_rows` equal to the engine's (decided by agent judgment (delegated 2026-11-02): equality, not a bound; a reopen with another block size rebuilds). The "exactly one segment" claim now holds byte for byte. `s11_canonical_encoding` and S6/S7 cases, each check must-fail checked |
 | 2 | agent code review | L2 (low) load 71 ms against the spec's ≤ 50 ms sub-estimate; `decode_block` makes several passes per column (`file.rs:742–840`) | Verified in part: re-measured (min of 9, release) the old loader at 38–43 ms; the 71 ms was a single run (first runs 52–96 ms, medians under machine load 54–98 ms). Fixed in f5c2635 anyway: each `Packed` unpacked once, one fused pass per column (NULL zero, codes, min/max, count), the `Int64` overflow check once per block from the max offset, zone maps from min/max; writer pass 1 materializes only Text columns. Load 39–40 → 7.8–7.9 ms (4×), 38–43 → 11.1 ms (L1); write 84–88 ms and 311–342 ms, unchanged within noise (the per-row dictionary work dominates) |
 | 2 | agent code review | L3 (low) `SegmentFileHeader` doubles as expectation and header; `for_projection` returns `next_sequence: 0` (`file.rs:89–111`) | Fixed in f5c2635: `SegmentFileExpect { projection, table, columns, schema_columns, block_rows }` (`block_rows` added for L1) with `for_projection(def, table, block_rows)` and `header(written_at, next_sequence)`; noted for item 6 to read `LoadedSegment::header.next_sequence` |
-| 2 | agent code review | L4 (low) duplicate `type_tag`; `u32` length `expect`s (`file.rs:142–153, 395, 523`) | Fixed in f5c2635: `rizzdb_log::codec::data_type_tag`; block and `Json` lengths return `Unsupported` (no row-size limit rules them out: the 16 MiB record limit, ADR 0002, bounds one row, a block holds `block_rows` rows) |
+| 2 | agent code review | L4 (low) duplicate `type_tag`; `u32` length `expect`s (`file.rs:142–153, 395, 523`) | Fixed in f5c2635: `rizzdb_log::codec::data_type_tag`; block and `Json` lengths return `Unsupported` (no row-size limit rules them out: the 16 MiB record limit, ADR-0002, bounds one row, a block holds `block_rows` rows) |
 | 4 | agent code review | M1 (medium) X7 bypass: roaring 0.10.12 `deserialize_from` does not check that container keys ascend or are unique and `max()` reads only the last container, so chunks keyed `[1, 0]`, `[0xFFFF, 0]` or `[0, 0]` pass X7/X8 yet yield sequences ≥ `next_sequence`, can exhaust memory in `from_loaded`, and duplicate keys break `len`/`contains`/`remove` (`index_file.rs:257–285`, `pbitmap.rs` `push_chunk`) | Verified against `roaring-0.10.12/src/bitmap/serialization.rs` (`deserialize_from_impl` pushes containers in file order; only array order and bitmap cardinality are checked). Fixed in `9f1b7ef`: after `deserialize_from`, `one_container_of_key_zero` checks the serialized header (cookie 12346: `size = 1`, key 0; cookie 12347: `cookie >> 16 = 0`, key 0), after the `max() < 2^16` check; X7 in the spec extended; `push_chunk` documents the reliance. Test `x7_a_chunk_is_one_roaring_container_of_key_zero` (five crafted chunks, each accepted by `deserialize_from`, in value bitmaps and D; a run container of key 0 loads); must-fail checked. Decided by agent judgment (delegated 2026-11-02): header check over a `from_sorted_iter` rebuild (O(1), no copy) |
 | 4 | agent code review | L1 (low-medium) a loaded, unsettled writer can be used like an attached one: a commit apply overwrites loaded dirty codes, a prune never visits loaded D rows, a settle of an attached writer clears D rows older snapshots need (`index.rs:583`, `install_prune`, `settle`) | Verified (loaded D rows have no `dirty_since`, so `apply_mutation` re-inserted `dirty_values` from `latest`). Fixed in `9f1b7ef`, the preferred variant: `LoadedIndexWriter` (from `from_file`/`from_loaded`) has only `apply_replay`, `settle(self) -> (IndexWriter, Settled)`, `root`, `heap_bytes`; it does not implement `SyncWriter`, and `IndexWriter` has no replay apply or settle. Type-level: calling `apply_private` on it does not compile (must-fail checked); test `a_settled_writer_applies_commits_like_a_built_one`. Decided by agent judgment (delegated 2026-11-02) |
 | 4 | agent code review | L2 (low-medium) loader memory bounded only by the file's own `next_sequence` (dense `LatestValues` pages): one crafted row at `2^40` aborts on allocation (`index.rs:277–285`) | Verified (`resize_with` allocated every page up to the highest). Fixed in `9f1b7ef`: `LatestValues` pages in a `BTreeMap` by page number, memory bounded by the rows present (≤ one 16 KiB page per row, as the writer of the file held); noted at X8 in the spec and next to `IndexFileHeader::next_sequence`. Decided by agent judgment (delegated 2026-11-02) over an upper bound known before load: none is (under rule A the table component's `next_sequence` may be below the file's; the recovered table's is known after replay only); cost an O(log pages) lookup per apply. Test `a_row_far_above_the_others_costs_one_page`; must-fail checked (dense pages: 67 MB at `2^24`) |
 | 4 | agent code review | L3 (low) `settle` interns through `ValueCodes::intern`, which panics at the code limit, so item 6 would rely on `catch_unwind` (`index.rs:977, 992`) | Verified. Fixed in `9f1b7ef`: `ValueCodes::try_intern`; the settle returns `Unsupported` ("engine limit: … (end-of-replay settle)"), the writer is dropped; note for item 6 in the implementation notes (treat like a settle read error; `apply_replay` still panics at the limit, under the specified `catch_unwind`). Test `a_settle_past_the_code_limit_is_an_error` (both paths); must-fail checked. Decided by agent judgment (delegated 2026-11-02) |
 | 4 | agent code review | L4 (low) the 256-value bound (`ROW_CHECK_VALUES`) skips the "no extra bit" check for every index with more than 256 values (`index.rs:1156`) | Verified. Fixed in `9f1b7ef`: the writer counts `bits` (all bit changes through `set_bit`/`clear_bit`) and `expected_bits` (D rows' dirty codes plus one per other row with a latest value, updated per touched row, recomputed at load and settle); `debug_check_row` asserts equality for any index size. Test `the_global_bit_count_catches_an_extra_bit_in_a_large_index` (296 values, debug only); must-fail checked |
-| 4 | agent code review | L5 (low) tests: (a) nullable columns with NULLs in round trip and replay; (b) the `SettlePath::Auto => settled.scanned` assertion is a tautology; (c) the replay proptest is not provably non-vacuous; (d) M1 crafted cases; (e) item 4 implementation notes and must-fail checks in the spec | (a) Partly wrong: indexed columns are NOT NULL (ADR 0008, `schema.rs:218` rejects an index on a nullable column), so no engine history holds a NULL index value; the format allows NULL (X5), so `null_values_round_trip_and_replay` covers it on a crafted root (round trip, replayed NULL puts on a clean and a D row, settle). (b) Fixed in `9f1b7ef`: `scanned == (resolved > max(work_batch, rows / 64))` with the file's `rows`, `resolved` = rows replay left unresolved, `scanned == (scan_chunks > 0)` (`Settled::scan_chunks` added); must-fail checked (a `2 × limit` threshold fails). (c) Fixed: `replay_cases_are_not_vacuous` runs 24 fixed seeds and requires authority-resolved D rows (525), D rows resolved by replayed puts (417) and deletes (102), multi-chunk scans (69); must-fail checked. (d) See M1. (e) The notes and must-fail checks were in the spec (item 4 Implementation notes); extended with "Review fixes" and their must-fail checks |
+| 4 | agent code review | L5 (low) tests: (a) nullable columns with NULLs in round trip and replay; (b) the `SettlePath::Auto => settled.scanned` assertion is a tautology; (c) the replay proptest is not provably non-vacuous; (d) M1 crafted cases; (e) item 4 implementation notes and must-fail checks in the spec | (a) Partly wrong: indexed columns are NOT NULL (ADR-0008, `schema.rs:218` rejects an index on a nullable column), so no engine history holds a NULL index value; the format allows NULL (X5), so `null_values_round_trip_and_replay` covers it on a crafted root (round trip, replayed NULL puts on a clean and a D row, settle). (b) Fixed in `9f1b7ef`: `scanned == (resolved > max(work_batch, rows / 64))` with the file's `rows`, `resolved` = rows replay left unresolved, `scanned == (scan_chunks > 0)` (`Settled::scan_chunks` added); must-fail checked (a `2 × limit` threshold fails). (c) Fixed: `replay_cases_are_not_vacuous` runs 24 fixed seeds and requires authority-resolved D rows (525), D rows resolved by replayed puts (417) and deletes (102), multi-chunk scans (69); must-fail checked. (d) See M1. (e) The notes and must-fail checks were in the spec (item 4 Implementation notes); extended with "Review fixes" and their must-fail checks |
 | 3 | agent code review | Low (item 3 review, folded into the item 5a fixes) `crates/rizzdb-bench/src/experiments.rs` `file_kind` (~863) classifies `.seg`/`.idx` as "other" | Fixed in `7c9d8b6`: `seg` and `idx` kinds; the latency report adds `representation_file_bytes` (window, with debt) from `CheckpointStats` |
 | 5a | agent code review | M2 (medium) the 4c test asserts `CWB*3/2 + 2*segment + 512`, not the spec's `1.5×cwb + one segment`, and its "worst case" extra checkpoint at 0.45×cwb is not the worst (`tests/persisted_decisions.rs` ~456, ~467) | Verified. Fixed in `7c9d8b6`: extra checkpoints at the true worst point (last commit keeping `since < max(cwb/2, F)`) and at seeded random points; the spec's bound asserted after every commit with its terms (`max(cwb/2, F) + cwb + one segment + one commit`), with a small file and with `F > cwb/2` (the `F + cwb` term, real files since 5b); measured at 98 % and 94 % of the bound; both terms must-fail checked. The spec's bound needed no amendment; the derivation is in the item 5a review-fix notes |
 | 5a | agent code review | L1 (low) the work-bound `capture_steps` assertion is tautological (`lib.rs` ~2394) | Fixed in `7c9d8b6`: `rizzdb-bench/tests/capture_bound.rs` counts the capture's allocations inside the commit section (`set_capture_probe`, `stats_alloc`): equal at 20 rows and at a 20 000-row segment with a 20 000-entry delta and a large D (20 allocations, 3 164 B); must-fail checked (a segment clone in `persist_root`: 163 allocations) |
@@ -2123,14 +2123,14 @@ README has no P1 milestone to tick; the P1 plan's Phase 14 section records the c
 | 5a | agent code review (carried into item 6) | M1 (medium) `set_last_mutation` runs after `EngineInner::from_parts` while `start_storage` may already run, so a capture could read `last_mut = 0` and raise a stale file once loaded writers attach with `replay_from = R` (`recovery.rs` ~388–405) | Verified: latent, not reachable (whenever replay applied anything the re-persist puts every loaded entry at `visible_ts`, so a raise on `last_mut = 0` is correct; without replay every value is 0). Fixed in `70f9d39` anyway: the replayed map goes into `from_parts` and is set while the store is built, `start_storage` after it, before any `RepPersist` is set; `Store::set_last_mutation` is a `fetch_max`; tests `a_tail_mutation_is_written_in_both_rule_a_orders` and `last_mutation_after_recovery_without_a_tail` (must-fail checked) |
 | 5a | agent code review (carried into item 6) | L3 (low) no test of a mutation in the WAL tail, a reopen, and the next checkpoint writing (not raising), in both LSM rule-A orders | Fixed in `70f9d39`: `a_tail_mutation_is_written_in_both_rule_a_orders` (table held below the representations, and representations kept below the table; the re-persist writes, a commit to another table raises, one to the table writes; exit 4d), must-fail checked |
 | 3 | agent code review (carried into item 6) | L3 (low) missing tests: a mixed record (validated for one table, derived-only for another's representation), a `StopBefore` recovery with kind 5 entries, per-writer filtering with two components on one table at different points; the vacuous `derived_loaded.is_empty()` in `rizzdb-log/tests/recovery_v2.rs` ~1324 | Fixed in `70f9d39`: the mixed record in the `rizzdb-log` routing test and the engine matrix (index content), `stop_before_with_persisted_derived_entries`, `two_components_on_one_table_skip_what_their_files_hold` (filter observed through injected panics below and above each point; must-fail checked); the full-state test checks `components`, `min_replay_from` and `replayed` |
-| 5b | agent code review | M1 (medium) a stalled committer's help checkpoint (`storage.rs` ~734–755 → `try_checkpoint` → `checkpoint_holding_run` → the representation write loop) writes representation files inside `commit()` (0.3–0.6 s per 1 M-row projection); with an executor the checkpoint task names frozen runs only after every representation file is written | Verified. Fixed in `4f02b38` as decided by the main session (agent judgment, delegated 2026-11-02): help checkpoints never write representation files (`Write` → `Keep` for a persisted entry of the current epoch, else `RebuildRequired`; the next regular checkpoint writes); tests `a_help_checkpoint_writes_no_representation_file` (two shapes, must-fail checked) and `a_help_checkpoint_never_writes`. The checkpoint task's install is not split from the writes: one manifest per capture is the 13a/Phase 14 protocol, a split is a design change; item 7's latency run measures it with the L1 projection. Spec ("Checkpoint decisions", item 5b review-fix notes) and ADR 0014 amendment note updated |
+| 5b | agent code review | M1 (medium) a stalled committer's help checkpoint (`storage.rs` ~734–755 → `try_checkpoint` → `checkpoint_holding_run` → the representation write loop) writes representation files inside `commit()` (0.3–0.6 s per 1 M-row projection); with an executor the checkpoint task names frozen runs only after every representation file is written | Verified. Fixed in `4f02b38` as decided by the main session (agent judgment, delegated 2026-11-02): help checkpoints never write representation files (`Write` → `Keep` for a persisted entry of the current epoch, else `RebuildRequired`; the next regular checkpoint writes); tests `a_help_checkpoint_writes_no_representation_file` (two shapes, must-fail checked) and `a_help_checkpoint_never_writes`. The checkpoint task's install is not split from the writes: one manifest per capture is the 13a/Phase 14 protocol, a split is a design change; item 7's latency run measures it with the L1 projection. Spec ("Checkpoint decisions", item 5b review-fix notes) and ADR-0014 amendment note updated |
 | 5b | agent code review | L1 (low) a panic mid-write orphans the attempt's files until restart (`write_and_install` retires `files.created()` only on `Err`) | Verified. Fixed in `4f02b38`: drop guard `Attempt` retires them unless the install completed; test `a_panicking_checkpoint_retires_the_files_it_created`, must-fail checked |
 | 5b | agent code review | L2 (low) the 5a L4 release fallback is silent (`lib.rs` ~2777–2790) | Fixed in `4f02b38`: `CheckpointStats::derived_mismatches`, asserted 0 in the content-equality tests, the `CheckpointStats` test and the crash loop; 1 in the release fallback test |
 | 5b | agent code review | L3 (low) `representation_bytes` double-counts index strings (`ValueCodes::string_bytes` and `value_heap` in `IndexRoot::heap_bytes`, one `Arc<str>`); strings shared with table rows are counted | Verified (1.110 of the allocator for a unique Text index at 100 000 rows). Fixed in `4f02b38`: `IndexRoot::heap_bytes` counts no strings (1.069); strings shared with resident rows documented as an upper bound; `rizzdb-memory rep-bytes` gains the high-cardinality Text index |
 | 5b | agent code review | L4 (low) `check_derived_files` cannot catch an index root taken after `C` when only updates race; unused `seen` (`testing.rs` ~690–750) | Fixed in `4f02b38`: `check_derived_files_with` + `ShadowValidator::mutated_in` require a committed version in `(lower, written_at]` for every row of D, used by the checkpoint and `CheckpointStats` tests; `seen` removed; sanity must-fail checked |
 | 5b | agent code review | L5 (low) the maintenance pin is held for the whole representation write, delaying GC, prune and compaction horizons | Documented in `4f02b38`'s docs commit (spec, "Checkpoint decisions", Write); no commit waits for it |
 | 5b | agent code review | L6 (low) the segment writer's buffer is not reported to `max_buffered` (`persist.rs` ~216) | Fixed in `4f02b38`: `SegmentWriteStats::max_buffered` and `write_index_file_buffered` go to `note_buffered`; asserted ≥ 1 MiB, must-fail checked |
-| 6 | agent code review (also over the 5b review fixes `4f02b38`) | M1 (medium) help checkpoints' `Keep` (`persist.rs` ~189 `decide_capture`, `storage.rs` ~738–750) holds the WAL without limit in an LSM database without an executor whose user never checkpoints; the reopen replays the whole tail into the loaded projection's delta (criterion 6's estimate) | Verified in part: the keep has no limit, but help checkpoints do not recur by themselves (one per entry-less table reaching `l0_stop` uninstalled runs; its install gives the table an entry). Measured without the cap: 6 000 commits after a regular checkpoint gave one help checkpoint, and the system component (at 249, `visible_ts` 6 605) held the WAL as much as the kept entries (at 4): without user checkpoints nothing bounds that WAL, as before Phase 14. The keep matters across help checkpoints of a workload that keeps creating tables. Fixed in e1ffb2c as decided by the main session (agent judgment, delegated 2026-11-02): a help `Keep` only while the entry holds back `< 2 × max(cwb/2, F)` since its `replay_wal`, else `RebuildRequired` (writer attached, the install releases the WAL); tests `a_help_checkpoint_keeps_at_most_twice_the_threshold`, `help_checkpoints_hold_the_wal_at_most_twice_the_threshold` (no executor, help checkpoints only, checked at each), must-fail checked; criterion 4c, "Checkpoint decisions", "Retention bound", ADR 0018 and ADR 0014 notes updated |
+| 6 | agent code review (also over the 5b review fixes `4f02b38`) | M1 (medium) help checkpoints' `Keep` (`persist.rs` ~189 `decide_capture`, `storage.rs` ~738–750) holds the WAL without limit in an LSM database without an executor whose user never checkpoints; the reopen replays the whole tail into the loaded projection's delta (criterion 6's estimate) | Verified in part: the keep has no limit, but help checkpoints do not recur by themselves (one per entry-less table reaching `l0_stop` uninstalled runs; its install gives the table an entry). Measured without the cap: 6 000 commits after a regular checkpoint gave one help checkpoint, and the system component (at 249, `visible_ts` 6 605) held the WAL as much as the kept entries (at 4): without user checkpoints nothing bounds that WAL, as before Phase 14. The keep matters across help checkpoints of a workload that keeps creating tables. Fixed in e1ffb2c as decided by the main session (agent judgment, delegated 2026-11-02): a help `Keep` only while the entry holds back `< 2 × max(cwb/2, F)` since its `replay_wal`, else `RebuildRequired` (writer attached, the install releases the WAL); tests `a_help_checkpoint_keeps_at_most_twice_the_threshold`, `help_checkpoints_hold_the_wal_at_most_twice_the_threshold` (no executor, help checkpoints only, checked at each), must-fail checked; criterion 4c, "Checkpoint decisions", "Retention bound", ADR-0018 and ADR-0014 notes updated |
 | 6 | agent code review | M2 (medium) the derived crash test (`recovery_v2.rs` ~1407–1421, `crash_every_operation` ~232) does not assert `derived_loaded == case.loaded` or the loaded content after a crash | Verified. Fixed in e1ffb2c: `crash_every_operation` takes a check run on the crashed and the second recovery; the derived matrix asserts `derived_loaded` and `check_loaded_representations` (equal to the row store, which equals the model). Must-fail: a loader that skips loading when a crashed re-persist's orphan is present passes without the check and fails with it |
 | 6 | agent code review | L1 (low) if the re-persist's install falls back to kind 4 (release, 5a L4), the attach map hits `unreachable!` (`recovery.rs` ~467) | Verified (release builds only; debug asserts first). Fixed in e1ffb2c: `attach_inputs` drops the writer and records `"rebuild-required (re-persist fallback)"`, list kept sorted; unit test, must-fail checked |
 | 6 | agent code review | L2 (low) a load's I/O error becomes "file check" (`loaded.rs` ~161–166); `block_rows` / `max_index_codes` changes undocumented | Verified. Fixed in e1ffb2c: reason `"file read error: …"` (a missing file stays S1/X1); still a rebuild, not a failed open, decided by agent judgment (delegated 2026-11-02): a table file is the authority, a representation file is derived and its rebuild reads only the tables (as for settle read errors); criterion 5's crash tests forbid the new reason; `load_one` documents the S6 and X6 rebuilds. Test with a `Vfs` failing `.idx` opens, must-fail checked |

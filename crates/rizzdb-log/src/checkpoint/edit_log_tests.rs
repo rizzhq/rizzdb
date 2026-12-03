@@ -702,7 +702,7 @@ fn manifest_bytes_are_amortized() {
 }
 
 /// A `FileHold` keeps the held manifest's files and the WAL it needs from cleanup until it
-/// drops (ADR 0040; the data structure item 26b/3 uses).
+/// drops (ADR-0040; the data structure item 26b/3 uses).
 #[test]
 fn a_hold_defers_deletion_until_dropped() {
     let vfs = TestVfs::new(9);

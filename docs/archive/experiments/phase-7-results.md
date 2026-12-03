@@ -3,7 +3,7 @@
 Measurements of the first end-to-end experiment ([Phase 7 spec](../phases/phase-7-experiment.md)),
 2026-11-01. Each figure names the run it comes from. Machine: 10 cores (aarch64, 16 KiB pages),
 15 GB RAM. All data lives in memory under `SimVfs`, so `fsync` is a memory copy and commit
-throughput is not interpreted (ADR 0003). Measurement runs use the `release` profile; the
+throughput is not interpreted (ADR-0003). Measurement runs use the `release` profile; the
 correctness runs use `release-checked` (opt-level 3, debug assertions).
 
 Harness commit for the measurements: a7a3da8 (after the Phase 7 code review). The one-hour
@@ -302,7 +302,7 @@ compactions, asserted with `fetch_fallbacks == 0`), not by C2.
 Same machine (10 cores, aarch64, 16 KiB pages) and method as V3 (7c): `rizzdb-experiment v3`
 with defaults (`--rows 1000000 --seed 1`), `release` profile, `SimVfs`, 2 warm-up and 9
 interleaved index/column pairs per figure, medians; a timed call is `execute(&view, &query)`
-including dropping its result. Phase 12 made query results columnar (ADR 0021): the executor
+including dropping its result. Phase 12 made query results columnar (ADR-0021): the executor
 moves the scan's columns into the result (or gathers them once), and rows are assembled only
 when a caller asks (`ResultSet::rows()`, `to_rows()`).
 
@@ -423,7 +423,7 @@ the Phase 11 delta log is the cause is a hypothesis, not measured. A Phase 17 it
 
 **Verdict: confirmed** under the Phase 7 rule (index ≥ 10× column at every category ≤ 1 %,
 for lookups and counts): lookups 13.5× at 0.97 %, 28.2× at 0.5 %, 133.8× at 0.1 %; counts
-54.8×, 97.5×, 308.0×. The official figure excludes client row assembly: per ADR 0021, rows are
+54.8×, 97.5×, 308.0×. The official figure excludes client row assembly: per ADR-0021, rows are
 assembled only at an API boundary that needs them, and the timed call returns the columnar
 result. Including `to_rows()` on both paths, the lookup at 0.97 % is 7.4× (below 10×; 13.6×
 and 70.5× at 0.5 % and 0.1 %), because assembling 9 718 rows (0.44 ms) costs about as much

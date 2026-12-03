@@ -102,7 +102,7 @@ pub struct V3Point {
     pub column_result_rows: usize,
     /// Median `to_rows()` of the pre-built index and column lookup results (9 calls each,
     /// after the timed pairs), for categories targeting ≤ 1 % selectivity (Phase 12,
-    /// reported only: the client row-assembly cost, ADR 0021).
+    /// reported only: the client row-assembly cost, ADR-0021).
     pub to_rows: Option<(Duration, Duration)>,
 }
 
@@ -1084,7 +1084,7 @@ pub struct Latencies {
     pub representation_file_bytes: [u64; 2],
     /// Committed transactions per second.
     pub commits_per_s: f64,
-    /// Per lock class, recorded during the run only (ADR 0019; empty with lock statistics
+    /// Per lock class, recorded during the run only (ADR-0019; empty with lock statistics
     /// off).
     pub locks: Vec<LockLine>,
     /// Single-row commit latency (Phase 10 spec): duration of the `commit()` call of
@@ -2461,7 +2461,7 @@ pub fn lsm_reads_with(
     // Phase 23 (exit 11, "Measurement"): after the existing kinds, so they ran without it,
     // the ordered index `(category, id)` is built by backfill and the index read kinds run on
     // engines reopened like the others. The spec's "unique (category, id)" is refused (a
-    // unique list with every primary-key column is unique by construction, ADR 0029), so the
+    // unique list with every primary-key column is unique by construction, ADR-0029), so the
     // index is non-unique and the "unique point" kind reads the full tuple: one entry.
     let index = {
         let (cfg, executor) = config();
@@ -2856,7 +2856,7 @@ fn measure_kind(
     }
 }
 
-/// The help path's tail (Phase 13b item 8, ADR 0014 amendment 12): single-row inserts into a
+/// The help path's tail (Phase 13b item 8, ADR-0014 amendment 12): single-row inserts into a
 /// fresh LSM table **without an executor**, so stalled committers flush, compact and (once the
 /// entry-less table has `l0_stop` uninstalled runs) checkpoint themselves. Returns `commit()`
 /// p50 / p99 / p99.9 / max and counts for all commits, for commits that helped, and for

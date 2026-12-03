@@ -2,7 +2,7 @@
 //! work item 5) built once over a storage's three hold primitives ([`ChunkSource`]): a chunk
 //! of row chains in `RowId` order, a chunk of keys in key order, and a batch of point reads.
 //! The cursors apply the projection and the filter; every primitive call is one lock hold of
-//! the table walking at most the given number of items (ADR 0019), and no lock is held between
+//! the table walking at most the given number of items (ADR-0019), and no lock is held between
 //! calls. Consistency between holds: the reader's pin keeps `ts` at or above the version
 //! horizon, apply never changes versions at or below `ts`, and GC keeps the version visible at
 //! any horizon at or below `ts`.

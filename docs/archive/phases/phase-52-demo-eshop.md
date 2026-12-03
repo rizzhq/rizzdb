@@ -1,7 +1,7 @@
-# Phase 52 — Demo E-shop (`#24`)
+# Phase 52 — Demo E-shop (ISS-0024)
 
 - **Status:** Closed (2026-12-01; local checks only)
-- **Roadmap item:** [docs/roadmap.md](../../roadmap.md), `#24` ("Demo E-shop")
+- **Roadmap item:** [docs/roadmap.md](../../roadmap.md), ISS-0024 ("Demo E-shop")
 
 ## Goal
 

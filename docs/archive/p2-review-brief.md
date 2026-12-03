@@ -18,21 +18,21 @@ and the phase results they link; every decision is in the [P2 decision log](p2-d
   WAL and manifest format 1, the P0 upgrade and `MirroredDurable` removed from the engine (D2;
   full-state checkpoints kept for the oracle, row 7).
 - **Commit pipeline** (Phase 20): group commit by flat combining, three watermarks, durability
-  modes, WAL preallocation on by default for real files (ADR 0023; rows 10, 12).
+  modes, WAL preallocation on by default for real files (ADR-0023; rows 10, 12).
 - **Narrow `Authority`** (Phase 21): `TableReader`, `ApplySink`, `DurableComponent`, `Gc`; commits
-  apply to touched tables only; lazy and batched LSM reads; streaming scans (ADR 0024).
+  apply to touched tables only; lazy and batched LSM reads; streaming scans (ADR-0024).
 - **Keys and types** (Phase 22): memcomparable keys, composite primary keys, `Decimal`, `Date`,
-  `Timestamp` through one dispatch point, partial-column updates (ADRs 0025–0027).
+  `Timestamp` through one dispatch point, partial-column updates (ADR-0025–ADR-0027).
 - **Ordered secondary indexes** (Phase 23): unique, range and composite, online builds, drops
-  (ADRs 0029–0030).
+  (ADR-0029–ADR-0030).
 - **Facets v2** (Phases 24, 24b): dirty only on change, exact filtered counts in one engine
   call, bitmap or scan chosen by selectivity, indexes over several columns, numeric bands
-  (ADRs 0031–0033).
+  (ADR-0031–ADR-0033).
 - **Column format v2 and the vectorized scan; projections retired** (Phase 25): typed,
   compressed column runs, the no-merge scan, late materialization, typed kernels, the batched
-  column fetch; resident projections retired under D4 (ADRs 0034–0035).
+  column fetch; resident projections retired under D4 (ADR-0034–ADR-0035).
 - **Operations base** (Phase 26): manifest edit log, change-driven storage policy, directory
-  lock, owned sessions and engine close, online backup (ADRs 0036–0040).
+  lock, owned sessions and engine close, online backup (ADR-0036–ADR-0040).
 - **The bounded Q3 item** (Phase 27a): a GCP profile of Q3 and one fix, a code-domain filter in
   the FOR unpack loop (`0766432`, 389 changed lines): Q3 3.16 × → 2.37 × DuckDB (rows 44(a), 45).
 
@@ -105,25 +105,25 @@ named above as the user's. "Spec" means that phase's spec; "results" its results
 | 7 | 19 | Full-state `.tbl` checkpoints stay | they persist the test oracle the crash loop reopens | Phase 19 spec |
 | 8 | 19 | Catalog `Arc` snapshot moved to Phase 21 | it shares the `Store` lock with the authority split | Phase 19 spec |
 | 9 | 19 | Spec approved; `MirroredDurable` and fixtures stay as test support; legacy refused, never deleted | recovery tests need them; never delete unrecognized data | Phase 19 spec |
-| 10 | 20 | Group commit by flat combining under one section; WAL format 3; ADR 0023 | keeps the section's ownership and maintenance priority | ADR 0023, Phase 20 spec |
-| 11 | 21 | Spec approved, ADR 0024: `Authority` split, `TableProbe` with marker check, counter gates | removes the O(tables) apply and the bypass; counters over estimates | ADR 0024, Phase 21 spec |
+| 10 | 20 | Group commit by flat combining under one section; WAL format 3; ADR-0023 | keeps the section's ownership and maintenance priority | ADR-0023, Phase 20 spec |
+| 11 | 21 | Spec approved, ADR-0024: `Authority` split, `TableProbe` with marker check, counter gates | removes the O(tables) apply and the bypass; counters over estimates | ADR-0024, Phase 21 spec |
 | 12 | 20 | WAL preallocation on by default; `commit-disk` with an executor; close on `p20-commit-2..4` | `sync_data` p50 −66 %; run 1's stalls were a bench without an executor | [phase-20-results.md](experiments/phase-20-results.md) |
-| 13 | 22 | Spec approved after two rounds; ADRs 0025–0027 (keys, types, patches) | rounds found replay holes, resolved | ADRs 0025–0027, Phase 22 spec |
+| 13 | 22 | Spec approved after two rounds; ADR-0025–ADR-0027 (keys, types, patches) | rounds found replay holes, resolved | ADR-0025–ADR-0027, Phase 22 spec |
 | 14 | 21 | Closed with three misses kept (key range, random `multi_get`, p50s at higher load) | targets not moved; each has a counter-backed mechanism | [phase-21-results.md](experiments/phase-21-results.md), note 35 |
-| 15 | 23 | Spec approved after two rounds; ADRs 0029–0030 (ordered indexes, online build) | rounds found build and elision holes, resolved | ADRs 0029–0030, Phase 23 spec |
+| 15 | 23 | Spec approved after two rounds; ADR-0029–ADR-0030 (ordered indexes, online build) | rounds found build and elision holes, resolved | ADR-0029–ADR-0030, Phase 23 spec |
 | 16 | 22 | Closed with four exit 8 misses kept; a pre control run on the new kernel | the control separates image from code (≈ $0.4) | [phase-22-results.md](experiments/phase-22-results.md), note 55 |
-| 17 | 23 | Item 8 before 7b; completion flag split from `Backfilled`; two deviations accepted | a failed unique build must drop its index | Phase 23 notes 9–10, ADR 0030 |
+| 17 | 23 | Item 8 before 7b; completion flag split from `Backfilled`; two deviations accepted | a failed unique build must drop its index | Phase 23 notes 9–10, ADR-0030 |
 | 18 | 23 | Closed with the paced history p50 miss (2.15 ×) kept | main gates met widely; the miss has the expected mechanism | [phase-23-results.md](experiments/phase-23-results.md), note 21 |
-| 19 | 24 | Spec approved, ADRs 0031–0032; multi-column and bands split to 24b | the full draft was above size L | Phase 24 spec |
+| 19 | 24 | Spec approved, ADR-0031–ADR-0032; multi-column and bands split to 24b | the full draft was above size L | Phase 24 spec |
 | 20 | 24 | Pre measured with the `facet-sel` sweep as built (128 MiB cache) | cache and table size match the e-shop | Phase 24 notes 1–2 |
-| 21 | 24 | Selectivity fractions keyed by fetch source (0.7 / 0.002) | keying by storage alone regressed row tables | Phase 24 note 11, ADR 0032 |
+| 21 | 24 | Selectivity fractions keyed by fetch source (0.7 / 0.002) | keying by storage alone regressed row tables | Phase 24 note 11, ADR-0032 |
 | 22 | 24 | A tiny-settings failure was a test bug; the orphan leak to Phase 25 | no commit lost; cleanup rules belong to Phase 25 | Phase 24 note 12 |
 | 23 | 24 | Closed with the closed-loop price-band dirty-insert miss kept | more work done, not more per change; prefer per-op gates | [phase-24-results.md](experiments/phase-24-results.md), note 13 |
-| 24 | 24b | Spec approved, ADR 0033; above L, not split; cut rule; per-op gates | a split needs a second pre/post pair (≈ $3) | Phase 24b spec, ADR 0033 |
+| 24 | 24b | Spec approved, ADR-0033; above L, not split; cut rule; per-op gates | a split needs a second pre/post pair (≈ $3) | Phase 24b spec, ADR-0033 |
 | 25 | P2 cost | Spend estimates were ≈ 7 × too high; report from billing, ≈ $0.06 a run | the user compared claims with the billing console | billing (user), Phase 21–24 results |
 | 26 | 24b | `facets-multi` suite; roots/op read rounded; a load-sensitive test noted | no gateway change for one flag | Phase 24b note 1 |
 | 27 | 24b | Closed with two small misses kept (facet_global p50, 1 % lookup) | inside run spread; a local check settles (a) | [phase-24b-results.md](experiments/phase-24b-results.md) |
-| 28 | 25 | Spec approved after four rounds; ADR 0034; split 25a/25b; D4 as written; Q2 model; cut rule | Q2's margin was thin; D4 is conditional by its wording | Phase 25 spec, ADRs 0034–0035 |
+| 28 | 25 | Spec approved after four rounds; ADR-0034; split 25a/25b; D4 as written; Q2 model; cut rule | Q2's margin was thin; D4 is conditional by its wording | Phase 25 spec, ADR-0034–ADR-0035 |
 | 29 | 25a | A0 escalation: a typed kernel added to A9; review fixes; A3 pushed unreviewed then checked | measuring before format work kept criterion 4 decidable | Phase 25 notes 1–5 |
 | 30 | 25a | Cut checkpoint fired: A8 (RLE) to P3, A7's DICT `select` and A9's MIN/MAX cut | the list applied as written; gate-carrying items kept | Phase 25 notes 6–9 |
 | 31 | 25a | A9's local gate recorded as missed; amortized re-base of the kernel's slots | the VM cannot settle 1.6 ns; A10 on GCP is authoritative | Phase 25 note 11 |
@@ -134,8 +134,8 @@ named above as the user's. "Spec" means that phase's spec; "results" its results
 | 36 | 25b | Broken `rep` is `Invalid`; CRC-valid undecodable frame is corruption; data dirs never deleted | never delete older data, never read corruption as a tear | Phase 25 note 18 |
 | 37 | 25b | P1 criterion 3 restated; saturation test bound; identifier rule; catch-up bound to P3 | the old wording named a deleted path; progress bounds count progress | Phase 25 note 19 |
 | 38 | 26 | **The user chose protocol (b), equal work, for criterion 6** | an agent may not change a protocol after data | Phase 26 spec |
-| 39 | 26 | Spec approved after three rounds; ADRs 0036–0040; overlap ratio chosen by simulation | no design flaw survived; no default before code | Phase 26 spec |
-| 40 | 25b | Closed with Q3 3.14 × kept; bounded Q3 item added to Phase 27; ADR 0035 accepted | Q3 missed in two phases and criterion 4 is gated in 27 | [phase-25b-results.md](experiments/phase-25b-results.md) |
+| 39 | 26 | Spec approved after three rounds; ADR-0036–ADR-0040; overlap ratio chosen by simulation | no design flaw survived; no default before code | Phase 26 spec |
+| 40 | 25b | Closed with Q3 3.14 × kept; bounded Q3 item added to Phase 27; ADR-0035 accepted | Q3 missed in two phases and criterion 4 is gated in 27 | [phase-25b-results.md](experiments/phase-25b-results.md) |
 | 41 | 26a | Cut rule fired: hard links, `backup-pd`, `Session::read_at`/`sync` cut | the list was ordered for this; cutting done work saves nothing | Phase 26 decision 11, note 26 |
 | 42 | 26b | Crash backup stream opt-in in the library, on in campaigns; WAL tail trim to P3; a test race fixed | keeps pinned paths; trim is not a correctness issue | Phase 26 notes 59, 61, 64 |
 | 43 | 26 | Closed: bench race fixed and rerun; point-read 1.261 × and 1.114 × accepted; settle points to P3 | no gate moved; each miss has a P3 item | [phase-26-results.md](experiments/phase-26-results.md), notes 73–75 |

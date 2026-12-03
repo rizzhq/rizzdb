@@ -7,7 +7,7 @@ use rizzdb_query::AccessPath;
 
 #[test]
 fn measurement_runs_complete_at_small_scale() {
-    // Phase 25b (ADR 0035): V1 (the projection's delta fraction) is deleted with projections.
+    // Phase 25b (ADR-0035): V1 (the projection's delta fraction) is deleted with projections.
     let v3 = experiments::v3(3_000, 1);
     assert_eq!(v3.len(), 4);
     for p in &v3 {
@@ -314,7 +314,7 @@ fn item_8_harnesses_complete_at_small_scale() {
         &|| 0,
     );
     assert_eq!(report.verified.1, report.verified.2);
-    // Phase 25b (ADR 0035): the index is the one representation; the third reader runs index
+    // Phase 25b (ADR-0035): the index is the one representation; the third reader runs index
     // lookups only.
     assert_eq!((report.reopen_loaded.0, report.reopen_loaded.1), (1, 0));
     assert_eq!(
@@ -365,7 +365,7 @@ fn item_8_harnesses_complete_at_small_scale() {
 
 /// Phase 14 item 1 acceptance: the `rizzdb-memory build-transient` self-test (handover builds
 /// of a low-cardinality projection, an index and a high-cardinality Text projection, the live
-/// heap's peak kept by the counting allocator during each (ADR 0028), at `N / 4` and `N` rows) finds each
+/// heap's peak kept by the counting allocator during each (ADR-0028), at `N / 4` and `N` rows) finds each
 /// build's transient heap within two measured scan chunks plus the builder's computed terms,
 /// and the low-cardinality transients flat in `N` (streaming builds; the binary asserts it).
 /// `N` is 200 000 in release builds and 100 000 in debug builds, where the full run takes

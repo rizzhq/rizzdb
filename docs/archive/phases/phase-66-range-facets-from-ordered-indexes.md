@@ -1,7 +1,7 @@
-# Phase 66 — Range Facets from Ordered Indexes, Dense Counts for a Small `E` (`#35`)
+# Phase 66 — Range Facets from Ordered Indexes, Dense Counts for a Small `E` (ISS-0035)
 
 - **Status:** Closed (2026-12-02; fast tier, `RIZZDB_STORAGE=column` fast tier)
-- **Roadmap item:** `#35`
+- **Roadmap item:** ISS-0035
 - **Goal:** Cloud Trace of the demo (2026-12-02): a facet request with a price or `attr_n`
   range (`max_price`, `min_n1`) took `FacetPath::Fetch` or `FacetPath::Scan`, 2.6–6 s on Cloud
   Run without load and 10–20 s in a burst; the same request without the range answered from
@@ -10,7 +10,7 @@
 
 ## Behavior
 
-- **Range conjuncts as row sets** ([ADR 0032 amendment](../../adr/0032-filtered-facet-counts-and-bitmap-selection.md#2026-12-02-phase-66-range-conjuncts-as-row-sets-from-ordered-indexes)):
+- **Range conjuncts as row sets** ([ADR-0032 amendment](../../adr/0032-filtered-facet-counts-and-bitmap-selection.md#2026-12-02-phase-66-range-conjuncts-as-row-sets-from-ordered-indexes)):
   an automatic facet query (`facets`, `facet_rows`) takes each column ranged by `<`, `<=`,
   `>`, `>=` (not `Float64`) out of the residual when a readable ordered index holds it after an
   equality prefix of single-value filter conditions (the longest prefix first). Its entries in

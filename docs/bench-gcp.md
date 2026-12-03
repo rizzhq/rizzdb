@@ -42,6 +42,13 @@ The GCP resources below were created before the project was renamed and keep the
 - **Larger machines** (scaling tests in Phases 20 and 27) are discussed with the user before any
   run. ARM is not needed (2026-11-14).
 
+## Spend limits
+
+- **Host:** GCE `c3-standard-4-lssd` Spot (4 vCPU, 16 GB, local NVMe, `pd-balanced`) through
+  the gateway below, one VM at a time. Larger machines require explicit user approval.
+- **Standing spend limits** (decision-log row 65): ≤ ≈ $5 per launch, stop and ask before
+  passing 75 % of an active budget window (≈ $15 for the next wave of work).
+
 ## Gateway: how sessions run measurements
 
 Sessions reach GCP only through the gateway, so neither gcloud nor its MCP tool is needed and

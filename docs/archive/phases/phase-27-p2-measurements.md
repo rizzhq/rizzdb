@@ -12,7 +12,7 @@
   first draft were decided by the coordinator (decision log row 44; decisions 16–19). The user
   delegated P2's remaining decisions to the coordinator.
 - **Plan section:** [`docs/p2-plan.md#phase-27--p2-measurements-and-review`](../p2-plan.md)
-- **ADRs:** none new. The fix item (27a/2) stays inside ADR 0034 (column format v2 and the scan);
+- **ADRs:** none new. The fix item (27a/2) stays inside ADR-0034 (column format v2 and the scan);
   if its design needs a change to an ADR rule (for example the check modes), it stops and goes
   back to the coordinator.
 - **Size:** M (one fix item of at most ≈ 500 changed lines, bench and suite changes, five
@@ -112,7 +112,7 @@ output and clean slices counted without walking sequences (A10b); the per-batch 
 (A9; Q3 groups only ≈ 190 000 rows, ≤ 1 ms); the batched column fetch (A10c; bitmap lookups,
 not scans). Cut and left to P3: RLE (A8; `day` is random, so it would not help) and the
 per-entry DICT `select` (A7; `day` is FOR, not DICT). Out of bounds: skipping or weakening the
-CRC and structural checks of gathered chunks (ADR 0034's trust boundary), filling the block
+CRC and structural checks of gathered chunks (ADR-0034's trust boundary), filling the block
 cache from scans (Phase 25 decision 5), sorting or clustering by `day` (changes the data),
 parallel scans (row 5).
 
@@ -459,7 +459,7 @@ The items run strictly in the order of the table.
   contingency covers one.
 - **Billing drift.** The spend since 2026-11-17 is an estimate; at the all-in rate P2's total is
   still ≤ ≈ $14 after Phase 27.
-- **The fix touches a checked path.** The fused check is part of ADR 0034's trust boundary; a
+- **The fix touches a checked path.** The fused check is part of ADR-0034's trust boundary; a
   lever that folds it into a code-domain loop needs the `ultra` review and mutation tests for
   every check rule it moves.
 

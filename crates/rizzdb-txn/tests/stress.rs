@@ -2,7 +2,7 @@
 //! and checkpoints; the recorded history, sequentialized by commit order, must be reproduced
 //! exactly by the reference model.
 
-// ADR 0011 allows real threads in non-deterministic stress tests.
+// ADR-0011 allows real threads in non-deterministic stress tests.
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
 use std::collections::HashMap;
@@ -488,7 +488,7 @@ fn readers_never_see_a_partial_transfer() {
 /// lookups and facet counts at fresh snapshots without waiting: once the index is attached,
 /// every forced read is answered and equals the row path at the same snapshot (the row path is
 /// itself verified against the model by `concurrent_transactions_match_the_model`). Phase 25b
-/// (ADR 0035): the projection half (forced column scans, compactions, rewrites and run merges)
+/// (ADR-0035): the projection half (forced column scans, compactions, rewrites and run merges)
 /// is deleted with projections.
 #[test]
 fn index_reads_at_fresh_snapshots_under_concurrency() {

@@ -110,7 +110,7 @@ and is placed in Phase 30a (row 88).
   `Chunk.shadows` and its bookkeeping on every push (projections, retired); `AnyManifest`;
   `SyncWriter::as_any_mut`; the unused `Reader` methods; `DurableState`.
 - **Single-implementor traits:** `TableStorage` and `LsmProbe` have one implementation; keep the
-  traits that give a real seam and retire the rest (ADR 0024 amended).
+  traits that give a real seam and retire the rest (ADR-0024 amended).
 - **Crates:** `rizzdb-column` folds into `rizzdb-lsm`; the column scan (no transaction dependency)
   moves to `rizzdb-lsm`; indexes and facets leave `rizzdb-txn` as `rizzdb-index`;
   `rizzdb_core::query` moves to `rizzdb-query`.
@@ -131,7 +131,7 @@ constructors. Local checks only. **29b (moves and splits) closed on 2026-11-27**
 `rizzdb-query`, four files split, the probe lint replaced by visibility; every move checked by
 `check-move.py` and `check-mir.sh`. Production lines 57 913 (+540 against the P3 baseline).
 Local checks only. **29c** (the foundation and index crates,
-[spec](phases/phase-29c-index-crate.md), ADR 0041) follows; its expected total is about
+[spec](phases/phase-29c-index-crate.md), ADR-0041) follows; its expected total is about
 58 620, above the baseline; the user answered on 2026-11-28 (row 116, amendment below), so
 item 1 starts.
 
@@ -172,7 +172,7 @@ Each item is a failing test first, then the fix. The full list is in the
 
 - **Maintenance driver:** the engine owns GC, flush, compaction and checkpoint scheduling; the
   default configuration has an executor; one shared worker pool woken by work replaces one thread
-  per task polling every millisecond. ADR 0011's seeded deterministic executor is built here or
+  per task polling every millisecond. ADR-0011's seeded deterministic executor is built here or
   that decision is superseded ([suggestions](../suggestions.md)).
 - **Errors and logging:** background errors are surfaced, not mapped to idle; structured logging.
 - **Settle points and close** (moved from the former engine-bounds phase, row 69; P2 row 43(e)):
@@ -214,7 +214,7 @@ for the first time, on `ac7c74a`: run 46496597385: `full`, `lsm-tiny`, `differen
 | 1 Independent gate | Met. The short CI runs on code pushes (first hosted success on `2e3745b`, 2026-11-30); the full matrix is started by hand and passed on `ac7c74a`. Until 2026-11-30 every phase close rested on local checks only, and each phase's documents say so. |
 | 2 Process matches practice | Met: [development-process.md](../development-process.md), rewritten twice during P3 (rows 72, 128, 129) to the process in use. |
 | 3 Smaller surface | Met as amended (row 116): the Phase 29 items are deleted or moved; test hooks are behind the `testing` feature. |
-| 4 The engine runs itself | Met ([Phase 30b outcome](phases/phase-30b-self-driving-engine.md#outcome-and-retro); ADR 0042). |
+| 4 The engine runs itself | Met ([Phase 30b outcome](phases/phase-30b-self-driving-engine.md#outcome-and-retro); ADR-0042). |
 | 5 Review defects closed | Met: 30a items 1–26, each fix with a test ([spec](phases/phase-30a-review-defects.md#outcome-and-retro)). |
 | 6 No regression | Met: differentials, crash campaign (seeds 3900–3949, 300 of 300) and loom pass; P2's criteria were re-measured once with maintenance on (`p3-close-1`, [results](experiments/phase-30b-results.md)), every P2 gate met. |
 

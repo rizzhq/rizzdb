@@ -153,13 +153,13 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     `oracle`, `tests` ×2, `arena_tests`, `loom_tests`) each replace the same declaration with
     the same attributes. Module docs: the three `//!` lines. Non-`.rs` files (11): `ci.yml`,
     `AGENTS.md`, `Cargo.lock`, `Cargo.toml`, `README.md`, `crates/rizzdb-column/Cargo.toml`
-    (deleted), the two dependents' `Cargo.toml`, ADR 0026, ADR 0035, the ADR index.
+    (deleted), the two dependents' `Cargo.toml`, ADR-0026, ADR-0035, the ADR index.
   - **Files outside `crates/` and why.** `Cargo.toml` (the workspace dependency), `Cargo.lock`
     (the package and two dependency entries); `AGENTS.md` and `.github/workflows/ci.yml` (the
     loom command loses `-p rizzdb-column`; still 43 tests); the README (six crates; the crate
-    table's `rizzdb-lsm` row holds the delta log; the boundary sentence); ADR 0035 (an
+    table's `rizzdb-lsm` row holds the delta log; the boundary sentence); ADR-0035 (an
     `Amended:` header line and a dated section: decision 3's crate is `rizzdb_lsm::memtable`,
-    the oracle is behind `rizzdb-lsm/testing`), the ADR index row; ADR 0026 (a dated one-line
+    the oracle is behind `rizzdb-lsm/testing`), the ADR index row; ADR-0026 (a dated one-line
     note: it names the crate in its context and decision 6; by name, not by path; kept by the
     coordinator). No other ADR names the crate. Unchanged, checked: `scripts/count-lines.sh`
     (it finds crates by directory and lists no `rizzdb-column` path; `memtable/delta.rs` counts
@@ -716,7 +716,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     files `rizzdb_lsm::` → `crate::` (13 + 8 text occurrences, one of them in a comment), nothing
     else. Non-`.rs`: `count-lines.sh`'s support list follows `merge_all.rs` (`--self-test`
     ok); the README crate table's `rizzdb-lsm` row and `rizzdb-lsm`'s `Cargo.toml` description
-    name the scan; ADR 0034 a dated note (its Context cites the old path; no other ADR cites
+    name the scan; ADR-0034 a dated note (its Context cites the old path; no other ADR cites
     the file). `.config/nextest.toml` names `lsm::tests::colscan_tests::scan_equals_merge_all`,
     still valid (`colscan_tests.rs` stays in `rizzdb-txn`).
   - **Incident (2026-11-27).** The staged move was pushed inside the tools agent's script commit
@@ -746,7 +746,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     merge_all::MergeAllScan`, `mod colscan` private → `pub`. Modules (2): `mod merge_all`
     replaces itself; `mod colscan` (`rizzdb-lsm/src/lib.rs:15`) replaces `rizzdb-txn/src/lsm.rs:62`.
     Module docs (3): the crate-doc sentence. `Cargo.toml` changes 0 (the description is
-    printed with the non-`.rs` diff: README, `rizzdb-lsm/Cargo.toml`, ADR 0034,
+    printed with the non-`.rs` diff: README, `rizzdb-lsm/Cargo.toml`, ADR-0034,
     `count-lines.sh`). **MIR check (`scripts/check-mir.sh`): pending the tool** (being finished
     by the tools agent); item 5 is `Implemented`, not ready for `Reviewed` before it passes.
   - **Checks on C5's tree, local only.** Pins: (a) 51/51 and (b) 7/7 passed in each of the
@@ -1294,7 +1294,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   - **Lint, fixture, markers, docs:** the awk probe rule of `check-disallowed.sh`,
     `tests/fixtures/probe/calls.rs` and the seven `// probe:` markers are deleted; the comments
     of `test_items` (now shared by the dispatch and raw-parts rules) no longer refer to it.
-    ADR 0024 gets the dated amendment "Phase 29b" and its header line; the ADR index row
+    ADR-0024 gets the dated amendment "Phase 29b" and its header line; the ADR index row
     follows. The README, the process document, `AGENTS.md` and the other ADRs do not mention
     the lint or the marker (searched), so no other prose changed. Criterion 5:
     `grep -n probe scripts/check-disallowed.sh` is empty.
@@ -1403,7 +1403,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     alone; it is only if no two sources can hold one `(sequence, ts)` with different contents.
     The "newest first" docs of `ColumnScanInput` and `LsmRoot::column_scan_input` are
     unchanged; the decision goes back to the coordinator.
-  - **Row 8 (`58ea375`).** ADR 0024's Phase 29b amendment: no per-use justification is
+  - **Row 8 (`58ea375`).** ADR-0024's Phase 29b amendment: no per-use justification is
     demanded any more (review, not a lint, guards new uses of the `Table` delegates and
     `Table::lsm()`); `TableProbe::lsm`'s signature also names `LsmAuthority`, which is why it
     is `#[doc(hidden)] pub`.
@@ -1534,7 +1534,7 @@ by 29a, 29b or 29c.
 | spec | round 1, 2 (blocking) | The multiset rule accepts logic changes (reordered arms and fields, a moved attribute, a swapped `use` such as the loom `Arc` for `std`'s, widened visibility, a `cfg` lost on a `mod` line, free-form rewrites) | Fixed: order-preserving block map, import-set rule, visibility ceiling, module-attribute rule, prefix-only rewrites recorded in a trailer, comments compared; eleven fixture cases |
 | spec | round 1, 3 (blocking) | The split rule (struct in the parent, no field visibility change) contradicted the file tables and 29c's hand-over (`IndexWriter` in `writer.rs` is invisible to `check.rs` and the tests; `keep` had no source file; `run.rs` needs field widening; unplaced `lsm.rs` items; `manifest/edit.rs`'s private imports) | Fixed: two allowed forms, chosen and logged per struct, `pub(super)` as the ceiling; private `use child::*` globs in the parent; for `index.rs` the second form is mandatory for the types 29c moves; `index/keep.rs`; the unplaced items placed or ruled |
 | spec | round 1, 4 (major) | The probe delegates did not match the markers (`latest` is never called through `Table.probe`; a literal in `testing.rs` builds a `Table`) | Fixed: six delegates; that constructor becomes a method in `table.rs` |
-| spec | round 1, 5 (major) | ADR 0024 decision 1 promises the lint the item deletes | Fixed: a dated amendment in item 8 |
+| spec | round 1, 5 (major) | ADR-0024 decision 1 promises the lint the item deletes | Fixed: a dated amendment in item 8 |
 | spec | round 1, 6 (major) | `rizzdb-txn`'s integration tests name `Query` and cannot depend on the query crate | Fixed: the model re-exports the AST |
 | spec | round 1, 7 (major) | After the model depends on the query crate, single-crate test builds mix feature settings no check builds | Fixed: four `cargo check -p <crate> --all-targets` in the full tier |
 | spec | round 1, 8 (major) | `count-lines.sh` would count the split-out test files as production; `memtable/delta.rs`'s class | Fixed: test files added in the commit that creates them; the oracle file stays in the production class |
@@ -1543,7 +1543,7 @@ by 29a, 29b or 29c.
 | spec | round 1, 11 (major) | A generic adapter cannot call an inherent method on two types | Fixed: a small trait `ColumnChunks` in the scan's module |
 | spec | round 1, 12 (major) | Split estimates low by 3–5 × (import blocks count as production) | Fixed: re-estimated (+800 for the phase); the line-count criterion is judged at Phase 29's end |
 | spec | round 1, 13–15 (minor) | The `schema.rs` test tail cannot move alone; `rizzdb-lsm`'s integration tests use the seed; the scope of `cfg(not(loom))` | Fixed: a rewritten test, named as a cut; 41 + 8 sites; only `rizzdb-txn` needs the gate, and 29c's crates never dev-depend on the model |
-| spec | round 1, 16–19 (minor) | Counts in M1; the oracle in ADR 0035's amendment; `scan_stats.rs`'s doc links and visibility; C4's destination file | Fixed |
+| spec | round 1, 16–19 (minor) | Counts in M1; the oracle in ADR-0035's amendment; `scan_stats.rs`'s doc links and visibility; C4's destination file | Fixed |
 | spec | round 1, 20–22 (minor) | A one-off scratch check; ADRs citing split files; proptest regression files | Fixed: dropped; a note rule in the header; in the move discipline |
 
 Spec review, round 2 (a second fresh agent, 2026-11-26): "approvable with listed fixes"; no
@@ -1755,7 +1755,7 @@ reviewer: the full checks.
 | 5 | item 8 review, 4 (minor) | The slot lint's scope pins two `colscan` paths by hand | Fixed in `6ef9451`: 107 files scanned, no hit; a plant in `compact.rs` is caught |
 | 5 | item 8 review, 5 (minor) | `6934bff`'s message overstates: the old test already compared with the reference, which never used `column_scan_input`; the oracle still shares `ColumnScanInput::new`, `column_positions` and the format with the scan; the unit test no longer goes through the `MERGE_ALL` switch (the integration tests do) | Recorded here; no code change |
 | 5 | item 8 review, 6 (minor) | The order of frozen memtables is not observable (both scans pick by timestamp), yet the docs say "newest first" as a requirement | Not changed: the claim is false as written. Both scans replace the best entry only on a strictly newer timestamp, so on an equal `(sequence, ts)` the first source in index order wins. The docs keep "newest first" as a requirement. Whether two sources can hold one `(sequence, ts)` with different contents, and a test that pins the order if they can, goes to Phase 30a (triage table) |
-| 8 | item 8 review, 7–8 (nit) | ADR 0024's amendment does not say that a per-use justification is no longer demanded, and omits `TableProbe::lsm` from the places that name `LsmAuthority` | Fixed in `58ea375` |
+| 8 | item 8 review, 7–8 (nit) | ADR-0024's amendment does not say that a per-use justification is no longer demanded, and omits `TableProbe::lsm` from the places that name `LsmAuthority` | Fixed in `58ea375` |
 | 5 | item 8 review, 9 (nit) | `MergeAllScan::new` is `pub` with no caller outside the crate | Fixed in `1695172` |
 | 8 | item 8 review, 10 (nit) | `LsmHooks` repeats `trees` and `flush_oldest` of `LsmStorage` | Accepted: `lsm_flush` reached `flush_oldest` through the probe before; collapsing the two is not a forwarding change |
 

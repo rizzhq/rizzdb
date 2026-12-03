@@ -4,7 +4,7 @@
 - **Log:** `docs/archive/phases/logs/phase-29a-log.md`
 - **Plan section:** [P3 plan, Phase 29](../p3-plan.md#phase-29--deletion-and-crate-boundaries)
   (split into 29a deletion and 29b crate boundaries, decision-log row 82)
-- **ADRs:** amends 0036 and 0018 (format recognition; an older magic is never a fallback),
+- **ADRs:** amends ADR-0036 and ADR-0018 (format recognition; an older magic is never a fallback),
   0024 (single-implementor traits), 0038 and 0040 (export vestiges); no new ADR
 - **References:** none studied; the phase deletes and gates existing code and designs nothing.
 - **Gate for every claim:** local checks only, until GitHub Actions starts jobs (row 81).
@@ -152,7 +152,7 @@ The torn-header, corruption and crash tests of the current format stay unchanged
 - **Export.** `Vfs::export` returns `Result<u64>` (bytes copied) and takes no mode;
   `Vfs::local_dir` goes from the trait and every implementor; `BackupOptions.mode` and
   `BackupReport.linked_bytes` go; the bench's `--copy` flag goes from the binary and from
-  `gce-startup.sh` in the same commit. ADR 0038 and 0040 get a dated amendment.
+  `gce-startup.sh` in the same commit. ADR-0038 and ADR-0040 get a dated amendment.
 - **`Chunk.shadows`**, `Chunk::shadows_below`, `DeltaWriter.shadow_prefix` and
   `shadows_open`, `DeltaRoot.shadow_prefix` and `DeltaRoot::reclaimable_at` go;
   `self.rows.insert(row)` stays. `DeltaRoot`'s heap-bytes figure drops by the prefix it no
@@ -176,7 +176,7 @@ four production traits, so the read-fault wrapper is unaffected) and `TableProbe
 returns `Option<&LsmAuthority>`. Trait methods become inherent `pub(crate)` methods with the
 same bodies; where both traits declare the same method (`trees`, `flush_oldest`) or the trait
 impl only delegates to an existing inherent method (`set_install_hook`, `set_flush_hook`), one
-inherent method remains. ADR 0024 gets a dated amendment.
+inherent method remains. ADR-0024 gets a dated amendment.
 
 Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued`, `Tokened`
 (each has a test or loom double the unit and loom tests are written against), `Reader`,
@@ -338,11 +338,11 @@ lines are net (negative = removed).
 | # | Item | Acceptance criteria | Est. prod / test lines | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `count-lines.sh`; baseline in the log | Criterion 7's script | 80 (shell) / 0 | — | Reviewed | `63c28dd` |
-| 2 | `UnsupportedFormat`; manifest formats 1–7, `AnyManifest`, `legacy_database`; ADR 0036, 0018 amendments | Criterion 1 for manifests | −350 / −500 | 1 | Reviewed | `c8cecc5`, `5475b61`, `89b89e2`, `cda40ce` |
+| 2 | `UnsupportedFormat`; manifest formats 1–7, `AnyManifest`, `legacy_database`; ADR-0036, ADR-0018 amendments | Criterion 1 for manifests | −350 / −500 | 1 | Reviewed | `c8cecc5`, `5475b61`, `89b89e2`, `cda40ce` |
 | 3 | WAL formats 1–5, payload formats 1–5, test encoders, table tests | Criterion 1 | −400 / −1 200 | 2 | Reviewed | `b58991f`, `6c7b4d3`, `39e297d` |
-| 4 | Export vestiges; ADR 0038, 0040 amendments | Criterion 2 | −80 / −100 | — | Reviewed | `1cbb8ea` |
+| 4 | Export vestiges; ADR-0038, ADR-0040 amendments | Criterion 2 | −80 / −100 | — | Reviewed | `1cbb8ea` |
 | 5 | `Chunk.shadows`, `Representation`, `Reader` methods, `ApplySink` docs | Criterion 2 | −140 / −60 | — | Reviewed | `9867e73`, `c3d01f8`, `0b35803` |
-| 6 | `TableStorage`, `LsmProbe` retired; ADR 0024 amendment | Criterion 3 | −120 / 0 | — | Reviewed | `503c3b3` |
+| 6 | `TableStorage`, `LsmProbe` retired; ADR-0024 amendment | Criterion 3 | −120 / 0 | — | Reviewed | `503c3b3` |
 | 7 | `testing` feature in `rizzdb-log` and `rizzdb-lsm` | Criterion 4 for those crates | +40 / 0 | 3 | Reviewed | `ed11e90` |
 | 8 | `testing` feature in `rizzdb-txn` and `rizzdb-query`; env switches; the checks and lints | Criterion 4 | +250 / +30 | 6, 7 | Reviewed | `5f13872`, `4774706` |
 | 9 | `rizzdb-bench` `verify` feature; `gce-startup.sh`; `crash-campaign.sh` | Criterion 5 | +120 / 0 | 8 | Reviewed | `dd21a4d` |
@@ -367,7 +367,7 @@ Closed on 2026-11-26 (decision-log row 97). **Every claim rests on local checks 
 | --- | --- | --- |
 | 1 One format check | Met | Table tests at the log layer and through the engine; the `ultra` review's 17 mutations, each caught by a test; crash campaigns after items 2–3, after the review fixes and at the close: 300 of 300 each |
 | 2 Vestiges gone | Met | `grep` proofs in the log; review of items 4–6 (no blocking or major finding) |
-| 3 Single-implementor traits retired | Met | The same review; ADR 0024 amended |
+| 3 Single-implementor traits retired | Met | The same review; ADR-0024 amended |
 | 4 No test hook without `testing` | Met | The no-feature clippy and both documentation builds; two lint rules (`cargo tree --target all`; the gate lint); the review of items 7–10 found the feature-off defaults equal to the old ones |
 | 5 Benchmarks without test machinery | Met | `check-bench-plain.sh`: 11 commands, `testing: off` |
 | 6 Validated constructors | **Met with a confined exception** (row 95) | The four column decoders append through a raw accessor under a lint and check in debug builds only |

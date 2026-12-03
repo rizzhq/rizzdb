@@ -262,7 +262,7 @@ Spec review, round 1 (fresh agent, 2026-11-26): no blocking finding, 8 major, 14
 | spec | round 1, 15–18 (minor) | Raw output: comparison tool unnamed, gateway 404 ambiguity, recovery path, defaults | Fixed: `verify-raw.sh`, retry-then-stop, last commit recorded in the README, defaults stated |
 | spec | round 1, 19 (minor) | Criterion 4's title against the fallback | Fixed: "that the bucket holds" |
 | spec | round 1, 20 (minor) | Campaign archive is ephemeral locally | Fixed: summary verbatim in this log; the triage row closes with the hosted run |
-| spec | round 1, 21 (minor) | The ADR index does not map RFC sections | Fixed: the banner lists ADRs 0013–0021 with status; section claims only from ADR text |
+| spec | round 1, 21 (minor) | The ADR index does not map RFC sections | Fixed: the banner lists ADR-0013–ADR-0021 with status; section claims only from ADR text |
 | spec | round 1, 22 (minor) | Two hosted runs needed; status with item 7 pending | Fixed |
 | spec | round 1, note | "amends ADR N" lint suggestion unaddressed | Out of scope, left for the user's triage (spec, Scope) |
 
@@ -275,11 +275,11 @@ commit pipeline, backup text and the banner's nine ADR statuses as clean.
 
 | Item | Source | Finding (symbol or file) | Resolution |
 | --- | --- | --- | --- |
-| 5 | docs review, A1 (major) | "Secondary indexes are derived … each with a coverage contract" contradicts ADR 0029 decision 1 (ordered-index trees are authority); the spec's verdict wording had the same error | Fixed in the README: ordered indexes are trees of the table, bitmap/facet indexes are derived with a coverage contract |
+| 5 | docs review, A1 (major) | "Secondary indexes are derived … each with a coverage contract" contradicts ADR-0029 decision 1 (ordered-index trees are authority); the spec's verdict wording had the same error | Fixed in the README: ordered indexes are trees of the table, bitmap/facet indexes are derived with a coverage contract |
 | 5 | docs review, A2 (major) | Missing present-day fact: the default configuration runs no background work | Fixed: a "Maintenance today" paragraph; the ordered-index build note |
 | 5 | docs review, A3 (major) | The joint review's rows are 48–65, not 63–77; `p2-plan.md` still said "pending the joint review" | Fixed in both |
 | 5 | docs review, A4–A8 (minor) | Phase 29's split not reflected; `DuplicateKey` omitted and "write skew … tested" overstated; sharding and object storage are not in P5; no link to the comparison table; `AGENTS.md` index line not updated | Fixed, each as proposed; the P3 plan's phase table names 29a and 29b |
-| 5 | docs review, A9–A10 (minor, nit) | Banner: ADR 0023 does not name WAL format 2 as replaced; "amends" against the index's "superseded in part" | Fixed: the claim cites ADR 0018's amendments and header |
+| 5 | docs review, A9–A10 (minor, nit) | Banner: ADR-0023 does not name WAL format 2 as replaced; "amends" against the index's "superseded in part" | Fixed: the claim cites ADR-0018's amendments and header |
 | 5 | docs review, A11–A12 (nit) | `rizzdb-column` is the row tree's memtable only; the env switches are debug-only; "since 2026-11-14" unsourced | Fixed |
 | 6 | docs review, B1 (blocking) | The analytics section contradicted the common rules: "exactly as P2's suite" means the default configuration with no executor, a forced full compaction and a median of three DuckDB rounds | Fixed: the table's analytics row follows the common rules and one timing protocol for both systems; it says it is not P2's protocol and that the close measurement reports criterion 4 by P2's protocol beside it |
 | 6 | docs review, B2 (blocking) | The steady-state rule was not mechanically evaluable and, read strictly, unreachable for one thread | Fixed: counters, when sampled, the condition (a completed flush), extension of the same run to 600 s, the mark for an unsatisfied run, run order; maintenance counts always reported |

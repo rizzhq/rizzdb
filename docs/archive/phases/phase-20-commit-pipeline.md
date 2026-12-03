@@ -9,7 +9,7 @@
 
 ## Goal and exit criteria
 
-1. **Group commit.** ADR 0023's pipeline is implemented:
+1. **Group commit.** ADR-0023's pipeline is implemented:
    - a sequence step in the section;
    - leader-based durability outside it;
    - flat-combining publication in `commit_ts` order;
@@ -31,7 +31,7 @@
    - the work bound with the new lock classes;
    - the full DoD.
 5. **Fairness (measured).** `per_writer` fewest/most under saturation is reported. It is not
-   gated: the section stays a `std::sync::Mutex` (ADR 0023 decision 7).
+   gated: the section stays a `std::sync::Mutex` (ADR-0023 decision 7).
 6. **WAL preallocation (measured, not required).** A variant that writes new segments
    zero-filled to their full size before use, so `sync_data` does not journal a size change.
    It is adopted if NVMe `sync_data` p50 drops by ≥ 25 % in `commit-disk` W = 1; otherwise it
@@ -39,7 +39,7 @@
 
 ## Scope
 
-**In:** exits 1–6, ADR 0023, the ADR 0019 amendment, the e-shop re-run.
+**In:** exits 1–6, ADR-0023, the ADR-0019 amendment, the e-shop re-run.
 
 **Out:**
 - parallel apply;
@@ -195,7 +195,7 @@ with the conservative option chosen:
    never read again; `recovery::finish` removes `wal-<N+1>` if it exists and creates the fresh
    segment there. Stale frames after the tear thus never share a read segment with reused
    timestamps (`torn_group_recovers_a_prefix_and_new_commits_follow`).
-5. **Maintenance priority gate.** The spec has the sequence step skip the gate; ADR 0023
+5. **Maintenance priority gate.** The spec has the sequence step skip the gate; ADR-0023
    decision 7 keeps it, and `committers_yield_to_a_waiting_install_within_the_bound` tests it.
    Kept for the sequence step (`txn_section`: gate, then the non-draining acquisition), skipped
    by the publish step and the test getters (`sequence_section`).
@@ -220,7 +220,7 @@ with the conservative option chosen:
 10. **`commit_traced`** returns `CommitTrace { assigned, visible }`; the stress test sequences
     a commit at `assigned` (it was validated against every commit up to it, in-flight ones
     included).
-11. **Lock class.** One new class, `LockClass::Durability` (rank `LEAF`), as ADR 0023 decision
+11. **Lock class.** One new class, `LockClass::Durability` (rank `LEAF`), as ADR-0023 decision
     8 says; the sync-point cell is the leader state's `point` field (one mutex), so the
     "two lock classes" of the spec header are `Commit` (unchanged) and `Durability`.
 12. **Crash loop.** `crash_loop_durability(…, async_ratio)` and `rizzdb-experiment crash
@@ -229,7 +229,7 @@ with the conservative option chosen:
     (its drain's sync) ends the run like `Io`. The pinned LSM seed moved to 374.
 
 13. **Code review fixes (`Work-Item: phase-20/review`).** (a) The residual bit-rot window of
-    the final synced group is stated in ADR 0023's amendment; recovery already never reuses
+    the final synced group is stated in ADR-0023's amendment; recovery already never reuses
     the recovered segment (its fresh segment), and `Engine` drop now drains (syncing everything
     assigned) and seals the WAL (`WalWriter::seal`: sync, then a new empty segment), so after
     a clean close the last group is in a segment that admits no tear. A marker record was not
@@ -400,7 +400,7 @@ sections; the stress test's density check uses `assigned`.
 | Item | Source | Finding | Resolution |
 | --- | --- | --- | --- |
 | spec | agent review | 1 Drain missed most section holders | Drain in the acquisition function; non-draining variant only for sequence and publish |
-| spec | agent review | 2 Publish state without an owner | Flat combining under the one section; all state stays there (ADR 0023 decision 2) |
+| spec | agent review | 2 Publish state without an owner | Flat combining under the one section; all state stays there (ADR-0023 decision 2) |
 | spec | agent review | 3 Recovery refuses a torn group | Torn-group rule in the last segment; tests (decision 5) |
 | spec | agent review | 4 Sync failure does not freeze `durable_ts` | Permanent WAL failure flag shared with the sync handle |
 | spec | agent review | 5 Keys recorded before an append that can fail | Validate and append first, then record and advance |
@@ -418,7 +418,7 @@ sections; the stress test's density check uses `assigned`.
 | spec | agent review 2 | 5 Leader panic | Drop guard: clear, poison, wake |
 | spec | agent review 2 | 6 Outcome mapping; queue head outside the section | `CommitOutcomeUnknown` after sequencing; `lowest_pending_sync` atomic |
 | spec | agent review 2 | 7 Async latency, rollover cost, priority gate, test getters | ADR text; rollover counted; non-draining variant skips the gate and serves the getters |
-| 1–3 | code review | 1 Bit rot in the final synced group passes as a torn group (no later frame witnesses its sync) | ADR 0023 amendment states the residual window; clean close seals the WAL; the loss is reported at open; tests `bit_rot_in_the_final_synced_group_is_reported_and_seal_closes_the_window`, `bit_rot_in_the_final_synced_group_is_reported_at_open`; no strict mode (note 13) |
+| 1–3 | code review | 1 Bit rot in the final synced group passes as a torn group (no later frame witnesses its sync) | ADR-0023 amendment states the residual window; clean close seals the WAL; the loss is reported at open; tests `bit_rot_in_the_final_synced_group_is_reported_and_seal_closes_the_window`, `bit_rot_in_the_final_synced_group_is_reported_at_open`; no strict mode (note 13) |
 | 1–3 | code review | 2 Concurrent `fdatasync` of one file description can succeed after another consumed the error | Syncs serialized under `WalShared::sync_lock` with the failure flag set first; test `syncs_are_serialized_and_a_failure_is_final` |
 | 1–3 | code review | 3 An `Async` commit ahead of a `Sync` one waited for its sync | Durability step only if the oldest pending `Sync` is at or before the commit; test `an_async_commit_ahead_of_a_sync_one_does_not_wait_for_its_sync` |
 | 1–3 | code review | 4 `CommitOutcomeUnknown` for an append refused before anything was written | `Poisoned` (WAL and sequence step) |

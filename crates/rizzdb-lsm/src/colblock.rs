@@ -113,7 +113,7 @@ pub fn unpack_one(bytes: &[u8], width: u8, i: usize) -> u64 {
 /// A zone bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZoneValue {
-    /// The integer of an `I64` type (`Int64`, decimal units, days, microseconds; ADR 0026:
+    /// The integer of an `I64` type (`Int64`, decimal units, days, microseconds; ADR-0026:
     /// physical order is logical order).
     Int(i64),
     /// Float64 (canonical, `F64` order).

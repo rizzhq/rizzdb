@@ -1,5 +1,5 @@
 //! The schema of one generation of the delta log (Phase 25b: what remains of the projection
-//! segment, ADR 0035 decision 3).
+//! segment, ADR-0035 decision 3).
 
 use rizzdb_core::DataType;
 

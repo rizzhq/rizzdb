@@ -1,4 +1,4 @@
-//! Phase 67 (`#41`): the profile of one query, like RocksDB's `PerfContext` or ClickHouse's
+//! Phase 67 (ISS-0041): the profile of one query, like RocksDB's `PerfContext` or ClickHouse's
 //! `ProfileEvents`: what the query read and where its time went.
 //!
 //! A query runs on its caller's thread, so the profile is thread-local. Inside [`capture`] the
@@ -8,7 +8,7 @@
 //! is taken out of the outer one, so the phases of a query sum to at most its total, and the
 //! rest ([`QueryProfile::other_nanos`]) is the code no phase covers.
 //!
-//! Measurement only (ADR 0017): the wall clock read here decides nothing in the engine.
+//! Measurement only (ADR-0017): the wall clock read here decides nothing in the engine.
 
 use std::cell::Cell;
 use std::fmt;

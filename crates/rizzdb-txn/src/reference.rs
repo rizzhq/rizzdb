@@ -1,4 +1,4 @@
-//! The reference authority (ADR 0013; Phase 8 spec, "Reference authority"): the P0 version
+//! The reference authority (ADR-0013; Phase 8 spec, "Reference authority"): the P0 version
 //! map (version chains, key map, `next_sequence`) behind one `RwLock` per table, with the P0
 //! algorithms unchanged. The production authority until Phase 13, the reference afterwards.
 
@@ -61,7 +61,7 @@ struct Versions {
     popped_cum: u64,
     /// Encoded bytes of the latest version of every live row.
     live_bytes: u64,
-    /// Phase 23 (ADR 0029 decision 6): the table's ordered indexes, the oracle form.
+    /// Phase 23 (ADR-0029 decision 6): the table's ordered indexes, the oracle form.
     indexes: BTreeMap<IndexId, RefIndex>,
 }
 
@@ -140,7 +140,7 @@ impl Versions {
             .map_or(self.popped_cum, |i| self.changes[i].cum)
     }
 
-    /// P0's per-row rule at `horizon` (ADR 0006): keeps the version visible at the horizon
+    /// P0's per-row rule at `horizon` (ADR-0006): keeps the version visible at the horizon
     /// unless it is a tombstone, and everything newer; a chain that becomes empty is removed
     /// with its key-set entry. Idempotent. Removes at most `max` versions (the oldest first,
     /// so reads at or above `horizon` are unaffected by a partial step) and returns how many
@@ -242,7 +242,7 @@ impl Versions {
         );
     }
 
-    /// The row-level record rules the durable layer no longer checks at runtime (ADR 0017
+    /// The row-level record rules the durable layer no longer checks at runtime (ADR-0017
     /// amendment 8; debug builds): a delete or update finds a live row, an update keeps the
     /// key, and an inserted key has no live owner; a patch (Phase 22) finds a live row.
     fn check_record_rules(&self, def: &TableDef, a: &Applied<'_>) {
@@ -328,11 +328,11 @@ impl Versions {
     }
 }
 
-/// The P0 version map as a table storage (ADR 0024 traits).
+/// The P0 version map as a table storage (ADR-0024 traits).
 #[derive(Debug)]
 pub(crate) struct RefAuthority {
     def: TableDef,
-    /// The engine's lock statistics (ADR 0019).
+    /// The engine's lock statistics (ADR-0019).
     locks: std::sync::Arc<LockStats>,
     /// Next `RowId` sequence; `fetch_add` without the lock.
     next_sequence: AtomicU64,
@@ -868,7 +868,7 @@ impl ApplySink for RefAuthority {
         for applied in mutations {
             let m = applied.mutation;
             debug_assert_eq!(m.table, self.def.id, "mutation of another table");
-            // Replay raises the counter above every replayed `RowId` (ADR 0018); at runtime
+            // Replay raises the counter above every replayed `RowId` (ADR-0018); at runtime
             // the sequence was allocated here, so this changes nothing.
             self.next_sequence
                 .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
@@ -982,7 +982,7 @@ impl Gc for RefAuthority {
             horizon,
             ..GcStats::default()
         };
-        // Work: each entry visited costs the versions it removed, at least 1 (ADR 0019 items:
+        // Work: each entry visited costs the versions it removed, at least 1 (ADR-0019 items:
         // change-list entries and versions removed); at most `max` per step.
         let max = max.max(1);
         let mut work = 0;
@@ -1070,7 +1070,7 @@ impl Gc for RefAuthority {
             };
             batch.rows.push((*id, Some(retained)));
         }
-        v.work(work); // retained versions walked (ADR 0019)
+        v.work(work); // retained versions walked (ADR-0019)
         Ok(batch)
     }
 }
@@ -1391,7 +1391,7 @@ mod tests {
         }
 
         /// Retained and live bytes equal the model on random histories with random horizons and
-        /// partial and complete GC passes (ADR 0017 amendment 3; exit criterion 4).
+        /// partial and complete GC passes (ADR-0017 amendment 3; exit criterion 4).
         #[test]
         fn retained_and_live_bytes_match_the_model(seed in any::<u64>(), batch in 1usize..=5) {
             let mut h = History::new(seed);
@@ -1447,7 +1447,7 @@ mod tests {
         }
     }
 
-    /// ADR 0024 decision 3: a read above `applied_through` (a snapshot no commit to this table
+    /// ADR-0024 decision 3: a read above `applied_through` (a snapshot no commit to this table
     /// reached since) sees the table's last commit; a read below the lower bound is safe (the
     /// read guard discards it). No per-table upper assert remains.
     #[test]

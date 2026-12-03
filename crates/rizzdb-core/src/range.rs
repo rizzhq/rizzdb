@@ -1,5 +1,5 @@
-//! Primary-key ranges (Phase 3 spec, "Key ranges"; Phase 22: ranges of encoded keys, ADR 0025
-//! decision 4) and ordered-index ranges (Phase 23, ADR 0029: [`KeyRange::index`]).
+//! Primary-key ranges (Phase 3 spec, "Key ranges"; Phase 22: ranges of encoded keys, ADR-0025
+//! decision 4) and ordered-index ranges (Phase 23, ADR-0029: [`KeyRange::index`]).
 
 use std::ops::Bound;
 
@@ -9,7 +9,7 @@ use crate::schema::TableDef;
 use crate::types::DataType;
 use crate::value::Value;
 
-/// A range of encoded keys (ADR 0025 decision 4), built from bounds on value prefixes of a
+/// A range of encoded keys (ADR-0025 decision 4), built from bounds on value prefixes of a
 /// table's key ([`KeyRange::from_values`], [`KeyRange::prefix`]). A non-empty range's bounds
 /// are valid `BTreeMap::range` bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,7 +273,7 @@ impl KeyRange {
     }
 }
 
-/// A range of ordered-index entries (ADR 0029): a [`KeyRange`] of entry bytes, built by
+/// A range of ordered-index entries (ADR-0029): a [`KeyRange`] of entry bytes, built by
 /// [`KeyRange::index`]. Entries carry a `RowId` suffix, so a range bound on a tuple prefix
 /// bounds every entry extending it.
 pub type IndexKeyRange = KeyRange;

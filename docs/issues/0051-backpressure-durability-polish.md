@@ -1,0 +1,17 @@
+---
+id: ISS-0051
+title: "Backpressure & durability polish"
+status: planned
+priority: P1
+milestone: demo
+depends: [ISS-0039]
+split-from: ISS-0043
+created: 2026-12-03
+---
+
+# ISS-0051 — Backpressure & durability polish
+
+## Goal
+
+- Slowdown stage before `WriteStalled`, durable failure state for failed ordered-index builds,
+  long-snapshot GC/dirty-set handling.

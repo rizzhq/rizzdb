@@ -22,7 +22,7 @@ Exit criteria:
    minimums hold for answered column and index executions per query shape (plain, aggregate,
    with own writes), for applicability, and for the representation counters that prove the real
    machinery ran (merged and pruned column scans, post-compaction scans, index false positives).
-3. **Semantics.** Unit tests for ADR 0010: three-valued filters, NULL groups, NaN ordering,
+3. **Semantics.** Unit tests for ADR-0010: three-valued filters, NULL groups, NaN ordering,
    `SUM(Int64)` overflow, empty inputs, `AVG(Int64)`, ordering under `Asc`/`Desc`.
 4. **Plans.** Automatic selection follows the rules below (unit tests per rule); `explain`
    prints the chosen plan; a forced path that is not applicable fails with
@@ -58,7 +58,7 @@ pub struct ResultSet { pub columns: Vec<(String, DataType)>, pub rows: Vec<Vec<V
 ```
 
 - **Binding** (`Query::bind(&TableDef) -> Result<BoundQuery>`): names resolve to `ColumnId`
-  (`UnknownColumnName`). No implicit casts (ADR 0010); violations are `InvalidQuery`:
+  (`UnknownColumnName`). No implicit casts (ADR-0010); violations are `InvalidQuery`:
   - comparison operands have the same type, or one side is a `NULL` literal (the comparison is
     then `NULL`); `Json` supports only `=`/`<>`;
   - `And`/`Or`/`Not` operands and the filter are `Bool` or a `NULL` literal (`filter(lit(NULL))`
@@ -67,7 +67,7 @@ pub struct ResultSet { pub columns: Vec<(String, DataType)>, pub rows: Vec<Vec<V
   - `GROUP BY` and `ORDER BY` on `Json` are rejected; duplicate output names are rejected;
   - with aggregates `select` must be empty; `order_by` names an output column (group columns and
     aggregate outputs named `count(*)`, `sum(value)`, …).
-- **Semantics** (ADR 0010): three-valued logic, filters keep only `TRUE`; values compare with the
+- **Semantics** (ADR-0010): three-valued logic, filters keep only `TRUE`; values compare with the
   total `Value` order within one type (NaN after `+inf`, `-0.0 = 0.0` after canonicalization).
   `COUNT(*)` counts rows, `COUNT(c)` non-NULL values; `SUM`/`MIN`/`MAX`/`AVG` ignore NULLs and are
   `NULL` over no values. `SUM(Int64)` in `i128`, `NumericOverflow` if it leaves `i64`, raised
@@ -102,7 +102,7 @@ within tolerance.
   or `Or`); a usable conjunct is `Column op Literal` or `Literal op Column` (mirrored), with
   `op ∈ {=, <, <=, >, >=}` (never `<>`) and a non-NULL literal.
 - **Scans** produce rows in `RowId` order with the transaction's write-set overlay, then `Batch`es
-  (ADR 0009) of the needed columns:
+  (ADR-0009) of the needed columns:
   - `Row`: point lookup (`get_by_pk`) for a pk `=` conjunct; range scan (`scan_range`) for pk
     range conjuncts with their bounds intersected (an empty intersection returns no rows);
     otherwise a full `scan`.
@@ -141,7 +141,7 @@ within tolerance.
 - **`Reader` trait** (in `rizzdb-query`, implemented for `Txn` and `ReadTxn`): table definition,
   projections and indexes of a table at the snapshot's catalog version, and the scans above.
 
-### ADR 0005 amendment
+### ADR-0005 amendment
 
 The write-set overlay lives in the `Txn` access methods (row scan, range scan, point lookup,
 projection scan, index lookup), each with the path's narrowing predicate as the overlay's `keep`;
@@ -173,14 +173,14 @@ executor applies one overlay"; the differential checks that all paths agree with
 | Exit criterion | Tests |
 | --- | --- |
 | 1, 2 | Differential: 5 000 histories (`query_ratio` 0.3, `projection_ratio` 0.2, `index_ratio` 0.2, `gc_ratio` 0.05, stream capacity 3); per path applicable / answered / not-covered counts per shape; ≥ 90 % covered; minimums for column merged, pruned and post-compaction scans during queries, index false positives, own-write queries per path, auto fallbacks. |
-| 3 | Unit tests in `rizzdb-core` (binding) and `rizzdb-model` (reference) for each ADR 0010 rule; kernel unit tests in `rizzdb-query` against the reference on hand-made batches. |
+| 3 | Unit tests in `rizzdb-core` (binding) and `rizzdb-model` (reference) for each ADR-0010 rule; kernel unit tests in `rizzdb-query` against the reference on hand-made batches. |
 | 4 | Planner unit tests per rule and per conjunct shape (`NOT(category = c)`, `category = c OR id = 1`, `id = NULL`, `id <> 5`, `5 < id`, intersected and empty pk ranges); forced unavailable / not-covered paths; `explain` strings. |
 
 ## Open questions
 
 None; resolved by agent judgment (decisions delegated by the user): output order and tolerance
 rules above; logical types in `rizzdb-core` so the model evaluates them without depending on the
-engine; no plan-time coverage check; ADR 0005 amended.
+engine; no plan-time coverage check; ADR-0005 amended.
 
 ## Work items
 
@@ -188,7 +188,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Logical query types, binding, errors; reference evaluator and `matches` | ADR 0010 unit tests | — | Reviewed | |
+| 1 | Logical query types, binding, errors; reference evaluator and `matches` | ADR-0010 unit tests | — | Reviewed | |
 | 2 | `rizzdb-query`: `Reader`, conjunct extraction, scans, typed kernels, operators, planner, forced paths, `explain` | Planner, conjunct and kernel tests | 1 | Reviewed | |
 | 3 | History `Query` op and differential | Exit criteria 1–2 | 2 | Reviewed | |
 
@@ -231,7 +231,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 1 | M2 NULL/NaN groups never generated | `GROUP BY value` and `category, value` |
 | spec | agent review 1 | M3 `Desc` ordering ambiguous | Reversed total order per key, ascending tie-break |
 | spec | agent review 1 | M4 `AVG(Int64)` formula not pinned; Int64 aggregates thin | Formula pinned; `avg/min/max(id)` generated |
-| spec | agent review 1 | M5 contradicts ADR 0005/0009 | ADR 0005 amended; selection vectors consumed downstream |
+| spec | agent review 1 | M5 contradicts ADR-0005/ADR-0009 | ADR-0005 amended; selection vectors consumed downstream |
 | spec | agent review 1 | M6 per-row `Value` evaluation would skew Phase 7 | Typed kernels required for comparisons and `COUNT`/`SUM` |
 | spec | agent review 1 | M7 Phase 7 schema reuse; index rule vs "selective" | Reference takes the bound query; rule documented |
 | spec | agent review 1 | L1–L4 binding gaps, NaN equality, overflow with LIMIT, near-MAX sums | Defined in Binding/Semantics/Reference |

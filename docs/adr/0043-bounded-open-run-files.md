@@ -1,10 +1,18 @@
-# 0043. A bound on open run files
+---
+id: ADR-0043
+title: "A bound on open run files"
+status: accepted
+created: 2026-12-02
+note: "(Phase 65)"
+---
+
+# ADR-0043 — A bound on open run files
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
 - **Phase / spec:** [phase-65-open-run-files-and-wal-trim](../archive/phases/phase-65-open-run-files-and-wal-trim.md)
-- **Related:** ADR 0014 (LSM row store), ADR 0011 (I/O only through `Vfs`), decision log row
-  33(d), roadmap `#31`
+- **Related:** ADR-0014 (LSM row store), ADR-0011 (I/O only through `Vfs`), decision log row
+  33(d), roadmap ISS-0031
 
 ## Context
 

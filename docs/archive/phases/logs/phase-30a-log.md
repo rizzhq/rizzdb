@@ -27,7 +27,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     `notes.txt: bootstrap succeeded`; `create_refuses_a_foreign_file_and_deletes_nothing`
     (rizzdb-txn, beside an interrupted create's leftovers) failed with `create succeeded`;
     `bootstrap_removes_each_leftover_shape_of_an_interrupted_create` (nine cases, one per
-    shape) passes before and after. ADR 0038 amended. Lines: production +21 code (+45 with
+    shape) passes before and after. ADR-0038 amended. Lines: production +21 code (+45 with
     docs) against 20; tests +141 against 40.
   - **Item 3** (`03d7648`). `create_dir_durable` is a private function of `vfs.rs` (the test
     is a unit test there). To fail at run time rather than at compile time, the seam was added
@@ -95,7 +95,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     "00000000000000000004.run", message: "not found" }`. The spec's second wrapper "fails the
     `sync_dir` after" the removal; failing that one alone lets the cleanup's last `sync_dir`
     make every removal durable, and no crash shows the defect, so the wrapper fails every
-    later one. ADR 0040 amended. Lines: production +21 −15 code against 8; tests +128 against 100.
+    later one. ADR-0040 amended. Lines: production +21 −15 code against 8; tests +128 against 100.
   - **Item 1** (`ce5bc28`). The reviewer's tests adapted: `rev_exhaustive_edges` became
     `select_i64_equals_decode_on_structural_chunks_of_every_width` (all widths 0–64, 12 bases,
     four lengths, four delta kinds, 8 bound pairs per chunk of which 6 random, seeded from
@@ -191,9 +191,9 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     against the model's evaluator, with the expected ids, on the reference, LSM and
     column-primary storages; every case agrees. Comments: the bitmap rule's and the
     residual's exclusions hold because a bitmap index holds index types only (the key types,
-    ADR 0025 decision 3; `IndexDef::validate`); the ordered `keep` pushdown's is a
+    ADR-0025 decision 3; `IndexDef::validate`); the ordered `keep` pushdown's is a
     conservative Phase 23 rule whose stated reason does not hold (canonical `F64` equality
-    is the index's order, ADR 0010, ADR 0029 decision 2). No code change. Lines: production 0
+    is the index's order, ADR-0010, ADR-0029 decision 2). No code change. Lines: production 0
     (+13 −8 comments) against 0; test +73 against 40.
   - **Item 20** (`03d9a29`). `pushdown_of` keeps the first usable conjunct's column and folds
     every usable conjunct on it with the existing `tighter`; when the fold is empty (lower
@@ -356,7 +356,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     [seven files]`); return on any barrier error fails the first. The reviewer's chaos test,
     run once and not committed: no problem over 26 operations × 2 × 10 cleanup modes × 12
     crashes; data files without a manifest remain only after a failed manifest `append` with a
-    failing cleanup sync (18 cases), which the invariant needs. ADR 0040 gains a dated entry.
+    failing cleanup sync (18 cases), which the invariant needs. ADR-0040 gains a dated entry.
   - **Batch A, findings 4 and 7** (`9a7a1d4`). The reviewer's
     `finish_refuses_a_torn_tail_covered_only_by_the_loaded_manifest`; with `covered`'s
     `is_durable()` dropped it fails with `Ok(())`. The doc comment of
@@ -713,7 +713,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     attach, no overflow, exact), the second retries twice and overflows. Besides the
     per-commit checks: the two tests 50 of 50 in a loop; the `rizzdb-txn` lib tests under
     `RIZZDB_LSM_TINY=1` and under `RIZZDB_STORAGE=column` (186 of 186 each); the loom command
-    (43 of 43, warning-free; `loom_handover_attach_misses_no_commit` calls `try_attach`). ADRs unchanged: ADR 0019 states the attach bound as "at most N
+    (43 of 43, warning-free; `loom_handover_attach_misses_no_commit` calls `try_attach`). ADRs unchanged: ADR-0019 states the attach bound as "at most N
     records" and the forced attach's 4 N mutations, and neither statement changes. The new
     counter is not added to the bench's `SyncLine` (which prints `max_attach_records`): that
     would change a report format, which the item does not name. Lines: production about 5
@@ -769,7 +769,7 @@ every fix's test fails on a revert. 26 reverts and mutants, 5 survive (one equiv
 | 6 | Minor | c268f22 | `StdVfs::list` shows regular files only: a sub-directory or symlink does not refuse `create`; a refused directory gains `LOCK` | Accepted, nothing is deleted; line in suggestions. Decision row 109 |
 | 7 | Nit | fc3a26a | Misplaced doc comment in `recovery_v2.rs`; `Engine::open` `# Errors` | Fix. Fixed in `9a7a1d4` |
 | 8 | Nit | 03d7648 | Parent-sync error reported as `create_dir` on `dir` | Fix with finding 1 (op name `sync_dir`, the parent's path). Fixed in `86e5e70` |
-| 9 | Nit | docs | ADR 0038/0040 amendments lack the `Amended:` header line and README note; `*.tmp` suggestion line missing; batch list omits item 1 | Fix. Fixed in `a8f3bd1` (the suggestion line was added in `2397c73`) |
+| 9 | Nit | docs | ADR-0038/ADR-0040 amendments lack the `Amended:` header line and README note; `*.tmp` suggestion line missing; batch list omits item 1 | Fix. Fixed in `a8f3bd1` (the suggestion line was added in `2397c73`) |
 | 10 | Pre-existing | — | `open` removes every `*.tmp` and every `wal-spare-*` name; `create` and `open` disagree on a leftover | New item 25 in this phase (decision row 109). Fixed in `241666d`, `3bba67d` |
 
 ### Batch B review (items 6, 7, 8, 13, 16, 20), `high`, at 03d9a29

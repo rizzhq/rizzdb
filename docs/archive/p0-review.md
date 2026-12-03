@@ -23,7 +23,7 @@ details live in the specs, ADRs and experiment documents it links.
 - [Phase 7b](phases/phase-7b-column-execution.md) and
   [Phase 7c](phases/phase-7c-columnar-delta-and-exact-index.md), added at the review's request:
   the column path executes on encoded segments; the delta store is columnar; the index keeps
-  a dirty set and answers clean candidates without the row store (ADR 0008 amended).
+  a dirty set and answers clean candidates without the row store (ADR-0008 amended).
   10-minute correctness re-runs with 0 divergences after each.
 
 ## Phases
@@ -89,7 +89,7 @@ limitation, a torn frame embedding a valid frame).
 5. **Run length**: one hour instead of multi-hour; RSS growth is allocator retention, but a
    longer run would also exercise rarer interleavings.
 6. **Column-primary partitions** (raised at the review, 2026-11-01): the README allows a
-   future column-primary partition; P0 made the row store the only authority (ADR 0001). The
+   future column-primary partition; P0 made the row store the only authority (ADR-0001). The
    RFC must say what a column-authoritative partition needs: conflict checks by key without a
    row store, durable segments and delta with crash-safe compaction, and point reads.
 7. **Reference and optimized implementations (for discussion, not a rule)** (raised at the

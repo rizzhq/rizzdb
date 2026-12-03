@@ -170,7 +170,7 @@ lifetime): known gap, Phase 17.
 | Index | 3 B/row | 9.6 B/row |
 | Total / row store (V4, ≤ 2.0) | 1.065 | **1.074** (confirmed) |
 
-The index grew by the writer-side latest-value table (4 B per row, ADR 0016 amendment 5) plus
+The index grew by the writer-side latest-value table (4 B per row, ADR-0016 amendment 5) plus
 the persistent maps' node overhead (`PMap` nodes of 16 entries with `Arc`s, one-container
 `RoaringBitmap`s per 2^16 chunk) and the value codes. The projection's delta log costs what the
 P0 delta did (fixed chunks of `AtomicU64` slots, allocated per 1 024 entries); after a
@@ -242,5 +242,5 @@ exercise the forced paths. Those are tested elsewhere: the forced handover attac
 4 N-mutation cap and the restart above it in `handover.rs`
 (`the_third_attach_attempt_applies_a_queue_within_the_cap`,
 `an_attach_queue_over_the_cap_restarts_the_handover`), and a forced follower registration in
-the saturation test (`swaps_install_under_saturation`, tail at most 20 400 entries; ADR 0019,
+the saturation test (`swaps_install_under_saturation`, tail at most 20 400 entries; ADR-0019,
 Phase 11 amendment 2).

@@ -5,7 +5,7 @@
 //! succeeds; the re-persist writes what replayed a mutation and raises the rest; both LSM
 //! rule-A orders (exit 4d); the tables' last-mutation timestamps after recovery (code review of
 //! item 5a, M1); a randomized differential with reopen steps against a model and against an
-//! engine that rebuilt its representations. Phase 25b (ADR 0035): the representation `P` is a
+//! engine that rebuilt its representations. Phase 25b (ADR-0035): the representation `P` is a
 //! bitmap index on `k` in place of the projection `P (k, v)`.
 
 #![allow(clippy::unwrap_used)]
@@ -1203,7 +1203,7 @@ fn loaded_representations_replay_patches_the_table_replays() {
 /// Phase 22 item 8c (test plan, the derived-only cases): with the representations held below
 /// the table (LSM rule A), the records between are replayed only for them. A patch there gives
 /// them no after-image: the loaded indexes replay it by the patch rule (one naming the column
-/// of `I`, one not) and stay loaded; afterwards both equal the row store. Phase 25b (ADR 0035):
+/// of `I`, one not) and stay loaded; afterwards both equal the row store. Phase 25b (ADR-0035):
 /// the projection that was rebuilt at such a patch (Phase 22 decision 10) is deleted, and so
 /// is the designed-rebuild exception of `content_fallbacks`.
 #[test]

@@ -426,7 +426,7 @@ fn replay_case(seed: u64, before: usize, after: usize) -> Coverage {
     coverage
 }
 
-/// Phase 24 (ADR 0031 decision 3; spec review round 1, L6): a writer loaded from an index file
+/// Phase 24 (ADR-0031 decision 3; spec review round 1, L6): a writer loaded from an index file
 /// replays puts that keep a row's value without the dirty-on-change rule (`replay_exact`: no
 /// skip counted, the loaded D untouched, every replayed row exact), and after its settle (D
 /// empty, every bit exact) the live rule applies: a put keeping the value is skipped and
@@ -750,7 +750,7 @@ fn a_settled_writer_applies_commits_like_a_built_one() {
     assert_eq!(image.dirty_values[&0], both);
 }
 
-/// NULL index values (code review of item 4, L5a). Indexed columns are NOT NULL (ADR 0008,
+/// NULL index values (code review of item 4, L5a). Indexed columns are NOT NULL (ADR-0008,
 /// `TableDef` validation), so no engine history holds one; the format allows NULL (X5), so a
 /// root with a NULL bitmap (here on a row of D and a clean row) round trips, and replayed NULL
 /// puts resolve rows of D and move clean rows, as for any other value.

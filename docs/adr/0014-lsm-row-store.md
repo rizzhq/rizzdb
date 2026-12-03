@@ -1,16 +1,24 @@
-# 0014. LSM tree for the row-primary store
+---
+id: ADR-0014
+title: "LSM tree for the row-primary store"
+status: accepted
+created: 2026-11-02
+amended-by: [ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037]
+---
+
+# ADR-0014 — LSM tree for the row-primary store
 
 - **Status:** Accepted (2026-11-03, with the Phase 13b spec, amendments below)
-- **Audit (2026-11-26):** Amended by ADR 0025, 0029, 0034, 0036, 0037. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.2, question 1)
-- **Related:** ADR 0002, 0013, 0015, 0018; README open question 1
+- **Related:** ADR-0002, ADR-0013, ADR-0015, ADR-0018; README open question 1
 
 ## Context
 
 The row-primary authority must hold data larger than memory. A B+tree with background page
-flushing needs physical page logging (amending ADR 0002); copy-on-write pages amplify random
+flushing needs physical page logging (amending ADR-0002); copy-on-write pages amplify random
 writes; an LSM keeps the logical WAL sufficient and has the same shape as the column-primary
 design (immutable files + in-memory part + manifest + compaction). Decided with the user
 2026-11-02 after comparing expected OLTP costs (short ranges about 1.5–3× slower than a
@@ -21,13 +29,13 @@ B+tree, writes as fast or faster).
 - The row-primary store is an **LSM tree implemented in RizzDB** (no embedded library: ADR
   0001's reason, owning and simulating recovery, holds).
 - **Memtable** = the in-memory part, applied synchronously in the commit section, readable
-  without blocking (ADR 0016).
+  without blocking (ADR-0016).
 - **Runs** = immutable sorted files of entries keyed by `(RowId, commit_ts)` holding the row
   image or a tombstone, with a Bloom filter and a block index each, named in the manifest
-  (ADR 0018). A memtable flush is a checkpoint of this component.
+  (ADR-0018). A memtable flush is a checkpoint of this component.
 - **Versions are entries:** a read at `T` takes, per `RowId`, the newest entry with
   `commit_ts <= T` across memtable and runs. Compaction drops an entry if a newer entry of the
-  same row has `commit_ts <=` the version horizon (ADR 0017). It drops a tombstone only if its
+  same row has `commit_ts <=` the version horizon (ADR-0017). It drops a tombstone only if its
   `commit_ts <=` the version horizon, it is the newest entry of its row at or below the horizon,
   and no run outside the compaction holds older entries of that row.
 - **Key index** = a second LSM of `key → (RowId, commit_ts)` entries, versioned the same way
@@ -36,13 +44,13 @@ B+tree, writes as fast or faster).
 - **Primary-key ranges** are a key-index range scan plus one `RowId` lookup per row in the row
   LSM (runs are ordered by `RowId`, not by key). Keys that grow with insertion order keep
   `RowId` order close to key order, which keeps these lookups local.
-- **Compaction** works in bounded steps (ADR 0019), writes new runs, syncs them and installs
+- **Compaction** works in bounded steps (ADR-0019), writes new runs, syncs them and installs
   them through the checkpointer's manifest switch.
-- Read mitigations: Bloom filters, a decoded-block cache (ADR 0018 I/O), a small level 0.
+- Read mitigations: Bloom filters, a decoded-block cache (ADR-0018 I/O), a small level 0.
 
 ## Alternatives considered
 
-- **B+tree with page logging:** best point reads; amends ADR 0002 and adds a second durability
+- **B+tree with page logging:** best point reads; amends ADR-0002 and adds a second durability
   model.
 - **B+tree with copy-on-write pages:** simple recovery; high write amplification, one writer.
 - **Embedded LSM library (RocksDB, fjall):** fastest start; recovery we cannot own or simulate.
@@ -78,7 +86,7 @@ Accepted with these clarifications ([Phase 13b spec](../archive/phases/phase-13b
 7. **Authority reads are fallible** (`StorageCorrupted`, `Io`); writes stall before the commit
    section (`WriteStalled` after `stall_timeout`).
 8. **Retained bytes** from the superseded lengths the transaction knows, in a bucketed prefix log.
-9. **The flushing rule** of ADR 0017 is met by size- and age-based flushes (60 s).
+9. **The flushing rule** of ADR-0017 is met by size- and age-based flushes (60 s).
 10. **The reference authority** stays an engine configuration and the oracle; new tables are LSM
     tables; existing full-state tables stay on the reference authority (mixed databases).
     **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
@@ -116,7 +124,7 @@ tree after small flushes. Decided by agent judgment (delegated 2026-11-02), spec
     `Engine::checkpoint_flushing()` flushes every memtable. This narrows the Decision's "a
     memtable flush is a checkpoint of this component" ("Runs"): a flush is still the only thing
     that raises an LSM table's `replay_from` past data, but an engine checkpoint is no longer
-    always a flush (ADR 0018 amendment note). Known limitation: at low write rates the 60-s
+    always a flush (ADR-0018 amendment note). Known limitation: at low write rates the 60-s
     flushes stay small, so write amplification still follows the L1 size there (Phase 17).
 14. **No level-0 tombstone push-down under write traffic.** GC picking pushes level 0 down only
     while the table's memtables are empty or when the push-down is a trivial move (amendment 4's
@@ -144,15 +152,15 @@ table part of the checkpoint, as before Phase 14.
 ### Amendment note (Phase 15 spec, 2026-11-13)
 
 Run header byte 17 (the first padding byte) is the **block format**: 0 entries (every 13b run),
-1 columns (the row tree of a column-primary table, ADR 0015). Footer bytes 24–28 (reserved, zero
+1 columns (the row tree of a column-primary table, ADR-0015). Footer bytes 24–28 (reserved, zero
 in 13b) hold the length of a column run's **zone block**, which lies between the properties and
 the footer and is covered by `meta_crc`. The key tree stays in the entries format. A cached
 column block keeps its raw bytes and materializes rows lazily after a whole-block check at
 insert; its charge is fixed at insert as an upper bound (Phase 15 spec, decision 9).
 
-### Amendment note (Phase 26 item 26a/4, 2026-11-23; ADR 0037)
+### Amendment note (Phase 26 item 26a/4, 2026-11-23; ADR-0037)
 
-[ADR 0037](0037-change-driven-storage-policy.md) amends decisions 4 and 9 ([Phase 26
+[ADR-0037](0037-change-driven-storage-policy.md) amends decisions 4 and 9 ([Phase 26
 spec](../archive/phases/phase-26-operations-base.md), "Freeze and level-0 rules"):
 
 - **Decision 4, level-0 compaction.** Level 0 is merged into level 1 by bytes: when level 1
@@ -172,8 +180,8 @@ spec](../archive/phases/phase-26-operations-base.md), "Freeze and level-0 rules"
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- A table has one more tree per ordered index, besides the row and key trees (ADR 0029 decisions 1–2).
-- Keys are memcomparable `Key`s with an 8-byte `RowId` (ADR 0025).
-- The L0 run-count trigger and the 60 s age flush are replaced by a byte rule with `l0_overlap_ratio` and tiered intra-L0 merges, with no clock (ADR 0037).
-- A compaction installs by an appended manifest edit, not a manifest switch (ADR 0036 decision 2).
-- Column block format 1 is refused; format 2 uses row groups (ADR 0034 decision 1).
+- A table has one more tree per ordered index, besides the row and key trees (ADR-0029 decisions 1–2).
+- Keys are memcomparable `Key`s with an 8-byte `RowId` (ADR-0025).
+- The L0 run-count trigger and the 60 s age flush are replaced by a byte rule with `l0_overlap_ratio` and tiered intra-L0 merges, with no clock (ADR-0037).
+- A compaction installs by an appended manifest edit, not a manifest switch (ADR-0036 decision 2).
+- Column block format 1 is refused; format 2 uses row groups (ADR-0034 decision 1).

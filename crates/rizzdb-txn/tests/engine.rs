@@ -679,7 +679,7 @@ fn lock_stats_cover_every_class() {
         assert_eq!(
             stats[&LockClass::Commit].max_work,
             0,
-            "the commit section reports no work (ADR 0019 amendment 2)"
+            "the commit section reports no work (ADR-0019 amendment 2)"
         );
     }
 }
@@ -802,7 +802,7 @@ fn a_failed_validation_is_validate_time_in_the_anatomy() {
     );
 }
 
-/// Phase 20 (ADR 0023 decisions 1 and 4): an `Async` commit returns visible (read-your-writes)
+/// Phase 20 (ADR-0023 decisions 1 and 4): an `Async` commit returns visible (read-your-writes)
 /// but possibly not durable; `assigned_ts` covers it; `Engine::sync` makes it durable and
 /// returns `durable_ts`; a `Sync` commit returns durable; DDL drains.
 #[test]
@@ -860,7 +860,7 @@ fn async_commits_are_visible_and_sync_makes_them_durable() {
     );
 }
 
-/// Phase 20 (ADR 0023 decisions 2.3 and 6): a failed sync poisons; the commit's outcome is
+/// Phase 20 (ADR-0023 decisions 2.3 and 6): a failed sync poisons; the commit's outcome is
 /// unknown (its record is in the WAL), `durable_ts` never rises again, `Engine::sync` and later
 /// commits fail, and recovery opens.
 #[test]

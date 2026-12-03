@@ -1,4 +1,4 @@
-//! The checkpointer and bootstrap (ADR 0002, 0012, 0018; Phase 13a spec, "Checkpointer v2"),
+//! The checkpointer and bootstrap (ADR-0002, ADR-0012, ADR-0018; Phase 13a spec, "Checkpointer v2"),
 //! the checkpoint source trait, and [`holds_data`], which tells a directory without a valid
 //! manifest that holds a database's data. The full-state writer path is test support
 //! (`crate::testing`).
@@ -71,12 +71,12 @@ fn leftover_seg_id(name: &str) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The checkpointer (Phase 13a spec, "Checkpointer v2"; Phase 26 spec, "Install", ADR 0036)
+// The checkpointer (Phase 13a spec, "Checkpointer v2"; Phase 26 spec, "Install", ADR-0036)
 // ---------------------------------------------------------------------------------------------
 
 /// Files no longer used in memory, deleted by [`Checkpointer::cleanup`] once the current
 /// manifest (and no [`FileHold`]) references them. Each is queued with its kind, so cleanup
-/// names it without listing the directory (Phase 26, ADR 0036 decision 6). Cloned into
+/// names it without listing the directory (Phase 26, ADR-0036 decision 6). Cloned into
 /// components that drop files later (13b runs). A leaf lock (rank 10): every hold is O(1) or
 /// O(ids pushed), and nothing is locked under it.
 #[derive(Clone, Debug, Default)]
@@ -170,7 +170,7 @@ pub struct InstallOutcome {
 }
 
 /// The default of [`Checkpointer::set_roll_min`]: a file rolls once its edits reach
-/// `max(1 MiB, snapshot bytes)` (ADR 0036 decision 3).
+/// `max(1 MiB, snapshot bytes)` (ADR-0036 decision 3).
 pub const MANIFEST_ROLL_MIN: u64 = 1 << 20;
 
 /// The current manifest file while edits are appended to it.
@@ -189,7 +189,7 @@ struct OpenLog {
     edits: u64,
 }
 
-/// One registered hold (ADR 0040; Phase 26 spec, "Checkpointer"): the held manifest's files
+/// One registered hold (ADR-0040; Phase 26 spec, "Checkpointer"): the held manifest's files
 /// and the WAL it needs.
 #[derive(Clone, Debug)]
 struct Held {
@@ -209,7 +209,7 @@ impl Holds {
 }
 
 /// While alive, no file the held manifest references is deleted and no WAL segment its
-/// `min_replay_from` needs is deleted (ADR 0040). Taken by [`Checkpointer::hold`] under the
+/// `min_replay_from` needs is deleted (ADR-0040). Taken by [`Checkpointer::hold`] under the
 /// manifest mutex; dropping it releases the hold (item 26b/3's backup is its user).
 #[derive(Debug)]
 pub struct FileHold {
@@ -237,14 +237,14 @@ impl Drop for FileHold {
     }
 }
 
-/// The checkpointer (format 8): ADR 0012's single writer of manifests and the only component
-/// that deletes durable files (Phase 13a spec, "Checkpointer v2"; Phase 26, ADR 0036). In the
+/// The checkpointer (format 8): ADR-0012's single writer of manifests and the only component
+/// that deletes durable files (Phase 13a spec, "Checkpointer v2"; Phase 26, ADR-0036). In the
 /// engine it sits behind the manifest mutex (rank 6); nothing may hold a store or authority
 /// lock while calling [`Checkpointer::allocate`] or [`Checkpointer::install_edit`].
 ///
 /// Invariants (README invariants 3 and 6):
 /// - every id it hands out is below the `next_file_id` of a durable manifest (the id lease,
-///   ADR 0018 amendment 1);
+///   ADR-0018 amendment 1);
 /// - a change becomes current only after it is durable: an edit frame appended and synced
 ///   (`sync_data`) to the current file, or a new file holding the snapshot (a roll) synced with
 ///   the directory; every new file it references was allocated here and has the recorded
@@ -255,7 +255,7 @@ impl Drop for FileHold {
 ///   manifests are deleted (and the directory synced) before any retired file or WAL segment,
 ///   so no older manifest that can still be chosen references a deleted file; no deletion
 ///   happens while a failed install's manifest or frame may still be chosen by a restart, or
-///   after a failed deletion, until a later install succeeds (review 13a-2.2, 13a-5; ADR 0036
+///   after a failed deletion, until a later install succeeds (review 13a-2.2, 13a-5; ADR-0036
 ///   decision 5); manifests numbered above the one chosen at recovery (`kept_manifests`) are
 ///   never deleted by this process (review 13a-7);
 /// - no install or cleanup lists the directory (Phase 26 exit 1).
@@ -284,7 +284,7 @@ pub struct Checkpointer {
     /// Files of failed installs whose manifest or frame may survive a restart: never deleted
     /// at runtime (orphans for the next recovery).
     stranded: BTreeSet<FileId>,
-    /// Phase 25a (item A1; the runtime orphan scan, ADR 0018 amendment note): the names
+    /// Phase 25a (item A1; the runtime orphan scan, ADR-0018 amendment note): the names
     /// recovery kept as orphans because it wrote no manifest and saw no newer one, frozen
     /// there and deleted (each re-checked) at this process's first successful install. Never
     /// recomputed: a run this process retires is never in it.
@@ -293,7 +293,7 @@ pub struct Checkpointer {
     /// append or roll: the next install rolls.
     log: Option<OpenLog>,
     /// Phase 26: the number of the next roll attempt: above every `MANIFEST-*` recovery listed
-    /// and every attempt of this process, failed ones included (ADR 0036 decision 5).
+    /// and every attempt of this process, failed ones included (ADR-0036 decision 5).
     next_number: u64,
     /// Phase 26: the manifest numbers this process knows of (recovery's listing, its own rolls
     /// and failed attempts): cleanup deletes those below the current one, never listing.
@@ -306,7 +306,7 @@ pub struct Checkpointer {
     /// Phase 26: the WAL writer's segments ([`Checkpointer::set_segments`]); cleanup deletes no
     /// segment without it.
     segments: Option<SegmentList>,
-    /// Phase 26 (ADR 0040): the live [`FileHold`]s.
+    /// Phase 26 (ADR-0040): the live [`FileHold`]s.
     holds: Holds,
     #[cfg(feature = "testing")]
     probe: Option<PhaseProbe>,
@@ -373,7 +373,7 @@ impl Checkpointer {
     /// The checkpointer of a recovered database whose chosen (durable) manifest is `current`,
     /// with the directory listing `names` (recovery's; the last listing this checkpointer
     /// sees). Allocations start at `max(next_file_id, highest id on disk + 1)`, so the first
-    /// one extends the lease above every file on disk (ADR 0018 amendment 1). The manifests of
+    /// one extends the lease above every file on disk (ADR-0018 amendment 1). The manifests of
     /// the listing are the known ones, and the first roll is numbered above all of them.
     /// Nothing is deleted before the first install of this checkpointer, which rolls: the
     /// chosen manifest may be readable but not durable (P0 rule), and its tail may be torn.
@@ -398,12 +398,12 @@ impl Checkpointer {
     }
 
     /// The WAL writer's segment list ([`crate::wal::WalWriter::segment_list`]): cleanup deletes
-    /// covered segments from it, never listing (Phase 26, ADR 0036 decision 6).
+    /// covered segments from it, never listing (Phase 26, ADR-0036 decision 6).
     pub fn set_segments(&mut self, segments: SegmentList) {
         self.segments = Some(segments);
     }
 
-    /// A file rolls once its edits reach `max(roll_min, snapshot bytes)` (ADR 0036 decision 3;
+    /// A file rolls once its edits reach `max(roll_min, snapshot bytes)` (ADR-0036 decision 3;
     /// 1 MiB by default, `LsmConfig::manifest_roll_min`).
     pub fn set_roll_min(&mut self, bytes: u64) {
         self.roll_min = bytes;
@@ -532,7 +532,7 @@ impl Checkpointer {
         self.stats.derived_mismatches += 1;
     }
 
-    /// Holds the current manifest's files and the WAL it needs (ADR 0040), O(files), until the
+    /// Holds the current manifest's files and the WAL it needs (ADR-0040), O(files), until the
     /// returned guard drops (item 26b/3's backup).
     pub fn hold(&mut self) -> FileHold {
         let min_replay_from = self.current.min_replay_from();
@@ -619,7 +619,7 @@ impl Checkpointer {
     ///
     /// A roll happens when the log is closed (after open, after a failure), when the file's
     /// edits reach `max(roll_min, snapshot bytes)`, or when the frame would take the file above
-    /// [`MAX_MANIFEST_LEN`] (ADR 0036 decision 3).
+    /// [`MAX_MANIFEST_LEN`] (ADR-0036 decision 3).
     ///
     /// # Errors
     ///
@@ -627,7 +627,7 @@ impl Checkpointer {
     /// error the current manifest is unchanged and the log is closed if anything was written.
     /// A failed append strands the edit's new files and suspends deletions until the next
     /// successful install (the frame may be durable); a failed roll does the same if its file
-    /// could not be removed (ADR 0036 decision 5).
+    /// could not be removed (ADR-0036 decision 5).
     pub fn install_edit(&mut self, edit: &ManifestEdit) -> Result<InstallOutcome> {
         self.install_edit_with(edit, true)
     }
@@ -808,7 +808,7 @@ impl Checkpointer {
         Some(Ok(()))
     }
 
-    /// A roll (ADR 0036 decision 3): `MANIFEST-<next_number>` (the counter counts every
+    /// A roll (ADR-0036 decision 3): `MANIFEST-<next_number>` (the counter counts every
     /// attempt) is created with the current manifest's snapshot under a new salt, synced, and
     /// the directory synced; it is then the open log. Any failure closes the log. If the failed
     /// file cannot be removed (it may be chosen by a restart), `new` is stranded and deletions
@@ -1011,14 +1011,14 @@ impl Checkpointer {
     }
 
     /// Deletes, unless deletions are suspended or the current manifest is not durable yet, in
-    /// this order (Phase 26 finding M9; ADR 0036 decision 6), without listing the directory:
+    /// this order (Phase 26 finding M9; ADR-0036 decision 6), without listing the directory:
     /// 1. the manifests this process knows of numbered below the current one, except
     ///    `kept_manifests`, then `sync_dir`; nothing below runs unless this succeeded;
     /// 2. retired files the current manifest and every [`FileHold`] do not reference
     ///    (re-checked here, under the manifest mutex; a referenced one stays queued), named by
     ///    their queued kind, then `sync_dir`;
     /// 3. WAL segments of [`Checkpointer::set_segments`]'s list whose successor starts at or
-    ///    below `min_replay_from + 1` over the current manifest and every hold (ADR 0018;
+    ///    below `min_replay_from + 1` over the current manifest and every hold (ADR-0018;
     ///    persisted derived entries hold the WAL, `rebuild-required` ones never do: Phase 14
     ///    invariant P2), then `sync_dir`.
     ///
@@ -1168,7 +1168,7 @@ impl Checkpointer {
     /// except ids this checkpointer handed out (their owners retire them) and stranded files,
     /// and returns their names. Files with ids at or above `next_file_id` are left. The caller
     /// runs it only after this recovery installed a manifest and only if no manifest numbered
-    /// above the chosen one exists (ADR 0018 amendment 2); nothing happens while deletions are
+    /// above the chosen one exists (ADR-0018 amendment 2); nothing happens while deletions are
     /// suspended. Recovery's only: it lists the directory.
     ///
     /// # Errors
@@ -1261,7 +1261,7 @@ fn is_p0_temporary(name: &str) -> bool {
         .is_some_and(|base| parse_checkpoint_name(base).is_some())
 }
 
-/// Bootstrap in format 2 (ADR 0018, Phase 13a spec): refuses a directory that holds a database
+/// Bootstrap in format 2 (ADR-0018, Phase 13a spec): refuses a directory that holds a database
 /// (a valid manifest, a manifest of another format, a corrupted one, or [`holds_data`]) or a
 /// file no interrupted `create` writes (Phase 30a item 2), removes leftovers of an interrupted
 /// bootstrap (never [`crate::LOCK_FILE`], Phase 26), and durably writes `<1>.sys` (empty
@@ -1288,7 +1288,7 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
             expected,
             ..
         }) if found < expected => return Err(Error::DatabaseExists),
-        // Phase 26 (ADR 0036 decision 4): a CRC-valid snapshot whose file is corrupted is a
+        // Phase 26 (ADR-0036 decision 4): a CRC-valid snapshot whose file is corrupted is a
         // database too (`open` reports the corruption).
         Err(Error::CheckpointCorrupted { .. }) => return Err(Error::DatabaseExists),
         Err(e) => return Err(e),
@@ -1301,7 +1301,7 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
     if let Some(name) = names.iter().find(|n| !is_create_leftover(n)) {
         return Err(Error::DirectoryNotEmpty { name: name.clone() });
     }
-    // Phase 26 (ADR 0038): the lock file is never deleted.
+    // Phase 26 (ADR-0038): the lock file is never deleted.
     let leftovers: Vec<&String> = names.iter().filter(|n| *n != crate::LOCK_FILE).collect();
     for name in &leftovers {
         vfs.remove(name)?;

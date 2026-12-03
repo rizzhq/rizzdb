@@ -17,7 +17,7 @@ At the same time, the codebase is at a **classic architectural inflection point*
 | --- | --- | --- |
 | **Correctness & MVCC Core** | **A** | Strong SI/MVCC semantics, 3-watermark group commit, 10-rank lock hierarchy, zero `unsafe`/`.unwrap()`, 43 loom tests, reference oracle + `SimVfs` crash loops. |
 | **Durability & Recovery** | **A−** | WAL v6 (`errseq`-safe sync, torn-group `synced_through`), Manifest v8 salted edit log + `EditUndo`, zero-listing `Checkpointer`, online backup. Held back by legacy format 1–5/1–7 archaeology and a couple of subtle races (`SpareMaker`, `checkpoint_wal_mark`). |
-| **Storage Engine (LSM & Column v2)** | **B+** | Column Run Format v2 (`FusedCheck`, dense/clean groups, heap-charged cache) and ADR 0037 compaction are excellent. Held back by unbounded open FDs (`EMFILE`), `BlockCache` heap-alloc bug, monolithic `run.rs` (3,319 LOC), no LZ4/Zstd compression, and stub RLE. |
+| **Storage Engine (LSM & Column v2)** | **B+** | Column Run Format v2 (`FusedCheck`, dense/clean groups, heap-charged cache) and ADR-0037 compaction are excellent. Held back by unbounded open FDs (`EMFILE`), `BlockCache` heap-alloc bug, monolithic `run.rs` (3,319 LOC), no LZ4/Zstd compression, and stub RLE. |
 | **Indexing & Facets** | **B** | Ordered secondary indexes + exact disjunctive/banded bitmap facets deliver 69× facet speedup with 0 dirty inserts on unrelated writes. Held back by living inside `rizzdb-txn` (~7.9k prod LOC), 100% RAM residency for bitmaps, and a closed 2-variant `IndexKind` with no pluggable representation framework. |
 | **Crate & Module Architecture** | **C+** | Clean acyclic DAG, but `rizzdb-txn` became a 47.5k-LOC whole-engine monolith, `EngineInner` is still a 48-field god object across 15 `impl` blocks, `rizzdb-column` is an obsolete 1,258-LOC shell, and `rizzdb-core` holds `query.rs`. |
 | **Query Engine & SQL Readiness** | **C** | Prototype single-table rule planner/executor (as planned for P0–P2). Keep typed 8-lane `Kernel`, 3-path facets, and differential suite; rebuild planner/operators from scratch for P3. |
@@ -35,7 +35,7 @@ At the same time, the codebase is at a **classic architectural inflection point*
 3. **Simulation-first engineering pays off:** `Vfs` / `Clock` / `Executor` seams + `SimVfs` + `tests/model` + `loom` + `scripts/check-disallowed.sh` allowed radical structural rewrites (group commit, composite keys, Column Format v2, retiring projections, manifest edit logs) with zero correctness regressions.
 
 ### 2.2 The Silent Pivot in the Core Thesis
-`README.md` still frames RizzDB around **multi-representation tables** where a single table simultaneously maintains row pages, column segments + deltas, and indexes (`README.md:24-26, 158-178`). In reality, **ADR 0035 (Phase 25b) retired resident column projections**:
+`README.md` still frames RizzDB around **multi-representation tables** where a single table simultaneously maintains row pages, column segments + deltas, and indexes (`README.md:24-26, 158-178`). In reality, **ADR-0035 (Phase 25b) retired resident column projections**:
 - Today, each table chooses **one** authoritative layout at creation — either **row-primary LSM** or **column-primary LSM** (no conversion between them, no dual row+column copy of the same table) — plus ordered LSM secondary indexes and resident bitmap facet indexes.
 - **This is arguably a better, cleaner architecture** (far lower write amplification and memory footprint), **but the project has not updated its public narrative (`README.md`) to own the pivot.**
 
@@ -67,7 +67,7 @@ At the same time, the codebase is at a **classic architectural inflection point*
    - **~6,500 prod LOC of LSM/column-scan code:** `crates/rizzdb-txn/src/lsm.rs` (4,011 prod LOC; `LsmAuthority` has 36 fields, 12 mutexes, and a 1,776-line `impl` block), `lsm/colscan.rs` (1,591 prod LOC with **zero transaction dependencies** — belongs in `rizzdb-lsm`), and `lsm/colscan/merge_all.rs` (557 prod LOC of a **test oracle compiled into production**).
    - **~7,900 prod LOC of indexing & facets:** `index.rs` (5,758 LOC = ~2,740 prod mixing 6 responsibilities + ~3,018 inline test/loom), `index_file.rs`, `facets.rs`, `pbitmap.rs`, `pmap.rs`, `synchronous.rs`, `handover.rs`, `build.rs`, `ordered.rs`. Because of this, `rizzdb-txn` directly depends on `roaring`, and `rizzdb-query` must import concrete `rizzdb-txn` types (`IndexKeep`, `BitmapScan`, `FacetRequest`, `FacetCounts`, `Estimate`, `IndexColumn`).
 2. **`EngineInner` is still a god object (`crates/rizzdb-txn/src/lib.rs:389-515`):** Phase 19 split `lib.rs` (4,116 → 1,062 LOC), but left **48 flat fields** (including 5 test-only hook mutexes) accessible across **15 `impl EngineInner` blocks in 14 files**.
-3. **`rizzdb-column` is an obsolete shell:** After ADR 0035 deleted projections, it holds only the row-tree memtable (~1,258 real prod LOC) while the other memtable (`keylog.rs`) already lives in `rizzdb-lsm` and imports `Arena`/`SetOnce` back from `rizzdb-column`.
+3. **`rizzdb-column` is an obsolete shell:** After ADR-0035 deleted projections, it holds only the row-tree memtable (~1,258 real prod LOC) while the other memtable (`keylog.rs`) already lives in `rizzdb-lsm` and imports `Arena`/`SetOnce` back from `rizzdb-column`.
 4. **Post-Phase 25b trait bloat & leftover downcasts:**
    - `ApplySink` (`crates/rizzdb-txn/src/table.rs:379-440`) picked up 8 ordered-index methods including overlapping `index_backfilled`/`index_is_backfilled` vs. `set_index_complete`/`index_complete`.
    - `TableStorage` (25 methods) and `LsmProbe` (10 methods) have only one implementation (`LsmAuthority`).
@@ -106,7 +106,7 @@ Trying to embed RizzDB today as an external Rust user exposes major usability fr
 5. **Leaked internals:** `Engine: Deref<Target = EngineInner>` exposes ~70+ methods mixing user API, low-level LSM controls, manifest internals, and ~50 `#[doc(hidden)]` test hooks; `rizzdb-log` and `rizzdb-txn` expose internal and `testing` modules unconditionally.
 6. **Missing basic DB primitives:**
    - **No fallible `Engine::close(self) -> Result<()>`:** closing runs only in `Drop for Engine`, silently discarding `seal_wal()` errors (`lib.rs:809`) and abandoning multi-step compactions.
-   - **Incomplete `Session` (diverges from Accepted ADR 0039):** `Session` (`accessors.rs:338-383`) omits `read_at(ts)` and `sync()`, and `CloseState::sealed` does not exist.
+   - **Incomplete `Session` (diverges from Accepted ADR-0039):** `Session` (`accessors.rs:338-383`) omits `read_at(ts)` and `sync()`, and `CloseState::sealed` does not exist.
    - **No savepoints (`savepoint` / `rollback_to`):** `Txn` mutates `writes`/`own_keys`/`indexes` in place with no undo log.
    - **Missing DDL:** no `drop_table`, `truncate_table`, `rename_table`, or storage conversion.
    - **Positional `Row` construction:** callers must supply exact slot-ordered `Vec<Value>`, including `Value::Null` placeholders for **dropped** columns (`schema.rs:305-331`).
@@ -154,7 +154,7 @@ Trying to embed RizzDB today as an external Rust user exposes major usability fr
 
 1. **`README.md` is internally contradictory:** Line 5 ("design / pre-prototype, not a working database") and line 366 ("next step is to turn core invariants into RFC") contradict lines 299–320 (P0, P1, P2 complete, M1–M5 checked, P3 drafted). It still shows `RowId { partition_id, sequence }`, retired column projections (`:158-178`), 4 non-existent crates (`rizzdb-storage`, `rizzdb-row`, `rizzdb-index`, `rizzdb-embedded`), and lists all 10 Open Design Questions as unanswered when 7 of 10 are resolved.
 2. **`docs/archive/rfcs/0001-storage-engine.md` is obsolete without a warning banner:** Frozen at pre-P1 (2026-11-02); specifies WAL v2 (now v6), Manifest v2 (now v8 edit log), single-mutex sync commit (now 3-watermark group commit), monolithic `Authority` (now 4 narrow traits), and segment-based column-primary + projections (now Column Run Format v2 + retired projections).
-3. **ADR lifecycle drift:** Only 2 of 40 ADRs (`0001`, `0007`) are marked `Superseded`. At least **13 `Accepted` ADRs** (`0002`, `0003`, `0004`, `0006`, `0008`, `0010`, `0012`, `0013`, `0014`, `0015`, `0016`/`0022`/`0030`, `0018`, **`0039`**) are contradicted or silently amended on core decisions — including **ADR 0039**, which promises `Session::read_at`, `Session::sync`, and `CloseState::sealed` that were cut before landing in Phase 26b.
+3. **ADR lifecycle drift:** Only 2 of 40 ADRs (`0001`, `0007`) are marked `Superseded`. At least **13 `Accepted` ADRs** (`0002`, `0003`, `0004`, `0006`, `0008`, `0010`, `0012`, `0013`, `0014`, `0015`, `0016`/`0022`/`0030`, `0018`, **`0039`**) are contradicted or silently amended on core decisions — including **ADR-0039**, which promises `Session::read_at`, `Session::sync`, and `CloseState::sealed` that were cut before landing in Phase 26b.
 4. **Process friction from P2 (see also `docs/archive/reviews/p2/2026-11-25-antigravity.md`):**
    - Spec bloat up to 3,997 lines (Phase 25, 4 review rounds) and 2,400 lines (Phase 26, 3 rounds), half of which are chronological `Implementation notes`.
    - Mandatory `ultra` code review skipped on `27a/2` (`0766432`, `FusedCheck` trust boundary).
@@ -184,7 +184,7 @@ Trying to embed RizzDB today as an external Rust user exposes major usability fr
    - Unbounded in-memory `Txn` write sets (until 16 MiB WAL cap) and O(DDL) `CatalogHistory` deep copies.
 4. **Hardwired single-node assumptions vs. replication, partitions & distributed (M8):**
    - Dense contiguous `Timestamp(u64)` (`commit_ts == prev + 1`) and a single global `CommitSection` mutex are load-bearing across WAL recovery, publication, and subscriptions — directly conflicting with multi-shard HLC/Raft commits.
-   - `PartitionId` was deleted from `RowId` and all on-disk formats (ADR 0025); re-introducing partitions (Phase 36) will require either per-partition `Table` routing (breaking cross-partition `RowId`/unique assumptions) or another breaking format generation.
+   - `PartitionId` was deleted from `RowId` and all on-disk formats (ADR-0025); re-introducing partitions (Phase 36) will require either per-partition `Table` routing (breaking cross-partition `RowId`/unique assumptions) or another breaking format generation.
    - `rizzdb-log` lacks replication LSN/epoch, follower apply mode, and WAL-backed streaming subscriptions (`Subscription` disconnects slow consumers).
    - `IndexKind` is a closed 2-variant enum (`Bitmap`, `Ordered`), `Value::Json` is opaque text, and there is no unified `DataRepresentation` / capability / extension framework for JSON, FTS, or HNSW vector indexes.
 
@@ -195,7 +195,7 @@ Trying to embed RizzDB today as an external Rust user exposes major usability fr
 ### Immediate (Close P2 cleanly & stop the bleeding)
 1. **Run retroactive `ultra` code review on `27a/2` (`0766432`)** (389 lines on `FusedCheck` trust boundary).
 2. **Fix CI & stop git bloat:** add `paths-ignore: ['docs/**']` + `concurrency` to `.github/workflows/ci.yml`, scope `lsm-tiny`/`storage-column` to crates that read them (or build once with `nextest archive`), add `RIZZDB_STORAGE=column` to `AGENTS.md`, and stop committing `docs/experiments/raw/` to git (GCS + `run-manifest.json` only).
-3. **Refresh top-level truth docs:** update `README.md` (own the ADR 0035 thesis pivot, fix `RowId`, workspace tree, milestones, and resolved open questions), add a `Historical / Superseded by P1–P2 ADRs` banner to `docs/archive/rfcs/0001-storage-engine.md`, mark superseded ADRs (`0003`, `0013`, `0018`, etc.) and reconcile **ADR 0039** with actual `Session` methods.
+3. **Refresh top-level truth docs:** update `README.md` (own the ADR-0035 thesis pivot, fix `RowId`, workspace tree, milestones, and resolved open questions), add a `Historical / Superseded by P1–P2 ADRs` banner to `docs/archive/rfcs/0001-storage-engine.md`, mark superseded ADRs (`0003`, `0013`, `0018`, etc.) and reconcile **ADR-0039** with actual `Session` methods.
 4. **Update `docs/development-process.md`:** cap spec size (~800 lines + separate execution log) and spec review rounds (max 2); codify batched code reviews with zero silent skips; separate prod vs. test LOC in cut rules; replace the 10 h 50-run rule; tighten delegation stop-and-ask triggers.
 
 ### Pre-Query-Engine Foundation (Expand Phase 29 before Phase 30)

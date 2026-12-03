@@ -572,7 +572,7 @@ fn exec_explain(
     analyze: bool,
 ) -> Result<String> {
     if analyze {
-        // Phase 67 (`#41`): `EXPLAIN ANALYZE` runs the query and reports the plan of every
+        // Phase 67 (ISS-0041): `EXPLAIN ANALYZE` runs the query and reports the plan of every
         // plain select it ran (one per CTE, subquery or expression layer, in execution order)
         // and what the run did.
         ANALYZE_PLANS.with(|p| *p.borrow_mut() = Some(Vec::new()));

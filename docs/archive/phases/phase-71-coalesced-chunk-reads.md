@@ -1,7 +1,7 @@
-# Phase 71 — A Fetch Reads a Group's Missing Chunks in One File Read (`#44`)
+# Phase 71 — A Fetch Reads a Group's Missing Chunks in One File Read (ISS-0044)
 
 - **Status:** Closed (2026-12-03; fast tier, local checks only)
-- **Roadmap item:** `#44` (its other items became `#45`–`#50` on 2026-12-03)
+- **Roadmap item:** ISS-0044 (its other items became ISS-0045–ISS-0050 on 2026-12-03)
 - **Goal:** After Phase 70 the first "Laptops by CPU/RAM" on the deployed demo (Cloud Run,
   1 vCPU / 512 MiB) spent 366 ms of 614 ms in 9,903 file reads of ~700 bytes each (~37 µs per
   read there, ~1.3 µs locally): a bulk read by a bitmap reads each projected column chunk of a
@@ -13,7 +13,7 @@
   chunks of group `g` it needs are looked up in the block cache; when two or more miss and the
   byte span from the first missing chunk's start to the last one's end is at most
   `COALESCE_SPAN` (64 KiB), the span is read with one file read, each missing chunk is cut
-  from it, fully checked (`Checked::Full`, ADR 0034 decision 5, as a cached chunk always is)
+  from it, fully checked (`Checked::Full`, ADR-0034 decision 5, as a cached chunk always is)
   and inserted into the cache. Otherwise each missing chunk is read on its own, as before.
 - The span may include chunks of the group the fetch does not need (columns between the
   projected ones): they are read but neither checked nor cached. Bytes read grow (the Laptops

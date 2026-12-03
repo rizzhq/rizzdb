@@ -1,7 +1,7 @@
-# Phase 55 — Descending `OrderedIndex` `LIMIT` & Unfiltered `ORDER BY ... LIMIT` Pushdown (`#14`)
+# Phase 55 — Descending `OrderedIndex` `LIMIT` & Unfiltered `ORDER BY ... LIMIT` Pushdown (ISS-0014)
 
 - **Status:** Done (2026-12-01)
-- **Roadmap item:** `#14` (follow-up PK-clustered range-scan cache & large-memtable point-read bound split into `#29`)
+- **Roadmap item:** ISS-0014 (follow-up PK-clustered range-scan cache & large-memtable point-read bound split into ISS-0029)
 - **Goal:** Make `ORDER BY col DESC LIMIT k` (both with equality/range prefix like `WHERE category_id = 1 ORDER BY price_cents DESC LIMIT 24` and unfiltered like `ORDER BY price_cents DESC LIMIT 24`) read O(`k`) entries via reverse LSM cursor iteration instead of reading the entire ordered index range or doing a full-table scan.
 
 ## Scope
@@ -24,5 +24,5 @@
 
 - Implemented reverse LSM key-tree iteration (`RunCursor::seek_last`/`retreat`, `KeyLogRevCursor`, `RevMergeCursor`), `TableReader::index_entries_rev`, `Txn::index_read_rev`, O(`LIMIT`) `IndexKeep::Last`, and unfiltered `ORDER BY ... LIMIT` ordered-index pushdown in `rizzdb-query`.
 - Verified with `descending_ordered_index_limit_and_unfiltered_pushdown` plus full `rizzdb-lsm`, `rizzdb-txn`, `rizzdb-query` (including `ordered_planner` and `sqllogictest` SQLite differential), and `rizzdb-demo-shop` suites.
-- Split remaining PK-clustered range-scan cache & large-memtable point-read bound into `#29`.
+- Split remaining PK-clustered range-scan cache & large-memtable point-read bound into ISS-0029.
 

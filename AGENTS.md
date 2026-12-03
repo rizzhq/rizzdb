@@ -3,17 +3,18 @@
 - Name: the project was called **nexdb** until 2026-11-30 (renamed to rizzdb). Older commit
   messages, logs and the GCP bench resources (`docs/bench-gcp.md`) still use the old name.
 - Status, architecture as built, invariants, direction: [README.md](README.md)
-- Work is tracked as issues `#N` in [docs/roadmap.md](docs/roadmap.md) (no GitHub Issues), picked
-  one at a time: mark it `In progress` when starting, mark it `Done` with its spec link at close
-  (each follow-up a new issue, the next free `#N`), and update `README.md` if changed
-  ([issue workflow](docs/development-process.md#issue-workflow)). Commit subjects end with
-  `(#N)`. History (milestones P0–P4, Phases 0–71, old reviews and results): `docs/archive/`.
+- Strategy: [docs/roadmap.md](docs/roadmap.md) (the current milestone, the next ones). Work is
+  tracked as issues `ISS-NNNN` in [docs/issues/](docs/issues/README.md) (no GitHub Issues), one at
+  a time; the issue file is its spec and its outcome. Use the `records` skill and
+  `scripts/records.py` ([issue workflow](docs/development-process.md#issue-workflow)). Commit
+  subjects end with `(ISS-NNNN)`. History (milestones P0–P4, Phases 0–71, old reviews and
+  results): `docs/archive/`.
 - How work is done: [docs/development-process.md](docs/development-process.md)
-- Decisions: [docs/adr/](docs/adr/README.md) — template in `docs/adr/template.md`. An accepted
-  ADR's body is not rewritten; cuts and changes are dated amendments in the same commit.
-- Issue specs (short, only when behaviour or public API changes): `docs/specs/issue-N-<slug>.md`
-- Identifiers: issue `#N`, decision `ADR NNNN`, rule `G7`; code comments cite decisions and
-  rules, not issues or phases ([identifiers](docs/development-process.md#identifiers))
+- Decisions: `ADR-NNNN` in [docs/adr/](docs/adr/README.md), records like issues. An accepted ADR's
+  body is not rewritten; cuts and changes are dated amendments in the same commit.
+- Identifiers: issue `ISS-NNNN`, decision `ADR-NNNN`, rule `G7`, everywhere in that form; code
+  comments cite decisions and rules, not issues or phases
+  ([identifiers](docs/development-process.md#identifiers))
 - Noticed friction or an improvement? Append a line to [docs/suggestions.md](docs/suggestions.md).
 - Stop and ask the user before: changing a milestone exit criterion, deferring a safety or
   resource-bound defect, spending above the plan's limits.
@@ -36,6 +37,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --lib --bins -- -D warnings   # no dev-dependency, so no `testing` feature
 cargo xtask check-disallowed
+scripts/records.py check   # issues and ADRs: front matter, ids, references
 cargo nextest run --workspace --profile ci   # fast tier: skips bench/stress/slow_ tests, fails tests > 15 s (.config/nextest.toml)
 ```
 

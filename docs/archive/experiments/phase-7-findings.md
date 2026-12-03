@@ -75,7 +75,7 @@ now 1.8–1.9 ms, 6.6–6.8× (Phase 12: 12.2 ms, 1.1×; 7c: 2.66 ms, 4.3×); af
 noisy sessions on a busier machine than the Phase 12 re-run). See
 [Post-Phase-12 fix](phase-7-results.md#post-phase-12-fix-bisect).
 
-*Phase 12 update:* results are columnar (ADR 0021): the V3 lookup moves the fetched columns
+*Phase 12 update:* results are columnar (ADR-0021): the V3 lookup moves the fetched columns
 into the result instead of building a `Vec<Value>` per row, saving 0.87 ms at 0.97 % on both
 paths. Against a same-session baseline (514d209: 5.4×), lookups reach 13.5× / 28.2× / 133.8×
 at 0.97 / 0.5 / 0.1 % and counts 55–308×: **V3 confirmed**, excluding client row assembly.
@@ -215,7 +215,7 @@ the cost instead of removing it. V1 should be re-run after either.
 ## Open questions for the RFC
 
 1. Execution over encoded columns (F1, done in Phase 7b with an own `Dict` variant): keep the
-   own batch type, or adopt Arrow arrays now (ADR 0009 deferred Arrow)? A columnar delta
+   own batch type, or adopt Arrow arrays now (ADR-0009 deferred Arrow)? A columnar delta
    (F9) is the next step either way.
 5. Index answers without row materialization (F2): bitmap-cardinality counts and column
    fetches from the projection instead of the row store, so V3 can be re-run.

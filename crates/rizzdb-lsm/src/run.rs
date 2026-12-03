@@ -17,7 +17,7 @@
 //! | value` (no `value_len` and value for a tombstone); entries are sorted by key ascending,
 //! then `ts` descending, with at most one entry per `(key, ts)`. The row tree's keys are
 //! [`crate::key::row_key`]s and its values `put_row` encodings; the key tree's values are an
-//! owner `RowId.sequence` as `u64`. An ordered index tree (Phase 23, ADR 0029) has entry keys
+//! owner `RowId.sequence` as `u64`. An ordered index tree (Phase 23, ADR-0029) has entry keys
 //! `tuple ‖ seq` (`seq` big-endian), the owner `u64` as value (equal to the key's last 8
 //! bytes, checked at decode), and its Bloom filter over the keys without their last 8 bytes
 //! (the tuple prefixes).
@@ -74,7 +74,7 @@ pub struct RunHandle {
     dir_bytes: usize,
 }
 
-/// Where a [`RunHandle`] reads its file from (Phase 65, ADR 0043).
+/// Where a [`RunHandle`] reads its file from (Phase 65, ADR-0043).
 enum RunFile {
     /// Its own open file (a handle without [`RunHandle::with_files`]).
     Own(Box<dyn VfsReadFile>),

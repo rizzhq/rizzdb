@@ -1,5 +1,5 @@
 //! Must fail clippy with `disallowed_methods` once for each method and `disallowed_types` once
-//! for each type in clippy.toml (ADR 0011).
+//! for each type in clippy.toml (ADR-0011).
 
 use rand::SeedableRng;
 use rand::rngs::{OsRng, StdRng};

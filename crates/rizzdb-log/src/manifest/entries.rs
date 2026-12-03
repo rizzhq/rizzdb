@@ -91,7 +91,7 @@ pub struct LsmEntry {
     pub rows: LsmTree,
     /// The key tree.
     pub keys: LsmTree,
-    /// Phase 23 (ADR 0029 decision 1): the trees of the table's ordered indexes, by id. The
+    /// Phase 23 (ADR-0029 decision 1): the trees of the table's ordered indexes, by id. The
     /// entry lists exactly the ordered indexes of the table that are not dropped; one created
     /// above `replay_from` may be missing (replay adds it).
     pub indexes: Vec<IndexTreeEntry>,
@@ -102,13 +102,13 @@ pub struct LsmEntry {
 pub struct IndexTreeEntry {
     /// The index.
     pub index: IndexId,
-    /// Its build state (ADR 0030).
+    /// Its build state (ADR-0030).
     pub state: IndexTreeState,
     /// Its levels.
     pub tree: LsmTree,
 }
 
-/// Phase 23 (ADR 0030): the build state of an index tree in the manifest.
+/// Phase 23 (ADR-0030): the build state of an index tree in the manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndexTreeState {
     /// The backfill is not installed (tag 1).
@@ -281,7 +281,7 @@ impl TableComponent {
 }
 
 /// A derived representation (Phase 13: rebuilt after recovery, Phase 14: persisted or
-/// rebuilt): a bitmap index. Phase 25b (ADR 0035 decision 5): `rep = 1`, a column projection,
+/// rebuilt): a bitmap index. Phase 25b (ADR-0035 decision 5): `rep = 1`, a column projection,
 /// is invalid; an enum, so that a later kind adds a variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RepKey {

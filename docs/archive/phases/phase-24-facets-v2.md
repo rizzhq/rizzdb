@@ -41,7 +41,7 @@ path. The e-shop drops its facet emulation, and the query layer's fixed per-quer
 
 The targets below are fixed in this draft, before the `p24-pre` runs (P2 decision log row 6).
 
-1. **Dirty on change (ADR 0031).**
+1. **Dirty on change (ADR-0031).**
    - A put (full row or patch) whose value in the indexed column equals the row's latest value
      there leaves the index's dirty set D, its codes and `dirty_inserts` unchanged. A delete and
      an insert always change it. A row already in D is applied as today. Phase 22's patch rule
@@ -57,7 +57,7 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
      of the dirty counts"](#cost-model-of-the-dirty-counts)). Brand, category, color, size and
      material stay at **0** in every post run: they are already 0 since Phase 22 (Phase 22
      results), so this is a no-regression gate.
-2. **Filtered facet counts (ADR 0032).** `Txn::facet_counts_filtered(&FacetRequest)`:
+2. **Filtered facet counts (ADR-0032).** `Txn::facet_counts_filtered(&FacetRequest)`:
    - property test over random histories, filters and selections (0–4 columns, 1–3 values
      each), counted columns and own writes (inserts, updates moving a row into and out of a
      selection, patches, deletes), on reference, LSM and column-primary storage: each counted
@@ -71,7 +71,7 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
      evaluated from their images, never read); with `k` committed dirty rows inside the
      candidate set it fetches exactly `k` (counter test);
    - several indexes per request (one per column); the model differential covers it (exit 6).
-3. **Planner (ADR 0032 decisions 4–6).**
+3. **Planner (ADR-0032 decisions 4–6).**
    - Equality conjuncts and `OR`s of equalities on one column of a bitmap index become one
      `Scan::Bitmap` over their intersection (several indexes of the table). The result equals
      the residual plan's (property test).
@@ -168,7 +168,7 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
 
 ## Scope
 
-**In:** exits 1–7; ADRs 0031 and 0032; dirty on change for every bitmap index;
+**In:** exits 1–7; ADR-0031 and ADR-0032; dirty on change for every bitmap index;
 `facet_counts_filtered`, `bitmap_scan`, `rizzdb_query::facets` and `Scan::Bitmap`; the per-storage
 selectivity rule; the e-shop facet v2 and its emulation removal; the suite `facets` and the
 `facet-sel` experiment; the fixed-cost kinds in `lsm-reads`; the carried review lows and the
@@ -188,7 +188,7 @@ flaky coverage count (item 1). No persisted format changes, so no format generat
   (a residual filter answers ranges on the fetch or scan path), nullable facet columns.
 - **Composite-primary-key pushdown** (Phase 23 decision 13 named it a Phase 24 follow-up): no
   e-shop query needs it (checkout reads `order_lines` by `get_by_pk`), so it stays a P3 planner
-  item; ADR 0025's leading-column rule is unchanged.
+  item; ADR-0025's leading-column rule is unchanged.
 - **Statistics and a cost model in the planner** beyond the cardinality rule (P3).
 - Phase 22's warm point-by-key regression and Phase 21's row materialization (carried to
   Phase 25, decision log row 18). This phase does not touch the point path; exit 7 checks it.
@@ -268,7 +268,7 @@ pub struct FacetCounts {
     pub rows_fetched: usize,
 }
 
-/// A conjunction of bitmap conditions on one table (ADR 0032 decision 4).
+/// A conjunction of bitmap conditions on one table (ADR-0032 decision 4).
 pub struct BitmapScan { pub table: TableId, pub conds: Vec<FacetSelect> }
 
 impl Txn<'_> {
@@ -340,7 +340,7 @@ For each mutation of the indexed table, in `IndexWriter::apply_mutation`:
 4. Otherwise apply as today.
 
 Why the skip is exact: outside D the row's bit is exactly its latest value at every covered
-snapshot (ADR 0008 as amended by Phase 7c). A version with the same value keeps that true for
+snapshot (ADR-0008 as amended by Phase 7c). A version with the same value keeps that true for
 snapshots below and above its timestamp, so the row stays outside D. A row already in D keeps
 today's handling, so the prune's keep-set rules (`row_keeps_bounded`, `index.rs:227`) are
 unchanged.
@@ -386,7 +386,7 @@ as `index_capture` does) and the write set's rows of the table `W`:
    - `rows_fetched = |R − W| = |(X − W) ∩ (⋃_c E_c ∪ E_all)|`.
 5. Values with a zero count are dropped; values are in value order.
 
-Correctness rests on ADR 0008's superset rule per index: a committed row whose visible value
+Correctness rests on ADR-0008's superset rule per index: a committed row whose visible value
 meets a condition has the bit, so `(X − W) ∩ (⋃_c E_c ∪ E_all)` holds every committed row whose count
 could differ from the bitmaps', every row outside `X` is counted exactly by the bitmaps, and
 `W` is excluded from the bitmap counts and counted only from its images. Work: O(conditions ×
@@ -397,7 +397,7 @@ counted indexes) container operations plus O(values of the counted indexes × co
 
 - **Conditions.** From the top-level conjuncts (`usable_conjuncts`, `plan.rs:111`, extended to
   `OR` trees of `col = lit` on one column): an equality or an `OR` of equalities on a column
-  with a bitmap index. `Float64` is never a bitmap column (ADR 0008).
+  with a bitmap index. `Float64` is never a bitmap column (ADR-0008).
 - **Result:** `C = ⋂ conds` (each the union of its values' bitmaps). The rows of `C − ⋃D − W`
   are exact; the rows of `(C ∩ ⋃D) − W` are rechecked with one `multi_get` of the condition
   columns (as `committed_matches`, `index.rs:1972`); the rows of `W` are taken from their
@@ -438,7 +438,7 @@ values are recorded in an implementation note and committed before `p24-post-1` 
 
 **Residual:** exact conditions' conjuncts are dropped where `Value` equality is SQL equality
 (`Int64`, `Text`, `Bool` as `residual` does today, plus `Decimal`, `Date`, `Timestamp`, whose
-`Value` equality is their SQL equality, ADR 0026).
+`Value` equality is their SQL equality, ADR-0026).
 
 **Known limits** (review round 1, L4), recorded, not fixed here:
 - `bitmap_estimate` is `None` when an index does not cover the snapshot now: that condition is
@@ -452,7 +452,7 @@ values are recorded in an implementation note and committed before `p24-post-1` 
   and still be rejected). Statistics are P3.
 - The ordered-index rule keeps precedence even where a bitmap intersection would be more
   selective (Phase 23's rule, unchanged).
-  - *Amendment 2026-12-02 (Phase 59, `#32`):* lifted for an ordered read that is an equality
+  - *Amendment 2026-12-02 (Phase 59, ISS-0032):* lifted for an ordered read that is an equality
     prefix alone (no range, no `ORDER BY ... LIMIT` pushdown) when the bitmap can estimate the
     prefix's rows: the cost model then compares it with the bitmap scan and the full scan. It
     still holds for a bounded ordered read and when no estimate exists (this section's test).
@@ -491,11 +491,11 @@ M4).
 
 ### Concurrency
 
-- Apply stays in the commit section (ADR 0016). The skip removes path copies and adds one code
+- Apply stays in the commit section (ADR-0016). The skip removes path copies and adds one code
   lookup per put of the indexed table. No new lock or publication point.
-- Readers capture each involved root once, lock-free (ADR 0008 atomic capture per index).
+- Readers capture each involved root once, lock-free (ADR-0008 atomic capture per index).
   Several indexes in one request are captured one after another, each at a root covering
-  `read_ts`, which the superset rule makes sufficient (ADR 0032 decision 3); no cross-index
+  `read_ts`, which the superset rule makes sufficient (ADR-0032 decision 3); no cross-index
   publication point is needed, so no new loom model of the capture (review round 1, L5).
 - The prune is unchanged. **Loom:** `loom_per_row_prune_skips_rows_changed_after_capture`
   (`index.rs:3358`) gains a variant whose concurrent commit puts the row's current value
@@ -678,17 +678,17 @@ Read upstream for this draft (not in `refs/`); the reviewer should check the cit
 Taken by agent judgment under the P2 delegation unless marked; to be summarized in a P2
 decision log row on approval.
 
-1. **Dirty on change** (ADR 0031), folding Phase 22's patch rule into it as its image-free
+1. **Dirty on change** (ADR-0031), folding Phase 22's patch rule into it as its image-free
    case, as the plan asks.
 2. *(Moved to Phase 24b: one facet index over several columns, one dirty set per column.)*
 3. *(Moved to Phase 24b: bands in the index definition.)*
-4. **Disjunctive semantics for selections; filters are never excluded** (ADR 0032 decision 1;
+4. **Disjunctive semantics for selections; filters are never excluded** (ADR-0032 decision 1;
    review round 1, M2): a column's counts exclude its own selection, the standard e-shop
    sidebar; a filter applies to every count, so conjunctive counts are a filter.
-5. **Exactness through `X = W ∪ ⋃ D` and `R = ((X − W) ∩ ⋃_c E_c) ∪ W`** (ADR 0032 decision 3;
+5. **Exactness through `X = W ∪ ⋃ D` and `R = ((X − W) ∩ ⋃_c E_c) ∪ W`** (ADR-0032 decision 3;
    review round 1, H1): no clean row fetched, every own image evaluated.
 6. **The selectivity rule is a fraction of the bitmap cardinality bound per alternative
-   storage path** (ADR 0032 decision 5; review round 1, M1, decided by the coordinator): row
+   storage path** (ADR-0032 decision 5; review round 1, M1, decided by the coordinator): row
    0.3, column 0.1 (review round 2, M3: from the density-aware cost model), both checked by the
    sweep's 1.25 × gate on both storages; no statistics (P3).
 7. **`Scan::Bitmap` replaces `Scan::Index`**: one bitmap path for one or several conditions.
@@ -770,7 +770,7 @@ above Phase 23, which is why they are split off.
 
 A stub, not a spec (review round 1, M4). Phase 24b gets its own spec after Phase 24 closes,
 with its own pre and post runs. Its ADR (multi-column bitmap indexes and bands) is written then;
-ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
+ADR-0031 covers only the dirty rule, which Phase 24b extends per column.
 
 **Scope:**
 - **Multi-column bitmap indexes:** `IndexKind::Bitmap { columns: Vec<BitmapColumn> }` (1–16
@@ -1003,7 +1003,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      code, so it always changes. A skipped mutation sets no bit, adds no D entry, moves
      nothing in `dirty_by_ts` and adds no `dirty_inserts`. `affected_by` is gone: the rule
      is one function, and `replay_exact` calls only its step 1 (`names_column`), as the spec
-     says (a loaded writer's D is the file's; ADR 0031 decision 3).
+     says (a loaded writer's D is the file's; ADR-0031 decision 3).
    - **Counter:** `IndexShared::unchanged_skips` (Relaxed), read by
      `Engine::index_unchanged_skips(i)` (`#[doc(hidden)]`, measurement, as
      `index_dirty_inserts`). It counts step-2 skips only: a patch of another column is not
@@ -1286,7 +1286,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      column and values) and the column's type is `Int64`, `Text`, `Bool`, `Decimal`, `Date`
      or `Timestamp`, tested as `DataType::is_key_type` (the key types, whose `Value` equality
      keys rely on as SQL equality; naming the three newer variants in the planner would break
-     ADR 0026's one dispatch point, which `check-disallowed.sh` enforces); every other
+     ADR-0026's one dispatch point, which `check-disallowed.sh` enforces); every other
      conjunct stays (ranges, `OR`s across columns, `NOT`, other columns, `Float64`).
    - **`explain`:** `BitmapScan {index} in (v, …) ∧ {index} in (…)`, plus ` est=N` when the
      plan carries an estimate.
@@ -1733,7 +1733,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
-| spec | agent review round 1 (H1, high) | The recheck set dropped own writes with no committed bit (an own insert; an own update moving a row into a selection, committed blue → own red with color = red): `R` was `X ∩ ⋃ …` over committed bitmaps only (cf. `index.rs:2058`, `:2183–2236`); exit 3's counter wording and the bitmap scan's recheck set were ambiguous | `R = ((X − W) ∩ ⋃_c E_c) ∪ W`, every `W` image (none if deleted) evaluated against every filter and selection; `rows_fetched = |R − W|`, own writes fetch nothing (exit 2); bitmap scan's recheck set `(C ∩ ⋃D) ∪ W` ("Filtered counts" step 4, "Bitmap scan"; ADR 0032 decision 3) |
+| spec | agent review round 1 (H1, high) | The recheck set dropped own writes with no committed bit (an own insert; an own update moving a row into a selection, committed blue → own red with color = red): `R` was `X ∩ ⋃ …` over committed bitmaps only (cf. `index.rs:2058`, `:2183–2236`); exit 3's counter wording and the bitmap scan's recheck set were ambiguous | `R = ((X − W) ∩ ⋃_c E_c) ∪ W`, every `W` image (none if deleted) evaluated against every filter and selection; `rows_fetched = |R − W|`, own writes fetch nothing (exit 2); bitmap scan's recheck set `(C ∩ ⋃D) ∪ W` ("Filtered counts" step 4, "Bitmap scan"; ADR-0032 decision 3) |
 | spec | agent review round 1 (M1, medium; decided by the coordinator) | One fraction for both storages ignored that the alternative's cost per row differs | `BITMAP_MAX_FRACTION_ROW` (0.2) and `_COLUMN` (0.05) (revised to 0.3 and 0.1 by round 2, M3), chosen by the alternative path; both set by item 9's note before `p24-post-1`; `facet-sel` on both storages, both gated; expected crossovers ≈ 25 % (row scan 0.33 µs/row against 1.3 µs/row fetched) and ≈ 6–8 % (V3, `docs/p0-review.md:18`) ("Cost model of the crossover", exit 3, decision 6) |
 | spec | agent review round 1 (M2, medium) | No way to filter on a counted column without excluding it: `color = red` with counts `[color]` counted every color | `FacetRequest.filters`, applied to every count and never excluded; `FacetQuery.filter`'s bitmap conjuncts map to it; test that all three paths agree (exit 2, exit 3) |
 | spec | agent review round 1 (M3, medium) | Item 3 logged multi-column `CreateIndex` before item 5 could persist or recover it | Moved with the items to Phase 24b (M4); carried there as a rule: refuse before the append (or test-only, never logged), unpersisted and rebuilt at open until the file item, with a reopen test |

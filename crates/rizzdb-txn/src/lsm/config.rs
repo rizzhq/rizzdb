@@ -66,7 +66,7 @@ pub struct LsmConfig {
     pub l0_stop: usize,
     /// Frozen memtables that stall writes (2; a soft limit, review 13b-8).
     pub max_frozen: usize,
-    /// Phase 26 (ADR 0037 decision 2): level 0 is merged into level 1 once `bytes(L0) ×
+    /// Phase 26 (ADR-0037 decision 2): level 0 is merged into level 1 once `bytes(L0) ×
     /// l0_overlap_ratio` reaches the overlapping level-1 bytes; below that, tiered intra-L0
     /// merges, and a pair merge at `l0_stop − 2` runs. The default, 2, was set by exit 3's
     /// pre-registered selection (`rizzdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO`).
@@ -104,13 +104,13 @@ pub struct LsmConfig {
     /// Phase 23 (decision 15): an index backfill's sort buffer; a full buffer is spilled as a
     /// temporary run (4 MiB; tiny 4 KiB). Not charged to the memtable budget.
     pub backfill_buffer_bytes: usize,
-    /// Phase 26 (ADR 0036 decision 3): a manifest file rolls to a new snapshot once its edits
+    /// Phase 26 (ADR-0036 decision 3): a manifest file rolls to a new snapshot once its edits
     /// reach `max(manifest_roll_min, snapshot bytes)` (1 MiB; tiny 4 KiB).
     pub manifest_roll_min: u64,
     /// Phase 38: per-table MVCC-safe primary-key row cache budget in bytes (`32 MiB` default;
     /// `0` disables the cache, as in [`LsmConfig::tiny`] or when `block_cache` is disabled).
     pub row_cache_bytes: u64,
-    /// Phase 65 (`#31`, ADR 0043): the most run files open at once across every LSM table of
+    /// Phase 65 (ISS-0031, ADR-0043): the most run files open at once across every LSM table of
     /// the engine (512; tiny 8); a run the bound closed is reopened by name when read again.
     pub max_open_runs: usize,
 }

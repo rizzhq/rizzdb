@@ -9,7 +9,7 @@ use crate::key::Key;
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// Commit-time conflict under first-committer-wins (ADR 0005).
+    /// Commit-time conflict under first-committer-wins (ADR-0005).
     #[error("write conflict in table {table} on {target}")]
     WriteConflict {
         /// Table of the conflict.
@@ -17,13 +17,13 @@ pub enum Error {
         /// The conflicting row or key.
         target: ConflictTarget,
     },
-    /// An insert's primary key is visible in the transaction's overlaid view (ADR 0005).
+    /// An insert's primary key is visible in the transaction's overlaid view (ADR-0005).
     #[error("duplicate key in table {table}")]
     DuplicateKey {
         /// Table of the insert.
         table: TableId,
     },
-    /// Phase 23 (ADR 0029 decision 4): a write's non-NULL tuple of a unique ordered index is
+    /// Phase 23 (ADR-0029 decision 4): a write's non-NULL tuple of a unique ordered index is
     /// held by another visible row in the transaction's overlaid view.
     #[error("duplicate tuple of unique index {index} in table {table}")]
     UniqueViolation {
@@ -40,7 +40,7 @@ pub enum Error {
         /// The row.
         row: RowId,
     },
-    /// An update tried to change the primary key; use delete plus insert (ADR 0005).
+    /// An update tried to change the primary key; use delete plus insert (ADR-0005).
     #[error("update of row {row:?} in table {table} changes its primary key")]
     PrimaryKeyChanged {
         /// Table of the row.
@@ -72,13 +72,13 @@ pub enum Error {
         /// Requested name.
         name: String,
     },
-    /// The query is ill-typed or ill-formed (ADR 0010).
+    /// The query is ill-typed or ill-formed (ADR-0010).
     #[error("invalid query: {message}")]
     InvalidQuery {
         /// What is wrong.
         message: String,
     },
-    /// An `Int64` aggregate left the `i64` range (ADR 0010).
+    /// An `Int64` aggregate left the `i64` range (ADR-0010).
     #[error("numeric overflow")]
     NumericOverflow,
     /// A forced access path cannot answer the query (no applicable index).
@@ -120,7 +120,7 @@ pub enum Error {
         message: String,
     },
     /// A value constructor or parser got an invalid value (a decimal above 18 digits, a date
-    /// that does not exist, text that is not a value of the type; ADR 0026).
+    /// that does not exist, text that is not a value of the type; ADR-0026).
     #[error("invalid value: {message}")]
     InvalidValue {
         /// What is wrong.
@@ -132,13 +132,13 @@ pub enum Error {
         /// What is wrong.
         message: String,
     },
-    /// The WAL write or fsync failed; the commit may or may not be durable (ADR 0003).
+    /// The WAL write or fsync failed; the commit may or may not be durable (ADR-0003).
     #[error("commit outcome unknown")]
     CommitOutcomeUnknown,
     /// A previous `CommitOutcomeUnknown` poisoned the database; restart required.
     #[error("database poisoned by an earlier I/O failure; restart required")]
     Poisoned,
-    /// The encoded record exceeds the 16 MiB limit (ADR 0002).
+    /// The encoded record exceeds the 16 MiB limit (ADR-0002).
     #[error("transaction too large: {size} bytes")]
     TransactionTooLarge {
         /// Encoded size in bytes.
@@ -204,7 +204,7 @@ pub enum Error {
         table: TableId,
         /// Which stall rule held.
         reason: String,
-        /// Phase 30b (ADR 0042 decision 4): the error of the background task that failed to
+        /// Phase 30b (ADR-0042 decision 4): the error of the background task that failed to
         /// clear the stall (the stalled table's storage task, else the checkpoint task, else
         /// the committer's last failed help step); `None` when the stall is plain load.
         cause: Option<Box<Error>>,
@@ -215,7 +215,7 @@ pub enum Error {
     /// The directory holds no database.
     #[error("not a database")]
     NotADatabase,
-    /// A historical read below the GC horizon (ADR 0006).
+    /// A historical read below the GC horizon (ADR-0006).
     #[error("snapshot {requested} is older than the GC horizon {horizon}")]
     SnapshotTooOld {
         /// Requested read timestamp.
@@ -244,21 +244,21 @@ pub enum Error {
     /// The directory already holds a database.
     #[error("database already exists")]
     DatabaseExists,
-    /// `create` found a file that no interrupted `create` writes (Phase 30a item 2, ADR 0038
+    /// `create` found a file that no interrupted `create` writes (Phase 30a item 2, ADR-0038
     /// amendment): the directory is not a database and not empty. Nothing was removed.
     #[error("directory not empty: {name} is not a file of an interrupted create")]
     DirectoryNotEmpty {
         /// The first such file name, in listing order.
         name: String,
     },
-    /// Another engine holds the directory's lock (Phase 26, ADR 0038): in this process or in
+    /// Another engine holds the directory's lock (Phase 26, ADR-0038): in this process or in
     /// another one. Nothing in the directory was touched.
     #[error("database locked: {message}")]
     DatabaseLocked {
         /// Which directory, and by what the lock is held if known.
         message: String,
     },
-    /// The engine was closed (Phase 26, ADR 0039 decision 3): its `Engine` handle dropped.
+    /// The engine was closed (Phase 26, ADR-0039 decision 3): its `Engine` handle dropped.
     /// A session's `begin*`, every commit and every storage step after the close return it;
     /// nothing was written.
     #[error("the engine is closed")]
@@ -279,7 +279,7 @@ pub enum Error {
         /// Configured budget in bytes.
         budget: usize,
     },
-    /// Phase 29a: a file of a format this binary does not read, older or newer (ADR 0018 and
+    /// Phase 29a: a file of a format this binary does not read, older or newer (ADR-0018 and
     /// 0036 as amended: one check per kind, on the format byte; an older format is never a
     /// fallback and never a leftover). The file itself was not modified. (For
     /// [`FormatKind::RecordPayload`], recovery may already have extended the manifest's lease.)
@@ -294,11 +294,11 @@ pub enum Error {
         /// The format this binary reads.
         expected: u32,
     },
-    /// A write in a read-only transaction (ADR 0017: the kind is fixed at begin). Raised at
+    /// A write in a read-only transaction (ADR-0017: the kind is fixed at begin). Raised at
     /// operation time; nothing is buffered.
     #[error("write in a read-only transaction")]
     ReadOnlyTransaction,
-    /// Phase 16 (ADR 0020): the commit of a writer whose snapshot predates an `ADD COLUMN` or
+    /// Phase 16 (ADR-0020): the commit of a writer whose snapshot predates an `ADD COLUMN` or
     /// `DROP COLUMN` of a table it wrote; the application retries. Phase 30a item 6: also
     /// `rizzdb_query::run` of a retained plan, in a read or a write, made under another
     /// definition of its table than the one at the reader's snapshot (a column added, dropped
@@ -309,7 +309,7 @@ pub enum Error {
         table: TableId,
     },
     /// Phase 16: `DROP COLUMN` of a column an index references (Phase 25b: projections are
-    /// retired, ADR 0035).
+    /// retired, ADR-0035).
     #[error("column {column} of table {table} is used by an index")]
     ColumnInUse {
         /// The table.
@@ -369,9 +369,9 @@ pub enum ConflictTarget {
     /// A row this transaction updated or deleted has a newer committed version.
     Row(RowId),
     /// A row holding a key this transaction inserted has a newer committed version (the
-    /// encoded key; [`Key::display`] with the table's definition renders it, ADR 0025).
+    /// encoded key; [`Key::display`] with the table's definition renders it, ADR-0025).
     Key(Key),
-    /// Phase 23 (ADR 0029 decision 4): a row holding a tuple of a unique index that this
+    /// Phase 23 (ADR-0029 decision 4): a row holding a tuple of a unique index that this
     /// transaction takes has a newer committed version (the tuple's encoded prefix).
     IndexKey {
         /// The unique index.

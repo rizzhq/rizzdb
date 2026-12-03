@@ -121,7 +121,7 @@ fn read_handles(vfs: &dyn Vfs) {
     vfs.sync_dir().unwrap();
 }
 
-/// `Vfs::export` (Phase 26 exit 7, ADR 0038 decision 3) from `src` into the empty `dest`: the
+/// `Vfs::export` (Phase 26 exit 7, ADR-0038 decision 3) from `src` into the empty `dest`: the
 /// first `len` bytes arrive as a new file, also across several copy chunks, twice, and the
 /// export returns `len`; a prefix, an empty export; a missing
 /// source, one shorter than `len` (which creates nothing) and an existing destination name

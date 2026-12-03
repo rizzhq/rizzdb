@@ -11,11 +11,11 @@
 //! `rizzdb-memory build-transient [--rows N]`: the Phase 14 item 1 self-test. The handover
 //! build of the `items` index on `category` in an otherwise idle engine with no executor, at
 //! `N / 4` and `N` rows (default 200 000); the counting allocator keeps the live heap's peak
-//! during the build (ADR 0028). Asserts that the build's transient heap (peak minus the heap
+//! during the build (ADR-0028). Asserts that the build's transient heap (peak minus the heap
 //! once attached) stays within two measured scan chunks plus, for a column-primary `items`
 //! (`RIZZDB_STORAGE=column`), the row groups its scan cursors hold outside the cache (Phase 25a
 //! item A5: measured per cursor, one per level-0 run and one per non-empty deeper level), and
-//! that its transient does not grow with `N` beyond the bound's growth. Phase 25b (ADR 0035):
+//! that its transient does not grow with `N` beyond the bound's growth. Phase 25b (ADR-0035):
 //! the projection builds (`items (id, category, value)` and the high-cardinality Text
 //! `tags (id, name)`) are deleted with projections.
 //!
@@ -47,7 +47,7 @@ use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Va
 use rizzdb_log::SimVfs;
 use rizzdb_txn::{Engine, WorkerPool};
 
-/// ADR 0028: `System` unchanged, counting live bytes (allocated minus deallocated, reallocation
+/// ADR-0028: `System` unchanged, counting live bytes (allocated minus deallocated, reallocation
 /// growth and shrinkage included, as `stats_alloc` counted before) and a resettable peak.
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc::new();
@@ -97,7 +97,7 @@ fn workload(rows: i64, seconds: u64) {
     });
 }
 
-/// Peak live heap while `f` runs (the allocator's peak, reset before it: ADR 0028), and `f`'s
+/// Peak live heap while `f` runs (the allocator's peak, reset before it: ADR-0028), and `f`'s
 /// result.
 fn peak_during<T>(f: impl FnOnce() -> T) -> (i128, T) {
     GLOBAL.reset_peak();
@@ -383,7 +383,7 @@ fn main() {
         let large = build_transient(rows);
         let mut ok = [small, large].iter().all(|t| t.transient <= t.bound);
         let (a, b) = (small.transient, large.transient);
-        // The peak is exact (ADR 0028), but it varies with where the chunks end, by up to one
+        // The peak is exact (ADR-0028), but it varies with where the chunks end, by up to one
         // chunk (an index build: 25 KiB at 25 000 rows, 33 KiB at 100 000), so the check
         // allows one chunk.
         let slack = large.bound - small.bound + large.chunk;
@@ -459,7 +459,7 @@ fn main() {
     let heap = |vfs: &SimVfs| live() - base - vfs.heap_bytes() as i128;
     let row_store = heap(&vfs);
     let wait = Duration::from_secs(600);
-    // Phase 25b (ADR 0035): no projection stage.
+    // Phase 25b (ADR-0035): no projection stage.
     engine
         .create_index("items_category", ITEMS, ColumnId::new(1))
         .expect("index");

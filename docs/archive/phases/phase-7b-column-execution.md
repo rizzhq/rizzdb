@@ -3,7 +3,7 @@
 - **Status:** Implemented (2026-11-01; approved 2026-11-01, agent judgment; fix requested by the user at the P0 review)
 - **Plan section:** `docs/prototype-plan.md` (P0 addendum after Phase 7; requested at the P0
   review, 2026-11-01)
-- **ADRs:** 0007 (column projection, delta merge), 0009 (batches; extended here, see "ADR 0009
+- **ADRs:** 0007 (column projection, delta merge), 0009 (batches; extended here, see "ADR-0009
   extension")
 
 ## Goal and exit criteria
@@ -50,11 +50,11 @@ loop, multi-column typed grouping, typed `MIN`/`MAX`.
 
 ## Design
 
-### ADR 0009 extension
+### ADR-0009 extension
 
-ADR 0009 defines `ColumnVec` as an enum of typed vectors and expects a mechanical mapping to
+ADR-0009 defines `ColumnVec` as an enum of typed vectors and expects a mechanical mapping to
 Arrow. A dictionary variant (Arrow's `DictionaryArray`) is a new member of that enum, not a new
-decision, so no new ADR; a dated amendment note in ADR 0009 records that `Text` now has two
+decision, so no new ADR; a dated amendment note in ADR-0009 records that `Text` now has two
 physical forms and that `Column` equality is logical. The ADR's consequences are unchanged.
 
 ### Batch columns (`rizzdb-core::batch`)
@@ -257,7 +257,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent review 1 | 10 code overflow | Asserted in `Segment::build` and `Dict::code_of` |
 | spec | agent review 1 | 11 `rows_to_batch` sort | Kept and stated |
 | spec | agent review 1 | 12 structural vs logical equality | `ColumnVec`/`Dict` have no equality; tests compare `Column`/`Batch` |
-| spec | agent review 1 | 13 ADR 0009 not amended | Dated amendment note in ADR 0009 |
+| spec | agent review 1 | 13 ADR-0009 not amended | Dated amendment note in ADR-0009 |
 | spec | agent review 1 | 14 dense group table per query | Dense only up to `2 × rows + 64` codes, else hashed |
 | 1–2 | code review | 1 FxHasher has no final mix: keys that are multiples of 2^k cluster (`kernels.rs`) | Fixed: `finish` rotates the mixed high bits down; grouping test uses multiples of 1024 |
 | 1–2 | code review | 2 logical `Column` equality ignores type for empty / all-NULL columns (`batch.rs`) | Fixed: different types are unequal (`Dict` ≡ `Text`); tested |

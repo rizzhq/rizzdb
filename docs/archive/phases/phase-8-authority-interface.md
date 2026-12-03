@@ -7,7 +7,7 @@
 
 ## Goal and exit criteria
 
-Put every authoritative read and write behind the `Authority` trait (ADR 0013), keep the P0
+Put every authoritative read and write behind the `Authority` trait (ADR-0013), keep the P0
 version map as the reference authority, validate the trait with a second, columnar
 implementation, move commit validation off the row store, and measure lock holds.
 
@@ -26,7 +26,7 @@ implementation, move commit validation off the row store, and measure lock holds
 
 **In:** the trait (Phase 8 shape), a `Catalog` split from the per-table data, the reference
 authority, the recent-change table with the single P0 horizon, the columnar test authority
-selected by configuration, `ColumnId` semantics (ADR 0020), lock instrumentation.
+selected by configuration, `ColumnId` semantics (ADR-0020), lock instrumentation.
 
 **Out:** durability through the trait (Phase 13: today's `DurableState` checkpoint and
 recovery stay), two horizons and the pin policy (Phase 10), synchronous representations
@@ -35,9 +35,9 @@ recovery stay), two horizons and the pin policy (Phase 10), synchronous represen
 
 ## Design
 
-### Stable column ids (ADR 0020)
+### Stable column ids (ADR-0020)
 
-ADR 0020 makes `ColumnId` an index into an **append-only slot list**: `TableDef.columns` never
+ADR-0020 makes `ColumnId` an index into an **append-only slot list**: `TableDef.columns` never
 removes or reorders a slot; Phase 16's `DROP COLUMN` marks a slot dropped and later rows hold
 `Null` there. Today's row layout and codecs already satisfy this; Phase 8 only documents it on
 `TableDef` and `ColumnId` and adds a test that no code path reorders or removes slots.
@@ -57,12 +57,12 @@ pub(crate) struct Store {              // behind the existing store RwLock (now 
 ```
 
 Readers take the store lock only to resolve the catalog and clone the table's
-`Arc<dyn Authority>`; authority methods synchronize internally (ADR 0013: `&self`). The store
+`Arc<dyn Authority>`; authority methods synchronize internally (ADR-0013: `&self`). The store
 lock is no longer held across row work.
 
 - **Lock order:** commit mutex → store lock → authority lock. An authority lock is never held
   together with a projection or index lock (today's store rule, unchanged).
-- **Every commit reaches every authority** (ADR 0013): commit apply calls `apply` on every
+- **Every commit reaches every authority** (ADR-0013): commit apply calls `apply` on every
   table's authority, with an empty slice for untouched tables, inside one store read hold, then
   publishes. So every authority's `applied_through` equals the last published commit, and
   `check_covered`, keep-sets and coverage behave as in P0.
@@ -121,7 +121,7 @@ next_sequence)`.
 `scan_key_range`, `gc`, `retained_at`, `restore_row`). `supports_updates` is true. It is the
 production authority until Phase 13 and the reference afterwards.
 
-### Recent-change table (ADR 0017, single horizon)
+### Recent-change table (ADR-0017, single horizon)
 
 ```rust
 pub(crate) struct ConflictTable {
@@ -140,7 +140,7 @@ pub(crate) struct ConflictTable {
   horizon", and every live transaction's `read_ts` is at or above the horizon (it is pinned),
   so no conflict is missed.
 - **Prune:** GC publishes its horizon in an atomic; each commit, inside the section, pops at
-  most `max(1 024, 2 × its writes)` items at or below it (ADR 0019; at least as many as it
+  most `max(1 024, 2 × its writes)` items at or below it (ADR-0019; at least as many as it
   records, review finding 1), removing a `rows`/`keys` entry only if it still holds that same
   timestamp (a newer write must not be dropped). GC never takes the commit mutex.
 - **Recovery:** starts empty; after recovery no transaction is older than the recovered
@@ -170,13 +170,13 @@ recovery must use the same configuration):
   `Row`s from the columns;
 - `prune` does nothing (no old versions); `retained_at` returns each row's single version.
 
-### Lock instrumentation (ADR 0019, measurement only)
+### Lock instrumentation (ADR-0019, measurement only)
 
 - `rizzdb_txn::locks`: a `LockClass` enum (`Commit`, `Store`, `Authority`, `Projection`,
   `Index`, `Registry`, `Subscription`) and `LockStats` per class: count, total, max, and a log2
   histogram of hold times in microseconds, plus the maximum work per hold. `Projection` and
   `Index` time the per-representation state locks only; the projection and index **map**
-  locks (`projection_states`, `index_states`, ...) are not ADR 0019 subjects and stay untimed.
+  locks (`projection_states`, `index_states`, ...) are not ADR-0019 subjects and stay untimed.
 - Stats are per engine: `EngineInner` owns a `LockStats` table (one cache-padded set of relaxed
   atomic counters per class), and the engine takes its locks through timed helpers
   (`self.locks.read(&self.store, LockClass::Store)` etc.) that record the **wait** time and the
@@ -253,7 +253,7 @@ Item 1a:
   `Engine::coverage` reports `Authority::coverage`. The trait stays for derived
   representations.
 - The `ColumnId` slot assertion (`store::columns_extend`) requires each old slot to keep its
-  type and nullability (names may change: `RENAME COLUMN` is allowed by ADR 0020) and the same
+  type and nullability (names may change: `RENAME COLUMN` is allowed by ADR-0020) and the same
   primary key.
 - Builds, keep-sets and GC already call the trait in 1a (mechanically, to keep the crate
   compiling); transaction reads still hold the store lock around authority calls until 1b.
@@ -278,7 +278,7 @@ Item 1b:
 
 Item 2:
 
-- `conflict::PRUNE_BATCH` (1 024) counts recorded items (one row or one key entry, ADR 0019's
+- `conflict::PRUNE_BATCH` (1 024) counts recorded items (one row or one key entry, ADR-0019's
   "item"), not whole commits: a commit's entries may be popped across several calls. Each data
   commit prunes at the start of its section, before validation; DDL does not prune.
 - GC raises `EngineInner::conflict_horizon` (a std `AtomicU64`, `fetch_max`); the table grows
@@ -349,7 +349,7 @@ L1 latency run (`rizzdb-experiment latency --seconds 60`, 1 M rows, 1 000 commit
 | Registry | 1 576 671 | 1 µs / 1 µs / 2 µs / 44 µs | 95 ns | 26 ns / 88 µs | 0 |
 | Subscription | 154 398 | 1 µs / 2 µs / 4 µs / 159 µs | 154 ns | 0 / 46 µs | 268 |
 
-The 1 024-items-per-hold bound (ADR 0019, Phase 10) is far from met: keep-sets, GC and the
+The 1 024-items-per-hold bound (ADR-0019, Phase 10) is far from met: keep-sets, GC and the
 checkpoint each walk about 1 M rows under one hold; the Phase 10 work bound addresses that.
 
 Overhead (same run, lock statistics off vs on): 997.13 vs 997.46 commits/s (the run is paced

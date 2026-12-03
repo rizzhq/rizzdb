@@ -1,6 +1,6 @@
-//! The file system seam (ADR 0011). A [`Vfs`] is one flat directory; names are file names.
+//! The file system seam (ADR-0011). A [`Vfs`] is one flat directory; names are file names.
 
-// StdVfs is the only engine code allowed to touch std::fs and OS randomness (ADR 0011).
+// StdVfs is the only engine code allowed to touch std::fs and OS randomness (ADR-0011).
 #![allow(clippy::disallowed_methods)]
 
 #[cfg(unix)]
@@ -57,9 +57,9 @@ pub trait Vfs: Send + Sync {
         false
     }
     /// 64 random bits (WAL segment salts). `SimVfs`: from a seeded stream separate from its
-    /// fault decisions; `StdVfs`: from the OS (ADR 0011, amended by ADR 0018).
+    /// fault decisions; `StdVfs`: from the OS (ADR-0011, amended by ADR-0018).
     fn random_u64(&self) -> u64;
-    /// Takes the directory's exclusive lock (Phase 26, ADR 0038 decision 1), held until the
+    /// Takes the directory's exclusive lock (Phase 26, ADR-0038 decision 1), held until the
     /// returned guard drops. Required, with no default, so no wrapper can lose it (finding L6).
     /// [`StdVfs`] locks the file [`LOCK_FILE`], which it creates if missing and never deletes;
     /// `SimVfs` keeps a flag in its shared state, which a crash clears.
@@ -69,7 +69,7 @@ pub trait Vfs: Send + Sync {
     /// `DatabaseLocked` while a guard of this directory is alive, in this process or in another
     /// one; `Io` for any other failure.
     fn lock(&self) -> Result<Box<dyn VfsLock>>;
-    /// Whether `name` exists: a stat, not a listing (Phase 26, ADR 0038 decision 2). Required,
+    /// Whether `name` exists: a stat, not a listing (Phase 26, ADR-0038 decision 2). Required,
     /// like [`Vfs::lock`].
     ///
     /// # Errors
@@ -84,7 +84,7 @@ pub trait Vfs: Send + Sync {
     /// [`Vfs::lock`]; a wrapper forwards it or calls [`copy_export`].
     ///
     /// Every implementation copies (Phase 26 cut-list item 1; Phase 29a removed the mode and
-    /// the link result, ADR 0038 and 0040 amendments) and returns the bytes copied, `len`.
+    /// the link result, ADR-0038 and ADR-0040 amendments) and returns the bytes copied, `len`.
     ///
     /// # Errors
     ///
@@ -137,7 +137,7 @@ pub fn copy_export(src: &dyn Vfs, name: &str, len: u64, dest: &dyn Vfs, to: &str
     Ok(len)
 }
 
-/// The name of [`StdVfs`]'s lock file (ADR 0038). It is not an id-named, segment or manifest
+/// The name of [`StdVfs`]'s lock file (ADR-0038). It is not an id-named, segment or manifest
 /// name: no reader parses it, the bootstrap's leftover removal and every cleanup skip it, and
 /// it is never deleted (deleting it would let a second process lock a new inode while the
 /// first still holds the old one).
@@ -167,7 +167,7 @@ pub trait VfsFile: Send {
     /// of appended data is included.
     fn sync_data(&mut self) -> Result<()>;
     /// A handle that makes this file's content durable from another thread, while this handle
-    /// keeps appending (Phase 20 spec, "WAL"; ADR 0023 decision 2.3: the durability leader syncs
+    /// keeps appending (Phase 20 spec, "WAL"; ADR-0023 decision 2.3: the durability leader syncs
     /// with no lock held). Its `sync_data` has this file's own `sync_data` semantics, crash
     /// model included; it covers at least every byte appended before the call.
     ///
@@ -184,7 +184,7 @@ pub trait SyncHandle: Send + Sync {
     /// # Errors
     ///
     /// I/O errors; after one, the bytes not yet durable must be assumed lost (the WAL fails
-    /// permanently, ADR 0023 decision 2.3).
+    /// permanently, ADR-0023 decision 2.3).
     fn sync_data(&self) -> Result<()>;
 }
 
@@ -244,7 +244,7 @@ pub struct StdVfs {
     dir: PathBuf,
 }
 
-/// The canonical paths of the lock files this process holds through [`StdVfs::lock`] (ADR 0038,
+/// The canonical paths of the lock files this process holds through [`StdVfs::lock`] (ADR-0038,
 /// finding L5): checked before `flock`, so a second lock in the same process is refused even
 /// where `flock` is emulated by POSIX locks that do not exclude within one process (Linux NFS).
 #[cfg(unix)]
@@ -847,7 +847,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Phase 26 (exit 5, ADR 0038): a second lock of one directory is refused in the same
+    /// Phase 26 (exit 5, ADR-0038): a second lock of one directory is refused in the same
     /// process (through another `StdVfs` of the same path, a relative spelling included),
     /// the guard's drop releases it, and `LOCK` stays.
     #[test]

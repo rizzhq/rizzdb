@@ -1,9 +1,9 @@
-# Phase 70 — A Column Chunk Is Checked in One Pass at the Cache Insert (`#42`)
+# Phase 70 — A Column Chunk Is Checked in One Pass at the Cache Insert (ISS-0042)
 
 - **Status:** Closed (2026-12-03; fast tier and the full phase-close checks, local checks
   only)
-- **Roadmap item:** `#42` (bulk row reads by a bitmap and the first reads after a start; its
-  other items are split into `#44`)
+- **Roadmap item:** ISS-0042 (bulk row reads by a bitmap and the first reads after a start; its
+  other items are split into ISS-0044)
 - **Goal:** On the deployed demo (Cloud Run, 1 vCPU / 512 MiB) the playground's "Laptops by
   CPU/RAM" (170,627 rows of the column table `products` read by a bitmap) took 1.26 s, 1.22 s
   again a minute later, and 157 ms only when repeated at once; the first sorted pages after a
@@ -23,7 +23,7 @@
   (`ValueChunk::fold_dict_text`): every code (G8), and each dictionary entry the codes use
   once (G9, G12), instead of an allocated string per slot.
 - The rules checked and what a reader of a cached chunk may assume are unchanged
-  (ADR 0034 decision 5: `Checked::Full` at the cache insert).
+  (ADR-0034 decision 5: `Checked::Full` at the cache insert).
 
 ## Tests
 
@@ -59,12 +59,12 @@
   840 ms), after other requests 382 ms (before 1.22 s), repeated 139–171 ms; the first sorted
   pages 132 and 126 ms (before 338 and 226 ms). One reading each; warm times varied more
   than between the two revisions.
-- **Not done** (`#44` unless noted):
+- **Not done** (ISS-0044 unless noted):
   - What is left of a first read on the deployed instance is the file reads: 9,903 reads of
     about 700 bytes take 366 ms there (13 ms locally). Read a group's chunks, or adjacent
     chunks, in one read.
   - The block cache of the demo (16 MiB, a quarter of its 64 MiB budget) still does not hold
     one such query's chunks beside the other requests'; a miss is now cheaper, not rarer.
   - The cold start that took 16.6 s once in 40 starts is unexplained.
-  - The other items of `#42`: row scans past the block cache, sorted pages of a late set, the
+  - The other items of ISS-0042: row scans past the block cache, sorted pages of a late set, the
     narrow range's facet counts, the aggregate's output rows.

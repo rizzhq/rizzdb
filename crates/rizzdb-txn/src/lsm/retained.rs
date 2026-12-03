@@ -16,7 +16,7 @@ use rizzdb_base::sync::Ordering;
 
 use super::LsmAuthority;
 
-/// The retained-bytes prefix log (Phase 13b, "Retained bytes"; ADR 0017 amendment 3).
+/// The retained-bytes prefix log (Phase 13b, "Retained bytes"; ADR-0017 amendment 3).
 #[derive(Debug)]
 pub(crate) struct RetainedLog {
     /// `(commit_ts, cumulative superseded bytes)`, ascending, except the **gap**

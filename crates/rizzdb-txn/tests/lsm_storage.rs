@@ -289,7 +289,7 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
     assert_eq!(e.recovery_report().replayed, 0);
 }
 
-/// Code review of Phase 14 item 5b, M1: a stalled committer's help checkpoint (ADR 0014
+/// Code review of Phase 14 item 5b, M1: a stalled committer's help checkpoint (ADR-0014
 /// amendment 12, inside `commit()`) never writes a representation file. (a) Attached
 /// representations without a persisted entry, on the stalled entry-less table: help
 /// checkpoints install them `rebuild-required` and no `.idx` file is ever written. (b)
@@ -519,7 +519,7 @@ fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
 // Storage rules
 // ---------------------------------------------------------------------------------------------
 
-/// Phase 26 exit 3 (ADR 0037 decision 1, `wal_retention_freezes_quiet_memtable`): the age
+/// Phase 26 exit 3 (ADR-0037 decision 1, `wal_retention_freezes_quiet_memtable`): the age
 /// rule is gone; a quiet table's active memtable is frozen and flushed once `checkpoint_wal_bytes`
 /// of WAL was appended since its first entry (the **WAL-retention rule**), with the clock never
 /// advanced, so the next checkpoint releases its WAL: replay stays bounded by volume.
@@ -556,7 +556,7 @@ fn wal_retention_freezes_quiet_memtable() {
     }
     assert!(e.maintain_storage());
     let status = e.lsm_status(t).unwrap();
-    // Flushed (and, over an empty level 1, moved there: ADR 0037 rule 1).
+    // Flushed (and, over an empty level 1, moved there: ADR-0037 rule 1).
     assert_eq!(
         (
             status.active_since,
@@ -706,7 +706,7 @@ fn an_entry_less_table_requests_a_checkpoint() {
     assert_eq!(keys_of(&e, t), (0..20).collect::<Vec<_>>());
 }
 
-/// The checkpoint task's WAL-volume rule (ADR 0018): after `checkpoint_wal_bytes` of WAL the
+/// The checkpoint task's WAL-volume rule (ADR-0018): after `checkpoint_wal_bytes` of WAL the
 /// checkpoint step checkpoints; below it, it does nothing.
 #[test]
 fn the_checkpoint_task_follows_wal_volume() {

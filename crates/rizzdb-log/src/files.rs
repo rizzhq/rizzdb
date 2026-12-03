@@ -1,5 +1,5 @@
 //! File ids, id-named data files and their common envelope (Phase 13a spec, "File ids and
-//! id-named files"; ADR 0018 as amended).
+//! id-named files"; ADR-0018 as amended).
 //!
 //! Every data file of a format 2 database is named `<id:020>.<ext>` by a [`FileId`] that is
 //! never reused, starts with a 16-byte header (the kind's magic and the id) and is referenced
@@ -15,7 +15,7 @@ use crate::vfs::{Vfs, VfsFile};
 
 /// A data file's identity; the file is named `<id:020>.<ext>`. Ids are never reused, and every
 /// id-named file that exists has an id below the `next_file_id` of a durable manifest (the id
-/// lease, ADR 0018 amendment 1). Id 0 names no file.
+/// lease, ADR-0018 amendment 1). Id 0 names no file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(pub u64);
 

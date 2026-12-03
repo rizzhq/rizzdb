@@ -1,4 +1,12 @@
-# 0040. Online backup: a held manifest, exported immutable files and a sealed WAL tail
+---
+id: ADR-0040
+title: "Online backup: a held manifest, exported immutable files and a sealed WAL tail"
+status: accepted
+created: 2026-11-22
+note: "(Phase 26b); amended: the export always copies; amended in Phase 29a (`BackupOptions.mode`, `linked_bytes` removed); amended in Phase 30a (a failed cleanup may leave a complete backup)"
+---
+
+# ADR-0040 — Online backup: a held manifest, exported immutable files and a sealed WAL tail
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–2, 2026-11-22)
 - **Audit (2026-11-26):** Amended: the export always copies (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
@@ -10,8 +18,8 @@
   created ([Amendments (Phase 30a)](#amendments-phase-30a-2026-11-27)).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26b)
-- **Related:** ADR 0012 and 0036 (manifest), ADR 0018 (WAL retention), ADR 0023 (sealing the WAL),
-  ADR 0038 (lock and export); README invariants 2, 3 and 6; architecture review P11
+- **Related:** ADR-0012 and ADR-0036 (manifest), ADR-0018 (WAL retention), ADR-0023 (sealing the WAL),
+  ADR-0038 (lock and export); README invariants 2, 3 and 6; architecture review P11
 
 ## Context
 
@@ -81,7 +89,7 @@ and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpo
 - Disk usage grows during a backup by the files its hold keeps. The report states it.
 - Restore is ordinary recovery; there is no separate code path.
 - Incremental and point-in-time backups, and backups to object storage, are not provided. An
-  incremental backup could reuse holds and the edit log (ADR 0036) later.
+  incremental backup could reuse holds and the edit log (ADR-0036) later.
 
 ## Amendments (ADR audit, 2026-11-26)
 
@@ -95,7 +103,7 @@ The body above is unchanged. What it says that is no longer true:
 
 ### 2026-11-26, Phase 29a: export mode and linked bytes removed
 
-With ADR 0038's amendment of the same date ([Phase 29a spec](../archive/phases/phase-29a-deletion.md),
+With ADR-0038's amendment of the same date ([Phase 29a spec](../archive/phases/phase-29a-deletion.md),
 "Vestiges"; work item 4): `BackupOptions` has no field (`mode` is gone; the struct stays, so
 `Engine::backup(dest, options)` keeps its signature), and `BackupReport.linked_bytes` is gone:
 `copied_bytes` counts every byte the backup wrote. The bench's `backup` subcommand loses its

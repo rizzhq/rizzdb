@@ -262,7 +262,7 @@ impl LsmAuthority {
             .filter(|f| gone.iter().all(|(_, r)| r.file.id != *f))
             .collect();
         let files = &files[..];
-        // ADR 0037 rule 4: the trees this flush writes a run into are not idle from here on
+        // ADR-0037 rule 4: the trees this flush writes a run into are not idle from here on
         // (marked before the install: a failed install is retried as a new flush).
         self.mark_flushed(&out.runs);
         let mut handles = Vec::new();

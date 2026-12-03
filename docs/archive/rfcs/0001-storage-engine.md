@@ -1,31 +1,31 @@
 # RFC 0001 — Storage engine
 
 > **Historical document.** This RFC was accepted on 2026-11-02, before P1, and is not kept up
-> to date. Its decisions were recorded as ADRs 0013–0021, with this present status in the
+> to date. Its decisions were recorded as ADR-0013–ADR-0021, with this present status in the
 > [ADR index](../../adr/README.md):
 >
-> - [0013](../../adr/0013-authority-interface-and-table-storage.md) Authority interface and per-table storage: Accepted; superseded in part by 0024; amended by 0025
-> - [0014](../../adr/0014-lsm-row-store.md) LSM tree for the row-primary store: Accepted; amended by 0025, 0029, 0034, 0036, 0037
-> - [0015](../../adr/0015-column-primary-tables.md) Column-primary tables: Accepted (Phase 15; rewritten before acceptance); amended by 0024, 0034
-> - [0016](../../adr/0016-synchronous-maintenance-and-non-blocking-reads.md) Synchronous maintenance of cheap representations and non-blocking reads: Accepted (Phase 11); amended by 0023, 0024, 0029, 0030, 0035
-> - [0017](../../adr/0017-conflict-table-and-two-horizons.md) Recent-change table for conflicts, and two horizons: Accepted (table part, Phase 8; horizons and pin policy, Phase 10); amended by 0023, 0025, 0029, 0037
-> - [0018](../../adr/0018-wal-v2-manifest-v2-and-io.md) WAL format 2, manifest v2 and storage I/O: Accepted; superseded in part by 0023, 0036; amended by 0029, 0035, 0038
-> - [0019](../../adr/0019-lock-hold-invariant.md) Lock-hold invariant: Accepted (Phase 10); amended by 0034, 0035
-> - [0020](../../adr/0020-stable-column-ids-and-schema-evolution.md) Stable column identifiers and schema evolution: Accepted (identity part Phase 8, DDL part Phase 16); amended by 0025, 0027, 0030, 0035
+> - [0013](../../adr/0013-authority-interface-and-table-storage.md) Authority interface and per-table storage: Accepted; superseded in part by ADR-0024; amended by ADR-0025
+> - [0014](../../adr/0014-lsm-row-store.md) LSM tree for the row-primary store: Accepted; amended by ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037
+> - [0015](../../adr/0015-column-primary-tables.md) Column-primary tables: Accepted (Phase 15; rewritten before acceptance); amended by ADR-0024, ADR-0034
+> - [0016](../../adr/0016-synchronous-maintenance-and-non-blocking-reads.md) Synchronous maintenance of cheap representations and non-blocking reads: Accepted (Phase 11); amended by ADR-0023, ADR-0024, ADR-0029, ADR-0030, ADR-0035
+> - [0017](../../adr/0017-conflict-table-and-two-horizons.md) Recent-change table for conflicts, and two horizons: Accepted (table part, Phase 8; horizons and pin policy, Phase 10); amended by ADR-0023, ADR-0025, ADR-0029, ADR-0037
+> - [0018](../../adr/0018-wal-v2-manifest-v2-and-io.md) WAL format 2, manifest v2 and storage I/O: Accepted; superseded in part by ADR-0023, ADR-0036; amended by ADR-0029, ADR-0035, ADR-0038
+> - [0019](../../adr/0019-lock-hold-invariant.md) Lock-hold invariant: Accepted (Phase 10); amended by ADR-0034, ADR-0035
+> - [0020](../../adr/0020-stable-column-ids-and-schema-evolution.md) Stable column identifiers and schema evolution: Accepted (identity part Phase 8, DDL part Phase 16); amended by ADR-0025, ADR-0027, ADR-0030, ADR-0035
 > - [0021](../../adr/0021-columnar-query-results.md) Columnar query results: Accepted
 >
 > Section-level details are superseded where those ADRs and later ones say so. Among them:
-> section 8.1's single authority trait and "every commit reaches every authority" (ADR 0024
-> supersedes these two rules of ADR 0013); section 8.3's column block format (ADR 0034 no longer
-> writes the Phase 15 blocks); section 8.6's WAL format 2 (ADR 0018, amendments of 2026-11-26: formats
-> 1–5 are refused; ADR 0023 decision 5 added `synced_through`) and full-snapshot manifest v2
-> (ADR 0036 replaces it with an edit log; ADR 0018's header: superseded in part); and the column
-> projection of sections 5 and 8.6 (ADR 0035 removes projections and supersedes ADR 0007). The
+> section 8.1's single authority trait and "every commit reaches every authority" (ADR-0024
+> supersedes these two rules of ADR-0013); section 8.3's column block format (ADR-0034 no longer
+> writes the Phase 15 blocks); section 8.6's WAL format 2 (ADR-0018, amendments of 2026-11-26: formats
+> 1–5 are refused; ADR-0023 decision 5 added `synced_through`) and full-snapshot manifest v2
+> (ADR-0036 replaces it with an edit log; ADR-0018's header: superseded in part); and the column
+> projection of sections 5 and 8.6 (ADR-0035 removes projections and supersedes ADR-0007). The
 > [README](../../../README.md) and the [ADR index](../../adr/README.md) are current.
 
-- **Status:** Accepted (2026-11-02; revision 4; agent review rounds 1 and 2 resolved, section 12; all open questions decided with the user, section 9). Decisions recorded as ADR 0013–0021.
+- **Status:** Accepted (2026-11-02; revision 4; agent review rounds 1 and 2 resolved, section 12; all open questions decided with the user, section 9). Decisions recorded as ADR-0013–ADR-0021.
 - **Authors:** agent draft, for review with the user
-- **Inputs:** P0 ([prototype plan](../prototype-plan.md)), ADRs 0001–0012,
+- **Inputs:** P0 ([prototype plan](../prototype-plan.md)), ADR-0001–ADR-0012,
   [Phase 7 results](../experiments/phase-7-results.md) and
   [findings F1–F9](../experiments/phase-7-findings.md),
   [P0 review decisions](../p0-review.md#review-decisions-joint-review-2026-11-02)
@@ -60,15 +60,15 @@ Section 9 lists the open questions for the user; section 11 the proposed P1 orde
 ## 2. Logical model and identities
 
 - Rows are identified by `RowId { partition_id: u32, sequence: u64 }`, allocated once, never
-  reused, independent of physical position (README invariant 4; ADR 0004). P0 uses partition
+  reused, independent of physical position (README invariant 4; ADR-0004). P0 uses partition
   0 only; each table keeps a `next_sequence` high-water mark.
 - Every commit gets the next `Timestamp` (dense, from 1). A snapshot is
   `(read_ts, catalog_version)`. `read(r, T)` is the newest committed version of `r` with
   `commit_ts <= T`, unless it is a tombstone.
 - Values: `Int64`, `Float64` (canonical NaN and zero, total order), `Bool`, `Text`, `Json`
-  (normalized text); SQL three-valued logic; no implicit casts (ADR 0010).
+  (normalized text); SQL three-valued logic; no implicit casts (ADR-0010).
 
-## 3. Transaction core (ADR 0003, 0005, 0006; Phase 2)
+## 3. Transaction core (ADR-0003, ADR-0005, ADR-0006; Phase 2)
 
 - **Snapshot isolation, first-committer-wins.** A transaction reads at its pinned `read_ts` and
   buffers its writes privately (net effect per row). Every read path applies this write-set
@@ -84,12 +84,12 @@ Section 9 lists the open questions for the user; section 11 the proposed P1 orde
   5. *Publish:* store `visible_ts = commit_ts` (Release). A snapshot that can see the commit
      therefore finds its record already queued.
   An I/O error with an unknown outcome poisons the engine; recovery decides. A panic between
-  the WAL write and publication also poisons it (ADR 0003 drop guard).
+  the WAL write and publication also poisons it (ADR-0003 drop guard).
 - **Registry and GC.** Pins are counted per timestamp; the horizon is the oldest pin (or
   `visible_ts`). GC walks every version chain under the row store's write lock, then prunes
   projections and indexes at the same horizon (F3).
 
-## 4. Durability (ADR 0002, 0012; Phase 1)
+## 4. Durability (ADR-0002, ADR-0012; Phase 1)
 
 - **Records:** `Commit { commit_ts, txn_id, catalog_version, mutations }` with full
   after-images (`Put(Row)` or `Delete`); `Catalog { commit_ts, catalog_version, change }` for
@@ -98,7 +98,7 @@ Section 9 lists the open questions for the user; section 11 the proposed P1 orde
   `len | crc32c | payload`, one `fsync` per commit. Dense timestamps across segments; an
   invalid frame at the end of the last segment is a torn tail only if no later valid frame
   exists; otherwise corruption.
-- **Checkpoint state machine:** under the commit mutex (a P0 deviation from ADR 0002, which
+- **Checkpoint state machine:** under the commit mutex (a P0 deviation from ADR-0002, which
   allows reading through a pin outside the lock; 76 ms at 1M rows, F3): encode the full
   `DurableState` at `visible_ts` → write `….ckpt.tmp`, sync, rename, sync directory → write
   `MANIFEST-{n}` naming the checkpoint with length and CRC, sync, sync directory → delete
@@ -112,7 +112,7 @@ Section 9 lists the open questions for the user; section 11 the proposed P1 orde
   definitions durable and are rebuilt.
 - **Known limitation:** WAL payloads are not masked (deferred to P1 with the user).
 
-## 5. Representations (ADR 0007, 0008, 0009; Phases 3–5, 7b, 7c)
+## 5. Representations (ADR-0007, ADR-0008, ADR-0009; Phases 3–5, 7b, 7c)
 
 **Shared contract** (`Representation`: `coverage`, `apply`, `prune`): committed data only,
 rows by `RowId`, answers only snapshots in `[lower, complete_through]` (otherwise
@@ -131,12 +131,12 @@ rows by `RowId`, answers only snapshots in `[lower, complete_through]` (otherwis
   - *Compaction state machine:* request → pin `T0'`, build a segment from the row store
     without the projection lock → under the lock, if no reset intervened: swap the segment,
     keep delta versions after `T0'`. Coverage below `T0'` is lost; older snapshots fall back to
-    the row store (ADR 0007).
+    the row store (ADR-0007).
   - *Prune:* drop delta versions below the horizon, keep the one visible there.
 - **Bitmap index (derived).** `value → Roaring bitmap of RowId.sequence`; bits are added by the
   build and the pump, removed only by the two-step prune (keep-sets under the store lock, then
   filter under the index lock unless anything newer was applied). Superset invariant; dirty
-  set D with exactness outside D (ADR 0008 amendment, Phase 7c); bitmaps and D captured
+  set D with exactness outside D (ADR-0008 amendment, Phase 7c); bitmaps and D captured
   together under the index read lock.
 
 ## 6. Query path (Phase 6, 7b, 7c)
@@ -229,8 +229,8 @@ trait Authority: Send + Sync {
 ### 8.2 Row-primary store: LSM (decided, question 1)
 
 **Decision (user, 2026-11-02):** the paged row-primary store is an **LSM tree, implemented in
-RizzDB** (ADR 0001's reasons for owning recovery still hold). The candidates were a B+tree
-with page logging (amends ADR 0002; a second durability model), a B+tree with copy-on-write
+RizzDB** (ADR-0001's reasons for owning recovery still hold). The candidates were a B+tree
+with page logging (amends ADR-0002; a second durability model), a B+tree with copy-on-write
 pages (high write amplification on random updates, one writer) and an existing LSM library
 (recovery we cannot own and simulate).
 
@@ -238,7 +238,7 @@ Why LSM here: the column-primary design (section 8.3) already is an LSM in shape
 segments, a synchronous delta, a manifest and compaction. With an LSM row store, both
 authorities share **one durability model** (immutable files named in the manifest, plus
 logical WAL replay into the in-memory part), one recovery path and one set of invariants;
-ADR 0002's logical WAL stays as it is. Accepted cost: point reads and especially short range
+ADR-0002's logical WAL stays as it is. Accepted cost: point reads and especially short range
 scans are slower than in a B+tree (public benchmarks put short ranges at about 1.5–3×),
 writes are as fast or faster; RizzDB's commit tail is dominated by locks and `fsync` today.
 
@@ -289,7 +289,7 @@ copy.
 - **Durability:** segments and delete bitmaps are files named in the manifest (section 8.6)
   with one **table checkpoint timestamp**: every segment and bitmap reflects all commits up to
   it, and recovery replays the WAL after it into the delta. Compaction is routed through the
-  checkpointer (ADR 0012's single writer); it writes new files, syncs them, and they become
+  checkpointer (ADR-0012's single writer); it writes new files, syncs them, and they become
   authoritative only through a manifest switch.
 - **Point reads and updates** go through the key index to a segment position or the delta; the
   accepted trade-off for tables that are mostly appended and scanned.
@@ -311,7 +311,7 @@ Each representation declares a mode.
   then the authority; **bounded staleness** is a later opt-in.
 
 **Failure semantics.** A synchronous representation's apply must not fail: everything that can
-(type, size, encoding) is prepared before the WAL write, extending ADR 0003's "prepare" step.
+(type, size, encoding) is prepared before the WAL write, extending ADR-0003's "prepare" step.
 If it panics anyway:
 
 - each synchronous apply runs under `catch_unwind`, so the commit mutex is not poisoned;
@@ -413,7 +413,7 @@ attaching (review finding 8).
 ### 8.6 Manifest v2, persisted representations and WAL retention
 
 - **Manifest v2** lists **components**: each authority and each persisted representation with
-  its files and its own checkpoint timestamp (`replay_from`). One checkpointer (ADR 0012) writes
+  its files and its own checkpoint timestamp (`replay_from`). One checkpointer (ADR-0012) writes
   it; compaction and representation checkpoints go through it.
 - **Recovery v2:** load the newest valid manifest; recover each component from its files;
   replay the WAL from the minimum `replay_from`, applying each record to the components whose
@@ -454,7 +454,7 @@ with the Phase 7 method and threshold afterwards.
   its data physically.
 - **Type changes** are out of P1 (they need segment rewrites and rules for values that do not
   convert).
-- All of these are catalog records through the commit section (ADR 0012), visible per
+- All of these are catalog records through the commit section (ADR-0012), visible per
   snapshot like today's DDL.
 
 ## 9. Open questions (for the user)

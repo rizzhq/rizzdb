@@ -1,5 +1,5 @@
 //! The lifecycle handover of synchronous representations (Phase 11 spec, "Lifecycle
-//! handover"; ADR 0016 amendment 7).
+//! handover"; ADR-0016 amendment 7).
 //!
 //! A new, recovered, disconnected or rebuild-requested representation is built privately from
 //! a pinned snapshot at `Tb`, catches up from the commit stream outside the commit section, and

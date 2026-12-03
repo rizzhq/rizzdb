@@ -3,7 +3,7 @@
 //! An entry is `(key bytes, commit_ts) → value`; entries sort by key bytes ascending, then
 //! `commit_ts` descending. The row tree's key is a `RowId.sequence` as 8 bytes
 //! big-endian; the key tree's key is the table's encoded primary key, `rizzdb_core::Key`'s bytes
-//! (ADR 0025), whose byte order is the key tuples' order. Both are persisted formats.
+//! (ADR-0025), whose byte order is the key tuples' order. Both are persisted formats.
 
 use std::cmp::Ordering;
 

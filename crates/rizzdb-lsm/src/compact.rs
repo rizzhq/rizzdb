@@ -7,7 +7,7 @@
 //! **Picking** ([`Picker::pick`]), from the in-memory [`Levels`] and the version horizon `H`:
 //!
 //! 1. **Score:** `Li` (1 ≤ i < 6) `bytes(Li) / (level_base_bytes × level_ratio^(i−1))`; level
-//!    0 by [`level0_rule`] and [`level0_score`] (Phase 26, ADR 0037 decision 2, below). The
+//!    0 by [`level0_rule`] and [`level0_score`] (Phase 26, ADR-0037 decision 2, below). The
 //!    highest score ≥ 1 is compacted (ties: the lower level). Inputs: `Li` — the first run after
 //!    the level's round-robin cursor (by `min_key`, wrapping) plus the overlapping `Li+1` runs,
 //!    output level `i + 1`; level 0 — its rule's runs. Inputs without overlap in the output
@@ -27,7 +27,7 @@
 //!    the base level. A push-down from level 0 that is not a trivial move runs only when the
 //!    tree is **idle by volume** and within its **cost limit** ([`TreeActivity`]).
 //!
-//! **Level 0** (ADR 0037 decision 2; `r1..rn` newest first, `B0` its bytes, `O` the bytes of the
+//! **Level 0** (ADR-0037 decision 2; `r1..rn` newest first, `B0` its bytes, `O` the bytes of the
 //! level-1 runs overlapping its key hull):
 //! 1. **L0 → L1** (every L0 run with the overlapping L1, a merge or a trivial move) when `n ≥ 1`
 //!    and `O = 0`, or `n ≥ l0_trigger` and `B0 × l0_overlap_ratio ≥ O`. Only this rule merges
@@ -45,7 +45,7 @@
 //! under rule 2, `n / min(l0_trigger, n)` (at least 1) under rule 3, and 0 otherwise, so a level
 //! 0 without work blocks neither the deeper levels nor GC.
 //!
-//! **Termination without new writes** (ADR 0037): the measure `(Σ over entries of (LEVELS −
+//! **Termination without new writes** (ADR-0037): the measure `(Σ over entries of (LEVELS −
 //! level), number of level-0 runs)` decreases lexicographically at every step. Merges,
 //! push-downs and trivial moves move entries down and GC rewrites drop `droppable > 0` entries,
 //! so the first component decreases (drops never add entries); intra-L0 merges take at least two
@@ -85,12 +85,12 @@ use crate::run::{
 };
 use crate::version::{LEVELS, LevelEdit, Levels};
 
-/// The default `l0_overlap_ratio` (ADR 0037 decision 2): set by the pre-registered selection
+/// The default `l0_overlap_ratio` (ADR-0037 decision 2): set by the pre-registered selection
 /// of Phase 26 item 26a/4 over the real level-0 rules (`tests/l0_policy.rs`,
 /// `l0_cost_per_flushed_byte`; spec implementation notes).
 pub const DEFAULT_L0_OVERLAP_RATIO: u64 = 2;
 
-/// The largest run of an intra-L0 group is at most this many times its smallest (ADR 0037).
+/// The largest run of an intra-L0 group is at most this many times its smallest (ADR-0037).
 pub const L0_GROUP_FACTOR: u64 = 4;
 
 /// Compaction settings (`LsmConfig`'s compaction part).
@@ -100,7 +100,7 @@ pub struct CompactionConfig {
     pub l0_trigger: usize,
     /// L0 runs that stall writes (12); the cap merges pairs from `l0_stop − 2` runs on.
     pub l0_stop: usize,
-    /// Level 0 is merged into level 1 once `B0 × l0_overlap_ratio ≥ O` (ADR 0037).
+    /// Level 0 is merged into level 1 once `B0 × l0_overlap_ratio ≥ O` (ADR-0037).
     pub l0_overlap_ratio: u64,
     /// `checkpoint_wal_bytes` (64 MiB): the least WAL of an idle push-down's cost limit.
     pub idle_wal_bytes: u64,
@@ -143,7 +143,7 @@ pub enum CompactionKind {
     Gc,
     /// A tombstone-heavy run merged into the next level (GC picking).
     PushDown,
-    /// Phase 26 (ADR 0037): level-0 runs merged into one level-0 run (a tiered group or the
+    /// Phase 26 (ADR-0037): level-0 runs merged into one level-0 run (a tiered group or the
     /// cap's pair).
     IntraL0,
 }
@@ -170,7 +170,7 @@ impl CompactionKind {
     }
 }
 
-/// What a tree's writes and flushes allow GC picking to do with level 0 (Phase 26, ADR 0037
+/// What a tree's writes and flushes allow GC picking to do with level 0 (Phase 26, ADR-0037
 /// decision 2, rule 4), given by the authority, which holds the marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TreeActivity {
@@ -209,7 +209,7 @@ impl TreeActivity {
     }
 }
 
-/// What level 0's rules ask for (ADR 0037 decision 2; indices into level 0, newest first).
+/// What level 0's rules ask for (ADR-0037 decision 2; indices into level 0, newest first).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Level0Rule {
     /// Rule 1: every level-0 run into level 1.
@@ -268,7 +268,7 @@ pub fn level0_cap(config: &CompactionConfig) -> usize {
     config.l0_stop.saturating_sub(2).max(2)
 }
 
-/// Level 0's score for `rule` (ADR 0037 decision 2, rule 5): `B0 × l0_overlap_ratio / O` under
+/// Level 0's score for `rule` (ADR-0037 decision 2, rule 5): `B0 × l0_overlap_ratio / O` under
 /// rule 1 (`O = 0`: 2^64), `n / l0_trigger` under rules 2 and 3, else 0. The cap's score is at
 /// least 1 even when `l0_trigger` exceeds the cap (`n / min(l0_trigger, n)`), so the cap fires
 /// at `l0_stop − 2` runs whatever the trigger (review of 26a/4).
@@ -386,7 +386,7 @@ pub struct CompactionPlan {
     older_levels: Vec<Vec<Arc<RunHandle>>>,
     /// [`Levels::deep_fingerprint`] when picked (the edit's staleness check).
     deep: u64,
-    /// Phase 23 (ADR 0030 decision 3): the tree is an index tree in `Building`: no key is at
+    /// Phase 23 (ADR-0030 decision 3): the tree is an index tree in `Building`: no key is at
     /// its base level for the drop rule, so no tombstone is dropped (shadowed versions are).
     pub keep_tombstones: bool,
 }
@@ -542,7 +542,7 @@ impl Picker {
     /// The next compaction of `levels` at the version horizon `horizon`, if any. GC picking
     /// pushes level 0 down (every level-0 run with the overlapping level 1) only when that is
     /// a trivial move (Phase 13b work item 9's exception) or `activity` allows an idle
-    /// push-down ([`TreeActivity::allows_idle_push_down`]; ADR 0037 rule 4): a tree that keeps
+    /// push-down ([`TreeActivity::allows_idle_push_down`]; ADR-0037 rule 4): a tree that keeps
     /// flushing takes its level-0 tombstones down only with the byte rule's L0 → L1 merge.
     /// Every other rule is unchanged.
     pub fn pick_with(
@@ -555,7 +555,7 @@ impl Picker {
         self.pick_rules(levels, horizon, config, activity, false)
     }
 
-    /// [`Picker::pick_with`] with Phase 23's rules for an index tree in `Building` (ADR 0030
+    /// [`Picker::pick_with`] with Phase 23's rules for an index tree in `Building` (ADR-0030
     /// decision 3) when `building`: the last level is reserved for the backfill, so level
     /// `LEVELS − 2` (whose output it is) is never picked by score or pushed down; no run
     /// counts tombstones as droppable, and the plan keeps every tombstone
@@ -676,7 +676,7 @@ impl Picker {
                     };
                     let plan =
                         CompactionPlan::down(levels, CompactionKind::PushDown, l, inputs, horizon);
-                    // ADR 0037 rule 4: level 0 is pushed down only by a trivial move (work
+                    // ADR-0037 rule 4: level 0 is pushed down only by a trivial move (work
                     // item 9's exception) or when the tree is idle within the cost limit; else
                     // the byte rule's L0 → L1 merge takes its tombstones down. A level-0
                     // push-down takes every level-0 run; the later runs are still looked at for
@@ -697,7 +697,7 @@ impl Picker {
 
 impl Picker {
     /// The intra-L0 merge of level 0's runs `range` (newest first; contiguous, so level 0 keeps
-    /// its source order) into one level-0 run at their place (ADR 0037 rules 2 and 3): the older
+    /// its source order) into one level-0 run at their place (ADR-0037 rules 2 and 3): the older
     /// level-0 runs after it and every level ≥ 1 count for the drop rule. `None` if `range` is
     /// empty or beyond level 0. The picker's rules choose `range`; tests call it directly.
     pub fn intra_l0(
@@ -831,7 +831,7 @@ impl Compaction {
     }
 
     /// A compaction of `plan`, writing with `config`'s block and Bloom settings. A trivial move
-    /// is done at once. Outputs record the largest `schema_columns` of the inputs (ADR 0020:
+    /// is done at once. Outputs record the largest `schema_columns` of the inputs (ADR-0020:
     /// rows keep their own slot counts, and the newest schema among them covers every row).
     pub fn new(plan: CompactionPlan, config: &CompactionConfig) -> Self {
         let schema_columns = plan
@@ -945,7 +945,7 @@ impl Compaction {
         }
         // A GC rewrite keeps its run's boundaries; Phase 16's whole-level rewrite
         // (`Picker::rewrite`, several inputs) splits like a merge. An intra-L0 merge has one
-        // output (ADR 0037: a split would hand level 0 as many runs as it merged).
+        // output (ADR-0037: a split would hand level 0 as many runs as it merged).
         let split = match self.plan.kind {
             CompactionKind::Gc => self.plan.inputs.len() > 1,
             CompactionKind::IntraL0 => false,

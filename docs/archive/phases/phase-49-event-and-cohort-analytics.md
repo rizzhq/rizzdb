@@ -37,7 +37,7 @@ cohort analytics (`bitmapist`-style) backed durably by RizzDB tables, plus a rep
 
 ## Exit criteria
 
-1. All 4 work items implemented (zero `unsafe`, zero new dependencies, ADR 0041 dependency
+1. All 4 work items implemented (zero `unsafe`, zero new dependencies, ADR-0041 dependency
    direction preserved).
 2. Workspace checks pass (`fmt`, both `clippy` commands, `cargo xtask check-disallowed`,
    `doc`, `doctest`, `rizzdb-index` & `rizzdb` CI tests, `RIZZDB_STORAGE=column`, and
@@ -46,7 +46,7 @@ cohort analytics (`bitmapist`-style) backed durably by RizzDB tables, plus a rep
 
 ## Outcome
 
-- Shipped all 4 work items with zero `unsafe`, zero new dependencies, and ADR 0041 dependency
+- Shipped all 4 work items with zero `unsafe`, zero new dependencies, and ADR-0041 dependency
   direction intact.
 - Release benchmark (`target/bench-plain/release/rizzdb-experiment events-cohort`, `testing: off`,
   20,000 users, 100,370 durable marks, 12×8 retention matrix, LSM storage):

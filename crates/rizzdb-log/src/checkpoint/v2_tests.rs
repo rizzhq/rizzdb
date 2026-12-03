@@ -488,7 +488,7 @@ fn bootstrap_removes_each_leftover_shape_of_an_interrupted_create() {
     }
 }
 
-/// Phase 26 (exit 5, ADR 0038): the lock file is not data, and neither the bootstrap's leftover
+/// Phase 26 (exit 5, ADR-0038): the lock file is not data, and neither the bootstrap's leftover
 /// removal nor a cleanup deletes it.
 #[test]
 fn holds_data_ignores_lock() {
@@ -779,7 +779,7 @@ fn failed_manifest_sync_removes_the_manifest_and_keeps_current() {
     assert_eq!(c.stats().failed_installs, 1);
     vfs.clear_faults();
     // The failed attempt's files were retired and are deleted after the next install, which
-    // rolls above the failed attempt's number (Phase 26, ADR 0036 decision 5).
+    // rolls above the failed attempt's number (Phase 26, ADR-0036 decision 5).
     assert_eq!(queued_ids(&c), vec![FileId(2), FileId(3)]);
     checkpoint(&mut c, 4, &[0], false, &mut log).unwrap();
     assert_eq!(c.current().n, 3);

@@ -1,4 +1,4 @@
-//! Row groups of run format 2 (Phase 25 spec, "Data formats" and "Writing a group"; ADR 0034
+//! Row groups of run format 2 (Phase 25 spec, "Data formats" and "Writing a group"; ADR-0034
 //! decisions 1–3; item A4): the row tree of a column-primary table is a sequence of groups,
 //! each a run of chunks with one CRC per chunk, described by one directory entry in the run's
 //! meta region.
@@ -39,7 +39,7 @@ const FLAG_CLEAN: u8 = 1;
 const FLAG_CONTINUES: u8 = 2;
 const FLAG_CONTINUED: u8 = 4;
 
-/// One group's directory entry (ADR 0034 decision 2), pinned in the `RunHandle`.
+/// One group's directory entry (ADR-0034 decision 2), pinned in the `RunHandle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMeta {
     /// The first sequence.

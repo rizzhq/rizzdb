@@ -1,4 +1,4 @@
-//! Online backup (Phase 26 exit 8, ADR 0040), local tests: a restore equals the source's
+//! Online backup (Phase 26 exit 8, ADR-0040), local tests: a restore equals the source's
 //! snapshot at `T` under concurrent writers with flushes, compactions and checkpoints forced
 //! between exports (row and column-primary tables, a bitmap and an ordered index, the catalog);
 //! the hold defers deletions; `T` without frames; a prepared spare; an interrupted backup is
@@ -413,7 +413,7 @@ fn backup_prepares_a_spare() {
         0,
         "no other file operation in the section"
     );
-    // Phase 65 (`#31`): the exported segments end at their last frame, without the
+    // Phase 65 (ISS-0031): the exported segments end at their last frame, without the
     // preallocated zeros (`segment_size` 8 KiB of each).
     let wal: Vec<(u64, u64)> = dest
         .list()

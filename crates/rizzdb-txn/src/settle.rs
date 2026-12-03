@@ -1,4 +1,4 @@
-//! `Engine::settle` (Phase 30b, ADR 0042 decision 6; spec "Settle"): runs until no task has
+//! `Engine::settle` (Phase 30b, ADR-0042 decision 6; spec "Settle"): runs until no task has
 //! work. Without an executor the caller steps every task itself; with one, every task step
 //! reports what it found ([`EngineInner::note_step`]) and settle waits until each live task's
 //! last step found nothing to do after the last step that did work anywhere (a "work
@@ -93,7 +93,7 @@ impl EngineInner {
         }
     }
 
-    /// Runs until no background task has work (ADR 0042 decision 6): `Ok(true)` once every
+    /// Runs until no background task has work (ADR-0042 decision 6): `Ok(true)` once every
     /// task's step finds nothing to do and none finds its tree busy, `Ok(false)` if `timeout`
     /// (the engine's clock) passes first. Without an executor it steps the tasks on the
     /// caller (index maintenance, storage, checkpoint, builds, WAL spares; GC stays the

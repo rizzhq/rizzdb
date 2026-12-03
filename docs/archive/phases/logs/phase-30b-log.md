@@ -186,7 +186,7 @@ it was not read further or used.
 `TaskHandle::{wake, wake_at, stop}` and the added constructor `TaskHandle::with_wake`), `executor/pool.rs`
 (`WorkerPool::new(n)` / `with_clock(n, clock, tick)`, `PoolStats`, `DEFAULT_TICK`; one leaf mutex, two
 condvars through the loom switch), `executor/seeded.rs` (`SeededExecutor`, `testing`; built before the
-cut and kept, no ADR 0011 amendment). `ThreadExecutor` is gone. The engine spawns with its task maps
+cut and kept, no ADR-0011 amendment). `ThreadExecutor` is gone. The engine spawns with its task maps
 unlocked (`spawn_into`). Tests: `executor::pool::tests::*` on a `SimClock` (tick once per tick, `wake_at`
 and the earlier request replacing a later one, a wake during a step runs once more and never two steps
 at once, round robin with one worker, stops and panics leave no task or timer, shutdown);

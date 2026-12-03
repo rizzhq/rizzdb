@@ -1,8 +1,8 @@
-//! Persisted representations at recovery (Phase 14 spec, "Recovery", steps 2–5 and 7; ADR 0022
-//! amendments 2, 5 and 6; ADR 0016 note at the Phase 14 spec).
+//! Persisted representations at recovery (Phase 14 spec, "Recovery", steps 2–5 and 7; ADR-0022
+//! amendments 2, 5 and 6; ADR-0016 note at the Phase 14 spec).
 //!
 //! Recovery loads every kind 5 entry's file into a **private** writer ([`LoadedRep`]): an
-//! index's [`LoadedIndexWriter`] (Phase 25b, ADR 0035: indexes are the only persisted
+//! index's [`LoadedIndexWriter`] (Phase 25b, ADR-0035: indexes are the only persisted
 //! representations; a database written before Phase 25b, which may hold a projection, is
 //! refused at its manifest). Replay hands each loaded writer the records of its table above
 //! its own `replay_from`, under `catch_unwind` (a panic drops that writer: reason "replay panic").

@@ -6,7 +6,7 @@
   (rows 82, 87 and 90)
 - **ADRs:** [0041](../../adr/0041-foundation-crate-and-index-crate.md) (new; **accepted before
   item 1 starts**); dated amendments, each in the commit that moves the code it describes, to
-  0016, 0019, 0022, 0024, 0029, 0030, 0031, 0032 and 0035 (ADR 0041's header says what each
+  0016, 0019, 0022, 0024, 0029, 0030, 0031, 0032 and 0035 (ADR-0041's header says what each
   says; a cut that changes what an ADR describes amends it in the cut's commit)
 - **References:** none studied. The phase relocates RizzDB's own index code; the one new
   interface (`RowSource`) narrows an existing internal trait.
@@ -21,11 +21,11 @@ extraction, on a foundation crate below both. Unlike 29b, this phase contains ch
 not moves. They are done first, in place, each pinned by named tests, so that the moves
 themselves stay mechanical.
 
-1. **`rizzdb-base` exists** and holds what ADR 0041 decision 1 lists; `rizzdb-txn` keeps only
+1. **`rizzdb-base` exists** and holds what ADR-0041 decision 1 lists; `rizzdb-txn` keeps only
    re-exports of it.
-2. **`rizzdb-index` exists** and holds what ADR 0041 decision 3 lists. It names no engine type
-   and does not depend on `rizzdb-lsm`; the dependency lint of ADR 0041 decision 2 passes.
-3. **The residue in `rizzdb-txn` is the closed list of ADR 0041 decision 4:** the five files
+2. **`rizzdb-index` exists** and holds what ADR-0041 decision 3 lists. It names no engine type
+   and does not depend on `rizzdb-lsm`; the dependency lint of ADR-0041 decision 2 passes.
+3. **The residue in `rizzdb-txn` is the closed list of ADR-0041 decision 4:** the five files
    of "What stays" within their caps (1 550 production lines in all, outside `build.rs`), and
    no other production file of `rizzdb-txn` calls `install_prune`, `apply_mutation`,
    `settle*`, `keeps_of` or `select_batch` (a `grep`, recorded in the log).
@@ -45,7 +45,7 @@ themselves stay mechanical.
 In: the above. Out:
 
 - Moving the prune pass, the handover state machine or the transaction's read methods through
-  host traits (ADR 0041 decision 4).
+  host traits (ADR-0041 decision 4).
 - Unifying the foundation's loom switch with `rizzdb_lsm::memtable::sync`.
 - Methods moving from `EngineInner` to the subsystem structs: only field paths change here.
 
@@ -62,11 +62,11 @@ pin calls a function the cut renames, the cut edits the pin and the log lists it
 | B1 | Rollover state beside the section flag | `Rollover`, `ROLLOVER`, `reset_rollover` become private items of `locks.rs`, with `pub fn rollover()` and `pub fn set_rollover(Rollover)` (both unconditional) for `CheckedVfs`, which stays in the engine. `ROLLOVER` stays a `std::thread_local!` in every build; `reset_rollover` keeps its `cfg(not(loom))`; `enter` and `SectionGuard::drop` keep their statements, order and `cfg`s | Yes | **New tests, written first, each asserting today's outcome as recorded before the cut:** (i) arm inside a section, enter and drop `enter_cross_check`, then `sync_dir` in the section; (ii) a panic after arming, then the next section's `sync_dir`. Existing: `the_rollover_state_is_reset_between_sections`, `the_wal_is_the_commit_sections_only_io`, `a_directory_sync_not_after_a_new_wal_segment_is_an_engine_bug` |
 | B2 | Re-homing inside the crate | `WaitHistogram` → `locks.rs`; `publish_to` → `stream.rs`; `RootCell` → a new `cell.rs`; `RepId` → `root.rs`; `PoisonOnUnwind` → `lib.rs` (the engine's poison flag; it stays) | A move | `check-move.py`; `an_authority_panic_poisons`; `loom_handover_attach_misses_no_commit` |
 | B3 | `Applied` out of the writer | `IndexWriter::apply_mutation(&mut self, ts, m: &RowMutation, row: Option<&Row>) -> u64`, likewise `apply_position` and `unchanged`; a private `after_image(m, image)` equal to today's `put_row(m).or(image)` | Yes: the writer reads only the mutation and the row | `dirty_on_change_matches_a_model_on_every_storage`, `seven_positions_one_scan_one_apply_and_the_patch_rule`, `unchanged_puts_leave_the_dirty_set_alone`, `two_positions_replay_and_settle_equal_a_fresh_build` |
-| B4 | Retained and delta types | `RetainedValues`, `RetainedBatch`, `IndexDelta` (plain data) are defined in the files that will move; `authority.rs` keeps `pub use`, so the storage traits and the three storages that build them are unchanged (ADR 0024 is amended when they move) | Yes | Compile |
+| B4 | Retained and delta types | `RetainedValues`, `RetainedBatch`, `IndexDelta` (plain data) are defined in the files that will move; `authority.rs` keeps `pub use`, so the storage traits and the three storages that build them are unchanged (ADR-0024 is amended when they move) | Yes | Compile |
 | B5 | Keep sets from a batch | `row_keeps_bounded(&dyn Gc, …)` becomes `keeps_of(retained: RetainedBatch, position: &BitmapColumn) -> Keeps`. `prune_position` calls `gc.retained_values(…)` itself at the same point (after the hook, before the section) with the same arguments and error path, then `keeps_of` | Yes | Through the engine's path: `per_row_prune_matches_p0_dirty_set`, `a_read_error_ends_an_index_prune_pass`, the hook tests of `tests/index.rs` (`change_in_first_prune_step` and its neighbours). The three unit tests that call `row_keeps_bounded` directly are edited to call `keeps_of` (listed) |
 | B6 | `RowSource` | The trait below; settle and build become generic over `R: RowSource + ?Sized`; `rizzdb-txn` implements it for `dyn TableReader` by one call of the same reader method each. `RowChunk` drops `examined_through` on purpose (settle and build do not use it); the adapter keeps `.into_batch().expect("a projected read")` | Yes: a type parameter with an associated cursor type; no added dispatch or allocation; the same reads at the same points under the same locks | `two_positions_replay_and_settle_equal_a_fresh_build`, `multi_column_and_banded_index_files_load_at_open`, the settle tests of `index_file_tests.rs`, `tests/persisted_recovery.rs`, `tests/read_errors.rs` |
 | B7 | The build's row loop | `IndexWriter::build_from<R: RowSource + ?Sized>(shared, stats, limit, tb, rows: &R, work_batch) -> Result<IndexWriter>`; `SyncBuild`, `IndexBuild` and the test `LogBuild` stay in the engine | Yes, except that `debug_assert_readable(tb)` runs just before the call instead of just after the writer is created (debug builds; nothing runs between) | `panic_injection_disconnects_and_rebuilds_the_index`, `two_positions_replay_and_settle_equal_a_fresh_build`, `tests/index_differential.rs`, `handover_builds_stream_within_two_chunks`; **new:** a test that builds through `IndexBuild` and compares the writer's image with a replayed one |
-| B8 | The prune install step | See "B8" below. `SyncWriter::as_any_mut` goes: a provided method `SyncWriter::index_writer(&mut self) -> Option<&mut IndexWriter>` (`#[doc(hidden)]`, default `None`, overridden by `IndexWriter` only; the test double `LogWriter` keeps the default) is used by the step and by the engine's gated test support (`check_bitmap_index_fresh`, the tests' `with_writer`). The module doc of `synchronous.rs` that says the framework never names the index types is rewritten in this commit, with the amendments to ADR 0016 and 0035 | **Order kept, not re-typing:** the same statements move into one function, and five loom models are rewired to call it. What could differ: where `catch_unwind` sits relative to the section guard, and what is freed inside the section. "B8" and "Unchanged orders" fix both | `a_panic_in_a_prune_install_disconnects_the_index`, `per_row_prune_matches_p0_dirty_set`, `a_row_changed_after_its_keep_set_is_skipped`, `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code`, `banded_reads_and_prunes_take_the_band`; the four models of `index::loom_tests` and the prune model of `loom_read_guard`, which now run the real step (loom run time before and after in the log; `preemption_bound` stays 3) |
+| B8 | The prune install step | See "B8" below. `SyncWriter::as_any_mut` goes: a provided method `SyncWriter::index_writer(&mut self) -> Option<&mut IndexWriter>` (`#[doc(hidden)]`, default `None`, overridden by `IndexWriter` only; the test double `LogWriter` keeps the default) is used by the step and by the engine's gated test support (`check_bitmap_index_fresh`, the tests' `with_writer`). The module doc of `synchronous.rs` that says the framework never names the index types is rewritten in this commit, with the amendments to ADR-0016 and ADR-0035 | **Order kept, not re-typing:** the same statements move into one function, and five loom models are rewired to call it. What could differ: where `catch_unwind` sits relative to the section guard, and what is freed inside the section. "B8" and "Unchanged orders" fix both | `a_panic_in_a_prune_install_disconnects_the_index`, `per_row_prune_matches_p0_dirty_set`, `a_row_changed_after_its_keep_set_is_skipped`, `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code`, `banded_reads_and_prunes_take_the_band`; the four models of `index::loom_tests` and the prune model of `loom_read_guard`, which now run the real step (loom run time before and after in the log; `preemption_bound` stays 3) |
 | B9 | The prune hook | The hook stays in `IndexShared` (testing-gated) but stops naming the engine: `Mutex<Option<Box<dyn FnMut(&[u64]) + Send>>>`. `set_index_prune_hook` keeps its signature and wraps the caller's `FnMut(&EngineInner, &[u64])` in a closure that upgrades the engine's weak reference with `expect("the engine is alive during its own prune")` (every caller of the pass holds the engine; a silent skip could make a hook test vacuous). The `PruneHook` alias, which names `EngineInner`, moves to `index/maintain.rs`. Storage, lock scope and lifetime are today's | Yes | The hook tests of `tests/index.rs` |
 | B10 | Injection | `injection_point`, `INJECT`, `with_injection`, `INJECTED_PANIC` are not reshaped; the `#[cfg(test)]` `install_panic` field becomes a `testing`-gated field with a setter | Yes | `panic_injection_disconnects_and_rebuilds_the_index`, `a_panic_in_apply_disconnects_only_that_writer`, `exhausted_value_codes_disconnect_the_index` |
 | B11 | Options for loading | `LoadOptions { load, max_codes, work_batch }`, built by `recovery.rs` from 29a's `EngineConfig` accessors; `end_replay<R: RowSource + ?Sized>(…, authority: &dyn Fn(TableId) -> std::sync::Arc<R>, opts: &LoadOptions, …)` (`std`'s `Arc`, as today, not the loom switch's) | Yes | `tests/persisted_recovery.rs`, `tests/persisted_crash.rs` |
@@ -118,7 +118,7 @@ Invariants the cut keeps and the review checks:
 
 - The step never drops a `Retired`, a `Keeps` or the section guard: `keeps`, the batch and the
   row ids are borrowed, so they are freed by the pass after the section as today; retired
-  roots go back into the set, so the commit guard frees them after the mutex (ADR 0016
+  roots go back into the set, so the commit guard frees them after the mutex (ADR-0016
   decision 6).
 - The `catch_unwind` is strictly inside the guard and nothing outside it can panic, so an
   install panic never poisons the commit mutex; there is no `PoisonOnUnwind` on this path.
@@ -180,7 +180,7 @@ Two move commits after the cuts: `rizzdb-base` is created with `sync` and `clock
   model (29b, Q3).
 - A foundation unit test pins B1 after the move: `set_rollover(Armed)` in a section, drop the
   guard, `rollover() == Idle`; the same on entry.
-- `check-disallowed.sh` gains ADR 0041's two rules, each with a fixture: direct normal, dev
+- `check-disallowed.sh` gains ADR-0041's two rules, each with a fixture: direct normal, dev
   and build edges from `cargo metadata` (a crate's dev edge to itself excepted) show that only
   `rizzdb-txn` depends on `rizzdb-index` and only those two on `rizzdb-base`; and `rizzdb-query`
   and `rizzdb-bench` do not call the `#[doc(hidden)]` methods of the re-exported foundation
@@ -284,7 +284,7 @@ two `testing`-gated probes `checkpoint_step_probe` and `index_read_probe` were a
 stays at nine fields; `EngineInner` had 50 fields before the grouping, not 48.
 
 **Drop order.** `dir_lock` stays the last field of `EngineInner` (the directory lock is
-released after everything else, ADR 0038 and 0039). Top-level fields keep their relative
+released after everything else, ADR-0038 and ADR-0039). Top-level fields keep their relative
 positions; each group is inserted at the position of its first field today; fields inside a
 group keep the relative order they have in the struct today (the table's order within a row
 is not normative). That moves fields earlier in the drop sequence, including but not limited
@@ -330,7 +330,7 @@ counts production lines that change file or crate; "prod" is net production line
 
 | # | Item | Acceptance criteria | Est. moved / prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | The "before" binary; B1 with its new tests; B2; B3 | Criterion 4 for these cuts | 120 / +40 / +80 | ADR 0041 accepted | Reviewed | `9459af1`, `9d8b863`, `37193cb`, `3bb2325`; review fixes `28b58bf`, `a51cf95`, `b3d24d3` |
+| 1 | The "before" binary; B1 with its new tests; B2; B3 | Criterion 4 for these cuts | 120 / +40 / +80 | ADR-0041 accepted | Reviewed | `9459af1`, `9d8b863`, `37193cb`, `3bb2325`; review fixes `28b58bf`, `a51cf95`, `b3d24d3` |
 | 2 | B4–B9, B11 | Criterion 4; criterion 8 (B8) | 150 (in crate) / +200 / +60 | 1 | Reviewed | `4484504`, `b7ff2df`, `5bd1870`, `cbe3cab`, `044d56c`, `e8a4037`, `c54438a`, `13c6c99`, `9c6701b`; review fixes `1d27861`, `163e590`, `a37b3e9` |
 | 3 | B10, B13 (two commits), B14, B15 | Criterion 4 | 450 (in crate) / +120 / +40 | 2 | Reviewed | `4811eee`, `d49add0`, `78154b6`, `bc995b8`, `415914d`, `e02ef21`; review fixes `5c5fd61`, `9821145`, `94e96d7` |
 | 4 | B16, B17, B18 | The no-feature builds; the loom command | 0 / +150 / 400 changed | 3 | Reviewed | `6c904b4`, `f8d633d`, `acd330d`; review fixes `8a76169` |
@@ -339,7 +339,7 @@ counts production lines that change file or crate; "prod" is net production line
 | 7 | `rizzdb-index`: I3 (with the loom command), I4; the closing commit; ADR amendments; the latency report | Criteria 2, 3, 5, 9 | 2 150 / +60 / 800 moved | 6 | Reviewed | `bd3f1d8`, `fa46e98`, `dd50537`, `8ca98ed`, `6455a08`, `bb59d19`, `40ac2b9`, `a93268a` (I3), `ebd48e7`, `e48b7b3`, `544e5a5`, `35ab671`, `58731b7`, `da9197a`, `9ba3834` (I4), `bffc2b2`, `9933c0f` (closing); review fixes `58b2cb1`, `27359d8`, `3242bfe`, `831610a`, `97be2c8`, `7e78e95`, `37de342`, `20a631b`, `6f7f048`, `b34774e` |
 | 8 | `EngineInner` grouping, seven commits | Criterion 7 | 0 / +60 / 0 | 7 | Reviewed | `606f771`, `719da1b`, `ddd2b54`, `93a195e`, `aec000b`, `7d989ff`, `01929ae` |
 
-**Totals, reconciled with ADR 0041:** about 5 200 production lines change crate (770 to the
+**Totals, reconciled with ADR-0041:** about 5 200 production lines change crate (770 to the
 foundation, 4 450 to the index crate); about +700 production lines are added by this phase.
 With 29b's about +800 and 29a's measured reduction, the log states the expected total against
 the P3 baseline (57 373) before item 1 starts; **if the expectation is above the baseline,
@@ -364,7 +364,7 @@ moves. Each batch's done gate is one run of the full checks with `--no-fail-fast
 No item is cut by the coordinator (exit criterion 3 and row 87). The phase moves more than
 the process's size for one phase but adds about 700 production lines; it stays one phase
 because the cuts and the moves are one design under one ADR, reviewed in seven batches. Item 8
-does not depend on ADR 0041 and may close after the rest. Stop rules for the coordinator:
+does not depend on ADR-0041 and may close after the rest. Stop rules for the coordinator:
 
 - A cut whose pin fails, or that needs a run-time difference this spec does not name, stops;
   the coordinator narrows it here (a logged contract change) or asks the user.

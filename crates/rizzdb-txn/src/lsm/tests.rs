@@ -598,7 +598,7 @@ fn run_equivalence_on(
                 "commit"
             }
             60..68 => {
-                // A commit that does not touch the table: no apply (ADR 0024 decision 3).
+                // A commit that does not touch the table: no apply (ADR-0024 decision 3).
                 now += 1;
                 "empty"
             }
@@ -631,7 +631,7 @@ fn run_equivalence_on(
             }
         };
         *kinds.entry(kind).or_default() += 1;
-        // The model's `visible_ts` is `now` (ADR 0024 decision 3: the coverage upper bound);
+        // The model's `visible_ts` is `now` (ADR-0024 decision 3: the coverage upper bound);
         // `applied_through` lags it after commits that do not touch the table.
         let c = rizzdb_core::SnapshotInterval {
             lower: f.lsm.lower(),
@@ -790,7 +790,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     ));
 }
 
-/// Phase 22 item 7c (ADR 0025): the key tree holds `Key` bytes, so text keys with embedded NULs
+/// Phase 22 item 7c (ADR-0025): the key tree holds `Key` bytes, so text keys with embedded NULs
 /// and shared prefixes order as their values do, in memtables and in runs: point reads, a
 /// delete, and key ranges (in chunks of the fixture's three keys) equal the reference table.
 #[test]
@@ -1300,7 +1300,7 @@ fn held_tickets_keep_newer_flush_installs_and_measure_from_replay_from() {
 }
 
 /// Work item 9, rule B through the authority, per tree (code review of item 9, M1), with
-/// Phase 26's rules (ADR 0037): a tombstone-heavy flushed key-tree run over an L1 is not pushed
+/// Phase 26's rules (ADR-0037): a tombstone-heavy flushed key-tree run over an L1 is not pushed
 /// down while the key tree has write traffic (an insert in the active memtable, so a key-tree
 /// flush is coming), and leaves with that flush's run by the byte rule; an update-only memtable
 /// is row-tree traffic only and does not hold the key tree's idle push-down back (it gets no
@@ -1446,7 +1446,7 @@ fn the_lost_run_scenario() {
     );
     f.install(&edit);
     assert_eq!(f.lsm.status().uninstalled, 1);
-    // A later commit of another table only (no apply here, ADR 0024 decision 3); the table is
+    // A later commit of another table only (no apply here, ADR-0024 decision 3); the table is
     // otherwise clean at C2 = 3.
     assert!(f.lsm.active_is_empty() && f.lsm.status().frozen == 0);
     let ticket = f.lsm.begin_checkpoint(ts(3), 2);

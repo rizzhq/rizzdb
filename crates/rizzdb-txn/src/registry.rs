@@ -1,4 +1,4 @@
-//! Snapshot pins and the two horizons (ADR 0006 as amended by ADR 0017; Phase 10 spec,
+//! Snapshot pins and the two horizons (ADR-0006 as amended by ADR-0017; Phase 10 spec,
 //! "Snapshot registry v2").
 //!
 //! Every pin has a kind (read-write, read-only, maintenance) and a creation time from the
@@ -17,7 +17,7 @@ use crate::clock::{Clock, MonoTime};
 use rizzdb_base::locks::{LockClass, LockStats, WORK_BOUND};
 use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
-/// Why the engine pins a snapshot for itself (ADR 0017: maintenance pins).
+/// Why the engine pins a snapshot for itself (ADR-0017: maintenance pins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MaintenancePurpose {
     /// A representation build (`subscribe_at_current`).
@@ -26,7 +26,7 @@ pub enum MaintenancePurpose {
     Checkpoint,
 }
 
-/// The kind of a pin (ADR 0017). Fixed when the pin is taken.
+/// The kind of a pin (ADR-0017). Fixed when the pin is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PinKind {
     /// A read-write transaction: holds both horizons.
@@ -37,7 +37,7 @@ pub enum PinKind {
     Maintenance(MaintenancePurpose),
 }
 
-/// The two GC horizons (ADR 0017), computed together under the registry lock.
+/// The two GC horizons (ADR-0017), computed together under the registry lock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Horizons {
     /// The oldest live snapshot of any kind (or `visible_ts`): versions, authority coverage
@@ -57,7 +57,7 @@ pub struct PinAge {
     pub count: usize,
 }
 
-/// Oldest pin ages per kind and maintenance purpose (ADR 0017 metrics).
+/// Oldest pin ages per kind and maintenance purpose (ADR-0017 metrics).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PinAges {
     /// Read-write transactions.
@@ -96,7 +96,7 @@ pub enum Revocation {
         ts: Timestamp,
     },
     /// The horizon is held by a read-write, maintenance or guaranteed read-only pin: revoking
-    /// a pin above it would free nothing (ADR 0017 amendment 2).
+    /// a pin above it would free nothing (ADR-0017 amendment 2).
     HolderProtected,
     /// No pin holds the version horizon.
     NothingPinned,
@@ -192,7 +192,7 @@ pub struct SnapshotRegistry {
     expirations: std::sync::atomic::AtomicU64,
     /// Read-only pins revoked over budget.
     revocations: std::sync::atomic::AtomicU64,
-    /// Phase 30b (ADR 0042 decision 3): pins released (dropped), for the GC task's due rule.
+    /// Phase 30b (ADR-0042 decision 3): pins released (dropped), for the GC task's due rule.
     releases: std::sync::atomic::AtomicU64,
     /// Lock statistics of the owning engine (disabled for a standalone registry).
     locks: std::sync::Arc<LockStats>,
@@ -267,7 +267,7 @@ impl SnapshotRegistry {
         Arc::new(Self::default())
     }
 
-    /// A new, empty registry recording its lock holds in `locks` (ADR 0019).
+    /// A new, empty registry recording its lock holds in `locks` (ADR-0019).
     pub(crate) fn with_locks(locks: std::sync::Arc<LockStats>) -> Arc<Self> {
         Arc::new(Self {
             pins: Mutex::default(),
@@ -341,9 +341,9 @@ impl SnapshotRegistry {
     }
 
     /// Excludes every read-write pin older than `limit` at `now`, then returns both horizons
-    /// (ADR 0017). Expired pins form a prefix of `read_write` (it is in creation order); at
+    /// (ADR-0017). Expired pins form a prefix of `read_write` (it is in creation order); at
     /// most [`WORK_BOUND`] are excluded per registry hold, so a long prefix takes several
-    /// holds before the horizons are returned (ADR 0019).
+    /// holds before the horizons are returned (ADR-0019).
     pub fn horizons(&self, visible: &AtomicU64, now: MonoTime, limit: Duration) -> Horizons {
         loop {
             let mut pins = self.pins();
@@ -385,7 +385,7 @@ impl SnapshotRegistry {
     }
 
     /// Revokes the read-only pins holding the version horizon if every pin at the horizon is a
-    /// read-only pin older than `guarantee` (ADR 0017 amendment 2). All of them go in one call
+    /// read-only pin older than `guarantee` (ADR-0017 amendment 2). All of them go in one call
     /// (revoking only some frees nothing; the one exception, a young pin registered at the
     /// horizon between two holds, is described in the revoke loop), in registry holds of at
     /// most [`WORK_BOUND`] pins:
@@ -676,7 +676,7 @@ mod tests {
     }
 
     /// 3 000 expired read-write pins are excluded in registry holds of at most 1 024
-    /// exclusions each (review finding 4a; ADR 0019).
+    /// exclusions each (review finding 4a; ADR-0019).
     #[test]
     fn long_expired_prefix_is_excluded_in_bounded_holds() {
         let clock = SimClock::new();
@@ -698,7 +698,7 @@ mod tests {
         assert_eq!(stats[&LockClass::Registry].max_work, WORK_BOUND as u64);
     }
 
-    /// Revocation outcomes (ADR 0017 amendment 2): only old read-only pins at the version
+    /// Revocation outcomes (ADR-0017 amendment 2): only old read-only pins at the version
     /// horizon are revoked, all of them at once; any other holder protects them and the pins
     /// above them.
     #[test]

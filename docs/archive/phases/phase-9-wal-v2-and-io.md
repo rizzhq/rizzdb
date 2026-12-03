@@ -128,7 +128,7 @@ pub trait VfsFile: Send {
   `random_u64` from `rand::random` (OS-seeded). `rand::random`, `rand::rng`,
   `rand::random_range`, `rand::random_bool`, `rand::random_iter`, `rand::thread_rng` and
   `rand::SeedableRng::from_os_rng` join clippy's `disallowed-methods` and `rand::rngs::OsRng`
-  its `disallowed-types` (ADR 0011), allowed only in `StdVfs`; `scripts/check-disallowed.sh`
+  its `disallowed-types` (ADR-0011), allowed only in `StdVfs`; `scripts/check-disallowed.sh`
   counts both lints.
 - The WAL writer uses `sync_data` for appends.
 
@@ -268,7 +268,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 3 | agent code review | 3 (low) the child leaks when the parent panics before the kill (`process_kill.rs:203-218`) | a13c6e1: `ChildGuard` kills and waits on drop |
 | 3 | agent code review | 4 (low) the test passes with 5 iterations against exit criterion 5's 20 (`process_kill.rs:185, 259`) | a13c6e1: all 20 required; cap 120 s, reaching it fails (agent judgment); Implementation notes updated |
 | 1 | agent code review | 5 (low) the `rand` lint misses other OS-randomness entry points (`clippy.toml:19-20`) | 0c56b54: `random_range`, `random_bool`, `random_iter`, `thread_rng`, `SeedableRng::from_os_rng` disallowed, `rngs::OsRng` a disallowed type; fixture and `check-disallowed.sh` count both lints |
-| spec | agent code review | 6 (low, docs) ADR 0018 still says a torn or missing last header is a torn empty segment "as in format 1" | fb8b788: ADR 0018 states the header CRC rule, zeros-only torn headers in the last segment, the corrupted format byte check and `holds_data` |
+| spec | agent code review | 6 (low, docs) ADR-0018 still says a torn or missing last header is a torn empty segment "as in format 1" | fb8b788: ADR-0018 states the header CRC rule, zeros-only torn headers in the last segment, the corrupted format byte check and `holds_data` |
 
 ## Retro
 

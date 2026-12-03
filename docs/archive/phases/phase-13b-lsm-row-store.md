@@ -20,7 +20,7 @@
 
 ## Goal and exit criteria
 
-The row-primary authority becomes an **LSM tree implemented in RizzDB** (ADR 0014): a
+The row-primary authority becomes an **LSM tree implemented in RizzDB** (ADR-0014): a
 synchronous memtable on the Phase 11 delta log, immutable sorted runs with Bloom filters and
 block indexes named in the manifest, leveled compaction in bounded steps, a second LSM for the
 primary key, a decoded-block cache, and flushes that are the table component's checkpoints. The
@@ -69,7 +69,7 @@ than memory.
    are compared only at equal segment sizes (review 13b-2.6); a reopen with segments larger than
    the cap (written before it applied) is reported with its replay heap peak.
 9. **Measurements recorded** in `docs/archive/experiments/phase-13-results.md`: point reads by key and by
-   `RowId`, `RowId` ranges and key ranges, LSM against the reference authority (ADR 0014's
+   `RowId`, `RowId` ranges and key ranges, LSM against the reference authority (ADR-0014's
    consequence), with read amplification (blocks read per lookup), Bloom false-positive rate,
    cache hit rate, write amplification (bytes written to runs per byte of WAL), and stall time.
 10. **No regression (P1 exit criterion 8):** with `RowStorage::Lsm` as the default, every
@@ -107,7 +107,7 @@ rule; mixed databases (full-state and LSM tables); `RowStorage` and `LsmConfig`;
   15 can reuse it: it maps keys to `RowId`s, not to row images).
 - Compression of blocks, prefix compression of keys, prefix Bloom filters (RFC 8.2 lists them as
   read mitigations; measured first, Phase 17).
-- Group commit (off), direct I/O and `mmap` (ADR 0018: buffered I/O only).
+- Group commit (off), direct I/O and `mmap` (ADR-0018: buffered I/O only).
 - Multiple partitions (partition 0 only, RFC section 7).
 - **Conversion between component kinds, in either direction** (decided with the second review,
   agent judgment): existing full-state tables (13a databases, upgraded P0 tables) stay on the
@@ -157,7 +157,7 @@ immutable files and memtable roots and writes files; the authority in `rizzdb-tx
 publication and horizons.
 
 Each table has two **trees** in one authority component: the **row tree** (`RowId → row image`,
-versioned) and the **key tree** (`primary key → RowId`, versioned; ADR 0014). Both have a memtable
+versioned) and the **key tree** (`primary key → RowId`, versioned; ADR-0014). Both have a memtable
 and levels L0–L6; they are frozen, flushed and published together, and compacted independently.
 
 ### Entries and key encoding
@@ -175,9 +175,9 @@ entry of `k` at or below `T`" is the first entry at or after the position `(k, T
 is needed): `Int64` → 8 bytes big-endian of `(v as u64) ^ (1 << 63)`; `Bool` → one byte 0 or 1;
 `Text` → its UTF-8 bytes (byte order is code-point order, which is `Value`'s text order, ADR
 0010). Byte comparison of encodings equals `Value` comparison (proptest). PK values are not
-`NULL` (ADR 0010 schema rule).
+`NULL` (ADR-0010 schema rule).
 
-### Memtable (ADR 0016 structures, single writer)
+### Memtable (ADR-0016 structures, single writer)
 
 ```rust
 // rizzdb-txn::lsm
@@ -234,7 +234,7 @@ pub(crate) struct LsmShared {
   unlock; then `applied.store(ts, Release)` (Phase 11 writer order: data → root → `applied` →
   `visible_ts`). A commit that does not touch the table stores `applied` only. Work in the
   section: O(mutations) appends and one seal of ≤ N entries at most per N appends (Phase 11).
-- **Apply cannot fail** on valid input (ADR 0013); a panic poisons the engine (ADR 0016: the
+- **Apply cannot fail** on valid input (ADR-0013); a panic poisons the engine (ADR-0016: the
   memtable is part of the authority).
 - **Freeze** (commit section only: in apply, or in a commit-section step of the storage task or
   of a checkpoint capture): replace `rows` and `keys` by empty writers; `Frozen { mem: final
@@ -261,7 +261,7 @@ All integers little-endian. A run holds entries of one tree of one table, sorted
 | Data blocks | consecutive; target size `block_bytes` (4 KiB) of encoded entries; a block holds at least one entry (a larger entry forms its own block); all versions of a key may span blocks |
 | Index block | `count: u32` (= blocks) \| `count × u32` entry offsets (relative to the block) \| per block: `last_key: u32 len + bytes` \| `last_ts: u64` \| `offset: u64` \| `len: u32` (block length including its trailer). Kept in memory as the raw bytes and binary-searched in place through the offset array (no per-entry allocation), so the pinned metadata is the bytes on disk (review 13b-2.9) |
 | Filter block | `k: u8` \| `bits: u64` (a multiple of 64, ≥ 64) \| `bits / 64` words `u64` |
-| Properties block | `entries: u64` \| `distinct_keys: u64` \| `tombstones: u64` \| `shadowed: u64` (entries with a newer entry of the same key in this run) \| `max_shadow_ts: u64` (largest `ts` of an entry that shadows one) \| `min_ts: u64` \| `max_ts: u64` \| `min_key`, `max_key` (u32 len + bytes) \| `data_bytes: u64` (sum of encoded values) \| `schema_columns: u32` (column slots of the `TableDef` the rows were encoded with, ADR 0020's schema version) \| `origin: u8` (1 flush, 2 compaction, 3 replay spill) |
+| Properties block | `entries: u64` \| `distinct_keys: u64` \| `tombstones: u64` \| `shadowed: u64` (entries with a newer entry of the same key in this run) \| `max_shadow_ts: u64` (largest `ts` of an entry that shadows one) \| `min_ts: u64` \| `max_ts: u64` \| `min_key`, `max_key` (u32 len + bytes) \| `data_bytes: u64` (sum of encoded values) \| `schema_columns: u32` (column slots of the `TableDef` the rows were encoded with, ADR-0020's schema version) \| `origin: u8` (1 flush, 2 compaction, 3 replay spill) |
 | Footer (64 bytes, at `len − 64`) | below |
 
 Entry encoding inside a data block (no `value_len` and value for a tombstone):
@@ -360,7 +360,7 @@ impl Authority for LsmAuthority {
   horizon; nothing at or below `T` that is visible is ever dropped; each chunk may load a newer
   root).
 - `scan_key_range(ts, range)`: the key tree's merging iterator over `[encode(start), encode(end)]`,
-  newest `≤ T` per key, puts only, then one row-tree point read per key (ADR 0014: primary-key
+  newest `≤ T` per key, puts only, then one row-tree point read per key (ADR-0014: primary-key
   ranges are a key-tree scan plus a lookup per row); chunked by the authority's batch for memory.
 - `retained_values(horizon, column, rows, max)`: loads `applied` (Acquire) **before** the root
   (review 13b-7: the returned `applied_through` must be covered by the root the values come from;
@@ -381,9 +381,9 @@ O(log n); eviction drops the cache's `Arc` (a reader holding the block keeps it)
 are cached; index, filter and properties are pinned in their `RunHandle`. A file's blocks are
 evicted when its handle drops (`evict_file`, O(blocks of the file) spread over shard holds of at
 most N entries). The commit section never takes a shard lock (it does not read), so the cache is
-outside ADR 0019's invariant; it reports hits, misses, evictions and bytes.
+outside ADR-0019's invariant; it reports hits, misses, evictions and bytes.
 
-### Flush (the table component's checkpoint; ADR 0014: "a memtable flush is a checkpoint")
+### Flush (the table component's checkpoint; ADR-0014: "a memtable flush is a checkpoint")
 
 Storage task (or a checkpoint, or replay), outside the commit section, holding the table's
 `flush` mutex:
@@ -486,7 +486,7 @@ Per tree, independently. Configuration (`LsmConfig`): `l0_trigger = 4`, `l0_stop
   (rule B): no push-down of level 0 while the tree has write traffic (entries of that tree in
   the active or a frozen memtable; per tree since the review of item 9, M1), unless it is a
   trivial move; the level-0 score takes such runs down.
-- **Merge** of the inputs in `(key, ts desc)` order with the **compaction drop rule** (ADR 0014;
+- **Merge** of the inputs in `(key, ts desc)` order with the **compaction drop rule** (ADR-0014;
   LevelDB's against `smallest_snapshot`), `H` = the version horizon read once at compaction
   start (monotonic, so every snapshot that can still read is at or above it; no pin is needed:
   the inputs are immutable files): for each key keep every entry with `ts > H` and the newest
@@ -530,7 +530,7 @@ working on both `Vfs` implementations without depending on unlink semantics.
 ### `LsmAuthority`: coverage, GC, retained and live bytes
 
 - **Coverage** `[lower, applied]`; `lower` is raised by `prune` and never above the version
-  horizon (ADR 0013). During replay `[replay_from, applied]`; after `end_replay`, `[visible,
+  horizon (ADR-0013). During replay `[replay_from, applied]`; after `end_replay`, `[visible,
   visible]`.
 - **`prune(horizon, max)`**: `lower = max(lower, horizon)`; pops at most `max` entries of the
   retained log with `ts ≤ horizon`; `more` if some remain. Physical reclamation happens in
@@ -541,7 +541,7 @@ working on both `Vfs` implementations without depending on unlink semantics.
   pin below it (Release before the horizon returns); the drop reaches a reader only through the
   root cell's mutex. So a reader that observed a root without those versions observes its pin's
   exclusion in its leave check (loom model 3).
-- **Retained bytes** (ADR 0017 amendment 3, the Phase 10 definition applied to this component):
+- **Retained bytes** (ADR-0017 amendment 3, the Phase 10 definition applied to this component):
   `Σ prev.len` over the updates and deletes committed in `(Hv, Hc]`. The superseded length comes
   from `Applied::prev` (13a), not from reading the old version in the commit section. Stored in a
   **prefix log** (`RetainedLog { entries: VecDeque<(Timestamp, u64 cum)>, popped_cum }`): an
@@ -554,7 +554,7 @@ working on both `Vfs` implementations without depending on unlink semantics.
   equivalence proptest); afterwards the error is at most one merged entry's bytes per horizon (an
   undercount). Memory ≤ 2 MiB per table. Unit test with a cap of 8. After recovery the log is empty (both horizons equal `visible_ts`). The log's mutex is
   taken by the commit section (one push) and by GC (`prune`: at most `max` pops;
-  `retained_bytes`: two binary searches), so it is an ADR 0019 subject, timed as `Authority`, with
+  `retained_bytes`: two binary searches), so it is an ADR-0019 subject, timed as `Authority`, with
   at most N items per hold.
 - **Live bytes**: `+= row_len(new) − prev.len` per put (inserts `prev = None`: `− 0`), `−= prev.len`
   per delete; persisted in the manifest entry at `replay_from`; replay adjusts it with the `prev`
@@ -717,12 +717,12 @@ so one corrupt table does not stall the others. Reads of other keys of the table
   the executor fairly (F4).
 - **Checkpoint task:** runs `checkpoint()` when the WAL bytes appended since the last checkpoint
   capture exceed `checkpoint_wal_bytes` (64 MiB; `Durable::appended_bytes()`, a counter of encoded
-  frames) — ADR 0018's "checkpoint frequency follows WAL volume". Caller-driven `checkpoint()`
+  frames) — ADR-0018's "checkpoint frequency follows WAL volume". Caller-driven `checkpoint()`
   stays. Since work item 9 a checkpoint flushes an LSM memtable only past the WAL bound
   (`checkpoint_wal_bytes / 2` held back) or in the cases listed there; with the checkpoint task
   this bound keeps the WAL that memtables hold back below `1.5 × checkpoint_wal_bytes` plus a
   segment and the frames in flight (below, "WAL retention bound"), and `checkpoint_flushing()` flushes every memtable.
-- **The flushing rule** (ADR 0017, deferred by Phase 10 to here): in-memory parts retained for old
+- **The flushing rule** (ADR-0017, deferred by Phase 10 to here): in-memory parts retained for old
   pins are flushed and released. For this authority, memtables never grow because of pins (they are
   bounded by `memtable_bytes` and flushed with every version a pin needs, which the pin then reads
   from runs), and the age rule flushes a memtable at most 60 s after its first entry, so no
@@ -754,7 +754,7 @@ so one corrupt table does not stall the others. Reads of other keys of the table
   (≤ `l0_stop × memtable_bytes` plus the overlapping L1 runs read and written). **A help call
   never waits for a checkpoint inside `commit()`:** a table without a manifest entry is helped like
   any other (its flush is an in-memory install, step 0), so it never stalls for lack of a
-  checkpoint. **Amended (agent code review of item 6, ADR 0014 amendment 12):** once a help call
+  checkpoint. **Amended (agent code review of item 6, ADR-0014 amendment 12):** once a help call
   leaves its table with `l0_stop` uninstalled runs, the helper runs a checkpoint naming them (it
   holds no lock), so without an executor the uninstalled runs and the WAL stay bounded; at most once
   per `l0_stop` flushes, a recorded deviation from round 3's rule, its tail reported in item 8.
@@ -790,7 +790,7 @@ of its tree, so a level-0 compaction of `n` flushes of `f` bytes writes about `n
 `1 + L1/(n·f)` per flushed byte. Two rules made `n·f` small:
 
 1. **Every engine checkpoint froze and flushed every non-empty LSM memtable** (`begin_checkpoint`
-   froze at `C`; ADR 0014's Decision, "Runs": "a memtable flush is a checkpoint of this
+   froze at `C`; ADR-0014's Decision, "Runs": "a memtable flush is a checkpoint of this
    component"), so the 10-s checkpoints made flushes of about 1.4 MB (both trees): four of them
    (`l0_trigger`) brought 5.5 MB into a compaction that rewrote a 32 MiB L1, about 7 bytes per
    flushed byte in the row tree alone. Without harness checkpoints (flushes by the 60-s age rule,
@@ -897,11 +897,11 @@ WAL:
   there; the implementation changed the V4 memory run's post-load checkpoint instead, which
   frees the loaded WAL; corrected in the code review of item 9.) The 4× run's workload phase has no harness checkpoints (the checkpoint
   task only), so the bound above applies to its reopen.
-- ADR 0014 (Decision, "Runs") "a memtable flush is a checkpoint of this component" still holds:
+- ADR-0014 (Decision, "Runs") "a memtable flush is a checkpoint of this component" still holds:
   a flush is the only thing that moves an LSM table's `replay_from` past data; an engine
-  checkpoint is no longer always a flush. ADR 0018's "when authorities hold back retention, the
+  checkpoint is no longer always a flush. ADR-0018's "when authorities hold back retention, the
   checkpointer checkpoints them" holds with this reading: a held memtable is below the bound,
-  and above it the checkpoint flushes it (ADR 0018 amendment note).
+  and above it the checkpoint flushes it (ADR-0018 amendment note).
 
 **Rule B — no level-0 push-down under write traffic.** GC picking (`Picker::pick_with(levels, H,
 config, traffic)`) skips the push-down of level 0 (the compaction of every level-0 run into L1,
@@ -1007,7 +1007,7 @@ most one freeze (O(frozen ≤ 2)), one root publication (O(1)) — **no I/O and 
 debug test builds by `CheckedVfs` (`rizzdb-txn::checked_vfs`), which wraps the engine's `Vfs` and
 panics on any operation inside the commit section (Phase 10's thread-local flag) on a file whose
 name does not start with `wal-` (the WAL append, sync and rollover are the commit section's only
-I/O by design; ADR 0003). Release builds count such operations in `LsmStats::section_io`
+I/O by design; ADR-0003). Release builds count such operations in `LsmStats::section_io`
 (expected 0, asserted by the latency run).
 
 **Lock classes:** new `LockClass::Lsm` for `install` and the LSM root cells (work: runs or frozen
@@ -1092,7 +1092,7 @@ pub struct LsmConfig {                                 // EngineConfig::lsm
 
 ### ADR amendments on acceptance
 
-ADR 0014 is accepted with these clarifications (recorded in its `Amendments` section in the
+ADR-0014 is accepted with these clarifications (recorded in its `Amendments` section in the
 approval commit):
 
 1. **Two trees per table** (row and key) in one authority component, frozen, flushed and published
@@ -1113,7 +1113,7 @@ approval commit):
 7. **Authority reads are fallible** (`StorageCorrupted`, `Io`); writes stall before the commit
    section (`WriteStalled` after `stall_timeout`).
 8. **Retained bytes** from the superseded lengths the transaction knows, in a bucketed prefix log.
-9. **The flushing rule** of ADR 0017 is met by size- and age-based flushes (60 s).
+9. **The flushing rule** of ADR-0017 is met by size- and age-based flushes (60 s).
 10. **The reference authority** stays an engine configuration and the oracle; new tables are LSM
     tables; existing full-state tables stay on the reference authority (mixed databases).
     **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
@@ -1128,7 +1128,7 @@ With work item 9 (agent judgment, delegated 2026-11-02; recorded in the ADR's am
     of WAL; `Engine::checkpoint_flushing()` flushes every memtable. Narrows the Decision's
     "a memtable flush is a checkpoint of this component" ("Runs"): a flush is still the only
     thing that raises an LSM table's `replay_from` past data, but an engine checkpoint is no
-    longer always a flush (with an ADR 0018 amendment note on "WAL retention").
+    longer always a flush (with an ADR-0018 amendment note on "WAL retention").
 14. **No level-0 tombstone push-down under write traffic.** GC picking pushes level 0 down only
     while the tree's part of the memtables is empty (per tree since the code review of item 9,
     M1) or when the push-down is a trivial move; under traffic the level-0 score takes it down
@@ -1491,7 +1491,7 @@ Clarifications made during implementation (added by implementation commits).
    the merge, over the runs older than the output fixed at pick time (one compaction per tree).
 6. **Scores** use the runs' file lengths; the round-robin cursor of a level is the picked run's
    `min_key`. Compaction outputs record the largest `schema_columns` of their inputs (rows keep
-   their own slot counts, ADR 0020). A trivial move's edit re-adds the same `RunRef` (the handle
+   their own slot counts, ADR-0020). A trivial move's edit re-adds the same `RunRef` (the handle
    is reused by `from_tree`).
 7. **Step accounting:** a step reads at most 1 024 entries (dropped ones included) and writes at
    most one block; finishing a run (its last block and meta region) counts as the step's block,
@@ -1829,7 +1829,7 @@ Clarifications made during implementation (added by implementation commits).
 2. **`Txn::scan_chunk(t, after, max)`** (new public read): bounded `RowId` ranges for the 4×
    run and `lsm-reads`; it does not overlay the transaction's own writes and refuses a table
    the transaction wrote (`Unsupported`). Since the review (M1, M2) `max` is clamped to
-   `work_batch` (ADR 0019; a chunk may then hold fewer than `max` rows with `resume_after` set)
+   `work_batch` (ADR-0019; a chunk may then hold fewer than `max` rows with `resume_after` set)
    and `max == 0` is `Unsupported` on every authority.
 3. **Read counters:** the Bloom probes, negatives and false positives of runs that read through
    a block cache are counted in the cache's `CacheStats` (one shared counter set per engine;
@@ -2026,7 +2026,7 @@ Clarifications made during implementation (added by implementation commits).
 | 6 | agent code review | (high) the budget rule (`storage.rs:272-291`) counted frozen bytes but froze the largest *active* memtable, so a slow frozen flush made it freeze tiny memtables in a busy loop | Fixed in 904b1f2: the rule compares the active memtables with `write_buffer / 2` (frozen bytes count only for the stall) and freezes a candidate below a quarter memtable only while nothing is frozen; test `a_slow_frozen_flush_does_not_make_the_budget_rule_freeze_tiny_memtables` (a second table's steps only, the frozen flush never runs) |
 | 6 | agent code review | (medium) a panicking storage task (`executor.rs:110`, `spawn_storage_task`) left its table stalled until the timeout | Fixed in 904b1f2: the task step catches the panic, marks the table (`task_dead`), bumps the progress generation and resumes the panic; stalled committers of a dead task's table help; test `a_panicked_storage_task_makes_committers_help` |
 | 6 | agent code review | (medium) failed checkpoints of the checkpoint task re-polled every 1 ms (`storage.rs:342-357`) | Fixed in 904b1f2: backoff `rebuild_backoff × 2^(k−1)` (clock seam, `retry_after`), the WAL mark and a pending request restored after a failure; `LsmStats::task_checkpoint_failures`; test `a_failing_checkpoint_task_backs_off` |
-| 6 | agent code review | (medium) without an executor an entry-less table grew uninstalled runs and kept its WAL without bound (`lsm.rs:1293-1314`, `storage.rs:411-420`) | Fixed in 904b1f2: decided (agent judgment): a helper whose table has `l0_stop` uninstalled runs runs the checkpoint (no lock held; at most once per `l0_stop` flushes); recorded deviation from round 3, ADR 0014 amendment 12, spec "Write stall" amended, item 8 reports the tail; `a_fresh_table_with_tiny_memtables_takes_thousands_of_commits` now asserts uninstalled ≤ `l0_stop`, the entry created and the WAL released; `replay_spills_are_named_by_the_re_persist` raises `l0_stop` to keep its long tail |
+| 6 | agent code review | (medium) without an executor an entry-less table grew uninstalled runs and kept its WAL without bound (`lsm.rs:1293-1314`, `storage.rs:411-420`) | Fixed in 904b1f2: decided (agent judgment): a helper whose table has `l0_stop` uninstalled runs runs the checkpoint (no lock held; at most once per `l0_stop` flushes); recorded deviation from round 3, ADR-0014 amendment 12, spec "Write stall" amended, item 8 reports the tail; `a_fresh_table_with_tiny_memtables_takes_thousands_of_commits` now asserts uninstalled ≤ `l0_stop`, the entry created and the WAL released; `replay_spills_are_named_by_the_re_persist` raises `l0_stop` to keep its long tail |
 | 6 | agent code review | (medium) `CheckedVfs` allowed every `sync_dir` in the commit section and could not see block-cache hits (`checked_vfs.rs:22,96`) | Fixed in 904b1f2: `sync_dir` allowed only right after a WAL operation of the same thread (the rollover's order); `BlockCache::with_guard` asserts (debug) no lookup or insert inside the commit section; test-only `LsmConfig::block_cache = false`; the LSM differential and work-bound tests run once more without the cache; unit test `a_directory_sync_not_after_the_wal_is_an_engine_bug` |
 | 6 | agent code review | (low-medium) `stall_of` scanned every LSM table on every LSM commit (`storage.rs:421-433`) | Fixed in 904b1f2: an engine-wide memtable-bytes counter (updated by the deltas of every root publication) is checked first; the tables are scanned only above the write buffer |
 | 6 | agent code review | (low) `RetainedLog::coarsen` (`lsm.rs:379`) copied the whole tail per hold | Fixed in 904b1f2: compacted in place within the window (the gap drained); the comment notes that the undercount can double per sweep across sweeps |
@@ -2036,7 +2036,7 @@ Clarifications made during implementation (added by implementation commits).
 | 7 | agent code review | M1 (medium) the crash loop (`crash.rs` hook read/update, driver read and write-check `Io`, commit `Poisoned`/`Io`, failed checkpoint) treated any error as the halt, which could mask a lost or deleted run file (`open_read` of a missing file is `Io` without a halt) | Fixed in 096d184: `Io`/`Poisoned` accepted only `if vfs.halted()`, a checkpoint fails only with `Io` after the halt, the hook panics on anything else (incl. `StorageCorrupted`); `differential.rs` `engine_recovers_after_crash_to_a_model_state` records `halted()` after each operation (`execute_steps`) and asserts it for every `Failed(Io)`/`CommitFailed(Io)` |
 | 7 | agent code review | M2 (medium) a failing help flush was retried every 10 ms wait slice (`storage.rs` `admit_lsm_write`; `flush_step`/`flush_oldest` skip `retry_at` for helpers) | Fixed in 096d184: after a failed help step the committer helps again only at the failed job's `retry_at` (`LsmAuthority::flush_retry_at` / `compaction_retry_at`), sleeping on `storage_progress` meanwhile; test `a_failing_help_flush_is_retried_only_after_its_backoff` (counts `.run` creations: 1, 2 after 10 ms, still 2 after 20 ms, 3 after 30 ms; hand-checked: fails without the gate) |
 | 7 | agent code review | M3 (medium) `CheckedVfs`'s `sync_dir` test was vacuous (`list()` panicked first with a message matching "the directory") and `LAST_WAL` was never reset | Fixed in 096d184: a per-thread rollover state armed only by a WAL segment's `create` (+ header append) and `sync`, disarmed by `sync_dir` and by any other operation, reset at commit-section entry and exit (`locks::enter`, `SectionGuard::drop`); tests split: `listing_the_directory_in_the_commit_section_is_an_engine_bug` and `a_directory_sync_not_after_a_new_wal_segment_is_an_engine_bug` (distinct messages; the latter passes the rollover's `sync_dir`, then flags one after an old segment's append and sync, so it fails if the rule is removed), plus `the_rollover_state_is_reset_between_sections` |
-| 7 | agent code review | LM1 (low-medium) the helper checkpoint (amendment 12) blocked on the checkpoint-run mutex (self-deadlock when a checkpoint hook's commit helps) and its cost was understated | Fixed in 096d184: `EngineInner::try_checkpoint` try-locks the mutex (skips while a checkpoint runs; the helper waits on progress) and re-checks `uninstalled ≥ l0_stop` under it; spec "Write stall" and ADR 0014 amendment 12 state the cost (a full engine checkpoint, incl. dirty full-state tables of a mixed database); test `a_helping_commit_inside_a_checkpoint_skips_the_helper_checkpoint` (hand-checked: the old call fails the lock-rank assertion, a deadlock in release builds) |
+| 7 | agent code review | LM1 (low-medium) the helper checkpoint (amendment 12) blocked on the checkpoint-run mutex (self-deadlock when a checkpoint hook's commit helps) and its cost was understated | Fixed in 096d184: `EngineInner::try_checkpoint` try-locks the mutex (skips while a checkpoint runs; the helper waits on progress) and re-checks `uninstalled ≥ l0_stop` under it; spec "Write stall" and ADR-0014 amendment 12 state the cost (a full engine checkpoint, incl. dirty full-state tables of a mixed database); test `a_helping_commit_inside_a_checkpoint_skips_the_helper_checkpoint` (hand-checked: the old call fails the lock-rank assertion, a deadlock in release builds) |
 | 7 | agent code review | L1 (low) `RIZZDB_LSM_TINY` was read by `LsmConfig::default()` in release builds, so a measurement could run tiny | Fixed in 096d184, decided by agent judgment (delegated 2026-11-02): the variable applies in debug builds only (`cfg!(debug_assertions)`; the CI `lsm-tiny` job runs debug nextest); the bench uses `bench_lsm()` = `LsmConfig::standard()` unless `rizzdb-experiment --lsm tiny`, and every run prints `lsm config: …` |
 | 7 | agent code review | L2 (low) `process_kill.rs` `runs_seen` could come from the parent's replay spills | Fixed in 096d184: the parent counts the row runs named by the child's durable manifest (`manifest_state_without_lsm_rows`) before the reopen |
 | 7 | agent code review | L3 (low) two horizon tests ran on the reference only; no LSM counterpart of the checkpoint/WAL interleaving crash test | Fixed in 096d184: `gc_excludes_expired_read_write_pins_with_lsm`, `read_only_guarantee_then_revocation_over_budget_with_lsm` (only `version_count` gated; retained bytes equal); `crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_lsm` (289 operations, 56 interleaved commits, 4 flushes, 21 torn-newer crash points; the halt-free run compares every LSM entry at its replay point) |
@@ -2050,9 +2050,9 @@ Clarifications made during implementation (added by implementation commits).
 | 7 | agent code review | L11 re-run the correctness run and the LSM crash loops at the final hash | Done at 096d184: see item 7 note 9 |
 | 9 (spec) | agent review | 1 (high) the WAL bound measured lag from the memtable's first entry, but the WAL kept starts at `replay_from` (a late first write after a flush gives 2× the bound) | Fixed in the amendment: lag measured from the position at which `replay_from` stands (`replay_wal`, raised by flush installs to `Frozen::freeze_wal` and by checkpoint installs to the capture's position; the newest frozen memtable's `freeze_wal` if one is flushed by this checkpoint); bound restated (`1.5 ×` plus a segment and one checkpoint's frames); retention test with the late-first-write timing and `SimClock` |
 | 9 (spec) | agent review | 2 (medium) an empty active memtable was ambiguous (could keep the WAL forever) | Fixed: `keeps_wal` iff non-empty and none of the four conditions; an empty one is carried with `RaiseReplayFrom(C)`; test: an idle table's `replay_from` follows the checkpoints |
-| 9 (spec) | agent review | 3 (medium) contradiction with ADR 0018 "WAL retention"; wrong reference (amendment 9 vs the Decision's "Runs"); stale statements in the P1 plan, `checkpoint()` docs and `install_capture` | Fixed: ADR 0018 amendment note; reference corrected in ADR 0014 amendment 13 and the spec; P1 plan bullet amended; code comments in the implementation commit |
+| 9 (spec) | agent review | 3 (medium) contradiction with ADR-0018 "WAL retention"; wrong reference (amendment 9 vs the Decision's "Runs"); stale statements in the P1 plan, `checkpoint()` docs and `install_capture` | Fixed: ADR-0018 amendment note; reference corrected in ADR-0014 amendment 13 and the spec; P1 plan bullet amended; code comments in the implementation commit |
 | 9 (spec) | agent review | 4 (medium-high) the 600-s window starts settled but its end leaves level-0 compactions and held memtables owed: biased low | Fixed: the harness's debt-inclusive figure (flushing checkpoint, level-0 drain of both trees whatever the score, settle; an upper bound) decides exit criterion 11; the item 8 binary is also run at 600 s |
-| 9 (spec) | agent review | 5 (medium) the criterion silently moves from 60 s to 600 s; one database size; WA under rule A depends on the write rate | Window change recorded as a decision for the P1 joint review; one run at 2 M rows and one at 100 commits/s reported (no target); rate dependence recorded as a known limitation (spec, ADR 0014 amendment 13) for Phase 17; candidate (c) noted as not removing it |
+| 9 (spec) | agent review | 5 (medium) the criterion silently moves from 60 s to 600 s; one database size; WA under rule A depends on the write rate | Window change recorded as a decision for the P1 joint review; one run at 2 M rows and one at 100 commits/s reported (no target); rate dependence recorded as a known limitation (spec, ADR-0014 amendment 13) for Phase 17; candidate (c) noted as not removing it |
 | 9 (spec) | agent review | 6 (medium) `lsm-reads`, the 4× run and adjusted tests assumed checkpoint flushes | Fixed: `lsm-reads` setup and the 4× run's post-load checkpoint use `checkpoint_flushing()`; the 4× workload has only the checkpoint task (bound applies); adjusted tests assert the flushes |
 | 9 (spec) | agent review | 7 (medium) no way to force a full flush | Fixed: public `Engine::checkpoint_flushing()`; `checkpoint()` documents the replay bound |
 | 9 (spec) | agent review | 8 (low-medium) records in `(min_replay_from, max replay_from]` must stay intact longer | Stated in the amendment ("Recovery reads more WAL"); the test row names 13a's log-level test of the rule (`stop_before_cannot_drop_a_record_a_component_holds`), the engine path is unchanged |
@@ -2061,7 +2061,7 @@ Clarifications made during implementation (added by implementation commits).
 | 9 (spec) | agent review | 11 (low) rule B also blocked trivial (free) push-downs; "level-0 push-down" ambiguous | Fixed: a level-0 push-down that is a trivial move is allowed under traffic; stated that it is the compaction of every level-0 run |
 | 9 (spec) | agent review | 12 (low) status, review log, an unsupported "40 %" claim, forward note for Phases 14 and 16 | Fixed: status line amended, this round logged, the claim replaced by the counts the results give, forward note added |
 | 2a, 2b, 8 | agent code review | H1 (high) `sim.rs` `SimVfs::lock` took `Instant::now()` before acquiring the mutex, so a waiter's recorded hold included its wait; the 2a table, its "WAL append itself held 9–18 ms" claim and page-fault hypothesis, the 0.48 ms figure and `simvfs_overlap` (tautological: the commit's own WAL append counted) rested on it | Verified and fixed in a483104: a hold starts at the acquisition, the longest wait is recorded apart (`SimVfs::take_holds`), test `a_waiters_hold_excludes_its_wait` (fails with the old timing); `simvfs_overlap` counts holds without the wait, split into holds on other files than the WAL and waits (unit test). Re-measured with `2798e1d` and `07587dd` plus the fix (scratch worktrees), reference, 4 MiB and 1 MiB × 3 each: the checkpoint-window maxima are WAL appends **waiting** 7.5–28.5 ms for the `.tbl` `sync` (append's own holds ≤ 4.3 ms, never in a checkpoint window); claim and hypothesis withdrawn, results and implementation note 4 rewritten; the 0.48 ms figure replaced (0.44–5.3 ms, WAL appends' own holds outside checkpoint windows, not attributed) |
-| 2a, 2b, 8 | agent code review | M1 (medium) `Txn::scan_chunk` passed caller `max` to the authority: one reference-authority read-lock hold walked `max` chains (ADR 0019) | Verified and fixed in f1385e8: clamped to `work_batch`, documented (a chunk may hold fewer than `max` rows while `resume_after` is `Some`); test `work_bound.rs` `scan_chunk_is_clamped_to_the_work_batch` (`Authority` `max_work` = `work_batch` for N and 7; fails without the clamp); `lsm-reads`' 10 000 range reads ten chunks |
+| 2a, 2b, 8 | agent code review | M1 (medium) `Txn::scan_chunk` passed caller `max` to the authority: one reference-authority read-lock hold walked `max` chains (ADR-0019) | Verified and fixed in f1385e8: clamped to `work_batch`, documented (a chunk may hold fewer than `max` rows while `resume_after` is `Some`); test `work_bound.rs` `scan_chunk_is_clamped_to_the_work_batch` (`Authority` `max_work` = `work_batch` for N and 7; fails without the clamp); `lsm-reads`' 10 000 range reads ten chunks |
 | 2a, 2b, 8 | agent code review | M2 (medium) `scan_chunk(max = 0)` returned `resume_after: None` (reads as the end of the table) | Verified and fixed in f1385e8: `Unsupported` on every authority (reference, LSM, columnar) and `Txn::scan_chunk`; tests in `lsm::tests` (both authorities) and `work_bound.rs` |
 | 2a, 2b, 8 | agent code review | M3 (medium) the 4× run did not digest-check key ranges, `RowId` chunks or absent `RowId` point reads, and accepted absence whenever versions differed | Verified and fixed in 4a136c0: ranges check every key with before/after digest states (absent keys allowed-absent), chunks read twice and checked (strictly increasing ids, version bounds), absent `RowId` reads checked; absence allowed only if absent in d1 or d2, `PREV_DELETED`, or `ver(d2) > ver(d1) + 1` (unit test). Re-run once (seed 1, release): all reads checked, no mismatch, criterion 5 still met (results) |
 | 2a, 2b, 8 | agent code review | L1 (low) anatomy recorded inside the commit section (`CommitGuard::drop`) | Fixed in a4b28bf: `Recorder::finish` ends the hold before the release and returns it; `AnatomyStats::record` runs after the release |
@@ -2070,7 +2070,7 @@ Clarifications made during implementation (added by implementation commits).
 | 2a, 2b, 8 | agent code review | L4 (low) `a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks` inferred the hand-over | Fixed in a4b28bf (current state read: item 9's 6406361 had added the wait for the panic record): `LsmStats::storage_task_checkpoints` counts checkpoints storage tasks run for a dead checkpoint task; the test waits for it to reach 1 |
 | 2a, 2b, 8 | agent code review | L5 (low) anatomy windows can exceed 1 s when straddling a checkpoint | Docs commit: stated in the results (window = one sample; up to a checkpoint longer) |
 | 2a, 2b, 8 | agent code review | L6 (low) `Txn::scan_chunk` own-writes check was linear; doc did not say a chunk may hold fewer than `max` rows with `resume_after` set | Fixed in f1385e8: a `range` lookup on the write set; documented |
-| 9 (code) | agent code review | M1 (medium) rule B's traffic flag was per table (`lsm.rs` `compact_step`), so update-only traffic held a key-tree level-0 push-down back while writes continued (the key tree gets no flush); the "Stall bounds" bullet was false for such a tree | Verified and fixed in e0d561a: `LsmAuthority::tree_traffic` (the tree's part of the active or a frozen memtable holds entries); spec rule B, "Stall bounds" and ADR 0014 amendment 14 (refinement note) per tree; `lsm::tests::no_level_zero_push_down_while_the_tree_has_traffic` covers key-tree traffic (held back) and update-only traffic (pushed down; fails with the table-wide flag) |
+| 9 (code) | agent code review | M1 (medium) rule B's traffic flag was per table (`lsm.rs` `compact_step`), so update-only traffic held a key-tree level-0 push-down back while writes continued (the key tree gets no flush); the "Stall bounds" bullet was false for such a tree | Verified and fixed in e0d561a: `LsmAuthority::tree_traffic` (the tree's part of the active or a frozen memtable holds entries); spec rule B, "Stall bounds" and ADR-0014 amendment 14 (refinement note) per tree; `lsm::tests::no_level_zero_push_down_while_the_tree_has_traffic` covers key-tree traffic (held back) and update-only traffic (pushed down; fails with the table-wide flag) |
 | 9 (code) | agent code review | M2 (medium) `lsm_drain_level0` could skip draining (a job in progress finished instead, a stale install), result ignored by the harness | Verified and fixed in 34b6aac: `compact_level0` finishes a job in progress and plans level 0 again after every install until it is empty (error after 64 rounds or with uninstalled runs or no entry); the harness asserts both trees' level 0 empty; test `the_level_zero_drain_empties_level_zero_of_both_trees` |
 | 9 (code) | agent code review | M3 (medium) the three 600-s runs shared one start phase (three level-0 runs per tree); the debt-inclusive figure is not strictly an upper bound; P1 criterion 5 wording | Verified; 7113fd6 adds `--l0-phase K`; re-measured K = 1, 2, 3 (release, standard config, after the timing runs of the items 2a/2b/8 review): 5.55× / 5.64× / 5.71× debt-inclusive (5.6–7.4× over four start points); the upper-bound caveat stated in the spec and results; P1 criterion 5 recorded in the spec, results and P1 plan as met at the L1 rate, rate and size dependence open for Phase 17, decided by agent judgment (delegated 2026-11-02), flagged for the joint review |
 | 9 (code) | agent code review | L1 (low) `checkpoint_flushing` doc overclaimed under concurrent commits | Fixed in 772972b by qualifying the doc (commits between a freeze and the capture land in a new memtable, which the checkpoint may keep); not by a forced freeze in the capture, decided by agent judgment (delegated 2026-11-02): the callers (setup, backup-style use) run it without concurrent commits, and a forced path would add a second freeze rule to the capture |

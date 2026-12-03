@@ -1,4 +1,4 @@
-//! Numeric bands (Phase 24b, ADR 0033 decision 3): fixed, strictly ascending bounds of one
+//! Numeric bands (Phase 24b, ADR-0033 decision 3): fixed, strictly ascending bounds of one
 //! column type, so a bitmap position can index the band number of a value instead of the
 //! value.
 
@@ -7,8 +7,8 @@ use crate::{DataType, Error, Result, Value};
 /// Most bounds of a band definition: bands `0..=255` fit a `u8`.
 pub const MAX_BAND_BOUNDS: usize = 255;
 
-/// Strictly ascending bounds of one type (`Int64`, `Decimal`, `Date` or `Timestamp`; ADR 0033
-/// decision 3). `Value` order is SQL order for these types (ADR 0026).
+/// Strictly ascending bounds of one type (`Int64`, `Decimal`, `Date` or `Timestamp`; ADR-0033
+/// decision 3). `Value` order is SQL order for these types (ADR-0026).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Bands {
     bounds: Vec<Value>,

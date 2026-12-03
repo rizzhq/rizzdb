@@ -1,4 +1,4 @@
-//! The seeded executor (feature `testing`; ADR 0042 decision 7, which narrows ADR 0011's
+//! The seeded executor (feature `testing`; ADR-0042 decision 7, which narrows ADR-0011's
 //! deterministic executor to background tasks): it holds the spawned tasks and runs their steps
 //! only in [`SeededExecutor::run_until_idle`], on the calling thread, picking each step's task
 //! among the ready ones with an RNG seeded by the test (from `RIZZDB_SEED` through the

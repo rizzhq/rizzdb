@@ -1,4 +1,4 @@
-//! The worker pool (Phase 30b, ADR 0042 decision 2; spec "Pool"): a fixed number of threads
+//! The worker pool (Phase 30b, ADR-0042 decision 2; spec "Pool"): a fixed number of threads
 //! take ready tasks from one queue. One mutex-protected state holds the ready queue, the parked
 //! tasks, a timer heap of `(MonoTime, task)` and the tick's next time; workers wait on a
 //! condition variable.
@@ -23,7 +23,7 @@
 //! The pool's mutex and condition variables go through the loom switch (`rizzdb_base::sync`):
 //! the loom model (`pool_loom.rs`) runs this code with two workers.
 
-// The pool is the only engine code that spawns threads (ADR 0011 as amended by ADR 0042).
+// The pool is the only engine code that spawns threads (ADR-0011 as amended by ADR-0042).
 #![allow(clippy::disallowed_methods)]
 
 use std::cmp::Reverse;
@@ -35,7 +35,7 @@ use rizzdb_base::sync::{Condvar, Mutex, MutexGuard, lock};
 
 use super::{Executor, Step, TaskHandle, TaskName, panic_message};
 
-/// The fallback tick of a pool built with [`WorkerPool::new`] (ADR 0042 decision 2; the
+/// The fallback tick of a pool built with [`WorkerPool::new`] (ADR-0042 decision 2; the
 /// engine's `maintenance_tick` default).
 pub const DEFAULT_TICK: Duration = Duration::from_millis(100);
 
@@ -493,7 +493,7 @@ fn remove(state: &mut State, id: TaskId) -> Option<Task> {
     e.task
 }
 
-/// What a [`WorkerPool`] holds (statistics; ADR 0042 criterion 3).
+/// What a [`WorkerPool`] holds (statistics; ADR-0042 criterion 3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolStats {
     /// Live tasks (a finished or stopped one has left).
@@ -510,7 +510,7 @@ pub struct PoolStats {
     pub steps: u64,
 }
 
-/// The engine's executor (ADR 0042 decision 2): `workers` threads take ready tasks from one
+/// The engine's executor (ADR-0042 decision 2): `workers` threads take ready tasks from one
 /// queue; an idle task parks until it is woken, its timer passes or the fallback tick. Keeps a
 /// task's panic message instead of losing it; stops and joins its threads on shutdown or drop.
 pub struct WorkerPool {

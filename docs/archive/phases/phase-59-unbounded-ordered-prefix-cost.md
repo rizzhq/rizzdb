@@ -1,7 +1,7 @@
-# Phase 59 — An Unbounded Ordered-Index Prefix Competes on Cost (`#32`)
+# Phase 59 — An Unbounded Ordered-Index Prefix Competes on Cost (ISS-0032)
 
 - **Status:** Done (2026-12-02)
-- **Roadmap item:** `#32`
+- **Roadmap item:** ISS-0032
 - **Goal:** Stop an ordered index from winning by rule when it bounds no work: an equality prefix
   alone (no range, no `ORDER BY ... LIMIT` pushdown, not a unique point read) visits every matching
   row one index entry at a time. On the demo's 1M products, `SELECT COUNT(*) FROM products WHERE

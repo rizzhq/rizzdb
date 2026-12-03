@@ -82,7 +82,7 @@ impl EngineInner {
     }
 
     /// Creates a table with an optional explicit [`rizzdb_core::TableStorage`] override
-    /// (Phase 54, `#15`: `CREATE TABLE ... WITH (storage = 'column' | 'row')`).
+    /// (Phase 54, ISS-0015: `CREATE TABLE ... WITH (storage = 'column' | 'row')`).
     pub fn create_table_with_storage(
         &self,
         input: TableDefInput,
@@ -191,7 +191,7 @@ impl EngineInner {
         Ok((id, commit_ts))
     }
 
-    /// Phase 16 (ADR 0020): adds a column with a default (auto-commit DDL): rows stored before
+    /// Phase 16 (ADR-0020): adds a column with a default (auto-commit DDL): rows stored before
     /// read `default` in it. Returns the new slot and the commit timestamp.
     ///
     /// # Errors
@@ -325,7 +325,7 @@ impl EngineInner {
         Ok((def, commit_ts))
     }
 
-    /// Creates a bitmap index on one column (auto-commit DDL, ADR 0008/0012): one unbanded
+    /// Creates a bitmap index on one column (auto-commit DDL, ADR-0008/ADR-0012): one unbanded
     /// position.
     pub fn create_index(
         &self,
@@ -336,7 +336,7 @@ impl EngineInner {
         self.create_bitmap_index(name, table, &[BitmapColumn::plain(column)])
     }
 
-    /// Phase 24b (exit 2): creates a bitmap index over `columns` (its positions, ADR 0033),
+    /// Phase 24b (exit 2): creates a bitmap index over `columns` (its positions, ADR-0033),
     /// banded or not. Item 5: an index of several positions or with a banded position is
     /// logged, has no persisted form until item 6 (every checkpoint records it
     /// `RebuildRequired`, `persist::Inputs::persistable`), and is rebuilt at open.
@@ -435,7 +435,7 @@ impl EngineInner {
         Ok((id, commit_ts))
     }
 
-    /// Phase 23 (ADR 0030 decisions 1–2): creates ordered index `name` on `columns` of
+    /// Phase 23 (ADR-0030 decisions 1–2): creates ordered index `name` on `columns` of
     /// `table` and returns its id and `T0` without waiting for the build. In one drained
     /// section it attaches the index to the table's storage (`ApplySink::index_added`, which
     /// refuses a storage without ordered indexes before anything is written) and commits
@@ -463,7 +463,7 @@ impl EngineInner {
 
     /// Phase 23 item 4 (test support): creates ordered index `name` on `columns` of an
     /// **empty** table, ready at once. In one drained section it checks the table's row
-    /// sequence was never allocated (one atomic load, ADR 0019: no scan), attaches the index
+    /// sequence was never allocated (one atomic load, ADR-0019: no scan), attaches the index
     /// (`ApplySink::index_added`, then `index_backfilled`: complete), commits `CreateIndex` at
     /// `T0`, then `IndexReady` at `T0 + 1`. Returns the index and `T0`.
     ///
@@ -605,7 +605,7 @@ impl EngineInner {
         Ok((def, table_def, commit_ts))
     }
 
-    /// Phase 23 (ADR 0030 decision 6): commits `IndexReady` for ordered index `i` in a drained
+    /// Phase 23 (ADR-0030 decision 6): commits `IndexReady` for ordered index `i` in a drained
     /// section (the builder's last step). From its catalog version on, snapshots read the
     /// index. Returns its `T1`.
     ///
@@ -660,7 +660,7 @@ impl EngineInner {
         Ok(ready_ts)
     }
 
-    /// Phase 23 (ADR 0030 decision 7): drops index `i`, bitmap or ordered, in a drained
+    /// Phase 23 (ADR-0030 decision 7): drops index `i`, bitmap or ordered, in a drained
     /// section: `DropIndex` at `ts`, after which every read of it answers `NotCovered` (older
     /// snapshots included) and the automatic planner falls back. A bitmap index's writer leaves
     /// the commit section and its task stops; an ordered index leaves its table's storage

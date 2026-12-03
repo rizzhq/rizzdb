@@ -1,11 +1,20 @@
-# 0016. Synchronous maintenance of cheap representations and non-blocking reads
+---
+id: ADR-0016
+title: "Synchronous maintenance of cheap representations and non-blocking reads"
+status: accepted
+created: 2026-11-02
+amended-by: [ADR-0023, ADR-0024, ADR-0029, ADR-0030, ADR-0035, ADR-0041]
+note: "(Phase 11); (Phase 29c: the framework in `rizzdb-index`)"
+---
+
+# ADR-0016 — Synchronous maintenance of cheap representations and non-blocking reads
 
 - **Status:** Accepted (2026-11-03, with the Phase 11 spec, amendments below)
-- **Audit (2026-11-26):** Amended by ADR 0023, 0024, 0029, 0030, 0035. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0023, ADR-0024, ADR-0029, ADR-0030, ADR-0035. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.4, question 5)
-- **Related:** amends ADR 0003, 0006, 0007, 0008; README invariants 2, 5, 7
+- **Related:** amends ADR-0003, ADR-0006, ADR-0007, ADR-0008; README invariants 2, 5, 7
 
 ## Context
 
@@ -17,33 +26,33 @@ locks would make commits wait for scans and whole-bitmap copies.
 
 - Each representation declares a mode. **Synchronous** (column delta, bitmap bits, dirty set):
   applied in the commit section after the authority and before publication. (Authority
-  memtables use the same structures but belong to the authority, ADR 0013.)
+  memtables use the same structures but belong to the authority, ADR-0013.)
   **Asynchronous** (segment builds, compaction, rebuilds, expensive future indexes, replicas):
   fed from the change stream with coverage, **one maintenance task per representation** (F4);
   queries wait a bounded time for coverage, then go to the authority.
 - **Coverage** of every representation is its own published `applied_through`, never
   `visible_ts`.
 - **Failure semantics:** everything that can fail is prepared before the WAL write (extends
-  ADR 0003). Each synchronous apply runs under `catch_unwind`, builds privately and publishes in
+  ADR-0003). Each synchronous apply runs under `catch_unwind`, builds privately and publishes in
   one step; a panic disconnects only that representation (atomic lifecycle, checked by queries)
-  and it is rebuilt. Only an authority failure poisons the engine. This narrows ADR 0003's
+  and it is rebuilt. Only an authority failure poisons the engine. This narrows ADR-0003's
   "any panic after the WAL write poisons" to the authority and the publication itself.
 - **Lifecycle handover:** a new or rebuilt synchronous representation is built asynchronously
   from a pinned snapshot, catches up from the change stream, and attaches under the commit
-  section once its backlog is at most N = 1 024 records (ADR 0019); it is query-visible only
-  after attaching. This replaces ADR 0008's `CATCHING_UP → READY` transition for synchronous
+  section once its backlog is at most N = 1 024 records (ADR-0019); it is query-visible only
+  after attaching. This replaces ADR-0008's `CATCHING_UP → READY` transition for synchronous
   representations.
 - **Non-blocking reads:** readers load one published root (`Arc`) and never block appends.
   Deltas and memtables are chunked append-only logs with a `RowId` index of immutable sorted
   runs plus an append-only tail, and append-only overflow dictionaries. Bitmaps and the dirty
   set live in one root of persistent maps, copied per touched container and published per
   commit, so a capture is one load. Generation swaps catch up outside the commit section and
-  copy a tail of at most N = 1 024 records under it. This replaces ADR 0006's and ADR 0008's
-  reclamation and pruning under a representation's apply lock, and ADR 0007's two-step
+  copy a tail of at most N = 1 024 records under it. This replaces ADR-0006's and ADR-0008's
+  reclamation and pruning under a representation's apply lock, and ADR-0007's two-step
   compaction (Begin from the row store, Finish under the apply lock) for synchronous deltas.
 - **Derived projections keep P0's coverage rule:** a compaction raises their lower bound to
-  `T0'` and older snapshots go to the authority (ADR 0007). Only authorities keep old
-  generations (ADR 0015), because nothing is below them.
+  `T0'` and older snapshots go to the authority (ADR-0007). Only authorities keep old
+  generations (ADR-0015), because nothing is below them.
 - **Reclamation:** `Arc` generations, published by a lock held only for the swap or clone (no
   `unsafe`; loom-modelable). `arc-swap` is the upgrade if contention is measured.
 - **Prune** of bitmaps under synchronous apply works per row: rows changed after the keep-sets
@@ -120,17 +129,17 @@ Accepted with these clarifications ([Phase 11 spec](../archive/phases/phase-11-s
 A representation loaded from its persisted component at recovery is attached at open, before
 the first commit, without the handover (amendment 7's lifecycle gains `Attached` at open); the
 handover stays the path for new and rebuilt representations ([Phase 14
-spec](../archive/phases/phase-14-persisted-representations.md), ADR 0022 amendment 6).
+spec](../archive/phases/phase-14-persisted-representations.md), ADR-0022 amendment 6).
 
 ## Amendments (ADR audit, 2026-11-26)
 
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- Projections are removed, so bitmap indexes are the only synchronous representation; generation swaps and followers are deleted (ADR 0035 decisions 1 and 4).
-- Coverage's upper bound is `visible_ts` while attached, not the representation's own `applied_through`; only writers of touched tables apply (ADR 0024 decision 5).
-- The commit section no longer spans the WAL sync: a sequence step and a publish step, with the sync outside (ADR 0023).
-- Not every expensive index is an asynchronous representation: ordered indexes are authority trees with an online backfill (ADR 0029 decision 1, ADR 0030).
+- Projections are removed, so bitmap indexes are the only synchronous representation; generation swaps and followers are deleted (ADR-0035 decisions 1 and 4).
+- Coverage's upper bound is `visible_ts` while attached, not the representation's own `applied_through`; only writers of touched tables apply (ADR-0024 decision 5).
+- The commit section no longer spans the WAL sync: a sequence step and a publish step, with the sync outside (ADR-0023).
+- Not every expensive index is an asynchronous representation: ordered indexes are authority trees with an online backfill (ADR-0029 decision 1, ADR-0030).
 - Still holds: `catch_unwind` per apply, the lifecycle states, the handover, the work bound of 1 024.
 
 ## Amendments (Phase 29c, 2026-11-28)
@@ -139,7 +148,7 @@ The body above is unchanged. What it says that is no longer true:
 
 The prune install of amendment 1 ("background work installs through commit-section steps of at
 most N items") is one function, `install_step`, beside the index writer's prune code; it moves
-with it to `rizzdb-index` ([Phase 29c spec](../archive/phases/phase-29c-index-crate.md), cut B8; ADR 0041
+with it to `rizzdb-index` ([Phase 29c spec](../archive/phases/phase-29c-index-crate.md), cut B8; ADR-0041
 decision 4). The engine's prune pass (root load, batch, hook, retained values, keep-sets, the
 maintenance section) calls it under the section, and the four index loom models and the
 index read-guard model call the same function on a synchronous set (`SyncReps`) behind a loom
@@ -165,9 +174,9 @@ holder and coverage (`RepShared`, `RepControl`, `Root`, `LiveRoot`, `HasLower`, 
 the order of a publication (root swap, then `Attached`, then `applied`), of a disconnect
 (`Disconnected`, then `Root::Empty`, then `epoch += 1`) and of a reset, and `covered`'s
 reading of the lower bound, are those of the amendments above. `RootCell` and the commit
-stream are in `rizzdb-base` (ADR 0041 decision 1). The entry points that were `pub(crate)` in
+stream are in `rizzdb-base` (ADR-0041 decision 1). The entry points that were `pub(crate)` in
 one crate (`RepShared`'s attach, disconnect and reset) are `pub` between the crates and kept
-inside `rizzdb-index` and `rizzdb-txn` by the dependency lint (ADR 0041 decision 7).
+inside `rizzdb-index` and `rizzdb-txn` by the dependency lint (ADR-0041 decision 7).
 
 ### 2026-11-29, Phase 29c I3: the framework is in `rizzdb-index`
 
@@ -180,7 +189,7 @@ unchanged, with their four loom models (the fresh snapshot's coverage, the disco
 attach that misses no commit, the re-attach that never mixes roots), which run in the loom
 command with `-p rizzdb-index`. The handover's state machine (its retries, restarts and
 backoff, `SyncBuild`), the prune pass and the commit path that calls `SyncReps::apply` stay
-in the engine (ADR 0041 decision 4); the test writer (`LogWriter`) is `rizzdb_index::testing`,
+in the engine (ADR-0041 decision 4); the test writer (`LogWriter`) is `rizzdb_index::testing`,
 behind the `testing` feature.
 
 ### 2026-12-03, Phase 69: the catch-up is bounded by work and time, and slows committers

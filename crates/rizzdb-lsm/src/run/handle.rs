@@ -457,7 +457,7 @@ impl RunHandle {
         self
     }
 
-    /// Phase 65 (ADR 0043): reads the run's file through `files`, the environment's bounded
+    /// Phase 65 (ADR-0043): reads the run's file through `files`, the environment's bounded
     /// cache of open run files, which takes the file this open checked (and may close it, and
     /// reopen it by name on a later read).
     #[must_use]
@@ -535,7 +535,7 @@ impl RunHandle {
         &self.props
     }
 
-    /// Phase 61 (`#36`): about how many entries of this run have a key in `[lower, upper]`,
+    /// Phase 61 (ISS-0036): about how many entries of this run have a key in `[lower, upper]`,
     /// from its index alone (no I/O): the blocks whose key ranges meet the bounds times the
     /// run's mean entries per block. Over by at most a block at each end; versions and
     /// tombstones count as entries.

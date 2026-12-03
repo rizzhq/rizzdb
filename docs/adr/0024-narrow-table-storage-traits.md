@@ -1,7 +1,16 @@
-# 0024. Narrow table-storage traits; commits apply only to the tables they touch
+---
+id: ADR-0024
+title: "Narrow table-storage traits; commits apply only to the tables they touch"
+status: accepted
+created: 2026-11-15
+amended-by: [ADR-0025, ADR-0029, ADR-0030, ADR-0035, ADR-0041]
+note: "(Phase 21); amended in Phase 29a (`TableStorage`, `LsmProbe` retired) and Phase 29b (visibility replaces the probe lint); (Phase 29c: `RowSource`; the keep-set types and `IndexDelta` in `rizzdb-index`)"
+---
+
+# ADR-0024 — Narrow table-storage traits; commits apply only to the tables they touch
 
 - **Status:** Accepted (2026-11-15, with the Phase 21 spec; agent judgment under the P2
-- **Audit (2026-11-26):** Amended by ADR 0025, 0029, 0030, 0035. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0025, ADR-0029, ADR-0030, ADR-0035. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   delegation, P2 decision log row 11)
 - **Amended:** 2026-11-26, Phase 29a: `TableStorage` and `LsmProbe` are retired; the LSM
@@ -10,12 +19,12 @@
   ([Amendments (Phase 29b)](#amendments-phase-29b-2026-11-27)).
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-21-narrow-authority](../archive/phases/phase-21-narrow-authority.md)
-- **Related:** supersedes two rules of ADR 0013 (the single trait's shape, and "every commit
-  reaches every authority"); ADR 0016, 0017, 0019, 0023; README invariants 1, 4, 5
+- **Related:** supersedes two rules of ADR-0013 (the single trait's shape, and "every commit
+  reaches every authority"); ADR-0016, ADR-0017, ADR-0019, ADR-0023; README invariants 1, 4, 5
 
 ## Context
 
-ADR 0013 gave every table one authority behind one trait, `Authority`. By P2 that trait has 29
+ADR-0013 gave every table one authority behind one trait, `Authority`. By P2 that trait has 29
 methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test probes
 (architecture review P3). Three problems follow from it.
 
@@ -28,7 +37,7 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
 2. **Every commit reaches every authority.** `Store::apply_commit` calls `apply` on every
    table, with an empty slice for the tables the commit does not touch, so that each
    authority's `applied_through` equals the last published commit. That costs O(tables) per
-   commit inside the publish step, which runs in the commit section (ADR 0023 decision 2.4).
+   commit inside the publish step, which runs in the commit section (ADR-0023 decision 2.4).
    For the reference and columnar authorities, each empty apply also takes a write lock. The
    e-shop has six tables, and the cost grows with every table added.
 3. **Reads are row at a time.** There is no batched read, no projection and no iterator; scans
@@ -76,12 +85,12 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
    of the tables it touches, the dense coverage advance is deleted, and a representation's
    coverage upper bound is `visible_ts` while it is attached. Its `applied` is a catch-up
    position, not a read bound.
-6. **The publish-step rules of ADR 0023 are unchanged:**
+6. **The publish-step rules of ADR-0023 are unchanged:**
    - commits publish in `commit_ts` order;
    - the order inside a publish stays: apply, then the synchronous representations, then the
      commit stream, then `visible_ts` (Release);
    - `apply` is infallible, and an unwind poisons the engine;
-   - the commit section never reads a table (ADR 0019 amendment 2);
+   - the commit section never reads a table (ADR-0019 amendment 2);
    - drained holders see `visible_ts == assigned_ts`.
 
    Atomicity across tables still comes from the single `visible_ts`.
@@ -115,19 +124,19 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
   transaction's own.
 - Batched, projected and chunked reads have one place to be optimized per storage kind (the
   LSM read path in Phase 21; column format v2 in Phase 25).
-- ADR 0013's other rules stand: one authority per table, chosen at `CREATE TABLE`;
+- ADR-0013's other rules stand: one authority per table, chosen at `CREATE TABLE`;
   conflicts through the recent-change table; the reference implementation as the oracle;
   memtables and key index as part of the authority.
-- On acceptance, ADR 0013 gets an amendment note that points here.
+- On acceptance, ADR-0013 gets an amendment note that points here.
 
 ## Amendments (ADR audit, 2026-11-26)
 
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The traits have grown: `TableReader` gained `index_probe` and `index_entries`; `ApplySink` gained eight ordered-index methods; `DurableComponent` gained `checkpoint_installed`; `TableStorage` gained the `backfill_*` methods; the LSM hooks moved to `LsmProbe` (ADR 0029, 0030).
-- Key parameters are `&Key` (ADR 0025). `FaultyAuthority` is now `FaultyTable`.
-- "Synchronous representations" in decision 5 means bitmap indexes only (ADR 0035 decision 4).
+- The traits have grown: `TableReader` gained `index_probe` and `index_entries`; `ApplySink` gained eight ordered-index methods; `DurableComponent` gained `checkpoint_installed`; `TableStorage` gained the `backfill_*` methods; the LSM hooks moved to `LsmProbe` (ADR-0029, ADR-0030).
+- Key parameters are `&Key` (ADR-0025). `FaultyAuthority` is now `FaultyTable`.
+- "Synchronous representations" in decision 5 means bitmap indexes only (ADR-0035 decision 4).
 - `LsmAuthority` is the only implementor of `TableStorage` and `LsmProbe`; retiring single-implementor traits is a P3 Phase 29 item.
 
 ## Amendments (Phase 29a, 2026-11-26)
@@ -196,7 +205,7 @@ lint, guards new uses.
 The index code (the end-of-replay settle of a loaded index and the handover build's row loop)
 no longer calls `TableReader` itself: it reads through `RowSource` (`row`, `rows`, `columns`,
 with a chunk cursor `RowChunks`), defined beside the index code and moving with it to
-`rizzdb-index` ([Phase 29c spec](../archive/phases/phase-29c-index-crate.md), cuts B6 and B7; ADR 0041
+`rizzdb-index` ([Phase 29c spec](../archive/phases/phase-29c-index-crate.md), cuts B6 and B7; ADR-0041
 decision 5). The engine implements it for `dyn TableReader` in `table.rs`, one call of the
 same reader method each (`get`; a whole-table `scan` with `Projection::Rows`; a projected
 `multi_get`); the settle and the build are generic over it, so no call gains dynamic dispatch.

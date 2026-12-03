@@ -1,12 +1,20 @@
-# 0039. Owned sessions and the engine's close
+---
+id: ADR-0039
+title: "Owned sessions and the engine's close"
+status: accepted
+created: 2026-11-22
+note: "(Phase 26b); superseded in part: `Session::read_at`, `Session::sync` and `sealed` were cut"
+---
+
+# ADR-0039 — Owned sessions and the engine's close
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
 - **Audit (2026-11-26):** Superseded in part: `Session::read_at`, `Session::sync` and the `sealed` flag were cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26b)
-- **Related:** ADR 0003 (single commit sequencer), ADR 0017 (pin age limits), ADR 0019 (lock
-  hold), ADR 0023 (sealing the WAL on close), ADR 0038 (the lock's lifetime); README invariants 2
+- **Related:** ADR-0003 (single commit sequencer), ADR-0017 (pin age limits), ADR-0019 (lock
+  hold), ADR-0023 (sealing the WAL on close), ADR-0038 (the lock's lifetime); README invariants 2
   and 3; architecture review P11
 
 ## Context
@@ -39,7 +47,7 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
    - An entry point acquires the shared side only after reading `closed` as false, and re-reads
      it once acquired. So a step in flight at the close finishes before the barrier passes, and
      one acquiring after it leaves. The close is not starved, and it waits at most one step's
-     work (ADR 0019) or one checkpoint.
+     work (ADR-0019) or one checkpoint.
    - **Holding the exclusive side across `stop_tasks` would deadlock.** A task blocked on the
      shared side behind the writer would be joined by `stop_tasks`, hence the barrier.
    - A committer reads `closed` inside the commit section before it is assigned a timestamp. If
@@ -58,10 +66,10 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
      during the close still makes its data durable before it installs.
    - A live transaction's reads keep working until it drops; no task runs any more, and nothing
      deletes files.
-4. **The directory lock (ADR 0038) belongs to `EngineInner`** and is released when the last
+4. **The directory lock (ADR-0038) belongs to `EngineInner`** and is released when the last
    `Arc` drops, that is, after the last session and transaction. Another process cannot open the
    directory while a stale transaction still reads its files.
-5. **Pins of owned transactions** follow ADR 0017's age limits unchanged.
+5. **Pins of owned transactions** follow ADR-0017's age limits unchanged.
 
 ## Alternatives considered
 

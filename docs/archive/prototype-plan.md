@@ -53,8 +53,8 @@ P0 validates that the design is **correct**. It does not validate that the desig
 | Area | Why not | Risk if wrong |
 | --- | --- | --- |
 | Competitive performance against PostgreSQL, DuckDB, ClickHouse | In memory, no optimizer, no SQL; numbers are not comparable | High: this is the value thesis |
-| Larger-than-memory data, pages, buffer pool, B+tree vs LSM | Deferred by ADR 0001 | High: most real MVCC complexity lives here |
-| Persisted secondary representations and their reconciliation at recovery | P0 rebuilds them after every restart (ADR 0012) | High: part of invariant 5 stays untested; rebuild does not scale |
+| Larger-than-memory data, pages, buffer pool, B+tree vs LSM | Deferred by ADR-0001 | High: most real MVCC complexity lives here |
+| Persisted secondary representations and their reconciliation at recovery | P0 rebuilds them after every restart (ADR-0012) | High: part of invariant 5 stays untested; rebuild does not scale |
 | Schema evolution vs column segments (README open question 4) | No `alter table` in P0 | Medium |
 | Commit throughput, OLTP vs analytics interference with real I/O | Single sequencer, fsync per commit, no disk I/O on reads | Medium |
 | Cost-based access-path selection | Rules only | Medium |
@@ -70,7 +70,7 @@ authoritative store, because both change the WAL retention rules.
 ## 2. Design decisions for P0
 
 Each decision is recorded in full as an ADR: D*n* corresponds to
-[`docs/adr/000n-…`](../adr/README.md) (D10 = ADR 0010, D11 = ADR 0011, D12 = ADR 0012). The ADRs are
+[`docs/adr/000n-…`](../adr/README.md) (D10 = ADR-0010, D11 = ADR-0011, D12 = ADR-0012). The ADRs are
 authoritative; this section is a short summary and the ADRs contain the exact rules.
 
 **[D1] Authoritative state = in-memory version chains + logical WAL + checkpoints.**
@@ -187,8 +187,8 @@ allowed, read-your-writes, aborted writes invisible).
 
 - `Vfs` trait + `StdVfs` + `SimVfs` (unsynced-data loss, torn writes, fsync errors).
 - WAL segment writer/reader, `CommitRecord` and `CatalogRecord` codecs with format version
-  and CRC32C (ADR 0002).
-- Catalog and DDL records, versioned manifests, orphan cleanup (ADR 0012).
+  and CRC32C (ADR-0002).
+- Catalog and DDL records, versioned manifests, orphan cleanup (ADR-0012).
 - Checkpoint: the full latest-committed state at a `checkpoint_ts` with original commit
   timestamps, the catalog and the ID high-water marks.
 - Recovery: load newest valid manifest → checkpoint → replay WAL records with
@@ -208,7 +208,7 @@ Replay is idempotent (recovering twice is a no-op).
 - `SnapshotRegistry` and version GC per [D6].
 - Concurrency tests on the deterministic executor: record for each transaction its
   `read_ts`, reads and results, write set, outcome and `commit_ts`. The model recomputes the
-  expected outcome of every commit and the expected result of every read (ADR 0005).
+  expected outcome of every commit and the expected result of every read (ADR-0005).
 
 *Exit:* differential test (engine vs model) over ≥10k random concurrent histories; atomic
 publication check (a reader never observes a partial transaction); GC never removes a version
@@ -221,7 +221,7 @@ visible to a pinned snapshot.
 - (The primary-key → `RowId` index moved to Phase 2, where SI key conflicts need it.)
 
 *Exit:* point lookups and ordered range scans match the model for arbitrary historical snapshots
-above the GC horizon; PK rules of ADR 0005 hold (`DuplicateKey` for a visible key,
+above the GC horizon; PK rules of ADR-0005 hold (`DuplicateKey` for a visible key,
 `WriteConflict` for a concurrently committed one).
 
 ### Phase 4 — M4: column representation (≈3 weeks, largest risk)
@@ -234,7 +234,7 @@ above the GC horizon; PK rules of ADR 0005 hold (`DuplicateKey` for a visible ke
 - Background compaction: build a new segment at `T0' > T0`, catch up, swap atomically in the
   representation catalog, release the old segment only after no reader references it.
 - Segments are in memory only. After recovery, projections are rebuilt and report
-  "not covered" until done (ADR 0012).
+  "not covered" until done (ADR-0012).
 
 *Exit:* differential tests — column scan == row scan == model for every snapshot in coverage,
 including during and across compaction; deliberately lagging delta application never yields
@@ -244,7 +244,7 @@ stale results (it yields "not covered" instead).
 
 - Representation catalog with lifecycle `REGISTERED → BUILDING → CATCHING_UP → READY`
   (and `FAILED`, `DROPPED`). Definitions are durable in the catalog; state is in memory and
-  restarts at `REGISTERED` after recovery (ADR 0012).
+  restarts at `REGISTERED` after recovery (ADR-0012).
 - Generic builder: pin snapshot, backfill, consume commits after it, publish when
   `complete_through >= visible_ts` at a publication point.
 - Bitmap index per [D8]; facet counts (`value → count`) computed via recheck.
@@ -263,11 +263,11 @@ before `READY` or outside its coverage interval.
 - Access-path selection: simple rules first (coverage → index if selective → column for wide
   scans → row for point lookups), with a `force_access_path` override used by tests. A forced
 path that is not covered fails with `NotCovered` instead of falling back, and tests report how
-often that happens. Forced-path tests use `wait_for_coverage` (ADR 0008).
+often that happens. Forced-path tests use `wait_for_coverage` (ADR-0008).
 - `EXPLAIN`-style plan printing.
 
 *Exit:* every query in the differential suite returns identical results (float aggregates
-within tolerance, ADR 0010) under every covered forced access path at the same snapshot,
+within tolerance, ADR-0010) under every covered forced access path at the same snapshot,
 inside read-only and read-write transactions. At least 90 % of forced column and index
 executions in the suite must be covered, so the criterion cannot pass vacuously.
 
@@ -277,7 +277,7 @@ executions in the suite must be covered, so the criterion cannot pass vacuously.
   (JSON), loaded in batched commits through the normal commit path.
 - Workload driver: concurrent random updates/deletes/inserts, historical snapshot reads,
   aggregates, facet filters, background compaction and index rebuilds.
-- Oracle: the model checks the recorded transaction history (ADR 0005); every query result is
+- Oracle: the model checks the recorded transaction history (ADR-0005); every query result is
   compared at its snapshot.
 - Crash loop: run under `SimVfs`, crash at random points, recover, continue, compare.
 - Measurements (not claims): write amplification, delta backlog, snapshot pin duration,
@@ -355,7 +355,7 @@ Every failing random test must print its seed and be reproducible with
 Each phase follows the cycle in [development-process.md](../development-process.md):
 design spec + ADRs → agent implementation per work item → review → phase close.
 
-1. ~~Convert D1–D11 into ADRs with status `Proposed` (`docs/adr/`).~~ Done: ADR 0001–0011, plus ADR 0012 from the first agent review.
+1. ~~Convert D1–D11 into ADRs with status `Proposed` (`docs/adr/`).~~ Done: ADR-0001–ADR-0011, plus ADR-0012 from the first agent review.
 2. Phase 0 design: write `docs/archive/phases/phase-0-foundations.md`, resolve its open questions, and
    accept the ADRs it relies on.
 3. Phase 0 implementation: workspace skeleton, build commands in `AGENTS.md`, CI and the reference model.

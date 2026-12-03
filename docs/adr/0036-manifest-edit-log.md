@@ -1,4 +1,12 @@
-# 0036. The manifest as an edit log
+---
+id: ADR-0036
+title: "The manifest as an edit log"
+status: accepted
+created: 2026-11-22
+note: "(Phase 26a); amended in Phase 29a (a manifest of format 1–7 or above 8 is `UnsupportedFormat`, never a fallback; byte 0 keeps the CRC-first rule)"
+---
+
+# ADR-0036 — The manifest as an edit log
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
 - **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code (decisions 4–6 were not traced line by line).
@@ -7,8 +15,8 @@
   the CRC-first rule (decisions 4 and 7; [Amendments](#amendments)).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26a)
-- **Related:** amends ADR 0012 ("Manifest") and ADR 0018 ("Manifest v2 and components", the
-  install order) on acceptance; ADR 0019 (the manifest mutex, rank 6); ADR 0040 (backups write a
+- **Related:** amends ADR-0012 ("Manifest") and ADR-0018 ("Manifest v2 and components", the
+  install order) on acceptance; ADR-0019 (the manifest mutex, rank 6); ADR-0040 (backups write a
   snapshot); README invariants 3 and 6; architecture review P9
 
 ## Context
@@ -28,7 +36,7 @@ mutex that serializes every table's flushes and compactions. The cost per instal
 runs) bytes and O(directory) listing, and it grows with the database, not with the change. At
 50 M order lines (≈ 1 200 runs), an install writes about 100 KB to record a flush of one run.
 
-ADR 0012 chose "a new file per manifest, highest valid number wins", which made torn writes
+ADR-0012 chose "a new file per manifest, highest valid number wins", which made torn writes
 trivially safe. The `ComponentEdit` type (`manifest.rs:1229`) already describes each install as
 a change of one entry, because flushes and checkpoints race on the same entry.
 
@@ -69,7 +77,7 @@ a change of one entry, because flushes and checkpoints race on the same entry.
    `sync_dir`. The file numbers come from a counter seeded by recovery's listing.
 4. **Recovery.**
    - Recovery chooses the highest-numbered file whose snapshot frame is complete and CRC-valid,
-     as in ADR 0012. A CRC-valid snapshot that fails `decode_checked` is `CheckpointCorrupted`,
+     as in ADR-0012. A CRC-valid snapshot that fails `decode_checked` is `CheckpointCorrupted`,
      not a fallback.
    - It applies the edits in order. The first short or CRC-invalid frame ends the log.
    - The rest of the file is searched for the salt. A CRC-valid frame with a higher `seq` after
@@ -100,7 +108,7 @@ a change of one entry, because flushes and checkpoints race on the same entry.
    - Older manifests are those this process knows of (recovery's listing and its own rolls).
    - WAL segments come from the WAL writer's in-memory segment list.
    - P0 checkpoints and temporary files are removed only by recovery.
-   - Listing remains in recovery, in backup (ADR 0040), and on error paths.
+   - Listing remains in recovery, in backup (ADR-0040), and on error paths.
 7. **Generation C.** A v7 manifest is refused with `Unsupported` naming Phase 26, and nothing is
    deleted (decision D2, no migration). The WAL, record payload, run and index formats are
    unchanged.

@@ -1,15 +1,15 @@
-# Phase 65 — Bounded Open Run Files and a Trimmed WAL Backup (`#31`)
+# Phase 65 — Bounded Open Run Files and a Trimmed WAL Backup (ISS-0031)
 
 - **Status:** Closed (2026-12-02; fast tier, `RIZZDB_LSM_TINY=1` fast tier)
-- **Roadmap item:** `#31` (the open-fd bound and the WAL trim; the catch-up bound, format and
-  memory caps and the backpressure items are split into `#39`)
+- **Roadmap item:** ISS-0031 (the open-fd bound and the WAL trim; the catch-up bound, format and
+  memory caps and the backpressure items are split into ISS-0039)
 - **Goal:** One file descriptor per run meant a large database failed with `EMFILE` on the usual
   `ulimit -n` (the 50 M load needed a raised limit; decision log row 33(d)). An online backup
   exported each sealed WAL segment whole, preallocated zeros included.
 
 ## Behavior
 
-- **Open run files** ([ADR 0043](../../adr/0043-bounded-open-run-files.md)): `rizzdb_lsm::RunFiles`
+- **Open run files** ([ADR-0043](../../adr/0043-bounded-open-run-files.md)): `rizzdb_lsm::RunFiles`
   keeps at most `LsmConfig::max_open_runs` run files open per engine (512; tiny 8), least
   recently used closed first; `LsmEnv::open_run` attaches every run handle to it
   (`RunHandle::with_files`). A read of a closed run reopens it by name and checks its length
@@ -38,7 +38,7 @@
 - An engine holds at most 512 run files open (plus reads in flight) at any data size; the
   50 M load no longer depends on `ulimit -n` for its runs.
 - A backup of a database with preallocated segments copies only their frames.
-- Split into `#39`: the index-attach catch-up bound, the manifest snapshot limit, bitmap
+- Split into ISS-0039: the index-attach catch-up bound, the manifest snapshot limit, bitmap
   value-code reclamation, the per-row-group byte bound, conflict-table / index-root / key-log
   accounting under `memory_budget`, streaming WAL replay, a slowdown stage before
   `WriteStalled`, a durable failure state for failed ordered-index builds, long-snapshot

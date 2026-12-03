@@ -1,5 +1,5 @@
 //! SQL binder (Phase 34): lowers parsed [`SelectStmt`] into a typed [`LogicalPlan`] under
-//! ADR 0010 / ADR 0026 type rules.
+//! ADR-0010 / ADR-0026 type rules.
 
 use rizzdb_core::types::TypeKind;
 use rizzdb_core::{ColumnId, DataType, Error, Result, TableDef, Value};
@@ -77,7 +77,7 @@ fn is_boolean(e: &BoundExpr) -> bool {
     e.data_type().is_none_or(|t| t.kind() == TypeKind::Bool)
 }
 
-/// Binds a [`SqlExpr`] against `scope` with strict ADR 0010 / ADR 0026 typing (no implicit casts).
+/// Binds a [`SqlExpr`] against `scope` with strict ADR-0010 / ADR-0026 typing (no implicit casts).
 fn bind_sql_expr(expr: &SqlExpr, scope: &BindScope) -> Result<BoundExpr> {
     bind_expr_with(expr, &mut |leaf| match leaf {
         SqlExpr::Column(r) => {

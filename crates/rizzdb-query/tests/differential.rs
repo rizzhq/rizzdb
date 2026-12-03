@@ -2,7 +2,7 @@
 //! path, and the forced table-columns path, every applicable and covered forced index path, and
 //! automatic selection equal the row path at the same snapshot — interleaved with maintenance,
 //! storage work, index rebuilds, disconnects and GC, in read-only and read-write transactions.
-//! Phase 25b (ADR 0035): the projection path is deleted; the table-columns scan is the forced
+//! Phase 25b (ADR-0035): the projection path is deleted; the table-columns scan is the forced
 //! columnar path on every storage.
 
 #![allow(clippy::unwrap_used)]
@@ -586,7 +586,7 @@ fn ordered_index_queries_match_the_reference_on_every_storage() {
 
 /// Phase 8 exit criterion 3, query layer: on insert-only histories with `items` on the
 /// append-only columnar test authority, every query equals the reference evaluator on every
-/// path, including the automatic fallback to the authority. Phase 25b (ADR 0035): the
+/// path, including the automatic fallback to the authority. Phase 25b (ADR-0035): the
 /// fallbacks of projection plans are gone, so the facet-capture hook of
 /// `queries_match_the_reference_on_every_path` rebuilds the index before every third
 /// automatic bitmap capture, and those plans fall back.

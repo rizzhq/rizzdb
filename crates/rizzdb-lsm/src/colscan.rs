@@ -1,4 +1,4 @@
-//! The columnar scan of an LSM table over run format 2 (Phase 25 spec, "The scan"; ADR 0034
+//! The columnar scan of an LSM table over run format 2 (Phase 25 spec, "The scan"; ADR-0034
 //! decisions 6–7; item A6a). Sources: each memtable, each level-0 run, one per deeper level.
 //! Each `next_chunk` takes the smallest head `s` of source `S` and decides it by one of four
 //! paths, each counted:

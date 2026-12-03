@@ -50,7 +50,7 @@ fn after_image<'a>(m: &'a rizzdb_log::RowMutation, image: Option<&'a Row>) -> Op
 }
 
 /// The single writer of one index (commit section once attached; private during the
-/// handover). Phase 24b (ADR 0033 decision 2): one writer for every position, with one
+/// handover). Phase 24b (ADR-0033 decision 2): one writer for every position, with one
 /// [`PositionState`] per position and the one root.
 pub struct IndexWriter {
     shared: Arc<IndexShared>,
@@ -261,7 +261,7 @@ impl IndexWriter {
     /// Returns the containers copied. Phase 22: `row` is the mutation's after-image (a put's
     /// row, or a patch's resolved image: `after_image`; `None` for a delete).
     ///
-    /// Phase 24 (ADR 0031): a mutation that keeps the row's value (`Self::unchanged`)
+    /// Phase 24 (ADR-0031): a mutation that keeps the row's value (`Self::unchanged`)
     /// changes nothing (not D, not the codes, not `dirty_inserts`).
     ///
     /// Phase 24b (spec "Apply", review round 1 H2): a patch that names none of the index's
@@ -414,7 +414,7 @@ impl IndexWriter {
         }
     }
 
-    /// Phase 24, the dirty-on-change rule (ADR 0031): whether mutation `a` keeps the index as
+    /// Phase 24, the dirty-on-change rule (ADR-0031): whether mutation `a` keeps the index as
     /// it is, so the live writer skips it.
     ///
     /// 1. A patch whose slots do not name the column is unchanged, with no image read
@@ -426,7 +426,7 @@ impl IndexWriter {
     ///    a short row). An insert's row has no latest value, so it always changes.
     ///
     /// Exact because outside D the row's bit is its latest value at every covered snapshot
-    /// (ADR 0008 as amended by Phase 7c), and a version with the same value keeps that true
+    /// (ADR-0008 as amended by Phase 7c), and a version with the same value keeps that true
     /// below and above its timestamp; a row in D is applied as before, so the prune's keep-set
     /// rules are unchanged (Invariant 1: index reads stay exact at every covered snapshot). A
     /// skip of the second kind counts one [`IndexShared::unchanged_skips`] (attached writer only). Only the live
@@ -487,7 +487,7 @@ impl IndexWriter {
     /// patch rule (step 1 of [`Self::unchanged`], [`Self::names_column`]); a patch naming the
     /// column takes its new value from the record, so it needs no after-image (`images[i]`
     /// may be `None`: a record replayed only for derived components). Phase 24: the rest of
-    /// the dirty-on-change rule is not applied here (ADR 0031 decision 3).
+    /// the dirty-on-change rule is not applied here (ADR-0031 decision 3).
     ///
     /// Phase 24b: per position, each first testing whether the mutation names its column
     /// (review round 1 H2: a patch of another column leaves the position untouched).

@@ -4,7 +4,7 @@
 //! sync there except the one right after a new WAL segment's create (or a spare's rename to it)
 //! and header sync. The WAL
 //! append, sync and rollover (with its directory sync) are the commit section's only I/O by
-//! design (ADR 0003); anything else — a run read, a manifest write — is an engine bug. Debug builds panic;
+//! design (ADR-0003); anything else — a run read, a manifest write — is an engine bug. Debug builds panic;
 //! release builds count it (`LsmStats::section_io`, expected 0).
 //!
 //! Phase 26 (item 26a/0): it also counts every `Vfs::list` call (`LsmStats::vfs_lists`), so
@@ -172,7 +172,7 @@ impl Vfs for CheckedVfs {
         self.inner.prefers_preallocation()
     }
 
-    /// Forwarded (Phase 26, ADR 0038: required, so this wrapper cannot lose the lock).
+    /// Forwarded (Phase 26, ADR-0038: required, so this wrapper cannot lose the lock).
     fn lock(&self) -> Result<Box<dyn rizzdb_log::VfsLock>> {
         self.check.op("lock", Some(rizzdb_log::LOCK_FILE));
         self.inner.lock()
@@ -298,7 +298,7 @@ mod tests {
         )
     }
 
-    /// Phase 26 (exit 5, ADR 0038): the wrapper forwards the lock and `exists` (required
+    /// Phase 26 (exit 5, ADR-0038): the wrapper forwards the lock and `exists` (required
     /// methods, finding L6): a lock through it excludes one through another wrapper of the same
     /// directory and one on the raw file system, on `SimVfs` and on `StdVfs`; item 26b/2: it
     /// forwards `export` too.

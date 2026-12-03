@@ -66,7 +66,7 @@ Checkpoint I/O follows changed tables, not the database.
    duplicate primary key) and a catalog record or `catalog_version` against the catalog
    history. A violation fails recovery with `WalCorrupted` naming the commit timestamp, record
    kind, table, `RowId`, key and rule (as Phase 10), unless the operator option below is set.
-5. **Operator option** (ADR 0017 amendment 8 follow-up). With
+5. **Operator option** (ADR-0017 amendment 8 follow-up). With
    `DurableConfig::invalid_record = InvalidRecordPolicy::StopBefore`, recovery stops before the
    first record that fails validation, recovers the state at `commit_ts − 1`, reports the loss
    (`RecoveryReport::truncated`: first and last lost timestamp, records lost, the record and the
@@ -87,7 +87,7 @@ Checkpoint I/O follows changed tables, not the database.
    manifest numbered above the chosen one exists, recovery deletes no orphan (reported) and the
    next recovery does.
 8. **WAL retention.** A segment is deleted only when every component's `replay_from` is at or
-   past its last record (unit test with components at different points; ADR 0018).
+   past its last record (unit test with components at different points; ADR-0018).
 9. **Bounded checkpoint memory.** Writing a full-state file buffers at most one chunk of rows
    and 1 MiB of encoded bytes (`CheckpointStats::max_buffered`, asserted in a 100 000-row test),
    so the Phase 10 "file assembled in memory" restriction ends.
@@ -124,7 +124,7 @@ the authority trait's durability methods; the split of the checkpoint mutex; cra
 - LevelDB `doc/impl.md` (manifest and `CURRENT`, file numbers), `db/version_set.cc`
   (`VersionSet::Recover`, `next_file_number_`), `db/db_impl.cc` (`RemoveObsoleteFiles`: live
   files are the union of every live version plus `pending_outputs_`; deletion by number). RizzDB
-  keeps full-snapshot manifests (ADR 0012's new file per manifest) and replaces
+  keeps full-snapshot manifests (ADR-0012's new file per manifest) and replaces
   `pending_outputs_` by an id lease recorded in the manifest, so recovery can tell orphans by id
   alone.
 - TigerBeetle `src/vsr/superblock.zig` (copies, sequence numbers, a torn newest copy falls back
@@ -148,7 +148,7 @@ the authority trait's durability methods; the split of the checkpoint mutex; cra
 
 Records reach a component only if their `commit_ts` is above its `replay_from`. WAL retention
 is the minimum `replay_from` over the system and table components; derived `rebuild-required`
-entries never hold the WAL (ADR 0018).
+entries never hold the WAL (ADR-0018).
 
 ### File ids and id-named files
 
@@ -170,7 +170,7 @@ pub const FILE_ID_LEASE: u64 = 1_024;
   `sync()` (it is new: metadata included), and the directory is synced once before the manifest
   that references it is written. No `.tmp` and rename: until a manifest references it, the file
   is an orphan by definition, so a crash at any point leaves it unreferenced.
-- **Id lease** (amends ADR 0018's orphan rule, see amendments): the manifest's `next_file_id` is
+- **Id lease** (amends ADR-0018's orphan rule, see amendments): the manifest's `next_file_id` is
   the end of a lease of ids the process may use. The checkpointer allocates ids from
   `[allocated, next_file_id)`; when the lease is exhausted, it first writes a manifest equal to
   the current one with `next_file_id += FILE_ID_LEASE` (a "lease extension"), and only after
@@ -181,7 +181,7 @@ pub const FILE_ID_LEASE: u64 = 1_024;
     deletion did not finish, or a file of a torn newer manifest);
   - an id-named file with id `≥ next_file_id` cannot come from this protocol (a lease extension
     that was torn hands out no ids); it is reported in `RecoveryReport::newer_files` and left,
-    which is ADR 0018's "belongs to a torn newer manifest, left and reported" made exact.
+    which is ADR-0018's "belongs to a torn newer manifest, left and reported" made exact.
   - Recovery's own allocations start at `max(next_file_id_of_chosen, highest id on disk + 1)`
     and the first manifest it writes takes a lease above that, so nothing it writes can collide
     with a left file.
@@ -220,7 +220,7 @@ count × {
 }
 ```
 
-- The records are the **catalog history** (ADR 0018: "the catalog history and `next_txn_id`"):
+- The records are the **catalog history** (ADR-0018: "the catalog history and `next_txn_id`"):
   every DDL record ever committed with `commit_ts ≤ replay_from`, in commit order, with
   `catalog_version = 1, 2, …` (P0's rule: one version per DDL). The footer's `count` equals the
   number of records. Reusing the WAL record codec keeps one encoding for DDL; Phase 16's new
@@ -251,7 +251,7 @@ The engine keeps the history **incrementally** (review 13a-10): `CommitSection` 
 
 ### Full-state table file (`<id>.tbl`)
 
-The durable form of the reference authority and the columnar test authority (ADR 0013: "a
+The durable form of the reference authority and the columnar test authority (ADR-0013: "a
 full-state checkpoint wrapped as one component"). Body:
 
 ```text
@@ -286,7 +286,7 @@ count × {                // the footer's count
 
 ### Manifest format 2
 
-File `MANIFEST-<n:020>` (naming, numbering and fallback rules of ADR 0012 unchanged: `n` is
+File `MANIFEST-<n:020>` (naming, numbering and fallback rules of ADR-0012 unchanged: `n` is
 one more than the highest number of any `MANIFEST-*` name, valid or not; recovery uses the
 highest valid one).
 
@@ -367,7 +367,7 @@ Format 1 manifests stay decodable forever (P1 compatibility: "P1 binaries open P
 
 ### Checkpointer v2 (`rizzdb_log::checkpoint`)
 
-ADR 0012's single writer of manifests and the only component that deletes durable files. In the
+ADR-0012's single writer of manifests and the only component that deletes durable files. In the
 engine it sits behind the **manifest mutex** (`EngineInner::manifest`, the former checkpoint
 mutex, see "Engine checkpoint").
 
@@ -396,7 +396,7 @@ impl Checkpointer {
 }
 ```
 
-- **Install order** (ADR 0012, unchanged in substance): every new file referenced by `next` was
+- **Install order** (ADR-0012, unchanged in substance): every new file referenced by `next` was
   synced and the directory synced by its writer → create `MANIFEST-<n+1>`, append, `sync`,
   `sync_dir` → `current = next`. On an error after the create, the file is removed and the
   directory synced (best effort, P0 rule: a restart must not choose a manifest whose bytes may
@@ -406,7 +406,7 @@ impl Checkpointer {
   unreferenced by `current` but possibly referenced by the failed manifest) and cleanup suspends
   every deletion until a later install succeeds; that install's manifest numbers above the failed
   one, after which the failed attempt's files are ordinary orphans for the next recovery.
-- **Manifest numbers** come from the directory listing at each install (ADR 0012: one more than
+- **Manifest numbers** come from the directory listing at each install (ADR-0012: one more than
   the highest `MANIFEST-*` name, valid or not), never from `current.n + 1` alone (review 13a-5).
 - **A retired file leaves the retire queue only after its `remove` and the following `sync_dir`
   both succeeded** (a `remove` that fails with "not found" counts as removed and is followed by the
@@ -416,7 +416,7 @@ impl Checkpointer {
   longer names the file is durable (review 13a-5).
 - **Manifests numbered above the chosen one at recovery** (fixed in `RecoveryPlan` at plan time:
   `kept_manifests`) are never deleted by that recovery's cleanup nor by runtime cleanup of the same
-  process; the next recovery treats them as older manifests (ADR 0012 unchanged: files newer than
+  process; the next recovery treats them as older manifests (ADR-0012 unchanged: files newer than
   the chosen manifest stay for inspection until a restart; review 13a-7).
 - **Cleanup never deletes a referenced file**: it re-checks against `current` immediately before
   each `remove`, under the manifest mutex, so a retired id that a later install references again
@@ -430,7 +430,7 @@ impl Checkpointer {
   by a checkpoint creates one); bootstrap leftovers (`<1>.sys`, a torn `MANIFEST-1`) are
   removed by `create` as today.
 
-### Authority trait, Phase 13 shape (ADR 0013)
+### Authority trait, Phase 13 shape (ADR-0013)
 
 Durability moves into the trait (RFC 8.1's `durable_state`/`checkpoint`/`recover`/
 `replay_from`); the transitional `restore` and `finish_recovery` go.
@@ -475,7 +475,7 @@ pub trait Authority: Send + Sync {
     /// the new `Version` (O(runs) under the manifest mutex) and swaps the root in O(1).
     fn installed(&self, entry: &TableComponent);
     /// Recovery: the replay of records above `component().replay_from` ended at `visible_ts`;
-    /// coverage becomes `[visible_ts, visible_ts]` (ADR 0006: only latest versions are needed).
+    /// coverage becomes `[visible_ts, visible_ts]` (ADR-0006: only latest versions are needed).
     fn end_replay(&self, visible_ts: Timestamp);
 }
 /// How a checkpoint changes a table's entry. Edits, not whole entries, because 13b's flushes and
@@ -593,7 +593,7 @@ or manifest mutex. GC, representation and registry edges unchanged (Phase 11).
 ### Recovery v2
 
 `rizzdb-log` plans and replays; the engine opens authorities and re-persists. No full
-`DurableState` is built (ADR 0013: the engine holds no second copy of the rows; 13b's tables do
+`DurableState` is built (ADR-0013: the engine holds no second copy of the rows; 13b's tables do
 not fit in memory).
 
 ```rust
@@ -607,14 +607,14 @@ pub struct RecoveryPlan {
     pub kept_manifests: Vec<String>,       // those names; this process never deletes them
     pub report: RecoveryReport,            // filled as recovery proceeds
 }
-/// Steps 1–2 of ADR 0018's recovery: choose the manifest, load and verify the system file.
+/// Steps 1–2 of ADR-0018's recovery: choose the manifest, load and verify the system file.
 pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan>;
 
 pub trait ReplayTarget {
     /// The `replay_from` of `table`'s component, or `None` if it has none yet.
     fn replay_from(&self, table: TableId) -> Option<Timestamp>;
     /// A replayed `CreateTable` at `ts` for a table the manifest does not name: create an empty
-    /// component with `replay_from = ts` (ADR 0018).
+    /// component with `replay_from = ts` (ADR-0018).
     fn create_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()>;
     /// Row-level rules of the mutations of `record` whose table has `replay_from < ts`, against
     /// the table state at `ts − 1` **with the record's own context** (review 13a-3): the same
@@ -648,7 +648,7 @@ pub fn finish(vfs: &Arc<dyn Vfs>, plan: RecoveryPlan, replayed: &Replayed,
 **Algorithm.**
 
 1. **Plan.** List the directory. `newest_valid_manifest`: none → `ManifestMissing` /
-   `NotADatabase` (ADR 0012 rule, with the extended `holds_data`). Record
+   `NotADatabase` (ADR-0012 rule, with the extended `holds_data`). Record
    `newer_manifest_exists` (any `MANIFEST-*` numbered above the chosen one) and
    `newer_files` (id-named files with id `≥ next_file_id`; format 1: P0's checkpoint-name rule).
    Format 2: open and verify the system file (`FileRef` checks, `body_crc`, decode rules,
@@ -693,7 +693,7 @@ pub fn finish(vfs: &Arc<dyn Vfs>, plan: RecoveryPlan, replayed: &Replayed,
      component already holds them).
    - `next_txn_id = max(next_txn_id, txn_id + 1)` for **every** replayed commit, and each
      table's `next_sequence = max(component's, row_id.sequence + 1)` for every applied mutation
-     (ADR 0018: replay raises `next_sequence` above every replayed `RowId`).
+     (ADR-0018: replay raises `next_sequence` above every replayed `RowId`).
    - A meta-rule, history or row-level failure: policy `Fail` → `WalCorrupted { file, offset,
      reason: "<record.describe()>: <rule>" }`; policy `StopBefore` → stop (below). Frame,
      header, density and segment-order failures are always `WalCorrupted` (storage faults, not
@@ -809,7 +809,7 @@ today); `upgraded: bool`, `min_replay_from`, `components: usize`, `orphans_delet
 
 ### ADR amendments on acceptance
 
-ADR 0018's manifest part is accepted with these clarifications (recorded in its `Amendments`
+ADR-0018's manifest part is accepted with these clarifications (recorded in its `Amendments`
 section in the approval commit):
 
 1. **Id lease:** `next_file_id` is the end of a lease of `FILE_ID_LEASE` ids, extended by a
@@ -819,7 +819,7 @@ section in the approval commit):
 2. **Orphan deletion runs at recovery only**, after a manifest that recovery wrote, and not
    while a manifest numbered above the chosen one exists (then the orphans are reported and kept
    until the next recovery). At runtime, cleanup deletes only files retired by their owners.
-3. **Full-snapshot manifests** (one new `MANIFEST-n` per install; no edit log), as ADR 0012.
+3. **Full-snapshot manifests** (one new `MANIFEST-n` per install; no edit log), as ADR-0012.
 4. **Id-named files are written in place**, synced, and made reachable only by a manifest.
 5. **Catalog history** = the catalog records with `commit_ts ≤` the system component's
    `replay_from`, encoded with the WAL record codec; replayed catalog records at or below it are
@@ -830,12 +830,12 @@ section in the approval commit):
    representations arrive in Phase 14).
 8. **Row-level validation at recovery** reads the recovering authority at `commit_ts − 1`; no
    full state is built.
-9. **Operator option** `InvalidRecordPolicy::StopBefore` (ADR 0017 amendment 8's follow-up),
+9. **Operator option** `InvalidRecordPolicy::StopBefore` (ADR-0017 amendment 8's follow-up),
    with the WAL suffix moved to `lost-*.wal` after the re-persist; default `Fail`.
 10. **Replay streams** one segment at a time.
 11. A format 1 database always gets a format 2 manifest at its first recovery (forced
     re-persist), after which its P0 files are deleted.
-12. (ADR 0018 amendment 13) A CRC-valid manifest with an unknown format byte, entry kind or `kind_version` is
+12. (ADR-0018 amendment 13) A CRC-valid manifest with an unknown format byte, entry kind or `kind_version` is
     **unsupported** (recovery fails with `Unsupported`), not invalid: recovery never falls back
     past a manifest a newer binary wrote (code review of item 1).
 
@@ -876,10 +876,10 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 1. **Split into 13a and 13b**, two spec files, with the LSM manifest entry defined in 13a (reasons
    in "Split of Phase 13").
 2. **Id lease of 1 024 ids** recorded in the manifest, instead of LevelDB's in-memory
-   `pending_outputs_`: recovery classifies files by id alone, and ADR 0018's "higher ids are a
+   `pending_outputs_`: recovery classifies files by id alone, and ADR-0018's "higher ids are a
    torn newer manifest's" becomes exact.
 3. **Orphans deleted only at recovery**, and not while a higher-numbered manifest exists (one
-   restart of inspection window for a torn manifest's files, which ADR 0012 wanted kept).
+   restart of inspection window for a torn manifest's files, which ADR-0012 wanted kept).
 4. **Full-snapshot manifests** (tens of KB at most in Phase 13; an edit log is a later
    optimization if install cost is measured).
 5. **Id-named files written in place** (no `.tmp` + rename): one rename and one directory sync
@@ -1176,7 +1176,7 @@ Clarifications made during implementation (added by implementation commits).
    applies only the records touching a table, so `applied_through` lags `ts − 1` and a read at
    `ts − 1` would be outside the coverage the authorities assert. `end_replay` then sets coverage
    to `[visible_ts, visible_ts]`. Both authorities' `apply` raises `next_sequence` with
-   `fetch_max(sequence + 1)` (ADR 0018's "above every replayed `RowId`"; a no-op at runtime).
+   `fetch_max(sequence + 1)` (ADR-0018's "above every replayed `RowId`"; a no-op at runtime).
 4. **Open:** `EngineInner::open_authority` (next to `new_authority`, the only places naming
    authority types) builds the authority for a full-state entry with `opened_at(replay_from)`
    and streams rows with the crate-private `load_row` (a repeated `RowId` or primary key →
@@ -1265,9 +1265,9 @@ The hand check "content equality fails with the checkpoint pin dropped" was done
 | spec | agent review 1 | 13a-2 (high) a clean ticket for an entry without a file (idle upgraded P0 table, new empty table) carries a non-existent file | `component() -> Option`, `needs_write` forces dirty; install asserts every full-state entry names a written file; tests for both cases |
 | spec | agent review 1 | 13a-3 (high) per-mutation validation loses the record's context (delete and reinsert of a key, two inserts of one key) | `validate(ts, &CommitRecord)` with `DurableState::validate`'s `removed`/`seen` logic; positive and negative tests |
 | spec | agent review 1 | 13a-4 (high) `StopBefore` quarantine not crash-idempotent; name collisions; test expectation wrong | Durable `lost-<first_lost>.report` side file first; renames newest first with a `sync_dir` each; unique `lost-<first_lost>-<segment_ts>-<k>.wal`; exit criterion 5 and the test row corrected |
-| spec | agent review 1 | 13a-5 (medium) files retired although `remove`/`sync_dir` failed; manifest numbering from `current.n` | Retire only after both succeed, else deletions suspended until a later install succeeds; numbers from the listing (ADR 0012) |
+| spec | agent review 1 | 13a-5 (medium) files retired although `remove`/`sync_dir` failed; manifest numbering from `current.n` | Retire only after both succeed, else deletions suspended until a later install succeeds; numbers from the listing (ADR-0012) |
 | spec | agent review 1 | 13a-6 (medium) recovery allocations could collide with orphans on disk before a durable lease covers them | Re-persist first installs a lease-extension manifest above the highest id on disk |
-| spec | agent review 1 | 13a-7 (medium) the same recovery's cleanup could delete manifests numbered above the chosen one | `kept_manifests` fixed at plan time, never deleted by this process; ADR 0012 unchanged |
+| spec | agent review 1 | 13a-7 (medium) the same recovery's cleanup could delete manifests numbered above the chosen one | `kept_manifests` fixed at plan time, never deleted by this process; ADR-0012 unchanged |
 | spec | agent review 1 | 13a-8 (medium) `allocate` (a manifest write) could run under a store or authority lock | Rule and lock-order edge stated; debug lock-rank assertion in the timed helpers |
 | spec | agent review 1 | 13a-9 (medium) the recovery matrix needs fixtures with components at different points | Test-only `FixtureBuilder` (`rizzdb-log::testing`), named in items 4 and 6 |
 | spec | agent review 1 | 13a-10 (low) catalog history rebuilt from `DurableMeta` at each checkpoint | Kept incrementally in the commit section (`Arc<CatalogHistory>`, pushed per DDL); `CatalogView` over it |
@@ -1282,7 +1282,7 @@ The hand check "content equality fails with the checkpoint pin dropped" was done
 | spec | agent review 3 | 13a-3.3 (medium) upgrade path: `allocate` would extend a lease before any format 2 manifest exists | On the upgrade path ids are allocated in memory without a limit above every id on disk; no lease extension before the re-persist, whose manifest sets `next_file_id` above the highest id used |
 | spec | agent review 3 | 13a-3.2 (medium) re-persist gating (shared with 13b-3.2) | 13b's storage work starts only after the re-persist install; tested in 13b |
 | 1 | agent code review | (medium) `AddL0Runs` accepted `ts` below `replay_from` and runs outside `(replay_from, ts]` (`manifest.rs`, `ComponentEdit::apply`) | Rejected: `ts < replay_from`, a run with `max_ts > ts` or `min_ts ≤ replay_from`; tests per case — e934256 |
-| 1 | agent code review | (medium) a CRC-valid manifest with an unknown format byte or `kind_version` was treated as invalid, so recovery fell back past a newer binary's manifest (`manifest.rs`, `AnyManifest::decode`) | `ManifestDecode { Valid, Invalid, Unsupported }`; unknown format byte, entry kind or `kind_version` → `newest_valid_manifest` fails with `Unsupported`; spec rule and ADR 0018 amendment 13; test — e934256 |
+| 1 | agent code review | (medium) a CRC-valid manifest with an unknown format byte or `kind_version` was treated as invalid, so recovery fell back past a newer binary's manifest (`manifest.rs`, `AnyManifest::decode`) | `ManifestDecode { Valid, Invalid, Unsupported }`; unknown format byte, entry kind or `kind_version` → `newest_valid_manifest` fails with `Unsupported`; spec rule and ADR-0018 amendment 13; test — e934256 |
 | 1 | agent code review | (low/medium) `SmallFileWriter` continued after a failed append and trusted its own length (`files.rs`) | Poisoned on an append error (`append`/`finish` fail); `finish` checks `len == 48 + body_len` after `sync`; `SimVfs` fault test — e934256 |
 | 1 | agent code review | (low) `read_body_at` returned a short read silently (`files.rs`) | `CheckpointCorrupted` "body truncated"; test — e934256 |
 | 1 | agent code review | (low) `files()` lost the file kind (`manifest.rs`) | Yields `(FileKind, FileRef)` (`ManifestV2` and `TableComponent`) — e934256 |

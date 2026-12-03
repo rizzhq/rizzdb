@@ -12,7 +12,7 @@ repository.workspace = true
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true
 
-# Phase 29c (ADR 0041 decision 1): the loom switch (`sync`) selects `loom`'s types under
+# Phase 29c (ADR-0041 decision 1): the loom switch (`sync`) selects `loom`'s types under
 # `--cfg loom`, for the loom models of the crates above.
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true

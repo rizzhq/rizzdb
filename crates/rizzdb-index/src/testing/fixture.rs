@@ -23,7 +23,7 @@ pub fn p0_type_tag(t: DataType) -> u8 {
 pub const T: TableId = TableId::ZERO;
 
 /// The indexes: on `cat` (Int64), `tag` (Text), `flag` (Bool). Indexed columns are NOT NULL
-/// (ADR 0008), so NULL index values are covered by `null_values_round_trip_and_replay`.
+/// (ADR-0008), so NULL index values are covered by `null_values_round_trip_and_replay`.
 pub const INDEXES: [(IndexId, usize, DataType); 3] = [
     (IndexId::new(0), 1, DataType::Int64),
     (IndexId::new(1), 2, DataType::Text),

@@ -31,7 +31,7 @@ Exit criteria:
 5. **Findings write-up** (`docs/archive/experiments/phase-7-findings.md`) feeding the storage-engine RFC.
 
 Deviation from the plan: the plan's exit asks for a multi-hour run; this spec requires one hour
-(on demand, not in CI) and records the duration achieved. Commit throughput (ADR 0003) is
+(on demand, not in CI) and records the duration achieved. Commit throughput (ADR-0003) is
 reported but not interpreted: `SimVfs` makes `fsync` a memory copy.
 
 ## Scope
@@ -138,7 +138,7 @@ the surviving history.
 | V3 | `category = c` selecting `id`, `category`, `value` (projection columns) plus `COUNT(*)`, quiescent, pinned; categories at about 0.1 %, 0.5 %, 1 %, 5 %; same timing method as V1, index vs column | **Confirmed** if index ≥ 10× faster than column at every category ≤ 1 % |
 | V4 | allocated bytes with projection + index vs row store only, as above | **Confirmed** if ≤ 2× |
 
-### ADR 0011 amendment
+### ADR-0011 amendment
 
 The experiment binary (`rizzdb-experiment`) may spawn threads and read process information; it is
 not engine code. A crate-level `allow` names this amendment.
@@ -240,7 +240,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 1 | 14 latency coordinated omission; ambiguous "scan" | Intended-start timing; per operation and path; pins from the latency run |
 | spec | agent review 1 | 15 release drops debug assertions | Checked profile for the correctness run |
 | spec | agent review 1 | 16 Zipf top share wrong | Corrected; V3 categories by measured counts |
-| spec | agent review 1 | 17 threads and `/proc` in the binary | ADR 0011 amended; RSS replaced by the allocator |
+| spec | agent review 1 | 17 threads and `/proc` in the binary | ADR-0011 amended; RSS replaced by the allocator |
 | 3 | code review | 1 latency readers drop `NotCovered` silently | Fixed in a7a3da8: counted per operation and reported |
 | 3 | code review | 2 version count under the store lock every 100 ms inflates writer latency | Fixed in a7a3da8: sampled once a second, lock hold reported |
 | 3 | code review | 3 WAL + checkpoint amplification from one post-window checkpoint; manifest excluded | Fixed in a7a3da8: checkpoint every 10 s, manifest included |

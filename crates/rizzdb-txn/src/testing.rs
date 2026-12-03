@@ -11,7 +11,7 @@ use crate::registry::MaintenancePurpose;
 use crate::{EngineInner, EngineSource};
 use rizzdb_base::stream::Subscription;
 
-/// The shadow validator (ADR 0017 amendment 8): a full [`DurableState`] fed from a
+/// The shadow validator (ADR-0017 amendment 8): a full [`DurableState`] fed from a
 /// commit-stream subscription, which checks every committed record with
 /// [`DurableState::validate_and_apply`], row-level rules included. The engine's durable layer
 /// checks only the meta rules before the WAL append; this catches an engine bug that would make

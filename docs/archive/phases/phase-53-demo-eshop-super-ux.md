@@ -1,7 +1,7 @@
-# Phase 53 — Demo E-shop Super-UX: Search/Typeahead & Disjunctive Per-Category Faceting (`#26`)
+# Phase 53 — Demo E-shop Super-UX: Search/Typeahead & Disjunctive Per-Category Faceting (ISS-0026)
 
 - **Status:** Closed (2026-12-01)
-- **Roadmap item:** `#26` (depends on `#24`)
+- **Roadmap item:** ISS-0026 (depends on ISS-0024)
 - **Goal:** Upgrade `crates/rizzdb-demo-shop` into a best-in-class electronics storefront UX showcasing RizzDB's native roaring-bitmap **disjunctive faceting** (`FacetQuery`), live grouped **search & autocomplete/typeahead**, **16 domain-specific facets per category** across 6 widget types, and the persistent **SQL & Engine Latency Inspector**.
 
 ## Scope

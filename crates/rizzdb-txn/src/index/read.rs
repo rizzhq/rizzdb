@@ -1,4 +1,4 @@
-//! A transaction's index read paths (one root per query, ADR 0008).
+//! A transaction's index read paths (one root per query, ADR-0008).
 
 use std::collections::BTreeMap;
 
@@ -145,13 +145,13 @@ impl Txn<'_> {
         Ok(def)
     }
 
-    /// Loads one root covering `read_ts` (ADR 0008: atomic capture; bitmaps and D of the same
+    /// Loads one root covering `read_ts` (ADR-0008: atomic capture; bitmaps and D of the same
     /// commit). The forced path: while the index is being rebuilt after a failure, waits up to
     /// `EngineConfig::reattach_wait` for the re-attach (Phase 11 spec, "Queries during a
     /// rebuild"), else `NotCovered` at once; `Closed` when the engine closes during the wait.
     pub(crate) fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
         let ts = self.snapshot.read_ts;
-        // Phase 23 (ADR 0030 decision 7): an index of the snapshot's catalog without state
+        // Phase 23 (ADR-0030 decision 7): an index of the snapshot's catalog without state
         // was dropped since: `NotCovered` at every snapshot.
         let shared = self.engine.index_state(def.id).ok_or(Error::NotCovered {
             table: def.table,
@@ -298,7 +298,7 @@ impl Txn<'_> {
     }
 
     /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
-    /// the bitmap index (ADR 0008); `NotCovered` if the index cannot answer this snapshot.
+    /// the bitmap index (ADR-0008); `NotCovered` if the index cannot answer this snapshot.
     /// `wait`: a forced query waits for a re-attach after a failure (`reattach_wait`); the
     /// automatic planner does not (Phase 11 spec, "Queries during a rebuild").
     pub(crate) fn index_lookup_unguarded(

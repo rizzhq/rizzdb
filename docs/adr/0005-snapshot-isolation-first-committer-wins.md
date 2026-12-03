@@ -1,11 +1,19 @@
-# 0005. Snapshot isolation with first-committer-wins
+---
+id: ADR-0005
+title: "Snapshot isolation with first-committer-wins"
+status: accepted
+created: 2026-10-31
+amended-by: [ADR-0017, ADR-0025, ADR-0029, ADR-0035]
+---
+
+# ADR-0005 — Snapshot isolation with first-committer-wins
 
 - **Status:** Accepted (2026-10-31, with the Phase 0 spec)
-- **Audit (2026-11-26):** Amended by ADR 0017, 0025, 0029, 0035. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0017, ADR-0025, ADR-0029, ADR-0035. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0 (reference model), phase-2 (engine), phase-6 (overlay in the executor)
-- **Related:** ADR 0003, ADR 0006, ADR 0007, ADR 0008, README open question 7
+- **Related:** ADR-0003, ADR-0006, ADR-0007, ADR-0008, README open question 7
 
 ## Context
 
@@ -18,7 +26,7 @@ every access path.
 
 ### Visibility and conflicts
 
-- Each transaction reads from `Snapshot.read_ts`, pinned at `begin` (ADR 0006), plus its own
+- Each transaction reads from `Snapshot.read_ts`, pinned at `begin` (ADR-0006), plus its own
   uncommitted writes (read-your-writes).
 - At commit, the transaction **aborts with `WriteConflict`** if any `RowId` in its write set has
   a committed version with `commit_ts > read_ts`.
@@ -87,8 +95,8 @@ every access path.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- Validation reads an in-memory recent-change table (`ConflictTable`), not committed versions in the row store (ADR 0017).
-- "Read-only transactions never abort" no longer holds without qualification: a read-only snapshot can be revoked under the retention budget and a read-write one expires (`SnapshotTooOld`) (ADR 0017).
-- The primary key is a composite encoded `Key`; unique ordered indexes add `UniqueViolation` and their own conflict key space (ADR 0025, ADR 0029 decision 4).
-- The column projection is no longer an access path (ADR 0035).
+- Validation reads an in-memory recent-change table (`ConflictTable`), not committed versions in the row store (ADR-0017).
+- "Read-only transactions never abort" no longer holds without qualification: a read-only snapshot can be revoked under the retention budget and a read-write one expires (`SnapshotTooOld`) (ADR-0017).
+- The primary key is a composite encoded `Key`; unique ordered indexes add `UniqueViolation` and their own conflict key space (ADR-0025, ADR-0029 decision 4).
+- The column projection is no longer an access path (ADR-0035).
 - Still holds: snapshot isolation with first-committer-wins, `WriteConflict`, `DuplicateKey`, `PrimaryKeyChanged`.

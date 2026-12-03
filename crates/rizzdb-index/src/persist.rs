@@ -1,5 +1,5 @@
 //! Checkpoint decisions for persisted representations (Phase 14 spec, "Checkpoint decisions",
-//! work item 5a; ADR 0022 amendments 1, 3 and 4).
+//! work item 5a; ADR-0022 amendments 1, 3 and 4).
 //!
 //! The checkpoint capture (commit section) decides, per bitmap index of the catalog at
 //! `C`, in O(1) and without I/O: write a file at `C` from the attached writer's root, raise the
@@ -144,7 +144,7 @@ pub struct Inputs {
     pub wal_now: u64,
     /// `LsmConfig::checkpoint_wal_bytes`.
     pub checkpoint_wal_bytes: u64,
-    /// A stalled committer's help checkpoint (ADR 0014 amendment 12): it never writes a
+    /// A stalled committer's help checkpoint (ADR-0014 amendment 12): it never writes a
     /// representation file (code review of item 5b, M1).
     pub help: bool,
 }
@@ -184,7 +184,7 @@ pub(crate) fn decide(i: &Inputs) -> Decided {
 }
 
 /// `decide` (the rewrite rule) for a capture: a help checkpoint (a stalled committer's,
-/// inside `commit()`; ADR 0014 amendment 12) never writes a representation file, whose write
+/// inside `commit()`; ADR-0014 amendment 12) never writes a representation file, whose write
 /// takes hundreds of
 /// milliseconds per million rows (code review of item 5b, M1; decided by agent judgment,
 /// delegated 2026-11-02): its `Write` becomes `Keep` when the entry is a persisted one (it
@@ -224,7 +224,7 @@ fn help_keep_cap(checkpoint_wal_bytes: u64, file_bytes: u64) -> u64 {
 }
 
 /// Writes the representation's file at the capture's `C` (Phase 14 spec, "Checkpoint
-/// decisions", Write: checkpoint step 4, outside every engine lock; ADR 0022 amendment 1) and
+/// decisions", Write: checkpoint step 4, outside every engine lock; ADR-0022 amendment 1) and
 /// syncs it; returns it with the writer's largest buffer (code review of item 5b, L6); the checkpoint's one `sync_dir` covers it before the manifest names it. `header`
 /// is the capture's (catalog and counters at `C`).
 ///

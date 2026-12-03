@@ -1,4 +1,4 @@
-//! Phase 23 (ADR 0029, 0030): ordered secondary indexes through the engine.
+//! Phase 23 (ADR-0029, ADR-0030): ordered secondary indexes through the engine.
 //!
 //! Item 4 (reference storage): uniqueness at the snapshot and against concurrent commits, NULL
 //! tuples, own rows, first-touch old entries, the `index_version` rule, and replay of the
@@ -290,7 +290,7 @@ fn first_touch_history(e: &Engine, t: TableId, i: IndexId) {
     ));
 }
 
-/// The `index_version` rule (ADR 0029 decision 5): a transaction whose snapshot predates an
+/// The `index_version` rule (ADR-0029 decision 5): a transaction whose snapshot predates an
 /// ordered index of its table is refused at commit, deletes included.
 fn writers_from_before_an_index_are_refused() {
     let vfs = SimVfs::new(5);
@@ -441,7 +441,7 @@ fn an_index_above_replay_from_attaches_at_its_creation() {
     }
 }
 
-/// Replay (ADR 0029 decision 5): after a reopen, the replayed entries enforce the same
+/// Replay (ADR-0029 decision 5): after a reopen, the replayed entries enforce the same
 /// uniqueness as the live ones (an update's old tuple is free, its new one taken), with the
 /// index created both above and below the checkpoint.
 fn replayed_entries_equal_live_ones() {
@@ -736,7 +736,7 @@ on_storages!(
     projected_keep_reads_equal_projected_rows,
 );
 
-/// Phase 61 (`#36`): `index_range_keep_columns` returns the columns `index_range_keep`'s rows
+/// Phase 61 (ISS-0036): `index_range_keep_columns` returns the columns `index_range_keep`'s rows
 /// hold, in `RowId` order, for every `keep`, with the write set's inserts, updates and deletes
 /// overlaid, and only the row ids when no column is asked (`COUNT(*)`).
 fn projected_keep_reads_equal_projected_rows() {

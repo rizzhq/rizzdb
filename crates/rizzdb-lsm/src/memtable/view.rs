@@ -1,5 +1,5 @@
 //! What a reader loads: an immutable view of one generation of the delta log (Phase 11 spec,
-//! "Delta log", reads; since Phase 25b the memtable of every LSM table, ADR 0035 decision 3).
+//! "Delta log", reads; since Phase 25b the memtable of every LSM table, ADR-0035 decision 3).
 
 use std::collections::VecDeque;
 use std::sync::Arc;

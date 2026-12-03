@@ -6,7 +6,7 @@
   the commit stream part is implemented in Phase 4), 0006 (snapshot registry and GC horizon).
   Already accepted and implemented here: 0004, 0005 (Phase 0), 0002, 0012 (Phase 1).
 - **Rules relied on from ADRs accepted in later phases:**
-  - ADR 0011: real OS threads are allowed only in `loom` tests and non-deterministic stress
+  - ADR-0011: real OS threads are allowed only in `loom` tests and non-deterministic stress
     tests. The `Executor` trait is implemented when the first background task appears
     (Phase 4, Q4).
 
@@ -48,20 +48,20 @@ calls only); group commit; pin expiry; serializable isolation.
 
 **Plan changes:**
 - The primary-key index moves from Phase 3 to this phase (Q2), because SI key conflicts
-  (ADR 0005) and `get_by_pk` need it. Phase 3 keeps the `RowRepresentation` trait and ordered
+  (ADR-0005) and `get_by_pk` need it. Phase 3 keeps the `RowRepresentation` trait and ordered
   range scans.
 - The `Executor` trait is deferred to Phase 4 (Q4). In Phase 2 a generated history *is* the
   deterministic schedule, at operation granularity: run single-threaded, no operation blocks,
   because every lock is uncontended, so no mapping of blocking onto an executor is needed yet.
-  The real-thread stress test is the non-deterministic test ADR 0011 allows.
+  The real-thread stress test is the non-deterministic test ADR-0011 allows.
 
 ## References studied
 
 - `refs/toydb/src/storage/mvcc.rs`: version visibility and SI conflicts over a KV store.
-  RizzDB differs by assigning `commit_ts` at commit under one lock (ADR 0003), so it needs no
+  RizzDB differs by assigning `commit_ts` at commit under one lock (ADR-0003), so it needs no
   active-transaction set: a version is visible iff `commit_ts <= read_ts`.
 - `refs/postgres/src/backend/storage/ipc/procarray.c` (`ComputeXidHorizons`): the horizon is
-  computed under the same lock that registers snapshots, which is ADR 0006's rule.
+  computed under the same lock that registers snapshots, which is ADR-0006's rule.
 - `refs/duckdb/src/transaction/duck_transaction_manager.cpp` (`CleanupTransactions`,
   durability bounds): cleanup of old versions only below the lowest active start time, and
   snapshots never exposing non-durable commits.
@@ -93,7 +93,7 @@ SnapshotTooOld { requested: Timestamp, horizon: Timestamp },   // pin_at below t
 
 ```rust
 pub struct Engine {
-    commit: Mutex<CommitSection>,          // the single commit section (ADR 0003)
+    commit: Mutex<CommitSection>,          // the single commit section (ADR-0003)
     poisoned: AtomicBool,                  // set by the commit section; checked by every write path
     visible_ts: AtomicU64,                 // published prefix; Release on store, Acquire on load
     store: RwLock<VersionStore>,           // version chains, key index, catalog history, sequences
@@ -169,7 +169,7 @@ like the model, inside the version store. `Snapshot.catalog_version` is the vers
 Recovery maps catalog version `i + 1` to table `i`; that holds while `create_table` is the only
 DDL and must be revisited when index DDL arrives (Phase 4–5).
 
-### Snapshot registry (ADR 0006)
+### Snapshot registry (ADR-0006)
 
 ```rust
 pub struct SnapshotRegistry { inner: Mutex<BTreeMap<Timestamp, usize>> }   // pin counts
@@ -226,12 +226,12 @@ drop. Dropping an uncommitted `Txn` aborts it.
   overlaid `scan`, and `get`/`get_by_pk` defined through the overlay. Failed writes have no
   effect; writes never return `WriteConflict`.
 - **RowId allocation:** at insert time, `fetch_add` on the table's sequence counter, outside the
-  commit section (ADR 0004), **after** the table lookup, `check_row` and the `DuplicateKey`
+  commit section (ADR-0004), **after** the table lookup, `check_row` and the `DuplicateKey`
   check passed (the model's error order; otherwise differential `RowId`s diverge). Recovered
   from `DurableState.next_sequence`.
 - **TxnId:** allocated at `begin` from `next_txn_id`, recovered from `DurableState`.
 
-### Commit section (ADR 0003)
+### Commit section (ADR-0003)
 
 `Txn::commit`:
 
@@ -259,7 +259,7 @@ against (`decided_at`). This is test instrumentation exposed as
 `Txn::commit_traced(self) -> (Result<Option<Timestamp>>, Option<Timestamp>)`; `decided_at` is
 `None` for read-only commits and for `Poisoned` (no validation happened).
 
-### Garbage collection (ADR 0006)
+### Garbage collection (ADR-0006)
 
 `Engine::gc()`:
 
@@ -278,7 +278,7 @@ only versions visible at their `read_ts >= H`, GC never removes anything a reade
 version per live row with its original `commit_ts`, keys indexed, catalog history rebuilt from
 the table definitions and their `created_at` (catalog versions in creation order),
 `visible_ts = state.visible_ts`, sequences and `next_txn_id` from the high-water marks. No
-history before `visible_ts` exists (ADR 0006).
+history before `visible_ts` exists (ADR-0006).
 
 ### Changes to the Phase 0 model crate
 
@@ -297,7 +297,7 @@ history before `visible_ts` exists (ADR 0006).
 | Exit criterion | Tests |
 | --- | --- |
 | 1 | **Differential.** 10 000 seeded histories (`gc_ratio` 0.05) run on the model and on an engine over `SimVfs`; every `OpResult` must be equal. A test that `gc_ratio = 0` reproduces the Phase 0 histories exactly. |
-| 2, 3 | **Stress.** 200 seeds, each with 4–8 transaction threads plus one thread calling `gc()` and `read_at` in a loop and an occasional `checkpoint()` (real threads, file-level `#[allow(clippy::disallowed_methods)]` citing ADR 0011) running random transactions on a small key space against one engine; each records `read_ts`, every op with its result (assigned `RowId`s included), `decided_at`, outcome and `commit_ts`. Verification builds one sequential model history: successful commits ordered by `commit_ts`; each failed commit right after the commit at its `decided_at`; each `Begin` right after the commit at its `read_ts`; each transaction's other ops between its `Begin` and its commit, in their original order; inserts replayed with `insert_as` and the engine's `RowId`. At one position the order is: all `Begin`s, then those transactions' other ops, then failed or read-only commits and aborts, then the next successful commit. The model must reproduce every recorded result. Engine-reported facts are checked too: successful `commit_ts` values are dense and equal `decided_at + 1`; each thread's next `begin` has `read_ts` at least its own last `commit_ts`. **Multi-row invariant test:** writers move value between two rows keeping their sum constant; concurrent readers' scans must always see the constant sum. |
+| 2, 3 | **Stress.** 200 seeds, each with 4–8 transaction threads plus one thread calling `gc()` and `read_at` in a loop and an occasional `checkpoint()` (real threads, file-level `#[allow(clippy::disallowed_methods)]` citing ADR-0011) running random transactions on a small key space against one engine; each records `read_ts`, every op with its result (assigned `RowId`s included), `decided_at`, outcome and `commit_ts`. Verification builds one sequential model history: successful commits ordered by `commit_ts`; each failed commit right after the commit at its `decided_at`; each `Begin` right after the commit at its `read_ts`; each transaction's other ops between its `Begin` and its commit, in their original order; inserts replayed with `insert_as` and the engine's `RowId`. At one position the order is: all `Begin`s, then those transactions' other ops, then failed or read-only commits and aborts, then the next successful commit. The model must reproduce every recorded result. Engine-reported facts are checked too: successful `commit_ts` values are dense and equal `decided_at + 1`; each thread's next `begin` has `read_ts` at least its own last `commit_ts`. **Multi-row invariant test:** writers move value between two rows keeping their sum constant; concurrent readers' scans must always see the constant sum. |
 | 4 | Included in criterion 1 (GC ops interleaved with open transactions). Unit tests: after GC with no pins, each live row has exactly one version and tombstoned rows are gone (also from `keys`); `read_at(ts)` below the horizon is `SnapshotTooOld`; a pinned `read_at` keeps returning the same scan across GCs and later commits. |
 | 5 | **Engine crash harness:** 300 seeds of the Phase 1 harness pattern driving the engine (histories via `HistoryTarget`, random halt, crash, `Engine::open`), checking `k` bounds and model equality via `versions_at`. **Poisoning:** `fail_syncs` on one commit → `CommitOutcomeUnknown`, later commits `Poisoned`, `begin`/reads/`gc` still work. |
 | 6 | `loom` (`RUSTFLAGS="--cfg loom" cargo test -p rizzdb-txn --release loom`): (a) a pinner and a publisher: the pinned `read_ts` is never below a horizon GC already used; (b) two pinners and GC: horizon monotonic; (c) apply-then-publish on the engine's own `apply_and_publish` and `VersionStore` code (using the shimmed `RwLock` and `AtomicU64`): a reader that pinned `T` never observes a version with `commit_ts > T`. Run in CI as a separate step. **Unit tests:** `create_table` rules (mirroring the model's), `TransactionTooLarge` not poisoning. |
@@ -351,7 +351,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 1 | 2 `create_table` error handling unspecified | Steps spelled out (validate, `TableExists` before any timestamp); unit test |
 | spec | agent round 1 | 3 panic poisoning breaks reads; checkpoint not poisoned | Store lock poisoning ignored (unpublished versions); mutex poisoning counts as poisoned; engine checks before checkpoint |
 | spec | agent round 1 | 4 no concurrent GC, `read_at` or checkpoint in the stress test | GC/`read_at` thread and occasional checkpoints added |
-| spec | agent round 1 | 5 Executor deferral not recorded against ADR 0011 and the plan | Plan change note |
+| spec | agent round 1 | 5 Executor deferral not recorded against ADR-0011 and the plan | Plan change note |
 | spec | agent round 1 | 6 replay trusts engine-reported `read_ts` and `decided_at` | Density, `decided_at + 1`, per-thread monotonic `read_ts` checks |
 | spec | agent round 1 | 7 tie-break order in the sequential history | Order stated |
 | spec | agent round 1 | 8 `TransactionTooLarge` path; `commit_ts` source | Stated; assertion against `Durable` |

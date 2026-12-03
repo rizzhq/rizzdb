@@ -4,7 +4,7 @@
 //! Both are small id-named files (`crate::files`): a 16-byte header, the body and the 32-byte
 //! footer holding the body length, the record or row count and the body CRC. A writer fails
 //! before any manifest references its file, so a failed write leaves an orphan and the previous
-//! component in force (ADR 0018 amendment 4).
+//! component in force (ADR-0018 amendment 4).
 
 use rizzdb_core::{Error, Result, Row, RowChunk, RowId, TableDef, TableId, Timestamp, TxnId};
 

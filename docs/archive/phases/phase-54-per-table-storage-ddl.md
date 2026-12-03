@@ -1,7 +1,7 @@
-# Phase 54 — Per-Table Storage DDL (`WITH (storage = 'column' | 'row')`) (`#15`)
+# Phase 54 — Per-Table Storage DDL (`WITH (storage = 'column' | 'row')`) (ISS-0015)
 
 - **Status:** Done (2026-12-01)
-- **Roadmap item:** `#15` (follow-up `Session::read_at`/`sync` & metrics surface split into `#28`)
+- **Roadmap item:** ISS-0015 (follow-up `Session::read_at`/`sync` & metrics surface split into ISS-0028)
 - **Goal:** Allow SQL `CREATE TABLE ... WITH (storage = 'column' | 'row')` so a single embedded RizzDB database can run true HTAP (column-primary compressed tables like `products` alongside row-primary OLTP tables like `orders` and `users`), laying the storage foundation for 1M products in 512 MiB RAM.
 
 ## Scope
@@ -26,5 +26,5 @@
 - Switched `products` in `crates/rizzdb-demo-shop/src/seed.rs` to `WITH (storage = 'column')` while keeping `categories`, `users`, `orders`, and `order_items` row-primary (true HTAP in one embedded DB).
 - Release `--scale medium` (`10k` products, `10k` users, `40k` orders, `100k` order items) seeded in `2.87 s`; `.run` + `.idx` footprint is `1.9 MiB` (`20 MiB` including uncheckpointed WAL segments).
 - Added `per_table_storage_ddl_htap_and_reopen` integration test in `crates/rizzdb-query/tests/sql.rs` verifying mixed column/row tables, invalid option rejection, secondary indexes, cross-storage joins, and persistence across reopen.
-- Split remaining `Session::read_at`/`sync` and metrics surface into `#28`.
+- Split remaining `Session::read_at`/`sync` and metrics surface into ISS-0028.
 

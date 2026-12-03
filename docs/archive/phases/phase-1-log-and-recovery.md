@@ -4,18 +4,18 @@
 - **Plan section:** [`docs/prototype-plan.md` → Phase 1](../prototype-plan.md#phase-1--m1-logical-log-and-recovery-2-weeks)
 - **ADRs accepted with this spec:** 0001 (in-memory authoritative state), 0002 (logical WAL,
   checkpoints), 0011 (Vfs and simulation; the `Executor` part is implemented in Phase 2),
-  0012 (catalog, DDL, manifest). ADR 0002 and 0012 are edited to match this spec before
+  0012 (catalog, DDL, manifest). ADR-0002 and ADR-0012 are edited to match this spec before
   acceptance (no PK map in checkpoints; recovery re-persists replayed records instead of
   truncating).
 - **Rules relied on from ADRs accepted in later phases** (quoted; if they change, this spec is
   revisited):
-  - ADR 0003: commits are serialized; `commit_ts = last_commit_ts + 1`; a commit is published
+  - ADR-0003: commits are serialized; `commit_ts = last_commit_ts + 1`; a commit is published
     only after its WAL record is durable; if the WAL write or fsync fails, the call returns
     `CommitOutcomeUnknown` and the engine enters a read-only poisoned state that only a restart
     clears.
-  - ADR 0004: `RowId` sequences per `(table, partition)`; high-water marks are recovered as the
+  - ADR-0004: `RowId` sequences per `(table, partition)`; high-water marks are recovered as the
     maximum of the checkpoint value, replayed records + 1 and the highest live sequence + 1.
-  - ADR 0006: after recovery, the GC horizon equals `visible_ts`; no older snapshots exist.
+  - ADR-0006: after recovery, the GC horizon equals `visible_ts`; no older snapshots exist.
 
 ## Goal and exit criteria
 
@@ -134,14 +134,14 @@ pub trait VfsFile: Send {
 ```
 
 - `StdVfs` wraps a real directory. It is the only code allowed to use `std::fs`, with a
-  module-level `#[allow(clippy::disallowed_methods)]` and a comment citing ADR 0011.
+  module-level `#[allow(clippy::disallowed_methods)]` and a comment citing ADR-0011.
   `sync_dir` opens the directory and calls `sync_all`.
 - Errors map to `Error::Io`.
 
 ### SimVfs
 
 In-memory, deterministic (seeded), shareable (`Clone` = same underlying state). Models a
-conservative POSIX filesystem (ADR 0011). The rules:
+conservative POSIX filesystem (ADR-0011). The rules:
 
 1. **Inodes.** Directory entries map names to file objects. There are **current** entries and
    **durable** entries. `create`, `remove` and `rename` change current entries only;
@@ -181,7 +181,7 @@ pub enum Record { Commit(CommitRecord), Catalog(CatalogRecord) }
 pub struct CommitRecord {
     pub commit_ts: Timestamp,
     pub txn_id: TxnId,
-    pub catalog_version: CatalogVersion,   // current at commit_ts (ADR 0002)
+    pub catalog_version: CatalogVersion,   // current at commit_ts (ADR-0002)
     pub mutations: Vec<RowMutation>,       // non-empty, sorted by (table, row_id), one per row
 }
 
@@ -226,7 +226,7 @@ values always encode to equal bytes):
   (the last byte is the segment format version) + `first_commit_ts: u64`. The header must match
   the name.
 - **Frame:** `len: u32 | crc32c: u32 | payload`, CRC over the 4 `len` bytes then the payload
-  (ADR 0002). A frame is invalid if `len == 0`, `len > 16 MiB`, it extends past the end of the
+  (ADR-0002). A frame is invalid if `len == 0`, `len > 16 MiB`, it extends past the end of the
   file, the CRC does not match, or the payload does not decode.
 - **Writer** (`WalWriter`):
   - `append(&Record) -> Result<()>`: encode; if larger than 16 MiB return
@@ -258,7 +258,7 @@ values always encode to equal bytes):
 
 ### Durable state
 
-`DurableState` is the Phase 1 stand-in for the authoritative store (ADR 0001); Phase 2/3
+`DurableState` is the Phase 1 stand-in for the authoritative store (ADR-0001); Phase 2/3
 replace its row storage with version chains.
 
 ```rust
@@ -308,7 +308,7 @@ Tombstoned rows are dropped from `rows`, so the rules cannot detect reuse of a d
   encoded `DurableState` (`visible_ts` = `checkpoint_ts`, catalog version, `next_txn_id`, and per
   table: definition, `created_at`, `next_sequence`, rows with their original `commit_ts`). The
   PK map is not stored (Q4); it is rebuilt on load. On load, each `next_sequence` is raised to
-  at least the highest live sequence + 1 (ADR 0004 defensive check). Loading fails with
+  at least the highest live sequence + 1 (ADR-0004 defensive check). Loading fails with
   `CheckpointCorrupted` if the decoded `visible_ts` differs from the manifest's `checkpoint_ts`
   or the file name, table ids are not `0..n` in order, a table's `created_at` exceeds
   `visible_ts`, a row's `commit_ts` is not in `(created_at, visible_ts]`, a row fails
@@ -317,7 +317,7 @@ Tombstoned rows are dropped from `rows`, so the rules cannot detect reuse of a d
   checkpoint file name (string), `checkpoint_ts`, checkpoint length, checkpoint CRC32C, then a
   CRC32C of everything before it.
 - **Checkpointer** (`checkpoint(&mut self, state: &DurableState)`): synchronous, called between
-  commits, so the state is exactly at `visible_ts` (ADR 0002's "capture under the commit-section
+  commits, so the state is exactly at `visible_ts` (ADR-0002's "capture under the commit-section
   lock" is trivially satisfied). A no-op if `visible_ts` equals the current manifest's
   `checkpoint_ts`.
   1. Remove a stale `….ckpt.tmp` if present; write the checkpoint as `….ckpt.tmp`, `sync()`,
@@ -362,7 +362,7 @@ Tombstoned rows are dropped from `rows`, so the rules cannot detect reuse of a d
    checkpoint makes the replayed state durable, and the fresh segment means this process never
    appends to a file it did not create and sync itself. A segment named `wal-{visible_ts + 1}`
    cannot hold a valid frame (it would have been replayed), so removing it loses nothing.
-5. **Orphan cleanup** (ADR 0012), only if step 4 wrote and synced a new manifest: run
+5. **Orphan cleanup** (ADR-0012), only if step 4 wrote and synced a new manifest: run
    checkpointer step 3 for that manifest and delete `*.tmp` files, then `sync_dir()`. Files
    newer than the chosen manifest (a torn newer manifest or the checkpoint it named) are left in
    place and listed in `Durable::recovery_report()`; manifest numbering uses all names, so they
@@ -407,7 +407,7 @@ impl Durable {
 ```
 
 `commit` validates first (`InvalidRecord` without writing anything), then appends, then
-applies; validation before the append keeps step 4 of ADR 0003 infallible.
+applies; validation before the append keeps step 4 of ADR-0003 infallible.
 
 ### Model accessors (Phase 0 crate, read-only)
 
@@ -439,7 +439,7 @@ None. Resolved on 2026-10-31:
 2. **Segment size:** 64 MiB default; tests use 1 KiB and 4 KiB.
 3. **Nightly simulation job:** not now. The crash harness runs only in the regular CI test
    suite; a scheduled long run can be added later.
-4. **PK map in checkpoints:** not stored; rebuilt from rows on load (ADR 0002 edited).
+4. **PK map in checkpoints:** not stored; rebuilt from rows on load (ADR-0002 edited).
 
 ## Work items
 
@@ -509,7 +509,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 1 | L2 missing last segment undetectable | Criterion reworded; limitation recorded in Implementation notes |
 | spec | agent round 1 | L3 tail scan cost | Cheap pre-filter before CRC |
 | spec | agent round 1 | L4 encodings unspecified | Tags, manifest strings and `n`, canonical floats pinned |
-| spec | agent round 1 | L5 ADR 0004 drift | `partition_id == 0` checked; defensive high-water rule on load |
+| spec | agent round 1 | L5 ADR-0004 drift | `partition_id == 0` checked; defensive high-water rule on load |
 | spec | agent round 1 | L6 criterion 2 oracle circular | Model state after `k - 1` or `k` |
 | spec | agent round 2 | H1 halt after bootstrap's manifest leaves `open` without a segment | Recovery always creates `wal-{visible_ts+1}`; criterion 1 accepts an empty database after a halted `create` |
 | spec | agent round 2 | H2 `open` appends to a segment from an earlier process whose bytes or entry may not be durable | Step 4 always re-creates the next segment; never append to a file this process did not create |
@@ -520,7 +520,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 2 | M4 lost-byte and crash-length rules ambiguous; no mid-frame cuts | Lost bytes zeroed in place; lengths at sector boundaries; inode replacement rule |
 | spec | agent round 2 | L coverage categories ill-defined | `PhaseProbe` set by the implementation at step boundaries |
 | spec | agent round 2 | L first-segment header rule; checkpoint load validation; `next_txn_id` start; fault toggling; segment sizes; deleted `RowId`s | All stated in the spec |
-| spec | agent round 2 | L plan and ADR 0011 still mention truncation | Plan Phase 1 bullet and ADR 0011 updated |
+| spec | agent round 2 | L plan and ADR-0011 still mention truncation | Plan Phase 1 bullet and ADR-0011 updated |
 | 1–3 | agent code review | M1 torn last header skipped the contiguity check, hiding a missing segment | Name contiguity checked before accepting a torn header; unit test |
 | 1–3 | agent code review | M2 torn frame embedding a valid frame makes the database unopenable | Accepted for P0 (2026-11-01) with a deterministic test; payload masking moved to P1 |
 | 1–3 | agent code review | M3 per-sector mixing untested | Test that a zero sector precedes a data sector for some seed |

@@ -1,4 +1,4 @@
-//! Values and their comparison semantics (ADR 0010).
+//! Values and their comparison semantics (ADR-0010).
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -106,9 +106,9 @@ impl fmt::Debug for Json {
 /// deterministic iteration: `Null` sorts first, values of different types order by variant
 /// (`Null < Bool < Int64 < Float64 < Text < Json < Decimal < Date < Timestamp`), and
 /// `Text`/`Json` compare by bytes. Within one type the order is numeric (decimals of one scale
-/// by their units, ADR 0026 decision 1). Queries never observe the cross-type order, because
+/// by their units, ADR-0026 decision 1). Queries never observe the cross-type order, because
 /// there are no implicit casts. SQL comparison semantics are [`Value::sql_eq`] and
-/// [`Value::sql_cmp`]. Everything else type-specific is in [`crate::types`] (ADR 0026
+/// [`Value::sql_cmp`]. Everything else type-specific is in [`crate::types`] (ADR-0026
 /// decision 3).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
@@ -124,11 +124,11 @@ pub enum Value {
     Text(Arc<str>),
     /// Normalized JSON.
     Json(Json),
-    /// An exact decimal (ADR 0026).
+    /// An exact decimal (ADR-0026).
     Decimal(Decimal),
-    /// A date (ADR 0026).
+    /// A date (ADR-0026).
     Date(Date),
-    /// A timestamp in microseconds (ADR 0026).
+    /// A timestamp in microseconds (ADR-0026).
     Timestamp(TimestampMicros),
     /// Raw binary bytes (`BLOB` / `BYTEA`).
     Bytes(Arc<[u8]>),
@@ -151,7 +151,7 @@ impl Value {
     }
 
     /// The kind of a non-NULL value (`None` for NULL). A value has no full
-    /// [`crate::DataType`]: a decimal's precision belongs to its column (ADR 0026 decision 3).
+    /// [`crate::DataType`]: a decimal's precision belongs to its column (ADR-0026 decision 3).
     pub fn kind(&self) -> Option<TypeKind> {
         Some(match self {
             Self::Null => return None,
@@ -181,7 +181,7 @@ impl Value {
     /// # Panics
     ///
     /// Panics if both sides are non-NULL and of different types. The query builder rejects
-    /// such comparisons before execution (ADR 0010).
+    /// such comparisons before execution (ADR-0010).
     pub fn sql_eq(&self, other: &Self) -> Option<bool> {
         self.sql_cmp(other).map(Ordering::is_eq)
     }

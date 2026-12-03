@@ -285,7 +285,7 @@ pub fn gate(small: Duration, big: Duration, fio_p50: Option<Duration>) -> Option
 
 /// Phase 20 exit criterion 2 on one device: W = 16 commits/s at least 4 × W = 1, B (8 writers
 /// paced at 1 000/s) p99 at most 2 ms, no `commit()` of 100 ms or more in any run. (Phase 10's
-/// group-commit decision rule, and its fsync share, ended with ADR 0023.)
+/// group-commit decision rule, and its fsync share, ended with ADR-0023.)
 fn exit_2(saturated: &[DiskRun], paced: &DiskRun) -> String {
     let (w1, w16) = (&saturated[0], &saturated[saturated.len() - 1]);
     let scaling = w16.commits_per_s / w1.commits_per_s.max(1e-9);

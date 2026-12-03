@@ -3,7 +3,7 @@
 - **Status:** Implemented (2026-11-03; approved 2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 11; P1 exit criteria 3 and 4
 - **ADRs:** 0016 (synchronous maintenance and non-blocking reads; accepted with this spec,
-  amendments below), which amends 0003, 0006, 0007, 0008; relies on 0017 and 0019 as amended
+  amendments below), which amends ADR-0003, ADR-0006, ADR-0007, ADR-0008; relies on 0017 and 0019 as amended
   by Phase 10 (quoted where used); 0013 (authority trait, unchanged)
 - **RFC:** [0001](../rfcs/0001-storage-engine.md) sections 8.3, 8.4, 8.5, question 5
 - **Inputs:** [Phase 7 findings](../experiments/phase-7-findings.md) F3, F4, F5, F9;
@@ -17,7 +17,7 @@ Column projections and bitmap indexes become **synchronous** representations: ev
 applies to them inside the commit section, so a fresh snapshot is always covered (F5 closed).
 Their readers load one published root and hold no lock while they read, so the commit never
 waits for a scan, and the Phase 10 exempt work disappears. After this phase every lock class
-but `Commit` meets the ADR 0019 targets, including `Projection` and `Index`.
+but `Commit` meets the ADR-0019 targets, including `Projection` and `Index`.
 
 1. **Fresh snapshots are covered (P1 exit criterion 3).** For a projection or index in state
    `Attached`, every snapshot taken at or after its attach (`begin`, `begin_read_only`,
@@ -25,7 +25,7 @@ but `Commit` meets the ADR 0019 targets, including `Projection` and `Index`.
    it stays `Attached`: forced column and index queries at such a snapshot never return
    `NotCovered`, with no `wait_for_coverage` (`read_at(ts)` with `ts` below the lower bound, for
    example below a projection's `T0`, may return `NotCovered`, as in P0). **Narrowing of P1 exit
-   criterion 3** (ADR 0016 amendment 8, noted in `docs/p1-plan.md`): the guarantee holds while
+   criterion 3** (ADR-0016 amendment 8, noted in `docs/p1-plan.md`): the guarantee holds while
    the representation is `Attached`; after a disconnect, forced queries wait up to
    `EngineConfig::reattach_wait` (default 100 ms) for the re-attach and then return
    `NotCovered`. Proved deterministically (every step of the model differential suites
@@ -106,7 +106,7 @@ loom models for every publication protocol.
 - **Asynchronous representations other than builds**: none exist in P1 (full-text, vector and
   replicas are P2). The subscription machinery stays for the handover catch-up and the shadow
   validator.
-- **Old generations for derived projections** below the swap: P0 rule (ADR 0016: only
+- **Old generations for derived projections** below the swap: P0 rule (ADR-0016: only
   authorities keep old generations, Phase 15). Readers of the previous root finish on it
   through their `Arc`.
 - **LSM memtable and column-primary delta** (Phases 13 and 15) reuse the delta log; their
@@ -160,7 +160,7 @@ unchanged. `Txn::publish` (pipeline phase 4) becomes:
 1. record the changes in the recent-change table (unchanged);
 2. **authority apply** under the store read lock, inside `PoisonOnUnwind` (a drop guard that
    sets `EngineInner::poisoned` if it unwinds); the std commit mutex is poisoned too, so the
-   next `commit_section()` returns `Poisoned` (ADR 0016: only an authority failure poisons);
+   next `commit_section()` returns `Poisoned` (ADR-0016: only an authority failure poisons);
 3. **synchronous apply**: `section.sync.apply(&record, ..)` — for each attached writer whose
    table the record touches, `catch_unwind(AssertUnwindSafe(|| writer.apply(..)))`; the writer
    appends privately (to its generation and to its follower generation, if a swap registered
@@ -201,7 +201,7 @@ DDL (`apply_ddl_and_publish`) runs step 3 as "advance `applied_through` only". A
 `create_projection`/`create_index` publishes the new representation's shared handle in state
 `Registered` before `visible_ts`, as today; its task is spawned after the section.
 
-**Work per commit in the section** (outside ADR 0019's invariant, measured by commit latency):
+**Work per commit in the section** (outside ADR-0019's invariant, measured by commit latency):
 O(mutations × representations of the table) appends and path copies, one root publication per
 touched representation, one atomic store per attached representation, plus an occasional tail
 seal (sorting ≤ N entries, amortized O(log N) per entry).
@@ -210,7 +210,7 @@ seal (sorting ≤ N entries, amortized O(log N) per entry).
 
 ```rust
 // rizzdb_txn::root
-/// One published root: a mutex held only to clone or swap the `Arc` (ADR 0016 reclamation;
+/// One published root: a mutex held only to clone or swap the `Arc` (ADR-0016 reclamation;
 /// RFC question 5). Leaf lock; timed as `class`; reports no work (O(1)).
 pub(crate) struct RootCell<T> { cell: crate::sync::Mutex<Arc<T>>, class: LockClass }
 impl<T> RootCell<T> {
@@ -222,7 +222,7 @@ impl<T> RootCell<T> {
 }
 
 /// Lifecycle of a synchronous representation (replaces Phase 4's `Registered → CatchingUp →
-/// Ready` and ADR 0008's `CATCHING_UP → READY`). `Failed` is terminal until an explicit
+/// Ready` and ADR-0008's `CATCHING_UP → READY`). `Failed` is terminal until an explicit
 /// rebuild request or a reopen.
 #[repr(u8)]
 pub enum Lifecycle { Registered, Building, CatchingUp, Attached, Disconnected, Failed }
@@ -279,7 +279,7 @@ pub(crate) enum Root<T> { Empty, Live(T) }
   cell's mutex, which orders the exclusion before the reader's leave check
   (`loom_excluded_reader_never_sees_pruned_representations` extended to root loads).
 
-### Failure semantics (ADR 0016)
+### Failure semantics (ADR-0016)
 
 - **Prepared before the WAL write:** value types and nullability (checked at
   `insert`/`update`, unchanged), `RowId.partition_id == ZERO` (P1: one partition). What remains
@@ -319,7 +319,7 @@ pub(crate) enum Root<T> { Empty, Live(T) }
 - **Error precedence of `commit()`** unchanged; a representation panic is not an error of the
   commit.
 
-### Lifecycle handover (ADR 0016)
+### Lifecycle handover (ADR-0016)
 
 A task step of a representation in `Registered` (new, recovered, disconnected or rebuild
 requested), under its maintenance mutex:
@@ -345,7 +345,7 @@ starts every representation in `Registered` (rebuilt as in P0 until Phase 14);
 `wait_for_coverage`/`wait_for_index` return once the representation is `Attached` and covers
 `ts`.
 
-### Delta log (`rizzdb-column`; ADR 0016, RFC 8.4)
+### Delta log (`rizzdb-column`; ADR-0016, RFC 8.4)
 
 New modules `sync.rs` (std/loom shim: `AtomicU64`, `AtomicUsize`, and `SetOnce<T>` =
 `std::sync::OnceLock<T>`, under loom a `loom::sync::Mutex<Option<T>>`), `log.rs`, `runs.rs`,
@@ -411,7 +411,7 @@ impl DeltaWriter {
 }
 
 impl DeltaRoot {
-    /// ADR 0007 merge: segment rows without a visible delta version in `(t0, ts]`, plus each
+    /// ADR-0007 merge: segment rows without a visible delta version in `(t0, ts]`, plus each
     /// row's newest such version unless a tombstone, plus the overlay; zone maps prune segment
     /// blocks only. Same output as `oracle::DeltaStore::merge_scan`.
     pub fn merge_scan(&self, ts: Timestamp, columns: &[usize],
@@ -486,7 +486,7 @@ Both kinds use one protocol; only the new generation's contents differ.
 | Kind | Trigger | New segment | New delta | New `lower` |
 | --- | --- | --- | --- | --- |
 | **Compact** at `T'` | `Engine::compact(p)`, or forced: `len > max(16 N, segment.len() / 8)` and `entries_at_or_below(H) ≥ len / 2` | built from the authority at `T'` | entries with `ts > T'`, re-encoded against the new dictionary | `max(T', old lower)` |
-| **Rewrite** at `H` | GC, if `reclaimable_at(H) ≥ max(N, len / 2)` | the same `Arc<Segment>` | per row: newest entry `≤ H` (tombstones kept, ADR 0007) and every entry `> H`; new overflow arena | `max(old lower, H)` |
+| **Rewrite** at `H` | GC, if `reclaimable_at(H) ≥ max(N, len / 2)` | the same `Arc<Segment>` | per row: newest entry `≤ H` (tombstones kept, ADR-0007) and every entry `> H`; new overflow arena | `max(old lower, H)` |
 
 The rewrite trigger counts exactly what the rewrite would drop, so a horizon that creeps
 forward re-triggers only once half the log is reclaimable again (each rewrite at least halves
@@ -611,8 +611,8 @@ impl PBitmap {
 }
 
 pub(crate) struct IndexRoot {                    // HasLower
-    pub bitmaps: PMap<Value, PBitmap>,           // superset (ADR 0008)
-    pub dirty: PBitmap,                          // D (ADR 0008, Phase 7c)
+    pub bitmaps: PMap<Value, PBitmap>,           // superset (ADR-0008)
+    pub dirty: PBitmap,                          // D (ADR-0008, Phase 7c)
     pub dirty_by_ts: PMap<(Timestamp, u64), ()>, // D by last change, for prune batches
     pub lower: Timestamp,
 }
@@ -695,7 +695,7 @@ after the authority prune it stores the version horizon in `EngineInner::version
 
 - **indexes:** the per-row prune passes above (GC mutex → index maintenance mutex
   (`try_lock`) → commit mutex is a new edge; GC's installs never touch the recent-change
-  table, ADR 0017 amendment 6 stays true);
+  table, ADR-0017 amendment 6 stays true);
 - **projections:** a rewrite per attached projection whose rule holds (maintenance mutex by
   `try_lock`);
 - **cancellation (asynchronous):** in the budget loop, `cancel_compactions` sets `cancel_build`
@@ -721,7 +721,7 @@ maintenance mutex → commit mutex (handover, swaps, run-merge installs). Leaves
 subscription queues, root cells, projection and index map locks. Readers take only leaves.
 `ProjectionState`'s and `IndexState`'s `RwLock`s are removed.
 
-### Lock-hold invariant (ADR 0019 as amended)
+### Lock-hold invariant (ADR-0019 as amended)
 
 - The **exempt-work table is empty**: `Timed::exempt_work`, `LockStatsSnapshot::max_exempt_work`
   and their call sites are deleted (the five rows: compaction finish, slot compaction, scan
@@ -729,13 +729,13 @@ subscription queues, root cells, projection and index map locks. Readers take on
 - `Projection` and `Index` lock classes now time root-cell holds only (O(1), no work). The
   Phase 10 "known gap" (a large record pumped in one hold counted as 1) is gone: catch-up
   applies to private state, and the attach copies ≤ N records under the section.
-- **Commit-section installs** are outside the invariant (ADR 0019: the commit section,
+- **Commit-section installs** are outside the invariant (ADR-0019: the commit section,
   including tails of at most N it copies) but bounded deterministically, recorded in
   `SyncStats` and asserted by the work-bound test: `max_attach_records`, `max_follower_tail`
   (entries; the swap install itself is O(1)), `max_seal` (entries sorted), `max_run_install`
   (runs replaced), `max_prune_install` (codes handled), each ≤ N (`work_batch`), and
   `max_prune_containers` ≤ `PRUNE_INSTALL_CONTAINERS`.
-- Item units unchanged otherwise (ADR 0019 amendment 1).
+- Item units unchanged otherwise (ADR-0019 amendment 1).
 
 ### Dependencies
 
@@ -760,7 +760,7 @@ process-kill test exercise recovery with attached representations at the crash.
 
 ### ADR amendments on acceptance
 
-ADR 0016 is accepted with these clarifications (recorded in its `Amendments` section in the
+ADR-0016 is accepted with these clarifications (recorded in its `Amendments` section in the
 approval commit):
 
 1. **Single writer under the commit mutex:** the writer state of synchronous representations
@@ -797,7 +797,7 @@ approval commit):
 11. **Empty root:** a disconnect stores `Disconnected`, then publishes `Root::Empty`, which is
     never covered, so the failed generation's memory is released.
 
-ADR 0019's Phase 10 amendment 3 (exempt work) is closed: every row is removed and the
+ADR-0019's Phase 10 amendment 3 (exempt work) is closed: every row is removed and the
 `Projection` and `Index` targets apply (noted in its amendments at phase close, item 8).
 
 ## Test plan
@@ -901,7 +901,7 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 1. **Single writer under the commit mutex** for every published change of a synchronous
    representation, rather than a second per-representation writer lock: one serialization
    point, no lock order between commits and maintenance beyond "maintenance mutex → commit
-   mutex", and installs bounded by N like the swap tail ADR 0019 already exempts.
+   mutex", and installs bounded by N like the swap tail ADR-0019 already exempts.
 2. **Writer seals the tail** (sort ≤ N in the section, about 20 µs once per N entries) instead
    of a background sort: readers' tail scans stay ≤ N deterministically, with no backlog when
    the task lags.
@@ -933,7 +933,7 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
     sustained writes on the unfair commit mutex; it reuses the handover's attach mechanism.
 12. **Panic semantics need `panic = "unwind"`**; under `abort` the process restarts and recovery
     rebuilds, which is documented rather than prevented.
-13. **The attach bound counts records** (ADR 0019 item for handover) and the swap bound counts
+13. **The attach bound counts records** (ADR-0019 item for handover) and the swap bound counts
     log entries (stricter: a record may hold many).
 14. **GC runs index prunes and projection rewrites inline** (deterministic tests, Phase 10
     style); compactions, run merges, size-triggered prunes and handovers run in the
@@ -971,7 +971,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 5b | Handover, generic over a `SyncBuild` trait (build at `Tb`, catch up outside, attach ≤ N with the lifecycle-before-`applied` order), backoff and `Failed`, the bounded re-attach wait for forced queries; tested with the test-only writer; loom `handover_attach_misses_no_commit`, `reattach_never_mixes_roots` | Exit criterion 6 (framework part) | 5a | Reviewed | 5b9f66b, 2d7b021 |
 | 6 | Projections switch to synchronous on the delta log: `ProjectionShared`/`ProjectionWriter` (a `SyncWriter` + `SyncBuild`), root reads, tiered run merges in the task, compaction and rewrite swaps with follower registration and O(1) install, `reclaimable_at` rewrite trigger, `pin_at_or_above_horizon`, `EngineInner::version_horizon` (set by `gc()`), asynchronous cancellation flag, `Pending` removed, projection config (compaction threshold, `RunMergePolicy`), projection exempt work removed; fresh-snapshot differential (column), panic injection, swap, saturation, cancellation, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, `loom_read_guard/projection.rs` | Exit criteria 1, 2, 3, 5, 6, 7 (projections) | 3, 5b | Reviewed | f4eb227, 4ae6d0d, 6ddf16f |
 | 7 | Indexes switch to synchronous on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, sorted-set `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N codes and ≤ 64 containers with in-row cursor), GC through the index maintenance mutex (`try_lock`) with yields, size-triggered prune at the fresh `version_horizon`, index exempt work removed; fresh-snapshot differential (index), panic injection, differential port, skip and hot-row tests, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, `loom_read_guard/index.rs` | Exit criteria 1, 2, 4, 5, 6 (index) | 1, 5b; 6 for `version_horizon` | Reviewed | 49d82f3, 3658c33, 5dd5a21, 6ddf16f |
-| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`rizzdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/archive/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Reviewed | 4f57745, 477b3de, 9c73c92 |
+| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`rizzdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/archive/experiments/phase-11-results.md`; ADR-0016/ADR-0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Reviewed | 4f57745, 477b3de, 9c73c92 |
 
 **Parallelism** (file-disjoint sets; the review gate of development process step 3 still
 reviews items one at a time in the table's order):
@@ -1261,9 +1261,9 @@ the work item becomes `Reviewed`.
 | --- | --- | --- | --- |
 | spec | agent review 1 | 1 (high) `dirty_values` unbounded and not deduplicated; the "first row always" install can exceed N (hot row with 50 000 distinct values) | Revision 2: `dirty_values` is a sorted set; installs bounded by N codes (and 64 containers) with an in-row cursor; a row leaves D only after all its codes are handled; hot-row test in `work_bound.rs` and as a unit test |
 | spec | agent review 1 | 2 (high) swaps starve under sustained writes: more than N entries arrive while the task waits on the unfair commit mutex; abandoned after 8 rounds | Revision 2: once within N, the new generation is registered as a synchronous follower in `SyncReps` (commits append to both), swap install O(1), no abandon limit; W = 16 saturation test asserts compaction and rewrite install |
-| spec | agent review 1 | 3 GC budget loop vs asynchronous cancellation (double counting, waiting under the GC mutex) | Revision 2: only `false → true` flag transitions counted; GC does not wait, the horizon advances on the next pass; test; recorded as a deviation from Phase 10 (ADR 0016 amendment 9) |
+| spec | agent review 1 | 3 GC budget loop vs asynchronous cancellation (double counting, waiting under the GC mutex) | Revision 2: only `false → true` flag transitions counted; GC does not wait, the horizon advances on the next pass; test; recorded as a deviation from Phase 10 (ADR-0016 amendment 9) |
 | spec | agent review 1 | 4 rewrite trigger (`shadowing`, `oldest_shadowing ≤ H`) repeats whole-log rewrites as H creeps | Revision 2: trigger on `reclaimable_at(H)` = entries whose shadowing successor has `ts ≤ H` (per-entry `shadows` bit, chunk prefix counts, O(log)); creeping-horizon test |
-| spec | agent review 1 | 5 disconnect contradicts P1 exit criterion 3; no bound on rebuild attempts; build panics uncaught; disconnected generation kept alive | Revision 2: narrowing recorded (exit criterion 1, ADR 0016 amendment 8, note in `docs/p1-plan.md`): never `NotCovered` while `Attached`, bounded `reattach_wait` during a rebuild; backoff and terminal `Failed`; builds under `catch_unwind`; empty root swapped in on disconnect |
+| spec | agent review 1 | 5 disconnect contradicts P1 exit criterion 3; no bound on rebuild attempts; build panics uncaught; disconnected generation kept alive | Revision 2: narrowing recorded (exit criterion 1, ADR-0016 amendment 8, note in `docs/p1-plan.md`): never `NotCovered` while `Attached`, bounded `reattach_wait` during a rebuild; backoff and terminal `Failed`; builds under `catch_unwind`; empty root swapped in on disconnect |
 | spec | agent review 1 | 6 item 5's interim state puts commits behind projection/index `RwLock`s and hides the regression | Revision 2: projections and indexes stay asynchronous until items 6 and 7 switch each over; item 5 split into 5a (framework, failure semantics) and 5b (handover), tested with a test-only writer; `pin_at_or_above_horizon` and `version_horizon` moved to item 6 |
 | spec | agent review 1 | 7 attach order lets a reader pair a new `applied` with a non-`Attached` lifecycle or mix roots on re-attach | Revision 2: attach stores root, then `lifecycle`, then `applied`; loom `loom_reattach_never_mixes_roots` |
 | spec | agent review 1 | 8 GC prune installs under the commit mutex are unbounded in bytes and contend with commits; the index task's horizon may be stale | Revision 2: installs record and bound containers/bytes copied (64 containers); GC yields between installs; latency run reports commit-mutex wait caused by maintenance; GC takes the index maintenance mutex by `try_lock`; the task loads `version_horizon` fresh (= the authority's prune point) |
@@ -1294,7 +1294,7 @@ the work item becomes `Reviewed`.
 | 6, 7 | agent code review | 6 (medium) tests: attached representations must stay attached in panic-free differentials; saturation test; split-row test | Fixed in 6ddf16f: assertions in `fresh_snapshots_are_covered_{projection,index}` (index: only after `RebuildIndex`); tests of findings 1 and 2 |
 | 8, review | agent code review | 1 (medium) the forced handover attach was untested and bounded only by `stream_capacity` (`handover.rs:306`, `:109`, `:113-130`) | Fixed in 9c73c92: the forced (third) attach applies at most 4 N mutations, above that the handover restarts after `rebuild_backoff` (`attach_overflows`, not a failed attempt); tests `the_third_attach_attempt_applies_a_queue_within_the_cap` and `an_attach_queue_over_the_cap_restarts_the_handover` (generic test writer, compared with the row store at every snapshot) |
 | 8, review | agent code review | 2 (medium) the handover catch-up stop rule reset on any decrease of the backlog; a sawtooth never stopped (`handover.rs:292-300`) | Fixed in 9c73c92: at most 8 rounds per attach attempt (`CATCH_UP_ROUNDS`), a round applying what was queued at its start |
-| 8, review | agent code review | 3 (medium) ADR 0019 amendment 2 vague about the forced-install limits and claimed `work_bound.rs` asserts them | Fixed in the closing docs commit: limits stated (attach ≤ 4 N mutations; registration tail = entries arriving during the last round plus the section wait, measured maximum 3 300, test bound 20 400); `work_bound.rs` asserts only that no forced install happened in its workload |
+| 8, review | agent code review | 3 (medium) ADR-0019 amendment 2 vague about the forced-install limits and claimed `work_bound.rs` asserts them | Fixed in the closing docs commit: limits stated (attach ≤ 4 N mutations; registration tail = entries arriving during the last round plus the section wait, measured maximum 3 300, test bound 20 400); `work_bound.rs` asserts only that no forced install happened in its workload |
 | 8, review | agent code review | 4 (medium) saturation asserts that could not fail; `max_follower_tail` recorded only tails ≤ N (`projection_tests.rs:617`, `:620`, `projection.rs:660`) | Fixed in 9c73c92: one swap is forced on purpose (hook commits 100 inserts before every attempt) and `forced_registrations` must grow; `max_forced_tail` and `max_follower_tail` ≤ 20 400; every tail recorded |
 | 8, review | agent code review | 5 (medium) latency maxima were since engine start, not windowed (`experiments.rs:889-905`) | Fixed in 9c73c92 (`Engine::reset_maxima` at run start) and in the closing docs commit: every latency mode re-run 3 times, medians with min–max reported; the 50 ms `Commit` maximum is stated as a hypothesis |
 | 8, review | agent code review | 6 (low) single runs per mode not disclosed | Resolved with 5: three runs per mode, counts disclosed |
@@ -1376,7 +1376,7 @@ the work item becomes `Reviewed`.
   installs take the commit section with maintenance priority. A projection task step installs
   at most 8 run merges (`MERGES_PER_STEP`): under saturation new runs kept arriving and the
   merge loop never ended, starving the step's compaction (found by the same test). **These
-  forced tails are commit-section work above N** (ADR 0019 exempts only tails ≤ N); they occur
+  forced tails are commit-section work above N** (ADR-0019 exempts only tails ≤ N); they occur
   only when commits outrun the catch-up, and their sizes are reported (Phase 11 results).
 - Finding 3: `ValueCodes` stores each value once, in pages of 1 024 values (`Vec`s with fixed
   capacity), with a `BTreeMap` from the value's hash to its code(s) instead of a `HashMap`, so

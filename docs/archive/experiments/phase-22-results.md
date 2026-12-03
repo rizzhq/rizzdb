@@ -2,7 +2,7 @@
 
 - **Commits measured:**
   - pre: `978a74b` (item 0: the WAL-bytes and dirty-insert counters, before any format change);
-  - post: `b290c0a5cedb8f22f4a941c421ed8fb9596ed7dc` (items 1–11, the review fixes, ADR 0028 and
+  - post: `b290c0a5cedb8f22f4a941c421ed8fb9596ed7dc` (items 1–11, the review fixes, ADR-0028 and
     the two regression fixes of note 54).
 - **Host:** GCE `c3-standard-4-lssd` Spot, us-central1-a, launched through the bench gateway,
   suite `reads` (spec, Measurement).

@@ -1,7 +1,7 @@
-# Phase 60 — Key-Lookup Join for a Small Side (`#33`)
+# Phase 60 — Key-Lookup Join for a Small Side (ISS-0033)
 
 - **Status:** Done (2026-12-02)
-- **Roadmap item:** `#33` (follow-up `#34`: join inputs and aggregation state under the memory
+- **Roadmap item:** ISS-0033 (follow-up ISS-0034: join inputs and aggregation state under the memory
   budget)
 - **Goal:** A join of a few rows with a large table on its primary key read the whole table: the
   hash join evaluates both inputs completely. The demo's analytics "top 10 products" (`WITH top AS
@@ -42,7 +42,7 @@
 | `GET /api/analytics` (all queries) | 620-666 ms, +154-188 MiB | **282-313 ms, +7-16 MiB** |
 | Peak of the heavy-query series (with Phase 59) | 758 MiB | **367 MiB** |
 
-Not addressed (follow-up `#34`): when the small side is the key-readable one (8 categories joined
+Not addressed (follow-up ISS-0034): when the small side is the key-readable one (8 categories joined
 by `p.category_id = c.id`), the large side is still materialized in full: the SQL preset "Category
 Price Stats" takes +50-60 MiB. Join inputs and aggregation state are not counted in
 `memory_budget` (only the hash table of the build side is, `join_memory_budget`).

@@ -35,9 +35,9 @@ prototype-grade and will not carry the goal. The P1 documents understate this in
   `replay_from`; immutable runs plus a manifest make backups easy later.
 - **LSM mechanics:** run format, Bloom filters, bounded-step leveled compaction, lock-free reads
   through one root swap.
-- **Stable `RowId` and stable column ids** (ADR 0004, 0020): what bitmaps and insert-ordered
+- **Stable `RowId` and stable column ids** (ADR-0004, ADR-0020): what bitmaps and insert-ordered
   column blocks need.
-- **Lock ranks and the lock-hold invariant** (ADR 0019).
+- **Lock ranks and the lock-hold invariant** (ADR-0019).
 
 ## 2. Structural problems
 

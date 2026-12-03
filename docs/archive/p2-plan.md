@@ -195,7 +195,7 @@ other, and 24b follows 24. The order in the table is the default.
   split, so one pre/post measurement is kept (a second pair would cost about $3). A
   projected-total cut rule after the prune item may move multi-column support to a later phase,
   with bands shipping on single-column indexes. Scope unchanged.
-  [Spec](phases/phase-24b-multi-column-facets-and-bands.md), ADR 0033 (Accepted); decision log row 24.
+  [Spec](phases/phase-24b-multi-column-facets-and-bands.md), ADR-0033 (Accepted); decision log row 24.
 
 ### Phase 25 — column format v2, vectorized scan, projections retired
 

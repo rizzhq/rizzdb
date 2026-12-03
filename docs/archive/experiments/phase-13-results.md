@@ -208,7 +208,7 @@ run bytes are level-0 compactions, each of which rewrites the whole overlapping 
 (random keys overlap every L1 run; the row tree's L1 holds about its 32 MiB target):
 
 1. **The harness's checkpoint every 10 s makes every flush small** (1.4 MB; a checkpoint is a
-   flush, ADR 0014), so four flushes bring 5.5 MB into an L0 compaction that rewrites a
+   flush, ADR-0014), so four flushes bring 5.5 MB into an L0 compaction that rewrites a
    32 MiB L1. Without those checkpoints (memtables flushed by size and the 60-s age rule,
    4.8 MB each) the same workload gives 10.2× run bytes per WAL byte and 11.2× in total.
 2. **Tombstone push-downs of L0 key-tree runs** (spec "GC compaction": a run whose tombstones
@@ -219,7 +219,7 @@ run bytes are level-0 compactions, each of which rewrites the whole overlapping 
 
 *Superseded by item 9 (below), which fixes both causes in this phase.* Item 8's decision was:
 not fixed in this phase, **decided by agent judgment (delegated 2026-11-02)**: both causes are
-specified compaction policy (ADR 0014 amendment 4's leveled parameters; the push-down rule
+specified compaction policy (ADR-0014 amendment 4's leveled parameters; the push-down rule
 from spec reviews 13b-4 and 13b-2.9, with tests asserting it), so a change belongs in a spec
 revision with its own review, not in a measurement item. Open finding for Phase 17, with
 candidate remedies to measure there: no push-down out of L0 while the tree has write traffic
@@ -264,12 +264,12 @@ differ more).
   measurement; review finding L3. The decoded bytes per block are not counted; a count of
   distinct blocks and decoded bytes would need a cache counter, not added.)
 - **Read amplification:** a point read by key reads two blocks (key tree, then row tree), by
-  `RowId` one; a key range reads one row-tree block per key (ADR 0014: a key-tree scan plus a
+  `RowId` one; a key range reads one row-tree block per key (ADR-0014: a key-tree scan plus a
   lookup per row), so a key range of 100 costs about 92 block lookups; `RowId` ranges read
   blocks sequentially (3.4 per 100 rows, 174 per 10 000).
 - **Cost:** a cache miss decodes the whole 4 KiB block into rows (about 20 µs: point by `RowId`
   cold against warm), so LSM point reads are 5–20× and ranges 8–10× slower than the
-  reference authority's in-memory reads, as ADR 0014 expected for a store larger than memory.
+  reference authority's in-memory reads, as ADR-0014 expected for a store larger than memory.
   Decoding only the requested entry and prefix compression are Phase 17 candidates (the spec
   lists compression and prefix compression as measured-first, Phase 17).
 

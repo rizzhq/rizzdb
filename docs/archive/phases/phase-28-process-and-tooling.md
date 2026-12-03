@@ -25,7 +25,7 @@ spec covers what the plan lists as remaining, plus the triage rows placed in P3 
    tree; every removed file is verified byte-equal to the bench bucket's copy first, and a
    manifest in the repository lists each run and file with its SHA-256.
 5. **Top-level documents state the present.** The README's status, thesis, workspace and
-   milestones match the code and ADR 0035; RFC 0001 carries a historical banner;
+   milestones match the code and ADR-0035; RFC 0001 carries a historical banner;
    `Engine::open`'s documentation matches what it refuses.
 6. **The standing comparison table is defined** (workloads, configurations, what is reported),
    before any of its data exists.
@@ -163,12 +163,12 @@ heading:
 | --- | --- |
 | Title line, status banner | **Rewrite.** A working single-node storage and transaction engine as a Rust library (P0–P2 closed, P3 approved and in progress); no SQL, no server, no stable format or API; no production claims; which gate claims rest on |
 | Vision | **Shorten**, marked as direction |
-| Core thesis | **Rewrite** as narrowed by ADR 0035: one transactional core (MVCC, one commit stream); a table's storage is chosen at creation, row-primary or column-primary; secondary indexes (ordered, bitmap/facet) are derived, with coverage contracts. The open question is stated plainly: whether one column-primary layout can serve transactional point access and analytics on the same table, or a second representation returns (P2 findings) |
+| Core thesis | **Rewrite** as narrowed by ADR-0035: one transactional core (MVCC, one commit stream); a table's storage is chosen at creation, row-primary or column-primary; secondary indexes (ordered, bitmap/facet) are derived, with coverage contracts. The open question is stated plainly: whether one column-primary layout can serve transactional point access and analytics on the same table, or a second representation returns (P2 findings) |
 | Proposed architecture (diagram) | **Rewrite** as built: the crates that exist and what each holds (updated again by Phase 29's moves), the commit pipeline in a few sentences, a link to the ADR index |
 | Non-negotiable invariants | **Keep numbers and wording** (code cites them by number); invariant 5 gets one sentence on what it governs today |
-| Logical identity and MVCC; Transaction lifecycle | **Rewrite** short: the visibility rule stays; the illustrative `RowId`/`Snapshot`/`RowMutation` structs are replaced by what the code has (ADR 0025) or removed; the lifecycle states what the commit pipeline does (ADR 0023); snapshot isolation as built |
-| First-class physical representations (trait sketch, row, column, snapshot-aware column reads) | **Delete** the `DataRepresentation` sketch and the segment-plus-delta text (ADR 0007 superseded); **keep** "Authority and redundancy" as the storage section, with the SQL sketch marked not implemented |
-| Unified index framework | **Rewrite**: ordered and bitmap/facet indexes as built, the build state machine as built (ADR 0030); inverted and vector indexes move to "Not built" |
+| Logical identity and MVCC; Transaction lifecycle | **Rewrite** short: the visibility rule stays; the illustrative `RowId`/`Snapshot`/`RowMutation` structs are replaced by what the code has (ADR-0025) or removed; the lifecycle states what the commit pipeline does (ADR-0023); snapshot isolation as built |
+| First-class physical representations (trait sketch, row, column, snapshot-aware column reads) | **Delete** the `DataRepresentation` sketch and the segment-plus-delta text (ADR-0007 superseded); **keep** "Authority and redundancy" as the storage section, with the SQL sketch marked not implemented |
+| Unified index framework | **Rewrite**: ordered and bitmap/facet indexes as built, the build state machine as built (ADR-0030); inverted and vector indexes move to "Not built" |
 | Query engine; Extensions; Deployment roadmap | **Move** under one heading "Not built: direction", shortened; the query part first says what exists (rule planner, one-scan executor, typed kernels) |
 | Correctness and testing strategy | **Rewrite** to what runs: the model, differentials, crash loops, loom, `SimVfs`; the commands are in `AGENTS.md` |
 | Prototype milestones, Plans | **Keep**, updated: P2 closed after the joint review; P3 approved, in progress |
@@ -180,7 +180,7 @@ heading:
 `AGENTS.md`'s index line for the README is updated to match.
 
 RFC 0001 gets a banner under its title: historical (accepted 2026-11-02, before P1); its
-decisions were recorded as ADRs 0013–0021, listed with their present status from the ADR
+decisions were recorded as ADR-0013–ADR-0021, listed with their present status from the ADR
 index; section-level "superseded" claims are made only where an ADR's own text names what it
 replaces; the README and the ADRs are current.
 

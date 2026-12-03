@@ -108,7 +108,7 @@ Closed loop, 120 s:
   scale with its throughput: post ran 22 087 price_stock operations against 2 707 (8.2 ×),
   because the facet stopped bounding the loop (above). Per price_stock operation the dirty
   inserts are 0.52 × pre, below the cost model's 0.74 ×; at 8 × the rate more price changes
-  meet a row still in D, which neither side counts (likely, not measured separately). The rule does what ADR 0031
+  meet a row still in D, which neither side counts (likely, not measured separately). The rule does what ADR-0031
   says; the gate as written does not hold in a run whose work changed 8 ×, and it is
   recorded as missed, not moved. Phase 22's comparison (421–502 dirty inserts) was a closed
   loop at a nearly equal rate, which is why the spec did not foresee it.

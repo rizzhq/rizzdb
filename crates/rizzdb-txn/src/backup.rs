@@ -1,4 +1,4 @@
-//! Online backup (Phase 26 spec, "Backup"; ADR 0040): a held manifest, its immutable files and
+//! Online backup (Phase 26 spec, "Backup"; ADR-0040): a held manifest, its immutable files and
 //! a sealed WAL tail exported into another directory, which `Engine::open` recovers to exactly
 //! the commits at or below the backup's timestamp `T`.
 //!
@@ -40,7 +40,7 @@ use crate::EngineInner;
 use crate::authority::lock_manifest;
 
 /// Options of [`EngineInner::backup`]. None remain: every file is copied (`Vfs::export`;
-/// Phase 26's cut-list item 1), and Phase 29a removed the export mode (ADR 0040 amendment).
+/// Phase 26's cut-list item 1), and Phase 29a removed the export mode (ADR-0040 amendment).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BackupOptions {}
 
@@ -82,7 +82,7 @@ pub type BackupHook = std::sync::Arc<dyn Fn(&EngineInner, &BackupPoint) + Send +
 
 impl EngineInner {
     /// Writes a backup of the database into `dest`, a separate directory that must hold no
-    /// database (ADR 0040), while commits, flushes, compactions, checkpoints and DDL continue.
+    /// database (ADR-0040), while commits, flushes, compactions, checkpoints and DDL continue.
     /// `Engine::open(dest)` recovers exactly the commits at or below the report's `backup_ts`.
     ///
     /// The backup holds the current manifest's files and WAL (cleanup keeps them until it ends;
@@ -185,7 +185,7 @@ impl EngineInner {
             report.files += 1;
         }
         for name in &chosen {
-            // Phase 65 (`#31`): a sealed segment without its preallocated zero tail.
+            // Phase 65 (ISS-0031): a sealed segment without its preallocated zero tail.
             let len = rizzdb_log::wal::frames_end(&*self.vfs, name)?;
             export(name, len, &mut report)?;
             report.wal_segments += 1;

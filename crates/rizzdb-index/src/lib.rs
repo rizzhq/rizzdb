@@ -1,4 +1,4 @@
-//! Secondary indexes of RizzDB, below the engine (`rizzdb-txn`; ADR 0041 decisions 2 and 3):
+//! Secondary indexes of RizzDB, below the engine (`rizzdb-txn`; ADR-0041 decisions 2 and 3):
 //!
 //! - the persistent structures of bitmap indexes ([`pmap`], [`pbitmap`]);
 //! - the published roots and the representation contract ([`rep`]);
@@ -15,7 +15,7 @@
 //!   `testing` feature).
 //!
 //! It names no engine type and does not depend on `rizzdb-lsm`; only `rizzdb-txn` depends on it
-//! (`cargo xtask check-disallowed`). The engine keeps the glue (ADR 0041 decision 4): the prune
+//! (`cargo xtask check-disallowed`). The engine keeps the glue (ADR-0041 decision 4): the prune
 //! pass, the handover state machine, the transaction's index and facet reads and the online
 //! ordered-index build.
 

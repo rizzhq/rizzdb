@@ -7,7 +7,7 @@
 //! rows), loads exactly the representations the durable manifest persisted, never falls back
 //! for a file check, a read error, a replay panic or error or a settle read error, and the
 //! representations answer forced queries like the row store; the next recovery that writes a
-//! manifest leaves exactly the referenced files. Phase 25b (ADR 0035): the second
+//! manifest leaves exactly the referenced files. Phase 25b (ADR-0035): the second
 //! representation is a bitmap index `J (k)` in place of the projection `P (k, v)`.
 
 #![allow(clippy::unwrap_used)]

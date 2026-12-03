@@ -1,7 +1,7 @@
-# Phase 67 — Per-Query Profile and `EXPLAIN ANALYZE` (`#41`)
+# Phase 67 — Per-Query Profile and `EXPLAIN ANALYZE` (ISS-0041)
 
 - **Status:** Closed (2026-12-02; fast tier and full checks, local checks only)
-- **Roadmap item:** `#41`
+- **Roadmap item:** ISS-0041
 - **Goal:** A slow demo request in Cloud Trace showed one span per operation with its plan line
   and row count, so "why is this 4 s" needed a local reproduction. A query should say what it
   read and where its time went, in the trace, in SQL and in the demo.
@@ -63,7 +63,7 @@
 
 - Delivered as specified. A query reports its phases and counters through `rizzdb::profile`,
   `EXPLAIN ANALYZE`, the demo's response / engine log / playground, and its Cloud Trace span.
-- First readings on the 1M-product demo database (local container, indicative; they open `#40`):
+- First readings on the 1M-product demo database (local container, indicative; they open ISS-0040):
   - `FACET ROWS` for "headphones" ordered by price, 24 rows: 117 ms, `rows_fetched` 169,804 and
     `sort_rows` 169,780 — every candidate is fetched and sorted for one page.
   - A BM25 page for "wireless": 30 ms, 27,456 candidate rows fetched for the total.

@@ -12,7 +12,7 @@ use crate::value::Value;
 
 pub use crate::types::DataType;
 
-/// The most columns a primary key can have (ADR 0025 decision 3).
+/// The most columns a primary key can have (ADR-0025 decision 3).
 pub const MAX_KEY_COLUMNS: usize = 16;
 
 /// A column definition.
@@ -34,20 +34,20 @@ pub struct TableDef {
     /// Table name.
     pub name: String,
     /// Column slots in order; a [`ColumnId`] indexes this list. The list is append-only
-    /// (ADR 0020): a later definition of the table never removes or reorders a slot.
+    /// (ADR-0020): a later definition of the table never removes or reorders a slot.
     pub columns: Vec<ColumnDef>,
     /// The primary key: 1..=16 ([`MAX_KEY_COLUMNS`]) distinct live NOT NULL columns of key
-    /// types ([`DataType::is_key_type`], ADR 0025), in key order. No key column can be dropped
+    /// types ([`DataType::is_key_type`], ADR-0025), in key order. No key column can be dropped
     /// ([`TableDef::evolve`]).
     pub primary_key: Vec<ColumnId>,
     /// How the table's authority stores its rows (Phase 13b, "Storage kind in the catalog"):
     /// chosen at creation and recorded in its `CreateTable` record, never changed.
     pub storage: TableStorage,
-    /// Phase 16 (ADR 0020): the schema changes since creation (empty for a created table).
+    /// Phase 16 (ADR-0020): the schema changes since creation (empty for a created table).
     pub evolution: Evolution,
 }
 
-/// Schema changes of a table since its creation (Phase 16, ADR 0020). A slot added after
+/// Schema changes of a table since its creation (Phase 16, ADR-0020). A slot added after
 /// creation has a default (what rows stored before the `ADD` read there); a dropped slot keeps
 /// its place, reads `Null` and is invisible to names and `SELECT *`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,7 +93,7 @@ impl SchemaChange {
     }
 }
 
-/// The storage kind of a table's authority (Phase 13b; ADR 0013, 0014). Recorded in the
+/// The storage kind of a table's authority (Phase 13b; ADR-0013, ADR-0014). Recorded in the
 /// table's `CreateTable` record (`kind_version` 2 for [`TableStorage::Lsm`]; a version 1 record
 /// means [`TableStorage::Reference`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -104,7 +104,7 @@ pub enum TableStorage {
     /// The LSM row store (runs named in the manifest).
     Lsm,
     /// Phase 15: a column-primary table, an LSM table whose row-tree runs store their blocks
-    /// column-wise (ADR 0015; catalog storage tag 3).
+    /// column-wise (ADR-0015; catalog storage tag 3).
     Column,
 }
 
@@ -371,15 +371,15 @@ pub struct TableDefInput {
 /// What kind of index an [`IndexDef`] defines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexKind {
-    /// A bitmap index (ADR 0008) over 1 to [`MAX_BITMAP_COLUMNS`] distinct live `NOT NULL`
-    /// columns, its *positions* (Phase 24b, ADR 0033 decision 1): an unbanded position's
+    /// A bitmap index (ADR-0008) over 1 to [`MAX_BITMAP_COLUMNS`] distinct live `NOT NULL`
+    /// columns, its *positions* (Phase 24b, ADR-0033 decision 1): an unbanded position's
     /// column is of an index type ([`DataType::is_index_type`]), a banded one's of a bandable
     /// type ([`DataType::is_bandable`]).
     Bitmap {
         /// The positions, in index order.
         columns: Vec<BitmapColumn>,
     },
-    /// An ordered index (ADR 0029): 1 to 16 distinct live columns of an ordered-index type
+    /// An ordered index (ADR-0029): 1 to 16 distinct live columns of an ordered-index type
     /// ([`DataType::is_ordered_index_type`]), nullable allowed, in index order.
     Ordered {
         /// The indexed columns, in index order.
@@ -387,7 +387,7 @@ pub enum IndexKind {
         /// Whether the index enforces uniqueness of its non-NULL tuples.
         unique: bool,
     },
-    /// Phase 58 (`#30`): an inverted roaring-bitmap full-text index over 1 to 16 distinct live
+    /// Phase 58 (ISS-0030): an inverted roaring-bitmap full-text index over 1 to 16 distinct live
     /// `Text` columns (`columns[0]` receives 2× title boost in BM25; `columns[1..]` form the
     /// body).
     Fulltext {
@@ -396,10 +396,10 @@ pub enum IndexKind {
     },
 }
 
-/// Most columns of an ordered index (as of a composite primary key, ADR 0025).
+/// Most columns of an ordered index (as of a composite primary key, ADR-0025).
 pub const MAX_INDEX_COLUMNS: usize = MAX_KEY_COLUMNS;
 
-/// Most columns (positions) of a bitmap index (Phase 24b, ADR 0033 decision 1).
+/// Most columns (positions) of a bitmap index (Phase 24b, ADR-0033 decision 1).
 pub const MAX_BITMAP_COLUMNS: usize = 16;
 
 /// One position of a bitmap index (Phase 24b): a column, and the bands its value is mapped to
@@ -431,7 +431,7 @@ impl BitmapColumn {
     }
 }
 
-/// An index of a table: a bitmap index (ADR 0008) or an ordered index (ADR 0029).
+/// An index of a table: a bitmap index (ADR-0008) or an ordered index (ADR-0029).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexDef {
     /// Index identifier (bitmap and ordered indexes share one id space; ids are never reused).
@@ -863,7 +863,7 @@ mod tests {
         );
     }
 
-    /// Phase 22 item 7a (ADR 0025 decision 3): composite keys of 1–16 distinct live NOT NULL
+    /// Phase 22 item 7a (ADR-0025 decision 3): composite keys of 1–16 distinct live NOT NULL
     /// key-type columns, in key order; no key column can be dropped; `key_of`, `key_types`,
     /// the `Key`/`KeyRange` wrappers (errors name the key column).
     #[test]
@@ -1095,7 +1095,7 @@ mod tests {
         );
     }
 
-    /// Phase 23 (ADR 0029): ordered-index validation.
+    /// Phase 23 (ADR-0029): ordered-index validation.
     #[test]
     fn ordered_index_rules() {
         let table = TableDef {

@@ -426,7 +426,7 @@ impl fmt::Debug for PBitmap {
     }
 }
 
-/// Phase 66 (`#35`): [`Candidates`] prepared for many [`DenseCandidates::and_len`] calls (a
+/// Phase 66 (ISS-0035): [`Candidates`] prepared for many [`DenseCandidates::and_len`] calls (a
 /// facet request's clean counts: one `E` against every value bitmap of a position). A sparse
 /// chunk of `E` (an array container, at most [`DENSE_PROBE`] values) is also kept as a 64 Kib
 /// bitset, and a value chunk of at most [`DENSE_PROBE`] values is counted by probing it, one
@@ -492,7 +492,7 @@ impl DenseCandidates {
     }
 }
 
-/// Phase 24 (ADR 0032, "Filtered counts"): a transient set of row sequences, chunked like
+/// Phase 24 (ADR-0032, "Filtered counts"): a transient set of row sequences, chunked like
 /// [`PBitmap`] (chunk key `seq >> 16` → one `RoaringBitmap` of `seq & 0xFFFF`), owned by one
 /// read and never published, so it needs no sharing: the unions and intersections of a facet
 /// request's conditions, the set `X` of rows to recheck, and their differences. Invariant: no
@@ -540,7 +540,7 @@ impl Candidates {
         Self { chunks }
     }
 
-    /// Phase 66 (`#35`): the set of `seqs`, ascending (an ordered index range's rows in `RowId`
+    /// Phase 66 (ISS-0035): the set of `seqs`, ascending (an ordered index range's rows in `RowId`
     /// order): each chunk built at once from its sorted values. A value out of order is
     /// inserted, not appended.
     pub fn from_sorted(seqs: impl IntoIterator<Item = u64>) -> Self {

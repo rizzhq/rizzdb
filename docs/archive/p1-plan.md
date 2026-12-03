@@ -2,7 +2,7 @@
 
 - **Status:** Approved (2026-11-02, agent judgment; the user delegated P1 through implementation
   on 2026-11-02, with a joint review at the end)
-- **Design:** [RFC 0001](rfcs/0001-storage-engine.md) (accepted), ADR 0013–0022
+- **Design:** [RFC 0001](rfcs/0001-storage-engine.md) (accepted), ADR-0013–ADR-0022
 - **Process:** [development-process.md](../development-process.md): spec → agent review →
   implementation per work item → agent code review → close; definition of done before every
   push (`AGENTS.md`)
@@ -21,7 +21,7 @@ recovery, stable `RowId`, explicit coverage, safe reclamation, deterministic ind
    reference authority and against each other, and the crash loop (20/20) with each.
 2. Data at least 4× the configured memory budget works for both storages (real file system).
 3. Fresh snapshots are always covered by synchronous representations (forced column and index
-   queries at `visible_ts` never return `NotCovered`). Narrowed by the Phase 11 spec (ADR 0016
+   queries at `visible_ts` never return `NotCovered`). Narrowed by the Phase 11 spec (ADR-0016
    amendment 8, agent judgment, 2026-11-03): the guarantee holds while the representation is
    `Attached`, for snapshots at or above its lower bound; after a disconnect (a panic in its
    apply), forced queries wait a bounded time (`reattach_wait`, 100 ms) for the rebuilt
@@ -33,7 +33,7 @@ recovery, stable `RowId`, explicit coverage, safe reclamation, deterministic ind
    p99 ≤ 5 ms on `SimVfs` (values may be revised after Phase 10 with a recorded reason).
    Phase 10 measured single-row commit p99 515 µs and p99.9 hold ≤ 128 µs for `Store`,
    `Authority`, `Registry` and `Subscription`; `Projection` (11.8 ms) and `Index` (2.0 ms) miss
-   because of whole-structure operations exempt until Phase 11 (ADR 0019 amendment), so their
+   because of whole-structure operations exempt until Phase 11 (ADR-0019 amendment), so their
    1 ms target applies from Phase 11
    ([results](experiments/phase-10-results.md)). Targets unchanged.
 5. Write amplification with checkpoints follows change, not database size (L1 run: at most 10×
@@ -69,12 +69,12 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 
 ### Phase 8 — authority interface
 
-- `Authority` trait (ADR 0013); the P0 version store behind it as the **reference authority**;
+- `Authority` trait (ADR-0013); the P0 version store behind it as the **reference authority**;
   representation builds and the query fallback go through the trait; commit validation goes
-  through the **recent-change table** (ADR 0017, with the single P0 horizon until Phase 10).
+  through the **recent-change table** (ADR-0017, with the single P0 horizon until Phase 10).
 - Minimal in-memory **append-only column-primary authority** (segment + delta, no persistence)
   to validate the trait early; differential tests: reference vs. columnar.
-- `ColumnId` becomes a stable identifier (ADR 0020), before any P1 format is persisted.
+- `ColumnId` becomes a stable identifier (ADR-0020), before any P1 format is persisted.
 - Lock-hold instrumentation: per-lock hold-time histograms and per-hold work counters.
 - Exit: all P0 tests pass through the trait; differential suite runs on both authorities;
   instrumentation reports per-lock histograms for the L1 run.
@@ -128,7 +128,7 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 - Manifest v2 components, `rebuild-required`, recovery v2.
 - LSM: memtable (Phase 11 structures), runs with Bloom filters and block index, leveled
   compaction in bounded steps, key index LSM, decoded-block cache, checkpoints as flushes
-  (since 13b work item 9 a checkpoint keeps a small memtable in the WAL, ADR 0014 amendment 13).
+  (since 13b work item 9 a checkpoint keeps a small memtable in the WAL, ADR-0014 amendment 13).
 - Exit: crash loop 20/20 with LSM tables; data 4× the memory budget; differential suite.
 - Split into [13a](phases/phase-13a-manifest-v2-and-recovery-v2.md) (manifest v2, recovery v2,
   reference authority) and [13b](phases/phase-13b-lsm-row-store.md) (LSM), agent judgment,

@@ -1,11 +1,11 @@
 //! The synchronous apply step of the commit section and its failure semantics (Phase 11 spec,
-//! "Commit section, Phase 11 order", "Failure semantics"; ADR 0016).
+//! "Commit section, Phase 11 order", "Failure semantics"; ADR-0016).
 //!
 //! Writers of attached synchronous representations live in the commit section
 //! ([`SyncReps`], `CommitSection::sync`) as trait objects. Bitmap indexes are its only
-//! representations (Phase 25b, ADR 0035 decision 4; the generation swaps of projections are
+//! representations (Phase 25b, ADR-0035 decision 4; the generation swaps of projections are
 //! deleted with them), and the framework names their writer in one place: the provided method
-//! [`SyncWriter::index_writer`] (Phase 29c, ADR 0041), `None` for every other writer, through
+//! [`SyncWriter::index_writer`] (Phase 29c, ADR-0041), `None` for every other writer, through
 //! which the index's prune install step and the engine's gated test support reach the writer
 //! without a downcast. The apply, publish, attach and disconnect paths stay generic over the
 //! trait. Every commit applies to each
@@ -311,7 +311,7 @@ impl SyncReps {
     /// Step 3 of `Txn::publish`: applies `record` to every writer whose table it touches,
     /// each under `catch_unwind` (an unwind disconnects only that representation), and raises
     /// each of their `applied` to the record's `commit_ts`. Writers of other tables are not
-    /// called (Phase 21 P1a, ADR 0024 decision 5): their coverage upper bound is `visible_ts`.
+    /// called (Phase 21 P1a, ADR-0024 decision 5): their coverage upper bound is `visible_ts`.
     #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
     #[inline]
     pub fn apply(

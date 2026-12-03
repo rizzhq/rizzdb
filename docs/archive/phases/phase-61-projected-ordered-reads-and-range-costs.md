@@ -1,7 +1,7 @@
-# Phase 61 — Projected Ordered-Index Reads and Range Costs (`#36`)
+# Phase 61 — Projected Ordered-Index Reads and Range Costs (ISS-0036)
 
 - **Status:** Done (2026-12-02)
-- **Roadmap item:** `#36`
+- **Roadmap item:** ISS-0036
 - **Goal:** Fix the root cause behind the demo's OOM and multi-second queries of 2026-12-02. An
   ordered-index read without an `ORDER BY ... LIMIT` pushdown fetched every matching row whole
   (`index_rows`: `multi_get` with `Projection::Rows`, all 22 columns), and a range on an ordered

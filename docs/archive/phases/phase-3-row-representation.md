@@ -62,13 +62,13 @@ pub trait Representation {
 Rules every implementation follows (README invariants 1, 5, 6):
 
 - It holds **committed data only**. Transactions apply their own write-set overlay on top
-  (ADR 0005), through one shared function (below).
+  (ADR-0005), through one shared function (below).
 - Row identity is the `RowId`.
 - A read at `ts` is allowed only for `ts` inside `coverage(table)`. A representation that cannot
   guarantee this returns `Error::NotCovered { table, requested, coverage }` (used from Phase 4);
   the row store asserts it with `debug_assert!`, because readers only ask at pinned timestamps.
 - `apply` is called with dense commit timestamps; `upper` is the last applied timestamp, so
-  coverage is always a contiguous prefix (ADR 0003).
+  coverage is always a contiguous prefix (ADR-0003).
 
 ### Row store
 

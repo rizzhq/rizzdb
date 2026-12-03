@@ -4,7 +4,7 @@
 //! a disconnected representation releases the WAL at the next checkpoint; 4c: the WAL an
 //! attached representation holds back stays bounded). Since item 5b the representation files
 //! are real index files; their content is checked against the shadow state here and in
-//! `checkpoint.rs` (content equality). Phase 25b (ADR 0035): the representation `P` is a
+//! `checkpoint.rs` (content equality). Phase 25b (ADR-0035): the representation `P` is a
 //! bitmap index on `k` in place of the projection `P (k, v)`.
 
 #![allow(clippy::unwrap_used)]

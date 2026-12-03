@@ -421,7 +421,7 @@ impl MergeCursor {
         Ok(Self::from_sources(sources))
     }
 
-    /// Phase 23 (ADR 0029 decision 3): a merge of `mems` and the runs of `levels` that may
+    /// Phase 23 (ADR-0029 decision 3): a merge of `mems` and the runs of `levels` that may
     /// hold an entry starting with `prefix`, from the first entry at or after `prefix`. A run
     /// is skipped when its key range ends below `prefix` or starts above every key with it,
     /// or its Bloom filter (over the entries' tuple prefixes) excludes `prefix`

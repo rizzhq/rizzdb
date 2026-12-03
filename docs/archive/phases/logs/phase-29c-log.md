@@ -9,7 +9,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
 - **2026-11-26, inputs.** The user chose a full extraction of `rizzdb-index` (row 87). A second
   read-only design study (code at `503c3b3`, with 29a's later items assumed as specified)
   produced the foundation's contents, the cuts with their pins and the residue. It had not
-  read ADRs 0008, 0016, 0022, 0029–0033; the review below did.
+  read ADR-0008, ADR-0016, ADR-0022, ADR-0029–ADR-0033; the review below did.
 
 ### Item 1 (the "before" binary; B1; B2; B3), 2026-11-28
 
@@ -201,7 +201,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   (4 passed, 146 s), `handover_builds_stream_within_two_chunks` (`rizzdb-bench`'s
   `tests/experiments.rs`, where it lives); the loom library build; the ci profile (1 344
   passed).
-- **ADR 0024, late.** ADR 0041's header lists for 0024 "a second, narrower read contract
+- **ADR-0024, late.** ADR-0041's header lists for 0024 "a second, narrower read contract
   `RowSource`", and the spec's rule puts an amendment in the commit of the cut that changes
   what an ADR describes: B6's commit (`5bd1870`) should have carried it and did not. A
   separate docs commit after B7 adds the dated amendment (`RowSource`, its adapter, and a
@@ -235,7 +235,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   that took a freshly built writer out of its box (`two_positions_replay_and_settle_equal_a_fresh_build`,
   B7's new test, and one in `index_file_tests.rs`). `grep -rn as_any_mut crates/`: empty. The
   module doc of `synchronous.rs` is rewritten (the framework names the index writer in one
-  place, `index_writer`); `SyncReps::get_mut`'s doc follows. ADR 0016 and ADR 0035 gain dated
+  place, `index_writer`); `SyncReps::get_mut`'s doc follows. ADR-0016 and ADR-0035 gain dated
   amendments in this commit.
   **The loom models.** `Model.section` is a `Mutex<SyncReps>` holding the writer (built by
   `IndexWriter::new` and `load`, attached into the set's retired list, which is dropped);
@@ -303,7 +303,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   Pins: `tests/persisted_recovery.rs` and `tests/persisted_crash.rs` (18 passed); the loom
   library build; the ci profile (1 344 passed).
 - **Item 2 status.** Commits `4484504` (B4), `b7ff2df` (B5), `5bd1870` (B6), `cbe3cab` (B7
-  test), `044d56c` (B7), `e8a4037` (ADR 0024, late for B6), `c54438a` (B8, with ADR 0016 and
+  test), `044d56c` (B7), `e8a4037` (ADR-0024, late for B6), `c54438a` (B8, with ADR-0016 and
   0035), `13c6c99` (B9), `9c6701b` (B11), local only (not pushed). Before each code commit:
   `cargo fmt --check`, both clippy runs, `check-disallowed.sh`, `cargo doc -D warnings`, the
   ci profile (1 343 passed before B7's test, 1 344 after; 57 skipped each time), and the
@@ -395,7 +395,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   does not name. **Pure steps reordered** (no read, lock, counter or error in between): the
   scan filters the own rows by the conditions before the fetch from the store instead of
   after it; the estimates collect the own rows as a `Vec` and count them (`own_of(..).len()`
-  before). ADR 0032 is not amended here: ADR 0041's header puts its amendment (symbols for
+  before). ADR-0032 is not amended here: ADR-0041's header puts its amendment (symbols for
   line numbers; the algebra changes crate) at the move, I4. Lines: the transaction's part of
   `facets.rs` is 191 production lines (cap 230), the request types and the algebra 539.
 - **B14.** `OrderedIx::of_table` is the free function `ordered::ordered_of_table(catalog,
@@ -613,7 +613,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   the four clock items.
 - **Move 2 (`472a290`).** `locks` (items and 5 tests), `cell` and `stream` (git mv; its test)
   into `rizzdb-base`, which gains `rizzdb-core` and `rizzdb-log`. `enter` and `SectionGuard::drop`
-  keep their statements, order and `cfg`s (ADR 0041 decision 6), unchanged text.
+  keep their statements, order and `cfg`s (ADR-0041 decision 6), unchanged text.
   `rizzdb-txn`'s `locks` re-exports exactly `BUCKETS`, `LockClass`, `LockStats`,
   `LockStatsSnapshot`, `WORK_BOUND` and `rank`; `rizzdb_txn::locks::WaitHistogram` (B2's path,
   row 117) is gone, `rizzdb_txn::WaitHistogram` stays. 42 rewrites: `crate::locks::` (by file,
@@ -1202,7 +1202,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
 
 ## Review log
 
-Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable
+Review of ADR-0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable
 as drafted", the spec "not approvable"; 2 blocking, 10 major, 10 minor. The reviewer found no
 hidden engine dependency in the moving files and confirmed as logic-free B1, B3, B5, B6, B11
 and B13 as described, the GAT shape of `RowSource`, the four movable loom models, the
@@ -1210,7 +1210,7 @@ and B13 as described, the GAT shape of `RowSource`, the four movable loom models
 
 | Item | Source | Finding (symbol or file) | Resolution |
 | --- | --- | --- | --- |
-| spec | round 1, 1 (blocking) | Items 1–4 would start while ADR 0041 is `Proposed` | Fixed: the ADR is accepted before item 1 |
+| spec | round 1, 1 (blocking) | Items 1–4 would start while ADR-0041 is `Proposed` | Fixed: the ADR is accepted before item 1 |
 | spec | round 1, 2 (blocking) | Items 3, 5 and 7 below the process's review level (facet reads implement snapshot equivalence; the index file reader and loading; the commit-section flag) | Fixed: `ultra` for items 1–7 |
 | spec | round 1, 3 (major) | B9's engine-wide hook map could deadlock (hooks commit and reach other indexes' prunes) and its new test was vacuous (index ids are never reused) | Fixed: the hook stays in `IndexShared` as a closure that upgrades the engine's weak reference; B9 is logic-free |
 | spec | round 1, 4 (major) | Pins that do not exercise the changed path (B7 through `LogBuild`; B5 through a model's copy; B15 has no negative test) | Fixed: engine-path pins named; a new build test; a negative test first for B15 |
@@ -1225,7 +1225,7 @@ and B13 as described, the GAT shape of `RowSource`, the four movable loom models
 | spec | round 1, 15–18 (minor) | B1's "mirror" undefined; B13's lazy reader, counter order and return value; `RowChunk`; what "the ordered core" is | Fixed: each specified |
 | spec | round 1, 19–22 (minor) | The `#[inline]` list; the latency comparison on a loaded host; closing chores; an "unchanged orders" list | Fixed: list extended; both binaries run back to back at the close; chores listed; the section added |
 
-Review of ADR 0041 and the spec, round 2 (a second fresh agent, 2026-11-26): both
+Review of ADR-0041 and the spec, round 2 (a second fresh agent, 2026-11-26): both
 "acceptable with listed fixes"; no blocking design gap; 8 major, 9 minor. All applied; no
 third round. The reviewer re-checked against the code and found closed: B1, B5, B6, B7, B9,
 B15, B18, the re-export list, the field count and the moved-line totals.
@@ -1235,13 +1235,13 @@ B15, B18, the re-export list, the field count and the moved-line totals.
 | spec | round 2, 1 (major) | I2 could not compile alone: `persist` names `IndexRoot` and the index file, and the framework trait names `RepRoot` and (after B8) `IndexWriter`, all of which moved in I3 | Fixed: I2 moves the data that names no writer (`rep`, `root`, `codes`, `shared`, `file`, `persist`); I3 moves the framework and the writers together |
 | spec | round 2, 2 (major) | B8's signature and order under-specified: two statistics objects; `keeps` by value would free retained values under the commit mutex; the retired list must go back into the set on every path; the error path's exact order | Fixed: the signature borrows `keeps` and takes the framework's statistics; the pass keeps its own counters; a "B8" section states the order and the invariants |
 | spec | round 2, 3 (major) | The loom models hold a writer, not a `SyncReps`, and could not call the step; a fifth model in `loom_read_guard` | Fixed: the models' rewiring is specified (a set with the writer, commits through `SyncReps::apply`, retired roots dropped after unlock); `for_tests` and `load` compile under loom; the fifth model is a pin |
-| ADR, spec | round 2, 4 (major) | `index_writer` is a method of a public trait, used by the engine's gated test support too; a module doc says the framework never names index types | Fixed: a `#[doc(hidden)]` provided method; the doc is rewritten and ADR 0016 and 0035 amended in B8's commit |
+| ADR, spec | round 2, 4 (major) | `index_writer` is a method of a public trait, used by the engine's gated test support too; a module doc says the framework never names index types | Fixed: a `#[doc(hidden)]` provided method; the doc is rewritten and ADR-0016 and ADR-0035 amended in B8's commit |
 | spec | round 2, 5 (major) | `index/check.rs`, the engine's `Indexes` map and the `PruneHook` alias were on no list | Fixed: `check` moves in I3; `Indexes` and the alias go to `index/maintain.rs`; 29b's `pub(super)` fields return to private in B16 |
 | ADR, spec | round 2, 6 (major) | The "closed list" omitted call sites (checkpoint capture, the commit path's ordered writes, accessors, the adapter, test support); per-file caps left other files uncounted; two caps were tight | Fixed: the ADR lists the call-site class; criterion 3 adds a `grep` over the index crate's logic entry points; caps raised to 1 550 in all |
 | ADR | round 2, 7 (major) | Re-exported types carry their now-public methods to the crates above; the lint was unspecified | Fixed: `#[doc(hidden)]`, a second lint rule, the residual stated in decision 7; the lint defined on `cargo metadata` edges |
 | spec | round 2, 8 (major) | Four loom models would stop running between their move and the closing commit | Fixed: the loom command changes in the commit that moves them |
 | spec | round 2, 9–11 (minor) | Drop order: more fields move earlier than listed; misplaced and missing testing items; the hook's failed upgrade | Fixed: "including but not limited to" with the WAL and registry fields named; the list corrected; `expect` |
-| ADR, spec | round 2, 12–14 (minor) | ADR 0032 cites line numbers and its algebra moves; amendments belong to the cut where the cut is the change; the commit guard's drop order omitted the anatomy recorder; a wrong decision number; two figures for added lines | Fixed |
+| ADR, spec | round 2, 12–14 (minor) | ADR-0032 cites line numbers and its algebra moves; amendments belong to the cut where the cut is the change; the commit guard's drop order omitted the anatomy recorder; a wrong decision number; two figures for added lines | Fixed |
 | spec | round 2, 15–17 (minor) | "Tells the user" is weaker than the stop rule; B13's lazy reader parameter; single-item batches | Fixed: "stops and asks"; the parameter type; the deviation and its reason stated |
 
 Review of item 1 (`ultra`, an independent agent, 2026-11-28, range `79c9479..3bb2325`): no
@@ -1316,7 +1316,7 @@ change, to be confirmed by the coordinator's decision-log row 120.
 
 Review of items 4–5 (`ultra`, an independent agent, 2026-11-28, range `6c904b4..186dce6`):
 no blocking finding, two major. The reviewer confirmed the moves pure (`check-move.py` MOVE,
-an own diff), ADR 0041 decision 6 held, the loom switch consistent across the crates,
+an own diff), ADR-0041 decision 6 held, the loom switch consistent across the crates,
 `c242ddd` sound (four extra cases stayed NOT EQUAL), and B16, B17 and B18 as specified (32
 tests → 20 decode + 13 engine). **The reviewer did not re-run `check-mir.sh` on `ba829e8`
 and `472a290`** (not enough disk); the verdicts above are the implementer's. Each new test
@@ -1327,7 +1327,7 @@ accepted without a change are to be confirmed by the coordinator's decision-log 
 | Finding | Severity | Disposition | Fixing commit |
 | --- | --- | --- | --- |
 | 1. Rule (b) of the dependency lint flagged the generic hidden methods only as a path through the literal type name; `sub.push(r)`, `stats.lock(m, c)`, aliases, `Self::`, split lines, macros, block comments, char literals and `r#cancel` passed | Major (lint) | Fixed: `scripts/check_foundation_names.py hidden` (comments and string, byte, raw-string and char literals blanked first; paths may span lines). `rizzdb-query` and `rizzdb-bench` may not name `Subscription`, `Published`, `LockStats`, `WaitHistogram`, `Timed` or `subscribe_at_current` (checked first: neither crate names any of them; `lock_stats()` and `LockStatsSnapshot` are other names, so nothing legitimate breaks), nor call `cancel`, `with_locks`, `without_patches`, `queued_mutations`, `lock_ranked`, `lock_std`, `record_wait` on any receiver. A generic method needs a value of a named type, which the engine's API hands out only through those names. Fixture 16/16 (an alias, a type alias, a parameter type, `subscribe_at_current`, a raw identifier on a continued line, a block comment inside the path, a macro's input, a char literal holding a quote, a split path; the non-code cases not flagged). Planted evasions, each flagged: a `Subscription` parameter with `s.push(r)` in `rizzdb-query`; `l.lock_std(..)` on an alias and `commit_waits.record_wait(d)` in `rizzdb-bench`; `use rizzdb_txn::locks::{LockStats as L}` | `09d2acf` |
-| 2. ADR 0019 lacked the dated amendment ADR 0041's header and the spec require in the commit that moved the code (`472a290`) | Major (process) | Fixed: the amendment, saying it follows `472a290`. **The other amendments ADR 0041's header lists, for the commits made so far:** 0016 and 0035 (B8, `c54438a`), 0024 (B6, late, `e8a4037`) and now 0019 exist. **Still due:** 0022 at I2 (the persistence decisions and the index file) and I3 (load, replay and settle); 0024 at I3 (`RetainedValues`, `RetainedBatch` change crate with `keep`) and I4 (`IndexDelta`); 0031 at I3 (its citations of `index.rs` lines become symbols as the writer moves); 0029, 0030 and 0032 at I4 (the ordered core, `IndexDelta`, the facet algebra) | `ed722e2` |
+| 2. ADR-0019 lacked the dated amendment ADR-0041's header and the spec require in the commit that moved the code (`472a290`) | Major (process) | Fixed: the amendment, saying it follows `472a290`. **The other amendments ADR-0041's header lists, for the commits made so far:** 0016 and 0035 (B8, `c54438a`), 0024 (B6, late, `e8a4037`) and now 0019 exist. **Still due:** 0022 at I2 (the persistence decisions and the index file) and I3 (load, replay and settle); 0024 at I3 (`RetainedValues`, `RetainedBatch` change crate with `keep`) and I4 (`IndexDelta`); 0031 at I3 (its citations of `index.rs` lines become symbols as the writer moves); 0029, 0030 and 0032 at I4 (the ordered core, `IndexDelta`, the facet algebra) | `ed722e2` |
 | 3. `WaitHistogram::record` became `pub` without `#[doc(hidden)]` and was not in the lint: `rizzdb_txn::WaitHistogram::record` was a new public method (criterion 5), reachable through `SyncStats`' and `LsmStats`' public fields | Minor | Fixed: `#[doc(hidden)]` and renamed `record_wait` (a name no other method of the workspace has), forbidden by rule (b) on any receiver; four callers follow | `c9c7338`, `09d2acf` |
 | 4. Rule (a): (i) only path dependencies were edges; (ii) manifests outside the members unseen; (iii) only edges *to* the two crates checked | Minor (lint) | Fixed: (i) edges by name (registry and git edges, shown by feeding them to the rule); (ii) a `Cargo.toml` under the root outside the members (not `target/`, `.git/`, `refs/`) naming either crate fails the run (planted: flagged); (iii) allow-lists of the outgoing edges: `rizzdb-base` → `rizzdb-core`, `rizzdb-log`, `loom` (verified against `cargo metadata`); `rizzdb-index` → those, `rizzdb-base`, `roaring`, `crc32c`, dev `rizzdb-seed`, `proptest`, `rand`, `rand_chacha`, so not `rizzdb-lsm` (criterion 2). Fixture 13/13; the old fixture line `rizzdb-index -> rizzdb-txn` is now flagged too | `09d2acf` |
 | 5. Nothing pinned "`rizzdb_txn::locks` re-exports exactly the six items" | Minor (lint) | Fixed: `check_foundation_names.py reexports` (every `pub use` of `rizzdb_base::locks`, directly or in a brace group, in `rizzdb-txn/src` must be the six of `locks.rs` or the root's `WaitHistogram`; the first must exist). Planted `pub use rizzdb_base::locks::enter_commit_section;` in `locks.rs` and `pub use rizzdb_base::{locks::in_commit_section};` in `lib.rs`: both flagged. **Limit:** a re-export through a renamed crate path is not followed | `09d2acf` |
@@ -1336,7 +1336,7 @@ accepted without a change are to be confirmed by the coordinator's decision-log 
 | 9. `rizzdb-base` had no unit test of `ranked`, `assert_not_held`, `in_commit_section`, `enter_cross_check`, the guard's restore | Minor (tests) | Fixed: five engine-free tests (the flag through nested guards; ranks rising, equal ranks at the gate, the authority and the leaves, a freed rank; a lower and an equal rank panicking; `assert_not_held` panicking; debug only where the check is). Nine mutants killed by `cargo test -p rizzdb-base --lib` | `51c83d7` |
 | 10. The mutant "`reports_work` always true" survives everything (older) | Note (tests) | Fixed: `holds_report_work_only_outside_the_section` (work 5 outside, 0 inside the section and inside the cross-check); the mutant fails it | `51c83d7` |
 | 11. CI's single-crate loop lacks `rizzdb-base` | Note | Fixed | `eec1c8b` |
-| 12. ADR 0041 decision 2 says `cargo tree`; the script uses `cargo metadata` | Note | Fixed: a dated amendment to ADR 0041 (with the rules as built: names forbidden, outgoing allow-lists, the re-export pin) | `09d2acf` |
+| 12. ADR-0041 decision 2 says `cargo tree`; the script uses `cargo metadata` | Note | Fixed: a dated amendment to ADR-0041 (with the rules as built: names forbidden, outgoing allow-lists, the re-export pin) | `09d2acf` |
 | 13. B16's gated mutation surface is wider than `insert_stray_bit` | Note | Confirmed and completed here: the gated mutators are `IndexWriter::insert_stray_bit`, `IndexWriter::set_install_panic`, the `IndexShared::prune_hook` field, `LoadedIndexWriter::{set_code_limit, apply_replay}`, and (finding 8) `IndexWriter::{load, replay_exact, settle_loaded}`; the gated read accessors are `LatestValues::page_bound`, `PruneCursor::in_row`, `IndexWriter::positions` and the six `PositionState` getters (`codes`, `latest`, `dirty_since`, `dirty_values`, `bits`, `expected_bits`), `IndexShared::test_row_code`, and the images and checks listed under B16 | none |
 
 Checks before each code commit: `cargo fmt --all --check`, both clippy runs,
@@ -1377,7 +1377,7 @@ To be confirmed by the coordinator's decision-log row 124.
 | Finding | Severity | Disposition | Fixing commit |
 | --- | --- | --- | --- |
 | F1. The slot rule of `check-disallowed.sh` did not scan `crates/rizzdb-index/src` since I2 (a planted `&row.values()[0]` in `shared.rs` passed) | Minor (lint) | Fixed before any further move: the fourth directory; the planted read is flagged (exit 1), reverted; `check-scripts.sh` passes | `8da9065` |
-| F2. I2 moved code of ADR 0016 (`rep`) and ADR 0022 (`file`, `persist`) without the dated amendments due in that commit | Minor (process) | Fixed: the two amendments, saying they follow `5c2536f`; the amendments of I3 and I4 are in the move commits (`check-move.py` reads docs files beside a move) | `adacf76`; `a93268a`, `9ba3834` |
+| F2. I2 moved code of ADR-0016 (`rep`) and ADR-0022 (`file`, `persist`) without the dated amendments due in that commit | Minor (process) | Fixed: the two amendments, saying they follow `5c2536f`; the amendments of I3 and I4 are in the move commits (`check-move.py` reads docs files beside a move) | `adacf76`; `a93268a`, `9ba3834` |
 | F3. The negative self-test `nested_closure_of_other_crate_changed` differs by callee path, so it does not test the nested-closure rule | Minor (tool test) | Fixed without changing the rule: three unit checks on literal MIR lines (a fixture cannot print another crate's closure offline, nor a non-closure segment after `{closure#N}`): a workspace crate's nested path erased, another crate's and one with a non-closure segment kept; each fails against its mutant of the rule | `62d574f` |
 | F4. `persist::decide` and `file::write_index_file_buffered` `pub` but used only inside the crate; also `PMap::node_bytes`, `PBitmap::chunk_count` | Minor | Fixed: all four `pub(crate)`; a doc link of `decide_capture` to `decide` a code span | `544e5a5` |
 | F5. Stale comments: `repr.rs` ("defined in `root.rs`"), `pbitmap.rs` (`index_file::…`), `rep.rs` (a doc on a private `use`) | Minor (docs) | Fixed, with the same kind in `sync_rep.rs`, `recovery.rs` and the engine's index-file tests | `35ab671` |
@@ -1450,12 +1450,12 @@ release differentials, the crash campaign.
 
 | Finding | Severity | Disposition | Fixing commit |
 | --- | --- | --- | --- |
-| F1. The engine's public API gained `rizzdb_txn::SyncStats::record_prune_install` (`pub` since `dd50537`) and `rizzdb_txn::BitmapScan::as_request` (`pub` since `58731b7`), against ADR 0041 decisions 7 and 8 | Minor (API) | Fixed: `record_prune_install` is `pub(crate)` (its one caller is in the crate); `as_request` is `#[doc(hidden)]` and one of the distinctive hidden methods `check_foundation_names.py hidden` forbids `rizzdb-query` and `rizzdb-bench` to call, with a fixture case (17/17 flagged) | `58b2cb1` |
+| F1. The engine's public API gained `rizzdb_txn::SyncStats::record_prune_install` (`pub` since `dd50537`) and `rizzdb_txn::BitmapScan::as_request` (`pub` since `58731b7`), against ADR-0041 decisions 7 and 8 | Minor (API) | Fixed: `record_prune_install` is `pub(crate)` (its one caller is in the crate); `as_request` is `#[doc(hidden)]` and one of the distinctive hidden methods `check_foundation_names.py hidden` forbids `rizzdb-query` and `rizzdb-bench` to call, with a fixture case (17/17 flagged) | `58b2cb1` |
 | F2. 56 `pub` items of `rizzdb-index` are used by nothing outside the crate in any build; a second group is production `pub` that only tests use from outside; the spec's two lists say otherwise | Minor (visibility) | Fixed: the 29 items of the first list outside the container API of `PMap`, `PBitmap`, `Candidates` (27 items, which stay `pub`) are `pub(crate)` (28 in `27359d8`, `record_prune_install` in `58b2cb1`), re-derived at HEAD by compiling the engine's library, `--workspace --all-targets` and the loom library tests, all warning-free. Of the second group, six get a `testing`-gated `pub` wrapper over a `pub(crate)` `_inner` function (`install_prune`'s pattern): `IndexWriter::apply_mutation`, `SyncReps::get_mut`, `LoadedIndexWriter::settle`, `file::read_index_file`, `IndexRoot::empty`, `PositionRoot::heap_bytes`. **What stays production `pub` and why** (a correction of the spec's "Features and tests" lists, to be confirmed by row 126): `LoadedIndexWriter::from_loaded` and `from_file` (the recovery path calls them inside the crate; the spec listed them as gated, which they cannot be as production code; a gated wrapper was not added, per the coordinator); the types `IndexFileHeader`, `PositionHeader`, `IndexFileExpect`, `LoadedIndex`, `LoadedPosition`, `SettlePath`, `Settled` (they appear in the signatures of `pub` items: a type in a public signature must be `pub`); `ROW_CHECK_VALUES` (a constant the staying tests read; gating it needs a second name); the fields `IndexRoot::lower` and `PositionRoot::dirty_by_ts` (fields of `pub` data types whose other fields the engine's reads use; gating one field means an accessor and edited test sites, not a mechanical change). The spec's statement that `position_mut`, `read_index_file`, `FIXED_LEN`, `READ_SLICE`, `SettlePath` and `Settled` are production `pub` "because the engine's glue calls them" no longer holds after I3: the first is `pub(crate)`, the second gated, the next two `pub(crate)`, the last two `pub` only as signature types | `27359d8`, `58b2cb1` |
 | F3. No check keeps a test hook of `rizzdb-index` behind the `testing` feature (a planted ungated block passed every check) | Minor (lint) | Fixed: `scripts/check_index_gates.py` in `check-disallowed.sh`: an item of `crates/rizzdb-index/src` whose doc starts `**Test support**` or `**Test only**` has a `cfg` requiring the feature on itself or an enclosing block (fixture 6/6; every gated documented item and block of the crate given the marker first). Plant: the gate of the `impl IndexWriter` block of `for_tests` removed: exit 1, the block named; reverted. `check-scripts.sh` passes | `3242bfe` |
 | F4. The cap of `ordered.rs` is met only by the child file `ordered/probe.rs`, counted as production | Minor (criterion 3) | Fixed: `ordered/probe.rs` (wholly `testing`-gated) is in `count-lines.sh`'s `support_files`, the header says a file split out later with only gated code is listed in its commit, and the module doc drops the cap note. Counts at HEAD (item 8's field paths added a line to each): `ordered.rs` 284 of 290; 306 with the probe (22, now support); at `e517764` 283 and 303 | `831610a` |
 | F5. `34c1448` advanced the clock until the waiter returned, so the test passed for any finite timeout | Minor (test) | Fixed: at most two advances, each followed by a bounded real-time wait (5 s); otherwise the waiter is released and the test fails. Verified: plain 0.02 s; with a 50 ms waiter delay passes (5.6 s); with the engine's deadline made 1 000 times the timeout, fails in 11.4 s instead of hanging; both reverted. A deadline below about twice the timeout would still pass (two advances by design) | `97be2c8` |
-| F6. ADR 0032's amendment of 2026-11-29 calls `Txn::facet_counts_filtered` the Context's `Txn::facet_counts` renamed | Minor (docs) | Fixed: a dated correction under it (the Context's `Txn::facet_counts` still exists in `txn.rs` and `index/read.rs`; decision 2's call and its two forms stay in `facets.rs`) | `7e78e95` |
+| F6. ADR-0032's amendment of 2026-11-29 calls `Txn::facet_counts_filtered` the Context's `Txn::facet_counts` renamed | Minor (docs) | Fixed: a dated correction under it (the Context's `Txn::facet_counts` still exists in `txn.rs` and `index/read.rs`; decision 2's call and its two forms stay in `facets.rs`) | `7e78e95` |
 | F7. The crate doc and the manifest's `description` of `rizzdb-index` list what I2 moved; `testing.rs` has no module doc | Minor (docs) | Fixed: both name every module and the engine's glue; `testing.rs` documents the test writer family and the decode fixture | `37de342` |
 | F8. The hook's `Once` stayed in the framework's module after the move | Note | Fixed: back in `testing.rs` as a private static; the panic messages through a local stay (the same text) | `6f7f048` |
 | F9. 21 `dead_code` allowances on items that are `pub` in a library | Note | Fixed: removed; two come back on the `heap_bytes` that F2 narrowed (only the crate's tests call them); every build warning-free, loom included | `20a631b` |

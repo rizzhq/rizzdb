@@ -1,7 +1,7 @@
-# Phase 64 — Query Memory Pool (`#37`)
+# Phase 64 — Query Memory Pool (ISS-0037)
 
 - **Status:** Done (2026-12-02)
-- **Roadmap item:** `#37`
+- **Roadmap item:** ISS-0037
 - **Goal:** Only a hash join's build side counted against a budget; everything else a query
   kept (a sort's input, its collected output, aggregate groups, materialized join results, the
   SQL playground's whole result) grew the process. On Cloud Run's 512 MiB the demo was killed by a

@@ -3,7 +3,7 @@
 - **Date:** 2026-11-25
 - **Reviewer:** Antigravity (independent review agent; code, specs, ADRs, decision log and raw GCP outputs inspected directly, nothing built or run)
 - **Commit reviewed:** `7f1abbfe45d39bed0f3ebbeca9b6e8d202894f0b` (Phase 27 close)
-- **Scope:** P2 development process (Phases 18–27, `docs/development-process.md`, `docs/specs/phase-18..27*`, ADRs 0023–0040, `docs/p2-decision-log.md`) and full-codebase architecture and component quality (`crates/*`, `tests/model`, `scripts/`).
+- **Scope:** P2 development process (Phases 18–27, `docs/development-process.md`, `docs/specs/phase-18..27*`, ADR-0023–ADR-0040, `docs/p2-decision-log.md`) and full-codebase architecture and component quality (`crates/*`, `tests/model`, `scripts/`).
 
 ---
 
@@ -54,7 +54,7 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
 3. **Deterministic counter gates and host-calibrated prediction:** Counter gates (`rows_fetched`, `dirty_inserts`, `values_checked_fused`, `wal bytes/commit`) removed VM timing noise. Phase 27a's GCP prediction rule (applying local fractional savings to GCP per-step times before writing code) predicted **2.40×** and measured **2.41×** (`phase-27-p2-measurements.md:539-541`).
 4. **Mutation-checked tests:** Adopted after Phase 24b exposed vacuous test oracles (`phase-24b-...md:1702-1707`); Phases 25–27 demonstrated strong mutant-kill rates (e.g., 16/16 caught in 25a A7 and A9).
 5. **Cloud Run GCP gateway & staged measurement:** Ephemeral Spot VMs with self-cleanup, reading run 1 before launching runs 2–3 (`phase-27-p2-measurements.md:695-696`), mid-phase diagnostic runs (`p26a-check-1`), kernel recording + pre control runs on image drift (`p22-pre-4`), and pre-registered reuse rules (Phase 27 decision 17 saved ~$1.6 and ~6 h).
-6. **Self-verifying mechanical invariants:** `scripts/check-disallowed.sh` tests its own fixtures to guarantee that rules for `Vfs`/`Clock`/`Executor`, `Row::slot`, `TableProbe`, single type dispatch (ADR 0026), `unsafe` confinement (ADR 0028), and deleted projection identifiers (ADR 0035) actually fire.
+6. **Self-verifying mechanical invariants:** `scripts/check-disallowed.sh` tests its own fixtures to guarantee that rules for `Vfs`/`Clock`/`Executor`, `Row::slot`, `TableProbe`, single type dispatch (ADR-0026), `unsafe` confinement (ADR-0028), and deleted projection identifiers (ADR-0035) actually fire.
 
 ### 2.3 What did NOT work or caused waste and risk
 
@@ -62,9 +62,9 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
    - `docs/development-process.md:39-40` states *"One round is the rule."* P2 averaged 1.9 rounds/spec and spiraled on large phases: **Phase 25 took 4 spec rounds (84 findings, 3,997 lines / 361 KB)**; **Phase 26 took 3 rounds (45 findings, 2,400 lines / 203 KB)**.
    - Half of every large spec is an append-only execution diary (`Implementation notes`: 1,511 lines in Phase 25, 922 in Phase 24, 909 in Phase 26), making specs impractical to read as design contracts.
 2. **Process-vs.-reality drift and silent skips:**
-   - **Mandatory `ultra` code review skipped on a trust-boundary change:** `phase-27-p2-measurements.md:169,462-464` explicitly required `/code-review` at `ultra` if `27a/2` moved ADR 0034's fused check into a code-domain loop. Commit `0766432` did exactly that (`encoding.rs` `unpack_for` / `select_i64`), yet **no code review is recorded** in Phase 27's Review log (`:634-661`) or the decision log (`p2-decision-log.md:59`). Phase 25b/B5 also skipped agent review (`p2-decision-log.md:54`), and Phase 25a/A3 (`203cdb6`) was accidentally pushed unreviewed (`p2-decision-log.md:43`).
+   - **Mandatory `ultra` code review skipped on a trust-boundary change:** `phase-27-p2-measurements.md:169,462-464` explicitly required `/code-review` at `ultra` if `27a/2` moved ADR-0034's fused check into a code-domain loop. Commit `0766432` did exactly that (`encoding.rs` `unpack_for` / `select_i64`), yet **no code review is recorded** in Phase 27's Review log (`:634-661`) or the decision log (`p2-decision-log.md:59`). Phase 25b/B5 also skipped agent review (`p2-decision-log.md:54`), and Phase 25a/A3 (`203cdb6`) was accidentally pushed unreviewed (`p2-decision-log.md:43`).
    - **Unused `Reviewed` status & fragmented review logs:** Only 14 of 139 work items across P2 were updated to `Reviewed` in their spec tables (9 of 11 specs left items permanently at `Implemented`). Phase 24 placed all 5 code-review rounds inside `Implementation notes`, leaving 0 code rows in `Review log`.
-   - **ADR immutability violated in practice:** `docs/development-process.md:13` says accepted ADRs are never edited, yet at least 12 accepted ADRs (`0002`, `0012`, `0014–0019`, `0023–0024`, `0032`, `0034–0035`, `0037`) received `Amendment note` sections or inline edits; only ADR 0007 was formally superseded.
+   - **ADR immutability violated in practice:** `docs/development-process.md:13` says accepted ADRs are never edited, yet at least 12 accepted ADRs (`0002`, `0012`, `0014–0019`, `0023–0024`, `0032`, `0034–0035`, `0037`) received `Amendment note` sections or inline edits; only ADR-0007 was formally superseded.
    - **Unregulated phase pipelining:** Phases 22–23 started before prior phases' measurements finished, pushing regressions across multiple phases.
 3. **Systematic 2.1×–3.7× size underestimates and flawed LOC cut rules:**
    - Complex phases routinely overran line estimates by 2.1×–3.7× (heavily driven by review-mandated tests: 6,132 of 12,973 insertions in 25a A1–A6b and ~2,300 of 6,027 in 26a/2–3 were tests).
@@ -101,7 +101,7 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
 ### 3.2 Component-by-component evaluation
 
 #### A. `crates/rizzdb-core`
-- **Strengths:** Single type-dispatch point (`types.rs`, ADR 0026) works cleanly and is lint-enforced; small-buffer memcomparable `Key` (`key.rs:76-152`, 22 B inline, 8 B BE fast-path compare, total decoder); strongly-typed IDs (`ids.rs`); clean `ValueRange::i64_bounds` (`batch.rs:597-638`).
+- **Strengths:** Single type-dispatch point (`types.rs`, ADR-0026) works cleanly and is lint-enforced; small-buffer memcomparable `Key` (`key.rs:76-152`, 22 B inline, 8 B BE fast-path compare, total decoder); strongly-typed IDs (`ids.rs`); clean `ValueRange::i64_bounds` (`batch.rs:597-638`).
 - **Weaknesses & bugs:**
   1. **OOB panic vector in `DataType::Decimal` (`types.rs:49-54`):** Public struct fields `precision: u8, scale: u8` bypass `DataType::decimal(p, s)`. Constructing `precision > 18` panics on `POW10[precision as usize]` (`types.rs:31, 460, 520, 639`). Wrap in a validated newtype.
   2. **Expensive `NULL` push in `Column::push` (`batch.rs:238, 248-250`):** Every `NULL` in a `Text` column allocates `Arc::from("")`, and every `NULL` in a `Json` column runs a **full `serde_json` parse** via `Json::parse("null")`. Use shared static empty `Arc<str>` / `Json` singletons.
@@ -118,12 +118,12 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
   4. **Monolithic `manifest.rs` (1,777 prod LOC):** Should be split into types, snapshot codec, validation, and `ComponentEdit::apply` (matching `manifest/edit.rs`). Minor duplication in `Checkpointer::install` (`checkpoint.rs:956-1021`) and WAL segment double-counting in `try_cleanup` (`checkpoint.rs:1187-1192`).
 
 #### C. `crates/rizzdb-column` — retire and fold into `rizzdb-lsm`
-- After Phase 25b retired resident projections (ADR 0035), `rizzdb-column` holds only **~1,258 real prod LOC** (row-tree memtable `DeltaWriter`/`DeltaRoot`/`DeltaCursor`, `Arena`, `SetOnce`, `MemSchema`) plus 221 LOC of the P0 test oracle (`oracle::DeltaStore`).
+- After Phase 25b retired resident projections (ADR-0035), `rizzdb-column` holds only **~1,258 real prod LOC** (row-tree memtable `DeltaWriter`/`DeltaRoot`/`DeltaCursor`, `Arena`, `SetOnce`, `MemSchema`) plus 221 LOC of the P0 test oracle (`oracle::DeltaStore`).
 - It is now a misnomer: on-disk columnar storage lives in `rizzdb-lsm`, columnar scanning lives in `rizzdb-txn`, and the other memtable (`keylog.rs`) already lives in `rizzdb-lsm` and imports `Arena`/`SetOnce` back from `rizzdb-column`.
 - **Dead projection code still runs in production:** `Chunk.shadows`, `DeltaWriter.shadow_prefix`, `shadows_open`, `DeltaRoot::reclaimable_at`, and `entries_at_or_below` have zero production callers, yet every `DeltaWriter::push` (`log.rs:567-577`) still updates the bitset and clones `shadow_prefix` at every chunk boundary.
 
 #### D. `crates/rizzdb-lsm`
-- **Strengths:** Column Format v2 (`group.rs`, `encoding.rs`) is genuinely well engineered: per-chunk CRC32C (`G1`), dense O(1) sequence addressing, clean-group timestamp/kind elision, `FusedCheck` (`encoding.rs:454-592`) verifying structural/canonicality/zone rules in one pass with decoding, scan-resistant `BlockCache::peek_chunk`, and exact heap-byte accounting verified via `stats_alloc`. `compact.rs` has clean ADR 0037 tiered intra-L0 + overlap-ratio L0→L1 picking with an explicit termination proof.
+- **Strengths:** Column Format v2 (`group.rs`, `encoding.rs`) is genuinely well engineered: per-chunk CRC32C (`G1`), dense O(1) sequence addressing, clean-group timestamp/kind elision, `FusedCheck` (`encoding.rs:454-592`) verifying structural/canonicality/zone rules in one pass with decoding, scan-resistant `BlockCache::peek_chunk`, and exact heap-byte accounting verified via `stats_alloc`. `compact.rs` has clean ADR-0037 tiered intra-L0 + overlap-ratio L0→L1 picking with an explicit termination proof.
 - **Weaknesses & bugs:**
   1. **Heap `Vec<u8>` allocation on EVERY `BlockCache` access (`cache.rs:232-236`):** `BlockCache::shard` hashes `&[key.0.get().to_le_bytes(), key.1.to_le_bytes()].concat()` instead of a stack `[u8; 16]`. Also uses a `BTreeMap` LRU, fixed 16 shards that silently refuse to cache chunks larger than `capacity / 16` (`cache.rs:321`), and per-chunk shard re-locking in `Drop for RunHandle` (`run.rs:3097-3101`).
   2. **Unbounded open file descriptors (`run.rs:1720`):** Each `RunHandle` permanently owns `Box<dyn VfsReadFile>` (~24 fds per million lines; hit `EMFILE` during the 50 M load). Needs an fd/table cache or small-run coalescing (tracked for Phase 29).

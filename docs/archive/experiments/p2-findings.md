@@ -91,8 +91,8 @@ At the measured `crates/` tree (`556a9e3` changed only `scripts/bench/gce-startu
   `async_crash_loops_*`, `crashes_in_every_build_step`, `crash_loop_with_backup_stream`, and the
   300-run campaign: 300 passed, 0 failed, no panic, 472 s.
 - Delivered by Phase 22 (memcomparable keys, composite primary keys, `Decimal`/`Date`/`Timestamp`,
-  partial-column updates; ADRs 0025–0027) and Phase 23 (unique, range and composite ordered
-  indexes with online builds; ADRs 0029–0030).
+  partial-column updates; ADR-0025–ADR-0027) and Phase 23 (unique, range and composite ordered
+  indexes with online builds; ADR-0029–ADR-0030).
 
 ## Criterion 6 — where it was read
 
@@ -114,7 +114,7 @@ launched.
   has no flush; the figure is a fixed debt (a ≈ 6.5 MB flush and a ≈ 76 MB drain of the existing
   tree) divided by a 10 × smaller logical change, so it measures that fixed cost, not how write
   amplification follows change ([phase-26-results.md](phase-26-results.md)).
-- Delivered by Phase 26's change-driven storage policy and manifest edit log (ADRs 0036–0037),
+- Delivered by Phase 26's change-driven storage policy and manifest edit log (ADR-0036–ADR-0037),
   with Phase 25's column format.
 
 ## P1 criteria under criterion 7

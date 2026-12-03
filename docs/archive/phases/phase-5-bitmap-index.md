@@ -3,7 +3,7 @@
 - **Status:** Implemented (2026-11-01; approved 2026-11-01, agent judgment; decisions delegated by the user)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 5](../prototype-plan.md#phase-5--m5-index-framework--bitmapfacet-index-2-weeks)
 - **ADRs accepted with this spec:** 0008 (bitmap index as candidate superset with recheck),
-  amended as below; ADR 0012 amended. Relies on 0003, 0006, 0007, 0011 (accepted).
+  amended as below; ADR-0012 amended. Relies on 0003, 0006, 0007, 0011 (accepted).
 
 ## Goal and exit criteria
 
@@ -40,7 +40,7 @@ pruning at the GC horizon; `Engine::rebuild_index` with subscription cancellatio
 `index_lookup`, `facet_counts` and their scan references; history ops; the tests above.
 
 **Out of scope:** `drop_index` (no DDL removes anything in P0), nullable indexed columns,
-multi-column or range indexes, exact versioned bitmaps (ADR 0008 alternative), planner
+multi-column or range indexes, exact versioned bitmaps (ADR-0008 alternative), planner
 integration (Phase 6).
 
 ## Design
@@ -94,7 +94,7 @@ struct IndexState {
   subscription (`Subscription::cancel()` marks it disconnected; `publish` drops cancelled
   subscriptions in its `retain`), `Registered`.
 - **Coverage** = `[max(Tb, pruned), complete_through]` while built (as projections). Every query
-  holds a pin at or above any prune horizon (ADR 0006), so the `max` never excludes an admitted
+  holds a pin at or above any prune horizon (ADR-0006), so the `max` never excludes an admitted
   query; scans also `debug_assert!(T >= pruned)`.
 - **Prune(H)** (from `Engine::gc`, after the row store's GC), decoupled so that the store lock
   and an index lock are never held together (the Phase 4 rule stays):
@@ -137,7 +137,7 @@ impl Txn<'_> {                       // and ReadTxn, without overlay
   catalog (`UnknownIndex`), value type (`TypeMismatch`; `Null` is a mismatch), coverage
   (`NotCovered`).
 - **Capture:** the coverage check and the `Arc` clone of the bitmaps happen under **one** index
-  read lock acquisition (ADR 0008: atomic `(bitmaps, complete_through)`), so a concurrent reset
+  read lock acquisition (ADR-0008: atomic `(bitmaps, complete_through)`), so a concurrent reset
   cannot hand a covered query empty bitmaps.
 - **Lookup:** candidates = `bitmaps[value]`; recheck each candidate's visible row at `read_ts`
   under one store read lock (value must equal); then the shared `overlay()` helper.
@@ -157,7 +157,7 @@ maintenance rebuilds), `index_stats()`.
 
 ### ADR amendments
 
-ADR 0008:
+ADR-0008:
 - "A query may use the index only if it is `READY` and `T` is in coverage" becomes: coverage
   decides (`CatchingUp` or `Ready`), consistent with projections (Phase 4); `READY` is
   informational.
@@ -168,7 +168,7 @@ ADR 0008:
 - Pruning is two-step (compute keep-sets under the store lock, apply under the index write lock if
   nothing newer was applied and the epoch is unchanged) instead of "under the apply lock".
 
-ADR 0012: P0 DDL is `create_table`, `create_projection` and `create_index`; `drop_index` is not
+ADR-0012: P0 DDL is `create_table`, `create_projection` and `create_index`; `drop_index` is not
 in P0, and `rebuild_index` is an engine operation, not DDL.
 
 ### History changes
@@ -267,7 +267,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 1 | Prune cost under both locks stalls commits | Fixed: one-pass keep-sets, store lock only in step 1 |
 | spec | agent review 1 | Coverage lower bound inconsistent with projections | Fixed: `max(Tb, pruned)` |
 | spec | agent review 1 | Scan references must share error order; partition assumption | Fixed: stated; `debug_assert` |
-| spec | agent review 1 | ADR 0012 and ADR 0008 lifecycle not amended | Fixed: amendments listed |
+| spec | agent review 1 | ADR-0012 and ADR-0008 lifecycle not amended | Fixed: amendments listed |
 | spec | agent review 1 | Cut `last_received` and the dead skip | Fixed: removed |
 | 3 | code review | Stress tests hung instead of failing when a reader assertion fired (`done` set after joins) | `StopOnDrop` guard in all three stress scopes |
 | 2 | code review | Discarded-build branch and both epoch checks untestable (mutant survived) | Build split into `install`, unit-tested after a reset; prune epoch check documented as defence in depth |

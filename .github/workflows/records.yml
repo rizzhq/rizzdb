@@ -1,0 +1,30 @@
+name: Records
+
+# Issues, ADRs and the references to them (docs/development-process.md#identifiers): on every
+# push to `main` that changes the docs or the records script, which `ci.yml` does not run on,
+# and by hand. The same two checks run in `ci.yml` on code pushes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "AGENTS.md"
+      - "scripts/records.py"
+      - ".github/workflows/records.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: records-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  records:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: scripts/records.py check
+      - run: cargo xtask check-disallowed

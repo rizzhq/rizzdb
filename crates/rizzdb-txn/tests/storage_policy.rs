@@ -1,4 +1,4 @@
-//! Phase 26 item 26a/4 (exit 3, ADR 0037): the change-driven storage policy through the
+//! Phase 26 item 26a/4 (exit 3, ADR-0037): the change-driven storage policy through the
 //! engine. No storage decision reads the clock (`storage_bytes_ignore_the_clock`); a deleted
 //! table reclaims its space once it is idle by volume, while a tree that keeps flushing, or is
 //! written once per 1.05 × `checkpoint_wal_bytes`, makes no idle push-down, and a 2.1 C trickle
@@ -166,7 +166,7 @@ fn filled(e: &Engine, name: &str, rows: i64) -> TableId {
     t
 }
 
-/// Exit 3, the clock (ADR 0037 decision 4): the same 20 000-commit sequence, driven without
+/// Exit 3, the clock (ADR-0037 decision 4): the same 20 000-commit sequence, driven without
 /// an executor by `maintain()` and `maintain_storage()`, holding no pin across commits (every
 /// transaction ends before the next begins), writes byte-identical run, system, index and
 /// manifest totals and the same flushes, compactions and installs whether the simulated clock
@@ -255,7 +255,7 @@ fn clock_run(storage: RowStorage, tick: Duration) -> [u64; 7] {
     ]
 }
 
-/// Exit 3, reclamation (ADR 0037 rule 4): a table whose rows were all deleted and flushed keeps
+/// Exit 3, reclamation (ADR-0037 rule 4): a table whose rows were all deleted and flushed keeps
 /// its tombstones in level 0 while it was just flushed (the byte rule never fires on a quiet
 /// tree), and once `checkpoint_wal_bytes` of other tables' WAL passed without a write or flush
 /// of it, an idle push-down takes them to their base level, where they and the rows they hide
@@ -425,7 +425,7 @@ fn row_tombstones(e: &Engine, t: TableId) -> u64 {
         .sum()
 }
 
-/// Spec note 70 (26a/4 follow-up, ADR 0037 rule 4): an explicit `checkpoint_flushing` marks a
+/// Spec note 70 (26a/4 follow-up, ADR-0037 rule 4): an explicit `checkpoint_flushing` marks a
 /// quiet tree idle although its own flushes just reset the volume mark, so the next storage
 /// steps push a delete-heavy level 0 down without other traffic and without the cost limit:
 /// level 0 is empty and no tombstone is left at the base level. Failed before the note: the
@@ -514,7 +514,7 @@ fn explicit_idle_mark_expires_at_the_next_write_or_flush() {
 /// Exit 3 (round 1 M3): random keys with half deletes under tiny settings, then storage steps
 /// without new writes until none has work: they end within the lexicographic measure's bound
 /// (at most `LEVELS` moves per entry plus one per level-0 run; every write is at most one entry
-/// per tree), and every hold outside the commit section stays within ADR 0019's work bound.
+/// per tree), and every hold outside the commit section stays within ADR-0019's work bound.
 #[test]
 fn delete_heavy_l0_terminates() {
     for storage in [RowStorage::Lsm, RowStorage::Column] {

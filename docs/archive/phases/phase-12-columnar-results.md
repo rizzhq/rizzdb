@@ -2,7 +2,7 @@
 
 - **Status:** Implemented (2026-11-03; approved 2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 12; P1 exit criterion 7 (the V3 part)
-- **ADRs:** 0021 (columnar query results; accepted with this spec), which amends 0009 for
+- **ADRs:** 0021 (columnar query results; accepted with this spec), which amends ADR-0009 for
   results only; relies on 0009 (batch type, `Dict`, logical `Column` equality) and 0010 (value
   order, float semantics), both accepted
 - **RFC:** [0001](../rfcs/0001-storage-engine.md) section 8.7 (decision 1)
@@ -78,11 +78,11 @@ In:
 Out:
 
 - **Scan batches and the `Reader` trait**: unchanged. Scans keep returning `Batch` with
-  `row_ids` (ADR 0009, as amended by ADR 0021: results only). No change in `rizzdb-txn` or
+  `row_ids` (ADR-0009, as amended by ADR-0021: results only). No change in `rizzdb-txn` or
   `rizzdb-column`.
-- **Streaming results**: a `Vec`, not a stream (ADR 0021: the stream comes with the wire
+- **Streaming results**: a `Vec`, not a stream (ADR-0021: the stream comes with the wire
   protocol).
-- **Arrow**: no dependency; the mapping stays mechanical (ADR 0009).
+- **Arrow**: no dependency; the mapping stays mechanical (ADR-0009).
 - **Aggregation internals**: grouping, accumulation and the group-key sort are unchanged; only
   their output becomes columnar.
 - **Row-store scan input** (`rows_to_batch`): unchanged; it builds the scan batch, not the
@@ -125,7 +125,7 @@ impl Column {
     pub fn gather(&self, rows: &[usize]) -> Column;
 }
 
-/// Rows of a query result, stored by column (ADR 0021). Unlike `Batch`, it has no `row_ids`:
+/// Rows of a query result, stored by column (ADR-0021). Unlike `Batch`, it has no `row_ids`:
 /// projections and aggregates have no row identity.
 ///
 /// Invariant: at least one column; all columns have the same length.
@@ -151,7 +151,7 @@ impl ResultBatch {
 
 ```rust
 /// A query result: named, typed output columns and the rows in the defined output order,
-/// stored as column batches (ADR 0021). Equality is logical (see `PartialEq`).
+/// stored as column batches (ADR-0021). Equality is logical (see `PartialEq`).
 ///
 /// Invariants: every batch has `columns.len()` columns, column `i` of type `columns[i].1`;
 /// no batch is empty (an empty result has no batches).
@@ -236,7 +236,7 @@ every logical row `r` and column `c`, `a`'s value equals `b`'s (per `Column` equ
 flags equal, valid values equal; `Dict` equals `Text` with the same strings). Fast path: when
 both have the same sequence of batch lengths, compare batch columns with `Column::eq`;
 otherwise walk both row views in lockstep and compare `get(c)`. Float values compare as
-`Value` (`F64`: NaN equals NaN, −0.0 equals 0.0, ADR 0010), as today.
+`Value` (`F64`: NaN equals NaN, −0.0 equals 0.0, ADR-0010), as today.
 
 **Row-view cost.** `rows()` and `RowView` are two words per step, no allocation. `get` costs
 one `Value` construction: a copy for `Int64`/`Float64`/`Bool`, an `Arc` clone (one atomic
@@ -317,7 +317,7 @@ pub(crate) fn cmp_slots(col: &Column, i: usize, j: usize) -> Ordering;
 Validity first: if either slot is NULL, the result follows from the validity flags alone (both
 NULL → `Equal`, NULL < any value) and no code or value of a NULL slot is read (a NULL slot's
 code is unspecified, possibly out of range, `Dict` doc). Then `Int64` by `i64`; `Float64` by
-`F64::cmp` (ADR 0010 total order); `Bool` by `bool`; `Text` by `str`; `Dict`: if both codes
+`F64::cmp` (ADR-0010 total order); `Bool` by `bool`; `Text` by `str`; `Dict`: if both codes
 are below `dict.len()` compare codes, else compare `d.string(a)` with `d.string(b)`. `Json`
 never reaches it (`bind` rejects ORDER BY on JSON). `Desc` reverses the result, so NULL sorts
 last, as today.
@@ -352,7 +352,7 @@ logical row and column.
 
 No new concurrency. A `ResultSet` is an owned value (`Send + Sync`: `Arc`s and `Vec`s), built
 after the scan returned, under no lock; it outlives the transaction. The read paths' locking
-and publication rules (Phase 11, ADR 0016, ADR 0019) are untouched.
+and publication rules (Phase 11, ADR-0016, ADR-0019) are untouched.
 
 ### V3 re-run
 
@@ -410,7 +410,7 @@ column of the verdict table for V3; V1, V2, V4 "not re-run"):**
 - the index counters line (candidates, rechecked, projection fetches, store fetches) and the
   lookup traces (moved / gathered columns);
 - reported only: the dirty variant;
-- verdict, stating that the official figure excludes client row assembly (ADR 0021: rows are
+- verdict, stating that the official figure excludes client row assembly (ADR-0021: rows are
   assembled only at an API boundary that needs them), and the remaining gap if V3 is still
   falsified; a still-falsified V3 is named as an item for the P1 joint review (Phase 7
   findings F2 gets a "Phase 12 update" line).
@@ -443,8 +443,8 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 
 1. **Own `ResultBatch` type, not `Batch` with empty `row_ids`.** `Batch::len()` and every scan
    consumer rely on one `RowId` per row; a separate type keeps that invariant for scans and
-   makes "results have no row identity" (ADR 0021) a type fact.
-2. **`Vec<ResultBatch>`, no stream** (ADR 0021): the executor produces one batch today; a
+   makes "results have no row identity" (ADR-0021) a type fact.
+2. **`Vec<ResultBatch>`, no stream** (ADR-0021): the executor produces one batch today; a
    stream needs the wire protocol's flow control.
 3. **No guaranteed batch size.** The engine emits one batch per non-empty result; re-chunking
    would cost a copy for no consumer. Callers must not depend on boundaries; the reference's
@@ -455,7 +455,7 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
    error, not a query error; the metadata cannot drift from the batches.
 6. **Logical `PartialEq` on `ResultSet`** rather than a separate comparison function: the bench
    and differential tests compare results with `assert_eq!` and keep working unchanged;
-   ADR 0009's logical `Column` equality already ignores physical text form.
+   ADR-0009's logical `Column` equality already ignores physical text form.
 7. **Borrowed row view with per-cell `Value`s and an explicit `to_rows()`**, no `Index` impl
    and no random access by logical row: the cost of rows stays visible at the call site.
 8. **Move when the selection is the identity, gather otherwise; LIMIT before the gather**
@@ -481,7 +481,7 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 15. **Results recorded in `phase-7-results.md`** beside the 7b and 7c re-runs, so V3's history
     stays on one page; P1 exit criterion 7's remaining parts (V1, V2, V4, and V3 again) run in
     Phase 17.
-16. **The official V3 figure excludes client row assembly** (ADR 0021); `to_rows()` on both
+16. **The official V3 figure excludes client row assembly** (ADR-0021); `to_rows()` on both
     paths and the speedup including it are reported beside it, so the reader sees both
     (review 1, finding 3). A still-falsified V3 is a joint-review item, not a phase blocker.
 17. **`Trace` carries moved/gathered column counts** as the test-visible zero-copy signal,
@@ -502,7 +502,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 1 | Core result types: `Column::gather`, `Column::data_type`, `ResultBatch`, new `ResultSet` (private fields, `new`, `from_rows`, accessors, `rows()`/`RowView`/`Rows`, `to_rows`, logical `PartialEq`, logical `Debug`); exports. Mechanical migration so the workspace builds: `exec.rs` returns `ResultSet::from_rows` of its current rows (behavior-equal, temporary), the reference returns `from_rows`, `matches` (lockstep with the end-together check) and every caller read through `rows()`/`to_rows()`/`columns()`; the `tolerance` doc comment. Tests U1–U4 | EC 1, 3, 5; all existing tests pass | — | Reviewed | 886f9d5, 28b03ee |
 | 2 | Columnar execution in `exec.rs`/`kernels.rs`: `project` (move or gather), `order_rows` with `cmp_slots`, LIMIT before gather, columnar `aggregate` output; no `Vec<Value>` per output row; `Trace::moved_columns`/`gathered_columns`. Tests U5, U6; D1 and D3 pass | EC 2; D1, D3 | 1 | Reviewed | c2e250a, 28b03ee |
 | 3 | Reference evaluator packs output into 3-row batches (`REFERENCE_BATCH_ROWS`); test D2 | EC 4 | 1 | Reviewed | 834a149, 28b03ee |
-| 4 | V3 harness: per-path lookup `Trace`s and result row counts in `V3Point`, `to_rows()` medians on both paths for every category at ≤ 1 %, the B1 trace assertions; then the measurement from a separate commit: before/after worktrees (cherry-picked branch if needed), three alternating runs, count-median noise control; ten-minute correctness run (R1); "Phase 12 re-run" section and V3 verdict column in `docs/archive/experiments/phase-7-results.md`; F2 update in `phase-7-findings.md`; ADR 0009 amendment note pointing to ADR 0021 (accepted with this spec) | EC 6, 7; B1 | 2, 3 | Reviewed | a8ea3e4 (harness), 428d1f5 (results), item 4 review commit (after 428d1f5) |
+| 4 | V3 harness: per-path lookup `Trace`s and result row counts in `V3Point`, `to_rows()` medians on both paths for every category at ≤ 1 %, the B1 trace assertions; then the measurement from a separate commit: before/after worktrees (cherry-picked branch if needed), three alternating runs, count-median noise control; ten-minute correctness run (R1); "Phase 12 re-run" section and V3 verdict column in `docs/archive/experiments/phase-7-results.md`; F2 update in `phase-7-findings.md`; ADR-0009 amendment note pointing to ADR-0021 (accepted with this spec) | EC 6, 7; B1 | 2, 3 | Reviewed | a8ea3e4 (harness), 428d1f5 (results), item 4 review commit (after 428d1f5) |
 
 **Order:** 2 and 3 are file-disjoint (`rizzdb-query/src` vs `tests/model/src/query.rs`), but
 both commit to `main`; they run sequentially in one working tree, or in parallel only in
@@ -585,13 +585,13 @@ the work item becomes `Reviewed`.
 | --- | --- | --- | --- |
 | spec | agent review 1 | 1 The V3 baseline could differ from "after" by other phases' commits, and "after" was the results commit | "After" is item 4's harness commit; `S..after` must contain only `phase-12/*` commits, else a cherry-picked branch (V3 re-run, "Baseline"; decision 14) |
 | spec | agent review 1 | 2 No noise control between the before and after sessions; outcome if V3 stays falsified unstated | Count medians (unchanged by this phase) must agree within ±10 %, else the session is repeated; a still-falsified V3 is a joint-review item (EC 7, "Noise control") |
-| spec | agent review 1 | 3 The official figure hides the row-assembly cost that ADR 0021 moves to the client | `to_rows()` on both paths for every category ≤ 1 % and the speedup including it reported beside the official figure; verdict states the exclusion (decision 16) |
+| spec | agent review 1 | 3 The official figure hides the row-assembly cost that ADR-0021 moves to the client | `to_rows()` on both paths for every category ≤ 1 % and the speedup including it reported beside the official figure; verdict states the exclusion (decision 16) |
 | spec | agent review 1 | 4 The zero-copy path is only unit-tested; nothing shows the V3 lookups take it; pushdown exactness is implicit | `Trace::moved_columns`/`gathered_columns`, asserted on both forced lookup paths in the 3 000-row V3 test (B1); pushdown exactness stated as an assumption (Algorithms; decision 17) |
 | spec | agent review 1 | 5 `cmp_slots` could read a NULL slot's unspecified code; sorted-dictionary assumption uncited | Validity checked before any code; U6 adds out-of-range NULL codes and an empty dictionary; producers cited, invariant relied on (decision 18) |
 | spec | agent review 1 | 6 Derived `Debug` prints batches, making `assert_eq!` failures unreadable | Custom logical `Debug`, truncated after 20 rows (Types; U3; decision 19) |
 | spec | agent review 1 | 7 `matches` could accept results whose iterators end at different points | Lockstep walk counts iterated rows and asserts both end together (Algorithms; D2) |
 | spec | agent review 1 | 8 The reference's 3-row chunking was presented as testing engine batching | Restated: it tests `ResultSet` iteration and equality on the expected side; ties under ORDER BY + LIMIT are covered by the history generator (EC 4, Algorithms) |
-| spec | agent review 1 | 9 Item 3 duplicated item 1's `matches` change; items 2 and 3 "in parallel" on `main` unsafe; ADR 0021 acceptance placement | Item 3 narrowed to chunking and D2; 2 and 3 sequential or in separate worktrees; ADR 0021 accepted with this spec, item 4 keeps only the ADR 0009 note (Work items) |
+| spec | agent review 1 | 9 Item 3 duplicated item 1's `matches` change; items 2 and 3 "in parallel" on `main` unsafe; ADR-0021 acceptance placement | Item 3 narrowed to chunking and D2; 2 and 3 sequential or in separate worktrees; ADR-0021 accepted with this spec, item 4 keeps only the ADR-0009 note (Work items) |
 | spec | agent review 1 | 10 API table missed the `tolerance` doc comment (`tests/model/src/query.rs:17`) | Added to the API table and item 1 |
 | spec | agent review 1 | 11 `Column::gather` clones `Dict` extras whole | Documented as a known O(distinct extras) cost (Types) |
 | 1–3 | agent code review | 1 (note) Spec bookkeeping: the implementation commits left items 1–3 `Pending` without commits and did not copy their agent-judgment decisions into Implementation notes; items 2–3 were implemented before item 1 was reviewed | Fixed in 28b03ee: statuses and commits recorded, decisions copied to Implementation notes, the batched review recorded there |

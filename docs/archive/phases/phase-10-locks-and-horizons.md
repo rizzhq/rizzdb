@@ -4,7 +4,7 @@
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 10; P1 exit criterion 4
 - **ADRs:** 0017 (two horizons, transaction kinds, pin policy, clock seam; accepted with this
   spec, amendments below), 0019 (lock-hold invariant; accepted with this spec, amendments
-  below); amends 0005, 0006, 0011, 0012 through them. Relies on 0013 (authority trait) and 0016
+  below); amends ADR-0005, ADR-0006, ADR-0011, ADR-0012 through them. Relies on 0013 (authority trait) and 0016
   (quoted: the commit-section tail of a swap or handover is outside the invariant).
 - **RFC:** [0001](../rfcs/0001-storage-engine.md) sections 8.1, 8.4, 8.5, questions 4, 8, 11
 
@@ -77,7 +77,7 @@ split into named phases (RFC question 8).
 
 **Out:**
 
-- The **flushing rule** of ADR 0017 (in-memory parts retained only by old read-only or
+- The **flushing rule** of ADR-0017 (in-memory parts retained only by old read-only or
   maintenance pins are flushed to disk): there is nothing to flush to before runs and segments
   exist. It arrives with the components that have on-disk parts: memtables and runs in Phase 13,
   column-primary generations in Phase 15. Phase 10 only reports the oldest pin ages.
@@ -109,7 +109,7 @@ split into named phases (RFC question 8).
 
 ## Design
 
-### Clock seam (ADR 0017, amends ADR 0011)
+### Clock seam (ADR-0017, amends ADR-0011)
 
 ```rust
 // rizzdb_txn::clock
@@ -133,13 +133,13 @@ impl SimClock { pub fn new() -> Arc<Self>; pub fn advance(&self, d: Duration); p
 
 - `EngineConfig::clock: Arc<dyn Clock>` (default `SystemClock`).
 - `std::time::Instant::now` and `std::time::SystemTime::now` join clippy's `disallowed-methods`
-  (ADR 0011 list; `scripts/check-disallowed.sh`'s fixture and expected count updated). Allowed,
+  (ADR-0011 list; `scripts/check-disallowed.sh`'s fixture and expected count updated). Allowed,
   with a local `#[allow]` naming this spec, only in `SystemClock::now` and in measurement code
   that decides nothing: lock-stats helpers, `ProjectionStats::build_nanos`, WAL sync timing,
   the bench and tests. `wait_until_covered`'s timeout is measured with `EngineConfig::clock`
   (review finding 9), so a `SimClock` test controls it too.
 
-### Transaction and pin kinds (ADR 0017, amends ADR 0005 and 0006)
+### Transaction and pin kinds (ADR-0017, amends ADR-0005 and ADR-0006)
 
 ```rust
 pub enum TxnKind { ReadWrite, ReadOnly }
@@ -161,13 +161,13 @@ pub type ReadTxn<'e> = Txn<'e>;
 - **One `Txn` type with a runtime kind** (the `ReadTxn` wrapper becomes an alias; the query
   crate's two `impl_reader!` collapse into one). `insert`, `update` and `delete` on a read-only
   transaction return `Error::ReadOnlyTransaction` before any other check; `commit()` of a
-  read-only transaction returns `Ok(None)` without taking the commit mutex (ADR 0005).
+  read-only transaction returns `Ok(None)` without taking the commit mutex (ADR-0005).
 - New error in `rizzdb-core`: `#[error("write in a read-only transaction")] ReadOnlyTransaction`.
 - **Maintenance pins:** subscription pins (`subscribe_at_current`, used by builds), compaction
   pins (`Pending`), checkpoint pins. They hold the version horizon only, are never revoked or
   expired by the registry, and count toward the oldest-pin metrics, reported per kind and per
   maintenance purpose (`PinAges`: build, compaction, checkpoint).
-- **Long operations re-pin per batch where their result allows it** (ADR 0017): GC steps and
+- **Long operations re-pin per batch where their result allows it** (ADR-0017): GC steps and
   prunes need no pin; builds and checkpoints need one consistent snapshot and keep theirs for
   their duration only (they run to completion within one task step).
 - **Pending compactions are cancellable** (review finding 3): a `Pending` compaction holds its
@@ -177,7 +177,7 @@ pub type ReadTxn<'e> = Txn<'e>;
   compaction is optional work and is requested again later. Counted in
   `RetentionStats::cancelled_compactions`.
 
-### Snapshot registry v2 (ADR 0006 as amended by ADR 0017)
+### Snapshot registry v2 (ADR-0006 as amended by ADR-0017)
 
 ```rust
 pub struct SnapshotPin {
@@ -224,7 +224,7 @@ pub enum Revocation { Revoked { ts: Timestamp }, HolderProtected, NothingPinned 
   `visible_ts`, and `version = min(conflict, first(other).ts)`. Each exclusion is one work item;
   at most `WORK_BOUND` exclusions per hold — if more remain, the hold is released and the walk
   continues in a new hold before the horizons are returned (review finding 4a).
-- **Monotonicity** (ADR 0006): a new pin is registered at or above the min of the remaining
+- **Monotonicity** (ADR-0006): a new pin is registered at or above the min of the remaining
   entries, which is never below a horizon already returned, because exclusion only removes
   entries. Both horizons are therefore monotonic.
 - **Revocation** (`revoke_horizon_holder`): let `v` be the version horizon. If no entry has
@@ -295,7 +295,7 @@ Consequences for the read paths:
 - **Error precedence of `commit()`:** `Poisoned`, then `SnapshotTooOld`, then `WriteConflict`,
   then durable errors.
 
-### Key uniqueness outside the commit section (ADR 0017)
+### Key uniqueness outside the commit section (ADR-0017)
 
 ```rust
 /// The row holding `key` visible at covered snapshot `ts` (uniqueness at insert time).
@@ -312,7 +312,7 @@ fn key_owner(&self, ts: Timestamp, key: &Value) -> Option<RowId>;
   `key_changed_after` inside the section) clears the flag for its duration and reports no
   work.
 
-### Authority trait changes (ADR 0013, Phase 10 shape)
+### Authority trait changes (ADR-0013, Phase 10 shape)
 
 ```rust
 // rizzdb_core
@@ -336,7 +336,7 @@ pub trait Authority: Send + Sync {
     /// Retained versions at `horizon` of `rows` (at most `WORK_BOUND`), with the
     /// `applied_through` they reflect, under one hold (index keep-sets). Replaces `retained_at`.
     fn retained_rows(&self, horizon: Timestamp, rows: &[RowId]) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>);
-    /// ADR 0017 retained bytes between the two horizons (definition below); O(log n).
+    /// ADR-0017 retained bytes between the two horizons (definition below); O(log n).
     fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64;
     /// Encoded bytes of the latest version of every live row (the budget's "live data size").
     fn live_bytes(&self) -> u64;
@@ -389,7 +389,7 @@ struct Change { commit_ts: Timestamp, row: RowId, cum: u64 }   // cum = Σ super
 - **Completeness:** a version becomes reclaimable at `H` only when a newer version with
   `commit_ts ≤ H` exists; that newer version's entry has `commit_ts ≤ H`, so a complete pass
   visits the row. Hence a complete pass equals the P0 full walk (differential test).
-- **Retained bytes** (ADR 0017, measurable definition for the reference authority): the sizes
+- **Retained bytes** (ADR-0017, measurable definition for the reference authority): the sizes
   of the versions that a prune at the conflict horizon would remove but a prune at the version
   horizon keeps:
 
@@ -405,7 +405,7 @@ struct Change { commit_ts: Timestamp, row: RowId, cum: u64 }   // cum = Σ super
   checkpoints): `apply` debug-asserts that a delete or update finds a live row, that an update
   keeps the key, and that an inserted key has no live owner.
 
-### GC, retention budget and revocation (ADR 0017)
+### GC, retention budget and revocation (ADR-0017)
 
 ```rust
 pub struct PinPolicy {
@@ -444,7 +444,7 @@ impl EngineInner { pub fn retention(&self) -> RetentionStats; }
 4. For every authority: `prune(h.version, work_batch)` until `more` is false (each step one
    hold). Then projections, then indexes (below).
 
-The engine has no logger: the "warning" of ADR 0017 is `RetentionStats::over_budget` and its
+The engine has no logger: the "warning" of ADR-0017 is `RetentionStats::over_budget` and its
 counter; the bench prints them.
 
 ### Incremental representation prunes
@@ -481,7 +481,7 @@ counter; the bench prints them.
   by the per-row root in Phase 11.
 - `Authority::retained_at` and `KeepSets::compute` over the whole table are removed.
 
-### Checkpoints from a pinned snapshot (amends ADR 0012's P0 practice; ADR 0002 deviation ends)
+### Checkpoints from a pinned snapshot (amends ADR-0012's P0 practice; ADR-0002 deviation ends)
 
 **`rizzdb-log` split.** `Durable` keeps the WAL writer and a row-free **meta state**; the
 checkpointer becomes a separate object the engine locks on its own:
@@ -513,7 +513,7 @@ pub trait CheckpointSource {
 }
 impl CheckpointSource for DurableState { /* recovery's re-persist and tests */ }
 impl Checkpointer {
-    /// Steps 1–2 of ADR 0012 for the state `header` + `source`; `Ok(false)` if the current
+    /// Steps 1–2 of ADR-0012 for the state `header` + `source`; `Ok(false)` if the current
     /// manifest already names `header.visible_ts`.
     pub fn write_from(&mut self, header: &DurableMeta, source: &mut dyn CheckpointSource) -> Result<bool>;
     pub fn checkpoint_ts(&self) -> Option<Timestamp>;
@@ -548,7 +548,7 @@ pub struct MirroredDurable { .. }            // create, open, commit, checkpoint
     offending mutation and the violated rule.
   - Recovery **fails hard** on such a record (no automatic skip). An operator option "stop
     replay before the record and report the lost suffix" is a follow-up for Phase 13
-    (recovery v2), recorded in the ADR 0017 and 0019 amendments.
+    (recovery v2), recorded in the ADR-0017 and ADR-0019 amendments.
 - **Meta apply:** `visible_ts`, catalog, `next_txn_id = max(.., txn_id + 1)`,
   `next_sequence = max(.., row_id.sequence + 1)` per mutated table.
 - **Encoding is unchanged:** `write_from` writes exactly `DurableState::encode`'s bytes. Each
@@ -563,7 +563,7 @@ pub struct MirroredDurable { .. }            // create, open, commit, checkpoint
 
 **Engine protocol** (`EngineInner::checkpoint`):
 
-1. Lock the **checkpoint mutex** (`EngineInner::checkpointer: Mutex<Checkpointer>`; ADR 0012's
+1. Lock the **checkpoint mutex** (`EngineInner::checkpointer: Mutex<Checkpointer>`; ADR-0012's
    single writer; lock order: checkpoint mutex → commit mutex).
 2. Commit-section hold (brief, O(catalog)): poisoned → `Poisoned`; `header =
    durable.meta().clone()`; a **maintenance pin** at `visible_ts` (equal to
@@ -573,7 +573,7 @@ pub struct MirroredDurable { .. }            // create, open, commit, checkpoint
    table's authority (store read hold, released) and calls `scan_chunk(ts, after, work_batch)`.
    Encoding, file writes, syncs, rename and manifest run without engine locks. Then `cleanup`.
 5. Drop the pin. An I/O error returns `Err` and leaves the engine usable (P0 behavior); a crash
-   at any point leaves the previous manifest in force (ADR 0012 order unchanged).
+   at any point leaves the previous manifest in force (ADR-0012 order unchanged).
 
 **Recovery:** `Engine::open` builds authorities from `Opened::state` and drops it; the
 engine holds no second copy of the rows (the mirror cost about one row image per live row,
@@ -605,16 +605,16 @@ registry, authority, projection or index locks, one at a time. Leaves: registry 
 subscription queues, projection and index map locks. An authority lock is never held with a
 projection or index lock (unchanged).
 
-### Lock-hold invariant (ADR 0019)
+### Lock-hold invariant (ADR-0019)
 
-**Items** (ADR 0019 plus Phase 10 precision): a row chain walked (reads, GC steps, keep-sets,
+**Items** (ADR-0019 plus Phase 10 precision): a row chain walked (reads, GC steps, keep-sets,
 checkpoint chunks), a change-list entry (prunes), a key's `RowId` (key lookups), a record
 (catch-up pumps), a pin excluded (registry). A point read is one item.
 
 **What reports work.** Only holds outside the commit section report work (`Timed::work`).
 Holds taken by the commit section itself (store read hold of the apply, authority write holds,
 the subscription push, the registry hold of `subscribe_at_current`) report none; they are the
-commit section (ADR 0019: outside the invariant). **Mechanism** (review finding 4d): the
+commit section (ADR-0019: outside the invariant). **Mechanism** (review finding 4d): the
 commit-section guard sets the thread-local `IN_COMMIT_SECTION` flag in every build (release
 included) for its lifetime; `Timed::work` and `Timed::exempt_work` record nothing while it is
 set. CI, the latency run and production therefore count the same holds.
@@ -685,7 +685,7 @@ not tmpfs; the report records CPU, device and file system):
 run, the device (overlay file system, VM, write cache) is assumed not to honor `fsync`. Then
 **nothing is decided**: the figures are recorded as invalid, group commit stays off, and the
 measurement is listed for the user's host in the P1 joint review (it does not block Phase 11;
-group commit stays off until then). The 5 ms target below is ADR 0019's `SimVfs` target reused for a real disk; there is no
+group commit stays off until then). The 5 ms target below is ADR-0019's `SimVfs` target reused for a real disk; there is no
 separate real-disk target in P1.
 
 **Decision rule:** adopt group commit (ADR, spec amendment and a work item before Phase 11)
@@ -708,7 +708,7 @@ recent-change table are in memory only. After recovery: no pins, both horizons e
 
 ### ADR amendments on acceptance
 
-ADR 0017 is accepted with these clarifications (recorded in its `Amendments` section in the
+ADR-0017 is accepted with these clarifications (recorded in its `Amendments` section in the
 approval commit):
 
 1. An **excluded** pin (expired read-write, revoked read-only) is removed from the registry and
@@ -732,11 +732,11 @@ approval commit):
    them. An operator option to stop replay before such a record and report the lost suffix is
    a follow-up for Phase 13 (recovery v2).
 
-ADR 0019 is accepted with: the item list above; only holds outside the commit section report
+ADR-0019 is accepted with: the item list above; only holds outside the commit section report
 work, decided by a thread-local flag the commit-section guard sets in all builds; the
 exempt-work table (each row with its unit and the phase that removes it); `Projection` and
 `Index` p99.9 hold targets enforced from Phase 11; the definition of single-row commit latency
-in the latency run; amendment 8 of ADR 0017 (shadow validator, hard failure at recovery,
+in the latency run; amendment 8 of ADR-0017 (shadow validator, hard failure at recovery,
 Phase 13 follow-up).
 
 ## Test plan
@@ -793,11 +793,11 @@ Phase 13 follow-up).
 None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 
 1. **One `Txn` type with a runtime kind** (`ReadTxn` becomes an alias), so
-   `Error::ReadOnlyTransaction` is a real runtime rule (ADR 0017, a future `BEGIN READ ONLY`),
+   `Error::ReadOnlyTransaction` is a real runtime rule (ADR-0017, a future `BEGIN READ ONLY`),
    instead of keeping the typed wrapper that has no write methods.
 2. **Exclusion with a read guard** (re-check after reading) rather than revocation that waits
    for in-flight reads: GC and commits never wait for readers, and a forgotten transaction is
-   excluded without its cooperation. Excluded pins leave both horizons (ADR 0017 amendment 1).
+   excluded without its cooperation. Excluded pins leave both horizons (ADR-0017 amendment 1).
 3. **Revoke only the horizon holder**: revoking a pin above an unrevocable holder frees
    nothing (amendment 2).
 4. **Retained bytes** = encoded sizes of versions between the horizons, via prefix sums over
@@ -1236,7 +1236,7 @@ the work item becomes `Reviewed`.
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
-| spec | agent review 1 | 1 (high) dropping row-level validation in `Durable::commit` lets an engine bug make the database unopenable (appended, acknowledged, `WalCorrupted` at replay) | Shadow validator in every test and bench harness; recovery error names the record; hard failure recorded in ADR 0017/0019 amendments; skip option deferred to Phase 13 |
+| spec | agent review 1 | 1 (high) dropping row-level validation in `Durable::commit` lets an engine bug make the database unopenable (appended, acknowledged, `WalCorrupted` at replay) | Shadow validator in every test and bench harness; recovery error names the record; hard failure recorded in ADR-0017/ADR-0019 amendments; skip option deferred to Phase 13 |
 | spec | agent review 1 | 2 cross-check and the coverage assertion race with a concurrent exclusion → false debug panics in the commit section | Cross-check under the read guard; coverage read before the final exclusion check |
 | spec | agent review 1 | 3 a pending compaction's maintenance pin can hold the horizon forever | Cancellation after the guarantee or when it holds the horizon over budget; per-purpose pin ages; "re-pin per batch" stated; tests |
 | spec | agent review 1 | 4 work-bound gaps: expired-prefix walk, projection scan merge, exempt units, commit-section mechanism | ≤ N exclusions per registry hold; scan merge exempt; units in the table; `Projection`/`Index` p99.9 expected misses until Phase 11; release-mode thread-local flag |
@@ -1245,7 +1245,7 @@ the work item becomes `Reviewed`.
 | spec | agent review 1 | 7 item 2 needs `scan_chunk`; loom extensions; exit criterion 7 too strong for indexes | Dependencies fixed; read-guard model extended in items 3, 4, 7; criterion 7 narrowed for indexes |
 | spec | agent review 1 | 8 clock read outside the registry lock breaks the expired-prefix argument | `now` read inside the lock in `pin_current`/`pin_at` |
 | spec | agent review 1 | 9 `wait_until_covered` timeout bypasses the clock | Routed through `EngineConfig::clock` |
-| spec | agent review 1 | 10 "pruned only inside the commit section" is implicit | Stated as an invariant, in ADR 0017 amendment 6, asserted in the loom model |
+| spec | agent review 1 | 10 "pruned only inside the commit section" is implicit | Stated as an invariant, in ADR-0017 amendment 6, asserted in the loom model |
 | 4 | agent code review | 1 (high) incremental GC hold grows with versions, not the batch: `prune_row` scans the chain backwards and drains an unbounded prefix (`reference.rs:86`, `:101`, `:397-421`); same reverse walk in `scan_chunk`/`key_range_chunk` | b388deb: binary search for the visible version; at most the step's budget of versions removed, counted as work; unfinished row keeps its entry; reads use binary search; hot-row test (`gc_of_a_hot_row_is_bounded_per_hold`) |
 | 5 | agent code review | 2 (low) `revoke_horizon_holder` collects every pin at the horizon under the registry lock and GC revokes one per call: O(K²) (`registry.rs:397-406`) | b388deb: all unprotected holders checked then revoked in one call, ≤ N pins per hold; test with 3 000 pins at one timestamp |
 | 3 | agent code review | 3 (low) `Authority::latest()` via `EngineInner::latest_versions` scans in chunks without a pin (`authority.rs:114`, `lib.rs:1160`) | b388deb: `latest_versions` reads from a read-only pin; trait `latest()` documented as unpinned (quiescent unit tests only) |

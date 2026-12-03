@@ -41,7 +41,7 @@ cohort analytics, while keeping full WAL durability, crash recovery, and SQL int
 
 ## Exit criteria
 
-1. All 3 work items implemented (zero `unsafe`, zero new dependencies, ADR 0041 intact).
+1. All 3 work items implemented (zero `unsafe`, zero new dependencies, ADR-0041 intact).
 2. `events-cohort` release benchmark (`testing: off`, 20k users, 100k marks) beats SQLite's
    251k marks/s on `mark_batch` while maintaining sub-millisecond 12×8 cohort latency.
 3. Workspace checks pass (`fmt`, both `clippy` commands, `cargo xtask check-disallowed`,

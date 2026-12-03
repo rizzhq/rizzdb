@@ -1,7 +1,7 @@
-# Phase 56 — Native Full-Text Search Index (`FtsIndex`) & Roaring-Bitmap Facet Integration (`#27`)
+# Phase 56 — Native Full-Text Search Index (`FtsIndex`) & Roaring-Bitmap Facet Integration (ISS-0027)
 
 - **Status:** Done (2026-12-01)
-- **Roadmap item:** `#27` (follow-up SQL `CREATE FULLTEXT INDEX` DDL & persistent MVCC FTS segments split into `#30`)
+- **Roadmap item:** ISS-0027 (follow-up SQL `CREATE FULLTEXT INDEX` DDL & persistent MVCC FTS segments split into ISS-0030)
 - **Goal:** Add a native, memory-compact inverted roaring-bitmap Full-Text Search index (`rizzdb_index::fts::FtsIndex`, re-exported via `rizzdb`) with text normalization (lowercase, Latin diacritics folding, hyphen/punctuation compound folding so `"wifi"` matches `"Wi-Fi 7"` and `"usbc"` matches `"USB-C"`), prefix matching, Damerau-Levenshtein edit-distance-1 typo tolerance, BM25 relevance ranking, and fast roaring-bitmap intersection with faceted product search — replacing `search_text` and `LIKE '%...%'` full-table scans in `rizzdb-demo-shop`.
 
 ## Scope
@@ -26,5 +26,5 @@
 - Implemented `rizzdb_index::fts::FtsIndex`, `FtsSearchResult`, and `tokenize` (re-exported via `rizzdb-txn` and `rizzdb`).
 - Wired `FtsIndex` into `rizzdb-demo-shop`, removing `search_text` and all `LIKE '%...%'` scans.
 - Verified with unit tests in `rizzdb-index` and end-to-end HTTP tests in `rizzdb-demo-shop` (`wifi`, `nordtch`, `nordtech oled`, `suggest`).
-- Split SQL `CREATE FULLTEXT INDEX` DDL and persistent MVCC FTS storage into `#30`.
+- Split SQL `CREATE FULLTEXT INDEX` DDL and persistent MVCC FTS storage into ISS-0030.
 

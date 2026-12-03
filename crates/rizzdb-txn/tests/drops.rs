@@ -1,4 +1,4 @@
-//! Phase 23 item 8 (ADR 0030 decision 7): `drop_index` (ordered and bitmap) on every storage
+//! Phase 23 item 8 (ADR-0030 decision 7): `drop_index` (ordered and bitmap) on every storage
 //! (Phase 25b: a projection's drop is deleted with projections; its test drops a second bitmap
 //! index).
 //!

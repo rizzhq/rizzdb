@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Unit tests of `scripts/records.py` on records in a temporary directory: parsing, the checks
+of issues and ADRs, references between them, ordering, the next id and new records. Run by
+`scripts/check-scripts.py`; alone: `python3 scripts/tests/records_test.py [-v]`.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("records", ROOT / "scripts/records.py")
+assert spec is not None and spec.loader is not None
+records = importlib.util.module_from_spec(spec)
+sys.modules["records"] = records  # dataclasses resolve their module
+spec.loader.exec_module(records)
+
+
+def issue(n: int, status: str = "planned", priority: str = "P1", extra: str = "",
+          section: str | None = None) -> str:
+    section = section or ("## Outcome" if status == "done" else "## Goal")
+    pri = f"priority: {priority}\n" if priority else ""
+    rid = f"ISS-{n:04d}"
+    return (f'---\nid: {rid}\ntitle: "Issue {n}"\nstatus: {status}\n{pri}depends: []\n{extra}'
+            f"---\n\n# {rid} — Issue {n}\n\n{section}\n\nText.\n")
+
+
+def adr(n: int, status: str = "accepted", extra: str = "") -> str:
+    rid = f"ADR-{n:04d}"
+    return (f'---\nid: {rid}\ntitle: "Decision {n}"\nstatus: {status}\ncreated: 2026-12-03\n'
+            f"{extra}---\n\n# {rid} — Decision {n}\n\n## Decision\n\nText.\n")
+
+
+class RecordsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.issues, self.adrs = base / "issues", base / "adr"
+        self.issues.mkdir()
+        self.adrs.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def write(self, directory: Path, name: str, text: str) -> None:
+        (directory / name).write_text(text, encoding="utf-8")
+
+    def clear(self) -> None:
+        for d in (self.issues, self.adrs):
+            for p in d.iterdir():
+                p.unlink()
+
+    def loaded(self) -> list:
+        return records.load(records.ISSUE, self.issues) + records.load(records.ADR, self.adrs)
+
+    def errors(self) -> list[str]:
+        return records.check(self.loaded(), {"demo"})
+
+    def test_sound_records_pass(self) -> None:
+        self.write(self.issues, "0001-a.md", issue(1, "done", priority=""))
+        self.write(self.issues, "0002-b.md",
+                   issue(2, extra="milestone: demo\nsplit-from: ISS-0001\nadrs: [ADR-0001]\n"))
+        self.write(self.issues, "0003-c.md", issue(3, "in-progress", "P2"))
+        self.write(self.adrs, "0001-a.md", adr(1, extra="amended-by: [ADR-0002]\nissues: [ISS-0002]\n"))
+        self.write(self.adrs, "0002-b.md", adr(2, "superseded", "superseded-by: [ADR-0001]\n"))
+        self.assertEqual(self.errors(), [])
+        self.assertEqual(records.next_id(records.load(records.ISSUE, self.issues)), 4)
+
+    def test_each_fault_is_reported(self) -> None:
+        i, a = self.issues, self.adrs
+        cases = [
+            (i, "0001-a.md", issue(2), "does not match the file name"),
+            (i, "0001-a.md", issue(1).replace("ISS-0001", "ISS-1"), "is not ISS-NNNN"),
+            (i, "0001-a.md", issue(1, "open"), "status 'open'"),
+            (i, "0001-a.md", issue(1, priority="P0"), "priority 'P0'"),
+            (i, "0001-a.md", issue(1, "done", priority="", section="## Goal"), "no '## Outcome'"),
+            (i, "0001-a.md", issue(1, section="## Plan"), "no '## Goal'"),
+            (i, "0001-a.md", issue(1, extra="split-from: ISS-0007\n"), "ISS-0007 does not exist"),
+            (i, "0001-a.md", issue(1).replace("depends: []", "depends: [44]"), "depends is not a list"),
+            (i, "0001-a.md", issue(1, extra="adrs: [ISS-0001]\n"), "adrs is not a list of ADR-NNNN"),
+            (i, "0001-a.md", issue(1, extra="milestone: other\n"), "milestone 'other'"),
+            (i, "0001-a.md", issue(1).replace("# ISS-0001 —", "# Issue"), "the heading"),
+            (i, "1-a.md", issue(1), "not NNNN-<slug>.md"),
+            (i, "0001-a.md", "no front matter", "no front matter"),
+            (a, "0001-a.md", adr(1, "superseded"), "superseded-by is set exactly"),
+            (a, "0001-a.md", adr(1).replace("created: 2026-12-03", "created: soon"), "created is not a date"),
+            (a, "0001-a.md", adr(1, extra="amended-by: [ADR-0009]\n"), "ADR-0009 does not exist"),
+            (a, "0001-a.md", adr(1).replace("## Decision", "## Choice"), "no '## Decision'"),
+        ]
+        for directory, name, text, expected in cases:
+            with self.subTest(expected=expected):
+                self.clear()
+                self.write(directory, name, text)
+                errors = self.errors()
+                self.assertTrue(any(expected in e for e in errors), errors)
+
+    def test_a_duplicate_id_is_reported(self) -> None:
+        self.write(self.issues, "0001-a.md", issue(1))
+        self.write(self.issues, "0001-b.md", issue(1))
+        self.assertTrue(any("id ISS-0001 is also 0001-a.md" in e for e in self.errors()))
+
+    def test_milestones_come_from_the_roadmap(self) -> None:
+        roadmap = Path(self.tmp.name) / "roadmap.md"
+        roadmap.write_text("## Now\n\n### `demo` — The demo\n\n## Later\n\n- `scaling` — x\n")
+        self.assertEqual(records.milestones(roadmap), {"demo", "scaling"})
+
+    def test_the_issue_table_orders_by_status_priority_and_id(self) -> None:
+        self.write(self.issues, "0001-a.md", issue(1, "done", priority=""))
+        self.write(self.issues, "0002-b.md", issue(2, priority="P2"))
+        self.write(self.issues, "0003-c.md", issue(3, priority="P1"))
+        self.write(self.issues, "0004-d.md", issue(4, "in-progress", "P3"))
+        rows = records.table(records.load(records.ISSUE, self.issues)).splitlines()[1:]
+        self.assertEqual([r.split()[0] for r in rows], ["ISS-0004", "ISS-0003", "ISS-0002", "ISS-0001"])
+        self.assertTrue(rows[0].endswith("Issue 4"))
+
+    def test_new_records_take_the_next_id_and_check(self) -> None:
+        self.write(self.issues, "0001-a.md", issue(1))
+        path = records.new(records.ISSUE, records.load(records.ISSUE, self.issues), 'The "block" cache',
+                           {"priority": "P1", "milestone": "demo", "depends": "ISS-0001",
+                            "split-from": "ISS-0001"}, self.issues, "2026-12-03")
+        self.assertEqual(path.name, "0002-the-block-cache.md")
+        self.assertIn("depends: [ISS-0001]\nsplit-from: ISS-0001", path.read_text())
+        path = records.new(records.ADR, [], "Bound the cache", {}, self.adrs, "2026-12-03")
+        self.assertEqual(path.name, "0001-bound-the-cache.md")
+        self.assertEqual(self.errors(), [])
+        with self.assertRaises(ValueError):
+            records.new(records.ISSUE, [], "x", {"priority": "P4"}, self.issues)
+
+
+if __name__ == "__main__":
+    unittest.main()

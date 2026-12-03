@@ -37,7 +37,7 @@ on), and the 14 triage rows placed in 30b.
 
 ## Scope
 
-In: ADR 0042; `rizzdb-txn`'s executor, task set, close and settle; `rizzdb-bench`'s e-shop
+In: ADR-0042; `rizzdb-txn`'s executor, task set, close and settle; `rizzdb-bench`'s e-shop
 commands; `scripts/bench/`.
 
 Out: metrics beyond the counts the harness needs (P4 / 37); priorities and admission between
@@ -51,7 +51,7 @@ now.
 
 ## Design
 
-### Types and interfaces (ADR 0042)
+### Types and interfaces (ADR-0042)
 
 ```rust
 pub enum Maintenance { Background { workers: usize }, Manual, Executor(Arc<dyn Executor>) }
@@ -246,7 +246,7 @@ protocol above is reviewed with items 9–10. Each batch's done gate is the full
 ## Cut rules
 
 Nothing that criterion 4 of P3 names is cut by the coordinator. In order, by a decision-log
-row: `SeededExecutor` (ADR 0011 then stays "differs from the code", amended); events other
+row: `SeededExecutor` (ADR-0011 then stays "differs from the code", amended); events other
 than failure and recovery; the current-DuckDB column of the measurement. Liveness or
 resource-bound defects found here are fixed here or go to the user.
 
@@ -268,7 +268,7 @@ resource-bound defects found here are fixed here or go to the user.
 
 ### Amendment (2026-11-29, decision row 128; the user's decision; before any measurement data)
 
-- **Cut:** `SeededExecutor` (item 1; ADR 0011 stays "differs from the code"); events other
+- **Cut:** `SeededExecutor` (item 1; ADR-0011 stays "differs from the code"); events other
   than `TaskFailed`, `TaskRecovered` and `Closed` (item 6); the current-DuckDB column of
   protocol step 3 (DuckDB with 1 thread and at its default thread count stay).
 - **Reviews and gates (prototype mode):** one independent review over items 1–8 instead of

@@ -1,4 +1,4 @@
-//! Online builds of ordered indexes (Phase 23, ADR 0030 decisions 1–3 and 6): the backfill of
+//! Online builds of ordered indexes (Phase 23, ADR-0030 decisions 1–3 and 6): the backfill of
 //! an index created by [`EngineInner::create_ordered_index`], in bounded steps outside every
 //! engine lock.
 //!
@@ -82,10 +82,10 @@ enum Phase {
     Install {
         runs: Vec<RunRef>,
     },
-    /// Item 7b: set the completion flag in the commit section (ADR 0030 decision 4).
+    /// Item 7b: set the completion flag in the commit section (ADR-0030 decision 4).
     Flag,
     /// Item 7b: one pass over the complete tree at a pin `V ≥ F` for two visible entries
-    /// with one non-NULL prefix (ADR 0030 decision 5).
+    /// with one non-NULL prefix (ADR-0030 decision 5).
     Validate {
         f: Timestamp,
         pin: Option<SnapshotPin>,
@@ -124,7 +124,7 @@ pub struct IndexBuildState {
     /// Failed attempts in a row.
     pub failures: u32,
     /// Bytes of the index tree above its reserved last level (an LSM table's; the level above
-    /// it grows past its target while the tree builds, ADR 0030 decision 3).
+    /// it grows past its target while the tree builds, ADR-0030 decision 3).
     pub upper_bytes: Option<u64>,
 }
 
@@ -322,7 +322,7 @@ impl EngineInner {
             Ok(Advance::Stepped) => (Step::Progress, None),
             Ok(Advance::Waiting) => (Step::Idle, None),
             Ok(Advance::Failed(e)) => {
-                // ADR 0030 decision 5: the failure is recorded, then the index dropped
+                // ADR-0030 decision 5: the failure is recorded, then the index dropped
                 // (`DropIndex`), outside the job's mutex and the maintenance rank.
                 drop(job);
                 drop(_rank);
@@ -354,7 +354,7 @@ impl EngineInner {
                 (Step::Done, None)
             }
             Err(e) => {
-                // Restart the whole build after the backoff (ADR 0030 consequences).
+                // Restart the whole build after the backoff (ADR-0030 consequences).
                 let files = std::mem::take(&mut job.files);
                 if let Some(lsm) = self.storage_of(job.table) {
                     lsm.retire_files(&files);
@@ -534,7 +534,7 @@ impl EngineInner {
                 }
             }
             Phase::Flag => {
-                // ADR 0030 decision 4: an O(1) hold of the commit section sets the flag and
+                // ADR-0030 decision 4: an O(1) hold of the commit section sets the flag and
                 // notes `F`, the last assigned commit timestamp. Every commit validated after
                 // it sees the flag; every one up to `F` is in a snapshot at `F`.
                 let Some(section) = self.committer_section() else {
@@ -685,7 +685,7 @@ impl EngineInner {
         }
     }
 
-    /// Phase 23 (recovery, ADR 0030 decision 6): at open, every ready ordered index is marked
+    /// Phase 23 (recovery, ADR-0030 decision 6): at open, every ready ordered index is marked
     /// complete in its storage, and every one neither ready nor dropped gets its build (a
     /// `Backfilled` one goes straight to `IndexReady`).
     pub(crate) fn start_index_builds(&self) {
@@ -711,7 +711,7 @@ impl EngineInner {
         }
     }
 
-    /// Waits until ordered index `i` is ready and returns its `T1` (ADR 0030 decision 1).
+    /// Waits until ordered index `i` is ready and returns its `T1` (ADR-0030 decision 1).
     /// Without an executor it runs the build itself.
     ///
     /// # Errors
@@ -780,7 +780,7 @@ fn retryable(e: &Error) -> bool {
     )
 }
 
-/// Loom model of the completion flag (ADR 0030 decision 4; spec "Concurrency": a probe that
+/// Loom model of the completion flag (ADR-0030 decision 4; spec "Concurrency": a probe that
 /// loads the flag before or after the section's store). A writer loads the flag, probes, then
 /// validates and takes a commit timestamp in the section; the builder sets the flag and notes
 /// `F` (the last assigned timestamp) in one hold of the section. Every commit above `F` ran its

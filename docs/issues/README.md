@@ -1,0 +1,48 @@
+# Issues
+
+The work, one file per issue: `NNNN-<slug>.md`, referred to as `ISS-NNNN` everywhere. The file
+starts as the issue's goal, becomes its spec while it is worked on, and ends with its outcome.
+Which issues come next is decided by the milestones of the [roadmap](../roadmap.md). Use
+`scripts/records.py` (and the `records` skill) to list, create and check issues; never reuse a
+number.
+
+```markdown
+---
+id: ISS-0045
+title: "The demo's block cache share"
+status: planned            # planned | in-progress | done
+priority: P1               # P1 | P2 | P3 (within the milestone); not needed once done
+milestone: demo            # optional: a milestone key of docs/roadmap.md
+depends: [ISS-0044]        # issues that must be done first
+split-from: ISS-0044       # optional: the issue it came out of
+adrs: [ADR-0043]           # optional: decisions it makes or amends
+created: 2026-12-03
+closed: 2026-12-05         # once done
+---
+
+# ISS-0045 — The demo's block cache share
+
+## Goal
+
+What is wrong or missing now, with the figure or case that shows it, and what will be true when
+the issue closes.
+
+## Behavior
+
+Written when the work starts, only if behaviour or public API changes: what the code does after
+this issue, by public type or function; the rules, bounds and failure cases; what stays
+unchanged.
+
+## Tests
+
+Each test by name and what it proves.
+
+## Outcome
+
+Written at close: delivered as specified or what differed; measurements with their protocol
+(before and after); the gate the claim rests on (fast tier, full checks, hosted CI or "local
+checks only"); the follow-up issues filed.
+```
+
+ISS-0001 to ISS-0044 were done before issue files existed: their outcome is the summary the
+roadmap held, and their specs are the phase specs in [archive/phases/](../archive/phases/).

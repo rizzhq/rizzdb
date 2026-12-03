@@ -4,7 +4,7 @@
 - **Plan section:** `docs/prototype-plan.md` (P0 addendum after Phase 7b; requested at the P0
   review, 2026-11-01)
 - **ADRs:** 0007 (column projection, delta merge), 0008 (bitmap index, candidate superset with
-  recheck; amended here, see "ADR 0008 amendment")
+  recheck; amended here, see "ADR-0008 amendment")
 
 ## Goal and exit criteria
 
@@ -53,13 +53,13 @@ representations, any planner change beyond calling the new scan.
 
 ## Design
 
-### ADR 0008 amendment
+### ADR-0008 amendment
 
-ADR 0008 keeps bitmaps a candidate superset and requires a recheck of every candidate. This
+ADR-0008 keeps bitmaps a candidate superset and requires a recheck of every candidate. This
 phase keeps the superset rule and narrows the recheck: the index tracks a dirty set D such that
 **for every snapshot `ts` in the index's coverage and every row `r ∉ D`: `r ∈ bits[v]` iff the
 committed version of `r` visible at `ts` exists and has value `v`** (exactness invariant).
-Rows in D are rechecked. A dated amendment note in ADR 0008 records this.
+Rows in D are rechecked. A dated amendment note in ADR-0008 records this.
 
 ### Dirty set (`rizzdb-txn::index`)
 
@@ -89,7 +89,7 @@ pub dirty: std::sync::Arc<RoaringTreemap>,          // the same keys, captured w
   `bits[a]`, and `r` must stay dirty). A later pump re-marks a row dirty before its next
   version becomes coverable.
 - **Reset** clears both.
-- **Capture** returns `(bitmaps, dirty)` under the same read lock (ADR 0008 atomic capture).
+- **Capture** returns `(bitmaps, dirty)` under the same read lock (ADR-0008 atomic capture).
 - Copy-on-write of `dirty` while a query holds it is counted (`IndexStats::dirty_clones`).
   D shrinks only on applied prunes: a long-pinned snapshot or repeatedly skipped prunes grow
   it, and lookups degrade toward today's full recheck (never toward wrong results).
@@ -263,7 +263,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent review 1 | 7 test plan gaps | Pinned snapshots; delete-only, reclaimed-row and finding-1 tests; one-bitmap check |
 | 1–2 | code review | 1 projection fetch path barely tested | Stress test with a projection, compactions and `index_scan` checks, `fetch_fallbacks == 0` and ≥ 50 projection fetches; differential tests check `index_scan` |
 | 1–2 | code review | 2 loom prune model does not check the dirty set | Model run at horizons 2 and 3; asserts row 0 dirty or exact |
-| 1–2 | code review | 3 ADR 0008 amendment missing | Written |
+| 1–2 | code review | 3 ADR-0008 amendment missing | Written |
 | 1–2 | code review | 4 residual filter and interpolation probe not in the spec, untested | Implementation notes; residual and insertion-point tests |
 | 1–2 | code review | 5 explain shows the full filter | Prints the residual |
 | 1–2 | code review | 6 invariant violation panics in release | Not taken: fail loudly rather than answer differently from the store (implementation notes) |

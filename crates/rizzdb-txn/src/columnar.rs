@@ -79,7 +79,7 @@ impl Chunks {
 #[derive(Debug)]
 pub(crate) struct AppendOnlyColumnar {
     def: TableDef,
-    /// The engine's lock statistics (ADR 0019).
+    /// The engine's lock statistics (ADR-0019).
     locks: std::sync::Arc<LockStats>,
     next_sequence: AtomicU64,
     /// Items per lock hold of the chunked reads (keys of a key range, ids of a `multi_get`;
@@ -335,7 +335,7 @@ impl ApplySink for AppendOnlyColumnar {
         for applied in mutations {
             let m = applied.mutation;
             debug_assert!(applied.prev.is_none(), "an insert supersedes nothing");
-            // Replay raises the counter above every replayed `RowId` (ADR 0018).
+            // Replay raises the counter above every replayed `RowId` (ADR-0018).
             self.next_sequence
                 .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
             // Inserts only: an update, patch or delete is refused before it is logged
@@ -457,7 +457,7 @@ impl Gc for AppendOnlyColumnar {
                 batch.rows.push((*id, Some(retained)));
             }
         }
-        c.work(work); // rows (ADR 0019)
+        c.work(work); // rows (ADR-0019)
         Ok(batch)
     }
 }

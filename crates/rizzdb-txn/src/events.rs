@@ -1,4 +1,4 @@
-//! Background events (ADR 0042 decision 5; Phase 30b item 6): the engine reports what its
+//! Background events (ADR-0042 decision 5; Phase 30b item 6): the engine reports what its
 //! background tasks did wrong, and what a `Drop` without `Engine::close` found, through
 //! [`EngineConfig::events`](crate::EngineConfig::events) instead of a logging dependency. The
 //! default sink writes one line per event to stderr; an embedder maps events to its logger.
@@ -69,7 +69,7 @@ impl Event {
     }
 }
 
-/// A background task's unresolved failure (ADR 0042 decision 4): recorded by the failing
+/// A background task's unresolved failure (ADR-0042 decision 4): recorded by the failing
 /// step before it returns, cleared by a later successful step of the same task (I3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundError {
@@ -165,7 +165,7 @@ impl ErrorMap {
 }
 
 impl EngineInner {
-    /// The background tasks' unresolved failures, by task name (ADR 0042 decision 4): each
+    /// The background tasks' unresolved failures, by task name (ADR-0042 decision 4): each
     /// was recorded by a failing step and is cleared by a later successful step of the same
     /// task. GC cannot fail (`gc` returns no error).
     pub fn background_errors(&self) -> Vec<BackgroundError> {

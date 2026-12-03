@@ -1,4 +1,4 @@
-// Fixture of `cargo xtask check-disallowed` (Phase 22 exit 4, ADR 0026 decision 3): names of
+// Fixture of `cargo xtask check-disallowed` (Phase 22 exit 4, ADR-0026 decision 3): names of
 // the `Decimal`, `Date` and `Timestamp` variants outside the type-dispatch point. The script
 // expects exactly the lines that end with a VIOLATION comment to be reported. This file is
 // never compiled.

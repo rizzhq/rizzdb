@@ -1,11 +1,19 @@
-# 0041. A foundation crate below the engine, and indexes in their own crate
+---
+id: ADR-0041
+title: "A foundation crate below the engine, and indexes in their own crate"
+status: accepted
+created: 2026-11-26
+note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
+---
+
+# ADR-0041 — A foundation crate below the engine, and indexes in their own crate
 
 - **Status:** Accepted (2026-11-26, by the coordinator under delegation, P2 decision log row 91; two review rounds, [log](../archive/phases/logs/phase-29c-log.md))
 - **Date:** 2026-11-26
 - **Phase / spec:** [phase-29c-index-crate](../archive/phases/phase-29c-index-crate.md)
-- **Related:** ADR 0016 (synchronous maintenance, non-blocking reads), ADR 0019 (lock-hold
-  invariant), ADR 0022 (persisted representations), ADR 0024 (narrow table traits), ADR 0029
-  and 0030 (ordered indexes and their build), ADR 0035 (bitmap indexes are the only
+- **Related:** ADR-0016 (synchronous maintenance, non-blocking reads), ADR-0019 (lock-hold
+  invariant), ADR-0022 (persisted representations), ADR-0024 (narrow table traits), ADR-0029
+  and 0030 (ordered indexes and their build), ADR-0035 (bitmap indexes are the only
   synchronous representation); README invariants 1, 2, 5 and 7; P2 decision log rows 82, 87
   and 90
 - **Amends** (a dated entry in each, in the commit that makes the change: the cut where a cut
@@ -92,8 +100,8 @@ index code reads rows through a generic parameter.
    their order, with their `cfg`s. `CheckedVfs`, which reads and sets the state, stays in the
    engine.
 7. **Invariants that crate privacy enforced are enforced by the dependency lint.** The
-   single-writer rule of the synchronous set (ADR 0016), the rule that only the commit path
-   sets the section flag (ADR 0019) and the publication protocol's entry points
+   single-writer rule of the synchronous set (ADR-0016), the rule that only the commit path
+   sets the section flag (ADR-0019) and the publication protocol's entry points
    (`SyncReps`' mutators, `RootCell::swap`, `RepShared`'s attach, disconnect and reset, the
    prune install) were `pub(crate)` in one crate; they are now `pub` between three. Decision
    2's lint (direct normal, dev and build edges from `cargo metadata`, a crate's dev edge to

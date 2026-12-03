@@ -5,14 +5,14 @@
   [p1-decision-log.md](../p1-decision-log.md); results in
   [phase-16-results](../experiments/phase-16-results.md))
 - **Plan section:** [`docs/p1-plan.md#phase-16--schema-evolution`](../p1-plan.md)
-- **ADRs:** 0020 (schema-evolution part accepted with this spec), 0012 (amended by 0020), 0013,
+- **ADRs:** 0020 (schema-evolution part accepted with this spec), 0012 (amended by ADR-0020), 0013,
   0015, 0022
 - **Size:** L (the plan's M; the memtable generations and the recovery rule of review 1 add
   work)
 
 ## Goal and exit criteria
 
-`ADD COLUMN` with a default, `RENAME COLUMN` and `DROP COLUMN` as catalog records (ADR 0020):
+`ADD COLUMN` with a default, `RENAME COLUMN` and `DROP COLUMN` as catalog records (ADR-0020):
 metadata-only DDL on every storage (reference, LSM, column-primary), data written before an
 `ADD` reads the default, a dropped column disappears from every read at and after the drop and
 its data leaves the LSM runs as compactions rewrite them (P1 adds no compaction trigger for it;
@@ -70,7 +70,7 @@ Every measured criterion carries an estimate made before implementation (13b ret
    to and recovered again) and the differential's reopens.
 7. **No regression.** Every existing test passes, also with `RIZZDB_LSM_TINY=1` and
    `RIZZDB_STORAGE=column`; a DDL commit's lock holds are bounded (`tests/work_bound.rs` with
-   DDL between commits: every class but `Commit` within its `N`, the work bound of ADR 0019);
+   DDL between commits: every class but `Commit` within its `N`, the work bound of ADR-0019);
    the latency run
    (`latency --seconds 60 --storage column`) is unchanged within noise (no DDL in it: the read
    paths' conform step is the cost). *Estimate:* the conform step is a length check per row
@@ -81,9 +81,9 @@ Every measured criterion carries an estimate made before implementation (13b ret
 **In:** the three DDL kinds on tables of every storage; catalog versions per table definition;
 `SchemaChanged`; reads of short rows (written before an `ADD`) with defaults; the column format's
 mixed slot counts; data removal by LSM compaction; DDL in the model, the differential suites,
-the crash suites and the crash loop; ADR 0020's schema-evolution part accepted.
+the crash suites and the crash loop; ADR-0020's schema-evolution part accepted.
 
-**Out:** type changes (ADR 0020); `DROP PROJECTION` and `DROP INDEX` (P2: a column a
+**Out:** type changes (ADR-0020); `DROP PROJECTION` and `DROP INDEX` (P2: a column a
 representation references cannot be dropped in P1; decision 3); dropping or renaming tables;
 DDL inside a transaction (DDL is an engine call that commits on its own, as `create_table`);
 removing dropped data from the reference authority (a test authority) and from projection
@@ -99,7 +99,7 @@ returns `Unsupported`); exact `live_bytes` after nulling (decision 9).
 
 A table has one definition per catalog version that changed it. `TableDef` gains its
 **evolution**: the default of every added slot and the drop timestamp of every dropped slot.
-Rows stay positional over slots (ADR 0020): a row written at catalog version `v` has exactly
+Rows stay positional over slots (ADR-0020): a row written at catalog version `v` has exactly
 the slot count of the definition at `v` (writers whose snapshot predates an `ADD` or `DROP` of
 a table they write fail with `SchemaChanged`), and a dropped slot holds `Null` in rows written
 after the drop. Storage keeps rows as written, so a row stored before an `ADD` is **short**.
@@ -125,13 +125,13 @@ tables with that definition, review 1 finding 1).
 1. **Evolution in `TableDef`, `ColumnDef` unchanged.** `ColumnDef` (99 literal sites) keeps
    `name`, `data_type`, `nullable`; `TableDef` gains `evolution: Evolution` (empty for a
    created table). Alternatives: a `default` field on `ColumnDef` (the API would accept
-   defaults at `CREATE TABLE`, which mean nothing under ADR 0020), a separate per-table
+   defaults at `CREATE TABLE`, which mean nothing under ADR-0020), a separate per-table
    schema-version map in the store (two sources of truth for a definition).
 2. **Conform at the reading boundary, storage keeps short rows.** No authority rewrites rows on
    `ADD`; compaction does not pad (it would grow every old entry by the default's bytes). The
    alternative, padding inside every authority read, would hand rows of the authority's
    (latest) definition to readers of older snapshots, which then cut them again.
-3. **No `DROP PROJECTION` / `DROP INDEX` in P1.** ADR 0020 requires them before a referenced
+3. **No `DROP PROJECTION` / `DROP INDEX` in P1.** ADR-0020 requires them before a referenced
    column can be dropped; their removal path (detach maintenance, delete files, manifest
    derived entries, recovery) is a phase of its own. P1 refuses the drop (`ColumnInUse`). The
    P1 review brief records the gap.
@@ -146,7 +146,7 @@ tables with that definition, review 1 finding 1).
    may still be visible to older snapshots, and compaction soon rewrites them).
 7. **Per-table schema version for `SchemaChanged`.** `SchemaChanged` compares the writer's
    snapshot catalog version with the catalog version of the newest `ADD` or `DROP` of each table
-   it wrote (a rename does not count, ADR 0020); creating other objects never invalidates a
+   it wrote (a rename does not count, ADR-0020); creating other objects never invalidates a
    writer.
 8. **No compaction trigger for dropped data.** A run's properties do not record whether its
    puts were nulled, so the picker cannot tell a run that still holds dropped values; data
@@ -169,7 +169,7 @@ tables with that definition, review 1 finding 1).
 
 ```rust
 // rizzdb-core/src/schema.rs
-/// Schema changes of a table since its creation (ADR 0020).
+/// Schema changes of a table since its creation (ADR-0020).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Evolution {
     /// The default of every slot added after creation (`Null` allowed for nullable slots).
@@ -527,7 +527,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
 | 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
 | 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Reviewed | commits "Phase 16 item 4 (part 1)", "Phase 16 item 4"; review fixes |
-| 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR 0020 accepted (its "segments and runs record their schema version" amended: runs and representation files record the slot count `schema_columns`, the drop state lives in the catalog); retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Implemented | `bbc8d21`; review fixes; commit "Phase 16 item 5" |
+| 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR-0020 accepted (its "segments and runs record their schema version" amended: runs and representation files record the slot count `schema_columns`, the drop state lives in the catalog); retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Implemented | `bbc8d21`; review fixes; commit "Phase 16 item 5" |
 
 ## Implementation notes
 
@@ -611,7 +611,7 @@ amended, decision log row 26).
 of `a23d0da`. Criterion 4: LSM 0.832, column 0.489 (targets 0.95 / 0.75; estimates 0.84 /
 0.55), no payload value left of ≈ 500 000; criterion 6: crash loop 60/60 (seeds 1–3), the DDL
 crash at every operation in every definition of done; criterion 7: holds ≤ 64 µs, `commit()`
-p99 187–250 µs. ADR 0020 accepted with this phase (its schema-version sentence amended: runs
+p99 187–250 µs. ADR-0020 accepted with this phase (its schema-version sentence amended: runs
 and representation files record `schema_columns`, the drop state lives in the catalog).
 
 ## Review log
@@ -628,7 +628,7 @@ and representation files record `schema_columns`, the drop state lives in the ca
 | spec | agent review 1 | 16-8 (medium) flush jobs are created lazily; format and `dropped` read at different times could null a NOT NULL slot | One `SchemaSnapshot` per job |
 | spec | agent review 1 | 16-9 (medium) dropped NOT NULL slots: `check_row`, `.tbl` reader and `block_format` take nullability from `ColumnDef` | Dropped slots count as nullable through `evolution.dropped` |
 | spec | agent review 1 | 16-10 (low) catalog plumbing (`Store::add_table`, `unreachable!`, meta arms, `apply_test_commit`, `from_meta`, `table_columns_scan`) | Listed under "Catalog" and "Reading paths" |
-| spec | agent review 1 | 16-11 (low) `compact_all` must be public; `N` unnamed; model drops; "before" bytes; item 2 too large | `Engine::lsm_compact_all`; ADR 0019's `N`; model note in item 4; "before" after the same rewrite; item 2 split into 2a/2b; size L |
+| spec | agent review 1 | 16-11 (low) `compact_all` must be public; `N` unnamed; model drops; "before" bytes; item 2 too large | `Engine::lsm_compact_all`; ADR-0019's `N`; model note in item 4; "before" after the same rewrite; item 2 split into 2a/2b; size L |
 | spec | agent review 2 | 16-12 (high) a checkpoint keeping the WAL (`lsm.rs:2408-2418`) leaves `replay_from` below an `ADD`; replay then feeds pre-`ADD` rows to the new generation | "Durability of a schema change": no WAL keep for a non-durable definition; open-time invariant; `lsm.rs:2487` restated; crash test |
 | spec | agent review 2 | 16-13 (high) lazily created flush jobs take a later `ADD`'s snapshot, so a checkpoint names a run its definition does not cover | The snapshot travels with the frozen memtable; durability decided at install under the manifest mutex |
 | spec | agent review 2 | 16-14 (high) `schema_changed` runs inside the section (`lib.rs:1976-1994`), and the DDL stall came after the WAL write | Inside `before_publish`, infallible; stall and help check before the section; freeze may exceed `max_frozen` by one |

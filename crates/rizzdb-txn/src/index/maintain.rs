@@ -314,12 +314,12 @@ impl EngineInner {
     }
 
     pub(crate) fn index_states(&self) -> Vec<Arc<IndexShared>> {
-        // The map lock is not an ADR 0019 subject: untimed.
+        // The map lock is not an ADR-0019 subject: untimed.
         read(&self.reps.indexes).values().cloned().collect()
     }
 
     pub(crate) fn index_state(&self, i: IndexId) -> Option<Arc<IndexShared>> {
-        // The map lock is not an ADR 0019 subject: untimed.
+        // The map lock is not an ADR-0019 subject: untimed.
         read(&self.reps.indexes).get(&i).cloned()
     }
 }

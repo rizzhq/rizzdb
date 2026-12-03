@@ -31,7 +31,7 @@ emulations.
 
 The targets below are fixed in this draft, before the `p22-pre` runs (P2 decision log row 6).
 
-1. **Encoded keys (ADR 0025).**
+1. **Encoded keys (ADR-0025).**
    - `rizzdb_core::Key` and `KeyRange` over encoded bounds are the only key representation in
      the engine. `rg -w 'encode_pk|decode_pk' crates tests` finds nothing.
      `TableReader::get_by_key` and `key_owner` take `&Key`, `ConflictTable` keys by `Key`,
@@ -47,10 +47,10 @@ The targets below are fixed in this draft, before the `p22-pre` runs (P2 decisio
    proves it (exit 7).
 3. **No partition id.** `rg -w 'PartitionId|partition_id' crates tests` finds nothing.
    `RowId { sequence }` is built with `RowId::new(sequence)` and encoded in 8 bytes.
-4. **Types (ADR 0026).**
+4. **Types (ADR-0026).**
    - `Decimal(p, s)` (p ≤ 18), `Date` and `Timestamp` work as table columns (all three
      storages, row and column-primary), as key columns and as bitmap-index columns, in filters,
-     `GROUP BY`, `ORDER BY`, `MIN`/`MAX`/`SUM`/`AVG`/`COUNT` with ADR 0026's result types.
+     `GROUP BY`, `ORDER BY`, `MIN`/`MAX`/`SUM`/`AVG`/`COUNT` with ADR-0026's result types.
      Projections reject them with `InvalidSchema`.
    - **One dispatch point:** outside the two files that define the types
      (`crates/rizzdb-core/src/types.rs` and `crates/rizzdb-core/src/value.rs`) and the tag
@@ -61,7 +61,7 @@ The targets below are fixed in this draft, before the `p22-pre` runs (P2 decisio
      braced imports naming the variants (`use …::DataType::{Date, …}`). A
      new `check-disallowed.sh` check enforces it, and its fixture proves that it fires on each
      form (see "Dispatch check" below).
-5. **Partial-column updates (ADR 0027).**
+5. **Partial-column updates (ADR-0027).**
    - `Txn::update_columns` logs `MutationOp::Patch`. **Deterministic size:** the eshop stock
      decrement (one `Int64` slot of a product row) encodes as a mutation of **≤ 40 bytes**
      (36 by the layout in "Data formats": table 4, row id 8, tag 1, `base_ts` 8, count 4, slot
@@ -104,16 +104,16 @@ The targets below are fixed in this draft, before the `p22-pre` runs (P2 decisio
 
 ## Scope
 
-**In:** exits 1–8; ADRs 0025–0027; the eshop schema on the new keys, types and patches; the
+**In:** exits 1–8; ADR-0025–ADR-0027; the eshop schema on the new keys, types and patches; the
 two bench counters (item 0); the query planner's key-range pushdown for the leading key
 column.
 
 **Out:**
 - **Secondary ordered indexes, unique secondary indexes, nullable and float key components**
-  (Phase 23). ADR 0025 reserves their encodings; nothing implements them.
+  (Phase 23). ADR-0025 reserves their encodings; nothing implements them.
 - **Facet dirtiness for full-row updates** (Phase 24: comparing old and new indexed values in
   `apply_mutation`). Only patches skip unrelated indexes here.
-- **Patches in storage** (memtables and runs keep full rows; ADR 0027 alternative 1).
+- **Patches in storage** (memtables and runs keep full rows; ADR-0027 alternative 1).
 - **Commutative deltas** (`stock -= n` without conflicts), column-level conflicts. Patches
   conflict at row level like any update.
 - **Automatic diffing of `Txn::update`** into a patch.
@@ -142,19 +142,19 @@ column.
 | `projection.rs:265` `ProjectionWriter::apply_commit(&CommitRecord)` (matches `MutationOp::Put` at `:282`), called live and by `loaded::apply` (`loaded.rs:292`) | `apply_commit(&CommitRecord, images: &[Option<Row>]) -> Result<()>` | `Err` for a patch without an image (derived-only); see "Patch after-images, replay" |
 | `rizzdb-log/src/checkpoint/v2_tests.rs` (`PartitionId`, `primary_key: ColumnId::ZERO`, `Value` keys) and every other test fixture building `TableDef`s or `RowId`s | adapted mechanically in items 2 and 7a | |
 | `Txn::get_by_pk(t, &Value)` | `Txn::get_by_pk(t, &[Value])` | `ArityMismatch` / `TypeMismatch` for a bad key |
-| `TableReader::get_by_key(ts, &Value)`, `key_owner(ts, &Value)` | `&Key` | ADR 0024 signatures amended |
+| `TableReader::get_by_key(ts, &Value)`, `key_owner(ts, &Value)` | `&Key` | ADR-0024 signatures amended |
 | `ConflictTable.keys: HashMap<TableId, HashMap<Value, Timestamp>>`, `Entry::Key(TableId, Value)`, `record(…, (TableId, RowId, Value))` | `Key` in all three | |
 | `ConflictTarget::Key(Value)` | `ConflictTarget::Key(Key)` | `Key::display(&TableDef)` for messages |
 | `WriteOp::{Insert(Row), Update(Row, u32), Delete(Value, u32)}` | `+ Patch(Row, Vec<ColumnId>, u32, Timestamp)`; `Delete(Key, u32)` | `Patch` holds the after-image, the changed slots (ascending), the superseded length and its commit timestamp (`base_ts`) |
 | `Txn::overlaid_with_prev` (`txn.rs:793`, reads with `TableReader::get`, no version timestamp) | returns the committed version's commit timestamp beside its length; reads through `multi_get(read_ts, &[id], Projection::Rows)`, whose `Fetched::Rows` carries it | |
-| `MutationOp::{Put(Row), Delete}` | `+ Patch { base_ts: Timestamp, slots: Vec<(ColumnId, Value)> }` | ADR 0027; `base_ts` is the commit timestamp of the version the patch supersedes |
+| `MutationOp::{Put(Row), Delete}` | `+ Patch { base_ts: Timestamp, slots: Vec<(ColumnId, Value)> }` | ADR-0027; `base_ts` is the commit timestamp of the version the patch supersedes |
 | `Applied { mutation, prev }`, `Prev { len, key: &Value }` | `Applied { mutation, row: Option<&Row>, prev }`, `Prev { len, key: &Key }` | `row`: the after-image (the `Put`'s row or the resolved patch image); `Applied::changed()` |
 | `Pending { record, prevs, tables, durability }` | `+ images: Vec<Option<Row>>` (one per mutation; `Some` for patches) | Built in `prepare`, outside the section |
 | `Subscription` queue of `Arc<Record>` | queue of `Arc<Published>` (record + `images`) | Handover catch-up (`handover.rs`) applies the images |
 | `recovery::OwnedPrev { len, key: Value }`, `RowLookup::live` | `OwnedPrev { len, key: Key, ts: Timestamp, row: Option<Row> }` (`ts`: the version's commit timestamp; `row` kept for patches) | `validate_commit_rows` checks `base_ts` and returns resolved images |
 | `IndexWriter::apply_mutation(ts, &RowMutation)` | `apply_mutation(ts, &Applied)` | Skips a patch without its column (exit 6) |
-| `DataType::{Int64, Float64, Bool, Text, Json}` | `+ Decimal { precision, scale }, Date, Timestamp` | ADR 0026 |
-| `codec::data_type_tag(t) -> u8` / `data_type_from_tag(u8)` (`codec.rs:361`, `:376`): one byte, cannot carry `p, s`. Callers: `put_table_def` (`codec.rs:404`) and `get_table_def` (`:418`), the `AddColumn` record (`:551`, `:645`), the index file header (`index_file.rs:144`, `:412`), the projection segment file's `(u32, u8)` column tags (`rizzdb-column/src/file.rs:331`, `:820`, `:1271`) and their tests (`file/tests.rs:817`, `index_file_tests.rs:565`, `:832`) | `codec::put_data_type(w, t)` / `get_data_type(r) -> DecodeResult<DataType>` (tag, then `precision`, `scale` for `Decimal`) for the catalog records and index files; projection files keep a one-byte **P0-only** tag, renamed `p0_type_tag` / `p0_type_from_tag`, which refuses the new types (projections reject them, ADR 0026 decision 6) | New in item 3; the old names are deleted |
+| `DataType::{Int64, Float64, Bool, Text, Json}` | `+ Decimal { precision, scale }, Date, Timestamp` | ADR-0026 |
+| `codec::data_type_tag(t) -> u8` / `data_type_from_tag(u8)` (`codec.rs:361`, `:376`): one byte, cannot carry `p, s`. Callers: `put_table_def` (`codec.rs:404`) and `get_table_def` (`:418`), the `AddColumn` record (`:551`, `:645`), the index file header (`index_file.rs:144`, `:412`), the projection segment file's `(u32, u8)` column tags (`rizzdb-column/src/file.rs:331`, `:820`, `:1271`) and their tests (`file/tests.rs:817`, `index_file_tests.rs:565`, `:832`) | `codec::put_data_type(w, t)` / `get_data_type(r) -> DecodeResult<DataType>` (tag, then `precision`, `scale` for `Decimal`) for the catalog records and index files; projection files keep a one-byte **P0-only** tag, renamed `p0_type_tag` / `p0_type_from_tag`, which refuses the new types (projections reject them, ADR-0026 decision 6) | New in item 3; the old names are deleted |
 | `BoundExpr::data_type()` (`query.rs:529–535`, a literal's type from `Value::data_type()`), the comparison rule `x != y` (`query.rs:446`) and the boolean checks (`query.rs:352`, `:432`) | `BoundExpr::data_type()` keeps columns' types and gives a literal `DataType::of_literal(&Value)` (a decimal: precision 18, its own scale); comparisons are legal iff `DataType::comparable(a, b)` (same kind, and for decimals the same scale, precision ignored); the boolean checks compare `kind()` with `TypeKind::Bool` | In `types.rs`; item 5b. `Decimal(12, 2)` compares with `Decimal(14, 2)` and with a literal at scale 2, not with scale 3 |
 | `Value::data_type()` (deleted) at `value.rs:165` (`sql_cmp`), `range.rs:32`, `batch.rs:414`, `schema.rs:208`, `schema.rs:304`, `query.rs:533` (a literal's type), `index.rs:1867`, `index_file.rs:463`, `segment.rs:876`, `file.rs:759`, `colblock.rs:232` | `t.admits(&v)` for checks; `Value::kind()` where only the kind is needed (`sql_cmp`'s `same_type`, `colblock.rs:232`, a literal's kind for binding, which then takes the column's `DataType`) | Open question 1 of the draft, settled (decision 15) |
 | `Column { data, validity }` (≈ 78 literals) | `Column::new(data, validity)` / `Column::typed(t, data, validity)`; field `data_type` | `Column::data_type()` returns the field |
@@ -164,7 +164,7 @@ column.
 #### Keys (`Key` in `crates/rizzdb-core/src/key.rs`, new; `KeyRange` stays in `crates/rizzdb-core/src/range.rs`)
 
 ```rust
-/// An encoded key: the memcomparable encoding of one value per key column (ADR 0025).
+/// An encoded key: the memcomparable encoding of one value per key column (ADR-0025).
 /// Byte order equals tuple order under `Value`'s order for keys of one table.
 /// One allocation per encoded key; clones share it (decision 16).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -187,7 +187,7 @@ impl Key {
     pub fn display(&self, def: &TableDef) -> String;
 }
 
-/// A range of encoded keys (ADR 0025 decision 4). A non-empty range's bounds are valid
+/// A range of encoded keys (ADR-0025 decision 4). A non-empty range's bounds are valid
 /// `BTreeMap::range` bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyRange {
@@ -221,8 +221,8 @@ and the `TableDef` forms above wrap them with `def.key_types()`; work items 6 an
 in that order, with the range type named `EncodedKeyRange` until item 7d.
 
 `succ(b)` is the shortest byte string above every string with prefix `b`: drop trailing `0xFF`
-bytes and increment the last byte. The encoding is defined in ADR 0025 decision 2; it is one
-function per physical type (`PhysicalType::I64`, `Bool`, `Text`; ADR 0026), so `Decimal`, `Date`
+bytes and increment the last byte. The encoding is defined in ADR-0025 decision 2; it is one
+function per physical type (`PhysicalType::I64`, `Bool`, `Text`; ADR-0026), so `Decimal`, `Date`
 and `Timestamp` keys need no code of their own.
 
 **Hashing and allocation:** the recent-change table and the reference key map hash and compare
@@ -235,7 +235,7 @@ count. Decision 16 weighs an inline representation against exit 8's commit p50 g
 ```rust
 pub struct TableDef {
     // …
-    /// The primary key: 1..=16 distinct live NOT NULL columns of key types (ADR 0025), in key
+    /// The primary key: 1..=16 distinct live NOT NULL columns of key types (ADR-0025), in key
     /// order. No key column can be dropped (`evolve`).
     pub primary_key: Vec<ColumnId>,
     // …
@@ -255,7 +255,7 @@ a nullable key column, a key column of a non-key type (`DataType::is_key_type`).
 P0 three plus `Decimal`, `Date`, `Timestamp`). `ProjectionDef::validate`: every column
 `DataType::is_projectable` (the P0 five).
 
-#### Types (`crates/rizzdb-core/src/types.rs`, new; ADR 0026)
+#### Types (`crates/rizzdb-core/src/types.rs`, new; ADR-0026)
 
 ```rust
 pub enum DataType { Int64, Float64, Bool, Text, Json, Decimal { precision: u8, scale: u8 }, Date, Timestamp }
@@ -365,7 +365,7 @@ impl Column {
 }
 ```
 
-#### Partial-column updates (`crates/rizzdb-txn/src/txn.rs`; ADR 0027)
+#### Partial-column updates (`crates/rizzdb-txn/src/txn.rs`; ADR-0027)
 
 ```rust
 impl Txn<'_> {
@@ -475,7 +475,7 @@ golden) and the eshop stock-decrement size (exit 5).
 
 Why the image is right: first-committer-wins makes the version read at `read_ts` the version
 superseded at `commit_ts` (a newer committed version would be a `WriteConflict`), so
-`after = conform(superseded) ⊕ patch`. This is ADR 0027 decision 2.
+`after = conform(superseded) ⊕ patch`. This is ADR-0027 decision 2.
 
 #### Patch after-images, replay
 
@@ -509,7 +509,7 @@ version at `applied_through` is the version at `ts − 1`. That argument rests o
 routing, the per-component `replay_from` arithmetic and every storage's `applied_through`
 being exact, each of which has had bugs before; a wrong base would silently produce a
 different row than the one committed. `base_ts` turns that dependency into a check: the
-patch names the version it was computed from, and replay refuses any other (ADR 0027
+patch names the version it was computed from, and replay refuses any other (ADR-0027
 decision 2). It costs 8 bytes per patch.
 
 **Loaded representations** (Phase 14 recovery step 3, `loaded::apply`, `loaded.rs:292`) get
@@ -555,12 +555,12 @@ residual.
 ### Concurrency
 
 - `update_columns` holds no engine lock between its catalog hold and its single row read
-  (ADR 0019), like `update`.
+  (ADR-0019), like `update`.
 - The section does no extra work: the patch's encoding and image are built in `prepare`.
   `Pending` grows by the moved images; nothing is cloned in the section.
 - Readers see a patched row only through the after-image applied in the publish step, at the
   commit's visibility (invariant 2); no storage ever holds a patch.
-- Key encoding is pure; the recent-change table stays owned by the section (ADR 0017).
+- Key encoding is pure; the recent-change table stays owned by the section (ADR-0017).
 - No new lock, lock class or publication point; the existing loom models must pass unchanged.
 
 ### Measurement
@@ -589,7 +589,7 @@ residual.
 
 `Durable::appended_bytes` counts whole encoded frames: each frame's header (16 bytes in
 segment formats 3 and 4: length, CRC, `synced_through`) plus its payload; segment headers are
-not counted. Group commit (ADR 0023) changes how often a sync happens, not the bytes framed,
+not counted. Group commit (ADR-0023) changes how often a sync happens, not the bytes framed,
 and the framing is identical pre and post, so the header cost is in both sides of the ratio;
 the table charges one 16-byte header per commit to both as the worst case.
 
@@ -702,7 +702,7 @@ and check the citations):
 - **Crash loop** (`crates/rizzdb-bench/src/crash.rs`): the workload gains a composite-key table
   with the new types and `update_columns` on both tables; the campaign of exit 7.
 - **Query** (`rizzdb-query`): aggregate result types and `NumericOverflow` for `SUM(Decimal)`;
-  `AVG(Decimal)` within the float tolerance of ADR 0010; build-time rejection of `SUM(Date)`
+  `AVG(Decimal)` within the float tolerance of ADR-0010; build-time rejection of `SUM(Date)`
   and of a decimal literal at another scale; `Decimal(12, 2)` against `Decimal(14, 2)`
   accepted (`DataType::comparable`); leading-key-column pushdown on a composite key
   equals the residual plan (property test over random filters).
@@ -720,25 +720,25 @@ and check the citations):
 Taken by agent judgment under the P2 delegation; to be summarized in a P2 decision log row on
 approval.
 
-1. **One encoded `Key` everywhere** (ADR 0025), rather than `Vec<Value>` in memory and bytes in
+1. **One encoded `Key` everywhere** (ADR-0025), rather than `Vec<Value>` in memory and bytes in
    the LSM: one order by construction, byte hashing in the recent-change table.
-2. **Text components are escaped and always terminated with `0x00 0x00`** (ADR 0025 decision 2),
+2. **Text components are escaped and always terminated with `0x00 0x00`** (ADR-0025 decision 2),
    as toydb's keycode does; the single-column text key pays two bytes. The terminator's second
    byte must be below the escape's: a bare `0x00` terminator misorders `("a", n)` against
    `("a\0", m)` (the ADR has the example).
 3. **`PartitionId` is deleted, not hidden** behind a private field: nothing reads it, and every
    validator's "partition is not 0" rule goes with it.
-4. **`Decimal` is a scaled `i64`, precision ≤ 18** (ADR 0026), so the new types are physically
+4. **`Decimal` is a scaled `i64`, precision ≤ 18** (ADR-0026), so the new types are physically
    `I64` and share FOR blocks, zone maps, kernels and the key encoding. Wider decimals wait for
    SQL (P3).
 5. **Columns carry a logical `DataType`; `ColumnVec` stays physical**, instead of new
    `ColumnVec` variants: this is what makes the dispatch point single, enforced by a
    `check-disallowed` rule.
-6. **Projections reject the new types** (ADR 0026 decision 6): they retire in Phase 25, and
+6. **Projections reject the new types** (ADR-0026 decision 6): they retire in Phase 25, and
    supporting them would touch five `rizzdb-column` modules for nothing.
-7. **`update_columns` is explicit; `update` keeps logging `Put`** (ADR 0027 alternative 3).
+7. **`update_columns` is explicit; `update` keeps logging `Put`** (ADR-0027 alternative 3).
 8. **Storage keeps full versions; after-images are resolved before `apply`**, live in
-   `prepare` and in replay from the base that row validation already reads (ADR 0027
+   `prepare` and in replay from the base that row validation already reads (ADR-0027
    decision 2). `apply` stays infallible and free of I/O.
 9. **The patch rule for bitmap indexes lands here, not in Phase 24.** The changed-slot list is
    in the mutation already, and the skip is one comparison; it closes P2 exit criterion 3's
@@ -779,7 +779,7 @@ approval.
     heap `Arc`) avoids the allocation for every `Int64` and two-integer key; it is a local
     change behind `Key`'s API, to be taken if exit 8's commit p50 or a profile shows the
     allocation.
-17. **`Patch` carries `base_ts`** (review finding 3; ADR 0027 decision 2): replay checks that
+17. **`Patch` carries `base_ts`** (review finding 3; ADR-0027 decision 2): replay checks that
     it read the version the patch was computed from, at 8 bytes per patch.
 18. **Loss reports need no gate** (draft open question 3, review finding 9): `encode_report`
     (`rizzdb-log/src/recovery.rs:887`) writes the report magic, `first_lost`, `last_lost`,
@@ -1324,7 +1324,7 @@ Clarifications made during implementation (added by implementation commits).
   polling sampler. No crate found wraps `System`, delegates `realloc` and `alloc_zeroed` and
   keeps a resettable peak (`cap` has no reset and misses `realloc` growth;
   `allocation-counter` counts per thread; `tracking-allocator` adds a header to every
-  allocation), and our own counting allocator would need `unsafe` (an ADR). ADR 0028 then
+  allocation), and our own counting allocator would need `unsafe` (an ADR). ADR-0028 then
   decided one: `rizzdb_bench::peak::CountingAlloc`, `rizzdb-memory`'s global allocator,
   delegating every method to `System` unchanged and counting as `stats_alloc` did (so the
   binary's other figures keep `System`'s behaviour and accounting), with a resettable peak;
@@ -1390,12 +1390,12 @@ the work item becomes `Reviewed`.
 | --- | --- | --- | --- |
 | spec | agent review (high 1) | Loaded projections get no after-image on patch replay, not only in derived-only records: `loaded::apply` (loaded.rs:292) feeds every record above a representation's `replay_from` to `ProjectionWriter::apply_commit` (projection.rs:265), which matches `MutationOp::Put` (:282) | `ResolvedRows.images` go into `loaded::apply`, `apply_commit(record, images)` and `replay_exact(record, images)`; a projection is rebuilt only at a patch without an image ("Patch after-images, replay", "Loaded representations"); test plan case "loaded projection and index across patches the table also replays"; decision 10; work items 8b1, 8c |
 | spec | agent review (high 2) | "Decided while routing, before any of its records is applied" needs lookahead that streaming replay lacks | The projection writer returns `Err("patch in derived replay")` at the first patch without an image; `loaded::apply`'s existing `failed → loaded.remove → report.rebuilt` path rebuilds it; test plan case updated; decision 10 |
-| spec, ADR 0027 | agent review (high 3) | Replay of a patch silently depends on reading the right base | `Patch { base_ts, slots }`; `validate_commit_rows` checks the live version's commit timestamp (read through `multi_get`, `OwnedPrev::ts`), a mismatch is a row-level violation; stock patch recomputed at 36 bytes (exit 5); `overlaid_with_prev` returns the timestamp; ADR 0027 decision 2 and a rejected "no `base_ts`" alternative; decision 17 |
-| spec, ADR 0026 | agent review (high 4) | The exit 4 dispatch check fires on legitimate code (`value.rs`, the bench, type-specific `SUM`/`AVG` finishing) and misses `Self::` forms | Exempt `value.rs` (the definition) beside `types.rs`, with the reason (moving `Value` would churn every import for no gain in the property checked); `DataType::decimal`, `sum_finish`, `avg_finish` in `types.rs`; `rizzdb-bench` excluded; the check matches `Value::`, `DataType::`, `TypeKind::`, `Self::` and glob imports; fixture lines per form ("Dispatch check") |
+| spec, ADR-0027 | agent review (high 3) | Replay of a patch silently depends on reading the right base | `Patch { base_ts, slots }`; `validate_commit_rows` checks the live version's commit timestamp (read through `multi_get`, `OwnedPrev::ts`), a mismatch is a row-level violation; stock patch recomputed at 36 bytes (exit 5); `overlaid_with_prev` returns the timestamp; ADR-0027 decision 2 and a rejected "no `base_ts`" alternative; decision 17 |
+| spec, ADR-0026 | agent review (high 4) | The exit 4 dispatch check fires on legitimate code (`value.rs`, the bench, type-specific `SUM`/`AVG` finishing) and misses `Self::` forms | Exempt `value.rs` (the definition) beside `types.rs`, with the reason (moving `Value` would churn every import for no gain in the property checked); `DataType::decimal`, `sum_finish`, `avg_finish` in `types.rs`; `rizzdb-bench` excluded; the check matches `Value::`, `DataType::`, `TypeKind::`, `Self::` and glob imports; fixture lines per form ("Dispatch check") |
 | spec | agent review (medium 5) | `Excluded(p)` as lower bound with an all-`0xFF` `enc(p)` has no successor: the range is empty, not `Unbounded` | `KeyRange::from_values` doc specifies the empty range (and its representation); test with an `i64::MAX` key |
 | spec | agent review (medium 6) | 7a breaks consumers until 7b; 8b, 5 and 7b too large | 7a adds a `key_value` shim (and item 6 a temporary `ValueKeyRange`), deleted in 7d; 8b split into 8b1 (`Applied::row`, no behaviour change) and 8b2 (the patch); 5 split into 5a (storage) and 5b (queries); 7b split into 7b1 (write path) and 7b2 (read path); the crash-loop driver moved to its own item 8d; size estimates added |
 | spec | agent review (medium 7) | Call sites missing from the change table | Verified and added: `chunked.rs:33` `KeysChunk::resume` and the key cursor at `chunked.rs:273`, the `key_chunk` resumes (`reference.rs:502`, `950`, `lsm.rs:2524`, `2563–2572`); `batch_stream.rs` and `stream.rs` checked and have no key resume (recorded); `KeyRange` stays in `range.rs` and `validate` is deleted (the "new key.rs" claim corrected: only `Key` is new there); planner `tighter` (`plan.rs:98`) and `pk_range` (`plan.rs:135`) returning `Result<Option<KeyRange>>`; `index.rs:928` `replay_exact`; `checkpoint/v2_tests.rs` |
-| spec, ADR 0026 | agent review (medium 8) | Settle open question 1 | `Value::data_type()` removed, `Value::kind()` and `TypeKind` added; the eleven non-test call sites listed in the change table; decision 15 |
+| spec, ADR-0026 | agent review (medium 8) | Settle open question 1 | `Value::data_type()` removed, `Value::kind()` and `TypeKind` added; the eleven non-test call sites listed in the change table; decision 15 |
 | spec | agent review (medium 9) | Settle open question 3 | `encode_report` (`rizzdb-log/src/recovery.rs:887`) holds no record bytes or row ids: no gate; decision 18 |
 | spec | agent review (medium 10) | Exit 5: per-operation byte table, frame counting, confounders | Table in "WAL bytes per commit" with the commit mix 25 / 62.5 / 12.5 %, cart rows unchanged: ≈ 650 → ≈ 211 bytes, ≈ 0.33 ×; frames counted whole (header plus payload), header charged to both sides; confounders named; the 0.5 × target kept and fixed before data. Differs slightly from the reviewer's ≈ 0.3 ×: dropping `order_lines.id` adds `line` back, so lines shrink by 6 bytes (row id and `Date`), not 15 |
 | spec, p2-plan | agent review (low 11) | Keep the patch-only facet skip; note in Phase 24 | Kept (decision 9); `docs/p2-plan.md` Phase 24 gains a note that its value comparison subsumes this rule |
@@ -1453,7 +1453,7 @@ the work item becomes `Reviewed`.
 | 11 | review (M1) | `peak_alloc` replaces `realloc` and `alloc_zeroed` for the whole `rizzdb-memory` binary | Reverted to `stats_alloc`; the figures measured under it named; note 53 |
 | 11 | review (M2) | Insert-only histories with `lines_ratio > 0` never run | `insert_only_lines_histories_write_only_inserts` (reference and LSM): no deletes, updates or patches drawn, equal to the model |
 | 11 | review (low) | `fb3ce71`'s message said `peak_alloc` forbids `unsafe`; the op-kind counters were summed over storages | Message corrected in the review commit; counters per storage (every kind on every storage ≥ 5); the sampler-slack comment is accurate again with the sampler restored |
-| 11 | review (M1, decision) | Write an ADR for a small counting allocator | ADR 0028; `peak.rs` with a unit test; `build-transient` on its peak; `unsafe` confined by `check-disallowed.sh`; note 53 |
+| 11 | review (M1, decision) | Write an ADR for a small counting allocator | ADR-0028; `peak.rs` with a unit test; `build-transient` on its peak; `unsafe` confined by `check-disallowed.sh`; note 53 |
 
 ## Retro
 

@@ -1,7 +1,7 @@
-# Phase 62 — Streamed Join Probe Side under an Aggregate (`#34`)
+# Phase 62 — Streamed Join Probe Side under an Aggregate (ISS-0034)
 
 - **Status:** Done (2026-12-02)
-- **Roadmap item:** `#34` (follow-up `#37`: materialized join inputs and aggregation state counted
+- **Roadmap item:** ISS-0034 (follow-up ISS-0037: materialized join inputs and aggregation state counted
   against `memory_budget`)
 - **Goal:** An aggregate over a join materialized both join inputs and the whole join result
   before folding it. The demo's SQL preset "Category Price Stats" (1M `products` joined with 8
@@ -52,5 +52,5 @@ joins whose probe candidate is not a table scan (a nested join, a derived table 
 | "Category Price Stats" + analytics at once | +58 MiB | **+20 MiB** |
 | RSS after the heavy-query series | 306 MiB | **243 MiB** |
 
-Not addressed (follow-up `#37`): materialized join inputs (a join under `Project` or `Sort`) and
+Not addressed (follow-up ISS-0037): materialized join inputs (a join under `Project` or `Sort`) and
 aggregation state are not counted against `memory_budget`.

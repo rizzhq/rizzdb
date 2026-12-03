@@ -58,7 +58,7 @@ impl EngineInner {
             attach,
             last_mutation,
         } = recovered;
-        // Phase 26 (ADR 0036 decision 3): the manifest's volume rule.
+        // Phase 26 (ADR-0036 decision 3): the manifest's volume rule.
         checkpointer.set_roll_min(config.lsm.manifest_roll_min);
         let mut authorities = tables;
         let meta = durable.meta().clone();
@@ -118,7 +118,7 @@ impl EngineInner {
                         def: def.clone(),
                     });
                 }
-                // Phase 23 (ADR 0030): readiness and drops. The representation of a dropped
+                // Phase 23 (ADR-0030): readiness and drops. The representation of a dropped
                 // index is never built (`DurableMeta::bitmap_indexes`).
                 CatalogChange::IndexReady { index } => {
                     store.catalog.add_lifecycle(LifecycleEntry {
@@ -181,7 +181,7 @@ impl EngineInner {
             })
             .collect();
         let inject_rep_panic = config.test_inject_rep_panic();
-        // Phase 14 recovery step 7 (P4, ADR 0016 note): every loaded writer is attached before
+        // Phase 14 recovery step 7 (P4, ADR-0016 note): every loaded writer is attached before
         // anything can commit, in the Phase 11 attach order (root → `Attached` → `applied =
         // visible_ts`), with its `RepPersist` describing its entry in the current manifest
         // (`replay_wal = 0`, the current epoch); no subscription, no catch-up.
@@ -196,7 +196,7 @@ impl EngineInner {
             sync.insert(writer);
         }
         drop(sync.take_retired());
-        // Phase 30b (ADR 0042 decision 1): who runs the tasks.
+        // Phase 30b (ADR-0042 decision 1): who runs the tasks.
         let (executor, owned_executor): (Option<std::sync::Arc<dyn crate::Executor>>, bool) =
             match std::mem::replace(&mut config.maintenance, crate::Maintenance::Manual) {
                 crate::Maintenance::Background { workers } => (

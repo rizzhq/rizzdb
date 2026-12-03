@@ -53,7 +53,7 @@ pub enum ComponentEdit {
         /// The authority's live bytes at `ts`.
         live_bytes: u64,
     },
-    /// Phase 23 (ADR 0030 decision 3): an existing LSM entry only; index `index`'s backfill
+    /// Phase 23 (ADR-0030 decision 3): an existing LSM entry only; index `index`'s backfill
     /// runs become its tree's last level, and its state `Backfilled`. The tree must exist in
     /// the entry with an empty last level, the runs must be sorted and disjoint, and their
     /// timestamps at or below `replay_from` (the component rules).

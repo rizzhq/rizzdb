@@ -46,7 +46,7 @@ pub struct IndexShared {
     /// the engine opened, across rebuilds (`Engine::index_dirty_inserts` sums them;
     /// measurement, Phase 22 item 0 and Phase 24b; Relaxed).
     pub dirty_inserts: Vec<std::sync::atomic::AtomicU64>,
-    /// Phase 24 (ADR 0031), per position: mutations the attached writer skipped at the
+    /// Phase 24 (ADR-0031), per position: mutations the attached writer skipped at the
     /// position because they keep the row's code there, since the index was registered or
     /// the engine opened, across rebuilds (`Engine::index_unchanged_skips` sums them;
     /// measurement; Relaxed). Patches that do not name the position's column are not

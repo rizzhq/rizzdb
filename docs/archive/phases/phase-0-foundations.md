@@ -6,15 +6,15 @@
   types).
 - **Rules relied on from ADRs accepted in later phases** (quoted here; if those ADRs change,
   this spec is revisited):
-  - ADR 0003: `commit_ts` is assigned at commit as `last_commit_ts + 1`; timestamps are dense;
+  - ADR-0003: `commit_ts` is assigned at commit as `last_commit_ts + 1`; timestamps are dense;
     DDL consumes a `commit_ts`.
-  - ADR 0006: a transaction's `read_ts` is the `visible_ts` at `begin`.
-  - ADR 0004: a `RowId` sequence is allocated at insert time, before the commit section, and is
-    consumed even if the transaction aborts. (ADR 0003's commit step 1 prepares buffers and
+  - ADR-0006: a transaction's `read_ts` is the `visible_ts` at `begin`.
+  - ADR-0004: a `RowId` sequence is allocated at insert time, before the commit section, and is
+    consumed even if the transaction aborts. (ADR-0003's commit step 1 prepares buffers and
     the encoded record; it does not allocate `RowId`s.)
-  - ADR 0011: randomized tests take their seed from `RIZZDB_SEED`; engine code must not use
+  - ADR-0011: randomized tests take their seed from `RIZZDB_SEED`; engine code must not use
     `std::fs` or spawn threads (enforced by clippy).
-  - ADR 0012: DDL is auto-commit; P0 has no `alter_table` or `drop_table`; a transaction binds
+  - ADR-0012: DDL is auto-commit; P0 has no `alter_table` or `drop_table`; a transaction binds
     tables against its snapshot's catalog.
 
 ## Goal and exit criteria
@@ -47,14 +47,14 @@ crate; history generator and executor; anomaly catalogue; value property tests.
 - The engine's transactions and concurrency, `TxnId` usage and mirroring engine-assigned
   `RowId`s into the model (`insert_as`): Phase 2.
 - GC and snapshot pins. The model keeps all versions forever.
-- Batches and `ColumnVec`. ADR 0009 is accepted with the first spec that needs them.
-- Aggregates and their overflow rules (Phase 6; the ADR 0010 aggregate section is accepted
+- Batches and `ColumnVec`. ADR-0009 is accepted with the first spec that needs them.
+- Aggregates and their overflow rules (Phase 6; the ADR-0010 aggregate section is accepted
   now and implemented then). ORDER BY null placement (Phase 6).
 
 ## References studied
 
 - `refs/toydb/src/storage/mvcc.rs`: compact MVCC with SI over a KV store. toydb assigns the
-  version at *begin* and tracks an active set. RizzDB assigns `commit_ts` at commit (ADR 0003),
+  version at *begin* and tracks an active set. RizzDB assigns `commit_ts` at commit (ADR-0003),
   so the model needs no active set. Its comments are a good checklist of visibility cases.
 - `refs/toydb/src/storage/testscripts/mvcc/anomaly_*`: dirty read/write, fuzzy read, lost
   update, phantom, read skew, write skew. Starting point for the anomaly catalogue.
@@ -69,7 +69,7 @@ crate; history generator and executor; anomaly catalogue; value property tests.
 rizzdb/
 ├── Cargo.toml              # [workspace], members, [workspace.lints], [workspace.dependencies]
 ├── rust-toolchain.toml     # channel = "1.99.1", components = ["rustfmt", "clippy"]
-├── clippy.toml             # disallowed-methods (ADR 0011)
+├── clippy.toml             # disallowed-methods (ADR-0011)
 ├── .github/workflows/ci.yml
 ├── scripts/check-disallowed.sh
 ├── crates/
@@ -89,7 +89,7 @@ phase that first needs them.
   `clippy.toml` sets `allow-unwrap-in-tests = true`. `rizzdb-model` is test infrastructure
   whose panics are assertion failures, so it allows `clippy::unwrap_used` at crate level.
   Engine crates never do.
-- `clippy.toml` `disallowed-methods`, each with the reason "use Vfs / Executor (ADR 0011)":
+- `clippy.toml` `disallowed-methods`, each with the reason "use Vfs / Executor (ADR-0011)":
   `std::fs::File::open`, `std::fs::File::create`, `std::fs::OpenOptions::open`,
   `std::fs::read`, `std::fs::read_to_string`, `std::fs::write`, `std::fs::rename`,
   `std::fs::remove_file`, `std::fs::remove_dir_all`, `std::fs::create_dir`,
@@ -114,7 +114,7 @@ phase that first needs them.
 ### Types and interfaces (`rizzdb-core`)
 
 All identifiers are `Copy` newtypes with `Debug`, `Eq`, `Ord` and `Hash`. Raw integers appear
-only as fields inside identifier types (ADR 0004).
+only as fields inside identifier types (ADR-0004).
 
 ```rust
 pub struct Timestamp(u64);          // Timestamp::ZERO = before any commit; first commit is 1
@@ -150,7 +150,7 @@ pub struct TableDef {
 duplicate column names; more than `u16::MAX` columns; `primary_key` out of range; a PK column
 that is nullable or of type `Float64` or `Json`.
 
-Values (ADR 0010):
+Values (ADR-0010):
 
 ```rust
 pub enum Value {
@@ -184,7 +184,7 @@ impl Json { pub fn parse(s: &str) -> Result<Json, Error>; pub fn as_str(&self) -
   - `Value::sql_eq(&self, &Value) -> Option<bool>` and `sql_cmp(...) -> Option<Ordering>`
     implement SQL three-valued logic: `None` if either side is `Null`. Comparing two non-NULL
     values of different types is a programming error and always panics; the query builder
-    rejects mismatched types before execution (ADR 0010).
+    rejects mismatched types before execution (ADR-0010).
 
 Rows:
 
@@ -327,7 +327,7 @@ Writes never return `WriteConflict`; conflicts are detected only at commit.
 - `update(id, row)`: if `get(id)` is `None` → `RowNotFound`. `check_row`. If `key_of(row)`
   differs from the current row's key → `PrimaryKeyChanged`: storage-level `update` never
   changes a key. A caller that wants to change a key performs delete plus insert, which gives
-  a new `RowId` (ADR 0005). Otherwise record per the table.
+  a new `RowId` (ADR-0005). Otherwise record per the table.
 - `delete(id)`: if `get(id)` is `None` → `RowNotFound`. Otherwise record per the table.
 - Delete followed by insert of the same key creates a **new** `RowId`.
 
@@ -510,12 +510,12 @@ the work item becomes `Reviewed`.
 
 | Item | Source | Finding | Resolution |
 | --- | --- | --- | --- |
-| spec | agent round 1 | H1 `insert_as` monotonic assert contradicts ADR 0004 and commit-order replay | `insert_as` removed from Phase 0; mirroring engine IDs is designed in Phase 2 |
+| spec | agent round 1 | H1 `insert_as` monotonic assert contradicts ADR-0004 and commit-order replay | `insert_as` removed from Phase 0; mirroring engine IDs is designed in Phase 2 |
 | spec | agent round 1 | H2 effect of a failed write undefined | A failed write has no effect and the transaction stays usable; `TransactionClosed` removed |
 | spec | agent round 1 | H3 write-set net effect undefined (read-only detection, key conflicts, same-ts key versions) | Write set defined as net-effect map with a transition table; commit steps defined on it |
 | spec | agent round 1 | H4 self-consistency checks validate the model against itself and one-directionally | Shadow state re-derived from the op log; checks justify failures and successes; coverage minimums; invariant check after every commit |
-| spec | agent round 1 | M1 ADRs relied on but not accepted; ADR 0004 field names differ | Spec accepts 0004/0005/0010 and quotes the rules it needs from 0003/0006/0011/0012; process gate updated; ADR 0004 aligned |
-| spec | agent round 1 | M2 sequence counter scope and initial values ambiguous | Per `(table, partition)`, starting at 0; first commit is ts 1; spec and ADR 0004 |
+| spec | agent round 1 | M1 ADRs relied on but not accepted; ADR-0004 field names differ | Spec accepts 0004/0005/0010 and quotes the rules it needs from 0003/0006/0011/0012; process gate updated; ADR-0004 aligned |
+| spec | agent round 1 | M2 sequence counter scope and initial values ambiguous | Per `(table, partition)`, starting at 0; first commit is ts 1; spec and ADR-0004 |
 | spec | agent round 1 | M3 conflict reporting and `OpResult` not deterministic | Step order and lowest-id-first rule; `ConflictTarget`; `KeyNotVisible`; full `OpResult` comparison |
 | spec | agent round 1 | M4 ops on a table outside the snapshot catalog undefined | Every op checks the snapshot catalog; reads return `Result`; `UnknownTable` by id |
 | spec | agent round 1 | M5 op row content underspecified | `RowSpec` with explicit distributions |
@@ -529,10 +529,10 @@ the work item becomes `Reviewed`.
 | spec | agent round 1 | L3 JSON relies on serde_json features | Test pins sorted keys; number limits documented |
 | spec | agent round 1 | L4 NaN bits, mixed-type property, text order | Bits named; property limited to same-type pairs; byte order stated |
 | spec | agent round 1 | L5 `TxnId`, `insert_as` not needed in Phase 0 | `TxnId` type only; `insert_as` moved to Phase 2 |
-| spec | agent round 2 | H1 PK rules contradict ADR 0005 wording (PK change, `DuplicateKey` after own delete) | ADR 0005 reworded: `DuplicateKey` uses the overlaid view; storage `update` rejects key changes, callers do delete plus insert |
+| spec | agent round 2 | H1 PK rules contradict ADR-0005 wording (PK change, `DuplicateKey` after own delete) | ADR-0005 reworded: `DuplicateKey` uses the overlaid view; storage `update` rejects key changes, callers do delete plus insert |
 | spec | agent round 2 | M1 shadow checks trust the model's snapshots, `RowId`s and read-only detection | Checks (f), (g), (h) added; (d) also checks the conflict target |
 | spec | agent round 2 | M2 seed rules contradictory; proptest not seeded from `RIZZDB_SEED` | `RIZZDB_SEED` is a per-history seed; proptest seeded from it when set |
-| spec | agent round 2 | M3 `RowId` allocation timing ambiguous between ADR 0003 and 0004 | Rule quoted (allocated at insert time); ADR 0003 step 1 reworded |
+| spec | agent round 2 | M3 `RowId` allocation timing ambiguous between ADR-0003 and ADR-0004 | Rule quoted (allocated at insert time); ADR-0003 step 1 reworded |
 | spec | agent round 2 | M4 op mix unspecified; minimums too low and missing for rare paths | Op weights, key distribution and interleaving specified; minimums raised and added for key conflicts, cancellations and delete-then-reinsert |
 | spec | agent round 2 | M5 fixture crate, `-D warnings`, resolver, toolchain components | Settings stated in the workspace section (verified by the reviewer with clippy 1.99.1) |
 | spec | agent round 2 | L1 `sql_eq` mismatched types differ between debug and release | Always panics; the query builder rejects mismatches earlier |

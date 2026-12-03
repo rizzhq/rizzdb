@@ -1,4 +1,12 @@
-# 0038. A directory lock and a link-or-copy export in the `Vfs`
+---
+id: ADR-0038
+title: "A directory lock and a link-or-copy export in the `Vfs`"
+status: accepted
+created: 2026-11-22
+note: "(Phase 26a/26b); superseded in part: the hard-link export was cut; amended in Phase 29a (export vestiges removed); amended in Phase 30a (`create` removes only its own leftovers)"
+---
+
+# ADR-0038 — A directory lock and a link-or-copy export in the `Vfs`
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review round 1, 2026-11-22)
 - **Audit (2026-11-26):** Superseded in part: the hard-link export (decision 3) was cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
@@ -12,8 +20,8 @@
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26a for
   the lock, 26b for export)
-- **Related:** amends ADR 0011 (the I/O seam) and ADR 0012 (bootstrap leftovers) on acceptance;
-  ADR 0039 (the lock's lifetime); ADR 0040 (backup); architecture review P11
+- **Related:** amends ADR-0011 (the I/O seam) and ADR-0012 (bootstrap leftovers) on acceptance;
+  ADR-0039 (the lock's lifetime); ADR-0040 (backup); architecture review P11
 
 ## Context
 
@@ -115,7 +123,7 @@ replication, P2 decision log row 63).
 
 ### 2026-11-27, Phase 30a item 2: bootstrap removes only the names `create` writes
 
-Decision 1's "bootstrap's leftover removal" (and ADR 0012's "`create` removes" the leftovers of
+Decision 1's "bootstrap's leftover removal" (and ADR-0012's "`create` removes" the leftovers of
 an interrupted bootstrap) removed every name but `LOCK` from a directory without data, a user's
 file included. It now removes only an allow-list of the names an interrupted `create` can leave
 ([Phase 30a spec](../archive/phases/phase-30a-review-defects.md), item 2): `LOCK` (kept), a `.sys` file

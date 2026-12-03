@@ -1,4 +1,4 @@
-//! Loom models of the engine's close (Phase 26 spec, exit 6 "Loom"; ADR 0039 decision 3),
+//! Loom models of the engine's close (Phase 26 spec, exit 6 "Loom"; ADR-0039 decision 3),
 //! driving the real [`CloseState`] (the `closed` flag and the storage gate) through the
 //! `rizzdb_base::sync` shims. The WAL and the storage are modelled by one log of events under a loom
 //! mutex that stands for the commit section; `Engine::drop` by `close()`, the join of the tasks

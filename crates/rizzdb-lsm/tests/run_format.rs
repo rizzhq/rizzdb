@@ -660,7 +660,7 @@ fn reads_use_the_block_cache_and_drops_evict() {
     );
 }
 
-/// Phase 23 (ADR 0029): an index tree's run. The header names the index (bytes 24–28), a run
+/// Phase 23 (ADR-0029): an index tree's run. The header names the index (bytes 24–28), a run
 /// opened for another tree, table or index is `StorageCorrupted`, the filter holds the tuple
 /// prefixes (a prefix passes `may_contain_prefix`, a run's keys outside the prefix do not),
 /// and an entry whose owner differs from its key's `RowId` suffix is corrupt at decode.

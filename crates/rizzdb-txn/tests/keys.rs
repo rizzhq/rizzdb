@@ -1,4 +1,4 @@
-//! Phase 22 exit 2 (ADR 0025 decision 3): composite primary keys through the engine on the
+//! Phase 22 exit 2 (ADR-0025 decision 3): composite primary keys through the engine on the
 //! reference, LSM and column-primary storages: insert, `get_by_pk`, delete, `DuplicateKey`, the
 //! key conflict of two concurrent inserts of one key (`ConflictTarget::Key`), full and prefix
 //! key ranges (with the transaction's own writes), `PrimaryKeyChanged`, and the same reads

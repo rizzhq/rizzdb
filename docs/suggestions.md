@@ -11,8 +11,8 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
 | 2026-11-26 | P3 / 28 | The Actions workflow has not run since 2026-11-14; start the full matrix by hand once the minutes return on 2026-12-01 and record the first result, including the fast job's duration on the hosted runner | open |
 | 2026-11-26 | P3 / 28 | The loom command's filter `loom` also matches `bloom` tests, and the loom build is not warning-clean; give it an exact module filter and `-D warnings` | open |
 | 2026-11-26 | P3 / 28 | `cargo test --doc --workspace` runs zero doctests; either add a compiling create/write/query/reopen example or drop the command from the checks | open |
-| 2026-11-26 | P3 / 28 | ADR audit: ADR 0009 promises a validity bitmap and a mechanical Arrow conversion, the code has `Vec<bool>` validity; decide with P4's batch design (packed validity, or amend the ADR's claim) | open |
-| 2026-11-26 | P3 / 28 | ADR audit: ADR 0011 decides a seeded deterministic executor for all simulation concurrency; none exists (tests call `Engine::maintain` or step manual executors). Decide in P3 Phase 30b, where the engine gets its own maintenance driver: build it, or supersede that decision | open |
+| 2026-11-26 | P3 / 28 | ADR audit: ADR-0009 promises a validity bitmap and a mechanical Arrow conversion, the code has `Vec<bool>` validity; decide with P4's batch design (packed validity, or amend the ADR's claim) | open |
+| 2026-11-26 | P3 / 28 | ADR audit: ADR-0011 decides a seeded deterministic executor for all simulation concurrency; none exists (tests call `Engine::maintain` or step manual executors). Decide in P3 Phase 30b, where the engine gets its own maintenance driver: build it, or supersede that decision | open |
 | 2026-11-26 | P3 / 28 | ADR audit: later ADRs promised "an amendment note on acceptance" on earlier ones (0011, 0012, 0013, 0015, 0016, 0018, 0022, 0030) that was never written; a lint could check that every "amends ADR N" in a new ADR has a matching entry in ADR N | open |
 | 2026-11-26 | P3 / 28 | The cloud environment has no `shellcheck`, and a session may not install it (`pip install shellcheck-py` is refused by the permission classifier). Add `shellcheck` (and keep `ruff`) to the environment's setup script so `scripts/check-scripts.sh` runs in full | open |
 | 2026-11-26 | P3 / 28 | A stop hook asks to commit and push untracked files at every turn end, so a draft spec reaches `main` before its review; either the process says drafts are committed as `Draft`, or the hook ignores `docs/specs/*` in `Draft` | open |
@@ -62,7 +62,7 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
 | 2026-11-27 | P3 / 30a | `eshop` counts a paced query's skipped slots by the `measuring` flag at the query's end, so a query straddling the window's start or end adds or drops slots outside the window; a load-independent slot count needs the slots counted by scheduled time inside the window (item 23, 4 of 200 under load) | open |
 | 2026-11-27 | P3 / 30a | Two crash tests took 421 s and 486 s once each with almost no CPU (`engine_recovers_after_crash_to_a_model_state` in release, `async_and_sync_histories_recover_to_a_prefix`; one seed 10646864465736333409): a 60 s real-time `stall_timeout` after a halted device. A simulated clock for the stall timeout would make such seeds take seconds; a slow passing test should print its seed. |
 | 2026-11-27 | P3 / 30a | A test-gap row that asks for a "deterministic" kill of a race mutant (item 10's old load-then-decrement code in `make`) cannot get one from behaviour: single-threaded, the old code and `take_skip` agree. It took a `#[cfg(test)]` seam (a thread-local count of takes). A review row naming a race survivor could say whether a seam is accepted, or ask for a loom model (`rizzdb-log` is not in the loom command) | open |
-| 2026-11-27 | P3 / 30a | The reviewer's `prune_probe.rs` shows a one-row commit taking 238–285 ms in release right after 100 commits of 10 000 rows, before any GC (nothing prunable; the batch C fix leaves it unchanged). Not the prune; possibly the publish or apply work left by the large commits landing on the next commit. Worth a look against ADR 0019's 5 ms single-row p99 | open |
+| 2026-11-27 | P3 / 30a | The reviewer's `prune_probe.rs` shows a one-row commit taking 238–285 ms in release right after 100 commits of 10 000 rows, before any GC (nothing prunable; the batch C fix leaves it unchanged). Not the prune; possibly the publish or apply work left by the large commits landing on the next commit. Worth a look against ADR-0019's 5 ms single-row p99 | open |
 | 2026-11-27 | P3 / 30a | A mutant that drops a lock ("the step takes no `checkpoint_run`") is invisible to behaviour when a second check under the lock covers the window; it took a debug assertion that the lock is held (`try_lock` gives `WouldBlock`). A `locks::assert_held` helper beside `locks::ranked` would make "this runs with X held" checkable everywhere a doc says it | open |
 | 2026-11-28 | P3 / 30a | `filtered_counts_over_an_index_built_online` needs a build whose attach tail is not empty, and no test hook runs between an index build's catch-up and its attach (`SyncBuild::before_attach` exists, but only the in-crate test build sets it; `TestHooks` has none for indexes): the test rebuilds until the stats show a tail, up to about 100 builds under load (bound 1 000). A `TestHooks` before-attach hook for index builds would make it one build | open |
 | 2026-11-28 | P3 / 30a | `create_dir_durable` removes what its own `create_dir` made; a concurrent opener that found that directory already made (its `create_dir` never returned `Ok`) still returns `Ok` on a directory the failed call then removes (reviewer's race probe: 456 of 2 000 rounds, 1 744 before `8610575`). Only no cleanup, or a lock around creation, would close it | open |
@@ -96,7 +96,7 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   margin for the waiter's own hold.
 - 2026-11-28 (29c item 2): the spec's rule "a cut that changes what an ADR describes amends it
   in the cut's commit" was checked only for the ADRs the cut's row names. B6 (`RowSource`)
-  names none, although ADR 0041's header lists 0024 for it, so the amendment came one commit
+  names none, although ADR-0041's header lists 0024 for it, so the amendment came one commit
   late. A spec's cuts table could carry an "ADR amended" column, filled from the ADR's
   header.
 - 2026-11-28 (29c item 2): the loom models of the index prune finish in about 5 ms each with
@@ -180,7 +180,7 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   bitmaps). Each event (`active`, `paid`, ...) per time bucket (hour, day, week, month) is a set
   of user ids; queries are bitmap AND/OR/XOR/NOT across events and buckets, counts (popcount) and
   retention cohort tables (of the users who did A in week N, how many did B in weeks N+1..N+k).
-  For RizzDB: a table `(event, bucket, user_id)` with the bitmap path and facet counts of ADR 0032
+  For RizzDB: a table `(event, bucket, user_id)` with the bitmap path and facet counts of ADR-0032
   should answer this; worth a workload in `rizzdb-bench` that measures a cohort table (many
   intersections of large sets with cheap counts) and a high-rate append of marks against the
   bitmap index's write cost.

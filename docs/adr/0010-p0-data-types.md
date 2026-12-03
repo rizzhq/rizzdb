@@ -1,11 +1,19 @@
-# 0010. Data types for P0
+---
+id: ADR-0010
+title: "Data types for P0"
+status: accepted
+created: 2026-10-31
+amended-by: [ADR-0025, ADR-0026]
+---
+
+# ADR-0010 — Data types for P0
 
 - **Status:** Accepted (2026-10-31, with the Phase 0 spec)
-- **Audit (2026-11-26):** Amended by ADR 0025, 0026. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0025, ADR-0026. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0
-- **Related:** ADR 0009
+- **Related:** ADR-0009
 
 ## Context
 
@@ -70,7 +78,7 @@ results must be identical across access paths.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- `Decimal { precision, scale }`, `Date` and `Timestamp` exist, mapped onto the five physical types; they did not wait for the SQL frontend (ADR 0026).
-- Aggregates: `SUM(Decimal)` returns `Decimal(18, s)` with `NumericOverflow`, `AVG(Decimal)` returns `Float64`, SUM and AVG of dates and timestamps are rejected (ADR 0026 decision 5).
-- Primary keys may be composite (ADR 0025).
+- `Decimal { precision, scale }`, `Date` and `Timestamp` exist, mapped onto the five physical types; they did not wait for the SQL frontend (ADR-0026).
+- Aggregates: `SUM(Decimal)` returns `Decimal(18, s)` with `NumericOverflow`, `AVG(Decimal)` returns `Float64`, SUM and AVG of dates and timestamps are rejected (ADR-0026 decision 5).
+- Primary keys may be composite (ADR-0025).
 - Still holds: float canonicalization and total order, JSON normalized, `i128` sums, no implicit casts.
