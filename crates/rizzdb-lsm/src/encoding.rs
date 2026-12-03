@@ -1496,6 +1496,11 @@ impl ValueChunk {
         {
             return self.gather_dict_text(sel, *k, out);
         }
+        if self.validity.is_none()
+            && let (Data::For(h), ColumnVec::Int64(_)) = (&self.data, out.data())
+        {
+            return self.gather_for(h, sel, out);
+        }
         // Phase 29a: the parts in place; the column is checked (debug builds) before the return.
         let (data, validity) = out.raw_parts_mut();
         let mut result = Ok(());
@@ -1510,6 +1515,54 @@ impl ValueChunk {
                 validity.push(data.push_value(&Value::Null));
             }
         }
+        out.debug_assert_parts();
+        result
+    }
+
+    /// [`ValueChunk::gather`] of a FOR chunk without NULLs: each slot's delta read word-wise
+    /// (item A10's unpack) and checked as [`ValueChunk::decode_range`] checks it (G7, G12).
+    fn gather_for(&self, h: &ForHdr, sel: &[u32], out: &mut Column) -> Result<(), String> {
+        let b = self.body();
+        let t = self.spec.data_type;
+        let (lo, hi) = t.i64_range().expect("a FOR slot is of an I64 type");
+        let packed = h.packed(b);
+        let w = usize::from(h.width);
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let wide = if w == 0 || w > 56 || packed.len() < 8 {
+            0
+        } else {
+            (packed.len().saturating_sub(8) * 8 / w + 1).min(self.puts)
+        };
+        let (data, validity) = out.raw_parts_mut();
+        let ColumnVec::Int64(v) = data else {
+            unreachable!("an Int64 column")
+        };
+        v.reserve(sel.len());
+        let before = v.len();
+        let mut result = Ok(());
+        for &i in sel {
+            let i = i as usize;
+            assert!(i < self.puts, "slot {i} of {}", self.puts);
+            let d = if i < wide {
+                let bit = i * w;
+                let o = bit / 8;
+                let word = u64::from_le_bytes(packed[o..o + 8].try_into().expect("8 bytes"));
+                (word >> (bit % 8)) & mask
+            } else {
+                h.delta(b, i)
+            };
+            let Some(raw) = h.base.checked_add(d) else {
+                result = Err("G7: FOR: base + delta overflows".to_owned());
+                break;
+            };
+            let x = unbias(raw);
+            if x < lo || x > hi {
+                result = Err(format!("G12: {x} is not a value of {t:?}"));
+                break;
+            }
+            v.push(x);
+        }
+        validity.extend(std::iter::repeat_n(true, v.len() - before));
         out.debug_assert_parts();
         result
     }

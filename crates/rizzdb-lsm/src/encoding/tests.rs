@@ -1562,3 +1562,38 @@ fn dict_i64_decode_shares_entries_and_checks_codes() {
         .unwrap_err();
     assert!(err.starts_with("G8"), "{err}");
 }
+
+/// A FOR gather without NULLs reads each slot word-wise where its 8-byte window fits and byte
+/// by byte at the tail and for widths above 56; it equals the values at every width.
+#[test]
+fn for_gather_equals_values_at_every_width() {
+    let s = spec(DataType::Int64, false);
+    let mut widths = std::collections::BTreeSet::new();
+    for spread in [1i64, 3, 1_000, 1 << 40, 1 << 57, i64::MAX] {
+        let vals: Vec<Value> = (0..300i64)
+            .map(|n| i(-7 + (n * 7_919 % 300) * (spread / 300).max(1) % spread))
+            .collect();
+        let (e, bytes) = encode(s, &vals);
+        if e != Encoding::For {
+            continue;
+        }
+        widths.insert(bytes[10]);
+        let c = ValueChunk::structural(bytes, s, 300).unwrap();
+        for sel in [
+            (0..300).collect::<Vec<u32>>(),
+            vec![0, 1, 298, 299],
+            (0..300).step_by(37).collect(),
+        ] {
+            let mut col = Column::with_capacity(DataType::Int64, sel.len());
+            c.gather(&sel, &mut col).unwrap();
+            let got: Vec<Value> = (0..col.len()).map(|j| col.get(j)).collect();
+            let want: Vec<Value> = sel.iter().map(|j| vals[*j as usize].clone()).collect();
+            assert_eq!(got, want, "spread {spread}, {sel:?}");
+        }
+    }
+    // Narrow, middle and above-56 widths were read.
+    assert!(
+        widths.len() >= 4 && widths.iter().any(|w| *w > 56),
+        "{widths:?}"
+    );
+}
