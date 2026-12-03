@@ -129,7 +129,8 @@ class FakeDemo(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/memory":
             self.reply(200, {"rss_bytes": 100 * MIB, "peak_rss_bytes": 200 * MIB,
-                             "instance": "1-2"})
+                             "instance": "1-2", "cpus": 1,
+                             "cgroup": {"current": 300 * MIB, "stat": {"anon": 1}}})
         else:
             self.reply(200, {"queries": [{"ms": 5.0}]})
 
@@ -177,6 +178,10 @@ class Run(unittest.TestCase):
         refused = [r for r in res["E5"]["requests"] if r["status"] == 503]
         self.assertEqual(len(refused), 2 * dm.BURSTS)
         self.assertTrue(all(r["ok"] for r in res["E5"]["requests"]))
+        # The memory is sampled during the bursts; the peak's sample is kept.
+        self.assertGreater(len(res["E5"]["samples"]), 0)
+        self.assertEqual(res["E5"]["cgroup_peak_sampled"]["cgroup"], 300 * MIB)
+        self.assertIn("| 300.0 | met |", text)
         for c in ("E3: ", "E4: ", "E5: "):
             self.assertIn(c, text)
         self.assertIn("| E3 | met |", text)

@@ -522,6 +522,10 @@ fn memory_endpoint_reports_rss_the_open_time_and_a_stable_instance_id() {
     let (st, a) = http_json(&mut reader, &mut writer, "GET", "/api/memory", None);
     assert_eq!(st, 200);
     assert_eq!(a["open_ms"], 12.5);
+    assert!(a["cpus"].as_u64().unwrap() >= 1, "{a}");
+    if cfg!(target_os = "linux") && !a["cgroup"].is_null() {
+        assert!(a["cgroup"]["current"].as_u64().unwrap() > 0, "{a}");
+    }
     let (_, b) = http_json(&mut reader, &mut writer, "GET", "/api/memory", None);
     assert_eq!(a["instance"], b["instance"]);
     assert!(a["instance"].as_str().unwrap().contains('-'));
