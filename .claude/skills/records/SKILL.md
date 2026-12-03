@@ -1,36 +1,37 @@
 ---
 name: records
-description: Work with the project's issues (ISS-NNNN, docs/issues/) and decisions (ADR-NNNN, docs/adr/) — pick the next issue, start or close one, file a follow-up, write or amend an ADR, list or filter them. Use when choosing what to work on, when an issue starts or closes, and when a decision is made or changed.
+description: Work with the project's milestones (MS-NNNN, docs/milestones/), issues (ISS-NNNN, docs/issues/) and decisions (ADR-NNNN, docs/adr/) — pick the next issue, start or close one, file a follow-up, write or amend an ADR, list or filter them. Use when choosing what to work on, when an issue starts or closes, and when a decision is made or changed.
 ---
 
-# Issues and ADRs
+# Milestones, issues and ADRs
 
-Both are records: one file `NNNN-<slug>.md`, state in a YAML-like front matter, heading
-`# <ID> — <title>`. IDs are written `ISS-NNNN` and `ADR-NNNN` everywhere (prose, comments,
-front matter, commit subjects). Rules: `docs/issues/README.md`, `docs/adr/README.md`; strategy
-(milestones): `docs/roadmap.md`.
+All three are records: one file `NNNN-<slug>.md`, state in a YAML-like front matter, heading
+`# <ID> — <title>`. IDs are written `MS-NNNN`, `ISS-NNNN` and `ADR-NNNN` everywhere (prose, comments,
+front matter, commit subjects). Rules: `docs/milestones/README.md`, `docs/issues/README.md`,
+`docs/adr/README.md`; the direction: `docs/roadmap.md`.
 
 ## Commands (`scripts/records.py`)
 
 ```bash
+scripts/records.py issue next                      # what to work on
 scripts/records.py issue list                      # open issues by status, priority, id
-scripts/records.py issue list --milestone demo     # the current milestone's issues
+scripts/records.py issue list --milestone active   # the active milestone's issues
+scripts/records.py milestone list --all            # every milestone
 scripts/records.py issue list --all --status done  # what was done
 scripts/records.py adr list                        # current decisions (`--all` adds superseded)
-scripts/records.py issue new "Title" --priority P1 --milestone demo --split-from ISS-0044
+scripts/records.py issue new "Title" --priority P1 --milestone MS-0006 --split-from ISS-0044
 scripts/records.py adr new "Title"
 scripts/records.py check                           # before every push
 ```
 
 Read a record's file for its text; grep the front matter for anything the list does not show
-(`grep -l '^milestone: demo' docs/issues/*.md`).
+(`grep -l '^adrs:.*ADR-0043' docs/issues/*.md`).
 
 ## Pick the next issue
 
-1. An issue with `status: in-progress` is continued first.
-2. Else take the highest priority (then the lowest id) of the roadmap's milestone under
-   **Now**, whose `depends` are all done. Do not pick from another milestone unless the user
-   says so; ask when the current milestone has no open issue.
+`scripts/records.py issue next`: the issue in progress, else the highest priority (then the
+lowest id) planned issue of the active milestone whose `depends` are all done. Do not pick from
+another milestone unless the user says so; ask when the active milestone has no open issue.
 
 ## Start an issue
 
@@ -48,6 +49,13 @@ checks of `AGENTS.md` and a short report to the user.
 
 An issue is one deliverable with a checkable goal: split a list of loosely related items into
 several issues.
+
+## Milestones
+
+One milestone is `active`. Its exit criteria and protocol are set before the work and approved
+by the user; changing or dropping a criterion is the user's decision. When the criteria look
+met, measure them by the protocol, write `## Outcome` and ask the user: a milestone close and
+the choice of the next active one wait for the user (then update `docs/roadmap.md`).
 
 ## Decisions
 

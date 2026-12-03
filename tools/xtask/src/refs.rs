@@ -1,7 +1,8 @@
-//! References to decisions, issues and phases ([identifiers]): each names something that
+//! References to milestones, decisions, issues and phases ([identifiers]): each names something that
 //! exists, each is written in its one form, and code does not cite history more than it did
 //! on 2026-12-03.
 //!
+//! - `MS-NNNN` names a file `docs/milestones/NNNN-*.md`;
 //! - `ADR-NNNN` names a file `docs/adr/NNNN-*.md`;
 //! - `ISS-NNNN` names a file `docs/issues/NNNN-*.md`;
 //! - `Phase N` names a phase spec `docs/archive/phases/phase-N-*.md` (a letter suffix may be
@@ -26,6 +27,7 @@ pub(crate) const HISTORY_REFS: usize = 3401;
 /// A reference found on a line.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Ref {
+    Milestone(String),
     Adr(String),
     Issue(String),
     Phase(String),
@@ -37,13 +39,14 @@ pub(crate) enum Ref {
 
 /// What a reference may name.
 pub(crate) struct Known {
+    milestones: BTreeSet<String>,
     adrs: BTreeSet<String>,
     issues: BTreeSet<String>,
     phases: BTreeSet<String>,
 }
 
 impl Known {
-    /// Reads the ADR and issue files and the archived phase specs.
+    /// Reads the milestone, ADR and issue files and the archived phase specs.
     pub(crate) fn read(root: &Path) -> Res<Self> {
         let names = |dir: &str| -> Res<Vec<String>> {
             let path = root.join(dir);
@@ -73,6 +76,7 @@ impl Known {
             })
             .collect();
         Ok(Self::new(
+            numbered("docs/milestones")?,
             numbered("docs/adr")?,
             numbered("docs/issues")?,
             phases,
@@ -80,11 +84,13 @@ impl Known {
     }
 
     pub(crate) fn new(
+        milestones: BTreeSet<String>,
         adrs: BTreeSet<String>,
         issues: BTreeSet<String>,
         phases: BTreeSet<String>,
     ) -> Self {
         Self {
+            milestones,
             adrs,
             issues,
             phases,
@@ -94,6 +100,7 @@ impl Known {
     /// Whether `r` names something that exists in its one form.
     pub(crate) fn exists(&self, r: &Ref) -> bool {
         match r {
+            Ref::Milestone(n) => self.milestones.contains(n),
             Ref::Adr(n) => self.adrs.contains(n),
             Ref::Issue(n) => self.issues.contains(n),
             Ref::Phase(p) => {
@@ -112,7 +119,8 @@ impl Known {
 
     pub(crate) fn summary(&self) -> String {
         format!(
-            "{} ADRs, {} issues, {} phase specs",
+            "{} milestones, {} ADRs, {} issues, {} phase specs",
+            self.milestones.len(),
             self.adrs.len(),
             self.issues.len(),
             self.phases.len()
@@ -148,7 +156,7 @@ fn number(s: &str, letter: bool) -> Option<&str> {
 /// The references on `line`, in the order of their kinds.
 pub(crate) fn refs(line: &str) -> Vec<Ref> {
     let mut out = Vec::new();
-    for word in ["ADR-", "ISS-", "ADRs ", "ADR ", "Phases ", "Phase "] {
+    for word in ["MS-", "ADR-", "ISS-", "ADRs ", "ADR ", "Phases ", "Phase "] {
         for (at, _) in line.match_indices(word) {
             if !boundary_before(line, at) {
                 continue;
@@ -158,6 +166,7 @@ pub(crate) fn refs(line: &str) -> Vec<Ref> {
             };
             let n = n.to_owned();
             out.push(match word {
+                "MS-" if n.len() == 4 => Ref::Milestone(n),
                 "ADR-" if n.len() == 4 => Ref::Adr(n),
                 "ISS-" if n.len() == 4 => Ref::Issue(n),
                 "ADRs " | "ADR " if n.len() == 4 => Ref::OldAdr(n),
@@ -191,8 +200,9 @@ mod tests {
     #[test]
     fn references_are_read_at_word_boundaries() {
         assert_eq!(
-            refs("see ADR-0034 decision 5, Phase 25b and ISS-0044; ADR-0013–ADR-0021"),
+            refs("see ADR-0034 decision 5, Phase 25b and ISS-0044 (MS-0006); ADR-0013–ADR-0021"),
             [
+                Ref::Milestone("0006".into()),
                 Ref::Adr("0034".into()),
                 Ref::Adr("0013".into()),
                 Ref::Adr("0021".into()),
@@ -213,7 +223,7 @@ mod tests {
         // colour, a closure index, a placeholder.
         assert!(
             refs(
-                "XPhase 3, Phase 3x1, ADR-12, ISS-00451, XADR-0001, hex: \"#047857\", {closure#0}, `#a`, ADR-NNNN"
+                "XPhase 3, Phase 3x1, ADR-12, ISS-00451, XADR-0001, RMS-0001, MS-1, hex: \"#047857\", {closure#0}, `#a`, ADR-NNNN"
             )
             .is_empty()
         );
@@ -223,6 +233,7 @@ mod tests {
     #[test]
     fn references_name_what_exists_in_their_form() {
         let known = Known::new(
+            ["0006".into()].into(),
             ["0034".into()].into(),
             ["0044".into()].into(),
             ["25".into(), "13a".into(), "13b".into(), "7".into()].into(),
@@ -233,6 +244,8 @@ mod tests {
             (Ref::Phase("7".into()), true),
             (Ref::Phase("72".into()), false),
             (Ref::Phase("1".into()), false),
+            (Ref::Milestone("0006".into()), true),
+            (Ref::Milestone("0012".into()), false),
             (Ref::Adr("0034".into()), true),
             (Ref::Adr("0099".into()), false),
             (Ref::Issue("0044".into()), true),

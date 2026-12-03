@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests of `scripts/records.py` on records in a temporary directory: parsing, the checks
-of issues and ADRs, references between them, ordering, the next id and new records. Run by
+of issues, milestones and ADRs, references between them, ordering, the next issue, the next id
+and new records. Run by
 `scripts/check-scripts.py`; alone: `python3 scripts/tests/records_test.py [-v]`.
 """
 
@@ -29,6 +30,12 @@ def issue(n: int, status: str = "planned", priority: str = "P1", extra: str = ""
             f"---\n\n# {rid} — Issue {n}\n\n{section}\n\nText.\n")
 
 
+def milestone(n: int, status: str = "active", sections: str = "## Goal\n\n## Exit criteria\n\n## Protocol\n") -> str:
+    rid = f"MS-{n:04d}"
+    return (f'---\nid: {rid}\ntitle: "Milestone {n}"\nstatus: {status}\ncreated: 2026-12-03\n---\n\n'
+            f"# {rid} — Milestone {n}\n\n{sections}")
+
+
 def adr(n: int, status: str = "accepted", extra: str = "") -> str:
     rid = f"ADR-{n:04d}"
     return (f'---\nid: {rid}\ntitle: "Decision {n}"\nstatus: {status}\ncreated: 2026-12-03\n'
@@ -39,9 +46,9 @@ class RecordsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
-        self.issues, self.adrs = base / "issues", base / "adr"
-        self.issues.mkdir()
-        self.adrs.mkdir()
+        self.issues, self.adrs, self.ms = base / "issues", base / "adr", base / "milestones"
+        for d in (self.issues, self.adrs, self.ms):
+            d.mkdir()
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -50,20 +57,23 @@ class RecordsTest(unittest.TestCase):
         (directory / name).write_text(text, encoding="utf-8")
 
     def clear(self) -> None:
-        for d in (self.issues, self.adrs):
+        for d in (self.issues, self.adrs, self.ms):
             for p in d.iterdir():
                 p.unlink()
 
     def loaded(self) -> list:
-        return records.load(records.ISSUE, self.issues) + records.load(records.ADR, self.adrs)
+        return (records.load(records.ISSUE, self.issues) + records.load(records.ADR, self.adrs)
+                + records.load(records.MILESTONE, self.ms))
 
     def errors(self) -> list[str]:
-        return records.check(self.loaded(), {"demo"})
+        return records.check(self.loaded())
 
     def test_sound_records_pass(self) -> None:
         self.write(self.issues, "0001-a.md", issue(1, "done", priority=""))
         self.write(self.issues, "0002-b.md",
-                   issue(2, extra="milestone: demo\nsplit-from: ISS-0001\nadrs: [ADR-0001]\n"))
+                   issue(2, extra="milestone: MS-0001\nsplit-from: ISS-0001\nadrs: [ADR-0001]\n"))
+        self.write(self.ms, "0001-a.md", milestone(1))
+        self.write(self.ms, "0002-b.md", milestone(2, "done", "## Goal\n\n## Outcome\n"))
         self.write(self.issues, "0003-c.md", issue(3, "in-progress", "P2"))
         self.write(self.adrs, "0001-a.md", adr(1, extra="amended-by: [ADR-0002]\nissues: [ISS-0002]\n"))
         self.write(self.adrs, "0002-b.md", adr(2, "superseded", "superseded-by: [ADR-0001]\n"))
@@ -82,7 +92,11 @@ class RecordsTest(unittest.TestCase):
             (i, "0001-a.md", issue(1, extra="split-from: ISS-0007\n"), "ISS-0007 does not exist"),
             (i, "0001-a.md", issue(1).replace("depends: []", "depends: [44]"), "depends is not a list"),
             (i, "0001-a.md", issue(1, extra="adrs: [ISS-0001]\n"), "adrs is not a list of ADR-NNNN"),
-            (i, "0001-a.md", issue(1, extra="milestone: other\n"), "milestone 'other'"),
+            (i, "0001-a.md", issue(1, extra="milestone: MS-0009\n"), "MS-0009 does not exist"),
+            (i, "0001-a.md", issue(1, extra="milestone: [MS-0001]\n"), "milestone is not"),
+            (i, "0001-a.md", issue(1, extra="milestone: ADR-0001\n"), "milestone is not"),
+            (self.ms, "0001-a.md", milestone(1, sections="## Goal\n"), "no '## Exit criteria'"),
+            (self.ms, "0001-a.md", milestone(1, "done", "## Goal\n"), "no '## Outcome'"),
             (i, "0001-a.md", issue(1).replace("# ISS-0001 —", "# Issue"), "the heading"),
             (i, "1-a.md", issue(1), "not NNNN-<slug>.md"),
             (i, "0001-a.md", "no front matter", "no front matter"),
@@ -103,10 +117,30 @@ class RecordsTest(unittest.TestCase):
         self.write(self.issues, "0001-b.md", issue(1))
         self.assertTrue(any("id ISS-0001 is also 0001-a.md" in e for e in self.errors()))
 
-    def test_milestones_come_from_the_roadmap(self) -> None:
-        roadmap = Path(self.tmp.name) / "roadmap.md"
-        roadmap.write_text("## Now\n\n### `demo` — The demo\n\n## Later\n\n- `scaling` — x\n")
-        self.assertEqual(records.milestones(roadmap), {"demo", "scaling"})
+    def test_one_milestone_is_active_at_most(self) -> None:
+        self.write(self.ms, "0001-a.md", milestone(1))
+        self.write(self.ms, "0002-b.md", milestone(2))
+        self.assertTrue(any("more than one active milestone" in e for e in self.errors()))
+
+    def test_the_next_issue(self) -> None:
+        self.write(self.ms, "0001-a.md", milestone(1))
+        m = "milestone: MS-0001\n"
+        self.write(self.issues, "0001-a.md", issue(1, "done", priority="", extra=m))
+        self.write(self.issues, "0002-b.md", issue(2, "planned", "P1", extra=m + "split-from: ISS-0004\n"))
+        self.write(self.issues, "0003-c.md", issue(3, "planned", "P2", extra=m))
+        self.write(self.issues, "0004-d.md", issue(4, "planned", "P1").replace("depends: []", "depends: [ISS-0003]"))
+        self.write(self.issues, "0005-e.md", issue(5, "planned", "P1", extra=m).replace("depends: []", "depends: [ISS-0003]"))
+
+        def nxt() -> str:
+            return records.next_issue(self.loaded()).id
+
+        # P1 before P2; another milestone's and blocked issues are not picked.
+        self.assertEqual(nxt(), "ISS-0002")
+        (self.issues / "0002-b.md").write_text(issue(2, "done", priority="", extra=m))
+        self.assertEqual(nxt(), "ISS-0003")
+        # An issue in progress comes first.
+        (self.issues / "0004-d.md").write_text(issue(4, "in-progress", "P3"))
+        self.assertEqual(nxt(), "ISS-0004")
 
     def test_the_issue_table_orders_by_status_priority_and_id(self) -> None:
         self.write(self.issues, "0001-a.md", issue(1, "done", priority=""))
@@ -120,12 +154,13 @@ class RecordsTest(unittest.TestCase):
     def test_new_records_take_the_next_id_and_check(self) -> None:
         self.write(self.issues, "0001-a.md", issue(1))
         path = records.new(records.ISSUE, records.load(records.ISSUE, self.issues), 'The "block" cache',
-                           {"priority": "P1", "milestone": "demo", "depends": "ISS-0001",
+                           {"priority": "P1", "milestone": "MS-0001", "depends": "ISS-0001",
                             "split-from": "ISS-0001"}, self.issues, "2026-12-03")
         self.assertEqual(path.name, "0002-the-block-cache.md")
         self.assertIn("depends: [ISS-0001]\nsplit-from: ISS-0001", path.read_text())
         path = records.new(records.ADR, [], "Bound the cache", {}, self.adrs, "2026-12-03")
         self.assertEqual(path.name, "0001-bound-the-cache.md")
+        records.new(records.MILESTONE, [], "Clients", {}, self.ms, "2026-12-03")
         self.assertEqual(self.errors(), [])
         with self.assertRaises(ValueError):
             records.new(records.ISSUE, [], "x", {"priority": "P4"}, self.issues)

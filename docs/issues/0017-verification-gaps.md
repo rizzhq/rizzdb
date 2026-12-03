@@ -3,7 +3,7 @@ id: ISS-0017
 title: "Verification gaps"
 status: planned
 priority: P2
-milestone: verification
+milestone: MS-0009
 depends: []
 ---
 

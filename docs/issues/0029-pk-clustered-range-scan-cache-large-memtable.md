@@ -3,7 +3,7 @@ id: ISS-0029
 title: "PK-clustered range-scan cache & large-memtable point-read bound"
 status: planned
 priority: P2
-milestone: parity
+milestone: MS-0008
 depends: [ISS-0004, ISS-0014]
 split-from: ISS-0014
 ---

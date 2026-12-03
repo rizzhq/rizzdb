@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""The project's records: decisions (`ADR-NNNN`, docs/adr/) and issues (`ISS-NNNN`,
-docs/issues/). One file per record, `NNNN-<slug>.md`, with its state in a front matter; see
-docs/adr/README.md and docs/issues/README.md. Milestones are declared in docs/roadmap.md, as
-headings "### `key` — ..." or items "- `key` — ...".
+"""The project's records: milestones (`MS-NNNN`, docs/milestones/), issues (`ISS-NNNN`,
+docs/issues/) and decisions (`ADR-NNNN`, docs/adr/). One file per record, `NNNN-<slug>.md`, with
+its state in a front matter; see the README of each directory.
 
 Usage:
-  scripts/records.py issue list [--milestone M] [--status S[,S]] [--priority P1] [--all]
-      Open issues (in progress, then planned) by priority and id; `--all` adds the done ones.
-  scripts/records.py adr list [--status S[,S]]
-  scripts/records.py {issue|adr} next-id
-  scripts/records.py issue new TITLE --priority P1 [--milestone M] [--depends ISS-0044,...]
+  scripts/records.py issue list [--milestone MS-NNNN|active] [--status S[,S]] [--priority P1]
+                                [--all]
+      Open issues (in progress, then planned) by priority and id; `--all` adds the done ones;
+      `--milestone active` is the active milestone's.
+  scripts/records.py issue next
+      The issue to work on: the one in progress, else the highest priority (then lowest id)
+      planned issue of the active milestone whose dependencies are done.
+  scripts/records.py {milestone|adr} list [--status S[,S]] [--all]
+  scripts/records.py {issue|milestone|adr} next-id
+  scripts/records.py issue new TITLE --priority P1 [--milestone MS-NNNN] [--depends ISS-0044,...]
                      [--split-from ISS-0044]
-  scripts/records.py adr new TITLE
+  scripts/records.py {milestone|adr} new TITLE
       Write the record with the next free id and print its path.
   scripts/records.py check
       Every record parses and has allowed values, its heading and sections; ids are unique and
-      match the file names; every reference in a front matter names a record that exists, and
-      every milestone is declared in the roadmap. Exit status 1 with the errors otherwise.
+      match the file names; every reference in a front matter names a record of its kind that
+      exists; at most one milestone is active. Exit status 1 with the errors otherwise.
 """
 
 from __future__ import annotations
@@ -28,9 +32,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ROADMAP = ROOT / "docs/roadmap.md"
 NAME = re.compile(r"(\d{4})-[a-z0-9-]+\.md")
-REF = re.compile(r"(ADR|ISS)-(\d{4})")
+REF = re.compile(r"(ADR|ISS|MS)-(\d{4})")
 PRIORITIES = ("P1", "P2", "P3")
 
 
@@ -51,7 +54,7 @@ ISSUE = Kind(
     "ISS",
     ROOT / "docs/issues",
     ("in-progress", "planned", "done"),
-    {"depends": "ISS", "split-from": "ISS", "adrs": "ADR"},
+    {"milestone": "MS", "depends": "ISS", "split-from": "ISS", "adrs": "ADR"},
     {"done": "## Outcome", "*": "## Goal"},
 )
 ADR = Kind(
@@ -67,7 +70,16 @@ ADR = Kind(
     },
     {"*": "## Decision"},
 )
-KINDS = {"issue": ISSUE, "adr": ADR}
+MILESTONE = Kind(
+    "milestone",
+    "MS",
+    ROOT / "docs/milestones",
+    ("active", "planned", "done", "dropped"),
+    {},
+    {"done": "## Outcome", "dropped": "## Outcome", "*": "## Goal"},
+)
+KINDS = {"issue": ISSUE, "milestone": MILESTONE, "adr": ADR}
+CLOSED = {"done", "dropped", "superseded", "deprecated"}
 
 
 @dataclass
@@ -119,13 +131,31 @@ def load(kind: Kind, directory: Path | None = None) -> list[Record]:
     return [parse(kind, p) for p in sorted(d.glob("[0-9]*.md"))]
 
 
-def milestones(roadmap: Path = ROADMAP) -> set[str]:
-    """The milestone keys the roadmap declares."""
-    text = roadmap.read_text(encoding="utf-8") if roadmap.exists() else ""
-    return set(re.findall(r"^(?:### |- )`([a-z0-9-]+)` — ", text, re.MULTILINE))
+def load_all() -> list[Record]:
+    return [r for k in KINDS.values() for r in load(k)]
 
 
-def check(records: list[Record], declared: set[str]) -> list[str]:
+def active_milestone(records: list[Record]) -> str | None:
+    active = [r.id for r in records if r.kind is MILESTONE and r.status == "active"]
+    return active[0] if active else None
+
+
+def next_issue(records: list[Record]) -> Record | None:
+    issues = [r for r in records if r.kind is ISSUE]
+    started = sorted((r for r in issues if r.status == "in-progress"), key=lambda r: r.id)
+    if started:
+        return started[0]
+    done = {r.id for r in issues if r.status == "done"}
+    ms = active_milestone(records)
+    ready = [
+        r for r in issues
+        if r.status == "planned" and ms and r.fields.get("milestone") == ms
+        and all(d in done for d in r.refs("depends"))
+    ]
+    return min(ready, key=lambda r: (r.priority, r.id), default=None)
+
+
+def check(records: list[Record]) -> list[str]:
     errors = []
     seen: dict[str, Path] = {}
     for r in records:
@@ -145,12 +175,12 @@ def check(records: list[Record], declared: set[str]) -> list[str]:
             errs.append("no title")
         if r.status not in k.statuses:
             errs.append(f"status {r.status!r} is not one of {', '.join(k.statuses)}")
-        if k is ISSUE:
-            if r.status != "done" and r.priority not in PRIORITIES:
-                errs.append(f"priority {r.priority!r} is not one of {', '.join(PRIORITIES)}")
-            ms = r.fields.get("milestone")
-            if ms is not None and ms not in declared:
-                errs.append(f"milestone {ms!r} is not declared in docs/roadmap.md")
+        if k is ISSUE and r.status != "done" and r.priority not in PRIORITIES:
+            errs.append(f"priority {r.priority!r} is not one of {', '.join(PRIORITIES)}")
+        if k is MILESTONE and r.status == "active":
+            for section in ("## Exit criteria", "## Protocol"):
+                if f"\n{section}\n" not in r.body:
+                    errs.append(f"an active milestone has no '{section}' section")
         if k is ADR:
             if not re.fullmatch(r"\d{4}-\d\d-\d\d", r.fields.get("created", "")):
                 errs.append("created is not a date (YYYY-MM-DD)")
@@ -161,7 +191,11 @@ def check(records: list[Record], declared: set[str]) -> list[str]:
                 continue
             value = r.fields[key]
             listed = REF.sub("", value.strip("[]")).replace(",", "").strip()
-            if listed or any(not x.startswith(prefix) for x in r.refs(key)):
+            if key == "milestone":
+                if value.startswith("[") or len(r.refs(key)) != 1 or listed \
+                        or not r.refs(key)[0].startswith(prefix):
+                    errs.append(f"milestone is not one {prefix}-NNNN")
+            elif listed or any(not x.startswith(prefix) for x in r.refs(key)):
                 errs.append(f"{key} is not a list of {prefix}-NNNN ([] or [{prefix}-0001, ...])")
         if not r.body.lstrip().startswith(f"# {r.id} — "):
             errs.append(f"the heading is not '# {r.id} — <title>'")
@@ -169,6 +203,9 @@ def check(records: list[Record], declared: set[str]) -> list[str]:
         if f"\n{section}\n" not in r.body:
             errs.append(f"no '{section}' section")
         errors += [f"{r.kind.directory.name}/{r.path.name}: {e}" for e in errs]
+    active = [r.id for r in records if r.kind is MILESTONE and r.status == "active"]
+    if len(active) > 1:
+        errors.append(f"more than one active milestone: {', '.join(active)}")
     for r in records:
         for key in r.kind.refs:
             for ref in r.refs(key):
@@ -191,6 +228,13 @@ def table(records: list[Record]) -> str:
         head = ("id", "status", "pri", "milestone", "depends")
         cols = [
             (r.id, r.status, r.priority or "-", r.fields.get("milestone", "-"), ",".join(r.refs("depends")))
+            for r in records
+        ]
+    elif records and records[0].kind is MILESTONE:
+        records = sorted(records, key=lambda r: r.id)
+        head = ("id", "status", "created", "closed")
+        cols = [
+            (r.id, r.status, r.fields.get("created", ""), r.fields.get("closed", "-"))
             for r in records
         ]
     else:
@@ -248,6 +292,10 @@ def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
         lines += [f"created: {date}", "---", "", f"# {rid} — {title}", "", "## Goal", "",
                   "What is wrong or missing now, with the figure or case that shows it, and what",
                   "will be true when the issue closes.", ""]
+    elif kind is MILESTONE:
+        lines += ["status: planned", f"created: {date}", "---", "", f"# {rid} — {title}", "",
+                  "## Goal", "", "Why this milestone, and what will be true at its end. Exit criteria",
+                  "and a protocol are set with the user before it becomes active.", ""]
     else:
         lines += ["status: proposed", f"created: {date}", "---", "", f"# {rid} — {title}", ""]
         for section, text in [
@@ -276,8 +324,8 @@ def option(args: list[str], name: str) -> str | None:
 def main(argv: list[str]) -> int:
     try:
         if argv[:1] == ["check"]:
-            records = load(ISSUE) + load(ADR)
-            errors = check(records, milestones())
+            records = load_all()
+            errors = check(records)
             for e in errors:
                 print(e, file=sys.stderr)
             if errors:
@@ -294,15 +342,19 @@ def main(argv: list[str]) -> int:
             statuses = option(args, "--status")
             priority = option(args, "--priority")
             milestone = option(args, "--milestone")
-            closed = {"done", "superseded", "deprecated"}
+            if milestone == "active":
+                milestone = active_milestone(load(MILESTONE)) or "-"
             chosen = [
                 r for r in records
-                if (everything or statuses or r.status not in closed)
+                if (everything or statuses or r.status not in CLOSED)
                 and (not statuses or r.status in statuses.split(","))
                 and (not priority or r.priority == priority)
                 and (not milestone or r.fields.get("milestone") == milestone)
             ]
             print(table(chosen) if chosen else "(none)")
+        elif cmd == "next" and kind is ISSUE:
+            r = next_issue(load(ISSUE) + load(MILESTONE))
+            print(f"{r.path.relative_to(ROOT)}  {r.id} — {r.title}" if r else "(none: ask the user)")
         elif cmd == "next-id":
             print(f"{kind.prefix}-{next_id(records):04d}")
         elif cmd == "new":
@@ -311,8 +363,8 @@ def main(argv: list[str]) -> int:
                 value = option(args, f"--{name}")
                 if value is not None:
                     options[name] = value
-            if options.get("milestone") and options["milestone"] not in milestones():
-                raise ValueError(f"milestone {options['milestone']!r} is not declared in docs/roadmap.md")
+            if options.get("milestone") and options["milestone"] not in {r.id for r in load(MILESTONE)}:
+                raise ValueError(f"milestone {options['milestone']!r} does not exist")
             if len(args) != 1:
                 raise ValueError("new takes one TITLE")
             print(new(kind, records, args[0], options).relative_to(ROOT))

@@ -3,16 +3,18 @@
 - Name: the project was called **nexdb** until 2026-11-30 (renamed to rizzdb). Older commit
   messages, logs and the GCP bench resources (`docs/bench-gcp.md`) still use the old name.
 - Status, architecture as built, invariants, direction: [README.md](README.md)
-- Strategy: [docs/roadmap.md](docs/roadmap.md) (the current milestone, the next ones). Work is
-  tracked as issues `ISS-NNNN` in [docs/issues/](docs/issues/README.md) (no GitHub Issues), one at
-  a time; the issue file is its spec and its outcome. Use the `records` skill and
-  `scripts/records.py` ([issue workflow](docs/development-process.md#issue-workflow)). Commit
+- Strategy: [docs/roadmap.md](docs/roadmap.md) (the active milestone, the next ones). A milestone
+  `MS-NNNN` in [docs/milestones/](docs/milestones/README.md) holds its goal, exit criteria and
+  protocol. Work is tracked as issues `ISS-NNNN` in [docs/issues/](docs/issues/README.md) (no
+  GitHub Issues), one at a time; the issue file is its spec and its outcome. Use the `records`
+  skill and `scripts/records.py` (`issue next` says what to work on;
+  [issue workflow](docs/development-process.md#issue-workflow)). Commit
   subjects end with `(ISS-NNNN)`. History (milestones P0–P4, Phases 0–71, old reviews and
   results): `docs/archive/`.
 - How work is done: [docs/development-process.md](docs/development-process.md)
 - Decisions: `ADR-NNNN` in [docs/adr/](docs/adr/README.md), records like issues. An accepted ADR's
   body is not rewritten; cuts and changes are dated amendments in the same commit.
-- Identifiers: issue `ISS-NNNN`, decision `ADR-NNNN`, rule `G7`, everywhere in that form; code
+- Identifiers: milestone `MS-NNNN`, issue `ISS-NNNN`, decision `ADR-NNNN`, rule `G7`, everywhere in that form; code
   comments cite decisions and rules, not issues or phases
   ([identifiers](docs/development-process.md#identifiers))
 - Noticed friction or an improvement? Append a line to [docs/suggestions.md](docs/suggestions.md).

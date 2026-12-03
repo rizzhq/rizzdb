@@ -2,8 +2,8 @@
 id: ISS-0043
 title: "Format & memory caps"
 status: planned
-priority: P1
-milestone: demo
+priority: P2
+milestone: MS-0006
 depends: [ISS-0039]
 split-from: ISS-0039
 created: 2026-12-03

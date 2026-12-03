@@ -3,7 +3,7 @@ id: ISS-0011
 title: "pgwire Extended Query Protocol, auth/TLS & timeouts"
 status: planned
 priority: P1
-milestone: clients
+milestone: MS-0007
 depends: [ISS-0009]
 ---
 

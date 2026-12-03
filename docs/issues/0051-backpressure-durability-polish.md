@@ -2,8 +2,8 @@
 id: ISS-0051
 title: "Backpressure & durability polish"
 status: planned
-priority: P1
-milestone: demo
+priority: P2
+milestone: MS-0006
 depends: [ISS-0039]
 split-from: ISS-0043
 created: 2026-12-03

@@ -3,8 +3,8 @@ id: ISS-0050
 title: "Order and limit pushed into a grouped aggregate"
 status: planned
 priority: P1
-milestone: demo
-depends: []
+milestone: MS-0006
+depends: [ISS-0052]
 split-from: ISS-0044
 created: 2026-12-03
 ---

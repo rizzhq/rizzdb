@@ -18,19 +18,22 @@ the user.
 
 **At each issue close** the coordinator sends the user a short report: the criteria with
 verdicts, what was cut or missed, anything the user should know. The next issue may start
-meanwhile. **A milestone close waits for the user.**
+meanwhile. **A milestone close waits for the user:** the coordinator measures its exit
+criteria by its protocol, writes its outcome and asks; the user closes it and makes the next
+one active.
 
 ## Documents
 
 | Kind | Location | When |
 | --- | --- | --- |
-| Roadmap | `docs/roadmap.md` | The strategic plan: the milestone now, the next ones, the long-term direction. Changed when the user moves the focus |
+| Roadmap | `docs/roadmap.md` | The direction: the milestone now, the next ones, later ones. Changed when the user moves the work to another milestone |
+| Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/NNNN-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
 | ADR | `docs/adr/NNNN-<slug>.md` | A decision that would be painful to reverse ([rules](adr/README.md)) |
 | Suggestion box | `docs/suggestions.md` | Friction that cost real time |
 | Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
 
-Issues and ADRs are records of the same shape: one file each, named `NNNN-<slug>.md`, its state
+Milestones, issues and ADRs are records of the same shape: one file each, named `NNNN-<slug>.md`, its state
 in a front matter, its heading `# <ID> — <title>`. `scripts/records.py` lists, filters, creates
 and checks them (`scripts/records.py check` runs before every push); the `records` skill
 (`.claude/skills/records/`) says how to work with them.
@@ -41,6 +44,7 @@ Each kind of identifier has one form, used everywhere (prose, code comments, fro
 
 | Kind | Form | Example |
 | --- | --- | --- |
+| Milestone | `MS-NNNN` | `MS-0006` |
 | Issue | `ISS-NNNN` | `ISS-0045` |
 | Decision | `ADR-NNNN` | `ADR-0034 decision 5` |
 | Format and check rules | letter and number | `G7` |
@@ -54,8 +58,8 @@ on the old forms (an ADR number after a space, an issue as a hash and its number
 
 ### Issue workflow
 
-The next issue is the one in progress, else the highest priority of the roadmap's current
-milestone (`scripts/records.py issue list --milestone <key>`).
+The next issue is the one in progress, else the highest priority planned issue of the active
+milestone whose dependencies are done (`scripts/records.py issue next`).
 
 1. **When picking an issue:** set its `status: in-progress`. If it changes behaviour or public
    API, add `## Behavior` and `## Tests` to its file (that is its spec, written before the code).

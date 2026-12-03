@@ -1,44 +1,41 @@
 # RizzDB Roadmap
 
-The strategic plan: the milestone the work is on now, the next ones, and the long-term
-direction. It is written by hand and changed when the user moves the focus to another
-milestone. A milestone is a goal for one area, reached by issues ([docs/issues/](issues/README.md));
-an issue names its milestone in its front matter (`milestone: <key>`), and the next issue is
-the highest priority of the current milestone
-(`scripts/records.py issue list --milestone <key>`). Issues without a milestone wait in the
-backlog (`scripts/records.py issue list`).
+The direction: the milestone the work is on now, the next ones, and later ones. Each milestone
+is a record in [milestones/](milestones/README.md) with its goal, its exit criteria and its
+protocol; its issues are in [issues/](issues/README.md) (`milestone: MS-NNNN`). This page is
+written by hand and changed when the user moves the work to another milestone.
 
-- **Status:** Living plan (milestones since 2026-12-03; the fixed milestone plans P0–P4 before
-  that are in [archive/](archive/)).
-- **Milestone keys** are the backticked names below; `scripts/records.py check` refuses an issue
-  whose milestone is not declared here.
+```bash
+scripts/records.py milestone list --all             # every milestone and its state
+scripts/records.py issue list --milestone active    # the active milestone's issues
+scripts/records.py issue next                       # what to work on
+```
 
 ## Now
 
-### `demo` — The demo on Cloud Run is fast and robust
-
-The deployed demo (1 vCPU / 512 MiB, scale to zero) is where RizzDB is seen: its first requests
-after a start, its requests after others, and its cold start. The profile (ISS-0041) shows where
-the time goes; each issue removes one cost it shows, measured on the deployed instance.
-
-- **Done when:** the user moves the focus (a measurable target is still to be set).
-- **Issues:** `scripts/records.py issue list --milestone demo`.
+- [MS-0006 — The demo on Cloud Run is fast and robust](milestones/0006-demo-fast-and-robust.md):
+  the deployed demo answers fast on a fresh instance as on a warm one, and stays within its
+  memory under concurrent heavy queries.
 
 ## Next
 
-### `clients` — Real clients over the wire
-
-PostgreSQL drivers (`psycopg`, `sqlx`, `tokio-postgres`) work against the server, with
-authentication, TLS and timeouts; the embedding API is complete.
-
-### `parity` — Measured against PostgreSQL, SQLite and DuckDB
-
-The standing comparison table on the measurement host says how far RizzDB is from each, and
-the largest gaps close.
+- [MS-0007 — Real clients over the wire](milestones/0007-real-clients-over-the-wire.md):
+  PostgreSQL drivers work against the server, with authentication, TLS and timeouts.
+- [MS-0008 — Measured against PostgreSQL, SQLite and DuckDB](milestones/0008-measured-against-postgresql-sqlite-and-duckd.md):
+  a standing comparison table, and the largest gaps closed.
 
 ## Later
 
-- `verification` — crash loops with concurrent writers, fuzzing, more loom models, fault
-  injection.
-- `scaling` — multi-way joins and spilling, partitions, replication.
-- `extensions` — new index families, an extension framework and serializable isolation.
+- [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md): crash
+  loops with concurrent writers, fuzzing, more loom models, fault injection.
+- [MS-0010 — Scaling on one node and beyond](milestones/0010-scaling-on-one-node-and-beyond.md):
+  multi-way joins and spilling, partitions, replication.
+- [MS-0011 — Extensions](milestones/0011-extensions.md): new index families, an extension
+  framework, serializable isolation.
+
+## Done
+
+- [MS-0001](milestones/0001-p0-storage-correctness-prototype.md) to
+  [MS-0004](milestones/0004-p3-consolidation.md): P0–P3, from the storage prototype to the
+  consolidated HTAP engine; [MS-0005](milestones/0005-p4-query-engine-and-server.md) (P4) was
+  dropped for this plan. Their plans and decision logs are in [archive/](archive/).

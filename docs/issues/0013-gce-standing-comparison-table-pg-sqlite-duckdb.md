@@ -3,7 +3,7 @@ id: ISS-0013
 title: "GCE standing comparison table (PG, SQLite, DuckDB)"
 status: planned
 priority: P1
-milestone: parity
+milestone: MS-0008
 depends: [ISS-0010]
 ---
 

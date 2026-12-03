@@ -3,7 +3,7 @@ id: ISS-0019
 title: "Multi-way join reordering & spill-to-disk joins"
 status: planned
 priority: P3
-milestone: scaling
+milestone: MS-0010
 depends: [ISS-0003]
 ---
 

@@ -3,7 +3,7 @@ id: ISS-0023
 title: "Extension framework & isolation"
 status: planned
 priority: P3
-milestone: extensions
+milestone: MS-0011
 depends: []
 ---
 

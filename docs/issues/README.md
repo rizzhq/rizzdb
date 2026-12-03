@@ -2,7 +2,7 @@
 
 The work, one file per issue: `NNNN-<slug>.md`, referred to as `ISS-NNNN` everywhere. The file
 starts as the issue's goal, becomes its spec while it is worked on, and ends with its outcome.
-Which issues come next is decided by the milestones of the [roadmap](../roadmap.md). Use
+Which issues come next is decided by the active [milestone](../milestones/README.md) (`scripts/records.py issue next`). Use
 `scripts/records.py` (and the `records` skill) to list, create and check issues; never reuse a
 number.
 
@@ -12,7 +12,7 @@ id: ISS-0045
 title: "The demo's block cache share"
 status: planned            # planned | in-progress | done
 priority: P1               # P1 | P2 | P3 (within the milestone); not needed once done
-milestone: demo            # optional: a milestone key of docs/roadmap.md
+milestone: MS-0006         # optional: its milestone (docs/milestones/)
 depends: [ISS-0044]        # issues that must be done first
 split-from: ISS-0044       # optional: the issue it came out of
 adrs: [ADR-0043]           # optional: decisions it makes or amends

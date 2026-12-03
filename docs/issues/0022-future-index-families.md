@@ -3,7 +3,7 @@ id: ISS-0022
 title: "Future index families"
 status: planned
 priority: P3
-milestone: extensions
+milestone: MS-0011
 depends: []
 ---
 

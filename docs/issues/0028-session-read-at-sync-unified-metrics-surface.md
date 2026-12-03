@@ -3,7 +3,7 @@ id: ISS-0028
 title: "`Session::read_at`/`sync` & unified metrics surface"
 status: planned
 priority: P2
-milestone: clients
+milestone: MS-0007
 depends: [ISS-0008, ISS-0015]
 split-from: ISS-0015
 ---

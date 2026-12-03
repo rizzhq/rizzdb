@@ -3,7 +3,7 @@ id: ISS-0021
 title: "Primary-follower replication"
 status: planned
 priority: P3
-milestone: scaling
+milestone: MS-0010
 depends: [ISS-0020]
 ---
 
