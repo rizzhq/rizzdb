@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use rizzdb_core::Value;
 
+use crate::pbitmap::PBitmap;
+
 /// Values per page of [`ValueCodes`].
 const VALUE_PAGE: usize = 1_024;
 
@@ -326,43 +328,48 @@ impl LatestValues {
         slots.set(i, new);
     }
 
-    /// Sets the code of each of `seqs` (ascending, each without a value yet) to `code`: the
-    /// index file's inversion, one page lookup per page of rows instead of per row.
-    pub(crate) fn fill_sorted(&mut self, code: u32, seqs: impl IntoIterator<Item = u64>) {
+    /// Sets the code of each row of `rows` (each without a value yet) to `code`: the index
+    /// file's inversion, by container: a page lookup and a width dispatch per page of rows,
+    /// the container's own iteration inside it, instead of a lookup per row.
+    pub(crate) fn fill(&mut self, code: u32, rows: &PBitmap) {
         debug_assert!(code < UNKNOWN, "a code, not a sentinel");
-        fn flush(
-            pages: &mut BTreeMap<u64, Page>,
-            width: Width,
-            page: u64,
-            slots: &mut Vec<usize>,
-            code: u32,
-        ) {
-            if slots.is_empty() {
-                return;
-            }
-            let row = pages.entry(page).or_insert_with(|| Page::new(width));
-            for &i in slots.iter() {
-                debug_assert_eq!(row.get(i), NONE, "a row without a value yet");
-                row.set(i, code);
-            }
-            slots.clear();
-        }
         self.hold(code);
         let width = self.width;
-        let mut page_now = 0;
-        let mut slots: Vec<usize> = Vec::with_capacity(PAGE);
-        let mut filled = 0_u64;
-        for seq in seqs {
-            let (page, i) = Self::slot(seq);
-            if page != page_now {
-                flush(&mut self.pages, width, page_now, &mut slots, code);
-                page_now = page;
+        const PAGES: u32 = (1 << 16) / PAGE as u32;
+        for (hi, c) in rows.containers() {
+            for sub in 0..PAGES {
+                let lo = sub * PAGE as u32;
+                let span = lo..lo + PAGE as u32;
+                let n = c.range_cardinality(span.clone());
+                if n == 0 {
+                    continue;
+                }
+                let page = (hi << 16) / PAGE as u64 + u64::from(sub);
+                let row = self.pages.entry(page).or_insert_with(|| Page::new(width));
+                let at = |v: u32| (v - lo) as usize;
+                match row {
+                    Page::W8(p) => {
+                        let v = u8::try_from(code).expect("a code of the width");
+                        c.range(span).for_each(|x| {
+                            debug_assert_eq!(p[at(x)], u8::MAX, "a row without a value yet");
+                            p[at(x)] = v;
+                        });
+                    }
+                    Page::W16(p) => {
+                        let v = u16::try_from(code).expect("a code of the width");
+                        c.range(span).for_each(|x| {
+                            debug_assert_eq!(p[at(x)], u16::MAX, "a row without a value yet");
+                            p[at(x)] = v;
+                        });
+                    }
+                    Page::W32(p) => c.range(span).for_each(|x| {
+                        debug_assert_eq!(p[at(x)], NONE, "a row without a value yet");
+                        p[at(x)] = code;
+                    }),
+                }
+                self.rows += n;
             }
-            slots.push(i);
-            filled += 1;
         }
-        flush(&mut self.pages, width, page_now, &mut slots, code);
-        self.rows += filled;
     }
 
     /// Rows with a known latest value.
@@ -390,6 +397,55 @@ impl LatestValues {
 mod tests {
     use super::*;
 
+    fn bitmap(rows: impl IntoIterator<Item = u64>) -> PBitmap {
+        let mut b = PBitmap::new();
+        for r in rows {
+            b.insert(r);
+        }
+        b
+    }
+
+    /// The fill by container sets exactly its rows, across pages, containers and widths, and
+    /// leaves every other row as it was.
+    #[test]
+    fn fill_sets_its_rows_at_every_width() {
+        for codes in [[3_u32, 7, 9], [3, 300, 9], [3, 300, 70_000]] {
+            let mut l = LatestValues::default();
+            let mut want: BTreeMap<u64, u32> = BTreeMap::new();
+            l.set(4_095, Some(1));
+            want.insert(4_095, 1);
+            // Disjoint row sets: page edges, a container edge, a dense run, a far chunk.
+            let sets: [Vec<u64>; 3] = [
+                vec![0, 4_094, 4_096, 65_535, 65_536, 3 << 32],
+                (100_000..120_000).filter(|r| r % 7 != 0).collect(),
+                (100_000..120_000)
+                    .filter(|r| r % 7 == 0)
+                    .chain([(5 << 16) + 4_095])
+                    .collect(),
+            ];
+            for (code, rows) in codes.iter().zip(&sets) {
+                l.fill(*code, &bitmap(rows.iter().copied()));
+                for r in rows {
+                    want.insert(*r, *code);
+                }
+            }
+            assert_eq!(l.rows(), want.len() as u64, "{codes:?}");
+            for probe in [
+                0, 1, 4_093, 4_094, 4_095, 4_096, 4_097, 65_535, 65_536, 65_537,
+            ]
+            .into_iter()
+            .chain(99_990..120_010)
+            .chain([(5 << 16) + 4_094, (5 << 16) + 4_095, 3 << 32, (3 << 32) + 1])
+            {
+                assert_eq!(
+                    l.get(probe),
+                    want.get(&probe).copied(),
+                    "{codes:?} row {probe}"
+                );
+            }
+        }
+    }
+
     /// Every row's code through the widths: set, cleared, unresolved and filled rows keep their
     /// codes and sentinels across both widenings, and `rows` counts the known ones.
     #[test]
@@ -408,7 +464,7 @@ mod tests {
             l.set_unknown(u);
             want.insert(u, None);
         }
-        l.fill_sorted(17, (20_000..20_100).step_by(3));
+        l.fill(17, &bitmap((20_000..20_100).step_by(3)));
         for seq in (20_000..20_100).step_by(3) {
             want.insert(seq, Some(17));
         }

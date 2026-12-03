@@ -45,15 +45,13 @@ fn main() {
     let summary = seed_database(&db, &events, scale).expect("seed_database");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
     record_open_ms(elapsed_ms);
-    println!(
-        "rizzdb-demo-shop DB ready ({elapsed_ms:.1} ms): categories={} products={} users={} orders={} order_items={} event_marks={}",
-        summary.categories,
-        summary.products,
-        summary.users,
-        summary.orders,
-        summary.order_items,
-        summary.event_marks
-    );
+    match &summary {
+        Some(s) => println!(
+            "rizzdb-demo-shop DB seeded ({elapsed_ms:.1} ms): categories={} products={} users={} orders={} order_items={} event_marks={}",
+            s.categories, s.products, s.users, s.orders, s.order_items, s.event_marks
+        ),
+        None => println!("rizzdb-demo-shop DB ready ({elapsed_ms:.1} ms)"),
+    }
 
     if seed_only {
         drop(events);

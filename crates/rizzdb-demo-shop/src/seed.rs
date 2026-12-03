@@ -231,10 +231,32 @@ pub fn ensure_schema(db: &Database) -> Result<()> {
     ensure_indexes(db)
 }
 
+/// The rows of a seeded database's tables, counted (a scan of each table).
+pub fn count_rows(db: &Database) -> Result<SeedSummary> {
+    let count_of = |sql: &str| -> Result<usize> {
+        let c = db.query(sql)?.row(0).get_i64("c")?.unwrap_or(0);
+        Ok(usize::try_from(c).unwrap_or(0))
+    };
+    let table = |tbl: &str| count_of(&format!("SELECT COUNT(*) AS c FROM {tbl}"));
+    Ok(SeedSummary {
+        categories: table("categories")?,
+        products: table("products")?,
+        users: table("users")?,
+        orders: table("orders")?,
+        order_items: table("order_items")?,
+        event_marks: count_of("SELECT SUM(card) AS c FROM events")?,
+    })
+}
+
 /// Populates the demo e-shop database and returns [`SeedSummary`].
 ///
-/// Idempotent: if `categories` already has rows, skips seeding and returns existing counts.
-pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> Result<SeedSummary> {
+/// Idempotent: if `categories` already has rows, skips seeding and returns `None` (the
+/// tables are not counted: a scan of each would be most of a start's work; [`count_rows`]).
+pub fn seed_database(
+    db: &Database,
+    events: &Arc<EventStore>,
+    scale: Scale,
+) -> Result<Option<SeedSummary>> {
     ensure_tables(db)?;
 
     let existing = db
@@ -244,27 +266,7 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
         .unwrap_or(0);
     if existing > 0 {
         ensure_indexes(db)?;
-        let count_of = |tbl: &str| -> Result<usize> {
-            let c = db
-                .query(&format!("SELECT COUNT(*) AS c FROM {tbl}"))?
-                .row(0)
-                .get_i64("c")?
-                .unwrap_or(0);
-            Ok(usize::try_from(c).unwrap_or(0))
-        };
-        let event_marks = db
-            .query("SELECT SUM(card) AS c FROM events")?
-            .row(0)
-            .get_i64("c")?
-            .unwrap_or(0);
-        return Ok(SeedSummary {
-            categories: existing as usize,
-            products: count_of("products")?,
-            users: count_of("users")?,
-            orders: count_of("orders")?,
-            order_items: count_of("order_items")?,
-            event_marks: usize::try_from(event_marks).unwrap_or(0),
-        });
+        return Ok(None);
     }
 
     let (num_products, num_users, num_orders) = scale.counts();
@@ -538,14 +540,14 @@ pub fn seed_database(db: &Database, events: &Arc<EventStore>, scale: Scale) -> R
     }
     db.checkpoint()?;
 
-    Ok(SeedSummary {
+    Ok(Some(SeedSummary {
         categories: CATEGORY_SCHEMAS.len(),
         products: num_products,
         users: num_users,
         orders: num_orders,
         order_items: order_items_total,
         event_marks: total_marks,
-    })
+    }))
 }
 
 /// The demo's query memory limit (`DatabaseConfig::query_memory_limit`).
@@ -581,7 +583,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let first = {
             let (db, events) = open_or_create(dir.path()).expect("create");
-            let s = seed_database(&db, &events, Scale::Small).expect("seed");
+            let s = seed_database(&db, &events, Scale::Small)
+                .expect("seed")
+                .expect("seeded");
             assert_eq!(s.categories, CATEGORIES.len());
             assert_eq!(s.products, 1_000);
             assert_eq!(s.users, 1_000);
@@ -593,10 +597,18 @@ mod tests {
             s
         };
 
-        // Reopen and verify idempotent seed returns identical counts.
+        // Reopen: the seed does nothing, and the tables hold what was seeded.
         let (db, events) = open_or_create(dir.path()).expect("reopen");
-        let second = seed_database(&db, &events, Scale::Small).expect("re-seed");
+        assert!(
+            seed_database(&db, &events, Scale::Small)
+                .expect("re-seed")
+                .is_none()
+        );
+        let second = count_rows(&db).expect("count");
+        assert_eq!(second.categories, first.categories);
         assert_eq!(second.products, first.products);
+        assert_eq!(second.users, first.users);
+        assert_eq!(second.order_items, first.order_items);
         assert_eq!(second.orders, first.orders);
         assert_eq!(second.event_marks, first.event_marks);
         drop(events);

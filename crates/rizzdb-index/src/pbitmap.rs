@@ -134,6 +134,12 @@ impl PBitmap {
             .flat_map(|(&hi, c)| c.iter().map(move |lo| (hi << 16) | u64::from(lo)))
     }
 
+    /// The chunks in ascending order: `(hi, container)`, a value being `hi << 16 | lo` for
+    /// each `lo` of the container (never empty).
+    pub(crate) fn containers(&self) -> impl Iterator<Item = (u64, &RoaringBitmap)> + '_ {
+        self.chunks.iter().map(|(&hi, c)| (hi, &**c))
+    }
+
     /// `|self ∩ other|` (facet counts), without materializing the intersection.
     pub fn and_len(&self, other: &PBitmap) -> u64 {
         self.chunk_pairs(other)
