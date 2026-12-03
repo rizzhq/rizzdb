@@ -206,3 +206,4 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   `lsm_reads` runs without the row cache. The `ci.yml` schedule never started (03:00 on
   2026-12-02, 03:17 on 2026-12-03; hand-started runs fine, the schedule's actor a user); the
   full matrix moved to its own workflow, `nightly.yml` (02:41 UTC); `ci.yml` is the fast tier only.
+- 2026-12-03: the demo's `ShopApp::new` reads `MAX(id)` of `orders` and `order_items` by a full row scan at every start (~0.75G instructions cold); `MIN`/`MAX` of an ordered-indexed or primary-key column without a filter could be answered by the index's first or last entry.
