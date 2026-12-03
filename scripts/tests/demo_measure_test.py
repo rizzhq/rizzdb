@@ -34,6 +34,15 @@ class Criteria(unittest.TestCase):
         self.assertIsNone(dm.engine_ms({"rows": []}))
         self.assertIsNone(dm.engine_ms(None))
 
+    def test_the_profiles_are_added_up(self):
+        body = {"queries": [
+            {"ms": 3, "profile": {"phases": [["scan", 1.5, 2], ["plan", 0.5, 1]],
+                                  "counters": {"file_reads": 4}}},
+            {"ms": 2, "profile": {"phases": [["scan", 1.0, 1]], "counters": {"file_reads": 1}}},
+            {"ms": 1}]}
+        self.assertEqual(dm.profile_sum(body), {"phases": {"scan": 2.5, "plan": 0.5},
+                                                "counters": {"file_reads": 5}})
+
     def test_e1_needs_ten_starts_a_median_and_a_maximum(self):
         ok = {"starts": [{"open_ms": 2000.0}] * 9 + [{"open_ms": 5900.0}]}
         self.assertEqual(dm.criteria(ok)["E1"][0], "met")
