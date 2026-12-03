@@ -1,6 +1,7 @@
 # Phase 71 — A Fetch Reads a Group's Missing Chunks in One File Read (`#44`)
 
-- **Status:** In progress (2026-12-03; fast tier, local checks only)
+- **Status:** Closed (2026-12-03; fast tier, local checks only; `#44` stays in progress for
+  its other items)
 - **Roadmap item:** `#44` (its first item: one small file read per column chunk)
 - **Goal:** After Phase 70 the first "Laptops by CPU/RAM" on the deployed demo (Cloud Run,
   1 vCPU / 512 MiB) spent 366 ms of 614 ms in 9,903 file reads of ~700 bytes each (~37 µs per
@@ -32,4 +33,16 @@
 
 - Local container, the 1M-product demo database, "Laptops by CPU/RAM" after a start: file
   reads 9,903 → 3,301, bytes 6.97 → 8.71 MB, time unchanged (~126–131 ms; local reads are
-  cheap). The deployed demo: pending the deploy of this commit.
+  cheap).
+- The deployed demo (revision `e237267`, a new instance, engine time, one reading each),
+  "Laptops by CPU/RAM" against Phase 70:
+
+  | Reading | Before | After |
+  | --- | --- | --- |
+  | First after a start | 614 ms (`file_read` 366 ms, 9,903 reads) | 435 ms (`file_read` 217 ms, 3,301 reads) |
+  | After other requests | 382 ms | 231 ms (6,496 misses in 3,248 reads, `file_read` 13 ms) |
+  | Repeated | 139–171 ms | 125–152 ms |
+
+  A read of a span costs ~66 µs there against ~37 µs for a single chunk: the time goes with
+  the number of reads more than with their bytes. The first read is now mostly `bitmap_scan`
+  (168 ms) and `file_read`.
