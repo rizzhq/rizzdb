@@ -18,7 +18,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | ID | Priority | Area | Topic | Depends on | Status | Phases / Specs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `#11` | **P1** | Facade & Server | pgwire Extended Query Protocol, auth/TLS & timeouts | `#9` | **Planned** | — |
-| `#42` | **P1** | Query Engine | Demo latencies on the deployed instance: bulk row reads by a bitmap, row scans past the block cache, first reads after a start, late sets, aggregate output | `#40` | **In progress** | — |
+| `#44` | **P1** | Query Engine | Demo latencies, continued: row scans past the block cache, late sets, narrow-range facet counts, aggregate output, block cache size, the slow cold start | `#42` | **Planned** | — |
 | `#43` | **P1** | Robustness | Format & memory caps, backpressure & durability polish | `#39` | **Planned** | — |
 | `#13` | **P1** | Benchmarks | GCE standing comparison table (PG, SQLite, DuckDB) | `#10` | **Planned** | — |
 | `#29` | **P2** | Query Engine | PK-clustered range-scan cache & large-memtable point-read bound | `#4`, `#14` | **Planned** | — |
@@ -60,6 +60,7 @@ Statuses: `Planned` · `In progress` · `Done`.
 | `#41` | — | Observability | Per-query profile: counters and exclusive phase times, span detail for slow queries, `EXPLAIN ANALYZE` | — | **Done** | [67](specs/phase-67-query-profile.md) |
 | `#40` | — | Query Engine | Demo latencies from the query profile: `facet_rows` pages from the row set, wide ranges from the column, two-step ordered pages, typed sparse aggregation | `#35`, `#41` | **Done** | [68](specs/phase-68-demo-latencies.md) |
 | `#39` | — | Robustness | Index-attach catch-up bounded by work and time, committers slowed while it is behind | `#31` | **Done** | [69](specs/phase-69-catch-up-bound.md) |
+| `#42` | — | Query Engine | A column chunk checked in one pass at the cache insert: bulk reads by a bitmap and first reads after a start | `#40` | **Done** | [70](specs/phase-70-one-pass-chunk-check.md) |
 
 ---
 
@@ -71,14 +72,9 @@ Statuses: `Planned` · `In progress` · `Done`.
   - Extended Query Protocol (`Parse`/`Bind`/`Execute`/`Describe`) and server-side prepared
     statements for `psycopg`/`sqlx`/`tokio-postgres`; authentication & TLS; online backup command
     over the server; connection and idle-transaction timeouts; metrics endpoint.
-- **`#42` — Demo latencies on the deployed instance** *(split from `#40`, 2026-12-03; raised to P1
-  after the live reading of 2026-12-03, Cloud Run 1 vCPU / 512 MiB, revision `37a3894`)*
-  - A query that reads many rows by a bitmap: the playground's "Laptops by CPU/RAM" (170,627
-    rows of `products`, `GROUP BY attr_s1, attr_s2`) took 1.26 s, 1.22 s again a minute later
-    and 157 ms only when repeated at once (`bitmap_scan` 840 ms, `file_read` 336 ms): the
-    block cache does not keep its blocks between queries.
-  - The first reads after a start: a sorted page by price descending 338 ms and by id 226 ms
-    (file reads), the first range facets 100–133 ms; warm 25–34 ms.
+- **`#44` — Demo latencies, continued** *(split from `#42`, 2026-12-03)*
+  - The demo's block cache (16 MiB) does not hold a bulk read's chunks beside the other
+    requests' (two thirds evicted within a minute); decide its share of the budget.
   - Cold start: the database opens in 4–5 s, once in 40 starts in 16.6 s (cause unknown; not
     changed by Phases 67–69).
   - A streamed scan of a row table (`Txn::rows_columns`) does not fill the block cache and
@@ -231,6 +227,9 @@ Statuses: `Planned` · `In progress` · `Done`.
   key of any span folds typed. Demo, locally (warm medians): a sorted search page 37 → 6 ms, a wide
   range's facets 138–175 → 43–50 ms, an ordered page under a price range 34 → 3 ms, "top 10
   products" 238 → 113 ms.
+- **`#42`:** A column chunk entering the block cache from a point read is checked in one
+  decode instead of two, and a DICT Text chunk without building its values: the first read of
+  many rows by a bitmap 633 → 128 ms locally, first sorted pages after a start about half.
 - **`#39`:** A handover's catch-up applies what its build left queued, then runs with
   committers slowed (the priority gate held, up to 2 ms per commit) for at most
   `catch_up_slowdown` (200 ms) before the attach takes what is left: a handover step is

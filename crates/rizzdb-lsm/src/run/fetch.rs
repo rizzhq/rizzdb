@@ -284,10 +284,8 @@ impl RunHandle {
             ChunkId::Slot(slot) => {
                 let spec = specs[usize::from(slot)];
                 let v = if full {
-                    let v = ValueChunk::full(bytes, spec, m.puts).map_err(corrupt)?;
-                    v.check_zone(m.zone(specs, usize::from(slot)))
-                        .map_err(corrupt)?;
-                    v
+                    ValueChunk::full_zoned(bytes, spec, m.puts, m.zone(specs, usize::from(slot)))
+                        .map_err(corrupt)?
                 } else {
                     ValueChunk::structural(bytes, spec, m.puts).map_err(corrupt)?
                 };

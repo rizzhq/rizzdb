@@ -809,15 +809,80 @@ impl ValueChunk {
         Ok(c)
     }
 
-    /// G13: `zone` equals the zone of the slot's put values (tight bounds, NULL count, Text
-    /// rounded up as C11). Decodes the chunk.
+    /// [`ValueChunk::full`] with G13 against the directory's `zone`, in one pass (Phase 70; the
+    /// cache insert of a point read): the fused check's minimum, maximum and NULL count give
+    /// the zone, as in a scan; a PLAIN Text slot, exempt from the fused G13, takes its zone
+    /// from the values this pass decoded. A DICT Text slot is checked without building its
+    /// values: every code, and each dictionary entry once.
     ///
     /// # Errors
     ///
-    /// G13, or a value rule of the decode.
-    pub fn check_zone(&self, zone: Option<&Zone>) -> Result<(), String> {
-        let mut col = Column::with_capacity(self.spec.data_type, self.puts);
-        self.decode_range(0..self.puts, &mut col, None)?;
+    /// The violated rule.
+    pub fn full_zoned(
+        bytes: Arc<[u8]>,
+        spec: ColumnSpec,
+        puts: u32,
+        zone: Option<&Zone>,
+    ) -> Result<Self, String> {
+        let mut c = Self::structural(bytes, spec, puts)?;
+        // A slot without zones folds none (its presence is checked below).
+        let fold_zone = zone.filter(|_| crate::colblock::zoned(spec.data_type));
+        let mut fused = FusedCheck::new(&c);
+        if matches!(c.data, Data::DictText { .. }) {
+            c.fold_dict_text(&mut fused)?;
+            fused.finish(&c, fold_zone)?;
+        } else {
+            let mut scratch = Column::with_capacity(spec.data_type, c.puts);
+            c.decode_range(0..c.puts, &mut scratch, Some(&mut fused))?;
+            fused.finish(&c, fold_zone)?;
+            if zone.is_some() && matches!(c.data, Data::Plain { .. }) {
+                c.check_zone_of(&scratch, zone)?;
+            }
+        }
+        // The zone's presence, after the chunk's own rules (as `check_zone` after `full`).
+        if crate::colblock::zoned(spec.data_type) != zone.is_some() {
+            return Err(format!(
+                "G13: the zone {zone:?} of a {:?} slot",
+                spec.data_type
+            ));
+        }
+        c.checked = Checked::Full;
+        Ok(c)
+    }
+
+    /// Folds a DICT Text chunk into `fused` whole, without building a value per slot: every
+    /// code (G8 its range), the entries the codes use (G9 their offsets, G12 their text, once
+    /// each), and the NULL count (the validity popcount is structural).
+    fn fold_dict_text(&self, fused: &mut FusedCheck) -> Result<(), String> {
+        let Data::DictText {
+            k,
+            offsets,
+            bytes,
+            width,
+            codes,
+        } = &self.data
+        else {
+            unreachable!("not a DICT Text chunk");
+        };
+        let b = self.body();
+        for j in 0..self.q {
+            fused.fold_code(self.code(b, *codes, *width, j, *k)?);
+        }
+        for c in 0..*k {
+            if fused.used[c / 64] >> (c % 64) & 1 == 1 {
+                text_value(
+                    self.spec.data_type,
+                    slice_at(b, offsets, bytes, c, "DICT offsets")?,
+                )?;
+            }
+        }
+        fused.nulls = u32::try_from(self.puts - self.q).expect("fits");
+        fused.next = self.puts;
+        Ok(())
+    }
+
+    /// G13 for the decoded slot `col` (every put, in order).
+    fn check_zone_of(&self, col: &Column, zone: Option<&Zone>) -> Result<(), String> {
         let values: Vec<Value> = (0..col.len())
             .map(|i| col.get(i))
             .filter(|v| *v != Value::Null)
@@ -829,6 +894,18 @@ impl ValueChunk {
             return Err(format!("G13: the zone {zone:?} is not the slot's {want:?}"));
         }
         Ok(())
+    }
+
+    /// G13: `zone` equals the zone of the slot's put values (tight bounds, NULL count, Text
+    /// rounded up as C11). Decodes the chunk.
+    ///
+    /// # Errors
+    ///
+    /// G13, or a value rule of the decode.
+    pub fn check_zone(&self, zone: Option<&Zone>) -> Result<(), String> {
+        let mut col = Column::with_capacity(self.spec.data_type, self.puts);
+        self.decode_range(0..self.puts, &mut col, None)?;
+        self.check_zone_of(&col, zone)
     }
 
     fn body(&self) -> &[u8] {

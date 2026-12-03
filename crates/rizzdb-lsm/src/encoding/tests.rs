@@ -252,6 +252,48 @@ proptest! {
         let _ = ValueChunk::full(bad, s, puts);
     }
 
+    /// Phase 70: the one-pass check of a cache insert (`full_zoned`) accepts exactly what the
+    /// full check followed by `check_zone` accepts: for a valid chunk with its own zone, with
+    /// another chunk's zone and with the zone's presence flipped, and for the chunk with one
+    /// byte changed under a recomputed CRC. A chunk both reject, they reject for G13 together.
+    #[test]
+    fn the_one_pass_check_equals_the_full_check_and_the_zone(
+        (ty, seeds, wide) in values_strategy(),
+        other in proptest::collection::vec(proptest::option::weighted(0.8, 0u32..40), 0..40),
+        at in any::<usize>(),
+        byte in any::<u8>(),
+    ) {
+        let t = TYPES[ty];
+        let values = materialize(t, &seeds, wide);
+        let s = spec(t, true);
+        let (_, bytes) = encode(s, &values);
+        let puts = u32::try_from(values.len()).unwrap();
+        let own = zone_of(t, &values);
+        let foreign = zone_of(t, &materialize(t, &other, wide));
+        let flipped = if own.is_some() { None } else { foreign.clone().or(zone_of(DataType::Int64, &[])) };
+        let at = at % (bytes.len() - 4);
+        let bad = resealed(&bytes, |b| b[at] = byte);
+        for chunk in [bytes.clone(), bad] {
+            for zone in [&own, &foreign, &flipped] {
+                let two = ValueChunk::full(chunk.clone(), s, puts)
+                    .and_then(|c| c.check_zone(zone.as_ref()).map(|()| c));
+                let one = ValueChunk::full_zoned(chunk.clone(), s, puts, zone.as_ref());
+                prop_assert_eq!(one.is_ok(), two.is_ok(), "{:?} / {:?}", one.as_ref().err(), two.as_ref().err());
+                match (one, two) {
+                    (Ok(a), Ok(b)) => {
+                        prop_assert_eq!(a.checked(), Checked::Full);
+                        prop_assert_eq!(decoded(&a), decoded(&b));
+                    }
+                    (Err(a), Err(b)) => {
+                        prop_assert_eq!(a.starts_with("G13"), b.starts_with("G13"), "{} / {}", a, b);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        prop_assert!(ValueChunk::full_zoned(bytes, s, puts, own.as_ref()).is_ok());
+    }
+
     /// A fuzz test: random bytes under a valid CRC never panic or read out of bounds, whatever
     /// the structural check answers, and nothing a structural chunk hands out panics.
     #[test]
@@ -862,6 +904,14 @@ fn fused_check_folds_contiguous_slices() {
         let puts = u32::try_from(values.len()).unwrap();
         let full = ValueChunk::full(bytes.clone(), s, puts).unwrap_err();
         assert!(full.starts_with(rule), "full, {rule}: {full}");
+        let one = ValueChunk::full_zoned(
+            bytes.clone(),
+            s,
+            puts,
+            zone_of(s.data_type, values).as_ref(),
+        )
+        .unwrap_err();
+        assert!(one.starts_with(rule), "one pass, {rule}: {one}");
         let c = ValueChunk::structural(bytes, s, puts).expect("structurally sound");
         for step in [1, 7, 1_024] {
             for mode in [SliceMode::Decode, SliceMode::Mixed] {
