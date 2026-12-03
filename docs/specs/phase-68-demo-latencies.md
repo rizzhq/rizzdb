@@ -1,6 +1,6 @@
 # Phase 68 — Demo Latencies from the Query Profile (`#40`)
 
-- **Status:** Closed (2026-12-03; fast tier, local checks only; the full phase-close checks were still running at this commit)
+- **Status:** Closed (2026-12-03; fast tier and full checks, local checks only)
 - **Roadmap item:** `#40`
 - **Goal:** Cloud Trace of the demo (2026-12-02) showed a sorted search page at 4.4 s in a
   burst, the first full-text queries of an instance at 0.5–1 s, a facet request with a wide
