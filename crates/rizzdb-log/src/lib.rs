@@ -1,4 +1,4 @@
-//! Durability for RizzDB (ADR 0002, 0011, 0012, 0018): the `Vfs` I/O seam, a simulated file
+//! Durability for RizzDB (ADR-0002, ADR-0011, ADR-0012, ADR-0018): the `Vfs` I/O seam, a simulated file
 //! system, the logical WAL, component files, manifests (format 2), the checkpointer and recovery
 //! v2. A manifest, WAL segment or record payload of another format is refused, never read
 //! (Phase 29a: `Error::UnsupportedFormat`, one check per kind).
@@ -78,7 +78,7 @@ impl Default for DurableConfig {
 /// for cleanup, which deletes only rolled-over segments the writer never reopens.
 ///
 /// [`Durable::commit`] checks only the meta rules ([`DurableMeta::validate`]); the row-level
-/// rules are the caller's (ADR 0017 amendment 8) and are checked again by recovery, which fails
+/// rules are the caller's (ADR-0017 amendment 8) and are checked again by recovery, which fails
 /// hard on a violating record.
 pub struct Durable {
     meta: DurableMeta,
@@ -130,7 +130,7 @@ impl Durable {
     }
 
     /// Validates a record against the meta state, appends it durably, then applies it to the
-    /// meta state (DDL and tests; ADR 0023: every other commit appends with
+    /// meta state (DDL and tests; ADR-0023: every other commit appends with
     /// [`Durable::append`]). The caller assigns `commit_ts = meta().visible_ts + 1`.
     ///
     /// # Errors
@@ -145,7 +145,7 @@ impl Durable {
 
     /// Validates a record (the meta rules and the size limit), appends it **without syncing**
     /// and applies it to the meta state, whose `visible_ts` then means *appended through*
-    /// (ADR 0023 decision 1). The caller assigns `commit_ts = meta().visible_ts + 1` and makes
+    /// (ADR-0023 decision 1). The caller assigns `commit_ts = meta().visible_ts + 1` and makes
     /// it durable through [`Durable::sync_point`].
     ///
     /// # Errors
@@ -171,7 +171,7 @@ impl Durable {
     }
 
     /// The WAL's current sync point: every record appended so far and a handle that makes them
-    /// durable with no lock held (ADR 0023 decision 2.3).
+    /// durable with no lock held (ADR-0023 decision 2.3).
     ///
     /// # Errors
     ///
@@ -190,7 +190,7 @@ impl Durable {
         self.wal.seal()
     }
 
-    /// [`Durable::seal_wal`], returning the WAL's `appended_through` (Phase 26, ADR 0040: a
+    /// [`Durable::seal_wal`], returning the WAL's `appended_through` (Phase 26, ADR-0040: a
     /// backup's `T`). Every frame at or below it lies in a sealed segment; the current segment
     /// starts above it.
     ///
@@ -244,7 +244,7 @@ impl Durable {
         self.wal.last_write()
     }
 
-    /// Encoded WAL frame bytes appended since open (Phase 13b: ADR 0018's "checkpoint
+    /// Encoded WAL frame bytes appended since open (Phase 13b: ADR-0018's "checkpoint
     /// frequency follows WAL volume").
     pub fn appended_bytes(&self) -> u64 {
         self.wal.appended_bytes()

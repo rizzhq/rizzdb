@@ -426,7 +426,7 @@ fn protected_holder_blocks_revocation_above_it() {
     assert_eq!(e.retention().revocations, 1);
 }
 
-// The asynchronous cancellation of compaction builds (Phase 11, ADR 0016 amendment 9) is
+// The asynchronous cancellation of compaction builds (Phase 11, ADR-0016 amendment 9) is
 // tested in `src/projection_tests.rs` (it needs a hook at a chunk boundary of the build).
 
 /// Review finding 1: GC of a single hot row with many versions holds the authority lock for

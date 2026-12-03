@@ -9,7 +9,7 @@ use rizzdb_log::DurableConfig;
 use crate::testing;
 use crate::{Clock, Executor, LsmConfig, RepId, RowStorage, SystemClock, conflict, locks};
 
-/// How long snapshots may live (ADR 0017, "Pin policy").
+/// How long snapshots may live (ADR-0017, "Pin policy").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinPolicy {
     /// Hard age limit of a read-write transaction (default 15 minutes): past it, its next
@@ -32,7 +32,7 @@ impl Default for PinPolicy {
     }
 }
 
-/// The retention budget (ADR 0017).
+/// The retention budget (ADR-0017).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetentionBudget {
     /// `max(live bytes of all authorities, min_bytes)`; default `min_bytes` = 1 GiB.
@@ -71,7 +71,7 @@ pub enum WalPreallocation {
 /// Phase 29a (criterion 4): the engine's reads of the test hooks. Each returns the hook's value
 /// with the `testing` feature and the production default without it.
 impl EngineConfig {
-    /// The batch size of every bounded operation (ADR 0019's work bound,
+    /// The batch size of every bounded operation (ADR-0019's work bound,
     /// [`locks::WORK_BOUND`]; tests lower it through `TestHooks::work_batch`).
     #[inline]
     pub fn test_work_batch(&self) -> usize {
@@ -81,7 +81,7 @@ impl EngineConfig {
         locks::WORK_BOUND
     }
 
-    /// The recent-change table's minimum prune budget per commit (ADR 0019; a commit prunes up
+    /// The recent-change table's minimum prune budget per commit (ADR-0019; a commit prunes up
     /// to `max(batch, 2 × the entries it records)`, Phase 30a item 9; tests lower it through
     /// `TestHooks::conflict_prune_batch`).
     #[inline]
@@ -166,7 +166,7 @@ impl EngineConfig {
     }
 }
 
-/// Who runs the engine's background maintenance (ADR 0042 decision 1).
+/// Who runs the engine's background maintenance (ADR-0042 decision 1).
 #[derive(Clone)]
 pub enum Maintenance {
     /// The engine owns a [`WorkerPool`](crate::WorkerPool) of `workers` threads (at least one)
@@ -214,38 +214,38 @@ pub struct EngineConfig {
     /// when the file system prefers it (real files) and a background executor prepares the
     /// spare segments off the commit path.
     pub wal_preallocation: WalPreallocation,
-    /// Queue capacity of each commit-stream subscription (ADR 0003).
+    /// Queue capacity of each commit-stream subscription (ADR-0003).
     pub stream_capacity: usize,
-    /// Who runs the background maintenance tasks (ADR 0042 decision 1): by default an owned
+    /// Who runs the background maintenance tasks (ADR-0042 decision 1): by default an owned
     /// [`WorkerPool`](crate::WorkerPool) of two workers; `Manual` means callers run
     /// `maintain()`.
     pub maintenance: Maintenance,
     /// The fallback tick of an owned pool (`Maintenance::Background`): every parked task runs
-    /// at least this often (default 100 ms, clock seam; ADR 0042 decision 2). An executor
+    /// at least this often (default 100 ms, clock seam; ADR-0042 decision 2). An executor
     /// passed with `Maintenance::Executor` keeps its own.
     pub maintenance_tick: std::time::Duration,
-    /// The GC task's interval (ADR 0042 decision 3): with a background executor, a GC pass
+    /// The GC task's interval (ADR-0042 decision 3): with a background executor, a GC pass
     /// runs when at least this long has passed since the last pass ended and a commit, a pin
     /// release or a schema change happened since (default 1 s, clock seam).
     pub gc_interval: std::time::Duration,
     /// Where the engine reports background failures, recoveries and a failed close by drop
-    /// (ADR 0042 decision 5); default [`StderrSink`](crate::StderrSink), one line each.
+    /// (ADR-0042 decision 5); default [`StderrSink`](crate::StderrSink), one line each.
     pub events: std::sync::Arc<dyn crate::EventSink>,
     /// Phase 15: names of tables created column-primary under `RowStorage::Lsm` (mixed
     /// databases); `Unsupported` under `RowStorage::Reference`. A name in `test.columnar_tables`
     /// wins. Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
     pub column_primary_tables: Vec<String>,
-    /// Records lock wait and hold times per lock class (ADR 0019; measurement only). Off by
+    /// Records lock wait and hold times per lock class (ADR-0019; measurement only). Off by
     /// default: recording costs about 9 % of saturated commit throughput (Phase 8 review);
     /// the bench turns it on explicitly.
     pub lock_stats: bool,
-    /// Snapshot age limits (ADR 0017).
+    /// Snapshot age limits (ADR-0017).
     pub pin_policy: PinPolicy,
-    /// Monotonic time for pin ages and timeouts (ADR 0017 clock seam); tests pass a
+    /// Monotonic time for pin ages and timeouts (ADR-0017 clock seam); tests pass a
     /// [`SimClock`](crate::SimClock).
     pub clock: std::sync::Arc<dyn Clock>,
     /// How long a forced query waits for a representation being rebuilt after a failure to
-    /// re-attach before it returns `NotCovered` (default 100 ms, clock seam; ADR 0016
+    /// re-attach before it returns `NotCovered` (default 100 ms, clock seam; ADR-0016
     /// amendment 8).
     pub reattach_wait: std::time::Duration,
     /// Backoff before the `k`-th consecutive rebuild attempt of a representation:
@@ -255,12 +255,12 @@ pub struct EngineConfig {
     /// is `Failed` until a rebuild request or a reopen (default 5).
     pub max_rebuilds: u32,
     /// The longest a committer waits for a maintenance install (a handover attach, an index
-    /// prune install) that is waiting for the commit mutex (default 2 ms, clock seam; ADR 0016
+    /// prune install) that is waiting for the commit mutex (default 2 ms, clock seam; ADR-0016
     /// amendment 10).
     pub maintenance_priority_wait: std::time::Duration,
     /// The longest a handover's catch-up keeps committers slowed (each waits up to
     /// `maintenance_priority_wait` per commit) once commits arrive faster than it applies
-    /// them; then the attach takes what is left (default 200 ms, clock seam; ADR 0016
+    /// them; then the attach takes what is left (default 200 ms, clock seam; ADR-0016
     /// amendment of Phase 69).
     pub catch_up_slowdown: std::time::Duration,
     /// The tiered merge policy of the delta runs of LSM memtables (Phase 11 spec, "Delta
@@ -294,11 +294,11 @@ pub struct TestHooks {
     /// must pass the same list.
     pub columnar_tables: Vec<String>,
     /// **Test only:** the recent-change table's minimum prune budget per commit (default
-    /// 1 024, ADR 0019; a commit prunes up to `max(batch, 2 × the entries it records)`, Phase
+    /// 1 024, ADR-0019; a commit prunes up to `max(batch, 2 × the entries it records)`, Phase
     /// 30a item 9); tests lower it so prunes stop inside a commit's entries.
     pub conflict_prune_batch: usize,
     /// **Test only:** the batch size of every bounded operation (chunked reads, GC steps,
-    /// prunes, checkpoint reads; default [`locks::WORK_BOUND`], ADR 0019); tests lower it.
+    /// prunes, checkpoint reads; default [`locks::WORK_BOUND`], ADR-0019); tests lower it.
     pub work_batch: usize,
     /// **Test only:** skips the insert-time uniqueness check and the reference authority's
     /// apply checks, so a test can commit a record that breaks a row-level rule (the shadow
@@ -319,7 +319,7 @@ pub struct TestHooks {
     /// process and recovery rebuilds the representation.
     pub inject_rep_panic: Option<(RepId, Timestamp)>,
     /// **Test only:** panics inside the authority apply of that commit, which poisons the
-    /// engine (ADR 0016: only an authority failure poisons).
+    /// engine (ADR-0016: only an authority failure poisons).
     pub inject_authority_panic: Option<Timestamp>,
     /// **Test only:** distinct values one index may intern over its lifetime (default and
     /// maximum `u32::MAX − 1`, Phase 11 spec `ValueCodes`); exceeding it is a failed apply,

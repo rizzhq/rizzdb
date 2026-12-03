@@ -1,5 +1,5 @@
 //! Logical queries (Phase 6 spec, "Logical query"): the query AST, its builder, and its
-//! binding against a table with the ADR 0010 typing rules. The result types (ADR 0021) and
+//! binding against a table with the ADR-0010 typing rules. The result types (ADR-0021) and
 //! `AccessPath` live in `rizzdb-core` and are re-exported here. Planning and execution are this
 //! crate's `plan` and `exec` modules; the reference evaluator is the model's
 //! (`rizzdb_model::query`), so the two evaluations stay independent.
@@ -310,7 +310,7 @@ impl Query {
         !self.aggs.is_empty() || !self.group_by.is_empty()
     }
 
-    /// Binds names and checks types against the table (ADR 0010: no implicit casts).
+    /// Binds names and checks types against the table (ADR-0010: no implicit casts).
     pub fn bind(&self, table: &TableDef) -> Result<BoundQuery> {
         // Phase 16: names bind to live slots only (a dropped name is free for reuse).
         let column = |name: &str| -> Result<(ColumnId, DataType)> {
@@ -425,7 +425,7 @@ fn bind_expr(
         Expr::Literal(v) => BoundExpr::Literal(v.clone()),
         Expr::Cmp(op, a, b) => {
             let (a, b) = (bind_expr(a, column)?, bind_expr(b, column)?);
-            // ADR 0026 decision 5: same kind, and a decimal's scale (not its precision).
+            // ADR-0026 decision 5: same kind, and a decimal's scale (not its precision).
             match (a.data_type(), b.data_type()) {
                 (Some(x), Some(y)) if !DataType::comparable(x, y) => {
                     return invalid(&format!("comparison of {x:?} with {y:?}"));
@@ -474,7 +474,7 @@ fn bind_agg(
         return Ok((bound, "count(*)".to_owned(), DataType::Int64));
     };
     let (id, input) = column(name)?;
-    // ADR 0026 decision 5: the result types come from the input type.
+    // ADR-0026 decision 5: the result types come from the input type.
     let output = match agg.func {
         AggFunc::Count => Some(DataType::Int64),
         AggFunc::Sum => input.sum_type(),

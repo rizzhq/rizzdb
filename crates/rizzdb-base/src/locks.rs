@@ -1,4 +1,4 @@
-//! Lock instrumentation (ADR 0019, measurement only; Phase 8 spec, "Lock instrumentation").
+//! Lock instrumentation (ADR-0019, measurement only; Phase 8 spec, "Lock instrumentation").
 //!
 //! Every engine owns one [`LockStats`] table: per [`LockClass`] cache-padded sets of relaxed
 //! atomic counters, one per thread stripe (so threads rarely share a counter cache line;
@@ -7,7 +7,7 @@
 //! (`Timed::work`). `EngineConfig::lock_stats` (default off) switches recording on; under
 //! `--cfg loom` the helpers record nothing.
 //!
-//! Only holds outside the commit section report work (ADR 0019 amendment 2): the commit
+//! Only holds outside the commit section report work (ADR-0019 amendment 2): the commit
 //! section's guard sets a thread-local flag in every build (`enter_commit_section`), and
 //! `Timed::work` records nothing while it is set. The same flag lets authority reads assert
 //! (debug builds) that the commit section never calls them (Phase 10 spec, "Key uniqueness
@@ -20,7 +20,7 @@ use crate::sync::{
     Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, lock, read, write,
 };
 
-/// N of the lock-hold invariant (ADR 0019): at most this many work items per hold outside the
+/// N of the lock-hold invariant (ADR-0019): at most this many work items per hold outside the
 /// commit section. Every batch size defaults to it (`TestHooks::work_batch`).
 pub const WORK_BOUND: usize = 1_024;
 
@@ -49,7 +49,7 @@ loom::thread_local! {
 /// allowed only right after a new segment's create and header sync (`wal::new_segment`:
 /// create, append the header, sync, `sync_dir`; agent code reviews of items 6 and 7). Read
 /// and set by `CheckedVfs` ([`rollover`], [`set_rollover`]); reset with the section flag
-/// (Phase 29c, B1: it lives beside the flag it is reset with, ADR 0041 decision 6).
+/// (Phase 29c, B1: it lives beside the flag it is reset with, ADR-0041 decision 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum Rollover {
@@ -145,7 +145,7 @@ fn reports_work() -> bool {
 /// Debug builds check the order with a thread-local stack of held ranks, pushed by the timed
 /// helpers (and by `ranked` for the untimed mutexes) and popped when the guard drops.
 pub mod rank {
-    /// The storage gate's shared side (Phase 26, ADR 0039 decision 3): taken only at an
+    /// The storage gate's shared side (Phase 26, ADR-0039 decision 3): taken only at an
     /// outermost entry point, so with no engine lock held (`crate::close`).
     pub const GATE: u8 = 0;
     /// `EngineInner::checkpoint_run`.
@@ -332,7 +332,7 @@ pub struct WaitHistogram {
 
 impl WaitHistogram {
     /// Records one duration (the engine's side; `#[doc(hidden)]`, and named apart from any
-    /// common method so that the dependency lint can forbid it to the crates above, ADR 0041
+    /// common method so that the dependency lint can forbid it to the crates above, ADR-0041
     /// decision 7).
     #[doc(hidden)]
     pub fn record_wait(&self, d: Duration) {
@@ -440,7 +440,7 @@ pub struct LockStatsSnapshot {
     pub wait_total: Duration,
     /// Longest wait.
     pub wait_max: Duration,
-    /// Most work items (rows) reported under one hold (ADR 0019).
+    /// Most work items (rows) reported under one hold (ADR-0019).
     pub max_work: u64,
 }
 
@@ -670,7 +670,7 @@ pub struct Timed<'a, G> {
 }
 
 impl<G> Timed<'_, G> {
-    /// Reports `n` work items done under this hold (ADR 0019); nothing inside the commit
+    /// Reports `n` work items done under this hold (ADR-0019); nothing inside the commit
     /// section.
     pub fn work(&mut self, n: usize) {
         if self.stats.is_none() || !reports_work() {
@@ -832,7 +832,7 @@ mod tests {
     }
 
     /// Review of 29c items 4-5, finding 10: a hold reports its work outside the commit section
-    /// only; inside it and inside the cross-check, `work` records nothing (ADR 0019: the
+    /// only; inside it and inside the cross-check, `work` records nothing (ADR-0019: the
     /// section's holds are bounded by the commit, not by work items).
     #[test]
     fn holds_report_work_only_outside_the_section() {

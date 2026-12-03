@@ -1161,7 +1161,7 @@ fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
     assert_eq!(got, expected[3..8].to_vec());
 }
 
-/// Phase 68 (`#40`): `facet_rows` pages from the query's row set (an ordered index walked
+/// Phase 68 (ISS-0040): `facet_rows` pages from the query's row set (an ordered index walked
 /// within it, the sort column's bitmap values, BM25 within it, or the rows' sort column alone)
 /// and returns what sorting every matching row by the keys and then `RowId` returns: every
 /// query shape, order, direction and page, before and after rows change; and a page from the
@@ -1450,7 +1450,7 @@ fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
     check(&model, "after changes");
 }
 
-/// Phase 67 (`#41`): a captured profile names the phases and counters of what a query did, and
+/// Phase 67 (ISS-0041): a captured profile names the phases and counters of what a query did, and
 /// `EXPLAIN ANALYZE` prints the plan with the profile of a real run.
 #[test]
 fn query_profile_and_explain_analyze() {

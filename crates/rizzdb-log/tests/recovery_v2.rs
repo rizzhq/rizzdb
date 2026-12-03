@@ -982,7 +982,7 @@ fn the_pre_replay_lease_is_written_once_before_replay() {
 /// Exit criterion 7 (recovery part): with a manifest numbered above the chosen one, recovery
 /// deletes no orphan (reported as kept) and the process keeps that manifest; a later recovery
 /// that writes a manifest deletes them. Files at or above `next_file_id` are reported and
-/// left by that process (one restart of inspection, ADR 0012).
+/// left by that process (one restart of inspection, ADR-0012).
 #[test]
 fn orphans_are_kept_while_a_newer_manifest_exists() {
     let records = history().records;
@@ -1985,7 +1985,7 @@ fn quiet_reopen_defers_its_orphans_to_the_first_install() {
     assert_eq!(open(&vfs).unwrap().state(), &model(&records, 17));
 }
 
-/// Phase 25a item A1 (ADR 0018 amendment 2): with a manifest numbered above the chosen one, the
+/// Phase 25a item A1 (ADR-0018 amendment 2): with a manifest numbered above the chosen one, the
 /// recovery freezes nothing, and the process's installs delete no orphan.
 #[test]
 fn deferred_scan_waits_when_a_newer_manifest_was_seen() {

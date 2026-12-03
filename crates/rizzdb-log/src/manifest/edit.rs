@@ -1,4 +1,4 @@
-//! Manifest edits (format 8's edit frames; ADR 0036 decisions 1 and 4, Phase 26 spec,
+//! Manifest edits (format 8's edit frames; ADR-0036 decisions 1 and 4, Phase 26 spec,
 //! "Manifest v8"): [`ManifestEdit`] and [`EditOp`], their payload codec and their apply rules.
 //! Payload version 1 ([`EDIT_PAYLOAD_VERSION`]) names both: the bytes below **and** what each op
 //! does to a manifest. Goldens pin both (`edit_tests.rs`); changing either is a new payload
@@ -103,7 +103,7 @@ pub enum EditOp {
         /// The new state, or `None` to remove the entry.
         state: Option<DerivedState>,
     },
-    /// The id lease raised (ADR 0018 amendment 1).
+    /// The id lease raised (ADR-0018 amendment 1).
     NextFileId {
         /// The new `next_file_id`.
         next: FileId,
@@ -180,7 +180,7 @@ impl ManifestEdit {
         Ok(Self { ops })
     }
 
-    /// Applies the ops in order to `m`, each by payload version 1's rules (ADR 0036 decision
+    /// Applies the ops in order to `m`, each by payload version 1's rules (ADR-0036 decision
     /// 1); later ops see the earlier ones' results:
     /// - `Checkpoint`: `checkpoint_ts` not below `m`'s, else an error; sets `checkpoint_ts`,
     ///   the system entry's `replay_from` to it and its file;
@@ -386,7 +386,7 @@ fn apply_op(op: &EditOp, m: &mut ManifestV2) -> std::result::Result<(), String> 
     Ok(())
 }
 
-/// One edit frame of a format 8 file: `salt | seq | len | crc32c | payload` (ADR 0036 decision
+/// One edit frame of a format 8 file: `salt | seq | len | crc32c | payload` (ADR-0036 decision
 /// 1). `seq` counts from 1 within the file.
 ///
 /// # Errors

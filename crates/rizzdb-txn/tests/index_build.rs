@@ -1,4 +1,4 @@
-//! Phase 23 item 7a (ADR 0030): online builds of non-unique ordered indexes on every storage.
+//! Phase 23 item 7a (ADR-0030): online builds of non-unique ordered indexes on every storage.
 //!
 //! `create_ordered_index` returns at `T0`; the backfill runs as maintenance (driven here by
 //! `build_step`, `wait_index_ready` or a thread executor); the ready index equals a fresh
@@ -187,7 +187,7 @@ fn a_build_with_writes_and_compactions_equals_a_fresh_build() {
     }
 }
 
-/// Tombstones survive the build (ADR 0030 decision 3): rows the scan has seen are deleted and
+/// Tombstones survive the build (ADR-0030 decision 3): rows the scan has seen are deleted and
 /// their tuples changed after the scan's snapshot; the building tree is compacted with a
 /// horizon above those deletes before the install (no reader holds them), and the ready
 /// index has no stale entry.
@@ -230,7 +230,7 @@ fn tombstones_written_after_the_scan_snapshot_survive_compactions() {
     }
 }
 
-/// Recovery (ADR 0030 decision 6): a crash while `Building` (some of the tree flushed, the
+/// Recovery (ADR-0030 decision 6): a crash while `Building` (some of the tree flushed, the
 /// scan half done) restarts the build at a new snapshot; one after the install and before
 /// `IndexReady` (`Backfilled`) commits `IndexReady`. Both equal a fresh build.
 #[test]
@@ -487,7 +487,7 @@ fn not_ready(e: &Engine, i: IndexId) -> bool {
     )
 }
 
-/// ADR 0030 decisions 4–5: a duplicate committed during the build (its probe ran against the
+/// ADR-0030 decisions 4–5: a duplicate committed during the build (its probe ran against the
 /// incomplete tree, which lacks the scanned row's entry) is found by the validation, and the
 /// build fails. LSM storages (the reference oracle's index is complete when added, so its
 /// probe refuses the insert at once).
@@ -516,7 +516,7 @@ fn a_duplicate_committed_during_the_build_fails_it() {
     }
 }
 
-/// ADR 0030 decision 4: a writer whose uniqueness probe ran before the completion flag and
+/// ADR-0030 decision 4: a writer whose uniqueness probe ran before the completion flag and
 /// that takes a tuple of the index commits with `SchemaChanged` once the flag is set; a
 /// writer that takes no tuple of it (a NULL tuple) commits.
 #[test]
@@ -554,7 +554,7 @@ fn writers_probed_before_the_flag_retry() {
     }
 }
 
-/// Recovery (ADR 0030 decision 6): a unique index whose tree was installed (`Backfilled`)
+/// Recovery (ADR-0030 decision 6): a unique index whose tree was installed (`Backfilled`)
 /// but which had not passed its flag resumes at the flag after a crash, validates and becomes
 /// ready.
 #[test]

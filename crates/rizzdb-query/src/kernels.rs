@@ -72,7 +72,7 @@ fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
             .collect()
     }
     // An `I64` column (`Int64`, `Decimal`, `Date`, `Timestamp`) compares its integers: the
-    // binder checked that the literal's type is comparable with the column's (ADR 0026: a
+    // binder checked that the literal's type is comparable with the column's (ADR-0026: a
     // decimal at the column's scale), so physical order is the logical order.
     if let (ColumnVec::Int64(v), Physical::I64(x)) = (col.data(), lit.physical()) {
         return Some(map(v, col.validity(), |a| a.cmp(&x), op));
@@ -285,7 +285,7 @@ pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut
 pub(crate) enum Extremes {
     /// `Int64`, `Decimal`, `Date`, `Timestamp` (physical `i64` order equals logical order).
     I64 { values: Vec<i64>, valid: Vec<bool> },
-    /// `Float64` (canonical `F64` total order, ADR 0010).
+    /// `Float64` (canonical `F64` total order, ADR-0010).
     F64 { values: Vec<F64>, valid: Vec<bool> },
     /// `Bool`.
     Bool { values: Vec<bool>, valid: Vec<bool> },

@@ -1,17 +1,26 @@
-# 0029. Ordered secondary indexes as trees of the table
+---
+id: ADR-0029
+title: "Ordered secondary indexes as trees of the table"
+status: accepted
+created: 2026-11-16
+amended-by: [ADR-0041]
+note: "(Phase 23); amended in Phase 29a (another format is `UnsupportedFormat`); (Phase 29c: the ordered core in `rizzdb-index`)"
+---
+
+# ADR-0029 — Ordered secondary indexes as trees of the table
 
 - **Status:** Accepted (2026-11-16, with the Phase 23 spec after two agent review rounds;
-- **Audit (2026-11-26):** Amended (context only) by ADR 0033. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended (context only) by ADR-0033. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Amended:** 2026-11-26, Phase 29a: databases of an earlier format are refused with
   `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-23-ordered-secondary-indexes](../archive/phases/phase-23-ordered-secondary-indexes.md)
-- **Related:** ADR 0025 (encoded keys; its reserved nullable and float components are
-  implemented here), ADR 0014 (LSM row store, the key tree), ADR 0017 (recent-change table),
-  ADR 0005 (first-committer-wins), ADR 0024 (table traits), ADR 0019 (lock-hold invariant),
-  ADR 0008 (bitmap indexes, which stay as they are); README invariants 1, 2 and 4
+- **Related:** ADR-0025 (encoded keys; its reserved nullable and float components are
+  implemented here), ADR-0014 (LSM row store, the key tree), ADR-0017 (recent-change table),
+  ADR-0005 (first-committer-wins), ADR-0024 (table traits), ADR-0019 (lock-hold invariant),
+  ADR-0008 (bitmap indexes, which stay as they are); README invariants 1, 2 and 4
 
 ## Context
 
@@ -24,13 +33,13 @@ indexes. The engine has two index-like structures:
   memtable (`KeyLogWriter`, `crates/rizzdb-lsm/src/keylog.rs`), runs, Bloom filters, flushes and
   compactions, applied synchronously in the commit's apply step (`lsm.rs:2617`) and read at
   the reader's snapshot together with the row tree from one root (`lsm.rs:2285`);
-- **bitmap indexes** (ADR 0008): asynchronous, derived representations of one NOT NULL column,
+- **bitmap indexes** (ADR-0008): asynchronous, derived representations of one NOT NULL column,
   built by a maintenance task, with a candidate-superset contract and a recheck. They answer
   equality and facet counts, not order or ranges, and cannot enforce uniqueness, because they
   are behind the commit.
 
 Uniqueness must be decided at commit like the primary key's: at the snapshot through the
-index, and against concurrent commits through the recent-change table (ADR 0017). A derived
+index, and against concurrent commits through the recent-change table (ADR-0017). A derived
 asynchronous structure cannot do that, so an ordered index has to be maintained with the
 table, in the same apply as the key tree.
 
@@ -51,7 +60,7 @@ table, in the same apply as the key tree.
    `content_fallbacks` rebuild. A corrupt index run is `StorageCorrupted` for the table, as a
    corrupt row or key run is (the table's corrupt-tree fast fail applies).
 2. **Entry layout.** An index over columns `(c1, …, ck)` (1 to 16 distinct live columns)
-   writes, for every row, the entry key `enc(c1, …, ck) ‖ seq`. `enc` is ADR 0025's encoding,
+   writes, for every row, the entry key `enc(c1, …, ck) ‖ seq`. `enc` is ADR-0025's encoding,
    extended by its reserved forms: a **nullable** column's component is prefixed `0x00` (NULL;
    nothing follows) or `0x01` (present), and a **`Float64`** component is the IEEE bits
    big-endian, with only the sign bit flipped for a non-negative value and every bit flipped
@@ -69,7 +78,7 @@ table, in the same apply as the key tree.
    the entry prefixes (the key without its last 8 bytes), so a uniqueness probe skips runs as a
    point read does. The probe seeks the merged tree to the prefix and returns the first owner
    visible at the snapshot whose entry starts with it.
-4. **Uniqueness is decided like the primary key's** (ADR 0005, 0017):
+4. **Uniqueness is decided like the primary key's** (ADR-0005, ADR-0017):
    - At the write (`insert`, and `update`/`update_columns` when the new row's indexed tuple
      differs from the old), against the snapshot: a visible committed owner of the prefix,
      other than a row this transaction rewrote, or an own row holding the tuple, is
@@ -96,13 +105,13 @@ table, in the same apply as the key tree.
      indexes; for other tables the write set gains nothing. `prepare` builds the deltas
      (`IndexDelta`; none when the tuple is unchanged) from those keys and the after-image,
      without re-reading. `Applied` carries them to every storage.
-   - **Replay** computes the deltas from the resolved images (ADR 0027 decision 2: replay
+   - **Replay** computes the deltas from the resolved images (ADR-0027 decision 2: replay
      reads the superseded version anyway), for the table's index set at the record's commit
      timestamp. That is the set the live commit used (first point), so recovered trees equal
      live ones.
    - `apply` stays infallible and does no I/O. It skips a delta whose index the table no
      longer holds. By the first point this cannot happen, but apply does not rely on it.
-6. **Every storage implements the trees** behind `TableReader` / `ApplySink` (ADR 0024):
+6. **Every storage implements the trees** behind `TableReader` / `ApplySink` (ADR-0024):
    the LSM (row-primary and column-primary tables) as runs, and the reference authority as
    in-memory ordered maps (the test oracle). The insert-only columnar test authority refuses
    ordered indexes with `Unsupported`.
@@ -118,7 +127,7 @@ table, in the same apply as the key tree.
   commit that just inserted the order.
 - **A unique index in the key tree's point form** (`enc(tuple) → owner`, no suffix). A point
   read is cheaper than a seek. But two owners of one tuple at one timestamp cannot be
-  represented, so a duplicate that arises during an online build (ADR 0030) is hidden by the
+  represented, so a duplicate that arises during an online build (ADR-0030) is hidden by the
   newer entry, not detected. Rebuilding the tree in point form after validation would double
   the build's I/O. The prefix Bloom filter recovers most of the point read's advantage.
 - **Entries keyed by the primary key instead of the `RowId`** (MyRocks, InnoDB). The engine's
@@ -129,7 +138,7 @@ table, in the same apply as the key tree.
   the index, and the only consumer (history) fetches 20 rows. Recorded as the alternative for
   P3's planner.
 - **A separate index file format** (a B+tree). It would duplicate flush, compaction, caching,
-  manifest and recovery, which the LSM already has for the key tree, and ADR 0014 chose the
+  manifest and recovery, which the LSM already has for the key tree, and ADR-0014 chose the
   LSM for the row store for the same reasons.
 
 ## Consequences
@@ -143,7 +152,7 @@ table, in the same apply as the key tree.
   `multi_get` of the selected rows.
 - The recent-change table grows by the unique indexes' tuples; pruning is unchanged
   (`prune_budget` counts one entry per recorded tuple).
-- NULL and `Float64` components exist in index keys only; primary keys keep ADR 0025's key
+- NULL and `Float64` components exist in index keys only; primary keys keep ADR-0025's key
   types. A unique index whose columns include every primary-key column is refused
   (`InvalidSchema`): it is unique by construction.
 - Creating or dropping an ordered index makes in-flight writers of that table retry once with
@@ -156,13 +165,13 @@ table, in the same apply as the key tree.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The Context's "bitmap indexes of one NOT NULL column" is outdated: 1–16 positions (ADR 0033). The Decision is unchanged.
+- The Context's "bitmap indexes of one NOT NULL column" is outdated: 1–16 positions (ADR-0033). The Decision is unchanged.
 
 ### 2026-11-26, Phase 29a
 
 A database of a format before this one is refused with `Error::UnsupportedFormat { file,
 kind, found, expected }` naming the manifest, WAL segment or record payload ([Phase 29a
-spec](../archive/phases/phase-29a-deletion.md), "Format check"; see ADR 0036 and 0018). Decision 6's
+spec](../archive/phases/phase-29a-deletion.md), "Format check"; see ADR-0036 and ADR-0018). Decision 6's
 `Unsupported` of the columnar test authority for ordered indexes is not a format refusal and
 is unchanged.
 
@@ -180,4 +189,4 @@ In the commit that moves it (Phase 29c item 7, I4). The write path's ordered-ind
 formerly in `crates/rizzdb-txn/src/ordered.rs`) is the module `rizzdb_index::ordered`,
 unchanged. The engine keeps what names the catalog and the LSM index trees
 (`ordered_of_table`, the transaction's ordered reads, the commit path's writes, recovery's
-replay of the deltas), in `ordered.rs`, `txn.rs` and `recovery.rs` (ADR 0041 decision 4).
+replay of the deltas), in `ordered.rs`, `txn.rs` and `recovery.rs` (ADR-0041 decision 4).

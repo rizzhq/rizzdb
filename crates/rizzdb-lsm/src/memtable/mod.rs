@@ -1,7 +1,7 @@
-//! The delta log of RizzDB (ADR 0016, Phase 11): a chunked append-only log of row versions
+//! The delta log of RizzDB (ADR-0016, Phase 11): a chunked append-only log of row versions
 //! with its single writer, immutable roots, sorted runs and arenas, the memtable of every LSM
-//! table (ADR 0014 amendment 2). Since Phase 25b it holds nothing else: the resident column
-//! projections it was built for are retired (ADR 0035).
+//! table (ADR-0014 amendment 2). Since Phase 25b it holds nothing else: the resident column
+//! projections it was built for are retired (ADR-0035).
 
 #[cfg(feature = "testing")]
 mod delta;

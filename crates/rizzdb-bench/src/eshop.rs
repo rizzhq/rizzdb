@@ -1209,7 +1209,7 @@ pub struct EshopReport {
     pub history_rows_fetched: (f64, u64),
     /// Phase 24 item 0a (exit 4): rows the facet reads fetched, mean and max per operation.
     pub facet_rows_fetched: (f64, u64),
-    /// Phase 24 item 2 (exit 1, ADR 0031): mutations each facet index's writer skipped during
+    /// Phase 24 item 2 (exit 1, ADR-0031): mutations each facet index's writer skipped during
     /// the measured window because they kept its value (`Engine::index_unchanged_skips`).
     pub facet_unchanged_skips: [u64; 7],
     /// Phase 24b (review of items 9–10, M2): per position, prune installs over the measured

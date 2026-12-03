@@ -1500,7 +1500,7 @@ fn ordered_index_early_stop_filter_limit() {
     assert!(empty.is_empty());
 }
 
-/// Phase 60 (`#33`): a small join side against a table joined on its primary key reads that table
+/// Phase 60 (ISS-0033): a small join side against a table joined on its primary key reads that table
 /// by key; the results equal the ones computed here (inner either way round, `LEFT` with missing
 /// and `NULL` keys, duplicate keys, and more keys than the lookup cap, which scans as before).
 #[test]
@@ -1602,7 +1602,7 @@ fn small_side_joins_on_a_primary_key_read_by_key() {
     );
 }
 
-/// Phase 62 (`#34`): an aggregate over a join streams the probe side batch by batch; the
+/// Phase 62 (ISS-0034): an aggregate over a join streams the probe side batch by batch; the
 /// result equals the aggregate computed here, whichever side is the build side, for inner and
 /// left joins, `i64` and text keys, `NULL` and unmatched keys and duplicate build keys.
 #[test]

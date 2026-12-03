@@ -1,4 +1,4 @@
-//! ADR 0028: the counting global allocator of `rizzdb-memory`. Every method delegates unchanged
+//! ADR-0028: the counting global allocator of `rizzdb-memory`. Every method delegates unchanged
 //! to [`System`]; the allocator only counts live bytes and keeps their peak, resettable, so a
 //! build's peak heap is exact (no polling thread). The accounting is `stats_alloc`'s
 //! (allocated minus deallocated bytes, `realloc` growth and shrinkage included), so the

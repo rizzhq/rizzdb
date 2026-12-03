@@ -1,10 +1,10 @@
-//! Data types and everything type-specific (ADR 0026: the one type-dispatch point).
+//! Data types and everything type-specific (ADR-0026: the one type-dispatch point).
 //!
 //! `DataType`, its physical mapping, the checks of values against a type, the type predicates,
 //! the aggregate result types and finishers, and parsing and display of the three Phase 22
 //! types (`Decimal`, `Date`, `Timestamp`). Every other module dispatches on [`PhysicalType`]
 //! (or [`Physical`]) or calls these functions; outside this file and `value.rs` (the `Value`
-//! definition) no non-test code names a `Decimal`, `Date` or `Timestamp` variant (ADR 0026
+//! definition) no non-test code names a `Decimal`, `Date` or `Timestamp` variant (ADR-0026
 //! decision 3, `cargo xtask check-disallowed`).
 
 use std::fmt;
@@ -40,7 +40,7 @@ const fn max_units(precision: u8, scale: u8) -> Option<i64> {
     }
 }
 
-/// Column data types (ADR 0010; ADR 0026 adds `Decimal`, `Date` and `Timestamp`).
+/// Column data types (ADR-0010; ADR-0026 adds `Decimal`, `Date` and `Timestamp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataType {
     /// 64-bit signed integer.
@@ -70,7 +70,7 @@ pub enum DataType {
     Bytes,
 }
 
-/// The physical type of a data type (ADR 0026 decision 2): what storage, kernels and the key
+/// The physical type of a data type (ADR-0026 decision 2): what storage, kernels and the key
 /// encoding dispatch on. Physical order equals logical order for every data type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalType {
@@ -130,7 +130,7 @@ pub enum Physical<'a> {
     Bytes(&'a [u8]),
 }
 
-/// An exact decimal value: `units × 10^-scale`, at most 18 digits (ADR 0026 decision 1).
+/// An exact decimal value: `units × 10^-scale`, at most 18 digits (ADR-0026 decision 1).
 ///
 /// The field order makes the derived order compare the scale first, then the units: values of
 /// one scale (one column) order numerically.
@@ -270,7 +270,7 @@ impl Decimal {
     }
 
     /// The sum of two decimals of one scale; `None` for different scales or more than 18 digits
-    /// (used only by `SUM`, ADR 0026 decision 5).
+    /// (used only by `SUM`, ADR-0026 decision 5).
     pub fn checked_add(self, o: Decimal) -> Option<Decimal> {
         if self.scale != o.scale {
             return None;
@@ -458,7 +458,7 @@ impl fmt::Display for TimestampMicros {
 }
 
 impl DataType {
-    /// The physical type (ADR 0026 decision 2).
+    /// The physical type (ADR-0026 decision 2).
     #[inline]
     pub const fn physical(self) -> PhysicalType {
         match self {
@@ -552,7 +552,7 @@ impl DataType {
         }
     }
 
-    /// Whether the type can be a primary-key column (ADR 0025): `Int64`, `Bool`, `Text`,
+    /// Whether the type can be a primary-key column (ADR-0025): `Int64`, `Bool`, `Text`,
     /// `Decimal`, `Date`, `Timestamp`.
     pub fn is_key_type(self) -> bool {
         !matches!(self, DataType::Float64 | DataType::Json | DataType::Bytes)
@@ -572,7 +572,7 @@ impl DataType {
         )
     }
 
-    /// Whether the type can be a column of an ordered index (ADR 0029 decision 2): the key
+    /// Whether the type can be a column of an ordered index (ADR-0029 decision 2): the key
     /// types and `Float64`.
     pub fn is_ordered_index_type(self) -> bool {
         self.is_key_type() || self == DataType::Float64
@@ -796,7 +796,7 @@ impl Value {
         }
     }
 
-    /// The borrowed physical value (ADR 0026 decision 2).
+    /// The borrowed physical value (ADR-0026 decision 2).
     #[inline]
     pub fn physical(&self) -> Physical<'_> {
         match self {

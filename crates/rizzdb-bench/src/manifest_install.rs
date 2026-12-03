@@ -1,6 +1,6 @@
 //! `rizzdb-experiment manifest-install` (Phase 26 item 26a/0, exit 1): the time of one LSM
 //! flush's manifest install with few and with many runs in other tables. Before the edit log
-//! (ADR 0036) an install lists the directory and writes the whole manifest, so its time grows
+//! (ADR-0036) an install lists the directory and writes the whole manifest, so its time grows
 //! with every run the database holds; exit 1 asks for the median with 2 000 runs in other tables
 //! to be at most 2 × the median with 10.
 //!

@@ -1,16 +1,25 @@
-# 0033. Bitmap indexes over several columns, and numeric bands
+---
+id: ADR-0033
+title: "Bitmap indexes over several columns, and numeric bands"
+status: accepted
+created: 2026-11-18
+amended-by: [ADR-0035, ADR-0036]
+note: "(Phase 24b); amended in Phase 29a (another format is `UnsupportedFormat`)"
+---
+
+# ADR-0033 — Bitmap indexes over several columns, and numeric bands
 
 - **Status:** Accepted (Phase 24b, 2026-11-18, after two review rounds of the spec)
-- **Audit (2026-11-26):** Amended by ADR 0035, 0036. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0035, ADR-0036. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26, Phase 29a: older databases are refused with `Error::UnsupportedFormat {
   file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
 - **Date:** 2026-11-18
 - **Phase / spec:** phase-24b-multi-column-facets-and-bands
-- **Related:** amends ADR 0031 and ADR 0032 (below); ADR 0008 (superset with recheck), ADR 0020
-  (stable column ids), ADR 0016 (synchronous maintenance), ADR 0022
-  (persisted representations, index files), ADR 0026 (decimal, date, timestamp), ADR 0031 (dirty
-  on change), ADR 0032 (filtered facet counts); README invariants 1, 3, 5 and 7
+- **Related:** amends ADR-0031 and ADR-0032 (below); ADR-0008 (superset with recheck), ADR-0020
+  (stable column ids), ADR-0016 (synchronous maintenance), ADR-0022
+  (persisted representations, index files), ADR-0026 (decimal, date, timestamp), ADR-0031 (dirty
+  on change), ADR-0032 (filtered facet counts); README invariants 1, 3, 5 and 7
 
 ## Context
 
@@ -27,18 +36,18 @@ bands to Phase 24b, with carried rules M3 (no persisted form before its recovery
 
 1. **Positions.** `IndexKind::Bitmap { columns: Vec<BitmapColumn> }` holds 1–16 distinct, live,
    NOT NULL columns. Each column appears at most once per index, and its place in the list is its
-   *position*. The one-column, unbanded form is the index of ADR 0008 and keeps its behaviour.
+   *position*. The one-column, unbanded form is the index of ADR-0008 and keeps its behaviour.
 2. **One root, one writer, one dirty set per position.** The index has one root cell, one
    lifecycle and one writer in the commit section. The writer applies each commit once (one
    apply) and publishes the one root. Each position has its own bitmaps, value codes, latest
    values, dirty set D, and its own prune cursor and keep-sets; `lower` and the prune point are
-   index-wide (decision 7). ADR 0031's rule and ADR 0008's superset rule hold per
+   index-wide (decision 7). ADR-0031's rule and ADR-0008's superset rule hold per
    position. A patch that names none of the index's columns is skipped without an image read. A
    reader captures the index's root once for any number of its positions, and all of them are
    then one commit's state. The prune works on one position at a time and installs into the one
    root. Exhausting a position's code table disconnects and rebuilds the whole index.
 3. **Bands.** A position may carry `Bands`: 1–255 strictly ascending bounds of the column's type
-   (`Int64`, `Decimal`, `Date` or `Timestamp`, whose `Value` order is SQL order, ADR 0026). The
+   (`Int64`, `Decimal`, `Date` or `Timestamp`, whose `Value` order is SQL order, ADR-0026). The
    position's value is the band, the number of bounds `≤ v`, as `Value::Int64`. Bitmaps, codes,
    D, dirty on change and counts all use band numbers. Rows never store the band, so every site
    that reads an indexed value computes it from the column: apply, replay, settle, keep-sets,
@@ -64,10 +73,10 @@ bands to Phase 24b, with carried rules M3 (no persisted form before its recovery
 
 ### What this amends
 
-- **ADR 0031:** decision 1's rule applies per position. Phase 22's patch-name rule, which ADR 0031
+- **ADR-0031:** decision 1's rule applies per position. Phase 22's patch-name rule, which ADR-0031
   folded in per index, is per position (decision 6 above). A banded position compares band
   numbers, not values. Decision 3 (loaded writers) holds per position.
-- **ADR 0032:** decision 2's "one or several single-column bitmap indexes" becomes positions of
+- **ADR-0032:** decision 2's "one or several single-column bitmap indexes" becomes positions of
   one or several bitmap indexes. Requests address `(index, position)`. Decision 3's `X` is the
   union of the involved positions' D, and each index is captured once. Decision 4's conditions
   resolve to the lowest unbanded `(index, position)`. Decisions 5 and 6 are unchanged, and the
@@ -75,7 +84,7 @@ bands to Phase 24b, with carried rules M3 (no persisted form before its recovery
 
 ### Schema evolution
 
-Positions name stable column ids (ADR 0020). `ADD COLUMN` with a default gives short rows the
+Positions name stable column ids (ADR-0020). `ADD COLUMN` with a default gives short rows the
 default's value, or the default's band at a banded position. `DROP COLUMN` is refused while any
 position of any index holds the column, as for single-column indexes today. A definition's
 bounds never change; a new definition is a drop and a create.
@@ -110,7 +119,7 @@ bounds never change; a new definition is a drop and a create.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The format generation moved on: the manifest is v8 and the record payload format is 6; v5–v7 are refused (ADR 0035 decision 5, ADR 0036 decision 7).
+- The format generation moved on: the manifest is v8 and the record payload format is 6; v5–v7 are refused (ADR-0035 decision 5, ADR-0036 decision 7).
 - Decision 5's interim rule (refused or `rebuild-required` until the index-file format lands) has expired: index file version 2 exists.
 
 ### 2026-11-26, Phase 29a
@@ -118,4 +127,4 @@ The body above is unchanged. What it says that is no longer true:
 Decision 5's "Older databases are refused with `Unsupported`" no longer holds: a manifest, WAL
 segment or record payload of another format is refused with `Error::UnsupportedFormat { file,
 kind, found, expected }` ([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see
-ADR 0036 and 0018).
+ADR-0036 and ADR-0018).

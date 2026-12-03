@@ -643,7 +643,7 @@ fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
     assert!(!opened.poisoned());
 }
 
-/// Phase 20 (ADR 0023 decision 5): a torn group in the last segment (frame 5 torn, frame 6
+/// Phase 20 (ADR-0023 decision 5): a torn group in the last segment (frame 5 torn, frame 6
 /// valid, neither ever synced) recovers the prefix ending at 4, reports the lost frame, and
 /// the next commit reuses timestamp 5 without the stale frame 6 ever being read again.
 #[test]

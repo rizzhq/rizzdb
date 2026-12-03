@@ -1,13 +1,13 @@
-//! Manifest files: format 8 (format generation C; ADR 0036, Phase 26 spec, "Manifest v8"), a
-//! snapshot frame in format 2's layout (Phase 13a spec, "Manifest format 2"; ADR 0012, ADR 0018
+//! Manifest files: format 8 (format generation C; ADR-0036, Phase 26 spec, "Manifest v8"), a
+//! snapshot frame in format 2's layout (Phase 13a spec, "Manifest format 2"; ADR-0012, ADR-0018
 //! as amended) with a per-file salt, followed by edit frames ([`ManifestEdit`]). A file with the
 //! manifest magic and a format byte 1 to 7 or above 8, older or newer, is refused on the magic
-//! alone with `Error::UnsupportedFormat` (Phase 29a; ADR 0036 and 0018 as amended), never read;
+//! alone with `Error::UnsupportedFormat` (Phase 29a; ADR-0036 and ADR-0018 as amended), never read;
 //! format byte 0 is refused so only with a valid CRC over the whole file, else it is torn.
 //! "Format 2" below names the layout of the snapshot's body, which format 8 keeps.
 //!
 //! A manifest is `MANIFEST-<n:020>`, and recovery uses the highest-numbered file whose snapshot
-//! frame is complete and CRC-valid (ADR 0012, ADR 0036 decision 4); a torn snapshot falls back
+//! frame is complete and CRC-valid (ADR-0012, ADR-0036 decision 4); a torn snapshot falls back
 //! to the previous file. Everything after a CRC-valid snapshot is reported, never skipped
 //! (cleanup may already have deleted what an older manifest references): a snapshot that
 //! breaks a structural rule of [`ManifestV2::decode_checked`], a CRC-valid edit frame that does
@@ -35,12 +35,12 @@ pub use component_edit::*;
 pub use entries::*;
 use wire::*;
 
-/// Format 8 manifest magic (Phase 26a, format generation C; ADR 0036): the format this binary
+/// Format 8 manifest magic (Phase 26a, format generation C; ADR-0036): the format this binary
 /// writes and reads, a snapshot frame (format 2's layout plus a salt) and edit frames. Run
 /// files, index file version 2, WAL segment format 6 and payload format 6 are unchanged.
 pub const MANIFEST_V8_MAGIC: [u8; 8] = *b"NXMAN\0\0\x08";
 /// The payload version of every edit frame this binary writes and reads: it names the encoding
-/// **and** the apply rules of every [`EditOp`] (ADR 0036 decision 1). Changing either is a new
+/// **and** the apply rules of every [`EditOp`] (ADR-0036 decision 1). Changing either is a new
 /// version; an edit of another payload version is refused as a newer binary's
 /// (`Error::Unsupported`, [`ManifestEdit::decode`]).
 pub const EDIT_PAYLOAD_VERSION: u8 = 1;
@@ -48,7 +48,7 @@ pub const EDIT_PAYLOAD_VERSION: u8 = 1;
 pub const EDIT_HEADER_LEN: usize = 8 + 8 + 4 + 4;
 /// The `kind_version` of every format 2 entry kind written by this binary.
 pub const ENTRY_KIND_VERSION: u8 = 1;
-/// Largest manifest file (snapshot and edits; ADR 0036 decision 3: a writer rolls before an
+/// Largest manifest file (snapshot and edits; ADR-0036 decision 3: a writer rolls before an
 /// edit frame would take the file above it), and largest snapshot frame (refused at encode).
 pub const MAX_MANIFEST_LEN: usize = 64 << 20;
 /// Largest `level_count` of an LSM tree.
@@ -66,7 +66,7 @@ const KIND_LAST: u8 = KIND_PERSISTED;
 /// The only `state` of a kind 4 entry (`rebuild-required`).
 const DERIVED_STATE_REBUILD_REQUIRED: u8 = 1;
 /// The `rep` of a column projection's derived entry before Phase 25b: invalid in a format 8
-/// manifest (a broken rule, not a newer binary's key; ADR 0035 decision 5).
+/// manifest (a broken rule, not a newer binary's key; ADR-0035 decision 5).
 const REP_RETIRED_PROJECTION: u8 = 1;
 /// Fixed part of a snapshot frame: magic, salt, `n`, `checkpoint_ts`, `next_file_id`,
 /// `entry_count`.
@@ -132,19 +132,19 @@ pub enum ManifestDecode {
     /// dropped).
     Valid(ManifestV2),
     /// Torn: no complete, CRC-valid snapshot frame (shorter than its framing, a CRC mismatch,
-    /// or no manifest magic). Recovery falls back to an older manifest (ADR 0036 decision 4).
+    /// or no manifest magic). Recovery falls back to an older manifest (ADR-0036 decision 4).
     Invalid(String),
     /// A CRC-valid snapshot that breaks a structural rule, a CRC-valid edit frame that does not
     /// decode or apply (or carries the wrong `seq`), a CRC-valid frame after a torn one (a
     /// hole), a final manifest that breaks a rule, or a file above [`MAX_MANIFEST_LEN`]: a
     /// writer's bug, reported as `CheckpointCorrupted` and **never** a fallback, since cleanup
-    /// may already have deleted the files an older manifest references (ADR 0036 decision 4,
+    /// may already have deleted the files an older manifest references (ADR-0036 decision 4,
     /// Phase 26 finding M9).
     Corrupted(String),
     /// A manifest this binary does not read, with the error recovery returns: the manifest
     /// magic with a format byte 1 to 7 or above 8, older or newer, is
     /// [`Error::UnsupportedFormat`] on the magic alone, with no CRC check, and with format byte
-    /// 0 only when the CRC over the whole file is valid (Phase 29a; ADR 0036 and 0018 as
+    /// 0 only when the CRC over the whole file is valid (Phase 29a; ADR-0036 and ADR-0018 as
     /// amended: an older magic 1–7 is never a fallback and never a leftover); a
     /// CRC-valid format 8 snapshot with an entry of an unknown kind or `kind_version`, or an
     /// edit with an unknown payload version or op, is a newer binary's (`Error::Unsupported`).
@@ -189,7 +189,7 @@ impl ManifestV2 {
 }
 
 /// The valid manifest with the highest number, if any. Torn ones (no complete, CRC-valid
-/// snapshot frame) are skipped (ADR 0012's rule, ADR 0036 decision 4).
+/// snapshot frame) are skipped (ADR-0012's rule, ADR-0036 decision 4).
 ///
 /// # Errors
 ///
@@ -227,7 +227,7 @@ pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<M
 
 impl ManifestV2 {
     /// The format 8 encoding of a manifest file holding only its snapshot frame, under `salt`
-    /// (`Vfs::random_u64`, new per file; ADR 0036 decision 1).
+    /// (`Vfs::random_u64`, new per file; ADR-0036 decision 1).
     ///
     /// # Errors
     ///
@@ -270,7 +270,7 @@ impl ManifestV2 {
     }
 
     /// The in-memory rules of [`ManifestV2::decode_checked`] (every rule but the byte-level
-    /// ones): recovery checks them on the manifest after the last edit (ADR 0036 decision 4).
+    /// ones): recovery checks them on the manifest after the last edit (ADR-0036 decision 4).
     ///
     /// # Errors
     ///
@@ -281,7 +281,7 @@ impl ManifestV2 {
 
     /// The oldest replay point over the system, table and **persisted** derived components:
     /// WAL replay starts after it, and segments are retained back to it. Derived
-    /// `rebuild-required` entries never hold the WAL (ADR 0018 as amended by Phase 14;
+    /// `rebuild-required` entries never hold the WAL (ADR-0018 as amended by Phase 14;
     /// Phase 14 invariant P2).
     pub fn min_replay_from(&self) -> Timestamp {
         self.tables

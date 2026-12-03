@@ -11,7 +11,7 @@
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
 // The harness keeps its acknowledgement files and the temporary directory outside the engine,
-// with std::fs (ADR 0011 constrains engine code).
+// with std::fs (ADR-0011 constrains engine code).
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;

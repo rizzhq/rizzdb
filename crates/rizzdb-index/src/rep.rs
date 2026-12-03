@@ -1,9 +1,9 @@
 //! Published roots of synchronous representations (Phase 11 spec, "Publication: root cells,
-//! `applied_through`, lifecycle"; ADR 0016 amendments 4, 6, 7 and 11).
+//! `applied_through`, lifecycle"; ADR-0016 amendments 4, 6, 7 and 11).
 //!
 //! A synchronous representation publishes immutable roots through a [`RootCell`]; readers load
 //! one root and hold no lock while they read it. Its [`Lifecycle`] says whether it answers
-//! queries at all. Phase 21 (ADR 0024 decision 5): a commit applies only the writers of the
+//! queries at all. Phase 21 (ADR-0024 decision 5): a commit applies only the writers of the
 //! tables it touches, so an `Attached` representation with a live root covers every
 //! `read_ts` in `[lower, visible_ts]`; [`RepControl::applied`] is the last commit it applied
 //! (the catch-up position), not a read bound. The orders are the protocol:
@@ -25,7 +25,7 @@ use rizzdb_base::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use rizzdb_base::cell::RootCell;
 
 /// An asynchronous representation, the unit of maintenance (Phase 10 spec, F4: one task per
-/// representation). Phase 25b (ADR 0035 decision 4): bitmap indexes are the only synchronous
+/// representation). Phase 25b (ADR-0035 decision 4): bitmap indexes are the only synchronous
 /// representations; the projection variant is deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RepId {
@@ -34,7 +34,7 @@ pub enum RepId {
 }
 
 /// Lifecycle of a synchronous representation (replaces Phase 4's `Registered → CatchingUp →
-/// Ready` and ADR 0008's `CATCHING_UP → READY`; ADR 0016 amendment 7). Only `Attached`
+/// Ready` and ADR-0008's `CATCHING_UP → READY`; ADR-0016 amendment 7). Only `Attached`
 /// answers queries. `Failed` is terminal until an explicit rebuild request or a reopen.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +86,7 @@ impl Lifecycle {
 
 /// Every published root. `Empty` (after a disconnect or a reset, and before the first attach)
 /// is never covered, so a failed generation's memory is released once its last reader drops
-/// it (ADR 0016 amendment 11).
+/// it (ADR-0016 amendment 11).
 pub enum Root<T> {
     /// No data.
     Empty,

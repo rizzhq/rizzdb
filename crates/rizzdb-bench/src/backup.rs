@@ -1,4 +1,4 @@
-//! The `backup` measurement (Phase 26 spec, exit 8 and item 26b/4; ADR 0040): a loaded LSM
+//! The `backup` measurement (Phase 26 spec, exit 8 and item 26b/4; ADR-0040): a loaded LSM
 //! database on `StdVfs` under paced commits, a series of online backups into separate
 //! directories, then a window of the same length without backups, and a restore check.
 //!

@@ -1,15 +1,15 @@
-//! Phase 24 (ADR 0032): filtered facet counts over a table's single-column bitmap indexes, as
+//! Phase 24 (ADR-0032): filtered facet counts over a table's single-column bitmap indexes, as
 //! one engine call (spec "Filtered counts").
 //!
 //! A request has **filters** (applied to every count, the counted column's own included) and
 //! **selections** (AND across columns, OR of values within one, each left out of its own
 //! column's counts: disjunctive facets); `matched` counts the rows under all of them. The
 //! answer is exact at the transaction's snapshot with its writes overlaid: rows outside
-//! `X = W ∪ ⋃ D` are counted from the captured bitmaps alone (ADR 0008: outside D a row's bit
+//! `X = W ∪ ⋃ D` are counted from the captured bitmaps alone (ADR-0008: outside D a row's bit
 //! is its value at every covered snapshot), the committed rows of `X − W` that could count are
 //! read once and evaluated, and the write set's rows `W` count only through their own images.
 //!
-//! Phase 24b (ADR 0033; spec "Reads"): a condition or a counted column addresses one
+//! Phase 24b (ADR-0033; spec "Reads"): a condition or a counted column addresses one
 //! **position** of a bitmap index ([`IndexColumn`]), and "index" above reads as "position":
 //! `X` is `W` and the union of every involved position's D, each involved index's root is
 //! captured once whatever its number of positions, and a rechecked or own row is evaluated by
@@ -29,7 +29,7 @@ use rizzdb_index::facets::{
 };
 
 impl Txn<'_> {
-    /// Phase 24 (ADR 0032): the facet counts of `r` in one call: per counted index its values'
+    /// Phase 24 (ADR-0032): the facet counts of `r` in one call: per counted index its values'
     /// rows under every filter and every selection on another column, `matched` under all,
     /// exact at the snapshot with this transaction's writes overlaid (Invariant 1: equal to
     /// counting a scan of the snapshot), and `rows_fetched` (spec "Filtered counts").
@@ -96,7 +96,7 @@ impl Txn<'_> {
         wait: bool,
     ) -> Result<FacetCounts> {
         let (table, plan) = self.facet_plan(r)?;
-        // One root per involved index, each covering `read_ts` (ADR 0032 decision 3: no common
+        // One root per involved index, each covering `read_ts` (ADR-0032 decision 3: no common
         // commit needed); `F` and each selection's set.
         let sets = self.facet_sets(&plan, r, wait)?;
         let own = self.own_rows(r.table);
@@ -163,7 +163,7 @@ impl Txn<'_> {
             .collect()
     }
 
-    /// Phase 24 (ADR 0032 decision 4): the rows whose values meet every condition of `s`, as a
+    /// Phase 24 (ADR-0032 decision 4): the rows whose values meet every condition of `s`, as a
     /// batch of `columns` (table columns, in this order), `RowId` order, at the snapshot with
     /// this transaction's writes overlaid (Invariant 1: the rows a filtered scan returns).
     /// Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked with one
@@ -333,7 +333,7 @@ impl Txn<'_> {
         }
     }
 
-    /// Phase 68 (`#40`): the rows `r` matches, as a set of row sequences, without reading them:
+    /// Phase 68 (ISS-0040): the rows `r` matches, as a set of row sequences, without reading them:
     /// the captured bitmaps' answer, with the rows changed since their capture rechecked by
     /// value (as [`Txn::facet_counts_filtered`]'s `matched`, whose count is this set's size).
     /// `None` if this transaction has writes on the table (their images are not in a set of
@@ -375,7 +375,7 @@ impl Txn<'_> {
     /// condition counts every row; item 9: an `E_c` whose column has no selection equals
     /// `E_all` and is counted once, spec deviation, note 11); `None` if an index does not cover the snapshot now (no wait) or the
     /// request is invalid. `rows` is the smallest total of an involved index's bitmaps: every
-    /// row visible at the snapshot has a bit in every index (ADR 0008), so it bounds the rows
+    /// row visible at the snapshot has a bit in every index (ADR-0008), so it bounds the rows
     /// at any covered snapshot, where a root's row count (the rows that exist now) would
     /// undercount an older snapshot of a table that shrank since (spec deviation, note 7).
     ///

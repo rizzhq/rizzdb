@@ -1,12 +1,21 @@
-# 0032. Filtered facet counts and bitmap selection in the planner
+---
+id: ADR-0032
+title: "Filtered facet counts and bitmap selection in the planner"
+status: accepted
+created: 2026-11-18
+amended-by: [ADR-0033, ADR-0035, ADR-0041]
+note: "(Phase 24); (Phase 29c: the facet algebra in `rizzdb-index`); the column fraction is 0.35; amended in Phase 66 (range conjuncts from ordered indexes)"
+---
+
+# ADR-0032 — Filtered facet counts and bitmap selection in the planner
 
 - **Status:** Accepted (Phase 24, 2026-11-18, after two review rounds of the spec)
-- **Audit (2026-11-26):** Amended by ADR 0033, 0035 and P2 decision log rows 33(c), 59. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0033, ADR-0035 and P2 decision log rows 33(c), 59. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-18
 - **Phase / spec:** phase-24-facets-v2
-- **Related:** ADR 0008 (superset with recheck), ADR 0031 (dirty on change), ADR 0024
-  (`multi_get`), ADR 0029 (ordered indexes and their planner rule)
+- **Related:** ADR-0008 (superset with recheck), ADR-0031 (dirty on change), ADR-0024
+  (`multi_get`), ADR-0029 (ordered indexes and their planner rule)
 
 ## Context
 
@@ -34,7 +43,7 @@ scan by selectivity) has been open since P0.
    request names each column through one index at most, so the exclusion is by column. Rows of `R − W` are read once
    (one projected `multi_get` at the snapshot); rows of `W` are taken from their own images
    (none if deleted), so own inserts and own updates moving a row into a selection count. Each
-   row of `R` is evaluated against every filter and selection. By ADR 0008's superset rule, no
+   row of `R` is evaluated against every filter and selection. By ADR-0008's superset rule, no
    other committed row can count. Each index's root is captured once per request; roots of
    different indexes need not be the same commit's, because each covers the snapshot.
 4. **Bitmap conditions in the planner.** Equalities and `OR`s of equalities on one bitmap
@@ -95,8 +104,8 @@ Every ADR was checked against the code on `main` and against later ADRs (P2 deci
 The body above is unchanged. What it says that is no longer true:
 
 - `BITMAP_MAX_FRACTION_COLUMN` is 0.35, not 0.002 (0.002 → 0.02 → 0.35 in Phase 25a, P2 decision log rows 33(c) and 59); `BITMAP_MAX_FRACTION_ROW` stays 0.7. The 50 % column lookup misses its 1.25 × gate (rows 34(b), 40(c), 59); a cost-based choice is a P4 item.
-- There is no projection fetch source or projection scan; the column fraction applies only against `Scan::TableColumns` (ADR 0035 decision 6).
-- "Single-column bitmap indexes" in decisions 2–4 now reads `(index, position)` of a multi-column index (ADR 0033).
+- There is no projection fetch source or projection scan; the column fraction applies only against `Scan::TableColumns` (ADR-0035 decision 6).
+- "Single-column bitmap indexes" in decisions 2–4 now reads `(index, position)` of a multi-column index (ADR-0033).
 
 ### 2026-11-27, Phase 29b
 
@@ -105,7 +114,7 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-29, Phase 29c I4: the facet algebra is in `rizzdb-index`
 
 In the commit that moves it (Phase 29c item 7, I4; this amendment cites symbols instead of
-line numbers, ADR 0041's header). The request types (`FacetRequest`, `FacetSelect`,
+line numbers, ADR-0041's header). The request types (`FacetRequest`, `FacetSelect`,
 `IndexColumn`, `FacetCounts`, `BitmapScan`, `Estimate`) and the algebra of decisions 1–4 (the
 validated `FacetPlan`, the sets `FacetSets` over the captured roots, `facet_counts`,
 `bitmap_scan`, `facet_candidates`, `bitmap_estimate`, `facet_candidates_estimate`; separated

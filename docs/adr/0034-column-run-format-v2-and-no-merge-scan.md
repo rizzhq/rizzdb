@@ -1,18 +1,26 @@
-# 0034. Column run format 2: row groups, typed encodings and a scan that merges only overlaps
+---
+id: ADR-0034
+title: "Column run format 2: row groups, typed encodings and a scan that merges only overlaps"
+status: accepted
+created: 2026-11-19
+note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added"
+---
+
+# ADR-0034 — Column run format 2: row groups, typed encodings and a scan that merges only overlaps
 
 - **Status:** Accepted (2026-11-19, after review rounds 1–4)
 - **Audit (2026-11-26):** Amended: RLE and the per-entry DICT filter were cut (P2 decision log rows 30(a), 58); a FOR code-domain filter was added (rows 45, 51). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-19
 - **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../archive/phases/phase-25-column-format-v2-and-projections-retired.md) (Part A, Phase 25a)
-- **Related:** ADR 0014 (LSM row store; the Phase 15 amendment: run header byte 17), ADR 0015
-  (column-primary tables), ADR 0018 (run files in the manifest), ADR 0019 (lock-hold invariant
-  and work bound), ADR 0026 (one type-dispatch point); README invariants 1, 4, 5 and 6;
+- **Related:** ADR-0014 (LSM row store; the Phase 15 amendment: run header byte 17), ADR-0015
+  (column-primary tables), ADR-0018 (run files in the manifest), ADR-0019 (lock-hold invariant
+  and work bound), ADR-0026 (one type-dispatch point); README invariants 1, 4, 5 and 6;
   architecture review P4 and P5
 
 ## Context
 
-A column-primary table (ADR 0015) is an LSM table whose row-tree runs hold column blocks of at
+A column-primary table (ADR-0015) is an LSM table whose row-tree runs hold column blocks of at
 most 1 024 entries or 16 KiB (Phase 15 decision 5). Its columnar scan
 (`crates/rizzdb-txn/src/lsm/colscan.rs`) is a k-way merge by `(sequence, ts)` over every source
 of the root:
@@ -21,7 +29,7 @@ of the root:
 - a block whose zone map excludes the filter still decodes its key sections and takes part in
   the merge, because its versions may hide older ones.
 
-ADR 0015's consequences say as much: "every columnar scan merges the sequence, ts and kind
+ADR-0015's consequences say as much: "every columnar scan merges the sequence, ts and kind
 sections of every source … zone maps save decode CPU, never I/O".
 
 Phase 18 measured the result on 10 M order lines: Q2 and Q3 take 1.9 s warm, against DuckDB's 36
@@ -82,7 +90,7 @@ work only for the few `RowId` ranges that more than one source holds.
    - RLE (`I64`, `Bool`): bit-packed run ends plus run values.
 
    Every encoding is random-access: one value is found in O(1), or in O(log runs) for RLE,
-   without decoding its neighbours. Dispatch is by `PhysicalType` only (ADR 0026).
+   without decoding its neighbours. Dispatch is by `PhysicalType` only (ADR-0026).
 
    The writer picks the smallest admissible encoding, with ties in a fixed order. That choice is
    a writer policy, not a decode rule. Within its encoding, a chunk must be canonical: minimal
@@ -158,7 +166,7 @@ work only for the few `RowId` ranges that more than one source holds.
 9. **Row cursors and writers over format 2.** `RunCursor`, which serves compaction and GC
    inputs, `RowId`-range scans and the whole-row path, holds one decoded group per run. Writer
    steps are bounded by one input group per source and one output group, instead of 1 024
-   entries and one 16 KiB block. No lock is held during a step (ADR 0019 is unaffected), and the
+   entries and one 16 KiB block. No lock is held during a step (ADR-0019 is unaffected), and the
    step bound only affects maintenance pacing.
 
 ## Alternatives considered
@@ -184,14 +192,14 @@ work only for the few `RowId` ranges that more than one source holds.
   than the cache would evict the point-read working set.
 - **Regrouping on push-down** (turning trivial moves into rewrites): it adds write amplification
   to insert-only tables for a per-group saving that the cost model puts at a few ms per 10 M rows.
-- **A separate segment-shaped column store beside the LSM** (ADR 0015's first alternative).
+- **A separate segment-shaped column store beside the LSM** (ADR-0015's first alternative).
   Still a second storage engine.
 
 ## Consequences
 
 - A scan of a compacted column-primary table merges nothing. Its cost is decoding the needed
   chunks, with the check fused into the decode. Zone maps now save I/O as well as CPU for
-  isolated groups. This replaces ADR 0015's consequence "zone maps save decode CPU, never I/O"
+  isolated groups. This replaces ADR-0015's consequence "zone maps save decode CPU, never I/O"
   for those groups.
 - The fast path's correctness depends on the directory's `clean`, `max_ts`, `first_seq`,
   continuation flags and zones. They are:
@@ -212,10 +220,10 @@ work only for the few `RowId` ranges that more than one source holds.
 - Revisit pages inside chunks if a P3 workload point-reads column-primary tables cold.
 
 On acceptance:
-- ADR 0015 receives an amendment note pointing here (block bounds, the zone-map consequence,
+- ADR-0015 receives an amendment note pointing here (block bounds, the zone-map consequence,
   decision 9's cached block);
-- ADR 0014's Phase 15 amendment note is extended with header byte 17 = 2;
-- ADR 0019 gets an amendment note: a skipped group counts as one unit of a read hold, and
+- ADR-0014's Phase 15 amendment note is extended with header byte 17 = 2;
+- ADR-0019 gets an amendment note: a skipped group counts as one unit of a read hold, and
   compaction is counted in groups (drafted there as proposed).
 
 ## Amendments (ADR audit, 2026-11-26)

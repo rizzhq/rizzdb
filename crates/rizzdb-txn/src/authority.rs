@@ -1,9 +1,9 @@
-//! The types every table storage shares (ADR 0013, 0024): the applied mutation, the checkpoint
+//! The types every table storage shares (ADR-0013, ADR-0024): the applied mutation, the checkpoint
 //! ticket and files, the retained values of an index prune (Phase 29c: defined with the index
 //! code, re-exported here), and the full-state durability
 //! helpers of the reference and columnar tables. The traits themselves are in `table.rs`
 //! ([`crate::TableReader`], [`crate::ApplySink`], [`crate::DurableComponent`], [`crate::Gc`]).
-//! They replace `Authority`, the single trait of ADR 0013.
+//! They replace `Authority`, the single trait of ADR-0013.
 
 use rizzdb_core::{ColumnId, Key, Result, Row, TableDef, Timestamp};
 
@@ -27,7 +27,7 @@ pub use rizzdb_index::ordered::IndexDelta;
 pub struct Applied<'a> {
     /// The mutation.
     pub mutation: &'a RowMutation,
-    /// The full after-image: a put's row, or a patch's resolved image (ADR 0027 decision 2:
+    /// The full after-image: a put's row, or a patch's resolved image (ADR-0027 decision 2:
     /// built in `prepare`, or in replay from the version the patch supersedes); `None` for a
     /// delete. Storages and representations read rows from here, never from a `Put`.
     pub row: Option<&'a Row>,
@@ -35,7 +35,7 @@ pub struct Applied<'a> {
     /// (`row_len`) and its primary key. Exact: first-committer-wins guarantees the version the
     /// transaction read at `read_ts` is the one it supersedes (computed in `Txn::prepare`).
     pub prev: Option<Prev<'a>>,
-    /// Phase 23 (ADR 0029 decision 5): the write's changes to its table's ordered indexes, in
+    /// Phase 23 (ADR-0029 decision 5): the write's changes to its table's ordered indexes, in
     /// index-id order; empty for a table without ordered indexes and for a write that keeps
     /// every indexed tuple.
     pub index: &'a [IndexDelta],
@@ -83,7 +83,7 @@ impl<'a> Applied<'a> {
 pub struct Prev<'a> {
     /// Its encoded length (`row_len`).
     pub len: u32,
-    /// Its encoded primary key (ADR 0025).
+    /// Its encoded primary key (ADR-0025).
     pub key: &'a Key,
 }
 

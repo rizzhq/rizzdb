@@ -43,7 +43,7 @@ pub(super) struct FlushState {
     retry_at: MonoTime,
 }
 
-/// The idle marks of a table's trees (ADR 0037 rule 4; behind `LsmAuthority::flush_marks`).
+/// The idle marks of a table's trees (ADR-0037 rule 4; behind `LsmAuthority::flush_marks`).
 #[derive(Debug, Default)]
 pub(super) struct IdleMarks {
     /// Per tree, the WAL append counter at its last run-writing flush install (absent: 0).
@@ -319,7 +319,7 @@ impl LsmAuthority {
         }
     }
 
-    /// What GC picking may do with `tree`'s level 0 (ADR 0037 rule 4): the traffic flag; idle
+    /// What GC picking may do with `tree`'s level 0 (ADR-0037 rule 4): the traffic flag; idle
     /// by volume once neither traffic nor a run-writing flush of the tree came for
     /// `checkpoint_wal_bytes` of global WAL, with the WAL since `idle_push_at` (the tree's
     /// previous idle push-down) for the cost limit.
@@ -349,7 +349,7 @@ impl LsmAuthority {
         }
     }
 
-    /// The idle marks of the trees `runs` wrote into (a flush install; ADR 0037 rule 4).
+    /// The idle marks of the trees `runs` wrote into (a flush install; ADR-0037 rule 4).
     pub(super) fn mark_flushed(&self, runs: &[(Tree, RunRef)]) {
         let now = self.env.wal_position();
         let mut marks = std_lock(&self.flush_marks);

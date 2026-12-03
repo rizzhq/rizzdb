@@ -1,4 +1,4 @@
-//! Phase 64 (`#37`): a memory pool shared by the queries of one database.
+//! Phase 64 (ISS-0037): a memory pool shared by the queries of one database.
 //!
 //! A query run under a pool ([`QueryMemoryPool::run`]) charges the bytes it keeps while it
 //! runs: a scan batch held whole, a sort's input, the output batches it collects, its aggregate

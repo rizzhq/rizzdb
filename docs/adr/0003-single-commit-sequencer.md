@@ -1,11 +1,19 @@
-# 0003. Single commit sequencer and contiguous publication
+---
+id: ADR-0003
+title: "Single commit sequencer and contiguous publication"
+status: accepted
+created: 2026-10-31
+amended-by: [ADR-0016, ADR-0023]
+---
+
+# ADR-0003 — Single commit sequencer and contiguous publication
 
 - **Status:** Accepted (2026-11-01, with the Phase 2 spec)
-- **Audit (2026-11-26):** Amended by ADR 0016, 0023. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0016, ADR-0023. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-2
-- **Related:** ADR 0002, ADR 0004, ADR 0005, ADR 0006, README invariant 2, README open question 3
+- **Related:** ADR-0002, ADR-0004, ADR-0005, ADR-0006, README invariant 2, README open question 3
 
 ## Context
 
@@ -21,17 +29,17 @@ publication rule over commit throughput.
 
 - Transactions execute concurrently and buffer private write sets.
 - `commit()` enters a **single serialized commit section** (one mutex) that performs, in order:
-  1. conflict validation (ADR 0005), and preparation of everything step 4 needs (memory for
+  1. conflict validation (ADR-0005), and preparation of everything step 4 needs (memory for
      the new versions, the encoded record), so that step 4 cannot fail. `RowId`s are not
-     allocated here; they are allocated at insert time (ADR 0004),
+     allocated here; they are allocated at insert time (ADR-0004),
   2. assignment of `commit_ts = last_commit_ts + 1`,
-  3. WAL append and fsync (ADR 0002),
+  3. WAL append and fsync (ADR-0002),
   4. application to the row store and the PK map,
   5. publication: `visible_ts.store(commit_ts, Release)` and delivery of the commit to the
      commit stream.
-- DDL goes through the same section and consumes a `commit_ts` (ADR 0012), so `commit_ts`
+- DDL goes through the same section and consumes a `commit_ts` (ADR-0012), so `commit_ts`
   values are dense.
-- Readers obtain `read_ts` only through the `SnapshotRegistry` (ADR 0006) and see only
+- Readers obtain `read_ts` only through the `SnapshotRegistry` (ADR-0006) and see only
   versions with `commit_ts <= read_ts`.
 
 ### Failure handling
@@ -48,13 +56,13 @@ publication rule over commit throughput.
   DDL alike, delivered in `commit_ts` order from step 5. Consumers advance `complete_through`
   past records that do not concern them, so the stream stays dense.
 - A consumer attaches with `subscribe_at_current()`. Under the commit-section lock it returns
-  `Tb = visible_ts`, a snapshot pin at `Tb` (ADR 0006) and a receiver whose first message is
+  `Tb = visible_ts`, a snapshot pin at `Tb` (ADR-0006) and a receiver whose first message is
   commit `Tb + 1`. No commit can be published between choosing `Tb` and subscribing.
 - Every consumer asserts that received `commit_ts` values are dense (`prev + 1`). A gap is a
   bug and fails the representation.
 - Each receiver has a bounded queue. A consumer that falls behind by more than the bound is
   disconnected. Its representation goes back to `REGISTERED` and is rebuilt automatically
-  (ADR 0008). The committer never blocks on a slow consumer.
+  (ADR-0008). The committer never blocks on a slow consumer.
 
 ## Alternatives considered
 
@@ -65,21 +73,21 @@ publication rule over commit throughput.
 - **Publish before fsync (asynchronous durability):** violates "durable before visible",
   which P0 tests explicitly.
 - **Consumers re-reading the WAL:** survives restarts, but ties WAL retention to consumer
-  progress. Not needed while secondary representations are rebuilt on recovery (ADR 0012).
+  progress. Not needed while secondary representations are rebuilt on recovery (ADR-0012).
 
 ## Consequences
 
 - `visible_ts` is always a contiguous prefix by construction.
 - Commit throughput is bounded by fsync latency. That is acceptable for a correctness
   prototype and is measured in Phase 7.
-- Fsync failure handling is explicit and testable through the simulated Vfs (ADR 0011).
+- Fsync failure handling is explicit and testable through the simulated Vfs (ADR-0011).
 
 ## Amendments (ADR audit, 2026-11-26)
 
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- Group commit is implemented, not deferred: the record is appended in the commit section, a leader fsyncs outside it, and an ordered stage publishes. There are three watermarks, `assigned_ts`, `durable_ts` and `visible_ts`, and `commit_ts = assigned_ts + 1` (ADR 0023).
-- Not every panic after the WAL write poisons the engine: a failing synchronous representation is disconnected and rebuilt; authority or publication failure still poisons (ADR 0016).
-- Cheap secondary representations are applied synchronously in the commit section, not only fed by the commit stream (ADR 0016).
+- Group commit is implemented, not deferred: the record is appended in the commit section, a leader fsyncs outside it, and an ordered stage publishes. There are three watermarks, `assigned_ts`, `durable_ts` and `visible_ts`, and `commit_ts = assigned_ts + 1` (ADR-0023).
+- Not every panic after the WAL write poisons the engine: a failing synchronous representation is disconnected and rebuilt; authority or publication failure still poisons (ADR-0016).
+- Cheap secondary representations are applied synchronously in the commit section, not only fed by the commit stream (ADR-0016).
 - Still holds: one commit section, dense timestamps, DDL through the same section, a bounded commit stream that disconnects slow subscribers.

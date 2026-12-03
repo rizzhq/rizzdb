@@ -24,7 +24,7 @@ pub fn optimize(plan: LogicalPlan) -> LogicalPlan {
     prune_projections(plan, None)
 }
 
-/// Simplifies a bound expression under exact 3-valued SQL semantics (ADR 0010).
+/// Simplifies a bound expression under exact 3-valued SQL semantics (ADR-0010).
 pub fn simplify_expr(expr: BoundExpr) -> BoundExpr {
     match expr {
         BoundExpr::Column(c, t) => BoundExpr::Column(c, t),

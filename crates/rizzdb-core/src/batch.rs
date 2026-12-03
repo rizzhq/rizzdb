@@ -1,4 +1,4 @@
-//! Column batches (ADR 0009), result batches (ADR 0021) and single-column filters (Phase 4
+//! Column batches (ADR-0009), result batches (ADR-0021) and single-column filters (Phase 4
 //! spec).
 
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ pub enum ColumnVec {
     Text(Vec<Arc<str>>),
     /// `Json` values.
     Json(Vec<Json>),
-    /// `Text` values as dictionary codes (Phase 7b spec, "ADR 0009 extension").
+    /// `Text` values as dictionary codes (Phase 7b spec, "ADR-0009 extension").
     Dict(Dict),
     /// `Bytes` values.
     Bytes(Vec<Arc<[u8]>>),
@@ -153,7 +153,7 @@ impl Dict {
 /// valid slots (a [`ColumnVec::Dict`] column equals a [`ColumnVec::Text`] column with the same
 /// strings).
 ///
-/// `data` is physical (ADR 0026 decision 4): [`ColumnVec::Int64`] holds the integers of every
+/// `data` is physical (ADR-0026 decision 4): [`ColumnVec::Int64`] holds the integers of every
 /// [`PhysicalType::I64`] type (`Int64`, decimal units, day numbers, microseconds); the logical
 /// type is [`Column::data_type`].
 ///
@@ -641,7 +641,7 @@ impl Batch {
     }
 }
 
-/// Rows of a query result, stored by column (ADR 0021). Unlike [`Batch`], it has no `row_ids`:
+/// Rows of a query result, stored by column (ADR-0021). Unlike [`Batch`], it has no `row_ids`:
 /// projections and aggregates have no row identity.
 ///
 /// Invariant (checked by [`ResultBatch::new`]): at least one column; all columns have the same
@@ -821,7 +821,7 @@ pub(crate) mod testing {
     use proptest::prelude::*;
 
     /// Column kinds: the five P0 types, `Text` stored as `Dict` (kind 5), then
-    /// `Decimal(12, 2)`, `Date` and `Timestamp` (kinds 6–8, ADR 0026).
+    /// `Decimal(12, 2)`, `Date` and `Timestamp` (kinds 6–8, ADR-0026).
     pub const KINDS: usize = 9;
 
     /// The logical type of a kind.
@@ -1295,7 +1295,7 @@ mod tests {
         );
     }
 
-    /// Item 4 (ADR 0026 decision 4): every type pushes, reads back and gathers through its
+    /// Item 4 (ADR-0026 decision 4): every type pushes, reads back and gathers through its
     /// physical value, NULL included; `empty` and `with_capacity` keep the logical type; the
     /// stored integers of the `I64` types are their physical values.
     #[test]

@@ -1,9 +1,15 @@
-# NNNN. Title of the decision
+---
+id: ADR-NNNN
+title: "Title of the decision"
+status: proposed           # proposed | accepted | superseded | deprecated
+created: YYYY-MM-DD
+issues: [ISS-NNNN]         # the issues that make or amend it
+# superseded-by: [ADR-NNNN]; superseded-in-part-by: [...]; amended-by: [...]; note: "..."
+---
 
-- **Status:** Proposed | Accepted | Superseded by NNNN | Deprecated
-- **Date:** YYYY-MM-DD
-- **Issue / spec:** `#N`, issue-N-<slug>
-- **Related:** ADR NNNN, README invariant N
+# ADR-NNNN — Title of the decision
+
+- **Related:** ADR-NNNN, README invariant N
 
 ## Context
 
@@ -20,11 +26,11 @@ The decision, stated so that an implementer can follow it without further interp
 
 ## Consequences
 
-What becomes easier, what becomes harder, what we must revisit and when (for example
-"revisit before larger-than-memory data in P1").
+What becomes easier, what becomes harder, what we must revisit and when.
 
 ## Amendments
 
-Added after acceptance, never before: one dated entry per change (`### YYYY-MM-DD, #N`),
-saying what no longer holds and where the change is recorded. The header gets an `Amended:` or
-`Superseded in part by:` line. Cite symbols, not line numbers.
+Added after acceptance, never before: one dated entry per change (`### YYYY-MM-DD, ISS-NNNN`),
+saying what no longer holds and where the change is recorded; the front matter gets
+`amended-by` or `superseded-in-part-by` when another ADR makes the change. Cite symbols, not
+line numbers.

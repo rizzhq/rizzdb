@@ -1,4 +1,4 @@
-//! Phase 24 (ADR 0032, spec "Facet paths", item 9): facet queries. A [`FacetQuery`] counts
+//! Phase 24 (ADR-0032, spec "Facet paths", item 9): facet queries. A [`FacetQuery`] counts
 //! the values of some columns of one table under a filter (applied to every count) and
 //! selections (OR within a column, AND across columns, each counted column's own selection
 //! left out: disjunctive), on one of three paths:
@@ -17,7 +17,7 @@
 //! counted column without a bitmap index makes it `Scan`. A run-time `NotCovered` of an
 //! automatic `Bitmap` or `Fetch` falls back to `Scan`, and the returned path says so.
 //!
-//! Phase 24b (ADR 0033): a column resolves to the lowest `(index, position)` that holds it
+//! Phase 24b (ADR-0033): a column resolves to the lowest `(index, position)` that holds it
 //! unbanded; a column addressed **by band** ([`FacetQuery::select_bands`],
 //! [`FacetQuery::count_bands`]) to the lowest one that bands it, whose `Bands` the `Fetch`
 //! and `Scan` paths apply (`Bands::band_value`), so the three paths count the same bands. A
@@ -305,7 +305,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
             None => rest.push(e.clone()),
         }
     }
-    // Phase 66 (`#35`): range conjuncts an ordered index answers become a row set (its
+    // Phase 66 (ISS-0035): range conjuncts an ordered index answers become a row set (its
     // entries in the range, no row read), so the request stays on the bitmap path.
     let ranged = if q.force.is_none() {
         ordered_ranges(reader, &def, &indexes, &conds, &mut rest)?
@@ -462,7 +462,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
     })
 }
 
-/// Phase 66 (`#35`): range conjuncts as row sets. [`ordered_ranges`]' answer: the rows meeting
+/// Phase 66 (ISS-0035): range conjuncts as row sets. [`ordered_ranges`]' answer: the rows meeting
 /// them (`rows`, intersected), and the rows of a non-nullable column outside its range when
 /// those are fewer (`rows_not`, united: the request leaves them out of the visible rows).
 #[derive(Default)]
@@ -471,7 +471,7 @@ struct RangeRows {
     rows_not: Option<Candidates>,
 }
 
-/// Phase 66 (`#35`): the range conjuncts of `rest` that a readable ordered index answers
+/// Phase 66 (ISS-0035): the range conjuncts of `rest` that a readable ordered index answers
 /// exactly, taken out of `rest`. A column ranged by `<`, `<=`, `>`, `>=` (not `Float64`) is
 /// answered by the ordered index whose columns are an equality prefix (single-value equalities
 /// of `conds`) followed by it, the longest prefix first: the index entries in the range, read
@@ -573,7 +573,7 @@ fn ordered_ranges(
         } else {
             rizzdb_core::KeyRange::index_prefix(&index_cols, &eq)?
         };
-        // Phase 68 (`#40`): a wide range of a column table is read from the column (one
+        // Phase 68 (ISS-0040): a wide range of a column table is read from the column (one
         // filtered scan, ~0.03 µs a row) rather than from the index (an entry and its row's
         // visibility, ~0.3 µs): past an eighth of the table in entries.
         let entries = match (
@@ -890,7 +890,7 @@ pub fn facet_rows(
     let take_n = offset.saturating_add(limit);
     let mut total = 0usize;
 
-    // Phase 68 (`#40`): when the engine request is the whole query, its rows as a set (no row
+    // Phase 68 (ISS-0040): when the engine request is the whole query, its rows as a set (no row
     // read), and the page from the set: BM25 within it, or the sort column's ordered index
     // walked within it, or the rows' sort columns alone.
     let whole = match (&plan.request, &request) {
@@ -1071,7 +1071,7 @@ pub fn facet_rows(
 /// Phase 68: the most rows a sorted page may skip and keep for the ordered-index walk.
 const WALK_PAGE_MAX: usize = 4_096;
 
-/// Phase 68 (`#40`): the page `(offset, limit)` of the rows `set` (the query's rows, exact),
+/// Phase 68 (ISS-0040): the page `(offset, limit)` of the rows `set` (the query's rows, exact),
 /// ordered by `keys` then `RowId`; without keys, by BM25 relevance for a full-text query, else
 /// by `RowId`.
 fn page_of_set(
@@ -1185,7 +1185,7 @@ fn page_of_set(
 /// Phase 68: the most values of the sort column a page may span for [`page_by_values`].
 const PAGE_VALUES_MAX: usize = 64;
 
-/// Phase 68 (`#40`): the page of `whole`'s rows ordered by one column that has a bitmap index
+/// Phase 68 (ISS-0040): the page of `whole`'s rows ordered by one column that has a bitmap index
 /// and no condition in the query, from the bitmaps alone: the column's counts under `whole`
 /// say which values the page spans, and each such value's rows (`whole` and the value, as a
 /// set) are its rows in `RowId` order. No row is read (but a recheck's). `None` when the sort
@@ -1259,7 +1259,7 @@ fn page_by_values(
     Ok(Some(page))
 }
 
-/// Phase 68 (`#40`): the first `take_n` rows of `set` in the order of `keys`, with their ties,
+/// Phase 68 (ISS-0040): the first `take_n` rows of `set` in the order of `keys`, with their ties,
 /// from an ordered index that starts with the sort columns: each row's sort values and id,
 /// unsorted within ties. `None` when no index fits (the sort columns in one direction, not
 /// nullable, not `Float64`, as the planner's `ORDER BY … LIMIT` pushdown), when the set is too
@@ -1422,7 +1422,7 @@ fn candidate_batches<'r>(
     if let Some(r) = request {
         match reader.try_facet_candidates(r, columns) {
             Ok(batch) => {
-                // Phase 64 (`#37`): the candidates are one batch, held whole.
+                // Phase 64 (ISS-0037): the candidates are one batch, held whole.
                 crate::budget::charge_batch(&batch);
                 crate::budget::check()?;
                 return Ok(Box::new(std::iter::once(Ok(batch))));

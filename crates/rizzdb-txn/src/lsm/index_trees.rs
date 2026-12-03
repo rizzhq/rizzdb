@@ -22,7 +22,7 @@ impl LsmAuthority {
             .collect()
     }
 
-    /// Phase 23: whether `tree` is an index tree in `Building` (ADR 0030 decision 3).
+    /// Phase 23: whether `tree` is an index tree in `Building` (ADR-0030 decision 3).
     pub(super) fn index_building(&self, tree: Tree) -> bool {
         match tree {
             Tree::Index(i) => {
@@ -32,7 +32,7 @@ impl LsmAuthority {
         }
     }
 
-    /// Phase 23 (ADR 0030 decision 3): writes `entries` (sorted, distinct keys, each with its
+    /// Phase 23 (ADR-0030 decision 3): writes `entries` (sorted, distinct keys, each with its
     /// owner) of index `index` as runs of entries at `t0`: one temporary run (`split = false`,
     /// a spill), or runs closed at `run_target_bytes` (the tree's last level). The files are
     /// synced, and the directory too. Every file created is in `files` (retired by the caller
@@ -129,7 +129,7 @@ impl LsmAuthority {
         })))
     }
 
-    /// Phase 23 (ADR 0030 decision 3, build step 4): installs index `index`'s backfill `runs`
+    /// Phase 23 (ADR-0030 decision 3, build step 4): installs index `index`'s backfill `runs`
     /// as its tree's last level and its state `Backfilled`, in one manifest edit. `Ok(false)`
     /// (nothing changed) while the table has no entry, its `replay_from` is below `t0` (the
     /// runs' timestamp; a flush or checkpoint raises it) or the tree is not in the entry yet.

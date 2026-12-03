@@ -1,7 +1,16 @@
-# 0025. Encoded keys, composite primary keys and a `RowId` without a partition
+---
+id: ADR-0025
+title: "Encoded keys, composite primary keys and a `RowId` without a partition"
+status: accepted
+created: 2026-11-15
+amended-by: [ADR-0029]
+note: "(Phase 22); amended in Phase 29a (another format is `UnsupportedFormat`)"
+---
+
+# ADR-0025 — Encoded keys, composite primary keys and a `RowId` without a partition
 
 - **Status:** Accepted (2026-11-15, with the Phase 22 spec after two agent review rounds;
-- **Audit (2026-11-26):** Amended by ADR 0029 and P2 decision log row 18. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0029 and P2 decision log row 18. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Amended:** 2026-11-26, Phase 29a: databases of an earlier format are refused with
@@ -9,9 +18,9 @@
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-22-keys-and-types](../archive/phases/phase-22-keys-and-types.md)
 - **Related:** replaces the key-tree key encoding of the Phase 13b spec ("Entries and key
-  encoding", ADR 0014) and the single-column primary-key rule of ADR 0010; amends the key
-  signatures of ADR 0024 (`get_by_key`, `key_owner`, `key_range`) and the key part of ADR 0017's
-  recent-change table; ADR 0004; README invariants 1 and 4
+  encoding", ADR-0014) and the single-column primary-key rule of ADR-0010; amends the key
+  signatures of ADR-0024 (`get_by_key`, `key_owner`, `key_range`) and the key part of ADR-0017's
+  recent-change table; ADR-0004; README invariants 1 and 4
 
 ## Context
 
@@ -45,7 +54,7 @@ public API in about 140 places (architecture review P7).
    only in `rizzdb-core` (`key.rs`).
 2. **Encoding of a component** (one per key column; no type tag, since the table's definition
    fixes each column's type; the column is NOT NULL):
-   - `Int64`, and every type stored as a 64-bit integer (ADR 0026: `Decimal`, `Date`,
+   - `Int64`, and every type stored as a 64-bit integer (ADR-0026: `Decimal`, `Date`,
      `Timestamp`): 8 bytes big-endian of `(v as u64) ^ (1 << 63)`.
    - `Bool`: one byte, `0x00` or `0x01`.
    - `Text`: the UTF-8 bytes with every `0x00` written as `0x00 0xFF`, then the terminator
@@ -64,7 +73,7 @@ public API in about 140 places (architecture review P7).
 3. **Composite primary keys.** `TableDef::primary_key` becomes `Vec<ColumnId>`: 1 to 16
    distinct, live, NOT NULL columns, each of a key type (`Int64`, `Bool`, `Text`, `Decimal`,
    `Date`, `Timestamp`). No key column can be dropped or changed. Uniqueness, the key-conflict
-   rule of first-committer-wins (ADR 0005, 0017) and the "primary key must not change" rule of
+   rule of first-committer-wins (ADR-0005, ADR-0017) and the "primary key must not change" rule of
    updates apply to the whole key.
 4. **Key ranges are ranges of encoded keys.** `KeyRange { lower: Bound<Key>, upper: Bound<Key> }`
    is built from value tuples of length 1 to the key's arity: a bound on a prefix means the
@@ -102,7 +111,7 @@ public API in about 140 places (architecture review P7).
 
 ## Consequences
 
-- `TableReader::get_by_key`, `key_owner` and `key_range` (ADR 0024) take `&Key` and
+- `TableReader::get_by_key`, `key_owner` and `key_range` (ADR-0024) take `&Key` and
   `&KeyRange` of encoded keys; `ConflictTarget::Key` holds a `Key` (decoded for display with the
   table's definition).
 - Key hashing and comparison are byte operations. A text key costs two bytes more than today
@@ -122,11 +131,11 @@ Every ADR was checked against the code on `main` and against later ADRs (P2 deci
 The body above is unchanged. What it says that is no longer true:
 
 - `Key` is not always an `Arc<[u8]>`: it is inline up to `Key::INLINE` = 22 bytes and shared above that (Phase 23 item 13b, P2 decision log row 18).
-- Nullable and `Float64` key components are implemented for ordered-index keys only (ADR 0029 decision 2).
+- Nullable and `Float64` key components are implemented for ordered-index keys only (ADR-0029 decision 2).
 
 ### 2026-11-26, Phase 29a
 
 Decision 6's "refused at open with `Unsupported`" no longer holds: a manifest, WAL segment or
 record payload of another format is refused with `Error::UnsupportedFormat { file, kind, found,
-expected }` ([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see ADR 0036 and
+expected }` ([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see ADR-0036 and
 0018).

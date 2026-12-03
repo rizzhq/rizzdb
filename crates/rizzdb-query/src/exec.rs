@@ -1,6 +1,6 @@
 //! Execution (Phase 6 spec, "Scans", "Operators"; Phase 12 spec, "Algorithms"): scan to a
 //! `Batch` in `RowId` order, filter to a selection vector, aggregate or project, then sort a
-//! permutation, limit it and move or gather the output columns (ADR 0021).
+//! permutation, limit it and move or gather the output columns (ADR-0021).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -162,7 +162,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     &mut pred,
                 )?
             } else {
-                // Phase 61 (`#36`): only the needed columns, from the storage's projected read.
+                // Phase 61 (ISS-0036): only the needed columns, from the storage's projected read.
                 let batch =
                     reader.index_range_keep_columns(t, index.id, range, keep, &plan.needed)?;
                 FETCHED.with(|f| f.set(batch.row_ids.len()));
@@ -341,11 +341,11 @@ pub(crate) struct Aggregator<'q> {
     /// summed inputs in kernel order, and every aggregated column once (its NULL check).
     summed_columns: Vec<ColumnId>,
     counted_columns: Vec<ColumnId>,
-    /// Phase 68 (`#40`): the kernel's shape for keys beyond its span ([`SparseGroups`]).
+    /// Phase 68 (ISS-0040): the kernel's shape for keys beyond its span ([`SparseGroups`]).
     sparse: SparseGroups,
 }
 
-/// Phase 68 (`#40`): typed groups for one `I64` key whose values span more than the kernel's
+/// Phase 68 (ISS-0040): typed groups for one `I64` key whose values span more than the kernel's
 /// arrays (`MAX_SPAN`): a key's slot from a hash map, slots in first-seen order, per slot
 /// its rows and exact `i128` sums. It folds the rows the kernel leaves of a batch the kernel
 /// accepts (integers, no NULLs), and its totals merge into the groups as the kernel's do.
@@ -592,7 +592,7 @@ impl<'q> Aggregator<'q> {
             self.merge_totals(sparse.totals());
             return;
         }
-        // Phase 68 (`#40`): no group yet (every row was typed), so the groups are the totals
+        // Phase 68 (ISS-0040): no group yet (every row was typed), so the groups are the totals
         // in key order, built at once: a group per total through the key index cost ~1 µs
         // (two lookups of a `Vec<Value>` key and its copies; 100 ms for 100k groups).
         let mut slots: Vec<u32> = (0..u32::try_from(sparse.keys.len()).expect("fits")).collect();
@@ -710,7 +710,7 @@ impl<'q> Aggregator<'q> {
                         AggFunc::Count => {
                             int_column(sums.iter().map(|s| s.non_null).collect(), vec![true; n])
                         }
-                        // ADR 0026 decision 5: an `I64` input (`Int64`, `Decimal`) sums its
+                        // ADR-0026 decision 5: an `I64` input (`Int64`, `Decimal`) sums its
                         // integers exactly in `i128`; the type finishes the result.
                         AggFunc::Sum if agg.input.physical() == PhysicalType::I64 => {
                             let mut col = Column::with_capacity(out_type, n);
@@ -724,7 +724,7 @@ impl<'q> Aggregator<'q> {
                             col
                         }
                         AggFunc::Sum => float_column(sums.iter().map(|s| s.float), some),
-                        // ADR 0010: one rounding of the exact sum (and, for a decimal, the
+                        // ADR-0010: one rounding of the exact sum (and, for a decimal, the
                         // scale's power of ten).
                         AggFunc::Avg if agg.input.physical() == PhysicalType::I64 => float_column(
                             sums.iter().map(|s| {
@@ -794,7 +794,7 @@ pub(crate) fn append_selected(out: &mut Batch, batch: &Batch, sel: &[usize]) {
 fn drain_operator(op: &mut impl Operator) -> Result<(Vec<ResultBatch>, Moves, usize)> {
     let mut out = Vec::new();
     while let Some(batch) = op.next_batch()? {
-        // Phase 64 (`#37`): collected output counts against the query memory pool.
+        // Phase 64 (ISS-0037): collected output counts against the query memory pool.
         crate::budget::charge_result(&batch);
         crate::budget::check()?;
         out.push(batch);
@@ -819,7 +819,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
     let layout = Layout(&plan.needed);
     let q = &plan.query;
     let input = scan(reader, plan)?;
-    // Phase 64 (`#37`): a scan batch held whole counts against the query memory pool.
+    // Phase 64 (ISS-0037): a scan batch held whole counts against the query memory pool.
     if let Input::One(Some(batch)) = &input {
         crate::budget::charge_batch(batch);
         crate::budget::check()?;
@@ -878,7 +878,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
     ))
 }
 
-/// Phase 62 (`#34`): runs a plain plan (no aggregate, no order) one output batch at a time
+/// Phase 62 (ISS-0034): runs a plain plan (no aggregate, no order) one output batch at a time
 /// into `sink`, holding one scan batch alive (a hash join's streamed probe side). Checks the
 /// plan's definition like [`run`].
 pub(crate) fn run_each(
@@ -940,7 +940,7 @@ pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet,
 }
 
 /// Plans and runs a query. Invariant 1: every access path returns the same logical result
-/// (`ResultSet` equality, ADR 0021: batch boundaries and text's physical form do not count).
+/// (`ResultSet` equality, ADR-0021: batch boundaries and text's physical form do not count).
 pub fn execute(reader: &impl Reader, query: &Query) -> Result<ResultSet> {
     execute_traced(reader, query).map(|(r, _)| r)
 }
@@ -1159,7 +1159,7 @@ mod tests {
             ]
         );
         // A group whose `f` values are all NULL (`zz`): SUM and AVG are NULL and sort first
-        // ascending, last descending, like any NULL (ADR 0010).
+        // ascending, last descending, like any NULL (ADR-0010).
         let cat = |s: Option<&str>| s.map_or(Value::Null, Value::text);
         for (agg, name, asc) in [
             (

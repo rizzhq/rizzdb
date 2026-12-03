@@ -42,7 +42,7 @@ pub struct Server;
 impl Server {
     /// Binds a TCP listener and starts serving PostgreSQL v3.0 clients in the background.
     // Network I/O boundary (accept loop + per-client blocking TCP handlers) sits outside the
-    // deterministic engine core (ADR 0011).
+    // deterministic engine core (ADR-0011).
     #[allow(clippy::disallowed_methods)]
     pub fn start(db: Database, config: ServerConfig) -> Result<ServerHandle> {
         let listener = TcpListener::bind(&config.listen_addr).map_err(|e| io_err("tcp_bind", e))?;

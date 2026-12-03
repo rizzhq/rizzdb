@@ -1,5 +1,5 @@
 //! The chunked append-only delta log and its single writer (Phase 11 spec, "Delta log";
-//! ADR 0016; RFC 0001 section 8.4).
+//! ADR-0016; RFC 0001 section 8.4).
 //!
 //! Entries live in fixed-size [`Chunk`]s of atomic `u64` slots that are never reallocated.
 //! The single writer writes an entry's slots (Relaxed) before it publishes a [`DeltaRoot`] that
@@ -472,7 +472,7 @@ impl DeltaWriter {
     }
 
     /// The raw value of `v` in column `c` (the physical value: the integer of every `I64`
-    /// type, ADR 0026).
+    /// type, ADR-0026).
     fn encode(&mut self, c: usize, v: &Value) -> Option<u64> {
         let t = self.types[c];
         debug_assert!(*v == Value::Null || t.admits(v), "{v:?} in a {t:?} column");

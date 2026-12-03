@@ -167,7 +167,7 @@ pub(crate) const CODEC_FNS: [&str; 6] = [
     "get_data_type",
 ];
 
-/// Phase 22 (exit 4, ADR 0026 decision 3): one type-dispatch point. Outside test code and the
+/// Phase 22 (exit 4, ADR-0026 decision 3): one type-dispatch point. Outside test code and the
 /// functions named in `exempt_fns`, no code names a `Decimal`, `Date` or `Timestamp` variant of
 /// `Value`, `DataType` or `TypeKind`: as `Enum::Variant` or `Self::Variant`, through a glob or
 /// braced import of the enum's variants, or behind a renaming import or a type alias of the
@@ -230,7 +230,7 @@ pub(crate) fn dispatch_uses(src: &Source, exempt_fns: &[&str]) -> BTreeSet<usize
     out
 }
 
-/// ADR 0028: the word `unsafe` or `unsafe_code`, anywhere on a line (comments included).
+/// ADR-0028: the word `unsafe` or `unsafe_code`, anywhere on a line (comments included).
 pub(crate) fn unsafe_words(src: &Source) -> BTreeSet<usize> {
     (1..=src.lines.len())
         .filter(|&l| {
@@ -241,7 +241,7 @@ pub(crate) fn unsafe_words(src: &Source) -> BTreeSet<usize> {
         .collect()
 }
 
-/// The identifiers of resident column projections and their machinery (ADR 0035 decision 1).
+/// The identifiers of resident column projections and their machinery (ADR-0035 decision 1).
 const REMOVED_WORDS: [&str; 15] = [
     "ProjectionDef",
     "ProjectionId",
@@ -260,7 +260,7 @@ const REMOVED_WORDS: [&str; 15] = [
     "wait_for_coverage",
 ];
 
-/// Phase 25b (exit 10, ADR 0035 decision 1): a removed identifier as a whole word anywhere,
+/// Phase 25b (exit 10, ADR-0035 decision 1): a removed identifier as a whole word anywhere,
 /// code, comments and test code included, without a `// legacy: <why>` marker.
 pub(crate) fn removed_uses(src: &Source) -> BTreeSet<usize> {
     let uses: BTreeSet<usize> = (1..=src.lines.len())
@@ -487,7 +487,7 @@ pub(crate) fn model_uses(src: &Source) -> BTreeSet<usize> {
 }
 
 /// Foundation types `rizzdb-txn` re-exports with `#[doc(hidden)]` methods, and the one engine
-/// function that hands out a subscription (ADR 0041 decision 7).
+/// function that hands out a subscription (ADR-0041 decision 7).
 const HIDDEN_NAMES: [&str; 6] = [
     "Subscription",
     "Published",
@@ -508,7 +508,7 @@ const HIDDEN_METHODS: [&str; 8] = [
     "as_request",
 ];
 
-/// Phase 29c (ADR 0041 decision 7): code of `rizzdb-query` or `rizzdb-bench` that names a hidden
+/// Phase 29c (ADR-0041 decision 7): code of `rizzdb-query` or `rizzdb-bench` that names a hidden
 /// foundation type or calls a distinctive hidden method.
 pub(crate) fn hidden_calls(src: &Source) -> BTreeSet<usize> {
     let t = &src.toks;
@@ -523,7 +523,7 @@ pub(crate) fn hidden_calls(src: &Source) -> BTreeSet<usize> {
     out
 }
 
-/// The two re-exports of `rizzdb_base::locks` that `rizzdb-txn` may have (ADR 0041 decision 8),
+/// The two re-exports of `rizzdb_base::locks` that `rizzdb-txn` may have (ADR-0041 decision 8),
 /// by file name directly under `src/`.
 const LOCK_REEXPORTS: [(&str, &str); 2] = [
     (
@@ -533,7 +533,7 @@ const LOCK_REEXPORTS: [(&str, &str); 2] = [
     ("lib.rs", "pub use rizzdb_base::locks::WaitHistogram;"),
 ];
 
-/// Phase 29c (ADR 0041 decision 8): every `pub use` of `rizzdb_base::locks` in `src` other than
+/// Phase 29c (ADR-0041 decision 8): every `pub use` of `rizzdb_base::locks` in `src` other than
 /// the allowed one of its file, as `(line, statement)`; the second value says whether the file
 /// holds its allowed re-export. A re-export through another path is not followed.
 pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
@@ -586,7 +586,7 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
     (found, seen)
 }
 
-/// Phase 29c (ADR 0041 decision 2): a dependency edge `from -> to (kind)` against the
+/// Phase 29c (ADR-0041 decision 2): a dependency edge `from -> to (kind)` against the
 /// direction. Only `rizzdb-txn` depends on `rizzdb-index`; only `rizzdb-index` and `rizzdb-txn`
 /// on `rizzdb-base`; a crate's dev edge to itself is excepted; the outgoing edges of the two
 /// crates are allow-listed.
@@ -771,7 +771,7 @@ impl Lint<'_> {
         Ok((out.status.success(), text))
     }
 
-    /// ADR 0011: clippy flags every disallowed method and type of `clippy.toml` on the fixture
+    /// ADR-0011: clippy flags every disallowed method and type of `clippy.toml` on the fixture
     /// crate, which uses each path once: the configuration is active and names no path that
     /// does not exist.
     fn clippy_config(&self) -> Res<()> {
@@ -856,7 +856,7 @@ impl Lint<'_> {
             })?,
         )?;
         let message =
-            "Decimal, Date or Timestamp variants named outside the dispatch point (ADR 0026)";
+            "Decimal, Date or Timestamp variants named outside the dispatch point (ADR-0026)";
         self.scan(&paths, message, &|s| dispatch_uses(s, &[]))?;
         self.scan(&[codec], message, &|s| dispatch_uses(s, &CODEC_FNS))?;
         println!(
@@ -866,14 +866,14 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR 0028: the only `unsafe` code is the counting allocator of `rizzdb-memory`
+    /// ADR-0028: the only `unsafe` code is the counting allocator of `rizzdb-memory`
     /// (`peak.rs`); the workspace lint is `deny`, so this keeps any other file from allowing it.
     fn unsafe_code(&self) -> Res<()> {
         let peak = self.root.join("crates/rizzdb-bench/src/peak.rs");
         let text =
             std::fs::read_to_string(&peak).map_err(|e| format!("cannot read peak.rs: {e}"))?;
         if !text.contains("allow(unsafe_code)") {
-            return Err("crates/rizzdb-bench/src/peak.rs no longer allows unsafe code; update this check and ADR 0028".into());
+            return Err("crates/rizzdb-bench/src/peak.rs no longer allows unsafe code; update this check and ADR-0028".into());
         }
         let paths = files(&[self.root.join("crates"), self.root.join("tests")], &|p| {
             is_rust(p) && p != peak
@@ -885,7 +885,7 @@ impl Lint<'_> {
         }
         if !report.is_empty() {
             return Err(format!(
-                "unsafe code outside crates/rizzdb-bench/src/peak.rs (ADR 0028):\n{}",
+                "unsafe code outside crates/rizzdb-bench/src/peak.rs (ADR-0028):\n{}",
                 report.join("\n")
             ));
         }
@@ -921,7 +921,7 @@ impl Lint<'_> {
         }
         if !report.is_empty() {
             return Err(format!(
-                "identifiers of retired projections without a '// legacy:' marker (ADR 0035):\n{}",
+                "identifiers of retired projections without a '// legacy:' marker (ADR-0035):\n{}",
                 report.join("\n")
             ));
         }
@@ -1068,7 +1068,7 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// Phase 29c (ADR 0041 decisions 2, 7 and 8): the invariants crate privacy enforced while
+    /// Phase 29c (ADR-0041 decisions 2, 7 and 8): the invariants crate privacy enforced while
     /// the foundation and the index code were modules of `rizzdb-txn`.
     fn foundation(&self) -> Res<()> {
         let edge_fixture = self.fixture("dependency-edge", &["deps/edges.txt"], &edge_lines)?;
@@ -1114,7 +1114,7 @@ impl Lint<'_> {
             .collect();
         if !bad.is_empty() {
             return Err(format!(
-                "dependency edges against ADR 0041 decision 2 (only rizzdb-txn depends on rizzdb-index; only rizzdb-index and rizzdb-txn on rizzdb-base; the two crates' own edges allow-listed):\n{}",
+                "dependency edges against ADR-0041 decision 2 (only rizzdb-txn depends on rizzdb-index; only rizzdb-index and rizzdb-txn on rizzdb-base; the two crates' own edges allow-listed):\n{}",
                 bad.join("\n")
             ));
         }
@@ -1160,7 +1160,7 @@ impl Lint<'_> {
         let hidden = self.non_empty("hidden-call", files(&dirs, &is_rust)?)?;
         self.scan(
             &hidden,
-            "rizzdb-query or rizzdb-bench names a re-exported foundation type or calls a #[doc(hidden)] method (ADR 0041 decision 7)",
+            "rizzdb-query or rizzdb-bench names a re-exported foundation type or calls a #[doc(hidden)] method (ADR-0041 decision 7)",
             &hidden_calls,
         )?;
 
@@ -1184,7 +1184,7 @@ impl Lint<'_> {
         }
         if !report.is_empty() {
             return Err(format!(
-                "rizzdb_txn::locks must re-export exactly BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND and rank, and nothing else of rizzdb-txn but the root's WaitHistogram (ADR 0041 decision 8):\n{}",
+                "rizzdb_txn::locks must re-export exactly BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND and rank, and nothing else of rizzdb-txn but the root's WaitHistogram (ADR-0041 decision 8):\n{}",
                 report.join("\n")
             ));
         }
@@ -1237,7 +1237,7 @@ impl Lint<'_> {
         }
         if !report.is_empty() {
             return Err(format!(
-                "a reference to an ADR, issue or phase that does not exist ({}):\n{}",
+                "a reference to an ADR, issue or phase that does not exist, or in an old form (ADR 0034, `#45`; write ADR-0034, ISS-0045) ({}):\n{}",
                 known.summary(),
                 report.join("\n")
             ));
@@ -1245,12 +1245,12 @@ impl Lint<'_> {
         let limit = crate::refs::HISTORY_REFS;
         if history > limit {
             return Err(format!(
-                "{history} 'Phase N' and '`#N`' references in Rust under crates/ and tests/, above {limit}: a comment cites the decision (ADR NNNN) or rule, not the issue or phase that wrote it (docs/development-process.md#identifiers)"
+                "{history} 'Phase N' and 'ISS-NNNN' references in Rust under crates/ and tests/, above {limit}: a comment cites the decision (ADR-NNNN) or rule, not the issue or phase that wrote it (docs/development-process.md#identifiers)"
             ));
         }
         if history < limit {
             return Err(format!(
-                "{history} 'Phase N' and '`#N`' references in Rust under crates/ and tests/, below {limit}: lower HISTORY_REFS in tools/xtask/src/refs.rs to {history}"
+                "{history} 'Phase N' and 'ISS-NNNN' references in Rust under crates/ and tests/, below {limit}: lower HISTORY_REFS in tools/xtask/src/refs.rs to {history}"
             ));
         }
         println!(

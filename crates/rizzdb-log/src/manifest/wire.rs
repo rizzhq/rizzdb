@@ -52,7 +52,7 @@ fn snapshot_frame_len(data: &[u8]) -> std::result::Result<usize, String> {
     Ok(data.len() - r.remaining())
 }
 
-/// Recovery's read of one format 8 file (Phase 26 spec, "Recovery of a manifest"; ADR 0036
+/// Recovery's read of one format 8 file (Phase 26 spec, "Recovery of a manifest"; ADR-0036
 /// decision 4): the snapshot, then the edit frames in order up to the first short or
 /// CRC-invalid one, the hole check over the rest, and the final rules.
 pub(super) fn decode_v8(name: &str, data: &[u8]) -> ManifestDecode {

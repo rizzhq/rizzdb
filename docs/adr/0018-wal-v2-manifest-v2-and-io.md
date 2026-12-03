@@ -1,14 +1,24 @@
-# 0018. WAL format 2, manifest v2 and storage I/O
+---
+id: ADR-0018
+title: "WAL format 2, manifest v2 and storage I/O"
+status: accepted
+created: 2026-11-02
+superseded-in-part-by: [ADR-0023, ADR-0036]
+amended-by: [ADR-0029, ADR-0035, ADR-0038]
+note: "amended in Phase 29a (one format check)"
+---
+
+# ADR-0018 — WAL format 2, manifest v2 and storage I/O
 
 - **Status:** Accepted (WAL format 2 and storage I/O parts with the Phase 9 spec; manifest part with the Phase 13a spec, 2026-11-03, amendments below)
-- **Audit (2026-11-26):** Superseded in part by ADR 0023, 0036; amended by ADR 0029, 0035, 0038. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Superseded in part by ADR-0023, ADR-0036; amended by ADR-0029, ADR-0035, ADR-0038. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26, Phase 29a: manifests, WAL segments and record payloads of another
   format, and manifest-less directories (the Phase 19 note no longer holds; [Amendments (Phase
   29a)](#amendments-phase-29a-2026-11-26)).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.6, questions 6 and 10)
-- **Related:** amends ADR 0002, 0011, 0012
+- **Related:** amends ADR-0002, ADR-0011, ADR-0012
 
 ## Context
 
@@ -30,7 +40,7 @@ needs block reads from real files.
   frame only with probability 2^-32 for an attacker who cannot read the WAL (closes the Phase 1
   known limitation in practice).
 - **Salt** from the `Vfs` random source: OS randomness for real files, the seeded RNG in
-  `SimVfs` (amends ADR 0011).
+  `SimVfs` (amends ADR-0011).
 - **Record kinds are versioned** (`kind: u8`, `kind_version: u8`), so physical records could be
   added without a format 3.
 - **Invalid headers:** a header that is too short, has an unknown format byte or (format 2) a
@@ -48,12 +58,12 @@ needs block reads from real files.
   - the **system component**: the catalog history and `next_txn_id`, checkpointed at every
     checkpoint (it is small);
   - one **authority component per table**: rows, key index, `next_sequence`;
-  - **persisted representation components** (ADR 0022).
+  - **persisted representation components** (ADR-0022).
 - The manifest records `next_file_id`; every data file is named by a file id. At recovery,
   files with ids below `next_file_id` that the chosen manifest does not reference are orphans,
   deleted after recovery's own checkpoint (this covers compaction outputs never installed);
   files with higher ids belong to a torn newer manifest and are left and reported, as in P0.
-- One checkpointer writes manifests (ADR 0012); compactions and representation checkpoints go
+- One checkpointer writes manifests (ADR-0012); compactions and representation checkpoints go
   through it.
 
 ### Recovery v2
@@ -93,10 +103,10 @@ measurement.
 
 ### What no longer holds
 
-- ADR 0002: one full checkpoint of the whole state; deleting segments "covered by the
+- ADR-0002: one full checkpoint of the whole state; deleting segments "covered by the
   checkpoint"; replay contiguity from `checkpoint_ts + 1` (now the minimum `replay_from + 1`).
   Re-persisting after recovery stays (step 4).
-- ADR 0012: a manifest naming exactly one checkpoint; bootstrap now writes a manifest v2 with
+- ADR-0012: a manifest naming exactly one checkpoint; bootstrap now writes a manifest v2 with
   an empty system component; orphan cleanup by file id (above).
 
 ## Alternatives considered
@@ -121,7 +131,7 @@ Manifest part accepted with these clarifications ([Phase 13a spec](../archive/ph
 2. **Orphan deletion runs at recovery only**, after a manifest that recovery wrote, and not
    while a manifest numbered above the chosen one exists (then the orphans are reported and kept
    until the next recovery). At runtime, cleanup deletes only files retired by their owners.
-3. **Full-snapshot manifests** (one new `MANIFEST-n` per install; no edit log), as ADR 0012.
+3. **Full-snapshot manifests** (one new `MANIFEST-n` per install; no edit log), as ADR-0012.
 4. **Id-named files are written in place**, synced, and made reachable only by a manifest.
 5. **Catalog history** = the catalog records with `commit_ts ≤` the system component's
    `replay_from`, encoded with the WAL record codec; replayed catalog records at or below it are
@@ -132,7 +142,7 @@ Manifest part accepted with these clarifications ([Phase 13a spec](../archive/ph
    representations arrive in Phase 14).
 8. **Row-level validation at recovery** reads the recovering authority at `commit_ts − 1`; no
    full state is built.
-9. **Operator option** `InvalidRecordPolicy::StopBefore` (ADR 0017 amendment 8's follow-up),
+9. **Operator option** `InvalidRecordPolicy::StopBefore` (ADR-0017 amendment 8's follow-up),
    with the WAL suffix moved to `lost-*.wal` after the re-persist; default `Fail`.
 10. **Replay streams** one segment at a time.
 11. A format 1 database always gets a format 2 manifest at its first recovery (forced
@@ -146,7 +156,7 @@ Manifest part accepted with these clarifications ([Phase 13a spec](../archive/ph
 
 "When authorities hold back retention, the checkpointer checkpoints them" (WAL retention) is read
 for LSM tables as: a checkpoint flushes an LSM memtable once its table holds back
-`checkpoint_wal_bytes / 2` of WAL (and in the cases ADR 0014 amendment 13 lists); below that the
+`checkpoint_wal_bytes / 2` of WAL (and in the cases ADR-0014 amendment 13 lists); below that the
 memtable stays in the WAL and the table's `replay_from` stays below the manifest's
 `checkpoint_ts`. With the checkpoint task the WAL held back for LSM memtables stays below `1.5 ×
 checkpoint_wal_bytes` plus a segment. Carry-forward (amendment 6) raises `replay_from` only for
@@ -156,14 +166,14 @@ checkpoints".
 
 ### Amendment note (Phase 14 spec, 2026-11-03)
 
-Persisted derived components (manifest entry kind 5, ADR 0022 as amended) hold the WAL:
+Persisted derived components (manifest entry kind 5, ADR-0022 as amended) hold the WAL:
 `min_replay_from` covers the system, table and persisted derived components; `rebuild-required`
 (kind 4) stays the only state that does not hold it. A changed, attached representation is
 rewritten once it holds back `max(checkpoint_wal_bytes / 2, F)` of WAL (`F` its file's length),
 so with the checkpoint task the WAL it holds stays below `max(1.5 × checkpoint_wal_bytes, F +
 checkpoint_wal_bytes)` plus a segment and the frames in flight; a representation not attached at
 a checkpoint becomes `rebuild-required` at that install. A stalled committer's help checkpoint
-(no executor, ADR 0014 amendment 12) never writes a representation file: it keeps the entry
+(no executor, ADR-0014 amendment 12) never writes a representation file: it keeps the entry
 while it holds back less than `2 × max(checkpoint_wal_bytes / 2, F)` of WAL and turns it
 `rebuild-required` from there, releasing that WAL (code review of Phase 14 item 6, M1). Decided
 by agent judgment (delegated 2026-11-02), [Phase 14
@@ -196,7 +206,7 @@ decision log row 22).
   deletes only the files that their owners retired. A fresh scan at an install would see the
   runs that this process's compactions retired from the chosen manifest. Those runs are no
   longer referenced by the new manifest, but live readers' roots still hold them, so deleting
-  them would break README invariant 6 and ADR 0015's readable old roots. The frozen names
+  them would break README invariant 6 and ADR-0015's readable old roots. The frozen names
   belong to no in-memory owner: recovery loaded only the chosen manifest's files. LevelDB keeps
   the same rule: its obsolete-file removal spares `pending_outputs_` and every file of every
   live version (`db/db_impl.cc`).
@@ -212,11 +222,11 @@ decision log row 22).
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The engine writes and reads only WAL segment format 6 and payload format 6; formats 1–5 are refused; the frame header adds `synced_through` (ADR 0023 decision 5).
-- Manifest v2 with full-snapshot manifests and "no edit log" is replaced by the manifest v8 edit log; v2–v7 are refused (ADR 0036).
-- Persisted representation components are bitmap indexes only; ordered indexes live in the table component (ADR 0035, ADR 0029 decision 1).
-- Runtime cleanup removes manifests first and does not list the directory (ADR 0036 decisions 2 and 6).
-- The `Vfs` also has the lock, `exists`, export and preallocation (ADR 0038).
+- The engine writes and reads only WAL segment format 6 and payload format 6; formats 1–5 are refused; the frame header adds `synced_through` (ADR-0023 decision 5).
+- Manifest v2 with full-snapshot manifests and "no edit log" is replaced by the manifest v8 edit log; v2–v7 are refused (ADR-0036).
+- Persisted representation components are bitmap indexes only; ordered indexes live in the table component (ADR-0035, ADR-0029 decision 1).
+- Runtime cleanup removes manifests first and does not list the directory (ADR-0036 decisions 2 and 6).
+- The `Vfs` also has the lock, `exists`, export and preallocation (ADR-0038).
 - Still holds: components with `replay_from`, the `next_file_id` lease, the recovery steps, no `mmap`, the decoded-block cache.
 
 ## Amendments (Phase 29a, 2026-11-26)
@@ -224,7 +234,7 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-26, Phase 29a: manifests
 
 One typed error replaces per-version recognition ([Phase 29a
-spec](../archive/phases/phase-29a-deletion.md), "Format check"; ADR 0036's amendment of the same date).
+spec](../archive/phases/phase-29a-deletion.md), "Format check"; ADR-0036's amendment of the same date).
 The "Amendment note (Phase 19, 2026-11-14)" no longer holds for manifests and manifest-less
 directories:
 
@@ -232,7 +242,7 @@ directories:
   `Error::UnsupportedFormat { kind: FormatKind::Manifest, found, expected: 8 }` on its magic
   alone, with no CRC check. **An older manifest magic 1–7 is never a fallback and never a
   leftover**: `create` refuses the directory (`DatabaseExists`) and deletes nothing. Format
-  byte 0 keeps the CRC-first rule (a torn file unless its CRC is valid; ADR 0036's amendment
+  byte 0 keeps the CRC-first rule (a torn file unless its CRC is valid; ADR-0036's amendment
   says why).
 - Without a valid manifest, `open` refuses a directory that holds data (`holds_data`: a P0
   checkpoint name above timestamp 0, a `.seg` leftover, a WAL segment that holds data) with

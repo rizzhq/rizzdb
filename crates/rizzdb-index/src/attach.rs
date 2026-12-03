@@ -1,4 +1,4 @@
-//! The handover's attach (Phase 11 spec, "Lifecycle handover", steps 4 and 5; ADR 0016
+//! The handover's attach (Phase 11 spec, "Lifecycle handover", steps 4 and 5; ADR-0016
 //! amendment 7): the catch-up of a private writer from the commit stream, and the attach under
 //! the commit section that applies the queued records, publishes the root and inserts the
 //! writer into the synchronous set. The engine's handover state machine calls them.

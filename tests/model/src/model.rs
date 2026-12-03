@@ -9,7 +9,7 @@ use rizzdb_core::{
     Value,
 };
 
-/// Phase 23: an ordered index as the model knows it (ADR 0029, 0030). The model creates it
+/// Phase 23: an ordered index as the model knows it (ADR-0029, ADR-0030). The model creates it
 /// complete (a history's create and its wait are one step): `CreateIndex` and then
 /// `IndexReady`, or `DropIndex` for a unique build over duplicates.
 #[derive(Clone, Debug)]
@@ -371,7 +371,7 @@ impl Model {
         Ok(())
     }
 
-    /// Phase 23 (ADR 0029 decision 5): the catalog version of `table`'s latest ordered-index
+    /// Phase 23 (ADR-0029 decision 5): the catalog version of `table`'s latest ordered-index
     /// create or drop at or below `version`.
     fn index_version(&self, version: CatalogVersion, table: TableId) -> CatalogVersion {
         self.ordered
@@ -520,7 +520,7 @@ impl Model {
             }
         }
 
-        // Phase 23 (ADR 0029 decision 4): a unique-index tuple a write takes (its image's,
+        // Phase 23 (ADR-0029 decision 4): a unique-index tuple a write takes (its image's,
         // differing from the committed version's) conflicts if a commit after the snapshot
         // took or freed it; in write-set order, the indexes by id.
         for ((table, id), op) in &txn.writes {
@@ -547,7 +547,7 @@ impl Model {
             }
         }
 
-        // Phase 16 (ADR 0020): a writer whose snapshot predates an ADD or DROP of a table it
+        // Phase 16 (ADR-0020): a writer whose snapshot predates an ADD or DROP of a table it
         // put rows into fails (after the conflict checks, as the engine).
         let latest = self.latest_catalog_version();
         for ((table, _), op) in &txn.writes {
@@ -559,7 +559,7 @@ impl Model {
                 return Err(Error::SchemaChanged { table: *table });
             }
         }
-        // Phase 23 (ADR 0029 decision 5): a writer of a table (deletes included) whose
+        // Phase 23 (ADR-0029 decision 5): a writer of a table (deletes included) whose
         // snapshot predates an ordered index's create or drop on it.
         let written: BTreeSet<TableId> = txn.writes.keys().map(|(t, _)| *t).collect();
         for table in written {
@@ -893,7 +893,7 @@ impl ModelTxn {
         Ok(rows.into_iter().map(|(_, id, row)| (id, row)).collect())
     }
 
-    /// Phase 23 (ADR 0029 decision 4): the write of `row` (as row `id`, `None` for an insert)
+    /// Phase 23 (ADR-0029 decision 4): the write of `row` (as row `id`, `None` for an insert)
     /// takes, per unique index of the snapshot, its non-NULL tuple unless the row holds it in
     /// this transaction's view; a visible committed row the transaction did not write, or one
     /// of its own rows, holding the tuple is `UniqueViolation` (the first index by id).
@@ -911,7 +911,7 @@ impl ModelTxn {
             if current.as_ref().and_then(|c| ix.prefix(def, c)).as_ref() == Some(&p) {
                 continue;
             }
-            // The probe of an index dropped since the snapshot is skipped (ADR 0030
+            // The probe of an index dropped since the snapshot is skipped (ADR-0030
             // decision 7: the drop's `index_version` refuses the commit).
             let committed_owner = ix.dropped.is_none()
                 && committed.iter().any(|(owner, r)| {
@@ -947,7 +947,7 @@ impl ModelTxn {
     /// # Errors
     ///
     /// `UnknownIndex` for an index outside the snapshot's catalog; `NotCovered` unless it is
-    /// ready at the snapshot and not dropped since (ADR 0030 decision 7).
+    /// ready at the snapshot and not dropped since (ADR-0030 decision 7).
     pub fn index_read(
         &self,
         m: &Model,

@@ -408,7 +408,7 @@ fn x5_values_ascending_and_typed() {
         load_craft(&c),
         "X5: position 0: value 0 Int64(1) is not of type Text",
     );
-    // NULL is allowed (ADR 0008) and sorts first.
+    // NULL is allowed (ADR-0008) and sorts first.
     let mut c = valid();
     c.values.insert(0, (Value::Null, bitmap(&[(0, &[2])])));
     load_craft(&c).unwrap();

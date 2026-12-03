@@ -1,6 +1,6 @@
 //! The reference query evaluator (Phase 6 spec, "Reference evaluator"): row at a time over a
-//! snapshot's rows, with the ADR 0010 semantics, written independently of the engine's batch
-//! operators. Its results are batches of at most [`REFERENCE_BATCH_ROWS`] rows (ADR 0021).
+//! snapshot's rows, with the ADR-0010 semantics, written independently of the engine's batch
+//! operators. Its results are batches of at most [`REFERENCE_BATCH_ROWS`] rows (ADR-0021).
 //! Also the result comparison with the float tolerance.
 
 use std::cmp::Ordering;
@@ -120,7 +120,7 @@ impl Acc {
         self.non_null += 1;
         match v {
             Value::Int64(x) => self.int_sum += i128::from(*x),
-            // Phase 22 (ADR 0026 decision 5): decimals sum their units exactly.
+            // Phase 22 (ADR-0026 decision 5): decimals sum their units exactly.
             Value::Decimal(d) => self.int_sum += i128::from(d.units()),
             Value::Float64(x) => {
                 self.float_sum += x.get();
@@ -145,7 +145,7 @@ impl Acc {
     fn finish(&self, agg: &BoundAgg) -> Result<(Value, f64), Error> {
         // Phase 6 spec, "Reference evaluator": a finite part that can overflow makes any order's
         // result legitimate (unchecked); integral inputs below 2^53 and infinite/NaN outcomes are
-        // order-independent (exact); otherwise the ADR 0010 relative bound.
+        // order-independent (exact); otherwise the ADR-0010 relative bound.
         let tol = |abs: f64| {
             if abs > f64::MAX / 2.0 {
                 f64::INFINITY

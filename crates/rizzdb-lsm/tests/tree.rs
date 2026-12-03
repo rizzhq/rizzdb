@@ -441,7 +441,7 @@ impl Harness {
                 return;
             };
             if self.traffic && plan.level == 0 {
-                // ADR 0037 rule 4: under traffic level 0 leaves only by its own rules (a merge
+                // ADR-0037 rule 4: under traffic level 0 leaves only by its own rules (a merge
                 // into L1, an intra-L0 merge, a trivial move), never by a push-down.
                 assert_ne!(
                     plan.kind,
@@ -527,7 +527,7 @@ impl Harness {
                 assert!(edit.added.len() <= 1, "a GC rewrite has one output");
             }
             if plan.kind == CompactionKind::IntraL0 {
-                // ADR 0037: one output, never split, at the inputs' place in level 0.
+                // ADR-0037: one output, never split, at the inputs' place in level 0.
                 assert!(edit.added.len() <= 1, "an intra-L0 merge has one output");
                 assert_eq!(edit.level, 0);
                 // (Flushes since the pick put newer runs in front.)
@@ -1119,7 +1119,7 @@ fn a_level_zero_gc_rewrite_keeps_tombstones_over_older_level_zero_runs() {
         ..tiny_config()
     };
     let mut h = Harness::new(config);
-    // ADR 0037: a level 1 under level 0's key hull, so level 0's byte rule (`O = 0`) does not
+    // ADR-0037: a level 1 under level 0's key hull, so level 0's byte rule (`O = 0`) does not
     // take it down first.
     fence(&mut h, 1);
     // Older L0 run, then a newer one with shadowed garbage and a tombstone over the older run.
@@ -1213,7 +1213,7 @@ fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collec
     h.horizon = 5;
     assert!(!at_base(h.version.keys(), 0, 0));
     assert_eq!(droppable(h.version.keys(), 0, 0, Timestamp::new(5)), 0);
-    // ADR 0037 rule 4: not under write traffic (nor when not idle).
+    // ADR-0037 rule 4: not under write traffic (nor when not idle).
     assert!(
         Picker::new()
             .pick_with(
@@ -1244,7 +1244,7 @@ fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collec
 }
 
 /// A level-1 run spanning keys 0 to 9 (two entries at `ts`), under level 0's key hull of the
-/// tests below: level 0's byte rule then needs `B0 × l0_overlap_ratio ≥ O` (ADR 0037).
+/// tests below: level 0's byte rule then needs `B0 × l0_overlap_ratio ≥ O` (ADR-0037).
 fn fence(h: &mut Harness, ts: u64) {
     put_run(
         h,
@@ -1254,7 +1254,7 @@ fn fence(h: &mut Harness, ts: u64) {
     );
 }
 
-/// ADR 0037 rule 4 (spec exit 3, `tombstone_push_down_waits_for_the_byte_rule`): a
+/// ADR-0037 rule 4 (spec exit 3, `tombstone_push_down_waits_for_the_byte_rule`): a
 /// tombstone-heavy level-0 run of a tree that is not idle waits for level 0's byte rule (no
 /// push-down of its own, under traffic or without an idle interval or within the cost limit),
 /// then leaves with the other level-0 runs in the L0 → L1 merge, and its tombstone drops at the
@@ -1342,7 +1342,7 @@ fn tombstone_push_down_waits_for_the_byte_rule() {
     h.check();
 }
 
-/// ADR 0037 rule 1: a level 0 without level-1 overlap (`O = 0`) goes into level 1 whatever its
+/// ADR-0037 rule 1: a level 0 without level-1 overlap (`O = 0`) goes into level 1 whatever its
 /// run count, under traffic too (a merge when it holds garbage, else a trivial move). Work
 /// item 9's trivial push-down under traffic is subsumed: a level-0 push-down without overlap is
 /// rule 1's step.
@@ -1649,7 +1649,7 @@ fn scores_pick_the_highest_level_and_round_robin() {
 #[test]
 fn every_kind_occurs_in_random_histories() {
     // Deterministic coverage of the proptest's operations: merges, trivial moves, GC
-    // rewrites, push-downs and intra-L0 merges (ADR 0037) all happen.
+    // rewrites, push-downs and intra-L0 merges (ADR-0037) all happen.
     use rand::{Rng, SeedableRng};
     let seed = rizzdb_seed::env_seed().unwrap_or(0x13b4);
     eprintln!("seed={seed} reproduce: RIZZDB_SEED={seed} cargo nextest run every_kind_occurs");
@@ -1659,7 +1659,7 @@ fn every_kind_occurs_in_random_histories() {
         // Every other history on deep trees (a larger key space, longer), so kinds occur below
         // L1 too.
         let deep = round % 2 == 1;
-        // Every fourth history: many keys under a large level 1 (ADR 0037), so level 0 stays
+        // Every fourth history: many keys under a large level 1 (ADR-0037), so level 0 stays
         // below the byte rule and its runs are merged within level 0 (groups and the cap).
         let wide = round % 4 == 0;
         let (keys, len) = if deep || wide {
@@ -1739,7 +1739,7 @@ fn every_kind_occurs_in_random_histories() {
     );
 }
 
-/// Phase 23 (ADR 0030 decision 3; review of item 7a): with `building`, a tree whose level 5
+/// Phase 23 (ADR-0030 decision 3; review of item 7a): with `building`, a tree whose level 5
 /// (`LEVELS − 2`) is far over its target never compacts it into the reserved last level, by
 /// score or by push-down of its tombstones; no plan drops a tombstone; and a GC rewrite of its
 /// shadowed versions still runs. Without `building` the same tree compacts level 5 down.
@@ -1788,7 +1788,7 @@ fn a_building_tree_never_compacts_into_the_reserved_last_level() {
     assert!(gc.keep_tombstones && !gc.at_base(&k(3)));
 }
 
-/// ADR 0037 rule 5 (spec exit 3, `l0_score_zero_without_group`): a level 0 with `l0_trigger`
+/// ADR-0037 rule 5 (spec exit 3, `l0_score_zero_without_group`): a level 0 with `l0_trigger`
 /// runs of dissimilar sizes, below the byte rule and the cap, scores 0, so GC still runs.
 #[test]
 fn l0_score_zero_without_group() {
@@ -1827,7 +1827,7 @@ fn l0_score_zero_without_group() {
     h.check();
 }
 
-/// ADR 0037 rule 2 (spec exit 3, `intra_l0_output_is_one_run`): an intra-L0 merge whose inputs
+/// ADR-0037 rule 2 (spec exit 3, `intra_l0_output_is_one_run`): an intra-L0 merge whose inputs
 /// exceed `run_target_bytes` writes one run, at the merged runs' place in level 0.
 #[test]
 fn intra_l0_output_is_one_run() {
@@ -1870,7 +1870,7 @@ fn intra_l0_output_is_one_run() {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..rizzdb_seed::proptest_config() })]
 
-    /// ADR 0037 rule 2 (spec exit 3, `intra_l0_merge_keeps_versions`): an intra-L0 merge of a
+    /// ADR-0037 rule 2 (spec exit 3, `intra_l0_merge_keeps_versions`): an intra-L0 merge of a
     /// random contiguous group of random level-0 runs (puts and tombstones, over older level-0
     /// runs and level-1 runs holding the same keys) at a random horizon writes exactly the drop
     /// rule's output of a merge of its inputs, with the older level-0 runs outside the group and

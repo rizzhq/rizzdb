@@ -1,6 +1,6 @@
-//! The P0 delta store (ADR 0007; Phase 4 spec, "Delta store and merge", "Delta retention").
+//! The P0 delta store (ADR-0007; Phase 4 spec, "Delta store and merge", "Delta retention").
 //! Since Phase 11 the test oracle of the delta log ([`crate::memtable::DeltaRoot`]); since Phase 25b
-//! without the segment merge (ADR 0035 decision 3).
+//! without the segment merge (ADR-0035 decision 3).
 
 use std::collections::{BTreeMap, VecDeque};
 

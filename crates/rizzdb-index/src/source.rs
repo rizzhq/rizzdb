@@ -1,4 +1,4 @@
-//! How the index code reads a table's rows (Phase 29c, ADR 0041 decision 5): a narrow read
+//! How the index code reads a table's rows (Phase 29c, ADR-0041 decision 5): a narrow read
 //! contract that the engine implements for its table reader. A type parameter with an
 //! associated cursor type, so a settle or a build gains no dynamic dispatch and no allocation,
 //! and reads at the same points and under the same locks as through the reader itself.

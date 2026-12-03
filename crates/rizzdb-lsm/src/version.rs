@@ -266,7 +266,7 @@ impl Levels {
             .flat_map(|(l, runs)| runs.iter().map(move |r| (l, r)))
     }
 
-    /// Phase 61 (`#36`): about how many entries of the tree's runs have a key in `[lower,
+    /// Phase 61 (ISS-0036): about how many entries of the tree's runs have a key in `[lower,
     /// upper]` ([`RunHandle::estimate_entries`] summed; memtables not counted).
     pub fn estimate_entries(
         &self,

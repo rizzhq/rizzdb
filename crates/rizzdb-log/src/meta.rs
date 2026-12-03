@@ -27,7 +27,7 @@ pub struct TableMeta {
 /// the catalog-record rules, known tables, non-empty strictly sorted mutations,
 /// `check_row`). The row-level rules (delete of a missing row, changed or duplicate primary
 /// key) are checked only by `crate::DurableState`: at recovery, by the shadow validator and
-/// by the test support's `MirroredDurable` (ADR 0017 amendment 8).
+/// by the test support's `MirroredDurable` (ADR-0017 amendment 8).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DurableMeta {
     /// Last applied commit timestamp.
@@ -44,7 +44,7 @@ pub struct DurableMeta {
     pub lifecycle: CatalogLifecycle,
 }
 
-/// Phase 23 (ADR 0030): what happened to indexes after their creation. Dropped indexes stay in
+/// Phase 23 (ADR-0030): what happened to indexes after their creation. Dropped indexes stay in
 /// their map, so ids stay dense and are never reused.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogLifecycle {
@@ -104,7 +104,7 @@ impl CatalogLifecycle {
 
 impl DurableMeta {
     /// Phase 23: the indexes that are representations, in id order: bitmap indexes not
-    /// dropped (ordered indexes are trees of their table, ADR 0029 decision 1).
+    /// dropped (ordered indexes are trees of their table, ADR-0029 decision 1).
     pub fn bitmap_indexes(&self) -> impl Iterator<Item = (&IndexId, &(IndexDef, Timestamp))> + '_ {
         self.indexes.iter().filter(|(id, (def, _))| {
             !def.bitmap_positions().is_empty() && !self.lifecycle.index_dropped.contains_key(id)
@@ -237,7 +237,7 @@ pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) 
     }
 }
 
-/// Phase 22 (ADR 0027): a patch's slots against the definition at the record's catalog version:
+/// Phase 22 (ADR-0027): a patch's slots against the definition at the record's catalog version:
 /// in range, live, not key columns, each value admitted by its column's type and NULL only in
 /// a nullable column.
 fn check_patch(def: &TableDef, slots: &[(ColumnId, Value)]) -> Result<(), String> {
@@ -333,14 +333,14 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                 CatalogChange::AlterTable { table, change } => {
                     validate_alter(view, *table, change, ts, c.catalog_version).map(|_| ())
                 }
-                // Phase 23 (ADR 0030): drops and readiness of live objects.
+                // Phase 23 (ADR-0030): drops and readiness of live objects.
                 change => validate_lifecycle(view, change),
             }
         }
     }
 }
 
-/// Phase 23 (ADR 0030): checks a `DropIndex` or `IndexReady` against the catalog: the index
+/// Phase 23 (ADR-0030): checks a `DropIndex` or `IndexReady` against the catalog: the index
 /// exists and is not dropped; `IndexReady` names an ordered index not
 /// ready yet.
 pub(crate) fn validate_lifecycle(

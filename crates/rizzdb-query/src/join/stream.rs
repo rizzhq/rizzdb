@@ -1,4 +1,4 @@
-//! Phase 62 (`#34`): a hash join whose probe side streams into its consumer.
+//! Phase 62 (ISS-0034): a hash join whose probe side streams into its consumer.
 //!
 //! An `Aggregate` over a `Join` used to materialize both inputs and the whole join result
 //! before folding it (the analytics "revenue by category" joined every `order_items` row:
@@ -142,7 +142,7 @@ pub(super) fn stream_join(
             config.join_memory_budget,
         )
     })?;
-    // Phase 64 (`#37`): the build side's columns and table.
+    // Phase 64 (ISS-0037): the build side's columns and table.
     crate::budget::charge_checked(
         estimate_columnar_build_bytes(&build_cols, build_len) + build_len * 24,
     )?;

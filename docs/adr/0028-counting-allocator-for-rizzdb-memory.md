@@ -1,11 +1,19 @@
-# 0028. A counting allocator for `rizzdb-memory`
+---
+id: ADR-0028
+title: "A counting allocator for `rizzdb-memory`"
+status: accepted
+created: 2026-11-16
+note: "(Phase 22)"
+---
+
+# ADR-0028 — A counting allocator for `rizzdb-memory`
 
 - **Status:** Accepted (2026-11-16, code review of Phase 22 item 11; agent judgment under the
 - **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code.
   P2 delegation)
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-22-keys-and-types](../archive/phases/phase-22-keys-and-types.md)
-- **Related:** ADR 0011 (disallowed APIs); [development process](../development-process.md)
+- **Related:** ADR-0011 (disallowed APIs); [development process](../development-process.md)
   ("No `unsafe` without an ADR")
 
 ## Context

@@ -19,7 +19,7 @@ use super::{LsmAuthority, entry_tree, retry_after, std_lock};
 pub(super) struct CompactionState {
     picker: Picker,
     job: Option<Compaction>,
-    /// Phase 26 (ADR 0037 rule 4): the WAL append counter at this tree's last idle push-down
+    /// Phase 26 (ADR-0037 rule 4): the WAL append counter at this tree's last idle push-down
     /// from level 0 (0, the open's start, before the first): the cost limit's mark. In memory.
     idle_push_at: u64,
     /// Consecutive failed attempts (not `StorageCorrupted`, which stops the tree).
@@ -333,7 +333,7 @@ impl LsmAuthority {
             let traffic = Self::tree_traffic(&root, tree);
             drop(root);
             let activity = self.tree_activity(tree, traffic, state.idle_push_at);
-            // Phase 23 (ADR 0030 decision 3): a building index tree reserves its last level and
+            // Phase 23 (ADR-0030 decision 3): a building index tree reserves its last level and
             // keeps its tombstones.
             let building = self.index_building(tree);
             let Some(plan) = state
@@ -370,7 +370,7 @@ impl LsmAuthority {
             }
         }
         let job = state.job.take().expect("done");
-        // ADR 0037 rule 4: a push-down from level 0 that rewrites is an idle one (the picker
+        // ADR-0037 rule 4: a push-down from level 0 that rewrites is an idle one (the picker
         // allows no other); its install moves the cost limit's mark.
         let idle_push = job.plan().level == 0 && job.plan().kind == CompactionKind::PushDown;
         let written = job.bytes_written();

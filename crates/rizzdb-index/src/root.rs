@@ -1,17 +1,17 @@
 //! The published data readers own: one index root and its positions (Phase 24b,
-//! ADR 0033), and the bit helpers that write a position's bitmaps.
+//! ADR-0033), and the bit helpers that write a position's bitmaps.
 
 use rizzdb_core::{Timestamp, Value};
 
 use crate::pbitmap::PBitmap;
 use crate::pmap::PMap;
 
-/// One position's state in a root (Phase 24b, ADR 0033 decision 2): its bitmaps, D and D's
+/// One position's state in a root (Phase 24b, ADR-0033 decision 2): its bitmaps, D and D's
 /// timestamp order, as one index's were before.
 #[derive(Clone, Default)]
 pub struct PositionRoot {
     /// Code (value, or band of a banded position) → `RowId.sequence` of every row that may
-    /// hold it at a covered snapshot (superset, ADR 0008).
+    /// hold it at a covered snapshot (superset, ADR-0008).
     pub bitmaps: PMap<Value, PBitmap>,
     /// D (Phase 7c): rows whose bits may be inexact for some covered snapshot; every row
     /// outside D has exactly the bit of its visible code.
@@ -46,7 +46,7 @@ impl PositionRoot {
 }
 
 /// What readers load: one index state, published by one commit or prune install. Phase 24b
-/// (ADR 0033): one root for every position of the index, so a capture is one load; `lower`
+/// (ADR-0033): one root for every position of the index, so a capture is one load; `lower`
 /// and `rows` are index-wide.
 #[derive(Clone)]
 pub struct IndexRoot {

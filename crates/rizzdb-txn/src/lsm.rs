@@ -1,4 +1,4 @@
-//! The LSM authority (ADR 0014; Phase 13b spec, "Memtable", "Read paths", "Flush", "Leveled
+//! The LSM authority (ADR-0014; Phase 13b spec, "Memtable", "Read paths", "Flush", "Leveled
 //! compaction", "`LsmAuthority`", "Durability methods"): a table's rows as a row tree (`RowId →
 //! row image`) and a key tree (primary key → `RowId`), each a memtable plus levels of runs
 //! (`rizzdb-lsm`), published together in one root per table.
@@ -90,7 +90,7 @@ type Handle = std::sync::Arc<RunHandle>;
 
 /// The LSM authority of one table. `#[doc(hidden)] pub` (in a private module, so not nameable
 /// outside the crate) because [`TableProbe::lsm`](crate::TableProbe::lsm) returns it (Phase
-/// 29a, ADR 0024 amendment: the probe trait it returned had this one implementor); its
+/// 29a, ADR-0024 amendment: the probe trait it returned had this one implementor); its
 /// methods are `pub(crate)`.
 #[doc(hidden)]
 pub struct LsmAuthority {
@@ -151,15 +151,15 @@ pub struct LsmAuthority {
     /// Per tree, the `StorageCorrupted` error its compaction met (review 13b-11): the tree's
     /// compaction stops and commits to the table fail fast in `admit_write`.
     corrupt: std::sync::Mutex<std::collections::BTreeMap<Tree, Error>>,
-    /// Phase 23 (ADR 0029 decision 1): the table's ordered indexes attached to its storage,
+    /// Phase 23 (ADR-0029 decision 1): the table's ordered indexes attached to its storage,
     /// with their build state (every install lists them; a leaf mutex held O(indexes)).
     index_states:
         std::sync::Mutex<std::collections::BTreeMap<rizzdb_core::IndexId, IndexTreeState>>,
-    /// Phase 23 item 7b (ADR 0030 decision 4): the indexes whose completion flag is set
+    /// Phase 23 item 7b (ADR-0030 decision 4): the indexes whose completion flag is set
     /// (in the commit section; a leaf mutex, O(log indexes) per unique probe and validation).
     complete: std::sync::Mutex<std::collections::BTreeSet<rizzdb_core::IndexId>>,
     any_corrupt: AtomicBool,
-    /// Phase 26 (ADR 0037 rule 4): per tree, the WAL append counter at its last run-writing
+    /// Phase 26 (ADR-0037 rule 4): per tree, the WAL append counter at its last run-writing
     /// flush install (absent: 0, the open's start); with the traffic flag, the idle mark. A
     /// write into a memtable needs no mark of its own: while its entry is in a memtable the
     /// traffic flag is set, and the flush that takes it out sets a later mark. In memory, so

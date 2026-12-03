@@ -1,7 +1,7 @@
 //! Anomaly catalogue (Phase 0 spec, exit criteria 3 and 4).
 //!
 //! Each test pins one expected outcome of snapshot isolation with first-committer-wins
-//! (ADR 0005). Cases follow refs/toydb/src/storage/testscripts/mvcc/anomaly_* plus the
+//! (ADR-0005). Cases follow refs/toydb/src/storage/testscripts/mvcc/anomaly_* plus the
 //! primary-key and DDL rules of the spec.
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.

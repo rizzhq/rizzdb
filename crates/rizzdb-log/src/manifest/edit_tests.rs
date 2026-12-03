@@ -1,6 +1,6 @@
 //! Format 8's edit log (Phase 26 test plan, exit 2): the golden encoding of each op, the apply
-//! goldens on fixed base entries (payload version 1's rules, ADR 0036 decision 1), and each rule
-//! of recovery's read (ADR 0036 decision 4), each with its own test.
+//! goldens on fixed base entries (payload version 1's rules, ADR-0036 decision 1), and each rule
+//! of recovery's read (ADR-0036 decision 4), each with its own test.
 
 use std::collections::BTreeMap;
 
@@ -928,7 +928,7 @@ fn edit_apply_goldens_ops_in_order() {
     );
 }
 
-// ---- recovery's read (ADR 0036 decision 4; Phase 26 spec, "Recovery of a manifest") ---------
+// ---- recovery's read (ADR-0036 decision 4; Phase 26 spec, "Recovery of a manifest") ---------
 
 /// `base()` numbered `n`.
 fn base_n(n: u64) -> ManifestV2 {

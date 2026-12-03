@@ -1,11 +1,11 @@
-//! The LSM row store of RizzDB (ADR 0014; Phase 13b spec): key encodings, an in-house XXH64
+//! The LSM row store of RizzDB (ADR-0014; Phase 13b spec): key encodings, an in-house XXH64
 //! and Bloom filter, the run file format with its writer and reader, the block cache and the
 //! key log (the key tree's memtable), levels and versions, read and merge iterators, flushes and
 //! leveled compaction. The crate knows no transactions, locks or pins: it reads
 //! immutable files and memtable roots and writes files; the authority in `rizzdb-txn` owns
 //! publication and horizons.
 //!
-//! [`memtable`] is the delta log (ADR 0016), the row tree's memtable of every LSM table; until
+//! [`memtable`] is the delta log (ADR-0016), the row tree's memtable of every LSM table; until
 //! Phase 29b it was the crate `rizzdb-column`. [`colscan`] is the table-columns scan of an LSM
 //! table (until Phase 29b in `rizzdb-txn`).
 

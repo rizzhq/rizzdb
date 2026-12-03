@@ -101,7 +101,7 @@ pub(crate) struct StorageView {
     /// Heap bytes of the active and frozen memtables.
     pub memtable_bytes: usize,
     /// The WAL append counter when the active memtable's oldest entry was applied (the
-    /// WAL-retention rule; ADR 0037 decision 1; `Durable::appended_counter`).
+    /// WAL-retention rule; ADR-0037 decision 1; `Durable::appended_counter`).
     pub active_wal_from: Option<u64>,
     /// The first tree in list order whose level 0 holds at least `l0_stop` runs.
     pub l0_full: Option<Tree>,
@@ -155,7 +155,7 @@ pub(super) fn row_id(sequence: u64) -> RowId {
     RowId::new(sequence)
 }
 
-/// A key-range bound as key-tree bytes: the key tree's keys are `Key` bytes (ADR 0025), so a
+/// A key-range bound as key-tree bytes: the key tree's keys are `Key` bytes (ADR-0025), so a
 /// range of encoded keys is a range of tree keys as it is.
 fn bound_key(b: Bound<&Key>) -> Bound<&[u8]> {
     match b {
@@ -554,7 +554,7 @@ impl TableReader for LsmAuthority {
         Ok(Self::owner_in(&root, key.as_bytes(), ts)?.map(row_id))
     }
 
-    /// Phase 23 (ADR 0029 decision 3): one root; the merged index tree from `prefix`, runs
+    /// Phase 23 (ADR-0029 decision 3): one root; the merged index tree from `prefix`, runs
     /// skipped by their prefix filters; the first entry with the prefix visible at `ts`.
     fn index_probe(
         &self,

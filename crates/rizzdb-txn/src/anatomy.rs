@@ -26,7 +26,7 @@ pub enum SectionKind {
     /// Anything else (captures of representation builds, statistics reads, tests).
     #[default]
     Other,
-    /// Phase 26 (ADR 0040): a backup's WAL seal (`EngineInner::backup`, step 3), so a run can
+    /// Phase 26 (ADR-0040): a backup's WAL seal (`EngineInner::backup`, step 3), so a run can
     /// read the seal's hold of the section apart from the installs.
     Seal,
 }

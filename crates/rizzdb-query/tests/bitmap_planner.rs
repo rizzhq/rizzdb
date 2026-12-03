@@ -378,7 +378,7 @@ fn rule_a(id: i64) -> i64 {
 
 /// Item 8b: an LSM engine with tables of the same 1 000 rows `(id, a, b, e)`: `tr` (row
 /// table) and `tc` (column-primary), each with bitmap indexes on `a` and `b` built after the
-/// load (clean), and an ordered index on `tr(e)`. Phase 25b (ADR 0035): the projection tables
+/// load (clean), and an ordered index on `tr(e)`. Phase 25b (ADR-0035): the projection tables
 /// `tp` and `tcp` are deleted with projections.
 fn rule_engine() -> Engine {
     rule_engine_with(rizzdb_txn::TestHooks::default())
@@ -447,7 +447,7 @@ fn planned(tx: &Txn<'_>, q: &Query) -> String {
     explain(tx, q).unwrap().to_string()
 }
 
-/// Phase 31 (amending ADR 0032; P2 decision log row 59): the cost model replaces the fixed
+/// Phase 31 (amending ADR-0032; P2 decision log row 59): the cost model replaces the fixed
 /// fractions. On a column-primary table, a 2-column lookup (`SELECT id, a`) beats
 /// `TableColumnsScan` through 50 % (510/1 000 chooses `BitmapScan`) and switches to
 /// `TableColumnsScan` at 60 % (600/1 000). On a row-primary table, the crossover stays around
@@ -667,7 +667,7 @@ fn an_automatic_bitmap_plan_falls_back_on_not_covered_at_run() {
     }
 }
 
-/// Phase 59 (`#32`): `t` (`id`, `c = id % 5`, `v = id % 97`, `u = id % 250`) with a bitmap
+/// Phase 59 (ISS-0032): `t` (`id`, `c = id % 5`, `v = id % 97`, `u = id % 250`) with a bitmap
 /// index on `c`, an ordered index on `(c, v)` and an ordered index on `u` (no bitmap): as a
 /// column-primary table (`oc`) and a row-primary one (`or`).
 fn ordered_cost_engine() -> Engine {
@@ -725,7 +725,7 @@ fn ordered_cost_engine() -> Engine {
     e
 }
 
-/// Phase 59 (`#32`): an ordered index whose equality prefix alone bounds no work (no range, no
+/// Phase 59 (ISS-0032): an ordered index whose equality prefix alone bounds no work (no range, no
 /// `ORDER BY ... LIMIT` pushdown) no longer wins by rule when the cost model can estimate its
 /// rows: a 20 % equality goes to the bitmap scan. A range, an `ORDER BY ... LIMIT` pushdown, or
 /// an ordered column without a bitmap estimate keeps the ordered read. Every plan returns the
@@ -783,7 +783,7 @@ fn an_unbounded_ordered_prefix_competes_on_cost() {
     }
 }
 
-/// Phase 61 (`#36`): `big` (`id`, `c = id % 5`, `v = id`) with 20 000 rows flushed to runs, a
+/// Phase 61 (ISS-0036): `big` (`id`, `c = id % 5`, `v = id`) with 20 000 rows flushed to runs, a
 /// bitmap index on `c` and an ordered index on `v`, column-primary.
 fn range_cost_engine() -> Engine {
     let e = Engine::create(
@@ -831,7 +831,7 @@ fn range_cost_engine() -> Engine {
     e
 }
 
-/// Phase 61 (`#36`): the storage estimates an ordered range from its runs' block index, and a
+/// Phase 61 (ISS-0036): the storage estimates an ordered range from its runs' block index, and a
 /// range without an `ORDER BY ... LIMIT` pushdown competes on cost: the whole table goes to the
 /// column scan, a range with a selective bitmap condition to the bitmap, while a narrow range
 /// (under the estimate's floor) and an `ORDER BY ... LIMIT` keep the ordered read. Results equal

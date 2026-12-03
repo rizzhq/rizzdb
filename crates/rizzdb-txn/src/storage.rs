@@ -7,7 +7,7 @@
 //!   after recovery's re-persist (`LsmAuthority::start_storage`, asserted per step).
 //! - A **storage step** does the first that applies: one step of the oldest frozen memtable's
 //!   flush; a memtable run merge (computed outside, installed in a maintenance-priority commit
-//!   section); the WAL-retention rule (Phase 26, ADR 0037 decision 1: freeze an active
+//!   section); the WAL-retention rule (Phase 26, ADR-0037 decision 1: freeze an active
 //!   memtable once `checkpoint_wal_bytes` of WAL was appended since its first entry; no storage
 //!   decision reads the clock) and the budget rule (freeze the largest active memtable while all
 //!   memtables exceed half the write buffer); one step of a compaction. A table without a manifest entry and
@@ -113,7 +113,7 @@ pub(crate) struct StorageCounters {
     pub compaction_bytes_by_level: [StdAtomicU64; 7],
     /// Bytes installed compactions wrote, per kind (Phase 26 item 26a/0).
     pub compaction_bytes_by_kind: [StdAtomicU64; 5],
-    /// Phase 26 (ADR 0037 rule 4): installed push-downs from level 0 of idle trees.
+    /// Phase 26 (ADR-0037 rule 4): installed push-downs from level 0 of idle trees.
     pub idle_push_downs: StdAtomicU64,
     /// Phase 26: run bytes those push-downs wrote.
     pub idle_push_down_bytes: StdAtomicU64,
@@ -228,7 +228,7 @@ pub struct LsmStats {
     /// Phase 26 (item 26a/0): bytes installed compactions wrote, per kind (as
     /// `compactions_by_kind`).
     pub compaction_bytes_by_kind: [u64; 5],
-    /// Phase 26 (ADR 0037 rule 4): installed push-downs from level 0 of idle trees (each
+    /// Phase 26 (ADR-0037 rule 4): installed push-downs from level 0 of idle trees (each
     /// also counts as a push-down in `compactions_by_kind`).
     pub idle_push_downs: u64,
     /// Phase 26: run bytes those push-downs wrote (the cost limit keeps them at most a quarter
@@ -238,7 +238,7 @@ pub struct LsmStats {
     pub run_merges: u64,
     /// Trees whose compaction met corrupt data and stopped (`corrupt_trees`).
     pub corrupt_trees: u64,
-    /// Phase 26 (ADR 0037 decision 1): freezes by the WAL-retention rule (the age rule's
+    /// Phase 26 (ADR-0037 decision 1): freezes by the WAL-retention rule (the age rule's
     /// place).
     pub wal_retention_freezes: u64,
     /// Freezes by the budget rule.
@@ -300,7 +300,7 @@ pub struct LsmStats {
     /// Phase 25 (item A0): the table-columns scans' and batch streams' counters, summed
     /// (Phase 25 spec, "Scan"; [`crate::capture_scan_stats`] for one query's).
     pub scan: crate::ScanStats,
-    /// Phase 65 (ADR 0043): run files open now (at most `LsmConfig::max_open_runs`).
+    /// Phase 65 (ADR-0043): run files open now (at most `LsmConfig::max_open_runs`).
     pub open_run_files: usize,
     /// Phase 65: reopens of run files the bound had closed.
     pub run_file_reopens: u64,
@@ -513,7 +513,7 @@ impl EngineInner {
                 return Ok(true);
             }
         }
-        // (3) The WAL-retention rule (ADR 0037 decision 1: it bounds replay and WAL retention
+        // (3) The WAL-retention rule (ADR-0037 decision 1: it bounds replay and WAL retention
         // by volume, reading no clock), then the budget rule (commit-section freezes).
         let view = lsm.storage_view();
         let appended = self.commit.wal_appended.load(RELAXED);
@@ -654,7 +654,7 @@ impl EngineInner {
     }
 
     /// Whether the checkpoint task has work: a requested checkpoint, or more WAL bytes
-    /// appended since the last capture than `checkpoint_wal_bytes` (ADR 0018).
+    /// appended since the last capture than `checkpoint_wal_bytes` (ADR-0018).
     fn checkpoint_due(&self) -> bool {
         let appended = self.commit.wal_appended.load(RELAXED);
         let mark = self.checkpoint.checkpoint_wal_mark.load(RELAXED);
@@ -820,7 +820,7 @@ impl EngineInner {
         // Only a tree a compaction can reduce stalls by its level 0: a table without an entry
         // (or with uninstalled runs) does not stall on them; a checkpoint names them (the
         // checkpoint task's, or without an executor a helper's at `l0_stop` uninstalled runs,
-        // ADR 0014 amendment 12) (decided by agent judgment (delegated 2026-11-02)).
+        // ADR-0014 amendment 12) (decided by agent judgment (delegated 2026-11-02)).
         if view.compactable
             && let Some(tree) = view.l0_full
         {
@@ -919,7 +919,7 @@ impl EngineInner {
                 record();
                 return Err(Error::Poisoned);
             }
-            // Phase 26 (ADR 0039 decision 3), point 2 of 3: a stalled committer neither
+            // Phase 26 (ADR-0039 decision 3), point 2 of 3: a stalled committer neither
             // flushes, nor compacts, nor checkpoints after the close, and no task will clear
             // the stall any more (the close wakes this wait).
             if self.close.is_closed() {
@@ -933,7 +933,7 @@ impl EngineInner {
                 if let Some(e) = &help_error {
                     reason = format!("{reason}; last help error: {e}");
                 }
-                // Phase 30b (ADR 0042 decision 4): the failing task's error is the cause.
+                // Phase 30b (ADR-0042 decision 4): the failing task's error is the cause.
                 let cause = self
                     .background_error(crate::TaskName::Storage(stall.table()))
                     .or_else(|| self.background_error(crate::TaskName::Checkpoint))
@@ -994,7 +994,7 @@ impl EngineInner {
     /// steps of one compaction of that tree (until it is below `l0_stop` or the compaction
     /// finished); for the budget rule a freeze of the largest table's active memtable if it has
     /// nothing frozen, then one flush; then, if the table has `l0_stop` uninstalled runs and no
-    /// checkpoint runs, a checkpoint (ADR 0014 amendment 12). Returns whether it did work.
+    /// checkpoint runs, a checkpoint (ADR-0014 amendment 12). Returns whether it did work.
     ///
     /// A storage entry point (Phase 26, `crate::close`): it holds the storage gate across the
     /// step (its checkpoint is nested) and releases it before the committer waits again;

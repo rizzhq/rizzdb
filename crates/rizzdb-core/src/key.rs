@@ -1,6 +1,6 @@
-//! Encoded keys (ADR 0025): the memcomparable encoding of one value per key column.
+//! Encoded keys (ADR-0025): the memcomparable encoding of one value per key column.
 //!
-//! A component is encoded by its physical type (ADR 0026 decision 2), with no type tag (the
+//! A component is encoded by its physical type (ADR-0026 decision 2), with no type tag (the
 //! table's definition fixes each column's type) and no NULL marker (key columns are NOT NULL):
 //!
 //! - `I64` (`Int64`, decimal units, days, microseconds): 8 bytes big-endian of
@@ -13,7 +13,7 @@
 //! equals the lexicographic order of their value tuples under `Value`'s order, and the encoding
 //! of a tuple prefix is a byte prefix of the encoding of every tuple extending it.
 //!
-//! Ordered-index entries (ADR 0029 decision 2, ADR 0025's reserved forms) add two component
+//! Ordered-index entries (ADR-0029 decision 2, ADR-0025's reserved forms) add two component
 //! forms, [`Key::encode_index`]: a nullable column's component is `0x00` (NULL, nothing
 //! follows) or `0x01` and the NOT NULL form, and a `Float64` is its IEEE bits big-endian with the
 //! sign bit flipped for a non-negative value and every bit flipped for a negative one (the
@@ -42,7 +42,7 @@ const PRESENT: u8 = 0x01;
 /// Bytes of the `RowId.sequence` suffix of an index entry.
 const ROW_SUFFIX: usize = 8;
 
-/// One column of an ordered index as its entries encode it (ADR 0029 decision 2).
+/// One column of an ordered index as its entries encode it (ADR-0029 decision 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IndexColumn {
     /// The column's type ([`DataType::is_ordered_index_type`]).
@@ -66,7 +66,7 @@ impl IndexColumn {
     }
 }
 
-/// An encoded key: the memcomparable encoding of one value per key column (ADR 0025).
+/// An encoded key: the memcomparable encoding of one value per key column (ADR-0025).
 /// Byte order equals tuple order under `Value`'s order for keys of one table.
 ///
 /// Phase 23 item 13b (Phase 22 decision 16's remedy for the carried warm point-read
@@ -99,7 +99,7 @@ impl std::hash::Hash for Key {
 }
 
 impl Ord for Key {
-    /// Byte order (ADR 0025). Keys of eight bytes or more compare their first eight as one
+    /// Byte order (ADR-0025). Keys of eight bytes or more compare their first eight as one
     /// big-endian integer first (an `Int64` key in one comparison; Phase 22 measurement:
     /// ordered maps of keys compare many times per lookup), then the rest.
     #[inline]
@@ -248,7 +248,7 @@ impl Key {
     }
 
     /// The ordered-index entry of `tuple` (one value per entry of `cols`) for row `row`:
-    /// the tuple's encoding, then `row.sequence` big-endian (ADR 0029 decision 2).
+    /// the tuple's encoding, then `row.sequence` big-endian (ADR-0029 decision 2).
     ///
     /// # Errors
     ///
@@ -302,7 +302,7 @@ impl Key {
     }
 
     /// The bytes of an ordered-index entry without its `RowId` suffix (the tuple's encoding;
-    /// the Bloom filter key and the uniqueness prefix, ADR 0029 decision 3). The whole key if it
+    /// the Bloom filter key and the uniqueness prefix, ADR-0029 decision 3). The whole key if it
     /// is shorter than the suffix.
     pub fn index_prefix(&self) -> &[u8] {
         let b = self.bytes();
@@ -446,7 +446,7 @@ fn push_component(out: &mut KeyBuf, v: &Value) {
             out.extend_from_slice(&[0, TERMINATOR]);
         }
         Physical::Null | Physical::F64(_) | Physical::Json(_) | Physical::Bytes(_) => {
-            panic!("{v:?} cannot be a key component (ADR 0025)")
+            panic!("{v:?} cannot be a key component (ADR-0025)")
         }
     }
 }

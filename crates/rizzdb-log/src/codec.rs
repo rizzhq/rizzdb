@@ -14,8 +14,8 @@ use rizzdb_core::{
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 
 /// Record payload format version written by this binary (Phase 9 spec, "Payload"; format 3:
-/// Phase 22, ADR 0025; format 4: Phase 23, ADR 0029/0030; format 5: Phase 24b, ADR 0033, a
-/// bitmap `CreateIndex` with positions and bands; format 6: Phase 25b, ADR 0035, catalog change
+/// Phase 22, ADR-0025; format 4: Phase 23, ADR-0029/ADR-0030; format 5: Phase 24b, ADR-0033, a
+/// bitmap `CreateIndex` with positions and bands; format 6: Phase 25b, ADR-0035, catalog change
 /// tags 1 and 7, a column projection's create and drop, invalid). It is the payload format of
 /// WAL segment format 6; the WAL reader refuses a frame of any other payload format with
 /// `Error::UnsupportedFormat` before decoding it (Phase 29a).
@@ -397,7 +397,7 @@ pub fn get_row_slots(r: &mut Reader<'_>, slots: &[usize]) -> DecodeResult<Vec<Op
     Ok(out)
 }
 
-/// Encodes a row id: its sequence, 8 bytes (ADR 0025 decision 5).
+/// Encodes a row id: its sequence, 8 bytes (ADR-0025 decision 5).
 pub fn put_row_id(w: &mut Writer, id: RowId) {
     w.u64(id.sequence);
 }
@@ -412,7 +412,7 @@ pub const DECIMAL_TYPE_TAG: u8 = 5;
 
 /// Encodes a data type (catalog records, the Phase 14 index files): a tag (0 `Int64`,
 /// 1 `Float64`, 2 `Bool`, 3 `Text`, 4 `Json`, 5 `Decimal` followed by `precision: u8` and
-/// `scale: u8`, 6 `Date`, 7 `Timestamp`; ADR 0026 decision 7).
+/// `scale: u8`, 6 `Date`, 7 `Timestamp`; ADR-0026 decision 7).
 pub fn put_data_type(w: &mut Writer, t: DataType) {
     match t {
         DataType::Int64 => w.u8(0),
@@ -463,7 +463,7 @@ fn storage_tag(storage: TableStorage) -> u8 {
     }
 }
 
-/// Decodes a patch's body (after its tag 2, ADR 0027): `base_ts: u64`, `count: u32 ≥ 1`, then
+/// Decodes a patch's body (after its tag 2, ADR-0027): `base_ts: u64`, `count: u32 ≥ 1`, then
 /// per slot `column: u16` and a value. Total: a zero count, a `base_ts` of 0 or not below the
 /// record's `commit_ts`, and unsorted or repeated slots are decode errors.
 fn get_patch(r: &mut Reader<'_>, commit_ts: Timestamp) -> DecodeResult<MutationOp> {
@@ -487,7 +487,7 @@ fn get_patch(r: &mut Reader<'_>, commit_ts: Timestamp) -> DecodeResult<MutationO
 }
 
 /// Encodes a table definition (without its storage kind, which only a version 2 catalog
-/// record carries). Phase 22 (ADR 0025): the primary key is `key_count: u8` (1–16), then the
+/// record carries). Phase 22 (ADR-0025): the primary key is `key_count: u8` (1–16), then the
 /// key column ids (`u16` each).
 ///
 /// # Panics
@@ -735,7 +735,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
 /// Decodes a record payload of format [`FORMAT_VERSION`]; the whole input must be consumed. A
 /// payload of another format byte is an error (the WAL reader refuses one first, Phase 29a), and
 /// so is an unknown `kind_version`. Catalog change tags 1 and 7 (a column projection's create
-/// and drop, before Phase 25b) are invalid (ADR 0035 decision 5).
+/// and drop, before Phase 25b) are invalid (ADR-0035 decision 5).
 pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
@@ -825,7 +825,7 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                         column: ColumnId::new(r.u16()?),
                     },
                 },
-                // Phase 23 (ADR 0030): drops and readiness (structure only; `validate_meta`
+                // Phase 23 (ADR-0030): drops and readiness (structure only; `validate_meta`
                 // checks them).
                 6 => CatalogChange::DropIndex {
                     index: IndexId::new(r.u32()?),
@@ -836,7 +836,7 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                 9 => CatalogChange::DropTable {
                     table: TableId::new(r.u32()?),
                 },
-                // Phase 25b (ADR 0035 decision 5): a column projection's create (1) and drop
+                // Phase 25b (ADR-0035 decision 5): a column projection's create (1) and drop
                 // (7) are no longer catalog changes.
                 t @ (1 | 7) => {
                     return Err(format!(
@@ -1212,7 +1212,7 @@ mod tests {
         assert!(decode_record(&bytes).unwrap_err().contains("trailing"));
     }
 
-    /// Phase 22 item 3 (ADR 0026 decision 7): value tags 6 (`Decimal`: scale, units), 7
+    /// Phase 22 item 3 (ADR-0026 decision 7): value tags 6 (`Decimal`: scale, units), 7
     /// (`Date`: days `i32`), 8 (`Timestamp`: micros `i64`), and the data-type encoding (tag,
     /// then precision and scale for `Decimal`); out-of-range values and invalid decimal types
     /// are decode errors.
@@ -1349,7 +1349,7 @@ mod tests {
         assert_eq!(encode_record(&catalog), expected);
     }
 
-    /// Phase 22 item 7a (ADR 0025): a `CreateTable` with a composite key of new types encodes
+    /// Phase 22 item 7a (ADR-0025): a `CreateTable` with a composite key of new types encodes
     /// `key_count: u8`, then the key column ids (`u16` each), in key order; a key count of 0
     /// or above 16 is a decode error.
     #[test]
@@ -1405,7 +1405,7 @@ mod tests {
         }
     }
 
-    /// Phase 22 item 8a (ADR 0027; exit 5): a patch is mutation tag 2, `base_ts: u64`,
+    /// Phase 22 item 8a (ADR-0027; exit 5): a patch is mutation tag 2, `base_ts: u64`,
     /// `count: u32`, then per slot `column: u16` and a value. The e-shop's stock decrement (one
     /// `Int64` slot) is a 36-byte mutation. Non-canonical patches are decode errors.
     #[test]

@@ -1,14 +1,14 @@
 //! Bitmap indexes as synchronous representations on a persistent root (Phase 11 spec, "Index on
-//! a persistent root"; ADR 0008 as amended by ADR 0016), and the index read paths of [`Txn`].
+//! a persistent root"; ADR-0008 as amended by ADR-0016), and the index read paths of [`Txn`].
 //!
 //! Every commit applies to an attached index inside the commit section ([`IndexWriter`], a
 //! [`SyncWriter`]): bits, the dirty set D and D's timestamp order are path-copied into the
 //! writer's next [`IndexRoot`], published through the index's root cell as one `Arc`. Readers
 //! load one root and hold no lock while they read it, so bitmaps and D always come from the same
-//! commit (ADR 0008: atomic capture). A new, recovered or rebuilt index is built through the
+//! commit (ADR-0008: atomic capture). A new, recovered or rebuilt index is built through the
 //! lifecycle handover ([`IndexBuild`]).
 //!
-//! Invariants (ADR 0008, Phase 7c): for every snapshot in coverage, every row whose visible
+//! Invariants (ADR-0008, Phase 7c): for every snapshot in coverage, every row whose visible
 //! version has value `v` has its bit in `bitmaps[v]` (superset), and every row outside D has
 //! exactly the bit of its visible value. The writer keeps per dirty row the codes it may have
 //! bits for (`dirty_values`), so the per-row prune touches only the bits it removes.

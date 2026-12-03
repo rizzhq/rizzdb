@@ -1,5 +1,5 @@
 //! Filtered facet counts and bitmap scans over a table's single-column bitmap indexes (Phase
-//! 24, ADR 0032; Phase 24b, ADR 0033): the request types, the validated plan, the sets over
+//! 24, ADR-0032; Phase 24b, ADR-0033): the request types, the validated plan, the sets over
 //! the captured roots and the algebra of the counts, the bitmap scan, the candidates and their
 //! estimates (Phase 29c, B13: built without the transaction). The engine's transaction keeps
 //! the read guard, the catalog lookups, the root capture, the write-set walk, the fetch from
@@ -17,7 +17,7 @@ use crate::rep::LiveRoot;
 use crate::root::{IndexRoot, PositionRoot};
 use crate::source::RowSource;
 
-/// Phase 24b: one position of a bitmap index (ADR 0033: position `p` is the index's `p`-th
+/// Phase 24b: one position of a bitmap index (ADR-0033: position `p` is the index's `p`-th
 /// column, `IndexDef::bitmap_positions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IndexColumn {
@@ -70,7 +70,7 @@ impl FacetSelect {
     }
 }
 
-/// A filtered, disjunctive facet request on one table (ADR 0032 decision 1).
+/// A filtered, disjunctive facet request on one table (ADR-0032 decision 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacetRequest {
     /// The table.
@@ -79,7 +79,7 @@ pub struct FacetRequest {
     /// match); `None`: no restriction. Applied like a filter; a row outside the table's visible
     /// rows at the snapshot is never counted.
     pub rows: Option<Candidates>,
-    /// Phase 66 (`#35`): a set of row sequences every count and `matched` leaves out (the rows
+    /// Phase 66 (ISS-0035): a set of row sequences every count and `matched` leaves out (the rows
     /// outside a range an ordered index answers, when they are fewer than the rows inside);
     /// `None`: none left out. Applied like a filter, after `rows`.
     pub rows_not: Option<Candidates>,
@@ -109,7 +109,7 @@ pub struct FacetCounts {
     pub rows_fetched: usize,
 }
 
-/// A conjunction of bitmap conditions on one table (ADR 0032 decision 4): rows whose value
+/// A conjunction of bitmap conditions on one table (ADR-0032 decision 4): rows whose value
 /// meets every condition (each an OR of values, or band numbers, at one index position).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitmapScan {
@@ -122,7 +122,7 @@ pub struct BitmapScan {
 impl BitmapScan {
     /// The conditions as a facet request's filters (the same validation). Hidden: the
     /// engine's scan and estimate call it; `rizzdb_txn::BitmapScan` carries it to the crates
-    /// above, which may not call it (ADR 0041 decision 7, `cargo xtask check-disallowed`).
+    /// above, which may not call it (ADR-0041 decision 7, `cargo xtask check-disallowed`).
     #[doc(hidden)]
     pub fn as_request(&self) -> FacetRequest {
         FacetRequest {
@@ -347,7 +347,7 @@ impl<'p> FacetSets<'p> {
             Candidates::or_of(s.values.iter().filter_map(|v| position.bitmaps.get(v)))
         };
         // Phase 63: the row restriction, within the rows the snapshot can count: one involved
-        // position's bitmaps (every clean visible row has a bit there, ADR 0008) and every
+        // position's bitmaps (every clean visible row has a bit there, ADR-0008) and every
         // involved position's dirty rows (rechecked by value, so a row the snapshot does not
         // see is not counted).
         // Phase 66: `rows_not` is taken out of the same visible rows.
@@ -596,7 +596,7 @@ pub fn facet_counts<R: RowSource + ?Sized>(
     })
 }
 
-/// Phase 68 (`#40`): the rows `r` matches (the rows [`facet_counts`]' `matched` counts), as a
+/// Phase 68 (ISS-0040): the rows `r` matches (the rows [`facet_counts`]' `matched` counts), as a
 /// set, for a transaction without writes on the table: `E_all − ⋃D` from the captured bitmaps,
 /// and the rows of `E_all ∩ ⋃D` that meet every filter and selection at `read_ts` (read once
 /// with the involved columns, as the counts' recheck). `None` without a condition (every row
@@ -727,7 +727,7 @@ pub fn facet_candidates(
 ) -> Vec<RowId> {
     let reach = match sets.reach(r) {
         Some(reach) => reach,
-        // Every visible row has the bit of its value at every position (ADR 0008).
+        // Every visible row has the bit of its value at every position (ADR-0008).
         None => {
             let first = *plan.positions.keys().next().expect("at least one position");
             Candidates::or_of(sets.position(first).bitmaps.iter().map(|(_, b)| b))
@@ -794,7 +794,7 @@ pub fn facet_candidates_estimate(
 
 /// The rows of the captured roots' table at any covered snapshot, committed: the smallest total
 /// of a position's bitmap lengths (every visible row has a bit at every position of every
-/// index, ADR 0008).
+/// index, ADR-0008).
 fn rows_bound(roots: &FacetRoots) -> u64 {
     roots
         .values()

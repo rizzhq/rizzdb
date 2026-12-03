@@ -3,7 +3,7 @@
 //! as `rizzdb-memory`) counts the allocations made while the capture holds the commit section
 //! (`EngineInner::set_capture_probe`; single-threaded, no executor): the same for 20 rows as
 //! for 20 000 rows with two indexes, one with a large D, so the capture does no row work and
-//! copies no row structure (its root clones are `Arc` clones). Phase 25b (ADR 0035): the second
+//! copies no row structure (its root clones are `Arc` clones). Phase 25b (ADR-0035): the second
 //! representation is an index on `k` in place of the projection (its segment and delta). A capture
 //! that keeps or raises takes no root at all (L2): it allocates less than one that writes.
 

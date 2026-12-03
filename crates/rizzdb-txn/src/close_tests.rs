@@ -1,4 +1,4 @@
-//! The engine's close (Phase 26 exit 6, ADR 0039 decisions 3 and 4) against the real engine:
+//! The engine's close (Phase 26 exit 6, ADR-0039 decisions 3 and 4) against the real engine:
 //! commits, stalled commits and task waits after the close, a help step in flight at the close,
 //! a flush that starts between the close and the seal, the gate taken once per thread, and the
 //! directory lock held until the last session and transaction drop.
@@ -189,7 +189,7 @@ fn commits_after_close_are_refused() {
     assert_eq!(keys_of(&e, t), vec![1, 2]);
 }
 
-/// ADR 0039 decision 4: the directory lock belongs to the engine's shared state and is
+/// ADR-0039 decision 4: the directory lock belongs to the engine's shared state and is
 /// released with the last session and transaction, not with the `Engine` handle.
 #[test]
 fn lock_held_until_last_session() {

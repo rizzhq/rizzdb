@@ -114,7 +114,7 @@ impl Operator for FilterProjectOp<'_> {
     }
 }
 
-/// Compares `col[row]` against `val` in the total value order (NULL first, ADR 0010) without
+/// Compares `col[row]` against `val` in the total value order (NULL first, ADR-0010) without
 /// allocating a `Value` for `col[row]`.
 fn cmp_slot_value(col: &Column, row: usize, val: &Value) -> Ordering {
     let valid = col.validity()[row];
@@ -332,7 +332,7 @@ impl Operator for SortOp<'_> {
 
         while let Some(batch) = next_input(&mut self.input)? {
             self.batches += 1;
-            // Phase 64 (`#37`): the sort keeps its whole input.
+            // Phase 64 (ISS-0037): the sort keeps its whole input.
             crate::budget::charge_batch(&batch);
             crate::budget::check()?;
             let sel = select(self.plan.residual.as_ref(), &batch, &layout);

@@ -1,4 +1,4 @@
-//! Ordered secondary indexes on the write path (Phase 23, ADR 0029 decisions 4–5; Phase 29c:
+//! Ordered secondary indexes on the write path (Phase 23, ADR-0029 decisions 4–5; Phase 29c:
 //! the ordered core, without the engine): the key encoding of an index's entries
 //! (`OrderedIx`), a transaction's index bookkeeping, the uniqueness probe's inputs, and the
 //! deltas and tuples a commit carries (`IndexDelta`, `replay_deltas`).
@@ -9,7 +9,7 @@ use rizzdb_core::{
     ColumnId, IndexColumn, IndexDef, IndexId, IndexKind, Key, Row, RowId, TableDef, TableId, Value,
 };
 
-/// One write's change to one ordered index (ADR 0029 decision 5): the entry key the
+/// One write's change to one ordered index (ADR-0029 decision 5): the entry key the
 /// superseded version held (`None` for an insert) and the one the after-image holds (`None`
 /// for a delete). Never both equal: an unchanged tuple has no delta.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,7 +112,7 @@ pub struct IndexWrite {
     pub tuples: Vec<(IndexId, Key)>,
 }
 
-/// A unique-index tuple a write takes (ADR 0029 decision 4): checked against the
+/// A unique-index tuple a write takes (ADR-0029 decision 4): checked against the
 /// recent-change table at commit.
 #[derive(Clone, Debug)]
 pub struct Taken {
@@ -263,7 +263,7 @@ pub fn old_entries(ixs: &[OrderedIx], def: &TableDef, row: &Row, id: RowId) -> V
         .collect()
 }
 
-/// Replay's deltas (ADR 0029 decision 5): from the superseded version `before` and the
+/// Replay's deltas (ADR-0029 decision 5): from the superseded version `before` and the
 /// after-image `after` over the indexes `ixs` live at the record's timestamp. Equal to the live
 /// commit's, because a commit's index set is the one current at its timestamp (the
 /// `index_version` rule).

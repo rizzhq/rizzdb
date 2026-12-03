@@ -695,7 +695,7 @@ fn dirty_inserts_count_rows_entering_d() {
     assert_eq!(e.index_dirty_inserts(IndexId::new(9)), None);
 }
 
-/// Phase 24 exit 1 (ADR 0031), on the reference, LSM and column-primary storages: random
+/// Phase 24 exit 1 (ADR-0031), on the reference, LSM and column-primary storages: random
 /// full-row updates and patches that keep or change `cat`, patches of another column,
 /// deletes, re-inserts, commits of one to three rows, read-only transactions pinned at
 /// past snapshots, and complete prune passes at the oldest pin. After every commit D,
@@ -2194,7 +2194,7 @@ fn unchanged_puts_leave_the_dirty_set_alone() {
 }
 
 /// Review of item 2, finding 3: an install that changes the root leaves the old root in the
-/// synchronous set's retired list (the commit guard frees it after the mutex, ADR 0016
+/// synchronous set's retired list (the commit guard frees it after the mutex, ADR-0016
 /// amendment 6); the step never drops a `Retired` itself.
 #[test]
 fn the_install_step_leaves_the_old_root_in_the_set() {
@@ -2432,7 +2432,7 @@ fn a_panic_in_a_prune_install_disconnects_the_index() {
 /// reader drops it), forced queries wait `reattach_wait` (`SimClock`) and then return
 /// `NotCovered`, the scan path answers; it is rebuilt after the backoff and answers exactly.
 #[test]
-#[allow(clippy::disallowed_methods)] // ADR 0011: a real thread blocks in the forced wait
+#[allow(clippy::disallowed_methods)] // ADR-0011: a real thread blocks in the forced wait
 fn panic_injection_disconnects_and_rebuilds_the_index() {
     quiet_injected_panics();
     let clock = crate::SimClock::new();
@@ -2685,7 +2685,7 @@ fn the_freshness_check_reports_a_bit_count_that_differs() {
 /// started with the whole test, failed under machine load (row 26); a 60-s wall clock
 /// stays only as a hang guard.
 #[test]
-#[allow(clippy::disallowed_methods)] // ADR 0011: real threads and a hang guard in a test
+#[allow(clippy::disallowed_methods)] // ADR-0011: real threads and a hang guard in a test
 fn prune_installs_under_saturation() {
     const KEYS: i64 = 16 * 100 + 300;
     const ROUNDS: u32 = 10_000;

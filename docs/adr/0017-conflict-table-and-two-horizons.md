@@ -1,11 +1,20 @@
-# 0017. Recent-change table for conflicts, and two horizons
+---
+id: ADR-0017
+title: "Recent-change table for conflicts, and two horizons"
+status: accepted
+created: 2026-11-02
+amended-by: [ADR-0023, ADR-0025, ADR-0029, ADR-0037]
+note: "(table part, Phase 8; horizons and pin policy, Phase 10)"
+---
+
+# ADR-0017 — Recent-change table for conflicts, and two horizons
 
 - **Status:** Accepted (recent-change table part with the Phase 8 spec; horizons, transaction kinds, pin policy and clock seam with the Phase 10 spec, 2026-11-02, amendments below)
-- **Audit (2026-11-26):** Amended by ADR 0023, 0025, 0029, 0037. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0023, ADR-0025, ADR-0029, ADR-0037. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 sections 8.1, 8.5, question 11)
-- **Related:** amends ADR 0005, 0006, 0011
+- **Related:** amends ADR-0005, ADR-0006, ADR-0011
 
 ## Context
 
@@ -47,7 +56,7 @@ lets one long-lived snapshot hold every resource, memory included.
   - **Flushing:** in-memory parts (deltas, memtables, old generations) retained only by
     read-only snapshots or maintenance pins older than 60 seconds are flushed to disk as runs
     or segments and released.
-- **Clock seam** (amends ADR 0011): pin ages use a **monotonic** `Clock` from the engine
+- **Clock seam** (amends ADR-0011): pin ages use a **monotonic** `Clock` from the engine
   configuration (`Instant`-like: never steps back), a deterministic simulated clock in tests.
   Wall-clock time is used for nothing that decides correctness.
 
@@ -93,7 +102,7 @@ Accepted in full with these clarifications ([Phase 10 spec](../archive/phases/ph
    record violates them. An operator option to stop replay before such a record and report the
    lost suffix is a follow-up for Phase 13 (recovery v2).
 
-## Amendment note (Phase 26 item 26a/4, 2026-11-23; ADR 0037)
+## Amendment note (Phase 26 item 26a/4, 2026-11-23; ADR-0037)
 
 The **flushing** bullet ("in-memory parts retained only by read-only snapshots or maintenance
 pins older than 60 seconds are flushed") is replaced by [ADR
@@ -108,7 +117,7 @@ not change.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The table's keys are encoded `Key`s, plus the tuples of unique ordered indexes (`KeySpace::{Primary, Index}`) (ADR 0025, ADR 0029 decision 4).
-- With three watermarks the table is written in the sequence step (ADR 0023 decisions 1–2).
-- The flushing bullet (pins older than 60 s) is replaced by ADR 0037's rules (already noted below).
+- The table's keys are encoded `Key`s, plus the tuples of unique ordered indexes (`KeySpace::{Primary, Index}`) (ADR-0025, ADR-0029 decision 4).
+- With three watermarks the table is written in the sequence step (ADR-0023 decisions 1–2).
+- The flushing bullet (pins older than 60 s) is replaced by ADR-0037's rules (already noted below).
 - **Unstated condition:** the horizons advance, and the table is pruned, only when `gc()` is called; no engine task calls it. An engine-owned maintenance driver is a P3 Phase 30b item.

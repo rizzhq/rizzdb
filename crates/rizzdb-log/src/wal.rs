@@ -1,4 +1,4 @@
-//! WAL segments: writer and reader (ADR 0002, 0018; Phase 1 spec, "WAL"; Phase 9 spec).
+//! WAL segments: writer and reader (ADR-0002, ADR-0018; Phase 1 spec, "WAL"; Phase 9 spec).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,8 +19,8 @@ use crate::vfs::{SyncHandle, Vfs, VfsFile};
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
 /// Segment magic; the format byte follows it.
 pub const SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
-/// Segment format this binary writes and reads (ADR 0018; frames carry `synced_through`, ADR
-/// 0023 decision 5; ADR 0033). A segment of any other format is refused with
+/// Segment format this binary writes and reads (ADR-0018; frames carry `synced_through`, ADR
+/// 0023 decision 5; ADR-0033). A segment of any other format is refused with
 /// `Error::UnsupportedFormat`, never read (Phase 29a: one classifier, `segment_format_error`).
 pub const SEGMENT_FORMAT: u8 = 6;
 /// Header length: magic, format byte, `first_commit_ts`, `salt` and `header_crc`.
@@ -78,7 +78,7 @@ impl SegmentHeader {
         crc32c::crc32c_append(seed, payload)
     }
 
-    /// Frames a payload for this segment: `len | crc | synced_through | payload` (ADR 0023
+    /// Frames a payload for this segment: `len | crc | synced_through | payload` (ADR-0023
     /// decision 5: `synced_through` is the WAL's durable timestamp when the frame was
     /// appended).
     pub fn frame(&self, payload: &[u8], synced_through: Timestamp) -> Vec<u8> {
@@ -190,7 +190,7 @@ pub fn list_segments(vfs: &dyn Vfs) -> Result<Vec<(Timestamp, String)>> {
     Ok(segments)
 }
 
-/// The WAL segments of a database in memory (Phase 26, ADR 0036 decision 6), sorted by
+/// The WAL segments of a database in memory (Phase 26, ADR-0036 decision 6), sorted by
 /// `first_commit_ts`: seeded by the writer's listing at create or recovery, appended at each
 /// rollover, and pruned by [`crate::Checkpointer::cleanup`], which deletes covered segments
 /// from it instead of listing the directory. A leaf lock: every hold is O(segments) at most,
@@ -229,7 +229,7 @@ impl SegmentList {
     }
 
     /// The segments whose successor starts at or below `replayed_after`: every record they
-    /// hold is at or below it (ADR 0018).
+    /// hold is at or below it (ADR-0018).
     pub fn covered(&self, replayed_after: Timestamp) -> Vec<String> {
         self.lock()
             .windows(2)
@@ -264,7 +264,7 @@ fn checked_frame<'d>(
     Some((payload, FRAME_HEADER + len, Timestamp::new(synced)))
 }
 
-/// Phase 65 (`#31`): where segment `name`'s frames end, by their `len` fields alone (no CRC
+/// Phase 65 (ISS-0031): where segment `name`'s frames end, by their `len` fields alone (no CRC
 /// or decode; recovery checks them): the offset after the last frame that fits in the file,
 /// before a zero `len` (a preallocated segment's zero tail) or a frame running past the end.
 /// The whole length for a segment without a current header, which the caller keeps whole. An
@@ -355,7 +355,7 @@ fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp, header: &Segm
     })
 }
 
-/// The torn-group rule (ADR 0023 decision 5) for an invalid frame at `pos` of the last segment,
+/// The torn-group rule (ADR-0023 decision 5) for an invalid frame at `pos` of the last segment,
 /// after the valid frames up to `last_ts` (N): the number of valid frames after it (the frames
 /// lost after the tear) if every one holds a record above N + 1 with `synced_through < N + 1`
 /// (frame N + 1 was never known durable when they were appended); `None` otherwise
@@ -437,7 +437,7 @@ pub struct WalScan {
     pub entries: Vec<WalEntry>,
     /// The last segment ended in a torn frame or a torn header.
     pub torn_tail: bool,
-    /// Valid frames after an accepted tear (a torn group, ADR 0023 decision 5), dropped.
+    /// Valid frames after an accepted tear (a torn group, ADR-0023 decision 5), dropped.
     pub lost_after_tear: u64,
 }
 
@@ -464,7 +464,7 @@ pub struct WalSegment {
     pub entries: Vec<WalEntry>,
     /// The segment is the last one and ended in a torn frame or a torn header.
     pub torn_tail: bool,
-    /// Valid frames after the tear of an accepted torn group (ADR 0023 decision 5): never
+    /// Valid frames after the tear of an accepted torn group (ADR-0023 decision 5): never
     /// known durable, dropped with the torn frame. Zero for a plain torn tail.
     pub lost_after_tear: u64,
 }
@@ -620,7 +620,7 @@ impl<'a> WalReader<'a> {
                     continue;
                 }
                 let last_ts = Timestamp::new(seg_next.get().saturating_sub(1));
-                // ADR 0023 decision 5: a tear in the last segment, with valid frames after it
+                // ADR-0023 decision 5: a tear in the last segment, with valid frames after it
                 // only if none of them was appended after a sync covering the torn one.
                 if last && let Some(lost) = torn_group(&name, &data, pos, last_ts, &header)? {
                     segment.torn_tail = true;
@@ -785,7 +785,7 @@ impl SyncStats {
     }
 }
 
-/// What a writer shares with its sync points (ADR 0023 decision 2.3): the permanent failure
+/// What a writer shares with its sync points (ADR-0023 decision 2.3): the permanent failure
 /// flag, the synced-through timestamp and the sync statistics.
 #[derive(Debug, Default)]
 struct WalShared {
@@ -912,7 +912,7 @@ impl SyncPoint {
     }
 }
 
-/// Appends records to segments this writer created (ADR 0002; group commit, ADR 0023: frames are
+/// Appends records to segments this writer created (ADR-0002; group commit, ADR-0023: frames are
 /// appended unsynced and synced through [`SyncPoint`]s).
 pub struct WalWriter {
     vfs: Arc<dyn Vfs>,
@@ -1136,9 +1136,9 @@ impl WalWriter {
         Ok(())
     }
 
-    /// Appends a record without syncing it (ADR 0023 decision 2.2). A rollover first syncs the
+    /// Appends a record without syncing it (ADR-0023 decision 2.2). A rollover first syncs the
     /// old segment (raising the synced-through timestamp to its last frame), then creates the
-    /// new segment. The frame carries the synced-through timestamp (ADR 0023 decision 5).
+    /// new segment. The frame carries the synced-through timestamp (ADR-0023 decision 5).
     ///
     /// # Errors
     ///
@@ -1576,7 +1576,7 @@ mod tests {
         out
     }
 
-    /// Phase 20 (ADR 0023 decision 2): unsynced appends carry the synced-through timestamp;
+    /// Phase 20 (ADR-0023 decision 2): unsynced appends carry the synced-through timestamp;
     /// a sync point syncs from another handle and raises it; `append` still syncs each frame.
     #[test]
     fn unsynced_appends_and_sync_points() {
@@ -1598,7 +1598,7 @@ mod tests {
             "nothing synced"
         );
         let point = w.sync_point().unwrap();
-        #[allow(clippy::disallowed_methods)] // ADR 0011: a real thread syncs the shared handle
+        #[allow(clippy::disallowed_methods)] // ADR-0011: a real thread syncs the shared handle
         let synced = std::thread::scope(|s| s.spawn(|| point.sync()).join().unwrap());
         assert_eq!(synced, Ok(Timestamp::new(3)));
         assert_eq!(w.synced_through(), Timestamp::new(3));
@@ -1673,7 +1673,7 @@ mod tests {
         vfs.overwrite(name, data);
     }
 
-    /// ADR 0023 decision 5: frame N + 1 torn and N + 2 valid in the last segment is a torn
+    /// ADR-0023 decision 5: frame N + 1 torn and N + 2 valid in the last segment is a torn
     /// group (a prefix ending at N, one frame lost after the tear) when N + 2 was appended
     /// before any sync covering N + 1.
     #[test]
@@ -1723,7 +1723,7 @@ mod tests {
         ));
     }
 
-    /// Code review of Phase 20, finding 1 (the residual window, ADR 0023 amendment): the final
+    /// Code review of Phase 20, finding 1 (the residual window, ADR-0023 amendment): the final
     /// group of the last segment, synced with no later frame appended, has no frame whose
     /// `synced_through` covers it. Bit rot in its first frame then reads as a torn group: a
     /// prefix without the synced frames, reported as `lost_after_tear` (here the whole group;
@@ -1784,7 +1784,7 @@ mod tests {
         fn sync_data(&self) -> Result<()> {
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max.fetch_max(now, Ordering::SeqCst);
-            #[allow(clippy::disallowed_methods)] // ADR 0011: real threads race on the handle
+            #[allow(clippy::disallowed_methods)] // ADR-0011: real threads race on the handle
             std::thread::sleep(Duration::from_millis(2));
             self.active.fetch_sub(1, Ordering::SeqCst);
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1816,7 +1816,7 @@ mod tests {
             shared: shared.clone(),
         };
         let results: Vec<Result<Timestamp>> = {
-            #[allow(clippy::disallowed_methods)] // ADR 0011: real threads race on the handle
+            #[allow(clippy::disallowed_methods)] // ADR-0011: real threads race on the handle
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (1..=4)
                     .map(|t| {
@@ -2346,7 +2346,7 @@ mod tests {
         vfs.fail_syncs(1.0);
         assert_eq!(w.append(&rec(2, 10)), Err(Error::CommitOutcomeUnknown));
         vfs.fail_syncs(0.0);
-        // The failure is permanent (ADR 0023 decision 2.3): appends (nothing written:
+        // The failure is permanent (ADR-0023 decision 2.3): appends (nothing written:
         // `Poisoned`, code review finding 4) and sync points.
         assert_eq!(w.append(&rec(3, 10)), Err(Error::Poisoned));
         assert_eq!(w.append_unsynced(&rec(3, 10)), Err(Error::Poisoned));
@@ -3038,7 +3038,7 @@ mod tests {
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let other = {
             let (skip, barrier) = (Arc::clone(&skip), Arc::clone(&barrier));
-            #[allow(clippy::disallowed_methods)] // ADR 0011: real threads race on the counter
+            #[allow(clippy::disallowed_methods)] // ADR-0011: real threads race on the counter
             std::thread::spawn(move || {
                 let mut taken = 0u64;
                 for _ in 0..10_000 {

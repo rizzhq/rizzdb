@@ -1,4 +1,4 @@
-//! The recent-change table (ADR 0017; Phase 8 spec, "Recent-change table", single horizon):
+//! The recent-change table (ADR-0017; Phase 8 spec, "Recent-change table", single horizon):
 //! the last commit timestamp per row and per primary key, written and read inside the commit
 //! section only, so commit validation does not depend on any authority.
 
@@ -6,12 +6,12 @@ use std::collections::{HashMap, VecDeque};
 
 use rizzdb_core::{IndexId, Key, RowId, TableId, Timestamp};
 
-/// Items a commit prunes at least per call (ADR 0019); a commit that records more prunes up to
+/// Items a commit prunes at least per call (ADR-0019); a commit that records more prunes up to
 /// twice what it records ([`ConflictTable::prune_budget`]).
 pub(crate) const PRUNE_BATCH: usize = 1_024;
 
 /// Which keys of a table a recorded key belongs to (Phase 23: the primary key, or the tuples
-/// of a unique ordered index, ADR 0029 decision 4).
+/// of a unique ordered index, ADR-0029 decision 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum KeySpace {
     /// The encoded primary key.
@@ -35,7 +35,7 @@ pub(crate) struct ConflictTable {
     rows: HashMap<(TableId, RowId), Timestamp>,
     /// Last `commit_ts` per encoded primary key (and, Phase 23, per unique-index tuple), per
     /// table and key space (looked up by reference; a recorded key shares the commit's
-    /// allocation, ADR 0025).
+    /// allocation, ADR-0025).
     keys: HashMap<(TableId, KeySpace), HashMap<Key, Timestamp>>,
     /// Recorded entries in commit order, for pruning.
     by_ts: VecDeque<(Timestamp, Vec<Entry>)>,
@@ -141,7 +141,7 @@ impl ConflictTable {
     /// entry is removed only if it still holds that timestamp (a newer write stays). Returns the
     /// number of entries popped.
     ///
-    /// Only the commit section prunes (ADR 0017 amendment 6; asserted in debug builds).
+    /// Only the commit section prunes (ADR-0017 amendment 6; asserted in debug builds).
     pub fn prune(&mut self, horizon: Timestamp, max: usize) -> usize {
         debug_assert!(
             rizzdb_base::locks::in_commit_section(),

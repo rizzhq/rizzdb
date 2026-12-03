@@ -227,7 +227,7 @@ fn scan_table_columns_overlays_own_writes_on_every_storage() {
     }
 }
 
-/// Phase 22 item 5a (ADR 0026): `Decimal`, `Date` and `Timestamp` columns and a `Date` primary
+/// Phase 22 item 5a (ADR-0026): `Decimal`, `Date` and `Timestamp` columns and a `Date` primary
 /// key through every storage: rows inserted, updated and deleted, flushed to runs
 /// (column-format for the column-primary table) and checkpointed, then reread after a reopen;
 /// `get_by_pk` and a key range on the `Date` key; `scan_table_columns` with a `Date` filter

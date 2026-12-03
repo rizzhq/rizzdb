@@ -625,7 +625,7 @@ fn indexes_survive_recovery_as_definitions() {
     assert_same(&e, e.visible_ts());
 }
 
-/// Phase 22 item 5a (ADR 0026 decision 6): bitmap indexes on a `Date` and a `Decimal` column.
+/// Phase 22 item 5a (ADR-0026 decision 6): bitmap indexes on a `Date` and a `Decimal` column.
 /// Lookups and facets equal the scan path after inserts, updates moving rows between values
 /// and a delete, and again after a checkpoint (persisted index files carry the data type,
 /// a decimal's precision and scale included) and a reopen; a nullable new-type column is

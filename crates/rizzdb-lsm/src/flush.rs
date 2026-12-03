@@ -118,7 +118,7 @@ impl std::fmt::Debug for FlushJob {
 
 impl FlushJob {
     /// A flush of the memtable `(rows, keys)` frozen at `freeze_ts`, dropping at `H =
-    /// min(version_horizon, freeze_ts)`. `schema_columns` is recorded in the runs (ADR 0020);
+    /// min(version_horizon, freeze_ts)`. `schema_columns` is recorded in the runs (ADR-0020);
     /// `options.origin` says whether this is a flush or a replay spill.
     pub fn new(
         table: TableId,

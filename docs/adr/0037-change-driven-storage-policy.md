@@ -1,12 +1,20 @@
-# 0037. A storage policy driven by change volume
+---
+id: ADR-0037
+title: "A storage policy driven by change volume"
+status: accepted
+created: 2026-11-22
+note: "(Phase 26a); amended by its implementation notes"
+---
+
+# ADR-0037 — A storage policy driven by change volume
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
 - **Audit (2026-11-26):** Amended (implementation notes in this file; P2 decision log rows 43(c), 61). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26a)
-- **Related:** amends ADR 0014 decisions 4 (level-0 compaction) and 9 (size- and age-based
-  flushes) and ADR 0017's flushing bullet on acceptance; ADR 0018 (WAL retention); ADR 0022
+- **Related:** amends ADR-0014 decisions 4 (level-0 compaction) and 9 (size- and age-based
+  flushes) and ADR-0017's flushing bullet on acceptance; ADR-0018 (WAL retention); ADR-0022
   (persisted representations, already volume-driven); P1 exit criterion 5 and P2 exit
   criterion 6
 
@@ -28,8 +36,8 @@ The checkpoint task is already driven by WAL volume (`storage.rs:520-530`), and 
 representation files (`persist.rs:158-175`). The time rule and the count rule are what make write
 cost follow the clock instead of the bytes changed.
 
-ADR 0017's flushing bullet asks that memory retained only by pins older than 60 s be flushed.
-ADR 0014 decision 9 met it with the age rule.
+ADR-0017's flushing bullet asks that memory retained only by pins older than 60 s be flushed.
+ADR-0014 decision 9 met it with the age rule.
 
 ## Decision
 
@@ -76,7 +84,7 @@ ADR 0014 decision 9 met it with the age rule.
      lexicographically at every step without new writes.
 
    `l0_stop` and the write stall are unchanged.
-3. **ADR 0017's flushing bullet** becomes: memory retained by pins is bounded by the write buffer
+3. **ADR-0017's flushing bullet** becomes: memory retained by pins is bounded by the write buffer
    and its budget rule, not by pin age. A quiet table's memtable under a long pin is frozen by the
    WAL-retention rule or the budget rule.
 4. **The tests of the decision:**
@@ -143,7 +151,7 @@ The pre-registered selection ran on the picker's own level-0 rules
 ratio 1, **7.369 at ratio 2** and 8.698 at ratio 4. Ratio 1 is more than 5 % above ratio 2, so
 the default `l0_overlap_ratio` is **2**. Its maximum is at most 8, so the gate passes. The three
 adversarial streams cost 6.2–9.4 rewrites per byte at ratio 2 (6.2–10.5 over the three ratios;
-reported, not gated). Decisions 1 to 3 are recorded in ADR 0014 (decisions 4 and 9) and ADR
+reported, not gated). Decisions 1 to 3 are recorded in ADR-0014 (decisions 4 and 9) and ADR
 0017 (the flushing bullet) as amendment notes there.
 
 ## Implementation note (Phase 26 item 26a/4 follow-up, 2026-11-23)

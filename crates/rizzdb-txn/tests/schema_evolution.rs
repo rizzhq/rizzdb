@@ -1,4 +1,4 @@
-//! Phase 16 work item 1: the catalog part of schema evolution (ADR 0020). `add_column`,
+//! Phase 16 work item 1: the catalog part of schema evolution (ADR-0020). `add_column`,
 //! `rename_column` and `drop_column` commit `AlterTable` records; every snapshot resolves the
 //! definition of its catalog version; `SchemaChanged` and `ColumnInUse`; the definitions
 //! survive a reopen (from the WAL tail and from a checkpoint).
@@ -108,7 +108,7 @@ fn ddl_versions_the_definition_per_snapshot_and_survives_reopen() {
     assert_eq!(def.default_of(ColumnId::new(3)), &Value::Int64(7));
 }
 
-/// ADR 0020: a writer whose snapshot predates an `ADD` or `DROP` of a table it wrote fails with
+/// ADR-0020: a writer whose snapshot predates an `ADD` or `DROP` of a table it wrote fails with
 /// `SchemaChanged`; a rename and DDL of other objects do not invalidate it.
 #[test]
 fn schema_changed_fails_straddling_writers_only() {

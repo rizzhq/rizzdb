@@ -1,11 +1,21 @@
-# 0022. Persisted secondary representations
+---
+id: ADR-0022
+title: "Persisted secondary representations"
+status: accepted
+created: 2026-11-02
+superseded-in-part-by: [ADR-0035]
+amended-by: [ADR-0033, ADR-0041]
+note: "(Phase 14); (Phase 29c: the index file, the checkpoint decisions and the loading in `rizzdb-index`)"
+---
+
+# ADR-0022 — Persisted secondary representations
 
 - **Status:** Accepted (2026-11-03, with the Phase 14 spec, amendments below)
-- **Audit (2026-11-26):** Superseded in part by ADR 0035; amended by ADR 0033. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Superseded in part by ADR-0035; amended by ADR-0033. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.6; prototype plan sections 1.1 and 7)
-- **Related:** amends ADR 0002, 0007, 0008, 0012; ADR 0018
+- **Related:** amends ADR-0002, ADR-0007, ADR-0008, ADR-0012; ADR-0018
 
 ## Context
 
@@ -16,26 +26,26 @@ representations with recovery reconciliation the first P1 item.
 ## Decision
 
 - Column projections (of row-primary tables) and bitmap indexes are **manifest components**
-  (ADR 0018) with their own files and `replay_from`.
-- **Projection component:** the current segment (ADR 0007 format plus schema version, ADR 0020)
+  (ADR-0018) with their own files and `replay_from`.
+- **Projection component:** the current segment (ADR-0007 format plus schema version, ADR-0020)
   at its `T0`; the synchronous delta is not persisted: recovery replays the WAL after the
   component's `replay_from` into it. Compaction writes a new segment file and installs it
   through the checkpointer.
 - **Index component:** the bitmaps (Roaring serialization) and the dirty set at the
   component's checkpoint timestamp. Recovery loads them, replays the WAL after `replay_from`,
-  and keeps the exactness invariant of ADR 0008's amendment (rows touched during replay are
+  and keeps the exactness invariant of ADR-0008's amendment (rows touched during replay are
   dirty until a prune settles them).
 - A representation checkpoint happens at a pinned snapshot outside the commit section, in
-  bounded steps (ADR 0019).
+  bounded steps (ADR-0019).
 - A derived component that holds back WAL retention too long is marked `rebuild-required`
-  (ADR 0018) and rebuilt after recovery, as in P0.
+  (ADR-0018) and rebuilt after recovery, as in P0.
 
 ## What no longer holds
 
-- ADR 0007, "Durability": projections are no longer rebuilt after every recovery.
-- ADR 0008: the lifecycle rule that an index starts `REGISTERED` and is rebuilt after recovery.
-- ADR 0012: "secondary representations after recovery" are rebuilt; now they are loaded.
-- ADR 0002: "secondary representations do not hold back WAL deletion" now holds only for
+- ADR-0007, "Durability": projections are no longer rebuilt after every recovery.
+- ADR-0008: the lifecycle rule that an index starts `REGISTERED` and is rebuilt after recovery.
+- ADR-0012: "secondary representations after recovery" are rebuilt; now they are loaded.
+- ADR-0002: "secondary representations do not hold back WAL deletion" now holds only for
   `rebuild-required` components.
 
 ## Alternatives considered
@@ -72,15 +82,15 @@ decided by agent judgment, delegated 2026-11-02):
 6. **Loaded representations attach at open** without the handover (decision 7).
 7. **Resident in P1** (decision 2); the segment format is pageable; paging is later.
 8. Formats: `<id>.seg` (blocks with CRCs, meta region, footer), `<id>.idx` (small-file envelope,
-   portable Roaring), manifest kind 5; `ColumnId`s and `schema_columns` recorded (ADR 0020).
+   portable Roaring), manifest kind 5; `ColumnId`s and `schema_columns` recorded (ADR-0020).
 
 ## Amendments (ADR audit, 2026-11-26)
 
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- Column projections as manifest components with `<id>.seg` files are deleted; the manifest refuses the retired representation kind (ADR 0035 decisions 1 and 5).
-- The index file is body version 2 with one section per position (ADR 0033).
+- Column projections as manifest components with `<id>.seg` files are deleted; the manifest refuses the retired representation kind (ADR-0035 decisions 1 and 5).
+- The index file is body version 2 with one section per position (ADR-0033).
 - Still holds for bitmap indexes: a manifest component with its own `replay_from`, `rebuild-required`, the rewrite rule, and load, exact replay and settle at open.
 
 ## Amendments (Phase 29c, 2026-11-29)

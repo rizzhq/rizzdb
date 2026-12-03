@@ -1,4 +1,4 @@
-//! Engine recovery v2 (Phase 13a spec, "Recovery v2", item 5b; ADR 0013, 0018): `rizzdb-log`
+//! Engine recovery v2 (Phase 13a spec, "Recovery v2", item 5b; ADR-0013, ADR-0018): `rizzdb-log`
 //! plans and replays, the engine opens its authorities from the manifest's components, replays
 //! the WAL into them through [`EngineReplay`] (a [`ReplayTarget`] validating every record
 //! against the authorities at `commit_ts − 1`), ends the replay, re-persists through the engine
@@ -514,7 +514,7 @@ impl ReplayTarget for EngineReplay<'_> {
                 t.attach_pending(Some(ts))?;
             }
         }
-        // Phase 21 (the publish step's apply, ADR 0024 decision 3): one `apply` per touched
+        // Phase 21 (the publish step's apply, ADR-0024 decision 3): one `apply` per touched
         // table whose component replays the record, run by run in write-set order.
         debug_assert!(
             record
@@ -524,7 +524,7 @@ impl ReplayTarget for EngineReplay<'_> {
             "mutations in write-set order"
         );
         let mut applied: Vec<Applied<'_>> = Vec::new();
-        // Phase 23 (ADR 0029 decision 5): each mutation's deltas over the indexes created
+        // Phase 23 (ADR-0029 decision 5): each mutation's deltas over the indexes created
         // before the record, from the superseded version and the after-image.
         let deltas: Vec<Vec<crate::authority::IndexDelta>> = record
             .mutations

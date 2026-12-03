@@ -1,11 +1,11 @@
-//! The catalog history (Phase 13a spec, "System component file"; ADR 0018 amendment 5): every
+//! The catalog history (Phase 13a spec, "System component file"; ADR-0018 amendment 5): every
 //! catalog record with its commit timestamp, answering "the catalog at `ts`".
 //!
 //! The system component stores the history up to its `replay_from`; recovery checks replayed
 //! catalog records against it and validates every replayed record against the catalog at
 //! `commit_ts − 1`. Objects are never removed, but a table's definition is versioned (Phase 16:
 //! `AlterTable`), so the catalog at `ts` is the objects created at or before `ts`, each table
-//! with its newest definition at or before `ts`. Phase 23 (ADR 0030): dropped indexes stay
+//! with its newest definition at or before `ts`. Phase 23 (ADR-0030): dropped indexes stay
 //! (their drops and readiness are lifecycle records, at their timestamps).
 
 use std::collections::BTreeMap;

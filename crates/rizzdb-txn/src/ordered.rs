@@ -1,4 +1,4 @@
-//! Ordered secondary indexes on the write path (Phase 23, ADR 0029 decisions 4–5): a
+//! Ordered secondary indexes on the write path (Phase 23, ADR-0029 decisions 4–5): a
 //! transaction's index bookkeeping, the uniqueness probe's inputs, and the deltas and tuples a
 //! commit carries.
 //!
@@ -8,7 +8,7 @@
 //! - **Own tuples** map each unique-index tuple the write set holds to its row, so the
 //!   own-row uniqueness check is a hash lookup (review round 1, finding 10).
 //! - **Probes** record, per written row and unique index, whether the uniqueness probe ran
-//!   with the index complete (ADR 0030 decision 4).
+//!   with the index complete (ADR-0030 decision 4).
 
 use std::collections::HashMap;
 
@@ -69,7 +69,7 @@ impl crate::Txn<'_> {
         })
     }
 
-    /// Phase 61 (`#36`): [`crate::Txn::index_range_keep`] as a batch of `columns` (table columns, in
+    /// Phase 61 (ISS-0036): [`crate::Txn::index_range_keep`] as a batch of `columns` (table columns, in
     /// this order), in `RowId` order: the committed rows by one projected `multi_get`
     /// (`Projection::Columns`, the storage decodes only `columns`; none for `COUNT(*)`), the
     /// write set's images merged in. An ordered read over 190k of the demo's 1M products
@@ -111,7 +111,7 @@ impl crate::Txn<'_> {
         })
     }
 
-    /// Phase 61 (`#36`): about how many entries of ordered index `i` lie in `range` (committed
+    /// Phase 61 (ISS-0036): about how many entries of ordered index `i` lie in `range` (committed
     /// runs' metadata, no I/O; the write set and memtables not counted), for the planner's cost
     /// model; `None` when the index is not readable or its storage cannot tell.
     pub fn ordered_range_estimate(&self, i: IndexId, range: &rizzdb_core::KeyRange) -> Option<u64> {
@@ -122,7 +122,7 @@ impl crate::Txn<'_> {
         self.reader_of(table).index_entries_estimate(i, range)
     }
 
-    /// Phase 61 (`#36`): about how many committed rows table `t` holds (its row tree's run
+    /// Phase 61 (ISS-0036): about how many committed rows table `t` holds (its row tree's run
     /// metadata), for the planner's cost model; `None` when its storage cannot tell.
     pub fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
         self.reader_of(t).rows_estimate()
@@ -266,7 +266,7 @@ impl crate::Txn<'_> {
                 if let Some(ref c) = allowed {
                     entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
                 }
-                // Phase 68 (`#40`): with the predicate's columns named, a chunk's committed
+                // Phase 68 (ISS-0040): with the predicate's columns named, a chunk's committed
                 // rows are read in two steps: those columns, then the whole rows of the entries
                 // that pass, and of those only up to the limit and its ties (a chunk of 384
                 // whole rows of a column table cost ~100 ms to keep 24).
@@ -341,7 +341,7 @@ impl crate::Txn<'_> {
         })
     }
 
-    /// Phase 68 (`#40`): the first `limit` entries of ordered index `i` whose row is in
+    /// Phase 68 (ISS-0040): the first `limit` entries of ordered index `i` whose row is in
     /// `allowed`, in index order (`desc`: reversed), and every later one that shares their last
     /// entry's first `tie` tuple values: each entry's tuple and row, no row read. The caller
     /// orders within the ties itself.
@@ -428,10 +428,10 @@ impl crate::Txn<'_> {
         })
     }
 
-    /// Phase 23 (ADR 0029): rows with their tuple of ordered index `i` in `range`, in index
+    /// Phase 23 (ADR-0029): rows with their tuple of ordered index `i` in `range`, in index
     /// order (tuple, then `RowId`), at most `limit`, at the snapshot with the write set
     /// overlaid. `NotCovered` unless the index is ready at the snapshot and not dropped since
-    /// (ADR 0030 decision 7).
+    /// (ADR-0030 decision 7).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
@@ -547,7 +547,7 @@ impl crate::Txn<'_> {
         let version = self.snapshot.catalog_version;
         let def = self.catalog.catalog.index_def(version, i)?;
         let table = def.table;
-        // ADR 0030 decision 7 (review round 1, finding 5): ready at the snapshot and not
+        // ADR-0030 decision 7 (review round 1, finding 5): ready at the snapshot and not
         // dropped in the latest catalog (an older snapshot still lists a dropped index).
         let latest = self.engine.catalog_snapshot();
         let dropped = latest

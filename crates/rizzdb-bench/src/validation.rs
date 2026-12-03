@@ -1,4 +1,4 @@
-//! Phase 29a (criterion 5, spec "Benchmarks and harnesses"): the shadow validator (ADR 0017
+//! Phase 29a (criterion 5, spec "Benchmarks and harnesses"): the shadow validator (ADR-0017
 //! amendment 8) of the measurement subcommands. With the `verify` feature it is
 //! `rizzdb_txn::testing::ShadowValidator`; without it nothing is attached and nothing is
 //! checked, so such a run measures a lighter commit path than P2's runs did (the validator

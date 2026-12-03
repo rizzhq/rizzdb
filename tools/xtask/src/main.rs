@@ -4,7 +4,7 @@
 //! - `cargo xtask count-lines`: the production, support and test line counts ([`count`]).
 //!
 //! Not part of the engine: this tool reads the working tree with `std::fs` and runs `cargo`
-//! and `git`, which ADR 0011 keeps out of engine code.
+//! and `git`, which ADR-0011 keeps out of engine code.
 #![allow(clippy::disallowed_methods)]
 
 mod count;

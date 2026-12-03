@@ -1,10 +1,10 @@
-//! The lock-hold invariant in CI (ADR 0019; Phase 10 spec, exit criterion 9; Phase 11 spec,
+//! The lock-hold invariant in CI (ADR-0019; Phase 10 spec, exit criterion 9; Phase 11 spec,
 //! exit criterion 8): over a workload that exercises every bounded operation on a table larger
 //! than 3 N rows, no hold outside the commit section reports more than N = 1 024 work items,
 //! for every lock class but `Commit`, and every commit-section install of the synchronous
 //! representations (handover tail, prune install) handles at most N items, each exercised. No
 //! executor; one phase commits from a second thread so handovers meet concurrent commits (ADR
-//! 0011: real threads in tests). Phase 25b (ADR 0035): the projection, its swaps (follower
+//! 0011: real threads in tests). Phase 25b (ADR-0035): the projection, its swaps (follower
 //! tails), tail seals and run-merge installs are deleted; a second index takes its place.
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
@@ -296,7 +296,7 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     (stats, installs)
 }
 
-/// Exit criterion 9 (ADR 0019): at most N items per hold for every class but `Commit`; the
+/// Exit criterion 9 (ADR-0019): at most N items per hold for every class but `Commit`; the
 /// authority's batches were full (the test exercises the bound).
 #[test]
 fn every_hold_outside_the_commit_section_is_bounded() {
@@ -327,7 +327,7 @@ fn every_hold_outside_the_commit_section_is_bounded() {
             stats[&class].max_work
         );
     }
-    // Phase 20 (ADR 0023 decision 8): the durability leader's state is a leaf class with O(1)
+    // Phase 20 (ADR-0023 decision 8): the durability leader's state is a leaf class with O(1)
     // holds (the sync point cell and the in-progress flag; the sync runs with no lock held):
     // listed, taken by every commit, and reporting no work.
     let durability = &stats[&LockClass::Durability];
@@ -341,7 +341,7 @@ fn every_hold_outside_the_commit_section_is_bounded() {
     assert_eq!(
         LockClass::ALL.len(),
         8,
-        "the ADR 0019 class list (Store replaced by Catalog in Phase 21; Projection deleted in \
+        "the ADR-0019 class list (Store replaced by Catalog in Phase 21; Projection deleted in \
          Phase 25b)"
     );
 }
@@ -447,7 +447,7 @@ fn hot_row_index_prune_is_bounded() {
 }
 
 /// Non-vacuity of the `Registry` class: GC excluding more than N expired read-write pins does
-/// so in registry holds of exactly N (ADR 0019), with the clock seam.
+/// so in registry holds of exactly N (ADR-0019), with the clock seam.
 #[test]
 fn registry_exclusions_report_full_batches() {
     let clock = rizzdb_txn::SimClock::new();
@@ -474,7 +474,7 @@ fn registry_exclusions_report_full_batches() {
 
 /// Code review of Phase 13b item 8 (M1, M2): `Txn::scan_chunk` with a `max` above the engine's
 /// `work_batch` walks at most `work_batch` chains under one `Authority` hold on the reference
-/// authority (ADR 0019), so a chunk may stop early with `resume_after` set; the chunks still
+/// authority (ADR-0019), so a chunk may stop early with `resume_after` set; the chunks still
 /// cover the table. `max == 0` is refused (its `resume_after` would read as the end of the
 /// table).
 #[test]

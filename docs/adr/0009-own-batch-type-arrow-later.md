@@ -1,11 +1,20 @@
-# 0009. Own lightweight batch type; Arrow and DataFusion later
+---
+id: ADR-0009
+title: "Own lightweight batch type; Arrow and DataFusion later"
+status: accepted
+created: 2026-10-31
+amended-by: [ADR-0021, ADR-0026]
+note: "validity and Arrow conversion differ from the code"
+---
+
+# ADR-0009 — Own lightweight batch type; Arrow and DataFusion later
 
 - **Status:** Accepted (2026-11-01, with the Phase 4 spec)
-- **Audit (2026-11-26):** Amended by ADR 0021, 0026; two points differ from the code. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0021, ADR-0026; two points differ from the code. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0 (type), phase-6 (operators)
-- **Related:** ADR 0010, README "Query engine", README open question 9
+- **Related:** ADR-0010, README "Query engine", README open question 9
 
 ## Context
 
@@ -18,7 +27,7 @@ their own memory model, and P0 needs only a handful of operators.
 - `rizzdb-core` defines `Batch { row_ids: Vec<RowId>, columns: Vec<ColumnVec> }`, where
   `ColumnVec` is an enum of typed vectors (`Int64(Vec<i64>)`, `Float64`, `Bool`, `Text`,
   `Json`) with a separate validity bitmap.
-- Every batch carries `row_ids` so that recheck (ADR 0008) and delta merge (ADR 0007) work on
+- Every batch carries `row_ids` so that recheck (ADR-0008) and delta merge (ADR-0007) work on
   any batch.
 - Batches are immutable once produced. Selection vectors are used for filtering instead of
   copying.
@@ -48,7 +57,7 @@ their own memory model, and P0 needs only a handful of operators.
 
 ## Amendments (Phase 12 spec, 2026-11-03)
 
-- Query results are amended by [ADR 0021](0021-columnar-query-results.md): a `ResultSet` is a
+- Query results are amended by [ADR-0021](0021-columnar-query-results.md): a `ResultSet` is a
   list of result batches, typed `Column`s **without `row_ids`** (projections and aggregates
   have no row identity). "Every batch carries `row_ids`" now applies to scan batches only;
   `Batch` and the `Reader` trait are unchanged.
@@ -58,7 +67,7 @@ their own memory model, and P0 needs only a handful of operators.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- `ColumnVec` is the physical vector; `Column` carries the logical `data_type`, and `ColumnVec::Int64` also holds decimal units, days and microseconds (ADR 0026 decision 4).
+- `ColumnVec` is the physical vector; `Column` carries the logical `data_type`, and `ColumnVec::Int64` also holds decimal units, days and microseconds (ADR-0026 decision 4).
 - **Differs from the code, with no later decision:** the "separate validity bitmap" is `Column.validity: Vec<bool>`, one byte per slot.
 - **Consequence:** conversion to Arrow is not mechanical as stated; validity needs packing and the logical type sits outside the vector. Whether Arrow is offered is an open P4 question (P2 decision log row 64).
 - Still holds: no Arrow or DataFusion dependency; `Batch { row_ids, columns }`.

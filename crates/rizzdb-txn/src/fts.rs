@@ -1,4 +1,4 @@
-//! Engine-managed persistent Full-Text Search indexes (Phase 58, `#30`).
+//! Engine-managed persistent Full-Text Search indexes (Phase 58, ISS-0030).
 //!
 //! Each `IndexKind::Fulltext` index is maintained automatically on `INSERT`/`UPDATE`/`PATCH`/
 //! `DELETE` commits, persisted as a CRC32C-checked `fts-{id:08}.fts` file via the engine's

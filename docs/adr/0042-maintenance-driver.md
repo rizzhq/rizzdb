@@ -1,9 +1,17 @@
-# 0042. The engine drives its own maintenance
+---
+id: ADR-0042
+title: "The engine drives its own maintenance"
+status: accepted
+created: 2026-11-28
+note: "(Phase 30b; implementation pending)"
+---
+
+# ADR-0042 — The engine drives its own maintenance
 
 - **Status:** Accepted (decision-log row 113)
 - **Date:** 2026-11-28
 - **Phase / spec:** phase-30b-self-driving-engine
-- **Related:** ADR 0011 (amended by this ADR), ADR 0019, P3 exit criterion 4
+- **Related:** ADR-0011 (amended by this ADR), ADR-0019, P3 exit criterion 4
 
 ## Context
 
@@ -13,7 +21,7 @@ in the engine calls `gc()` at all. With an executor, `ThreadExecutor` gives ever
 OS thread that polls every millisecond, never prunes a finished task, and the storage task
 maps every error to "idle". Dropping the engine discards the WAL seal error and abandons a
 compaction in progress. Four of the five post-P2 reviews name this as the reason the engine
-cannot be operated. ADR 0011 decided that background work runs on a seeded deterministic
+cannot be operated. ADR-0011 decided that background work runs on a seeded deterministic
 executor; no such executor exists (its 2026-11-26 audit amendment).
 
 ## Decision
@@ -53,10 +61,10 @@ executor; no such executor exists (its 2026-11-26 audit amendment).
    `Engine::settle(timeout) -> Result<bool>` runs until no task has work (the bench's
    `settle_storage`, moved into the engine); for that a storage step tells `Busy` (another
    thread holds the tree) from `Idle`.
-7. **ADR 0011's seeded executor is narrowed, not built in full.** Under the `testing` feature
+7. **ADR-0011's seeded executor is narrowed, not built in full.** Under the `testing` feature
    a `SeededExecutor` runs ready background tasks on the calling thread in an order drawn
    from `RIZZDB_SEED`; simulation tests that want interleaved maintenance use it. Transaction
-   drivers stay on OS threads and loom, as built. ADR 0011 is amended accordingly.
+   drivers stay on OS threads and loom, as built. ADR-0011 is amended accordingly.
 
 ## Alternatives considered
 
@@ -67,7 +75,7 @@ executor; no such executor exists (its 2026-11-26 audit amendment).
 - **Fail commits while a background task fails:** turns a transient compaction error into an
   outage; backpressure already bounds the damage and now names its cause.
 - **The `log` crate:** small, but events are typed, testable and free of a global logger.
-- **ADR 0011 in full (transaction drivers on a seeded executor):** a rewrite of the test
+- **ADR-0011 in full (transaction drivers on a seeded executor):** a rewrite of the test
   suite's concurrency for a property loom and the model already cover at the points that
   matter; reconsidered with the server in P4.
 

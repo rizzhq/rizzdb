@@ -1,4 +1,4 @@
-//! Index files `<id>.idx` (Phase 14 spec, "Data formats", "Index file"; ADR 0022 amendment 2):
+//! Index files `<id>.idx` (Phase 14 spec, "Data formats", "Index file"; ADR-0022 amendment 2):
 //! the published [`IndexRoot`] of an attached index at a checkpoint timestamp — bitmaps in value
 //! order, D as row sequences, `lower` and `rows` — in the 13a small-file envelope (magic
 //! `NXIDX\0\0\x02` since Phase 24b, footer `count` = number of values over the positions,
@@ -6,7 +6,7 @@
 //! [`LoadedIndexWriter::from_file`](crate::writer::LoadedIndexWriter::from_file) reconstructs
 //! them (inversion, `UNKNOWN` latest values for the rows of D).
 //!
-//! Body version 2 (Phase 24b, ADR 0033; little-endian, `rizzdb_log::codec` primitives):
+//! Body version 2 (Phase 24b, ADR-0033; little-endian, `rizzdb_log::codec` primitives):
 //!
 //! ```text
 //! written_at u64 | index u32 | table u32 | next_sequence u64 | schema_columns u32
@@ -70,7 +70,7 @@ pub struct IndexFileHeader {
     pub next_sequence: u64,
     /// Phase 24b: the positions (column, type, bands), in the definition's order.
     pub positions: Vec<PositionHeader>,
-    /// The table's column slots at `written_at` (ADR 0020).
+    /// The table's column slots at `written_at` (ADR-0020).
     pub schema_columns: u32,
 }
 

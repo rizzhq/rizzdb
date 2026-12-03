@@ -1,19 +1,28 @@
-# 0027. Partial-column update records
+---
+id: ADR-0027
+title: "Partial-column update records"
+status: accepted
+created: 2026-11-15
+amended-by: [ADR-0029, ADR-0031, ADR-0033, ADR-0035]
+note: "(Phase 22)"
+---
+
+# ADR-0027 — Partial-column update records
 
 - **Status:** Accepted (2026-11-15, with the Phase 22 spec after two agent review rounds;
-- **Audit (2026-11-26):** Amended by ADR 0029, 0031, 0033, 0035. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0029, ADR-0031, ADR-0033, ADR-0035. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-22-keys-and-types](../archive/phases/phase-22-keys-and-types.md)
-- **Related:** ADR 0002 (logical WAL), 0005 (first-committer-wins), 0016 (synchronous
+- **Related:** ADR-0002 (logical WAL), 0005 (first-committer-wins), 0016 (synchronous
   representations), 0018 (WAL format), 0020 (schema evolution), 0022 (persisted
   representations), 0023 (publish step), 0024 (`ApplySink::apply`); README invariants 1, 2, 3, 7
 
 ## Context
 
 A WAL commit record carries, per mutated row, `MutationOp::Put(full after-image)` or
-`Delete` (ADR 0002). A stock decrement therefore logs the whole product row: about 20 integer
+`Delete` (ADR-0002). A stock decrement therefore logs the whole product row: about 20 integer
 attributes, a name and a JSON description, roughly 500 encoded bytes, to change one 9-byte
 value. Phase 18 lists it as an emulation ("stock decrement rewrites the whole product row";
 price changes likewise). The full image also tells every representation that "the row
@@ -25,7 +34,7 @@ moved (Phase 18 finding 2: every product write dirties all six facet indexes).
 1. **A third mutation op, `Patch`.** `MutationOp::Patch { base_ts, slots }`: `base_ts` is the
    commit timestamp of the version the patch supersedes, and `slots` the new values of the
    changed slots only, strictly ascending by slot, non-empty, no primary-key
-   slot (ADR 0025), no dropped slot, each admitted by its column's type (ADR 0026) and
+   slot (ADR-0025), no dropped slot, each admitted by its column's type (ADR-0026) and
    nullability. A patch means "the row's previous version with these slots replaced". It is
    produced only by the new `Txn::update_columns`; `Txn::update` keeps logging `Put`.
 2. **The after-image is resolved before storage sees the mutation.** Table storage keeps full
@@ -34,7 +43,7 @@ moved (Phase 18 finding 2: every product write dirties all six facet indexes).
    supersedes and `def` the table's definition at the record's catalog version:
    - **Live commits:** the transaction computes it when `update_columns` is called, from the
      version it read at `read_ts` (and its own earlier writes). First-committer-wins makes that
-     version the superseded one, and the shape check (`SchemaChanged`, ADR 0020) makes `def`'s
+     version the superseded one, and the shape check (`SchemaChanged`, ADR-0020) makes `def`'s
      shape the snapshot's. The publish step hands it to `ApplySink::apply` and to the
      representation writers with the record.
    - **Replay:** recovery's row validation already reads the superseded version at the table's
@@ -52,14 +61,14 @@ moved (Phase 18 finding 2: every product write dirties all six facet indexes).
    mutation (no dirty entry, no code change): the indexed value is unchanged by definition.
    A patch that names the column dirties the row as a put does today.
 4. **Loaded representations, derived replay and catch-up.** Loaded persisted representations
-   (ADR 0022) receive every record above their own `replay_from` together with the after-images
+   (ADR-0022) receive every record above their own `replay_from` together with the after-images
    recovery resolved for it. Where the table also replays the record, every patch has an
    image, and a loaded projection or index applies it as the live path does. Where only the
    representation replays it (derived-only), no image exists: a bitmap index applies a patch
    from the record alone (decision 3); a projection cannot (it needs the other projected
    slots), so its writer fails at that record and recovery's existing failure path drops and
    rebuilds it (Phase 14), with the reason "patch in derived replay". Commit-stream
-   subscriptions (index and projection builds, ADR 0016) receive the resolved after-images with
+   subscriptions (index and projection builds, ADR-0016) receive the resolved after-images with
    each record.
 5. **Format** (no compatibility, D2): mutation op tag 2, `base_ts: u64`, `count: u32`, then
    per slot `column: u16` and the value. A one-slot `Int64` patch is 36 bytes with its
@@ -105,7 +114,7 @@ moved (Phase 18 finding 2: every product write dirties all six facet indexes).
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- A patch that names an indexed column dirties the row only when the indexed code changes, per position (ADR 0031 decision 1, ADR 0033).
-- The projection parts of decision 4 are removed (ADR 0035).
+- A patch that names an indexed column dirties the row only when the indexed code changes, per position (ADR-0031 decision 1, ADR-0033).
+- The projection parts of decision 4 are removed (ADR-0035).
 - The WAL payload format is 6, not 3; the op tag is unchanged.
-- `Applied` also carries the index deltas (ADR 0029 decision 5).
+- `Applied` also carries the index deltas (ADR-0029 decision 5).

@@ -1,4 +1,4 @@
-//! Phase 24 (ADR 0032): filtered facet counts through the engine, on the reference, LSM and
+//! Phase 24 (ADR-0032): filtered facet counts through the engine, on the reference, LSM and
 //! column-primary storages.
 //!
 //! The oracle is independent of the engine's bitmap path: it scans the snapshot through
@@ -844,7 +844,7 @@ fn estimates_are_none_for_an_uncovered_index() {
 /// rebuilt until its attach tail applied at least one of the writer's records, each of which
 /// inserts a key no write deletes (so a catch-up or tail that drops records fails the oracle on
 /// `d`'s counts), and the requests start after a commit that began after the attach.
-#[allow(clippy::disallowed_methods)] // ADR 0011: a real writer thread in a test
+#[allow(clippy::disallowed_methods)] // ADR-0011: a real writer thread in a test
 fn filtered_counts_over_an_index_built_online() {
     rizzdb_model::seed::for_each_seed(2, |seed| {
         let e = Engine::create(Arc::new(SimVfs::new(seed)), config()).unwrap();

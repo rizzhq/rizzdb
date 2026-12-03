@@ -1,4 +1,4 @@
-//! Phase 21 exit 3 and P7 (ADR 0024 decisions 3 and 4): a commit applies only to the tables it
+//! Phase 21 exit 3 and P7 (ADR-0024 decisions 3 and 4): a commit applies only to the tables it
 //! mutates, DDL applies to none, and the points in time a freeze uses come from the caller's
 //! drained `visible_ts`, not from a table's own `applied_through`.
 
@@ -258,7 +258,7 @@ fn a_commit_calls_only_the_writers_of_its_tables() {
     }
 }
 
-/// Phase 21 (ADR 0024 consequences): a table written once, while another is written and the
+/// Phase 21 (ADR-0024 consequences): a table written once, while another is written and the
 /// engine checkpoints 10 times with WAL rollovers in between, does not hold the WAL back: its
 /// `replay_from` is raised to every checkpoint's `C` (`RaiseReplayFrom`), and the segments
 /// below its write are deleted. Reference storage with plain checkpoints, LSM storage with

@@ -11,7 +11,7 @@
 //! With `representations` (Phase 14 exit criterion 6) the index `big_ver (ver)` is created
 //! after the load (a sampled build stage), a third reader issues forced index lookups checked
 //! against the digest, the reopen must load it (no build across the open), and the
-//! verification checks it completely (Phase 25b, ADR 0035: the projection `big_p (k, ver)` and
+//! verification checks it completely (Phase 25b, ADR-0035: the projection `big_p (k, ver)` and
 //! the third reader's projection range scans are deleted); the ceiling is `budget + 96 MiB` and
 //! every sample records `Engine::representation_bytes`.
 //!

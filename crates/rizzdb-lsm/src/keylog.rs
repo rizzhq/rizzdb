@@ -1,5 +1,5 @@
 //! The key log: the key tree's memtable (Phase 13b spec, "Memtable"), the delta log's
-//! single-writer discipline (Phase 11, ADR 0016) applied to byte keys.
+//! single-writer discipline (Phase 11, ADR-0016) applied to byte keys.
 //!
 //! Entries `(key, ts, owner)` (owner a `RowId.sequence`, or [`TOMBSTONE`]) live in an
 //! append-only set-once [`Arena`] in log order (= commit order). The single writer sets an

@@ -28,10 +28,10 @@ pub(crate) enum WriteOp {
     /// The new row and the encoded length of the committed version it supersedes (the one
     /// the transaction read at `read_ts`; Phase 13a, `Applied::prev`).
     Update(Row, u32),
-    /// Carries the encoded key of the deleted row, read when the transaction saw it (ADR 0017,
+    /// Carries the encoded key of the deleted row, read when the transaction saw it (ADR-0017,
     /// 0025), and the encoded length of the committed version it supersedes.
     Delete(Key, u32),
-    /// Phase 22 (ADR 0027): a partial-column update of a committed row. The after-image, the
+    /// Phase 22 (ADR-0027): a partial-column update of a committed row. The after-image, the
     /// changed slots (ascending, no key column), the superseded version's encoded length and
     /// its commit timestamp (the record's `base_ts`).
     Patch(Row, Vec<ColumnId>, u32, Timestamp),
@@ -48,7 +48,7 @@ impl WriteOp {
         }
     }
 
-    /// Whether the write rewrites a committed row (conflicts by row, ADR 0005).
+    /// Whether the write rewrites a committed row (conflicts by row, ADR-0005).
     fn rewrites(&self) -> bool {
         !matches!(self, WriteOp::Insert(_))
     }
@@ -74,7 +74,7 @@ fn encoded_len(row: &Row) -> u32 {
     u32::try_from(rizzdb_log::codec::row_len(row)).expect("a row fits a WAL record")
 }
 
-/// The kind of a transaction, fixed at begin (ADR 0017).
+/// The kind of a transaction, fixed at begin (ADR-0017).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnKind {
     /// `begin()`: reads and writes; holds the conflict horizon; limited in age.
@@ -84,7 +84,7 @@ pub enum TxnKind {
     ReadOnly,
 }
 
-/// How a transaction reaches the engine (Phase 26, ADR 0039 decision 1): borrowed
+/// How a transaction reaches the engine (Phase 26, ADR-0039 decision 1): borrowed
 /// (`Engine::begin`, a `Txn<'e>` of the engine's borrow) or shared (`Session`, an
 /// [`OwnedTxn`] that keeps the engine's state alive). Covariant in `'e`; dereferences to the
 /// engine's state, one predictable branch per access.
@@ -132,13 +132,13 @@ pub struct Txn<'e> {
     pub(crate) catalog: rizzdb_base::sync::Arc<CatalogSnapshot>,
     /// Phase 23: ordered-index bookkeeping of the write set (`crate::ordered`).
     indexes: rizzdb_index::ordered::TxnIndexes,
-    /// The engine (Phase 26: borrowed or shared, ADR 0039). Declared last, so an owned
+    /// The engine (Phase 26: borrowed or shared, ADR-0039). Declared last, so an owned
     /// transaction that holds the last reference drops its pin and catalog snapshot before
     /// the engine's state (and its directory lock).
     pub(crate) engine: EngineRef<'e>,
 }
 
-/// A transaction that does not borrow the engine (Phase 26, ADR 0039): from a `Session`,
+/// A transaction that does not borrow the engine (Phase 26, ADR-0039): from a `Session`,
 /// `Send + 'static`, so it can be stored in a connection or moved to another thread.
 pub type OwnedTxn = Txn<'static>;
 
@@ -233,7 +233,7 @@ fn unsupported(authority: &dyn ApplySink, t: TableId, op: &str) -> Result<()> {
     })
 }
 
-/// The one write-set overlay every access path uses (ADR 0005, Phase 3 spec): removes committed
+/// The one write-set overlay every access path uses (ADR-0005, Phase 3 spec): removes committed
 /// rows the transaction updated or deleted, adds its inserted and updated rows for which `keep`
 /// holds, and returns rows in `RowId` order.
 pub(crate) fn overlay(
@@ -294,7 +294,7 @@ impl<'e> Txn<'e> {
         }
     }
 
-    /// Sets when `commit()` returns (ADR 0023 decision 4): [`Durability::Sync`] (the default)
+    /// Sets when `commit()` returns (ADR-0023 decision 4): [`Durability::Sync`] (the default)
     /// once the commit is durable and visible, [`Durability::Async`] once it is visible.
     pub fn set_durability(&mut self, durability: Durability) {
         self.durability = durability;
@@ -310,7 +310,7 @@ impl<'e> Txn<'e> {
         self.snapshot
     }
 
-    /// The transaction's kind (ADR 0017).
+    /// The transaction's kind (ADR-0017).
     pub fn kind(&self) -> TxnKind {
         self.kind
     }
@@ -403,7 +403,7 @@ impl<'e> Txn<'e> {
         f: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
         self.enter()?;
-        // ADR 0024 decision 3: the coverage upper bound is `visible_ts`, which only rises; a
+        // ADR-0024 decision 3: the coverage upper bound is `visible_ts`, which only rises; a
         // snapshot is never above it (it is a loaded `visible_ts` or a pin below one).
         debug_assert!(
             self.snapshot.read_ts <= self.engine.visible_ts(),
@@ -659,7 +659,7 @@ impl<'e> Txn<'e> {
     /// does not overlay this transaction's own writes, so a transaction that wrote `t` gets
     /// `Error::Unsupported`.
     ///
-    /// `max` is clamped to the engine's `work_batch` (ADR 0019: the reference authority walks
+    /// `max` is clamped to the engine's `work_batch` (ADR-0019: the reference authority walks
     /// the chains under one hold of its lock, at most `work_batch` items; code review of Phase
     /// 13b item 8, M1). A chunk holds the visible rows among the chains walked, so it may hold
     /// fewer than `max` rows (even none) while `resume_after` is `Some`; only `None` means the
@@ -700,7 +700,7 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// The overlaid rows with key in `range`, in key order (Phase 3; ADR 0025: `range` is a
+    /// The overlaid rows with key in `range`, in key order (Phase 3; ADR-0025: `range` is a
     /// range of encoded keys of this table, built with [`KeyRange::from_values`] or
     /// [`KeyRange::prefix`], which check its bounds).
     ///
@@ -836,7 +836,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
-    /// the bitmap index (ADR 0008); `NotCovered` if the index cannot answer this snapshot.
+    /// the bitmap index (ADR-0008); `NotCovered` if the index cannot answer this snapshot.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
@@ -1020,7 +1020,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Every committed row of `t` visible at `read_ts`, read in chunks of `work_batch` rows
-    /// (ADR 0019), as the snapshot's definition reads them.
+    /// (ADR-0019), as the snapshot's definition reads them.
     pub(crate) fn scan_committed(
         &self,
         authority: &dyn TableReader,
@@ -1102,7 +1102,7 @@ impl<'e> Txn<'e> {
         let mut rows = overlay(committed, &self.writes, t, |row| {
             range.contains(&def.key_of(row))
         });
-        // Key order is the order of the key columns' value tuples (ADR 0025's order
+        // Key order is the order of the key columns' value tuples (ADR-0025's order
         // property): sort by them, without encoding a key per row (Phase 22 measurement).
         rows.sort_by(|a, b| {
             def.primary_key
@@ -1151,7 +1151,7 @@ impl<'e> Txn<'e> {
     }
 
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
-    /// `key_owner` (ADR 0017) and the own writes; returns the row's key too.
+    /// `key_owner` (ADR-0017) and the own writes; returns the row's key too.
     fn insert_check(&self, t: TableId, row: &Row) -> Result<(IndexWrite, Key)> {
         // Phase 43: borrow `&TableDef` and `&Table` directly from `&*self.catalog` (zero
         // `Arc<Table>` clone per inserted row).
@@ -1197,7 +1197,7 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Phase 22 (ADR 0027): replaces the slots in `changes` of a visible row and keeps the
+    /// Phase 22 (ADR-0027): replaces the slots in `changes` of a visible row and keeps the
     /// others. The after-image is the row as this transaction sees it (its own write, else the
     /// committed version at `read_ts`, conformed to the snapshot's definition) with `changes`
     /// applied. It logs a `Patch` of the changed slots unless the row's write is already an
@@ -1407,7 +1407,7 @@ impl<'e> Txn<'e> {
         ))
     }
 
-    /// Phase 23 (ADR 0029 decisions 4–5): the index check of a write of row `id` (`None`: an
+    /// Phase 23 (ADR-0029 decisions 4–5): the index check of a write of row `id` (`None`: an
     /// insert) whose overlaid version is `current` (`committed`: it is the committed version
     /// the write supersedes) and whose after-image is `after` (`None`: a delete). Records the
     /// committed version's entries at the row's first touch; for each unique index whose
@@ -1446,9 +1446,9 @@ impl<'e> Txn<'e> {
             let held = current.is_some_and(|c| ix.prefix(def, c).0 == prefix);
             if !held {
                 // The flag before the probe: a probe that may have missed backfilled entries
-                // never counts as complete (ADR 0030 decision 4).
+                // never counts as complete (ADR-0030 decision 4).
                 let complete = authority.sink.index_complete(ix.id);
-                // Phase 23 item 8 (ADR 0030 decision 7): the probe of an index dropped since
+                // Phase 23 item 8 (ADR-0030 decision 7): the probe of an index dropped since
                 // the snapshot is skipped (the drop's `index_version` refuses the commit).
                 let probed =
                     match authority
@@ -1573,16 +1573,16 @@ impl<'e> Txn<'e> {
     pub fn abort(self) {}
 
     /// Commits. `Ok(None)` for a transaction whose net write set is empty, and for every
-    /// read-only transaction, which never takes the commit mutex (ADR 0005, 0017). A
+    /// read-only transaction, which never takes the commit mutex (ADR-0005, ADR-0017). A
     /// [`Durability::Sync`] commit returns once it is durable and visible, an
-    /// [`Durability::Async`] one once it is visible (ADR 0023 decision 4).
+    /// [`Durability::Async`] one once it is visible (ADR-0023 decision 4).
     ///
     /// # Errors
     ///
     /// `SnapshotTooOld`, `WriteConflict`, `SchemaChanged`, `TransactionTooLarge` and admission
     /// errors with nothing written; `Poisoned` if the engine was poisoned before the commit was
     /// sequenced; `CommitOutcomeUnknown` for any failure after it was sequenced (its record is
-    /// in the WAL, ADR 0023 decision 6); `Closed` after the engine's close (an owned
+    /// in the WAL, ADR-0023 decision 6); `Closed` after the engine's close (an owned
     /// transaction, Phase 26), with nothing written, for every kind of transaction.
     pub fn commit(self) -> Result<Option<Timestamp>> {
         self.commit_traced().0
@@ -1591,7 +1591,7 @@ impl<'e> Txn<'e> {
     /// Like [`Txn::commit`], also returning the watermarks the commit was validated against
     /// (`None` if no validation happened). Test instrumentation for the stress test.
     pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
-        // Phase 26 (ADR 0039 decision 3), point 1 of 3: after the close every commit returns
+        // Phase 26 (ADR-0039 decision 3), point 1 of 3: after the close every commit returns
         // `Closed` with nothing written, and no stall help runs.
         if let Err(e) = self.engine.close.check() {
             return (Err(e), None);
@@ -1601,10 +1601,10 @@ impl<'e> Txn<'e> {
             return (Ok(None), None);
         }
         if self.writes.is_empty() {
-            // ADR 0017: "at commit past it" — the age limit applies to every read-write commit.
+            // ADR-0017: "at commit past it" — the age limit applies to every read-write commit.
             return (self.enter().map(|()| None), None);
         }
-        // The commit pipeline (Phase 10 spec, RFC question 8; Phase 20, ADR 0023): `prepare`
+        // The commit pipeline (Phase 10 spec, RFC question 8; Phase 20, ADR-0023): `prepare`
         // outside the commit section; the sequence step in it (validate, append unsynced,
         // record the keys, advance `assigned_ts`, queue); then outside it the wait for
         // durability and visibility, publishing what is ready under the section.
@@ -1759,7 +1759,7 @@ impl<'e> Txn<'e> {
                 row_id: *id,
                 op: match op {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) => MutationOp::Put(row.clone()),
-                    // Phase 22 (ADR 0027): the changed slots' values of the after-image.
+                    // Phase 22 (ADR-0027): the changed slots' values of the after-image.
                     WriteOp::Patch(row, changed, _, base_ts) => MutationOp::Patch {
                         base_ts: *base_ts,
                         slots: changed
@@ -1795,7 +1795,7 @@ impl<'e> Txn<'e> {
                 _ => None,
             })
             .collect();
-        // Phase 23 (ADR 0029 decision 5): each write's index deltas, from its recorded old
+        // Phase 23 (ADR-0029 decision 5): each write's index deltas, from its recorded old
         // entries and its after-image; no read.
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
@@ -1873,7 +1873,7 @@ impl<'e> Txn<'e> {
             budget,
             || self.enter(),
         )?;
-        // Step 4: validation against the recent-change table (ADR 0017), row conflicts first,
+        // Step 4: validation against the recent-change table (ADR-0017), row conflicts first,
         // then key conflicts.
         let conflict = self.find_conflict(&section.conflicts, keys, self.snapshot.read_ts);
         if cfg!(debug_assertions) {
@@ -1881,7 +1881,7 @@ impl<'e> Txn<'e> {
             // the commit fails as too old.
             let mut verdict = self.cross_check(keys);
             self.pin.check_live()?;
-            // Phase 20 (ADR 0023 consequences): the authorities hold the commits up to
+            // Phase 20 (ADR-0023 consequences): the authorities hold the commits up to
             // `visible_ts` only (stable here: publication needs the section). If an in-flight
             // commit changed one of the write set's rows or keys, P0's checks cannot see it:
             // the comparison is skipped (the reclaimed check still applies).
@@ -1896,7 +1896,7 @@ impl<'e> Txn<'e> {
         if let Some((table, target)) = conflict {
             return Err(Error::WriteConflict { table, target });
         }
-        // Phase 23 (ADR 0029 decision 4): a unique-index tuple this commit takes, changed by a
+        // Phase 23 (ADR-0029 decision 4): a unique-index tuple this commit takes, changed by a
         // commit after the snapshot, conflicts (in write-set order).
         if let Some(t) = taken.iter().find(|t| {
             section.conflicts.index_changed_after(
@@ -1919,7 +1919,7 @@ impl<'e> Txn<'e> {
             // exists to see DDL committed after the transaction began).
             let store = &*section.catalog;
             let latest = store.catalog.latest_catalog_version();
-            // Phase 16 (ADR 0020): in the section, so no DDL can interleave after the check; a
+            // Phase 16 (ADR-0020): in the section, so no DDL can interleave after the check; a
             // writer whose snapshot predates an ADD or DROP of a table it wrote would write rows
             // of the old slot count.
             if latest != self.snapshot.catalog_version {
@@ -1935,7 +1935,7 @@ impl<'e> Txn<'e> {
                         return Err(Error::SchemaChanged { table: t });
                     }
                 }
-                // Phase 23 (ADR 0029 decision 5): every write, deletes included, computed its
+                // Phase 23 (ADR-0029 decision 5): every write, deletes included, computed its
                 // entries for the snapshot's ordered indexes, which must be the latest set.
                 let written: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
                 for t in written {
@@ -1950,7 +1950,7 @@ impl<'e> Txn<'e> {
             }
             latest
         };
-        // Phase 23 (ADR 0030 decision 4; review round 1, finding 9): on every commit, after the
+        // Phase 23 (ADR-0030 decision 4; review round 1, finding 9): on every commit, after the
         // `index_version` rule (spec "Write path" 3.4–3.5; review of items 1–5, L5), a tuple
         // taken by a probe that ran before its index completed is refused once it has.
         for t in taken {
@@ -1978,7 +1978,7 @@ impl<'e> Txn<'e> {
         }))
     }
 
-    /// The rest of the sequence step, in the commit section (ADR 0023 decision 2.2): append
+    /// The rest of the sequence step, in the commit section (ADR-0023 decision 2.2): append
     /// the record unsynced (`TransactionTooLarge` returns with nothing changed; any other error
     /// poisons and returns `CommitOutcomeUnknown`), record the keys in the recent-change table,
     /// publish the sync point, advance `durable_ts` past a rollover's sync and `assigned_ts` to

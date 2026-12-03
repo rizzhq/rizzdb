@@ -1,4 +1,4 @@
-//! A deterministic in-memory file system that models crashes (ADR 0011).
+//! A deterministic in-memory file system that models crashes (ADR-0011).
 //!
 //! Rules (Phase 1 spec, "SimVfs"):
 //! 1. Directory entries map names to file objects. `create`, `remove` and `rename` change the
@@ -276,7 +276,7 @@ struct Inner {
     fail_sync_prefix: Option<String>,
     ops: u64,
     halt_after: Option<u64>,
-    /// Phase 26 (ADR 0038): a [`Vfs::lock`] guard of this file system is alive. Not part of the
+    /// Phase 26 (ADR-0038): a [`Vfs::lock`] guard of this file system is alive. Not part of the
     /// crash model: [`SimVfs::crash`] returns an unlocked instance (the process died).
     locked: bool,
     /// Open handles per file object.
@@ -940,7 +940,7 @@ impl Vfs for SimVfs {
         Ok(inner.current.contains_key(name))
     }
 
-    /// A copy of the source's **durable** content (ADR 0038 decision 3; spec decision 10: no
+    /// A copy of the source's **durable** content (ADR-0038 decision 3; spec decision 10: no
     /// link model): one operation here, then `dest`'s `create`, appends and `sync`, so the
     /// copy's bytes are durable in `dest` and its directory entry stays pending until
     /// `dest.sync_dir()`. The durable pages are shared under the mutex (no whole-file copy,
@@ -1184,7 +1184,7 @@ mod tests {
         }
     }
 
-    /// Phase 26 (exit 5, ADR 0038): clones share one lock, a guard's drop releases it, and a
+    /// Phase 26 (exit 5, ADR-0038): clones share one lock, a guard's drop releases it, and a
     /// crash returns an unlocked file system while the crashed one stays locked. The lock is
     /// not an operation of the crash model.
     #[test]
@@ -1338,7 +1338,7 @@ mod tests {
     /// longest hold is the append's own, short; its wait is the 200 ms. Before the fix the
     /// append's hold included the wait (must fail: checked by hand).
     #[test]
-    #[allow(clippy::disallowed_methods)] // real threads and sleeps (ADR 0011)
+    #[allow(clippy::disallowed_methods)] // real threads and sleeps (ADR-0011)
     fn a_waiters_hold_excludes_its_wait() {
         let vfs = SimVfs::new(1);
         let mut f = vfs.create("wal-1.log").unwrap();

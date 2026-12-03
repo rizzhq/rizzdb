@@ -1,12 +1,21 @@
-# 0031. Bitmap indexes: a row becomes dirty only when its indexed value changes
+---
+id: ADR-0031
+title: "Bitmap indexes: a row becomes dirty only when its indexed value changes"
+status: accepted
+created: 2026-11-18
+amended-by: [ADR-0033, ADR-0041]
+note: "(Phase 24); (Phase 29c: the writer in `rizzdb-index`)"
+---
+
+# ADR-0031 — Bitmap indexes: a row becomes dirty only when its indexed value changes
 
 - **Status:** Accepted (Phase 24, 2026-11-18, after two review rounds of the spec)
-- **Audit (2026-11-26):** Amended by ADR 0033. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0033. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-18
 - **Phase / spec:** phase-24-facets-v2
-- **Related:** ADR 0008 (bitmap index as candidate superset with recheck), ADR 0016
-  (synchronous maintenance), ADR 0027 (patches); Phase 24b (multi-column indexes and bands,
+- **Related:** ADR-0008 (bitmap index as candidate superset with recheck), ADR-0016
+  (synchronous maintenance), ADR-0027 (patches); Phase 24b (multi-column indexes and bands,
   which extend this rule per column and to bands)
 
 ## Context
@@ -31,7 +40,7 @@ Phase 22's patch rule into the comparison.
    `dirty_inserts`. A row already in D is applied as before. A delete or an insert always
    changes.
 2. **Why it is exact.** Outside D the row's bit is exactly its latest value at every covered
-   snapshot (ADR 0008 as amended in Phase 7c). A version with the same value keeps that true
+   snapshot (ADR-0008 as amended in Phase 7c). A version with the same value keeps that true
    below and above its timestamp, so the row may stay outside D. A row in D keeps today's
    handling, so the prune's keep-set rules are unchanged.
 3. **Loaded writers.** A writer loaded from an index file replays without touching D
@@ -63,7 +72,7 @@ Phase 22's patch rule into the comparison.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The dirty rule and the patch-name rule apply per index position, not per index, and a banded position compares band numbers, not values (ADR 0033 decision 6).
+- The dirty rule and the patch-name rule apply per index position, not per index, and a banded position compares band numbers, not values (ADR-0033 decision 6).
 
 ### 2026-11-27, Phase 29b
 
@@ -76,4 +85,4 @@ The bitmap index's writer (the Context's `crates/rizzdb-txn/src/index.rs:463`) i
 unchanged; the dirty-on-change rule is `IndexWriter::unchanged` and the Phase 22 patch rule
 (the Context's `affected_by`, `index.rs:927`) `IndexWriter::names_column`, in the same file
 ([Phase 29c spec](../archive/phases/phase-29c-index-crate.md); this amendment cites symbols instead of
-line numbers, ADR 0041's header).
+line numbers, ADR-0041's header).

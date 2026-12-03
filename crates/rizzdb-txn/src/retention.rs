@@ -1,4 +1,4 @@
-//! Version GC and retention (Phase 19 split of `lib.rs`; ADR 0017): GC passes, live and
+//! Version GC and retention (Phase 19 split of `lib.rs`; ADR-0017): GC passes, live and
 //! retained bytes, the retention metrics and their counters.
 
 use crate::clock::MonoTime;
@@ -7,7 +7,7 @@ use crate::{
 };
 use rizzdb_base::locks::ranked;
 
-/// Retention metrics (ADR 0017; the engine has no logger, so over-budget is a flag and a
+/// Retention metrics (ADR-0017; the engine has no logger, so over-budget is a flag and a
 /// counter).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RetentionStats {
@@ -29,7 +29,7 @@ pub struct RetentionStats {
     pub over_budget_passes: u64,
     /// Read-write transactions excluded for their age.
     pub expirations: u64,
-    /// Phase 30b (ADR 0042 decision 3): GC passes run (the GC task's and `gc()` calls).
+    /// Phase 30b (ADR-0042 decision 3): GC passes run (the GC task's and `gc()` calls).
     pub gc_passes: u64,
     /// Phase 30b: versions those passes removed from the authorities.
     pub gc_versions_removed: u64,
@@ -44,7 +44,7 @@ pub(crate) struct RetentionCounters {
     gc_versions_removed: std::sync::atomic::AtomicU64,
 }
 
-/// The GC task's due rule (ADR 0042 decision 3; spec "GC task").
+/// The GC task's due rule (ADR-0042 decision 3; spec "GC task").
 #[derive(Debug, Default)]
 pub(crate) struct GcTaskState {
     /// When the last pass ended (the engine's start before the first).
@@ -72,7 +72,7 @@ impl EngineInner {
         )
     }
 
-    /// Spawns the GC task with a background executor (Phase 30b, ADR 0042 decision 3); the
+    /// Spawns the GC task with a background executor (Phase 30b, ADR-0042 decision 3); the
     /// engine's start is its first interval's start.
     pub(crate) fn spawn_gc_task(&self) {
         let Some(executor) = &self.tasks.executor else {
@@ -133,7 +133,7 @@ impl EngineInner {
     }
 
     /// Publishes the conflict horizon (commits prune the recent-change table up to it) and
-    /// reclaims versions below the version horizon (ADR 0017).
+    /// reclaims versions below the version horizon (ADR-0017).
     pub fn gc(&self) -> GcStats {
         // Serialized: concurrent callers wait (Phase 10 spec, "GC, retention budget").
         let _rank = ranked(locks::rank::GC);
@@ -146,7 +146,7 @@ impl EngineInner {
         // 1. (Phase 25b: the projection compactions GC cancelled are deleted with projections.)
         let now = self.clock().now();
         let mut horizons = self.horizons(); // excludes expired read-write pins
-        // 2. The budget loop (ADR 0017): revoke old read-only horizon holders while over.
+        // 2. The budget loop (ADR-0017): revoke old read-only horizon holders while over.
         let mut over_budget = false;
         loop {
             let retained = self.retained_bytes(horizons);
@@ -186,7 +186,7 @@ impl EngineInner {
             ..GcStats::default()
         };
         // 4. Prune at the version horizon. Incremental: each step is one authority hold of at
-        // most `work_batch` change-list entries (ADR 0019).
+        // most `work_batch` change-list entries (ADR-0019).
         for table in self.tables() {
             loop {
                 let step = table.gc.prune(horizon, self.work_batch());
@@ -210,7 +210,7 @@ impl EngineInner {
         stats
     }
 
-    /// Retained bytes of every authority between `horizons` (ADR 0017).
+    /// Retained bytes of every authority between `horizons` (ADR-0017).
     fn retained_bytes(&self, horizons: Horizons) -> u64 {
         self.tables()
             .iter()
@@ -223,7 +223,7 @@ impl EngineInner {
         self.tables().iter().map(|t| t.gc.live_bytes()).sum()
     }
 
-    /// Retention metrics now (ADR 0017).
+    /// Retention metrics now (ADR-0017).
     pub fn retention(&self) -> RetentionStats {
         let horizons = self
             .snapshots

@@ -44,7 +44,7 @@ const BIAS: u64 = 1 << 63;
 /// Slots per validity rank entry.
 const RANK_SLOTS: usize = 512;
 
-/// The encoding byte of a value chunk (ADR 0034 decision 4; rule G6).
+/// The encoding byte of a value chunk (ADR-0034 decision 4; rule G6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Encoding {
@@ -107,7 +107,7 @@ impl Encoding {
     }
 }
 
-/// How much of a chunk has been checked (ADR 0034 decision 5; finding H4).
+/// How much of a chunk has been checked (ADR-0034 decision 5; finding H4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checked {
     /// G1 and the header rules: CRC, encoding byte, widths ≤ 64, every length and offset

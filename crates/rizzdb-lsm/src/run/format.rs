@@ -32,7 +32,7 @@ pub enum Tree {
     Rows,
     /// `primary key → RowId.sequence` (tag 2).
     Keys,
-    /// Phase 23 (ADR 0029): ordered index `id`, `tuple ‖ seq → RowId.sequence` (tag 3).
+    /// Phase 23 (ADR-0029): ordered index `id`, `tuple ‖ seq → RowId.sequence` (tag 3).
     Index(rizzdb_core::IndexId),
 }
 
@@ -111,7 +111,7 @@ pub enum Origin {
     Compaction,
     /// A replay spill (tag 3).
     Spill,
-    /// Phase 23 (ADR 0030 decision 3): an index backfill's run, temporary or installed
+    /// Phase 23 (ADR-0030 decision 3): an index backfill's run, temporary or installed
     /// (tag 4).
     Backfill,
 }
@@ -187,7 +187,7 @@ pub(super) fn decode_value(
                 .try_into()
                 .map_err(|_| format!("owner value of {} bytes", value.len()))?;
             let owner = u64::from_le_bytes(raw);
-            // ADR 0029 decision 2: the value is the entry's own `RowId` suffix.
+            // ADR-0029 decision 2: the value is the entry's own `RowId` suffix.
             let suffix = key
                 .len()
                 .checked_sub(8)
@@ -224,7 +224,7 @@ pub struct RunProps {
     pub max_key: Box<[u8]>,
     /// Sum of the encoded values.
     pub data_bytes: u64,
-    /// Column slots of the `TableDef` the rows were encoded with (ADR 0020).
+    /// Column slots of the `TableDef` the rows were encoded with (ADR-0020).
     pub schema_columns: u32,
     /// What wrote the run.
     pub origin: Origin,

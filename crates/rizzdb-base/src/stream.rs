@@ -1,4 +1,4 @@
-//! The commit stream (ADR 0003): published records, in commit order, for secondary
+//! The commit stream (ADR-0003): published records, in commit order, for secondary
 //! representations.
 
 use std::collections::VecDeque;
@@ -54,7 +54,7 @@ pub struct Subscription {
     disconnected: AtomicBool,
     /// Mutations of the queued records (changed under the queue lock).
     mutations: AtomicU64,
-    /// Lock statistics of the owning engine (ADR 0019).
+    /// Lock statistics of the owning engine (ADR-0019).
     locks: std::sync::Arc<LockStats>,
 }
 

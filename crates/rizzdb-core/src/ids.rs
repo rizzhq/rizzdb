@@ -1,4 +1,4 @@
-//! Identifier newtypes (ADR 0004).
+//! Identifier newtypes (ADR-0004).
 //!
 //! Every identifier is a distinct type so that, for example, a [`TxnId`] can never be compared
 //! with or used as a [`Timestamp`]. Raw integers appear only as fields inside these types.
@@ -42,7 +42,7 @@ macro_rules! id_newtype {
 
 id_newtype! {
     /// Logical commit timestamp. [`Timestamp::ZERO`] means "before any commit"; the first
-    /// commit has timestamp 1. Commit timestamps are dense (ADR 0003).
+    /// commit has timestamp 1. Commit timestamps are dense (ADR-0003).
     Timestamp(u64)
 }
 
@@ -69,7 +69,7 @@ id_newtype! {
 
 id_newtype! {
     /// Column identifier: a permanent index into the table's append-only column slot list
-    /// (ADR 0020). Slots are never removed or reordered (a dropped column keeps its slot), so
+    /// (ADR-0020). Slots are never removed or reordered (a dropped column keeps its slot), so
     /// a `ColumnId` is never reused.
     ColumnId(u16)
 }
@@ -109,7 +109,7 @@ impl ColumnId {
 ///
 /// Independent of physical location. `sequence` is allocated per table at insert time,
 /// starting at 0, and a sequence that appears in any durable record is never reused. A row id
-/// has no partition (ADR 0025 decision 5): it is encoded in 8 bytes.
+/// has no partition (ADR-0025 decision 5): it is encoded in 8 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowId {
     /// Sequence number within the table.

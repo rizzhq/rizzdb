@@ -1,11 +1,19 @@
-# 0004. Timestamps and identifiers
+---
+id: ADR-0004
+title: "Timestamps and identifiers"
+status: accepted
+created: 2026-10-31
+amended-by: [ADR-0018, ADR-0025]
+---
+
+# ADR-0004 — Timestamps and identifiers
 
 - **Status:** Accepted (2026-10-31, with the Phase 0 spec)
-- **Audit (2026-11-26):** Amended by ADR 0018, 0025. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0018, ADR-0025. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0
-- **Related:** ADR 0002, ADR 0003, README invariant 4, README "Logical identity and MVCC"
+- **Related:** ADR-0002, ADR-0003, README invariant 4, README "Logical identity and MVCC"
 
 ## Context
 
@@ -18,7 +26,7 @@ in Phase 0.
 
 - `Timestamp(u64)`: a single-node monotonic logical counter. `0` means "before any commit";
   the first commit has timestamp 1.
-  Only the commit sequencer (ADR 0003) produces new commit timestamps, and they are dense.
+  Only the commit sequencer (ADR-0003) produces new commit timestamps, and they are dense.
 - `TxnId(u64)`: a separate monotonic counter, never used or compared as a timestamp, and
   never reused by any durable record.
 - `RowId { partition_id: PartitionId, sequence: u64 }`: `sequence` is allocated per
@@ -27,14 +35,14 @@ in Phase 0.
   durably (aborts, crashes) may be handed out again after a restart. That is safe, because
   nothing durable refers to them.
 - **High-water marks:** `next_sequence` per `(table, partition)` and `next_txn_id` are stored in every
-  checkpoint, captured together with `checkpoint_ts` under the commit-section lock (ADR 0002).
+  checkpoint, captured together with `checkpoint_ts` under the commit-section lock (ADR-0002).
   Recovery sets each to the maximum of the checkpoint value, the highest value seen in replayed
   WAL records + 1, and (as a defensive check) the highest live sequence + 1. The live rows alone
   are not enough, because the row with the highest sequence may have been deleted and
   garbage-collected.
 - `Snapshot { read_ts: Timestamp, catalog_version: CatalogVersion }`. Because DDL consumes a
-  `commit_ts` (ADR 0012), `catalog_version` is determined by `read_ts`. Both are captured
-  together when the snapshot is pinned (ADR 0006).
+  `commit_ts` (ADR-0012), `catalog_version` is determined by `read_ts`. Both are captured
+  together when the snapshot is pinned (ADR-0006).
 - `CatalogVersion(u64)`: incremented by DDL. It is a separate concept from timestamps.
 - All IDs are newtypes. Raw integers appear only as fields inside identifier types, never as
   bare function parameters or return values across crate boundaries.
@@ -62,6 +70,6 @@ in Phase 0.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- `RowId` is `{ sequence: u64 }`, 8 bytes, allocated per table; `PartitionId` is deleted until partitions exist (ADR 0025 decision 5).
-- `next_sequence` is stored in each table's manifest component and `next_txn_id` in the system component, not in one checkpoint (ADR 0018).
+- `RowId` is `{ sequence: u64 }`, 8 bytes, allocated per table; `PartitionId` is deleted until partitions exist (ADR-0025 decision 5).
+- `next_sequence` is stored in each table's manifest component and `next_txn_id` in the system component, not in one checkpoint (ADR-0018).
 - Still holds: the `Timestamp`, `TxnId` and `CatalogVersion` newtypes and `Snapshot { read_ts, catalog_version }`.

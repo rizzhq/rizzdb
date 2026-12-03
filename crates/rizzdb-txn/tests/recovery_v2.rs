@@ -1311,7 +1311,7 @@ fn appended_edits_are_recovered() {
     assert_eq!(state(&open(&vfs).unwrap()), before);
 }
 
-/// Phase 26 exit 2 through the engine (ADR 0036 decision 4): a CRC-valid edit that does not
+/// Phase 26 exit 2 through the engine (ADR-0036 decision 4): a CRC-valid edit that does not
 /// apply is `CheckpointCorrupted` naming the manifest, on every storage, every time, with no
 /// fallback to the previous manifest and nothing added, removed or changed; `create` says
 /// `DatabaseExists`.

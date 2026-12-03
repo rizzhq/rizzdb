@@ -19,7 +19,7 @@ use crate::rewrite::{combine_conjuncts, optimize};
 /// How rows are read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scan {
-    /// Primary-key point lookup (a one-column key; ADR 0025: point reads of a composite key
+    /// Primary-key point lookup (a one-column key; ADR-0025: point reads of a composite key
     /// from equality on all its columns are a P3 planner concern).
     RowPoint {
         /// The key column's value.
@@ -37,7 +37,7 @@ pub enum Scan {
     },
     /// Full row-store scan.
     RowFull,
-    /// Phase 24 (ADR 0032 decision 4; replaces the one-value index lookup): the rows meeting
+    /// Phase 24 (ADR-0032 decision 4; replaces the one-value index lookup): the rows meeting
     /// every condition, each an equality or an `OR` of equalities on one column with a bitmap
     /// index; several indexes of the table are intersected (`Txn::bitmap_scan`).
     Bitmap {
@@ -173,7 +173,7 @@ pub struct Plan {
 /// A usable conjunct: `column op literal` with `op` not `<>` and a non-NULL literal that the
 /// column's type admits, from the top-level `AND` only. A literal the column's type does not
 /// admit (a decimal beyond the column's precision, which binding accepts: precision does not
-/// matter to comparison, ADR 0026) cannot be a key, a key bound, an index value or a pushed-down
+/// matter to comparison, ADR-0026) cannot be a key, a key bound, an index value or a pushed-down
 /// value range, so its conjunct stays residual (review of items 4–5b, finding 1).
 fn usable_conjuncts(def: &TableDef, filter: Option<&BoundExpr>) -> Vec<(ColumnId, CmpOp, Value)> {
     let mut out = Vec::new();
@@ -232,7 +232,7 @@ pub(crate) fn tighter(a: Bound<Value>, b: Bound<Value>, lower: bool) -> Bound<Va
 
 /// The row-range scan of the conjuncts on the leading key column, if there are any: their
 /// intersected value bounds and, from them, a range of encoded keys (each bound a
-/// one-component prefix, ADR 0025 decision 4; Phase 22 decision 12).
+/// one-component prefix, ADR-0025 decision 4; Phase 22 decision 12).
 ///
 /// # Errors
 ///
@@ -324,8 +324,8 @@ pub(crate) fn equality_condition(def: &TableDef, e: &BoundExpr) -> Option<(Colum
 /// The bitmap index position the planner uses on `c`: the lowest `(index id, position)` that
 /// holds `c` **unbanded** (spec "Query layer"; Phase 24b: a banded position never answers a
 /// predicate on the raw column); never a `Float64` column: a bitmap index holds columns of
-/// an index type only (`DataType::is_index_type`, the key types of ADR 0025 decision 3 and
-/// ADR 0026; `IndexDef::validate` refuses a `Float64` column), so the check restates that rule.
+/// an index type only (`DataType::is_index_type`, the key types of ADR-0025 decision 3 and
+/// ADR-0026; `IndexDef::validate` refuses a `Float64` column), so the check restates that rule.
 pub(crate) fn bitmap_index_on<'i>(
     def: &TableDef,
     indexes: &'i [IndexDef],
@@ -408,7 +408,7 @@ fn conjunct_count(filter: Option<&BoundExpr>) -> usize {
     n
 }
 
-/// Phase 31 (amending ADR 0032): the automatic bitmap scan, chosen by the cost model
+/// Phase 31 (amending ADR-0032): the automatic bitmap scan, chosen by the cost model
 /// (`cost::choose_bitmap_vs_scan`) against the alternative scan (`RowScan` or
 /// `TableColumnsScan`). Each condition is estimated on its own (`Reader::bitmap_estimate`, no
 /// wait); a condition whose index does not cover the snapshot now is left out of the scan, so
@@ -509,7 +509,7 @@ fn bitmap_scan(def: &TableDef, indexes: &[IndexDef], filter: Option<&BoundExpr>)
 /// column equal first, then the longest prefix, then a range, then the lowest id. The
 /// `ORDER BY … LIMIT n` pushdown (`keep`) applies only if every conjunct of the filter is
 /// consumed by the range (none on a `Float64` column: a conservative rule kept from Phase 23,
-/// not a semantic one, since canonical `F64` equality is the index's order, ADR 0010 and ADR
+/// not a semantic one, since canonical `F64` equality is the index's order, ADR-0010 and ADR
 /// 0029 decision 2, Phase 30a item 16), the query does not aggregate, and the `ORDER BY`
 /// columns are a non-empty prefix `c(m+1)…` of the remaining columns in one direction.
 ///
@@ -607,7 +607,7 @@ fn ordered_scan(
             std::cmp::Reverse(index.id.get()),
         );
         if best.as_ref().is_none_or(|((b, _), _)| score > *b) {
-            // Phase 61 (`#36`): a range alone no longer bounds the work (a range over 1M entries
+            // Phase 61 (ISS-0036): a range alone no longer bounds the work (a range over 1M entries
             // read them all); with an estimate it competes on cost like an equality prefix.
             let bounded = score.0 || has_keep || matches_order_limit;
             best = Some((
@@ -626,7 +626,7 @@ fn ordered_scan(
     Ok(best.map(|((_, bounded), scan)| OrderedChoice { scan, bounded }))
 }
 
-/// Phase 61 (`#36`): a range estimate below this many entries does not override the ordered
+/// Phase 61 (ISS-0036): a range estimate below this many entries does not override the ordered
 /// rule. The storage counts whole blocks (an index block holds a few hundred entries), so a
 /// small read's estimate can be off by a block at each end; below this an ordered read is cheap
 /// whatever the alternative.
@@ -670,7 +670,7 @@ fn ordered_estimate(
     prefix_bitmap_estimate(reader, table, def, indexes, index, eq).or_else(from_range)
 }
 
-/// Phase 59 (`#32`): the smallest bitmap estimate of an ordered read's equality columns that
+/// Phase 59 (ISS-0032): the smallest bitmap estimate of an ordered read's equality columns that
 /// have a bitmap index.
 fn prefix_bitmap_estimate(
     reader: &impl Reader,
@@ -707,7 +707,7 @@ fn prefix_bitmap_estimate(
     best
 }
 
-/// Phase 59 (`#32`), Phase 61 (`#36`): an ordered read whose index bounds no work (an
+/// Phase 59 (ISS-0032), Phase 61 (ISS-0036): an ordered read whose index bounds no work (an
 /// equality prefix or a range without an `ORDER BY ... LIMIT` pushdown) visits
 /// `visited.candidates` entries and fetches their rows' needed columns. The bitmap scan wins when the cost model prefers it to the full scan and it fetches no
 /// more rows; otherwise the full scan wins when the cost model prefers it to fetching the
@@ -1174,14 +1174,14 @@ pub(crate) fn plan_bound(
 }
 
 /// The filter left after a bitmap scan with `conds`: drops conjuncts answered exactly by
-/// `conds` (ADR 0025 key types only).
+/// `conds` (ADR-0025 key types only).
 fn residual_for_bitmap(
     def: &TableDef,
     filter: Option<&BoundExpr>,
     conds: &[BitmapCond],
 ) -> Option<BoundExpr> {
     let filter = filter?;
-    // The key types (ADR 0025 decision 3), the only types a bitmap index holds
+    // The key types (ADR-0025 decision 3), the only types a bitmap index holds
     // (`is_index_type`): no condition is on a `Float64` or `Json` column.
     let exact = |c: ColumnId| def.columns[c.index()].data_type.is_key_type();
     let mut kept = Vec::new();
@@ -1200,7 +1200,7 @@ fn residual_for_bitmap(
 }
 
 /// The filter left after `scan`:
-/// - `Scan::Bitmap`: drops conjuncts answered exactly by the bitmap conditions (Phase 7c, ADR 0032).
+/// - `Scan::Bitmap`: drops conjuncts answered exactly by the bitmap conditions (Phase 7c, ADR-0032).
 /// - `Scan::RowPoint`: drops `pk = key` (Phase 32).
 /// - `Scan::OrderedIndex`: drops exact equality-prefix conjuncts and exact range conjuncts on
 ///   the next column for non-`Float64` key types (Phase 32).

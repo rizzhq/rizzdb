@@ -1,4 +1,4 @@
-//! Transactions for RizzDB (ADR 0003, 0005, 0006, 0013, 0024): the per-table authorities behind
+//! Transactions for RizzDB (ADR-0003, ADR-0005, ADR-0006, ADR-0013, ADR-0024): the per-table authorities behind
 //! the [`TableReader`], [`ApplySink`], [`DurableComponent`] and [`Gc`] traits, the serialized
 //! commit section on top of the durable layer, snapshot pins and version GC.
 //!
@@ -129,9 +129,9 @@ use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Ordering};
 pub(crate) struct CommitSection {
     /// The WAL writer and the row-free meta state (Phase 10 item 6b: no row mirror).
     pub durable: Durable,
-    /// The recent-change table commit validation reads (ADR 0017); empty after recovery.
+    /// The recent-change table commit validation reads (ADR-0017); empty after recovery.
     pub conflicts: conflict::ConflictTable,
-    /// Commit-stream subscriptions; pushed to inside the commit section (Phase 4, ADR 0003).
+    /// Commit-stream subscriptions; pushed to inside the commit section (Phase 4, ADR-0003).
     pub subscriptions: Vec<std::sync::Arc<Subscription>>,
     /// Writers of attached synchronous representations (Phase 11 spec, "Single-writer rule").
     pub sync: rizzdb_index::sync_rep::SyncReps,
@@ -142,7 +142,7 @@ pub(crate) struct CommitSection {
     /// code review of item 5a; an append-only shared form is a later optimization if DDL
     /// volume grows). Otherwise the push is in place.
     pub history: std::sync::Arc<CatalogHistory>,
-    /// The publish queue (Phase 20, ADR 0023 decision 2): commits sequenced (appended, keys
+    /// The publish queue (Phase 20, ADR-0023 decision 2): commits sequenced (appended, keys
     /// recorded, `assigned_ts` advanced) and not yet published, in `commit_ts` order. Whoever
     /// holds the section publishes its publishable head (flat combining); a draining
     /// acquisition publishes all of it.
@@ -173,7 +173,7 @@ impl CommitSection {
 }
 
 /// Sets the engine's poisoned flag if dropped while unwinding: wraps the authority apply and
-/// the publication (ADR 0016: only an authority failure poisons; the std commit mutex is
+/// the publication (ADR-0016: only an authority failure poisons; the std commit mutex is
 /// poisoned by the same unwind).
 pub(crate) struct PoisonOnUnwind<'a>(pub &'a AtomicBool);
 
@@ -267,7 +267,7 @@ impl Drop for CommitGuard<'_> {
 
 /// A handle to the transactional engine. Background tasks hold a weak reference to the shared
 /// state; closing the handle ([`Engine::close`], or dropping it) closes the engine (Phase 26,
-/// ADR 0039 decision 3; Phase 30b, ADR 0042 decision 6), while [`Session`]s and their
+/// ADR-0039 decision 3; Phase 30b, ADR-0042 decision 6), while [`Session`]s and their
 /// transactions may keep the shared state alive.
 pub struct Engine {
     inner: std::sync::Arc<EngineInner>,
@@ -354,7 +354,7 @@ impl Engine {
         }
     }
 
-    /// Closes the engine (Phase 30b, ADR 0042 decision 6; spec "Close"): (1) stops new work
+    /// Closes the engine (Phase 30b, ADR-0042 decision 6; spec "Close"): (1) stops new work
     /// and waits for every step in flight (the storage gate's barrier, Phase 26); (2) runs
     /// each compaction job in memory to its install (one job per tree, not the backlog); (3)
     /// stops the tasks and shuts an owned pool down, holding no engine lock; (4) seals the WAL
@@ -375,14 +375,14 @@ impl Engine {
         self.inner.shut_down()
     }
 
-    /// A handle for owned transactions (Phase 26, ADR 0039 decision 2): it does not borrow
+    /// A handle for owned transactions (Phase 26, ADR-0039 decision 2): it does not borrow
     /// the engine, and its transactions are `Send + 'static`.
     pub fn session(&self) -> Session {
         Session::new(self.inner.clone())
     }
 
     /// Creates a database in an empty directory. The directory's lock is taken first
-    /// (Phase 26, ADR 0038), before any other file operation. The directory's own entry is
+    /// (Phase 26, ADR-0038), before any other file operation. The directory's own entry is
     /// durable when `vfs` created it: `StdVfs::new` syncs the parent of each directory it
     /// creates (Phase 30a item 3).
     ///
@@ -433,7 +433,7 @@ impl Engine {
     /// # Errors
     ///
     /// - `DatabaseLocked` while another engine holds the directory (the lock is taken before
-    ///   any other file operation; Phase 26, ADR 0038);
+    ///   any other file operation; Phase 26, ADR-0038);
     /// - `Unsupported` naming the bound for an invalid `config.lsm` group bound
     ///   ([`LsmConfig::validate`]), before recovery reads a file;
     /// - the errors of `rizzdb_log::recovery::{plan, replay, finish}`: among them
@@ -483,7 +483,7 @@ pub struct EngineInner {
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
     pub(crate) catalog: rizzdb_base::cell::RootCell<CatalogSnapshot>,
-    /// Lock wait and hold statistics (ADR 0019), shared with authorities, the registry and
+    /// Lock wait and hold statistics (ADR-0019), shared with authorities, the registry and
     /// subscriptions.
     pub(crate) locks: std::sync::Arc<locks::LockStats>,
     /// What the recovery that opened the engine found and did (default after `create`).
@@ -494,10 +494,10 @@ pub struct EngineInner {
     builds: IndexBuilds,
     /// Phase 58: engine-managed persistent full-text search indexes (`FtsStore`).
     pub(crate) fts: fts::FtsStore,
-    /// The close's `closed` flag and storage gate (Phase 26, ADR 0039 decision 3;
+    /// The close's `closed` flag and storage gate (Phase 26, ADR-0039 decision 3;
     /// `crate::close`).
     pub(crate) close: close::CloseState,
-    /// The directory's lock (Phase 26, ADR 0038 and ADR 0039 decision 4), taken before any other
+    /// The directory's lock (Phase 26, ADR-0038 and ADR-0039 decision 4), taken before any other
     /// file operation of `create`/`open` and set by `Engine::start` (`None` only before it).
     /// Declared last, so it is released after every other field, when the last `Engine`,
     /// session or transaction drops: another process cannot open the directory while a stale
@@ -513,7 +513,7 @@ struct CommitPipeline {
     anatomy: anatomy::AnatomyStats,
     /// The slowest commits per window (Phase 20 item 4; recorded with lock statistics on).
     pub(crate) commit_times: anatomy::CommitTimes,
-    /// Maintenance installs waiting for the commit mutex (maintenance priority, ADR 0016
+    /// Maintenance installs waiting for the commit mutex (maintenance priority, ADR-0016
     /// amendment 10); committers wait on `priority_gate` while it is nonzero.
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
     /// Notified when a waiting maintenance install got the commit mutex.
@@ -521,13 +521,13 @@ struct CommitPipeline {
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) section: std::sync::Mutex<CommitSection>,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
-    /// (ADR 0023 decision 1).
+    /// (ADR-0023 decision 1).
     pub(crate) visible_ts: AtomicU64,
     /// The highest `commit_ts` handed out and appended to the WAL; written in the commit
-    /// section only (ADR 0023 decision 1).
+    /// section only (ADR-0023 decision 1).
     pub(crate) assigned_ts: AtomicU64,
     /// Every commit at or below it is synced to the WAL; monotonic (`fetch_max`), frozen after
-    /// a sync failure (ADR 0023 decisions 1 and 2.3).
+    /// a sync failure (ADR-0023 decisions 1 and 2.3).
     pub(crate) durable_ts: AtomicU64,
     /// The publish queue's oldest `Sync` timestamp (`pipeline::NO_PENDING_SYNC` if none);
     /// written in the commit section, read by committers outside it (review 2 finding 6).
@@ -561,7 +561,7 @@ struct Representations {
 /// [`EngineInner`]'s snapshots, GC and retention (Phase 29c, criterion 7).
 struct Snapshots {
     /// The highest conflict horizon GC published; commits prune the recent-change table up to
-    /// it (ADR 0017). GC never takes the commit mutex.
+    /// it (ADR-0017). GC never takes the commit mutex.
     pub(crate) conflict_horizon: AtomicU64,
     /// The version horizon GC last pruned the authorities at (`fetch_max` after the prune,
     /// Release); representation tasks load it fresh for their own prunes (Phase 11 spec, GC).
@@ -580,7 +580,7 @@ struct Checkpoints {
     /// `checkpoint()` calls for their whole duration; taken by nothing else. Checkpoints read
     /// rows from a maintenance pin outside the commit section (Phase 10 spec).
     checkpoint_run: std::sync::Mutex<()>,
-    /// The manifest mutex (rank 6; ADR 0012's single writer of manifests): held for id
+    /// The manifest mutex (rank 6; ADR-0012's single writer of manifests): held for id
     /// allocation, an install and cleanup, never while a commit, store or authority lock is
     /// held; the commit section never takes it.
     manifest: std::sync::Mutex<Checkpointer>,
@@ -619,10 +619,10 @@ struct Tasks {
     /// Phase 30b: rollovers that used a WAL spare when a commit last looked (a change wakes the
     /// spare task).
     spares_seen: AtomicU64,
-    /// Phase 30b (ADR 0042 decision 3): the GC task's due rule (a leaf lock, never held
+    /// Phase 30b (ADR-0042 decision 3): the GC task's due rule (a leaf lock, never held
     /// across a pass).
     gc_task: rizzdb_base::sync::Mutex<retention::GcTaskState>,
-    /// Phase 30b (ADR 0042 decision 4): the tasks' unresolved failures.
+    /// Phase 30b (ADR-0042 decision 4): the tasks' unresolved failures.
     errors: events::BackgroundErrors,
     /// Phase 30b: registered with the clock (`Clock::on_advance`): a move notifies every
     /// index's waits (`wait_until_covered`). Set by `Engine::start`.
@@ -687,7 +687,7 @@ enum StorageTask {
     WalSpare,
     /// Phase 23: the online build of an ordered index (`crate::build`).
     Build(rizzdb_core::IndexId),
-    /// Phase 30b: version garbage collection (ADR 0042 decision 3).
+    /// Phase 30b: version garbage collection (ADR-0042 decision 3).
     Gc,
 }
 
@@ -739,7 +739,7 @@ impl EngineInner {
         &self.recovery
     }
 
-    /// The current catalog snapshot (one root-cell load, `LockClass::Catalog`, ADR 0019: no
+    /// The current catalog snapshot (one root-cell load, `LockClass::Catalog`, ADR-0019: no
     /// work). In a commit section, the section's copy is the same snapshot.
     pub(crate) fn catalog_snapshot(&self) -> Arc<CatalogSnapshot> {
         self.catalog.load(&self.locks)
@@ -747,7 +747,7 @@ impl EngineInner {
 
     /// Locks the commit section, timed, without draining; `None` if the mutex is poisoned.
     /// While the guard lives, this thread is inside the commit section: its holds report no
-    /// work and authority reads are engine bugs (ADR 0019 amendment 2).
+    /// work and authority reads are engine bugs (ADR-0019 amendment 2).
     fn lock_section(&self) -> Option<CommitGuard<'_>> {
         let flag = rizzdb_base::locks::enter_commit_section();
         let timed = self
@@ -773,7 +773,7 @@ impl EngineInner {
         self.lock_section()
     }
 
-    /// The commit section for every holder but the sequence and publish steps (ADR 0023
+    /// The commit section for every holder but the sequence and publish steps (ADR-0023
     /// decision 3): takes the mutex, then **drains** the pipeline. If `durable_ts <
     /// assigned_ts` it syncs to `assigned_ts` itself (it never waits for an outside leader),
     /// then it publishes the whole queue, so the holder sees the quiescent state
@@ -829,14 +829,14 @@ impl EngineInner {
         true
     }
 
-    /// Poisons the engine and wakes every waiter of the durability leader (ADR 0023 decision
+    /// Poisons the engine and wakes every waiter of the durability leader (ADR-0023 decision
     /// 6).
     pub(crate) fn poison(&self) {
         self.poisoned.store(true, Ordering::Release);
         self.commit.leader.wake_all(&self.locks);
     }
 
-    /// Publishes the queue's head while it is publishable (flat combining, ADR 0023 decision
+    /// Publishes the queue's head while it is publishable (flat combining, ADR-0023 decision
     /// 2.4), in `commit_ts` order, then refreshes `lowest_pending_sync`. In the commit section.
     pub(crate) fn publish_ready(&self, section: &mut CommitGuard<'_>) {
         let mut published = false;
@@ -872,9 +872,9 @@ impl EngineInner {
             "published in commit_ts order"
         );
         // Only an authority (or publication) failure poisons; representation applies catch
-        // their own unwinds (ADR 0016).
+        // their own unwinds (ADR-0016).
         let _poison = PoisonOnUnwind(&self.poisoned);
-        // Touched-only (ADR 0024 decision 3): the tables `prepare` resolved, no catalog lookup.
+        // Touched-only (ADR-0024 decision 3): the tables `prepare` resolved, no catalog lookup.
         catalog::publish(
             &self.commit.visible_ts,
             commit_ts,
@@ -916,7 +916,7 @@ impl EngineInner {
             .fetch_max(section.durable.synced_through().get(), Ordering::AcqRel);
     }
 
-    /// Step 3 of a commit (ADR 0023 decision 2): waits until `commit_ts` is visible, leading or
+    /// Step 3 of a commit (ADR-0023 decision 2): waits until `commit_ts` is visible, leading or
     /// following the durability step and publishing what is ready. `false` if the engine was
     /// poisoned before the commit became visible.
     ///
@@ -974,7 +974,7 @@ impl EngineInner {
         )
     }
 
-    /// Makes every commit assigned so far durable (ADR 0023 decision 4) and returns
+    /// Makes every commit assigned so far durable (ADR-0023 decision 4) and returns
     /// `durable_ts` after the sync: `Async` commits up to it now survive a crash.
     ///
     /// # Errors
@@ -1225,12 +1225,12 @@ impl EngineInner {
         Some(self.sequence_section()?.durable.wal_spares_used())
     }
 
-    /// The highest commit timestamp handed out and appended to the WAL (ADR 0023 decision 1).
+    /// The highest commit timestamp handed out and appended to the WAL (ADR-0023 decision 1).
     pub fn assigned_ts(&self) -> Timestamp {
         Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire))
     }
 
-    /// Every commit at or below it is durable in the WAL (ADR 0023 decision 1; monotonic).
+    /// Every commit at or below it is durable in the WAL (ADR-0023 decision 1; monotonic).
     pub fn durable_ts(&self) -> Timestamp {
         Timestamp::new(self.commit.durable_ts.load(Ordering::Acquire))
     }
@@ -1249,8 +1249,8 @@ impl EngineInner {
     }
 
     /// While a maintenance install waits for the commit mutex, waits for it up to
-    /// `maintenance_priority_wait` (clock seam), then returns regardless (ADR 0016 amendment
-    /// 10; ADR 0023 decision 7 keeps it).
+    /// `maintenance_priority_wait` (clock seam), then returns regardless (ADR-0016 amendment
+    /// 10; ADR-0023 decision 7 keeps it).
     fn priority_gate_wait(&self) {
         if self
             .commit
@@ -1400,7 +1400,7 @@ impl EngineInner {
         self.poisoned.load(Ordering::Acquire) || self.commit.section.is_poisoned()
     }
 
-    /// The engine's clock (ADR 0017 clock seam).
+    /// The engine's clock (ADR-0017 clock seam).
     pub(crate) fn clock(&self) -> &dyn Clock {
         &*self.config.clock
     }
@@ -1417,7 +1417,7 @@ impl EngineInner {
 }
 
 #[cfg(all(test, not(loom)))]
-#[allow(clippy::unwrap_used, clippy::disallowed_methods)] // ADR 0011: a real thread holds the lock
+#[allow(clippy::unwrap_used, clippy::disallowed_methods)] // ADR-0011: a real thread holds the lock
 #[path = "lib_tests.rs"]
 mod tests;
 

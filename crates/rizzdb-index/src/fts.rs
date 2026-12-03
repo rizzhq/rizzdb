@@ -1,4 +1,4 @@
-//! Native inverted roaring-bitmap Full-Text Search index (Phase 56, `#27`).
+//! Native inverted roaring-bitmap Full-Text Search index (Phase 56, ISS-0027).
 //!
 //! Designed for embedded HTAP and faceted catalog search under tight memory budgets
 //! (e.g. 1,000,000 products inside 512 MiB RAM):

@@ -25,7 +25,7 @@ fn row(id: i64, cat: &str, value: Option<f64>) -> Row {
     ])
 }
 
-/// `items` with the `category` index, covered. Phase 25b (ADR 0035): the `(id, category,
+/// `items` with the `category` index, covered. Phase 25b (ADR-0035): the `(id, category,
 /// value)` projection is deleted with projections; the table-columns scan is the forced
 /// columnar path on every table.
 fn engine() -> Engine {
@@ -213,7 +213,7 @@ fn selection_rules_and_explain() {
         "Project [id]\n  BitmapScan items_category in ('books') (forced)\n",
         "the exact index scan answers the conjunct (Phase 7c)"
     );
-    // Rule 3 (Phase 25b, ADR 0035: the covering-projection rule is deleted): a row table
+    // Rule 3 (Phase 25b, ADR-0035: the covering-projection rule is deleted): a row table
     // without a usable key or index conjunct is the row scan; the forced table-columns scan
     // pushes down a range conjunct.
     let agg = q
@@ -1351,7 +1351,7 @@ fn same_on_every_path(e: &Engine, t: TableId, q: &Query) -> rizzdb_query::Result
     auto
 }
 
-/// Phase 22 item 5b (ADR 0026 decisions 1 and 5): filters, `GROUP BY`, `ORDER BY` and the
+/// Phase 22 item 5b (ADR-0026 decisions 1 and 5): filters, `GROUP BY`, `ORDER BY` and the
 /// aggregates on `Decimal`, `Date` and `Timestamp` columns, with their result types, on every
 /// access path against the reference evaluator.
 #[test]

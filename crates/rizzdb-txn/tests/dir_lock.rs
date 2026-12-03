@@ -1,4 +1,4 @@
-//! The directory lock (Phase 26 exit 5, ADR 0038): `Engine::create` and `Engine::open` take
+//! The directory lock (Phase 26 exit 5, ADR-0038): `Engine::create` and `Engine::open` take
 //! the directory's lock before any other file operation, so a second engine on one directory
 //! gets `DatabaseLocked` in the same process or another one, on `StdVfs` and `SimVfs`; the
 //! lock file is never deleted.
@@ -7,7 +7,7 @@
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
 // The harness owns its temporary directories and spawns its own threads (std::fs, scoped
-// threads); ADR 0011 constrains engine code.
+// threads); ADR-0011 constrains engine code.
 #![allow(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};

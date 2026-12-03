@@ -1,11 +1,20 @@
-# 0011. Deterministic I/O seam and simulation testing
+---
+id: ADR-0011
+title: "Deterministic I/O seam and simulation testing"
+status: accepted
+created: 2026-10-31
+amended-by: [ADR-0018, ADR-0038]
+note: "no seeded deterministic executor exists"
+---
+
+# ADR-0011 — Deterministic I/O seam and simulation testing
 
 - **Status:** Accepted (2026-10-31, with the Phase 1 spec)
-- **Audit (2026-11-26):** Amended by ADR 0018, 0038; the deterministic executor differs from the code. The body below is the decision as accepted; what no longer
+- **Audit (2026-11-26):** Amended by ADR-0018, ADR-0038; the deterministic executor differs from the code. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1 (Vfs), phase-2 (scheduler)
-- **Related:** ADR 0002, ADR 0003, ADR 0012, README "Correctness and testing strategy"
+- **Related:** ADR-0002, ADR-0003, ADR-0012, README "Correctness and testing strategy"
 
 ## Context
 
@@ -20,7 +29,7 @@ reproducible.
 
 - All file I/O goes through a `Vfs` trait (open, create, read, append, fsync, rename, delete,
   directory fsync, list). P0 needs no truncate: torn WAL tails are never truncated in place
-  (ADR 0002). Production uses `StdVfs`.
+  (ADR-0002). Production uses `StdVfs`.
 - `SimVfs` keeps files in memory and models durability like a conservative POSIX filesystem:
   - file contents are durable only after fsync of that file,
   - **create, delete and rename** of a directory entry are durable only after fsync of the
@@ -38,8 +47,8 @@ reproducible.
 - Real OS threads are used only in `loom` tests and in separate non-deterministic stress tests.
 - All randomness in tests comes from a seed, printed on failure and overridable with
   `RIZZDB_SEED`.
-- `loom` is used for the commit-section, publication and snapshot-registry core (ADR 0003,
-  ADR 0006), where real atomics and locks are involved.
+- `loom` is used for the commit-section, publication and snapshot-registry core (ADR-0003,
+  ADR-0006), where real atomics and locks are involved.
 
 ## Alternatives considered
 
@@ -68,10 +77,10 @@ Every ADR was checked against the code on `main` and against later ADRs (P2 deci
 The body above is unchanged. What it says that is no longer true:
 
 - **Differs from the code, with no later decision:** there is no seeded deterministic executor that runs all simulation concurrency. Deterministic tests use no executor and call `Engine::maintain`, or step hand-written manual executors; `ThreadExecutor` is the only `Executor` in engine code.
-- The `Vfs` has grown: `read_at`, `sync_data`, `random_u64` (ADR 0018), `create_preallocated` (Phase 20, P2 decision log row 12), and `lock`, `exists`, `export`, `local_dir` (ADR 0038).
+- The `Vfs` has grown: `read_at`, `sync_data`, `random_u64` (ADR-0018), `create_preallocated` (Phase 20, P2 decision log row 12), and `lock`, `exists`, `export`, `local_dir` (ADR-0038).
 - Still holds: `StdVfs` and `SimVfs`, 512-byte sectors, injected write and sync failures, `RIZZDB_SEED`, the disallowed-methods list.
 
 ### 2026-11-26, Phase 29a
 
 `Vfs::local_dir` is removed with the vestiges of the cut hard-link export, and `Vfs::export`
-returns the bytes copied (ADR 0038's Phase 29a amendment).
+returns the bytes copied (ADR-0038's Phase 29a amendment).

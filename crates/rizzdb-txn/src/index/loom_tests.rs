@@ -355,7 +355,7 @@ fn loom_per_row_prune_skips_rows_changed_after_capture() {
     });
 }
 
-/// Phase 24 (ADR 0031): the same prune at 3 ∥ a commit at 4 that puts row 0's current
+/// Phase 24 (ADR-0031): the same prune at 3 ∥ a commit at 4 that puts row 0's current
 /// value "b" again. Committed before the install, the row is in D, so the put is applied
 /// as before and the install skips the row (changed after its keep-set); committed after
 /// it, the row is clean with its exact bit, so the put is skipped. Either way the superset

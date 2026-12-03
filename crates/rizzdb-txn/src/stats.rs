@@ -32,7 +32,7 @@ impl EngineInner {
     }
 
     /// Per lock class: hold-time histogram, maximum hold, maximum work per hold, and wait
-    /// times (ADR 0019; all zero with `EngineConfig::lock_stats` off).
+    /// times (ADR-0019; all zero with `EngineConfig::lock_stats` off).
     pub fn lock_stats(&self) -> Vec<(LockClass, LockStatsSnapshot)> {
         self.locks.snapshot()
     }
@@ -59,7 +59,7 @@ impl EngineInner {
         self.commit.wal_segments.count() as u64 * self.config.durable.segment_size
     }
 
-    /// **Test only:** the rows and keys in the recent-change table (ADR 0017). Takes the
+    /// **Test only:** the rows and keys in the recent-change table (ADR-0017). Takes the
     /// commit mutex without draining; `None` if it is poisoned.
     #[doc(hidden)]
     #[cfg(feature = "testing")]

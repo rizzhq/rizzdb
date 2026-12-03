@@ -11,7 +11,7 @@ pub type Batches<'r> = Box<dyn Iterator<Item = Result<Batch>> + 'r>;
 use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_txn::Txn;
 
-/// A snapshot to query: a read-write or read-only transaction (one type, ADR 0017).
+/// A snapshot to query: a read-write or read-only transaction (one type, ADR-0017).
 pub trait Reader {
     /// Resolves a table name.
     fn table_id(&self, name: &str) -> Result<TableId>;
@@ -21,7 +21,7 @@ pub trait Reader {
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef>;
     /// All rows, in `RowId` order.
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
-    /// The row with this primary key (one value per key column, ADR 0025).
+    /// The row with this primary key (one value per key column, ADR-0025).
     fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>>;
     /// Projected primary-key point read returning only `columns` (Phase 37).
     fn get_by_pk_projected(
@@ -52,19 +52,19 @@ pub trait Reader {
             message: format!("this reader has no ordered index {i}"),
         })
     }
-    /// Phase 61 (`#36`): about how many entries of ordered index `i` lie in `range`
+    /// Phase 61 (ISS-0036): about how many entries of ordered index `i` lie in `range`
     /// (`Txn::ordered_range_estimate`). Default: `None` (no estimate).
     fn ordered_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {
         let _ = (i, range);
         None
     }
-    /// Phase 61 (`#36`): about how many rows table `t` holds (`Txn::table_rows_estimate`).
+    /// Phase 61 (ISS-0036): about how many rows table `t` holds (`Txn::table_rows_estimate`).
     /// Default: `None`.
     fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
         let _ = t;
         None
     }
-    /// Phase 61 (`#36`): [`Reader::index_range_keep`] as a batch of `columns` of table `t`, in
+    /// Phase 61 (ISS-0036): [`Reader::index_range_keep`] as a batch of `columns` of table `t`, in
     /// `RowId` order (`Txn::index_range_keep_columns`: the storage decodes only `columns`).
     /// Default: the full rows of `index_range_keep`, projected.
     fn index_range_keep_columns(

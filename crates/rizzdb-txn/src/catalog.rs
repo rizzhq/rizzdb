@@ -47,7 +47,7 @@ pub(crate) struct IndexEntry {
     pub def: IndexDef,
 }
 
-/// Phase 23 (ADR 0030): a change to an existing index.
+/// Phase 23 (ADR-0030): a change to an existing index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lifecycle {
     /// An ordered index became readable.
@@ -164,7 +164,7 @@ impl Catalog {
             .collect()
     }
 
-    /// Phase 23 (ADR 0029 decision 5): the catalog version of table `table`'s last
+    /// Phase 23 (ADR-0029 decision 5): the catalog version of table `table`'s last
     /// `CreateIndex` or `DropIndex` of an ordered index at or below `version` (`ZERO` if none).
     /// A write whose snapshot's value is below the latest one is refused (`SchemaChanged`).
     pub fn index_version(&self, version: CatalogVersion, table: TableId) -> CatalogVersion {
@@ -285,7 +285,7 @@ impl Catalog {
 
     /// Adds a table definition created at `entry.commit_ts`.
     ///
-    /// `ColumnId` is an index into an append-only slot list (ADR 0020): a later definition of
+    /// `ColumnId` is an index into an append-only slot list (ADR-0020): a later definition of
     /// the same table only appends slots, never removes or reorders one (asserted in debug
     /// builds).
     pub fn add_table(&mut self, entry: CatalogEntry) {
@@ -301,7 +301,7 @@ impl Catalog {
 }
 
 /// Whether `next` keeps every column slot of `previous` in place (same type and nullability;
-/// names may change) and the same primary key (ADR 0020).
+/// names may change) and the same primary key (ADR-0020).
 pub(crate) fn columns_extend(previous: &TableDef, next: &TableDef) -> bool {
     next.columns.len() >= previous.columns.len()
         && previous
@@ -378,7 +378,7 @@ impl CatalogSnapshot {
     }
 }
 
-/// Commit step 5, touched-only (Phase 21 spec, "Apply algorithm"; ADR 0024 decision 3): the
+/// Commit step 5, touched-only (Phase 21 spec, "Apply algorithm"; ADR-0024 decision 3): the
 /// record's mutations, in write-set order (sorted by `(TableId, RowId)`), are applied run by
 /// run to `tables` (the tables the commit touches, in `TableId` order): exactly one
 /// `ApplySink::apply` per table, none for any other table. Each touched table's
@@ -445,7 +445,7 @@ pub(crate) fn apply_commit(
     );
 }
 
-/// Commit steps 5–6 (the publish step, ADR 0023 decision 2.4): `apply` the commit to the
+/// Commit steps 5–6 (the publish step, ADR-0023 decision 2.4): `apply` the commit to the
 /// tables of the section's snapshot (they synchronize internally), run `before_publish` (the
 /// synchronous representations and the commit-stream push), then publish `visible_ts`.
 /// Readers only see versions with `commit_ts <= visible_ts`, so they never observe part of a
@@ -463,7 +463,7 @@ pub(crate) fn publish(
 }
 
 /// The first step of a DDL publish, in a drained commit section (Phase 21 spec, "Catalog
-/// snapshot"): the section's copy and the cell take `next`. DDL applies no table (ADR 0024
+/// snapshot"): the section's copy and the cell take `next`. DDL applies no table (ADR-0024
 /// decision 3). The caller then runs `schema_changed`,
 /// the commit stream and the history, and publishes `visible_ts` last. A reader that loads
 /// the cell before the swap gets the old snapshot, which does not have the DDL; one that loads
@@ -550,7 +550,7 @@ mod tests {
         assert!(catalog.index_def(v(4), IndexId::ZERO).is_ok());
     }
 
-    /// ADR 0020: appending slots (and renaming) keeps every `ColumnId`.
+    /// ADR-0020: appending slots (and renaming) keeps every `ColumnId`.
     #[test]
     fn column_slots_may_be_appended_and_renamed() {
         let mut catalog = Catalog::default();
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(catalog.tables.len(), 2);
     }
 
-    /// ADR 0020: no catalog append may reorder column slots.
+    /// ADR-0020: no catalog append may reorder column slots.
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "removed or reordered a column slot")]
@@ -582,7 +582,7 @@ mod tests {
         ));
     }
 
-    /// ADR 0020: no catalog append may remove a column slot.
+    /// ADR-0020: no catalog append may remove a column slot.
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "removed or reordered a column slot")]
@@ -859,7 +859,7 @@ mod loom_tests {
                     .sink
                     .applied_through(),
                 Timestamp::new(1),
-                "DDL applies no table (ADR 0024 decision 3; the row's commit is 1)"
+                "DDL applies no table (ADR-0024 decision 3; the row's commit is 1)"
             );
         });
     }
