@@ -41,14 +41,28 @@ pub(crate) trait SyncBuild: Send + Sync {
     ) -> rizzdb_core::Result<Box<dyn SyncWriter>>;
     /// **Test hook:** runs before every attach attempt takes the commit section.
     fn before_attach(&self, _engine: &EngineInner) {}
+    /// **Test hook:** runs after every batch the catch-up applied outside the section.
+    fn after_catch_up(&self, _engine: &EngineInner) {}
 }
 
 /// Attach attempts of one handover attempt; the last applies the whole queue (code review of
 /// items 6 and 7, finding 2).
 const ATTACH_ATTEMPTS: u32 = 3;
 
-/// Catch-up rounds of one attach attempt (a round applies what was queued when it started).
-const CATCH_UP_ROUNDS: u32 = 8;
+/// Committers slowed while a handover's catch-up is behind them (Phase 69): the maintenance
+/// priority gate held raised, so every commit waits up to `maintenance_priority_wait` before
+/// its section. Dropped at the end of the handover attempt.
+struct Slowdown<'a>(&'a EngineInner);
+
+impl Drop for Slowdown<'_> {
+    fn drop(&mut self) {
+        self.0
+            .commit
+            .maintenance_waiting
+            .fetch_sub(1, StdOrdering::AcqRel);
+        self.0.notify_priority_gate();
+    }
+}
 
 impl EngineInner {
     /// One handover step of a synchronous representation (its task; the caller holds its
@@ -149,6 +163,19 @@ impl EngineInner {
         }
     }
 
+    /// Raises the priority gate until the guard drops (counted in
+    /// `SyncStats::catch_up_slowdowns`).
+    fn slow_committers(&self) -> Slowdown<'_> {
+        self.reps
+            .sync_stats
+            .catch_up_slowdowns
+            .fetch_add(1, StdOrdering::Relaxed);
+        self.commit
+            .maintenance_waiting
+            .fetch_add(1, StdOrdering::AcqRel);
+        Slowdown(self)
+    }
+
     fn restart(&self, ctl: &RepControl, epoch: u64) {
         self.reps
             .sync_stats
@@ -192,38 +219,63 @@ impl EngineInner {
         let max = self.work_batch();
         let mut applied = tb;
         let mut attempts = 0u32;
+        // The records queued when a round starts (the build's backlog; after an attach
+        // retry, what the attach found) are applied at full speed.
+        let mut round = sub.len().max(1);
+        // Set once commits arrive faster than the catch-up applies them: committers wait at
+        // the priority gate until the attempt ends, and the catch-up ends at the deadline.
+        let mut slowdown: Option<(Slowdown<'_>, rizzdb_base::clock::MonoTime)> = None;
         loop {
-            // 4. Catch up outside the section until at most N records are behind, in rounds
-            // (a round applies what was queued when it started), at most `CATCH_UP_ROUNDS`
-            // per attempt: when commits arrive as fast as the catch-up applies them the gap
-            // never falls to N, and the attach takes what is left (code review of item 8,
-            // finding 2: a fixed cap, not "until the backlog stops shrinking").
-            for _ in 0..CATCH_UP_ROUNDS {
-                let mut round = sub.len().max(1);
-                while round > 0 {
-                    if sub.disconnected() || ctl.epoch() != epoch {
-                        sub.cancel();
-                        self.restart(ctl, epoch);
-                        return;
-                    }
-                    let records = sub.take(max.min(round));
-                    if records.is_empty() {
+            // 4. Catch up outside the section until at most N records are behind. Bounded by
+            // work and time, not by rounds (Phase 69; decision-log row 37(d)): a round applies
+            // what was queued when it started; if more than N arrived meanwhile, the rest of
+            // the attempt runs with committers slowed (each waits up to
+            // `maintenance_priority_wait` per commit) for at most `catch_up_slowdown`, and
+            // the attach takes what is left.
+            loop {
+                if sub.disconnected() || ctl.epoch() != epoch {
+                    sub.cancel();
+                    self.restart(ctl, epoch);
+                    return;
+                }
+                if round == 0 {
+                    let behind = self.visible_ts().get().saturating_sub(applied.get());
+                    if behind <= u64::try_from(max).unwrap_or(u64::MAX) {
                         break;
                     }
-                    round -= records.len();
-                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        catch_up(&mut *writer, &mut applied, &records);
-                    }));
-                    if caught.is_err() {
-                        sub.cancel();
-                        self.fail_attempt(ctl, epoch);
-                        return;
+                    match &slowdown {
+                        None => {
+                            let deadline = self
+                                .clock()
+                                .now()
+                                .saturating_add(self.config.catch_up_slowdown);
+                            slowdown = Some((self.slow_committers(), deadline));
+                        }
+                        Some((_, deadline)) => {
+                            if self.clock().now() >= *deadline {
+                                self.reps
+                                    .sync_stats
+                                    .catch_up_timeouts
+                                    .fetch_add(1, StdOrdering::Relaxed);
+                                break;
+                            }
+                        }
                     }
                 }
-                let behind = self.visible_ts().get().saturating_sub(applied.get());
-                if behind <= u64::try_from(max).unwrap_or(u64::MAX) {
+                let records = sub.take(if round == 0 { max } else { max.min(round) });
+                if records.is_empty() {
                     break;
                 }
+                round = round.saturating_sub(records.len());
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    catch_up(&mut *writer, &mut applied, &records);
+                }));
+                if caught.is_err() {
+                    sub.cancel();
+                    self.fail_attempt(ctl, epoch);
+                    return;
+                }
+                build.after_catch_up(self);
             }
             attempts += 1;
             // The last attempt applies the whole queue under the section, if it holds at most
@@ -263,6 +315,7 @@ impl EngineInner {
                 Attach::Attached => return,
                 Attach::Retry(w, a) => {
                     (writer, applied) = (w, a);
+                    round = sub.len().max(1);
                     self.reps
                         .sync_stats
                         .attach_retries
@@ -339,6 +392,8 @@ pub(crate) mod testing {
         pub during_build: std::sync::Mutex<Option<Hook>>,
         /// Runs before every attach attempt.
         pub before_attach: std::sync::Mutex<Option<Hook>>,
+        /// Runs after every batch the catch-up applied outside the section.
+        pub after_catch_up: std::sync::Mutex<Option<Hook>>,
         /// The next built writer panics in its attach, after publishing its root.
         pub attach_panics: std::sync::atomic::AtomicBool,
     }
@@ -352,6 +407,7 @@ pub(crate) mod testing {
                 panics: AtomicU32::new(0),
                 during_build: std::sync::Mutex::new(None),
                 before_attach: std::sync::Mutex::new(None),
+                after_catch_up: std::sync::Mutex::new(None),
                 attach_panics: std::sync::atomic::AtomicBool::new(false),
             }
         }
@@ -402,6 +458,10 @@ pub(crate) mod testing {
 
         fn before_attach(&self, engine: &EngineInner) {
             Self::run(&self.before_attach, engine, engine.visible_ts());
+        }
+
+        fn after_catch_up(&self, engine: &EngineInner) {
+            Self::run(&self.after_catch_up, engine, engine.visible_ts());
         }
     }
 }

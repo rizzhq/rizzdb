@@ -182,3 +182,27 @@ command with `-p rizzdb-index`. The handover's state machine (its retries, resta
 backoff, `SyncBuild`), the prune pass and the commit path that calls `SyncReps::apply` stay
 in the engine (ADR 0041 decision 4); the test writer (`LogWriter`) is `rizzdb_index::testing`,
 behind the `testing` feature.
+
+### 2026-12-03, Phase 69: the catch-up is bounded by work and time, and slows committers
+
+The handover's catch-up outside the section (Phase 11 spec, step 4) was bounded by rounds
+(eight per attach attempt, each applying what was queued when it started), which bounds
+neither the work nor the time of a handover step under commits that arrive faster than they
+are applied (decision-log row 37(d)). It is now: one round of what the build left queued; then,
+if more than N records are behind, batches of N with the **maintenance priority gate held
+raised** (amendment 10: each committer waits up to `maintenance_priority_wait` before its
+section) until at most N are behind or `EngineConfig::catch_up_slowdown` (200 ms, clock
+seam) has passed; after an attach retry, one round of what that attach found queued. The
+attach under the section is unchanged (N records; the last attempt 4 N mutations, else the
+restart after a backoff).
+
+This extends amendment 10's use of the gate: it was raised only while an install waited for
+the commit mutex; a catch-up that is behind now holds it for up to `catch_up_slowdown` plus
+its attach attempts. Committers still never block longer than `maintenance_priority_wait`
+per commit for it. Rejected: applying the remainder under the commit section (unbounded
+hold), and ending the catch-up at a deadline without slowing anyone (bounded step, but an
+index that never attaches under a sustained load).
+
+Not decided here: a load that outruns the catch-up even with every commit delayed (many
+writer threads with large commits) still restarts the handover after each third attach;
+`attach_overflows` and `catch_up_timeouts` count it.

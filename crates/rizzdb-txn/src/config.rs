@@ -258,6 +258,11 @@ pub struct EngineConfig {
     /// prune install) that is waiting for the commit mutex (default 2 ms, clock seam; ADR 0016
     /// amendment 10).
     pub maintenance_priority_wait: std::time::Duration,
+    /// The longest a handover's catch-up keeps committers slowed (each waits up to
+    /// `maintenance_priority_wait` per commit) once commits arrive faster than it applies
+    /// them; then the attach takes what is left (default 200 ms, clock seam; ADR 0016
+    /// amendment of Phase 69).
+    pub catch_up_slowdown: std::time::Duration,
     /// The tiered merge policy of the delta runs of LSM memtables (Phase 11 spec, "Delta
     /// log").
     pub run_merge_policy: rizzdb_lsm::memtable::RunMergePolicy,
@@ -395,6 +400,7 @@ impl Default for EngineConfig {
             rebuild_backoff: std::time::Duration::from_millis(10),
             max_rebuilds: 5,
             maintenance_priority_wait: std::time::Duration::from_millis(2),
+            catch_up_slowdown: std::time::Duration::from_millis(200),
             run_merge_policy: rizzdb_lsm::memtable::RunMergePolicy::default(),
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
@@ -421,6 +427,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("rebuild_backoff", &self.rebuild_backoff)
             .field("max_rebuilds", &self.max_rebuilds)
             .field("maintenance_priority_wait", &self.maintenance_priority_wait)
+            .field("catch_up_slowdown", &self.catch_up_slowdown)
             .field("run_merge_policy", &self.run_merge_policy)
             .field("row_storage", &self.row_storage)
             .field("lsm", &self.lsm)
