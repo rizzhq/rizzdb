@@ -2,7 +2,7 @@
 //!
 //! The model is the oracle that later phases compare the engine against. It is single-threaded
 //! and naive on purpose: it keeps every version forever, and the row version chains are its only
-//! source of truth. Its semantics are normative; see `docs/specs/phase-0-foundations.md`.
+//! source of truth. Its semantics are normative; see `docs/archive/phases/phase-0-foundations.md`.
 
 // Test infrastructure: a panic here is an assertion failure, not an engine bug.
 #![allow(clippy::unwrap_used)]

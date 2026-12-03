@@ -68,7 +68,7 @@ locks would make commits wait for scans and whole-bitmap copies.
 
 ## Amendments (Phase 11 spec, 2026-11-03)
 
-Accepted with these clarifications ([Phase 11 spec](../specs/phase-11-synchronous-maintenance.md)):
+Accepted with these clarifications ([Phase 11 spec](../archive/phases/phase-11-synchronous-maintenance.md)):
 
 1. **Single writer under the commit mutex:** the writer state of synchronous representations
    lives in the commit section; background work installs through commit-section steps of at
@@ -110,7 +110,7 @@ Accepted with these clarifications ([Phase 11 spec](../specs/phase-11-synchronou
   follower registration and a handover attach retry at most twice and then copy the whole
   remaining tail under the commit section (counted); index prune installs and run-merge
   installs take the commit section with maintenance priority as well.
-- Measured ([Phase 11 results](../experiments/phase-11-results.md)): 0 forced-query refusals
+- Measured ([Phase 11 results](../archive/experiments/phase-11-results.md)): 0 forced-query refusals
   after attach in both latency runs (amendment 8's guarantee); single-row `commit()` p99 about
   0.5 ms with all maintenance at load; synchronous apply about 1.9 µs per mutation for a
   projection and 7–11 µs for an index.
@@ -120,7 +120,7 @@ Accepted with these clarifications ([Phase 11 spec](../specs/phase-11-synchronou
 A representation loaded from its persisted component at recovery is attached at open, before
 the first commit, without the handover (amendment 7's lifecycle gains `Attached` at open); the
 handover stays the path for new and rebuilt representations ([Phase 14
-spec](../specs/phase-14-persisted-representations.md), ADR 0022 amendment 6).
+spec](../archive/phases/phase-14-persisted-representations.md), ADR 0022 amendment 6).
 
 ## Amendments (ADR audit, 2026-11-26)
 
@@ -139,7 +139,7 @@ The body above is unchanged. What it says that is no longer true:
 
 The prune install of amendment 1 ("background work installs through commit-section steps of at
 most N items") is one function, `install_step`, beside the index writer's prune code; it moves
-with it to `rizzdb-index` ([Phase 29c spec](../specs/phase-29c-index-crate.md), cut B8; ADR 0041
+with it to `rizzdb-index` ([Phase 29c spec](../archive/phases/phase-29c-index-crate.md), cut B8; ADR 0041
 decision 4). The engine's prune pass (root load, batch, hook, retained values, keep-sets, the
 maintenance section) calls it under the section, and the four index loom models and the
 index read-guard model call the same function on a synchronous set (`SyncReps`) behind a loom

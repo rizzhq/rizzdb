@@ -6,7 +6,7 @@
   "History")
 - **Date:** 2026-11-02 (proposed), 2026-11-13 (rewritten)
 - **Phase / spec:** P1 (RFC 0001 section 8.3, questions 3 and 7); [Phase 15
-  spec](../specs/phase-15-column-primary-tables.md)
+  spec](../archive/phases/phase-15-column-primary-tables.md)
 - **Related:** ADR 0007, 0013, 0014, 0016, 0017, 0018, 0020
 
 ## Context

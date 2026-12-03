@@ -1,6 +1,6 @@
 name: Nightly
 
-# The full matrix (P2 decision log row 67): every night, and by hand at least at every phase
+# The full matrix (P2 decision log row 67): every night, and by hand at least at every issue
 # close (Actions → Nightly → Run workflow, or `gh workflow run nightly.yml`). The fast tier on
 # every push is `ci.yml`.
 #

@@ -40,7 +40,7 @@ flaky (several P0 stress tests flaked on fixed time thresholds).
 
 ## Amendments (Phase 10 spec, 2026-11-02)
 
-Accepted with these clarifications ([Phase 10 spec](../specs/phase-10-locks-and-horizons.md)):
+Accepted with these clarifications ([Phase 10 spec](../archive/phases/phase-10-locks-and-horizons.md)):
 
 1. **Items:** a row chain walked (reads, GC steps, keep-sets, checkpoint chunks), a change-list
    entry (prunes), a key's `RowId` (key lookups), a record (catch-up), a pin excluded
@@ -61,12 +61,12 @@ Accepted with these clarifications ([Phase 10 spec](../specs/phase-10-locks-and-
 ## Amendments (Phase 11, item 8, 2026-11-03)
 
 Recorded at the close of the measurement item of the
-[Phase 11 spec](../specs/phase-11-synchronous-maintenance.md):
+[Phase 11 spec](../archive/phases/phase-11-synchronous-maintenance.md):
 
 1. **Phase 10 amendment 3 (exempt work) is closed:** `Timed::exempt_work` and its counters are
    deleted; every row of the exempt-work table is gone. `Projection` and `Index` holds are
    root-cell clones and swaps (O(1)), and their targets apply: p99.9 under 1 µs in both
-   Phase 11 latency runs ([results](../experiments/phase-11-results.md)).
+   Phase 11 latency runs ([results](../archive/experiments/phase-11-results.md)).
 2. **Commit-section installs** of synchronous representations (handover tail, follower tail,
    tail seal, run-merge install, prune install) are commit-section work, outside the
    invariant, but bounded: at most N records (attach), N entries (follower registration, tail
@@ -88,7 +88,7 @@ Recorded at the close of the measurement item of the
 
 ## Amendments (Phase 20, items 1–3, 2026-11-15)
 
-Recorded with the [Phase 20 spec](../specs/phase-20-commit-pipeline.md) (ADR 0023 decision 8):
+Recorded with the [Phase 20 spec](../archive/phases/phase-20-commit-pipeline.md) (ADR 0023 decision 8):
 
 1. **New lock class `Durability`** (rank: leaf): the durability leader's state, that is the
    published WAL sync point and the in-progress flag. Holds are O(1) and report no work;
@@ -104,7 +104,7 @@ Recorded with the [Phase 20 spec](../specs/phase-20-commit-pipeline.md) (ADR 002
 ### Amendment note (Phase 25a spec, accepted 2026-11-19)
 
 ADR 0034 changes two of the work items listed under "Decision"
-([Phase 25 spec](../specs/phase-25-column-format-v2-and-projections-retired.md), items A4 and A6):
+([Phase 25 spec](../archive/phases/phase-25-column-format-v2-and-projections-retired.md), items A4 and A6):
 
 - **Compaction.** The item "one block of at most 1 024 rows for compaction" becomes, for format-2
   column runs, one step: at most one input group decoded per source plus one output group
@@ -132,7 +132,7 @@ The body above is unchanged. What it says that is no longer true:
 
 Written after the move it describes (`472a290`, Phase 29c item 5; the review of items 4–5
 found it missing, finding 2). The items this ADR's checks rest on left `rizzdb-txn` for the
-foundation crate `rizzdb-base` ([Phase 29c spec](../specs/phase-29c-index-crate.md), "The
+foundation crate `rizzdb-base` ([Phase 29c spec](../archive/phases/phase-29c-index-crate.md), "The
 foundation move"; ADR 0041 decisions 1, 6 and 8), unchanged: the commit-section flag
 (`SECTION`, `SectionGuard`, `enter_commit_section`, `enter_cross_check`,
 `in_commit_section`) with the WAL-rollover state its guard resets, `LockClass`, the rank

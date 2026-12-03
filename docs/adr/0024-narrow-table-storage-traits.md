@@ -9,7 +9,7 @@
 - **Amended:** 2026-11-27, Phase 29b: visibility replaces decision 1's `// probe:` lint
   ([Amendments (Phase 29b)](#amendments-phase-29b-2026-11-27)).
 - **Date:** 2026-11-15
-- **Phase / spec:** [phase-21-narrow-authority](../specs/phase-21-narrow-authority.md)
+- **Phase / spec:** [phase-21-narrow-authority](../archive/phases/phase-21-narrow-authority.md)
 - **Related:** supersedes two rules of ADR 0013 (the single trait's shape, and "every commit
   reaches every authority"); ADR 0016, 0017, 0019, 0023; README invariants 1, 4, 5
 
@@ -136,7 +136,7 @@ The body above is unchanged. What it says that is no longer true:
 
 `TableStorage` (decision 1's background storage of an LSM table) and `LsmProbe` (the LSM test
 and measurement hooks) had one implementor, `LsmAuthority`, and no test double ([Phase 29a
-spec](../specs/phase-29a-deletion.md), "Single-implementor traits"; work item 6). Both traits
+spec](../archive/phases/phase-29a-deletion.md), "Single-implementor traits"; work item 6). Both traits
 are gone: `Table.storage` is `Option<Arc<LsmAuthority>>` and `TableProbe::lsm()` returns
 `Option<&LsmAuthority>`, so `LsmAuthority` is `#[doc(hidden)] pub` (unnameable outside
 `rizzdb-txn`), as `LsmProbe` was. Every trait method was a delegation to an inherent method
@@ -164,7 +164,7 @@ becomes private to `table.rs` behind named delegates, as `Table.probe` does).
 
 Decision 1's rule "engine code calls `TableProbe` only on lines marked `// probe:`, and
 `scripts/check-disallowed.sh` enforces this" is replaced by visibility ([Phase 29b
-spec](../specs/phase-29b-crate-boundaries.md), "Probe lint → visibility"; work item 8).
+spec](../archive/phases/phase-29b-crate-boundaries.md), "Probe lint → visibility"; work item 8).
 `Table.probe` and `Table.storage` are private fields of `Table`, so only `table.rs` reaches
 them. Engine code calls the probe through six named delegates of `Table` (`version_count`,
 `key_count`, `changed_after`, `key_changed_after`, `lsm` and, under `testing`, `sink_calls`),
@@ -196,7 +196,7 @@ lint, guards new uses.
 The index code (the end-of-replay settle of a loaded index and the handover build's row loop)
 no longer calls `TableReader` itself: it reads through `RowSource` (`row`, `rows`, `columns`,
 with a chunk cursor `RowChunks`), defined beside the index code and moving with it to
-`rizzdb-index` ([Phase 29c spec](../specs/phase-29c-index-crate.md), cuts B6 and B7; ADR 0041
+`rizzdb-index` ([Phase 29c spec](../archive/phases/phase-29c-index-crate.md), cuts B6 and B7; ADR 0041
 decision 5). The engine implements it for `dyn TableReader` in `table.rs`, one call of the
 same reader method each (`get`; a whole-table `scan` with `Projection::Rows`; a projected
 `multi_get`); the settle and the build are generic over it, so no call gains dynamic dispatch.

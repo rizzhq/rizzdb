@@ -4,7 +4,7 @@
 - **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code.
   P2 delegation)
 - **Date:** 2026-11-16
-- **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
+- **Phase / spec:** [phase-22-keys-and-types](../archive/phases/phase-22-keys-and-types.md)
 - **Related:** ADR 0011 (disallowed APIs); [development process](../development-process.md)
   ("No `unsafe` without an ADR")
 

@@ -1784,7 +1784,7 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
 
 /// Something a history can run against: the model, or (in later phases) the engine.
 ///
-/// Every method has the semantics of the Phase 0 model (`docs/specs/phase-0-foundations.md`).
+/// Every method has the semantics of the Phase 0 model (`docs/archive/phases/phase-0-foundations.md`).
 pub trait HistoryTarget {
     /// An open transaction.
     type Txn;

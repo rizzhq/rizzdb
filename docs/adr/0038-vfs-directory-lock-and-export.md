@@ -10,7 +10,7 @@
   `create` writes; any other name fails `create` with `DirectoryNotEmpty` ([Amendments (Phase
   30a)](#amendments-phase-30a-2026-11-27)).
 - **Date:** 2026-11-22
-- **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a for
+- **Phase / spec:** [phase-26-operations-base](../archive/phases/phase-26-operations-base.md) (Phase 26a for
   the lock, 26b for export)
 - **Related:** amends ADR 0011 (the I/O seam) and ADR 0012 (bootstrap leftovers) on acceptance;
   ADR 0039 (the lock's lifetime); ADR 0040 (backup); architecture review P11
@@ -104,7 +104,7 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-26, Phase 29a: export vestiges removed
 
 The vestiges the audit amendment above names are deleted ([Phase 29a
-spec](../specs/phase-29a-deletion.md), "Vestiges"; work item 4): `ExportMode`, `Exported` and
+spec](../archive/phases/phase-29a-deletion.md), "Vestiges"; work item 4): `ExportMode`, `Exported` and
 `Vfs::local_dir` are gone from the trait and every implementor and wrapper.
 `Vfs::export(name, len, dest, to)` takes no mode and returns `Result<u64>`, the bytes copied
 (`len`); `copy_export` likewise. Decision 3's link-or-copy choice and decision 4's
@@ -118,7 +118,7 @@ replication, P2 decision log row 63).
 Decision 1's "bootstrap's leftover removal" (and ADR 0012's "`create` removes" the leftovers of
 an interrupted bootstrap) removed every name but `LOCK` from a directory without data, a user's
 file included. It now removes only an allow-list of the names an interrupted `create` can leave
-([Phase 30a spec](../specs/phase-30a-review-defects.md), item 2): `LOCK` (kept), a `.sys` file
+([Phase 30a spec](../archive/phases/phase-30a-review-defects.md), item 2): `LOCK` (kept), a `.sys` file
 with id 0 or 1, a manifest name, a P0 checkpoint at timestamp 0, a WAL segment name without
 data, and a spare (`wal-spare-<n>.spare`); no writer on the create path uses a temporary name.
 Any other name fails `create` with `Error::DirectoryNotEmpty { name }` before anything is

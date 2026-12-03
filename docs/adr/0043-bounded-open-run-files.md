@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
-- **Phase / spec:** [phase-65-open-run-files-and-wal-trim](../specs/phase-65-open-run-files-and-wal-trim.md)
+- **Phase / spec:** [phase-65-open-run-files-and-wal-trim](../archive/phases/phase-65-open-run-files-and-wal-trim.md)
 - **Related:** ADR 0014 (LSM row store), ADR 0011 (I/O only through `Vfs`), decision log row
   33(d), roadmap `#31`
 

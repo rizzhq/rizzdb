@@ -5,7 +5,7 @@
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
-- **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
+- **Phase / spec:** [phase-22-keys-and-types](../archive/phases/phase-22-keys-and-types.md)
 - **Related:** ADR 0002 (logical WAL), 0005 (first-committer-wins), 0016 (synchronous
   representations), 0018 (WAL format), 0020 (schema evolution), 0022 (persisted
   representations), 0023 (publish step), 0024 (`ApplySink::apply`); README invariants 1, 2, 3, 7

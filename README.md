@@ -102,8 +102,8 @@ Commands and CI gates are documented in [AGENTS.md](AGENTS.md).
 
 ## Documentation Map
 
-- **Roadmap & specs (single source of truth):** [docs/roadmap.md](docs/roadmap.md) and
-  [docs/specs/](docs/specs/)
+- **Roadmap & specs (single source of truth):** [docs/roadmap.md](docs/roadmap.md) (the issue
+  tracker) and [docs/specs/](docs/specs/); history in [docs/archive/](docs/archive/)
 - **Architecture decisions:** [docs/adr/README.md](docs/adr/README.md)
 - **Development process & workflows:** [docs/development-process.md](docs/development-process.md)
   and [AGENTS.md](AGENTS.md)

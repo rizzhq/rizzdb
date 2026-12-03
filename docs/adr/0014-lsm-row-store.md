@@ -58,7 +58,7 @@ B+tree, writes as fast or faster).
 
 ## Amendments (Phase 13b spec, 2026-11-03)
 
-Accepted with these clarifications ([Phase 13b spec](../specs/phase-13b-lsm-row-store.md)):
+Accepted with these clarifications ([Phase 13b spec](../archive/phases/phase-13b-lsm-row-store.md)):
 
 1. **Two trees per table** (row and key) in one authority component, frozen, flushed and published
    together, compacted independently; the key tree maps keys to `RowId`s (shared with Phase 15).
@@ -104,7 +104,7 @@ Accepted with these clarifications ([Phase 13b spec](../specs/phase-13b-lsm-row-
 Item 8 measured write amplification 43–45× the WAL-only figure in the L1 run (P1 exit criterion
 5: at most 10×). 90–96 % of the run bytes were level-0 compactions rewriting the whole L1 of a
 tree after small flushes. Decided by agent judgment (delegated 2026-11-02), specified in the
-[Phase 13b spec](../specs/phase-13b-lsm-row-store.md) ("Write amplification with checkpoints"):
+[Phase 13b spec](../archive/phases/phase-13b-lsm-row-store.md) ("Write amplification with checkpoints"):
 
 13. **Engine checkpoints do not force the flush of a small LSM memtable.** The WAL keeps it: the
     table's `replay_from` stays at its newest flushed freeze point and the checkpoint carries the
@@ -132,7 +132,7 @@ tree after small flushes. Decided by agent judgment (delegated 2026-11-02), spec
 Amendment 12's helper checkpoint is a full engine checkpoint, so since Phase 14 it would also
 write the files of changed projections and indexes (0.3–0.6 s per million projected rows)
 inside `commit()`. Decided by agent judgment (delegated 2026-11-02), specified in the [Phase 14
-spec](../specs/phase-14-persisted-representations.md) ("Checkpoint decisions"): a helper's
+spec](../archive/phases/phase-14-persisted-representations.md) ("Checkpoint decisions"): a helper's
 checkpoint never writes a representation file; it keeps a persisted entry (which keeps holding
 the WAL after it) or turns the representation `rebuild-required`, and the next regular
 checkpoint writes it. Since the code review of Phase 14 item 6 (M1, L5) the kept entry may be of
@@ -153,7 +153,7 @@ insert; its charge is fixed at insert as an upper bound (Phase 15 spec, decision
 ### Amendment note (Phase 26 item 26a/4, 2026-11-23; ADR 0037)
 
 [ADR 0037](0037-change-driven-storage-policy.md) amends decisions 4 and 9 ([Phase 26
-spec](../specs/phase-26-operations-base.md), "Freeze and level-0 rules"):
+spec](../archive/phases/phase-26-operations-base.md), "Freeze and level-0 rules"):
 
 - **Decision 4, level-0 compaction.** Level 0 is merged into level 1 by bytes: when level 1
   holds nothing under its key hull, or with at least `l0_trigger` runs once `bytes(L0) ×

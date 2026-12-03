@@ -69,7 +69,7 @@ lets one long-lived snapshot hold every resource, memory included.
 
 ## Amendments (Phase 10 spec, 2026-11-02)
 
-Accepted in full with these clarifications ([Phase 10 spec](../specs/phase-10-locks-and-horizons.md)):
+Accepted in full with these clarifications ([Phase 10 spec](../archive/phases/phase-10-locks-and-horizons.md)):
 
 1. An **excluded** pin (expired read-write, revoked read-only) is removed from the registry and
    counts in neither horizon; the version horizon is the oldest *live* snapshot. Every read
