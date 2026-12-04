@@ -65,6 +65,8 @@ def results(entries):
 def figure(line):
     """The first-run figure of one result: (ms, a note)."""
     mode = line["bench"]
+    if "error" in line:
+        return -1.0, "failed: " + line["error"].strip().splitlines()[-1]
     if mode.startswith("rizz-"):
         reads = line["counters"].get("file_reads", 0)
         return line["engine_ms"], f"{reads} reads, warm {line['warm_engine_ms']}"

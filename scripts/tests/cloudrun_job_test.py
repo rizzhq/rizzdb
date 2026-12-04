@@ -80,6 +80,8 @@ class Summary(unittest.TestCase):
                                                        {"stride": 16 << 10, "ms": [20.0, 0.1, 0.1]}]}
         self.assertEqual(job.figure(stride),
                          (39.0, "median read ms by distance: 4096K: 18.0; 16K: 0.1"))
+        failed = {"bench": "probe-touch", "error": "Traceback\n  x\nOSError: no\n"}
+        self.assertEqual(job.figure(failed), (-1.0, "failed: OSError: no"))
         table = job.summary(entries).splitlines()
         self.assertEqual(table[2], "| duck-stats | 30.0 | 30.0 | open 60.0, warm 8.0 |")
         self.assertEqual(table[3], "| probe-scatter | 500.0 | 500.0 | 800 reads in 100 files, "
