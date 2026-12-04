@@ -450,6 +450,34 @@ pub struct ValueChunk {
     checked: Checked,
 }
 
+/// The entries of one DICT Text chunk as a batch dictionary ([`ValueChunk::text_dict`]):
+/// sorted and distinct, each checked as the per-value decode checks it (G9, G12). It
+/// remembers its chunk, so the code paths ([`ValueChunk::decode_codes`],
+/// [`ValueChunk::gather_codes`]) copy codes only into a column that holds this dictionary.
+#[derive(Clone, Debug)]
+pub struct ChunkDict {
+    chunk: Arc<[u8]>,
+    entries: Arc<[Arc<str>]>,
+}
+
+impl ChunkDict {
+    /// The entries, in code order.
+    pub fn entries(&self) -> &Arc<[Arc<str>]> {
+        &self.entries
+    }
+
+    /// An empty `Text` column of dictionary codes over the entries.
+    pub fn column(&self, capacity: usize) -> Column {
+        let mut dict = rizzdb_core::Dict::new(self.entries.clone());
+        dict.codes.reserve(capacity);
+        Column::typed(
+            DataType::Text,
+            ColumnVec::Dict(dict),
+            Vec::with_capacity(capacity),
+        )
+    }
+}
+
 /// The fused check of one chunk across a scan's contiguous slices (findings R2-H1, R3-M1),
 /// held by the scan per (source, group, slot), never by the chunk. It is folded inside
 /// [`ValueChunk::decode_range`], [`ValueChunk::select`] and [`ValueChunk::select_i64`], in
@@ -1563,6 +1591,195 @@ impl ValueChunk {
             v.push(x);
         }
         validity.extend(std::iter::repeat_n(true, v.len() - before));
+        out.debug_assert_parts();
+        result
+    }
+
+    /// The entries of the dictionary [`ValueChunk::text_dict`] would read: `None` for a chunk
+    /// that is not a DICT chunk of a `Text` slot.
+    #[must_use]
+    pub fn text_dict_entries(&self) -> Option<usize> {
+        match &self.data {
+            Data::DictText { k, .. } if self.spec.data_type == DataType::Text => Some(*k),
+            _ => None,
+        }
+    }
+
+    /// The chunk's dictionary for batches of codes: `Some` for a DICT chunk of a `Text` slot
+    /// whose entries are valid text (G9, G12) in strictly ascending order (G8). Any other
+    /// chunk, and one whose entries break the order (the per-value paths and the full check
+    /// report it), gives `None`.
+    ///
+    /// # Errors
+    ///
+    /// G9 or G12 of an entry.
+    pub fn text_dict(&self) -> Result<Option<ChunkDict>, String> {
+        let Data::DictText {
+            k, offsets, bytes, ..
+        } = &self.data
+        else {
+            return Ok(None);
+        };
+        if self.spec.data_type != DataType::Text {
+            return Ok(None);
+        }
+        let b = self.body();
+        let mut entries: Vec<Arc<str>> = Vec::with_capacity(*k);
+        for c in 0..*k {
+            let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
+            let s = std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+            if entries.last().is_some_and(|last| last.as_ref() >= s) {
+                return Ok(None);
+            }
+            entries.push(Arc::from(s));
+        }
+        Ok(Some(ChunkDict {
+            chunk: self.bytes.clone(),
+            entries: entries.into(),
+        }))
+    }
+
+    /// Whether `out` holds exactly `dict` and `dict` is this chunk's: the condition of the
+    /// code paths.
+    fn codes_into(&self, dict: &ChunkDict, out: &Column) -> bool {
+        Arc::ptr_eq(&dict.chunk, &self.bytes)
+            && matches!(out.data(), ColumnVec::Dict(d)
+                if Arc::ptr_eq(&d.dict, &dict.entries) && d.extra().is_empty())
+    }
+
+    /// [`ValueChunk::decode_range`] into a column of `dict`'s codes: when `out` holds `dict`
+    /// (this chunk's, [`ValueChunk::text_dict`]), the slots' codes are copied and no value is
+    /// built; the fused check folds the codes as the per-value decode does. Otherwise it is
+    /// `decode_range`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ValueChunk::decode_range`].
+    ///
+    /// # Panics
+    ///
+    /// As [`ValueChunk::decode_range`].
+    pub fn decode_codes(
+        &self,
+        r: Range<usize>,
+        dict: &ChunkDict,
+        out: &mut Column,
+        mut fused: Option<&mut FusedCheck>,
+    ) -> Result<(), String> {
+        if !self.codes_into(dict, out) {
+            return self.decode_range(r, out, fused);
+        }
+        assert!(
+            r.start <= r.end && r.end <= self.puts,
+            "slots {r:?} of {}",
+            self.puts
+        );
+        let Data::DictText {
+            k, width, codes, ..
+        } = &self.data
+        else {
+            unreachable!("a dictionary of a DICT Text chunk");
+        };
+        let folding = match fused.as_deref_mut() {
+            Some(f) => f.begin(&r),
+            None => false,
+        };
+        let end = r.end;
+        let b = self.body();
+        let mut j = if r.start < self.puts {
+            self.data_index(r.start)
+        } else {
+            self.q
+        };
+        let (data, validity) = out.raw_parts_mut();
+        let ColumnVec::Dict(d) = data else {
+            unreachable!("checked by `codes_into`");
+        };
+        d.codes.reserve(r.len());
+        validity.reserve(r.len());
+        let mut result = Ok(());
+        for i in r {
+            if !self.is_valid(i) {
+                if folding && let Some(f) = fused.as_deref_mut() {
+                    f.nulls += 1;
+                }
+                d.codes.push(0); // a NULL slot's placeholder, as `ColumnVec::push_value`
+                validity.push(false);
+                continue;
+            }
+            match self.code(b, *codes, *width, j, *k) {
+                Ok(code) => {
+                    if folding && let Some(f) = fused.as_deref_mut() {
+                        f.fold_code(code);
+                    }
+                    d.codes
+                        .push(u32::try_from(code).expect("dictionary codes fit in u32"));
+                    validity.push(true);
+                    j += 1;
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if folding && let Some(f) = fused {
+            f.folded(end, result.is_ok());
+        }
+        out.debug_assert_parts();
+        result
+    }
+
+    /// [`ValueChunk::gather`] into a column of `dict`'s codes, under the condition of
+    /// [`ValueChunk::decode_codes`]; otherwise it is `gather`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ValueChunk::gather`].
+    ///
+    /// # Panics
+    ///
+    /// As [`ValueChunk::gather`].
+    pub fn gather_codes(
+        &self,
+        sel: &[u32],
+        dict: &ChunkDict,
+        out: &mut Column,
+    ) -> Result<(), String> {
+        if !self.codes_into(dict, out) {
+            return self.gather(sel, out);
+        }
+        let Data::DictText {
+            k, width, codes, ..
+        } = &self.data
+        else {
+            unreachable!("a dictionary of a DICT Text chunk");
+        };
+        let b = self.body();
+        let (data, validity) = out.raw_parts_mut();
+        let ColumnVec::Dict(d) = data else {
+            unreachable!("checked by `codes_into`");
+        };
+        let mut result = Ok(());
+        for &i in sel {
+            let i = i as usize;
+            if !self.is_valid(i) {
+                d.codes.push(0);
+                validity.push(false);
+                continue;
+            }
+            match self.code(b, *codes, *width, self.data_index(i), *k) {
+                Ok(code) => {
+                    d.codes
+                        .push(u32::try_from(code).expect("dictionary codes fit in u32"));
+                    validity.push(true);
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
         out.debug_assert_parts();
         result
     }
