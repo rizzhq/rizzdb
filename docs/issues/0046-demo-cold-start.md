@@ -1,7 +1,8 @@
 ---
 id: ISS-0046
 title: "Demo cold start"
-status: in-progress
+status: done
+closed: 2026-12-04
 priority: P1
 milestone: MS-0006
 depends: [ISS-0052]
@@ -65,3 +66,20 @@ a dirty-set lookup per row and position (15M rows × ~450 instructions).
   equal the seeded ones.
 - The index file's load tests (`file_tests`: X9 and X10 at one and at several positions, D
   rows, the round trip) and the engine's reopen tests cover the inversion unchanged.
+
+## Outcome
+
+Delivered as specified (the inversion fills by container, the seed's table counts are not
+recomputed at an open, the index files are read ahead in parallel). Local open of the 1M image
+530 → ~290 ms; a pristine image opened cold on 1 CPU ~330 ms (~380 ms with the read-ahead
+competing). Deployed (`deploy-demo.yml`, `measure`, E1 over every start of the run):
+
+| build | starts | median | max | verdict |
+| --- | --- | --- | --- | --- |
+| 625f78e | 10 | 2.13 s | 16.7 s (the first start after the deploy) | missed |
+| 6bdd48b | 10 | 1.98 s | 5.09 s | met |
+| 99951e9 | 60 | 1.83 s | 3.41 s | met |
+
+The 16.7 s start was the first on a host without the new image cached; it did not recur in the
+two later runs. The milestone's final measurement repeats E1.
+
