@@ -572,9 +572,15 @@ pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore
     // together; past it a query fails (503 "narrow it or retry") instead of the instance
     // growing past Cloud Run's 512 MiB.
     cfg.query_memory_limit = Some(QUERY_MEMORY_LIMIT);
-    let db = match Database::open_with(dir, cfg.clone()) {
+    // The engine's read-ahead hints served by parallel reads on the deployed disk
+    // (`readahead`; MS-0006 E2).
+    let vfs = || -> Result<Arc<dyn rizzdb::vfs::Vfs>> {
+        let inner = Arc::new(rizzdb::vfs::StdVfs::new(dir)?);
+        Ok(Arc::new(crate::readahead::ReadAheadVfs::new(inner)))
+    };
+    let db = match Database::open_with_vfs(vfs()?, cfg.clone()) {
         Ok(d) => d,
-        Err(_) => Database::create_with(dir, cfg)?,
+        Err(_) => Database::create_with_vfs(vfs()?, cfg)?,
     };
     let events = Arc::new(db.events("events")?.with_durability(Durability::Async));
     Ok((db, events))

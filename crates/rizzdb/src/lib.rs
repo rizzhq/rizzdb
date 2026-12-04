@@ -32,6 +32,16 @@ use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, Row
 /// Phase 67: the profile of a query — counters and exclusive phase times of what a closure
 /// did on the calling thread ([`profile::capture`]); `EXPLAIN ANALYZE` prints one.
 pub use rizzdb_core::profile;
+
+/// The file system seam (ADR-0011): a database stores its files through a [`vfs::Vfs`]. The
+/// default is [`vfs::StdVfs`] over a directory; an embedder may wrap it
+/// ([`Database::open_with_vfs`]), for example to act on read-ahead hints
+/// ([`vfs::VfsReadFile::will_need`]) for its disk.
+pub mod vfs {
+    pub use rizzdb_log::{
+        LOCK_FILE, StdVfs, SyncHandle, Vfs, VfsFile, VfsLock, VfsReadFile, copy_export,
+    };
+}
 pub use rizzdb_core::{DataType, Error, Result, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{
@@ -158,6 +168,18 @@ impl Database {
     /// Opens an existing database at `path` with `config`.
     pub fn open_with(path: impl AsRef<Path>, config: DatabaseConfig) -> Result<Self> {
         let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(path)?);
+        let engine = Engine::open(vfs, config.to_engine_config())?;
+        Ok(Self::with_engine(engine, &config))
+    }
+
+    /// Creates a new database in the empty directory `vfs` with `config`.
+    pub fn create_with_vfs(vfs: Arc<dyn Vfs>, config: DatabaseConfig) -> Result<Self> {
+        let engine = Engine::create(vfs, config.to_engine_config())?;
+        Ok(Self::with_engine(engine, &config))
+    }
+
+    /// Opens the existing database in `vfs` with `config` (a wrapper of [`StdVfs`], say).
+    pub fn open_with_vfs(vfs: Arc<dyn Vfs>, config: DatabaseConfig) -> Result<Self> {
         let engine = Engine::open(vfs, config.to_engine_config())?;
         Ok(Self::with_engine(engine, &config))
     }
