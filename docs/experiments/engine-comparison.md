@@ -374,6 +374,10 @@ Dated notes; the tables above are the first run's and are not edited.
   without an index (ISS-0096), a list on an ordered index (ISS-0097), the cost of an
   uncached point read (ISS-0098). Found on the way and fixed: statements with tens of
   thousands of `IN` values or chained operators overflowed the stack.
+- **2026-12-04, ISS-0087 (gap 2):** a Text slot stored as a dictionary is scanned as codes.
+  The session, column-primary, ms: text equality with a sum 162 → 27 (DuckDB 6.4),
+  `GROUP BY` 5 texts 148 → 27 (6.4), 1000 texts 284 → 183 (6.6). Left: the aggregate's group
+  lookup by string and a kernel for text keys (ISS-0090).
 
 ## Order of work proposed
 

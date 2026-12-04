@@ -1,7 +1,8 @@
 ---
 id: ISS-0087
 title: "Dictionary-encoded text is scanned, filtered and grouped by code"
-status: in-progress
+status: done
+closed: 2026-12-04
 priority: P1
 milestone: MS-0008
 depends: []
@@ -72,3 +73,41 @@ chunk. So this issue is the scan's side.
 - The comparison's text queries before and after, in the session; a table of another shape
   (many distinct values per chunk) to check the dictionary's build cost does not regress it.
 
+## Outcome
+
+Delivered as specified, with one addition found by the measurement of another shape:
+
+- **The dictionary is built only when it pays.** The first version built a chunk's dictionary
+  at the first read of the slot; a read of about ten rows spread over the table from a slot
+  of 1000 distinct values went from 7 to 21 ms. A group's dictionary is now built once the
+  scan has read as many of the slot's values in the group as the dictionary has entries;
+  until then values are built one by one, as before.
+- A group whose rows lie under newer versions (every row the winner of a merge) is read by
+  value as before: the code path is the bulk and filtered slices of clean groups.
+- `Column::set_from` writes into a `Dict` target (it refused one before).
+
+Measurements (the session, in memory, the comparison's 1M-row `facts`, column-primary,
+medians of 15, ms; before is the build of the parent commit; every statement returns the
+same rows before and after):
+
+| statement | before | after | DuckDB |
+|---|---|---|---|
+| `COUNT, SUM WHERE status = 'shipped'` (5 values) | 162 | 27 | 6.4 |
+| `GROUP BY status` | 148 | 27 | 6.4 |
+| `GROUP BY tag` (1000 values) | 284 | 183 | 6.6 |
+| `tag, id ORDER BY tag DESC, id LIMIT 5` | 103 | 57 | |
+| `MIN(tag)` of 10 % of the rows by another column | 39 | 37 | |
+| `tag` of ~10 rows spread over the table | 7.1 | 6.4 | |
+| `tag` of 21 rows by a key range | 0.051 | 0.057 | |
+
+What is left of the text gap is not the scan's: the aggregate looks each batch's groups up
+by string in an ordered map (`GROUP BY tag`), and a text key has no typed kernel
+(`GROUP BY status` against 9.6 ms for ten integer groups): ISS-0090. The filtered count is
+now at the cost of an integer filter passing as many rows (ISS-0088, ISS-0094).
+
+Gates: `cargo fmt --all --check`, both clippy runs, `cargo xtask check-disallowed`,
+`scripts/records.py check`; `cargo nextest run --workspace` 1597 passed; doc tests; release
+differentials 124 passed; release clippy; rustdoc with all features;
+`RIZZDB_STORAGE=column` 1597 passed; `RIZZDB_LSM_TINY=1` 1596 passed and the known failure
+of ISS-0080. Not run: loom (no code under loom changed), `check-bench-plain.py`, the
+per-crate `cargo check`, rustdoc without features.
