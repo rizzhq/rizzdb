@@ -96,6 +96,10 @@ class Bench(unittest.TestCase):
         for mode in bench.MODES:
             self.assertEqual(modes.count(mode), bench.REPEATS)
         self.assertRaises(ValueError, bench.modes_for, n)
+        # Every probe the program knows is a mode (a probe left out never runs).
+        for kind in ("scatter", "contig", "stream", "stride", "touch"):
+            self.assertIn(f"probe-{kind}", bench.MODES)
+        self.assertEqual(n, job.DEFAULT_TASKS)
 
     def test_scatter_plan_spreads_reads_over_the_files_bytes(self):
         files = [("a", 1000), ("b", 3000)]

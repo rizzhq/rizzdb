@@ -64,7 +64,7 @@ GETS = {"search-price-desc": "/api/products?q=headphones&sort=-price&limit=24"}
 MODES = (
     "rizz-stats", "rizz-laptops", "rizz-point", "rizz-search-price-desc",
     "duck-stats", "duck-laptops", "duck-point",
-    "probe-scatter", "probe-contig", "probe-stream", "probe-stride",
+    "probe-scatter", "probe-contig", "probe-stream", "probe-stride", "probe-touch",
 )
 
 

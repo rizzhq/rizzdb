@@ -101,6 +101,7 @@ def summary(entries):
     return "\n".join(rows)
 
 
+DEFAULT_TASKS = 36  # bench.py: its modes times its repeats
 DEFAULT_GW = "https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app"
 
 
@@ -159,7 +160,7 @@ def main(argv):
     launch = sub.add_parser("launch")
     launch.add_argument("--run", required=True)
     launch.add_argument("--commit", required=True, help="40 hex: a deployed demo image")
-    launch.add_argument("--tasks", type=int, default=36, help="modes x repeats of bench.py")
+    launch.add_argument("--tasks", type=int, default=DEFAULT_TASKS)
     res = sub.add_parser("results")
     res.add_argument("--run", required=True)
     for p in (launch, res):
