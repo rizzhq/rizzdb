@@ -1,7 +1,8 @@
 ---
 id: ISS-0045
 title: "The demo's block cache share"
-status: in-progress
+status: done
+closed: 2026-12-04
 priority: P1
 milestone: MS-0006
 depends: [ISS-0044, ISS-0052]
@@ -32,3 +33,17 @@ created: 2026-12-03
 ## Tests
 
 - Configuration only: the demo's tests and the measurement (E3, E5).
+
+## Outcome
+
+Delivered as specified (the demo's configuration; the engine's default split unchanged).
+
+- Locally (`demo-measure.py --target local --cpus 1`, the 1M image with banded prices), E3's
+  readings after the other requests: at a 32 MiB cache laptops 2.24x and top cities 2.43x
+  their warm time; at 48 MiB 2.23x and 1.73x; at 64 MiB 0.98x and 0.96x.
+- Deployed (625f78e, the MS-0006 protocol, workflow run 47231529077): E3 met, every preset
+  0.67-1.03x its warm time (laptops 52 ms after the other requests, 63 ms warm; top cities
+  28 / 30 ms); E5 met with the larger cache: peak RSS 376 MiB (429 MiB in the run before, at
+  a 32 MiB cache), 51 answered, 53 refused with the query-memory error, no restart.
+- The general question of the issue (how a bulk read avoids evicting other requests' blocks)
+  stays open: the demo's working set simply fits at 64 MiB.
