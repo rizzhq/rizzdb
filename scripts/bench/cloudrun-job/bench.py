@@ -284,8 +284,8 @@ def main(argv):
     mode = argv[2] if len(argv) > 2 else modes_for(int(os.environ.get("CLOUD_RUN_TASK_INDEX", "0")))
     engine, name = mode.split("-", 1)
     result = {"rizz": run_rizz, "duck": run_duck, "probe": run_probe}[engine](name)
-    print(json.dumps({"bench": mode, "task": os.environ.get("CLOUD_RUN_TASK_INDEX"), **result}),
-          flush=True)
+    print(json.dumps({"bench": mode, "run": os.environ.get("BENCH_RUN"),
+                      "task": os.environ.get("CLOUD_RUN_TASK_INDEX"), **result}), flush=True)
     return 0
 
 

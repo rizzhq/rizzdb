@@ -302,5 +302,55 @@ class Gateway(unittest.TestCase):
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
 
 
+
+class Jobs(unittest.TestCase):
+    """The Cloud Run measurement job's launch (`POST /jobs`)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.gw, cls.request = load_gateway()
+
+    def test_the_build_builds_pushes_deploys_and_executes(self):
+        gw = self.gw
+        build = gw.job_build("r1", "a" * 40, "QUJD", 30)
+        docker, deploy = build["steps"]
+        tag = f"{gw.JOB_REPO}/{gw.JOB_NAME}:r1"
+        self.assertEqual(docker["env"], ["SRC=QUJD"])
+        script = docker["args"][1]
+        self.assertIn('echo "$$SRC" | base64 -d | tar xzf -', script)
+        self.assertIn(f"DEMO_IMAGE={gw.JOB_REPO}/rizzdb-demo-shop:{'a' * 40} -t {tag} .", script)
+        self.assertIn(f"docker push {tag}", script)
+        self.assertRegex(deploy["name"], r"@sha256:[0-9a-f]{64}$")
+        for flag in (f"--image={tag}", "--tasks=30", "--parallelism=1", "--max-retries=0",
+                     "--cpu=1", "--memory=512Mi", "--set-env-vars=BENCH_RUN=r1", "--execute-now"):
+            self.assertIn(flag, deploy["args"])
+
+    def test_a_launch_is_validated_before_anything_is_sent(self):
+        gw, req = self.gw, self.request
+        good = {"run": "r1", "commit": "a" * 40, "src": "QUJD", "tasks": 30}
+        for change in ({"run": "Bad Run"}, {"commit": "abc"}, {"tasks": 0},
+                       {"tasks": gw.MAX_JOB_TASKS + 1}, {"tasks": "many"}, {"src": ""},
+                       {"src": "not base64!"}, {"src": "A" * (gw.MAX_JOB_SRC + 4)}):
+            FakeSession.calls.clear()
+            req.body = {**good, **change}
+            answer = gw.create_job()
+            self.assertEqual(answer[1], 400, change)
+            self.assertEqual(FakeSession.calls, [], change)
+
+    def test_a_launch_submits_one_build_and_records_it(self):
+        gw, req = self.gw, self.request
+        FakeSession.calls.clear()
+        req.body = {"run": "r1", "commit": "a" * 40, "src": "QUJD", "tasks": 12}
+        answer, status = gw.create_job()
+        self.assertEqual((status, answer["run"], answer["tasks"]), (202, "r1", 12))
+        posts = [(url, kw) for _, _, method, url, kw in FakeSession.calls if method == "POST"]
+        builds = [kw["json"] for url, kw in posts if url == gw.CLOUDBUILD]
+        self.assertEqual(builds, [gw.job_build("r1", "a" * 40, "QUJD", 12)])
+        written = [kw["params"]["name"] for url, kw in posts if "upload/storage" in url]
+        self.assertEqual(len(written), 2)
+        self.assertEqual(written[0], "jobs/r1/launch")
+        self.assertRegex(written[1], r"^gw/jobs/\d{4}-\d\d-\d\d/r1$")
+
+
 if __name__ == "__main__":
     unittest.main()

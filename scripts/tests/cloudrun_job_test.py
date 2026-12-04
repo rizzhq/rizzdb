@@ -46,6 +46,20 @@ class Render(unittest.TestCase):
         self.assertEqual(out, job.render("region/repo/demo:abc", "region/repo/probe:abc"))
 
 
+class Gateway(unittest.TestCase):
+    def test_launch_body_carries_the_sources(self):
+        body = job.launch_body("r1", "a" * 40, 30)
+        self.assertEqual((body["run"], body["commit"], body["tasks"]), ("r1", "a" * 40, 30))
+        self.assertEqual(base64.b64decode(body["src"]), job.archive())
+
+    def test_wait_polls_until_done(self):
+        answers = [(200, {"done": False, "results": []}), (200, {"done": True, "results": [1]})]
+        slept = []
+        got = job.wait_for("r1", call=lambda path: answers.pop(0), sleep=slept.append)
+        self.assertEqual((got, slept, answers), ({"done": True, "results": [1]}, [15], []))
+        self.assertRaises(SystemExit, job.wait_for, "r1", call=lambda path: (404, {}))
+
+
 class Summary(unittest.TestCase):
     def test_median_per_mode_from_text_and_json_payloads(self):
         def rizz(ms):

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""The measurement job on Cloud Run (docs/bench-gcp.md, "Cloud Run job"): renders its Cloud
-Build config and reads its results from the job's log.
+"""The measurement job on Cloud Run (docs/bench-gcp.md, "Cloud Run job"), through the bench
+gateway: launches it for a deployed demo image and prints its results.
 
-  cloudrun_job.py render --demo-image IMAGE --tag TAG   > cloudbuild.yaml
+  cloudrun_job.py launch --run RUN --commit SHA [--tasks N] [--wait]
+  cloudrun_job.py results --run RUN [--wait] [--json]
+  cloudrun_job.py render --demo-image IMAGE --tag TAG   > cloudbuild.yaml   (by hand, gcloud)
   cloudrun_job.py summary < log.json                    (gcloud logging read ... --format=json)
 """
 import argparse
@@ -10,10 +12,14 @@ import base64
 import gzip
 import io
 import json
+import os
 import pathlib
 import statistics
 import sys
 import tarfile
+import time
+import urllib.error
+import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent / "cloudrun-job"
 
@@ -84,9 +90,70 @@ def summary(entries):
     return "\n".join(rows)
 
 
+DEFAULT_GW = "https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app"
+
+
+def gateway_call(path, body=None, opener=urllib.request.urlopen):
+    """One request to the gateway (the session's proxy adds the key); returns (status, JSON)."""
+    url = (os.environ.get("RIZZDB_BENCH_GW") or DEFAULT_GW) + path
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    key = os.environ.get("RIZZDB_BENCH_KEY")
+    if key:
+        req.add_header("X-Bench-Key", key)
+    try:
+        with opener(req, timeout=120) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        text = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(text)
+        except ValueError:
+            return e.code, {"error": text[:300]}
+
+
+def launch_body(run, commit, tasks, here=HERE):
+    """The body of `POST /jobs`."""
+    return {"run": run, "commit": commit, "tasks": tasks,
+            "src": base64.b64encode(archive(here)).decode("ascii")}
+
+
+def wait_for(run, call=gateway_call, sleep=time.sleep, tries=120):
+    """Polls `GET /jobs/RUN` every 15 s until it is done; returns the last answer."""
+    answer = {}
+    for _ in range(tries):
+        status, answer = call(f"/jobs/{run}")
+        if status != 200:
+            raise SystemExit(f"cloudrun_job: GET /jobs/{run}: HTTP {status} {answer}")
+        if answer.get("done"):
+            break
+        print(f"build {answer.get('build')}, execution {answer.get('execution')}, "
+              f"{len(answer.get('results', []))} results", file=sys.stderr)
+        sleep(15)
+    return answer
+
+
+def report(answer, as_json):
+    if as_json:
+        print(json.dumps(answer, indent=1))
+        return
+    print(f"run {answer['run']} (demo image {answer['commit'][:7]}): build {answer['build']}, "
+          f"execution {answer['execution']}, {len(answer['results'])} of {answer['tasks']} results\n")
+    print(summary([{"jsonPayload": line} for line in answer["results"]]))
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
+    launch = sub.add_parser("launch")
+    launch.add_argument("--run", required=True)
+    launch.add_argument("--commit", required=True, help="40 hex: a deployed demo image")
+    launch.add_argument("--tasks", type=int, default=30)
+    res = sub.add_parser("results")
+    res.add_argument("--run", required=True)
+    for p in (launch, res):
+        p.add_argument("--wait", action="store_true")
+        p.add_argument("--json", action="store_true")
     r = sub.add_parser("render")
     r.add_argument("--demo-image", required=True)
     r.add_argument("--tag", required=True)
@@ -94,8 +161,23 @@ def main(argv):
     args = parser.parse_args(argv)
     if args.cmd == "render":
         sys.stdout.write(render(args.demo_image, args.tag))
-    else:
+    elif args.cmd == "summary":
         print(summary(json.load(sys.stdin)))
+    else:
+        if args.cmd == "launch":
+            status, answer = gateway_call("/jobs", launch_body(args.run, args.commit, args.tasks))
+            if status != 202:
+                raise SystemExit(f"cloudrun_job: POST /jobs: HTTP {status} {answer}")
+            print(f"launched: {answer}", file=sys.stderr)
+            if not args.wait:
+                return 0
+        if args.wait:
+            answer = wait_for(args.run)
+        else:
+            status, answer = gateway_call(f"/jobs/{args.run}")
+            if status != 200:
+                raise SystemExit(f"cloudrun_job: GET /jobs/{args.run}: HTTP {status} {answer}")
+        report(answer, args.json)
     return 0
 
 
