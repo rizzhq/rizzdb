@@ -372,17 +372,6 @@ impl RunHandle {
                 out[i] = Some(chunk);
             }
         } else {
-            // Apart in the file (a cluster's columns): say so before the first read, so the
-            // file system may fetch them together (`file_hints` counts the ranges).
-            if missed.len() > 1 {
-                for &i in &missed {
-                    let r = place(i);
-                    if r.end > r.start {
-                        rizzdb_core::profile::count(rizzdb_core::profile::Counter::FileHints, 1);
-                        self.file_will_need(r.start, r.end - r.start);
-                    }
-                }
-            }
             for &i in &missed {
                 out[i] = Some(self.chunk_as(g, cs[i], false)?);
             }

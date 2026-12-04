@@ -52,7 +52,7 @@ pub fn ranges(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
     out
 }
 
-/// Starts reading ahead the files of [`ranges`] on [`THREADS`] threads; the handles finish
+/// Starts reading ahead the files of [`ranges`] on `THREADS` threads; the handles finish
 /// when every range was read (joining them is optional).
 pub fn start(dir: &Path) -> Vec<JoinHandle<u64>> {
     let mut queue = ranges(dir);
