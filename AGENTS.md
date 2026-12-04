@@ -26,6 +26,9 @@
 - Independent reviews: `docs/reviews/` (past ones in `docs/archive/reviews/`) — do not read
   existing files in either when writing your own review unless explicitly asked.
 - Reference databases: [docs/references.md](docs/references.md), sources in `refs/` (`./scripts/fetch-refs.py`)
+- Performance question? First run the same data and query on a reference database here in
+  the session (minutes, no approval needed), then design; measure on a service of its own, not
+  the production demo ([process, "Measurements"](docs/development-process.md#measurements)).
 - Mainline development: commit and push directly to `main`, also from cloud sessions (no
   feature or session branches). Docs are in English.
 

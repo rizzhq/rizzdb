@@ -114,6 +114,17 @@ the code does not do.
   not to the engine's defaults. A target only reachable otherwise is reported as missed.
 - Targets and the protocol are fixed before the data; a missed target is reported, not moved.
 - The engine is measured as it would be deployed (maintenance, preallocation and GC on).
+- **Compare with a reference first.** When a performance question is about a workload a
+  reference database is built for (a column scan, an aggregate, a point read, a cold first
+  query), run the same data and query on it (DuckDB, SQLite, ClickHouse, RocksDB: the released
+  package, sources in `refs/`) in the session's own environment before designing or discussing a
+  fix. It takes minutes and says whether the engine is near, a few times off or far off, and
+  which layout or algorithm to read in `refs/`. Its method and figures go into the issue. No
+  approval is needed for it; a deployed check follows only when the decision depends on it.
+- **The production demo is not a measurement host.** Experiments, comparisons and repeated
+  fresh-instance measurements run on a service or VM of their own (the bench project,
+  [bench-gcp.md](bench-gcp.md)); the production service is measured only for a milestone's
+  final figures.
 
 ## Tooling
 
