@@ -430,8 +430,7 @@ impl Column {
     ///
     /// # Panics
     ///
-    /// If `i` or `j` is out of range, or the target is a `Dict` column or of another physical
-    /// type.
+    /// If `i` or `j` is out of range, or the target is of another physical type.
     pub fn set_from(&mut self, i: usize, src: &Column, j: usize) {
         debug_assert_eq!(self.data_type, src.data_type, "same type");
         let valid = src.validity[j];
@@ -450,6 +449,18 @@ impl Column {
             }
             (ColumnVec::Json(v), ColumnVec::Json(s)) => v[i] = s[j].clone(),
             (ColumnVec::Bytes(v), ColumnVec::Bytes(s)) => v[i] = s[j].clone(),
+            // A `Dict` target takes the string's code (a new string becomes an extra).
+            (ColumnVec::Dict(d), ColumnVec::Text(s)) => {
+                d.codes[i] = if valid { d.code_of(&s[j]) } else { 0 };
+            }
+            (ColumnVec::Dict(d), ColumnVec::Dict(s)) => {
+                d.codes[i] = if valid {
+                    let string = s.string(s.codes[j]).clone();
+                    d.code_of(&string)
+                } else {
+                    0
+                };
+            }
             (t, s) => panic!(
                 "set_from of a {} column into a {} one",
                 variant_name(s),
@@ -1031,10 +1042,11 @@ mod tests {
         }
     }
 
-    /// `set_from` panics on a target slot out of range, a source slot out of range and a
-    /// `Dict` target.
+    /// `set_from` panics on a target slot out of range and a source slot out of range. A
+    /// `Dict` target takes the code of the source's string, from a `Dict` or a `Text` source
+    /// (a string outside its dictionary becomes an extra), and NULL from a NULL slot.
     #[test]
-    fn set_from_panics_out_of_range_and_into_dict() {
+    fn set_from_panics_out_of_range_and_writes_into_dict() {
         let src = column(0, &[Some(1)], 0);
         let mut target = Column::empty(data_type(0));
         target.push(&Value::Null);
@@ -1045,17 +1057,18 @@ mod tests {
             }));
             assert!(r.is_err(), "({i}, {j})");
         }
-        let dict_src = column(5, &[Some(2)], 0);
-        let mut dict_target = column(5, &[Some(2)], 0);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            dict_target.set_from(0, &dict_src, 0);
-        }));
-        let message = r.unwrap_err();
-        let text = message
-            .downcast_ref::<String>()
-            .cloned()
-            .unwrap_or_default();
-        assert_eq!(text, "set_from of a Dict column into a Dict one");
+        for src_kind in [3, 5] {
+            let src = column(src_kind, &[Some(2), None, Some(7), Some(1)], 0);
+            let mut dict_target = column(5, &[Some(4), Some(4), None, Some(4)], 0);
+            assert!(matches!(dict_target.data, ColumnVec::Dict(_)));
+            for (i, j) in [(0, 2), (1, 1), (2, 0), (3, 3)] {
+                dict_target.set_from(i, &src, j);
+            }
+            assert!(matches!(dict_target.data, ColumnVec::Dict(_)));
+            let got: Vec<Value> = (0..4).map(|i| dict_target.get(i)).collect();
+            let want = vec![src.get(2), src.get(1), src.get(0), src.get(3)];
+            assert_eq!(got, want, "from kind {src_kind}");
+        }
     }
 
     proptest! {

@@ -1972,3 +1972,193 @@ fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
     };
     assert!(reason.contains("G7"), "{reason}");
 }
+
+/// The scan's batches of `columns` at the newest snapshot, each with `max` rows at most.
+fn batches(
+    h: &H,
+    columns: &[ColumnId],
+    filter: Option<&ValueRange>,
+    max: usize,
+) -> Vec<rizzdb_core::Batch> {
+    let projection = Projection::Columns {
+        def: &h.f.def,
+        columns,
+    };
+    let mut s =
+        h.f.lsm
+            .scan(ts(h.now), RowIdRange::all(), projection, filter)
+            .unwrap();
+    let mut out = Vec::new();
+    loop {
+        let c = s.next_chunk(max).unwrap();
+        out.push(c.fetched.into_batch().unwrap());
+        if !c.more {
+            return out;
+        }
+    }
+}
+
+/// How many of `batches` hold column `i` as dictionary codes, and how many of those hold
+/// strings outside their dictionary.
+fn dict_batches(batches: &[rizzdb_core::Batch], i: usize) -> (usize, usize) {
+    let mut dicts = 0;
+    let mut with_extras = 0;
+    for b in batches.iter().filter(|b| !b.is_empty()) {
+        if let rizzdb_core::ColumnVec::Dict(d) = b.columns[i].data() {
+            dicts += 1;
+            with_extras += usize::from(!d.extra().is_empty());
+        }
+    }
+    (dicts, with_extras)
+}
+
+/// The scan of every column set, filter and batch size equals the reference; returns the
+/// batches of `[k, v]` without a filter at the largest size.
+fn assert_text_scans(h: &H) -> Vec<rizzdb_core::Batch> {
+    let t = ts(h.now);
+    let mut filters = filters();
+    // A range between two entries of the dictionary, and one below every entry.
+    filters.push(Some(ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Excluded(Value::text("xx")),
+        upper: Bound::Included(Value::text("xxxxx")),
+    }));
+    filters.push(Some(ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Unbounded,
+        upper: Bound::Excluded(Value::text("a")),
+    }));
+    for columns in [
+        vec![ColumnId::ZERO, ColumnId::new(1)],
+        vec![ColumnId::new(1)],
+    ] {
+        for filter in &filters {
+            let want = want(&h.r, t, &columns, filter.as_ref());
+            for max in [1, 7, 1_000, 100_000] {
+                let rows: Vec<_> = batches(h, &columns, filter.as_ref(), max)
+                    .iter()
+                    .flat_map(rizzdb_core::Batch::rows)
+                    .collect();
+                assert_eq!(rows, want, "{columns:?} {filter:?} max {max}");
+            }
+        }
+    }
+    batches(h, &KV, None, 100_000)
+}
+
+/// A Text slot stored as DICT is scanned as dictionary codes (a `Dict` column over the
+/// chunk's entries), with NULLs, with the filter on the text column or on the key, at every
+/// batch size; rows of the memtable are added by value to the same column, and a group under
+/// newer versions is read by value.
+#[test]
+fn dict_chunks_scan_as_dictionary_columns() {
+    let mut h = checked_table();
+    let all = assert_text_scans(&h);
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        dict_batches(&all, 1),
+        (1, 0),
+        "codes of the chunk's dictionary alone"
+    );
+    let rizzdb_core::ColumnVec::Dict(d) = all[0].columns[1].data() else {
+        unreachable!()
+    };
+    assert_eq!(d.code_count(), 9, "row's 9 strings, the empty one included");
+    for max in [7, 1_000] {
+        let b = batches(&h, &V, Some(&long_text()), max);
+        let (dicts, extras) = dict_batches(&b, 0);
+        assert!(dicts > 0 && extras == 0, "max {max}: {dicts} {extras}");
+    }
+
+    // New rows in the memtable after the group: strings of the dictionary, NULLs and one
+    // string outside it, added by value to the column of codes.
+    h.insert(3_000..3_050);
+    let s = h.sequence();
+    let outside = Row::new(vec![Value::Int64(3_050), Value::text("outside")]);
+    h.commit(vec![put(s, outside)]);
+    let all = assert_text_scans(&h);
+    assert_eq!(dict_batches(&all, 1), (1, 1));
+
+    // Newer versions over the group's rows: every row is the winner of a merge, emitted by
+    // value (the column is plain text again).
+    let mut muts = Vec::new();
+    for s in (0..3_000_u64).step_by(7) {
+        muts.push(put(s, row(i64::try_from(s).unwrap(), s + 3)));
+    }
+    muts.push(put(
+        11,
+        Row::new(vec![Value::Int64(11), Value::text("other")]),
+    ));
+    h.commit(muts);
+    assert_text_scans(&h);
+}
+
+/// A batch spanning row groups with different dictionaries (and a group stored PLAIN) keeps
+/// one column: the first dictionary's codes, the other groups' strings by value.
+#[test]
+fn a_batch_over_groups_with_different_dictionaries() {
+    let mut h = H::new(64, 64);
+    // Groups of 64 rows: the first of two strings, the second of two others, the third of
+    // distinct strings (no dictionary pays), the fourth of the first two again.
+    let text = |k: i64| match k / 64 {
+        0 => format!("a{}", k % 2),
+        1 => format!("b{}", k % 2),
+        2 => format!("distinct-{k:05}"),
+        _ => format!("a{}", k % 2),
+    };
+    let mut muts = Vec::new();
+    for k in 0..256_i64 {
+        let s = h.sequence();
+        let v = if k % 11 == 0 {
+            Value::Null
+        } else {
+            Value::text(&text(k))
+        };
+        muts.push(put(s, Row::new(vec![Value::Int64(k), v])));
+    }
+    h.commit(muts);
+    h.compact();
+    let groups: usize =
+        h.f.lsm
+            .load()
+            .version
+            .rows()
+            .level(1)
+            .iter()
+            .map(|r| r.groups().len())
+            .sum();
+    assert_eq!(groups, 4);
+    let all = assert_text_scans(&h);
+    assert_eq!(all.len(), 1, "one batch over the four groups");
+    assert_eq!(dict_batches(&all, 1), (1, 1));
+    // Per group: a batch of each group alone is its dictionary's codes, or plain strings.
+    let per_group = batches(&h, &V, None, 64);
+    assert_eq!(dict_batches(&per_group, 0), (3, 0), "{}", per_group.len());
+}
+
+/// A dictionary is built once the scan has read as many of the slot's values in the group as
+/// the dictionary has entries: a selective read of a slot with many distinct values builds
+/// its few values, a scan of the group changes to codes on the way.
+#[test]
+fn a_large_dictionary_is_built_only_for_as_many_values() {
+    let mut h = H::new(4_096, 4_096);
+    let mut muts = Vec::new();
+    for k in 0..3_000_i64 {
+        let s = h.sequence();
+        let v = Value::text(&format!("t{:03}", k % 500));
+        muts.push(put(s, Row::new(vec![Value::Int64(k), v])));
+    }
+    h.commit(muts);
+    h.compact();
+    let all = assert_text_scans(&h);
+    assert_eq!(dict_batches(&all, 1), (1, 0), "the slot is stored as DICT");
+    let few = batches(&h, &KV, Some(&keys_below(10)), 1_000);
+    assert_eq!(few.iter().map(rizzdb_core::Batch::len).sum::<usize>(), 10);
+    assert_eq!(dict_batches(&few, 1), (0, 0), "ten values of 500 entries");
+    let steps = batches(&h, &V, None, 100);
+    assert_eq!(
+        dict_batches(&steps, 0),
+        (26, 0),
+        "codes from the fifth batch on"
+    );
+}

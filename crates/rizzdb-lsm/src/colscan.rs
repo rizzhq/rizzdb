@@ -43,7 +43,7 @@ use std::sync::Arc;
 #[cfg(feature = "testing")]
 use crate::colblock::Zone;
 use crate::colblock::{BlockFormat, ColumnSpec};
-use crate::encoding::{Checked, FusedCheck, ValueChunk};
+use crate::encoding::{Checked, ChunkDict, FusedCheck, ValueChunk};
 use crate::group::{CheckedChunk, ChunkId, GroupMeta};
 use crate::memtable::{DeltaCursor, DeltaRoot};
 use crate::{RunHandle, Version};
@@ -257,6 +257,15 @@ struct GroupSource {
     hinted: (usize, usize),
 }
 
+/// A scan slot's dictionary in a loaded group ([`LsmColumnScan::dict`]).
+#[derive(Clone)]
+enum DictMemo {
+    /// Not decided: the values of the slot read from the group so far.
+    Unread(usize),
+    /// The dictionary (`None`: the chunk has none).
+    Known(Option<ChunkDict>),
+}
+
 /// A loaded group: the chunks the scan has needed so far (read once each, released when the
 /// source leaves the group) and the merge winners waiting for their gather.
 struct Loaded {
@@ -272,6 +281,8 @@ struct Loaded {
     chunks: Vec<Option<Arc<CheckedChunk>>>,
     /// Per scan slot, its chunk's check across the scan's slices (item A6b).
     folds: Vec<Fold>,
+    /// Per scan slot, its chunk's dictionary for batches of codes.
+    dicts: Vec<DictMemo>,
     /// Merge winners: (output row, put index), puts ascending.
     pending: Vec<(u32, u32)>,
     /// The first position of the last sequence (a `continued` group's slices stop there).
@@ -799,6 +810,7 @@ impl LsmColumnScan {
             kinds: None,
             chunks: vec![None; n_slots],
             folds: (0..n_slots).map(|_| Fold::None).collect(),
+            dicts: vec![DictMemo::Unread(0); n_slots],
             pending: Vec::new(),
             last_start: None,
             counted_bulk: false,
@@ -880,6 +892,43 @@ impl LsmColumnScan {
         corrupt(&g.runs[g.run], g.g, reason)
     }
 
+    /// Scan slot `k`'s dictionary in source `i`'s loaded group, for batches of codes
+    /// (`ValueChunk::text_dict`), before a read of `values` of its values: `None` for a chunk
+    /// that is not DICT Text, and for a dictionary with more entries than the values read of
+    /// the group so far (building it would cost more than the values built one by one: a
+    /// selective read of a slot with many distinct values). Built once per group.
+    fn dict(
+        &mut self,
+        i: usize,
+        k: usize,
+        vc: &ValueChunk,
+        values: usize,
+    ) -> Result<Option<ChunkDict>> {
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
+        let l = g.loaded.as_mut().expect("a loaded group");
+        let read = match &l.dicts[k] {
+            DictMemo::Known(known) => return Ok(known.clone()),
+            DictMemo::Unread(read) => read.saturating_add(values),
+        };
+        let Some(entries) = vc.text_dict_entries() else {
+            l.dicts[k] = DictMemo::Known(None);
+            return Ok(None);
+        };
+        if entries > read {
+            l.dicts[k] = DictMemo::Unread(read);
+            return Ok(None);
+        }
+        match vc.text_dict() {
+            Ok(dict) => {
+                l.dicts[k] = DictMemo::Known(dict.clone());
+                Ok(dict)
+            }
+            Err(reason) => Err(self.corrupt_in(i, &reason)),
+        }
+    }
+
     // ----- emission -------------------------------------------------------------------
 
     /// Emits the candidates `puts` (ascending put indices) of source `i`'s loaded group, with
@@ -928,10 +977,7 @@ impl LsmColumnScan {
                     let kept = kept.insert(Vec::new());
                     // Item A10b: the range as raw bounds once (no `Value` per value).
                     let bounds = range.i64_bounds(vc.spec().data_type);
-                    let passes = |col: &Column, j: usize| match (bounds, col.data()) {
-                        (Some((lo, hi)), ColumnVec::Int64(v)) => lo <= v[j] && v[j] <= hi,
-                        _ => range.matches(&col.get(j)),
-                    };
+                    let dict = self.dict(i, fk, vc, n)?;
                     if n == r.len()
                         && let Some(lo_hi) = bounds
                         && vc.selects_i64()
@@ -954,29 +1000,29 @@ impl LsmColumnScan {
                         // `select` over the range: every value decoded is tested.
                         let evaluated = col.validity().iter().filter(|v| **v).count();
                         self.stats.scan.filter_evaluations += evaluated as u64;
+                        let pass = passing(&range, bounds, &col);
                         if n == r.len() {
-                            // The candidates are the range (a bulk slice): no mask (item A10b).
-                            kept.extend((0..n).filter(|j| col.validity()[*j] && passes(&col, *j)));
+                            // The candidates are the range (a bulk slice; item A10b).
+                            kept.extend((0..n).filter(|j| pass[*j]));
                         } else {
-                            let pass: Vec<bool> = (0..r.len())
-                                .map(|j| col.validity()[j] && passes(&col, j))
-                                .collect();
                             kept.extend((0..n).filter(|x| pass[puts[*x] as usize - r.start]));
                         }
                         filtered = Some((fk, Decoded::Range(col)));
                     } else {
-                        let mut col = Column::with_capacity(vc.spec().data_type, n);
-                        vc.gather(puts, &mut col)
-                            .map_err(|reason| self.corrupt_in(i, &reason))?;
-                        self.stats.values_decoded += n as u64;
-                        for x in 0..n {
-                            if col.validity()[x] {
-                                self.stats.scan.filter_evaluations += 1;
-                                if passes(&col, x) {
-                                    kept.push(x);
-                                }
-                            }
+                        let mut col = match &dict {
+                            Some(d) => d.column(n),
+                            None => Column::with_capacity(vc.spec().data_type, n),
+                        };
+                        match &dict {
+                            Some(d) => vc.gather_codes(puts, d, &mut col),
+                            None => vc.gather(puts, &mut col),
                         }
+                        .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        self.stats.values_decoded += n as u64;
+                        let evaluated = col.validity().iter().filter(|v| **v).count();
+                        self.stats.scan.filter_evaluations += evaluated as u64;
+                        let pass = passing(&range, bounds, &col);
+                        kept.extend((0..n).filter(|x| pass[*x]));
                         filtered = Some((fk, Decoded::Candidates(col)));
                     }
                 }
@@ -1029,6 +1075,7 @@ impl LsmColumnScan {
             {
                 let picked = match decoded {
                     Decoded::Kept(col) => {
+                        adopt_dict(&mut out.columns[c], col);
                         out.columns[c].append(col, 0..col.len());
                         continue;
                     }
@@ -1036,6 +1083,7 @@ impl LsmColumnScan {
                     Decoded::Range(col) => col.gather(&at_range),
                     Decoded::Candidates(col) => col.gather(&kept),
                 };
+                adopt_dict(&mut out.columns[c], &picked);
                 out.columns[c].append(&picked, 0..picked.len());
                 continue;
             }
@@ -1050,11 +1098,19 @@ impl LsmColumnScan {
                     if whole {
                         // Step 2, every put of the range kept (a bulk slice without a filter, or
                         // one the filter passes whole): decoded straight into the output
-                        // (item A10b: no intermediate column).
+                        // (item A10b: no intermediate column), as codes when the chunk has a
+                        // dictionary and the output is empty or already holds it.
                         let dt = vc.spec().data_type;
+                        let dict = self.dict(i, c, vc, r.len())?;
                         let mut col = std::mem::replace(&mut out.columns[c], Column::empty(dt));
-                        let res = self.folded(i, c, vc, r.clone(), |fused| {
-                            vc.decode_range(r.clone(), &mut col, fused)
+                        if col.is_empty()
+                            && let Some(d) = &dict
+                        {
+                            col = d.column(r.len());
+                        }
+                        let res = self.folded(i, c, vc, r.clone(), |fused| match &dict {
+                            Some(d) => vc.decode_codes(r.clone(), d, &mut col, fused),
+                            None => vc.decode_range(r.clone(), &mut col, fused),
                         });
                         out.columns[c] = col;
                         res?;
@@ -1064,12 +1120,22 @@ impl LsmColumnScan {
                         // over it, the kept rows taken.
                         let col = self.decode_over(i, c, vc, &r)?;
                         let picked = col.gather(&at_range);
+                        adopt_dict(&mut out.columns[c], &picked);
                         out.columns[c].append(&picked, 0..picked.len());
                     } else {
                         // Step 2, sparse: gathered at the kept rows.
                         let kept_puts: Vec<u32> = kept.iter().map(|x| puts[*x]).collect();
-                        vc.gather(&kept_puts, &mut out.columns[c])
-                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        let dict = self.dict(i, c, vc, kept_puts.len())?;
+                        if out.columns[c].is_empty()
+                            && let Some(d) = &dict
+                        {
+                            out.columns[c] = d.column(k);
+                        }
+                        match &dict {
+                            Some(d) => vc.gather_codes(&kept_puts, d, &mut out.columns[c]),
+                            None => vc.gather(&kept_puts, &mut out.columns[c]),
+                        }
+                        .map_err(|reason| self.corrupt_in(i, &reason))?;
                         self.stats.values_decoded += k as u64;
                     }
                 }
@@ -1087,9 +1153,14 @@ impl LsmColumnScan {
         vc: &ValueChunk,
         r: &std::ops::Range<usize>,
     ) -> Result<Column> {
-        let mut col = Column::with_capacity(vc.spec().data_type, r.len());
-        self.folded(i, k, vc, r.clone(), |fused| {
-            vc.decode_range(r.clone(), &mut col, fused)
+        let dict = self.dict(i, k, vc, r.len())?;
+        let mut col = match &dict {
+            Some(d) => d.column(r.len()),
+            None => Column::with_capacity(vc.spec().data_type, r.len()),
+        };
+        self.folded(i, k, vc, r.clone(), |fused| match &dict {
+            Some(d) => vc.decode_codes(r.clone(), d, &mut col, fused),
+            None => vc.decode_range(r.clone(), &mut col, fused),
         })?;
         self.stats.values_decoded += r.len() as u64;
         Ok(col)
@@ -1703,6 +1774,50 @@ impl LsmColumnScan {
                 l.meta().continued && s == l.meta().last_seq
             }
         }
+    }
+}
+
+/// Per slot of `col`, whether it is valid and its value is in `range` (the pushed filter):
+/// integers against the raw `bounds` (item A10b), a column of dictionary codes once per
+/// dictionary entry, anything else per value.
+fn passing(range: &ValueRange, bounds: Option<(i64, i64)>, col: &Column) -> Vec<bool> {
+    let valid = col.validity();
+    match (bounds, col.data()) {
+        (Some((lo, hi)), ColumnVec::Int64(v)) => v
+            .iter()
+            .zip(valid)
+            .map(|(x, ok)| *ok && lo <= *x && *x <= hi)
+            .collect(),
+        (_, ColumnVec::Dict(d)) if d.extra().is_empty() => {
+            let by_code: Vec<bool> = d
+                .dict
+                .iter()
+                .map(|s| range.matches(&Value::Text(s.clone())))
+                .collect();
+            d.codes
+                .iter()
+                .zip(valid)
+                .map(|(code, ok)| *ok && by_code[*code as usize])
+                .collect()
+        }
+        _ => (0..col.len())
+            .map(|j| valid[j] && range.matches(&col.get(j)))
+            .collect(),
+    }
+}
+
+/// An empty `Text` output column takes `src`'s dictionary, so that `src`'s codes are appended
+/// as codes (`Column::append`); a column that already holds values keeps its form.
+fn adopt_dict(target: &mut Column, src: &Column) {
+    if target.is_empty()
+        && let ColumnVec::Dict(s) = src.data()
+        && !matches!(target.data(), ColumnVec::Dict(t) if Arc::ptr_eq(&t.dict, &s.dict))
+    {
+        *target = Column::typed(
+            DataType::Text,
+            ColumnVec::Dict(rizzdb_core::Dict::new(s.dict.clone())),
+            Vec::new(),
+        );
     }
 }
 
