@@ -56,7 +56,8 @@ nothing has to be approved.
 
 - **Service:** `https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app`, the Cloud Run service
   `nexdb-bench-gw`. Its source is `scripts/bench/gateway/`; it is deployed with Cloud Build from
-  `cloudbuild.yaml.tmpl`.
+  `cloudbuild.yaml.tmpl` (`scripts/bench/cloudrun_job.py render-gateway` fills in the sources;
+  submit with `gcloud builds submit --no-source`, the one step that needs the gcloud MCP tool).
 - **Key:** each request carries the header `X-Bench-Key`. The key is held in two places: the
   secret `bench-gw-key`, which the gateway reads, and the network secret of the Claude
   environment **`rizzdb`**, which its proxy injects into every request to the host. Sessions
@@ -68,7 +69,9 @@ nothing has to be approved.
   - at most 12 launches a day;
   - at most 4 h per run;
   - one project and one bucket;
-  - no deletes.
+  - no deletes;
+  - the Cloud Run job: at most 20 launches a day, 60 tasks, one execution at a time, sources
+    of at most 256 KiB.
 - **Endpoints:**
 
   | Request | Does |
@@ -78,6 +81,8 @@ nothing has to be approved.
   | `GET /runs/<run>` | Returns the VM state, `status` (`ok`, `failed` or missing while running) and the file list |
   | `GET /runs/<run>/files/<name>` | Returns one result file |
   | `GET /runs/<run>/serial` | Returns the serial console while the VM runs |
+  | `POST /jobs` with `{"run", "commit", "src" (base64 tar.gz of the job's sources), "tasks"}` | Builds, deploys and executes the Cloud Run job (below); returns 202 |
+  | `GET /jobs/<run>` | Returns the build status, the execution's task counts, `done` and the result lines |
 
 - **What the VM runs:** it clones the commit and runs that commit's own
   `scripts/bench/gce-startup.sh`, a shim that starts `scripts/bench/gce_startup.py` (Python 3,
@@ -110,20 +115,25 @@ runs one mode of `scripts/bench/cloudrun-job/bench.py`:
   contiguous, a sequential stream).
 
 The image is the demo's image of a commit (binary and `/data` unchanged) plus the DuckDB file.
-Through the gcloud MCP tool (`--project=jsedlacek-nexdb-bench`, no `--billing-project` for
-`builds submit`):
+A session launches the job through the gateway, with nothing to approve:
 
-1. `scripts/bench/cloudrun_job.py render --demo-image REPO/rizzdb-demo-shop:SHA --tag
-   REPO/rizzdb-bench-job:TAG` (REPO: `europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo`)
-   prints the Cloud Build config with the sources inline; submit it with
-   `gcloud builds submit --no-source --config=cloudbuild.yaml --region=europe-west1 --async`.
-2. `gcloud run jobs deploy rizzdb-bench-job --image=REPO/rizzdb-bench-job:TAG
-   --region=europe-west1 --cpu=1 --memory=512Mi --tasks=30 --parallelism=1 --max-retries=0
-   --task-timeout=300s`, then `gcloud run jobs execute rizzdb-bench-job --region=europe-west1
-   --async` (30 tasks: 10 modes, 3 times each; a few cents).
-3. Read the results: `gcloud logging read 'resource.type="cloud_run_job" AND
-   resource.labels.job_name="rizzdb-bench-job" AND textPayload:"bench"' --limit=100
-   --format=json`, then `scripts/bench/cloudrun_job.py summary < log.json`.
+```bash
+scripts/bench/cloudrun_job.py launch --run e2-1 --commit "$(git rev-parse HEAD)" --wait
+scripts/bench/cloudrun_job.py results --run e2-1          # again later; --json for the lines
+```
+
+`launch` sends the job's sources (`scripts/bench/cloudrun-job/`, as they are in the working
+tree) and the commit; the commit's demo image must exist (a deploy of that commit, or an
+earlier one whose engine is the one to measure). The gateway builds the job's image with Cloud
+Build, deploys the job `rizzdb-bench-job` and executes it: 30 tasks by default (10 modes, 3
+times each), one at a time, about 10 minutes and a few cents. Each task prints one JSON line
+with its run id; `results` reads them from Cloud Logging and prints the median per mode.
+
+By hand, through the gcloud MCP tool (`--project=jsedlacek-nexdb-bench`, no `--billing-project`
+for `builds submit`): `cloudrun_job.py render --demo-image REPO/rizzdb-demo-shop:SHA --tag
+REPO/rizzdb-bench-job:TAG` prints a Cloud Build config for `gcloud builds submit --no-source
+--region=europe-west1`, then `gcloud run jobs deploy` and `execute` as the gateway's build
+does, and `gcloud logging read ... --format=json | cloudrun_job.py summary`.
 
 The job costs nothing between executions.
 

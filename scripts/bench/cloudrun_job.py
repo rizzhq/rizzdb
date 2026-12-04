@@ -5,6 +5,7 @@ gateway: launches it for a deployed demo image and prints its results.
   cloudrun_job.py launch --run RUN --commit SHA [--tasks N] [--wait]
   cloudrun_job.py results --run RUN [--wait] [--json]
   cloudrun_job.py render --demo-image IMAGE --tag TAG   > cloudbuild.yaml   (by hand, gcloud)
+  cloudrun_job.py render-gateway                        > cloudbuild.yaml   (the gateway's deploy)
   cloudrun_job.py summary < log.json                    (gcloud logging read ... --format=json)
 """
 import argparse
@@ -27,12 +28,16 @@ HERE = pathlib.Path(__file__).resolve().parent / "cloudrun-job"
 SOURCES = ("bench.py", "Dockerfile")
 
 
-def archive(here=HERE):
-    """The job's sources as a tar.gz (the same bytes for the same sources)."""
+GATEWAY = HERE.parent / "gateway"
+GATEWAY_SOURCES = ("main.py", "requirements.txt", "Procfile")
+
+
+def archive(here=HERE, names=SOURCES):
+    """Sources as a tar.gz (the same bytes for the same sources); the job's by default."""
     raw = io.BytesIO()
     with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as zipped, \
             tarfile.open(fileobj=zipped, mode="w") as tar:
-        for name in SOURCES:
+        for name in names:
             data = (here / name).read_bytes()
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -45,6 +50,12 @@ def render(demo_image, tag, here=HERE):
     out = (here / "cloudbuild.yaml.tmpl").read_text(encoding="utf-8")
     out = out.replace("__SRC__", base64.b64encode(archive(here)).decode("ascii"))
     return out.replace("__DEMO_IMAGE__", demo_image).replace("__TAG__", tag)
+
+
+def render_gateway(here=GATEWAY):
+    """The gateway's Cloud Build config with its sources inline."""
+    src = base64.b64encode(archive(here, GATEWAY_SOURCES)).decode("ascii")
+    return (here / "cloudbuild.yaml.tmpl").read_text(encoding="utf-8").replace("__SRC__", src)
 
 
 def results(entries):
@@ -157,10 +168,13 @@ def main(argv):
     r = sub.add_parser("render")
     r.add_argument("--demo-image", required=True)
     r.add_argument("--tag", required=True)
+    sub.add_parser("render-gateway")
     sub.add_parser("summary")
     args = parser.parse_args(argv)
     if args.cmd == "render":
         sys.stdout.write(render(args.demo_image, args.tag))
+    elif args.cmd == "render-gateway":
+        sys.stdout.write(render_gateway())
     elif args.cmd == "summary":
         print(summary(json.load(sys.stdin)))
     else:

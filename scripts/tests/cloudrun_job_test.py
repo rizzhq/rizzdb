@@ -46,6 +46,18 @@ class Render(unittest.TestCase):
         self.assertEqual(out, job.render("region/repo/demo:abc", "region/repo/probe:abc"))
 
 
+class RenderGateway(unittest.TestCase):
+    def test_the_gateway_sources_are_inline(self):
+        out = job.render_gateway()
+        self.assertNotIn("__SRC__", out)
+        src = re.search(r"- SRC=(\S+)", out).group(1)
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(src)), mode="r:gz") as tar:
+            for name in ("main.py", "requirements.txt", "Procfile"):
+                self.assertEqual(
+                    tar.extractfile(name).read(), (BENCH_DIR / "gateway" / name).read_bytes()
+                )
+
+
 class Gateway(unittest.TestCase):
     def test_launch_body_carries_the_sources(self):
         body = job.launch_body("r1", "a" * 40, 30)
