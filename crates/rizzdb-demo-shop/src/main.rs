@@ -41,6 +41,8 @@ fn main() {
 
     std::fs::create_dir_all(&dir).expect("create --dir");
     let t0 = Instant::now();
+    // The index files the open reads whole, read ahead in parallel with it (`prefetch`).
+    let _prefetch = rizzdb_demo_shop::prefetch::start(&dir);
     let (db, events) = open_or_create(&dir).expect("open_or_create");
     let summary = seed_database(&db, &events, scale).expect("seed_database");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;

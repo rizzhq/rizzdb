@@ -6,5 +6,6 @@
 pub mod facets;
 pub mod http;
 pub mod otel;
+pub mod prefetch;
 pub mod seed;
 pub mod shop;
