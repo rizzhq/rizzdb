@@ -16,6 +16,7 @@ RUN rustup show active-toolchain
 COPY . .
 # Stripped binary (~2.8 MB smaller); only the image's build sets this, local builds keep symbols.
 RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p rizzdb-demo-shop --bin rizzdb-demo-shop \
+    && CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p rizzdb-bench --bin rizzdb-sqlbench \
     && mkdir -p /data \
     && target/release/rizzdb-demo-shop --dir /data --scale 1m --seed-only
 
@@ -23,6 +24,9 @@ RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p rizzdb
 # certificates compiled in (webpki-roots), so neither `ca-certificates` nor `curl` is needed.
 FROM debian:bookworm-slim AS runtime
 COPY --from=builder /app/target/release/rizzdb-demo-shop /usr/local/bin/rizzdb-demo-shop
+# The embedded database driven by SQL from files, for the measurement jobs that build on this
+# image (scripts/bench/compare); the service does not run it.
+COPY --from=builder /app/target/release/rizzdb-sqlbench /usr/local/bin/rizzdb-sqlbench
 COPY --from=builder /data /data
 ENV PORT=8080
 ENV RIZZDB_DEMO_DIR=/data

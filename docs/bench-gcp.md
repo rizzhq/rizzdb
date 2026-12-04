@@ -130,6 +130,22 @@ Build, deploys the job `rizzdb-bench-job` and executes it: 30 tasks by default (
 times each), one at a time, about 10 minutes and a few cents. Each task prints one JSON line
 with its run id; `results` reads them from Cloud Logging and prints the median per mode.
 
+**The engine comparison** runs as the same job with other sources (`--job compare`,
+`scripts/bench/compare/`): synthetic data (1M rows) and the databases of RizzDB (row-primary
+and column-primary tables), DuckDB, SQLite and ClickHouse are built at image build; a task runs
+one engine and one class of queries (`scan`, `serving`, `cold`) in a fresh instance, 45 tasks
+(5 engines, 3 classes, 3 times each). The demo image of the commit must hold
+`rizzdb-sqlbench` (every image since ISS-0085).
+
+```bash
+scripts/bench/cloudrun_job.py launch --run cmp-1 --commit "$(git rev-parse HEAD)" --job compare --wait
+scripts/bench/cloudrun_job.py results --run cmp-1 --lines > cmp-1.jsonl
+scripts/bench/compare/compare.py report cmp-1.jsonl
+```
+
+In a session the same comparison runs with `compare.py gen`, `build` and `run` (its header;
+`pip install duckdb chdb`, `RIZZDB_SQLBENCH=target/release/rizzdb-sqlbench`).
+
 By hand, through the gcloud MCP tool (`--project=jsedlacek-nexdb-bench`, no `--billing-project`
 for `builds submit`): `cloudrun_job.py render --demo-image REPO/rizzdb-demo-shop:SHA --tag
 REPO/rizzdb-bench-job:TAG` prints a Cloud Build config for `gcloud builds submit --no-source

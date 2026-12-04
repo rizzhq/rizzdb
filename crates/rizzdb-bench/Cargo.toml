@@ -16,6 +16,7 @@ rizzdb-query.workspace = true
 rizzdb-model.workspace = true
 rizzdb-lsm.workspace = true
 rizzdb-events.workspace = true
+rizzdb.workspace = true
 stats_alloc = "0.1"
 
 rand.workspace = true
@@ -30,10 +31,15 @@ verify = ["rizzdb-txn/testing", "rizzdb-query/testing"]
 
 [dev-dependencies]
 rizzdb-bench = { path = ".", features = ["verify"] }
+tempfile = "3"
 
 [[bin]]
 name = "rizzdb-experiment"
 path = "src/main.rs"
+
+[[bin]]
+name = "rizzdb-sqlbench"
+path = "src/bin/sqlbench.rs"
 
 [[bin]]
 name = "rizzdb-memory"

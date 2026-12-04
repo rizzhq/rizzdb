@@ -99,7 +99,17 @@ class Bench(unittest.TestCase):
         # Every probe the program knows is a mode (a probe left out never runs).
         for kind in ("scatter", "contig", "stream", "stride", "touch"):
             self.assertIn(f"probe-{kind}", bench.MODES)
-        self.assertEqual(n, job.DEFAULT_TASKS)
+        self.assertEqual(n, job.JOBS["cloudrun-job"])
+
+    def test_the_comparison_job_has_its_sources_and_its_tasks(self):
+        compare = load("compare_for_job", BENCH_DIR / "compare" / "compare.py")
+        self.assertEqual(len(compare.task_modes()), job.JOBS["compare"])
+        here = BENCH_DIR / "compare"
+        self.assertEqual(job.sources(here), ["Dockerfile", "compare.py"])
+        with tarfile.open(fileobj=io.BytesIO(job.archive(here)), mode="r:gz") as tar:
+            self.assertEqual(tar.getnames(), ["Dockerfile", "compare.py"])
+        body = job.launch_body("r1", "a" * 40, 45, here)
+        self.assertEqual(base64.b64decode(body["src"]), job.archive(here))
 
     def test_scatter_plan_spreads_reads_over_the_files_bytes(self):
         files = [("a", 1000), ("b", 3000)]

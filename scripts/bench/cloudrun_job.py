@@ -2,8 +2,9 @@
 """The measurement job on Cloud Run (docs/bench-gcp.md, "Cloud Run job"), through the bench
 gateway: launches it for a deployed demo image and prints its results.
 
-  cloudrun_job.py launch --run RUN --commit SHA [--tasks N] [--wait]
+  cloudrun_job.py launch --run RUN --commit SHA [--job compare] [--tasks N] [--wait]
   cloudrun_job.py results --run RUN [--wait] [--json]
+  cloudrun_job.py results --run RUN --lines > r.jsonl   (compare/compare.py report r.jsonl)
   cloudrun_job.py render --demo-image IMAGE --tag TAG   > cloudbuild.yaml   (by hand, gcloud)
   cloudrun_job.py summary < log.json                    (gcloud logging read ... --format=json)
 """
@@ -24,7 +25,13 @@ import urllib.request
 HERE = pathlib.Path(__file__).resolve().parent / "cloudrun-job"
 
 
-SOURCES = ("bench.py", "Dockerfile")
+# The jobs: a directory beside this file with a Dockerfile and one program, and its tasks.
+JOBS = {"cloudrun-job": 39, "compare": 45}
+
+
+def sources(here):
+    """The files of a job's image: its Dockerfile and its Python program."""
+    return sorted(p.name for p in here.iterdir() if p.name == "Dockerfile" or p.suffix == ".py")
 
 
 def archive(here=HERE):
@@ -32,7 +39,7 @@ def archive(here=HERE):
     raw = io.BytesIO()
     with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as zipped, \
             tarfile.open(fileobj=zipped, mode="w") as tar:
-        for name in SOURCES:
+        for name in sources(here):
             data = (here / name).read_bytes()
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -101,7 +108,6 @@ def summary(entries):
     return "\n".join(rows)
 
 
-DEFAULT_TASKS = 39  # bench.py: its modes times its repeats
 DEFAULT_GW = "https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app"
 
 
@@ -145,7 +151,11 @@ def wait_for(run, call=gateway_call, sleep=time.sleep, tries=120):
     return answer
 
 
-def report(answer, as_json):
+def report(answer, as_json, as_lines=False):
+    if as_lines:
+        for line in answer["results"]:
+            print(json.dumps(line))
+        return
     if as_json:
         print(json.dumps(answer, indent=1))
         return
@@ -160,12 +170,15 @@ def main(argv):
     launch = sub.add_parser("launch")
     launch.add_argument("--run", required=True)
     launch.add_argument("--commit", required=True, help="40 hex: a deployed demo image")
-    launch.add_argument("--tasks", type=int, default=DEFAULT_TASKS)
+    launch.add_argument("--job", choices=sorted(JOBS), default="cloudrun-job",
+                        help="cloudrun-job: first requests of the demo; compare: the engine comparison")
+    launch.add_argument("--tasks", type=int, help="default: the job's modes times its repeats")
     res = sub.add_parser("results")
     res.add_argument("--run", required=True)
     for p in (launch, res):
         p.add_argument("--wait", action="store_true")
         p.add_argument("--json", action="store_true")
+    res.add_argument("--lines", action="store_true", help="the result lines as JSON lines")
     r = sub.add_parser("render")
     r.add_argument("--demo-image", required=True)
     r.add_argument("--tag", required=True)
@@ -177,7 +190,8 @@ def main(argv):
         print(summary(json.load(sys.stdin)))
     else:
         if args.cmd == "launch":
-            status, answer = gateway_call("/jobs", launch_body(args.run, args.commit, args.tasks))
+            tasks = args.tasks or JOBS[args.job]
+            status, answer = gateway_call("/jobs", launch_body(args.run, args.commit, tasks, HERE.parent / args.job))
             if status != 202:
                 raise SystemExit(f"cloudrun_job: POST /jobs: HTTP {status} {answer}")
             print(f"launched: {answer}", file=sys.stderr)
@@ -189,7 +203,7 @@ def main(argv):
             status, answer = gateway_call(f"/jobs/{args.run}")
             if status != 200:
                 raise SystemExit(f"cloudrun_job: GET /jobs/{args.run}: HTTP {status} {answer}")
-        report(answer, args.json)
+        report(answer, args.json, getattr(args, "lines", False))
     return 0
 
 
