@@ -295,7 +295,7 @@ class Gateway(unittest.TestCase):
             self.assertIn(f"git checkout -q {'c' * 40}", argv)
 
     def test_the_build_image_is_pinned_by_digest(self):
-        text = (GATEWAY / "cloudbuild.yaml.tmpl").read_text(encoding="utf-8")
+        text = (GATEWAY / "cloudbuild.yaml").read_text(encoding="utf-8")
         images = re.findall(r"^\s*-?\s*name:\s*(\S+)", text, re.MULTILINE)
         self.assertTrue(images, text)
         for image in images:

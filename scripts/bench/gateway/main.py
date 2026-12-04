@@ -52,7 +52,7 @@ SRC_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 CLOUDBUILD = f"https://cloudbuild.googleapis.com/v1/projects/{PROJECT}/locations/{JOB_REGION}/builds"
 RUN_JOB = (f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{JOB_REGION}/jobs/"
            f"{JOB_NAME}")
-# The `slim` tag as resolved on 2026-11-28 (as cloudbuild.yaml.tmpl).
+# The `slim` tag as resolved on 2026-11-28 (as cloudbuild.yaml).
 SDK_IMAGE = ("gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:"
              "58661d3e1ea51bdf05fb4cb536467f186dd14304eb128ea0a2184653b2dce548")
 

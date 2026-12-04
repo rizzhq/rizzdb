@@ -1,4 +1,8 @@
-# Deploys the gateway from an inline source archive (the gcloud MCP tool uploads single files only).
+# Deploys the gateway from its sources at a pushed commit (the gcloud MCP tool uploads this
+# file only, and text typed into it must be short: an inline archive did not survive it):
+#   gcloud builds submit --no-source --config=cloudbuild.yaml --substitutions=_COMMIT=<40 hex>
+# The step reads the sources from GitHub with the read-only token of the secret
+# `github-nexdb-read` (the token is in no command line).
 # Phase 30b item 11: the build step's image is pinned by digest: the `slim` tag as resolved on
 # 2026-11-28. To refresh, read the tag's current digest (the Docker-Content-Digest header of
 #   curl -sI https://gcr.io/v2/google.com/cloudsdktool/cloud-sdk/manifests/slim
@@ -11,12 +15,18 @@ steps:
       - -c
       - |
         set -e
-        mkdir gw && cd gw && echo "$$SRC" | base64 -d | tar xzf -
+        mkdir gw && cd gw
+        GH=$$(gcloud secrets versions access latest --secret=github-nexdb-read)
+        for f in main.py requirements.txt Procfile; do
+          curl -fsS -o "$$f" -H @<(printf 'Authorization: Bearer %s\n' "$$GH") \
+            -H 'Accept: application/vnd.github.raw' \
+            "https://api.github.com/repos/rizzhq/rizzdb/contents/scripts/bench/gateway/$$f?ref=${_COMMIT}"
+        done
+        unset GH
+        test -s main.py
         gcloud run deploy nexdb-bench-gw --source=. --region=us-central1 \
           --max-instances=1 --memory=512Mi --cpu=1 --labels=purpose=nexdb-bench --quiet \
           --set-env-vars=BENCH_PROJECT=jsedlacek-nexdb-bench,BENCH_BUCKET=jsedlacek-nexdb-bench-results,BENCH_ZONE=us-central1-a
-    env:
-      - SRC=__SRC__
 options:
   logging: CLOUD_LOGGING_ONLY
 timeout: 1200s

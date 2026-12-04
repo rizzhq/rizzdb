@@ -56,8 +56,9 @@ nothing has to be approved.
 
 - **Service:** `https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app`, the Cloud Run service
   `nexdb-bench-gw`. Its source is `scripts/bench/gateway/`; it is deployed with Cloud Build from
-  `cloudbuild.yaml.tmpl` (`scripts/bench/cloudrun_job.py render-gateway` fills in the sources;
-  submit with `gcloud builds submit --no-source`, the one step that needs the gcloud MCP tool).
+  `cloudbuild.yaml`, which reads the sources of a pushed commit from GitHub: `gcloud builds
+  submit --no-source --config=cloudbuild.yaml --substitutions=_COMMIT=<40 hex>` (the one step
+  that needs the gcloud MCP tool).
 - **Key:** each request carries the header `X-Bench-Key`. The key is held in two places: the
   secret `bench-gw-key`, which the gateway reads, and the network secret of the Claude
   environment **`rizzdb`**, which its proxy injects into every request to the host. Sessions
