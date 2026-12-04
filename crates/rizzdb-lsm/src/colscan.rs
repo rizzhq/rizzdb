@@ -258,6 +258,16 @@ struct GroupSource {
     hinted: (usize, usize),
 }
 
+/// A group's dictionary is built once the scan has read a `1 / DICT_BUILD_RATIO` of as many of
+/// the slot's values as the dictionary has entries: a scan that goes on through the group then
+/// reads the rest as codes, and a read that stops there has built at most this many times the
+/// strings it needed.
+const DICT_BUILD_RATIO: usize = 4;
+
+/// A chunk that holds a column of dictionary codes and at least this many rows ends at a group
+/// boundary instead of taking the next group's rows (`LsmColumnScan::next_chunk`).
+const CODES_CHUNK_ROWS: usize = 1_024;
+
 /// A scan slot's dictionary in a loaded group ([`LsmColumnScan::dict`]).
 #[derive(Clone)]
 enum DictMemo {
@@ -904,9 +914,10 @@ impl LsmColumnScan {
 
     /// Scan slot `k`'s dictionary in source `i`'s loaded group, for batches of codes
     /// (`ValueChunk::text_dict`), before a read of `values` of its values: `None` for a chunk
-    /// that is not DICT Text, and for a dictionary with more entries than the values read of
-    /// the group so far (building it would cost more than the values built one by one: a
-    /// selective read of a slot with many distinct values). Built once per group.
+    /// that is not DICT Text, and for a dictionary with more than [`DICT_BUILD_RATIO`] times as
+    /// many entries as the values read of the group so far (building it would cost more than
+    /// the values built one by one: a selective read of a slot with many distinct values).
+    /// Built once per group.
     fn dict(
         &mut self,
         i: usize,
@@ -926,7 +937,7 @@ impl LsmColumnScan {
             l.dicts[k] = DictMemo::Known(None);
             return Ok(None);
         };
-        if entries > read {
+        if entries > read.saturating_mul(DICT_BUILD_RATIO) {
             l.dicts[k] = DictMemo::Unread(read);
             return Ok(None);
         }
@@ -1990,6 +2001,16 @@ impl ColumnChunks for LsmColumnScan {
                     examined += 1;
                     last = Some(meta_last);
                     continue;
+                }
+                // A chunk of dictionary codes ends before the next group, whose dictionary
+                // is another: its values would be added string by string.
+                if out.row_ids.len() >= CODES_CHUNK_ROWS
+                    && out
+                        .columns
+                        .iter()
+                        .any(|c| matches!(c.data(), ColumnVec::Dict(_)))
+                {
+                    break;
                 }
                 self.load(i)?;
             }
