@@ -44,6 +44,11 @@ a dirty-set lookup per row and position (15M rows × ~450 instructions).
   `seed_database` returns `None` instead of counting every table for the start-up line
   (`count_rows` counts on request); the counts scanned the row tables, 27 % of the open's
   instructions.
+- **The demo reads its index files ahead** (its binary's own start-up, `prefetch`): from the
+  process's start, four threads read the bitmap and full-text index files (the open reads
+  them whole, 63 of its 85 MB) in 4 MiB ranges while the engine recovers its tables. A
+  trial for the deployed image's file reads (latency-bound: ~0.3 s locally, 2.1 s median
+  deployed, 16.7 s on a fresh host); locally on one CPU it costs ~50 ms.
 - Not changed: the file format, what a writer does with the table, the open's other work.
 
 ## Tests
@@ -54,6 +59,8 @@ a dirty-set lookup per row and position (15M rows × ~450 instructions).
 - `codes::tests::fill_sets_its_rows_at_every_width`: the fill by container across page and
   container edges, a dense run and a far chunk, at each width (mutation-checked: a wrong
   page fails it).
+- `prefetch::tests::ranges_cover_the_index_files_and_start_reads_them`: the index files whole,
+  in ranges, largest first; no other file.
 - `seed::tests::seed_small_and_reopen_idempotent`: a reopen does not seed, and the counts
   equal the seeded ones.
 - The index file's load tests (`file_tests`: X9 and X10 at one and at several positions, D
