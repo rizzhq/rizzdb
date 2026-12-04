@@ -1607,6 +1607,19 @@ fn explain_analyze_covers_expressions_and_ctes() {
 /// table is refused.
 #[test]
 fn compact_table_rewrites_flushed_runs_into_larger_row_groups() {
+    let default = compacted_chunks(None);
+    // `column_group_bytes`: groups four times the default's bytes, about a quarter the chunks.
+    let large = compacted_chunks(Some(2 << 20));
+    assert!(
+        large > 0 && large * 3 <= default,
+        "chunks read after compaction: {default} by default, {large} with 2 MiB groups"
+    );
+}
+
+/// The chunks a full scan of two columns reads after `compact_table`, with
+/// `column_group_bytes` set to `group_bytes`.
+#[allow(clippy::unwrap_used)] // a test helper
+fn compacted_chunks(group_bytes: Option<usize>) -> u64 {
     use rizzdb::profile::{self, Counter};
 
     let storage = StorageKind::Column;
@@ -1615,6 +1628,7 @@ fn compact_table_rewrites_flushed_runs_into_larger_row_groups() {
         dir.path(),
         DatabaseConfig {
             storage,
+            column_group_bytes: group_bytes,
             ..DatabaseConfig::embedded()
         },
     )
@@ -1654,4 +1668,5 @@ fn compact_table_rewrites_flushed_runs_into_larger_row_groups() {
         "{storage:?}: chunks read {chunks_before} before, {chunks_after} after"
     );
     assert!(db.compact_table("missing").is_err());
+    chunks_after
 }

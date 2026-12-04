@@ -572,6 +572,11 @@ pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore
     // together; past it a query fails (503 "narrow it or retry") instead of the instance
     // growing past Cloud Run's 512 MiB.
     cfg.query_memory_limit = Some(QUERY_MEMORY_LIMIT);
+    // Row groups of 2 MiB in the compacted runs: the deployed image's disk serves a read in
+    // ~0.25-0.5 ms, one or two at a time, so a first request's time is mostly its read count
+    // (MS-0006 E2: the stats preset's two-column scan of `products` read 826 chunks with
+    // 512 KiB groups, 209 with 2 MiB, at a little more bytes for a point read).
+    cfg.column_group_bytes = Some(2 << 20);
     // The engine's read-ahead hints served by parallel reads on the deployed disk
     // (`readahead`; MS-0006 E2).
     let vfs = || -> Result<Arc<dyn rizzdb::vfs::Vfs>> {
