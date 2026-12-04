@@ -500,44 +500,118 @@ impl Hasher for FxHasher {
     }
 }
 
-type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Group keys (one `Vec<Value>` per group, in first-seen order) and the group of each
-/// selected row. A single `Dict`, `Int64` or `Text` column groups typed (Phase 7b spec).
+/// selected row. Each key column is grouped typed ([`assign`]: `Dict` codes, `Int64`, `Text`;
+/// Phase 7b spec) and several columns' groups are combined pairwise, so a key is built once
+/// per group, not per row.
 pub(crate) fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
-    match columns {
-        [col] => match col.data() {
-            ColumnVec::Dict(d) if d.code_count() <= 2 * rows.len() + 64 => {
-                let mut slots = vec![u32::MAX; d.code_count()];
-                group_by(
-                    col,
-                    rows,
-                    |r| d.codes[r],
-                    |code, next| {
-                        let slot = &mut slots[code as usize];
-                        if *slot == u32::MAX {
-                            *slot = next;
-                        }
-                        *slot
-                    },
-                )
+    let Some((first, rest)) = columns.split_first() else {
+        return group_values(columns, rows);
+    };
+    let (mut firsts, mut group_of) = assign(first, rows);
+    for col in rest {
+        let (more, other) = assign(col, rows);
+        let width = more.len() as u64;
+        // The pair of two local groups as one number; small products index an array.
+        let pairs = firsts.len() as u64 * width;
+        let mut dense = if pairs <= 1 << 16 {
+            vec![u32::MAX; usize::try_from(pairs).expect("at most 65536")]
+        } else {
+            Vec::new()
+        };
+        let mut sparse: FxMap<u64, u32> = FxMap::default();
+        let mut combined = Vec::new();
+        for (j, (g, o)) in group_of.iter_mut().zip(&other).enumerate() {
+            let pair = u64::from(*g) * width + u64::from(*o);
+            let next = u32::try_from(combined.len()).expect("groups fit in u32");
+            let slot = if dense.is_empty() {
+                sparse.entry(pair).or_insert(next)
+            } else {
+                let slot = &mut dense[usize::try_from(pair).expect("below 65536")];
+                if *slot == u32::MAX {
+                    *slot = next;
+                }
+                slot
+            };
+            if *slot == next {
+                combined.push(rows[j]);
             }
-            ColumnVec::Dict(d) => group_hashed(col, rows, |r| d.codes[r]),
-            ColumnVec::Int64(v) => group_hashed(col, rows, |r| v[r]),
-            ColumnVec::Text(v) => group_hashed(col, rows, |r| v[r].as_ref()),
-            _ => group_values(columns, rows),
-        },
-        _ => group_values(columns, rows),
+            *g = *slot;
+        }
+        firsts = combined;
+    }
+    let keys: Vec<Vec<Value>> = firsts
+        .iter()
+        .map(|r| columns.iter().map(|c| c.get(*r)).collect())
+        .collect();
+    crate::budget::charge(keys.len().saturating_mul(crate::budget::GROUP_BYTES));
+    count_group_keys(keys.len());
+    (keys, group_of)
+}
+
+/// One key column: the first selected row of each of its groups (first-seen order) and the
+/// group of each selected row. NULL is one group of its own.
+fn assign(col: &Column, rows: &[usize]) -> (Vec<usize>, Vec<u32>) {
+    match col.data() {
+        ColumnVec::Dict(d) if d.code_count() <= 2 * rows.len() + 64 => {
+            let mut slots = vec![u32::MAX; d.code_count()];
+            assign_by(
+                col,
+                rows,
+                |r| d.codes[r],
+                |code, next| {
+                    let slot = &mut slots[code as usize];
+                    if *slot == u32::MAX {
+                        *slot = next;
+                    }
+                    *slot
+                },
+            )
+        }
+        ColumnVec::Dict(d) => assign_hashed(col, rows, |r| d.codes[r]),
+        ColumnVec::Int64(v) => assign_hashed(col, rows, |r| v[r]),
+        ColumnVec::Text(v) => assign_hashed(col, rows, |r| v[r].as_ref()),
+        ColumnVec::Float64(v) => assign_hashed(col, rows, |r| v[r]),
+        ColumnVec::Bool(v) => assign_hashed(col, rows, |r| v[r]),
+        _ => assign_hashed(col, rows, |r| col.get(r)),
     }
 }
 
-fn group_hashed<K: Eq + Hash>(
+fn assign_hashed<K: Eq + Hash>(
     col: &Column,
     rows: &[usize],
     key: impl Fn(usize) -> K,
-) -> (Vec<Vec<Value>>, Vec<u32>) {
+) -> (Vec<usize>, Vec<u32>) {
     let mut map: FxMap<K, u32> = FxMap::default();
-    group_by(col, rows, key, |k, next| *map.entry(k).or_insert(next))
+    assign_by(col, rows, key, |k, next| *map.entry(k).or_insert(next))
+}
+
+/// [`assign`] with the column's key of a row and `slot(key, next)`, which returns the key's
+/// group, `next` if it is new.
+fn assign_by<K>(
+    col: &Column,
+    rows: &[usize],
+    key: impl Fn(usize) -> K,
+    mut slot: impl FnMut(K, u32) -> u32,
+) -> (Vec<usize>, Vec<u32>) {
+    let mut firsts = Vec::new();
+    let mut null = None;
+    let mut group_of = Vec::with_capacity(rows.len());
+    for &r in rows {
+        let next = u32::try_from(firsts.len()).expect("groups fit in u32");
+        let g = if col.validity()[r] {
+            slot(key(r), next)
+        } else {
+            *null.get_or_insert(next)
+        };
+        if g == next {
+            firsts.push(r);
+        }
+        group_of.push(g);
+    }
+    (firsts, group_of)
 }
 
 #[cfg(feature = "testing")]
@@ -592,35 +666,8 @@ pub fn group_key_values() -> u64 {
     GROUP_KEY_VALUES.with(std::cell::Cell::get)
 }
 
-/// Assigns groups for one column: `slot(key, next)` returns the key's group, `next` if new.
-/// NULL is one group of its own.
-fn group_by<K>(
-    col: &Column,
-    rows: &[usize],
-    key: impl Fn(usize) -> K,
-    mut slot: impl FnMut(K, u32) -> u32,
-) -> (Vec<Vec<Value>>, Vec<u32>) {
-    let mut keys: Vec<Vec<Value>> = Vec::new();
-    let mut null = None;
-    let mut group_of = Vec::with_capacity(rows.len());
-    for &r in rows {
-        let next = u32::try_from(keys.len()).expect("groups fit in u32");
-        let g = if col.validity()[r] {
-            slot(key(r), next)
-        } else {
-            *null.get_or_insert(next)
-        };
-        if g == next {
-            keys.push(vec![col.get(r)]);
-            crate::budget::charge(crate::budget::GROUP_BYTES);
-        }
-        group_of.push(g);
-    }
-    count_group_keys(keys.len());
-    (keys, group_of)
-}
-
-/// Any columns: one `Vec<Value>` key per row.
+/// Any columns: one `Vec<Value>` key per row (no key column: one group; the oracle of
+/// [`group`] in tests).
 fn group_values(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
     let mut index: FxMap<Vec<Value>, u32> = FxMap::default();
     let mut keys = Vec::new();
@@ -745,8 +792,36 @@ mod tests {
                 });
             }
             let rows: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.7)).collect();
-            for col in [&d, &t, &ints] {
+            let mut floats = Column::empty(DataType::Float64);
+            let mut bools = Column::empty(DataType::Bool);
+            let mut bytes = Column::empty(DataType::Bytes);
+            for _ in 0..n {
+                floats.push(&match rng.random_range(0..8) {
+                    0 => Value::Null,
+                    1 => Value::float(f64::NAN),
+                    2 => Value::float(-0.0),
+                    k => Value::float(f64::from(k % 3)),
+                });
+                bools.push(&match rng.random_range(0..5) {
+                    0 => Value::Null,
+                    k => Value::Bool(k % 2 == 0),
+                });
+                bytes.push(&match rng.random_range(0..5) {
+                    0 => Value::Null,
+                    k => Value::Bytes(Arc::from([k].as_slice())),
+                });
+            }
+            let all = [&d, &t, &ints, &floats, &bools, &bytes];
+            for col in all {
                 assert_eq!(group(&[col], &rows), group_values(&[col], &rows));
+            }
+            // Several key columns: any two, three and all of them, in a random order.
+            for _ in 0..6 {
+                let count = rng.random_range(2..=all.len());
+                let columns: Vec<&Column> = (0..count)
+                    .map(|_| all[rng.random_range(0..all.len())])
+                    .collect();
+                assert_eq!(group(&columns, &rows), group_values(&columns, &rows));
             }
         }
         // Exactly at and just past the dense threshold (code_count <= 2 * rows + 64).

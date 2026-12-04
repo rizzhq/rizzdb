@@ -3,7 +3,6 @@
 //! permutation, limit it and move or gather the output columns (ADR-0021).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 use crate::{AccessPath, AggFunc, BoundQuery, Order, Query, ResultSet};
 use rizzdb_core::profile::{self, Counter, Phase};
@@ -340,6 +339,9 @@ fn float_column(values: impl Iterator<Item = f64>, validity: Vec<bool>) -> Colum
     Column::new(ColumnVec::Float64(values.map(F64::new).collect()), validity)
 }
 
+/// A dictionary column's entries (`Dict::dict`).
+type DictEntries = std::sync::Arc<[std::sync::Arc<str>]>;
+
 /// The state of an aggregation folded batch by batch (Phase 21 spec, "Executor"): per group
 /// (keyed by its `GROUP BY` values; one group without `GROUP BY`) the row count, per aggregate
 /// the typed sums and the running `MIN`/`MAX`. Folding the batches of a scan in order equals
@@ -348,7 +350,11 @@ fn float_column(values: impl Iterator<Item = f64>, validity: Vec<bool>) -> Colum
 pub(crate) struct Aggregator<'q> {
     q: &'q BoundQuery,
     /// Group key → group index (indexes in first-seen order).
-    index: BTreeMap<Vec<Value>, u32>,
+    index: crate::kernels::FxMap<Vec<Value>, u32>,
+    /// One dictionary key column: the dictionary of the last batch (sorted and distinct, the
+    /// `Dict` invariant) and, per code, its group (`u32::MAX`: not seen yet), so batches of one
+    /// dictionary look codes up in an array.
+    dict_groups: Option<(DictEntries, Vec<u32>)>,
     keys: Vec<Vec<Value>>,
     counts: Vec<usize>,
     /// Per aggregate, per group (`COUNT(col)`, `SUM`, `AVG`).
@@ -438,7 +444,8 @@ impl<'q> Aggregator<'q> {
     pub(crate) fn new(q: &'q BoundQuery) -> Self {
         let mut a = Self {
             q,
-            index: BTreeMap::new(),
+            index: crate::kernels::FxMap::default(),
+            dict_groups: None,
             keys: Vec::new(),
             counts: Vec::new(),
             sums: vec![Vec::new(); q.aggs.len()],
@@ -582,9 +589,14 @@ impl<'q> Aggregator<'q> {
                 .iter()
                 .map(|c| layout.column(batch, *c))
                 .collect();
-            let (keys, local) = group(&columns, rows);
-            let global: Vec<u32> = keys.into_iter().map(|k| self.group_index(k)).collect();
-            local.iter().map(|l| global[*l as usize]).collect()
+            match self.dict_group_of(&columns, rows) {
+                Some(group_of) => group_of,
+                None => {
+                    let (keys, local) = group(&columns, rows);
+                    let global: Vec<u32> = keys.into_iter().map(|k| self.group_index(k)).collect();
+                    local.iter().map(|l| global[*l as usize]).collect()
+                }
+            }
         };
         for g in &group_of {
             self.counts[*g as usize] += 1;
@@ -601,6 +613,60 @@ impl<'q> Aggregator<'q> {
                 _ => accumulate(src, rows, &group_of, &mut self.sums[a]),
             }
         }
+    }
+
+    /// The groups of `rows` for one key column of dictionary codes without strings outside
+    /// its dictionary: each code's group from the table kept across the batches of one
+    /// dictionary ([`Aggregator::dict_groups`]), found through the key index at its first
+    /// row. `None` for any other key.
+    fn dict_group_of(&mut self, columns: &[&Column], rows: &[usize]) -> Option<Vec<u32>> {
+        let [col] = columns else {
+            return None;
+        };
+        let ColumnVec::Dict(d) = col.data() else {
+            return None;
+        };
+        if !d.extra().is_empty() {
+            return None;
+        }
+        let mut groups = match self.dict_groups.take() {
+            Some((dict, groups)) if std::sync::Arc::ptr_eq(&dict, &d.dict) => groups,
+            // Another dictionary (the next row group's): the groups of the strings both hold
+            // carry over by a merge of the two sorted lists.
+            Some((dict, groups)) => {
+                let mut carried = vec![u32::MAX; d.dict.len()];
+                let mut old = 0;
+                for (code, s) in d.dict.iter().enumerate() {
+                    while old < dict.len() && dict[old].as_ref() < s.as_ref() {
+                        old += 1;
+                    }
+                    if old < dict.len() && dict[old] == *s {
+                        carried[code] = groups[old];
+                    }
+                }
+                carried
+            }
+            None => vec![u32::MAX; d.dict.len()],
+        };
+        let mut null = None;
+        let mut group_of = Vec::with_capacity(rows.len());
+        for &r in rows {
+            let g = if col.validity()[r] {
+                let code = d.codes[r] as usize;
+                if groups[code] == u32::MAX {
+                    groups[code] = self.group_index(vec![Value::Text(d.dict[code].clone())]);
+                }
+                groups[code]
+            } else {
+                match null {
+                    Some(g) => g,
+                    None => *null.insert(self.group_index(vec![Value::Null])),
+                }
+            };
+            group_of.push(g);
+        }
+        self.dict_groups = Some((d.dict.clone(), groups));
+        Some(group_of)
     }
 
     /// Adds the kernel's slots to their groups (each typed key becomes a `Value` once, here).
@@ -1044,6 +1110,91 @@ mod tests {
         Batch {
             row_ids: (0..8).map(RowId::new).collect(),
             columns,
+        }
+    }
+
+    /// Grouping by a text key gives the same result whatever form its batches have: plain
+    /// text in one batch, or dictionary codes cut into batches of one dictionary, of another
+    /// dictionary, with strings outside the dictionary, with NULL keys.
+    #[test]
+    fn dictionary_batches_group_as_text() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(11));
+        let q = Query::table("t")
+            .group_by(["cat"])
+            .agg(count_star())
+            .agg(sum("f"))
+            .agg(max("id"))
+            .agg(avg("id"));
+        let b = q.bind(&table()).unwrap();
+        let needed = b.needed_columns();
+        let layout = Layout(&needed);
+        let dicts: Vec<Arc<[Arc<str>]>> = vec![
+            (0..6).map(|i| Arc::from(format!("k{i}"))).collect(),
+            (3..12).map(|i| Arc::from(format!("k{i:02}"))).collect(),
+            Vec::new().into(),
+        ];
+        for _ in 0..200 {
+            let n = rng.random_range(0..60usize);
+            let cats: Vec<Value> = (0..n)
+                .map(|_| match rng.random_range(0..10) {
+                    0 => Value::Null,
+                    1..=5 => Value::text(&format!("k{}", rng.random_range(0..6))),
+                    _ => Value::text(&format!("k{:02}", rng.random_range(3..12))),
+                })
+                .collect();
+            // Rows `r` as a batch whose `cat` is plain text, or codes of `dict`.
+            let batch = |r: std::ops::Range<usize>, dict: Option<&Arc<[Arc<str>]>>| {
+                let columns = needed
+                    .iter()
+                    .map(|c| {
+                        let mut col = match (c.index(), dict) {
+                            (1, Some(d)) => {
+                                Column::new(ColumnVec::Dict(Dict::new(d.clone())), Vec::new())
+                            }
+                            (i, _) => Column::empty(table().columns[i].data_type),
+                        };
+                        for i in r.clone() {
+                            #[allow(clippy::cast_precision_loss)]
+                            col.push(&match c.index() {
+                                0 => Value::Int64(i64::try_from(i * 7 % 13).unwrap()),
+                                1 => cats[i].clone(),
+                                _ if i % 5 == 0 => Value::Null,
+                                _ => Value::float(i as f64 / 4.0),
+                            });
+                        }
+                        col
+                    })
+                    .collect();
+                Batch {
+                    row_ids: r.map(|i| RowId::new(i as u64)).collect(),
+                    columns,
+                }
+            };
+            let mut plain = Aggregator::new(&b);
+            plain.fold_all(&layout, &batch(0..n, None));
+            let want = plain.finish().unwrap().0;
+            let mut coded = Aggregator::new(&b);
+            let mut from = 0;
+            while from < n {
+                let to = (from + rng.random_range(1..20)).min(n);
+                // Mostly the same dictionary in a row, as a scan of one row group gives.
+                let dict =
+                    &dicts[usize::from(rng.random_bool(0.3)) + usize::from(rng.random_bool(0.1))];
+                let part = batch(from..to, rng.random_bool(0.9).then_some(dict));
+                if rng.random_bool(0.5) {
+                    coded.fold_all(&layout, &part);
+                } else {
+                    let rows: Vec<usize> = (0..part.len()).collect();
+                    coded.fold(&layout, &part, &rows);
+                }
+                from = to;
+            }
+            let got = coded.finish().unwrap().0;
+            let rows = |out: Option<ResultBatch>| {
+                ResultSet::new(b.output.clone(), out.into_iter().collect()).to_rows()
+            };
+            assert_eq!(rows(got), rows(want), "{cats:?}");
         }
     }
 

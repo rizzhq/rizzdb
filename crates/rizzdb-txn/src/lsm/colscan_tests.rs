@@ -2179,8 +2179,8 @@ fn a_batch_over_groups_with_different_dictionaries() {
     assert_eq!(dict_batches(&per_group, 0), (3, 0), "{}", per_group.len());
 }
 
-/// A dictionary is built once the scan has read as many of the slot's values in the group as
-/// the dictionary has entries: a selective read of a slot with many distinct values builds
+/// A dictionary is built once the scan has read a quarter as many of the slot's values in the
+/// group as the dictionary has entries: a selective read of a slot with many distinct values builds
 /// its few values, a scan of the group changes to codes on the way.
 #[test]
 fn a_large_dictionary_is_built_only_for_as_many_values() {
@@ -2201,8 +2201,8 @@ fn a_large_dictionary_is_built_only_for_as_many_values() {
     let steps = batches(&h, &V, &[], 100);
     assert_eq!(
         dict_batches(&steps, 0),
-        (26, 0),
-        "codes from the fifth batch on"
+        (29, 0),
+        "codes from the second batch on"
     );
 }
 
@@ -2244,4 +2244,31 @@ fn a_second_filter_tests_the_rows_the_first_kept() {
     let (rows, s) = counters(&h, t, &KV, &none, 10_000);
     assert!(rows.is_empty());
     assert_eq!(s.values_decoded, 0, "{s:?}");
+}
+
+/// A chunk of dictionary codes with a thousand rows or more ends at the group's end: the
+/// next group's dictionary is another, and its rows start the next chunk as codes. A scan
+/// without a dictionary column fills its chunk across groups.
+#[test]
+fn a_chunk_of_codes_ends_at_its_group() {
+    let mut h = H::new(2_048, 2_048);
+    h.insert(0..6_144);
+    h.compact();
+    let groups: usize =
+        h.f.lsm
+            .load()
+            .version
+            .rows()
+            .level(1)
+            .iter()
+            .map(|r| r.groups().len())
+            .sum();
+    assert_eq!(groups, 3);
+    let coded = batches(&h, &KV, &[], 100_000);
+    let sizes: Vec<usize> = coded.iter().map(rizzdb_core::Batch::len).collect();
+    assert_eq!(sizes, [2_048, 2_048, 2_048]);
+    assert_eq!(dict_batches(&coded, 1), (3, 0));
+    let keys = batches(&h, &K, &[], 100_000);
+    assert_eq!(keys.len(), 1);
+    assert_text_scans(&h);
 }
