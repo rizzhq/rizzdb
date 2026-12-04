@@ -46,10 +46,10 @@ Delivered as specified (2026-12-04):
   `AGENTS.md` sends engine defects and ideas to issues. `scripts/records.py check` checks
   the open entries' form and their record references (`check_suggestions`, with a unit test).
 - **Milestones of the new issues** (the user may move them): ISS-0070, ISS-0071 and ISS-0072
-  are in MS-0009. ISS-0073 is in MS-0007. ISS-0074 to ISS-0077 are in MS-0008. ISS-0070
+  were filed in MS-0009. ISS-0073 is in MS-0007. ISS-0074 to ISS-0077 are in MS-0008. ISS-0070
   (public `settle`) and ISS-0071 (a concurrent create returning `Ok` on a removed directory)
   are correctness defects. Placing them in a later milestone defers them, which is the
-  user's decision.
+  user's decision. The user moved both to the active MS-0006 (2026-12-04).
 
 Gate: `scripts/records.py check`, `scripts/tests/records_test.py`, `ruff` on the changed
 scripts. Docs and scripts only: no Rust changed.

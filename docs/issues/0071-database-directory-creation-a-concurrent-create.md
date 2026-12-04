@@ -3,7 +3,7 @@ id: ISS-0071
 title: "Database directory creation: a concurrent create and foreign entries"
 status: planned
 priority: P2
-milestone: MS-0009
+milestone: MS-0006
 depends: []
 created: 2026-12-04
 ---

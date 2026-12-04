@@ -3,7 +3,7 @@ id: ISS-0070
 title: "Settle reports settled while a frozen memtable is still unflushed"
 status: planned
 priority: P1
-milestone: MS-0009
+milestone: MS-0006
 depends: []
 created: 2026-12-04
 ---
