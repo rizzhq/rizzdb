@@ -80,6 +80,12 @@ pub struct DatabaseConfig {
     /// and [`server::Server`] may hold at once, together ([`QueryMemoryPool`]); a query that would
     /// take more fails with `MemoryBudgetExceeded`. `None`: no limit.
     pub query_memory_limit: Option<usize>,
+    /// The estimated bytes at which a row group closes in a column-primary run that a
+    /// compaction writes into level 1 or below (`None`: the engine default, 512 KiB). Larger
+    /// groups give a column scan fewer and larger reads, and a point read larger column chunks
+    /// to read and decode: a table read mostly by scans of a few of many columns, on a disk
+    /// whose reads wait, gains from a few MiB.
+    pub column_group_bytes: Option<usize>,
 }
 
 impl Default for DatabaseConfig {
@@ -91,6 +97,7 @@ impl Default for DatabaseConfig {
             row_cache_bytes: None,
             wal_segment_size: None,
             query_memory_limit: None,
+            column_group_bytes: None,
         }
     }
 }
@@ -106,6 +113,7 @@ impl DatabaseConfig {
             row_cache_bytes: None,
             wal_segment_size: Some(1024 * 1024),
             query_memory_limit: None,
+            column_group_bytes: None,
         }
     }
 
@@ -129,6 +137,9 @@ impl DatabaseConfig {
         }
         if let Some(rc) = self.row_cache_bytes {
             cfg.lsm.row_cache_bytes = rc;
+        }
+        if let Some(bytes) = self.column_group_bytes {
+            cfg.lsm.group_bytes[1] = bytes;
         }
         if let Some(seg) = self.wal_segment_size {
             cfg.durable.segment_size = seg;
