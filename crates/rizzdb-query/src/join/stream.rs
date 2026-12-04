@@ -123,6 +123,20 @@ pub(super) fn stream_join(
     };
     let (build_cols, build_len) = consolidate_columns(&build_rs);
     drop(build_rs);
+    // The build side's text columns, gathered once per probe batch, as dictionaries: a gather
+    // copies a code instead of an `Arc` (an atomic increment a row), and a grouping by such a
+    // column takes its codes (a star join grouped by a dimension's name). Keys stay as read.
+    let build_cols: Vec<Column> = build_cols
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if build_keys.iter().any(|&k| build_map[k] == i) {
+                c
+            } else {
+                c.to_dict().unwrap_or(c)
+            }
+        })
+        .collect();
     if build_len == 0 && matches!(kind, JoinKind::Inner | JoinKind::Semi) {
         return Ok(true);
     }
