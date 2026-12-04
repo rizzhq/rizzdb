@@ -1,7 +1,8 @@
 ---
 id: ISS-0089
 title: "LIKE is compiled once into a prefix, suffix or substring search over bytes"
-status: in-progress
+status: done
+closed: 2026-12-04
 priority: P2
 milestone: MS-0008
 depends: []
@@ -46,3 +47,31 @@ created: 2026-12-04
 - The batch filter over Text and Dict columns (extras, NULLs) with `LIKE` and `NOT LIKE`
   equals the row-by-row evaluation.
 - The comparison's `LIKE` statement before and after, in the session.
+
+## Outcome
+
+Delivered as specified, with two differences found by measuring:
+
+- A piece is searched by a plain byte loop, not `str::find`: the standard search prepares
+  a searcher per call, which cost more than the search in texts of tens of bytes (a
+  first version with it: 214 ms where the loop gives 126).
+- A dictionary column is tested once per entry the batch uses, not once per entry: the
+  executor's batches hold 1 024 rows (the engine's work bound) and a group's dictionary
+  may hold as many entries.
+
+Measurements (the session, in memory, the comparison's 1M-row `facts`, column-primary,
+medians of 9, ms; `COUNT(*)` with the predicate; before is commit 3f4d1b4):
+
+| predicate | before | after | DuckDB |
+|---|---|---|---|
+| `label LIKE '%kiba%'` (the comparison's statement; long texts, no row passes) | 327 | 126 | 35 |
+| `label LIKE 'ab%'` | 274 | 103 | |
+| `label LIKE '%k_ba%'` (1 % pass) | 332 | 174 | |
+| `tag LIKE '%a%'` (1000 distinct texts, dictionary codes, every row passes) | 226 | 104 | |
+| no predicate, `COUNT(label)` (the scan of the column alone) | 103 | 107 | |
+
+Left: the scan builds each row's string before the test, which is now most of the
+statement (ISS-0100); a pattern with `_` is matched token by token over characters
+(70 ns a row here), without the pieces' search.
+
+Gates: GATES

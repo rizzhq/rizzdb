@@ -386,6 +386,10 @@ Dated notes; the tables above are the first run's and are not edited.
   a hash index, and by dictionary code. The session, column-primary, ms: `GROUP BY` two
   keys 109 → 37 (DuckDB 15), 1000 texts 178 → 57–70 (6.7). Left: a dictionary's per-group
   cost in the scan (ISS-0099), a typed fold for a text key (ISS-0094).
+- **2026-12-04, ISS-0089 (gap 4):** a `LIKE` pattern is compiled once and tested on a text
+  column's strings in place (a dictionary's once per entry used). The session,
+  column-primary, ms: `LIKE` on a long text 327 → 126 (DuckDB 35). Left: the scan builds
+  every string before the test (ISS-0100).
 
 ## Order of work proposed
 
