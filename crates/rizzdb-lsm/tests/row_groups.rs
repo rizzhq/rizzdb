@@ -47,6 +47,9 @@ fn options(group_entries: usize, group_bytes: usize, max: usize) -> RunOptions {
         group_entries,
         group_bytes,
         max_group_entries: max,
+        // Each group alone: these tests address a group's bytes where the index says (the
+        // cluster layout has its own tests, `clusters_*`).
+        cluster_bytes: 0,
         ..RunOptions::default()
     }
 }
@@ -421,6 +424,7 @@ fn row_group_golden_bytes() {
         group_entries: 2,
         group_bytes: 1 << 20,
         max_group_entries: 2,
+        cluster_bytes: 0,
         ..RunOptions::default()
     };
     let run = write_with(&vfs, s.clone(), &entries, o);
@@ -756,6 +760,7 @@ fn a_full_span_does_not_overflow() {
         clean: true,
         continues: false,
         continued: false,
+        clustered: false,
         min_ts: Timestamp::new(1),
         max_ts: Timestamp::new(1),
         slots: 0,
@@ -1174,4 +1179,205 @@ fn chunk_reads_check_every_rule() {
     let (c, f) = chunk_and_fetch_errors(&vfs, &run4, s, b, (0, ChunkId::Slot(0)), (1, 9, &[0]));
     assert!(c.starts_with("G8"), "{c}");
     assert!(f.starts_with("G8"), "{f}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clusters of groups (ADR-0034, amendment of 2026-12-04)
+
+/// Sequences 0..40 once, 40..44 with three versions and a tombstone each, 44..80 once: clean
+/// groups (no kinds chunk) next to groups with one.
+fn cluster_entries() -> Vec<Entry> {
+    let mut entries = versions(0..40, 1);
+    for s in 40..44u64 {
+        entries.extend(versions([s], 3));
+        entries.push((s, 900, None));
+    }
+    entries.extend(versions(44..80, 1));
+    entries
+}
+
+fn chunk_ids(m: &GroupMeta) -> Vec<ChunkId> {
+    let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
+    ids.extend((0..m.slots).map(ChunkId::Slot));
+    ids.retain(|c| !m.chunk_range(*c).is_empty());
+    ids
+}
+
+/// The clusters of a directory: each one's groups.
+fn clusters(groups: &[GroupMeta]) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for (g, m) in groups.iter().enumerate() {
+        match out.last_mut() {
+            Some(last) if m.clustered => last.push(g),
+            _ => out.push(vec![g]),
+        }
+    }
+    out
+}
+
+/// A run of several clusters holds the bytes of the same run written group by group, each
+/// chunk where the layout says: after the cluster's chunks of the columns before it and its
+/// own column's chunks of the groups before. Cursors, chunk reads and fetches return the same.
+#[test]
+fn clusters_hold_the_same_chunks_column_by_column() {
+    let entries = cluster_entries();
+    let plain_vfs = SimVfs::new(1);
+    let plain_run = write(&plain_vfs, &entries, options(4, 1 << 20, 64));
+    let plain = Arc::new(open(&plain_vfs, &plain_run).unwrap());
+    let plain_bytes = content(&plain_vfs);
+    assert!(plain.groups().iter().all(|m| !m.clustered));
+
+    let vfs = SimVfs::new(1);
+    let bound = 400;
+    let o = RunOptions {
+        cluster_bytes: bound,
+        ..options(4, 1 << 20, 64)
+    };
+    let run = write(&vfs, &entries, o);
+    let h = Arc::new(open(&vfs, &run).unwrap());
+    let bytes = content(&vfs);
+    assert_eq!(bytes.len(), plain_bytes.len());
+    assert_eq!(run.file.len, plain_run.file.len);
+
+    // The same directory but for the flag; group 0 starts a cluster.
+    let unflagged: Vec<GroupMeta> = h
+        .groups()
+        .iter()
+        .map(|m| GroupMeta {
+            clustered: false,
+            ..m.clone()
+        })
+        .collect();
+    assert_eq!(unflagged, plain.groups());
+    assert!(!h.groups()[0].clustered);
+
+    // Several clusters of several groups, none above the bound, some with a kinds chunk.
+    let cl = clusters(h.groups());
+    assert!(cl.len() > 2, "{cl:?}");
+    assert!(cl.iter().any(|c| c.len() > 2), "{cl:?}");
+    for c in &cl {
+        let len: usize = c.iter().map(|&g| h.groups()[g].encoded_len()).sum();
+        assert!(len <= bound || c.len() == 1, "cluster {c:?} of {len} bytes");
+    }
+    assert!(h.groups().iter().any(|m| m.clustered && !m.clean));
+
+    // Each chunk's place and bytes.
+    let mut base = 32u64;
+    for c in &cl {
+        let mut at = base;
+        let chunks = c
+            .iter()
+            .map(|&g| h.groups()[g].chunk_lens.len())
+            .max()
+            .unwrap();
+        for i in 0..chunks {
+            let id = match i {
+                0 => ChunkId::Sequences,
+                1 => ChunkId::Timestamps,
+                2 => ChunkId::Kinds,
+                s => ChunkId::Slot(u16::try_from(s - 3).unwrap()),
+            };
+            for &g in c {
+                let m = &h.groups()[g];
+                let len = m.chunk_lens.get(i).map_or(0, |l| *l as usize);
+                if len == 0 {
+                    continue;
+                }
+                assert_eq!(h.chunk_offset(g, id), at, "group {g} chunk {id:?}");
+                let there = plain.chunk_offset(g, id) as usize;
+                assert_eq!(
+                    bytes[at as usize..at as usize + len],
+                    plain_bytes[there..there + len],
+                    "group {g} chunk {id:?}"
+                );
+                at += len as u64;
+            }
+        }
+        base = at;
+    }
+    // The data ends where the plain run's does (the index follows).
+    let data_end: usize = 32
+        + plain
+            .groups()
+            .iter()
+            .map(GroupMeta::encoded_len)
+            .sum::<usize>();
+    assert_eq!(base as usize, data_end);
+
+    // Reads: the cursor (groups read whole), each chunk, a fetch.
+    assert_eq!(collect(&h), entries);
+    assert_eq!(collect(&h), collect(&plain));
+    for (g, m) in h.groups().iter().enumerate() {
+        for c in chunk_ids(m) {
+            assert_eq!(
+                h.chunk(g, c).unwrap().charge(),
+                plain.chunk(g, c).unwrap().charge()
+            );
+        }
+        assert_eq!(
+            h.read_raw(g).unwrap().bytes()[..],
+            plain.read_raw(g).unwrap().bytes()[..]
+        );
+    }
+    let key = row_key(41);
+    let mut out = vec![None];
+    h.get_sorted(
+        &[&key[..]],
+        &[key_hash(&key)],
+        &[0],
+        Timestamp::new(999),
+        None,
+        &mut out,
+    )
+    .unwrap();
+    let mut want = vec![None];
+    plain
+        .get_sorted(
+            &[&key[..]],
+            &[key_hash(&key)],
+            &[0],
+            Timestamp::new(999),
+            None,
+            &mut want,
+        )
+        .unwrap();
+    assert!(out[0].is_some());
+    assert_eq!(format!("{out:?}"), format!("{want:?}"));
+}
+
+/// The first group of a run joins no cluster (G2), and a flipped byte in a clustered chunk is
+/// reported for its group.
+#[test]
+fn clusters_reject_a_flag_on_the_first_group_and_a_corrupt_chunk() {
+    let entries = cluster_entries();
+    let vfs = SimVfs::new(1);
+    let o = RunOptions {
+        cluster_bytes: 400,
+        ..options(4, 1 << 20, 64)
+    };
+    let run = write(&vfs, &entries, o);
+    let bytes = content(&vfs);
+    let h = open(&vfs, &run).unwrap();
+    let g = h.groups().iter().position(|m| m.clustered).unwrap();
+    let at = h.chunk_offset(g, ChunkId::Slot(0)) as usize;
+    drop(h);
+
+    // Group 0's flags byte: after the group count (4) and first_seq, entries, distinct, puts.
+    let mut b = bytes.clone();
+    let flags = dir_range(&b).start + 4 + 8 + 4 + 4 + 4;
+    b[flags] |= 8;
+    let r = resealed(&vfs, &run, b);
+    let reason = corrupt_reason(open(&vfs, &r));
+    assert!(
+        reason.contains("G2: the first group joins a cluster"),
+        "{reason}"
+    );
+
+    let mut b = bytes;
+    b[at + 1] ^= 0x40;
+    let r = resealed(&vfs, &run, b);
+    let h = open(&vfs, &r).unwrap();
+    let reason = corrupt_reason(h.chunk(g, ChunkId::Slot(0)));
+    assert!(!reason.is_empty(), "the corrupt chunk was accepted");
+    assert!(h.chunk(g.saturating_sub(1), ChunkId::Slot(0)).is_ok());
 }

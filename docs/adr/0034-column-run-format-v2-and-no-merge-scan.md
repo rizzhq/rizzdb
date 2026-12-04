@@ -3,7 +3,7 @@ id: ADR-0034
 title: "Column run format 2: row groups, typed encodings and a scan that merges only overlaps"
 status: accepted
 created: 2026-11-19
-note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added"
+note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column (ISS-0068)"
 ---
 
 # ADR-0034 — Column run format 2: row groups, typed encodings and a scan that merges only overlaps
@@ -238,3 +238,31 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-27, Phase 29b
 
 - The columnar scan (the Context's `crates/rizzdb-txn/src/lsm/colscan.rs`) is `rizzdb_lsm::colscan`, in `crates/rizzdb-lsm/src/colscan.rs`, its decisions unchanged ([Phase 29b spec](../archive/phases/phase-29b-crate-boundaries.md), M2).
+
+### 2026-12-04, ISS-0068
+
+- **Changed (decision 1, the data region):** the row groups of a run are no longer always
+  written one after another. The writer keeps the groups it closes until they hold
+  `cluster_bytes` (8 MiB by default; `LsmConfig::cluster_bytes`, 0 for the layout as it was)
+  and writes them as a **cluster**: chunk 0 of each group, then chunk 1 of each, through the
+  value slots. A cluster takes the bytes its groups would have taken, where they would have
+  been, so the index entries (a group's offset and length), the file's length and the other
+  blocks do not change; a group's chunks, their CRCs and its directory fields do not change.
+- **Changed (decision 2, the directory):** a group's flags gain bit 3 (value 8), `clustered`:
+  the group belongs to the cluster of the group before it. Group 0 never has it (G2). A run
+  without the flag is the layout as accepted, so earlier runs are read unchanged; an earlier
+  build refuses a run with the flag as an unknown flag (G2), and so never misreads one. The
+  handle pins, per cluster of several groups, the offset where each chunk index begins.
+- **Why:** where a first read of a file region costs a fixed time whatever its size (a lazily
+  loaded image, network or object storage, a cold cache), a scan of a few columns paid for
+  every region of the table: measured on a Cloud Run image (ISS-0067) at 1 MiB regions and
+  about 2 ms a region on 8 threads, an aggregate over 2 of 23 columns touched about 110
+  regions for 1.9 MB. With a column's chunks together it touches a few ranges per cluster.
+- **Cost:** a read of several columns of one group that is not cached (a point read, a fetch
+  by row id, a group read whole by a cursor) finds its chunks in as many places as columns,
+  where they lay side by side; the writer holds one cluster in memory per run being written.
+- **Alternatives considered:** larger groups (measured in ISS-0066: the chunks of a scan
+  still lie one group apart); a file per column (ClickHouse wide parts: many more files to
+  open, name and retire, against ADR-0043's bound on open run files); a format of column
+  blocks allocated from the file (DuckDB: a new format and a block allocator); no bound on a
+  cluster (the writer's memory would follow the run's size).

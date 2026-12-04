@@ -820,6 +820,12 @@ impl Compaction {
         self
     }
 
+    /// The bound of the outputs' clusters of groups (`RunOptions::cluster_bytes`).
+    pub fn with_cluster_bytes(mut self, cluster_bytes: usize) -> Self {
+        self.options.cluster_bytes = cluster_bytes;
+        self
+    }
+
     /// Phase 16: writes `Null` in `slots` of every kept put (data removal of dropped
     /// columns, spec "Data removal"). The caller passes only slots no reader can read.
     #[must_use]

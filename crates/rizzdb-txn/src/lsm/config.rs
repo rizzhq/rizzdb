@@ -101,6 +101,11 @@ pub struct LsmConfig {
     /// Phase 25a (R3-M5): a row group closes **inside** a sequence when its entries reach this,
     /// a hard cap of at most 2^20 and at least the deep `group_entries` (2^20; tiny 128).
     pub max_group_entries: usize,
+    /// ADR-0034, amendment of 2026-12-04: a column run writes the row groups it closes
+    /// together, column by column, in clusters of at most this many bytes, so a scan of a
+    /// few columns reads a few ranges per cluster (8 MiB; tiny 16 KiB; 0: each group alone).
+    /// A run being written keeps one cluster in memory.
+    pub cluster_bytes: usize,
     /// Phase 23 (decision 15): an index backfill's sort buffer; a full buffer is spilled as a
     /// temporary run (4 MiB; tiny 4 KiB). Not charged to the memtable budget.
     pub backfill_buffer_bytes: usize,
@@ -172,6 +177,7 @@ impl LsmConfig {
             group_entries: rizzdb_lsm::run::DEFAULT_GROUP_ENTRIES,
             group_bytes: rizzdb_lsm::run::DEFAULT_GROUP_BYTES,
             max_group_entries: rizzdb_lsm::group::MAX_GROUP_ENTRIES,
+            cluster_bytes: rizzdb_lsm::run::DEFAULT_CLUSTER_BYTES,
             backfill_buffer_bytes: 4 << 20,
             manifest_roll_min: rizzdb_log::checkpoint::MANIFEST_ROLL_MIN,
             row_cache_bytes: 32 << 20,
@@ -192,6 +198,7 @@ impl LsmConfig {
             group_entries: [16, 64],
             group_bytes: [1 << 10, 4 << 10],
             max_group_entries: 128,
+            cluster_bytes: 16 << 10,
             backfill_buffer_bytes: 4 << 10,
             manifest_roll_min: 4 << 10,
             row_cache_bytes: 0,

@@ -38,6 +38,7 @@ pub const MAX_GROUP_ENTRIES: usize = 1 << 20;
 const FLAG_CLEAN: u8 = 1;
 const FLAG_CONTINUES: u8 = 2;
 const FLAG_CONTINUED: u8 = 4;
+const FLAG_CLUSTERED: u8 = 8;
 
 /// One group's directory entry (ADR-0034 decision 2), pinned in the `RunHandle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +59,9 @@ pub struct GroupMeta {
     pub continues: bool,
     /// The group's last sequence continues into the next group (flag bit 2).
     pub continued: bool,
+    /// The group belongs to the cluster of the group before it (flag bit 3; ADR-0034,
+    /// amendment of 2026-12-04): its chunks are written with theirs, column by column.
+    pub clustered: bool,
     /// The smallest timestamp.
     pub min_ts: Timestamp,
     /// The largest timestamp.
@@ -84,7 +88,8 @@ pub enum ChunkId {
 }
 
 impl ChunkId {
-    fn index(self) -> usize {
+    /// The chunk's place in a group's `chunk_lens`.
+    pub(crate) fn index(self) -> usize {
         match self {
             ChunkId::Sequences => 0,
             ChunkId::Timestamps => 1,
@@ -136,7 +141,8 @@ impl GroupMeta {
         out.push(
             (u8::from(self.clean) * FLAG_CLEAN)
                 | (u8::from(self.continues) * FLAG_CONTINUES)
-                | (u8::from(self.continued) * FLAG_CONTINUED),
+                | (u8::from(self.continued) * FLAG_CONTINUED)
+                | (u8::from(self.clustered) * FLAG_CLUSTERED),
         );
         out.extend_from_slice(&self.min_ts.get().to_le_bytes());
         out.extend_from_slice(&self.max_ts.get().to_le_bytes());
@@ -170,7 +176,7 @@ impl GroupMeta {
         let min_ts = Timestamp::new(u64_of(take(8)?));
         let max_ts = Timestamp::new(u64_of(take(8)?));
         let slots = u16::from_le_bytes(take(2)?.try_into().expect("2"));
-        if flags & !(FLAG_CLEAN | FLAG_CONTINUES | FLAG_CONTINUED) != 0 {
+        if flags & !(FLAG_CLEAN | FLAG_CONTINUES | FLAG_CONTINUED | FLAG_CLUSTERED) != 0 {
             return Err(format!("G2: flags {flags:#x}"));
         }
         if usize::from(slots) > specs.len() {
@@ -197,6 +203,7 @@ impl GroupMeta {
             clean: flags & FLAG_CLEAN != 0,
             continues: flags & FLAG_CONTINUES != 0,
             continued: flags & FLAG_CONTINUED != 0,
+            clustered: flags & FLAG_CLUSTERED != 0,
             min_ts,
             max_ts,
             slots,
@@ -252,6 +259,7 @@ impl GroupMeta {
         }
         match prev {
             None if self.continues => Err("G2: the first group continues".to_owned()),
+            None if self.clustered => Err("G2: the first group joins a cluster".to_owned()),
             None => Ok(()),
             Some(p) => {
                 let equal = self.first_seq == p.last_seq;
@@ -1036,6 +1044,7 @@ impl GroupBuilder {
             clean,
             continues,
             continued,
+            clustered: false, // the run writer's to set
             min_ts: Timestamp::new(self.ts_min),
             max_ts: Timestamp::new(self.ts_max),
             slots: u16::try_from(s).expect("slots fit"),
@@ -1362,6 +1371,7 @@ impl CheckedGroup {
             clean: distinct == n && puts == n && !meta.continues && !meta.continued,
             continues: meta.continues,
             continued: meta.continued,
+            clustered: meta.clustered,
             min_ts: *k.ts.iter().min().expect("a group holds an entry"),
             max_ts: *k.ts.iter().max().expect("a group holds an entry"),
             slots: u16::try_from(self.columns.len()).expect("slots fit"),

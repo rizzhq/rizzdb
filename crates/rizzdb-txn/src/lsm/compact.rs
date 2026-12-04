@@ -80,6 +80,7 @@ impl LsmAuthority {
         };
         Compaction::new(plan, config)
             .with_format(o.format, self.group_bounds())
+            .with_cluster_bytes(self.config.cluster_bytes)
             .with_nulled(nulled)
     }
 

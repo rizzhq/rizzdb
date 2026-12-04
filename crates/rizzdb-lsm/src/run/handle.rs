@@ -18,7 +18,7 @@ use crate::bloom::BloomFilter;
 use crate::cache::BlockCache;
 use crate::colblock::{BlockFormat, Zone};
 use crate::files::RunFiles;
-use crate::group::{GroupMeta, decode_directory};
+use crate::group::{ChunkId, GroupMeta, decode_directory};
 use crate::key::{entry_cmp, row_sequence};
 
 /// The index block as its bytes on disk, validated at open and searched in place.
@@ -426,6 +426,7 @@ impl RunHandle {
             .map_err(|r| corrupt(dir_at, r))?;
         }
         let schema_columns = props.schema_columns as usize;
+        let clusters = Clusters::of(&groups, |g| index.entry(g).offset);
         Ok(Self {
             file: RunFile::Own(file),
             name,
@@ -444,9 +445,35 @@ impl RunHandle {
                 }
                 _ => format.clone(),
             },
+            clusters,
             groups,
             dir_bytes: zone_bytes.len(),
         })
+    }
+
+    /// The file offset of chunk `c` of group `g` (a column run). In a cluster of several
+    /// groups (ADR-0034, amendment of 2026-12-04) the chunks lie column by column: after the
+    /// cluster's chunks of the columns before `c` and the chunks `c` of its groups before `g`.
+    pub(super) fn chunk_at(&self, g: usize, c: ChunkId) -> u64 {
+        let i = c.index();
+        match self.clusters.as_ref().and_then(|cl| cl.of_group(g)) {
+            None => self.index.entry(g).offset + self.groups[g].chunk_range(c).start as u64,
+            Some((first, columns)) => {
+                let before: u64 = self.groups[first..g]
+                    .iter()
+                    .map(|m| m.chunk_lens.get(i).map_or(0, |l| u64::from(*l)))
+                    .sum();
+                columns[i] + before
+            }
+        }
+    }
+
+    /// Whether group `g` lies in the file as one range (not in a cluster of several groups).
+    pub(super) fn group_is_contiguous(&self, g: usize) -> bool {
+        self.clusters
+            .as_ref()
+            .and_then(|cl| cl.of_group(g))
+            .is_none()
     }
 
     /// Reads data blocks through `cache` (lookup by `(file id, offset)`, insert on a miss) and
@@ -599,6 +626,7 @@ impl RunHandle {
             + self.filter.heap_bytes()
             + self.props.heap_bytes()
             + self.dir_bytes
+            + self.clusters.as_ref().map_or(0, Clusters::bytes)
             + self
                 .groups
                 .iter()
@@ -664,6 +692,78 @@ impl Drop for RunHandle {
         if let Some(retire) = &self.retire {
             retire(self.run.file.id);
         }
+    }
+}
+
+/// The clusters of a column run that hold several groups (ADR-0034, amendment of 2026-12-04):
+/// such a cluster's chunks are written column by column. Pinned with the directory: one
+/// offset per chunk index per cluster.
+#[derive(Debug)]
+pub(super) struct Clusters {
+    /// Each cluster's first group, ascending (every cluster of the run, so a group's is found
+    /// by a search), and the group after its last.
+    bounds: Vec<(u32, u32)>,
+    /// Per cluster of several groups, the file offset where each chunk index begins; empty
+    /// for a cluster of one group.
+    columns: Vec<Box<[u64]>>,
+}
+
+impl Clusters {
+    /// The clusters of `groups` (a group with `clustered` joins the one before it), `None`
+    /// when every group is alone. `offset(g)` is group `g`'s index offset: a cluster begins
+    /// where its first group would.
+    fn of(groups: &[GroupMeta], offset: impl Fn(usize) -> u64) -> Option<Self> {
+        if !groups.iter().any(|m| m.clustered) {
+            return None;
+        }
+        let mut out = Self {
+            bounds: Vec::new(),
+            columns: Vec::new(),
+        };
+        let mut first = 0;
+        for end in 1..=groups.len() {
+            if end < groups.len() && groups[end].clustered {
+                continue;
+            }
+            let members = &groups[first..end];
+            let mut columns = Vec::new();
+            if members.len() > 1 {
+                let chunks = members
+                    .iter()
+                    .map(|m| m.chunk_lens.len())
+                    .max()
+                    .unwrap_or(0);
+                let mut at = offset(first);
+                for c in 0..chunks {
+                    columns.push(at);
+                    at += members
+                        .iter()
+                        .map(|m| m.chunk_lens.get(c).map_or(0, |l| u64::from(*l)))
+                        .sum::<u64>();
+                }
+            }
+            out.bounds.push((
+                u32::try_from(first).expect("groups fit a u32"),
+                u32::try_from(end).expect("groups fit a u32"),
+            ));
+            out.columns.push(columns.into());
+            first = end;
+        }
+        Some(out)
+    }
+
+    /// Group `g`'s cluster when it holds several groups: its first group and where each chunk
+    /// index begins in the file.
+    fn of_group(&self, g: usize) -> Option<(usize, &[u64])> {
+        let k = self.bounds.partition_point(|b| b.1 as usize <= g);
+        let (first, _) = *self.bounds.get(k)?;
+        let columns = &self.columns[k];
+        (!columns.is_empty()).then_some((first as usize, &**columns))
+    }
+
+    /// The bytes pinned.
+    fn bytes(&self) -> usize {
+        self.bounds.len() * 8 + self.columns.iter().map(|c| 24 + c.len() * 8).sum::<usize>()
     }
 }
 
