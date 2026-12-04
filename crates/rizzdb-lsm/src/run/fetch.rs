@@ -1240,6 +1240,23 @@ impl<'a> Touched<'a> {
                 .get(j)
                 .map_err(|r| t.corrupt(format!("{r} (slot {c})")))
         };
+        // A group of a cluster holds each column's chunk in another place: the chunks this
+        // row still needs are hinted together, so a latency-bound disk has them in flight
+        // while they are read one after another (ADR-0034, amendment of 2026-12-04).
+        if !self.run.group_is_contiguous(self.g) {
+            let all: Vec<usize> = match slots {
+                None => (0..width).collect(),
+                Some(slots) => slots.iter().copied().filter(|c| *c < width).collect(),
+            };
+            let wanted: Vec<ChunkId> = all
+                .into_iter()
+                .filter(|c| self.slots[*c].is_none())
+                .map(|c| ChunkId::Slot(u16::try_from(c).expect("slots fit")))
+                .collect();
+            if wanted.len() > 1 {
+                self.run.will_need(self.g, &wanted);
+            }
+        }
         let (row, decoded) = match slots {
             None => {
                 let values = (0..width)

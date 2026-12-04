@@ -1320,19 +1320,27 @@ fn clusters_hold_the_same_chunks_column_by_column() {
         );
     }
     let key = row_key(41);
+    // A point read hints the slot chunks of its row in a group of a cluster (they lie apart);
+    // in a group that lies in one piece it hints nothing.
+    let hints = |p: &rizzdb_core::profile::QueryProfile| {
+        p.counter(rizzdb_core::profile::Counter::FileHints)
+    };
     let mut out = vec![None];
-    h.get_sorted(
-        &[&key[..]],
-        &[key_hash(&key)],
-        &[0],
-        Timestamp::new(999),
-        None,
-        &mut out,
-    )
-    .unwrap();
+    let (r, profile) = rizzdb_core::profile::capture(|| {
+        h.get_sorted(
+            &[&key[..]],
+            &[key_hash(&key)],
+            &[0],
+            Timestamp::new(999),
+            None,
+            &mut out,
+        )
+    });
+    r.unwrap();
+    assert_eq!(hints(&profile), 2, "the row's two slot chunks");
     let mut want = vec![None];
-    plain
-        .get_sorted(
+    let (r, profile) = rizzdb_core::profile::capture(|| {
+        plain.get_sorted(
             &[&key[..]],
             &[key_hash(&key)],
             &[0],
@@ -1340,7 +1348,9 @@ fn clusters_hold_the_same_chunks_column_by_column() {
             None,
             &mut want,
         )
-        .unwrap();
+    });
+    r.unwrap();
+    assert_eq!(hints(&profile), 0);
     assert!(out[0].is_some());
     assert_eq!(format!("{out:?}"), format!("{want:?}"));
 }
