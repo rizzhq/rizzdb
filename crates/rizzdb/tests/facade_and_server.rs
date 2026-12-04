@@ -374,6 +374,20 @@ fn prepared_statements_oltp_crud_range_and_errors() {
 
     // NULL parameter on PK equality -> 0 rows
     assert!(sel_pk.query(&[Value::Null]).unwrap().is_empty());
+    // A list of keys as parameters: point lookups, absent and repeated keys, a NULL.
+    let sel_in = db
+        .prepare("SELECT id, balance FROM accounts WHERE id IN ($1, $2, $3) ORDER BY id ASC")
+        .unwrap();
+    let rows = sel_in
+        .query(&[Value::Int64(7), Value::Int64(2), Value::Int64(7)])
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.row(0).get_i64("id").unwrap(), Some(2));
+    assert_eq!(rows.row(1).get_i64("balance").unwrap(), Some(700));
+    let rows = sel_in
+        .query(&[Value::Int64(4), Value::Null, Value::Int64(-1)])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
     // Missing parameter -> error
     assert!(sel_pk.query(&[]).is_err());
     // $0 rejected at prepare time

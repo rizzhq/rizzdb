@@ -25,6 +25,12 @@ pub enum Scan {
         /// The key column's value.
         key: Value,
     },
+    /// Point lookups of several values of a one-column primary key (an `IN` list or an `OR`
+    /// of equalities on the key): the distinct keys, ascending, read as one projected batch.
+    RowPoints {
+        /// The key column's values: distinct, ascending, at most [`MAX_POINT_KEYS`].
+        keys: Vec<Value>,
+    },
     /// Primary-key range scan: the bounds on the leading key column, as a range of encoded
     /// keys (one-component prefixes).
     RowRange {
@@ -149,9 +155,11 @@ impl Scan {
     /// The access path.
     pub fn path(&self) -> AccessPath {
         match self {
-            Self::RowPoint { .. } | Self::RowRange { .. } | Self::RowFull | Self::Empty => {
-                AccessPath::Row
-            }
+            Self::RowPoint { .. }
+            | Self::RowPoints { .. }
+            | Self::RowRange { .. }
+            | Self::RowFull
+            | Self::Empty => AccessPath::Row,
             Self::Bitmap { .. } | Self::OrderedIndex { .. } => AccessPath::Index,
             Self::TableColumns { .. } => AccessPath::TableColumns,
         }
@@ -286,15 +294,51 @@ fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Op
 /// # Errors
 ///
 /// As [`pk_range`].
-fn row_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Scan> {
-    if let [key_column] = def.primary_key[..]
-        && let Some((_, _, key)) = conjuncts
+fn row_scan(
+    def: &TableDef,
+    filter: Option<&BoundExpr>,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> Result<Scan> {
+    if let [key_column] = def.primary_key[..] {
+        if let Some((_, _, key)) = conjuncts
             .iter()
             .find(|(c, op, _)| *c == key_column && *op == CmpOp::Eq)
-    {
-        return Ok(Scan::RowPoint { key: key.clone() });
+        {
+            return Ok(Scan::RowPoint { key: key.clone() });
+        }
+        if let Some(keys) = key_list(def, key_column, filter) {
+            return Ok(Scan::RowPoints { keys });
+        }
     }
     Ok(pk_range(def, conjuncts)?.unwrap_or(Scan::RowFull))
+}
+
+/// The most keys a [`Scan::RowPoints`] reads. Past it a scan with the filter is the plan:
+/// about where reading a table's columns from memory costs as much as a point read per key
+/// (some microseconds each).
+pub const MAX_POINT_KEYS: usize = 4096;
+
+/// The distinct values, ascending, of the first top-level conjunct that is an `OR` of
+/// equalities on `key_column` ([`equality_condition`]: `IN` lists are parsed into one);
+/// `None` without one or past [`MAX_POINT_KEYS`].
+fn key_list(
+    def: &TableDef,
+    key_column: ColumnId,
+    filter: Option<&BoundExpr>,
+) -> Option<Vec<Value>> {
+    let mut found = None;
+    filter?.for_each_conjunct(&mut |e| {
+        if found.is_none()
+            && let Some((c, values)) = equality_condition(def, e)
+            && c == key_column
+        {
+            found = Some(values);
+        }
+    });
+    let mut keys = found?;
+    keys.sort();
+    keys.dedup();
+    (keys.len() <= MAX_POINT_KEYS).then_some(keys)
 }
 
 /// Phase 24 (spec "Bitmap scan", conditions): the column and values of a top-level conjunct
@@ -1112,7 +1156,7 @@ pub(crate) fn plan_bound(
     let conjuncts = usable_conjuncts(&def, bound.filter.as_ref());
     let unavailable = |path| Error::AccessPathUnavailable { path };
     let scan = match force {
-        Some(AccessPath::Row) => row_scan(&def, &conjuncts)?,
+        Some(AccessPath::Row) => row_scan(&def, bound.filter.as_ref(), &conjuncts)?,
         Some(AccessPath::Index) => {
             let indexes = reader.indexes_of(table);
             match bitmap_scan(&def, &indexes, bound.filter.as_ref()) {
@@ -1123,8 +1167,8 @@ pub(crate) fn plan_bound(
             }
         }
         Some(AccessPath::TableColumns) => table_columns_scan(&def, &conjuncts),
-        None => match row_scan(&def, &conjuncts)? {
-            point @ Scan::RowPoint { .. } => point,
+        None => match row_scan(&def, bound.filter.as_ref(), &conjuncts)? {
+            point @ (Scan::RowPoint { .. } | Scan::RowPoints { .. }) => point,
             // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
             // seek; then the index, the table-columns scan.
             range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
@@ -1210,6 +1254,7 @@ fn residual_for_bitmap(
 /// The filter left after `scan`:
 /// - `Scan::Bitmap`: drops conjuncts answered exactly by the bitmap conditions (Phase 7c, ADR-0032).
 /// - `Scan::RowPoint`: drops `pk = key` (Phase 32).
+/// - `Scan::RowPoints`: drops the conjuncts that are exactly the list of keys.
 /// - `Scan::OrderedIndex`: drops exact equality-prefix conjuncts and exact range conjuncts on
 ///   the next column for non-`Float64` key types (Phase 32).
 fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<BoundExpr> {
@@ -1226,6 +1271,23 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
                     e.as_column_cmp(),
                     Some((c, CmpOp::Eq, v)) if c == pk && v == key
                 );
+                if !answered {
+                    kept.push(e.clone());
+                }
+            });
+            combine_conjuncts(kept)
+        }
+        Scan::RowPoints { keys } => {
+            let [pk] = def.primary_key[..] else {
+                return Some(filter.clone());
+            };
+            let mut kept = Vec::new();
+            filter.for_each_conjunct(&mut |e| {
+                let answered = equality_condition(def, e).is_some_and(|(c, mut values)| {
+                    values.sort();
+                    values.dedup();
+                    c == pk && values == *keys
+                });
                 if !answered {
                     kept.push(e.clone());
                 }
@@ -1281,7 +1343,7 @@ impl Plan {
         let conjuncts = usable_conjuncts(&self.def, self.query.filter.as_ref());
         // Phase 15: a column-primary table falls back to its table-columns scan unless the key
         // answers (a point or a range).
-        let scan = match row_scan(&self.def, &conjuncts)? {
+        let scan = match row_scan(&self.def, self.query.filter.as_ref(), &conjuncts)? {
             Scan::RowFull => full_scan(&self.def, &conjuncts).unwrap_or(Scan::RowFull),
             scan => scan,
         };
@@ -1379,6 +1441,14 @@ impl fmt::Display for Plan {
         let table = &self.def.name;
         lines.push(match &self.scan {
             Scan::RowPoint { key } => format!("RowPointLookup {table} key={}", literal(key)),
+            Scan::RowPoints { keys } => {
+                let shown: Vec<String> = keys.iter().take(8).map(literal).collect();
+                let more = match keys.len().saturating_sub(8) {
+                    0 => String::new(),
+                    n => format!(", ... {n} more"),
+                };
+                format!("RowPointLookup {table} keys=[{}{more}]", shown.join(", "))
+            }
             Scan::RowRange { lower, upper, .. } => format!(
                 "RowRangeScan {table} range={}, {}",
                 Self::bound(lower, true),

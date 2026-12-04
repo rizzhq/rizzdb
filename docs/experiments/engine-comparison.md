@@ -364,6 +364,17 @@ factor of two, except where noted.
   column-primary table on Cloud Run, the fastest of the five (DuckDB 160 ms).
 - Memory: a column-primary scan workload peaks at 42 MiB, the least after SQLite.
 
+## Changes since the first results
+
+Dated notes; the tables above are the first run's and are not edited.
+
+- **2026-12-04, ISS-0091 (gap 6):** `IN` on a one-column primary key is point lookups. Ten
+  rows by key list, the session, ms: 2254 → 0.28 (row-primary), 20.8 → 0.33
+  (column-primary); SQLite 0.035, DuckDB 0.90. Left: lists past 4096 keys or on a column
+  without an index (ISS-0096), a list on an ordered index (ISS-0097), the cost of an
+  uncached point read (ISS-0098). Found on the way and fixed: statements with tens of
+  thousands of `IN` values or chained operators overflowed the stack.
+
 ## Order of work proposed
 
 1. ISS-0091 (`IN` on a key): small, removes a 300-times gap in a common serving statement.

@@ -710,11 +710,19 @@ fn prune_projections(plan: LogicalPlan, required: Option<Vec<ColumnId>>) -> Logi
     }
 }
 
-/// Combines conjuncts with `AND`; `None` if empty.
-pub(crate) fn combine_conjuncts(exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
-    exprs
-        .into_iter()
-        .reduce(|a, b| BoundExpr::And(Box::new(a), Box::new(b)))
+/// Combines conjuncts with `AND`, in their order; `None` if empty. The tree's depth is the
+/// logarithm of their number (up to three it is the left-deep chain): thousands of conjuncts
+/// in a chain would make every recursive pass over the filter as deep as the filter is long.
+pub(crate) fn combine_conjuncts(mut exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
+    match exprs.len() {
+        0 => None,
+        1 => exprs.pop(),
+        n => {
+            let right = exprs.split_off(n.div_ceil(2));
+            let (left, right) = (combine_conjuncts(exprs)?, combine_conjuncts(right)?);
+            Some(BoundExpr::And(Box::new(left), Box::new(right)))
+        }
+    }
 }
 
 #[cfg(test)]

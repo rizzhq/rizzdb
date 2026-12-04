@@ -868,7 +868,7 @@ fn a_retained_plan_of_every_scan_kind_is_refused_after_a_drop_column() {
     let kinds: Vec<&str> = plans
         .iter()
         .map(|p| match p.scan {
-            rizzdb_query::Scan::RowPoint { .. } => "point",
+            rizzdb_query::Scan::RowPoint { .. } | rizzdb_query::Scan::RowPoints { .. } => "point",
             rizzdb_query::Scan::RowRange { .. } => "range",
             rizzdb_query::Scan::RowFull => "full",
             rizzdb_query::Scan::Bitmap { .. } => "bitmap",
@@ -1546,6 +1546,153 @@ fn new_type_queries_rejected_at_build_and_decimal_overflow() {
             Err(Error::NumericOverflow),
             "{path:?}"
         );
+    }
+}
+
+/// A list of values of a one-column primary key (an `OR` of equalities, which is what SQL's
+/// `IN` parses into) is read by point lookups on both storages; the conjunct it answers leaves
+/// the residual; lists the planner does not take plan as before; the rows are those of every
+/// other path.
+#[test]
+fn a_list_of_primary_keys_is_read_by_point_lookups() {
+    // A balanced tree, as the SQL parser builds for an `IN` list.
+    fn ids(keys: &[i64]) -> rizzdb_query::Expr {
+        match keys {
+            [k] => col("id").eq(lit(*k)),
+            _ => {
+                let (left, right) = keys.split_at(keys.len().div_ceil(2));
+                ids(left).or(ids(right))
+            }
+        }
+    }
+    let q = Query::table("items");
+    let column = EngineConfig {
+        row_storage: rizzdb_txn::RowStorage::Column,
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    for e in [row_engine(), engine_with(column)] {
+        assert_eq!(
+            plan_text(&e, &q.clone().filter(ids(&[5, 2, 9, 2]))),
+            "Project [id, category, value, payload]\n  RowPointLookup items keys=[2, 5, 9]\n"
+        );
+        // Another conjunct stays in the residual; the list does not.
+        assert_eq!(
+            plan_text(
+                &e,
+                &q.clone()
+                    .filter(ids(&[1, 3, 6]))
+                    .filter(col("category").eq(lit("books")))
+                    .force_access_path(AccessPath::Row)
+            ),
+            "Project [id, category, value, payload]\n  Filter (category = 'books')\n    RowPointLookup items keys=[1, 3, 6] (forced)\n"
+        );
+        // One equality on the key wins; the list is then a residual.
+        let both = q.clone().filter(ids(&[1, 3])).filter(col("id").eq(lit(3)));
+        assert!(plan_text(&e, &both).contains("RowPointLookup items key=3"));
+        // More than eight keys: the first eight and the count of the rest.
+        let many: Vec<i64> = (1..=11).collect();
+        assert!(
+            plan_text(&e, &q.clone().filter(ids(&many)))
+                .contains("keys=[1, 2, 3, 4, 5, 6, 7, 8, ... 3 more]")
+        );
+        // Not taken: a NULL in the list, a negated list, a list under an OR with another
+        // column, a list on another column, a list past the bound.
+        let null = ids(&[1, 2]).or(col("id").eq(lit(Value::Null)));
+        let other = ids(&[1, 2]).or(col("category").eq(lit("toys")));
+        let long: Vec<i64> = (0..=rizzdb_query::MAX_POINT_KEYS as i64).collect();
+        let not_taken = [
+            q.clone().filter(null),
+            q.clone().filter(!ids(&[1, 2])),
+            q.clone().filter(other),
+            q.clone().filter(ids(&long)),
+        ];
+        for query in &not_taken {
+            let plan = explain(&e.begin(), query).unwrap();
+            assert!(
+                !matches!(plan.scan, rizzdb_query::Scan::RowPoints { .. }),
+                "{plan}"
+            );
+        }
+        let exactly: Vec<i64> = (1..=rizzdb_query::MAX_POINT_KEYS as i64).collect();
+        let taken = [
+            q.clone().filter(ids(&[5, 2, 9, 2])),
+            q.clone()
+                .filter(ids(&[1, 3, 6]))
+                .filter(col("category").eq(lit("books"))),
+            q.clone().filter(ids(&[40, 41])),
+            q.clone()
+                .filter(ids(&[6, 1]))
+                .order_by("value", Order::Desc)
+                .limit(1),
+            q.clone().filter(ids(&[1, 2, 3, 4, 5, 6])).agg(sum("value")),
+            q.clone().filter(ids(&exactly)),
+            both,
+        ];
+        for query in taken.iter().chain(&not_taken) {
+            assert!(check_all_paths(&e.begin(), query) > 0, "{query:?}");
+        }
+        // A transaction's own writes among the keys: inserted, updated, deleted.
+        let mut tx = e.begin();
+        tx.insert(T, row(40, "new", Some(1.5))).unwrap();
+        let (id, _) = tx.get_by_pk(T, &[Value::Int64(3)]).unwrap().unwrap();
+        tx.update(T, id, row(3, "changed", None)).unwrap();
+        let (id, _) = tx.get_by_pk(T, &[Value::Int64(6)]).unwrap().unwrap();
+        tx.delete(T, id).unwrap();
+        for query in &taken {
+            assert!(check_all_paths(&tx, query) > 0, "{query:?}");
+        }
+    }
+}
+
+/// Random lists of keys (present, absent, repeated), alone or with another conjunct, an order
+/// and a limit: the point lookups return the reference evaluator's rows, as every other path
+/// does, on a row-primary and a column-primary table.
+mod key_lists {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 48, ..rizzdb_model::seed::proptest_config() })]
+
+        #[test]
+        fn a_key_list_equals_the_reference(
+            keys in prop::collection::vec(-2i64..12, 2..14),
+            category in prop::option::of(prop::sample::select(vec!["books", "toys", "none"])),
+            limit in prop::option::of(0usize..4),
+        ) {
+            let list = keys
+                .iter()
+                .map(|k| col("id").eq(lit(*k)))
+                .reduce(rizzdb_query::Expr::or)
+                .unwrap();
+            let mut q = Query::table("items").filter(list);
+            if let Some(c) = category {
+                q = q.filter(col("category").eq(lit(c)));
+            }
+            if let Some(n) = limit {
+                q = q.order_by("id", Order::Desc).limit(n);
+            }
+            let column = EngineConfig {
+                row_storage: rizzdb_txn::RowStorage::Column,
+                maintenance: rizzdb_txn::Maintenance::Manual,
+                ..EngineConfig::default()
+            };
+            for e in [row_engine(), engine_with(column)] {
+                let plan = explain(&e.begin(), &q).unwrap();
+                prop_assert!(
+                    // (`id = 8 OR id = 8` is simplified to one equality: a point read.)
+                    matches!(
+                        plan.scan,
+                        rizzdb_query::Scan::RowPoints { .. }
+                            | rizzdb_query::Scan::RowPoint { .. }
+                            | rizzdb_query::Scan::Empty
+                    ),
+                    "{}", plan
+                );
+                prop_assert!(check_all_paths(&e.begin(), &q) > 0);
+            }
+        }
     }
 }
 

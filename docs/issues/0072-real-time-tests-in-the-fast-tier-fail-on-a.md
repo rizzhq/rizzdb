@@ -22,6 +22,12 @@ pushes that changed nothing it covers. Seen:
   reruns pass in 0.03 s); probably the waiter reads its deadline from the sim clock after the
   one `clock.advance`, and nothing advances it again. The ci profile's `terminate-after` now
   ends such a run at 15 s, but the race stays.
+- `rizzdb-txn::stress` `concurrent_transactions_match_the_model` failed once in the full
+  workspace run under `RIZZDB_STORAGE=column` (2026-12-04, ISS-0091's close; 7.3 s where a
+  passing run takes 5 s; the message was not kept). It passed 3 times alone and in 4 runs of
+  the crate's suite afterwards. Its last assertions require that the threads interleaved
+  (more than 1000 overlapping transactions, more than 100 conflicts within ten rounds),
+  which depends on scheduling; a model mismatch would have failed inside a round, sooner.
 
 When the issue closes, each such test either does not depend on wall time (a simulated clock,
 an advance in a loop until the waiter finishes) or runs outside the parallel fast tier, and

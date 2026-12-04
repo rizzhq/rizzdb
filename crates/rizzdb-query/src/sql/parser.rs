@@ -6,8 +6,24 @@ use crate::logical::JoinKind;
 use crate::sql::lexer::{Token, tokenize};
 use crate::{AggFunc, CmpOp, Order};
 
+/// The operands of an associative operator (`AND`, `OR`, the equalities of an `IN` list), in
+/// their order, as a tree of logarithmic depth: a chain of thousands of operands, which the
+/// parser reads in a loop and the depth cap does not count, would otherwise be a tree as deep
+/// as it is long, and every recursive pass over the expression would overflow the stack. Up
+/// to three operands the tree is the left-deep one.
+fn balanced(mut parts: Vec<SqlExpr>, combine: &impl Fn(SqlExpr, SqlExpr) -> SqlExpr) -> SqlExpr {
+    if parts.len() == 1 {
+        return parts.pop().expect("one operand");
+    }
+    let right = parts.split_off(parts.len().div_ceil(2));
+    combine(balanced(parts, combine), balanced(right, combine))
+}
+
 /// Maximum expression nesting depth accepted by the parser.
 pub const MAX_EXPR_DEPTH: usize = 64;
+
+/// Maximum number of operators in one unparenthesised chain of `+ -` or of `* /`.
+pub const MAX_ARITH_CHAIN: usize = 256;
 
 /// A parsed SQL statement.
 #[derive(Clone, Debug, PartialEq)]
@@ -1126,22 +1142,36 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_or(&mut self) -> Result<SqlExpr> {
-        let mut lhs = self.parse_and()?;
-        while self.eat_kw("OR") {
-            let rhs = self.parse_and()?;
-            lhs = SqlExpr::Or(Box::new(lhs), Box::new(rhs));
+    /// Arithmetic is not associative (overflow, floats), so a chain of operators stays the
+    /// left-deep tree it reads as, and its length is capped like nesting is: each operator is
+    /// one level for every recursive pass over the expression.
+    fn check_chain(&self, operators: usize) -> Result<()> {
+        if operators > MAX_ARITH_CHAIN {
+            return Err(self.err(format!(
+                "an arithmetic expression chains more than {MAX_ARITH_CHAIN} operators"
+            )));
         }
-        Ok(lhs)
+        Ok(())
+    }
+
+    fn parse_or(&mut self) -> Result<SqlExpr> {
+        let mut parts = vec![self.parse_and()?];
+        while self.eat_kw("OR") {
+            parts.push(self.parse_and()?);
+        }
+        Ok(balanced(parts, &|a, b| {
+            SqlExpr::Or(Box::new(a), Box::new(b))
+        }))
     }
 
     fn parse_and(&mut self) -> Result<SqlExpr> {
-        let mut lhs = self.parse_not()?;
+        let mut parts = vec![self.parse_not()?];
         while self.eat_kw("AND") {
-            let rhs = self.parse_not()?;
-            lhs = SqlExpr::And(Box::new(lhs), Box::new(rhs));
+            parts.push(self.parse_not()?);
         }
-        Ok(lhs)
+        Ok(balanced(parts, &|a, b| {
+            SqlExpr::And(Box::new(a), Box::new(b))
+        }))
     }
 
     fn parse_not(&mut self) -> Result<SqlExpr> {
@@ -1250,20 +1280,20 @@ impl Parser {
         if self.peek() == Some(&Token::RParen) {
             return Err(self.err("empty IN (...) list is not supported"));
         }
-        let mut combined: Option<SqlExpr> = None;
+        let mut items = Vec::new();
         loop {
             let item = self.parse_additive()?;
-            let eq = SqlExpr::Cmp(CmpOp::Eq, Box::new(lhs.clone()), Box::new(item));
-            combined = Some(match combined {
-                None => eq,
-                Some(prev) => SqlExpr::Or(Box::new(prev), Box::new(eq)),
-            });
+            items.push(SqlExpr::Cmp(
+                CmpOp::Eq,
+                Box::new(lhs.clone()),
+                Box::new(item),
+            ));
             if !self.consume_if(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RParen)?;
-        let expr = combined.expect("non-empty IN list");
+        let expr = balanced(items, &|a, b| SqlExpr::Or(Box::new(a), Box::new(b)));
         Ok(if negated {
             SqlExpr::Not(Box::new(expr))
         } else {
@@ -1273,6 +1303,7 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Result<SqlExpr> {
         let mut lhs = self.parse_multiplicative()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Plus) => Some(SqlArithOp::Add),
@@ -1283,6 +1314,8 @@ impl Parser {
                 break;
             };
             self.pos += 1;
+            chain += 1;
+            self.check_chain(chain)?;
             let rhs = self.parse_multiplicative()?;
             lhs = SqlExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
         }
@@ -1291,6 +1324,7 @@ impl Parser {
 
     fn parse_multiplicative(&mut self) -> Result<SqlExpr> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Star) => Some(SqlArithOp::Mul),
@@ -1301,6 +1335,8 @@ impl Parser {
                 break;
             };
             self.pos += 1;
+            chain += 1;
+            self.check_chain(chain)?;
             let rhs = self.parse_unary()?;
             lhs = SqlExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
         }

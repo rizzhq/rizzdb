@@ -38,18 +38,15 @@ pub trait Reader {
         Ok(Some((id, vals)))
     }
     /// [`Reader::get_by_pk_projected`] for each of `keys` (single-column primary keys), in
-    /// their order, without the row ids; a reader may read the rows as one batch.
+    /// their order, with their row ids; a reader may read the rows as one batch.
     fn get_many_by_pk_projected(
         &self,
         t: TableId,
         keys: &[Value],
         columns: &[ColumnId],
-    ) -> Result<Vec<Option<Vec<Value>>>> {
+    ) -> Result<Vec<Option<rizzdb_txn::ProjectedRow>>> {
         keys.iter()
-            .map(|k| {
-                let found = self.get_by_pk_projected(t, std::slice::from_ref(k), columns)?;
-                Ok(found.map(|(_, vals)| vals))
-            })
+            .map(|k| self.get_by_pk_projected(t, std::slice::from_ref(k), columns))
             .collect()
     }
     /// Rows with key in `range`, in key order.
@@ -402,7 +399,7 @@ impl Reader for Txn<'_> {
         t: TableId,
         keys: &[Value],
         columns: &[ColumnId],
-    ) -> Result<Vec<Option<Vec<Value>>>> {
+    ) -> Result<Vec<Option<rizzdb_txn::ProjectedRow>>> {
         profile::count(Counter::PointReads, keys.len() as u64);
         profile::timed(Phase::PointRead, || {
             Txn::get_many_by_pk_projected(self, t, keys, columns)
