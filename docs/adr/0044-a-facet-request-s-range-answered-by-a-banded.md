@@ -3,7 +3,7 @@ id: ADR-0044
 title: "A facet request's range answered by a banded position"
 status: accepted
 created: 2026-12-03
-issues: [ISS-0056]
+issues: [ISS-0056, ISS-0059, ISS-0060]
 ---
 
 # ADR-0044 — A facet request's range answered by a banded position
@@ -68,3 +68,17 @@ of the two partly covered bins.
 - Bands are a schema choice: their bounds decide which ranges are exact without a check.
   A range across fine bands touches many bands (up to 256 bitmaps OR-ed per counted set).
 - Own writes on the table keep the previous paths for such a request.
+
+## Amendments
+
+### 2026-12-04, ISS-0059
+
+Decision 1: the edge bands' rows read are those the request's exact (equality) conditions on
+other columns keep; only they can match the request.
+
+### 2026-12-04, ISS-0060
+
+Decision 1: when an ordered index leading with the banded column is readable, the edge rows
+outside the range are the edge rows less that index's entries in the edge bands' parts of the
+range, with no row read; otherwise they are read by row as decided. Decision 2's half-table
+limit is unchanged.

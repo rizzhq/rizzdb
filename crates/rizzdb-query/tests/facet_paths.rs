@@ -809,19 +809,37 @@ mod wide_ranges {
 /// ADR-0044: a range on a column a banded position holds (`e` in bands `{0} {1, 2} {3, 4}`) is
 /// a condition on the bands it touches, its edge bands' rows outside it left out; the counts
 /// equal the oracle's on every path, with rows changed since the index's install (rechecked)
-/// and with own writes (the edge rows' set is refused: the range stays residual).
-fn banded_ranges_equal_the_oracle(storage: RowStorage) {
+/// and with own writes (the edge rows' set is refused: the range stays residual). With
+/// `ordered` (ordered indexes on `e`, `(a, e)`, `h`, `(id, a)`), the edge rows outside the range are the
+/// edge rows less the ordered index's entries: no row is fetched.
+fn banded_ranges_equal_the_oracle(storage: RowStorage, ordered: bool) {
     use rizzdb_core::{Bands, BitmapColumn};
     let (e, t) = engine(storage, 13, rizzdb_txn::TestHooks::default());
+    if ordered {
+        add_ordered(&e, t);
+        e.create_ordered_index_empty("t_oid", t, vec![ColumnId::ZERO, ColumnId::new(1)], false)
+            .unwrap();
+    }
     let bands = Bands::new(DataType::Int64, vec![Value::Int64(1), Value::Int64(3)]).unwrap();
+    let id_bands = Bands::new(
+        DataType::Int64,
+        [400, 800, 1_200].into_iter().map(Value::Int64).collect(),
+    )
+    .unwrap();
     let (i, _) = e
         .create_bitmap_index(
             "t_eb",
             t,
-            &[BitmapColumn {
-                column: ColumnId::new(4),
-                bands: Some(bands),
-            }],
+            &[
+                BitmapColumn {
+                    column: ColumnId::new(4),
+                    bands: Some(bands),
+                },
+                BitmapColumn {
+                    column: ColumnId::ZERO,
+                    bands: Some(id_bands),
+                },
+            ],
         )
         .unwrap();
     let mut rng = ChaCha8Rng::seed_from_u64(13);
@@ -883,6 +901,13 @@ fn banded_ranges_equal_the_oracle(storage: RowStorage) {
         }
     }
     assert_eq!(banded, queries.len());
+    // Two edge bands, `[0, 400)` and `[800, 1 200)`, each partly in the range.
+    let two_edges = FacetQuery::table("t")
+        .filter(col("id").gt(int(300)).and(col("id").lt(int(900))))
+        .count("a");
+    check(&current, &two_edges, "two edges");
+    let plan = explain_facets(&current, &two_edges).unwrap();
+    assert!(plan.contains("id bands(4) in ("), "{plan}");
     // The edge band's rows are read only where the request's equalities keep them: `e ≥ 2`
     // reads band 1 (`e` in {1, 2}, about two fifths of the rows), with `a = 2` a fifth of them.
     let fetched = |q: FacetQuery| {
@@ -893,19 +918,35 @@ fn banded_ranges_equal_the_oracle(storage: RowStorage) {
     };
     let all = fetched(FacetQuery::table("t").filter(col("e").ge(int(2))));
     let kept = fetched(FacetQuery::table("t").filter(col("e").ge(int(2)).and(col("a").eq(int(2)))));
-    assert!(
-        all > 0 && kept * 3 < all,
-        "edge rows read: {kept} with a = 2, {all} without"
-    );
+    if ordered {
+        assert_eq!(
+            (all, kept),
+            (0, 0),
+            "edge rows read beside an ordered index on e"
+        );
+    } else {
+        assert!(
+            all > 0 && kept * 3 < all,
+            "edge rows read: {kept} with a = 2, {all} without"
+        );
+    }
 }
 
 mod banded_ranges {
     #[test]
     fn lsm() {
-        super::banded_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Lsm);
+        super::banded_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Lsm, false);
     }
     #[test]
     fn column() {
-        super::banded_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Column);
+        super::banded_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Column, false);
+    }
+    #[test]
+    fn lsm_ordered() {
+        super::banded_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Lsm, true);
+    }
+    #[test]
+    fn column_ordered() {
+        super::banded_ranges_equal_the_oracle(rizzdb_txn::RowStorage::Column, true);
     }
 }

@@ -35,4 +35,7 @@ created: 2026-12-04
 
 ## Outcome
 
-Delivered as specified. The deployed figure is recorded in the MS-0006 measurement.
+Delivered as specified. The Goal's case was misread: the demo's narrow range selects its
+category as a disjunctive selection (its own facet is counted without it), not an exact
+condition, so this left its reads unchanged (4,776 cold on a laptop). Its edge band, cut by
+the inclusive upper bound, is answered by ISS-0060.

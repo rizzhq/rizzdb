@@ -582,7 +582,9 @@ fn band_in_range(
 /// taken out of `rest`: per column, a condition on the bands the range touches (exact as a
 /// bitmap condition: the engine rechecks rows changed since its capture), and the rows of its
 /// edge bands (partly in the range) that the request's exact conditions `exact` keep and whose
-/// value lies outside the range, read by row and returned to be left out of the request. A column stays in `rest` (for the ordered index or the scan)
+/// value lies outside the range, returned to be left out of the request: the edge rows less an
+/// ordered index's entries in the edge bands' parts of the range when an index leading with
+/// the column is readable, else read by row. A column stays in `rest` (for the ordered index or the scan)
 /// when the engine gives no set of the edge bands' rows (this transaction's own writes, an
 /// index not covering the snapshot), when those rows are more than half the table's (reading
 /// them would cost more than a scan of the column), or when the range touches no band.
@@ -609,12 +611,13 @@ fn banded_ranges(
             .expect("a banded position");
         let mut trial = rest.clone();
         let (lower, upper) = take_range(&mut trial, c);
-        let (mut touched, mut edges) = (Vec::new(), Vec::new());
+        let (mut touched, mut edges, mut edge_bands) = (Vec::new(), Vec::new(), Vec::new());
         for b in 0..=bands.len() {
             if let Some(inside) = band_in_range(&bands, b, &lower, &upper) {
                 let v = Value::Int64(i64::try_from(b).expect("at most 255 bands"));
                 if !inside {
                     edges.push(v.clone());
+                    edge_bands.push(b);
                 }
                 touched.push(v);
             }
@@ -649,20 +652,68 @@ fn banded_ranges(
             if edge_rows.len().saturating_mul(2) > table_rows {
                 continue;
             }
-            let ids: Vec<RowId> = edge_rows.iter().map(RowId::new).collect();
-            let batch = reader.fetch_rows_columns(def.id, &ids, &[c])?;
-            crate::budget::charge_batch(&batch);
-            crate::budget::check()?;
-            let range = rizzdb_core::ValueRange {
-                column: c,
-                lower: lower.clone(),
-                upper: upper.clone(),
+            let ordered = indexes.iter().find(|i| {
+                i.is_ordered()
+                    && i.ordered_columns().first() == Some(&c)
+                    && reader.index_readable(i.id)
+            });
+            outside = match ordered {
+                // The edge rows in the range are an ordered index's entries in each edge band's
+                // part of the range (contiguous entries, no row read); the rest are outside.
+                Some(ordered) => {
+                    let index_cols: Vec<rizzdb_core::IndexColumn> = ordered
+                        .ordered_columns()
+                        .iter()
+                        .map(|x| rizzdb_core::IndexColumn::of(def, *x))
+                        .collect();
+                    let bounds = bands.bounds();
+                    let mut inside = Candidates::new();
+                    for &b in &edge_bands {
+                        use std::ops::Bound;
+                        let lo = b
+                            .checked_sub(1)
+                            .map_or(Bound::Unbounded, |i| Bound::Included(bounds[i].clone()));
+                        let hi = bounds
+                            .get(b)
+                            .map_or(Bound::Unbounded, |h| Bound::Excluded(h.clone()));
+                        let range = rizzdb_core::KeyRange::index(
+                            &index_cols,
+                            &[],
+                            crate::plan::tighter(lower.clone(), lo, true).as_ref(),
+                            crate::plan::tighter(upper.clone(), hi, false).as_ref(),
+                        )?;
+                        let batch = reader.index_range_keep_columns(
+                            def.id,
+                            ordered.id,
+                            &range,
+                            &rizzdb_txn::IndexKeep::All,
+                            &[],
+                        )?;
+                        crate::budget::charge_batch(&batch);
+                        crate::budget::check()?;
+                        inside = inside.or(&Candidates::from_sorted(
+                            batch.row_ids.iter().map(|id| id.sequence),
+                        ));
+                    }
+                    edge_rows.and_not(&inside)
+                }
+                None => {
+                    let ids: Vec<RowId> = edge_rows.iter().map(RowId::new).collect();
+                    let batch = reader.fetch_rows_columns(def.id, &ids, &[c])?;
+                    crate::budget::charge_batch(&batch);
+                    crate::budget::check()?;
+                    let range = rizzdb_core::ValueRange {
+                        column: c,
+                        lower: lower.clone(),
+                        upper: upper.clone(),
+                    };
+                    let column = &batch.columns[0];
+                    let seqs = (0..batch.row_ids.len())
+                        .filter(|r| !range.matches(&column.get(*r)))
+                        .map(|r| batch.row_ids[r].sequence);
+                    Candidates::from_sorted(seqs)
+                }
             };
-            let column = &batch.columns[0];
-            let seqs = (0..batch.row_ids.len())
-                .filter(|r| !range.matches(&column.get(*r)))
-                .map(|r| batch.row_ids[r].sequence);
-            outside = Candidates::from_sorted(seqs);
         }
         *rest = trial;
         conds.push(BitmapCond {
