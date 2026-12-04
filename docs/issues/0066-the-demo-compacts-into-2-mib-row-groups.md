@@ -1,7 +1,8 @@
 ---
 id: ISS-0066
 title: "The demo compacts into 2 MiB row groups"
-status: in-progress
+status: done
+closed: 2026-12-04
 priority: P1
 milestone: MS-0006
 depends: []
@@ -47,3 +48,21 @@ created: 2026-12-04
 | narrow range | 642, 3.89 MB | 362, 7.63 MB |
 | category filters | 371, 2.59 MB | 217, 5.24 MB |
 | analytics | 269, 2.37 MB | 231, 5.61 MB |
+
+## Outcome
+
+Not adopted: deployed, measured, reverted (the option and the demo setting). Full measurement
+of bc76a2c (run 47274270935) against 4d3ca75 (run 47268184745), E2 medians of 3 with each
+reading's file reads:
+
+| request | 512 KiB: ms (reads, file_read ms) | 2 MiB: ms (reads, file_read ms) |
+| --- | --- | --- |
+| stats preset | 292 (826, 109-254) | 289 (210, 176-217) |
+| Laptops preset | 335 (414, 206-283) | 324 (105, 220-245) |
+| search price desc | 293 (679, 130-253) | 354 (244, 205-293) |
+| search page 3 | 212 (435, 96-270) | 322 (126, 224-302) |
+
+A quarter of the reads took as long: the deployed first-request reads are not priced by
+their count (nor by their bytes: 1.6 MB and 4.5 MB both ~200 ms). They behave as the first
+touch of the image's file regions a request spans (a scan of two columns spans the table's
+whole files), which a group size does not change. E1, E3, E4, E5 stayed met.
