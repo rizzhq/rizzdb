@@ -346,7 +346,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         &'r self,
         t: TableId,
         columns: &'r [ColumnId],
-        filter: Option<&'r ValueRange>,
+        filter: &'r [ValueRange],
     ) -> Result<Batches<'r>> {
         if self.by_id.contains_key(&t) {
             return self.rows(t, columns);

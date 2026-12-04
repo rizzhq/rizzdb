@@ -635,7 +635,7 @@ fn a_batch_stream_surfaces_the_read_error_and_ends() {
     let cols = [ColumnId::ZERO, ColumnId::new(1)];
     s.faults.fail_reads(true);
     let tx = e.begin_read_only();
-    match tx.table_columns(f, &cols, None) {
+    match tx.table_columns(f, &cols, &[]) {
         Err(err) => assert!(is_injected(&err), "{err:?}"),
         Ok(mut stream) => {
             let first = stream.next().unwrap();
@@ -644,13 +644,13 @@ fn a_batch_stream_surfaces_the_read_error_and_ends() {
         }
     }
     assert!(is_injected(
-        &tx.scan_table_columns(f, &cols, None).unwrap_err()
+        &tx.scan_table_columns(f, &cols, &[]).unwrap_err()
     ));
     let rows: usize = tx.rows(o).unwrap().map(|b| b.unwrap().row_ids.len()).sum();
     assert_eq!(rows, 3);
     s.faults.fail_reads(false);
     let rows: usize = tx
-        .table_columns(f, &cols, None)
+        .table_columns(f, &cols, &[])
         .unwrap()
         .map(|b| b.unwrap().row_ids.len())
         .sum();

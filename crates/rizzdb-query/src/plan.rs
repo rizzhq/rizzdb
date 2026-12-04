@@ -70,10 +70,11 @@ pub enum Scan {
         keep: rizzdb_txn::IndexKeep,
     },
     /// Phase 15: the table authority's columnar scan of the needed columns, with an optional
-    /// one-column pushdown (the residual filter stays).
+    /// pushdown: a conjunction of ranges, one per column, that the scan decides (the residual
+    /// filter holds the rest).
     TableColumns {
         /// Pushed-down range.
-        pushdown: Option<ValueRange>,
+        pushdown: Vec<ValueRange>,
     },
     /// Phase 31: a constant-folded empty scan (contradictory filter or `LIMIT 0`) that reads
     /// no rows from storage.
@@ -888,16 +889,14 @@ fn keep_of(
     }
 }
 
-/// The pushdown of a columnar scan over `columns`: on the column of the first usable conjunct
-/// on one of them that is not Json (Phase 7b's rule), every usable conjunct on that column
-/// folded into one range, the tighter bound winning and `Excluded` at equal values (Phase 30a
-/// item 20). Contradictory conjuncts keep the first one's range alone: an empty range has no
-/// form, and the residual filter answers them.
-fn pushdown_of(
-    def: &TableDef,
-    columns: &[ColumnId],
+/// The range of the usable conjuncts on `column`, the tighter bound winning and `Excluded` at
+/// equal values (Phase 30a item 20), and whether it is exact: `false` for contradictory
+/// conjuncts, which give the first one's range alone (an empty range has no form; the
+/// residual filter answers them). `None` without a conjunct on the column.
+fn column_range(
     conjuncts: &[(ColumnId, CmpOp, Value)],
-) -> Option<ValueRange> {
+    column: ColumnId,
+) -> Option<(ValueRange, bool)> {
     let bounds = |op: CmpOp, v: &Value| match op {
         CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v.clone())),
         CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
@@ -906,11 +905,10 @@ fn pushdown_of(
         CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
         CmpOp::Ne => unreachable!("filtered"),
     };
-    let (column, op, v) = conjuncts.iter().find(|(c, _, _)| {
-        columns.contains(c) && def.columns[c.index()].data_type != DataType::Json
-    })?;
+    let mut on_column = conjuncts.iter().filter(|(c, _, _)| *c == column);
+    let (_, op, v) = on_column.clone().next()?;
     let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
-    for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| c == column) {
+    for (_, op, v) in &mut on_column {
         let (l, u) = bounds(*op, v);
         lower = tighter(lower, l, true);
         upper = tighter(upper, u, false);
@@ -926,11 +924,35 @@ fn pushdown_of(
     if empty {
         (lower, upper) = bounds(*op, v);
     }
-    Some(ValueRange {
-        column: *column,
-        lower,
-        upper,
-    })
+    Some((
+        ValueRange {
+            column,
+            lower,
+            upper,
+        },
+        !empty,
+    ))
+}
+
+/// The pushdown of a columnar scan over `columns`: one range per column that has a usable
+/// conjunct and is not Json (Phase 7b's rule), in the order of the columns' first conjuncts,
+/// each folded from every usable conjunct on its column ([`column_range`]).
+fn pushdown_of(
+    def: &TableDef,
+    columns: &[ColumnId],
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> Vec<ValueRange> {
+    let mut out: Vec<ValueRange> = Vec::new();
+    for (c, _, _) in conjuncts {
+        if columns.contains(c)
+            && def.columns[c.index()].data_type != DataType::Json
+            && !out.iter().any(|r| r.column == *c)
+            && let Some((range, _)) = column_range(conjuncts, *c)
+        {
+            out.push(range);
+        }
+    }
+    out
 }
 
 /// Phase 15: the table-columns scan with its pushdown on any table column.
@@ -1257,6 +1279,9 @@ fn residual_for_bitmap(
 /// - `Scan::RowPoints`: drops the conjuncts that are exactly the list of keys.
 /// - `Scan::OrderedIndex`: drops exact equality-prefix conjuncts and exact range conjuncts on
 ///   the next column for non-`Float64` key types (Phase 32).
+/// - `Scan::TableColumns`: drops the usable conjuncts on a column whose pushed range is the
+///   fold of them all (the scan keeps exactly the rows inside every range, in the order of
+///   values the comparison uses; contradictory conjuncts stay).
 fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<BoundExpr> {
     let filter = filter?;
     match scan {
@@ -1321,6 +1346,31 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
                         }
                         _ => false,
                     }
+                });
+                if !answered {
+                    kept.push(e.clone());
+                }
+            });
+            combine_conjuncts(kept)
+        }
+        Scan::TableColumns { pushdown } => {
+            let conjuncts = usable_conjuncts(def, Some(filter));
+            let decided = |c: ColumnId| {
+                pushdown.iter().any(|r| {
+                    r.column == c
+                        && column_range(&conjuncts, c)
+                            .is_some_and(|(range, exact)| exact && range == *r)
+                })
+            };
+            let mut kept = Vec::new();
+            filter.for_each_conjunct(&mut |e| {
+                let answered = e.as_column_cmp().is_some_and(|(c, op, v)| {
+                    op != CmpOp::Ne
+                        && def
+                            .columns
+                            .get(c.index())
+                            .is_some_and(|d| d.data_type.admits(v))
+                        && decided(c)
                 });
                 if !answered {
                     kept.push(e.clone());
@@ -1492,15 +1542,23 @@ impl fmt::Display for Plan {
                     Self::bound(upper, false)
                 )
             }
-            Scan::TableColumns { pushdown } => match pushdown {
-                None => format!("TableColumnsScan {table}"),
-                Some(r) => format!(
-                    "TableColumnsScan {table} pushdown={} in {}, {}",
-                    self.column_name(r.column),
-                    Self::bound(&r.lower, true),
-                    Self::bound(&r.upper, false)
-                ),
-            },
+            Scan::TableColumns { pushdown } if pushdown.is_empty() => {
+                format!("TableColumnsScan {table}")
+            }
+            Scan::TableColumns { pushdown } => {
+                let ranges: Vec<String> = pushdown
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{} in {}, {}",
+                            self.column_name(r.column),
+                            Self::bound(&r.lower, true),
+                            Self::bound(&r.upper, false)
+                        )
+                    })
+                    .collect();
+                format!("TableColumnsScan {table} pushdown={}", ranges.join(" AND "))
+            }
             Scan::Empty => format!("Empty {table}"),
         });
         if self.forced {

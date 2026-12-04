@@ -63,7 +63,7 @@ impl Synthetic {
         from: usize,
         to: usize,
         columns: &[ColumnId],
-        filter: Option<&ValueRange>,
+        filter: &[ValueRange],
     ) -> Batch {
         let value = |c: usize, i: usize| match c {
             0 => Value::Int64(i64::try_from(i % 10).unwrap()),
@@ -71,7 +71,11 @@ impl Synthetic {
             _ => Value::Int64(i64::try_from(i).unwrap()),
         };
         let rows: Vec<usize> = (from..to)
-            .filter(|i| filter.is_none_or(|f| f.matches(&value(f.column.index(), *i))))
+            .filter(|i| {
+                filter
+                    .iter()
+                    .all(|f| f.matches(&value(f.column.index(), *i)))
+            })
             .collect();
         let n = rows.len();
         let ints = |f: &dyn Fn(usize) -> i64| {
@@ -96,7 +100,7 @@ impl Synthetic {
         }
     }
 
-    fn stream<'r>(&'r self, columns: Vec<ColumnId>, filter: Option<&'r ValueRange>) -> Batches<'r> {
+    fn stream<'r>(&'r self, columns: Vec<ColumnId>, filter: &'r [ValueRange]) -> Batches<'r> {
         let mut next = 0;
         Box::new(std::iter::from_fn(move || {
             if next >= self.rows {
@@ -142,12 +146,12 @@ impl Reader for Synthetic {
         &'r self,
         _t: TableId,
         columns: &'r [ColumnId],
-        filter: Option<&'r ValueRange>,
+        filter: &'r [ValueRange],
     ) -> Result<Batches<'r>> {
         Ok(self.stream(columns.to_vec(), filter))
     }
     fn rows<'r>(&'r self, _t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
-        Ok(self.stream(columns.to_vec(), None))
+        Ok(self.stream(columns.to_vec(), &[]))
     }
 }
 

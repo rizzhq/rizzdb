@@ -325,7 +325,7 @@ pub(crate) fn write_full_state(
         pin_ts,
         crate::table::RowIdRange::all(),
         crate::table::Projection::Rows,
-        None,
+        &[],
     )?;
     writer.push_all(|_after| {
         files.before_read();

@@ -273,7 +273,7 @@ pub trait TableReader: Send + Sync {
         ts: Timestamp,
         range: RowIdRange,
         projection: Projection<'a>,
-        filter: Option<&'a ValueRange>,
+        filter: &'a [ValueRange],
     ) -> Result<Box<dyn ChunkedRead + 'a>>;
 
     /// A chunked read of the rows whose primary key is in a non-empty `range`, in key order
@@ -308,7 +308,7 @@ pub(crate) fn scan_chunk(
 ) -> Result<RowChunk> {
     let range = RowIdRange { after, until: None };
     let chunk = reader
-        .scan(ts, range, Projection::Rows, None)?
+        .scan(ts, range, Projection::Rows, &[])?
         .next_chunk(max)?;
     Ok(RowChunk {
         rows: chunk.fetched.into_rows(),
@@ -367,7 +367,7 @@ pub(crate) fn read_all(
     ts: Timestamp,
     batch: usize,
 ) -> Result<Vec<(RowId, Row)>> {
-    let mut cursor = reader.scan(ts, RowIdRange::all(), Projection::Rows, None)?;
+    let mut cursor = reader.scan(ts, RowIdRange::all(), Projection::Rows, &[])?;
     let mut rows = Vec::new();
     loop {
         let chunk = cursor.next_chunk(batch)?;
@@ -690,7 +690,7 @@ pub(crate) fn latest_rows(
     reader: &dyn TableReader,
     applied_through: Timestamp,
 ) -> Result<Vec<(RowId, Timestamp, Row)>> {
-    let mut cursor = reader.scan(applied_through, RowIdRange::all(), Projection::Rows, None)?;
+    let mut cursor = reader.scan(applied_through, RowIdRange::all(), Projection::Rows, &[])?;
     let mut rows = Vec::new();
     loop {
         let chunk = cursor.next_chunk(WORK_BOUND)?;
@@ -1173,7 +1173,7 @@ impl crate::index::RowSource for dyn TableReader + '_ {
             ts,
             RowIdRange::all(),
             Projection::Rows,
-            None,
+            &[],
         )?))
     }
 

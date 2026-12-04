@@ -229,7 +229,7 @@ fn selection_rules_and_explain() {
     );
     assert_eq!(
         plan_text(&e, &agg.force_access_path(AccessPath::TableColumns)),
-        "Limit 2\n  Sort [sum(value) desc]\n    HashAggregate group=[category] aggs=[sum(value)]\n      Filter (value > 1.0)\n        TableColumnsScan items pushdown=value in (1.0, +∞) (forced)\n"
+        "Limit 2\n  Sort [sum(value) desc]\n    HashAggregate group=[category] aggs=[sum(value)]\n      TableColumnsScan items pushdown=value in (1.0, +∞) (forced)\n"
     );
     // Rule 4: payload is not projected → row store; pk range intersected and normalized.
     assert_eq!(
@@ -689,11 +689,11 @@ fn column_table_planner_rules_and_explain() {
         .agg(sum("value"));
     assert_eq!(
         plan_text(&e, &agg),
-        "HashAggregate group=[category] aggs=[sum(value)]\n  Filter (value > 1.0)\n    TableColumnsScan items pushdown=value in (1.0, +∞)\n"
+        "HashAggregate group=[category] aggs=[sum(value)]\n  TableColumnsScan items pushdown=value in (1.0, +∞)\n"
     );
     assert_eq!(
         plan_text(&e, &agg.clone().force_access_path(AccessPath::TableColumns)),
-        "HashAggregate group=[category] aggs=[sum(value)]\n  Filter (value > 1.0)\n    TableColumnsScan items pushdown=value in (1.0, +∞) (forced)\n"
+        "HashAggregate group=[category] aggs=[sum(value)]\n  TableColumnsScan items pushdown=value in (1.0, +∞) (forced)\n"
     );
     let tx = e.begin();
     let def = tx.table_def(T).unwrap();
@@ -1014,7 +1014,7 @@ fn float_equality_and_order_agree_across_paths() {
 }
 
 /// The forced table-columns plan's pushdown of `filter` on `items`.
-fn pushdown(e: &Engine, filter: rizzdb_query::Expr) -> Option<rizzdb_core::ValueRange> {
+fn pushdown(e: &Engine, filter: rizzdb_query::Expr) -> Vec<rizzdb_core::ValueRange> {
     let q = Query::table("items")
         .filter(filter)
         .force_access_path(AccessPath::TableColumns);
@@ -1100,8 +1100,30 @@ fn a_two_sided_range_pushes_down_both_bounds() {
             range(value, Included(f(1.0)), Included(f(1.0))),
         ),
     ] {
-        assert_eq!(pushdown(&e, filter.clone()), expected, "{filter:?}");
+        // The range of the first conjunct's column.
+        let ranges = pushdown(&e, filter.clone());
+        assert_eq!(ranges.first().cloned(), expected, "{filter:?}");
     }
+    // One range per column, in the order of the columns' first conjuncts; `<>`, an `OR` and
+    // a conjunct between two columns push nothing.
+    let filter = col("id")
+        .gt(lit(2))
+        .and(v().lt(lit(5.0)))
+        .and(col("id").le(lit(4)))
+        .and(col("category").ne(lit("x")))
+        .and(v().gt(lit(0.5)).or(col("id").eq(lit(9))));
+    assert_eq!(
+        pushdown(&e, filter),
+        vec![
+            range(
+                ColumnId::ZERO,
+                Excluded(Value::Int64(2)),
+                Included(Value::Int64(4))
+            )
+            .unwrap(),
+            range(value, Unbounded, Excluded(f(5.0))).unwrap(),
+        ]
+    );
     // Its result, forced to the table columns among the paths, equals the model's.
     let q = Query::table("items")
         .filter(col("id").gt(lit(2)).and(v().gt(lit(1.0))))
@@ -1118,15 +1140,42 @@ fn a_two_sided_range_pushes_down_both_bounds() {
             vec![Value::Int64(6)]
         ]
     );
-    // The explain golden: both bounds, and the whole filter residual.
+    // The explain golden: both bounds, and nothing left for the executor.
     let q = Query::table("items")
         .filter(v().gt(lit(1.0)).and(v().lt(lit(5.0))))
         .select(["id"])
         .force_access_path(AccessPath::TableColumns);
     assert_eq!(
         plan_text(&e, &q),
-        "Project [id]\n  Filter ((value > 1.0) AND (value < 5.0))\n    TableColumnsScan items pushdown=value in (1.0, 5.0) (forced)\n"
+        "Project [id]\n  TableColumnsScan items pushdown=value in (1.0, 5.0) (forced)\n"
     );
+    // Two columns pushed, the conjuncts the scan does not decide left: a `<>`, and a
+    // contradictory pair (its first range is pushed, both conjuncts stay).
+    let q = Query::table("items")
+        .filter(
+            v().gt(lit(1.0))
+                .and(col("id").le(lit(4)))
+                .and(col("category").ne(lit("x"))),
+        )
+        .select(["id"])
+        .force_access_path(AccessPath::TableColumns);
+    assert_eq!(
+        plan_text(&e, &q),
+        "Project [id]\n  Filter (category <> 'x')\n    TableColumnsScan items pushdown=value in (1.0, +∞) AND id in (-∞, 4] (forced)\n"
+    );
+    let q = Query::table("items")
+        .filter(
+            v().gt(lit(5.0))
+                .and(v().lt(lit(1.0)))
+                .and(col("id").le(lit(4))),
+        )
+        .select(["id"])
+        .force_access_path(AccessPath::TableColumns);
+    assert_eq!(
+        plan_text(&e, &q),
+        "Project [id]\n  Filter ((value > 5.0) AND (value < 1.0))\n    TableColumnsScan items pushdown=value in (5.0, +∞) AND id in (-∞, 4] (forced)\n"
+    );
+    assert!(execute(&e.begin(), &q).unwrap().to_rows().is_empty());
 }
 
 /// [`engine`]'s rows and ids 10..106 (`value` = id) in a compacted column-primary `items` of

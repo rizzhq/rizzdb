@@ -378,7 +378,7 @@ impl LsmAuthority {
         let slots = crate::chunked::projected_slots(projection)?;
         let root = self.load();
         let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
-        Ok(crate::chunked::shape(rows, projection, None))
+        Ok(crate::chunked::shape(rows, projection, &[]))
     }
 
     /// The owner of `key` visible at `ts` in `root`.
@@ -694,7 +694,7 @@ impl TableReader for LsmAuthority {
             return Self::columns_in(&root, ids, ts, def, columns);
         }
         let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
-        Ok(crate::chunked::shape(rows, projection, None))
+        Ok(crate::chunked::shape(rows, projection, &[]))
     }
 
     /// Phase 15: `Projection::Columns` over the whole table is the columnar merge over the
@@ -706,7 +706,7 @@ impl TableReader for LsmAuthority {
         ts: Timestamp,
         range: RowIdRange,
         projection: Projection<'a>,
-        filter: Option<&'a ValueRange>,
+        filter: &'a [ValueRange],
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         assert_outside_commit_section();
         let Projection::Columns { def, columns } = projection else {
@@ -731,7 +731,10 @@ impl TableReader for LsmAuthority {
                 .fetch_add(s.values_skipped, Relaxed);
             counters.scan.add(&s.scan);
         });
-        let filter = filter.map(|f| (f.column.index(), f.clone()));
+        let filter: Vec<(usize, ValueRange)> = filter
+            .iter()
+            .map(|f| (f.column.index(), f.clone()))
+            .collect();
         #[cfg(feature = "testing")]
         if merge_all_forced() {
             // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
@@ -813,7 +816,7 @@ struct LsmRowScan<'a> {
     ts: Timestamp,
     until: Option<RowId>,
     projection: Projection<'a>,
-    filter: Option<&'a ValueRange>,
+    filter: &'a [ValueRange],
     done: bool,
 }
 
@@ -823,7 +826,7 @@ impl<'a> LsmRowScan<'a> {
         ts: Timestamp,
         range: RowIdRange,
         projection: Projection<'a>,
-        filter: Option<&'a ValueRange>,
+        filter: &'a [ValueRange],
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         crate::chunked::check_read(projection, filter)?;
         let root = table.load();
@@ -851,7 +854,7 @@ impl ChunkedRead for LsmRowScan<'_> {
         assert_outside_commit_section();
         if self.done {
             return Ok(crate::table::ReadChunk {
-                fetched: crate::chunked::shape(Vec::new(), self.projection, None),
+                fetched: crate::chunked::shape(Vec::new(), self.projection, &[]),
                 examined_through: None,
                 more: false,
             });

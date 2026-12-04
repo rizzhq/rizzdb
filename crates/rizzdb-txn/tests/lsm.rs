@@ -332,7 +332,7 @@ fn runtime_orphan_scan_spares_runs_a_reader_holds() {
         .collect();
     let tx = e.begin_read_only();
     let columns = [ColumnId::ZERO, ColumnId::new(1)];
-    let mut stream = tx.table_columns(t, &columns, None).unwrap();
+    let mut stream = tx.table_columns(t, &columns, &[]).unwrap();
     // The first install of this process: a compaction retiring runs of the chosen manifest.
     assert!(e.lsm_compact(t).unwrap());
     let now: std::collections::BTreeSet<String> = e

@@ -91,7 +91,7 @@ pub struct Recorded<'a> {
     tx: &'a Txn<'a>,
     batches: RefCell<Vec<Batch>>,
     /// Phase 27 item 27a/1: the columns and pushdown of the last `table_columns` call.
-    seen: RefCell<Option<(Vec<ColumnId>, Option<ValueRange>)>>,
+    seen: RefCell<Option<(Vec<ColumnId>, Vec<ValueRange>)>>,
 }
 
 fn unsupported<T>() -> Result<T> {
@@ -123,9 +123,9 @@ impl Reader for Recorded<'_> {
         &'r self,
         _t: TableId,
         columns: &'r [ColumnId],
-        filter: Option<&'r ValueRange>,
+        filter: &'r [ValueRange],
     ) -> Result<Batches<'r>> {
-        *self.seen.borrow_mut() = Some((columns.to_vec(), filter.cloned()));
+        *self.seen.borrow_mut() = Some((columns.to_vec(), filter.to_vec()));
         let batches = std::mem::take(&mut *self.batches.borrow_mut());
         Ok(Box::new(batches.into_iter().map(Ok)))
     }
@@ -191,7 +191,7 @@ fn regroup(batches: &[Batch], rows: usize) -> Vec<Batch> {
 fn drain(tx: &Txn<'_>, t: TableId, columns: &[ColumnId]) -> (Vec<Batch>, Duration) {
     let t0 = Instant::now();
     let batches: Vec<Batch> = tx
-        .table_columns(t, columns, None)
+        .table_columns(t, columns, &[])
         .expect("stream")
         .map(|b| b.expect("batch"))
         .collect();
@@ -892,7 +892,8 @@ pub fn q3_steps(engine: &Engine, wide: &Engine, reps: usize) -> Q3Steps {
     };
     rizzdb_query::execute(&probe, &q3).expect("Q3 over an empty replay");
     let (cols, filter) = probe.seen.take().expect("Q3 reads table columns");
-    let range = filter.expect("Q3 pushes its filter down");
+    // The replica follows one range: Q3 filters one column.
+    let [range] = <[ValueRange; 1]>::try_from(filter).expect("Q3 pushes one range down");
     let types: Vec<rizzdb_core::DataType> = cols
         .iter()
         .map(|c| def.columns[c.index()].data_type)
@@ -931,7 +932,7 @@ pub fn q3_steps(engine: &Engine, wide: &Engine, reps: usize) -> Q3Steps {
     let drain_q3 = |tx: &Txn<'_>| {
         let t0 = Instant::now();
         let batches: Vec<Batch> = tx
-            .table_columns(t, &cols, Some(&range))
+            .table_columns(t, &cols, std::slice::from_ref(&range))
             .expect("stream")
             .map(|b| b.expect("batch"))
             .collect();
