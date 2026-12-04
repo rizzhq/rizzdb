@@ -327,7 +327,11 @@ fn columns_range(tx: &rizzdb_txn::Txn<'_>, lo: u64, hi: u64) -> Vec<(u64, u64)> 
         upper: std::ops::Bound::Excluded(Value::Int64(i64::try_from(hi).expect("k"))),
     };
     let batch = tx
-        .scan_table_columns(T, &[ColumnId::ZERO, ColumnId::new(1)], Some(&range))
+        .scan_table_columns(
+            T,
+            &[ColumnId::ZERO, ColumnId::new(1)],
+            std::slice::from_ref(&range),
+        )
         .expect("table-columns scan");
     sorted_pairs(&batch, lo, hi, "table-columns scan")
 }

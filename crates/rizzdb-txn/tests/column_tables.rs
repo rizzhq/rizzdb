@@ -205,7 +205,9 @@ fn scan_table_columns_overlays_own_writes_on_every_storage() {
             (vec![ColumnId::new(1)], None),
             (vec![], Some(&filter)),
         ] {
-            let got = tx.scan_table_columns(t, &columns, filter).unwrap();
+            let got = tx
+                .scan_table_columns(t, &columns, filter.map_or(&[][..], std::slice::from_ref))
+                .unwrap();
             let want: Vec<(rizzdb_core::RowId, Vec<Value>)> = tx
                 .scan(t)
                 .unwrap()
@@ -337,7 +339,9 @@ fn new_types_through_every_storage() {
             };
             let columns = [ColumnId::new(2), ColumnId::new(1)];
             let skipped = e.lsm_stats().column_values_skipped;
-            let got = tx.scan_table_columns(t, &columns, Some(&filter)).unwrap();
+            let got = tx
+                .scan_table_columns(t, &columns, std::slice::from_ref(&filter))
+                .unwrap();
             if storage == RowStorage::Column {
                 // Review of items 4–5b (finding 2): the `Date` zone maps exclude blocks.
                 assert!(
@@ -389,7 +393,7 @@ fn scan_counters_on_the_phase_15_merge() {
     let before = e.lsm_stats().scan;
     let tx = e.begin_read_only();
     let columns = [ColumnId::ZERO, ColumnId::new(1)];
-    let (got, s) = rizzdb_txn::capture_scan_stats(|| tx.scan_table_columns(t, &columns, None));
+    let (got, s) = rizzdb_txn::capture_scan_stats(|| tx.scan_table_columns(t, &columns, &[]));
     assert_eq!(got.unwrap().row_ids.len(), 320);
     assert_eq!(
         (s.rows_examined, s.rows_merged, s.rows_emitted),
@@ -413,8 +417,9 @@ fn scan_counters_on_the_phase_15_merge() {
         lower: std::ops::Bound::Included(Value::Int64(250)),
         upper: std::ops::Bound::Unbounded,
     };
-    let (got, f) =
-        rizzdb_txn::capture_scan_stats(|| tx.scan_table_columns(t, &columns, Some(&filter)));
+    let (got, f) = rizzdb_txn::capture_scan_stats(|| {
+        tx.scan_table_columns(t, &columns, std::slice::from_ref(&filter))
+    });
     assert_eq!(got.unwrap().row_ids.len(), 70);
     assert_eq!(
         (f.rows_examined, f.rows_merged, f.rows_emitted),
@@ -431,7 +436,7 @@ fn scan_counters_on_the_phase_15_merge() {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let tx = e.begin_read_only();
-                tx.scan_table_columns(t, &columns, None).unwrap();
+                tx.scan_table_columns(t, &columns, &[]).unwrap();
             });
         });
     });

@@ -241,7 +241,7 @@ fn column_scan_rows(
     a: &dyn Storage,
     t: Timestamp,
     columns: &[ColumnId],
-    filter: Option<&rizzdb_core::ValueRange>,
+    filter: &[rizzdb_core::ValueRange],
     max: usize,
 ) -> Vec<(RowId, Vec<Value>)> {
     let def = def();
@@ -276,7 +276,7 @@ fn assert_column_scans_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Tim
             columns: &[ColumnId::ZERO],
         };
         let mut scan = a
-            .scan(t, crate::table::RowIdRange::all(), projection, None)
+            .scan(t, crate::table::RowIdRange::all(), projection, &[])
             .unwrap();
         assert!(matches!(scan.next_chunk(0), Err(Error::Unsupported { .. })));
     }
@@ -324,7 +324,13 @@ fn assert_column_scans_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Tim
                 .collect();
             for max in [1, 3, 1_000] {
                 assert_eq!(
-                    column_scan_rows(lsm, t, &columns, filter.as_ref(), max),
+                    column_scan_rows(
+                        lsm,
+                        t,
+                        &columns,
+                        filter.as_ref().map_or(&[][..], std::slice::from_ref),
+                        max
+                    ),
                     want,
                     "column scan of {columns:?} filtered by {filter:?} in chunks of {max} at {t}"
                 );
@@ -428,7 +434,9 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
         };
         let mut seen = Vec::new();
         for a in [lsm, reference as &dyn Storage] {
-            let mut cursor = a.scan(t, range, projected, Some(&filter)).unwrap();
+            let mut cursor = a
+                .scan(t, range, projected, std::slice::from_ref(&filter))
+                .unwrap();
             let mut rows = Vec::new();
             loop {
                 let chunk = cursor.next_chunk(2).unwrap();
@@ -1610,13 +1618,28 @@ fn a_zone_excluded_block_still_hides_older_versions() {
         upper: Bound::Unbounded,
     };
     let before = f.env.counters.column_values_skipped.load(Ordering::Relaxed);
-    assert!(column_scan_rows(&f.lsm, ts(2), &[ColumnId::new(1)], Some(&filter), 10).is_empty());
+    assert!(
+        column_scan_rows(
+            &f.lsm,
+            ts(2),
+            &[ColumnId::new(1)],
+            std::slice::from_ref(&filter),
+            10
+        )
+        .is_empty()
+    );
     assert!(
         f.env.counters.column_values_skipped.load(Ordering::Relaxed) > before,
         "the newer run's block was skipped by its zone"
     );
     assert_eq!(
-        column_scan_rows(&f.lsm, ts(1), &[ColumnId::new(1)], Some(&filter), 10),
+        column_scan_rows(
+            &f.lsm,
+            ts(1),
+            &[ColumnId::new(1)],
+            std::slice::from_ref(&filter),
+            10
+        ),
         vec![(row_id(s), vec![Value::text("zz")])]
     );
     assert_column_scans_equal(&f.lsm, &reference, ts(2));

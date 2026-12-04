@@ -784,7 +784,7 @@ impl<'e> Txn<'e> {
         }
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-            crate::chunked::column_positions(&def, columns, None)?;
+            crate::chunked::column_positions(&def, columns, &[])?;
             let mut out = Batch {
                 row_ids: Vec::new(),
                 columns: columns
@@ -827,7 +827,7 @@ impl<'e> Txn<'e> {
         &self,
         t: TableId,
         columns: &[ColumnId],
-        filter: Option<&ValueRange>,
+        filter: &[ValueRange],
     ) -> Result<Batch> {
         crate::batch_stream::collect(self.table_columns(t, columns, filter)?)
     }
@@ -846,7 +846,7 @@ impl<'e> Txn<'e> {
         &'t self,
         t: TableId,
         columns: &'t [ColumnId],
-        filter: Option<&'t ValueRange>,
+        filter: &'t [ValueRange],
     ) -> Result<crate::BatchStream<'t>> {
         self.guarded(Some(t), || {
             crate::BatchStream::open(self, t, Some(columns), false, filter)
@@ -861,7 +861,7 @@ impl<'e> Txn<'e> {
     /// `UnknownTable`; a storage read error.
     pub fn rows<'t>(&'t self, t: TableId) -> Result<crate::BatchStream<'t>> {
         self.guarded(Some(t), || {
-            crate::BatchStream::open(self, t, None, true, None)
+            crate::BatchStream::open(self, t, None, true, &[])
         })
     }
 
@@ -878,7 +878,7 @@ impl<'e> Txn<'e> {
         columns: &'t [ColumnId],
     ) -> Result<crate::BatchStream<'t>> {
         self.guarded(Some(t), || {
-            crate::BatchStream::open(self, t, Some(columns), true, None)
+            crate::BatchStream::open(self, t, Some(columns), true, &[])
         })
     }
 

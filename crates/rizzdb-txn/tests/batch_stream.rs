@@ -91,7 +91,7 @@ fn engines() -> Vec<(&'static str, Engine, TableId)> {
 }
 
 /// The overlaid view projected and filtered, from `Txn::scan` (the reference result).
-fn expected(tx: &Txn<'_>, t: TableId, columns: &[ColumnId], filter: Option<&ValueRange>) -> Batch {
+fn expected(tx: &Txn<'_>, t: TableId, columns: &[ColumnId], filter: &[ValueRange]) -> Batch {
     let def = tx.table_def(t).unwrap();
     let mut out = Batch {
         row_ids: Vec::new(),
@@ -101,7 +101,7 @@ fn expected(tx: &Txn<'_>, t: TableId, columns: &[ColumnId], filter: Option<&Valu
             .collect(),
     };
     for (id, r) in tx.scan(t).unwrap() {
-        if filter.is_some_and(|f| !f.matches(r.slot(&def, f.column))) {
+        if filter.iter().any(|f| !f.matches(r.slot(&def, f.column))) {
             continue;
         }
         out.row_ids.push(id);
@@ -181,21 +181,24 @@ fn streams_are_bounded_and_equal_the_overlaid_scan() {
         let ro = e.begin_read_only();
         for (what, txn) in [("read-write", &tx), ("read-only", &ro)] {
             for (columns, f) in [(&all[..], None), (&some[..], Some(&filter))] {
-                let want = expected(txn, t, columns, f);
+                let want = expected(txn, t, columns, f.map_or(&[][..], std::slice::from_ref));
                 let got = collect_checked(
-                    txn.table_columns(t, columns, f).unwrap(),
+                    txn.table_columns(t, columns, f.map_or(&[][..], std::slice::from_ref))
+                        .unwrap(),
                     64,
                     Shape::Columns,
                 );
                 assert_eq!(got, want.rows(), "{name} {what} table_columns {f:?}");
-                let collected = txn.scan_table_columns(t, columns, f).unwrap();
+                let collected = txn
+                    .scan_table_columns(t, columns, f.map_or(&[][..], std::slice::from_ref))
+                    .unwrap();
                 assert_eq!(collected.rows(), want.rows(), "{name} {what} collected");
             }
-            let want = expected(txn, t, &all, None);
+            let want = expected(txn, t, &all, &[]);
             let got = collect_checked(txn.rows(t).unwrap(), 64, Shape::Rows);
             assert_eq!(got, want.rows(), "{name} {what} rows");
             // The row path's stream of some columns only (`Scan::RowFull`).
-            let want = expected(txn, t, &some, None);
+            let want = expected(txn, t, &some, &[]);
             let got = collect_checked(txn.rows_columns(t, &some).unwrap(), 64, Shape::Rows);
             assert_eq!(got, want.rows(), "{name} {what} rows_columns");
         }

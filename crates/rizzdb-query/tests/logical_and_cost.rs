@@ -130,7 +130,7 @@ impl Reader for CountingReader<'_> {
         &'r self,
         t: TableId,
         columns: &'r [ColumnId],
-        filter: Option<&'r ValueRange>,
+        filter: &'r [ValueRange],
     ) -> Result<Batches<'r>> {
         self.storage_calls.fetch_add(1, Ordering::Relaxed);
         Reader::table_columns(self.inner, t, columns, filter)

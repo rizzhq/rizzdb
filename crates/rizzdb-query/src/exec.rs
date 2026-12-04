@@ -199,7 +199,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             return Ok(Input::Stream(reader.table_columns(
                 t,
                 &plan.needed,
-                pushdown.as_ref(),
+                pushdown,
             )?));
         }
     })))

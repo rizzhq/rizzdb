@@ -400,7 +400,11 @@ fn every_read_path_conforms_rows_to_the_snapshot() {
     };
     let tx = e.begin_read_only();
     let batch = tx
-        .scan_table_columns(t, &[ColumnId::ZERO, ColumnId::new(2), n], Some(&filter))
+        .scan_table_columns(
+            t,
+            &[ColumnId::ZERO, ColumnId::new(2), n],
+            std::slice::from_ref(&filter),
+        )
         .unwrap();
     assert_eq!(batch.len(), 4, "the four old rows read the default 7");
     for (_, values) in batch.rows() {
@@ -419,9 +423,7 @@ fn every_read_path_conforms_rows_to_the_snapshot() {
         tx.facet_counts(i).unwrap(),
         vec![(Value::Int64(1), 1), (Value::Int64(7), 4)]
     );
-    let projected = tx
-        .scan_table_columns(t, &[ColumnId::ZERO, n], None)
-        .unwrap();
+    let projected = tx.scan_table_columns(t, &[ColumnId::ZERO, n], &[]).unwrap();
     assert_eq!(projected.len(), 5);
     assert_eq!(
         projected
@@ -478,9 +480,13 @@ fn an_lsm_table_reads_a_dropped_slot_as_null() {
         upper: Bound::Included(Value::text("a")),
     };
     let read = |tx: &rizzdb_txn::Txn<'_>| {
-        tx.scan_table_columns(t, &[ColumnId::ZERO, ColumnId::new(2)], Some(&filter))
-            .unwrap()
-            .rows()
+        tx.scan_table_columns(
+            t,
+            &[ColumnId::ZERO, ColumnId::new(2)],
+            std::slice::from_ref(&filter),
+        )
+        .unwrap()
+        .rows()
     };
     let old = read(&before);
     assert_eq!(old.len(), 40);
@@ -617,7 +623,11 @@ fn evolve_like_the_reference(storage: RowStorage, crash: bool) {
     };
     let defaults = |e: &Engine| {
         e.begin_read_only()
-            .scan_table_columns(t, &[ColumnId::ZERO, ColumnId::new(1)], Some(&filter))
+            .scan_table_columns(
+                t,
+                &[ColumnId::ZERO, ColumnId::new(1)],
+                std::slice::from_ref(&filter),
+            )
             .unwrap()
             .rows()
     };

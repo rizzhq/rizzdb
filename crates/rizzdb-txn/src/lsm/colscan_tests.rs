@@ -121,7 +121,7 @@ fn scan(
     f: &Fixture,
     t: Timestamp,
     columns: &[ColumnId],
-    filter: Option<&ValueRange>,
+    filter: &[ValueRange],
     max: usize,
     oracle: bool,
 ) -> (Vec<(RowId, Vec<Value>)>, Vec<Shape>) {
@@ -170,7 +170,7 @@ fn merge_all_oracle(
     f: &Fixture,
     t: Timestamp,
     columns: &[ColumnId],
-    filter: Option<&ValueRange>,
+    filter: &[ValueRange],
 ) -> rizzdb_lsm::colscan::MergeAllScan {
     let positions = crate::chunked::column_positions(&f.def, columns, filter).unwrap();
     let input = rizzdb_lsm::colscan::ColumnScanInput::new(f.lsm.load(), |root| {
@@ -187,7 +187,10 @@ fn merge_all_oracle(
         &f.lsm.schema().format,
         &f.def,
         &positions,
-        filter.map(|r| (r.column.index(), r.clone())),
+        filter
+            .iter()
+            .map(|r| (r.column.index(), r.clone()))
+            .collect(),
         Box::new(|_| {}),
     )
     .unwrap()
@@ -198,12 +201,16 @@ fn want(
     r: &RefAuthority,
     t: Timestamp,
     columns: &[ColumnId],
-    filter: Option<&ValueRange>,
+    filter: &[ValueRange],
 ) -> Vec<(RowId, Vec<Value>)> {
     crate::table::read_all(r, t, WORK_BOUND)
         .unwrap()
         .into_iter()
-        .filter(|(_, row)| filter.is_none_or(|f| f.matches(&row.values()[f.column.index()])))
+        .filter(|(_, row)| {
+            filter
+                .iter()
+                .all(|f| f.matches(&row.values()[f.column.index()]))
+        })
         .map(|(id, row)| {
             (
                 id,
@@ -251,25 +258,45 @@ fn assert_contract(rows: &[(RowId, Vec<Value>)], shapes: &[Shape], what: &str) {
     }
 }
 
-/// The filters the checks run: none, a key range, an empty key range, a text range.
-fn filters() -> Vec<Option<ValueRange>> {
+/// The filters the checks run: none, a key range, an empty key range, a text range, and
+/// conjunctions: the key and the text ranges in both orders, a text range no row passes after a
+/// key range, and three ranges with two on the text column.
+fn filters() -> Vec<Vec<ValueRange>> {
+    let keys = ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(5)),
+        upper: Bound::Excluded(Value::Int64(40)),
+    };
+    let no_keys = ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(1_000_000)),
+        upper: Bound::Unbounded,
+    };
+    let text = ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Included(Value::text("xxxx")),
+        upper: Bound::Unbounded,
+    };
+    let short = ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Unbounded,
+        upper: Bound::Excluded(Value::text("xxxxxx")),
+    };
+    let no_text = ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Excluded(Value::text("y")),
+        upper: Bound::Unbounded,
+    };
     vec![
-        None,
-        Some(ValueRange {
-            column: ColumnId::ZERO,
-            lower: Bound::Included(Value::Int64(5)),
-            upper: Bound::Excluded(Value::Int64(40)),
-        }),
-        Some(ValueRange {
-            column: ColumnId::ZERO,
-            lower: Bound::Included(Value::Int64(1_000_000)),
-            upper: Bound::Unbounded,
-        }),
-        Some(ValueRange {
-            column: ColumnId::new(1),
-            lower: Bound::Included(Value::text("xxxx")),
-            upper: Bound::Unbounded,
-        }),
+        vec![],
+        vec![keys.clone()],
+        vec![no_keys.clone()],
+        vec![text.clone()],
+        vec![keys.clone(), text.clone()],
+        vec![text.clone(), keys.clone()],
+        vec![keys.clone(), no_text],
+        vec![text.clone(), no_keys],
+        vec![text, keys, short],
     ]
 }
 
@@ -288,11 +315,11 @@ fn assert_scans_equal(h: &H, t: Timestamp) {
         vec![],
     ] {
         for filter in filters() {
-            let want = want(&h.r, t, &columns, filter.as_ref());
+            let want = want(&h.r, t, &columns, &filter);
             for max in [1, 2, 3, 7, 1_000] {
                 let what = format!("{columns:?} {filter:?} max {max} at {t}");
-                let (rows, shapes) = scan(&h.f, t, &columns, filter.as_ref(), max, false);
-                let (oracle, _) = scan(&h.f, t, &columns, filter.as_ref(), max, true);
+                let (rows, shapes) = scan(&h.f, t, &columns, &filter, max, false);
+                let (oracle, _) = scan(&h.f, t, &columns, &filter, max, true);
                 assert_eq!(rows, oracle, "the scan against merge_all, {what}");
                 assert_eq!(oracle, want, "merge_all {what}");
                 assert_contract(&rows, &shapes, &what);
@@ -396,14 +423,14 @@ fn two_sources_offering_one_entry_are_an_engine_bug() {
         let twice = vec![root.mem.rows.clone(), root.mem.rows.clone()];
         (twice, root.version.clone())
     });
-    let positions = crate::chunked::column_positions(&h.f.def, &[ColumnId::ZERO], None).unwrap();
+    let positions = crate::chunked::column_positions(&h.f.def, &[ColumnId::ZERO], &[]).unwrap();
     let mut s = rizzdb_lsm::colscan::LsmColumnScan::new(
         input,
         ts(h.now),
         &h.f.lsm.schema().format,
         &h.f.def,
         &positions,
-        None,
+        Vec::new(),
         Box::new(|_| {}),
     )
     .unwrap();
@@ -449,14 +476,14 @@ fn two_runs_offering_one_entry_are_an_engine_bug() {
         let version = rizzdb_lsm::Version::new(both, root.version.keys().clone());
         (Vec::new(), Arc::new(version))
     });
-    let positions = crate::chunked::column_positions(&h.f.def, &[ColumnId::ZERO], None).unwrap();
+    let positions = crate::chunked::column_positions(&h.f.def, &[ColumnId::ZERO], &[]).unwrap();
     let mut s = rizzdb_lsm::colscan::LsmColumnScan::new(
         input,
         ts(h.now),
         &h.f.lsm.schema().format,
         &h.f.def,
         &positions,
-        None,
+        Vec::new(),
         Box::new(|_| {}),
     )
     .unwrap();
@@ -562,7 +589,7 @@ fn counters(
     h: &H,
     t: Timestamp,
     columns: &[ColumnId],
-    filter: Option<&ValueRange>,
+    filter: &[ValueRange],
     max: usize,
 ) -> (Vec<(RowId, Vec<Value>)>, crate::ScanStats) {
     let ((rows, _), stats) =
@@ -588,7 +615,7 @@ fn compacted_table_scans_without_merge() {
     let mut h = H::new(16, 16);
     h.insert(0..100);
     h.compact();
-    let (_, s) = counters(&h, ts(h.now), &KV, None, 1_000);
+    let (_, s) = counters(&h, ts(h.now), &KV, &[], 1_000);
     assert_eq!((s.rows_merged, s.rows_local), (0, 0));
     assert_eq!(s.groups_bulk, s.groups_total);
     assert_eq!((s.rows_bulk, s.rows_emitted), (100, 100));
@@ -603,7 +630,7 @@ fn memtable_entry_inside_a_deep_group_merges_one_row() {
     let seqs = h.insert(0..40);
     h.compact();
     h.commit(vec![put(seqs[20], row(20, 7))]);
-    let (_, s) = counters(&h, ts(h.now), &KV, None, 1_000);
+    let (_, s) = counters(&h, ts(h.now), &KV, &[], 1_000);
     assert_eq!(s.rows_merged, 1);
     assert_eq!((s.rows_bulk, s.groups_bulk, s.groups_total), (39, 1, 1));
     assert_eq!(s.rows_emitted, 40);
@@ -632,7 +659,7 @@ fn zone_excluded_isolated_group_reads_no_chunk() {
     h.insert(0..32); // two dense groups: k 0..16 and 16..32
     h.compact();
     let filter = keys_from(16);
-    let (rows, s) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    let (rows, s) = counters(&h, ts(h.now), &KV, std::slice::from_ref(&filter), 1_000);
     assert_eq!(rows.len(), 16);
     assert_eq!((s.groups_skipped, s.rows_skipped), (1, 16));
     // The other group: dense, so its slots only (k, v): no sequences chunk.
@@ -640,7 +667,14 @@ fn zone_excluded_isolated_group_reads_no_chunk() {
     assert_eq!((s.groups_loaded, s.rows_bulk), (1, 16));
     // skipped_group_is_one_unit: at max 1 the skip is a chunk of its own, examined through the
     // group's last sequence.
-    let (rows, shapes) = scan(&h.f, ts(h.now), &KV, Some(&filter), 1, false);
+    let (rows, shapes) = scan(
+        &h.f,
+        ts(h.now),
+        &KV,
+        std::slice::from_ref(&filter),
+        1,
+        false,
+    );
     assert_eq!(rows.len(), 16);
     assert_eq!(
         shapes[0],
@@ -666,7 +700,7 @@ fn zone_excluded_group_with_an_older_overlap_is_merged() {
     h.flush();
     assert_eq!(h.f.lsm.status().row_runs[0], 2);
     let filter = keys_from(1_000);
-    let (rows, s) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    let (rows, s) = counters(&h, ts(h.now), &KV, std::slice::from_ref(&filter), 1_000);
     assert!(rows.is_empty());
     assert_eq!(s.groups_skipped, 0);
     assert_eq!(s.rows_merged, 16);
@@ -680,11 +714,11 @@ fn versions_above_the_snapshot_resolve_locally() {
     let t = ts(h.now);
     h.commit(vec![put(seqs[3], row(3, 9)), put(seqs[9], row(9, 9))]);
     h.compact();
-    let (rows, s) = counters(&h, t, &KV, None, 1_000);
+    let (rows, s) = counters(&h, t, &KV, &[], 1_000);
     assert_eq!(rows.len(), 20);
     assert_eq!((s.groups_local, s.rows_local, s.rows_merged), (1, 20, 0));
     // The newest snapshot sees the new versions, locally too.
-    let (_, s) = counters(&h, ts(h.now), &KV, None, 1_000);
+    let (_, s) = counters(&h, ts(h.now), &KV, &[], 1_000);
     assert_eq!((s.groups_local, s.rows_merged), (1, 0));
 }
 
@@ -698,10 +732,10 @@ fn tombstones_in_an_isolated_group_hide_rows() {
     h.flush();
     // One run of the inserts and the tombstones (the pinned snapshot keeps both).
     while h.f.lsm.compact_level0(Tree::Rows, &h.f.manifest).unwrap() {}
-    let (rows, s) = counters(&h, ts(h.now), &KV, None, 1_000);
+    let (rows, s) = counters(&h, ts(h.now), &KV, &[], 1_000);
     assert_eq!(rows.len(), 17);
     assert_eq!((s.groups_local, s.rows_merged), (1, 0));
-    let (rows, _) = counters(&h, pin, &KV, None, 1_000);
+    let (rows, _) = counters(&h, pin, &KV, &[], 1_000);
     assert_eq!(rows.len(), 20);
 }
 
@@ -723,7 +757,13 @@ fn a_slice_after_a_tombstone_takes_the_select_path() {
     while h.f.lsm.compact_level0(Tree::Rows, &h.f.manifest).unwrap() {}
     for (from, live) in [(0, 19), (3, 17), (12, 8)] {
         let before = rizzdb_lsm::colscan::select_slices();
-        let (rows, s) = counters(&h, ts(h.now), &KV, Some(&keys_from(from)), 1_000);
+        let (rows, s) = counters(
+            &h,
+            ts(h.now),
+            &KV,
+            std::slice::from_ref(&keys_from(from)),
+            1_000,
+        );
         assert_eq!(rows.len(), live, "from {from}");
         assert_eq!((s.groups_local, s.rows_merged), (1, 0), "from {from}");
         assert_eq!(
@@ -759,7 +799,7 @@ fn continued_sequence_is_merged_across_groups() {
         "the hot row continues"
     );
     for t in stamps {
-        let (_, s) = counters(&h, t, &KV, None, 1_000);
+        let (_, s) = counters(&h, t, &KV, &[], 1_000);
         assert_eq!(s.rows_merged, 1, "the continued sequence at {t}");
         assert_eq!(s.rows_examined, 20);
         assert_scans_equal(&h, t);
@@ -782,8 +822,8 @@ fn continued_last_sequence_at_max_1_over_one_source() {
     assert_eq!(h.f.lsm.status().row_runs[0], 1, "one source");
     for t in 1..=h.now {
         for max in [1, 2] {
-            let (rows, shapes) = scan(&h.f, ts(t), &KV, None, max, false);
-            assert_eq!(rows, want(&h.r, ts(t), &KV, None), "at {t} max {max}");
+            let (rows, shapes) = scan(&h.f, ts(t), &KV, &[], max, false);
+            assert_eq!(rows, want(&h.r, ts(t), &KV, &[]), "at {t} max {max}");
             assert_contract(&rows, &shapes, "max 1");
         }
         // A filter excluding the newest version's group hides the row (the winner stays the
@@ -793,10 +833,10 @@ fn continued_last_sequence_at_max_1_over_one_source() {
             lower: Bound::Included(Value::text("xxxxxxxxx")),
             upper: Bound::Unbounded,
         };
-        let (rows, _) = scan(&h.f, ts(t), &KV, Some(&filter), 1, false);
+        let (rows, _) = scan(&h.f, ts(t), &KV, std::slice::from_ref(&filter), 1, false);
         assert_eq!(
             rows,
-            want(&h.r, ts(t), &KV, Some(&filter)),
+            want(&h.r, ts(t), &KV, std::slice::from_ref(&filter)),
             "filtered at {t}"
         );
     }
@@ -808,7 +848,7 @@ fn dense_group_reads_no_sequences_chunk() {
     let mut h = H::new(32, 32);
     h.insert(0..32);
     h.compact();
-    let (_, s) = counters(&h, ts(h.now), &[ColumnId::ZERO], None, 1_000);
+    let (_, s) = counters(&h, ts(h.now), &[ColumnId::ZERO], &[], 1_000);
     assert_eq!((s.groups_loaded, s.chunks_read), (1, 1), "the slot alone");
 }
 
@@ -825,7 +865,7 @@ fn non_dense_clean_group_reads_its_sequences() {
     h.compact();
     let groups = h.f.lsm.load().version.rows().level(1)[0].groups().to_vec();
     assert!(groups[0].clean && !groups[0].dense());
-    let (rows, s) = counters(&h, ts(h.now), &[ColumnId::ZERO], None, 1_000);
+    let (rows, s) = counters(&h, ts(h.now), &[ColumnId::ZERO], &[], 1_000);
     assert_eq!(rows.len(), 24);
     assert_eq!(
         (s.groups_loaded, s.chunks_read),
@@ -850,7 +890,7 @@ fn excluded_slice_reads_no_filter_chunk_and_counts_sequences() {
     h.compact();
     h.commit(vec![put(seqs[10], row(10, 2))]);
     let filter = keys_from(1_000);
-    let (rows, s) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    let (rows, s) = counters(&h, ts(h.now), &KV, std::slice::from_ref(&filter), 1_000);
     assert!(rows.is_empty());
     assert_eq!(s.groups_skipped, 0, "loaded: not isolated");
     assert_eq!(
@@ -872,7 +912,7 @@ fn row_primary_lsm_table_merges_every_entry() {
     let mut h = H { f, r, now: 0 };
     h.insert(0..30);
     h.compact();
-    let (_, s) = counters(&h, ts(h.now), &KV, None, 1_000);
+    let (_, s) = counters(&h, ts(h.now), &KV, &[], 1_000);
     assert_eq!((s.rows_merged, s.rows_examined, s.rows_bulk), (30, 30, 0));
     assert_eq!(s.groups_total, 0);
 }
@@ -885,7 +925,7 @@ fn debug_checks_move_no_counter() {
     h.insert(0..32);
     h.compact();
     let filter = keys_from(16);
-    let (_, s) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    let (_, s) = counters(&h, ts(h.now), &KV, std::slice::from_ref(&filter), 1_000);
     assert_eq!(s.chunks_read, 2);
     assert_eq!(
         h.f.env.cache.stats().chunks_read,
@@ -936,10 +976,10 @@ fn a_zone_excluded_continued_group_is_not_skipped() {
         "{groups:?}"
     );
     let filter = long_text();
-    let (rows, _) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    let (rows, _) = counters(&h, ts(h.now), &KV, std::slice::from_ref(&filter), 1_000);
     assert!(rows.is_empty(), "the newest version fails the filter");
     // At a snapshot before the short versions the long one is visible.
-    let (rows, _) = counters(&h, ts(5), &KV, Some(&filter), 1_000);
+    let (rows, _) = counters(&h, ts(5), &KV, std::slice::from_ref(&filter), 1_000);
     assert_eq!(rows.len(), 1);
 }
 
@@ -972,7 +1012,7 @@ fn a_group_ending_at_another_head_is_merged_there() {
     let l0 = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
     assert_eq!((l0[0].first_seq, l0[0].last_seq), (0, late[0]));
     let filter = long_text();
-    let (rows, s) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    let (rows, s) = counters(&h, ts(h.now), &KV, std::slice::from_ref(&filter), 1_000);
     assert_eq!(
         rows.len(),
         15,
@@ -996,8 +1036,8 @@ fn a_continued_single_sequence_group_is_merged_at_its_boundary() {
     let g = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
     assert!(g[0].continued && g[0].first_seq == g[0].last_seq, "{g:?}");
     for t in 1..=h.now {
-        let (rows, s1) = counters(&h, ts(t), &KV, None, 1_000);
-        assert_eq!(rows.len(), want(&h.r, ts(t), &KV, None).len());
+        let (rows, s1) = counters(&h, ts(t), &KV, &[], 1_000);
+        assert_eq!(rows.len(), want(&h.r, ts(t), &KV, &[]).len());
         assert_eq!(s1.rows_merged, 1, "at {t}");
     }
 }
@@ -1018,7 +1058,7 @@ fn group_winners_are_gathered_into_their_rows_before_a_continuation() {
     h.flush();
     let g = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
     assert!(g[0].continued, "{g:?}");
-    let (rows, s) = counters(&h, ts(h.now), &KV, None, 1_000);
+    let (rows, s) = counters(&h, ts(h.now), &KV, &[], 1_000);
     // (The rows equal the oracle's: `counters` checks it.)
     assert_eq!(rows[1].1[1], Value::text("xxx"));
     assert_eq!(rows[3].1[1], Value::text("xxxx"));
@@ -1047,10 +1087,10 @@ fn a_local_slice_filters_its_candidates_only() {
     );
     h.compact();
     let filter = long_text();
-    let (rows, s) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    let (rows, s) = counters(&h, ts(h.now), &KV, std::slice::from_ref(&filter), 1_000);
     assert!(rows.is_empty());
     assert_eq!((s.rows_local, s.rows_merged), (8, 0));
-    let (rows, _) = counters(&h, ts(h.now - 1), &KV, Some(&filter), 1_000);
+    let (rows, _) = counters(&h, ts(h.now - 1), &KV, std::slice::from_ref(&filter), 1_000);
     assert_eq!(rows.len(), 8);
 }
 
@@ -1140,7 +1180,7 @@ fn plant_unused_entry(h: &H) {
 fn chunk_results(
     h: &H,
     columns: &[ColumnId],
-    filter: Option<&ValueRange>,
+    filter: &[ValueRange],
 ) -> (Vec<Result<usize>>, crate::ScanStats) {
     crate::capture_scan_stats(|| {
         let projection = Projection::Columns {
@@ -1189,7 +1229,7 @@ const V: [ColumnId; 1] = [ColumnId::new(1)];
 fn scan_fuses_the_check_across_slices() {
     // A sound table: every decoded chunk completes its check.
     let h = checked_table();
-    let (results, s) = chunk_results(&h, &KV, None);
+    let (results, s) = chunk_results(&h, &KV, &[]);
     let rows: Vec<usize> = results.into_iter().map(Result::unwrap).collect();
     assert_eq!(rows, [1_024, 1_024, 952]);
     assert_eq!(
@@ -1212,7 +1252,7 @@ fn scan_fuses_the_check_across_slices() {
     // G7: the earlier slices return `Ok`, the last one fails.
     let h = checked_table();
     plant_low_base(&h);
-    let (results, s) = chunk_results(&h, &K, None);
+    let (results, s) = chunk_results(&h, &K, &[]);
     assert_eq!(results.len(), 3);
     assert!(
         matches!(results[..2], [Ok(1_024), Ok(1_024)]),
@@ -1229,7 +1269,7 @@ fn scan_fuses_the_check_across_slices() {
         assert_eq!(rizzdb_lsm::colblock::unpack_one(&b[11..], 12, 2_999), 2_999);
         b[bit / 8] &= !(1 << (bit % 8));
     });
-    let (results, _) = chunk_results(&h, &K, None);
+    let (results, _) = chunk_results(&h, &K, &[]);
     assert!(
         matches!(results[..2], [Ok(1_024), Ok(1_024)]),
         "{results:?}"
@@ -1239,7 +1279,7 @@ fn scan_fuses_the_check_across_slices() {
     // G8: an unused dictionary entry.
     let h = checked_table();
     plant_unused_entry(&h);
-    let (results, _) = chunk_results(&h, &V, None);
+    let (results, _) = chunk_results(&h, &V, &[]);
     assert!(
         matches!(results[..2], [Ok(1_024), Ok(1_024)]),
         "{results:?}"
@@ -1250,7 +1290,7 @@ fn scan_fuses_the_check_across_slices() {
     let h = checked_table();
     plant_low_base(&h);
     let every_key = keys_from(0);
-    let (results, _) = chunk_results(&h, &V, Some(&every_key));
+    let (results, _) = chunk_results(&h, &V, std::slice::from_ref(&every_key));
     assert!(
         matches!(results[..2], [Ok(1_024), Ok(1_024)]),
         "{results:?}"
@@ -1266,7 +1306,7 @@ fn scan_fuses_the_check_across_slices() {
         lower: Bound::Included(Value::Int64(100)),
         upper: Bound::Excluded(Value::Int64(2_900)),
     };
-    let (results, _) = chunk_results(&h, &V, Some(&most_keys));
+    let (results, _) = chunk_results(&h, &V, std::slice::from_ref(&most_keys));
     assert!(matches!(results[..2], [Ok(924), Ok(1_024)]), "{results:?}");
     assert!(rule_of(&results[2]).contains("G8"), "{results:?}");
 
@@ -1280,7 +1320,7 @@ fn scan_fuses_the_check_across_slices() {
         lower: Bound::Included(Value::Int64(100)),
         upper: Bound::Excluded(Value::Int64(200)),
     };
-    let (results, s) = chunk_results(&h, &V, Some(&some_keys));
+    let (results, s) = chunk_results(&h, &V, std::slice::from_ref(&some_keys));
     let rows: usize = results.into_iter().map(Result::unwrap).sum();
     assert_eq!(rows, 100);
     assert_eq!((s.fused_abandoned, s.values_checked_fused), (1, 3_000));
@@ -1297,7 +1337,7 @@ fn scan_rejects_a_chunk_that_fails_its_crc() {
         let bit = 11 * 8 + 1_500 * 12;
         b[bit / 8] ^= 1 << (bit % 8);
     });
-    let (results, s) = chunk_results(&h, &K, None);
+    let (results, s) = chunk_results(&h, &K, &[]);
     assert_eq!(results.len(), 1, "{results:?}");
     assert!(rule_of(&results[0]).contains("G1"), "{results:?}");
     assert_eq!(
@@ -1334,7 +1374,7 @@ fn dropped_stream_counts_live_fused_checks_as_abandoned() {
         };
         let mut scan =
             h.f.lsm
-                .scan(ts(h.now), RowIdRange::all(), projection, None)
+                .scan(ts(h.now), RowIdRange::all(), projection, &[])
                 .unwrap();
         let c = scan.next_chunk(WORK_BOUND).unwrap();
         assert!(c.more);
@@ -1355,7 +1395,7 @@ fn cached_full_chunks_count_as_values_checked_cached() {
     // A point read fills the cache with the group's chunks it needs (both slots).
     let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq + 7);
     assert!(h.f.lsm.get(ts(h.now), id).unwrap().is_some());
-    let (results, s) = chunk_results(&h, &KV, None);
+    let (results, s) = chunk_results(&h, &KV, &[]);
     assert_eq!(results.len(), 3);
     assert_eq!(
         (
@@ -1374,7 +1414,7 @@ fn cached_full_chunks_count_as_values_checked_cached() {
         lower: Bound::Included(Value::Int64(100)),
         upper: Bound::Unbounded,
     };
-    let (_, s) = chunk_results(&h, &V, Some(&most_keys));
+    let (_, s) = chunk_results(&h, &V, std::slice::from_ref(&most_keys));
     assert_eq!(
         (s.values_checked_cached, s.fused_abandoned),
         (2 * 3_000, 0),
@@ -1386,7 +1426,7 @@ fn cached_full_chunks_count_as_values_checked_cached() {
         lower: Bound::Included(Value::Int64(100)),
         upper: Bound::Excluded(Value::Int64(200)),
     };
-    let (_, s) = chunk_results(&h, &V, Some(&some_keys));
+    let (_, s) = chunk_results(&h, &V, std::slice::from_ref(&some_keys));
     assert_eq!(
         (s.values_checked_cached, s.fused_abandoned),
         (3_000, 0),
@@ -1404,7 +1444,7 @@ fn a_cached_chunk_decoded_with_a_gap_counts_nothing() {
     let first = h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq;
     assert!(h.f.lsm.get(ts(h.now), row_id(first + 7)).unwrap().is_some());
     h.commit(vec![put(first + 1_500, row(1_500, 2))]);
-    let (results, s) = chunk_results(&h, &KV, None);
+    let (results, s) = chunk_results(&h, &KV, &[]);
     let rows: usize = results.into_iter().map(Result::unwrap).sum();
     assert_eq!(rows, 3_000);
     assert_eq!(s.rows_merged, 1);
@@ -1508,7 +1548,7 @@ fn late_materialization_decodes_the_kept_rows() {
         let t = ts(h.now);
         // `v` alone (the filter slot `k` read for the filter only), then `k` and `v`.
         for columns in [&V[..], &KV[..]] {
-            let (got, s) = counters(&h, t, columns, Some(&filter), 1_000);
+            let (got, s) = counters(&h, t, columns, std::slice::from_ref(&filter), 1_000);
             assert_eq!(got.len(), usize::try_from(keep).unwrap(), "{what}");
             assert_eq!(s.values_decoded, f + other, "{what} {columns:?}");
             // `k` is NOT NULL: every value step 1 reads is tested once.
@@ -1529,7 +1569,7 @@ fn late_materialization_decodes_the_kept_rows() {
         }
         // Without a filter (`k = n`): decoded over the range if `8n ≥ R`, else gathered at the
         // candidates.
-        let (_, s) = counters(&h, t, &KV, None, 1_000);
+        let (_, s) = counters(&h, t, &KV, &[], 1_000);
         let each = if 8 * n >= r { r } else { n };
         assert_eq!(s.values_decoded, 2 * each, "{what}, no filter");
     }
@@ -1566,7 +1606,7 @@ fn late_materialization_decodes_the_kept_rows() {
         } else {
             non_null(&mut newest.iter().copied())
         };
-        let (got, s) = counters(&h, t, &KV, Some(&text), 1_000);
+        let (got, s) = counters(&h, t, &KV, std::slice::from_ref(&text), 1_000);
         assert_eq!(
             got.len(),
             80 - nulls,
@@ -1643,15 +1683,21 @@ fn typed_filter_never_passes_a_null() {
     let check = |h: &H, what: &str| {
         let t = ts(h.now);
         for f in [within(i64::MIN, i64::MAX), within(-3, 3), within(0, 0)] {
-            let (got, _) = counters(h, t, &cols, Some(&f), 1_000);
+            let (got, _) = counters(h, t, &cols, std::slice::from_ref(&f), 1_000);
             assert!(
                 got.iter().all(|(_, v)| v[1] != Value::Null),
                 "{what}: a NULL passed {f:?}"
             );
-            let (merged, _) = scan(&h.f, t, &cols, Some(&f), 1_000, true);
+            let (merged, _) = scan(&h.f, t, &cols, std::slice::from_ref(&f), 1_000, true);
             assert_eq!(merged, got, "{what}: the Phase 15 merge, {f:?}");
         }
-        let (all, s) = counters(h, t, &cols, Some(&within(i64::MIN, i64::MAX)), 1_000);
+        let (all, s) = counters(
+            h,
+            t,
+            &cols,
+            std::slice::from_ref(&within(i64::MIN, i64::MAX)),
+            1_000,
+        );
         assert_eq!(all.len(), 200, "{what}: every non-NULL row passes");
         s
     };
@@ -1684,10 +1730,7 @@ fn a_huge_max_after_a_partial_clean_group_keeps_every_row() {
         def: &h.f.def,
         columns: &KV,
     };
-    let mut s =
-        h.f.lsm
-            .scan(t, RowIdRange::all(), projection, None)
-            .unwrap();
+    let mut s = h.f.lsm.scan(t, RowIdRange::all(), projection, &[]).unwrap();
     let mut rows = Vec::new();
     let c = s.next_chunk(3).unwrap();
     rows.extend(c.fetched.into_batch().unwrap().rows());
@@ -1695,7 +1738,7 @@ fn a_huge_max_after_a_partial_clean_group_keeps_every_row() {
     let c = s.next_chunk(usize::MAX).unwrap();
     rows.extend(c.fetched.into_batch().unwrap().rows());
     assert!(!c.more);
-    assert_eq!(rows, want(&h.r, t, &KV, None));
+    assert_eq!(rows, want(&h.r, t, &KV, &[]));
 }
 
 /// The cache counters of one call of `f`.
@@ -1887,7 +1930,7 @@ fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
     let got = got.into_batch().unwrap();
     let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
     assert_eq!(got.rows(), per_key.into_batch().unwrap().rows());
-    assert_eq!(got.rows(), want(&h.r, t, &KV, None)[..16].to_vec());
+    assert_eq!(got.rows(), want(&h.r, t, &KV, &[])[..16].to_vec());
     assert_eq!(d.filter_probes, 0, "every id gathered");
     // Seqs 30, 31 and 33 rewritten and 32 deleted in one commit: a group of four consecutive
     // sequences and three puts.
@@ -1923,7 +1966,7 @@ fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
             .unwrap();
     let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
     assert_eq!(got.rows(), per_key.into_batch().unwrap().rows());
-    assert_eq!(got.rows(), want(&h.r, t, &KV, None));
+    assert_eq!(got.rows(), want(&h.r, t, &KV, &[]));
     assert_eq!(got.row_ids.len(), 47, "the deleted id is absent");
 }
 
@@ -1977,7 +2020,7 @@ fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
 fn batches(
     h: &H,
     columns: &[ColumnId],
-    filter: Option<&ValueRange>,
+    filter: &[ValueRange],
     max: usize,
 ) -> Vec<rizzdb_core::Batch> {
     let projection = Projection::Columns {
@@ -2018,24 +2061,24 @@ fn assert_text_scans(h: &H) -> Vec<rizzdb_core::Batch> {
     let t = ts(h.now);
     let mut filters = filters();
     // A range between two entries of the dictionary, and one below every entry.
-    filters.push(Some(ValueRange {
+    filters.push(vec![ValueRange {
         column: ColumnId::new(1),
         lower: Bound::Excluded(Value::text("xx")),
         upper: Bound::Included(Value::text("xxxxx")),
-    }));
-    filters.push(Some(ValueRange {
+    }]);
+    filters.push(vec![ValueRange {
         column: ColumnId::new(1),
         lower: Bound::Unbounded,
         upper: Bound::Excluded(Value::text("a")),
-    }));
+    }]);
     for columns in [
         vec![ColumnId::ZERO, ColumnId::new(1)],
         vec![ColumnId::new(1)],
     ] {
         for filter in &filters {
-            let want = want(&h.r, t, &columns, filter.as_ref());
+            let want = want(&h.r, t, &columns, filter);
             for max in [1, 7, 1_000, 100_000] {
-                let rows: Vec<_> = batches(h, &columns, filter.as_ref(), max)
+                let rows: Vec<_> = batches(h, &columns, filter, max)
                     .iter()
                     .flat_map(rizzdb_core::Batch::rows)
                     .collect();
@@ -2043,7 +2086,7 @@ fn assert_text_scans(h: &H) -> Vec<rizzdb_core::Batch> {
             }
         }
     }
-    batches(h, &KV, None, 100_000)
+    batches(h, &KV, &[], 100_000)
 }
 
 /// A Text slot stored as DICT is scanned as dictionary codes (a `Dict` column over the
@@ -2065,7 +2108,7 @@ fn dict_chunks_scan_as_dictionary_columns() {
     };
     assert_eq!(d.code_count(), 9, "row's 9 strings, the empty one included");
     for max in [7, 1_000] {
-        let b = batches(&h, &V, Some(&long_text()), max);
+        let b = batches(&h, &V, std::slice::from_ref(&long_text()), max);
         let (dicts, extras) = dict_batches(&b, 0);
         assert!(dicts > 0 && extras == 0, "max {max}: {dicts} {extras}");
     }
@@ -2132,7 +2175,7 @@ fn a_batch_over_groups_with_different_dictionaries() {
     assert_eq!(all.len(), 1, "one batch over the four groups");
     assert_eq!(dict_batches(&all, 1), (1, 1));
     // Per group: a batch of each group alone is its dictionary's codes, or plain strings.
-    let per_group = batches(&h, &V, None, 64);
+    let per_group = batches(&h, &V, &[], 64);
     assert_eq!(dict_batches(&per_group, 0), (3, 0), "{}", per_group.len());
 }
 
@@ -2152,13 +2195,53 @@ fn a_large_dictionary_is_built_only_for_as_many_values() {
     h.compact();
     let all = assert_text_scans(&h);
     assert_eq!(dict_batches(&all, 1), (1, 0), "the slot is stored as DICT");
-    let few = batches(&h, &KV, Some(&keys_below(10)), 1_000);
+    let few = batches(&h, &KV, std::slice::from_ref(&keys_below(10)), 1_000);
     assert_eq!(few.iter().map(rizzdb_core::Batch::len).sum::<usize>(), 10);
     assert_eq!(dict_batches(&few, 1), (0, 0), "ten values of 500 entries");
-    let steps = batches(&h, &V, None, 100);
+    let steps = batches(&h, &V, &[], 100);
     assert_eq!(
         dict_batches(&steps, 0),
         (26, 0),
         "codes from the fifth batch on"
     );
+}
+
+/// A second filter is tested over the rows the first one kept: decoded over the slice's put
+/// range when an eighth of it or more is kept, gathered at the kept rows otherwise; a filter
+/// column that is an output is not decoded again.
+#[test]
+fn a_second_filter_tests_the_rows_the_first_kept() {
+    let h = versioned_group(1_000, 1, |k, _| u64::try_from(k).unwrap());
+    let t = ts(h.now);
+    let non_null = |keys: i64| u64::try_from((0..keys).filter(|k| k % 5 != 0).count()).unwrap();
+    // The key range through the unpack loop (1 000 values tested), 500 rows kept; the text
+    // decoded over the range.
+    let dense = [keys_below(500), long_text()];
+    let (rows, s) = counters(&h, t, &K, &dense, 10_000);
+    assert!(!rows.is_empty());
+    assert_eq!(
+        (s.values_decoded, s.filter_evaluations),
+        (2_000, 1_000 + non_null(1_000))
+    );
+    // 100 rows kept: the text gathered at them.
+    let sparse = [keys_below(100), long_text()];
+    let (rows, s) = counters(&h, t, &K, &sparse, 10_000);
+    assert!(!rows.is_empty());
+    assert_eq!(
+        (s.values_decoded, s.filter_evaluations),
+        (1_100, 1_000 + non_null(100))
+    );
+    // The text first, the keys over its kept rows; both are outputs, read once each.
+    let text_first = [long_text(), keys_below(100)];
+    let (rows, s) = counters(&h, t, &KV, &text_first, 10_000);
+    assert!(!rows.is_empty());
+    assert_eq!(
+        (s.values_decoded, s.filter_evaluations),
+        (2_000, non_null(1_000) + 1_000)
+    );
+    // No row passes the first: the second reads nothing.
+    let none = [keys_below(0), long_text()];
+    let (rows, s) = counters(&h, t, &KV, &none, 10_000);
+    assert!(rows.is_empty());
+    assert_eq!(s.values_decoded, 0, "{s:?}");
 }

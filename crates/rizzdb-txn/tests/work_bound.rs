@@ -53,7 +53,7 @@ fn read_everything(tx: &rizzdb_txn::Txn<'_>) {
     let all = rizzdb_core::KeyRange::all();
     tx.scan_range(T, &all).unwrap();
     tx.get_by_pk(T, &[Value::Int64(5)]).unwrap();
-    tx.scan_table_columns(T, &[ColumnId::ZERO, ColumnId::new(2)], None)
+    tx.scan_table_columns(T, &[ColumnId::ZERO, ColumnId::new(2)], &[])
         .unwrap();
     tx.index_lookup(i, &Value::Int64(1)).unwrap();
     tx.facet_counts(i).unwrap();
@@ -673,7 +673,7 @@ fn read_everything_lsm(e: &Engine) {
     assert!(tx.get_by_pk(T, &[Value::Int64(5)]).unwrap().is_some());
     // Phase 15: a columnar scan (the column merge on column tables, chunks on others).
     let columns = tx
-        .scan_table_columns(T, &[rizzdb_core::ColumnId::ZERO], None)
+        .scan_table_columns(T, &[rizzdb_core::ColumnId::ZERO], &[])
         .unwrap();
     assert_eq!(columns.len(), ROWS as usize);
 }

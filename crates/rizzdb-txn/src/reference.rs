@@ -696,7 +696,7 @@ impl TableReader for RefAuthority {
         ts: Timestamp,
         range: RowIdRange,
         projection: Projection<'a>,
-        filter: Option<&'a ValueRange>,
+        filter: &'a [ValueRange],
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         chunked::scan(self, ts, range, projection, filter)
     }

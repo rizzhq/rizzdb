@@ -472,7 +472,7 @@ fn analytics_plans_are_unchanged() {
         [
             "HashAggregate group=[] aggs=[sum(amount)]\n  TableColumnsScan order_lines\n",
             "HashAggregate group=[category] aggs=[sum(amount)]\n  TableColumnsScan order_lines\n",
-            "HashAggregate group=[category] aggs=[sum(amount)]\n  Filter (day >= date'2024-09-28')\n    TableColumnsScan order_lines pushdown=day in [date'2024-09-28', +∞)\n",
+            "HashAggregate group=[category] aggs=[sum(amount)]\n  TableColumnsScan order_lines pushdown=day in [date'2024-09-28', +∞)\n",
         ]
     );
 }

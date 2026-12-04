@@ -132,9 +132,9 @@ fn own_writes_over_bulk_slices_at(work_batch: usize) {
         let (id, _) = tx.get_by_pk(t, &[Value::Int64(400)]).unwrap().unwrap();
         tx.delete(t, id).unwrap();
         let _ = tx.insert(t, row(500, 3)).unwrap();
-        let all = tx.scan_table_columns(t, &cols, None).unwrap().rows();
+        let all = tx.scan_table_columns(t, &cols, &[]).unwrap().rows();
         let some = tx
-            .scan_table_columns(t, &cols, Some(&filter))
+            .scan_table_columns(t, &cols, std::slice::from_ref(&filter))
             .unwrap()
             .rows();
         results.push((all, some));
@@ -142,7 +142,7 @@ fn own_writes_over_bulk_slices_at(work_batch: usize) {
     assert_eq!(results[0], results[1], "work_batch {work_batch}");
     let ((), s) = capture_scan_stats(|| {
         e.begin_read_only()
-            .scan_table_columns(t, &cols, None)
+            .scan_table_columns(t, &cols, &[])
             .unwrap();
     });
     assert_eq!(
@@ -183,7 +183,7 @@ fn dropped_and_added_slots_skip_as_constants() {
     let read = |engine: &Engine, f: &ValueRange| {
         engine
             .begin_read_only()
-            .scan_table_columns(t, &cols, Some(f))
+            .scan_table_columns(t, &cols, Some(f).map_or(&[][..], std::slice::from_ref))
             .unwrap()
             .rows()
     };
@@ -208,7 +208,7 @@ fn dropped_and_added_slots_skip_as_constants() {
     let rows = |engine: &Engine| {
         engine
             .begin_read_only()
-            .scan_table_columns(t, &[ColumnId::ZERO], Some(&on_c1))
+            .scan_table_columns(t, &[ColumnId::ZERO], std::slice::from_ref(&on_c1))
             .unwrap()
             .rows()
     };
@@ -336,7 +336,7 @@ fn stream_peak(e: &Engine, t: TableId, cols: &[ColumnId]) -> (usize, i64, rizzdb
     let tx = e.begin_read_only();
     let region = Region::new(GLOBAL);
     let ((rows, peak), stats) = capture_scan_stats(|| {
-        let mut stream = tx.table_columns(t, cols, None).unwrap();
+        let mut stream = tx.table_columns(t, cols, &[]).unwrap();
         let mut rows = 0;
         let mut peak = 0i64;
         for batch in stream.by_ref() {
@@ -824,7 +824,7 @@ fn a_scan_hints_the_chunks_of_its_next_groups() {
         let read = |engine: &Engine| {
             engine
                 .begin_read_only()
-                .scan_table_columns(t, &cols, f)
+                .scan_table_columns(t, &cols, f.map_or(&[][..], std::slice::from_ref))
                 .unwrap()
                 .rows()
         };
@@ -858,7 +858,7 @@ fn a_fetch_hints_the_groups_of_its_next_rows() {
     let cols = [ColumnId::new(1)];
     let all = e
         .begin_read_only()
-        .scan_table_columns(t, &cols, None)
+        .scan_table_columns(t, &cols, &[])
         .unwrap();
     let ids: Vec<rizzdb_core::RowId> = all.row_ids.iter().copied().step_by(5).collect();
     let (batch, profile) = rizzdb_core::profile::capture(|| {
@@ -957,7 +957,7 @@ fn a_group_s_chunks_are_read_together() {
         let read = |engine: &Engine| {
             engine
                 .begin_read_only()
-                .scan_table_columns(t, &cols, f)
+                .scan_table_columns(t, &cols, f.map_or(&[][..], std::slice::from_ref))
                 .unwrap()
                 .rows()
         };

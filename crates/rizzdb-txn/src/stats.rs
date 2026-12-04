@@ -127,7 +127,7 @@ impl EngineInner {
             pin.ts(),
             crate::table::RowIdRange::all(),
             crate::table::Projection::Rows,
-            None,
+            &[],
         )?;
         let mut rows = Vec::new();
         loop {

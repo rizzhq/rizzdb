@@ -327,7 +327,7 @@ pub trait Reader {
         &'r self,
         t: TableId,
         columns: &'r [ColumnId],
-        filter: Option<&'r ValueRange>,
+        filter: &'r [ValueRange],
     ) -> Result<Batches<'r>>;
     /// Phase 21: the row path's rows (`Reader::scan`) as a stream of batches of `columns`
     /// (table columns, in this order), `RowId` order (`Txn::rows_columns`). Default:
@@ -476,7 +476,7 @@ impl Reader for Txn<'_> {
         &'r self,
         t: TableId,
         columns: &'r [ColumnId],
-        filter: Option<&'r ValueRange>,
+        filter: &'r [ValueRange],
     ) -> Result<Batches<'r>> {
         let scan = profile::timed(Phase::Scan, || Txn::table_columns(self, t, columns, filter))?;
         Ok(Box::new(ProfiledScan(scan)))

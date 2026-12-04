@@ -254,7 +254,7 @@ impl EngineInner {
         let cat = self.catalog_snapshot();
         let reader = cat.table(table).reader.clone();
         let mut fts = FtsIndex::new();
-        let mut cursor = reader.scan(ts, RowIdRange::all(), Projection::Rows, None)?;
+        let mut cursor = reader.scan(ts, RowIdRange::all(), Projection::Rows, &[])?;
         loop {
             let chunk = cursor.next_chunk(4_096)?;
             for (row_id, _vts, row) in chunk.fetched.into_rows() {

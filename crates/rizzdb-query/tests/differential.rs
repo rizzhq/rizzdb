@@ -103,7 +103,7 @@ impl Reader for Collected<'_, '_> {
         &'r self,
         t: TableId,
         columns: &'r [ColumnId],
-        filter: Option<&'r ValueRange>,
+        filter: &'r [ValueRange],
     ) -> rizzdb_core::Result<rizzdb_query::Batches<'r>> {
         Ok(Box::new(std::iter::once(
             self.0.scan_table_columns(t, columns, filter),

@@ -44,7 +44,7 @@ pub struct BatchStream<'t> {
     /// The output columns (table columns of the snapshot's definition).
     columns: Vec<ColumnId>,
     /// The filter of own rows (committed rows are filtered by the cursor).
-    filter: Option<&'t ValueRange>,
+    filter: &'t [ValueRange],
     cursor: Box<dyn ChunkedRead + 't>,
     /// The table's entries of the write set, ascending.
     own: Vec<(RowId, &'t WriteOp)>,
@@ -88,7 +88,7 @@ impl<'t> BatchStream<'t> {
         t: TableId,
         columns: Option<&'t [ColumnId]>,
         row_path: bool,
-        filter: Option<&'t ValueRange>,
+        filter: &'t [ValueRange],
     ) -> Result<Self> {
         let store = &*txn.catalog;
         let def = store.catalog.table_def(txn.snapshot.catalog_version, t)?;
@@ -105,10 +105,10 @@ impl<'t> BatchStream<'t> {
                 columns.to_vec(),
             ),
             (columns, _) => {
-                debug_assert!(filter.is_none(), "a row-path stream has no filter");
+                debug_assert!(filter.is_empty(), "a row-path stream has no filter");
                 let columns = match columns {
                     Some(columns) => {
-                        crate::chunked::column_positions(def, columns, None)?;
+                        crate::chunked::column_positions(def, columns, &[])?;
                         columns.to_vec()
                     }
                     None => (0..def.columns.len())
@@ -116,7 +116,7 @@ impl<'t> BatchStream<'t> {
                         .collect(),
                 };
                 (
-                    reader.scan(ts, RowIdRange::all(), Projection::Rows, None)?,
+                    reader.scan(ts, RowIdRange::all(), Projection::Rows, &[])?,
                     columns,
                 )
             }
@@ -130,7 +130,7 @@ impl<'t> BatchStream<'t> {
         t: TableId,
         def: &'t TableDef,
         columns: Vec<ColumnId>,
-        filter: Option<&'t ValueRange>,
+        filter: &'t [ValueRange],
         cursor: Box<dyn ChunkedRead + 't>,
     ) -> Self {
         let own = txn
@@ -207,13 +207,13 @@ impl<'t> BatchStream<'t> {
             .catalog
             .catalog
             .table_def(txn.snapshot.catalog_version, t)?;
-        crate::chunked::column_positions(def, columns, None)?;
+        crate::chunked::column_positions(def, columns, &[])?;
         Ok(Self::over(
             txn,
             t,
             def,
             columns.to_vec(),
-            None,
+            &[],
             Box::new(Replay(chunks.into())),
         ))
     }
@@ -251,7 +251,8 @@ impl<'t> BatchStream<'t> {
             };
             if self
                 .filter
-                .is_some_and(|f| !f.matches(row.slot(self.def, f.column)))
+                .iter()
+                .any(|f| !f.matches(row.slot(self.def, f.column)))
             {
                 continue;
             }

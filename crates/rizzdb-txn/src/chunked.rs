@@ -89,11 +89,11 @@ pub(crate) fn check_chunk_max(max: usize) -> Result<()> {
 /// # Errors
 ///
 /// `UnknownColumnName`, `TypeMismatch`, `Unsupported`.
-pub(crate) fn check_read(projection: Projection<'_>, filter: Option<&ValueRange>) -> Result<()> {
+pub(crate) fn check_read(projection: Projection<'_>, filter: &[ValueRange]) -> Result<()> {
     match projection {
         Projection::Rows => match filter {
-            None => Ok(()),
-            Some(_) => Err(Error::Unsupported {
+            [] => Ok(()),
+            _ => Err(Error::Unsupported {
                 message: "a filtered read of whole rows (the filter needs a projection's \
                           definition)"
                     .to_owned(),
@@ -114,7 +114,7 @@ pub(crate) fn check_read(projection: Projection<'_>, filter: Option<&ValueRange>
 pub(crate) fn column_positions(
     def: &TableDef,
     columns: &[rizzdb_core::ColumnId],
-    filter: Option<&ValueRange>,
+    filter: &[ValueRange],
 ) -> Result<Vec<usize>> {
     let unknown = |c: usize| Error::UnknownColumnName {
         name: format!("column {c}"),
@@ -127,7 +127,7 @@ pub(crate) fn column_positions(
                 .ok_or_else(|| unknown(c.index()))
         })
         .collect::<Result<Vec<_>>>()?;
-    if let Some(f) = filter {
+    for f in filter {
         let t = def
             .columns
             .get(f.column.index())
@@ -147,7 +147,7 @@ pub(crate) fn column_positions(
 pub(crate) fn projected_slots(projection: Projection<'_>) -> Result<Option<Vec<usize>>> {
     match projection {
         Projection::Rows => Ok(None),
-        Projection::Columns { def, columns } => column_positions(def, columns, None).map(Some),
+        Projection::Columns { def, columns } => column_positions(def, columns, &[]).map(Some),
     }
 }
 
@@ -156,7 +156,7 @@ pub(crate) fn projected_slots(projection: Projection<'_>) -> Result<Option<Vec<u
 pub(crate) fn shape(
     rows: Vec<(RowId, Timestamp, Row)>,
     projection: Projection<'_>,
-    filter: Option<&ValueRange>,
+    filter: &[ValueRange],
 ) -> Fetched {
     match projection {
         Projection::Rows => Fetched::Rows(rows),
@@ -167,9 +167,7 @@ pub(crate) fn shape(
                 .collect();
             let mut row_ids = Vec::with_capacity(rows.len());
             for (id, _, row) in &rows {
-                if let Some(f) = filter
-                    && !f.matches(row.slot(def, f.column))
-                {
+                if filter.iter().any(|f| !f.matches(row.slot(def, f.column))) {
                     continue;
                 }
                 row_ids.push(*id);
@@ -195,7 +193,7 @@ pub(crate) fn scan<'a, S: ChunkSource + ?Sized>(
     ts: Timestamp,
     range: RowIdRange,
     projection: Projection<'a>,
-    filter: Option<&'a ValueRange>,
+    filter: &'a [ValueRange],
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
     check_read(projection, filter)?;
     Ok(Box::new(ScanCursor {
@@ -214,7 +212,7 @@ struct ScanCursor<'a, S: ?Sized> {
     /// `after` advances with every chunk.
     range: RowIdRange,
     projection: Projection<'a>,
-    filter: Option<&'a ValueRange>,
+    filter: &'a [ValueRange],
     done: bool,
 }
 
@@ -223,7 +221,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
         check_chunk_max(max)?;
         if self.done {
             return Ok(ReadChunk {
-                fetched: shape(Vec::new(), self.projection, None),
+                fetched: shape(Vec::new(), self.projection, &[]),
                 examined_through: None,
                 more: false,
             });
@@ -279,7 +277,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
         check_chunk_max(max)?;
         if self.done {
             return Ok(ReadChunk {
-                fetched: shape(Vec::new(), self.projection, None),
+                fetched: shape(Vec::new(), self.projection, &[]),
                 examined_through: None,
                 more: false,
             });
@@ -294,7 +292,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
         self.done = chunk.resume.is_none();
         self.after = chunk.resume;
         Ok(ReadChunk {
-            fetched: shape(chunk.rows, self.projection, None),
+            fetched: shape(chunk.rows, self.projection, &[]),
             examined_through: None,
             more: !self.done,
         })
@@ -318,12 +316,12 @@ pub(crate) fn multi_get<S: ChunkSource + ?Sized>(
         ids.windows(2).all(|w| w[0] < w[1]),
         "multi_get ids strictly ascending"
     );
-    check_read(projection, None)?;
+    check_read(projection, &[])?;
     let mut rows = Vec::new();
     for chunk in ids.chunks(src.batch().max(1)) {
         rows.extend(src.ids_chunk(ts, chunk)?);
     }
-    Ok(shape(rows, projection, None))
+    Ok(shape(rows, projection, &[]))
 }
 
 /// Every row of a key range at `ts`, in key order (tests: the oracle reads).

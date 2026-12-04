@@ -81,11 +81,11 @@ pub struct MergeAllScan {
     types: Vec<DataType>,
     /// Output columns (table column positions); the first `columns` entries of `slots`.
     columns: usize,
-    /// Table column positions decoded per block: the output columns, then the filter column if
-    /// it is not one of them.
+    /// Table column positions decoded per block: the output columns, then the filter columns
+    /// that are not among them.
     slots: Vec<usize>,
-    /// The filter: its index in `slots` and its range.
-    filter: Option<(usize, ValueRange)>,
+    /// The filters (a conjunction): each one's index in `slots` and its range.
+    filters: Vec<(usize, ValueRange)>,
     /// Phase 16, per entry of `slots`: whether the reader's definition drops the slot (it reads
     /// `Null`), and the slot's default (what a stored row too short to hold it reads).
     reads: Vec<(bool, Value)>,
@@ -98,7 +98,7 @@ pub struct MergeAllScan {
 
 impl MergeAllScan {
     /// A scan of `input` at `ts` returning the table columns `columns` (positions), keeping
-    /// rows whose column `filter.0` lies in `filter.1`.
+    /// rows whose column `c` lies in `range` for every `(c, range)` of `filters`.
     ///
     /// # Errors
     ///
@@ -109,18 +109,21 @@ impl MergeAllScan {
         format: &BlockFormat,
         def: &rizzdb_core::TableDef,
         columns: &[usize],
-        filter: Option<(usize, ValueRange)>,
+        filters: Vec<(usize, ValueRange)>,
         sink: Box<dyn Fn(ColumnScanStats) + Send>,
     ) -> Result<Self> {
         let types = def.columns.iter().map(|c| c.data_type).collect();
         let mut slots = columns.to_vec();
-        let filter = filter.map(|(c, r)| {
-            let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
-                slots.push(c);
-                slots.len() - 1
-            });
-            (k, r)
-        });
+        let filters: Vec<(usize, ValueRange)> = filters
+            .into_iter()
+            .map(|(c, r)| {
+                let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
+                    slots.push(c);
+                    slots.len() - 1
+                });
+                (k, r)
+            })
+            .collect();
         let reads: Vec<(bool, Value)> = slots
             .iter()
             .map(|c| {
@@ -175,7 +178,7 @@ impl MergeAllScan {
             types,
             columns: columns.len(),
             slots,
-            filter,
+            filters,
             any_dropped: reads.iter().any(|(dropped, _)| *dropped),
             reads,
             sources,
@@ -275,8 +278,10 @@ impl MergeAllScan {
         }
         // Phase 16: a filter on a slot the block does not hold, or on a dropped slot, tests
         // the value every put of the block reads there (the default, or `Null`).
-        let constant = self.filter.as_ref().and_then(|(k, range)| {
-            let (dropped, default) = &self.reads[*k];
+        // Per filter: `Some(excluded)` for such a constant, else whether its zone excludes
+        // the block. The block is excluded when any filter excludes it.
+        let constant_of = |k: usize, range: &ValueRange| {
+            let (dropped, default) = &self.reads[k];
             if *dropped {
                 Some(!range.matches(&Value::Null))
             } else if range.column.index() >= raw.slots() {
@@ -284,18 +289,20 @@ impl MergeAllScan {
             } else {
                 None
             }
-        });
-        let excluded = constant.unwrap_or_else(|| {
-            self.filter.as_ref().is_some_and(|(_, range)| {
+        };
+        let excluding = self.filters.iter().find(|(k, range)| {
+            constant_of(*k, range).unwrap_or_else(|| {
                 zone_of(&specs, handle.zones(b), range.column.index())
                     .is_some_and(|z| !z.may_match(range))
             })
         });
+        let excluded = excluding.is_some();
+        let constant = excluding.and_then(|(k, range)| constant_of(*k, range));
         if excluded {
             self.stats.values_skipped += (j as u64) * self.slots.len() as u64;
             #[cfg(debug_assertions)]
             if constant.is_none() {
-                Self::check_excluded(handle, b, &raw, &specs, self.filter.as_ref().map(|f| &f.1))?;
+                Self::check_excluded(handle, b, &raw, &specs, excluding.map(|f| &f.1))?;
             }
         }
         Ok(RunBlock {
@@ -530,11 +537,16 @@ impl ColumnChunks for MergeAllScan {
             let Some(Candidate::Values(values)) = candidate else {
                 continue; // hidden, absent at the snapshot, or filtered by a zone
             };
-            if let Some((k, range)) = &self.filter {
+            let mut passes = true;
+            for (k, range) in &self.filters {
                 self.stats.scan.filter_evaluations += 1;
                 if !range.matches(&values[*k]) {
-                    continue;
+                    passes = false;
+                    break;
                 }
+            }
+            if !passes {
+                continue;
             }
             self.stats.scan.rows_emitted += 1;
             row_ids.push(row_id(seq));

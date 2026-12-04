@@ -525,7 +525,7 @@ mod faulty {
             ts: Timestamp,
             range: RowIdRange,
             projection: Projection<'a>,
-            filter: Option<&'a rizzdb_core::ValueRange>,
+            filter: &'a [rizzdb_core::ValueRange],
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
             self.faults.check_read()?;
             let inner = self.reader.scan(ts, range, projection, filter)?;

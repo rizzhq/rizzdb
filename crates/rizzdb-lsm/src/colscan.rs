@@ -38,6 +38,7 @@
 #[cfg(feature = "testing")]
 mod merge_all;
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 #[cfg(feature = "testing")]
@@ -404,11 +405,12 @@ pub struct LsmColumnScan {
     types: Vec<DataType>,
     /// Output columns: the first `columns` entries of `slots`.
     columns: usize,
-    /// Table column positions read: the output columns, then the filter column if it is not
-    /// one of them.
+    /// Table column positions read: the output columns, then the filter columns that are not
+    /// among them.
     slots: Vec<usize>,
-    /// The filter: its index in `slots` and its range.
-    filter: Option<(usize, ValueRange)>,
+    /// The filters, a conjunction tested in this order: each one's index in `slots` and its
+    /// range.
+    filters: Arc<[(usize, ValueRange)]>,
     /// Phase 16, per entry of `slots`: whether the reader drops it (reads `Null`), and its
     /// default (what a group without the slot reads).
     reads: Vec<(bool, Value)>,
@@ -457,18 +459,21 @@ impl LsmColumnScan {
         format: &BlockFormat,
         def: &rizzdb_core::TableDef,
         columns: &[usize],
-        filter: Option<(usize, ValueRange)>,
+        filters: Vec<(usize, ValueRange)>,
         sink: Box<dyn Fn(ColumnScanStats) + Send>,
     ) -> Result<Self> {
         let types = def.columns.iter().map(|c| c.data_type).collect();
         let mut slots = columns.to_vec();
-        let filter = filter.map(|(c, r)| {
-            let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
-                slots.push(c);
-                slots.len() - 1
-            });
-            (k, r)
-        });
+        let filters: Arc<[(usize, ValueRange)]> = filters
+            .into_iter()
+            .map(|(c, r)| {
+                let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
+                    slots.push(c);
+                    slots.len() - 1
+                });
+                (k, r)
+            })
+            .collect();
         let reads: Vec<(bool, Value)> = slots
             .iter()
             .map(|c| {
@@ -537,7 +542,7 @@ impl LsmColumnScan {
             types,
             columns: columns.len(),
             slots,
-            filter,
+            filters,
             reads,
             sources,
             stats,
@@ -561,10 +566,10 @@ impl LsmColumnScan {
         format: &BlockFormat,
         def: &rizzdb_core::TableDef,
         columns: &[usize],
-        filter: Option<(usize, ValueRange)>,
+        filters: Vec<(usize, ValueRange)>,
         sink: Box<dyn Fn(ColumnScanStats) + Send>,
     ) -> Result<MergeAllScan> {
-        MergeAllScan::new(input, ts, format, def, columns, filter, sink)
+        MergeAllScan::new(input, ts, format, def, columns, filters, sink)
     }
 
     // ----- entries sources --------------------------------------------------------------
@@ -711,12 +716,17 @@ impl LsmColumnScan {
         Ok(SlotRead::Chunk(chunk))
     }
 
-    /// Whether the filter excludes every put of `meta`'s group: a constant slot that fails it,
-    /// or a zone that excludes it.
+    /// Whether a filter excludes every put of `meta`'s group: a constant slot that fails its
+    /// range, or a zone that excludes it.
     fn excludes(&self, meta: &GroupMeta) -> bool {
-        let Some((k, range)) = &self.filter else {
-            return false;
-        };
+        self.filters
+            .iter()
+            .any(|(k, range)| self.excludes_by(meta, *k, range))
+    }
+
+    /// [`Self::excludes`] for one filter.
+    fn excludes_by(&self, meta: &GroupMeta, k: usize, range: &ValueRange) -> bool {
+        let k = &k;
         let (dropped, default) = &self.reads[*k];
         let c = self.slots[*k];
         if *dropped {
@@ -965,8 +975,15 @@ impl LsmColumnScan {
         // Step 1: which candidates pass (indices into `puts`; `None`: all of them), and the
         // filter slot's values.
         let mut kept: Option<Vec<usize>> = None;
-        let mut filtered: Option<(usize, Decoded)> = None;
-        if let Some((fk, range)) = self.filter.clone() {
+        let mut filtered: Vec<(usize, Decoded)> = Vec::new();
+        let filters = self.filters.clone();
+        for (at, (fk, range)) in filters.iter().enumerate() {
+            let fk = *fk;
+            // The candidates of this filter: the rows the filters before it kept.
+            let m = kept.as_ref().map_or(n, Vec::len);
+            if m == 0 {
+                break;
+            }
             match self.slot(i, fk)? {
                 SlotRead::Constant(v) => {
                     // Not excluded (else no emission): a constant that passes.
@@ -974,11 +991,10 @@ impl LsmColumnScan {
                 }
                 SlotRead::Chunk(chunk) => {
                     let vc = chunk.slot();
-                    let kept = kept.insert(Vec::new());
                     // Item A10b: the range as raw bounds once (no `Value` per value).
                     let bounds = range.i64_bounds(vc.spec().data_type);
-                    let dict = self.dict(i, fk, vc, n)?;
-                    if n == r.len()
+                    if kept.is_none()
+                        && n == r.len()
                         && let Some(lo_hi) = bounds
                         && vc.selects_i64()
                     {
@@ -987,43 +1003,66 @@ impl LsmColumnScan {
                         // bounds tested in the unpack loop, only the kept values decoded out
                         // (folded as `decode_over`; every value decoded and tested).
                         let mut col = Column::empty(vc.spec().data_type);
+                        let mut passed = Vec::new();
                         self.folded(i, fk, vc, r.clone(), |fused| {
-                            vc.select_i64(r.clone(), lo_hi, fused, kept, &mut col)
+                            vc.select_i64(r.clone(), lo_hi, fused, &mut passed, &mut col)
                         })?;
                         self.stats.values_decoded += r.len() as u64;
                         self.stats.scan.filter_evaluations += r.len() as u64;
                         #[cfg(feature = "testing")]
                         SELECT_SLICES.with(|c| c.set(c.get() + 1));
-                        filtered = Some((fk, Decoded::Kept(col)));
-                    } else if 8 * n >= r.len() {
+                        // The values are the kept rows' unless a later filter drops some.
+                        let rows = (at + 1 < filters.len()).then(|| passed.clone());
+                        filtered.push((fk, Decoded::Rows(col, rows)));
+                        kept = Some(passed);
+                    } else if 8 * m >= r.len() {
                         let col = self.decode_over(i, fk, vc, &r)?;
                         // `select` over the range: every value decoded is tested.
                         let evaluated = col.validity().iter().filter(|v| **v).count();
                         self.stats.scan.filter_evaluations += evaluated as u64;
-                        let pass = passing(&range, bounds, &col);
-                        if n == r.len() {
+                        let pass = passing(range, bounds, &col);
+                        kept = Some(match kept.take() {
                             // The candidates are the range (a bulk slice; item A10b).
-                            kept.extend((0..n).filter(|j| pass[*j]));
-                        } else {
-                            kept.extend((0..n).filter(|x| pass[puts[*x] as usize - r.start]));
-                        }
-                        filtered = Some((fk, Decoded::Range(col)));
+                            None if n == r.len() => (0..n).filter(|j| pass[*j]).collect(),
+                            None => (0..n)
+                                .filter(|x| pass[puts[*x] as usize - r.start])
+                                .collect(),
+                            Some(prev) => prev
+                                .into_iter()
+                                .filter(|x| pass[puts[*x] as usize - r.start])
+                                .collect(),
+                        });
+                        filtered.push((fk, Decoded::Range(col)));
                     } else {
+                        let dict = self.dict(i, fk, vc, m)?;
                         let mut col = match &dict {
-                            Some(d) => d.column(n),
-                            None => Column::with_capacity(vc.spec().data_type, n),
+                            Some(d) => d.column(m),
+                            None => Column::with_capacity(vc.spec().data_type, m),
                         };
+                        let narrowed: Option<Vec<u32>> = kept
+                            .as_ref()
+                            .map(|kept| kept.iter().map(|x| puts[*x]).collect());
+                        let at_puts = narrowed.as_deref().unwrap_or(puts);
                         match &dict {
-                            Some(d) => vc.gather_codes(puts, d, &mut col),
-                            None => vc.gather(puts, &mut col),
+                            Some(d) => vc.gather_codes(at_puts, d, &mut col),
+                            None => vc.gather(at_puts, &mut col),
                         }
                         .map_err(|reason| self.corrupt_in(i, &reason))?;
-                        self.stats.values_decoded += n as u64;
+                        self.stats.values_decoded += m as u64;
                         let evaluated = col.validity().iter().filter(|v| **v).count();
                         self.stats.scan.filter_evaluations += evaluated as u64;
-                        let pass = passing(&range, bounds, &col);
-                        kept.extend((0..n).filter(|x| pass[*x]));
-                        filtered = Some((fk, Decoded::Candidates(col)));
+                        let pass = passing(range, bounds, &col);
+                        let prev = kept.take();
+                        kept = Some(match &prev {
+                            None => (0..n).filter(|x| pass[*x]).collect(),
+                            Some(prev) => prev
+                                .iter()
+                                .zip(&pass)
+                                .filter(|(_, p)| **p)
+                                .map(|(x, _)| *x)
+                                .collect(),
+                        });
+                        filtered.push((fk, Decoded::Candidates(col, prev)));
                     }
                 }
             }
@@ -1070,18 +1109,19 @@ impl LsmColumnScan {
         let kept: Vec<usize> = kept.unwrap_or_else(|| (0..n).collect());
         for c in 0..self.columns {
             // Step 3: the filter slot's kept values from step 1.
-            if let Some((fk, decoded)) = &filtered
-                && *fk == c
-            {
+            if let Some((_, decoded)) = filtered.iter().find(|(fk, _)| *fk == c) {
                 let picked = match decoded {
-                    Decoded::Kept(col) => {
+                    Decoded::Rows(col, None) => {
                         adopt_dict(&mut out.columns[c], col);
                         out.columns[c].append(col, 0..col.len());
                         continue;
                     }
                     Decoded::Range(col) if whole => col.clone(),
                     Decoded::Range(col) => col.gather(&at_range),
-                    Decoded::Candidates(col) => col.gather(&kept),
+                    Decoded::Candidates(col, None) => col.gather(&kept),
+                    Decoded::Rows(col, Some(rows)) | Decoded::Candidates(col, Some(rows)) => {
+                        col.gather(&places(rows, &kept))
+                    }
                 };
                 adopt_dict(&mut out.columns[c], &picked);
                 out.columns[c].append(&picked, 0..picked.len());
@@ -1487,7 +1527,7 @@ impl LsmColumnScan {
         match winner {
             Winner::Hidden => Ok(()),
             Winner::Values(values) => {
-                if let Some((k, range)) = &self.filter {
+                for (k, range) in self.filters.iter() {
                     self.stats.scan.filter_evaluations += 1;
                     if !range.matches(&values[*k]) {
                         return Ok(());
@@ -1501,7 +1541,7 @@ impl LsmColumnScan {
                 Ok(())
             }
             Winner::Captured(cols) => {
-                if let Some((k, range)) = &self.filter {
+                for (k, range) in self.filters.iter() {
                     self.stats.scan.filter_evaluations += 1;
                     if !range.matches(&cols[*k].get(0)) {
                         return Ok(());
@@ -1515,7 +1555,8 @@ impl LsmColumnScan {
                 Ok(())
             }
             Winner::Group { src, put } => {
-                if let Some((k, range)) = self.filter.clone() {
+                for (k, range) in self.filters.clone().iter() {
+                    let k = *k;
                     let pass = match self.slot(src, k)? {
                         SlotRead::Constant(v) => range.matches(&v),
                         SlotRead::Chunk(chunk) => {
@@ -1524,7 +1565,7 @@ impl LsmColumnScan {
                             self.stats.values_decoded += 1;
                             let p = put as usize;
                             self.stats.scan.filter_evaluations += vc
-                                .select(&range, p..p + 1, &mut sel, None)
+                                .select(range, p..p + 1, &mut sel, None)
                                 .map_err(|r| self.corrupt_in(src, &r))?;
                             !sel.is_empty()
                         }
@@ -1590,11 +1631,16 @@ impl LsmColumnScan {
     /// counters, finding M8).
     #[cfg(debug_assertions)]
     fn check_skipped(&self, h: &RunHandle, g: usize) -> Result<()> {
-        let Some((k, range)) = &self.filter else {
+        let meta = &h.groups()[g];
+        // The first filter that excludes the group.
+        let Some((k, range)) = self
+            .filters
+            .iter()
+            .find(|(k, range)| self.excludes_by(meta, *k, range))
+        else {
             return Ok(());
         };
         let c = self.slots[*k];
-        let meta = &h.groups()[g];
         if self.reads[*k].0 || c >= usize::from(meta.slots) {
             return Ok(()); // a constant: `excludes` tested it
         }
@@ -1800,10 +1846,50 @@ fn passing(range: &ValueRange, bounds: Option<(i64, i64)>, col: &Column) -> Vec<
                 .map(|(code, ok)| *ok && by_code[*code as usize])
                 .collect()
         }
+        // The two values tested once.
+        (_, ColumnVec::Bool(v)) => {
+            let by_value = [false, true].map(|b| range.matches(&Value::Bool(b)));
+            v.iter()
+                .zip(valid)
+                .map(|(b, ok)| *ok && by_value[usize::from(*b)])
+                .collect()
+        }
+        (_, ColumnVec::Float64(v)) => match float_bounds(range) {
+            Some((lower, upper)) => v
+                .iter()
+                .zip(valid)
+                .map(|(x, ok)| {
+                    *ok && match lower {
+                        Bound::Unbounded => true,
+                        Bound::Included(l) => *x >= l,
+                        Bound::Excluded(l) => *x > l,
+                    } && match upper {
+                        Bound::Unbounded => true,
+                        Bound::Included(u) => *x <= u,
+                        Bound::Excluded(u) => *x < u,
+                    }
+                })
+                .collect(),
+            None => (0..col.len())
+                .map(|j| valid[j] && range.matches(&col.get(j)))
+                .collect(),
+        },
         _ => (0..col.len())
             .map(|j| valid[j] && range.matches(&col.get(j)))
             .collect(),
     }
+}
+
+/// `range`'s bounds as floats, when each is unbounded or a `Float64` (the order of `F64` is
+/// the order of `Value::Float64`).
+fn float_bounds(range: &ValueRange) -> Option<(Bound<rizzdb_core::F64>, Bound<rizzdb_core::F64>)> {
+    let float = |b: &Bound<Value>| match b {
+        Bound::Unbounded => Some(Bound::Unbounded),
+        Bound::Included(Value::Float64(x)) => Some(Bound::Included(*x)),
+        Bound::Excluded(Value::Float64(x)) => Some(Bound::Excluded(*x)),
+        _ => None,
+    };
+    Some((float(&range.lower)?, float(&range.upper)?))
 }
 
 /// An empty `Text` output column takes `src`'s dictionary, so that `src`'s codes are appended
@@ -1821,14 +1907,29 @@ fn adopt_dict(target: &mut Column, src: &Column) {
     }
 }
 
-/// The filter slot's values decoded by step 1 of late materialization.
+/// A filter slot's values decoded by step 1 of late materialization.
 enum Decoded {
     /// Over the put range (index: put − the range's start).
     Range(Column),
-    /// At the candidates (index: the candidate's).
-    Candidates(Column),
-    /// At the kept rows (index: the kept row's; item 27a/2).
-    Kept(Column),
+    /// At the filter's candidates: every candidate of the slice (index: the candidate's), or
+    /// the listed ones, which the filters before it kept (index: the place in the list).
+    Candidates(Column, Option<Vec<usize>>),
+    /// At the rows the filter kept (item 27a/2): the slice's kept rows, or the listed
+    /// candidates when a later filter may drop some (index: the place in the list).
+    Rows(Column, Option<Vec<usize>>),
+}
+
+/// The place in `rows` of each of `kept` (both ascending, `kept` a subset of `rows`).
+fn places(rows: &[usize], kept: &[usize]) -> Vec<usize> {
+    let mut at = 0;
+    kept.iter()
+        .map(|x| {
+            while rows[at] != *x {
+                at += 1;
+            }
+            at
+        })
+        .collect()
 }
 
 /// What a scan slot reads in a group: its chunk, or a constant (Phase 16).

@@ -834,7 +834,7 @@ fn ordered_ranges(
             };
             let columns: [ColumnId; 0] = [];
             let mut seqs: Vec<u64> = Vec::new();
-            for batch in reader.table_columns(def.id, &columns, Some(&filter))? {
+            for batch in reader.table_columns(def.id, &columns, std::slice::from_ref(&filter))? {
                 let batch = batch?;
                 seqs.extend(batch.row_ids.iter().map(|id| id.sequence));
                 crate::budget::check()?;
@@ -971,7 +971,7 @@ impl<'p> Counter<'p> {
 fn scan_counts(reader: &impl Reader, plan: &FacetPlan) -> Result<FacetCounts> {
     let mut counter = Counter::new(plan);
     let stream = if plan.def.storage == TableStorage::Column {
-        reader.table_columns(plan.table, &plan.needed, None)?
+        reader.table_columns(plan.table, &plan.needed, &[])?
     } else {
         reader.rows(plan.table, &plan.needed)?
     };
@@ -1692,7 +1692,7 @@ fn candidate_batches<'r>(
         }
     }
     if plan.def.storage == TableStorage::Column {
-        reader.table_columns(plan.table, columns, None)
+        reader.table_columns(plan.table, columns, &[])
     } else {
         reader.rows(plan.table, columns)
     }
