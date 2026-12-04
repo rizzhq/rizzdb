@@ -197,6 +197,60 @@ impl RunHandle {
         Ok((Arc::new(self.read_chunk(g, c, ChunkMode::Scan)?), true))
     }
 
+    /// The chunks `cs` of group `g` a scan may read and the cache does not hold, read from the
+    /// file at once and structurally checked (as [`RunHandle::chunk_for_scan_read`]): the span
+    /// from the first to the last of them, when there are two or more, the span is at most
+    /// [`COALESCE_SPAN`] bytes and at most four times theirs plus 4 KiB; otherwise none (the
+    /// scan reads each when it needs it). As the point path's [`RunHandle::chunks`]: on a
+    /// latency-bound disk (Cloud Run's image) a read costs about the same whatever its size
+    /// below a few dozen KiB, and a group's chunks lie together. Each chunk gets its own
+    /// bytes, and the span is dropped before this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::chunk`] (a short read is corruption).
+    pub fn scan_chunks(
+        &self,
+        g: usize,
+        cs: &[ChunkId],
+    ) -> Result<Vec<(ChunkId, Arc<CheckedChunk>)>> {
+        let Some(m) = self.groups.get(g) else {
+            return Ok(Vec::new());
+        };
+        let offset = self.index.entry(g).offset;
+        let cached = |c: ChunkId| {
+            self.cache
+                .as_ref()
+                .is_some_and(|cache| cache.peek_chunk(self.id(), offset, part_of(c)).is_some())
+        };
+        let missed: Vec<(ChunkId, std::ops::Range<usize>)> = cs
+            .iter()
+            .map(|&c| (c, m.chunk_range(c)))
+            .filter(|(c, r)| !r.is_empty() && !cached(*c))
+            .collect();
+        if missed.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let start = missed.iter().map(|(_, r)| r.start).min().unwrap_or(0);
+        let end = missed.iter().map(|(_, r)| r.end).max().unwrap_or(0);
+        // Not when the chunks between them would be most of the read.
+        let needed: usize = missed.iter().map(|(_, r)| r.len()).sum();
+        if end - start > COALESCE_SPAN || end - start > 4 * needed + 4096 {
+            return Ok(Vec::new());
+        }
+        let bytes = self.file_read_at(offset + start as u64, end - start)?;
+        if bytes.len() != end - start {
+            return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
+        }
+        missed
+            .into_iter()
+            .map(|(c, r)| {
+                let own: Arc<[u8]> = bytes[r.start - start..r.end - start].into();
+                Ok((c, Arc::new(self.check_chunk(g, c, ChunkMode::Scan, own)?)))
+            })
+            .collect()
+    }
+
     /// **Test support** (corruption tests, item A6b): the file offset of chunk `c` of group
     /// `g`.
     #[doc(hidden)]

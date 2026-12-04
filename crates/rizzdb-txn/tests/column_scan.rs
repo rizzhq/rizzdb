@@ -801,3 +801,42 @@ fn bulk_append_equals_per_row_pull() {
         tx.abort();
     }
 }
+
+/// A scan of several columns reads a group's chunks the cache does not hold together (one
+/// file read for chunks that lie together, `RunHandle::scan_chunks`), with the reference's
+/// rows, with and without a filter.
+#[test]
+fn a_group_s_chunks_are_read_together() {
+    let (e, r, t) = engines(4);
+    insert([&e, &r], t, 0..200, 4);
+    e.checkpoint_flushing().unwrap();
+    e.lsm_compact_all(t).unwrap();
+    let cols = [ColumnId::ZERO, ColumnId::new(1), ColumnId::new(3)];
+    let filter = ValueRange {
+        column: ColumnId::new(3),
+        lower: Bound::Included(Value::Int64(503)),
+        upper: Bound::Excluded(Value::Int64(1_503)),
+    };
+    for f in [None, Some(&filter)] {
+        let read = |engine: &Engine| {
+            engine
+                .begin_read_only()
+                .scan_table_columns(t, &cols, f)
+                .unwrap()
+                .rows()
+        };
+        let ((got, s), profile) = rizzdb_core::profile::capture(|| capture_scan_stats(|| read(&e)));
+        assert_eq!(got, read(&r), "filter {f:?}");
+        let reads = profile.counter(rizzdb_core::profile::Counter::FileReads);
+        assert!(s.chunks_read > 0, "{}", s.line());
+        // One read of a loaded group's chunks, and one other read per group (without:
+        // a read a chunk, 52 reads for 13 groups' 39 chunks).
+        assert!(
+            reads <= s.groups_loaded + s.groups_total,
+            "filter {f:?}: {reads} file reads for {} chunks of {} groups ({} loaded)",
+            s.chunks_read,
+            s.groups_total,
+            s.groups_loaded
+        );
+    }
+}
