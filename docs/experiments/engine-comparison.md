@@ -382,6 +382,10 @@ Dated notes; the tables above are the first run's and are not edited.
   executor does not test them again. The session, column-primary, ms: two predicates
   34 → 19 (DuckDB 4.0), a Bool filter 31 → 13, filter 50 % 18 → 15 (2.7), text equality
   27 → 18 (8.5). Left: the cost of each test (ISS-0094).
+- **2026-12-04, ISS-0090 (gap 5):** rows are assigned to groups column by column, through
+  a hash index, and by dictionary code. The session, column-primary, ms: `GROUP BY` two
+  keys 109 → 37 (DuckDB 15), 1000 texts 178 → 57–70 (6.7). Left: a dictionary's per-group
+  cost in the scan (ISS-0099), a typed fold for a text key (ISS-0094).
 
 ## Order of work proposed
 

@@ -1,7 +1,8 @@
 ---
 id: ISS-0090
 title: "The hash aggregate takes any key tuple and every aggregate over every numeric type"
-status: in-progress
+status: done
+closed: 2026-12-04
 priority: P1
 milestone: MS-0008
 depends: []
@@ -62,3 +63,40 @@ lookups of about ten string comparisons each).
   with NULL keys, folded in any split, equal one batch of plain text (property test).
 - The existing differentials (every aggregate against the reference on every path).
 - The comparison's grouped statements before and after, in the session.
+
+## Outcome
+
+Delivered as the Behavior section says, which is narrower than the Goal's last item: the
+integer kernel is not widened, because the accumulation outside it was already typed and
+the cost was the assignment of rows to groups. Two changes in the columnar scan came with
+it, found by profiling the grouped statements:
+
+- A chunk that holds dictionary codes and 1 024 rows or more ends at its row group's end
+  (the next group's dictionary is another; its values were added string by string, and
+  with deep groups of about 5 000 rows nearly every 8 192-row chunk crossed a boundary).
+- A group's dictionary is built once the scan has read a quarter as many values as it has
+  entries (ISS-0087 built it at as many): with one entry per five rows the first fifth of
+  every group went value by value.
+
+Measurements (the session, in memory, the comparison's 1M-row `facts`, column-primary,
+medians, ms; before is the state after ISS-0088; digests equal DuckDB's):
+
+| statement | before | after | DuckDB |
+|---|---|---|---|
+| `GROUP BY` two keys (10 integers × 5 texts), MIN and MAX | 109 | 37 | 15 |
+| `GROUP BY` 1000 texts | 178 | 57–70 | 6.7 |
+| `GROUP BY` 5 texts | 27.5 | 26 | 6.9 |
+| `GROUP BY` 10 integers (the kernel, unchanged) | 8.2 | 9.8 | 5.2 |
+| `GROUP BY` 100k integers, top 10 (unchanged path) | 81.5 | 78 | 33 |
+
+Left: the per-group cost of a dictionary's entries in the scan (ISS-0099, a third of
+`GROUP BY` 1000 texts); a typed fold for one text key, as integers have (`GROUP BY` 5
+texts is the generic fold over a scan of codes; with ISS-0094); many groups and top-N over
+groups (ISS-0084, ISS-0050).
+
+Gates: `cargo fmt --all --check`, both clippy runs, release clippy, `cargo xtask
+check-disallowed`, `scripts/records.py check`; `cargo nextest run --workspace` 1600 passed;
+doc tests; release differentials 126 passed; rustdoc with all features;
+`RIZZDB_STORAGE=column` 1600 passed; `RIZZDB_LSM_TINY=1` 1599 passed and the known failure
+of ISS-0080. Not run: loom, `check-bench-plain.py`, the per-crate `cargo check`, rustdoc
+without features.
