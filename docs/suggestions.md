@@ -86,3 +86,8 @@ first triage are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11
   `gce_startup.py`. At the gateway's next deploy, the bootstrap could run
   `python3 scripts/bench/gce_startup.py` when the clone has it, and the shim could then go
   once no measured commit predates the port.
+- 2026-12-04 (MS-0006): `scripts/records.py check` reads HEAD's subject when
+  `origin/main..HEAD` is empty, so a commit that only files an issue ("... (ISS-0080)", the
+  issue planned) fails the check after it is pushed too, and in the Records workflow. Either
+  say that a filing commit ends with the issue it was found under, or let the check skip a
+  commit that only adds the issue's file.
