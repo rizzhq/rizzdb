@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import io
 import json
 import pathlib
 import re
 import sys
+import tarfile
 import unittest
 
 BENCH_DIR = pathlib.Path(__file__).resolve().parent.parent / "bench"
@@ -36,10 +38,12 @@ class Render(unittest.TestCase):
         self.assertNotIn("__", out)
         self.assertIn("--build-arg DEMO_IMAGE=region/repo/demo:abc -t region/repo/probe:abc", out)
         self.assertIn("images:\n  - region/repo/probe:abc", out)
-        inline = dict(re.findall(r"- (BENCH|DOCKERFILE)=(\S+)", out))
+        src = re.search(r"- SRC=(\S+)", out).group(1)
         here = BENCH_DIR / "cloudrun-job"
-        self.assertEqual(base64.b64decode(inline["BENCH"]), (here / "bench.py").read_bytes())
-        self.assertEqual(base64.b64decode(inline["DOCKERFILE"]), (here / "Dockerfile").read_bytes())
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(src)), mode="r:gz") as tar:
+            for name in ("bench.py", "Dockerfile"):
+                self.assertEqual(tar.extractfile(name).read(), (here / name).read_bytes())
+        self.assertEqual(out, job.render("region/repo/demo:abc", "region/repo/probe:abc"))
 
 
 class Summary(unittest.TestCase):

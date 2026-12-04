@@ -7,19 +7,37 @@ Build config and reads its results from the job's log.
 """
 import argparse
 import base64
+import gzip
+import io
 import json
 import pathlib
 import statistics
 import sys
+import tarfile
 
 HERE = pathlib.Path(__file__).resolve().parent / "cloudrun-job"
+
+
+SOURCES = ("bench.py", "Dockerfile")
+
+
+def archive(here=HERE):
+    """The job's sources as a tar.gz (the same bytes for the same sources)."""
+    raw = io.BytesIO()
+    with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as zipped, \
+            tarfile.open(fileobj=zipped, mode="w") as tar:
+        for name in SOURCES:
+            data = (here / name).read_bytes()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return raw.getvalue()
 
 
 def render(demo_image, tag, here=HERE):
     """The Cloud Build config with the job's sources inline."""
     out = (here / "cloudbuild.yaml.tmpl").read_text(encoding="utf-8")
-    for key, name in (("__BENCH__", "bench.py"), ("__DOCKERFILE__", "Dockerfile")):
-        out = out.replace(key, base64.b64encode((here / name).read_bytes()).decode("ascii"))
+    out = out.replace("__SRC__", base64.b64encode(archive(here)).decode("ascii"))
     return out.replace("__DEMO_IMAGE__", demo_image).replace("__TAG__", tag)
 
 

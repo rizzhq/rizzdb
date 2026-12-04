@@ -8,12 +8,10 @@ steps:
       - |
         set -e
         mkdir job && cd job
-        echo "$$BENCH" | base64 -d > bench.py
-        echo "$$DOCKERFILE" | base64 -d > Dockerfile
+        echo "$$SRC" | base64 -d | tar xzf -
         docker build --build-arg DEMO_IMAGE=__DEMO_IMAGE__ -t __TAG__ .
     env:
-      - BENCH=__BENCH__
-      - DOCKERFILE=__DOCKERFILE__
+      - SRC=__SRC__
 images:
   - __TAG__
 options:

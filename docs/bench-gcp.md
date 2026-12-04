@@ -97,6 +97,36 @@ curl -s $G/runs/p18-baseline-1
 - **Changing a limit** (for example a larger machine after the discussion with the user) means
   redeploying with a changed environment variable.
 
+## Cloud Run job: first requests outside production
+
+First requests on a fresh Cloud Run instance are measured by a job of its own, not on the
+production demo ([process, "Measurements"](development-process.md#measurements)). Each task of
+the job is a fresh instance (1 vCPU, 512 MiB, gen2, `europe-west1`, as the demo's service) and
+runs one mode of `scripts/bench/cloudrun-job/bench.py`:
+
+- `rizz-*`: the demo server's first request (engine ms from the query profile, file reads);
+- `duck-*`: the same query on DuckDB, over the same products exported at the image build;
+- `probe-*`: read patterns on the image's run files (scattered small reads, the same bytes
+  contiguous, a sequential stream).
+
+The image is the demo's image of a commit (binary and `/data` unchanged) plus the DuckDB file.
+Through the gcloud MCP tool (`--project=jsedlacek-nexdb-bench`, no `--billing-project` for
+`builds submit`):
+
+1. `scripts/bench/cloudrun_job.py render --demo-image REPO/rizzdb-demo-shop:SHA --tag
+   REPO/rizzdb-bench-job:TAG` (REPO: `europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo`)
+   prints the Cloud Build config with the sources inline; submit it with
+   `gcloud builds submit --no-source --config=cloudbuild.yaml --region=europe-west1 --async`.
+2. `gcloud run jobs deploy rizzdb-bench-job --image=REPO/rizzdb-bench-job:TAG
+   --region=europe-west1 --cpu=1 --memory=512Mi --tasks=30 --parallelism=1 --max-retries=0
+   --task-timeout=300s`, then `gcloud run jobs execute rizzdb-bench-job --region=europe-west1
+   --async` (30 tasks: 10 modes, 3 times each; a few cents).
+3. Read the results: `gcloud logging read 'resource.type="cloud_run_job" AND
+   resource.labels.job_name="rizzdb-bench-job" AND textPayload:"bench"' --limit=100
+   --format=json`, then `scripts/bench/cloudrun_job.py summary < log.json`.
+
+The job costs nothing between executions.
+
 ## Launch through GitHub Actions
 
 The workflow `Bench` (`.github/workflows/bench.yml`, started by hand) runs one measurement and
