@@ -14,6 +14,7 @@ front matter, commit subjects). Rules: `docs/milestones/README.md`, `docs/issues
 
 ```bash
 scripts/records.py issue next                      # what to work on
+scripts/records.py issue start ISS-0045            # planned -> in-progress (commit with the first work)
 scripts/records.py issue list                      # open issues by status, priority, id
 scripts/records.py issue list --milestone active   # the active milestone's issues
 scripts/records.py milestone list --all            # every milestone
@@ -41,7 +42,12 @@ defect below P0 is deferring it and needs the user (`docs/issues/README.md`).
 
 ## Start an issue
 
-Set `status: in-progress` and commit that with the first work. If the issue changes behaviour
+`scripts/records.py issue start ISS-NNNN` (sets `status: in-progress`; it names any other issue
+in progress, which may be another session's: ask before taking a second one), and commit that
+with the first work, a probe or a measurement included. Another session reads the status to see
+the issue is taken; `records.py check` refuses a commit whose subject ends with a planned
+issue's id, and an open issue whose `## Goal` is still `issue new`'s placeholder text, so write
+the goal before committing a new issue. If the issue changes behaviour
 or public API, write `## Behavior` and `## Tests` into its file before the code: that is its
 spec. Commit subjects end with `(ISS-NNNN)`.
 

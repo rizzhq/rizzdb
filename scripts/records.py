@@ -18,18 +18,24 @@ Usage:
                      [--split-from ISS-0044]
   scripts/records.py {milestone|adr} new TITLE
       Write the record with the next free id and print its path.
+  scripts/records.py issue start ISS-NNNN
+      Set a planned issue `in-progress` (commit it with the first work); names any other issue
+      already in progress, which another session may be working on.
   scripts/records.py check
       Every record parses and has allowed values, its heading and sections; ids are unique and
       match the file names; every reference in a front matter names a record of its kind that
       exists; at most one milestone is active; every entry of docs/suggestions.md's `## Open`
       has its form (`- YYYY-MM-DD (context): text`) and names only records that exist. Exit
-      status 1 with the errors otherwise.
+      status 1 with the errors otherwise. Also: no open issue's `## Goal` is still the text
+      `issue new` writes, and no commit of `origin/main..HEAD` (or HEAD alone) works on an issue
+      (its subject ends `(ISS-NNNN)`) that is still `planned` (`issue start` it).
 """
 
 from __future__ import annotations
 
 import datetime
 import re
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -217,6 +223,56 @@ def check(records: list[Record]) -> list[str]:
     return errors
 
 
+GOAL_TEMPLATE = "What is wrong or missing now, with the figure or case that shows it, and what"
+SUBJECT_ISSUE = re.compile(r"\((ISS-\d{4})\)\s*$")
+
+
+def check_open_goals(records: list[Record]) -> list[str]:
+    """An open issue's goal is written: `issue new`'s placeholder text is gone."""
+    return [
+        f"issues/{r.path.name}: the Goal is still the template's text"
+        for r in records
+        if r.kind is ISSUE and r.status != "done" and GOAL_TEMPLATE in r.body
+    ]
+
+
+def check_commits(records: list[Record], subjects: list[str]) -> list[str]:
+    """A commit that works on an issue (its subject ends `(ISS-NNNN)`) finds the issue started:
+    `in-progress` or `done`, not `planned` (`issue start`, committed with the first work)."""
+    status = {r.id: r.status for r in records if r.kind is ISSUE}
+    errors = []
+    for subject in subjects:
+        m = SUBJECT_ISSUE.search(subject)
+        if m and status.get(m.group(1)) == "planned":
+            errors.append(f"commit {subject!r} works on {m.group(1)}, which is planned: "
+                          f"scripts/records.py issue start {m.group(1)}")
+    return errors
+
+
+def unpushed_subjects() -> list[str]:
+    """Subjects of `origin/main..HEAD`, or of HEAD alone where that range is unknown (a shallow
+    CI checkout); none outside a git checkout."""
+    def git(*args: str) -> list[str] | None:
+        p = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True,
+                           check=False)
+        return p.stdout.splitlines() if p.returncode == 0 else None
+    return git("log", "--format=%s", "origin/main..HEAD") or git("log", "-1", "--format=%s") or []
+
+
+def start(records: list[Record], rid: str) -> tuple[Path, list[str]]:
+    """Sets a planned issue `in-progress`; returns its path and the other issues in progress."""
+    r = next((x for x in records if x.kind is ISSUE and x.id == rid), None)
+    if r is None:
+        raise ValueError(f"{rid} does not exist")
+    if r.status != "planned":
+        raise ValueError(f"{rid} is {r.status}, not planned")
+    text = r.path.read_text(encoding="utf-8")
+    r.path.write_text(text.replace("\nstatus: planned\n", "\nstatus: in-progress\n", 1),
+                      encoding="utf-8")
+    others = [x.id for x in records if x.kind is ISSUE and x.status == "in-progress"]
+    return r.path, others
+
+
 SUGGESTION = re.compile(r"- \d{4}-\d\d-\d\d \([^)]+\): \S")
 
 
@@ -351,7 +407,8 @@ def main(argv: list[str]) -> int:
     try:
         if argv[:1] == ["check"]:
             records = load_all()
-            errors = check(records)
+            errors = check(records) + check_open_goals(records)
+            errors += check_commits(records, unpushed_subjects())
             suggestions = ROOT / "docs/suggestions.md"
             if suggestions.exists():
                 errors += check_suggestions(suggestions.read_text(encoding="utf-8"),
@@ -385,6 +442,13 @@ def main(argv: list[str]) -> int:
         elif cmd == "next" and kind is ISSUE:
             r = next_issue(load(ISSUE) + load(MILESTONE))
             print(f"{r.path.relative_to(ROOT)}  {r.id} — {r.title}" if r else "(none: ask the user)")
+        elif cmd == "start" and kind is ISSUE:
+            if len(args) != 1:
+                raise ValueError("start takes one ISS-NNNN")
+            path, others = start(records, args[0])
+            print(path.relative_to(ROOT))
+            if others:
+                print(f"also in progress: {', '.join(others)} (another session's?)", file=sys.stderr)
         elif cmd == "next-id":
             print(f"{kind.prefix}-{next_id(records):04d}")
         elif cmd == "new":

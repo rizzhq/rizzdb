@@ -181,6 +181,25 @@ class RecordsTest(unittest.TestCase):
             self.assertEqual(len(records.check_suggestions(box + bad, set())), 1, bad)
         self.assertEqual(len(records.check_suggestions("# Box\n", set())), 1)
 
+    def test_an_open_issue_has_its_goal_written(self) -> None:
+        records.new(records.ISSUE, [], "Cache", {"priority": "P1"}, self.issues, "2026-12-03")
+        self.assertEqual(len(records.check_open_goals(self.loaded())), 1)
+        self.write(self.issues, "0001-cache.md", issue(1))
+        self.assertEqual(records.check_open_goals(self.loaded()), [])
+
+    def test_a_commit_on_a_planned_issue_is_reported_and_start_fixes_it(self) -> None:
+        self.write(self.issues, "0001-a.md", issue(1))
+        self.write(self.issues, "0002-b.md", issue(2, "in-progress"))
+        subjects = ["Probe the job (ISS-0001)", "Fix (ISS-0002)", "Docs (ISS-0001) only in text"]
+        self.assertEqual(len(records.check_commits(self.loaded(), subjects)), 1)
+        path, others = records.start(self.loaded(), "ISS-0001")
+        self.assertEqual(others, ["ISS-0002"])
+        self.assertIn("status: in-progress", path.read_text())
+        self.assertEqual(records.check_commits(self.loaded(), subjects), [])
+        self.assertEqual(self.errors(), [])
+        with self.assertRaises(ValueError):
+            records.start(self.loaded(), "ISS-0001")
+
 
 if __name__ == "__main__":
     unittest.main()

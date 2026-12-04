@@ -67,7 +67,10 @@ highest priority planned issue of the active milestone; only one whose dependenc
 data-safety, liveness or resource-bound defect, a public API defect, a blocker of the work
 ([issues](issues/README.md)).
 
-1. **When picking an issue:** set its `status: in-progress`. If it changes behaviour or public
+1. **When picking an issue:** `scripts/records.py issue start ISS-NNNN` (sets `status:
+   in-progress`), committed with the first work, measurements and probes included: the status
+   is how another session sees the issue is taken, and `records.py check` refuses a commit
+   whose subject names a planned issue. If it changes behaviour or public
    API, add `## Behavior` and `## Tests` to its file (that is its spec, written before the code).
 2. **When closing an issue** (in the closing commit): set `status: done` and `closed: <date>`,
    add `## Outcome` (delivered as specified or what differed, measurements with their protocol,
