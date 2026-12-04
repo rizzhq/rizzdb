@@ -1,7 +1,8 @@
 ---
 id: ISS-0063
 title: "The demo serves the engine's read-ahead hints with parallel reads"
-status: in-progress
+status: done
+closed: 2026-12-04
 priority: P1
 milestone: MS-0006
 depends: []
@@ -38,3 +39,19 @@ created: 2026-12-04
   read by the threads (also one past the end), reads return the written bytes.
 - `readahead::tests::a_database_opens_and_answers_through_it`: create, write, checkpoint, close,
   reopen and query through the wrapper.
+
+## Outcome
+
+Delivered as specified (8 groups of hints, 8 threads). Deployed E2, medians of 3 (engine ms):
+
+| build | stats preset | Laptops preset | search price desc | search page 3 |
+| --- | --- | --- | --- | --- |
+| bc3af7e, hints only | 315 | 362 | 379 | 252 |
+| 655143a, read-ahead threads | 296 | 313 | 254 | 241 |
+| 15dfe26, 32 groups ahead, 16 threads | 347 | 316 | 279 | 203 |
+| 4d3ca75, back to 8 and 8 (+ ISS-0064) | 292 | 335 | 293 | 212 |
+
+A deeper window (15dfe26) was slower for the scan (`file_read` of the stats preset 253-300
+against 203-416 ms) and was reverted. The spread between fresh instances of one build is as
+large as the gains (the stats preset's 826 reads: 109-307 ms in one run), so the read-ahead's
+effect is within the noise for the scans and positive for the descending search.

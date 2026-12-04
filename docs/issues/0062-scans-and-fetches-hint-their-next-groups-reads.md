@@ -1,7 +1,8 @@
 ---
 id: ISS-0062
 title: "Scans and fetches hint their next groups' reads to the file system"
-status: in-progress
+status: done
+closed: 2026-12-04
 priority: P1
 milestone: MS-0006
 depends: []
@@ -44,3 +45,12 @@ created: 2026-12-04
   excluded groups gives 33 hints for 12 chunks read).
 - `column_scan::a_fetch_hints_the_groups_of_its_next_rows`: a fetch of every fifth row equals
   the scan's values, with hints, at most one per file read.
+
+## Outcome
+
+Delivered as specified; `posix_fadvise(WILLNEED)` through `rustix` (new dependency, noted in
+its commit). Deployed E2 (medians of 3, engine ms; file reads of one reading): before (3d2764f,
+compacted image) stats preset 356 (826 reads, `file_read` 302 ms), Laptops 339, search price
+descending 358, search page 3 347; with the hints (bc3af7e) 315 (`file_read` 160-237 ms), 362,
+379, 252. The hints are issued (the stats preset 1,233) but the deployed disk reads them ahead
+only partly; ISS-0063 serves them with reads of the demo's own.
