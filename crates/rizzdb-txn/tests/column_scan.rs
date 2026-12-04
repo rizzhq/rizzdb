@@ -802,6 +802,83 @@ fn bulk_append_equals_per_row_pull() {
     }
 }
 
+/// A scan hints the chunks of its next groups to the file system before it reads them
+/// (`RunHandle::will_need`, `file_hints`): without a filter about one hint per chunk it reads
+/// later (the first group's are read at once), never a chunk it does not read; with a filter,
+/// not the chunks of the groups its zones skip.
+#[test]
+fn a_scan_hints_the_chunks_of_its_next_groups() {
+    let (e, r, t) = engines(4);
+    insert([&e, &r], t, 0..200, 4);
+    e.checkpoint_flushing().unwrap();
+    e.lsm_compact_all(t).unwrap();
+    let cols = [ColumnId::ZERO, ColumnId::new(1), ColumnId::new(3)];
+    // Keys below 50 (`c1 = 10 k + 1`): the later groups' zones exclude them, within the
+    // window hinted from the last loaded group.
+    let filter = ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Unbounded,
+        upper: Bound::Excluded(Value::Int64(501)),
+    };
+    for f in [None, Some(&filter)] {
+        let read = |engine: &Engine| {
+            engine
+                .begin_read_only()
+                .scan_table_columns(t, &cols, f)
+                .unwrap()
+                .rows()
+        };
+        let ((got, s), profile) = rizzdb_core::profile::capture(|| capture_scan_stats(|| read(&e)));
+        assert_eq!(got, read(&r), "filter {f:?}");
+        let hints = profile.counter(rizzdb_core::profile::Counter::FileHints);
+        assert!(
+            hints <= s.chunks_read,
+            "filter {f:?}: {hints} hints, {}",
+            s.line()
+        );
+        assert!(
+            hints * 4 >= s.chunks_read * 3,
+            "filter {f:?}: {hints} hints, {}",
+            s.line()
+        );
+        if f.is_some() {
+            assert!(s.groups_skipped > 0, "{}", s.line());
+        }
+    }
+}
+
+/// A fetch of rows by id across many groups hints the groups ahead of the one it reads
+/// (`FetchAhead`, `file_hints`), never more ranges than it then reads, with the scan's values.
+#[test]
+fn a_fetch_hints_the_groups_of_its_next_rows() {
+    let (e, _r, t) = engines(4);
+    insert([&e, &_r], t, 0..200, 4);
+    e.checkpoint_flushing().unwrap();
+    e.lsm_compact_all(t).unwrap();
+    let cols = [ColumnId::new(1)];
+    let all = e
+        .begin_read_only()
+        .scan_table_columns(t, &cols, None)
+        .unwrap();
+    let ids: Vec<rizzdb_core::RowId> = all.row_ids.iter().copied().step_by(5).collect();
+    let (batch, profile) = rizzdb_core::profile::capture(|| {
+        e.begin_read_only()
+            .fetch_rows_columns(t, &ids, &cols)
+            .unwrap()
+    });
+    assert_eq!(batch.row_ids, ids);
+    for (n, id) in ids.iter().enumerate() {
+        let at = all.row_ids.iter().position(|x| x == id).unwrap();
+        assert_eq!(batch.columns[0].get(n), all.columns[0].get(at));
+    }
+    let hints = profile.counter(rizzdb_core::profile::Counter::FileHints);
+    let reads = profile.counter(rizzdb_core::profile::Counter::FileReads);
+    assert!(
+        hints > 0 && hints <= reads,
+        "{hints} hints, {reads} file reads"
+    );
+}
+
 /// A scan of several columns reads a group's chunks the cache does not hold together (one
 /// file read for chunks that lie together, `RunHandle::scan_chunks`), with the reference's
 /// rows, with and without a filter.

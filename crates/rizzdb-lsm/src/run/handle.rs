@@ -484,6 +484,19 @@ impl RunHandle {
         }
     }
 
+    /// A read-ahead hint for `len` bytes at `offset` of the run's file
+    /// ([`rizzdb_log::VfsReadFile::will_need`]); a file that cannot be opened is skipped.
+    pub(super) fn file_will_need(&self, offset: u64, len: u64) {
+        match &self.file {
+            RunFile::Own(f) => f.will_need(offset, len),
+            RunFile::Shared(files) => {
+                if let Ok(f) = files.get(self.id(), self.run.file.len) {
+                    f.will_need(offset, len);
+                }
+            }
+        }
+    }
+
     /// Reads into `buf` at `offset` of the run's file ([`rizzdb_log::VfsReadFile::read_into`]).
     pub(super) fn file_read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         use rizzdb_core::profile::{self, Counter, Phase};

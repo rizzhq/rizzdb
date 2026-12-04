@@ -87,6 +87,8 @@ names! {
         FileReads => "file_reads",
         /// Bytes those reads returned.
         FileReadBytes => "file_read_bytes",
+        /// Read-ahead hints given for run-file ranges (`VfsReadFile::will_need`).
+        FileHints => "file_hints",
         /// Rows asked by primary key.
         PointReads => "point_reads",
         /// Ordered-index entries read.

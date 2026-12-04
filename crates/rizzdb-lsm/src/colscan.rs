@@ -238,6 +238,10 @@ struct EntriesSource {
     pos: usize,
 }
 
+/// Groups a scan hints ahead of the one it loads ([`LsmColumnScan::hint_ahead`]): reads in
+/// flight on a latency-bound disk, a few chunks each.
+const HINT_AHEAD: usize = 8;
+
 /// A format-2 source: its runs in order and the group it is at.
 struct GroupSource {
     runs: Vec<Handle>,
@@ -247,6 +251,9 @@ struct GroupSource {
     loaded: Option<Loaded>,
     /// The position in the loaded group.
     pos: usize,
+    /// `(run, group)`: the groups before it were hinted to the file system
+    /// ([`LsmColumnScan::hint_ahead`]).
+    hinted: (usize, usize),
 }
 
 /// A loaded group: the chunks the scan has needed so far (read once each, released when the
@@ -499,6 +506,7 @@ impl LsmColumnScan {
                     g: 0,
                     loaded: None,
                     pos: 0,
+                    hinted: (0, 0),
                 }));
             } else {
                 sources.push(Source::Entries(EntriesSource {
@@ -709,20 +717,11 @@ impl LsmColumnScan {
         meta.zone(specs, c).is_some_and(|z| !z.may_match(range))
     }
 
-    /// Loads source `i`'s group at its boundary (`groups_loaded`; the sequences chunk is read
-    /// unless the group is dense).
-    fn load(&mut self, i: usize) -> Result<()> {
-        let n_slots = self.slots.len();
-        let Source::Groups(g) = &mut self.sources[i] else {
-            unreachable!("a format-2 source")
-        };
-        debug_assert!(g.loaded.is_none(), "a group loaded at its boundary");
-        let h = g.runs[g.run].clone();
-        let meta = &h.groups()[g.g];
-        let dense = meta.dense();
-        // The chunks the scan may read, read at once when they lie together.
-        let mut cs = Vec::with_capacity(n_slots + 3);
-        if !dense {
+    /// The chunks a load of `meta`'s group may read: sequences (unless dense), timestamps
+    /// (unless one), kinds (unless clean) and the scan's slots the group holds.
+    fn chunk_ids(&self, meta: &GroupMeta) -> Vec<ChunkId> {
+        let mut cs = Vec::with_capacity(self.slots.len() + 3);
+        if !meta.dense() {
             cs.push(ChunkId::Sequences);
         }
         if !(meta.clean && meta.min_ts == meta.max_ts) {
@@ -736,7 +735,61 @@ impl LsmColumnScan {
                 cs.push(ChunkId::Slot(u16::try_from(c).expect("slots fit u16")));
             }
         }
-        let read_ahead = h.scan_chunks(g.g, &cs)?;
+        cs
+    }
+
+    /// Hints the chunks of source `i`'s next [`HINT_AHEAD`] groups after its current one (across
+    /// its runs; not those the filter excludes, not those hinted before) to the file system
+    /// ([`RunHandle::will_need`]): on a disk whose reads are latency-bound, the reads of the
+    /// next groups are in flight while this one is decoded instead of one at a time.
+    fn hint_ahead(&mut self, i: usize) {
+        let Source::Groups(g) = &self.sources[i] else {
+            return;
+        };
+        let (mut run, mut gi) = (g.run, g.g + 1);
+        let mut hints = Vec::new();
+        for _ in 0..HINT_AHEAD {
+            while g.runs.get(run).is_some_and(|h| gi >= h.groups().len()) {
+                run += 1;
+                gi = 0;
+            }
+            let Some(h) = g.runs.get(run) else {
+                break;
+            };
+            let meta = &h.groups()[gi];
+            if (run, gi) >= g.hinted && !self.excludes(meta) {
+                hints.push((h.clone(), gi, self.chunk_ids(meta)));
+            }
+            gi += 1;
+        }
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
+        g.hinted = g.hinted.max((run, gi));
+        for (h, gi, cs) in hints {
+            h.will_need(gi, &cs);
+        }
+    }
+
+    /// Loads source `i`'s group at its boundary (`groups_loaded`; the sequences chunk is read
+    /// unless the group is dense).
+    fn load(&mut self, i: usize) -> Result<()> {
+        let n_slots = self.slots.len();
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
+        debug_assert!(g.loaded.is_none(), "a group loaded at its boundary");
+        let h = g.runs[g.run].clone();
+        let gi = g.g;
+        let meta = &h.groups()[gi];
+        let dense = meta.dense();
+        // The chunks the scan may read, read at once when they lie together.
+        let cs = self.chunk_ids(meta);
+        let read_ahead = h.scan_chunks(gi, &cs)?;
+        self.hint_ahead(i);
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
         g.loaded = Some(Loaded {
             run: h.clone(),
             g: g.g,
