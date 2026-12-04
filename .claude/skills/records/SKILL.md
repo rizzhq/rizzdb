@@ -29,9 +29,15 @@ Read a record's file for its text; grep the front matter for anything the list d
 
 ## Pick the next issue
 
-`scripts/records.py issue next`: the issue in progress, else the highest priority (then the
-lowest id) planned issue of the active milestone whose `depends` are all done. Do not pick from
-another milestone unless the user says so; ask when the active milestone has no open issue.
+`scripts/records.py issue next`: the issue in progress, else a P0 issue (any milestone or
+none), else the highest priority (then the lowest id) planned issue of the active milestone;
+only one whose `depends` are all done. Do not pick from another milestone unless the user says
+so; ask when the active milestone has no open issue.
+
+P0 is urgent work outside the milestone order: a data-safety, liveness or resource-bound
+defect, a public API defect, a blocker of the work. File it with `--priority P0` and no
+milestone unless it belongs to one, and name it in the next issue-close report; filing such a
+defect below P0 is deferring it and needs the user (`docs/issues/README.md`).
 
 ## Start an issue
 

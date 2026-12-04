@@ -23,7 +23,7 @@
   schema or dataset, no default tuned to one deployment
   ([process, "Measurements"](docs/development-process.md#measurements)).
 - Stop and ask the user before: changing a milestone exit criterion, deferring a safety or
-  resource-bound defect, spending above the plan's limits.
+  resource-bound defect (filing it below P0), spending above the plan's limits.
 - Independent reviews: `docs/reviews/` (past ones in `docs/archive/reviews/`) — do not read
   existing files in either when writing your own review unless explicitly asked.
 - Reference databases: [docs/references.md](docs/references.md), sources in `refs/` (`./scripts/fetch-refs.py`)

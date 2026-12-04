@@ -86,7 +86,7 @@ class RecordsTest(unittest.TestCase):
             (i, "0001-a.md", issue(2), "does not match the file name"),
             (i, "0001-a.md", issue(1).replace("ISS-0001", "ISS-1"), "is not ISS-NNNN"),
             (i, "0001-a.md", issue(1, "open"), "status 'open'"),
-            (i, "0001-a.md", issue(1, priority="P0"), "priority 'P0'"),
+            (i, "0001-a.md", issue(1, priority="P4"), "priority 'P4'"),
             (i, "0001-a.md", issue(1, "done", priority="", section="## Goal"), "no '## Outcome'"),
             (i, "0001-a.md", issue(1, section="## Plan"), "no '## Goal'"),
             (i, "0001-a.md", issue(1, extra="split-from: ISS-0007\n"), "ISS-0007 does not exist"),
@@ -138,6 +138,12 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(nxt(), "ISS-0002")
         (self.issues / "0002-b.md").write_text(issue(2, "done", priority="", extra=m))
         self.assertEqual(nxt(), "ISS-0003")
+        # A P0 issue of no milestone, or of another one, comes before the active milestone's.
+        self.write(self.issues, "0006-f.md", issue(6, "planned", "P0"))
+        self.write(self.issues, "0007-g.md", issue(7, "planned", "P0", extra="milestone: MS-0002\n"))
+        self.assertEqual(nxt(), "ISS-0006")
+        (self.issues / "0006-f.md").write_text(issue(6, "done", priority=""))
+        self.assertEqual(nxt(), "ISS-0007")
         # An issue in progress comes first.
         (self.issues / "0004-d.md").write_text(issue(4, "in-progress", "P3"))
         self.assertEqual(nxt(), "ISS-0004")

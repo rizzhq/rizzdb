@@ -9,8 +9,9 @@ Usage:
       Open issues (in progress, then planned) by priority and id; `--all` adds the done ones;
       `--milestone active` is the active milestone's.
   scripts/records.py issue next
-      The issue to work on: the one in progress, else the highest priority (then lowest id)
-      planned issue of the active milestone whose dependencies are done.
+      The issue to work on: the one in progress, else a planned P0 issue of any milestone or
+      none, else the highest priority (then lowest id) planned issue of the active milestone;
+      only an issue whose dependencies are done.
   scripts/records.py {milestone|adr} list [--status S[,S]] [--all]
   scripts/records.py {issue|milestone|adr} next-id
   scripts/records.py issue new TITLE --priority P1 [--milestone MS-NNNN] [--depends ISS-0044,...]
@@ -36,7 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 NAME = re.compile(r"(\d{4})-[a-z0-9-]+\.md")
 REF = re.compile(r"(ADR|ISS|MS)-(\d{4})")
-PRIORITIES = ("P1", "P2", "P3")
+PRIORITIES = ("P0", "P1", "P2", "P3")
 
 
 @dataclass(frozen=True)
@@ -151,8 +152,8 @@ def next_issue(records: list[Record]) -> Record | None:
     ms = active_milestone(records)
     ready = [
         r for r in issues
-        if r.status == "planned" and ms and r.fields.get("milestone") == ms
-        and all(d in done for d in r.refs("depends"))
+        if r.status == "planned" and all(d in done for d in r.refs("depends"))
+        and (r.priority == "P0" or (ms and r.fields.get("milestone") == ms))
     ]
     return min(ready, key=lambda r: (r.priority, r.id), default=None)
 

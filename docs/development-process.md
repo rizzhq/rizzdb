@@ -13,7 +13,7 @@ the user.
 - spending above the plan's limits, a machine larger than the plan's measurement host, or
   deleting anything in the cloud project;
 - changing or dropping a milestone exit criterion;
-- deferring a data-safety, liveness or resource-bound defect to a later milestone;
+- deferring a data-safety, liveness or resource-bound defect (filing it below P0);
 - changing a measurement protocol after its data has been seen.
 
 **At each issue close** the coordinator sends the user a short report: the criteria with
@@ -61,8 +61,11 @@ on the old forms (an ADR number after a space, an issue as a hash and its number
 
 ### Issue workflow
 
-The next issue is the one in progress, else the highest priority planned issue of the active
-milestone whose dependencies are done (`scripts/records.py issue next`).
+The next issue is the one in progress, else a P0 issue of any milestone or none, else the
+highest priority planned issue of the active milestone; only one whose dependencies are done
+(`scripts/records.py issue next`). P0 is for urgent work outside the milestone order: a
+data-safety, liveness or resource-bound defect, a public API defect, a blocker of the work
+([issues](issues/README.md)).
 
 1. **When picking an issue:** set its `status: in-progress`. If it changes behaviour or public
    API, add `## Behavior` and `## Tests` to its file (that is its spec, written before the code).

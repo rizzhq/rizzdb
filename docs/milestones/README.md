@@ -45,8 +45,9 @@ Rules (`scripts/records.py check`):
 
 - **At most one milestone is `active`**: the one the work is on. An active milestone has
   `## Exit criteria` and `## Protocol`; a planned one may have only its `## Goal`.
-- **The next issue** is the one in progress, else the highest priority (then lowest id) planned
-  issue of the active milestone whose dependencies are done: `scripts/records.py issue next`.
+- **The next issue** is the one in progress, else a P0 issue (of any milestone or none), else
+  the highest priority (then lowest id) planned issue of the active milestone; only one whose
+  dependencies are done: `scripts/records.py issue next`.
 - **Closing a milestone waits for the user**: the coordinator measures the criteria by the
   protocol, writes the outcome and asks; the user closes it and makes another one active.
 

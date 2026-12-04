@@ -11,7 +11,7 @@ number.
 id: ISS-0045
 title: "The demo's block cache share"
 status: planned            # planned | in-progress | done
-priority: P1               # P1 | P2 | P3 (within the milestone); not needed once done
+priority: P1               # P0 (urgent, any milestone) | P1 | P2 | P3 (within the milestone); not needed once done
 milestone: MS-0006         # optional: its milestone (docs/milestones/)
 depends: [ISS-0044]        # issues that must be done first
 split-from: ISS-0044       # optional: the issue it came out of
@@ -44,6 +44,13 @@ Written at close: delivered as specified or what differed; measurements with the
 (before and after); the gate the claim rests on (fast tier, full checks, hosted CI or "local
 checks only"); the follow-up issues filed.
 ```
+
+**P0: urgent, ahead of the milestone order.** A P0 issue is taken before the active milestone's
+issues, whatever milestone it has or none, so an urgent issue need not be fitted into a
+milestone it does not belong to. P0 is for a data-safety, liveness or resource-bound defect, a
+defect of public API, and anything that blocks the work (a flaky per-push check). An agent may
+file or raise an issue to P0 and names it in its next issue-close report; the user may lower
+it. P0 issues are few: more than a handful is a question for the user, not a queue.
 
 ISS-0001 to ISS-0044 were done before issue files existed: their outcome is the summary the
 roadmap held, and their specs are the phase specs in [archive/phases/](../archive/phases/).
