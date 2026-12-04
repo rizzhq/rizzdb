@@ -531,6 +531,41 @@ impl Column {
         self.data_type
     }
 
+    /// A `Text` column as a [`ColumnVec::Dict`] of its distinct strings (sorted), the same
+    /// values and validity; `None` for any other representation. For a column gathered many
+    /// times (a hash join's build side): a gather then copies a code, not an `Arc`, and a
+    /// grouping by it takes the dictionary's codes.
+    pub fn to_dict(&self) -> Option<Column> {
+        let ColumnVec::Text(v) = &self.data else {
+            return None;
+        };
+        let mut distinct: Vec<&Arc<str>> = v
+            .iter()
+            .zip(&self.validity)
+            .filter_map(|(s, ok)| ok.then_some(s))
+            .collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let code_of: HashMap<&str, u32> = distinct
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (&***s, u32::try_from(i).expect("codes fit in u32")))
+            .collect();
+        let dict: Arc<[Arc<str>]> = distinct.into_iter().cloned().collect();
+        let mut d = Dict::new(dict);
+        // A NULL slot's code is unspecified: 0.
+        d.codes = v
+            .iter()
+            .zip(&self.validity)
+            .map(|(s, ok)| if *ok { code_of[&**s] } else { 0 })
+            .collect();
+        Some(Column::typed(
+            self.data_type,
+            ColumnVec::Dict(d),
+            self.validity.clone(),
+        ))
+    }
+
     /// A new column with the values at `rows`, in that order (repeats allowed). Typed copy:
     /// `Int64`/`Float64`/`Bool` copy values, `Text`/`Json`/`Bytes` clone `Arc`s, `Dict` gathers
     /// codes and shares `dict` (the `Arc`), with `extra`/`extra_codes` cloned. Logically equal to
@@ -929,6 +964,47 @@ mod tests {
     use super::testing::{KINDS, column, data_type, dict, seeds};
     use super::*;
     use proptest::prelude::*;
+
+    /// `to_dict` keeps a `Text` column's values and validity (repeats, NULLs, the empty
+    /// string), its codes order its strings, and a gather of it equals the column's gather;
+    /// any other representation is `None`.
+    #[test]
+    fn to_dict_keeps_values_and_orders_codes() {
+        let strings = [
+            Some("b"),
+            None,
+            Some("a"),
+            Some("b"),
+            Some(""),
+            None,
+            Some("a"),
+        ];
+        let mut col = Column::empty(DataType::Text);
+        for s in strings {
+            col.push(&s.map_or(Value::Null, |s| Value::Text(Arc::from(s))));
+        }
+        let d = col.to_dict().expect("a text column");
+        let ColumnVec::Dict(dict) = d.data() else {
+            panic!("a dictionary");
+        };
+        assert_eq!(dict.code_count(), 3);
+        assert!(dict.extra().is_empty());
+        for i in 0..strings.len() {
+            assert_eq!(d.get(i), col.get(i), "row {i}");
+        }
+        assert_eq!(d.validity(), col.validity());
+        // Sorted: "" < "a" < "b".
+        for (i, want) in [(0, 2), (2, 1), (3, 2), (4, 0), (6, 1)] {
+            assert_eq!(dict.codes[i], want, "row {i}");
+        }
+        let rows = [6, 0, 0, 3, 1];
+        let (a, b) = (d.gather(&rows), col.gather(&rows));
+        for i in 0..rows.len() {
+            assert_eq!(a.get(i), b.get(i), "gathered row {i}");
+        }
+        assert!(Column::empty(DataType::Int64).to_dict().is_none());
+        assert!(d.to_dict().is_none());
+    }
 
     /// Phase 25a (review of A6a, 1): `set_from` copies every type's slot, value and validity,
     /// from a NULL source slot too, without reading its payload (the `Dict` junk code near
