@@ -3,7 +3,7 @@ id: ISS-0084
 title: "GROUP BY over many groups: 125k rows into 100k groups take 85-105 ms on one vCPU"
 status: planned
 priority: P2
-milestone: MS-0006
+milestone: MS-0008
 depends: []
 split-from: ISS-0068
 created: 2026-12-04

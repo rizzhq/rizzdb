@@ -13,16 +13,14 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0006 — The demo on Cloud Run is fast and robust](milestones/0006-demo-fast-and-robust.md):
-  the deployed demo answers fast on a fresh instance as on a warm one, and stays within its
-  memory under concurrent heavy queries.
+- [MS-0008 — Measured against PostgreSQL, SQLite and DuckDB](milestones/0008-measured-against-postgresql-sqlite-and-duckd.md):
+  fast where the best products are: the engine comparison (also against ClickHouse) says how
+  far RizzDB is from each, and the largest gaps close.
 
 ## Next
 
 - [MS-0007 — Real clients over the wire](milestones/0007-real-clients-over-the-wire.md):
   PostgreSQL drivers work against the server, with authentication, TLS and timeouts.
-- [MS-0008 — Measured against PostgreSQL, SQLite and DuckDB](milestones/0008-measured-against-postgresql-sqlite-and-duckd.md):
-  a standing comparison table, and the largest gaps closed.
 
 ## Later
 
@@ -39,3 +37,5 @@ scripts/records.py issue next                       # what to work on
   [MS-0004](milestones/0004-p3-consolidation.md): P0–P3, from the storage prototype to the
   consolidated HTAP engine; [MS-0005](milestones/0005-p4-query-engine-and-server.md) (P4) was
   dropped for this plan. Their plans and decision logs are in [archive/](archive/).
+- [MS-0006 — The demo on Cloud Run is fast and robust](milestones/0006-demo-fast-and-robust.md):
+  closed on 2026-12-04; four of five criteria met, the cold start missed by one start of 60.

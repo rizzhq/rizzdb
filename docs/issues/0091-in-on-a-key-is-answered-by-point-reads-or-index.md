@@ -1,7 +1,7 @@
 ---
 id: ISS-0091
 title: "IN on a key is answered by point reads or index seeks"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0008
 depends: []
