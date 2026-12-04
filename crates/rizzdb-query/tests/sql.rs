@@ -1769,3 +1769,169 @@ fn create_index_with_bands() {
         assert!(execute_sql(&engine, bad).is_err(), "{bad}");
     }
 }
+
+/// `IN` on a one-column primary key is point lookups (`RowPointLookup ... keys=[...]`) in
+/// SELECT, UPDATE and DELETE, on a row-primary and a column-primary table, with the rows of
+/// the same statement written as a range filter, also for a transaction's own writes.
+#[test]
+fn in_list_on_the_primary_key_reads_by_key() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9101)), EngineConfig::default()).unwrap();
+    for (table, storage) in [("r", "row"), ("c", "column")] {
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, grp INT, name TEXT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        let values: Vec<String> = (0..200)
+            .map(|i| format!("({i}, {}, 'n{i}')", i % 7))
+            .collect();
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO {table} VALUES {}", values.join(", ")),
+        )
+        .unwrap();
+        let SqlResult::Explain(plan) = execute_sql(
+            &engine,
+            &format!("EXPLAIN SELECT name FROM {table} WHERE id IN (150, 3, 999, 3) AND grp < 5"),
+        )
+        .unwrap() else {
+            panic!("expected Explain");
+        };
+        assert!(
+            plan.contains(&format!("RowPointLookup {table} keys=[3, 150, 999]")),
+            "{plan}"
+        );
+        assert!(plan.contains("Filter (grp < 5)"), "{plan}");
+        assert_eq!(
+            query_rows(
+                &engine,
+                &format!(
+                    "SELECT id, name FROM {table} WHERE id IN (150, 3, 999, 3) ORDER BY id DESC"
+                )
+            ),
+            vec![
+                vec![Value::Int64(150), Value::text("n150")],
+                vec![Value::Int64(3), Value::text("n3")],
+            ]
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                &format!("SELECT COUNT(*), SUM(grp) FROM {table} WHERE id IN (1, 2, 8, 500)")
+            ),
+            vec![vec![Value::Int64(3), Value::Int64(4)]]
+        );
+        // NOT IN and a list with a NULL keep SQL's answers.
+        assert_eq!(
+            query_rows(
+                &engine,
+                &format!("SELECT COUNT(*) FROM {table} WHERE id NOT IN (1, 2, 8)")
+            ),
+            vec![vec![Value::Int64(197)]]
+        );
+        assert_eq!(
+            query_rows(
+                &engine,
+                &format!("SELECT id FROM {table} WHERE id IN (7, NULL)")
+            ),
+            vec![vec![Value::Int64(7)]]
+        );
+        // UPDATE and DELETE by a list; then a transaction's own writes among the keys.
+        assert_eq!(
+            execute_sql(
+                &engine,
+                &format!("UPDATE {table} SET name = 'u' WHERE id IN (10, 11, 777)")
+            )
+            .unwrap(),
+            SqlResult::Affected(2)
+        );
+        assert_eq!(
+            execute_sql(
+                &engine,
+                &format!("DELETE FROM {table} WHERE id IN (11, 12)")
+            )
+            .unwrap(),
+            SqlResult::Affected(2)
+        );
+        let mut tx = engine.begin();
+        execute_sql_in_txn(
+            &mut tx,
+            &format!("INSERT INTO {table} VALUES (300, 1, 'new')"),
+        )
+        .unwrap();
+        execute_sql_in_txn(&mut tx, &format!("DELETE FROM {table} WHERE id = 13")).unwrap();
+        execute_sql_in_txn(
+            &mut tx,
+            &format!("UPDATE {table} SET name = 'w' WHERE id = 14"),
+        )
+        .unwrap();
+        let SqlResult::Query(rs) = execute_sql_in_txn(
+            &mut tx,
+            &format!(
+                "SELECT id, name FROM {table} WHERE id IN (10, 11, 12, 13, 14, 300) ORDER BY id ASC"
+            ),
+        )
+        .unwrap() else {
+            panic!("expected Query");
+        };
+        assert_eq!(
+            rs.to_rows(),
+            vec![
+                vec![Value::Int64(10), Value::text("u")],
+                vec![Value::Int64(14), Value::text("w")],
+                vec![Value::Int64(300), Value::text("new")],
+            ]
+        );
+    }
+}
+
+/// Statements with very long flat chains do not overflow the stack: `AND`, `OR` and `IN`
+/// lists of any length run (their trees are balanced), an arithmetic chain past the cap is
+/// refused at parse time.
+#[test]
+fn very_long_chains_run_or_are_refused() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9102)), EngineConfig::default()).unwrap();
+    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t VALUES (1, 10), (2, 20), (30000, 30)",
+    )
+    .unwrap();
+    let n = 20_000;
+    let list: Vec<String> = (2..n).map(|i| i.to_string()).collect();
+    let count =
+        |filter: String| query_rows(&engine, &format!("SELECT COUNT(*) FROM t WHERE {filter}"));
+    assert_eq!(
+        count(format!("id IN ({})", list.join(", "))),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert_eq!(
+        count(format!("v NOT IN ({})", list.join(", "))),
+        vec![vec![Value::Int64(0)]]
+    );
+    let ors: Vec<String> = (2..n).map(|i| format!("id = {i}")).collect();
+    assert_eq!(count(ors.join(" OR ")), vec![vec![Value::Int64(1)]]);
+    let ands: Vec<String> = (2..n).map(|i| format!("id <> {i}")).collect();
+    assert_eq!(count(ands.join(" AND ")), vec![vec![Value::Int64(2)]]);
+    // Three-valued logic survives the balancing: a NULL operand anywhere in the chain.
+    assert_eq!(
+        count("id = 1 OR v = NULL OR id = 2 OR id = 7 OR v = NULL".to_owned()),
+        vec![vec![Value::Int64(2)]]
+    );
+    let sum = |terms: usize| {
+        format!(
+            "SELECT v + {} FROM t WHERE id = 1",
+            vec!["1"; terms].join(" + ")
+        )
+    };
+    assert_eq!(
+        query_rows(&engine, &sum(200)),
+        vec![vec![Value::Int64(210)]]
+    );
+    let err = execute_sql(&engine, &sum(100_000)).unwrap_err();
+    assert!(err.to_string().contains("chains more than"), "{err}");
+    let product = format!("SELECT v * {} FROM t", vec!["1"; 5000].join(" * "));
+    assert!(execute_sql(&engine, &product).is_err());
+}

@@ -894,12 +894,11 @@ fn rows_by_many_keys_are_the_rows_key_by_key() {
         .into_iter()
         .map(Value::Int64)
         .collect();
-    let one_by_one = |tx: &rizzdb_txn::Txn<'_>| -> Vec<Option<Vec<Value>>> {
+    let one_by_one = |tx: &rizzdb_txn::Txn<'_>| -> Vec<Option<(rizzdb_core::RowId, Vec<Value>)>> {
         keys.iter()
             .map(|k| {
                 tx.get_by_pk_projected(t, std::slice::from_ref(k), &cols)
                     .unwrap()
-                    .map(|(_, v)| v)
             })
             .collect()
     };
@@ -926,7 +925,7 @@ fn rows_by_many_keys_are_the_rows_key_by_key() {
         let _ = tx.insert(t, row(999, 6)).unwrap();
         let got = tx.get_many_by_pk_projected(t, &keys, &cols).unwrap();
         assert_eq!(got, one_by_one(&tx));
-        assert_eq!(got[3].as_ref().unwrap()[0], Value::Int64(-1));
+        assert_eq!(got[3].as_ref().unwrap().1[0], Value::Int64(-1));
         assert!(got[1].is_none() && got[2].is_some());
     }
 

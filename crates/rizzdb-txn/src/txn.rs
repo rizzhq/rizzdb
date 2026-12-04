@@ -265,6 +265,9 @@ fn sorted_ids(ids: &[RowId]) -> Vec<RowId> {
     ids
 }
 
+/// A row's id and the values of the columns a projected read asked for, in their order.
+pub type ProjectedRow = (RowId, Vec<Value>);
+
 impl<'e> Txn<'e> {
     pub(crate) fn new(engine: EngineRef<'e>, pin: SnapshotPin, txn_id: TxnId) -> Self {
         let read_ts = pin.ts();
@@ -647,7 +650,7 @@ impl<'e> Txn<'e> {
     }
 
     /// [`Txn::get_by_pk_projected`] for each of `keys` (single-column primary keys), in their
-    /// order, without the row ids. A transaction without buffered writes finds the keys' rows
+    /// order, with their row ids. A transaction without buffered writes finds the keys' rows
     /// first and reads them as one batch ([`Txn::get_many_columns`]): the storage reads only
     /// `columns`, groups its reads and hints them ahead, where key-by-key reads wait on the
     /// disk one after another.
@@ -660,14 +663,11 @@ impl<'e> Txn<'e> {
         t: TableId,
         keys: &[Value],
         columns: &[ColumnId],
-    ) -> Result<Vec<Option<Vec<Value>>>> {
+    ) -> Result<Vec<Option<ProjectedRow>>> {
         if !self.writes.is_empty() || keys.len() < 2 {
             return keys
                 .iter()
-                .map(|k| {
-                    let found = self.get_by_pk_projected(t, std::slice::from_ref(k), columns)?;
-                    Ok(found.map(|(_, vals)| vals))
-                })
+                .map(|k| self.get_by_pk_projected(t, std::slice::from_ref(k), columns))
                 .collect();
         }
         let ids = self.guarded(Some(t), || {
@@ -686,8 +686,9 @@ impl<'e> Txn<'e> {
         Ok(ids
             .iter()
             .map(|id| {
-                let r = batch.row_ids.binary_search(id.as_ref()?).ok()?;
-                Some(batch.columns.iter().map(|c| c.get(r)).collect())
+                let id = (*id)?;
+                let r = batch.row_ids.binary_search(&id).ok()?;
+                Some((id, batch.columns.iter().map(|c| c.get(r)).collect()))
             })
             .collect())
     }

@@ -791,6 +791,7 @@ fn lookup_by_keys(
         .get_many_by_pk_projected(target.table, &distinct, &proj)?
         .into_iter()
         .flatten()
+        .map(|(_, values)| values)
         .collect();
     Ok(Some((rows_to_result_set(&schema, &rows), map)))
 }

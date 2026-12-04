@@ -185,7 +185,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         t: TableId,
         keys: &[Value],
         columns: &[ColumnId],
-    ) -> Result<Vec<Option<Vec<Value>>>> {
+    ) -> Result<Vec<Option<rizzdb_txn::ProjectedRow>>> {
         if self.by_id.contains_key(&t) {
             return Ok(vec![None; keys.len()]);
         }
