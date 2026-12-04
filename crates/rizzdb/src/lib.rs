@@ -315,6 +315,23 @@ impl Database {
         Ok(true)
     }
 
+    /// Rewrites every stored run of `table` once, after a checkpoint that flushes its writes
+    /// (`Engine::lsm_compact_all`): its row groups take the deep levels' bounds and the data
+    /// of dropped columns leaves the files. Runs moved down without a rewrite (an insert-only
+    /// table's flushes of increasing keys) keep the smaller row groups of a flush, which a
+    /// scan reads one group at a time; a read-mostly database, such as one prepared once and
+    /// then served, is compacted this way after loading. The cost is one rewrite of the table.
+    ///
+    /// # Errors
+    ///
+    /// An unknown table, `Unsupported` for a table not stored in an LSM tree, the checkpoint's
+    /// or a compaction's error.
+    pub fn compact_table(&self, table: &str) -> Result<()> {
+        let table_id = self.engine.begin_read_only().table(table)?;
+        self.engine.checkpoint_flushing()?;
+        self.engine.lsm_compact_all(table_id)
+    }
+
     /// Searches a live engine-managed `FULLTEXT` index by name, returning up to `limit`
     /// BM25-ranked visible rows at a consistent MVCC snapshot.
     pub fn fts_search(&self, index_name: &str, query: &str, limit: usize) -> Result<FtsRows> {
