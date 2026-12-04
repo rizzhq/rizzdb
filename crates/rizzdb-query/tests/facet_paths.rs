@@ -883,6 +883,20 @@ fn banded_ranges_equal_the_oracle(storage: RowStorage) {
         }
     }
     assert_eq!(banded, queries.len());
+    // The edge band's rows are read only where the request's equalities keep them: `e ≥ 2`
+    // reads band 1 (`e` in {1, 2}, about two fifths of the rows), with `a = 2` a fifth of them.
+    let fetched = |q: FacetQuery| {
+        let q = q.count("b");
+        check(&current, &q, "edge rows");
+        let (_, profile) = rizzdb_core::profile::capture(|| facets(&current, &q).unwrap());
+        profile.counter(rizzdb_core::profile::Counter::RowsFetched)
+    };
+    let all = fetched(FacetQuery::table("t").filter(col("e").ge(int(2))));
+    let kept = fetched(FacetQuery::table("t").filter(col("e").ge(int(2)).and(col("a").eq(int(2)))));
+    assert!(
+        all > 0 && kept * 3 < all,
+        "edge rows read: {kept} with a = 2, {all} without"
+    );
 }
 
 mod banded_ranges {

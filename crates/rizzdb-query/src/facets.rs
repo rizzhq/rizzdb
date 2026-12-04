@@ -323,7 +323,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
                 taken.insert(column(name)?);
             }
         }
-        banded_ranges(reader, &def, &indexes, &taken, &mut rest)?
+        banded_ranges(reader, &def, &indexes, &conds, &taken, &mut rest)?
     } else {
         (Vec::new(), None)
     };
@@ -581,8 +581,8 @@ fn band_in_range(
 /// ADR-0044: the range conjuncts of `rest` on a column that a banded bitmap position holds,
 /// taken out of `rest`: per column, a condition on the bands the range touches (exact as a
 /// bitmap condition: the engine rechecks rows changed since its capture), and the rows of its
-/// edge bands (partly in the range) whose value lies outside it, read by row and returned to
-/// be left out of the request. A column stays in `rest` (for the ordered index or the scan)
+/// edge bands (partly in the range) that the request's exact conditions `exact` keep and whose
+/// value lies outside the range, read by row and returned to be left out of the request. A column stays in `rest` (for the ordered index or the scan)
 /// when the engine gives no set of the edge bands' rows (this transaction's own writes, an
 /// index not covering the snapshot), when those rows are more than half the table's (reading
 /// them would cost more than a scan of the column), or when the range touches no band.
@@ -590,6 +590,7 @@ fn banded_ranges(
     reader: &impl Reader,
     def: &TableDef,
     indexes: &[IndexDef],
+    exact: &[BitmapCond],
     taken: &BTreeSet<ColumnId>,
     rest: &mut Vec<BoundExpr>,
 ) -> Result<(Vec<BitmapCond>, Option<Candidates>)> {
@@ -627,7 +628,15 @@ fn banded_ranges(
                 table: def.id,
                 rows: None,
                 rows_not: None,
-                filters: vec![FacetSelect::new(index.id, position, edges)],
+                // Only the edge rows the request's exact conditions keep (on other columns:
+                // `taken`) can match it: the rest are not read.
+                filters: std::iter::once(FacetSelect::new(index.id, position, edges))
+                    .chain(
+                        exact
+                            .iter()
+                            .map(|e| FacetSelect::new(e.index.id, e.position, e.values.clone())),
+                    )
+                    .collect(),
                 selections: Vec::new(),
                 counts: vec![IndexColumn::new(index.id, position)],
             };
