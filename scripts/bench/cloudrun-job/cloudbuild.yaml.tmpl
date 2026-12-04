@@ -1,0 +1,22 @@
+# Builds the measurement job's image from inline sources (the gcloud MCP tool uploads single
+# files only): rendered by scripts/bench/cloudrun_job.py.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+        mkdir job && cd job
+        echo "$$BENCH" | base64 -d > bench.py
+        echo "$$DOCKERFILE" | base64 -d > Dockerfile
+        docker build --build-arg DEMO_IMAGE=__DEMO_IMAGE__ -t __TAG__ .
+    env:
+      - BENCH=__BENCH__
+      - DOCKERFILE=__DOCKERFILE__
+images:
+  - __TAG__
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+timeout: 1800s
