@@ -1,0 +1,376 @@
+# RizzDB against DuckDB, SQLite and ClickHouse: reads on one vCPU
+
+- **Status:** first results, 2026-12-04 (ISS-0085). Reads only; writes and a mixed load are
+  ISS-0095.
+- **Purpose:** where RizzDB stands against the engines its workloads are compared with, on
+  the same data and queries, and what each gap would take to close. Reported, never gated
+  ([process, "Measurements"](../development-process.md#measurements)). The figures are a
+  benchmark's: they show where a cost is; each issue below names the class of workloads that
+  has the cost.
+- **How to repeat:** [bench-gcp.md, "The engine comparison"](../bench-gcp.md);
+  the script is `scripts/bench/compare/compare.py`.
+
+## Protocol
+
+- **Data** (generated from a seed): `facts`, 1M rows of 16 columns (integer keys of 10, 1000
+  and 100k values, a timestamp, amounts, a boolean, text columns of 5, 1000 and near-unique
+  values, four padding columns), `dims` (1000 rows), `big_dims` (100k rows). Every engine
+  loads the same files and has the primary keys and three secondary indexes on `facts`
+  (`(dim_id, id)`, `(grp, amount, id)`, `(ts, id)`); DuckDB keeps them as ART indexes,
+  ClickHouse has none beyond its ordering by `id`.
+- **Engines:** RizzDB at the measured commit with row-primary tables (its default) and with
+  column-primary tables, DuckDB 2.0.1, SQLite (Python 3.12's), ClickHouse through chDB 4.5.1
+  (MergeTree). All embedded in the measuring process, one thread per query, a 300 MiB memory
+  limit where the engine has one.
+- **A time** covers a statement from its text to all its rows in the caller's memory. Warm:
+  the median of the repeats (7 for a scan, 21 for a serving query, each with another key)
+  after two unmeasured runs; a query stops repeating after 4 s. Cold: the first query of a
+  fresh process.
+- **Rows are compared** across engines (sorted, numbers to nine significant digits); a query
+  whose rows differ has no ratio.
+- **Where:** a Cloud Run job, 1 vCPU and 512 MiB (the demo's instance), each engine and class
+  a task of its own on a fresh instance; the databases are built into the image. The same
+  script in the development session gave the same picture (noted where it differs).
+
+## Results
+
+Times are in ms; in parentheses the ratio to the fastest engine of the row, which is in bold.
+
+### Cloud Run job, 1 vCPU / 512 MiB
+
+Run `cmp-1372c4f-1` (commit `1372c4f`, 2026-12-04): 45 tasks, each a fresh instance, three
+tasks per engine and class; a cell is the median of the three tasks' medians (cold: of their one reading each). All
+45 tasks succeeded.
+
+#### Scans (warm)
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| sum of one column | 2503 (1310.2x) | 9.24 (4.8x) | **1.91** | 78.44 (41.1x) | 18.11 (9.5x) | yes |
+| sum of three columns | 2926 (501.1x) | 36.61 (6.3x) | **5.84** | 217 (37.1x) | 42.86 (7.3x) | yes |
+| filter 0.01 % | 2899 (38651.7x) | 2.99 (39.9x) | 3.79 (50.5x) | **0.075** | 24.43 (325.7x) | yes |
+| filter 1 % | 2846 (665.3x) | 8.63 (2.0x) | **4.28** | 27.43 (6.4x) | 27.82 (6.5x) | yes |
+| filter 10 % | 2848 (626.3x) | 11.45 (2.5x) | **4.55** | 281 (61.9x) | 28.04 (6.2x) | yes |
+| filter 50 % | 2913 (623.4x) | 26.21 (5.6x) | **4.67** | 1532 (327.8x) | 32.11 (6.9x) | yes |
+| two predicates | 2860 (583.5x) | 49.77 (10.2x) | **4.90** | 147 (29.9x) | 19.34 (3.9x) | yes |
+| text equality | 3076 (349.5x) | 181 (20.6x) | **8.80** | 159 (18.1x) | 44.81 (5.1x) | yes |
+| LIKE on a long text | 3619 (1534.0x) | 377 (159.9x) | 62.56 (26.5x) | 193 (81.9x) | **2.36** | yes |
+| group by 10 integers | 3139 (338.8x) | 18.89 (2.0x) | **9.26** | 123 (13.3x) | 40.04 (4.3x) | yes |
+| group by 5 texts | 3260 (291.7x) | 179 (16.1x) | **11.18** | 671 (60.1x) | 63.44 (5.7x) | yes |
+| group by 1000 texts | 3424 (295.9x) | 364 (31.5x) | **11.57** | 791 (68.4x) | 51.19 (4.4x) | yes |
+| group by 100k integers, top 10 | 3157 (89.8x) | 115 (3.3x) | **35.16** | 784 (22.3x) | 61.40 (1.7x) | yes |
+| group by two keys | 3474 (125.4x) | 257 (9.3x) | **27.70** | 4066 (146.8x) | 126 (4.5x) | yes |
+| top 10 by a column | 3040 (618.9x) | 21.93 (4.5x) | **4.91** | 170 (34.6x) | 19.32 (3.9x) | yes |
+| count distinct | error | error | 8.10 (3.6x) | **2.25** | 16.59 (7.4x) | yes |
+| join to 1000 rows, group | 3232 (206.4x) | 46.53 (3.0x) | **15.66** | 3148 (201.0x) | 85.85 (5.5x) | yes |
+| join to 100k rows, group | 3600 (81.8x) | 113 (2.6x) | **44.03** | 1988 (45.1x) | 128 (2.9x) | yes |
+| filtered join | 3028 (436.3x) | 9.18 (1.3x) | **6.94** | 289 (41.6x) | 34.83 (5.0x) | yes |
+
+#### Serving (each repeat another key)
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| row by primary key | 13.71 (4.8x) | 3.13 (1.1x) | **2.85** | 25.86 (9.1x) | 12.82 (4.5x) | yes |
+| three columns by primary key | 0.019 (1.6x) | **0.012** | 0.577 (48.1x) | 0.031 (2.6x) | 4.07 (339.5x) | yes |
+| indexed equality, limit 20 | 12.78 (13.8x) | 10.08 (10.9x) | 2.51 (2.7x) | **0.927** | 10.39 (11.2x) | yes |
+| indexed range, limit 50 | 25.99 (9.0x) | 11.51 (4.0x) | **2.90** | 13.58 (4.7x) | 24.09 (8.3x) | yes |
+| filter, top 24 by amount | 0.286 (2.3x) | **0.131** | 10.80 (86.4x) | **0.125** | 48.50 (388.0x) | yes |
+| ten rows by key list | 2697 (5459.5x) | 27.62 (55.9x) | 0.995 (2.0x) | **0.494** | 7.28 (14.7x) | yes |
+| row joined to its dimension | 0.089 (2.2x) | **0.040** | 1.11 (27.7x) | 0.049 (1.2x) | 5.50 (137.5x) | yes |
+| indexed equality, aggregate | 20.55 (31.2x) | **0.658** | 4.18 (6.4x) | 23.18 (35.2x) | 30.12 (45.8x) | yes |
+
+#### The first query of a fresh instance
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| first query: aggregate | 2405 (20.7x) | **116** | 160 (1.4x) | 172 (1.5x) | 146 (1.3x) | yes |
+| first query: row by key | **1.48** | 18.71 (12.6x) | 112 (75.3x) | 31.94 (21.6x) | 242 (163.3x) | yes |
+| first query: indexed range | 15.55 (36.5x) | 12.26 (28.8x) | 22.22 (52.2x) | **0.426** | 89.69 (210.6x) | yes |
+
+#### Operation
+
+| engine | open (ms) | peak memory (MiB) | on disk (MiB) |
+| --- | --- | --- | --- |
+| rizzdb-row | 1184 | 225 | 396 |
+| rizzdb-column | 1090 | 42 | 255 |
+| duckdb | 508 | 113 | 196 |
+| sqlite | 18.68 | 26 | 153 |
+| clickhouse | 164 | 287 | 124 |
+
+#### Errors
+
+- rizzdb-column, scan, count distinct: invalid query: expected RParen, found Some(Ident("dim_id"))
+- rizzdb-row, scan, count distinct: invalid query: expected RParen, found Some(Ident("dim_id"))
+
+Reading the serving and first-query tables: on a fresh Cloud Run instance the database files
+are not in memory, and one read of a block that is not costs 10–15 ms there (RizzDB's
+row by key: 0.3 ms when its block is cached, 11–15 ms when not; SQLite's: 0.25 ms and
+10–35 ms). Each repeat reads another key, so most medians are the price of one or two such
+reads, not the engine's CPU time. DuckDB reads large segments on its first queries (20–135 ms
+each) and answers from memory afterwards; "three columns by primary key" and the last two
+serving queries reuse blocks the queries before them read. The open times likewise include
+reading the files' metadata from the image for the first time.
+
+### Development session (files in memory)
+
+The same script and data on the session's container, one run. The scan class agrees with the
+job's within a factor of two; the serving class shows the engines' own cost without the
+file system's.
+
+#### Serving (warm, files in memory)
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse |
+| --- | --- | --- | --- | --- | --- |
+| row by primary key | **0.042** | 1.64 (39.1x) | 1.39 (33.2x) | 0.058 (1.4x) | 6.40 (152.5x) |
+| three columns by primary key | 0.011 (1.1x) | **0.010** | 0.548 (54.8x) | **0.010** | 4.20 (419.8x) |
+| indexed equality, limit 20 | 0.203 (5.2x) | **0.039** | 1.97 (50.4x) | 0.096 (2.5x) | 6.58 (168.6x) |
+| indexed range, limit 50 | 0.135 (2.0x) | 0.123 (1.8x) | 2.24 (32.5x) | **0.069** | 12.43 (180.2x) |
+| filter, top 24 by amount | 0.105 (1.5x) | 0.169 (2.4x) | 7.03 (101.8x) | **0.069** | 24.52 (355.4x) |
+| ten rows by key list | 2254 (38858.6x) | 20.82 (359.0x) | 0.978 (16.9x) | **0.058** | 5.02 (86.6x) |
+| row joined to its dimension | 0.090 (4.1x) | 0.034 (1.5x) | 1.01 (46.1x) | **0.022** | 5.34 (242.6x) |
+| indexed equality, aggregate | 17.74 (38.2x) | **0.465** | 3.15 (6.8x) | 2.07 (4.4x) | 14.69 (31.6x) |
+
+#### The first query of a fresh process (files in memory)
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse |
+| --- | --- | --- | --- | --- | --- |
+| first query: aggregate | 1766 (168.5x) | **10.48** | 11.87 (1.1x) | 60.02 (5.7x) | 25.50 (2.4x) |
+| first query: row by key | 0.244 (6.4x) | 2.16 (56.9x) | 6.61 (174.0x) | **0.038** | 33.22 (874.2x) |
+| first query: indexed range | 0.394 (3.1x) | 0.342 (2.7x) | 7.58 (59.7x) | **0.127** | 14.91 (117.4x) |
+
+Open: 27 ms (row-primary), 23 ms (column-primary), 25 ms (DuckDB), 0.5 ms (SQLite), 51 ms
+(ClickHouse).
+
+## Where RizzDB stands
+
+- **Serving reads through a key or an index: RizzDB is in SQLite's class and 10–100 times
+  ahead of DuckDB and ClickHouse** once the blocks are in memory (0.01–0.2 ms a query), and
+  needs one block read per query when they are not, the same as SQLite or fewer.
+- **Analytic scans on column-primary tables: 2–6 times behind DuckDB on integer and float
+  columns, level with ClickHouse, ahead of SQLite by 5–50 times.** One selective integer
+  filter, a filtered join and the first aggregate of a fresh instance are level with DuckDB
+  or ahead (116 ms against 160 ms for the cold aggregate).
+- **Text is the large analytic gap: 15–35 times behind DuckDB** for an equality filter or a
+  GROUP BY on a text column, 160 times behind ClickHouse on `LIKE`. Several predicates or
+  two grouping keys cost 10 times.
+- **Row-primary tables, the default, cannot be scanned at a useful speed:** 2.5–3.6 s for
+  any query over 1M rows, 20–40 times slower than SQLite on the simple aggregates, 300–1300
+  times slower than DuckDB.
+- **Two statements fail the class they belong to:** `IN (...)` on a key scans the table
+  (28 ms, 2.7 s row-primary, against 0.5–1 ms), and `COUNT(DISTINCT)` is not supported.
+- **Memory:** a column-primary instance peaks at 42 MiB over the whole scan class (DuckDB
+  113, ClickHouse 287, SQLite 26); row-primary 225 MiB. **Disk:** 1.3–2 times the
+  references. **Open:** about 1.1 s on a fresh Cloud Run instance against 0.5 s (DuckDB) and
+  0.02–0.16 s (SQLite, ClickHouse); 25 ms with the files in memory, as DuckDB.
+
+There is large room on the analytic side and it is concentrated: gaps 2, 3 and 5 below
+(dictionary codes, multi-column pushdown, hash aggregation) are the 10–35 times; gap 1 is a
+storage decision; gaps 6 and 7 are small pieces of SQL. None needs a change of the storage
+format.
+
+## The gaps, and what the references do
+
+Ordered by the size of the gap times how common the workload is. "Reference" paths are under
+`refs/` (`scripts/fetch-refs.py`). The figures quoted in this section are the session's (the
+engines' CPU cost); the job's are in the tables above and give the same ratios within a
+factor of two, except where noted.
+
+### 1. A scan of a row-primary table decodes every row (the default storage)
+
+- **Measured:** every scan query on `rizzdb-row` takes 2.5–3.3 s for 1M rows, whatever it
+  reads: about 2.6 µs a row, 100–1000 times the column-primary table and 3–80 times SQLite,
+  which is also a row store. A filter on an indexed prefix that is not sargable for the plan
+  (`dim_id = k` with an aggregate) takes 18 ms against 0.5 ms. The process peaks at 230 MiB
+  against 43 MiB.
+- **Why:** a row-primary table has no columnar form; a scan decodes each full row into values
+  and builds the batch from them, wide columns included.
+- **References:** SQLite decodes a record lazily: the header gives each column's offset and
+  only the columns the statement reads are decoded (`sqlite/src/vdbeaux.c`,
+  `sqlite3VdbeSerialGet`; `OP_Column` in `vdbe.c`). DuckDB and ClickHouse have one storage and
+  it is columnar.
+- **In RizzDB:** two separate questions.
+  1. The row scan itself: decode only the projected columns of a row (the row format has to
+     give a column's offset without decoding its predecessors), and test pushed predicates on
+     the encoded row. Expected: near SQLite's figures (30–100 ms for the simple aggregates
+     here), a 30–80 times gain for every scan of a row table.
+  2. Which storage a table gets by default. Column-primary tables serve the serving class as
+     fast as row-primary ones here, except a full row by key (gap 8). That is a product
+     decision (ADR-0015) and the user's.
+- **Issue:** ISS-0086 (the scan); the default is a question for the user.
+
+### 2. Text columns are scanned, filtered and grouped as one string per row
+
+- **Measured** (column-primary, ms; RizzDB / DuckDB / ClickHouse): text equality 155 / 7.9 /
+  23; GROUP BY a text of 5 values 152 / 7.1 / 30; of 1000 values 290 / 8.2 / 20. The same
+  GROUP BY on an integer of 10 values takes 10.5 ms: the text costs 15–30 times.
+- **Why:** the storage already encodes low-cardinality text as a dictionary
+  (`rizzdb-lsm/src/encoding.rs`), but a scan materialises `ColumnVec::Text(Vec<Arc<str>>)`:
+  one allocation per row. Filters compare strings per row; GROUP BY hashes and compares
+  strings in a `BTreeMap`. `ColumnVec::Dict` exists but no scan produces it.
+- **References:** DuckDB keeps a dictionary-compressed segment as a dictionary vector
+  (`duckdb/src/storage/compression/dict_fsst.cpp`): a filter is evaluated once per dictionary
+  entry and applied to the codes (`planner/table_filter_state.cpp`, `TryFilterDictionary`),
+  and the hash aggregate looks each dictionary entry up once and maps codes to groups
+  (`execution/aggregate_hashtable.cpp`, `TryAddDictionaryGroups`). ClickHouse's
+  `LowCardinality` column does the same as a type (`Columns/ColumnLowCardinality.*`,
+  `Interpreters/AggregationMethod.h`, `AggregationMethodSingleLowCardinalityColumn`).
+- **In RizzDB:** the scan returns `ColumnVec::Dict` (codes plus the chunk's dictionary) for a
+  DICT chunk; a pushed text predicate is evaluated on the dictionary and becomes a code set
+  (a chunk whose dictionary has no match is skipped whole); the aggregate maps each chunk's
+  dictionary entries to group slots once and then adds by code; text is materialised only
+  for the rows the statement returns. Expected: text equality and low-cardinality text GROUP
+  BY within 2–3 times of their integer counterparts (150–290 ms → 10–25 ms).
+- **Issue:** ISS-0087.
+
+### 3. Only one column's predicate is pushed into the scan; the whole filter is evaluated again
+
+- **Measured** (column-primary / DuckDB / ClickHouse, ms): two predicates 40 / 3.4 / 9.8;
+  filter 50 % 20 / 3.1 / 12; filter 10 % 8.6 / 3.2 / 12. One selective integer predicate is
+  near the references (2.4 against 2.4 and 8.7 at 0.01 %).
+- **Why:** `rizzdb-query/src/plan.rs` (`pushdown_of`) pushes the conjuncts of the first
+  usable column only, and the complete `WHERE` is evaluated again on the batch as the
+  residual, per row through `Value` for anything but integers.
+- **References:** DuckDB evaluates each pushed filter on the column's vector and narrows a
+  selection vector that the next column's scan reads (`duckdb/src/storage/table/column_segment.cpp`,
+  `row_group.cpp`, `CheckZonemap`); adaptive filter ordering puts the most selective first.
+  ClickHouse's `PREWHERE` reads the filter columns first and the remaining columns only for
+  the granules that pass (`clickhouse/src/Storages/MergeTree/MergeTreeRangeReader.cpp`).
+- **In RizzDB:** push every conjunct of the form column-compared-to-constant, evaluate them
+  column by column on the chunk with a shrinking selection, read the other columns for the
+  selected rows only, and drop from the residual what the scan has already decided.
+  Expected: multi-predicate scans 3–5 times faster; a filter of medium selectivity about
+  2 times.
+- **Issue:** ISS-0088.
+
+### 4. `LIKE '%text%'` matches character by character through two allocations per row
+
+- **Measured** (ms): 338 column-primary against 45 (DuckDB), 90 (SQLite), 2.7 (ClickHouse).
+- **Why:** `rizzdb-query/src/ast.rs` (`sql_like_match`) collects the text and the pattern
+  into `Vec<char>` for every row and runs a general matcher; there is no path for the common
+  shapes.
+- **References:** DuckDB rewrites `%x%`, `x%` and `%x` to `contains`, `prefix` and `suffix`
+  (`duckdb/src/optimizer/rule/like_optimizations.cpp`) and searches bytes with `memchr`-based
+  code. ClickHouse searches the column's whole byte buffer at once with a substring searcher
+  and maps the hits back to rows (`clickhouse/src/Functions/MatchImpl.h`,
+  `Common/Volnitsky.h`).
+- **In RizzDB:** compile the pattern once per statement into prefix, suffix, substring or a
+  general matcher over bytes (UTF-8 makes a byte search of a valid pattern exact); use a
+  two-way or `memchr`-driven substring search; with gap 2, a low-cardinality column is
+  matched once per dictionary entry. Expected: 338 ms → 30–50 ms (DuckDB's range); ClickHouse's
+  figure needs the whole-buffer search over PLAIN chunks, a second step.
+- **Issue:** ISS-0089.
+
+### 5. GROUP BY: an ordered map of `Vec<Value>` keys, a full sort before a top-N
+
+- **Measured** (column-primary / DuckDB / ClickHouse, ms): two keys 249 / 13 / 64; 100k
+  integer groups with a top 10: 87 / 40 / 28; the join queries with a GROUP BY 31–97 against
+  8–28.
+- **Why:** the aggregate's typed kernel covers no key or one integer key with COUNT, SUM and
+  AVG of integers; a MIN or MAX, a float argument, a text key or a second key falls back to a
+  `BTreeMap<Vec<Value>, u32>` with a `Vec<Value>` allocated per row. The result is sorted
+  completely by key before an `ORDER BY ... LIMIT` picks ten.
+- **References:** DuckDB's `GroupedAggregateHashTable` packs any key tuple into a row layout,
+  compares a 16-bit salt before the key, and has a perfect-hash aggregate for small integer
+  domains (`duckdb/src/execution/aggregate_hashtable.cpp`,
+  `operator/aggregate/physical_perfecthash_aggregate.cpp`). ClickHouse picks a hash table per
+  key shape: one fixed-width key, several fixed-width keys packed into a 64-, 128- or 256-bit
+  integer, one string, serialised keys (`clickhouse/src/Interpreters/AggregatedDataVariants.h`).
+  Both keep a top-N as a heap (`duckdb/src/common/sort/topn_heap.cpp`,
+  `PartialSortingTransform`).
+- **In RizzDB:** a hash table keyed by the packed fixed-width key tuple (integers, booleans,
+  dictionary codes after gap 2), a serialised key otherwise; every aggregate function over
+  every numeric type in the typed kernel; no ordering of the groups unless the statement asks
+  for it, and a heap for `ORDER BY ... LIMIT` over the groups (ISS-0050). Expected: two keys
+  249 ms → 20–40 ms; many groups about 2 times.
+- **Issues:** ISS-0090 (keys and functions), with ISS-0084 (many groups) and ISS-0050 (top-N),
+  both filed before.
+
+### 6. `IN (...)` on a key scans the table
+
+- **Measured** (ms): ten rows by a list of primary keys: 20.8 column-primary and 2254
+  row-primary, against 0.06 (SQLite), 0.98 (DuckDB), 5.0 (ClickHouse); on Cloud Run 27.6 and 2697 against
+  0.5, 1.0 and 7.3. The same ten rows by
+  ten `id = k` statements take about 0.1 ms.
+- **Why:** the parser turns `x IN (a, b, c)` into `x = a OR x = b OR x = c`; the planner
+  has a point read only for one `pk = literal`, so the list becomes a full scan with a
+  residual.
+- **References:** SQLite iterates the list and seeks the index for each value
+  (`sqlite/src/wherecode.c`, `codeINTerm`). ClickHouse turns the set into key ranges
+  (`clickhouse/src/Storages/MergeTree/KeyCondition.cpp`). DuckDB pushes the list into the
+  scan as a filter (`duckdb/src/optimizer/filter_combiner.cpp`, `TryPushdownInFilter`).
+- **In RizzDB:** keep `IN` as a node of its own; on the primary key it is one batched point
+  read (`get_many_by_pk_projected`, already there for joins), on the leading column of an
+  ordered index a seek per value, elsewhere a pushed set predicate (a hash set, or a code set
+  with gap 2). Expected: 20 ms → 0.05–0.2 ms. Common in applications ("the rows of this page
+  of ids", ORMs' eager loading).
+- **Issue:** ISS-0091.
+
+### 7. `COUNT(DISTINCT x)` is not supported
+
+- **Measured:** a parse error; the references answer in 1.7–10 ms.
+- **References:** DuckDB keeps a hash table per distinct aggregate
+  (`duckdb/src/execution/operator/aggregate/distinct_aggregate_data.cpp`); ClickHouse's
+  `uniqExact` is a hash set per group (`AggregateFunctions/AggregateFunctionUniq.h`).
+- **In RizzDB:** `DISTINCT` inside COUNT, SUM and AVG as a set per group (a bitmap over
+  dictionary codes or a dense integer span, a hash set otherwise), charged to the query's
+  memory.
+- **Issue:** ISS-0092.
+
+### 8. A full row by key from a column-primary table reads a chunk per column
+
+- **Measured** (ms): 1.64 column-primary against 0.042 row-primary and 0.058 SQLite (DuckDB
+  1.39, ClickHouse 6.4: the columnar engines share the cost). Three columns by key take
+  0.010 ms.
+- **Why:** each of the 16 columns' chunks is located, checked and decoded for one value; each
+  repeat reads another key, so the decoded chunks are rarely reused.
+- **In RizzDB:** this is the price of a column layout for `SELECT *` by key and the reason
+  row-primary tables exist; it matters for the default (gap 1). Cheaper steps: decode one
+  value of a chunk without unpacking the chunk (FOR and DICT allow it), and ISS-0082 (a
+  projected read does not fetch the whole row).
+- **Issue:** ISS-0093; ISS-0082.
+
+### 9. The simplest scans are 3–6 times behind DuckDB
+
+- **Measured** (column-primary / DuckDB / ClickHouse, ms): sum of one column 6.2 / 2.2 / 7.2;
+  of three columns 24 / 4.8 / 17; top 10 by a column 15 / 3.0 / 9.4; join to 1000 rows 31 /
+  8.1 / 30; join to 100k rows 97 / 28 / 69. RizzDB is level with ClickHouse and behind
+  DuckDB.
+- **Why (to confirm by a profile):** batches of 1024 rows built as `ColumnVec` with a
+  `Vec<bool>` validity, float aggregates outside the typed kernel, a top-N that materialises
+  rows, a join that gathers whole batches per probe.
+- **References:** DuckDB scans FOR/bit-packed segments straight into flat vectors of 2048
+  rows and aggregates with tight loops per type; its joins on a dense integer key use a
+  perfect hash (`duckdb/src/execution/perfect_hash_join_table.cpp`).
+- **In RizzDB:** a profile per query first (the query profile, ISS-0041, then `perf`);
+  ISS-0016 already holds packed validity and encoded filters. Expected: 2 times, not 10.
+- **Issue:** ISS-0094 (profile and the float kernels); ISS-0016.
+
+### 10. Size on disk and load time
+
+- **Measured:** 255 MiB column-primary and 396 MiB row-primary against 196 (DuckDB), 153
+  (SQLite), 124 (ClickHouse); the load takes 20–25 s against 1.5–6 s. The load goes through
+  SQL inserts in transactions of 5000 rows, as an application would write, and three
+  secondary indexes; the references load a file in bulk.
+- **In RizzDB:** part of the write comparison (ISS-0095): a bulk load path, and which chunk
+  compression (ClickHouse and DuckDB compress text with LZ4/ZSTD and FSST).
+
+### What RizzDB already does as well as the best
+
+- Serving reads through an index on one vCPU: a row or three columns by key in 0.01–0.04 ms,
+  an indexed equality or range with a limit in 0.04–0.2 ms, a filter with an ordered top 24
+  in 0.1–0.17 ms, a row joined to its dimension in 0.03–0.09 ms. That is SQLite's class and
+  10–100 times DuckDB and ClickHouse, which answer each in 1–25 ms.
+- The first query of a fresh process: an aggregate over 1M rows in 116 ms on a
+  column-primary table on Cloud Run, the fastest of the five (DuckDB 160 ms).
+- Memory: a column-primary scan workload peaks at 42 MiB, the least after SQLite.
+
+## Order of work proposed
+
+1. ISS-0091 (`IN` on a key): small, removes a 300-times gap in a common serving statement.
+2. ISS-0087 (dictionary codes), then ISS-0088 (multi-column pushdown) and ISS-0090 (hash
+   aggregate keys): the three together are the analytic gap of 10–35 times; each builds on
+   the previous one's selection and code vectors.
+3. ISS-0089 (`LIKE`) and ISS-0092 (`COUNT(DISTINCT)`): independent, small.
+4. ISS-0086 (row scan) once the default storage is decided: if tables become column-primary
+   by default, the row scan matters less.
+5. ISS-0094, ISS-0016 (kernels, parallel execution): the remaining 2–5 times against DuckDB.

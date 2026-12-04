@@ -90,6 +90,13 @@ class Summary(unittest.TestCase):
 
 
 class Bench(unittest.TestCase):
+    def test_a_comparison_line_is_summed_over_its_queries(self):
+        line = {"bench": "duckdb/scan", "queries": [{"name": "a", "ms": [3.0, 1.0, 2.0]},
+                                                    {"name": "b", "error": "no"}]}
+        ms, note = job.figure(line)
+        self.assertEqual(ms, 2.0)
+        self.assertIn("1 queries", note)
+
     def test_each_mode_runs_repeats_times(self):
         n = len(bench.MODES) * bench.REPEATS
         modes = [bench.modes_for(i) for i in range(n)]

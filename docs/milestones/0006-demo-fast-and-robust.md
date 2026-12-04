@@ -57,6 +57,50 @@ case for the demo's schema, data or queries, no default tuned to its instance. T
 settings change in its configuration. A criterion only reachable by a demo-specific change is
 reported as missed at the close.
 
+## Comparison with other engines
+
+Added on 2026-12-04 at the user's request (ISS-0085): the exit criteria say whether the demo
+is fast enough; this says where the engine stands against DuckDB, SQLite and ClickHouse and
+how much room is left. It changes no criterion. Full tables, protocol and the analysis of
+each gap: [experiments/engine-comparison.md](../experiments/engine-comparison.md).
+
+Synthetic data (1M rows of 16 columns), the same statements on every engine, one thread,
+Cloud Run job of 1 vCPU / 512 MiB (run `cmp-1372c4f-1`, 45 fresh instances, all rows equal
+across engines). Medians in ms:
+
+| query | RizzDB row-primary | RizzDB column-primary | DuckDB | SQLite | ClickHouse |
+| --- | --- | --- | --- | --- | --- |
+| sum of one column | 2503 | 9.2 | 1.9 | 78 | 18 |
+| filter 1 % | 2846 | 8.6 | 4.3 | 27 | 28 |
+| two predicates | 2860 | 50 | 4.9 | 147 | 19 |
+| text equality | 3076 | 181 | 8.8 | 159 | 45 |
+| `LIKE '%text%'` | 3619 | 377 | 63 | 193 | 2.4 |
+| GROUP BY 10 integers | 3139 | 19 | 9.3 | 123 | 40 |
+| GROUP BY 1000 texts | 3424 | 364 | 12 | 791 | 51 |
+| GROUP BY two keys | 3474 | 257 | 28 | 4066 | 126 |
+| join to 100k rows, GROUP BY | 3600 | 113 | 44 | 1988 | 128 |
+| three columns by primary key | 0.019 | 0.012 | 0.58 | 0.031 | 4.1 |
+| filter, top 24 by an indexed order | 0.29 | 0.13 | 10.8 | 0.13 | 48.5 |
+| row joined to its dimension | 0.089 | 0.040 | 1.1 | 0.049 | 5.5 |
+| ten rows by `IN` list of keys | 2697 | 27.6 | 1.0 | 0.49 | 7.3 |
+| first query of an instance: aggregate | 2405 | 116 | 160 | 172 | 146 |
+| peak memory (MiB) | 225 | 42 | 113 | 26 | 287 |
+
+- **Serving reads** (a key, an index, a small join): RizzDB is in SQLite's class and 10–100
+  times ahead of DuckDB and ClickHouse; on a fresh instance it needs about one block read
+  per query (10–15 ms each on Cloud Run's file system, as for every engine).
+- **Analytic scans, column-primary:** 2–6 times behind DuckDB on numeric columns, level with
+  ClickHouse, far ahead of SQLite; the first aggregate of a fresh instance is the fastest of
+  the five.
+- **Large room:** text columns (15–35 times behind DuckDB: ISS-0087), several predicates
+  (10 times: ISS-0088), grouping by more than one integer key (10 times: ISS-0090, ISS-0084,
+  ISS-0050), `LIKE` (ISS-0089), `IN` on a key (a full scan: ISS-0091), `COUNT(DISTINCT)`
+  (not supported: ISS-0092), and scans of row-primary tables, the default storage (300–1300
+  times behind DuckDB, 20–40 times behind SQLite: ISS-0086, with the question of the default).
+- The gap issues are filed under MS-0008 (measured against the references, the largest gaps
+  closed); which of them are done before this milestone closes is the user's decision.
+  Writes and a mixed load are not measured yet (ISS-0095).
+
 ## Outcome
 
 Written at the milestone close: each criterion with its verdict and figure, what moved to a

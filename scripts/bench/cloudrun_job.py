@@ -74,6 +74,9 @@ def figure(line):
     mode = line["bench"]
     if "error" in line:
         return -1.0, "failed: " + line["error"].strip().splitlines()[-1]
+    if "queries" in line:
+        times = [statistics.median(q["ms"]) for q in line["queries"] if q.get("ms")]
+        return round(sum(times), 1), f"{len(times)} queries (the comparison: `compare.py report`)"
     if mode.startswith("rizz-"):
         reads = line["counters"].get("file_reads", 0)
         return line["engine_ms"], f"{reads} reads, warm {line['warm_engine_ms']}"

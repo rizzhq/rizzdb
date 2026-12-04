@@ -1,11 +1,12 @@
 ---
 id: ISS-0085
 title: "A synthetic benchmark compares RizzDB with DuckDB, SQLite and ClickHouse on the same data and queries"
-status: in-progress
+status: done
 priority: P1
 milestone: MS-0006
 depends: []
 created: 2026-12-04
+closed: 2026-12-04
 ---
 
 # ISS-0085 — A synthetic benchmark compares RizzDB with DuckDB, SQLite and ClickHouse on the same data and queries
@@ -72,3 +73,36 @@ second step (a follow-up issue).
   it reports.
 - The whole comparison at a small scale (10k rows) in the session, all engines, every query
   either agreeing or reported.
+
+## Outcome
+
+Delivered as specified, with these differences:
+
+- The data files are tab-separated, not CSV (no quoting to agree on between five loaders).
+- Result rows are compared at nine significant digits, not six.
+- A query stops repeating after a budget of 4 s (a row-primary scan takes 2.5–3.6 s); a
+  cell can then rest on one reading. The digest is of the first run's rows.
+- The job runs 45 tasks: five engines, three classes, three tasks each.
+
+**Where:** `scripts/bench/compare/` (`compare.py`, `Dockerfile`), the binary `rizzdb-sqlbench`
+of `rizzdb-bench`, `scripts/bench/cloudrun_job.py --job compare`; how to run it:
+[bench-gcp.md](../bench-gcp.md).
+
+**Results and analysis:** [experiments/engine-comparison.md](../experiments/engine-comparison.md)
+(Cloud Run run `cmp-1372c4f-1`, 45 of 45 tasks, every query's rows equal across the engines;
+and the session's run), summarised in MS-0006's "Comparison with other engines".
+In short: serving reads are in SQLite's class and 10–100 times ahead of DuckDB and
+ClickHouse; column-primary scans are 2–6 times behind DuckDB on numbers and 15–35 times on
+text; row-primary scans take 2.5–3.6 s per 1M rows whatever the query; `IN` on a key scans
+the table; `COUNT(DISTINCT)` is missing.
+
+**Gates:** `scripts/tests/compare_test.py` (9 tests), `scripts/tests/cloudrun_job_test.py`,
+the two unit tests of `sqlbench`; the fast tier, clippy and `check-scripts.py` (shellcheck
+not run) at commit `1372c4f`; CI on that commit passed. The full checks were not run again:
+no engine code changed.
+
+**Follow-ups:** ISS-0086 (row scan), ISS-0087 (dictionary codes), ISS-0088 (multi-column
+pushdown), ISS-0089 (`LIKE`), ISS-0090 (hash aggregate keys), ISS-0091 (`IN` on a key),
+ISS-0092 (`DISTINCT` aggregates), ISS-0093 (full row by key, column-primary), ISS-0094 (scan
+kernels against DuckDB), ISS-0095 (writes and a mixed load). Open question for the user:
+the default storage of a table (gap 1 of the analysis).
