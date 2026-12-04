@@ -158,7 +158,12 @@ fn explain_renders_new_type_literals() {
     ] {
         let q = Query::table("typed").filter(col(col_name).eq(lit(v.clone())));
         let plan = plan_text(&e, &q);
-        assert!(plan.contains(&format!("({col_name} = {text})")), "{plan}");
+        // The literal in the filter (row-primary), or in the range the columnar scan decides.
+        assert!(
+            plan.contains(&format!("({col_name} = {text})"))
+                || plan.contains(&format!("{col_name} in [{text}, {text}]")),
+            "{plan}"
+        );
         let ro = e.begin_read_only();
         assert_eq!(execute(&ro, &q).unwrap().row_count(), 1, "{q:?}");
         assert_eq!(
