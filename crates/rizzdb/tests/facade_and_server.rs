@@ -1600,3 +1600,58 @@ fn explain_analyze_covers_expressions_and_ctes() {
         SqlResult::Query(_)
     ));
 }
+
+/// `Database::compact_table`: an insert-only table's flushes (increasing keys) move down
+/// without a rewrite and keep a flush's row groups; the rewrite gives them the deep levels'
+/// bounds, so a scan of a column table reads fewer chunks, with the same answer; an unknown
+/// table is refused.
+#[test]
+fn compact_table_rewrites_flushed_runs_into_larger_row_groups() {
+    use rizzdb::profile::{self, Counter};
+
+    let storage = StorageKind::Column;
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            storage,
+            ..DatabaseConfig::embedded()
+        },
+    )
+    .unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, x INT NOT NULL, pad TEXT NOT NULL)")
+        .unwrap();
+    for batch in 0..8 {
+        let mut conn = db.connect();
+        conn.begin().unwrap();
+        for i in batch * 4_000..(batch + 1) * 4_000 {
+            conn.execute(&format!(
+                "INSERT INTO t VALUES ({i}, {}, 'row {i} padding padding')",
+                i % 97
+            ))
+            .unwrap();
+        }
+        conn.commit().unwrap();
+        drop(conn);
+        db.checkpoint().unwrap();
+    }
+    let scan = |db: &Database| {
+        let (rows, p) = profile::capture(|| db.query("SELECT SUM(x) AS s, COUNT(*) AS n FROM t"));
+        let rows = rows.unwrap();
+        let row = rows.row(0);
+        (
+            (row.get_i64("s").unwrap(), row.get_i64("n").unwrap()),
+            p.counter(Counter::ScanChunksRead),
+        )
+    };
+    let (before, chunks_before) = scan(&db);
+    db.compact_table("t").unwrap();
+    let (after, chunks_after) = scan(&db);
+    assert_eq!(before, after, "{storage:?}");
+    assert_eq!(after.1, Some(32_000), "{storage:?}");
+    assert!(
+        chunks_after > 0 && chunks_after * 4 <= chunks_before,
+        "{storage:?}: chunks read {chunks_before} before, {chunks_after} after"
+    );
+    assert!(db.compact_table("missing").is_err());
+}

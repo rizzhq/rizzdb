@@ -58,6 +58,11 @@ fn main() {
     if seed_only {
         drop(events);
         db.close().expect("db.close");
+        // Reopened once: the open's new manifest lets the runs the seed's compaction replaced
+        // be deleted, so the image holds none (every instance would delete them at its open).
+        let (db, events) = open_or_create(&dir).expect("reopen");
+        drop(events);
+        db.close().expect("db.close");
         return;
     }
 

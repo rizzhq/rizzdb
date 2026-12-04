@@ -538,6 +538,12 @@ pub fn seed_database(
             });
         }
     }
+    // A served, read-mostly image: the bulk load's flushes moved down without a rewrite keep
+    // a flush's small row groups (a scan of one column reads a group at a time); one rewrite
+    // gives them the deep levels' (MS-0006 E2: a fresh instance's first scans).
+    for tbl in ["products", "orders", "order_items"] {
+        db.compact_table(tbl)?;
+    }
     db.checkpoint()?;
 
     Ok(Some(SeedSummary {
