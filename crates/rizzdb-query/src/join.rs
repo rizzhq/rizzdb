@@ -776,21 +776,22 @@ fn lookup_by_keys(
         })
         .collect();
     let mut seen: std::collections::BTreeSet<Value> = std::collections::BTreeSet::new();
-    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut distinct: Vec<Value> = Vec::new();
     for rb in keys.batches() {
         let key_col = &rb.columns()[key_pos];
         for r in 0..rb.len() {
             let key = key_col.get(r);
-            if key == Value::Null || !seen.insert(key.clone()) {
-                continue;
-            }
-            if let Some((_, vals)) =
-                reader.get_by_pk_projected(target.table, std::slice::from_ref(&key), &proj)?
-            {
-                rows.push(vals);
+            if key != Value::Null && seen.insert(key.clone()) {
+                distinct.push(key);
             }
         }
     }
+    // The rows of all the keys in one read (batched and projected by the storage).
+    let rows: Vec<Vec<Value>> = reader
+        .get_many_by_pk_projected(target.table, &distinct, &proj)?
+        .into_iter()
+        .flatten()
+        .collect();
     Ok(Some((rows_to_result_set(&schema, &rows), map)))
 }
 

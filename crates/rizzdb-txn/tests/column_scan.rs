@@ -879,6 +879,66 @@ fn a_fetch_hints_the_groups_of_its_next_rows() {
     );
 }
 
+/// Rows read by a list of primary keys (`Txn::get_many_by_pk_projected`) are the rows the
+/// keys read one by one, in the keys' order: absent and repeated keys, a projection
+/// in another order, and a transaction's own writes. Without own writes the rows
+/// are read as one batch, which hints its reads.
+#[test]
+fn rows_by_many_keys_are_the_rows_key_by_key() {
+    let (e, r, t) = engines(6);
+    insert([&e, &r], t, 0..200, 6);
+    e.checkpoint_flushing().unwrap();
+    e.lsm_compact_all(t).unwrap();
+    let cols = [ColumnId::new(4), ColumnId::new(1)];
+    let keys: Vec<Value> = [1500, 30, 9990, 770, 30, 1990, -5, 0]
+        .into_iter()
+        .map(Value::Int64)
+        .collect();
+    let one_by_one = |tx: &rizzdb_txn::Txn<'_>| -> Vec<Option<Vec<Value>>> {
+        keys.iter()
+            .map(|k| {
+                tx.get_by_pk_projected(t, std::slice::from_ref(k), &cols)
+                    .unwrap()
+                    .map(|(_, v)| v)
+            })
+            .collect()
+    };
+    let want = one_by_one(&r.begin_read_only());
+    assert_eq!(want.iter().flatten().count(), 6);
+    let (got, profile) = rizzdb_core::profile::capture(|| {
+        e.begin_read_only()
+            .get_many_by_pk_projected(t, &keys, &cols)
+            .unwrap()
+    });
+    assert_eq!(got, want);
+    let hints = profile.counter(rizzdb_core::profile::Counter::FileHints);
+    assert!(hints > 0, "{hints} hints");
+
+    // Own writes: an update, a delete and an insert among the keys.
+    for engine in [&e, &r] {
+        let mut tx = engine.begin();
+        let (id, _) = tx.get_by_pk(t, &[Value::Int64(770)]).unwrap().unwrap();
+        let mut values: Vec<Value> = (0..6).map(|c| Value::Int64(770 + c)).collect();
+        values[4] = Value::Int64(-1);
+        tx.update(t, id, Row::new(values)).unwrap();
+        let (id, _) = tx.get_by_pk(t, &[Value::Int64(30)]).unwrap().unwrap();
+        tx.delete(t, id).unwrap();
+        let _ = tx.insert(t, row(999, 6)).unwrap();
+        let got = tx.get_many_by_pk_projected(t, &keys, &cols).unwrap();
+        assert_eq!(got, one_by_one(&tx));
+        assert_eq!(got[3].as_ref().unwrap()[0], Value::Int64(-1));
+        assert!(got[1].is_none() && got[2].is_some());
+    }
+
+    // A key of another type is refused as for one key.
+    let bad = [Value::Int64(1), Value::Text("x".into())];
+    assert!(
+        e.begin_read_only()
+            .get_many_by_pk_projected(t, &bad, &cols)
+            .is_err()
+    );
+}
+
 /// A scan of several columns reads a group's chunks the cache does not hold together (one
 /// file read for chunks that lie together, `RunHandle::scan_chunks`), with the reference's
 /// rows, with and without a filter.

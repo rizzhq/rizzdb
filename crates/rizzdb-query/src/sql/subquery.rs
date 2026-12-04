@@ -180,6 +180,18 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.get_by_pk(t, key)
     }
 
+    fn get_many_by_pk_projected(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Vec<Option<Vec<Value>>>> {
+        if self.by_id.contains_key(&t) {
+            return Ok(vec![None; keys.len()]);
+        }
+        self.inner.get_many_by_pk_projected(t, keys, columns)
+    }
+
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         if self.by_id.contains_key(&t) {
             return Ok(Vec::new());

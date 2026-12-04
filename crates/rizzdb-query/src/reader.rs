@@ -37,6 +37,21 @@ pub trait Reader {
         let vals = columns.iter().map(|&c| row.slot(&def, c).clone()).collect();
         Ok(Some((id, vals)))
     }
+    /// [`Reader::get_by_pk_projected`] for each of `keys` (single-column primary keys), in
+    /// their order, without the row ids; a reader may read the rows as one batch.
+    fn get_many_by_pk_projected(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Vec<Option<Vec<Value>>>> {
+        keys.iter()
+            .map(|k| {
+                let found = self.get_by_pk_projected(t, std::slice::from_ref(k), columns)?;
+                Ok(found.map(|(_, vals)| vals))
+            })
+            .collect()
+    }
     /// Rows with key in `range`, in key order.
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
     /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
@@ -380,6 +395,17 @@ impl Reader for Txn<'_> {
         profile::count(Counter::PointReads, 1);
         profile::timed(Phase::PointRead, || {
             Txn::get_by_pk_projected(self, t, key, columns)
+        })
+    }
+    fn get_many_by_pk_projected(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Vec<Option<Vec<Value>>>> {
+        profile::count(Counter::PointReads, keys.len() as u64);
+        profile::timed(Phase::PointRead, || {
+            Txn::get_many_by_pk_projected(self, t, keys, columns)
         })
     }
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {

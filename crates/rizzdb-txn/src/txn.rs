@@ -646,6 +646,52 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// [`Txn::get_by_pk_projected`] for each of `keys` (single-column primary keys), in their
+    /// order, without the row ids. A transaction without buffered writes finds the keys' rows
+    /// first and reads them as one batch ([`Txn::get_many_columns`]): the storage reads only
+    /// `columns`, groups its reads and hints them ahead, where key-by-key reads wait on the
+    /// disk one after another.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::get_by_pk_projected`].
+    pub fn get_many_by_pk_projected(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Vec<Option<Vec<Value>>>> {
+        if !self.writes.is_empty() || keys.len() < 2 {
+            return keys
+                .iter()
+                .map(|k| {
+                    let found = self.get_by_pk_projected(t, std::slice::from_ref(k), columns)?;
+                    Ok(found.map(|(_, vals)| vals))
+                })
+                .collect();
+        }
+        let ids = self.guarded(Some(t), || {
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let reader = &*store.table(t).reader;
+            keys.iter()
+                .map(|k| {
+                    let encoded = Key::encode(def, std::slice::from_ref(k))?;
+                    reader.key_owner(self.snapshot.read_ts, &encoded)
+                })
+                .collect::<Result<Vec<Option<RowId>>>>()
+        })?;
+        let present: Vec<RowId> = ids.iter().flatten().copied().collect();
+        let batch = self.get_many_columns(t, &present, columns)?;
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let r = batch.row_ids.binary_search(id.as_ref()?).ok()?;
+                Some(batch.columns.iter().map(|c| c.get(r)).collect())
+            })
+            .collect())
+    }
+
     /// The overlaid view of a table, in `RowId` order.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
