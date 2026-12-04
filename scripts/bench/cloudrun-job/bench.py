@@ -16,6 +16,8 @@ Modes:
 - `probe-contig`: the same bytes as one contiguous range, in CHUNK reads and again as one read.
 - `probe-stride`: STRIDE_READS small reads at each distance of STRIDES apart, each distance in a
   file of its own (how far apart two reads must be to cost two first touches).
+- `probe-touch`: on TOUCH_THREADS threads, 1, 2, 4 and 8 reads 1 MiB apart in each of TOUCH_FILES
+  files (other files for each count): what a scan costs by the regions it touches per file.
 - `probe-stream`: STREAM_MB of the run files in 1 MiB reads (the disk's sequential rate).
 
 `bench.py build` (at image build): exports products and categories from the demo server
@@ -39,6 +41,9 @@ CHUNK = 2300
 STREAM_MB = 64
 STRIDES = (16 << 10, 64 << 10, 256 << 10, 1 << 20, 4 << 20)
 STRIDE_READS = 12
+TOUCH_FILES = 13
+TOUCH_THREADS = 8
+TOUCH_COUNTS = (1, 2, 4, 8)
 REPEATS = 3
 
 # The playground presets (assets/app.js, as scripts/demo-measure.py) and one storefront request.
@@ -204,6 +209,17 @@ def stride_plans(files, strides=STRIDES, reads=STRIDE_READS, chunk=CHUNK):
     return plans
 
 
+def touch_plans(files, counts=TOUCH_COUNTS, per=TOUCH_FILES, step=1 << 20, chunk=CHUNK):
+    """Per count, `per` files of its own and `count` offsets `step` apart in each (those that
+    fit): [(count, [(path, offset)])]."""
+    plans = []
+    for i, count in enumerate(counts):
+        plan = [(path, k * step) for path, size in files[i * per:(i + 1) * per]
+                for k in range(count) if k * step + chunk <= size]
+        plans.append((count, plan))
+    return plans
+
+
 def run_probe(kind):
     files = run_files()
     out = {"run_files": len(files), "run_bytes": sum(s for _, s in files)}
@@ -231,6 +247,22 @@ def run_probe(kind):
             os.close(fd)
             out["strides"].append({"stride": stride, "file_bytes": os.path.getsize(path),
                                    "ms": times})
+    elif kind == "touch":
+        from concurrent.futures import ThreadPoolExecutor
+
+        def touch(item):
+            fd = os.open(item[0], os.O_RDONLY)
+            try:
+                os.pread(fd, CHUNK, item[1])
+            finally:
+                os.close(fd)
+
+        out["touch"] = []
+        with ThreadPoolExecutor(TOUCH_THREADS) as pool:
+            for count, plan in touch_plans(files):
+                t = time.perf_counter()
+                list(pool.map(touch, plan))
+                out["touch"].append({"per_file": count, "reads": len(plan), "ms": ms(t)})
     elif kind == "stream":
         step, left = 1 << 20, STREAM_MB << 20
         plan = []

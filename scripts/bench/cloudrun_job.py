@@ -75,6 +75,10 @@ def figure(line):
         note = "; ".join(f"{part['stride'] >> 10}K: {sorted(part['ms'])[len(part['ms']) // 2]}"
                          for part in line["strides"])
         return round(sum(widest["ms"]), 1), f"median read ms by distance: {note}"
+    if mode == "probe-touch":
+        note = "; ".join(f"{part['per_file']} per file ({part['reads']}): {part['ms']}"
+                         for part in line["touch"])
+        return line["touch"][0]["ms"], f"ms by regions touched: {note}"
     first = line["first"]
     note = f"{first['reads']} reads in {first['files']} files, max {first['max_ms']}"
     for extra in ("again", "one_read"):
@@ -153,7 +157,7 @@ def main(argv):
     launch = sub.add_parser("launch")
     launch.add_argument("--run", required=True)
     launch.add_argument("--commit", required=True, help="40 hex: a deployed demo image")
-    launch.add_argument("--tasks", type=int, default=33, help="modes x repeats of bench.py")
+    launch.add_argument("--tasks", type=int, default=36, help="modes x repeats of bench.py")
     res = sub.add_parser("results")
     res.add_argument("--run", required=True)
     for p in (launch, res):

@@ -110,6 +110,12 @@ class Bench(unittest.TestCase):
         self.assertEqual(bench.stride_plans([("a", 120)], strides=(100,), reads=4, chunk=50),
                          [(100, "a", [0])])
 
+    def test_touch_plans_take_other_files_for_each_count(self):
+        files = [(name, 3000) for name in "abcd"]
+        plans = bench.touch_plans(files, counts=(1, 2), per=2, step=1000, chunk=100)
+        self.assertEqual(plans, [(1, [("a", 0), ("b", 0)]),
+                                 (2, [("c", 0), ("c", 1000), ("d", 0), ("d", 1000)])])
+
     def test_profile_sums_the_queries(self):
         answer = {"queries": [
             {"ms": 1.5, "profile": {"counters": {"file_reads": 2}, "phases": [["scan", 1.0, 1]]}},
