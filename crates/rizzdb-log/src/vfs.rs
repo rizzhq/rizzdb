@@ -211,6 +211,12 @@ pub trait VfsReadFile: Send + Sync {
         buf[..bytes.len()].copy_from_slice(&bytes);
         Ok(bytes.len())
     }
+    /// A hint that `len` bytes at `offset` will be read soon: the file system may start reading
+    /// them in the background, so that several reads are in flight on a disk whose reads are
+    /// latency-bound. Changes nothing a read returns. Default: nothing.
+    fn will_need(&self, offset: u64, len: u64) {
+        let _ = (offset, len);
+    }
 }
 
 /// The default [`Vfs::open_read`] handle: an appendable handle behind a mutex.
@@ -635,6 +641,15 @@ impl SyncHandle for StdSyncHandle {
 impl VfsReadFile for StdFile {
     fn len(&self) -> Result<u64> {
         VfsFile::len(self)
+    }
+
+    /// `posix_fadvise(WILLNEED)`: the kernel reads the range asynchronously into the page
+    /// cache. An error is ignored (a hint).
+    fn will_need(&self, offset: u64, len: u64) {
+        if let Some(len) = std::num::NonZeroU64::new(len) {
+            let _ =
+                rustix::fs::fadvise(&self.file, offset, Some(len), rustix::fs::Advice::WillNeed);
+        }
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {

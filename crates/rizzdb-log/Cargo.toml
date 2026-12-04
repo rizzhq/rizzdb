@@ -14,6 +14,10 @@ crc32c.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Read-ahead hints (`VfsReadFile::will_need`: `posix_fadvise`, a safe wrapper).
+rustix.workspace = true
+
 # Phase 29a (criterion 4): test machinery (`mod testing`, `DurableState`, `FullStateTarget`,
 # `PhaseProbe`) is compiled only with this feature. This crate's own tests get it through the
 # dev-dependency on itself below, other crates' tests through their dev-dependencies.

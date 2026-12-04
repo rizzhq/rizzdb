@@ -251,6 +251,28 @@ impl RunHandle {
             .collect()
     }
 
+    /// A read-ahead hint for chunks `cs` of group `g` (those not cached, not empty): the file
+    /// system may read them in the background ([`rizzdb_log::VfsReadFile::will_need`]), so a
+    /// scan's next groups are in flight while it decodes this one (`file_hints` counts the
+    /// ranges). Nothing is read here, and an error (the file not opened) is ignored: the later read reports it.
+    pub fn will_need(&self, g: usize, cs: &[ChunkId]) {
+        let Some(m) = self.groups.get(g) else {
+            return;
+        };
+        let offset = self.index.entry(g).offset;
+        for &c in cs {
+            let r = m.chunk_range(c);
+            let cached = self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.peek_chunk(self.id(), offset, part_of(c)).is_some());
+            if !r.is_empty() && !cached {
+                rizzdb_core::profile::count(rizzdb_core::profile::Counter::FileHints, 1);
+                self.file_will_need(offset + r.start as u64, r.len() as u64);
+            }
+        }
+    }
+
     /// **Test support** (corruption tests, item A6b): the file offset of chunk `c` of group
     /// `g`.
     #[doc(hidden)]
@@ -905,6 +927,10 @@ impl RunHandle {
         Ok(())
     }
 }
+
+/// Groups the column gather of a fetch (`multi_point_read_columns`) hints ahead of the one it
+/// reads ([`RunHandle::will_need`]).
+pub const FETCH_HINT_AHEAD: usize = 8;
 
 /// How a fetch finds its keys' positions in a group that is not dense (test hook:
 /// `galloping_and_linear_fetch_agree`).

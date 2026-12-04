@@ -1204,7 +1204,22 @@ pub fn multi_point_read_columns(
     };
     let mut columns = new_columns(gathered.len());
     let mut parts: Vec<Vec<rizzdb_core::Column>> = Vec::new();
-    for (run, g, positions) in &batches {
+    let ids: Vec<ChunkId> = slots
+        .iter()
+        .map(|&c| ChunkId::Slot(u16::try_from(c).expect("slots fit")))
+        .collect();
+    // The touched groups' chunks hinted a few groups ahead of the gather (reads in flight
+    // together on a latency-bound disk: `RunHandle::will_need`).
+    let hint = |b: Option<&(&Arc<RunHandle>, usize, Vec<u32>)>| {
+        if let Some((run, g, _)) = b {
+            run.will_need(*g, &ids);
+        }
+    };
+    for b in batches.iter().take(crate::run::FETCH_HINT_AHEAD) {
+        hint(Some(b));
+    }
+    for (i, (run, g, positions)) in batches.iter().enumerate() {
+        hint(batches.get(i + crate::run::FETCH_HINT_AHEAD));
         #[cfg(debug_assertions)]
         run.read_chunk_unaccounted(*g, ChunkId::Sequences)?;
         let mut part = if in_order {
@@ -1213,10 +1228,6 @@ pub fn multi_point_read_columns(
             new_columns(positions.len())
         };
         let outs = if in_order { &mut columns } else { &mut part };
-        let ids: Vec<ChunkId> = slots
-            .iter()
-            .map(|&c| ChunkId::Slot(u16::try_from(c).expect("slots fit")))
-            .collect();
         let chunks = run.chunks(*g, &ids)?;
         for ((out, &c), chunk) in outs.iter_mut().zip(slots).zip(chunks) {
             chunk

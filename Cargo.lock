@@ -616,6 +616,7 @@ dependencies = [
  "rizzdb-log",
  "rizzdb-model",
  "rizzdb-seed",
+ "rustix",
  "stats_alloc",
 ]
 
