@@ -70,6 +70,11 @@ def figure(line):
         return line["engine_ms"], f"{reads} reads, warm {line['warm_engine_ms']}"
     if mode.startswith("duck-"):
         return line["first_ms"], f"open {line['open_ms']}, warm {line['warm_ms']}"
+    if mode == "probe-stride":
+        widest = line["strides"][0]
+        note = "; ".join(f"{part['stride'] >> 10}K: {sorted(part['ms'])[len(part['ms']) // 2]}"
+                         for part in line["strides"])
+        return round(sum(widest["ms"]), 1), f"median read ms by distance: {note}"
     first = line["first"]
     note = f"{first['reads']} reads in {first['files']} files, max {first['max_ms']}"
     for extra in ("again", "one_read"):
@@ -148,7 +153,7 @@ def main(argv):
     launch = sub.add_parser("launch")
     launch.add_argument("--run", required=True)
     launch.add_argument("--commit", required=True, help="40 hex: a deployed demo image")
-    launch.add_argument("--tasks", type=int, default=30)
+    launch.add_argument("--tasks", type=int, default=33, help="modes x repeats of bench.py")
     res = sub.add_parser("results")
     res.add_argument("--run", required=True)
     for p in (launch, res):

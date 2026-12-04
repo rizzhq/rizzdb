@@ -14,6 +14,8 @@ Modes:
 - `probe-scatter`: READS preads of CHUNK bytes spread evenly over /data's run files (the shape
   of a two-column scan of a wide table); then the same reads again (page cache).
 - `probe-contig`: the same bytes as one contiguous range, in CHUNK reads and again as one read.
+- `probe-stride`: STRIDE_READS small reads at each distance of STRIDES apart, each distance in a
+  file of its own (how far apart two reads must be to cost two first touches).
 - `probe-stream`: STREAM_MB of the run files in 1 MiB reads (the disk's sequential rate).
 
 `bench.py build` (at image build): exports products and categories from the demo server
@@ -35,6 +37,8 @@ PORT = 18080
 READS = 800
 CHUNK = 2300
 STREAM_MB = 64
+STRIDES = (16 << 10, 64 << 10, 256 << 10, 1 << 20, 4 << 20)
+STRIDE_READS = 12
 REPEATS = 3
 
 # The playground presets (assets/app.js, as scripts/demo-measure.py) and one storefront request.
@@ -55,7 +59,7 @@ GETS = {"search-price-desc": "/api/products?q=headphones&sort=-price&limit=24"}
 MODES = (
     "rizz-stats", "rizz-laptops", "rizz-point", "rizz-search-price-desc",
     "duck-stats", "duck-laptops", "duck-point",
-    "probe-scatter", "probe-contig", "probe-stream",
+    "probe-scatter", "probe-contig", "probe-stream", "probe-stride",
 )
 
 
@@ -190,6 +194,16 @@ def timed_reads(plan, chunk):
             "p50_ms": times[len(times) // 2], "max_ms": times[-1]}
 
 
+def stride_plans(files, strides=STRIDES, reads=STRIDE_READS, chunk=CHUNK):
+    """Per stride, a file of its own (the largest first for the widest stride) and the offsets
+    of up to `reads` reads `stride` apart that fit in it: [(stride, path, [offset])]."""
+    plans = []
+    for (path, size), stride in zip(files, sorted(strides, reverse=True)):
+        offsets = [i * stride for i in range(reads) if i * stride + chunk <= size]
+        plans.append((stride, path, offsets))
+    return plans
+
+
 def run_probe(kind):
     files = run_files()
     out = {"run_files": len(files), "run_bytes": sum(s for _, s in files)}
@@ -205,6 +219,18 @@ def run_probe(kind):
         # Another file, the same bytes as one read.
         other = files[min(1, len(files) - 1)][0]
         out["one_read"] = timed_reads([(other, base)], READS * CHUNK)
+    elif kind == "stride":
+        out["strides"] = []
+        for stride, path, offsets in stride_plans(files):
+            fd = os.open(path, os.O_RDONLY)
+            times = []
+            for off in offsets:
+                t = time.perf_counter()
+                os.pread(fd, CHUNK, off)
+                times.append(round(ms(t), 2))
+            os.close(fd)
+            out["strides"].append({"stride": stride, "file_bytes": os.path.getsize(path),
+                                   "ms": times})
     elif kind == "stream":
         step, left = 1 << 20, STREAM_MB << 20
         plan = []

@@ -76,6 +76,10 @@ class Summary(unittest.TestCase):
                              "first": {"ms": 500.0, "reads": 800, "files": 100, "max_ms": 9.0},
                              "again": {"ms": 2.0}}},
         ]
+        stride = {"bench": "probe-stride", "strides": [{"stride": 4 << 20, "ms": [20.0, 1.0, 18.0]},
+                                                       {"stride": 16 << 10, "ms": [20.0, 0.1, 0.1]}]}
+        self.assertEqual(job.figure(stride),
+                         (39.0, "median read ms by distance: 4096K: 18.0; 16K: 0.1"))
         table = job.summary(entries).splitlines()
         self.assertEqual(table[2], "| duck-stats | 30.0 | 30.0 | open 60.0, warm 8.0 |")
         self.assertEqual(table[3], "| probe-scatter | 500.0 | 500.0 | 800 reads in 100 files, "
@@ -98,6 +102,13 @@ class Bench(unittest.TestCase):
                                 ("b", 1500), ("b", 2000), ("b", 2500)])
         # A read never runs past its file's end.
         self.assertEqual(bench.scatter_plan([("a", 150)], 2, 100), [("a", 0), ("a", 50)])
+
+    def test_stride_plans_give_each_distance_a_file_and_stay_inside_it(self):
+        files = [("big", 1000), ("small", 250)]
+        plans = bench.stride_plans(files, strides=(10, 100), reads=4, chunk=50)
+        self.assertEqual(plans, [(100, "big", [0, 100, 200, 300]), (10, "small", [0, 10, 20, 30])])
+        self.assertEqual(bench.stride_plans([("a", 120)], strides=(100,), reads=4, chunk=50),
+                         [(100, "a", [0])])
 
     def test_profile_sums_the_queries(self):
         answer = {"queries": [
