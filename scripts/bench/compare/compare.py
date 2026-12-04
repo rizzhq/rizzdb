@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""The same synthetic data and queries on RizzDB, DuckDB, SQLite and ClickHouse.
+
+Every engine is embedded in a process (no network), runs a query on one thread, and is timed
+from the statement's text to all its rows in the caller's memory. RizzDB runs through
+`rizzdb-sqlbench` (crates/rizzdb-bench), twice: tables row-primary (the default) and
+column-primary. DuckDB and ClickHouse (chDB) need their Python packages (`duckdb`, `chdb`);
+they are imported only by the engine that uses them.
+
+    compare.py gen --out DATA [--rows 1000000] [--seed 1]
+    compare.py build --data DATA --db DB [--engines a,b]
+    compare.py run --data DATA --db DB --out results.jsonl [--engines a,b] [--classes scan,serving,cold]
+    compare.py report results.jsonl
+    compare.py task          # a Cloud Run job task: the mode of CLOUD_RUN_TASK_INDEX
+
+Classes: `scan` (aggregates, filters, GROUP BY, joins over the whole table), `serving` (point
+and indexed reads; each repeat another key), `cold` (a fresh process per query: open, then
+the first query). The rows of every query are compared across the engines (`digest`): a query
+whose rows differ has no ratio in the report.
+"""
+import argparse
+import hashlib
+import json
+import os
+import random
+import resource
+import shutil
+import sqlite3
+import statistics
+import subprocess
+import sys
+import time
+
+ENGINES = ("rizzdb-row", "rizzdb-column", "duckdb", "sqlite", "clickhouse")
+CLASSES = ("scan", "serving", "cold")
+SQLBENCH = os.environ.get("RIZZDB_SQLBENCH", "rizzdb-sqlbench")
+
+# ---- data --------------------------------------------------------------------------------------
+
+# Column types: i integer, f float, t text, b boolean.
+TABLES = {
+    "dims": [("id", "i"), ("name", "t"), ("region", "t"), ("weight", "i")],
+    "big_dims": [("id", "i"), ("name", "t"), ("segment", "t"), ("level", "i")],
+    "facts": [
+        ("id", "i"), ("dim_id", "i"), ("big_id", "i"), ("grp", "i"), ("ts", "i"),
+        ("amount", "i"), ("qty", "i"), ("score", "f"), ("flag", "b"), ("status", "t"),
+        ("tag", "t"), ("label", "t"), ("pad1", "i"), ("pad2", "i"), ("pad3", "t"),
+        ("pad4", "t"),
+    ],
+}
+# Secondary indexes, the same on every engine that has ordered indexes.
+INDEXES = [("facts_dim", "facts", ("dim_id", "id")), ("facts_grp_amount", "facts", ("grp", "amount", "id")),
+           ("facts_ts", "facts", ("ts", "id"))]
+DIMS = 1000
+BIG_DIMS = 100_000
+STATUSES = ("new", "paid", "shipped", "delivered", "cancelled")
+STATUS_WEIGHTS = (5, 15, 20, 50, 10)
+WORDS = [f"{a}{b}" for a in ("al", "be", "ca", "do", "el", "fa", "go", "hi", "jo", "ku")
+         for b in ("ba", "ce", "di", "fo", "gu", "ha", "je", "ki", "lo", "mu",
+                   "na", "pe", "qi", "ro", "su", "ta", "ve", "wi", "xo", "zu")]
+TS0 = 1_700_000_000
+AMOUNT_MAX = 1_000_000
+
+
+def fact_row(i, rng):
+    """Row `i` (from 1) of `facts`."""
+    return (
+        i, rng.randint(1, DIMS), rng.randint(1, BIG_DIMS), rng.randint(0, 9),
+        TS0 + i * 60 + rng.randint(0, 3600), rng.randint(1, AMOUNT_MAX), rng.randint(1, 20),
+        round(rng.random(), 4), "true" if rng.random() < 0.3 else "false",
+        rng.choices(STATUSES, STATUS_WEIGHTS)[0], f"tag-{rng.randint(0, 999):04d}",
+        f"item-{i} {rng.choice(WORDS)} {rng.choice(WORDS)}", rng.randint(0, 1 << 30),
+        rng.randint(0, 99), f"pad-{rng.randint(0, 9999)}", rng.choice(WORDS) * 3,
+    )
+
+
+def table_rows(name, rows, seed):
+    """The rows of table `name` for a `facts` table of `rows` rows."""
+    rng = random.Random(f"{seed}/{name}")
+    if name == "dims":
+        for i in range(1, DIMS + 1):
+            yield (i, f"dim-{i:04d}", f"region-{i % 10}", rng.randint(1, 100))
+    elif name == "big_dims":
+        for i in range(1, BIG_DIMS + 1):
+            yield (i, f"big-{i:06d}", f"segment-{rng.randint(0, 19):02d}", rng.randint(1, 5))
+    else:
+        for i in range(1, rows + 1):
+            yield fact_row(i, rng)
+
+
+def generate(out, rows, seed):
+    os.makedirs(out, exist_ok=True)
+    for name in TABLES:
+        with open(os.path.join(out, f"{name}.tsv"), "w", encoding="utf-8") as f:
+            f.writelines("\t".join(map(str, row)) + "\n" for row in table_rows(name, rows, seed))
+    with open(os.path.join(out, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"rows": rows, "seed": seed}, f)
+
+
+def meta(data):
+    with open(os.path.join(data, "meta.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ---- queries -----------------------------------------------------------------------------------
+
+def queries(rows, cls):
+    """The queries of class `cls` for `rows` facts: (name, [statement, ...]). A serving query
+    has one statement per repeat (another key each)."""
+    rng = random.Random(f"queries/{rows}")
+    if cls == "scan":
+        sel = lambda share: max(1, int(AMOUNT_MAX * share))
+        return [
+            ("sum of one column", ["SELECT SUM(amount) AS s FROM facts"]),
+            ("sum of three columns", ["SELECT SUM(amount) AS a, SUM(qty) AS q, MAX(ts) AS t FROM facts"]),
+            ("filter 0.01 %", [f"SELECT COUNT(*) AS n, SUM(qty) AS q FROM facts WHERE amount <= {sel(0.0001)}"]),
+            ("filter 1 %", [f"SELECT COUNT(*) AS n, SUM(qty) AS q FROM facts WHERE amount <= {sel(0.01)}"]),
+            ("filter 10 %", [f"SELECT COUNT(*) AS n, SUM(qty) AS q FROM facts WHERE amount <= {sel(0.1)}"]),
+            ("filter 50 %", [f"SELECT COUNT(*) AS n, SUM(qty) AS q FROM facts WHERE amount <= {sel(0.5)}"]),
+            ("two predicates", ["SELECT COUNT(*) AS n FROM facts WHERE flag = true AND qty >= 15"]),
+            ("text equality", ["SELECT COUNT(*) AS n, SUM(amount) AS s FROM facts WHERE status = 'shipped'"]),
+            ("LIKE on a long text", ["SELECT COUNT(*) AS n FROM facts WHERE label LIKE '%kiba%'"]),
+            ("group by 10 integers", ["SELECT grp, COUNT(*) AS n, SUM(amount) AS s FROM facts GROUP BY grp"]),
+            ("group by 5 texts", ["SELECT status, COUNT(*) AS n, AVG(amount) AS a FROM facts GROUP BY status"]),
+            ("group by 1000 texts", ["SELECT tag, COUNT(*) AS n, SUM(qty) AS q FROM facts GROUP BY tag"]),
+            ("group by 100k integers, top 10", [(                "SELECT big_id, COUNT(*) AS n, SUM(amount) AS s FROM facts GROUP BY big_id "
+                "ORDER BY s DESC, big_id LIMIT 10")]),
+            ("group by two keys", [("SELECT grp, status, COUNT(*) AS n, MIN(amount) AS lo, MAX(amount) AS hi "
+                                   "FROM facts GROUP BY grp, status")]),
+            ("top 10 by a column", ["SELECT id, amount FROM facts ORDER BY amount DESC, id LIMIT 10"]),
+            ("count distinct", ["SELECT COUNT(DISTINCT dim_id) AS n FROM facts"]),
+            ("join to 1000 rows, group", [(                "SELECT d.region, COUNT(*) AS n, SUM(f.amount) AS s FROM facts f JOIN dims d "
+                "ON d.id = f.dim_id GROUP BY d.region")]),
+            ("join to 100k rows, group", [(                "SELECT b.segment, COUNT(*) AS n, SUM(f.qty) AS q FROM facts f JOIN big_dims b "
+                "ON b.id = f.big_id GROUP BY b.segment")]),
+            ("filtered join", [(                "SELECT d.name, SUM(f.amount) AS s FROM facts f JOIN dims d ON d.id = f.dim_id "
+                f"WHERE f.amount <= {sel(0.01)} AND d.weight >= 90 GROUP BY d.name")]),
+        ]
+    if cls == "serving":
+        n = 32
+        ids = [rng.randint(1, rows) for _ in range(n)]
+        dims = [rng.randint(1, DIMS) for _ in range(n)]
+        times = [TS0 + rng.randint(1, rows) * 60 for _ in range(n)]
+        groups = [rng.randint(0, 9) for _ in range(n)]
+        lists = [sorted(rng.sample(range(1, rows + 1), 10)) for _ in range(n)]
+        return [
+            ("row by primary key", [f"SELECT * FROM facts WHERE id = {i}" for i in ids]),
+            ("three columns by primary key", [f"SELECT id, amount, status FROM facts WHERE id = {i}" for i in ids]),
+            ("indexed equality, limit 20", [
+                f"SELECT id, amount, status FROM facts WHERE dim_id = {d} ORDER BY id LIMIT 20" for d in dims]),
+            ("indexed range, limit 50", [
+                f"SELECT id, ts, amount FROM facts WHERE ts >= {t} ORDER BY ts, id LIMIT 50" for t in times]),
+            ("filter, top 24 by amount", [
+                f"SELECT id, amount, label FROM facts WHERE grp = {g} ORDER BY amount DESC, id DESC LIMIT 24"
+                for g in groups]),
+            ("ten rows by key list", [
+                f"SELECT id, amount FROM facts WHERE id IN ({', '.join(map(str, ids10))})" for ids10 in lists]),
+            ("row joined to its dimension", [
+                f"SELECT f.id, f.amount, d.name, d.region FROM facts f JOIN dims d ON d.id = f.dim_id "
+                f"WHERE f.id = {i}" for i in ids]),
+            ("indexed equality, aggregate", [
+                f"SELECT COUNT(*) AS n, SUM(amount) AS s FROM facts WHERE dim_id = {d}" for d in dims]),
+        ]
+    if cls == "cold":
+        i = rng.randint(1, rows)
+        return [
+            ("first query: aggregate", ["SELECT grp, COUNT(*) AS n, SUM(amount) AS s FROM facts GROUP BY grp"]),
+            ("first query: row by key", [f"SELECT * FROM facts WHERE id = {i}"]),
+            ("first query: indexed range", [
+                f"SELECT id, ts, amount FROM facts WHERE ts >= {TS0 + i * 60} ORDER BY ts, id LIMIT 50"]),
+        ]
+    raise ValueError(cls)
+
+
+PLANS = {  # class: warm-ups, measured repeats, the budget of one query in ms (`run_queries`)
+    "scan": (2, 7, 4000),
+    "serving": (2, 21, 4000),
+    "cold": (0, 1, 0),
+}
+
+
+def plan(rows, cls, names=None):
+    warmups, repeats, budget = PLANS[cls]
+    qs = [{"name": n, "sql": s} for n, s in queries(rows, cls) if names is None or n in names]
+    return {"warmups": warmups, "repeats": repeats, "budget_ms": budget, "queries": qs}
+
+
+# ---- results -----------------------------------------------------------------------------------
+
+def normal(v):
+    """A value as every engine's result is compared: booleans as 0/1, numbers to nine
+    significant digits, whole floats as integers."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return str(int(v))
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v == int(v) and abs(v) < 1e15:
+            return str(int(v))
+        return f"{v:.9g}"
+    s = str(v)
+    try:  # a decimal printed as text
+        return normal(float(s)) if s[:1] in "-0123456789." and s.strip() == s else s
+    except ValueError:
+        return s
+
+
+def digest(rows):
+    """A hash of the rows in any order."""
+    lines = sorted(json.dumps([normal(v) for v in row]) for row in rows)
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+
+
+def run_queries(execute, p, clock=time.perf_counter):
+    """Runs plan `p` with `execute(sql) -> rows`; one result per query. A query that is slow
+    against the plan's `budget_ms` warms up less (until a quarter of the budget) and stops
+    repeating once past the budget, with one reading at least."""
+    out = []
+    budget = p.get("budget_ms") or 0
+    for q in p["queries"]:
+        times, rows, started, k = [], [], clock(), 0
+        try:
+            for measured in [False] * p["warmups"] + [True] * p["repeats"]:
+                spent = (clock() - started) * 1000
+                if budget and (spent > budget / 4 if not measured else times and spent > budget):
+                    continue
+                t = clock()
+                got = execute(q["sql"][k % len(q["sql"])])
+                if measured:
+                    times.append(round((clock() - t) * 1000, 3))
+                if k == 0:  # the rows compared are the first statement's on every engine
+                    rows = got
+                k += 1
+        except Exception as e:  # noqa: BLE001 - an engine's own error type
+            out.append({"name": q["name"], "error": f"{type(e).__name__}: {e}"[:300]})
+            continue
+        out.append({"name": q["name"], "ms": times, "nrows": len(rows), "digest": digest(rows)})
+    return out
+
+
+# ---- engines -----------------------------------------------------------------------------------
+
+SQL_TYPES = {
+    "rizzdb": {"i": "INT", "f": "FLOAT", "t": "TEXT", "b": "BOOL"},
+    "duckdb": {"i": "BIGINT", "f": "DOUBLE", "t": "VARCHAR", "b": "BOOLEAN"},
+    "sqlite": {"i": "INTEGER", "f": "REAL", "t": "TEXT", "b": "INTEGER"},
+    "clickhouse": {"i": "Int64", "f": "Float64", "t": "String", "b": "Bool"},
+}
+
+
+def create_table(kind, name):
+    cols = ", ".join(
+        f"{c} {SQL_TYPES[kind][t]}" + (" PRIMARY KEY" if c == "id" and kind != "clickhouse" else " NOT NULL")
+        for c, t in TABLES[name])
+    if kind == "clickhouse":
+        return f"CREATE TABLE {name} ({cols}) ENGINE = MergeTree ORDER BY id"
+    return f"CREATE TABLE {name} ({cols})"
+
+
+def dir_bytes(path):
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    return sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(path) for f in fs)
+
+
+def peak_rss_kb():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+
+def tsv(data, name):
+    return os.path.join(data, f"{name}.tsv")
+
+
+def parse_field(t, s):
+    if t == "i":
+        return int(s)
+    if t == "f":
+        return float(s)
+    if t == "b":
+        return 1 if s == "true" else 0
+    return s
+
+
+def tsv_rows(data, name):
+    types = [t for _, t in TABLES[name]]
+    with open(tsv(data, name), encoding="utf-8") as f:
+        for line in f:
+            yield [parse_field(t, s) for t, s in zip(types, line.rstrip("\n").split("\t"))]
+
+
+class Rizz:
+    def __init__(self, storage):
+        self.storage = storage
+
+    def build(self, data, db):
+        work = db + ".build"
+        os.makedirs(work, exist_ok=True)
+        files = {"schema.sql": ";\n".join(create_table("rizzdb", n) for n in TABLES),
+                 "after.sql": ";\n".join(f"CREATE INDEX {n} ON {t} USING ORDERED ({', '.join(cols)})"
+                                         for n, t, cols in INDEXES)}
+        for name, text in files.items():
+            with open(os.path.join(work, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        cmd = [SQLBENCH, "load", "--dir", db, "--storage", self.storage,
+               "--schema", os.path.join(work, "schema.sql"), "--after", os.path.join(work, "after.sql")]
+        for name, cols in TABLES.items():
+            cmd += ["--table", f"{name}:{''.join(t for _, t in cols)}:{tsv(data, name)}"]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        shutil.rmtree(work)
+
+    def run(self, db, p, memory_mb):  # the embedded defaults: no memory setting
+        path = db + ".plan.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(p, f)
+        done = subprocess.run([SQLBENCH, "run", "--dir", db, "--storage", self.storage, "--plan", path],
+                              check=True, stdout=subprocess.PIPE, text=True)
+        os.remove(path)
+        out = {"queries": []}
+        for line in done.stdout.splitlines():
+            r = json.loads(line)
+            if "name" in r:
+                if "rows" in r:
+                    rows = r.pop("rows")
+                    r.update(nrows=len(rows), digest=digest(rows))
+                out["queries"].append(r)
+            else:
+                out.update(r)
+        return out
+
+
+class Duck:
+    def build(self, data, db):
+        import duckdb
+        con = duckdb.connect(db)
+        for name in TABLES:
+            con.execute(create_table("duckdb", name))
+            con.execute(f"COPY {name} FROM '{tsv(data, name)}' (DELIMITER '\t', HEADER false, QUOTE '')")
+        for n, t, cols in INDEXES:
+            con.execute(f"CREATE INDEX {n} ON {t} ({', '.join(cols)})")
+        con.execute("CHECKPOINT")
+        con.close()
+
+    def run(self, db, p, memory_mb):
+        import duckdb
+        config = {"threads": 1}
+        if memory_mb:
+            config["memory_limit"] = f"{memory_mb}MB"
+        t = time.perf_counter()
+        con = duckdb.connect(db, read_only=True, config=config)
+        open_ms = round((time.perf_counter() - t) * 1000, 3)
+        try:
+            return {"open_ms": open_ms, "queries": run_queries(lambda sql: con.execute(sql).fetchall(), p)}
+        finally:
+            con.close()
+
+
+class Sqlite:
+    def build(self, data, db):
+        con = sqlite3.connect(db)
+        for name, cols in TABLES.items():
+            con.execute(create_table("sqlite", name))
+            con.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(cols))})", tsv_rows(data, name))
+        for n, t, cols in INDEXES:
+            con.execute(f"CREATE INDEX {n} ON {t} ({', '.join(cols)})")
+        con.execute("ANALYZE")
+        con.commit()
+        con.close()
+
+    def run(self, db, p, memory_mb):
+        t = time.perf_counter()
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con.execute("SELECT COUNT(*) FROM dims").fetchall()  # the open reads the schema lazily
+        open_ms = round((time.perf_counter() - t) * 1000, 3)
+        try:
+            return {"open_ms": open_ms, "queries": run_queries(lambda sql: con.execute(sql).fetchall(), p)}
+        finally:
+            con.close()
+
+
+class ClickHouse:
+    def build(self, data, db):
+        from chdb import session
+        s = session.Session(db)
+        for name in TABLES:
+            s.query(create_table("clickhouse", name))
+            s.query(f"INSERT INTO {name} SELECT * FROM file('{tsv(data, name)}', 'TSV')")
+            s.query(f"OPTIMIZE TABLE {name} FINAL")
+        s.close()
+
+    def run(self, db, p, memory_mb):
+        from chdb import session
+        t = time.perf_counter()
+        s = session.Session(db)
+        s.query("SELECT count() FROM dims")
+        open_ms = round((time.perf_counter() - t) * 1000, 3)
+        settings = "max_threads = 1, output_format_json_quote_64bit_integers = 0"
+        if memory_mb:
+            settings += f", max_memory_usage = {memory_mb * 1024 * 1024}"
+
+        def execute(sql):
+            return json.loads(s.query(f"{sql} SETTINGS {settings}", "JSONCompact").bytes())["data"]
+
+        return {"open_ms": open_ms, "queries": run_queries(execute, p)}
+
+
+def engine(name):
+    return {"rizzdb-row": lambda: Rizz("row"), "rizzdb-column": lambda: Rizz("column"), "duckdb": Duck,
+            "sqlite": Sqlite, "clickhouse": ClickHouse}[name]()
+
+
+def db_path(db, name):
+    return os.path.join(db, name)
+
+
+def run_engine(name, db, p, memory_mb):
+    """One engine, one plan, in this process: the result with the process's peak memory."""
+    out = engine(name).run(db_path(db, name), p, memory_mb)
+    out.setdefault("peak_rss_kb", peak_rss_kb())
+    out["disk_bytes"] = dir_bytes(db_path(db, name))
+    return out
+
+
+def run_fresh(name, db, cls, rows, memory_mb, names=None):
+    """`run_engine` in a process of its own (its memory and its caches are its own)."""
+    cmd = [sys.executable, os.path.abspath(__file__), "run-engine", "--engine", name, "--db", db,
+           "--class", cls, "--rows", str(rows), "--memory-mb", str(memory_mb or 0)]
+    if names:
+        cmd += ["--only", json.dumps(names)]
+    done = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
+    if done.returncode != 0:
+        return {"error": f"exit {done.returncode}", "queries": []}
+    return json.loads(done.stdout.splitlines()[-1])
+
+
+def run_class(name, db, cls, rows, memory_mb):
+    """The results of one engine and one class: `cold` runs each query in a fresh process."""
+    if cls != "cold":
+        return [run_fresh(name, db, cls, rows, memory_mb)]
+    return [run_fresh(name, db, cls, rows, memory_mb, [q]) for q, _ in queries(rows, cls)]
+
+
+# ---- report ------------------------------------------------------------------------------------
+
+def collect(results):
+    """{class: {query: {engine: [reading, ...] or {"error": ...}}}}, the digests by query, and
+    the per-engine figures."""
+    table, digests, figures = {}, {}, {}
+    for r in results:
+        eng, cls = r["engine"], r["class"]
+        fig = figures.setdefault(eng, {"open_ms": [], "peak_rss_kb": [], "disk_bytes": None})
+        if "open_ms" in r:
+            fig["open_ms"].append(r["open_ms"])
+        if r.get("peak_rss_kb"):
+            fig["peak_rss_kb"].append(r["peak_rss_kb"])
+        fig["disk_bytes"] = r.get("disk_bytes", fig["disk_bytes"])
+        if r.get("error"):
+            table.setdefault(cls, {}).setdefault("(the whole class)", {})[eng] = {"error": r["error"]}
+        for q in r.get("queries", []):
+            cell = table.setdefault(cls, {}).setdefault(q["name"], {})
+            if "error" in q:
+                cell[eng] = {"error": q["error"]}
+                continue
+            if not isinstance(cell.get(eng), list):
+                cell[eng] = []
+            # A warm class: the median of a task's repeats is one reading; cold: its one time.
+            cell[eng].append(statistics.median(q["ms"]))
+            digests.setdefault((cls, q["name"]), {}).setdefault(q["digest"], []).append(eng)
+    return table, digests, figures
+
+
+def fmt_ms(v):
+    return f"{v:.3f}" if v < 1 else f"{v:.2f}" if v < 100 else f"{v:.0f}"
+
+
+def report(results):
+    table, digests, figures = collect(results)
+    engines = [e for e in ENGINES if e in figures]
+    lines = []
+    for cls in CLASSES:
+        if cls not in table:
+            continue
+        lines += [f"### {cls}", "", "| query | " + " | ".join(engines) + " | rows agree |",
+                  "| --- |" + " --- |" * (len(engines) + 1)]
+        for name, cell in table[cls].items():
+            meds = {e: statistics.median(v) for e, v in cell.items() if isinstance(v, list)}
+            best = min(meds.values()) if meds else None
+            cols = []
+            for e in engines:
+                if e in meds:
+                    ratio = meds[e] / best if best else 1
+                    cols.append(f"{fmt_ms(meds[e])} ({ratio:.1f}x)" if ratio >= 1.05 else f"**{fmt_ms(meds[e])}**")
+                elif e in cell:
+                    cols.append("error")
+                else:
+                    cols.append("")
+            groups = digests.get((cls, name), {})
+            agree = "yes" if len(groups) == 1 else "no" if groups else ""
+            if len(groups) > 1:
+                agree += ": " + " / ".join(",".join(sorted(set(v))) for v in groups.values())
+            lines.append(f"| {name} | " + " | ".join(cols) + f" | {agree} |")
+        lines.append("")
+    lines += ["### operation", "", "| engine | open (ms) | peak memory (MiB) | on disk (MiB) |", "| --- | --- | --- | --- |"]
+    for e in engines:
+        f = figures[e]
+        open_ms = fmt_ms(statistics.median(f["open_ms"])) if f["open_ms"] else ""
+        rss = f"{max(f['peak_rss_kb']) / 1024:.0f}" if f["peak_rss_kb"] else ""
+        disk = f"{f['disk_bytes'] / (1 << 20):.0f}" if f["disk_bytes"] else ""
+        lines.append(f"| {e} | {open_ms} | {rss} | {disk} |")
+    errors = [(r["engine"], r["class"], q["name"], q["error"]) for r in results
+              for q in r.get("queries", []) if "error" in q]
+    if errors:
+        lines += ["", "### errors", ""] + [f"- {e}, {c}, {n}: {m}" for e, c, n, m in sorted(set(errors))]
+    return "\n".join(lines)
+
+
+# ---- Cloud Run job -----------------------------------------------------------------------------
+
+REPEATS = 3
+
+
+def task_modes(engines=ENGINES, classes=CLASSES, repeats=REPEATS):
+    """The (engine, class) of each task: every pair `repeats` times, the pairs interleaved."""
+    return [(e, c) for _ in range(repeats) for c in classes for e in engines]
+
+
+def task(index, data, db, memory_mb, out=sys.stdout):
+    modes = task_modes()
+    if index >= len(modes):
+        raise SystemExit(f"task {index} outside {len(modes)} modes")
+    name, cls = modes[index]
+    rows = meta(data)["rows"]
+    for r in run_class(name, db, cls, rows, memory_mb):
+        r.update(bench=f"{name}/{cls}", engine=name, run=os.environ.get("BENCH_RUN", ""), task=index)
+        r["class"] = cls
+        out.write(json.dumps(r) + "\n")
+        out.flush()
+
+
+# ---- main --------------------------------------------------------------------------------------
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("gen")
+    g.add_argument("--out", required=True)
+    g.add_argument("--rows", type=int, default=1_000_000)
+    g.add_argument("--seed", type=int, default=1)
+    for name in ("build", "run"):
+        p = sub.add_parser(name)
+        p.add_argument("--data", required=True)
+        p.add_argument("--db", required=True)
+        p.add_argument("--engines", default=",".join(ENGINES))
+    p.add_argument("--classes", default=",".join(CLASSES))
+    p.add_argument("--out", required=True)
+    p.add_argument("--memory-mb", type=int, default=0)
+    e = sub.add_parser("run-engine")
+    e.add_argument("--engine", required=True)
+    e.add_argument("--db", required=True)
+    e.add_argument("--class", dest="cls", required=True)
+    e.add_argument("--rows", type=int, required=True)
+    e.add_argument("--memory-mb", type=int, default=0)
+    e.add_argument("--only")
+    r = sub.add_parser("report")
+    r.add_argument("results")
+    sub.add_parser("task")
+    args = parser.parse_args(argv)
+    if args.cmd == "gen":
+        generate(args.out, args.rows, args.seed)
+    elif args.cmd == "build":
+        os.makedirs(args.db, exist_ok=True)
+        for name in args.engines.split(","):
+            t = time.perf_counter()
+            engine(name).build(args.data, db_path(args.db, name))
+            print(f"{name}: built in {time.perf_counter() - t:.1f} s, "
+                  f"{dir_bytes(db_path(args.db, name)) / (1 << 20):.0f} MiB", file=sys.stderr)
+    elif args.cmd == "run":
+        rows = meta(args.data)["rows"]
+        with open(args.out, "w", encoding="utf-8") as f:
+            for cls in args.classes.split(","):
+                for name in args.engines.split(","):
+                    for res in run_class(name, args.db, cls, rows, args.memory_mb):
+                        res.update(engine=name)
+                        res["class"] = cls
+                        f.write(json.dumps(res) + "\n")
+                    print(f"{name}/{cls} done", file=sys.stderr)
+    elif args.cmd == "run-engine":
+        names = json.loads(args.only) if args.only else None
+        print(json.dumps(run_engine(args.engine, args.db, plan(args.rows, args.cls, names), args.memory_mb)))
+    elif args.cmd == "report":
+        with open(args.results, encoding="utf-8") as f:
+            print(report([json.loads(line) for line in f if line.strip()]))
+    else:
+        task(int(os.environ.get("CLOUD_RUN_TASK_INDEX", "0")), os.environ.get("BENCH_DATA", "/bench/data"),
+             os.environ.get("BENCH_DB", "/bench/db"), int(os.environ.get("BENCH_MEMORY_MB", "0")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

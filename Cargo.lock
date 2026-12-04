@@ -543,6 +543,7 @@ version = "0.0.0"
 dependencies = [
  "rand 0.9.5",
  "rand_chacha",
+ "rizzdb",
  "rizzdb-bench",
  "rizzdb-core",
  "rizzdb-events",
@@ -553,6 +554,7 @@ dependencies = [
  "rizzdb-txn",
  "serde_json",
  "stats_alloc",
+ "tempfile",
 ]
 
 [[package]]
