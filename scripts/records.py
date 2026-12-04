@@ -236,27 +236,39 @@ def check_open_goals(records: list[Record]) -> list[str]:
     ]
 
 
-def check_commits(records: list[Record], subjects: list[str]) -> list[str]:
+def check_commits(records: list[Record], commits: list[tuple[str, list[str]]]) -> list[str]:
     """A commit that works on an issue (its subject ends `(ISS-NNNN)`) finds the issue started:
-    `in-progress` or `done`, not `planned` (`issue start`, committed with the first work)."""
+    `in-progress` or `done`, not `planned` (`issue start`, committed with the first work).
+    `commits` holds each commit's subject and the paths it changes. A commit that changes
+    nothing but issue files, this issue's among them, files or plans it: not work on it."""
     status = {r.id: r.status for r in records if r.kind is ISSUE}
     errors = []
-    for subject in subjects:
+    for subject, paths in commits:
         m = SUBJECT_ISSUE.search(subject)
-        if m and status.get(m.group(1)) == "planned":
-            errors.append(f"commit {subject!r} works on {m.group(1)}, which is planned: "
-                          f"scripts/records.py issue start {m.group(1)}")
+        if not m or status.get(m.group(1)) != "planned":
+            continue
+        own = f"docs/issues/{m.group(1)[4:]}-"
+        if any(p.startswith(own) for p in paths) and all(p.startswith("docs/issues/") for p in paths):
+            continue
+        errors.append(f"commit {subject!r} works on {m.group(1)}, which is planned: "
+                      f"scripts/records.py issue start {m.group(1)}")
     return errors
 
 
-def unpushed_subjects() -> list[str]:
-    """Subjects of `origin/main..HEAD`, or of HEAD alone where that range is unknown (a shallow
-    CI checkout); none outside a git checkout."""
+def unpushed_commits() -> list[tuple[str, list[str]]]:
+    """Subject and changed paths of each commit of `origin/main..HEAD`, or of HEAD alone where
+    that range is empty or unknown (a shallow CI checkout); none outside a git checkout."""
     def git(*args: str) -> list[str] | None:
         p = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True,
                            check=False)
         return p.stdout.splitlines() if p.returncode == 0 else None
-    return git("log", "--format=%s", "origin/main..HEAD") or git("log", "-1", "--format=%s") or []
+    shas = git("rev-list", "origin/main..HEAD") or git("rev-parse", "HEAD") or []
+    commits = []
+    for sha in shas:
+        subject = (git("log", "-1", "--format=%s", sha) or [""])[0]
+        paths = git("show", "--format=", "--name-only", sha) or []
+        commits.append((subject, [p for p in paths if p]))
+    return commits
 
 
 def start(records: list[Record], rid: str) -> tuple[Path, list[str]]:
@@ -408,7 +420,7 @@ def main(argv: list[str]) -> int:
         if argv[:1] == ["check"]:
             records = load_all()
             errors = check(records) + check_open_goals(records)
-            errors += check_commits(records, unpushed_subjects())
+            errors += check_commits(records, unpushed_commits())
             suggestions = ROOT / "docs/suggestions.md"
             if suggestions.exists():
                 errors += check_suggestions(suggestions.read_text(encoding="utf-8"),

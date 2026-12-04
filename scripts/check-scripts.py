@@ -2,8 +2,8 @@
 """Phase 28 (spec, "Lints"): lints the repository's scripts. `bash -n` and `shellcheck` on
 every `scripts/**/*.sh` (skipped when none is left), and no tracked shell file but the listed
 entry shims; `ruff check` and a byte-compile
-(into a temporary directory, nothing written beside the sources) on the bench gateway,
-`scripts/*.py`, `scripts/bench/*.py` and `scripts/tests/*.py`; then the unit tests under
+(into a temporary directory, nothing written beside the sources) on every
+`scripts/**/*.py`, the bench gateway's included; then the unit tests under
 `scripts/tests/` (`compare-results.py`, the bench gateway's outbound side with `flask` and
 `google-auth` faked, `fetch-run.py`, `manifest.py`, `verify-raw.py`, `crash-campaign.py`,
 `bench/gce_startup.py` with stubbed tools and its suites pinned by a fixture), the fixture
@@ -92,12 +92,10 @@ def main() -> int:
     if not python_files:
         print(f"check-scripts: no Python files found under {rel(gateway)}", file=sys.stderr)
         return 1
-    own_python = sorted({
-        p
-        for d in (ROOT / "scripts", ROOT / "scripts" / "bench", ROOT / "scripts" / "tests")
-        for p in d.glob("*.py")
-        if p.is_file()
-    })
+    # Every Python file under scripts/, at any depth, so a new directory is linted too.
+    own_python = sorted(
+        p for p in (ROOT / "scripts").rglob("*.py") if p.is_file() and gateway not in p.parents
+    )
     if not own_python:
         print("check-scripts: no Python files found under scripts/", file=sys.stderr)
         return 1

@@ -190,8 +190,15 @@ class RecordsTest(unittest.TestCase):
     def test_a_commit_on_a_planned_issue_is_reported_and_start_fixes_it(self) -> None:
         self.write(self.issues, "0001-a.md", issue(1))
         self.write(self.issues, "0002-b.md", issue(2, "in-progress"))
-        subjects = ["Probe the job (ISS-0001)", "Fix (ISS-0002)", "Docs (ISS-0001) only in text"]
-        self.assertEqual(len(records.check_commits(self.loaded(), subjects)), 1)
+        probe = ["scripts/bench/probe.py", "docs/issues/0001-a.md"]
+        subjects = [("Probe the job (ISS-0001)", probe), ("Fix (ISS-0002)", ["x.rs"]),
+                    ("Docs (ISS-0001) only in text", ["x.rs"]),
+                    ("File it (ISS-0001)", ["docs/issues/0001-a.md"]),
+                    ("Plan them (ISS-0001)", ["docs/issues/0001-a.md", "docs/issues/0002-b.md"]),
+                    ("A doc for it (ISS-0001)", ["docs/x.md"])]
+        reported = records.check_commits(self.loaded(), subjects)
+        self.assertEqual([e.split("'")[1] for e in reported],
+                         ["Probe the job (ISS-0001)", "A doc for it (ISS-0001)"])
         path, others = records.start(self.loaded(), "ISS-0001")
         self.assertEqual(others, ["ISS-0002"])
         self.assertIn("status: in-progress", path.read_text())

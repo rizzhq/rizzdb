@@ -308,8 +308,7 @@ def build():
             for lo in range(0, top, PAGE):
                 page, _ = request("/api/sql", f"SELECT * FROM products WHERE id > {lo} AND id <= "
                                               f"{lo + PAGE} ORDER BY id")
-                for row in page["rows"]:
-                    out.write("\t".join(tsv_field(v) for v in row) + "\n")
+                out.writelines("\t".join(tsv_field(v) for v in row) + "\n" for row in page["rows"])
     finally:
         p.terminate()
         p.wait()
