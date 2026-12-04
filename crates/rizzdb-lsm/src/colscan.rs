@@ -270,6 +270,18 @@ struct Loaded {
     last_start: Option<usize>,
     counted_bulk: bool,
     counted_local: bool,
+    /// Chunks read with others at the group's load (`RunHandle::scan_chunks`), each taken
+    /// when the scan first needs it.
+    read_ahead: Vec<(ChunkId, Arc<CheckedChunk>)>,
+}
+
+/// Chunk `c` out of `read_ahead`, if it is there.
+fn take(
+    read_ahead: &mut Vec<(ChunkId, Arc<CheckedChunk>)>,
+    c: ChunkId,
+) -> Option<Arc<CheckedChunk>> {
+    let i = read_ahead.iter().position(|(id, _)| *id == c)?;
+    Some(read_ahead.swap_remove(i).1)
 }
 
 impl Loaded {
@@ -623,7 +635,10 @@ impl LsmColumnScan {
             return Ok(chunk.clone());
         }
         let h = &g.runs[g.run];
-        let (chunk, read) = h.chunk_for_scan_read(g.g, c)?;
+        let (chunk, read) = match take(&mut l.read_ahead, c) {
+            Some(chunk) => (chunk, true),
+            None => h.chunk_for_scan_read(g.g, c)?,
+        };
         let len = h.groups()[g.g].chunk_range(c).len() as u64;
         self.stats.scan.chunks_read += 1;
         self.stats.bytes_read += len;
@@ -656,7 +671,10 @@ impl LsmColumnScan {
         }
         let h = &g.runs[g.run];
         let id = ChunkId::Slot(u16::try_from(c).expect("slots fit u16"));
-        let (chunk, read) = h.chunk_for_scan_read(g.g, id)?;
+        let (chunk, read) = match take(&mut l.read_ahead, id) {
+            Some(chunk) => (chunk, true),
+            None => h.chunk_for_scan_read(g.g, id)?,
+        };
         let len = l.meta().chunk_range(id).len() as u64;
         self.stats.scan.chunks_read += 1;
         self.stats.bytes_read += len;
@@ -700,7 +718,25 @@ impl LsmColumnScan {
         };
         debug_assert!(g.loaded.is_none(), "a group loaded at its boundary");
         let h = g.runs[g.run].clone();
-        let dense = h.groups()[g.g].dense();
+        let meta = &h.groups()[g.g];
+        let dense = meta.dense();
+        // The chunks the scan may read, read at once when they lie together.
+        let mut cs = Vec::with_capacity(n_slots + 3);
+        if !dense {
+            cs.push(ChunkId::Sequences);
+        }
+        if !(meta.clean && meta.min_ts == meta.max_ts) {
+            cs.push(ChunkId::Timestamps);
+        }
+        if !meta.clean {
+            cs.push(ChunkId::Kinds);
+        }
+        for (k, &c) in self.slots.iter().enumerate() {
+            if !self.reads[k].0 && c < usize::from(meta.slots) {
+                cs.push(ChunkId::Slot(u16::try_from(c).expect("slots fit u16")));
+            }
+        }
+        let read_ahead = h.scan_chunks(g.g, &cs)?;
         g.loaded = Some(Loaded {
             run: h.clone(),
             g: g.g,
@@ -713,6 +749,7 @@ impl LsmColumnScan {
             last_start: None,
             counted_bulk: false,
             counted_local: false,
+            read_ahead,
         });
         g.pos = 0;
         #[cfg(debug_assertions)]
