@@ -50,7 +50,9 @@ In the closing commit: `status: done`, `closed: <date>`, a `## Outcome` (deliver
 specified or what differed; measurements before and after with their protocol; the gate the
 claim rests on), each follow-up filed with `issue new` (`--split-from` this issue), and
 `README.md` updated if architecture, crates or public capabilities changed. Then the full
-checks of `AGENTS.md` and a short report to the user.
+checks of `AGENTS.md` and a short report to the user. The report lists the entries added to
+`docs/suggestions.md` since the last close, each with a proposed disposition. Apply the user's
+decisions in one commit that deletes the decided entries and names where each one went.
 
 An issue is one deliverable with a checkable goal: split a list of loosely related items into
 several issues.

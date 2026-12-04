@@ -20,7 +20,9 @@ Usage:
   scripts/records.py check
       Every record parses and has allowed values, its heading and sections; ids are unique and
       match the file names; every reference in a front matter names a record of its kind that
-      exists; at most one milestone is active. Exit status 1 with the errors otherwise.
+      exists; at most one milestone is active; every entry of docs/suggestions.md's `## Open`
+      has its form (`- YYYY-MM-DD (context): text`) and names only records that exist. Exit
+      status 1 with the errors otherwise.
 """
 
 from __future__ import annotations
@@ -214,6 +216,29 @@ def check(records: list[Record]) -> list[str]:
     return errors
 
 
+SUGGESTION = re.compile(r"- \d{4}-\d\d-\d\d \([^)]+\): \S")
+
+
+def check_suggestions(text: str, ids: set[str]) -> list[str]:
+    """The entries under `## Open` of the suggestion box: each starts `- YYYY-MM-DD (context): `,
+    continues on lines indented by two spaces, and names only records that exist."""
+    errors = []
+    _, found, rest = text.partition("\n## Open\n")
+    if not found:
+        return ["suggestions.md: no '## Open' section"]
+    for n, line in enumerate(rest.split("\n## ")[0].splitlines(), 1):
+        if not line.strip():
+            continue
+        if line.startswith("- ") and not SUGGESTION.match(line):
+            errors.append(f"suggestions.md: open entry {n} is not '- YYYY-MM-DD (context): text'")
+        elif not line.startswith(("- ", "  ")):
+            errors.append(f"suggestions.md: open line {n} is neither an entry nor indented by two")
+        for ref in REF.finditer(line):
+            if ref.group(0) not in ids:
+                errors.append(f"suggestions.md: {ref.group(0)} does not exist")
+    return errors
+
+
 def next_id(records: list[Record]) -> int:
     return max((int(r.id[4:]) for r in records if r.id[4:].isdigit()), default=0) + 1
 
@@ -326,6 +351,10 @@ def main(argv: list[str]) -> int:
         if argv[:1] == ["check"]:
             records = load_all()
             errors = check(records)
+            suggestions = ROOT / "docs/suggestions.md"
+            if suggestions.exists():
+                errors += check_suggestions(suggestions.read_text(encoding="utf-8"),
+                                            {r.id for r in records})
             for e in errors:
                 print(e, file=sys.stderr)
             if errors:

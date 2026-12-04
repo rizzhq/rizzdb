@@ -14,3 +14,6 @@ split-from: ISS-0015
 
 - Expose `Session::read_at` and `Session::sync` on `rizzdb`; unified metrics and observability
   surface.
+- From the suggestion box (2026-11-28): a counter of GC passes (not only over-budget ones)
+  and a "WAL bytes retained" accessor beside `wal_appended_bytes`, readable by a harness at a
+  window's ends.

@@ -165,6 +165,16 @@ class RecordsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             records.new(records.ISSUE, [], "x", {"priority": "P4"}, self.issues)
 
+    def test_the_suggestion_box_entries_have_their_form(self) -> None:
+        box = "# Box\n\n```markdown\n- free form here\n```\n\n## Open\n\n"
+        good = box + "- 2026-12-04 (ISS-0001): Text\n  that wraps.\n- 2026-12-04 (user): More.\n"
+        self.assertEqual(records.check_suggestions(good, {"ISS-0001"}), [])
+        self.assertEqual(len(records.check_suggestions(good, set())), 1)  # ISS-0001 missing
+        for bad in ("- 2026-12-04: no context.\n", "- 04.12.2026 (x): date.\n",
+                    "- 2026-12-04 (x): fine.\nnot indented\n"):
+            self.assertEqual(len(records.check_suggestions(box + bad, set())), 1, bad)
+        self.assertEqual(len(records.check_suggestions("# Box\n", set())), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

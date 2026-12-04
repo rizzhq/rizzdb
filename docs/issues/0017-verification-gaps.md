@@ -18,3 +18,20 @@ depends: []
   races).
 - Stronger `SimVfs` fault injection (bit rot on synced data, persistent `ENOSPC`, errors on
   create/rename/read); self-maintaining crash-loop seeds.
+- From the suggestion box (2026-11-26 to 2026-11-29):
+  - ADR-0011 decides a seeded deterministic executor for all simulation concurrency; none
+    exists (tests call `Engine::maintain` or step manual executors): build it, or supersede
+    that decision.
+  - The LSM `stall_timeout` is 60 s of real time, so a seed that halts the device turns a 5 s
+    crash test into a 7–9 minute one that still passes (seed 10646864465736333409): a
+    simulated clock for it, and a test history that runs long prints its seed.
+  - Test hooks so tests run end to end instead of calling internals: a `TestHooks`
+    before-attach hook for index builds (an attach overflow, a non-empty attach tail in one
+    build instead of up to 100 rebuilds), and a `ReadFaults` armed for one method (a failed
+    uniqueness probe alone).
+  - A `locks::assert_held` beside `locks::ranked`, so "this runs with X held" is checked where
+    a doc says it.
+  - Loom models report the number of interleavings explored (`LOOM_LOG` or a counter), so a
+    rewiring's effect on coverage is visible; `rizzdb-log` joins the loom command.
+  - A variant of `check_bitmap_index_fresh` that compares only the bitmaps of clean rows, so
+    the crash loop can check an index after ordinary commits.

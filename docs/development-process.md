@@ -17,7 +17,10 @@ the user.
 - changing a measurement protocol after its data has been seen.
 
 **At each issue close** the coordinator sends the user a short report: the criteria with
-verdicts, what was cut or missed, anything the user should know. The next issue may start
+verdicts, what was cut or missed, anything the user should know, and the
+[suggestion box](suggestions.md)'s entries added since the last close, each with a proposed
+disposition (an issue, a process or tooling change, a merge, or a drop with its reason). The
+user decides the dispositions, and one commit applies them. The next issue may start
 meanwhile. **A milestone close waits for the user:** the coordinator measures its exit
 criteria by its protocol, writes its outcome and asks; the user closes it and makes the next
 one active.
@@ -30,7 +33,7 @@ one active.
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/NNNN-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
 | ADR | `docs/adr/NNNN-<slug>.md` | A decision that would be painful to reverse ([rules](adr/README.md)) |
-| Suggestion box | `docs/suggestions.md` | Friction that cost real time |
+| Suggestion box | `docs/suggestions.md` | Friction in the process, the tooling or the instructions, and small code nits: one dated entry each, triaged at each issue close. An engine defect or idea is an issue instead |
 | Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
 
 Milestones, issues and ADRs are records of the same shape: one file each, named `NNNN-<slug>.md`, its state
