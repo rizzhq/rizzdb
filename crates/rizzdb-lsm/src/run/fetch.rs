@@ -930,7 +930,7 @@ impl RunHandle {
 
 /// Groups the column gather of a fetch (`multi_point_read_columns`) hints ahead of the one it
 /// reads ([`RunHandle::will_need`]); as deep as a scan's hints.
-pub const FETCH_HINT_AHEAD: usize = 32;
+pub const FETCH_HINT_AHEAD: usize = 8;
 
 /// How a fetch finds its keys' positions in a group that is not dense (test hook:
 /// `galloping_and_linear_fetch_agree`).
