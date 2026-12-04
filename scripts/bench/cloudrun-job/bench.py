@@ -59,10 +59,13 @@ LAPTOPS = (
 )
 POINT = "SELECT * FROM products WHERE id = 123457"
 SQL = {"stats": STATS, "laptops": LAPTOPS, "point": POINT}
-GETS = {"search-price-desc": "/api/products?q=headphones&sort=-price&limit=24"}
+GETS = {
+    "search-price-desc": "/api/products?q=headphones&sort=-price&limit=24",
+    "analytics": "/api/analytics",
+}
 
 MODES = (
-    "rizz-stats", "rizz-laptops", "rizz-point", "rizz-search-price-desc",
+    "rizz-stats", "rizz-laptops", "rizz-point", "rizz-search-price-desc", "rizz-analytics",
     "duck-stats", "duck-laptops", "duck-point",
     "probe-scatter", "probe-contig", "probe-stream", "probe-stride", "probe-touch",
 )

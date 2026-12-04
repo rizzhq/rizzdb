@@ -101,7 +101,7 @@ def summary(entries):
     return "\n".join(rows)
 
 
-DEFAULT_TASKS = 36  # bench.py: its modes times its repeats
+DEFAULT_TASKS = 39  # bench.py: its modes times its repeats
 DEFAULT_GW = "https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app"
 
 
