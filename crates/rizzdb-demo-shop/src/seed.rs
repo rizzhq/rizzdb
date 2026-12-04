@@ -166,7 +166,7 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             status TEXT NOT NULL,
             total_cents INT NOT NULL,
             week INT NOT NULL
-        )",
+        ) WITH (storage = 'column')",
         "CREATE TABLE order_items (
             id INT PRIMARY KEY,
             order_id INT NOT NULL,
@@ -175,7 +175,7 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             qty INT NOT NULL,
             unit_price_cents INT NOT NULL,
             line_total_cents INT NOT NULL
-        )",
+        ) WITH (storage = 'column')",
     ];
     for ddl in tables {
         match db.execute(ddl) {
