@@ -297,11 +297,10 @@ impl MergeAllScan {
             })
         });
         let excluded = excluding.is_some();
-        let constant = excluding.and_then(|(k, range)| constant_of(*k, range));
         if excluded {
             self.stats.values_skipped += (j as u64) * self.slots.len() as u64;
             #[cfg(debug_assertions)]
-            if constant.is_none() {
+            if excluding.is_some_and(|(k, range)| constant_of(*k, range).is_none()) {
                 Self::check_excluded(handle, b, &raw, &specs, excluding.map(|f| &f.1))?;
             }
         }

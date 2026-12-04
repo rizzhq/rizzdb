@@ -378,6 +378,10 @@ Dated notes; the tables above are the first run's and are not edited.
   The session, column-primary, ms: text equality with a sum 162 → 27 (DuckDB 6.4),
   `GROUP BY` 5 texts 148 → 27 (6.4), 1000 texts 284 → 183 (6.6). Left: the aggregate's group
   lookup by string and a kernel for text keys (ISS-0090).
+- **2026-12-04, ISS-0088 (gap 3):** a columnar scan takes one range per column and the
+  executor does not test them again. The session, column-primary, ms: two predicates
+  34 → 19 (DuckDB 4.0), a Bool filter 31 → 13, filter 50 % 18 → 15 (2.7), text equality
+  27 → 18 (8.5). Left: the cost of each test (ISS-0094).
 
 ## Order of work proposed
 

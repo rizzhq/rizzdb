@@ -1,7 +1,8 @@
 ---
 id: ISS-0088
 title: "Every column-to-constant conjunct is pushed into a columnar scan and not evaluated again"
-status: in-progress
+status: done
+closed: 2026-12-04
 priority: P1
 milestone: MS-0008
 depends: []
@@ -77,3 +78,36 @@ pushed conjuncts again.
   residual); the differentials over random conjunctions on every column type with NULLs
   (Float64 with NaN and −0.0) against the row path; the write-set overlay with two ranges.
 - The comparison's filter statements before and after, in the session.
+
+## Outcome
+
+Delivered as specified. The filter of a columnar read is a list of ranges through every
+layer (`TableReader::scan`, `Txn::table_columns` and `scan_table_columns`, the query's
+`Reader::table_columns`, the LSM scan and its oracle); the planner pushes one range per
+column and the residual holds only what the scan does not decide.
+
+Measurements (the session, in memory, the comparison's 1M-row `facts`, column-primary,
+medians, ms; before is the build of the commit before this issue; row counts equal):
+
+| statement (`COUNT(*)` unless said) | before | after | DuckDB |
+|---|---|---|---|
+| `flag = true` (30 %) | 30.6 | 13.3 | |
+| `qty >= 15` (30 %) | 9.3 | 9.2 | |
+| `flag = true AND qty >= 15` (the comparison's two predicates) | 34.0 | 18.8 | 4.0 |
+| `qty >= 15 AND flag = true` | 23.1 | 18.0 | |
+| `amount <=` the median | 13.2 | 12.0 | |
+| the same with `SUM(qty)` (the comparison's filter 50 %) | 18.0 | 15.2–17.1 | 2.7 |
+| text equality with a sum (after ISS-0087: 27) | | 18.2 | 8.5 |
+
+What is left against DuckDB (4–6 times on filters that pass many rows) is the cost of each
+test, not of evaluating twice: a Bool or text filter decodes its column over the slice and
+builds a pass vector and an index list, an integer filter costs about 9 ns a row, and the
+tests run in the statement's order, not by selectivity. That is ISS-0094 (scan kernels).
+
+Gates: `cargo fmt --all --check`, both clippy runs, release clippy, `cargo xtask
+check-disallowed`, `scripts/records.py check`; `cargo nextest run --workspace` 1598 passed;
+doc tests; release differentials 125 passed; rustdoc with all features;
+`RIZZDB_STORAGE=column` 1597 passed and one golden text that differs by storage, fixed and
+rerun (`rizzdb-query`, `rizzdb-lsm`: 288 passed); `RIZZDB_LSM_TINY=1` 1597 passed and the
+known failure of ISS-0080; the fast tier again after the two fixes (1385 passed). Not run:
+loom, `check-bench-plain.py`, the per-crate `cargo check`, rustdoc without features.
