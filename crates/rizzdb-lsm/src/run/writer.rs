@@ -47,7 +47,14 @@ pub struct RunOptions {
     /// bound 2^20, which G2 checks; default 2^20, 128 under `RIZZDB_LSM_TINY`, never below the
     /// deep `group_entries`; `LsmConfig::max_group_entries`; findings R2-M2, R2-M3).
     pub max_group_entries: usize,
+    /// Format 2: the groups written together, column by column, hold at most this many bytes
+    /// (one group may hold more); 0 writes each group alone (ADR-0034, amendment of
+    /// 2026-12-04; `LsmConfig::cluster_bytes`). The writer keeps a cluster in memory.
+    pub cluster_bytes: usize,
 }
+
+/// ADR-0034, amendment of 2026-12-04: the default bound of a cluster of groups.
+pub const DEFAULT_CLUSTER_BYTES: usize = 8 << 20;
 
 /// Phase 25a decision 3: the group targets, shallow (flush, spill and level-0 outputs) then
 /// deep (rewrites into level 1 and below), in entries.
@@ -76,6 +83,7 @@ impl Default for RunOptions {
             group_entries: DEFAULT_GROUP_ENTRIES[0],
             group_bytes: DEFAULT_GROUP_BYTES[0],
             max_group_entries: MAX_GROUP_ENTRIES,
+            cluster_bytes: DEFAULT_CLUSTER_BYTES,
         }
     }
 }
@@ -110,6 +118,11 @@ pub struct RunWriter {
     dir: Vec<u8>,
     /// The group being written continues into the next (a close inside a sequence).
     continued: bool,
+    /// The closed groups of the cluster being filled, not yet in the file: each group's bytes
+    /// and chunk lengths. `written` counts them (a cluster takes the bytes its groups would).
+    cluster: Vec<(Vec<u8>, Box<[u32]>)>,
+    /// The bytes of `cluster`.
+    cluster_len: usize,
 }
 
 impl RunWriter {
@@ -197,6 +210,8 @@ impl RunWriter {
             columns,
             dir: Vec::new(),
             continued: false,
+            cluster: Vec::new(),
+            cluster_len: 0,
         })
     }
 
@@ -464,9 +479,15 @@ impl RunWriter {
     /// Writes the block being filled and its index entry.
     fn write_block(&mut self) -> Result<()> {
         let mut block = std::mem::take(&mut self.block);
+        let mut chunk_lens = None;
         if let Some(b) = &mut self.columns {
-            let (bytes, meta) = b.finish(std::mem::take(&mut self.continued));
+            let (bytes, mut meta) = b.finish(std::mem::take(&mut self.continued));
+            if self.cluster_len + bytes.len() > self.options.cluster_bytes {
+                self.write_cluster()?;
+            }
+            meta.clustered = !self.cluster.is_empty();
             meta.encode(&mut self.dir);
+            chunk_lens = Some(meta.chunk_lens);
             block = bytes;
         } else {
             block.extend_from_slice(&self.block_entries.to_le_bytes());
@@ -475,7 +496,16 @@ impl RunWriter {
         }
         let offset = self.written;
         let len = u32::try_from(block.len()).expect("a block fits a u32 length");
-        self.append(&block)?;
+        match chunk_lens {
+            // A group waits in its cluster; its place in the file is already its own.
+            Some(lens) => {
+                self.check()?;
+                self.written += block.len() as u64;
+                self.cluster_len += block.len();
+                self.cluster.push((std::mem::take(&mut block), lens));
+            }
+            None => self.append(&block)?,
+        }
         let (key, ts) = self.last.as_ref().expect("a block holds an entry");
         let at = u32::try_from(self.index_entries.len()).expect("index fits a u32 offset");
         self.index_offsets.push(at);
@@ -488,6 +518,39 @@ impl RunWriter {
         self.block_entries = 0;
         block.clear();
         self.block = block;
+        Ok(())
+    }
+
+    /// Writes the cluster being filled: chunk 0 of each of its groups, then chunk 1 of each,
+    /// and so on (a group without a chunk, absent kinds or fewer slots, adds nothing there).
+    /// The bytes are those the groups would take one after another, in another order.
+    fn write_cluster(&mut self) -> Result<()> {
+        let cluster = std::mem::take(&mut self.cluster);
+        self.cluster_len = 0;
+        self.check()?;
+        if let [(bytes, _)] = &cluster[..] {
+            if let Err(e) = self.file.append(bytes) {
+                self.poisoned = true;
+                return Err(e);
+            }
+            return Ok(());
+        }
+        let chunks = cluster.iter().map(|(_, l)| l.len()).max().unwrap_or(0);
+        let mut at = vec![0usize; cluster.len()];
+        let mut column = Vec::new();
+        for c in 0..chunks {
+            column.clear();
+            for ((bytes, lens), at) in cluster.iter().zip(&mut at) {
+                let len = lens.get(c).map_or(0, |l| *l as usize);
+                column.extend_from_slice(&bytes[*at..*at + len]);
+                *at += len;
+            }
+            if let Err(e) = self.file.append(&column) {
+                self.poisoned = true;
+                return Err(e);
+            }
+        }
+        debug_assert!(cluster.iter().zip(&at).all(|((b, _), at)| b.len() == *at));
         Ok(())
     }
 
@@ -540,6 +603,7 @@ impl RunWriter {
         if self.block_entries > 0 {
             self.write_block()?;
         }
+        self.write_cluster()?;
         self.props.max_key = self.last.take().expect("entries").0;
         let count = u32::try_from(self.index_offsets.len()).expect("blocks fit a u32");
         let header_len = 4 + 4 * self.index_offsets.len();

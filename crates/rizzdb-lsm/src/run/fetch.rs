@@ -223,29 +223,37 @@ impl RunHandle {
                 .as_ref()
                 .is_some_and(|cache| cache.peek_chunk(self.id(), offset, part_of(c)).is_some())
         };
-        let missed: Vec<(ChunkId, std::ops::Range<usize>)> = cs
+        // Each missed chunk's range in the file (in a cluster the chunks of a group lie apart,
+        // and the span rule below then reads each alone).
+        let missed: Vec<(ChunkId, std::ops::Range<u64>)> = cs
             .iter()
             .map(|&c| (c, m.chunk_range(c)))
             .filter(|(c, r)| !r.is_empty() && !cached(*c))
+            .map(|(c, r)| {
+                let at = self.chunk_at(g, c);
+                (c, at..at + r.len() as u64)
+            })
             .collect();
         if missed.len() < 2 {
             return Ok(Vec::new());
         }
         let start = missed.iter().map(|(_, r)| r.start).min().unwrap_or(0);
         let end = missed.iter().map(|(_, r)| r.end).max().unwrap_or(0);
+        let span = usize::try_from(end - start).unwrap_or(usize::MAX);
         // Not when the chunks between them would be most of the read.
-        let needed: usize = missed.iter().map(|(_, r)| r.len()).sum();
-        if end - start > COALESCE_SPAN || end - start > 4 * needed + 4096 {
+        let needed: usize = missed.iter().map(|(_, r)| (r.end - r.start) as usize).sum();
+        if span > COALESCE_SPAN || span > 4 * needed + 4096 {
             return Ok(Vec::new());
         }
-        let bytes = self.file_read_at(offset + start as u64, end - start)?;
-        if bytes.len() != end - start {
+        let bytes = self.file_read_at(start, span)?;
+        if bytes.len() != span {
             return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
         }
         missed
             .into_iter()
             .map(|(c, r)| {
-                let own: Arc<[u8]> = bytes[r.start - start..r.end - start].into();
+                let own: Arc<[u8]> =
+                    bytes[(r.start - start) as usize..(r.end - start) as usize].into();
                 Ok((c, Arc::new(self.check_chunk(g, c, ChunkMode::Scan, own)?)))
             })
             .collect()
@@ -268,7 +276,7 @@ impl RunHandle {
                 .is_some_and(|cache| cache.peek_chunk(self.id(), offset, part_of(c)).is_some());
             if !r.is_empty() && !cached {
                 rizzdb_core::profile::count(rizzdb_core::profile::Counter::FileHints, 1);
-                self.file_will_need(offset + r.start as u64, r.len() as u64);
+                self.file_will_need(self.chunk_at(g, c), r.len() as u64);
             }
         }
     }
@@ -278,7 +286,7 @@ impl RunHandle {
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn chunk_offset(&self, g: usize, c: ChunkId) -> u64 {
-        self.index.entry(g).offset + self.groups[g].chunk_range(c).start as u64
+        self.chunk_at(g, c)
     }
 
     /// Debug checks only: chunk `c` of group `g` read and fully checked, without the cache
@@ -303,8 +311,7 @@ impl RunHandle {
         if range.is_empty() {
             return Err(corrupt("G1: the chunk is absent".into()));
         }
-        let at = self.index.entry(g).offset + range.start as u64;
-        let bytes = self.file_read_at(at, range.len())?;
+        let bytes = self.file_read_at(self.chunk_at(g, c), range.len())?;
         if bytes.len() != range.len() {
             return Err(corrupt("G1: chunk truncated".into()));
         }
@@ -332,26 +339,32 @@ impl RunHandle {
             out.push(hit);
         }
         let missed: Vec<usize> = (0..cs.len()).filter(|&i| out[i].is_none()).collect();
+        // The missed chunks' ranges in the file (apart in a cluster: then each is read alone).
+        let place = |i: usize| {
+            let at = self.chunk_at(g, cs[i]);
+            at..at + self.groups[g].chunk_range(cs[i]).len() as u64
+        };
         let span = match (self.groups.get(g), missed.len()) {
             (Some(m), 2..) => {
-                let ranges = missed.iter().map(|&i| m.chunk_range(cs[i]));
+                let ranges = missed.iter().map(|&i| place(i));
                 let start = ranges.clone().map(|r| r.start).min().unwrap_or(0);
                 let end = ranges.map(|r| r.end).max().unwrap_or(0);
-                (end - start <= COALESCE_SPAN
+                (end - start <= COALESCE_SPAN as u64
                     && missed.iter().all(|&i| !m.chunk_range(cs[i]).is_empty()))
                 .then_some(start..end)
             }
             _ => None,
         };
         if let Some(span) = span {
-            let m = &self.groups[g];
-            let bytes = self.file_read_at(offset + span.start as u64, span.len())?;
-            if bytes.len() != span.len() {
+            let len = (span.end - span.start) as usize;
+            let bytes = self.file_read_at(span.start, len)?;
+            if bytes.len() != len {
                 return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
             }
             for &i in &missed {
-                let r = m.chunk_range(cs[i]);
-                let own: Arc<[u8]> = bytes[r.start - span.start..r.end - span.start].into();
+                let r = place(i);
+                let own: Arc<[u8]> =
+                    bytes[(r.start - span.start) as usize..(r.end - span.start) as usize].into();
                 let chunk = Arc::new(self.check_chunk(g, cs[i], ChunkMode::Cached, own)?);
                 if let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
@@ -540,6 +553,27 @@ impl RunHandle {
     fn read_block_bytes(&self, i: usize) -> Result<Vec<u8>> {
         let e = self.index.entry(i);
         let mut bytes = vec![0; e.len as usize];
+        if !self.group_is_contiguous(i) {
+            // A group of a cluster: its chunks, each from its column's place.
+            let m = &self.groups[i];
+            for c in 0..m.chunk_lens.len() {
+                let c = match c {
+                    0 => ChunkId::Sequences,
+                    1 => ChunkId::Timestamps,
+                    2 => ChunkId::Kinds,
+                    s => ChunkId::Slot(u16::try_from(s - 3).expect("slots fit a u16")),
+                };
+                let r = m.chunk_range(c);
+                if r.is_empty() {
+                    continue;
+                }
+                let want = r.len();
+                if self.file_read_into(self.chunk_at(i, c), &mut bytes[r])? != want {
+                    return Err(self.corrupt_block(i, "block truncated".into()));
+                }
+            }
+            return Ok(bytes);
+        }
         let n = self.file_read_into(e.offset, &mut bytes)?;
         if n != bytes.len() {
             return Err(self.corrupt_block(i, "block truncated".into()));

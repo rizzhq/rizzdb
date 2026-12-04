@@ -72,6 +72,8 @@ pub struct RunHandle {
     format: BlockFormat,
     groups: Vec<GroupMeta>,
     dir_bytes: usize,
+    /// Where the clusters of several groups lie (`None`: every group is one range).
+    clusters: Option<handle::Clusters>,
 }
 
 /// Where a [`RunHandle`] reads its file from (Phase 65, ADR-0043).
