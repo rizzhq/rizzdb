@@ -193,6 +193,14 @@ pub(crate) fn eval(e: &BoundExpr, batch: &Batch, layout: &Layout<'_>) -> Vec<Tri
             pattern,
             negated,
         } => {
+            // A column against a literal pattern: compiled once, the strings tested in place
+            // (a dictionary's once per entry).
+            if let (BoundExpr::Column(c, _), BoundExpr::Literal(Value::Text(p))) =
+                (expr.as_ref(), pattern.as_ref())
+                && let Some(out) = like_typed(layout.column(batch, *c), p, *negated)
+            {
+                return out;
+            }
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let v = match expr.as_ref() {
@@ -212,6 +220,41 @@ pub(crate) fn eval(e: &BoundExpr, batch: &Batch, layout: &Layout<'_>) -> Vec<Tri
             }
             out
         }
+    }
+}
+
+/// `col [NOT] LIKE pattern` for a `Text` or `Dict` column (`None` for another column, which
+/// the row-by-row evaluation answers): NULL for a NULL slot.
+fn like_typed(col: &Column, pattern: &str, negated: bool) -> Option<Vec<Tri>> {
+    let pattern = crate::ast::LikePattern::new(pattern);
+    let valid = col.validity();
+    match col.data() {
+        ColumnVec::Text(v) => Some(
+            v.iter()
+                .zip(valid)
+                .map(|(s, ok)| ok.then(|| pattern.matches(s) != negated))
+                .collect(),
+        ),
+        ColumnVec::Dict(d) => {
+            // Each entry the batch uses is tested once: 0 not yet, else 1 + the answer.
+            let mut by_code = vec![0u8; d.dict.len() + d.extra().len()];
+            Some(
+                d.codes
+                    .iter()
+                    .zip(valid)
+                    .map(|(code, ok)| {
+                        ok.then(|| {
+                            let known = &mut by_code[*code as usize];
+                            if *known == 0 {
+                                *known = 1 + u8::from(pattern.matches(d.string(*code)) != negated);
+                            }
+                            *known == 2
+                        })
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
     }
 }
 
@@ -711,6 +754,38 @@ mod tests {
             col.push(&v.map_or(Value::Null, Value::text));
         }
         col
+    }
+
+    /// `LIKE` over a column equals `LIKE` of each value: Text and Dict (extras, NULLs),
+    /// negated or not; another column type is left to the row-by-row evaluation.
+    #[test]
+    fn like_over_a_column_equals_like_of_each_value() {
+        let values = [Some("d"), None, Some("abd"), Some("b"), Some("éd"), None];
+        for pattern in ["%d", "b", "_d", "%", "a%d", ""] {
+            for negated in [false, true] {
+                let expected: Vec<Tri> = values
+                    .iter()
+                    .map(|v| {
+                        let v = v.map_or(Value::Null, Value::text);
+                        match crate::ast::eval_like(&v, &Value::text(pattern), negated) {
+                            Value::Bool(b) => Some(b),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                for col in [dict_column(&values), text_column(&values)] {
+                    assert_eq!(
+                        like_typed(&col, pattern, negated),
+                        Some(expected.clone()),
+                        "{pattern:?} negated={negated}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            like_typed(&Column::empty(DataType::Int64), "%", false),
+            None
+        );
     }
 
     #[test]

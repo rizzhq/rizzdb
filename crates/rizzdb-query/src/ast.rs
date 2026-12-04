@@ -520,8 +520,141 @@ pub enum BoundExpr {
     },
 }
 
-/// Non-recursive O(N×M) SQL `LIKE` matcher (`%` = 0+ chars, `_` = 1 char; Unicode scalar values).
+/// A compiled SQL `LIKE` pattern (`%` = 0+ chars, `_` = 1 char; Unicode scalar values; no
+/// escape): built once for the rows it is tested on, it matches without a buffer per row.
+#[derive(Clone, Debug)]
+pub(crate) enum LikePattern {
+    /// No wildcard: the text equals the pattern.
+    Exact(String),
+    /// No `_`: the text starts with `prefix`, ends with `suffix` after it, and holds the
+    /// `middle` pieces in order between them.
+    Pieces {
+        prefix: String,
+        middle: Vec<String>,
+        suffix: String,
+    },
+    /// With `_`: the tokens, matched over the text's characters.
+    Tokens(Vec<LikeToken>),
+}
+
+/// One token of a pattern with `_`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LikeToken {
+    /// `%`.
+    Any,
+    /// `_`.
+    One,
+    /// Any other character.
+    Char(char),
+}
+
+impl LikePattern {
+    pub(crate) fn new(pattern: &str) -> Self {
+        if pattern.contains('_') {
+            return Self::Tokens(
+                pattern
+                    .chars()
+                    .map(|c| match c {
+                        '%' => LikeToken::Any,
+                        '_' => LikeToken::One,
+                        c => LikeToken::Char(c),
+                    })
+                    .collect(),
+            );
+        }
+        let mut pieces: Vec<&str> = pattern.split('%').collect();
+        if pieces.len() == 1 {
+            return Self::Exact(pattern.to_owned());
+        }
+        let suffix = pieces.pop().expect("two pieces or more").to_owned();
+        let prefix = pieces.remove(0).to_owned();
+        Self::Pieces {
+            prefix,
+            middle: pieces
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            suffix,
+        }
+    }
+
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Exact(p) => text == p,
+            Self::Pieces {
+                prefix,
+                middle,
+                suffix,
+            } => {
+                // Bytes: a piece is valid UTF-8, so it matches at character boundaries only.
+                let Some(mut rest) = text.as_bytes().strip_prefix(prefix.as_bytes()) else {
+                    return false;
+                };
+                // The leftmost place of each piece leaves the most text for the next ones.
+                for piece in middle {
+                    match find_piece(rest, piece.as_bytes()) {
+                        Some(at) => rest = &rest[at + piece.len()..],
+                        None => return false,
+                    }
+                }
+                rest.ends_with(suffix.as_bytes())
+            }
+            Self::Tokens(p) => {
+                let first = |at: usize| text[at..].chars().next().expect("inside the text");
+                let (mut ti, mut pi) = (0usize, 0usize);
+                // The last `%`: its place in the pattern and where its match now ends.
+                let mut star: Option<(usize, usize)> = None;
+                while ti < text.len() {
+                    let c = first(ti);
+                    match p.get(pi) {
+                        Some(LikeToken::One) => {
+                            ti += c.len_utf8();
+                            pi += 1;
+                        }
+                        Some(LikeToken::Char(x)) if *x == c => {
+                            ti += c.len_utf8();
+                            pi += 1;
+                        }
+                        Some(LikeToken::Any) => {
+                            star = Some((pi, ti));
+                            pi += 1;
+                        }
+                        _ => match star {
+                            Some((sp, st)) => {
+                                let next = st + first(st).len_utf8();
+                                star = Some((sp, next));
+                                ti = next;
+                                pi = sp + 1;
+                            }
+                            None => return false,
+                        },
+                    }
+                }
+                p[pi..].iter().all(|t| *t == LikeToken::Any)
+            }
+        }
+    }
+}
+
+/// The first place of a non-empty `piece` in `text`, by bytes. A plain loop: the texts are
+/// short, and `str::find` prepares a searcher per call, which costs more than the search.
+/// The place is a character boundary, since a piece starts with a character's first byte.
+fn find_piece(text: &[u8], piece: &[u8]) -> Option<usize> {
+    let (first, tail) = piece.split_first()?;
+    let last = text.len().checked_sub(piece.len())?;
+    (0..=last).find(|&at| text[at] == *first && text[at + 1..at + piece.len()] == *tail)
+}
+
+/// SQL `LIKE` of one text and one pattern ([`LikePattern`]).
 pub(crate) fn sql_like_match(text: &str, pattern: &str) -> bool {
+    LikePattern::new(pattern).matches(text)
+}
+
+/// The matcher before [`LikePattern`] (non-recursive, O(N×M), a buffer of characters per
+/// call): the reference of its tests.
+#[cfg(test)]
+pub(crate) fn like_reference(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
     let (mut ti, mut pi) = (0usize, 0usize);
@@ -723,6 +856,58 @@ impl BoundQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compiled matcher equals the matcher it replaced: random texts and patterns over a
+    /// small alphabet with multi-byte characters, and the edge cases.
+    #[test]
+    fn a_compiled_like_pattern_equals_the_reference() {
+        use rand::{Rng, SeedableRng};
+        for (text, pattern) in [
+            ("", ""),
+            ("", "%"),
+            ("", "_"),
+            ("a", ""),
+            ("abc", "%%%"),
+            ("abc", "abcd%"),
+            ("abc", "%abcd"),
+            ("aba", "ab%ba"),
+            ("abba", "ab%ba"),
+            ("aXbXc", "a%b%c"),
+            ("abab", "%ab"),
+            ("žluťoučký", "ž%ť%ý"),
+            ("žluťoučký", "_luť%"),
+            ("é", "_"),
+            ("é", "__"),
+        ] {
+            assert_eq!(
+                sql_like_match(text, pattern),
+                like_reference(text, pattern),
+                "{text:?} LIKE {pattern:?}"
+            );
+        }
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(11));
+        let word = |rng: &mut rand_chacha::ChaCha8Rng, alphabet: &[char], max: usize| -> String {
+            (0..rng.random_range(0..=max))
+                .map(|_| alphabet[rng.random_range(0..alphabet.len())])
+                .collect()
+        };
+        for _ in 0..20_000 {
+            let text = word(&mut rng, &['a', 'b', 'é', '好'], 9);
+            // A pattern with `_` and one without, so both forms run.
+            for alphabet in [
+                &['a', 'b', 'é', '好', '%', '%', '_'][..],
+                &['a', 'b', 'é', '%'][..],
+            ] {
+                let pattern = word(&mut rng, alphabet, 6);
+                let compiled = LikePattern::new(&pattern);
+                assert_eq!(
+                    compiled.matches(&text),
+                    like_reference(&text, &pattern),
+                    "{text:?} LIKE {pattern:?}"
+                );
+            }
+        }
+    }
     use rizzdb_core::ids::TableId;
     use rizzdb_core::schema::ColumnDef;
 
