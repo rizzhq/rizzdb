@@ -28,9 +28,11 @@ created: 2026-12-04
   `Database::open_with_vfs` and `Database::create_with_vfs` open or create a database over a
   given `Vfs`.
 - The demo's `readahead::ReadAheadVfs` wraps `StdVfs`: every call delegates, and a read
-  handle's `will_need` queues the range to 8 threads that read it and drop the bytes (a full
+  handle's `will_need` queues the range to 16 threads that read it and drop the bytes (a full
   queue passes the hint to the inner file). Reads return the same bytes.
 - The demo opens its database through it.
+- The engine hints 32 groups ahead (was 8) in a column scan and a fetch's column gather, so
+  enough ranges are queued to keep such a disk's reads in flight.
 
 ## Tests
 

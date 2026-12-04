@@ -21,7 +21,7 @@ use rizzdb::Result;
 use rizzdb::vfs::{Vfs, VfsFile, VfsLock, VfsReadFile};
 
 /// Threads reading hinted ranges.
-pub const THREADS: usize = 8;
+pub const THREADS: usize = 16;
 
 /// Hinted ranges waiting for a thread; past it a hint goes to the inner file.
 const QUEUE: usize = 256;

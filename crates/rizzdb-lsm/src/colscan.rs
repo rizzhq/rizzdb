@@ -239,8 +239,9 @@ struct EntriesSource {
 }
 
 /// Groups a scan hints ahead of the one it loads ([`LsmColumnScan::hint_ahead`]): reads in
-/// flight on a latency-bound disk, a few chunks each.
-const HINT_AHEAD: usize = 8;
+/// flight on a latency-bound disk, a few chunks each. Deep enough for a disk that serves ~32
+/// reads at once (a network block device's queue); a hint holds no memory of the process.
+const HINT_AHEAD: usize = 32;
 
 /// A format-2 source: its runs in order and the group it is at.
 struct GroupSource {
