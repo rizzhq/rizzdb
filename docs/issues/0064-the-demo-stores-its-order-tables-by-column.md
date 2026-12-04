@@ -34,4 +34,7 @@ created: 2026-12-04
 Delivered as specified. Cold first request, 1M image, local laptop disk with the page cache
 dropped (`cold.py`), row tables → column tables: analytics 163 → 100 ms, the "EXPLAIN
 ANALYZE join" preset 43 → 6 ms, top cities 44 → 37 ms, orders page 0.7 → 1.7 ms. The image is
-481 MiB (was 494). Deployed figures: the next MS-0006 measurement.
+481 MiB (was 494). Deployed (E2 medians of 3, engine ms): 655143a (row tables) against 4d3ca75 (column tables,
+run 47268184745): analytics 317 → 227, the "EXPLAIN ANALYZE join" preset 32 → 14, top cities
+76 → 48, orders page 0.5 → 4.4; warm (E4) analytics ~100 ms, the orders page 0.1 ms; E5 peak
+RSS 298 MiB.
