@@ -714,10 +714,25 @@ pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 /// selected row. Each key column is grouped typed ([`assign`]: `Dict` codes, `Int64`, `Text`;
 /// Phase 7b spec) and several columns' groups are combined pairwise, so a key is built once
 /// per group, not per row.
+#[cfg(test)]
 pub(crate) fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
-    let Some((first, rest)) = columns.split_first() else {
+    if columns.is_empty() {
         return group_values(columns, rows);
-    };
+    }
+    let (firsts, group_of) = group_firsts(columns, rows);
+    let keys: Vec<Vec<Value>> = firsts
+        .iter()
+        .map(|r| columns.iter().map(|c| c.get(*r)).collect())
+        .collect();
+    crate::budget::charge(keys.len().saturating_mul(crate::budget::GROUP_BYTES));
+    count_group_keys(keys.len());
+    (keys, group_of)
+}
+
+/// [`group`] without the keys: the first selected row of each group (first-seen order) and
+/// the group of each selected row, for at least one key column.
+pub(crate) fn group_firsts(columns: &[&Column], rows: &[usize]) -> (Vec<usize>, Vec<u32>) {
+    let (first, rest) = columns.split_first().expect("a key column");
     let (mut firsts, mut group_of) = assign(first, rows);
     for col in rest {
         let (more, other) = assign(col, rows);
@@ -750,13 +765,88 @@ pub(crate) fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Ve
         }
         firsts = combined;
     }
-    let keys: Vec<Vec<Value>> = firsts
-        .iter()
-        .map(|r| columns.iter().map(|c| c.get(*r)).collect())
-        .collect();
-    crate::budget::charge(keys.len().saturating_mul(crate::budget::GROUP_BYTES));
-    count_group_keys(keys.len());
-    (keys, group_of)
+    (firsts, group_of)
+}
+
+/// The value of slot `r` as it is stored, without a copy of a text (`Physical::Null` for a
+/// NULL slot); `None` for a representation only [`Column::get`] reads.
+#[inline]
+fn slot_physical(col: &Column, r: usize) -> Option<Physical<'_>> {
+    if !col.validity()[r] {
+        return Some(Physical::Null);
+    }
+    Some(match col.data() {
+        ColumnVec::Int64(v) => Physical::I64(v[r]),
+        ColumnVec::Float64(v) => Physical::F64(v[r]),
+        ColumnVec::Bool(v) => Physical::Bool(v[r]),
+        ColumnVec::Text(v) => Physical::Text(&v[r]),
+        ColumnVec::Dict(d) => Physical::Text(d.string(d.codes[r])),
+        _ => return None,
+    })
+}
+
+fn hash_physical(h: &mut FxHasher, p: Physical<'_>) {
+    match p {
+        Physical::Null => h.write_u64(0x6e75_6c6c),
+        Physical::I64(x) => h.write_u64(x as u64),
+        Physical::F64(x) => x.hash(h),
+        Physical::Bool(b) => h.write_u64(u64::from(b) + 2),
+        Physical::Text(s) => {
+            h.write(s.as_bytes());
+            h.write_u64(s.len() as u64);
+        }
+        Physical::Json(j) => j.hash(h),
+        Physical::Bytes(b) => {
+            h.write(b);
+            h.write_u64(b.len() as u64);
+        }
+    }
+}
+
+/// The hash of a group key: the same for the key's values ([`key_hash`]) and for the slots
+/// of key columns that hold them ([`slots_hash`]).
+pub(crate) fn key_hash(key: &[Value]) -> u64 {
+    let mut h = FxHasher::default();
+    for v in key {
+        hash_physical(&mut h, v.physical());
+    }
+    h.finish()
+}
+
+/// [`key_hash`] of row `r` of the key `columns`.
+pub(crate) fn slots_hash(columns: &[&Column], r: usize) -> u64 {
+    let mut h = FxHasher::default();
+    for col in columns {
+        match slot_physical(col, r) {
+            Some(p) => hash_physical(&mut h, p),
+            None => hash_physical(&mut h, col.get(r).physical()),
+        }
+    }
+    h.finish()
+}
+
+/// Whether slot `r` of `col` holds `v`.
+#[inline]
+pub(crate) fn slot_is(col: &Column, r: usize, v: &Value) -> bool {
+    match slot_physical(col, r) {
+        Some(p) => p == v.physical(),
+        None => col.get(r) == *v,
+    }
+}
+
+/// Whether slot `i` of `a` and slot `j` of `b` hold one value (columns of one type, in any
+/// representation: a text and a dictionary code alike).
+#[inline]
+pub(crate) fn slots_same(a: &Column, i: usize, b: &Column, j: usize) -> bool {
+    match (slot_physical(a, i), slot_physical(b, j)) {
+        // One shared string (a key copied from the rows of another batch): equal without
+        // reading it.
+        (Some(Physical::Text(x)), Some(Physical::Text(y))) => {
+            (x.as_ptr() == y.as_ptr() && x.len() == y.len()) || x == y
+        }
+        (Some(x), Some(y)) => x == y,
+        _ => a.get(i) == b.get(j),
+    }
 }
 
 /// One key column: the first selected row of each of its groups (first-seen order) and the
@@ -876,6 +966,7 @@ pub fn group_key_values() -> u64 {
 
 /// Any columns: one `Vec<Value>` key per row (no key column: one group; the oracle of
 /// [`group`] in tests).
+#[cfg(test)]
 fn group_values(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
     let mut index: FxMap<Vec<Value>, u32> = FxMap::default();
     let mut keys = Vec::new();
@@ -1204,6 +1295,21 @@ mod tests {
                     .map(|_| all[rng.random_range(0..all.len())])
                     .collect();
                 assert_eq!(group(&columns, &rows), group_values(&columns, &rows));
+                // A row's slots hash as its values do (a text and a dictionary code alike)
+                // and equal exactly the keys that its values equal.
+                let key_of =
+                    |r: usize| -> Vec<Value> { columns.iter().map(|c| c.get(r)).collect() };
+                for &r in rows.iter().take(30) {
+                    let key = key_of(r);
+                    assert_eq!(slots_hash(&columns, r), key_hash(&key), "{key:?}");
+                    for &o in rows.iter().take(30) {
+                        let other = key_of(o);
+                        let is = columns.iter().zip(&other).all(|(c, v)| slot_is(c, r, v));
+                        assert_eq!(is, key == other, "{key:?}");
+                        let same = columns.iter().all(|c| slots_same(c, r, c, o));
+                        assert_eq!(same, key == other, "{key:?}");
+                    }
+                }
             }
         }
         // Exactly at and just past the dense threshold (code_count <= 2 * rows + 64).

@@ -2612,3 +2612,110 @@ fn in_lists_equal_the_rows_kept_by_hand() {
         );
     }
 }
+
+/// A `GROUP BY` of several columns with many groups equals the groups by hand: a text and
+/// an integer key (one from each side of a join, and of one table), NULL keys, more rows
+/// than a batch, keys that repeat within and across batches, on both storages.
+#[test]
+fn group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9109)), EngineConfig::default()).unwrap();
+    let n = 20_000i64;
+    // id -> (k: 0..3000 or NULL, s: text of 7 or NULL, v)
+    let row_of = |i: i64| {
+        (
+            (i % 17 != 0).then_some(i * 7919 % 3000),
+            (i % 19 != 0).then(|| format!("s{}", i % 7)),
+            i % 100,
+        )
+    };
+    type Key = (Option<String>, Option<i64>);
+    let mut by_hand: std::collections::BTreeMap<Key, (i64, i64)> = Default::default();
+    let mut joined: std::collections::BTreeMap<Key, (i64, i64)> = Default::default();
+    for i in 0..n {
+        let (k, s, v) = row_of(i);
+        let e = by_hand.entry((s, k)).or_default();
+        e.0 += 1;
+        e.1 += v;
+        if let Some(k) = k {
+            let e = joined
+                .entry((Some(format!("d{}", k % 11)), Some(k)))
+                .or_default();
+            e.0 += 1;
+            e.1 += v;
+        }
+    }
+    let int = Value::Int64;
+    let rows_of = |groups: &std::collections::BTreeMap<Key, (i64, i64)>| -> Vec<Vec<Value>> {
+        let mut rows: Vec<Vec<Value>> = groups
+            .iter()
+            .map(|((s, k), (count, sum))| {
+                vec![
+                    s.as_deref().map_or(Value::Null, Value::text),
+                    k.map_or(Value::Null, int),
+                    int(*count),
+                    int(*sum),
+                ]
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    for (table, storage) in [("r", "row"), ("c", "column")] {
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, k INT, s TEXT, v INT) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE d{table} (id INT PRIMARY KEY, name TEXT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        let dims: Vec<String> = (0..3000).map(|k| format!("({k}, 'd{}')", k % 11)).collect();
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO d{table} VALUES {}", dims.join(", ")),
+        )
+        .unwrap();
+        let values: Vec<String> = (0..n)
+            .map(|i| {
+                let (k, s, v) = row_of(i);
+                format!(
+                    "({i}, {}, {}, {v})",
+                    k.map_or("NULL".to_owned(), |k| k.to_string()),
+                    s.map_or("NULL".to_owned(), |s| format!("'{s}'")),
+                )
+            })
+            .collect();
+        for (at, chunk) in values.chunks(1000).enumerate() {
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO {table} VALUES {}", chunk.join(", ")),
+            )
+            .unwrap();
+            if at == 14 {
+                engine.checkpoint().unwrap();
+            }
+        }
+        let mut got = query_rows(
+            &engine,
+            &format!("SELECT s, k, COUNT(*), SUM(v) FROM {table} GROUP BY s, k"),
+        );
+        got.sort();
+        assert_eq!(got, rows_of(&by_hand), "{table}");
+        let mut got = query_rows(
+            &engine,
+            &format!(
+                "SELECT d.name, f.k, COUNT(*), SUM(f.v) FROM {table} f \
+                 JOIN d{table} d ON d.id = f.k GROUP BY d.name, f.k"
+            ),
+        );
+        got.sort();
+        assert_eq!(got, rows_of(&joined), "{table} joined");
+    }
+}
