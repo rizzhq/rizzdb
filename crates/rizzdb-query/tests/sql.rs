@@ -2413,3 +2413,202 @@ fn very_long_chains_run_or_are_refused() {
     let product = format!("SELECT v * {} FROM t", vec!["1"; 5000].join(" * "));
     assert!(execute_sql(&engine, &product).is_err());
 }
+
+/// `IN` and `NOT IN` lists equal the rows kept by hand: short and long lists (past the bound
+/// of the point lookups), on the key, an integer, a text and a float column with NULLs, a
+/// NULL in the list, on a row-primary and a column-primary table, over flushed runs and the
+/// memtable; the same list in `UPDATE` and `DELETE`.
+#[test]
+fn in_lists_equal_the_rows_kept_by_hand() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9601)), EngineConfig::default()).unwrap();
+    // id -> (a, s, f)
+    type Kept = (i64, Option<i64>, String, Option<f64>);
+    let row_of = |i: i64| -> Kept {
+        (
+            i,
+            (i % 13 != 0).then_some(i * 7919 % 10_007),
+            format!("w{}", i % 37),
+            (i % 5 != 0).then_some((i % 64) as f64 / 4.0),
+        )
+    };
+    let n = 6000;
+    let rows: Vec<Kept> = (0..n).map(row_of).collect();
+    for (table, storage) in [("r", "row"), ("c", "column")] {
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, a INT, s TEXT, f DOUBLE) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        for (k, chunk) in rows.chunks(500).enumerate() {
+            let values: Vec<String> = chunk
+                .iter()
+                .map(|(i, a, s, f)| {
+                    format!(
+                        "({i}, {}, '{s}', {})",
+                        a.map_or("NULL".to_owned(), |a| a.to_string()),
+                        f.map_or("NULL".to_owned(), |f| format!("{f:?}")),
+                    )
+                })
+                .collect();
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO {table} VALUES {}", values.join(", ")),
+            )
+            .unwrap();
+            // The last chunks stay in the memtable.
+            if k == 8 {
+                engine.checkpoint().unwrap();
+            }
+        }
+    }
+    let join = |items: Vec<String>| items.join(", ");
+    let ids = |count: i64, step: i64| -> Vec<i64> { (0..count).map(|k| k * step - 50).collect() };
+    let in_ids = |list: &[i64]| join(list.iter().map(i64::to_string).collect());
+    type Keep = Box<dyn Fn(&Kept) -> Option<bool>>;
+    // The list as SQL, and its three-valued result for a row.
+    let mut cases: Vec<(String, Keep)> = Vec::new();
+    for (count, step) in [(3, 1000), (100, 37), (5000, 1), (5000, 3)] {
+        let list = ids(count, step);
+        let set: std::collections::BTreeSet<i64> = list.iter().copied().collect();
+        let on_a = set.clone();
+        cases.push((
+            format!("id IN ({})", in_ids(&list)),
+            Box::new(move |r| Some(set.contains(&r.0))),
+        ));
+        cases.push((
+            format!("a IN ({})", in_ids(&list)),
+            Box::new(move |r| r.1.map(|a| on_a.contains(&a))),
+        ));
+    }
+    cases.push((
+        "a IN (7919, NULL, 5831, 7919)".to_owned(),
+        Box::new(|r| r.1.and_then(|a| [7919, 5831].contains(&a).then_some(true))),
+    ));
+    cases.push((
+        "a = 7919 OR a = 5831 OR 3824 = a".to_owned(),
+        Box::new(|r| r.1.map(|a| [7919, 5831, 3824].contains(&a))),
+    ));
+    cases.push((
+        "s IN ('w3', 'w36', 'nothing', 'w0', 'w3')".to_owned(),
+        Box::new(|r| Some(["w3", "w36", "w0"].contains(&r.2.as_str()))),
+    ));
+    let words: Vec<String> = (0..300).map(|k| format!("'w{}'", k * 2)).collect();
+    cases.push((
+        format!("s IN ({})", words.join(", ")),
+        Box::new(|r| Some(r.2[1..].parse::<i64>().unwrap() % 2 == 0)),
+    ));
+    cases.push((
+        "f IN (0.25, 15.75, 3.0, 99.5)".to_owned(),
+        Box::new(|r| r.3.map(|f| [0.25, 15.75, 3.0].contains(&f))),
+    ));
+    cases.push((
+        "f IN (0.25, NULL)".to_owned(),
+        Box::new(|r| r.3.and_then(|f| (f == 0.25).then_some(true))),
+    ));
+    let int = Value::Int64;
+    for table in ["r", "c"] {
+        for (list, keep) in &cases {
+            for negated in [false, true] {
+                let kept: Vec<&Kept> = rows.iter().filter(|r| keep(r) == Some(!negated)).collect();
+                let filter = if negated {
+                    format!("NOT ({list})")
+                } else {
+                    list.clone()
+                };
+                let short = &filter[..filter.len().min(60)];
+                assert_eq!(
+                    query_rows(
+                        &engine,
+                        &format!("SELECT COUNT(*), SUM(id) FROM {table} WHERE {filter}")
+                    ),
+                    vec![vec![
+                        int(kept.len() as i64),
+                        if kept.is_empty() {
+                            Value::Null
+                        } else {
+                            int(kept.iter().map(|r| r.0).sum())
+                        }
+                    ]],
+                    "{table}: {short}"
+                );
+                // With another conjunct and the rows themselves.
+                let want: Vec<Vec<Value>> = kept
+                    .iter()
+                    .filter(|r| r.0 >= 5900)
+                    .map(|r| vec![int(r.0), Value::text(&r.2)])
+                    .collect();
+                assert_eq!(
+                    query_rows(
+                        &engine,
+                        &format!(
+                            "SELECT id, s FROM {table} WHERE id >= 5900 AND ({filter}) ORDER BY id"
+                        )
+                    ),
+                    want,
+                    "{table}: {short}"
+                );
+            }
+        }
+        // `NOT IN` written as such, with a NULL: no row.
+        assert_eq!(
+            query_rows(
+                &engine,
+                &format!("SELECT COUNT(*) FROM {table} WHERE a NOT IN (1, NULL, 2)")
+            ),
+            vec![vec![int(0)]]
+        );
+        // The list's range goes to the scan, the list stays in the filter.
+        let SqlResult::Explain(plan) = execute_sql(
+            &engine,
+            &format!(
+                "EXPLAIN SELECT COUNT(*) FROM {table} WHERE a IN (40, 7, 300, 7, 12, 9, 1, 2, 3, 4)"
+            ),
+        )
+        .unwrap() else {
+            panic!("expected Explain");
+        };
+        assert!(
+            plan.contains("(a IN (1, 2, 3, 4, 7, 9, 12, 40, ... 9 values))"),
+            "{plan}"
+        );
+        assert!(plan.contains("pushdown=a in [1, 300]"), "{plan}");
+        // Row at a time: the filter of an UPDATE and of a DELETE.
+        let list = ids(700, 5);
+        let set: std::collections::BTreeSet<i64> = list.iter().copied().collect();
+        execute_sql(
+            &engine,
+            &format!(
+                "UPDATE {table} SET s = 'hit' WHERE a IN ({})",
+                in_ids(&list)
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "DELETE FROM {table} WHERE a NOT IN ({}) AND id < 3000",
+                in_ids(&list)
+            ),
+        )
+        .unwrap();
+        let hit = |r: &&Kept| r.1.is_some_and(|a| set.contains(&a));
+        let left = rows
+            .iter()
+            .filter(|r| r.0 >= 3000 || r.1.is_none() || hit(r))
+            .count();
+        assert_eq!(
+            query_rows(
+                &engine,
+                &format!("SELECT COUNT(*) FROM {table} WHERE s = 'hit'")
+            ),
+            vec![vec![int(rows.iter().filter(hit).count() as i64)]]
+        );
+        assert_eq!(
+            query_rows(&engine, &format!("SELECT COUNT(*) FROM {table}")),
+            vec![vec![int(left as i64)]]
+        );
+    }
+}

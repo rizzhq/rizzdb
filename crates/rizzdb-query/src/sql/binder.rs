@@ -630,6 +630,7 @@ pub(crate) fn eval_table_row_expr(e: &BoundExpr, def: &TableDef, row: &rizzdb_co
             _ => Value::Null,
         },
         BoundExpr::IsNull(a) => Value::Bool(eval_table_row_expr(a, def, row) == Value::Null),
+        BoundExpr::InList(list) => list.eval(row.slot(def, list.column())),
         BoundExpr::Like {
             expr,
             pattern,

@@ -121,6 +121,7 @@ fn eval_row_expr(e: &BoundExpr, row: &[Value]) -> Value {
             _ => Value::Null,
         },
         BoundExpr::IsNull(a) => Value::Bool(eval_row_expr(a, row) == Value::Null),
+        BoundExpr::InList(list) => list.eval(&row[list.column().index()]),
         BoundExpr::Like {
             expr,
             pattern,

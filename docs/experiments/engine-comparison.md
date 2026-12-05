@@ -418,6 +418,14 @@ Dated notes; the tables above are the first run's and are not edited.
   one column 590 → 336 (SQLite 32), `COUNT(*)` 613 → 318, GROUP BY 10 integers 651 → 362
   (58), join to 1000 rows 702 → 378 (SQLite 1611). Left: the checksum, the walk and the
   cache's turnover per block (ISS-0107, with ISS-0047).
+- **2026-12-05, ISS-0096:** a list of values (`IN`, `NOT IN`, an `OR` of equalities on one
+  column) is one membership test per row, its range goes to the columnar scan, and a key
+  list past 4096 keys is read by key while that costs less than the scan by the table's
+  size. The session (noisy), 1M rows, `COUNT(*)`, ms, column-primary / row-primary (DuckDB
+  with one thread, SQLite): `id IN` 5000: 5900 → 13 / 27 (57, 8); `id IN` 200 000:
+  239 000 → 354 / 706 (2260, 370); `amount IN` 20 000: 39 / 410 (161, 138);
+  `amount NOT IN` 20 000: 38 / 397 (11 539, 190). Left: the cost of a very long list before
+  the scan (ISS-0108).
 
 ## Order of work proposed
 

@@ -12,8 +12,9 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use rizzdb_core::{ColumnId, Value};
+use rizzdb_core::{ColumnId, DataType, Value};
 
+use crate::ast::InList;
 use crate::logical::{JoinKind, LogicalPlan};
 use crate::{BoundExpr, CmpOp};
 
@@ -29,6 +30,7 @@ pub fn simplify_expr(expr: BoundExpr) -> BoundExpr {
     match expr {
         BoundExpr::Column(c, t) => BoundExpr::Column(c, t),
         BoundExpr::Literal(v) => BoundExpr::Literal(v),
+        BoundExpr::InList(list) => BoundExpr::InList(list),
         BoundExpr::IsNull(inner) => match simplify_expr(*inner) {
             BoundExpr::Literal(v) => BoundExpr::Literal(Value::Bool(v == Value::Null)),
             other => BoundExpr::IsNull(Box::new(other)),
@@ -117,9 +119,56 @@ pub fn simplify_expr(expr: BoundExpr) -> BoundExpr {
                     BoundExpr::Literal(Value::Null)
                 }
                 (a, b) if a == b => a,
-                (a, b) => BoundExpr::Or(Box::new(a), Box::new(b)),
+                (a, b) => match (list_column(&a), list_column(&b)) {
+                    // An `OR` of two lists of values of one column is the list of both.
+                    (Some(c), Some(c2)) if c == c2 => {
+                        let (t, mut values) = list_values(a);
+                        values.extend(list_values(b).1);
+                        BoundExpr::InList(std::sync::Arc::new(InList::new(c, t, values)))
+                    }
+                    _ => BoundExpr::Or(Box::new(a), Box::new(b)),
+                },
             }
         }
+    }
+}
+
+/// Whether an expression is a list of values of one column, and the column: `column =
+/// literal` with a NULL or a literal the column's type admits (the planner's rule for a key,
+/// an index value and a pushed-down range), or a list.
+fn list_column(e: &BoundExpr) -> Option<ColumnId> {
+    match e {
+        BoundExpr::InList(list) => Some(list.column()),
+        BoundExpr::Cmp(CmpOp::Eq, a, b) => match (a.as_ref(), b.as_ref()) {
+            (BoundExpr::Column(c, t), BoundExpr::Literal(v))
+                if *v == Value::Null || t.admits(v) =>
+            {
+                Some(*c)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The type and the values (NULL for a NULL in the list) of an expression [`list_column`]
+/// names a column for.
+fn list_values(e: BoundExpr) -> (DataType, Vec<Value>) {
+    match e {
+        BoundExpr::InList(list) => {
+            let list = std::sync::Arc::unwrap_or_clone(list);
+            let (data_type, has_null) = (list.data_type(), list.has_null());
+            let mut values = list.into_values();
+            if has_null {
+                values.push(Value::Null);
+            }
+            (data_type, values)
+        }
+        BoundExpr::Cmp(_, a, b) => match (*a, *b) {
+            (BoundExpr::Column(_, t), BoundExpr::Literal(v)) => (t, vec![v]),
+            _ => unreachable!("a list by `list_column`"),
+        },
+        _ => unreachable!("a list by `list_column`"),
     }
 }
 
@@ -595,6 +644,12 @@ fn shift_columns(expr: &BoundExpr, offset: usize) -> BoundExpr {
             Box::new(shift_columns(b, offset)),
         ),
         BoundExpr::Not(a) => BoundExpr::Not(Box::new(shift_columns(a, offset))),
+        BoundExpr::InList(list) => {
+            let shifted =
+                u16::try_from(list.column().index() - offset).expect("valid right column index");
+            let column = ColumnId::new(shifted);
+            BoundExpr::InList(std::sync::Arc::new(list.on(column)))
+        }
         BoundExpr::IsNull(a) => BoundExpr::IsNull(Box::new(shift_columns(a, offset))),
         BoundExpr::Like {
             expr,
@@ -764,6 +819,68 @@ mod tests {
             opt.to_string(),
             "Project [id]\n  TableScan t proj=[a, id] filters=[(a >= 10)]\n"
         );
+    }
+
+    /// An `OR` of equalities on one column is one list (repeats removed, a NULL recorded,
+    /// `literal = column` too); with another column, another comparison or a literal the
+    /// type does not admit it stays an `OR`.
+    #[test]
+    fn an_or_of_equalities_on_one_column_is_a_list() {
+        let def = table(
+            "t",
+            &[
+                ("id", DataType::Int64),
+                ("a", DataType::Int64),
+                (
+                    "d",
+                    DataType::Decimal {
+                        precision: 4,
+                        scale: 2,
+                    },
+                ),
+            ],
+        );
+        let simplified = |q: Query| simplify_expr(q.bind(&def).unwrap().filter.unwrap());
+        let a = |v: i64| col("a").eq(lit(v));
+        let list = |e: &BoundExpr| match e {
+            BoundExpr::InList(list) => (list.column(), list.values().to_vec(), list.has_null()),
+            other => panic!("not a list: {other}"),
+        };
+        let ints = |v: &[i64]| v.iter().map(|x| Value::Int64(*x)).collect::<Vec<_>>();
+        let e =
+            simplified(Query::table("t").filter(a(5).or(a(1)).or(a(5).or(lit(3).eq(col("a"))))));
+        assert_eq!(list(&e), (ColumnId::new(1), ints(&[1, 3, 5]), false));
+        assert_eq!(e.to_string(), "(#1 IN (Int64(1), Int64(3), Int64(5)))");
+        let with_null =
+            simplified(Query::table("t").filter(a(5).or(col("a").eq(lit(Value::Null))).or(a(1))));
+        assert_eq!(list(&with_null), (ColumnId::new(1), ints(&[1, 5]), true));
+        // Under NOT the list stays one expression.
+        let negated = simplified(Query::table("t").filter(!(a(5).or(a(1)))));
+        assert!(matches!(&negated, BoundExpr::Not(inner) if list(inner).1 == ints(&[1, 5])));
+        for other in [
+            a(5).or(col("id").eq(lit(1))),
+            a(5).or(col("a").gt(lit(7))),
+            a(5).or(col("a").is_null()),
+        ] {
+            let e = simplified(Query::table("t").filter(other));
+            assert!(matches!(e, BoundExpr::Or(..)), "{e}");
+        }
+        // 123.45 is beyond DECIMAL(4, 2): binding compares it, no key or range takes it.
+        let wide = Value::Decimal(rizzdb_core::Decimal::new(12_345, 2).unwrap());
+        let narrow = Value::Decimal(rizzdb_core::Decimal::new(150, 2).unwrap());
+        let e = simplified(
+            Query::table("t").filter(col("d").eq(lit(narrow.clone())).or(col("d").eq(lit(wide)))),
+        );
+        assert!(matches!(e, BoundExpr::Or(..)), "{e}");
+        let e = simplified(
+            Query::table("t").filter(
+                col("d")
+                    .eq(lit(narrow.clone()))
+                    .or(col("d").eq(lit(narrow.clone()))),
+            ),
+        );
+        // The same comparison twice is that comparison.
+        assert!(matches!(e, BoundExpr::Cmp(..)), "{e}");
     }
 
     #[test]

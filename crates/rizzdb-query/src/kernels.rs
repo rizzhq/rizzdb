@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
+use crate::ast::InList;
 use crate::{BoundExpr, CmpOp};
 use rizzdb_core::{
     Batch, Column, ColumnId, ColumnVec, DataType, F64, Physical, PhysicalType, Value,
@@ -175,6 +176,7 @@ pub(crate) fn eval(e: &BoundExpr, batch: &Batch, layout: &Layout<'_>) -> Vec<Tri
             .into_iter()
             .map(|x| x.map(|b| !b))
             .collect(),
+        BoundExpr::InList(list) => in_list(list, layout.column(batch, list.column())),
         BoundExpr::IsNull(a) => match a.as_ref() {
             BoundExpr::Column(c, _) => layout
                 .column(batch, *c)
@@ -220,6 +222,64 @@ pub(crate) fn eval(e: &BoundExpr, batch: &Batch, layout: &Layout<'_>) -> Vec<Tri
             }
             out
         }
+    }
+}
+
+/// `col IN (list)` per row: an integer column probes the list's set, a float or text column
+/// searches the sorted values, a dictionary column tests each entry the batch uses once.
+fn in_list(list: &InList, col: &Column) -> Vec<Tri> {
+    let valid = col.validity();
+    let text = |s: &str| {
+        list.values()
+            .binary_search_by(|v| match v {
+                Value::Text(t) => t.as_ref().cmp(s),
+                // A list of a text column holds texts (`simplify_expr`); another value
+                // sorts by `Value`'s order of types, which is not looked at here.
+                _ => Ordering::Less,
+            })
+            .is_ok()
+    };
+    match (col.data(), list.ints()) {
+        (ColumnVec::Int64(v), Some(set)) => v
+            .iter()
+            .zip(valid)
+            .map(|(x, ok)| {
+                if *ok {
+                    list.answer(set.contains(*x))
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        (ColumnVec::Text(v), None) if list.data_type() == DataType::Text => v
+            .iter()
+            .zip(valid)
+            .map(|(s, ok)| if *ok { list.answer(text(s)) } else { None })
+            .collect(),
+        (ColumnVec::Dict(d), None) if list.data_type() == DataType::Text => {
+            // 0 not yet, else 1 + whether the entry is in the list.
+            let mut by_code = vec![0u8; d.dict.len() + d.extra().len()];
+            d.codes
+                .iter()
+                .zip(valid)
+                .map(|(code, ok)| {
+                    if !*ok {
+                        return None;
+                    }
+                    let known = &mut by_code[*code as usize];
+                    if *known == 0 {
+                        *known = 1 + u8::from(text(d.string(*code)));
+                    }
+                    list.answer(*known == 2)
+                })
+                .collect()
+        }
+        _ => (0..col.len())
+            .map(|i| match list.eval(&col.get(i)) {
+                Value::Bool(b) => Some(b),
+                _ => None,
+            })
+            .collect(),
     }
 }
 
@@ -891,6 +951,148 @@ mod tests {
             like_typed(&Column::empty(DataType::Int64), "%", false),
             None
         );
+    }
+
+    /// A list over a column equals the `OR` of its equalities, value by value: integers
+    /// with a close list (a bitmap) and a spread one (a table, both ends of the range in
+    /// it), dates, floats, texts in both representations and a column the row-by-row
+    /// search answers, each with NULL slots, and with and without a NULL in the list.
+    #[test]
+    fn a_list_over_a_column_equals_the_or_of_its_equalities() {
+        fn column(data_type: DataType, values: &[Value]) -> Column {
+            let mut col = Column::empty(data_type);
+            for v in values {
+                col.push(v);
+            }
+            col
+        }
+        let or_of = |v: &Value, items: &[Value]| {
+            let mut any = Some(false);
+            for item in items {
+                any = match (any, v.sql_cmp(item).map(|o| o == Ordering::Equal)) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                };
+            }
+            any
+        };
+        let mut seed = 0x9E37_79B9_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as i64
+        };
+        let ints: Vec<Value> = (0..400)
+            .map(|i| match i % 9 {
+                0 => Value::Null,
+                1 => Value::Int64(i64::MIN),
+                2 => Value::Int64(i64::MAX),
+                _ => Value::Int64(next() % 300 - 100),
+            })
+            .collect();
+        let close: Vec<Value> = (0..40).map(|_| Value::Int64(next() % 300 - 100)).collect();
+        let mut spread: Vec<Value> = (0..40)
+            .map(|i| Value::Int64((next() % 300 - 100) * if i % 2 == 0 { 1 } else { 1 << 40 }))
+            .collect();
+        spread.extend([Value::Int64(i64::MIN), Value::Int64(i64::MAX)]);
+        let dates: Vec<Value> = (0..200)
+            .map(|i| {
+                if i % 7 == 0 {
+                    Value::Null
+                } else {
+                    Value::Date(rizzdb_core::Date::from_days((next() % 50) as i32).unwrap())
+                }
+            })
+            .collect();
+        let date_list: Vec<Value> = [3, 3, 17, 44, 60]
+            .map(|d| Value::Date(rizzdb_core::Date::from_days(d).unwrap()))
+            .to_vec();
+        let floats: Vec<Value> = (0..200)
+            .map(|i| {
+                if i % 5 == 0 {
+                    Value::Null
+                } else {
+                    Value::float((next() % 20) as f64 / 2.0)
+                }
+            })
+            .collect();
+        let float_list: Vec<Value> = [0.5, 3.0, 9.5, -1.0].map(Value::float).to_vec();
+        let words = [
+            Some("d"),
+            None,
+            Some("abd"),
+            Some("b"),
+            Some("éd"),
+            None,
+            Some(""),
+        ];
+        let texts: Vec<Value> = words
+            .iter()
+            .map(|w| w.map_or(Value::Null, Value::text))
+            .collect();
+        let text_list: Vec<Value> = ["b", "éd", "zz", "", "b"].map(Value::text).to_vec();
+        let bools = vec![Value::Bool(true), Value::Null, Value::Bool(false)];
+        let cases: Vec<(DataType, Column, Vec<Value>, Vec<Value>)> = vec![
+            (
+                DataType::Int64,
+                column(DataType::Int64, &ints),
+                ints.clone(),
+                close,
+            ),
+            (
+                DataType::Int64,
+                column(DataType::Int64, &ints),
+                ints.clone(),
+                spread,
+            ),
+            (
+                DataType::Date,
+                column(DataType::Date, &dates),
+                dates,
+                date_list,
+            ),
+            (
+                DataType::Float64,
+                column(DataType::Float64, &floats),
+                floats,
+                float_list,
+            ),
+            (
+                DataType::Text,
+                text_column(&words),
+                texts.clone(),
+                text_list.clone(),
+            ),
+            (DataType::Text, dict_column(&words), texts, text_list),
+            (
+                DataType::Bool,
+                column(DataType::Bool, &bools),
+                bools,
+                vec![Value::Bool(true)],
+            ),
+        ];
+        for (data_type, col, values, items) in cases {
+            for with_null in [false, true] {
+                let mut items = items.clone();
+                if with_null {
+                    items.insert(1, Value::Null);
+                }
+                let list = InList::new(ColumnId::ZERO, data_type, items.clone());
+                assert_eq!(list.has_null(), with_null);
+                assert!(list.values().windows(2).all(|w| w[0] < w[1]));
+                let expected: Vec<Tri> = values.iter().map(|v| or_of(v, &items)).collect();
+                assert_eq!(
+                    in_list(&list, &col),
+                    expected,
+                    "{data_type:?} null={with_null}"
+                );
+                for (v, want) in values.iter().zip(&expected) {
+                    assert_eq!(list.eval(v), want.map_or(Value::Null, Value::Bool), "{v:?}");
+                }
+            }
+        }
     }
 
     #[test]

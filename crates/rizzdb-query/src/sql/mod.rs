@@ -818,7 +818,8 @@ fn exec_update(
     }
     let bound_filter = filter
         .map(|f| binder::bind_table_filter(&def, f))
-        .transpose()?;
+        .transpose()?
+        .map(crate::rewrite::simplify_expr);
     let rows = txn.scan(table_id)?;
     let mut affected = 0;
     for (row_id, row) in rows {
@@ -854,7 +855,8 @@ fn exec_delete(txn: &mut Txn<'_>, table: &str, filter: Option<&SqlExpr>) -> Resu
     }
     let bound_filter = filter
         .map(|f| binder::bind_table_filter(&def, f))
-        .transpose()?;
+        .transpose()?
+        .map(crate::rewrite::simplify_expr);
     let rows = txn.scan(table_id)?;
     let mut affected = 0;
     for (row_id, row) in rows {
