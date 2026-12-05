@@ -60,7 +60,7 @@ pub const DEFAULT_CLUSTER_BYTES: usize = 8 << 20;
 /// deep (rewrites into level 1 and below), in entries.
 pub const DEFAULT_GROUP_ENTRIES: [usize; 2] = [4_096, 65_536];
 /// The same in estimated bytes.
-pub const DEFAULT_GROUP_BYTES: [usize; 2] = [64 << 10, 512 << 10];
+pub const DEFAULT_GROUP_BYTES: [usize; 2] = [64 << 10, 2 << 20];
 
 impl RunOptions {
     /// The group bounds of the options.

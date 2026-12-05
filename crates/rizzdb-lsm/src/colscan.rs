@@ -44,7 +44,7 @@ use std::sync::Arc;
 #[cfg(feature = "testing")]
 use crate::colblock::Zone;
 use crate::colblock::{BlockFormat, ColumnSpec};
-use crate::encoding::{Checked, ChunkDict, FusedCheck, ValueChunk};
+use crate::encoding::{Checked, ChunkDict, DictEntries, FusedCheck, ValueChunk};
 use crate::group::{CheckedChunk, ChunkId, GroupMeta};
 use crate::memtable::{DeltaCursor, DeltaRoot};
 use crate::{RunHandle, Version};
@@ -270,6 +270,9 @@ struct GroupSource {
     /// `(run, group)`: the groups before it were hinted to the file system
     /// ([`LsmColumnScan::hint_ahead`]).
     hinted: (usize, usize),
+    /// Per scan slot, the entries of the last dictionary built in this source: a group whose
+    /// chunk holds the same dictionary takes them ([`ValueChunk::text_dict_after`]).
+    last_dicts: Vec<Option<DictEntries>>,
 }
 
 /// A group's dictionary is built once the scan has read a `1 / DICT_BUILD_RATIO` of as many of
@@ -544,6 +547,7 @@ impl LsmColumnScan {
                     loaded: None,
                     pos: 0,
                     hinted: (0, 0),
+                    last_dicts: Vec::new(),
                 }));
             } else {
                 sources.push(Source::Entries(EntriesSource {
@@ -1114,8 +1118,14 @@ impl LsmColumnScan {
             l.dicts[k] = DictMemo::Unread(read);
             return Ok(None);
         }
-        match vc.text_dict() {
+        if g.last_dicts.len() <= k {
+            g.last_dicts.resize(k + 1, None);
+        }
+        match vc.text_dict_after(g.last_dicts[k].as_ref()) {
             Ok(dict) => {
+                if let Some(d) = &dict {
+                    g.last_dicts[k] = Some(d.kept());
+                }
                 l.dicts[k] = DictMemo::Known(dict.clone());
                 Ok(dict)
             }

@@ -45,9 +45,18 @@ impl LsmAuthority {
     /// Phase 25a (decision 3): the shallow and the deep group bounds.
     pub(super) fn group_bounds(&self) -> [rizzdb_lsm::group::GroupBounds; 2] {
         let c = &self.config;
+        // With a block cache, a group is at most a quarter of a cache shard (and never
+        // below the shallow bound), so its chunks are cached whatever the memory budget
+        // (ADR-0034, amendment of 2026-12-05).
+        let fits = match c.cache_bytes() {
+            0 => usize::MAX,
+            bytes => usize::try_from(bytes / rizzdb_lsm::cache::SHARDS as u64 / 4)
+                .unwrap_or(usize::MAX)
+                .max(c.group_bytes[0]),
+        };
         std::array::from_fn(|k| rizzdb_lsm::group::GroupBounds {
             group_entries: c.group_entries[k].max(1),
-            group_bytes: c.group_bytes[k].max(1),
+            group_bytes: c.group_bytes[k].min(fits).max(1),
             max_group_entries: c.max_group_entries,
         })
     }
