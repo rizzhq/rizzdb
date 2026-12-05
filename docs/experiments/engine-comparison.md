@@ -433,6 +433,12 @@ Dated notes; the tables above are the first run's and are not edited.
   100k groups 549 → 317 (40); two integers into 1M groups 1085 → 417 (66); text and integer
   into 10k groups 229 → 125 (21); 100k integers, top 10: 94 → 56 (25). Left: one probe of
   the group table per row (ISS-0084); text keys of a row-primary table (ISS-0110).
+- **2026-12-05, ISS-0047:** a scan of a row-primary table leaves its blocks in the block
+  cache only when the table's runs take at most a quarter of the cache. The session
+  (noisy), row-primary, 1M rows, ms: `COUNT(*)` 305 → 190, sum of one column 335 → 230
+  (SQLite 32), GROUP BY 10 integers 400 → 250; peak memory 190 MB → 49 MB; a 100k-row
+  table's scan stays cached (5.5). Left: the checksum, the walk and the copy per block
+  (ISS-0107).
 
 ## Order of work proposed
 

@@ -33,3 +33,10 @@ created: 2026-12-05
     ADR that set the lazy decode);
   - larger blocks or a row format whose columns are found without passing the ones before
     (ADR-0015), if the above leave the gap to SQLite above five times.
+
+## Notes
+
+- 2026-12-05, ISS-0047: the first item is decided and done: a scan leaves its blocks in the
+  cache only when the table's entry runs take at most a quarter of its capacity. The
+  1M-row scan fell from about 305 ms to about 190 ms (`COUNT(*)`), the process's peak memory
+  from 190 MB to 49 MB. The other items stand.
