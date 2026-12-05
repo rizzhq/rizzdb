@@ -18,6 +18,11 @@
 //! that is slow against `budget_ms`; run `k` uses statement `k` modulo their number). It prints one JSON line per step: `{"open_ms": ...}`, then per query
 //! `{"name", "ms": [...], "rows": [[...]]}` (the rows of the first run) or `{"name", "error"}`,
 //! then `{"peak_rss_kb": ...}`. A time covers the statement from its text to its rows in memory.
+//! A statement that is not a `SELECT` is executed, and its row is the count of rows it changed.
+//! A query may have `warmups` and `repeats` of its own, a `check` statement (run after its
+//! runs: the line's rows are then the check's, what the query's writes left) and `background`
+//! statements with `pace_ms` (a second thread runs each once, in turn, while the query's own
+//! statements are measured; the line then has `"background": {"done": n, "s": seconds}`).
 
 // Measurement code: the wall clock and the caller's own files (ADR-0011 binds the engine).
 #![allow(clippy::disallowed_methods)]
@@ -230,28 +235,85 @@ fn to_json(v: &Value) -> Json {
     }
 }
 
+/// One statement: a `SELECT` (or `WITH`) for its rows, any other for the count of rows it
+/// changed (one row of one number; no row for a DDL statement).
+fn statement(db: &Database, sql: &str) -> Res<Vec<Vec<Value>>> {
+    let word = sql.split_whitespace().next().unwrap_or("");
+    if word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("WITH") {
+        return Ok(db.query(sql).map_err(err)?.into_raw());
+    }
+    Ok(match db.execute(sql).map_err(err)? {
+        rizzdb::SqlResult::Affected(n) => vec![vec![Value::Int64(n as i64)]],
+        _ => Vec::new(),
+    })
+}
+
+/// The statements of key `k` of query `q`.
+fn texts<'a>(q: &'a Json, k: &str) -> Vec<&'a str> {
+    q[k].as_array()
+        .map(|a| a.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// The background statements of a query, each once and in turn, a start every `pace` at
+/// most, until `stop` or the last one: the statements done, the seconds they took in all and
+/// the first error. At least the first statement runs.
+fn background(
+    db: &Database,
+    sql: &[&str],
+    pace: Duration,
+    stop: &std::sync::atomic::AtomicBool,
+) -> (usize, f64, Option<String>) {
+    let started = Instant::now();
+    let mut done = 0;
+    for (i, s) in sql.iter().enumerate() {
+        // The first one always runs: a query too short to meet it still reports its error.
+        if i > 0 && stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let t = Instant::now();
+        if let Err(e) = statement(db, s) {
+            return (done, started.elapsed().as_secs_f64(), Some(e));
+        }
+        done += 1;
+        if let Some(rest) = pace.checked_sub(t.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+    (done, started.elapsed().as_secs_f64(), None)
+}
+
 /// `run`: one JSON line per query of `plan`.
 fn run(db: &Database, plan: &Json) -> Res<Vec<Json>> {
-    let count = |k: &str| plan[k].as_u64().unwrap_or(0) as usize;
-    let (warmups, repeats) = (count("warmups"), count("repeats").max(1));
-    let budget = plan["budget_ms"].as_f64().unwrap_or(0.0);
     let queries = plan["queries"]
         .as_array()
         .ok_or("the plan has no queries")?;
-    let mut out = Vec::new();
-    for q in queries {
-        let name = q["name"].as_str().unwrap_or("?");
-        let sql: Vec<&str> = q["sql"]
-            .as_array()
-            .map(|a| a.iter().filter_map(Json::as_str).collect())
-            .unwrap_or_default();
-        if sql.is_empty() {
-            out.push(json!({"name": name, "error": "no statement"}));
-            continue;
-        }
-        let mut times = Vec::new();
-        let mut first = Vec::new();
-        let mut failed = None;
+    Ok(queries.iter().map(|q| run_query(db, plan, q)).collect())
+}
+
+/// One query of a plan. Its own `warmups` and `repeats` stand for the plan's. With
+/// `background` statements, a second thread runs them (a start every `pace_ms`) from before
+/// the first run until after the last, and the line reports how many it did and in what
+/// time. With a `check` statement, the line's rows are that statement's after the runs (what
+/// the writes of the query left), else the first run's.
+fn run_query(db: &Database, plan: &Json, q: &Json) -> Json {
+    let count = |k: &str| q[k].as_u64().or(plan[k].as_u64()).unwrap_or(0) as usize;
+    let (warmups, repeats) = (count("warmups"), count("repeats").max(1));
+    let budget = plan["budget_ms"].as_f64().unwrap_or(0.0);
+    let name = q["name"].as_str().unwrap_or("?");
+    let sql = texts(q, "sql");
+    if sql.is_empty() {
+        return json!({"name": name, "error": "no statement"});
+    }
+    let behind = texts(q, "background");
+    let pace = Duration::from_secs_f64(q["pace_ms"].as_f64().unwrap_or(0.0) / 1000.0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut times = Vec::new();
+    let mut first = Vec::new();
+    let mut failed = None;
+    let writes = std::thread::scope(|scope| {
+        let writer =
+            (!behind.is_empty()).then(|| scope.spawn(|| background(db, &behind, pace, &stop)));
         let started = Instant::now();
         let mut k = 0;
         for run in 0..warmups + repeats {
@@ -268,9 +330,8 @@ fn run(db: &Database, plan: &Json) -> Res<Vec<Json>> {
                 continue;
             }
             let t = Instant::now();
-            match db.query(sql[k % sql.len()]) {
+            match statement(db, sql[k % sql.len()]) {
                 Ok(rows) => {
-                    let rows = rows.into_raw();
                     if measured {
                         times.push(ms(t.elapsed()));
                     }
@@ -280,24 +341,40 @@ fn run(db: &Database, plan: &Json) -> Res<Vec<Json>> {
                     k += 1;
                 }
                 Err(e) => {
-                    failed = Some(e.to_string());
+                    failed = Some(e);
                     break;
                 }
             }
         }
-        out.push(match failed {
-            Some(e) => json!({"name": name, "error": e}),
-            None => json!({
-                "name": name,
-                "ms": times,
-                "rows": first
-                    .iter()
-                    .map(|r| r.iter().map(to_json).collect::<Vec<_>>())
-                    .collect::<Vec<_>>(),
-            }),
-        });
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.map(|w| w.join().expect("the background thread"))
+    });
+    if failed.is_none()
+        && let Some(check) = q["check"].as_str()
+    {
+        match statement(db, check) {
+            Ok(rows) => first = rows,
+            Err(e) => failed = Some(e),
+        }
     }
-    Ok(out)
+    if let Some((_, _, Some(e))) = &writes {
+        failed.get_or_insert(format!("background: {e}"));
+    }
+    if let Some(e) = failed {
+        return json!({"name": name, "error": e});
+    }
+    let mut line = json!({
+        "name": name,
+        "ms": times,
+        "rows": first
+            .iter()
+            .map(|r| r.iter().map(to_json).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+    });
+    if let Some((done, seconds, _)) = writes {
+        line["background"] = json!({"done": done, "s": seconds});
+    }
+    line
 }
 
 /// The process's peak resident memory (`VmHWM` of `/proc/self/status`), 0 where unknown.
@@ -339,6 +416,55 @@ mod tests {
         assert_eq!(lines[0]["ms"].as_array().map(Vec::len), Some(2));
         assert_eq!(lines[1]["rows"], json!([[2, 4.0]]));
         assert!(lines[2]["error"].is_string());
+    }
+
+    #[test]
+    fn a_plan_writes_checks_and_reads_beside_background_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create_with(dir.path().join("db"), DatabaseConfig::embedded())
+            .expect("create");
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .expect("table");
+        db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+            .expect("rows");
+        let inserts: Vec<String> = (100..160)
+            .map(|i| format!("INSERT INTO t VALUES ({i}, 1)"))
+            .collect();
+        let plan = json!({"warmups": 2, "repeats": 5, "queries": [
+            {"name": "updates", "warmups": 0, "repeats": 3,
+             "sql": ["UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 1 WHERE id = 2",
+                     "UPDATE t SET v = v + 1 WHERE id <= 2"],
+             "check": "SELECT SUM(v) AS s FROM t"},
+            {"name": "delete", "warmups": 0, "repeats": 1, "sql": ["DELETE FROM t WHERE id = 3"]},
+            {"name": "beside", "sql": ["SELECT COUNT(*) AS n FROM t WHERE id < 100"],
+             "background": inserts, "pace_ms": 0.0, "check": "SELECT COUNT(*) AS n FROM t WHERE id < 100"},
+            {"name": "bad write", "warmups": 0, "repeats": 1, "sql": ["UPDATE nothing SET v = 1"]},
+            {"name": "bad background", "sql": ["SELECT COUNT(*) AS n FROM t"],
+             "background": ["INSERT INTO t VALUES (1, 1)"]},
+        ]});
+        let lines = run(&db, &plan).expect("run");
+        // Each update once, no warm-up: 10 + 20 + 30 and four increments.
+        assert_eq!(lines[0]["rows"], json!([[64]]));
+        assert_eq!(lines[0]["ms"].as_array().map(Vec::len), Some(3));
+        // A write's own row is the count of rows it changed.
+        assert_eq!(lines[1]["rows"], json!([[1]]));
+        assert_eq!(lines[2]["rows"], json!([[2]]));
+        assert_eq!(lines[2]["ms"].as_array().map(Vec::len), Some(5));
+        let done = lines[2]["background"]["done"].as_u64().expect("done");
+        assert!((1..=60).contains(&done), "{done}");
+        let n = db
+            .query("SELECT COUNT(*) AS n FROM t")
+            .expect("count")
+            .into_raw();
+        assert_eq!(n, vec![vec![Value::Int64(2 + done as i64)]]);
+        assert!(lines[3]["error"].is_string());
+        assert!(
+            lines[4]["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("background: ")),
+            "{}",
+            lines[4]
+        );
     }
 
     #[test]
