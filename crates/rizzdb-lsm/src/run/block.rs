@@ -139,7 +139,7 @@ impl Block {
             return Err("block truncated".to_owned());
         }
         let body = bytes.len() - 4;
-        if crc32c::crc32c(&bytes[..body]) != u32_at(&bytes, body) {
+        if crate::sum::crc32c(&bytes[..body]) != u32_at(&bytes, body) {
             return Err("block CRC".to_owned());
         }
         let count = u32_at(&bytes, body - 4) as usize;

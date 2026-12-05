@@ -380,7 +380,7 @@ impl PutBits {
         if bytes.len() != body + 4 {
             return Err("G5: kinds chunk length".to_owned());
         }
-        if crc32c::crc32c(&bytes[..body])
+        if crate::sum::crc32c(&bytes[..body])
             != u32::from_le_bytes(bytes[body..].try_into().expect("4"))
         {
             return Err("G1: kinds chunk CRC".to_owned());
@@ -1015,7 +1015,7 @@ impl GroupBuilder {
             if !clean {
                 let from = o.len();
                 crate::colblock::pack(self.puts.iter().map(|p| u64::from(*p)), 1, o);
-                let crc = crc32c::crc32c(&o[from..]);
+                let crc = crate::sum::crc32c(&o[from..]);
                 o.extend_from_slice(&crc.to_le_bytes());
             }
         }));
@@ -1193,7 +1193,9 @@ impl RawGroup {
             let Some(body) = body else {
                 return Err("G5: kinds chunk length".to_owned());
             };
-            if crc32c::crc32c(&k[..body]) != u32::from_le_bytes(k[body..].try_into().expect("4")) {
+            if crate::sum::crc32c(&k[..body])
+                != u32::from_le_bytes(k[body..].try_into().expect("4"))
+            {
                 return Err("G1: kinds chunk CRC".to_owned());
             }
             if !n.is_multiple_of(8) && k[body - 1] >> (n % 8) != 0 {

@@ -272,7 +272,7 @@ fn body_of(bytes: &[u8]) -> Result<&[u8], String> {
         return Err("G1: chunk truncated".to_owned());
     }
     let (body, crc) = bytes.split_at(bytes.len() - 4);
-    if crc32c::crc32c(body) != u32::from_le_bytes(crc.try_into().expect("4")) {
+    if crate::sum::crc32c(body) != u32::from_le_bytes(crc.try_into().expect("4")) {
         return Err("G1: chunk CRC mismatch".to_owned());
     }
     Ok(body)
@@ -280,7 +280,7 @@ fn body_of(bytes: &[u8]) -> Result<&[u8], String> {
 
 /// Appends the CRC of `out[from..]`.
 fn seal(out: &mut Vec<u8>, from: usize) {
-    let crc = crc32c::crc32c(&out[from..]);
+    let crc = crate::sum::crc32c(&out[from..]);
     out.extend_from_slice(&crc.to_le_bytes());
 }
 

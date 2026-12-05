@@ -338,7 +338,7 @@ impl Footer {
         out[44..48].copy_from_slice(&self.block_count.to_le_bytes());
         out[48..56].copy_from_slice(&self.file_id.to_le_bytes());
         out[56..60].copy_from_slice(&FOOTER_MAGIC);
-        let crc = crc32c::crc32c(&out[..60]);
+        let crc = crate::sum::crc32c(&out[..60]);
         out[60..64].copy_from_slice(&crc.to_le_bytes());
         out
     }
@@ -350,7 +350,7 @@ impl Footer {
             return Err("footer magic".to_owned());
         }
         let crc = u32_at(b, 60);
-        if crc32c::crc32c(&b[..60]) != crc {
+        if crate::sum::crc32c(&b[..60]) != crc {
             return Err("footer CRC".to_owned());
         }
         let footer = Footer {

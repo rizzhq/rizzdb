@@ -327,7 +327,7 @@ impl RunHandle {
         if meta.len() != meta_len {
             return Err(corrupt(f.index_offset, "meta region truncated".into()));
         }
-        if crc32c::crc32c(&meta) != f.meta_crc {
+        if crate::sum::crc32c(&meta) != f.meta_crc {
             return Err(corrupt(f.index_offset, "meta CRC".into()));
         }
         let (index_bytes, rest) = meta.split_at(f.index_len as usize);

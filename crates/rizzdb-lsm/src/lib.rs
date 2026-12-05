@@ -25,6 +25,7 @@ pub mod keylog;
 pub mod memtable;
 pub mod run;
 pub mod scan_stats;
+mod sum;
 pub mod version;
 
 pub use bloom::{BloomFilter, key_hash};

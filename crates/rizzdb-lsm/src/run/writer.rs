@@ -491,7 +491,7 @@ impl RunWriter {
             block = bytes;
         } else {
             block.extend_from_slice(&self.block_entries.to_le_bytes());
-            let crc = crc32c::crc32c(&block);
+            let crc = crate::sum::crc32c(&block);
             block.extend_from_slice(&crc.to_le_bytes());
         }
         let offset = self.written;
@@ -636,7 +636,7 @@ impl RunWriter {
             props_offset: index_offset + (index_len + filter_len) as u64,
             props_len: u32::try_from(props_len).expect("properties fit a u32 length"),
             zones_len: u32::try_from(zones_len).expect("zones fit a u32 length"),
-            meta_crc: crc32c::crc32c(&meta),
+            meta_crc: crate::sum::crc32c(&meta),
             block_count: count,
             file_id: self.id.get(),
         };
