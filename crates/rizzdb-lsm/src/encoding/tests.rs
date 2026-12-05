@@ -1353,6 +1353,80 @@ fn select_i64_equals_decode_on_structural_chunks_of_every_width() {
     );
 }
 
+/// The block unpack of a FOR slot equals the values one by one (`get`): on hand-built chunks of
+/// every width 0–64 and of 200 and 331 slots, canonical or with a G7 overflow or a G12 value
+/// somewhere inside a block, read whole and in slices that start off a byte and off a block,
+/// `decode_range` appends the values before the first violation and returns its error.
+#[test]
+fn block_unpacking_equals_the_values_one_by_one() {
+    use rand::{Rng, SeedableRng};
+    let seed = rizzdb_seed::env_seed().unwrap_or(0x51ED_270B_3A1C_99F5);
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    let (mut chunks, mut corrupt) = (0u64, 0u64);
+    for t in [DataType::Int64, DataType::Date] {
+        for width in 0u8..=64 {
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            // Bases whose values stay in the type, leave it or overflow near the top delta.
+            let bases = [
+                BIAS,
+                BIAS.wrapping_sub(mask / 2),
+                u64::MAX - mask,
+                (u64::MAX - mask).wrapping_add(mask / 3 + 1),
+                BIAS + (1 << 31) - 1 - (mask / 2).min(1 << 20),
+                rng.random(),
+            ];
+            for base in bases {
+                for n in [200usize, 331] {
+                    // Small deltas with a few at the top of the width (the violations, if any).
+                    let mut ds: Vec<u64> =
+                        (0..n).map(|_| rng.random::<u64>() & mask & 0xFF).collect();
+                    for _ in 0..rng.random_range(0..3) {
+                        ds[rng.random_range(0..n)] = mask;
+                    }
+                    let c = for_chunk(t, base, width, &ds).unwrap();
+                    chunks += 1;
+                    let a = rng.random_range(1..n / 2);
+                    let b = rng.random_range(a..n);
+                    for cuts in [vec![0, n], vec![0, a, b, n], vec![0, 7, 64, 65, 193, n]] {
+                        let mut col = Column::empty(t);
+                        let mut want = Column::empty(t);
+                        let mut result = Ok(());
+                        for w in cuts.windows(2) {
+                            result = c.decode_range(w[0]..w[1], &mut col, None);
+                            if result.is_err() {
+                                break;
+                            }
+                        }
+                        let mut expected = Ok(());
+                        for j in 0..n {
+                            match c.get(j) {
+                                Ok(v) => want.push(&v),
+                                Err(e) => {
+                                    expected = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        let at = format!("seed {seed} {t:?} width {width} base {base} {cuts:?}");
+                        assert_eq!(result, expected, "{at}");
+                        assert_eq!(decoded_of(&col), decoded_of(&want), "{at}");
+                        assert_eq!(col.validity(), want.validity(), "{at}");
+                        corrupt += u64::from(result.is_err());
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        corrupt > 100 && corrupt < 3 * chunks - 100,
+        "seed {seed}: {corrupt} of {chunks}"
+    );
+}
+
 /// Phase 30a item 1 (review of `0766432`, findings 1 and 6; kills M16): a G7 overflow and a G12
 /// value at a slot the bounds drop are still errors, the values kept before them are the
 /// checked ones, and the F rules of the completed check (padding, a non-minimal width) hold

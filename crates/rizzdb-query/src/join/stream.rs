@@ -165,15 +165,28 @@ pub(super) fn stream_join(
         let _t = profile::timer(Phase::JoinProbe);
         profile::count(Counter::JoinProbeRows, len as u64);
         let keys: Vec<&Column> = probe_keys.iter().map(|&p| &cols[probe_map[p]]).collect();
-        let (p_idx, b_idx) = table.probe(kind, &keys, len);
+        let (p_idx, b_idx, matched) = match table.probe_dense(kind, &keys, len) {
+            Some((p_idx, matched)) => (p_idx, Vec::new(), Some(matched)),
+            None => {
+                let (p_idx, b_idx) = table.probe(kind, &keys, len);
+                (p_idx, b_idx, None)
+            }
+        };
         if p_idx.is_empty() {
             return Ok(());
         }
+        // Every probe row once, in order (a join that drops and repeats none): its columns
+        // as they are.
+        let whole = p_idx.len() == len && p_idx.iter().enumerate().all(|(i, p)| i == *p);
         let out: Vec<Column> = sources
             .iter()
             .map(|&(from_probe, p)| {
-                if from_probe {
+                if from_probe && whole {
+                    cols[probe_map[p]].clone()
+                } else if from_probe {
                     cols[probe_map[p]].gather(&p_idx)
+                } else if let Some(rows) = &matched {
+                    build_cols[build_map[p]].gather(rows)
                 } else {
                     gather_build(&build_cols[build_map[p]], &b_idx)
                 }
@@ -259,12 +272,36 @@ fn gather_build(col: &Column, rows: &[Option<usize>]) -> Column {
     }
 }
 
+/// Probe rows and the build row of each.
+type Pairs = (Vec<usize>, Vec<usize>);
+
 /// The build side's hash table: build row indexes by key (`NULL` keys are left out).
 enum BuildTable {
     /// One key of an `i64`-backed type on both sides.
     I64(HashMap<i64, Vec<usize>, BuildHasherDefault<FxHasher>>),
+    /// One `i64` key, each value on one build row and the values close together (a table
+    /// joined by its integer key): the build row of key `lo + i` at `rows[i]`, `u32::MAX` for
+    /// none.
+    Dense { lo: i64, rows: Vec<u32> },
     /// Any other keys, as values.
     Values(JoinMap),
+}
+
+/// The dense form of `table` ([`BuildTable::Dense`]) when every key has one row and the keys
+/// span at most four slots a key (so it is no larger than the hash table).
+fn dense(table: &HashMap<i64, Vec<usize>, BuildHasherDefault<FxHasher>>) -> Option<BuildTable> {
+    let lo = *table.keys().min()?;
+    let hi = *table.keys().max()?;
+    let span = usize::try_from(i128::from(hi) - i128::from(lo)).ok()?;
+    if span >= table.len().saturating_mul(4) || table.values().any(|rows| rows.len() != 1) {
+        return None;
+    }
+    let mut rows = vec![u32::MAX; span + 1];
+    for (k, at) in table {
+        let slot = usize::try_from(i128::from(*k) - i128::from(lo)).expect("within the span");
+        rows[slot] = u32::try_from(at[0]).ok().filter(|r| *r != u32::MAX)?;
+    }
+    Some(BuildTable::Dense { lo, rows })
 }
 
 /// The `i64` of row `i` of an `i64`-backed column (`None` for `NULL`).
@@ -336,7 +373,7 @@ impl BuildTable {
                     return Err(e);
                 }
             }
-            return Ok(Self::I64(table));
+            return Ok(dense(&table).unwrap_or(Self::I64(table)));
         }
         let mut table: JoinMap = HashMap::with_hasher(hasher);
         for i in 0..len {
@@ -354,11 +391,57 @@ impl BuildTable {
         Ok(Self::Values(table))
     }
 
-    fn get(&self, keys: &[&Column], i: usize) -> Option<&[usize]> {
+    fn get<'a>(
+        &'a self,
+        keys: &[&Column],
+        i: usize,
+        one: &'a mut [usize; 1],
+    ) -> Option<&'a [usize]> {
         match self {
             Self::I64(t) => t.get(&i64_at(keys[0], i)?).map(Vec::as_slice),
+            Self::Dense { lo, rows } => {
+                let k = i64_at(keys[0], i)?;
+                let slot = usize::try_from(k.checked_sub(*lo)?).ok()?;
+                let row = *rows.get(slot)?;
+                (row != u32::MAX).then(|| {
+                    one[0] = row as usize;
+                    &one[..]
+                })
+            }
             Self::Values(t) => t.get(&key_at(keys, i)?).map(Vec::as_slice),
         }
+    }
+
+    /// [`BuildTable::probe`] of an inner join to unique integer keys by probe keys that are
+    /// integers without a NULL: one slot read a row, the pairs written past the kept ones
+    /// without a branch. `None` for any other join.
+    fn probe_dense(&self, kind: JoinKind, keys: &[&Column], len: usize) -> Option<Pairs> {
+        let (Self::Dense { lo, rows }, JoinKind::Inner, ColumnVec::Int64(v)) =
+            (self, kind, keys[0].data())
+        else {
+            return None;
+        };
+        if !crate::kernels::all_valid(keys[0].validity()) {
+            return None;
+        }
+        let mut p_idx = vec![0usize; len];
+        let mut b_idx = vec![0usize; len];
+        let mut m = 0;
+        for (i, k) in v[..len].iter().enumerate() {
+            // A key below `lo` wraps beyond the slots (the span is below 2^63).
+            let slot = k.wrapping_sub(*lo) as u64;
+            let row = usize::try_from(slot)
+                .ok()
+                .and_then(|s| rows.get(s))
+                .copied()
+                .unwrap_or(u32::MAX);
+            p_idx[m] = i;
+            b_idx[m] = row as usize;
+            m += usize::from(row != u32::MAX);
+        }
+        p_idx.truncate(m);
+        b_idx.truncate(m);
+        Some((p_idx, b_idx))
     }
 
     /// The joined pairs of `len` probe rows, in probe order: probe row indexes and their build
@@ -372,8 +455,9 @@ impl BuildTable {
     ) -> (Vec<usize>, Vec<Option<usize>>) {
         let mut p_idx = Vec::new();
         let mut b_idx = Vec::new();
+        let mut one = [0usize; 1];
         for i in 0..len {
-            let matches = self.get(keys, i).unwrap_or(&[]);
+            let matches = self.get(keys, i, &mut one).unwrap_or(&[]);
             match kind {
                 JoinKind::Inner | JoinKind::Left => {
                     for &b in matches {
@@ -394,5 +478,71 @@ impl BuildTable {
             }
         }
         (p_idx, b_idx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(values: &[Option<i64>]) -> Column {
+        let mut col = Column::with_capacity(DataType::Int64, values.len());
+        for v in values {
+            col.push(&v.map_or(Value::Null, Value::Int64));
+        }
+        col
+    }
+
+    fn table(build: &Column) -> BuildTable {
+        BuildTable::new(&[build], build.len(), &[DataType::Int64], &[], usize::MAX).unwrap()
+    }
+
+    /// The dense table is built for unique keys close together only, and its inner probe
+    /// equals the hash table's pairs: keys below, inside (present or not) and above the span.
+    #[test]
+    fn the_dense_table_is_for_unique_close_keys() {
+        let unique = keys(&[Some(7), Some(-2), None, Some(3), Some(4)]);
+        let repeated = keys(&[Some(7), Some(-2), Some(7)]);
+        let far = keys(&[Some(0), Some(1_000)]);
+        assert!(matches!(table(&unique), BuildTable::Dense { lo: -2, .. }));
+        assert!(matches!(table(&repeated), BuildTable::I64(_)));
+        assert!(matches!(table(&far), BuildTable::I64(_)));
+
+        let probe = keys(&[
+            Some(3),
+            Some(i64::MIN),
+            Some(-3),
+            Some(-2),
+            Some(0),
+            Some(7),
+            Some(8),
+            Some(i64::MAX),
+            Some(4),
+        ]);
+        let dense = table(&unique);
+        let (p, b) = dense
+            .probe_dense(JoinKind::Inner, &[&probe], probe.len())
+            .unwrap();
+        assert_eq!(
+            (p.as_slice(), b.as_slice()),
+            (&[0, 3, 5, 8][..], &[3, 1, 0, 4][..])
+        );
+        let (gp, gb) = dense.probe(JoinKind::Inner, &[&probe], probe.len());
+        assert_eq!(gp, p);
+        assert_eq!(gb, b.iter().map(|r| Some(*r)).collect::<Vec<_>>());
+        // A probe key that is NULL, and any other join kind: the general probe.
+        let with_null = keys(&[Some(3), None]);
+        assert!(
+            dense
+                .probe_dense(JoinKind::Inner, &[&with_null], 2)
+                .is_none()
+        );
+        assert!(
+            dense
+                .probe_dense(JoinKind::Left, &[&probe], probe.len())
+                .is_none()
+        );
+        let (lp, lb) = dense.probe(JoinKind::Left, &[&with_null], 2);
+        assert_eq!((lp, lb), (vec![0, 1], vec![Some(3), None]));
     }
 }

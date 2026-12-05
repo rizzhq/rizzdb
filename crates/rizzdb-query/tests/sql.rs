@@ -422,6 +422,240 @@ fn phase44_update_arithmetic_expressions() {
     assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
 }
 
+/// A join by one integer key equals the pairs found by hand for every join kind, with build
+/// keys that are unique and close together (the dense table), unique and far apart, and
+/// repeated; the probe keys hold NULLs, negative values, values no build row has and values
+/// at the ends of `i64`.
+#[test]
+fn joins_by_an_integer_key_equal_the_pairs_by_hand() {
+    let null = |k: Option<i64>| k.map_or("NULL".to_owned(), |k| k.to_string());
+    let build_keys: [Vec<Option<i64>>; 3] = [
+        (-3..=40)
+            .filter(|k| k % 7 != 0)
+            .map(Some)
+            .chain([None])
+            .collect(),
+        (-3..=40).map(|k| Some(k * 1_000_003)).collect(),
+        (0..60).map(|k| Some(k % 13 - 2)).collect(),
+    ];
+    for (variant, keys) in build_keys.iter().enumerate() {
+        let vfs = Arc::new(SimVfs::new(4405 + variant as u64));
+        let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+        execute_sql(&engine, "CREATE TABLE d (id INT PRIMARY KEY, k INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE f (id INT PRIMARY KEY, k INT)").unwrap();
+        let d: Vec<(i64, Option<i64>)> = (0i64..).zip(keys.iter().copied()).collect();
+        let scale = if variant == 1 { 1_000_003 } else { 1 };
+        let f: Vec<(i64, Option<i64>)> = (0..400i64)
+            .map(|i| {
+                let k = match i % 23 {
+                    0 => None,
+                    1 => Some(i64::MIN + 1),
+                    2 => Some(i64::MAX),
+                    3 => Some(-1_000_000_000_000),
+                    _ => Some((i * 31 % 53 - 6) * scale),
+                };
+                (i, k)
+            })
+            .collect();
+        for (table, rows) in [("d", &d), ("f", &f)] {
+            let values: Vec<String> = rows
+                .iter()
+                .map(|(id, k)| format!("({id}, {})", null(*k)))
+                .collect();
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO {table} VALUES {}", values.join(", ")),
+            )
+            .unwrap();
+        }
+        let matches = |k: Option<i64>| -> Vec<i64> {
+            d.iter()
+                .filter(|(_, dk)| k.is_some() && *dk == k)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        let int = Value::Int64;
+        let mut inner = Vec::new();
+        let mut left = Vec::new();
+        let (mut semi, mut anti) = (Vec::new(), Vec::new());
+        for (id, k) in &f {
+            let m = matches(*k);
+            for b in &m {
+                inner.push(vec![int(*id), int(*b)]);
+                left.push(vec![int(*id), int(*b)]);
+            }
+            if m.is_empty() {
+                left.push(vec![int(*id), Value::Null]);
+                anti.push(vec![int(*id)]);
+            } else {
+                semi.push(vec![int(*id)]);
+            }
+        }
+        left.sort();
+        for (kind, select, order, want) in [
+            ("INNER JOIN", "f.id, d.id", "f.id, d.id", &inner),
+            ("LEFT OUTER JOIN", "f.id, d.id", "f.id, d.id", &left),
+            ("LEFT SEMI JOIN", "f.id", "f.id", &semi),
+            ("LEFT ANTI JOIN", "f.id", "f.id", &anti),
+        ] {
+            let sql = format!("SELECT {select} FROM f {kind} d ON d.k = f.k ORDER BY {order}");
+            assert_eq!(&query_rows(&engine, &sql), want, "variant {variant}: {sql}");
+        }
+        // Aggregated over the join, as a join to a dimension is.
+        let total: i64 = inner.len() as i64;
+        assert_eq!(
+            query_rows(&engine, "SELECT COUNT(*) FROM f INNER JOIN d ON d.k = f.k"),
+            vec![vec![int(total)]],
+            "variant {variant}"
+        );
+    }
+}
+
+/// `ORDER BY … LIMIT k` equals the first `k` rows of the sorted table: one and two keys,
+/// both directions, keys with ties and NULLs (first ascending), `k` below and above the
+/// distinct values.
+#[test]
+fn top_k_equals_the_head_of_the_sorted_rows() {
+    let vfs = Arc::new(SimVfs::new(4409));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT)").unwrap();
+    let rows: Vec<(i64, Option<i64>, i64)> = (0..500i64)
+        .map(|i| {
+            let x = (i % 17 != 0).then_some((i * 37 % 41 - 20) * if i % 2 == 0 { 1 } else { -3 });
+            (i, x, i * 7 % 5)
+        })
+        .collect();
+    let values: Vec<String> = rows
+        .iter()
+        .map(|(id, x, y)| {
+            format!(
+                "({id}, {}, {y})",
+                x.map_or("NULL".to_owned(), |x| x.to_string())
+            )
+        })
+        .collect();
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+    for desc in [false, true] {
+        for two in [false, true] {
+            let mut sorted = rows.clone();
+            sorted.sort_by(|a, b| {
+                let o = a.1.cmp(&b.1);
+                let o = if desc { o.reverse() } else { o };
+                let o = if two { o.then(b.2.cmp(&a.2)) } else { o };
+                o.then(a.0.cmp(&b.0))
+            });
+            for k in [1usize, 3, 10, 64, 499] {
+                let dir = if desc { "DESC" } else { "ASC" };
+                let then = if two { ", y DESC" } else { "" };
+                let sql = format!("SELECT id, x, y FROM t ORDER BY x {dir}{then}, id LIMIT {k}");
+                let want: Vec<Vec<Value>> = sorted[..k]
+                    .iter()
+                    .map(|(id, x, y)| {
+                        vec![
+                            Value::Int64(*id),
+                            x.map_or(Value::Null, Value::Int64),
+                            Value::Int64(*y),
+                        ]
+                    })
+                    .collect();
+                assert_eq!(query_rows(&engine, &sql), want, "{sql}");
+            }
+        }
+    }
+}
+
+/// Aggregates without GROUP BY fold a batch's columns in place: `COUNT`, `SUM`, `AVG`, `MIN`
+/// and `MAX` of integers and floats with and without NULLs, `MIN` / `MAX` of a text, next to
+/// a DISTINCT aggregate, under a filter that drops rows, and over no row at all.
+#[test]
+fn aggregates_without_group_by() {
+    let vfs = Arc::new(SimVfs::new(4404));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE m (id INT PRIMARY KEY, y INT NOT NULL, x INT, f FLOAT, s TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO m VALUES (1, 10, 5, 1.5, 'p'), (2, 20, NULL, NULL, NULL),
+            (3, 30, -7, -0.5, 'b'), (4, 40, 9, 4.0, 'z'), (5, 50, 5, 2.0, 'p')",
+    )
+    .unwrap();
+    let all = "COUNT(*), COUNT(x), SUM(x), AVG(x), MIN(x), MAX(x), SUM(f), MIN(f), MAX(f),
+               MIN(s), MAX(s), COUNT(s), SUM(y), MIN(y), MAX(y)";
+    assert_eq!(
+        query_rows(&engine, &format!("SELECT {all} FROM m")),
+        vec![vec![
+            Value::Int64(5),
+            Value::Int64(4),
+            Value::Int64(12),
+            Value::float(3.0),
+            Value::Int64(-7),
+            Value::Int64(9),
+            Value::float(7.0),
+            Value::float(-0.5),
+            Value::float(4.0),
+            Value::text("b"),
+            Value::text("z"),
+            Value::Int64(4),
+            Value::Int64(150),
+            Value::Int64(10),
+            Value::Int64(50),
+        ]]
+    );
+    assert_eq!(
+        query_rows(&engine, &format!("SELECT {all} FROM m WHERE x > 0")),
+        vec![vec![
+            Value::Int64(3),
+            Value::Int64(3),
+            Value::Int64(19),
+            Value::float(19.0 / 3.0),
+            Value::Int64(5),
+            Value::Int64(9),
+            Value::float(7.5),
+            Value::float(1.5),
+            Value::float(4.0),
+            Value::text("p"),
+            Value::text("z"),
+            Value::Int64(3),
+            Value::Int64(100),
+            Value::Int64(10),
+            Value::Int64(50),
+        ]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*), SUM(x), MIN(f), MAX(s), MIN(y) FROM m WHERE id > 100"
+        ),
+        vec![vec![
+            Value::Int64(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(DISTINCT x), SUM(y), MAX(x), MIN(s), COUNT(*) FROM m"
+        ),
+        vec![vec![
+            Value::Int64(3),
+            Value::Int64(150),
+            Value::Int64(9),
+            Value::text("b"),
+            Value::Int64(5),
+        ]]
+    );
+}
+
 /// `DISTINCT` in an aggregate: its values (NULLs are none), its output name, in `HAVING`
 /// and in an expression; `MIN` and `MAX` take it with no effect; `COUNT(DISTINCT *)` is an
 /// error.

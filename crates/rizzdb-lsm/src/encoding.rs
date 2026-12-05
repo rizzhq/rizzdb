@@ -224,6 +224,32 @@ fn for_u64_len(values: &[u64]) -> usize {
     9 + packed_len(values.len(), width_of(max - base))
 }
 
+/// Unpacks the 64 deltas of `W` bits (1 to 56) that start at the first bit of `p`, each from
+/// the 8-byte window at its byte: offsets and shifts known to the compiler.
+fn unpack_width<const W: usize>(p: &[u8], out: &mut [u64; FOR_BLOCK]) {
+    let p = &p[..(FOR_BLOCK - 1) * W / 8 + 8];
+    let mask = (1u64 << W) - 1;
+    for (k, d) in out.iter_mut().enumerate() {
+        let o = k * W / 8;
+        let word = u64::from_le_bytes(p[o..o + 8].try_into().expect("8 bytes"));
+        *d = (word >> (k * W % 8)) & mask;
+    }
+}
+
+/// [`unpack_width`] of the width `w` (1 to 56).
+fn unpack_block(p: &[u8], w: usize, out: &mut [u64; FOR_BLOCK]) {
+    macro_rules! widths {
+        ($($w:literal)*) => {
+            match w {
+                $($w => unpack_width::<$w>(p, out),)*
+                _ => unreachable!("a width of 1 to 56 bits: {w}"),
+            }
+        };
+    }
+    widths!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28
+        29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56);
+}
+
 fn bias(v: i64) -> u64 {
     (v as u64) ^ BIAS
 }
@@ -477,6 +503,9 @@ impl ChunkDict {
         )
     }
 }
+
+/// The values [`ValueChunk::unpack_for`] unpacks between two checks.
+const FOR_BLOCK: usize = 64;
 
 /// The fused check of one chunk across a scan's contiguous slices (findings R2-H1, R3-M1),
 /// held by the scan per (source, group, slot), never by the chunk. It is folded inside
@@ -1283,19 +1312,72 @@ impl ValueChunk {
         if self.validity.is_none()
             && let (Data::For(h), ColumnVec::Int64(v)) = (&self.data, &mut *data)
         {
+            let before = v.len();
             v.reserve(r.len());
-            let mut n = 0;
+            let base = h.base;
             let f = if folding { fused.as_deref_mut() } else { None };
-            let result = self.unpack_for(h, r, f, |_, _, x| {
-                v.push(x);
-                n += 1;
+            let result = self.unpack_for(h, r, f, |_, deltas| {
+                v.extend(deltas.iter().map(|d| unbias(base.wrapping_add(*d))));
             });
-            validity.extend(std::iter::repeat_n(true, n));
+            validity.extend(std::iter::repeat_n(true, v.len() - before));
             if folding && let Some(f) = fused {
                 f.folded(end, result.is_ok());
             }
             out.debug_assert_parts();
             return result;
+        }
+        // A BOOL or FLOAT slot without NULLs: its bits or bytes read in one loop, as the
+        // values one by one (G12 a float, the fold of the extremes or of the two values).
+        if self.validity.is_none() {
+            let b = self.body();
+            match (&self.data, &mut *data) {
+                (Data::Bool(at), ColumnVec::Bool(v)) => {
+                    let bits = &b[*at..];
+                    let (mut any_true, mut any_false) = (false, false);
+                    v.extend(r.clone().map(|i| {
+                        let x = bits[i / 8] >> (i % 8) & 1 == 1;
+                        any_true |= x;
+                        any_false |= !x;
+                        x
+                    }));
+                    validity.extend(std::iter::repeat_n(true, r.len()));
+                    if folding && let Some(f) = fused {
+                        f.any_true |= any_true;
+                        f.any_false |= any_false;
+                        f.folded(end, true);
+                    }
+                    out.debug_assert_parts();
+                    return Ok(());
+                }
+                (Data::Float(at), ColumnVec::Float64(v)) => {
+                    let before = v.len();
+                    let bytes = &b[at + 8 * r.start..at + 8 * r.end];
+                    let mut extremes: Option<(F64, F64)> = None;
+                    let mut result = Ok(());
+                    v.reserve(r.len());
+                    for word in bytes.as_chunks::<8>().0 {
+                        let bits = u64::from_le_bytes(*word);
+                        let x = F64::new(f64::from_bits(bits));
+                        if x.get().to_bits() != bits {
+                            result = Err("G12: float not canonical".to_owned());
+                            break;
+                        }
+                        extremes = Some(extremes.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+                        v.push(x);
+                    }
+                    validity.extend(std::iter::repeat_n(true, v.len() - before));
+                    if folding && let Some(f) = fused {
+                        if let Some((lo, hi)) = extremes {
+                            f.fmin = Some(f.fmin.map_or(lo, |m| m.min(lo)));
+                            f.fmax = Some(f.fmax.map_or(hi, |m| m.max(hi)));
+                        }
+                        f.folded(end, result.is_ok());
+                    }
+                    out.debug_assert_parts();
+                    return result;
+                }
+                _ => {}
+            }
         }
         let mut j = if r.start < self.puts {
             self.data_index(r.start)
@@ -1388,17 +1470,21 @@ impl ValueChunk {
         result
     }
 
-    /// The word-wise unpack of FOR slots `r` without NULLs (item A10), shared by
-    /// [`ValueChunk::decode_range`] and [`ValueChunk::select_i64`]: per slot `i`, its delta `d`
-    /// is checked (G7 `base + d`, G12 the type's range), folded into `fused` if given, and
-    /// handed to `each(i, d, x)` with its value `x`. Stops at the first violation.
-    #[inline(always)]
+    /// Unpacks the deltas of slots `r` of a FOR slot without NULLs, checks them (G7: no
+    /// overflow; G12: the type's range), folds them into `fused` and hands them to `each` in
+    /// runs: the first slot of the run and its deltas, every `base + delta` a value of the type.
+    ///
+    /// The deltas are unpacked 64 at a time by a routine of their width where their 8-byte
+    /// windows lie inside the packed bytes, and a run is checked by its extreme deltas: the
+    /// bias keeps the order of `i64`, so the extremes decide G7 and G12 for all of it, and they
+    /// are what the fused check folds. A run that fails is read again value by value, so the
+    /// violation is reported at its value, after the values before it.
     fn unpack_for(
         &self,
         h: &ForHdr,
         r: Range<usize>,
         mut fused: Option<&mut FusedCheck>,
-        mut each: impl FnMut(usize, u64, i64),
+        mut each: impl FnMut(usize, &[u64]),
     ) -> Result<(), String> {
         let b = self.body();
         let t = self.spec.data_type;
@@ -1407,31 +1493,69 @@ impl ValueChunk {
         let w = usize::from(h.width);
         let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
         // Values whose 8-byte window lies inside the packed bytes (the rest byte-wise).
-        let wide = if w == 0 || w > 56 || packed.len() < 8 {
+        let wide = if w == 0 {
+            self.puts
+        } else if w > 56 || packed.len() < 8 {
             0
         } else {
             (packed.len().saturating_sub(8) * 8 / w + 1).min(self.puts)
         };
-        for i in r {
-            let d = if i < wide {
-                let bit = i * w;
-                let o = bit / 8;
-                let word = u64::from_le_bytes(packed[o..o + 8].try_into().expect("8 bytes"));
-                (word >> (bit % 8)) & mask
+        let mut deltas = [0u64; FOR_BLOCK];
+        let mut i = r.start;
+        while i < r.end {
+            // To a multiple of 8 slots (a whole byte of any width), then whole blocks.
+            let n = if !i.is_multiple_of(8) {
+                (8 - i % 8).min(r.end - i)
             } else {
-                h.delta(b, i)
+                (r.end - i).min(FOR_BLOCK)
             };
-            let Some(raw) = h.base.checked_add(d) else {
-                return Err("G7: FOR: base + delta overflows".to_owned());
-            };
-            let x = unbias(raw);
-            if x < lo || x > hi {
-                return Err(format!("G12: {x} is not a value of {t:?}"));
+            if i + n <= wide {
+                if w == 0 {
+                    deltas[..n].fill(0);
+                } else if n == FOR_BLOCK {
+                    unpack_block(&packed[i * w / 8..], w, &mut deltas);
+                } else {
+                    for (k, d) in deltas[..n].iter_mut().enumerate() {
+                        let bit = (i + k) * w;
+                        let o = bit / 8;
+                        let word =
+                            u64::from_le_bytes(packed[o..o + 8].try_into().expect("8 bytes"));
+                        *d = (word >> (bit % 8)) & mask;
+                    }
+                }
+                let (mut min, mut max) = (u64::MAX, 0u64);
+                for d in &deltas[..n] {
+                    min = min.min(*d);
+                    max = max.max(*d);
+                }
+                if let Some(top) = h.base.checked_add(max)
+                    && unbias(h.base + min) >= lo
+                    && unbias(top) <= hi
+                {
+                    if let Some(f) = fused.as_deref_mut() {
+                        f.fold_raw(min);
+                        f.fold_raw(max);
+                    }
+                    each(i, &deltas[..n]);
+                    i += n;
+                    continue;
+                }
             }
-            if let Some(f) = fused.as_deref_mut() {
-                f.fold_raw(d);
+            for i in i..i + n {
+                let d = h.delta(b, i);
+                let Some(raw) = h.base.checked_add(d) else {
+                    return Err("G7: FOR: base + delta overflows".to_owned());
+                };
+                let x = unbias(raw);
+                if x < lo || x > hi {
+                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                }
+                if let Some(f) = fused.as_deref_mut() {
+                    f.fold_raw(d);
+                }
+                each(i, &[d]);
             }
-            each(i, d, x);
+            i += n;
         }
         Ok(())
     }
@@ -1492,17 +1616,26 @@ impl ValueChunk {
             // guard of the two equivalent ones).
             Some(dhi) if dlo <= dhi => {
                 let span = dhi - dlo;
-                kept.reserve(r.len());
-                v.reserve(r.len());
-                self.unpack_for(h, r, f, |i, d, x| {
-                    if d.wrapping_sub(dlo) <= span {
-                        kept.push(i - start);
-                        v.push(x);
+                // Without a branch per value: each value is written past the kept ones, and
+                // the count grows by whether it passed.
+                let (base, len) = (h.base, r.len());
+                let (k0, v0) = (kept.len(), v.len());
+                kept.resize(k0 + len, 0);
+                v.resize(v0 + len, 0);
+                let mut m = 0;
+                let result = self.unpack_for(h, r, f, |i, deltas| {
+                    for (k, d) in deltas.iter().enumerate() {
+                        kept[k0 + m] = i + k - start;
+                        v[v0 + m] = unbias(base.wrapping_add(*d));
+                        m += usize::from(d.wrapping_sub(dlo) <= span);
                     }
-                })
+                });
+                kept.truncate(k0 + m);
+                v.truncate(v0 + m);
+                result
             }
             // No value of the chunk passes: still checked and folded.
-            _ => self.unpack_for(h, r, f, |_, _, _| {}),
+            _ => self.unpack_for(h, r, f, |_, _| {}),
         };
         validity.extend(std::iter::repeat_n(true, v.len() - before));
         if folding && let Some(f) = fused {

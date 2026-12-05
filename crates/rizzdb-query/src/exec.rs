@@ -585,7 +585,14 @@ impl<'q> Aggregator<'q> {
     /// Today's per-row fold of the selected `rows` of `batch` (the kernel's oracle).
     fn fold_rows(&mut self, layout: &Layout<'_>, batch: &Batch, rows: &[usize]) {
         let q = self.q;
-        let group_of: Vec<u32> = if q.group_by.is_empty() {
+        // Every row of the batch into the one group of a query without GROUP BY: the columns
+        // folded in place.
+        let whole = q.group_by.is_empty() && !rows.is_empty() && rows.len() == batch.len();
+        let distinct = q.aggs.iter().any(|a| a.func.plain().1);
+        let group_of: Vec<u32> = if whole && !distinct {
+            self.counts[0] += rows.len();
+            Vec::new()
+        } else if q.group_by.is_empty() {
             vec![0; rows.len()]
         } else {
             let columns: Vec<&Column> = q
@@ -612,7 +619,21 @@ impl<'q> Aggregator<'q> {
             let src = layout.column(batch, c);
             match agg.func {
                 AggFunc::Min | AggFunc::Max => {
-                    self.extremes[a].accumulate(src, rows, &group_of, agg.func == AggFunc::Min);
+                    let is_min = agg.func == AggFunc::Min;
+                    if !(whole && self.extremes[a].accumulate_all(src, is_min)) {
+                        // Any other column (a text) row by row, each into group 0.
+                        let zeros;
+                        let groups = if group_of.len() == rows.len() {
+                            &group_of
+                        } else {
+                            zeros = vec![0; rows.len()];
+                            &zeros
+                        };
+                        self.extremes[a].accumulate(src, rows, groups, is_min);
+                    }
+                }
+                AggFunc::Count | AggFunc::Sum | AggFunc::Avg if whole => {
+                    crate::kernels::accumulate_all(src, &mut self.sums[a][0]);
                 }
                 AggFunc::CountDistinct | AggFunc::SumDistinct | AggFunc::AvgDistinct => {
                     let (rows, group_of) = self.distinct[a].first_rows(src, rows, &group_of);
@@ -660,6 +681,18 @@ impl<'q> Aggregator<'q> {
         };
         let mut null = None;
         let mut group_of = Vec::with_capacity(rows.len());
+        // Every row (the rows ascend) of a column without a NULL: the codes in place.
+        if rows.len() == d.codes.len() && crate::kernels::all_valid(col.validity()) {
+            for code in &d.codes {
+                let code = *code as usize;
+                if groups[code] == u32::MAX {
+                    groups[code] = self.group_index(vec![Value::Text(d.dict[code].clone())]);
+                }
+                group_of.push(groups[code]);
+            }
+            self.dict_groups = Some((d.dict.clone(), groups));
+            return Some(group_of);
+        }
         for &r in rows {
             let g = if col.validity()[r] {
                 let code = d.codes[r] as usize;

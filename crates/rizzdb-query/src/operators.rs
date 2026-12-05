@@ -218,14 +218,31 @@ impl Operator for TopKOp<'_> {
         let dirs: Vec<Order> = sort_cols.iter().map(|&(_, d)| d).collect();
 
         let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(self.k + 1);
+        // The worst kept row's first key, when the heap is full and the key is an integer.
+        let mut bound: Option<i64> = None;
 
         while let Some(batch) = next_input(&mut self.input)? {
             self.batches += 1;
             let sel = select(self.plan.residual.as_ref(), &batch, &layout);
             profile::count(Counter::SortRows, sel.len() as u64);
+            // The first key as integers, for the bound below.
+            let first = &batch.columns[sort_cols[0].0];
+            let (ints, valid) = match first.data() {
+                ColumnVec::Int64(v) => (Some(v.as_slice()), first.validity()),
+                _ => (None, first.validity()),
+            };
+            let desc = sort_cols[0].1 == Order::Desc;
             for &r in &sel {
                 let row_id = batch.row_ids[r];
                 if heap.len() == self.k {
+                    // A row whose first key is beyond the worst kept one is rejected by one
+                    // comparison of integers (most rows of a long input).
+                    if let (Some(v), Some(w)) = (ints, bound)
+                        && valid[r]
+                        && (if desc { v[r] < w } else { v[r] > w })
+                    {
+                        continue;
+                    }
                     let worst = heap.peek().expect("non-empty heap");
                     let mut ord = Ordering::Equal;
                     for (&(col_pos, dir), worst_key) in sort_cols.iter().zip(&worst.sort_keys) {
@@ -256,6 +273,13 @@ impl Operator for TopKOp<'_> {
                     row_id,
                     values,
                 });
+                if heap.len() == self.k {
+                    let worst = heap.peek().expect("non-empty heap");
+                    bound = match worst.sort_keys[0].physical() {
+                        Physical::I64(x) => Some(x),
+                        _ => None,
+                    };
+                }
             }
         }
 
