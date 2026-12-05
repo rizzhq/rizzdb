@@ -588,8 +588,78 @@ impl RunHandle {
     }
 
     fn read_block_as(&self, i: usize, eager: bool) -> Result<Block> {
-        let corrupt = |reason: String| self.corrupt_block(i, reason);
         let bytes = self.read_block_bytes(i)?;
+        self.decode_block(i, bytes, eager)
+    }
+
+    /// Data block `i` of a run of entries if the cache holds it: the lookup of
+    /// [`RunHandle::block`] (counted as a hit or a miss, a hit promoted), without its read.
+    pub fn block_if_cached(&self, i: usize) -> Option<Arc<Block>> {
+        if self.grouped() {
+            return None;
+        }
+        self.cache
+            .as_ref()?
+            .get(self.id(), self.index.entry(i).offset)
+    }
+
+    /// Reads into `buf` (reused between calls: grown, never shrunk here) the data blocks of a
+    /// run of entries from `first` on that lie one after another in the file, block `first`
+    /// and then as many as fit `max` bytes, in one read. Returns each block's range in `buf`;
+    /// none for a run of row groups (its scan reads chunks).
+    ///
+    /// # Errors
+    ///
+    /// `Io`; a short read is `StorageCorrupted` at block `first`.
+    pub fn read_block_span(
+        &self,
+        first: usize,
+        max: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<Vec<std::ops::Range<usize>>> {
+        if self.grouped() || first >= self.block_count() {
+            return Ok(Vec::new());
+        }
+        let start = self.index.entry(first).offset;
+        let mut ranges = Vec::new();
+        let mut end = start;
+        for i in first..self.block_count() {
+            let e = self.index.entry(i);
+            let len = u64::from(e.len);
+            if e.offset != end || (i > first && end - start + len > max as u64) {
+                break;
+            }
+            let at = usize::try_from(end - start).expect("a span fits usize");
+            ranges.push(at..at + e.len as usize);
+            end += len;
+        }
+        let span = usize::try_from(end - start).expect("a span fits usize");
+        if buf.len() < span {
+            buf.resize(span, 0);
+        }
+        if self.file_read_into(start, &mut buf[..span])? != span {
+            return Err(self.corrupt_block(first, "block truncated".into()));
+        }
+        Ok(ranges)
+    }
+
+    /// Data block `i` of a run of entries from its `bytes` (read by
+    /// [`RunHandle::read_block_span`]): decoded, checked and inserted into the cache as
+    /// [`RunHandle::block`] does after its read.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::block`].
+    pub fn block_from(&self, i: usize, bytes: Vec<u8>) -> Result<Arc<Block>> {
+        let block = Arc::new(self.decode_block(i, bytes, false)?);
+        if let Some(cache) = &self.cache {
+            cache.insert(self.id(), self.index.entry(i).offset, block.clone());
+        }
+        Ok(block)
+    }
+
+    fn decode_block(&self, i: usize, bytes: Vec<u8>, eager: bool) -> Result<Block> {
+        let corrupt = |reason: String| self.corrupt_block(i, reason);
         let block = match (&self.format, self.tree) {
             (BlockFormat::Columns(specs), Tree::Rows) => {
                 let meta = self

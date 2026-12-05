@@ -237,7 +237,18 @@ struct EntriesSource {
     block: usize,
     current: Option<(Vec<u64>, Arc<crate::Block>)>,
     pos: usize,
+    /// Blocks of `runs[run]` read ahead in one read, in order: the block and its bytes.
+    ahead: std::collections::VecDeque<(usize, Vec<u8>)>,
+    /// The read's buffer, kept between reads.
+    span: Vec<u8>,
+    /// The bytes the next read ahead may take (it doubles up to [`ENTRIES_SPAN`]).
+    span_max: usize,
 }
+
+/// The bytes of blocks an entries source reads ahead at once at first, and at most: a scan
+/// that goes on reads its blocks in a few large reads, one that stops early reads little.
+const ENTRIES_SPAN_FIRST: usize = 16 << 10;
+const ENTRIES_SPAN: usize = 256 << 10;
 
 /// Groups a scan hints ahead of the one it loads ([`LsmColumnScan::hint_ahead`]): reads in
 /// flight on a latency-bound disk, a few chunks each (32 measured slower than 8 deployed: the
@@ -538,6 +549,9 @@ impl LsmColumnScan {
                     block: 0,
                     current: None,
                     pos: 0,
+                    ahead: std::collections::VecDeque::new(),
+                    span: Vec::new(),
+                    span_max: ENTRIES_SPAN_FIRST,
                 }));
             }
         }
@@ -598,11 +612,34 @@ impl LsmColumnScan {
             if e.block >= handle.block_count() {
                 e.run += 1;
                 e.block = 0;
+                e.ahead.clear();
                 continue;
             }
             let b = e.block;
             e.block += 1;
-            let block = handle.block(b)?;
+            if e.ahead.front().is_some_and(|(at, _)| *at != b) {
+                e.ahead.clear();
+            }
+            let block = match handle.block_if_cached(b) {
+                Some(block) => {
+                    e.ahead.pop_front();
+                    block
+                }
+                None => {
+                    if e.ahead.is_empty() {
+                        // The blocks from `b` on in one read, each then decoded from its bytes.
+                        let ranges = handle.read_block_span(b, e.span_max, &mut e.span)?;
+                        e.span_max = (2 * e.span_max).min(ENTRIES_SPAN);
+                        for (k, r) in ranges.into_iter().enumerate() {
+                            e.ahead.push_back((b + k, e.span[r].to_vec()));
+                        }
+                    }
+                    match e.ahead.pop_front() {
+                        Some((_, bytes)) => handle.block_from(b, bytes)?,
+                        None => handle.block(b)?,
+                    }
+                }
+            };
             let seqs = (0..block.len())
                 .map(|k| crate::key::row_sequence(block.key(k)).expect("row keys"))
                 .collect();
@@ -614,6 +651,128 @@ impl LsmColumnScan {
             };
             e.current = Some((seqs, block));
         }
+    }
+
+    /// The sequences at entries source `i`'s position that lie below `b` (every other
+    /// source's head) and before its block's last one (whose entries may go on in the next
+    /// block), at most `units`: each resolved as the merge resolves it (its newest entry
+    /// `≤ T`; a put is emitted if it passes the filters), a put's values decoded straight into
+    /// the output columns. Returns the sequences examined and the last one.
+    fn entries_run(
+        &mut self,
+        i: usize,
+        b: u64,
+        units: usize,
+        out: &mut Out,
+    ) -> Result<(usize, Option<u64>)> {
+        let Source::Entries(e) = &mut self.sources[i] else {
+            return Ok((0, None));
+        };
+        let Some((seqs, block)) = e.current.take() else {
+            return Ok((0, None));
+        };
+        let (run, at) = (e.runs[e.run].clone(), e.block.saturating_sub(1));
+        let mut pos = e.pos;
+        // Stored slot and scan slot of every slot read, by stored slot; the scan slots beyond
+        // the output's (read by a filter only) get a column for the run.
+        let mut wanted: Vec<(usize, usize)> = (0..self.slots.len())
+            .filter(|k| !self.reads[*k].0)
+            .map(|k| (self.slots[k], k))
+            .collect();
+        wanted.sort_unstable();
+        for c in &self.slots[self.columns..] {
+            out.columns.push(Column::empty(self.types[*c]));
+        }
+        let slots = self.slots.len() as u64;
+        let mut missing = Vec::new();
+        let last_seq = *seqs.last().expect("a block holds an entry");
+        let mut done = 0;
+        let mut last = None;
+        let mut result = Ok(());
+        while done < units && seqs[pos] < b && seqs[pos] != last_seq {
+            let s = seqs[pos];
+            let mut end = pos + 1;
+            while seqs[end] == s {
+                end += 1;
+            }
+            let newest = (pos..end).find(|k| block.ts(*k) <= self.ts);
+            pos = end;
+            done += 1;
+            last = Some(s);
+            self.stats.scan.rows_merged += 1;
+            self.stats.scan.rows_examined += 1;
+            let Some(k) = newest.filter(|k| block.is_put(*k)) else {
+                continue;
+            };
+            match block.append_columns(k, &wanted, &mut out.columns, &mut missing) {
+                Ok(true) => {
+                    for c in missing.drain(..) {
+                        out.columns[c].push(&self.reads[c].1);
+                    }
+                    for (c, (dropped, _)) in self.reads.iter().enumerate() {
+                        if *dropped {
+                            out.columns[c].push(&Value::Null);
+                        }
+                    }
+                    self.stats.values_decoded += slots;
+                    self.stats.scan.values_boxed += slots;
+                    let mut pass = true;
+                    for (fk, range) in self.filters.iter() {
+                        self.stats.scan.filter_evaluations += 1;
+                        // A filter-only column holds this run's rows alone.
+                        let col = &out.columns[*fk];
+                        if !range.matches(&col.get(col.len() - 1)) {
+                            pass = false;
+                            break;
+                        }
+                    }
+                    if pass {
+                        out.row_ids.push(row_id(s));
+                        self.stats.scan.rows_emitted += 1;
+                    } else {
+                        for col in &mut out.columns {
+                            col.truncate(col.len() - 1);
+                        }
+                    }
+                }
+                // A row decoded before (a cached block's): its values as the merge reads them.
+                Ok(false) => match block.value_columns(k, &self.slots) {
+                    Ok(values) => {
+                        let values = values.expect("a put of the row tree");
+                        self.stats.values_decoded += slots;
+                        self.stats.scan.values_boxed += slots;
+                        let values = values
+                            .into_iter()
+                            .zip(&self.reads)
+                            .map(|(v, (dropped, d))| match (dropped, v) {
+                                (true, _) => Value::Null,
+                                (false, Some(v)) => v,
+                                (false, None) => d.clone(),
+                            })
+                            .collect();
+                        if let Err(e) = self.emit_winner(Winner::Values(values), s, out) {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                    Err(r) => {
+                        result = Err(run.corrupt_block(at, r));
+                        break;
+                    }
+                },
+                Err(r) => {
+                    result = Err(run.corrupt_block(at, r));
+                    break;
+                }
+            }
+        }
+        out.columns.truncate(self.columns);
+        let Source::Entries(e) = &mut self.sources[i] else {
+            unreachable!("an entries source")
+        };
+        e.pos = pos;
+        e.current = Some((seqs, block));
+        result.map(|()| (done, last))
     }
 
     // ----- heads ----------------------------------------------------------------------
@@ -1977,6 +2136,20 @@ impl ColumnChunks for LsmColumnScan {
             let holders: Vec<usize> = (0..heads.len()).filter(|i| heads[*i] == Some(s)).collect();
             let i = holders[0];
             let format2 = matches!(self.sources[i], Source::Groups(_));
+            // A block of entries alone below the other heads: its rows in one run.
+            if holders.len() == 1 && matches!(self.sources[i], Source::Entries(_)) {
+                let below = (0..heads.len())
+                    .filter(|j| *j != i)
+                    .filter_map(|j| heads[j])
+                    .min()
+                    .unwrap_or(u64::MAX);
+                let (units, through) = self.entries_run(i, below, max - examined, &mut out)?;
+                if units > 0 {
+                    examined += units;
+                    last = through;
+                    continue;
+                }
+            }
             if holders.len() > 1 || !format2 || self.continued_head(i, s) {
                 self.merge(s, &mut out)?;
                 examined += 1;

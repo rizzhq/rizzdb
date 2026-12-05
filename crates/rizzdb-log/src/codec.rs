@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use rizzdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Date, Decimal, F64, IndexDef, IndexId,
+    CatalogVersion, Column, ColumnDef, ColumnId, DataType, Date, Decimal, F64, IndexDef, IndexId,
     IndexKind, Json, MAX_KEY_COLUMNS, Row, RowId, SchemaChange, TableDef, TableId, TableStorage,
     Timestamp, TimestampMicros, TxnId, Value,
 };
@@ -103,6 +103,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Bytes not read yet.
+    #[inline]
     pub fn remaining(&self) -> usize {
         self.data.len() - self.pos
     }
@@ -117,6 +118,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads `n` raw bytes.
+    #[inline]
     pub fn bytes(&mut self, n: usize) -> DecodeResult<&'a [u8]> {
         if n > self.remaining() {
             return Err("unexpected end of input".to_owned());
@@ -126,6 +128,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    #[inline]
     fn array<const N: usize>(&mut self) -> DecodeResult<[u8; N]> {
         let mut out = [0; N];
         out.copy_from_slice(self.bytes(N)?);
@@ -133,6 +136,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads a byte.
+    #[inline]
     pub fn u8(&mut self) -> DecodeResult<u8> {
         Ok(self.array::<1>()?[0])
     }
@@ -141,19 +145,23 @@ impl<'a> Reader<'a> {
         Ok(u16::from_le_bytes(self.array()?))
     }
     /// Reads a `u32`.
+    #[inline]
     pub fn u32(&mut self) -> DecodeResult<u32> {
         Ok(u32::from_le_bytes(self.array()?))
     }
     /// Reads a `u64`.
+    #[inline]
     pub fn u64(&mut self) -> DecodeResult<u64> {
         Ok(u64::from_le_bytes(self.array()?))
     }
     /// Reads an `i64`.
+    #[inline]
     pub fn i64(&mut self) -> DecodeResult<i64> {
         Ok(i64::from_le_bytes(self.array()?))
     }
     /// Reads a count of items that each occupy at least `min_size` bytes, rejecting counts the
     /// remaining input cannot hold.
+    #[inline]
     pub fn count(&mut self, min_size: usize) -> DecodeResult<usize> {
         let n = self.u32()? as usize;
         if n.saturating_mul(min_size.max(1)) > self.remaining() {
@@ -167,6 +175,7 @@ impl<'a> Reader<'a> {
         String::from_utf8(self.bytes(n)?.to_vec()).map_err(|_| "invalid UTF-8".to_owned())
     }
     /// Reads a boolean byte.
+    #[inline]
     pub fn bool(&mut self) -> DecodeResult<bool> {
         match self.u8()? {
             0 => Ok(false),
@@ -316,6 +325,7 @@ pub fn arc_str_heap(len: usize) -> usize {
 /// # Errors
 ///
 /// The framing rule that failed.
+#[inline]
 pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
     Ok(match r.u8()? {
         0 => 0,
@@ -365,14 +375,35 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
 pub fn skip_row(r: &mut Reader<'_>) -> DecodeResult<(usize, usize)> {
     let n = r.count(1)?;
     let mut heap = 16 + n * std::mem::size_of::<Value>();
+    let data = r.data;
     for _ in 0..n {
-        heap += skip_value(r)?;
+        // The common values in place, by [`skip_value`]'s rules and with its errors; the
+        // others, and any value that is cut short or malformed, by `skip_value` itself.
+        let p = r.pos;
+        let rest = data.len() - p;
+        match data.get(p) {
+            Some(0) => r.pos = p + 1,
+            Some(2) if rest >= 9 => r.pos = p + 9,
+            Some(1) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
+            Some(4 | 5 | 9) if rest >= 5 => {
+                let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes"));
+                let len = len as usize;
+                if len > rest - 5 {
+                    heap += skip_value(r)?;
+                } else {
+                    r.pos = p + 5 + len;
+                    heap += arc_str_heap(len);
+                }
+            }
+            _ => heap += skip_value(r)?,
+        }
     }
     Ok((n, heap))
 }
 
 /// Passes one encoded value of a row that [`skip_row`] has walked: by its tag and length
 /// alone (the fixed-size parts were checked then).
+#[inline]
 fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
     let n = match r.u8()? {
         0 => 0,
@@ -419,6 +450,42 @@ pub fn get_walked_row_slots(
         }
     }
     Ok(out)
+}
+
+/// [`get_walked_row_slots`] into columns: appends to `cols[c]` the value of stored slot `s`
+/// for every `(s, c)` of `wanted` (ascending by `s`), without a list of values per row.
+/// The columns of slots the stored row does not have are appended to `missing` and get no
+/// value here.
+///
+/// # Errors
+///
+/// The rule that failed; the columns may then hold a part of the row.
+pub fn append_walked_row_slots(
+    r: &mut Reader<'_>,
+    wanted: &[(usize, usize)],
+    cols: &mut [Column],
+    missing: &mut Vec<usize>,
+) -> DecodeResult<()> {
+    let n = r.count(1)?;
+    let mut slot = 0;
+    let mut w = 0;
+    while w < wanted.len() && wanted[w].0 < n {
+        let (want, first) = wanted[w];
+        while slot < want {
+            pass_value(r)?;
+            slot += 1;
+        }
+        let v = get_value(r)?;
+        slot += 1;
+        cols[first].push(&v);
+        w += 1;
+        while w < wanted.len() && wanted[w].0 == want {
+            cols[wanted[w].1].push(&v);
+            w += 1;
+        }
+    }
+    missing.extend(wanted[w..].iter().map(|(_, c)| *c));
+    Ok(())
 }
 
 /// Encodes a row id: its sequence, 8 bytes (ADR-0025 decision 5).
@@ -1147,6 +1214,76 @@ mod tests {
             let expected: Vec<Option<Value>> =
                 slots.iter().map(|s| row.values().get(*s).cloned()).collect();
             prop_assert_eq!(got, expected);
+        }
+
+        /// The decode of a walked row into columns appends, per wanted slot, the row's value
+        /// to its column, and names the columns of slots beyond the row.
+        #[test]
+        fn walked_row_slots_into_columns(
+            values in prop::collection::vec(prop::option::of(any::<i64>()), 0..8),
+            slots in prop::collection::vec(0usize..10, 0..5),
+        ) {
+            let row = Row::new(values.iter().map(|v| v.map_or(Value::Null, Value::Int64)).collect());
+            let mut w = Writer::new();
+            put_row(&mut w, &row);
+            let bytes = w.into_bytes();
+            let mut wanted: Vec<(usize, usize)> =
+                slots.iter().enumerate().map(|(c, s)| (*s, c)).collect();
+            wanted.sort_unstable();
+            let mut cols: Vec<Column> =
+                slots.iter().map(|_| Column::empty(DataType::Int64)).collect();
+            let mut missing = Vec::new();
+            for _ in 0..2 {
+                append_walked_row_slots(&mut Reader::new(&bytes), &wanted, &mut cols, &mut missing)
+                    .unwrap();
+            }
+            for (c, s) in slots.iter().enumerate() {
+                match row.values().get(*s) {
+                    Some(v) => {
+                        prop_assert_eq!(cols[c].len(), 2);
+                        prop_assert_eq!(&cols[c].get(0), v);
+                        prop_assert_eq!(&cols[c].get(1), v);
+                    }
+                    None => {
+                        prop_assert_eq!(cols[c].len(), 0);
+                        prop_assert_eq!(missing.iter().filter(|m| **m == c).count(), 2);
+                    }
+                }
+            }
+        }
+
+        /// The walk of a row equals a walk value by value (`skip_value`): the same count,
+        /// heap bytes and position, or the same error, for a row, each of its prefixes and
+        /// the row with a byte changed.
+        #[test]
+        fn the_walk_of_a_row_equals_the_walk_of_its_values(
+            values in prop::collection::vec(value(), 0..8),
+            cut in any::<prop::sample::Index>(),
+            (at, byte) in (any::<prop::sample::Index>(), any::<u8>()),
+        ) {
+            let reference = |bytes: &[u8]| {
+                let mut r = Reader::new(bytes);
+                let walked = (|| {
+                    let n = r.count(1)?;
+                    let mut heap = 16 + n * std::mem::size_of::<Value>();
+                    for _ in 0..n {
+                        heap += skip_value(&mut r)?;
+                    }
+                    Ok::<_, String>((n, heap))
+                })();
+                (walked, r.remaining())
+            };
+            let mut w = Writer::new();
+            put_row(&mut w, &Row::new(values));
+            let bytes = w.into_bytes();
+            let mut changed = bytes.clone();
+            let i = at.index(changed.len());
+            changed[i] = byte;
+            for case in [&bytes[..], &bytes[..cut.index(bytes.len() + 1)], &changed[..]] {
+                let mut r = Reader::new(case);
+                let walked = skip_row(&mut r);
+                prop_assert_eq!((walked, r.remaining()), reference(case));
+            }
         }
 
         #[test]

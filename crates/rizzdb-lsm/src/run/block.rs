@@ -3,8 +3,8 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use rizzdb_core::{Physical, Row, Timestamp, Value};
-use rizzdb_log::codec::{Reader, get_walked_row_slots, skip_row};
+use rizzdb_core::{Column, Physical, Row, Timestamp, Value};
+use rizzdb_log::codec::{Reader, append_walked_row_slots, get_walked_row_slots, skip_row};
 
 use super::{RunValue, TRAILER_LEN, Tree, count_row_materialized, decode_value, get_bytes, u32_at};
 use crate::colblock::ColumnSpec;
@@ -148,7 +148,8 @@ impl Block {
         if count == 0 || count.saturating_mul(13) > r.remaining() {
             return Err(format!("block entry count {count}"));
         }
-        let mut keys = Vec::new();
+        // A row key is 8 bytes; longer keys grow the buffer.
+        let mut keys = Vec::with_capacity(count * 8);
         let mut key_ends = Vec::with_capacity(count);
         let mut ts = Vec::with_capacity(count);
         let mut values = Vec::with_capacity(if eager { count } else { 0 });
@@ -455,6 +456,45 @@ impl Block {
             // Built by its cursor (`Block::build_row`), which holds the current row.
             Values::Chunks { .. } => Err("a value of cached chunks is built by its cursor".into()),
         }
+    }
+
+    /// [`Block::value_columns`] into columns, for a put of a row-tree block whose row is
+    /// not decoded yet: appends to `cols[c]` the value of stored slot `s` for every `(s, c)`
+    /// of `wanted` (ascending by `s`) and to `missing` the columns of slots the row does not
+    /// have. `false` (nothing appended) for any other entry: [`Block::value_columns`] reads it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Block::value`]; the columns may then hold a part of the row.
+    pub fn append_columns(
+        &self,
+        i: usize,
+        wanted: &[(usize, usize)],
+        cols: &mut [Column],
+        missing: &mut Vec<usize>,
+    ) -> std::result::Result<bool, String> {
+        let Values::LazyEntries {
+            raw,
+            ranges,
+            cells,
+            decoded,
+        } = &self.values
+        else {
+            return Ok(false);
+        };
+        let Some((start, end)) = ranges[i] else {
+            return Ok(false);
+        };
+        if cells[i].get().is_some() {
+            return Ok(false);
+        }
+        if let Some(c) = decoded {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The block's decode walked the whole row (`skip_row`).
+        let mut r = Reader::new(&raw[start as usize..end as usize]);
+        append_walked_row_slots(&mut r, wanted, cols, missing)?;
+        Ok(true)
     }
 
     /// The values of `slots` of entry `i`'s row (`None` overall: a tombstone; `None` per slot:
