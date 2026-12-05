@@ -1,7 +1,8 @@
 ---
 id: ISS-0099
 title: "A row group's dictionary costs a scan its entries twice: the check and the build"
-status: in-progress
+status: done
+closed: 2026-12-05
 priority: P2
 milestone: MS-0008
 depends: []
@@ -56,3 +57,37 @@ created: 2026-12-04
   scan's.
 - `GROUP BY` and `COUNT(DISTINCT)` of a text column with 1000 values and the selective
   reads of ISS-0087, before and after.
+
+## Outcome
+
+The larger cost was not the one the issue named. Delivered:
+
+- The check of a DICT Text chunk unpacks each offset once (as specified): about 3 % of
+  `GROUP BY` 1000 texts.
+- A chunk that holds a group's codes ends at the group's end whatever its size (the
+  Behavior's 128 rows was a first attempt that made things slower), and a stream passes a
+  chunk of 128 rows or more on as a batch after handing over the rows collected before
+  it. Found by tracing the string path: a group here has about 4 170 rows and a chunk
+  1 024, so the group's last 70 rows started a chunk that then took 950 rows of the next
+  group string by string, a fifth of all rows; the rule of ISS-0090 (end the chunk from
+  1 024 rows) never applied, a chunk being 1 024 rows at most. Every batch of a
+  dictionary's group is now codes without strings outside it, so the aggregate's per-code
+  path takes every batch.
+- Not done: the built dictionary kept with the cached chunk (`text_dict` is still a
+  sixth of `GROUP BY` 1000 texts), groups that close by rows.
+
+Measurements (the session, in memory, the comparison's 1M-row `facts`, column-primary,
+medians of 9, two alternating runs, ms; before is commit 8b4b155):
+
+| statement | before | after | DuckDB |
+|---|---|---|---|
+| `GROUP BY` 1000 texts | 77–87 | 36 | 6.5 |
+| `GROUP BY` 5 texts | 24 | 13 | 6.5 |
+| `GROUP BY` two keys (integers × texts) | 58 | 48 | 11.7 |
+| `COUNT(DISTINCT)` of 1000 texts | 100 | 75–82 | |
+| `LIKE` on 1000 texts | 138 | 114 | |
+| text equality with a sum | 18.2 | 18.1 | 7.0 |
+| ten rows by `IN` on the key, with the text | 0.05 | 0.05 | |
+| the text of 2 000 rows by a key range | 4.1 | 4.2 | |
+
+Gates: GATES

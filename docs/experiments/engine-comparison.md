@@ -399,6 +399,11 @@ Dated notes; the tables above are the first run's and are not edited.
   2 500–3 300 → 540–1 010 (sum of one column 539; SQLite 30, DuckDB 1.5); a filtered
   `LIMIT 10` 6.2 → 1.9 (column-primary 13 → 0.5). Left: the load and walk of every block
   per scan (ISS-0102), the cost model's constants (ISS-0103).
+- **2026-12-05, ISS-0099:** a chunk of dictionary codes ends at its row group's end (a
+  fifth of the rows had been added string by string after each group's end). The session,
+  column-primary, ms: `GROUP BY` 1000 texts 77–87 → 36 (DuckDB 6.5), 5 texts 24 → 13
+  (6.5), two keys 58 → 48 (11.7). Left: the dictionary built per group and scan, the
+  typed fold for a text key (ISS-0094).
 
 ## Order of work proposed
 
