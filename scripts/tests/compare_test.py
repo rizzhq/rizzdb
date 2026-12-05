@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -49,7 +50,7 @@ class Data(unittest.TestCase):
             compare.Sqlite().build(data, db)
             con = sqlite3.connect(db)
             self.assertEqual(con.execute("SELECT COUNT(*), SUM(flag) > 0 FROM facts").fetchone(), (2000, 1))
-            for cls in compare.CLASSES:
+            for cls in compare.JOB_CLASSES:
                 p = compare.plan(2000, cls)
                 p.update(warmups=0, repeats=2)
                 out = compare.Sqlite().run(db, p, 0)
@@ -62,6 +63,76 @@ class Data(unittest.TestCase):
             self.assertGreater(len(set(names["row by primary key"])), 20)
             self.assertEqual(len(con.execute(names["row by primary key"][0]).fetchall()), 1)
             con.close()
+
+    def test_the_writing_classes_run_on_sqlite_and_leave_what_their_statements_say(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, db = f"{tmp}/data", f"{tmp}/db"
+            compare.generate(data, 3000, 1)
+            pathlib.Path(db).mkdir()
+            path = compare.db_path(db, "sqlite")
+            compare.Sqlite().build(data, path)
+            before = sqlite3.connect(path).execute("SELECT COUNT(*), SUM(amount), SUM(qty) FROM facts").fetchone()
+            work, other = f"{tmp}/work", f"{tmp}/mixed"  # each class starts from the loaded database
+            shutil.copyfile(path, work)
+            shutil.copyfile(path, other)
+            p = compare.plan(3000, "write")
+            self.assertTrue(p["writing"])
+            out = compare.run_engine("sqlite", db, p, 0, path=work, data=data)
+            by_name = {q["name"]: q for q in out["queries"]}
+            self.assertEqual(list(by_name), [q[0] for q in compare.queries(3000, "write")])
+            for q in p["queries"]:
+                got = by_name[q["name"]]
+                self.assertNotIn("error", got, got)
+                # Every statement once; the bulk load is one reading.
+                self.assertEqual(len(got["ms"]), len(q["sql"]) or 1)
+            con = sqlite3.connect(work)
+            after = con.execute("SELECT COUNT(*), SUM(amount), SUM(qty) FROM facts").fetchone()
+            # 200 + 5000 + 20 000 rows inserted, 200 deleted by key, some by the predicates.
+            deleted = before[0] + 25_200 - after[0]
+            self.assertGreater(deleted, 200)
+            self.assertLess(deleted, 200 + 0.1 * (before[0] + 25_200))
+            # The last check is the state the statements left.
+            self.assertEqual(by_name["delete 1 % of the rows by a predicate"]["digest"], compare.digest([after]))
+            self.assertNotIn("digest", by_name[compare.BULK_LOAD])
+            con.close()
+            self.assertFalse(pathlib.Path(work + ".load").exists())
+
+            # Mixed: the reads are timed while a second connection writes.
+            p = compare.plan(3000, "mixed")
+            p.update(warmups=1, repeats=100_000, budget_ms=150)
+            out = compare.Sqlite().run(other, p, 0)
+            self.assertEqual([q["name"] for q in out["queries"]], [q[0] for q in compare.queries(3000, "mixed")])
+            for q in out["queries"]:
+                self.assertNotIn("error", q, q)
+                self.assertNotIn("digest", q)
+                self.assertGreaterEqual(q["background"]["done"], 1)
+                self.assertGreater(len(q["ms"]), 0)
+
+            # A class that writes runs on a copy: the database is as it was, the copy is gone.
+            size = pathlib.Path(path).stat().st_size
+            res = compare.run_fresh("sqlite", db, "write", 3000, 0, names=["insert 1000 rows in one statement"])
+            self.assertEqual([q["name"] for q in res["queries"]], ["insert 1000 rows in one statement"])
+            self.assertNotIn("error", res["queries"][0])
+            self.assertEqual(pathlib.Path(path).stat().st_size, size)
+            self.assertEqual(sorted(f.name for f in pathlib.Path(db).iterdir()), ["sqlite"])
+
+    def test_write_statements_are_new_rows_and_each_engine_s_form(self):
+        qs = {q[0]: q for q in compare.queries(1000, "write")}
+        one = qs["insert a row, a commit each"]
+        self.assertEqual(one[2]["repeats"], len(one[1]))
+        ids = [int(sql.split("(")[1].split(",")[0]) for sql in one[1]]
+        self.assertEqual(ids, list(range(1001, 1201)))
+        self.assertEqual(qs["insert 5000 rows in one statement"][1][0].count("), ("), 4999)
+        # The same statements whenever they are asked for.
+        self.assertEqual(compare.queries(1000, "write"), compare.queries(1000, "write"))
+        update = "UPDATE facts SET qty = qty + 1 WHERE amount <= 10"
+        self.assertEqual(compare.clickhouse_write(update),
+                         "ALTER TABLE facts UPDATE qty = qty + 1 WHERE amount <= 10 SETTINGS mutations_sync = 2")
+        for sql in ("DELETE FROM facts WHERE id = 3", "INSERT INTO facts VALUES (1, 'a')"):
+            self.assertEqual(compare.clickhouse_write(sql), sql)
+        self.assertTrue(compare.is_read("  select 1"))
+        self.assertTrue(compare.is_read("WITH t AS (SELECT 1) SELECT * FROM t"))
+        self.assertFalse(compare.is_read(update))
 
     def test_a_plan_keeps_only_the_named_queries(self):
         p = compare.plan(1000, "cold", ["first query: row by key"])
@@ -98,6 +169,40 @@ class Results(unittest.TestCase):
         # The rows compared are those of the first statement, however many repeats ran.
         self.assertEqual(out[0]["digest"], compare.digest([[1]]))
         self.assertIn("no such thing", out[1]["error"])
+
+    def test_a_query_s_own_repeats_its_check_and_its_background_statements(self):
+        calls, behind = [], []
+
+        def execute(sql):
+            calls.append(sql)
+            return [[len(calls)]]
+
+        def beside():
+            def write(sql):
+                behind.append(sql)
+                if sql == "bad":
+                    raise ValueError("refused")
+            return write
+
+        p = {"warmups": 2, "repeats": 5, "queries": [
+            {"name": "w", "sql": ["u1", "u2", "u3"], "warmups": 0, "repeats": 3, "check": "c"},
+            {"name": "m", "sql": ["r"], "warmups": 0, "repeats": 4, "background": ["b1"], "pace_ms": 0},
+            {"name": "x", "sql": ["r"], "background": ["bad", "never"]},
+            {"name": "load", "sql": [], "build": True}]}
+        out = compare.run_queries(execute, p, beside=beside)
+        self.assertEqual(calls[:4], ["u1", "u2", "u3", "c"])
+        self.assertEqual(len(out[0]["ms"]), 3)
+        # The rows compared are the check's.
+        self.assertEqual(out[0]["digest"], compare.digest([[4]]))
+        self.assertEqual(out[1]["background"]["done"], 1)
+        self.assertNotIn("digest", out[1])
+        self.assertEqual(len(out[1]["ms"]), 4)
+        self.assertIn("background: ValueError: refused", out[2]["error"])
+        self.assertEqual(behind, ["b1", "bad"])
+        # The bulk load is not a statement: `run_engine` times it.
+        self.assertEqual([q["name"] for q in out], ["w", "m", "x"])
+        # Without a second connection a query with background statements is an error.
+        self.assertIn("no second connection", compare.run_queries(execute, p)[1]["error"])
 
     def test_a_slow_query_warms_up_less_and_stops_past_its_budget(self):
         now = [0.0]
@@ -136,12 +241,25 @@ class Results(unittest.TestCase):
         self.assertIn("- rizzdb-column, scan, q: unsupported", text)
         self.assertIn("| duckdb | 5.00 | 2 | 3 |", text)
 
+    def test_the_report_of_a_mixed_class_has_the_tail_and_the_writes_a_second(self):
+        def result(engine, ms, done, seconds):
+            return {"engine": engine, "class": "mixed",
+                    "queries": [{"name": "q", "ms": ms, "nrows": 1, "background": {"done": done, "s": seconds}}]}
+
+        text = compare.report([result("sqlite", [1.0] * 99 + [50.0], 300, 2.0), result("duckdb", [2.0, 4.0], 90, 1.0)])
+        lines = text.splitlines()
+        self.assertIn("| q | 3.00 (3.0x) | **1.00** |  |", lines)
+        at = lines.index("### mixed: the reads' 99th percentile (ms) and the writes done a second")
+        self.assertEqual(lines[at + 4], "| q | 4.00; 90/s | 50.00; 150/s |")
+
 
 class Job(unittest.TestCase):
     def test_each_engine_and_class_is_a_task_three_times(self):
         modes = compare.task_modes()
-        self.assertEqual(len(modes), len(compare.ENGINES) * len(compare.CLASSES) * 3)
-        self.assertEqual(len(set(modes)), len(compare.ENGINES) * len(compare.CLASSES))
+        # The job runs the reading classes: its file system is memory.
+        self.assertEqual(compare.JOB_CLASSES, ("scan", "serving", "cold"))
+        self.assertEqual(len(modes), len(compare.ENGINES) * len(compare.JOB_CLASSES) * 3)
+        self.assertEqual(len(set(modes)), len(compare.ENGINES) * len(compare.JOB_CLASSES))
         self.assertEqual(modes[0], ("rizzdb-row", "scan"))
         self.assertEqual(modes[: len(modes) // 3], modes[len(modes) // 3: 2 * len(modes) // 3])
 

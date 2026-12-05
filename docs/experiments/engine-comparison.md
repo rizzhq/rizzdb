@@ -141,6 +141,64 @@ file system's.
 Open: 27 ms (row-primary), 23 ms (column-primary), 25 ms (DuckDB), 0.5 ms (SQLite), 51 ms
 (ClickHouse).
 
+### Writes and a mixed load (development session, 2026-12-05)
+
+- ISS-0095. The same data (1M rows) and engines; each engine and class on a copy of its
+  built database on this session's disk, one run. A time is the median of a statement's
+  repeats (200 single-row statements, 3 to 5 of the others, each with other rows); the mixed
+  class repeats a read while a second connection writes a statement every 5 ms (a row
+  inserted or updated by key), and reports the reads' median, their 99th percentile and
+  the writes done a second.
+- Durability as each engine would be deployed for data that must survive a crash: RizzDB
+  and DuckDB as they are (a commit is synced to the log), SQLite in WAL mode with
+  `synchronous=FULL`, ClickHouse as it is (an insert is not synced; an UPDATE or DELETE is
+  a mutation of the parts, waited for).
+- **The single-row commits are not comparable here:** this machine's disk answers a sync
+  in 0.01 ms or in 2 to 4 ms depending on the file's state, not on the engine (RizzDB's
+  commit calls `fdatasync` once, measured with `strace`; the same statement took 0.13 ms
+  in one run and 4.0 ms in another). ISS-0124 measures them on a disk with a real sync.
+- The bulk load is each engine's own way to load the three tables' files: RizzDB through
+  SQL inserts in transactions of 5000 rows (it has no other), the references from the
+  files in bulk; the secondary indexes are built by all.
+
+#### write
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| insert a row, a commit each | **0.129** | 0.135 (1.1x) | 1.81 (14.1x) | 0.329 (2.6x) | 2.20 (17.1x) | yes |
+| insert 1000 rows in one statement | 7.16 (1.5x) | 7.39 (1.6x) | 132 (27.6x) | 66.45 (13.9x) | **4.76** | yes |
+| insert 5000 rows in one statement | 39.24 (2.4x) | 54.97 (3.3x) | 747 (45.2x) | 134 (8.1x) | **16.51** | yes |
+| update a row by key, a commit each | **0.134** | 2.23 (16.7x) | 2.29 (17.2x) | 0.161 (1.2x) | 672 (5034.1x) | yes |
+| update 1 % of the rows by a predicate | 2105 (152.7x) | 2723 (197.5x) | **13.78** | 197 (14.3x) | 796 (57.7x) | yes |
+| delete a row by key, a commit each | 0.159 (1.1x) | 0.185 (1.3x) | 1.32 (8.9x) | **0.148** | 579 (3913.0x) | yes |
+| delete 1 % of the rows by a predicate | 2291 (29.0x) | 2949 (37.3x) | **78.98** | 399 (5.0x) | 460 (5.8x) | yes |
+| bulk load of the three tables | 15981 (12.3x) | 24610 (18.9x) | 3357 (2.6x) | 6154 (4.7x) | **1301** |  |
+
+#### mixed
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | 0.019 (2.7x) | 0.018 (2.6x) | 0.823 (117.6x) | **0.007** | 9.90 (1414.1x) |  |
+| indexed range, limit 50, inserts beside | 0.154 (3.0x) | 0.110 (2.2x) | 2.42 (47.5x) | **0.051** | 16.73 (328.1x) |  |
+| row by primary key, updates beside | 0.018 (3.0x) | 0.018 (3.0x) | 0.908 (151.3x) | **0.006** | 60.82 (10135.9x) |  |
+| group by 10 integers, inserts beside | 224 (47.3x) | **4.74** | 8.62 (1.8x) | 63.73 (13.4x) | 20.88 (4.4x) |  |
+| sum of one column, updates beside | 204 (70.0x) | **2.91** | **2.99** | 34.55 (11.9x) | 945 (324.9x) |  |
+
+#### mixed: the reads' 99th percentile (ms) and the writes done a second
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse |
+| --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | 0.053; 195/s | 0.053; 193/s | 1.87; 195/s | 0.037; 192/s | 16.27; 107/s |
+| indexed range, limit 50, inserts beside | 0.328; 194/s | 0.236; 182/s | 4.22; 195/s | 0.138; 190/s | 32.39; 62/s |
+| row by primary key, updates beside | 0.055; 195/s | 0.043; 195/s | 2.07; 194/s | 0.030; 175/s | 87.02; 16/s |
+| group by 10 integers, inserts beside | 240; 194/s | 10.55; 195/s | 13.10; 195/s | 110; 193/s | 58.75; 46/s |
+| sum of one column, updates beside | 255; 194/s | 4.99; 195/s | 5.31; 195/s | 55.12; 192/s | 1063; 1/s |
+
+- Peak memory of the write class: RizzDB 703 (row) and 752 MiB (column), DuckDB 455,
+  SQLite 48, ClickHouse 687. RizzDB's peak is its UPDATE and DELETE by a predicate, which
+  read the whole table into memory (ISS-0122): an update of 121 rows alone takes 1.9 s and
+  685 MiB.
+
 ## Where RizzDB stands
 
 - **Serving reads through a key or an index: RizzDB is in SQLite's class and 10–100 times
@@ -354,6 +412,30 @@ factor of two, except where noted.
 - **In RizzDB:** part of the write comparison (ISS-0095): a bulk load path, and which chunk
   compression (ClickHouse and DuckDB compress text with LZ4/ZSTD and FSST).
 
+### 11. Writes: a predicate's UPDATE and DELETE scan every row into memory; no bulk load
+
+- **Measured (2026-12-05, ISS-0095):** an UPDATE or DELETE of 1 % of 1M rows by a predicate
+  on an unindexed column takes 2.1 to 2.9 s (DuckDB 14 and 79 ms, SQLite 0.2 and 0.4 s,
+  ClickHouse 0.5 to 0.8 s) and 700 MiB; the load of the three tables takes 16 s (row) and
+  25 s (column) against 1.3 (ClickHouse), 3.4 (DuckDB) and 6.2 s (SQLite).
+- **In RizzDB:** `exec_update` and `exec_delete` call `Txn::scan`, which returns every row
+  of the table as a `Row`, and evaluate the filter row by row; neither the columnar scan,
+  the pushed predicates nor an index is used. The load is SQL text parsed and executed a
+  statement of 5000 rows at a time, each row through the transaction's write set, the
+  log, the memtable and three indexes.
+- **The references:** find the rows with the same scan as a SELECT (DuckDB: a vectorized
+  scan giving row ids, then an in-place update of the column segments; SQLite: the
+  query planner's loop with a one-pass update); load in bulk by building sorted files or
+  segments directly (ClickHouse: a part per block of rows, no log; DuckDB: appends of
+  column segments, the index built after).
+- **Where RizzDB already leads:** a statement of 1000 or 5000 rows (7 and 39 ms; DuckDB
+  132 and 747, SQLite 66 and 134; only ClickHouse's unsynced insert is faster), and
+  reads beside writes: a point read keeps its 0.02 ms (p99 0.05) with 195 writes a second
+  beside it, and the column-primary scans their 3 to 5 ms; DuckDB's point read takes
+  0.8 ms, ClickHouse's 10 ms and its updates stop its scans.
+- **Issues:** ISS-0122 (the predicate's rows through the query engine, bounded memory),
+  ISS-0123 (a bulk load), ISS-0124 (the commits on a real disk).
+
 ### What RizzDB already does as well as the best
 
 - Serving reads through an index on one vCPU: a row or three columns by key in 0.01–0.04 ms,
@@ -479,6 +561,8 @@ Dated notes; the tables above are the first run's and are not edited.
 - ISS-0120 (2026-12-05): the run files' CRC-32C by carry-less multiplication (40 to 65
   GB/s instead of 13 to 17). Every scan of the row-primary table loses about 40 ms
   (`SUM(amount)` 217 → 178 ms); column-primary and cached reads are unchanged.
+- ISS-0095 (2026-12-05): the comparison has a write and a mixed class ("Writes and a
+  mixed load" above; gap 11).
 
 ## Order of work proposed
 

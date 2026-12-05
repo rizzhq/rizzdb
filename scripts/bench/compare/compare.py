@@ -9,30 +9,46 @@ they are imported only by the engine that uses them.
 
     compare.py gen --out DATA [--rows 1000000] [--seed 1]
     compare.py build --data DATA --db DB [--engines a,b]
-    compare.py run --data DATA --db DB --out results.jsonl [--engines a,b] [--classes scan,serving,cold]
+    compare.py run --data DATA --db DB --out results.jsonl [--engines a,b]
+                   [--classes scan,serving,cold,write,mixed]
     compare.py report results.jsonl
     compare.py task          # a Cloud Run job task: the mode of CLOUD_RUN_TASK_INDEX
 
 Classes: `scan` (aggregates, filters, GROUP BY, joins over the whole table), `serving` (point
 and indexed reads; each repeat another key), `cold` (a fresh process per query: open, then
-the first query). The rows of every query are compared across the engines (`digest`): a query
-whose rows differ has no ratio in the report.
+the first query), `write` (single-row commits, statements of 1000 and 5000 rows, updates and
+deletes by key and by predicate, the engine's own bulk load) and `mixed` (reads timed while a
+second thread writes at a fixed pace). The rows of every query are compared across the engines
+(`digest`): a query whose rows differ has no ratio in the report. A `write` query's rows are
+those of a check statement after its writes; a `mixed` query's rows depend on the moment and
+are not compared.
+
+The writing classes run on a copy of the engine's database, removed afterwards, with the
+durability each engine would be deployed with for data that must survive a crash: RizzDB and
+DuckDB as they are (a commit is synced to the log), SQLite in WAL mode with `synchronous=FULL`,
+ClickHouse as it is (an insert is not synced: `fsync_after_insert = 0`).
 """
 import argparse
 import hashlib
 import json
 import os
 import random
+import re
 import resource
 import shutil
 import sqlite3
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 ENGINES = ("rizzdb-row", "rizzdb-column", "duckdb", "sqlite", "clickhouse")
-CLASSES = ("scan", "serving", "cold")
+CLASSES = ("scan", "serving", "cold", "write", "mixed")
+WRITING = ("write", "mixed")  # the classes that change the database: run on a copy of it
+# The classes of the Cloud Run job: its file system is memory, where a write class would
+# measure no disk and its copy of the database would count against the task's memory.
+JOB_CLASSES = ("scan", "serving", "cold")
 SQLBENCH = os.environ.get("RIZZDB_SQLBENCH", "rizzdb-sqlbench")
 
 # ---- data --------------------------------------------------------------------------------------
@@ -169,20 +185,83 @@ def queries(rows, cls):
             ("first query: indexed range", [
                 f"SELECT id, ts, amount FROM facts WHERE ts >= {TS0 + i * 60} ORDER BY ts, id LIMIT 50"]),
         ]
+    check = "SELECT COUNT(*) AS n, SUM(amount) AS a, SUM(qty) AS q FROM facts"
+    if cls == "write":
+        sel = lambda share: max(1, int(AMOUNT_MAX * share))
+        new = iter(range(rows + 1, rows + 1_000_000))
+        rows_sql = lambda n: ", ".join(fact_sql(next(new), rng) for _ in range(n))
+        insert = lambda n: f"INSERT INTO facts VALUES {rows_sql(n)}"
+        keys = rng.sample(range(1, rows + 1), 400)
+        each = lambda sql: {"repeats": len(sql), "check": check}
+        one = [insert(1) for _ in range(200)]
+        thousand = [insert(1000) for _ in range(5)]
+        five = [insert(5000) for _ in range(4)]
+        update = [f"UPDATE facts SET amount = amount + 1 WHERE id = {k}" for k in keys[:200]]
+        update_many = [f"UPDATE facts SET qty = qty + 1 WHERE amount <= {sel(0.01)}"] * 3
+        delete = [f"DELETE FROM facts WHERE id = {k}" for k in keys[200:]]
+        delete_many = [f"DELETE FROM facts WHERE amount > {sel(0.5 + 0.01 * k)} AND amount <= {sel(0.51 + 0.01 * k)}"
+                       for k in range(3)]
+        return [
+            ("insert a row, a commit each", one, each(one)),
+            ("insert 1000 rows in one statement", thousand, each(thousand)),
+            ("insert 5000 rows in one statement", five, each(five)),
+            ("update a row by key, a commit each", update, each(update)),
+            ("update 1 % of the rows by a predicate", update_many, each(update_many)),
+            ("delete a row by key, a commit each", delete, each(delete)),
+            ("delete 1 % of the rows by a predicate", delete_many, each(delete_many)),
+            (BULK_LOAD, [], {"build": True}),
+        ]
+    if cls == "mixed":
+        n = 32
+        ids = [rng.randint(1, rows) for _ in range(n)]
+        times = [TS0 + rng.randint(1, rows) * 60 for _ in range(n)]
+        point = [f"SELECT * FROM facts WHERE id = {i}" for i in ids]
+        ranged = [f"SELECT id, ts, amount FROM facts WHERE ts >= {t} ORDER BY ts, id LIMIT 50" for t in times]
+        group = ["SELECT grp, COUNT(*) AS n, SUM(amount) AS s FROM facts GROUP BY grp"]
+        total = ["SELECT SUM(amount) AS s FROM facts"]
+        new = iter(range(rows + 1, rows + 1_000_000))
+        inserts = lambda: [f"INSERT INTO facts VALUES {fact_sql(next(new), rng)}" for _ in range(MIXED_WRITES)]
+        updates = lambda: [f"UPDATE facts SET amount = amount + 1 WHERE id = {rng.randint(1, rows)}"
+                           for _ in range(MIXED_WRITES)]
+        beside = lambda writes: {"background": writes, "pace_ms": MIXED_PACE_MS}
+        return [
+            ("row by primary key, inserts beside", point, beside(inserts())),
+            ("indexed range, limit 50, inserts beside", ranged, beside(inserts())),
+            ("row by primary key, updates beside", point, beside(updates())),
+            ("group by 10 integers, inserts beside", group, beside(inserts())),
+            ("sum of one column, updates beside", total, beside(updates())),
+        ]
     raise ValueError(cls)
+
+
+BULK_LOAD = "bulk load of the three tables"
+# A mixed query: a write starts every `MIXED_PACE_MS` at most (200 a second), for as long as
+# the reads are measured (the plan's budget); `MIXED_WRITES` statements are more than that.
+MIXED_PACE_MS = 5
+MIXED_WRITES = 2000
+
+
+def fact_sql(i, rng):
+    """Row `i` of `facts` as the values of an INSERT."""
+    types = [t for _, t in TABLES["facts"]]
+    return "(" + ", ".join(f"'{v}'" if t == "t" else str(v) for t, v in zip(types, fact_row(i, rng))) + ")"
 
 
 PLANS = {  # class: warm-ups, measured repeats, the budget of one query in ms (`run_queries`)
     "scan": (2, 7, 4000),
     "serving": (2, 21, 4000),
     "cold": (0, 1, 0),
+    "write": (0, 1, 0),  # each query states its repeats: every statement once
+    "mixed": (2, 100_000, 3000),  # the reads repeat until the budget is spent
 }
 
 
 def plan(rows, cls, names=None):
     warmups, repeats, budget = PLANS[cls]
-    qs = [{"name": n, "sql": s} for n, s in queries(rows, cls) if names is None or n in names]
-    return {"warmups": warmups, "repeats": repeats, "budget_ms": budget, "queries": qs}
+    qs = [{"name": q[0], "sql": q[1], **(q[2] if len(q) > 2 else {})} for q in queries(rows, cls)
+          if names is None or q[0] in names]
+    return {"warmups": warmups, "repeats": repeats, "budget_ms": budget, "queries": qs,
+            "writing": cls in WRITING}
 
 
 # ---- results -----------------------------------------------------------------------------------
@@ -213,30 +292,84 @@ def digest(rows):
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
 
 
-def run_queries(execute, p, clock=time.perf_counter):
+def is_read(sql):
+    head = sql.lstrip()[:6].upper()
+    return head == "SELECT" or head.startswith("WITH")
+
+
+def background(execute, statements, pace_ms, stop, done):
+    """The background statements of a mixed query, each once and in turn, a start every
+    `pace_ms` at most, until `stop` or the last one (the first always runs). `done` gets the
+    count, the seconds and the error, if any."""
+    started, n, error = time.perf_counter(), 0, None
+    try:
+        for i, sql in enumerate(statements):
+            if i > 0 and stop.is_set():
+                break
+            t = time.perf_counter()
+            execute(sql)
+            n += 1
+            rest = pace_ms / 1000 - (time.perf_counter() - t)
+            if rest > 0:
+                time.sleep(rest)
+    except Exception as e:  # noqa: BLE001 - an engine's own error type
+        error = f"{type(e).__name__}: {e}"[:300]
+    done.update(done=n, s=round(time.perf_counter() - started, 3), error=error)
+
+
+def run_queries(execute, p, clock=time.perf_counter, beside=None):
     """Runs plan `p` with `execute(sql) -> rows`; one result per query. A query that is slow
     against the plan's `budget_ms` warms up less (until a quarter of the budget) and stops
-    repeating once past the budget, with one reading at least."""
+    repeating once past the budget, with one reading at least. A query may state `warmups` and
+    `repeats` of its own, a `check` statement (its rows are the query's, after the runs) and
+    `background` statements, run by a thread through `beside()` (an `execute` of its own)
+    while the query's own statements are timed."""
     out = []
     budget = p.get("budget_ms") or 0
     for q in p["queries"]:
+        if q.get("build"):
+            continue  # the bulk load: `run_engine`
         times, rows, started, k = [], [], clock(), 0
+        warmups, repeats = q.get("warmups", p["warmups"]), q.get("repeats", p["repeats"])
+        writer, stop, wrote = None, threading.Event(), {}
         try:
-            for measured in [False] * p["warmups"] + [True] * p["repeats"]:
-                spent = (clock() - started) * 1000
-                if budget and (spent > budget / 4 if not measured else times and spent > budget):
-                    continue
-                t = clock()
-                got = execute(q["sql"][k % len(q["sql"])])
-                if measured:
-                    times.append(round((clock() - t) * 1000, 3))
-                if k == 0:  # the rows compared are the first statement's on every engine
-                    rows = got
-                k += 1
+            if q.get("background"):
+                if beside is None:
+                    raise RuntimeError("no second connection for background statements")
+                writer = threading.Thread(
+                    target=background, args=(beside(), q["background"], q.get("pace_ms", 0), stop, wrote))
+                writer.start()
+            try:
+                for measured in [False] * warmups + [True] * repeats:
+                    spent = (clock() - started) * 1000
+                    if budget and (spent > budget / 4 if not measured else times and spent > budget):
+                        if measured:
+                            break
+                        continue
+                    t = clock()
+                    got = execute(q["sql"][k % len(q["sql"])])
+                    if measured:
+                        times.append(round((clock() - t) * 1000, 3))
+                    if k == 0:  # the rows compared are the first statement's on every engine
+                        rows = got
+                    k += 1
+            finally:
+                stop.set()
+                if writer:
+                    writer.join()
+            if wrote.get("error"):
+                raise RuntimeError(f"background: {wrote['error']}")
+            if q.get("check"):
+                rows = execute(q["check"])
         except Exception as e:  # noqa: BLE001 - an engine's own error type
             out.append({"name": q["name"], "error": f"{type(e).__name__}: {e}"[:300]})
             continue
-        out.append({"name": q["name"], "ms": times, "nrows": len(rows), "digest": digest(rows)})
+        res = {"name": q["name"], "ms": times, "nrows": len(rows)}
+        if writer:
+            res["background"] = {"done": wrote["done"], "s": wrote["s"]}
+        else:
+            res["digest"] = digest(rows)
+        out.append(res)
     return out
 
 
@@ -313,7 +446,7 @@ class Rizz:
     def run(self, db, p, memory_mb):  # the embedded defaults: no memory setting
         path = db + ".plan.json"
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(p, f)
+            json.dump({**p, "queries": [q for q in p["queries"] if not q.get("build")]}, f)
         done = subprocess.run([SQLBENCH, "run", "--dir", db, "--storage", self.storage, "--plan", path],
                               check=True, stdout=subprocess.PIPE, text=True)
         os.remove(path)
@@ -323,7 +456,9 @@ class Rizz:
             if "name" in r:
                 if "rows" in r:
                     rows = r.pop("rows")
-                    r.update(nrows=len(rows), digest=digest(rows))
+                    r.update(nrows=len(rows))
+                    if "background" not in r:  # a mixed query's rows depend on the moment
+                        r["digest"] = digest(rows)
                 out["queries"].append(r)
             else:
                 out.update(r)
@@ -348,10 +483,16 @@ class Duck:
         if memory_mb:
             config["memory_limit"] = f"{memory_mb}MB"
         t = time.perf_counter()
-        con = duckdb.connect(db, read_only=True, config=config)
+        con = duckdb.connect(db, read_only=not p.get("writing"), config=config)
         open_ms = round((time.perf_counter() - t) * 1000, 3)
+
+        def beside():  # a cursor is a connection of its own to the same database
+            cur = con.cursor()
+            return lambda sql: cur.execute(sql).fetchall()
+
         try:
-            return {"open_ms": open_ms, "queries": run_queries(lambda sql: con.execute(sql).fetchall(), p)}
+            queries = run_queries(lambda sql: con.execute(sql).fetchall(), p, beside=beside)
+            return {"open_ms": open_ms, "queries": queries}
         finally:
             con.close()
 
@@ -369,14 +510,32 @@ class Sqlite:
         con.close()
 
     def run(self, db, p, memory_mb):
+        def connect():
+            if not p.get("writing"):
+                return sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            # Every statement its own transaction, synced at its commit; a reader and a writer
+            # do not block each other (WAL).
+            con = sqlite3.connect(db, isolation_level=None, check_same_thread=False, timeout=60)
+            con.execute("PRAGMA journal_mode = WAL").fetchall()
+            con.execute("PRAGMA synchronous = FULL")
+            return con
+
         t = time.perf_counter()
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con = connect()
         con.execute("SELECT COUNT(*) FROM dims").fetchall()  # the open reads the schema lazily
         open_ms = round((time.perf_counter() - t) * 1000, 3)
+        others = []
+
+        def beside():
+            others.append(connect())
+            return lambda sql: others[-1].execute(sql).fetchall()
+
         try:
-            return {"open_ms": open_ms, "queries": run_queries(lambda sql: con.execute(sql).fetchall(), p)}
+            queries = run_queries(lambda sql: con.execute(sql).fetchall(), p, beside=beside)
+            return {"open_ms": open_ms, "queries": queries}
         finally:
-            con.close()
+            for c in [con] + others:
+                c.close()
 
 
 class ClickHouse:
@@ -400,9 +559,21 @@ class ClickHouse:
             settings += f", max_memory_usage = {memory_mb * 1024 * 1024}"
 
         def execute(sql):
-            return json.loads(s.query(f"{sql} SETTINGS {settings}", "JSONCompact").bytes())["data"]
+            if is_read(sql):
+                return json.loads(s.query(f"{sql} SETTINGS {settings}", "JSONCompact").bytes())["data"]
+            s.query(clickhouse_write(sql))
+            return []
 
-        return {"open_ms": open_ms, "queries": run_queries(execute, p)}
+        return {"open_ms": open_ms, "queries": run_queries(execute, p, beside=lambda: execute)}
+
+
+def clickhouse_write(sql):
+    """A write statement as ClickHouse takes it: an UPDATE is a mutation of the table, waited
+    for; INSERT and DELETE (a lightweight delete) as they are."""
+    m = re.match(r"UPDATE (\w+) SET (.*) WHERE (.*)$", sql, re.DOTALL)
+    if m:
+        return f"ALTER TABLE {m[1]} UPDATE {m[2]} WHERE {m[3]} SETTINGS mutations_sync = 2"
+    return sql
 
 
 def engine(name):
@@ -414,30 +585,64 @@ def db_path(db, name):
     return os.path.join(db, name)
 
 
-def run_engine(name, db, p, memory_mb):
-    """One engine, one plan, in this process: the result with the process's peak memory."""
-    out = engine(name).run(db_path(db, name), p, memory_mb)
+def remove(path):
+    """A database (a file or a directory) with the files an engine keeps beside it."""
+    for p in [path] + [path + suffix for suffix in ("-wal", "-shm", ".wal", ".plan.json")]:
+        if os.path.isdir(p):
+            shutil.rmtree(p)
+        elif os.path.exists(p):
+            os.remove(p)
+
+
+def run_engine(name, db, p, memory_mb, path=None, data=None):
+    """One engine, one plan, in this process: the result with the process's peak memory. The
+    database is `path` (a copy, for a plan that writes) or the engine's under `db`. A `build`
+    query is the engine's own bulk load of `data` into a database of its own, timed whole."""
+    out = engine(name).run(path or db_path(db, name), p, memory_mb)
+    if data and any(q.get("build") for q in p["queries"]):
+        scratch = (path or db_path(db, name)) + ".load"
+        remove(scratch)
+        t = time.perf_counter()
+        engine(name).build(data, scratch)
+        out["queries"].append({"name": BULK_LOAD, "ms": [round((time.perf_counter() - t) * 1000, 3)], "nrows": 0})
+        remove(scratch)
     out.setdefault("peak_rss_kb", peak_rss_kb())
     out["disk_bytes"] = dir_bytes(db_path(db, name))
     return out
 
 
-def run_fresh(name, db, cls, rows, memory_mb, names=None):
-    """`run_engine` in a process of its own (its memory and its caches are its own)."""
+def run_fresh(name, db, cls, rows, memory_mb, names=None, data=None):
+    """`run_engine` in a process of its own (its memory and its caches are its own). A class
+    that writes runs on a copy of the engine's database, removed afterwards."""
     cmd = [sys.executable, os.path.abspath(__file__), "run-engine", "--engine", name, "--db", db,
            "--class", cls, "--rows", str(rows), "--memory-mb", str(memory_mb or 0)]
     if names:
         cmd += ["--only", json.dumps(names)]
-    done = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
+    work = None
+    if cls in WRITING:
+        source, work = db_path(db, name), db_path(db, name) + ".work"
+        remove(work)
+        if os.path.isdir(source):
+            shutil.copytree(source, work, symlinks=True)  # ClickHouse links its tables relatively
+        else:
+            shutil.copyfile(source, work)
+        cmd += ["--path", work]
+        if data:
+            cmd += ["--data", data]
+    try:
+        done = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
+    finally:
+        if work:
+            remove(work)
     if done.returncode != 0:
         return {"error": f"exit {done.returncode}", "queries": []}
     return json.loads(done.stdout.splitlines()[-1])
 
 
-def run_class(name, db, cls, rows, memory_mb):
+def run_class(name, db, cls, rows, memory_mb, data=None):
     """The results of one engine and one class: `cold` runs each query in a fresh process."""
     if cls != "cold":
-        return [run_fresh(name, db, cls, rows, memory_mb)]
+        return [run_fresh(name, db, cls, rows, memory_mb, data=data)]
     return [run_fresh(name, db, cls, rows, memory_mb, [q]) for q, _ in queries(rows, cls)]
 
 
@@ -446,7 +651,7 @@ def run_class(name, db, cls, rows, memory_mb):
 def collect(results):
     """{class: {query: {engine: [reading, ...] or {"error": ...}}}}, the digests by query, and
     the per-engine figures."""
-    table, digests, figures = {}, {}, {}
+    table, digests, figures, beside = {}, {}, {}, {}
     for r in results:
         eng, cls = r["engine"], r["class"]
         fig = figures.setdefault(eng, {"open_ms": [], "peak_rss_kb": [], "disk_bytes": None})
@@ -466,8 +671,14 @@ def collect(results):
                 cell[eng] = []
             # A warm class: the median of a task's repeats is one reading; cold: its one time.
             cell[eng].append(statistics.median(q["ms"]))
-            digests.setdefault((cls, q["name"]), {}).setdefault(q["digest"], []).append(eng)
-    return table, digests, figures
+            if q.get("digest"):
+                digests.setdefault((cls, q["name"]), {}).setdefault(q["digest"], []).append(eng)
+            if q.get("background"):
+                # The reads' 99th percentile and the background statements a second.
+                tail = sorted(q["ms"])[min(len(q["ms"]) - 1, len(q["ms"]) * 99 // 100)]
+                rate = q["background"]["done"] / max(q["background"]["s"], 1e-9)
+                beside.setdefault((cls, q["name"]), {}).setdefault(eng, []).append((tail, rate))
+    return table, digests, figures, beside
 
 
 def fmt_ms(v):
@@ -475,7 +686,7 @@ def fmt_ms(v):
 
 
 def report(results):
-    table, digests, figures = collect(results)
+    table, digests, figures, beside = collect(results)
     engines = [e for e in ENGINES if e in figures]
     lines = []
     for cls in CLASSES:
@@ -501,6 +712,21 @@ def report(results):
                 agree += ": " + " / ".join(",".join(sorted(set(v))) for v in groups.values())
             lines.append(f"| {name} | " + " | ".join(cols) + f" | {agree} |")
         lines.append("")
+        mixed = [(name, beside[(cls, name)]) for name in table[cls] if (cls, name) in beside]
+        if mixed:
+            lines += [f"### {cls}: the reads' 99th percentile (ms) and the writes done a second", "",
+                      "| query | " + " | ".join(engines) + " |", "| --- |" + " --- |" * len(engines)]
+            for name, cell in mixed:
+                cols = []
+                for e in engines:
+                    if e in cell:
+                        tail = statistics.median(t for t, _ in cell[e])
+                        rate = statistics.median(r for _, r in cell[e])
+                        cols.append(f"{fmt_ms(tail)}; {rate:.0f}/s")
+                    else:
+                        cols.append("")
+                lines.append(f"| {name} | " + " | ".join(cols) + " |")
+            lines.append("")
     lines += ["### operation", "", "| engine | open (ms) | peak memory (MiB) | on disk (MiB) |", "| --- | --- | --- | --- |"]
     for e in engines:
         f = figures[e]
@@ -520,7 +746,7 @@ def report(results):
 REPEATS = 3
 
 
-def task_modes(engines=ENGINES, classes=CLASSES, repeats=REPEATS):
+def task_modes(engines=ENGINES, classes=JOB_CLASSES, repeats=REPEATS):
     """The (engine, class) of each task: every pair `repeats` times, the pairs interleaved."""
     return [(e, c) for _ in range(repeats) for c in classes for e in engines]
 
@@ -562,6 +788,8 @@ def main(argv):
     e.add_argument("--rows", type=int, required=True)
     e.add_argument("--memory-mb", type=int, default=0)
     e.add_argument("--only")
+    e.add_argument("--path")
+    e.add_argument("--data")
     r = sub.add_parser("report")
     r.add_argument("results")
     sub.add_parser("task")
@@ -580,14 +808,15 @@ def main(argv):
         with open(args.out, "w", encoding="utf-8") as f:
             for cls in args.classes.split(","):
                 for name in args.engines.split(","):
-                    for res in run_class(name, args.db, cls, rows, args.memory_mb):
+                    for res in run_class(name, args.db, cls, rows, args.memory_mb, data=args.data):
                         res.update(engine=name)
                         res["class"] = cls
                         f.write(json.dumps(res) + "\n")
                     print(f"{name}/{cls} done", file=sys.stderr)
     elif args.cmd == "run-engine":
         names = json.loads(args.only) if args.only else None
-        print(json.dumps(run_engine(args.engine, args.db, plan(args.rows, args.cls, names), args.memory_mb)))
+        print(json.dumps(run_engine(args.engine, args.db, plan(args.rows, args.cls, names), args.memory_mb,
+                                    path=args.path, data=args.data)))
     elif args.cmd == "report":
         with open(args.results, encoding="utf-8") as f:
             print(report([json.loads(line) for line in f if line.strip()]))
