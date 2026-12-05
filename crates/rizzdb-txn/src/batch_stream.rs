@@ -8,13 +8,16 @@
 //! [`crate::txn::overlay`]'s semantics: a committed row the write set holds is dropped; own
 //! inserts and updates that pass the filter are added, in `RowId` order. A chunk can bring
 //! more rows than the current batch still takes: the surplus is kept (full batches wait in a
-//! queue), so no batch holds more than `EngineConfig::stream_batch_rows` rows.
+//! queue), so no batch holds more than `EngineConfig::stream_batch_rows` rows. The first
+//! batches built from several chunks are smaller ([`FIRST_BATCH_ROWS`], then four times as
+//! many each).
 //!
 //! A column chunk is passed in one of three ways (Phase 25a item A6b; the Phase 25 spec's
 //! "Stream append"), each counted:
 //! - **move-through** (`stream_rows_moved`): the chunk has no own write in its id range (the
 //!   next unmerged own write's `RowId` is above its `examined_through`), the current batch is
-//!   empty and the chunk holds at least `stream_batch_rows / 8` rows: its `Batch` is the next
+//!   empty and the chunk holds at least `stream_batch_rows / 8` rows (or as many as the
+//!   batch being built would take): its `Batch` is the next
 //!   batch returned, without a copy, split only beyond `stream_batch_rows`;
 //! - **bulk append** (`stream_rows_bulk`): no own write in range otherwise: the chunk is
 //!   appended column by column with `Column::append`, row ids included, up to
@@ -32,6 +35,12 @@ use rizzdb_core::{Batch, Column, ColumnId, Result, Row, RowId, TableDef, TableId
 
 use crate::table::{ChunkedRead, Fetched, Projection, RowIdRange};
 use crate::txn::{Txn, WriteOp};
+
+/// The rows of a stream's first batch built from several chunks. A statement that needs few
+/// rows over a filter few rows pass gets them after the chunks that hold these, not after a
+/// full batch of passing rows; the size grows by four a batch, so a whole scan builds a
+/// few small batches more.
+const FIRST_BATCH_ROWS: usize = 64;
 
 /// A table's visible rows as batches of columns, in `RowId` order ([`Txn::table_columns`],
 /// [`Txn::rows`]). Each batch has at most `EngineConfig::stream_batch_rows` rows and at least
@@ -55,6 +64,9 @@ pub struct BatchStream<'t> {
     /// The batch being filled.
     current: Batch,
     batch_rows: usize,
+    /// The rows at which the batch being filled is handed over: [`FIRST_BATCH_ROWS`] at
+    /// first, four times as many after each such batch, up to `batch_rows`.
+    target: usize,
     /// The cursor is exhausted (every own row merged).
     exhausted: bool,
     /// Nothing more to return.
@@ -152,6 +164,7 @@ impl<'t> BatchStream<'t> {
             ready: VecDeque::new(),
             current,
             batch_rows: txn.engine.stream_batch_rows(),
+            target: txn.engine.stream_batch_rows().min(FIRST_BATCH_ROWS),
             exhausted: false,
             finished: false,
             yielded: false,
@@ -225,10 +238,11 @@ impl<'t> BatchStream<'t> {
 
     /// Moves `current` to `ready` once it is full.
     fn full_check(&mut self) {
-        if self.current.row_ids.len() >= self.batch_rows {
+        if self.current.row_ids.len() >= self.target {
             let next = empty_batch(self.def, &self.columns);
             self.ready
                 .push_back(std::mem::replace(&mut self.current, next));
+            self.target = self.target.saturating_mul(4).min(self.batch_rows);
         }
     }
 
@@ -311,7 +325,7 @@ impl<'t> BatchStream<'t> {
         self.stats.stream_rows_bulk += n as u64;
         let mut j = 0;
         while j < n {
-            let take = (n - j).min(self.batch_rows - self.current.row_ids.len());
+            let take = (n - j).min(self.target - self.current.row_ids.len());
             self.current
                 .row_ids
                 .extend_from_slice(&batch.row_ids[j..j + take]);
@@ -339,7 +353,7 @@ impl<'t> BatchStream<'t> {
                 if batch.row_ids.is_empty() {
                     // Nothing to pass.
                 } else if self.current.row_ids.is_empty()
-                    && batch.row_ids.len() >= (self.batch_rows / 8).max(1)
+                    && batch.row_ids.len() >= (self.batch_rows / 8).clamp(1, self.target)
                 {
                     self.move_through(batch);
                 } else {

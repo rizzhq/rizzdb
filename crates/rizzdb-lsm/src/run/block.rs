@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use rizzdb_core::{Physical, Row, Timestamp, Value};
-use rizzdb_log::codec::{Reader, get_row_slots, skip_row};
+use rizzdb_log::codec::{Reader, get_walked_row_slots, skip_row};
 
 use super::{RunValue, TRAILER_LEN, Tree, count_row_materialized, decode_value, get_bytes, u32_at};
 use crate::colblock::ColumnSpec;
@@ -495,9 +495,8 @@ impl Block {
                 c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let mut r = Reader::new(&raw[start as usize..end as usize]);
-            let values = get_row_slots(&mut r, slots)?;
-            r.finish()?;
-            return Ok(Some(values));
+            // The block's decode walked the whole row (`skip_row`).
+            return Ok(Some(get_walked_row_slots(&mut r, slots)?));
         }
         match self.value(i)? {
             None => Ok(None),

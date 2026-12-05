@@ -371,18 +371,42 @@ pub fn skip_row(r: &mut Reader<'_>) -> DecodeResult<(usize, usize)> {
     Ok((n, heap))
 }
 
-/// Decodes the values of `slots` of one encoded row, skipping the others without allocating
-/// (Phase 21, projected decode): `out[i]` is slot `slots[i]`'s value, `None` for a slot the
-/// stored row does not have (stored under an older definition). Decoded values get
-/// [`get_value`]'s full checks; the whole row's framing is checked.
+/// Passes one encoded value of a row that [`skip_row`] has walked: by its tag and length
+/// alone (the fixed-size parts were checked then).
+fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
+    let n = match r.u8()? {
+        0 => 0,
+        1 => 1,
+        2 | 3 | 8 => 8,
+        4 | 5 | 9 => r.count(1)?,
+        6 => 9,
+        7 => 4,
+        t => return Err(format!("invalid value tag {t}")),
+    };
+    r.bytes(n)?;
+    Ok(())
+}
+
+/// Decodes the values of `slots` of one encoded row that [`skip_row`] has walked (a lazy
+/// block's entry; Phase 21, projected decode): `out[i]` is slot `slots[i]`'s value, `None`
+/// for a slot the stored row does not have (stored under an older definition). The slots
+/// before the last one of `slots` are passed by their lengths and the ones after it are not
+/// read, so the cost follows the position of the columns read, not the row's width.
+/// Decoded values get [`get_value`]'s full checks.
 ///
 /// # Errors
 ///
 /// The rule that failed.
-pub fn get_row_slots(r: &mut Reader<'_>, slots: &[usize]) -> DecodeResult<Vec<Option<Value>>> {
+pub fn get_walked_row_slots(
+    r: &mut Reader<'_>,
+    slots: &[usize],
+) -> DecodeResult<Vec<Option<Value>>> {
     let n = r.count(1)?;
     let mut out = vec![None; slots.len()];
-    for slot in 0..n {
+    let Some(last) = slots.iter().max() else {
+        return Ok(out);
+    };
+    for slot in 0..n.min(last + 1) {
         if slots.contains(&slot) {
             let v = get_value(r)?;
             for (o, s) in out.iter_mut().zip(slots) {
@@ -391,7 +415,7 @@ pub fn get_row_slots(r: &mut Reader<'_>, slots: &[usize]) -> DecodeResult<Vec<Op
                 }
             }
         } else {
-            skip_value(r)?;
+            pass_value(r)?;
         }
     }
     Ok(out)
@@ -1105,6 +1129,24 @@ mod tests {
             let mut w = Writer::new();
             put_row(&mut w, &row);
             prop_assert_eq!(row_len(&row), w.into_bytes().len());
+        }
+
+        /// The projected decode of a walked row equals the whole row's slots, for any slots
+        /// (repeated, out of order, beyond the row).
+        #[test]
+        fn walked_row_slots_are_the_rows(
+            values in prop::collection::vec(value(), 0..8),
+            slots in prop::collection::vec(0usize..10, 0..5),
+        ) {
+            let row = Row::new(values);
+            let mut w = Writer::new();
+            put_row(&mut w, &row);
+            let bytes = w.into_bytes();
+            prop_assert!(skip_row(&mut Reader::new(&bytes)).is_ok());
+            let got = get_walked_row_slots(&mut Reader::new(&bytes), &slots).unwrap();
+            let expected: Vec<Option<Value>> =
+                slots.iter().map(|s| row.values().get(*s).cloned()).collect();
+            prop_assert_eq!(got, expected);
         }
 
         #[test]

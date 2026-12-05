@@ -451,7 +451,7 @@ fn planned(tx: &Txn<'_>, q: &Query) -> String {
 /// fractions. On a column-primary table, a 2-column lookup (`SELECT id, a`) beats
 /// `TableColumnsScan` through 50 % (510/1 000 chooses `BitmapScan`) and switches to
 /// `TableColumnsScan` at 60 % (600/1 000). On a row-primary table, the crossover stays around
-/// 70 % (695 takes `BitmapScan`, 705 takes `RowScan`).
+/// 70 % (695 takes `BitmapScan`, 705 takes the full scan).
 #[test]
 fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
     let e = rule_engine();
@@ -471,9 +471,10 @@ fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
     assert!(planned(&tx, &q("tc", &[0, 1, 5])).contains("BitmapScan tc_a in (0, 1, 5) est=350"));
     assert!(planned(&tx, &q("tc", &[0, 1, 3])).contains("BitmapScan tc_a in (0, 1, 3) est=510"));
     assert!(planned(&tx, &q("tc", &[2, 3])).contains("TableColumnsScan tc"));
-    // Row-primary: crosses over at 70 % (700 rows): 695 chooses BitmapScan, 705 RowScan.
+    // Row-primary: crosses over at 70 % (700 rows): 695 chooses BitmapScan, 705 the
+    // full scan (the table-columns scan over its stored rows).
     assert!(planned(&tx, &q("tr", &[0, 2, 3])).contains("BitmapScan tr_a in (0, 2, 3) est=695"));
-    assert!(planned(&tx, &q("tr", &[1, 2, 3])).contains("RowScan tr"));
+    assert!(planned(&tx, &q("tr", &[1, 2, 3])).contains("TableColumnsScan tr"));
     // Pruning the filter column (`SELECT id` only, 440 rows = 44 %): both row and column-primary
     // prefer BitmapScan because the filter column is neither scanned nor evaluated.
     let or = |t: &str| {
@@ -653,11 +654,7 @@ fn an_automatic_bitmap_plan_falls_back_on_not_covered_at_run() {
         assert!(trace.fallback, "{t}: {trace:?}");
         assert_eq!(
             trace.path,
-            if t == "tc" {
-                AccessPath::TableColumns
-            } else {
-                AccessPath::Row
-            },
+            AccessPath::TableColumns,
             "{t}: the fallback's path"
         );
         assert_eq!(result, row, "{t}");
