@@ -444,6 +444,21 @@ Dated notes; the tables above are the first run's and are not edited.
   block at a time. Column-primary, 1M rows, ms: `GROUP BY` 1 000 texts 32.6 → 9.1 (DuckDB
   4.5), text and integer keys 109 → 83, the other scans 5 to 15 % faster, point reads the
   same. Found: a key range of a column-primary table reads row by row (ISS-0112).
+- ISS-0112 (2026-12-05): a key range of a column-primary table is read as columns (the
+  typed fetch by row ids). Column-primary, ms: `COUNT(*)` over 10 000 keys 20.0 → 0.9
+  (DuckDB 0.68, SQLite 0.25), 2 000 rows with a text column 4.2 → 0.7 (DuckDB 1.5). Left:
+  the row-primary range, two tree reads a row (ISS-0113: 2.2 ms).
+- ISS-0084 (2026-12-05): the groups of an aggregation in an open-addressing table of half
+  hashes, one lookup a row for batches of many groups, a dictionary code's text hashed
+  once, the group key's hash folded (texts that differ in their last bytes shared tags).
+  Column-primary, ms (DuckDB with one thread): join and `GROUP BY` text and integer into
+  100k groups 302 → 91 (41); two integers into 1M groups 370 → 193 (64); text and integer
+  into 10k groups 79 → 36 (19); 100k integers, first 10: 56 → 48 (25). Left: ISS-0114.
+- ISS-0104 (2026-12-05): a columnar scan whose columns take at most a quarter of the block
+  cache leaves its chunks there (before, every scan read and checked every chunk again).
+  Column-primary, ms: sum of three columns 12.1 → 9.4 (DuckDB 3.6), `GROUP BY` 5 texts
+  13.0 → 8.9, 1000 texts 9.2 → 6.5 (4.5), filter 10 % 6.4 → 5.2, first 10 by a column
+  8.9 → 7.2. Left: the decode and the per-slice lists (ISS-0116).
 
 ## Order of work proposed
 

@@ -182,19 +182,36 @@ impl RunHandle {
     ///
     /// As [`RunHandle::chunk`].
     pub fn chunk_for_scan(&self, g: usize, c: ChunkId) -> Result<Arc<CheckedChunk>> {
-        Ok(self.chunk_for_scan_read(g, c)?.0)
+        Ok(self.chunk_for_scan_read(g, c, false)?.0)
     }
 
     /// [`RunHandle::chunk_for_scan`], and whether the chunk was read from the file (`true`:
     /// structurally checked, its CRC verified; `false`: peeked from the cache, fully checked).
     /// Item A6b: the scan's `chunks_checked_structural` and `crc_bytes`.
     ///
+    /// With `keep` (a scan of columns small against the cache; ADR-0034, amendment of
+    /// 2026-12-05, a scan's chunks) the chunk is read through the cache as a point read's:
+    /// a hit counts as a use, a miss is read, fully checked and inserted.
+    ///
     /// # Errors
     ///
     /// As [`RunHandle::chunk`].
-    pub fn chunk_for_scan_read(&self, g: usize, c: ChunkId) -> Result<(Arc<CheckedChunk>, bool)> {
+    pub fn chunk_for_scan_read(
+        &self,
+        g: usize,
+        c: ChunkId,
+        keep: bool,
+    ) -> Result<(Arc<CheckedChunk>, bool)> {
         if let Some(cache) = &self.cache {
             let offset = self.index.entry(g).offset;
+            if keep {
+                if let Some(chunk) = cache.get_chunk(self.id(), offset, part_of(c)) {
+                    return Ok((chunk, false));
+                }
+                let chunk = Arc::new(self.read_chunk(g, c, ChunkMode::Cached)?);
+                cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+                return Ok((chunk, true));
+            }
             if let Some(chunk) = cache.peek_chunk(self.id(), offset, part_of(c)) {
                 return Ok((chunk, false));
             }
@@ -210,6 +227,8 @@ impl RunHandle {
     /// latency-bound disk (Cloud Run's image) a read costs about the same whatever its size
     /// below a few dozen KiB, and a group's chunks lie together. Each chunk gets its own
     /// bytes, and the span is dropped before this returns.
+    /// With `keep`, each is fully checked and inserted into the cache instead
+    /// ([`RunHandle::chunk_for_scan_read`]).
     ///
     /// # Errors
     ///
@@ -218,6 +237,7 @@ impl RunHandle {
         &self,
         g: usize,
         cs: &[ChunkId],
+        keep: bool,
     ) -> Result<Vec<(ChunkId, Arc<CheckedChunk>)>> {
         let Some(m) = self.groups.get(g) else {
             return Ok(Vec::new());
@@ -259,7 +279,16 @@ impl RunHandle {
             .map(|(c, r)| {
                 let own: Arc<[u8]> =
                     bytes[(r.start - start) as usize..(r.end - start) as usize].into();
-                Ok((c, Arc::new(self.check_chunk(g, c, ChunkMode::Scan, own)?)))
+                let mode = if keep {
+                    ChunkMode::Cached
+                } else {
+                    ChunkMode::Scan
+                };
+                let chunk = Arc::new(self.check_chunk(g, c, mode, own)?);
+                if let (true, Some(cache)) = (keep, &self.cache) {
+                    cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+                }
+                Ok((c, chunk))
             })
             .collect()
     }
@@ -683,6 +712,14 @@ impl RunHandle {
         self.cache
             .as_ref()
             .is_some_and(|cache| table_bytes.saturating_mul(SCAN_CACHE_SHARE) <= cache.capacity())
+    }
+
+    /// The bytes of chunks a scan may leave in this run's cache: one part in
+    /// [`SCAN_CACHE_SHARE`] of its capacity (`0` without a cache).
+    pub fn scan_cache_room(&self) -> u64 {
+        self.cache
+            .as_ref()
+            .map_or(0, |cache| cache.scan_chunk_room())
     }
 
     fn decode_block(&self, i: usize, bytes: Vec<u8>, eager: bool) -> Result<Block> {

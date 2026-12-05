@@ -3,7 +3,7 @@ id: ADR-0034
 title: "Column run format 2: row groups, typed encodings and a scan that merges only overlaps"
 status: accepted
 created: 2026-11-19
-note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column (ISS-0068); deep groups close at 2 MiB (ISS-0111)"
+note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column (ISS-0068); deep groups close at 2 MiB (ISS-0111); a scan of columns small against the cache fills it (ISS-0104)"
 ---
 
 # ADR-0034 — Column run format 2: row groups, typed encodings and a scan that merges only overlaps
@@ -289,3 +289,22 @@ The body above is unchanged. What it says that is no longer true:
   most a quarter of a shard, so below a budget of 256 MiB groups are smaller. 8 MiB was not
   taken: it gives little more and makes
   these limits sixteen times the old ones.
+
+### 2026-12-05, ISS-0104
+
+- **Changed:** decision 5's "scans only peek" holds for a scan whose chunks are large
+  against the cache. A scan whose chunks (the columns it reads, over every group of the
+  table's column runs) take at most a quarter of the block cache's capacity reads them
+  through the cache: a miss is read, fully checked and inserted, a hit is used without a
+  read or a check.
+- **Why:** a scan that only peeks reads, sizes and checks every chunk again each time it
+  runs: about 600 reads and as many CRC passes for three integer columns of 1M rows, a
+  quarter of the statement's time (ISS-0104: 11.5 ms to 9.2). The alternative rejected in
+  this ADR ("scans that fill the cache": a scan of a table larger than the cache would
+  evict the point-read working set) is still rejected for such scans; the bound of a
+  quarter of the capacity, by the bytes the scan itself reads, keeps the rest of the cache
+  for point reads and other scans, as ISS-0047 decided for row scans.
+- **Cost:** the first scan of kept columns pays the full check where it paid the fused one
+  (once per chunk while it stays cached). Several scans of different columns can together
+  turn the cache over; each alone cannot take more than a quarter.
+

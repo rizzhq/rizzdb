@@ -657,7 +657,7 @@ impl Q3Replica {
                     .iter()
                     .map(|c| {
                         let id = ChunkId::Slot(u16::try_from(*c).expect("slot"));
-                        h.chunk_for_scan_read(g, id).expect("chunk").0
+                        h.chunk_for_scan_read(g, id, false).expect("chunk").0
                     })
                     .collect();
                 let mut folds: Vec<Option<rizzdb_lsm::encoding::FusedCheck>> = read

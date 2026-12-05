@@ -25,6 +25,17 @@ fn fixture(target: usize, max: usize) -> (Fixture, RefAuthority) {
 }
 
 fn fixture_with(config: LsmConfig) -> (Fixture, RefAuthority) {
+    // The scan's own read and checks: no scan leaves its chunks in the cache (a scan that
+    // does: `fixture_keeping`).
+    fixture_keeping(LsmConfig {
+        scan_chunks: false,
+        ..config
+    })
+}
+
+/// [`fixture_with`] as `config` says: a scan of columns small against the block cache leaves
+/// its chunks there.
+fn fixture_keeping(config: LsmConfig) -> (Fixture, RefAuthority) {
     let f = Fixture::with_def(
         config,
         TableDef {
@@ -1105,7 +1116,22 @@ fn a_local_slice_filters_its_candidates_only() {
 const CHECKED_ROWS: i64 = 3_000;
 
 fn checked_table() -> H {
-    let mut h = H::new(4_096, 4_096);
+    checked(H::new(4_096, 4_096))
+}
+
+/// [`checked_table`] whose scans leave their chunks in a block cache of `memory_budget / 2`
+/// bytes when they are small against it.
+fn kept_table(memory_budget: u64) -> H {
+    checked(H::over(fixture_keeping(LsmConfig {
+        group_entries: [4_096, 4_096],
+        group_bytes: [1 << 20, 1 << 20],
+        max_group_entries: 4_096,
+        memory_budget,
+        ..roomy()
+    })))
+}
+
+fn checked(mut h: H) -> H {
     h.insert(0..CHECKED_ROWS);
     h.compact();
     let runs = h.f.lsm.load().version.rows().level(1).to_vec();
@@ -1344,6 +1370,114 @@ fn scan_rejects_a_chunk_that_fails_its_crc() {
         s.chunks_checked_structural, 0,
         "the failed read is not counted"
     );
+}
+
+/// A scan of columns small against the block cache reads them through it (ADR-0034,
+/// amendment of 2026-12-05, a scan's chunks): the first scan reads each chunk, checks it in
+/// full and leaves it; the next reads nothing from the file and returns the same rows. A
+/// scan of more than a quarter of the cache reads as before, by the columns it asks for.
+#[test]
+fn a_scan_of_columns_small_against_the_cache_leaves_its_chunks() {
+    let h = kept_table(LsmConfig::standard().memory_budget);
+    let len = |c| {
+        h.f.lsm.load().version.rows().level(1)[0].groups()[0]
+            .chunk_range(c)
+            .len() as u64
+    };
+    let (k, v) = (len(ChunkId::Slot(0)), len(ChunkId::Slot(1)));
+    let before = h.f.env.cache.stats();
+    let (first, s) = chunk_results(&h, &KV, &[]);
+    let rows: Vec<usize> = first.into_iter().map(Result::unwrap).collect();
+    assert_eq!(rows, [1_024, 1_024, 952]);
+    // Read once, fully checked: no structural or fused check.
+    assert_eq!(
+        (
+            s.crc_bytes,
+            s.chunks_checked_structural,
+            s.values_checked_fused
+        ),
+        (k + v, 0, 0)
+    );
+    assert_eq!(s.values_checked_cached, 2 * 3_000);
+    assert_eq!(h.f.env.cache.stats().inserts - before.inserts, 2);
+    // The next scan, and a scan of one of the columns: no read.
+    for columns in [&KV[..], &V[..]] {
+        let (again, s) = chunk_results(&h, columns, &[]);
+        let again: Vec<usize> = again.into_iter().map(Result::unwrap).collect();
+        assert_eq!(again, rows);
+        assert_eq!((s.crc_bytes, s.chunks_checked_structural), (0, 0));
+    }
+    assert_eq!(h.f.env.cache.stats().inserts - before.inserts, 2);
+    // A point read finds the scan's chunks.
+    let misses = h.f.env.cache.stats().misses;
+    let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq + 7);
+    assert!(h.f.lsm.get(ts(h.now), id).unwrap().is_some());
+    assert_eq!(h.f.env.cache.stats().misses, misses);
+
+    // The room is a quarter of the cache (a multiple of 4 bytes: 16 shards): with room for
+    // one column but not both, the scan of one is kept and the scan of both is not. (A cache
+    // that small holds no chunk: only the choice of the read shows.)
+    assert!(k >= 8 && v >= 8, "{k} {v}");
+    let room = (k + v - 1) / 4 * 4;
+    assert!(room >= k.max(v) && room < k + v);
+    let h = kept_table(room * 4 * 2);
+    assert_eq!(h.f.env.cache.scan_chunk_room(), room);
+    for (columns, bytes, kept) in [
+        (&K[..], k, true),
+        (&V[..], v, true),
+        (&KV[..], k + v, false),
+    ] {
+        let (results, s) = chunk_results(&h, columns, &[]);
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(s.crc_bytes, bytes, "read from the file every time");
+        assert_eq!(
+            s.chunks_checked_structural,
+            if kept { 0 } else { 2 },
+            "{columns:?}"
+        );
+    }
+    // Exactly the room: kept.
+    let room = (k + v).div_ceil(4) * 4;
+    let h = kept_table(room * 4 * 2);
+    let (_, s) = chunk_results(&h, &KV, &[]);
+    assert_eq!(s.chunks_checked_structural, 0);
+    // No columnar scan is kept where the cache says so (the tests of the scan's own checks).
+    let h = checked_table();
+    assert_eq!(h.f.env.cache.scan_chunk_room(), 0);
+    let (_, s) = chunk_results(&h, &KV, &[]);
+    assert_eq!(s.chunks_checked_structural, 2);
+}
+
+/// A corrupt chunk under a scan that keeps its chunks is the error of the read's full check,
+/// at the first slice, and is not left in the cache: a flipped bit under the old CRC (G1),
+/// and a non-minimal FOR base under a valid CRC (G7, which a scan's own read finds only at
+/// the chunk's last slice).
+#[test]
+fn a_kept_scan_rejects_a_corrupt_chunk_at_its_read() {
+    let budget = LsmConfig::standard().memory_budget;
+    let h = kept_table(budget);
+    plant(&h, ChunkId::Slot(0), false, |b| {
+        let bit = 11 * 8 + 1_500 * 12;
+        b[bit / 8] ^= 1 << (bit % 8);
+    });
+    for _ in 0..2 {
+        let (results, _) = chunk_results(&h, &K, &[]);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(rule_of(&results[0]).contains("G1"), "{results:?}");
+    }
+    assert_eq!(h.f.env.cache.stats().inserts, 0);
+    // The other column is sound and read.
+    let (results, _) = chunk_results(&h, &V, &[]);
+    assert!(results.iter().all(Result::is_ok));
+
+    let h = kept_table(budget);
+    plant_low_base(&h);
+    for _ in 0..2 {
+        let (results, _) = chunk_results(&h, &K, &[]);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(rule_of(&results[0]).contains("G7"), "{results:?}");
+    }
+    assert_eq!(h.f.env.cache.stats().inserts, 0);
 }
 
 /// The full check at cache insert: a point read inserts the chunks it reads fully checked, so

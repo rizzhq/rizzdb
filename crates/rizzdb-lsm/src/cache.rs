@@ -311,6 +311,8 @@ pub struct BlockCache {
     /// Returns true where a lookup is forbidden (the engine's commit section; debug builds
     /// assert it is false at every `get` and `insert`).
     forbidden: Option<fn() -> bool>,
+    /// Whether a columnar scan may leave its chunks here ([`BlockCache::scan_chunk_room`]).
+    scan_chunks: bool,
 }
 
 impl std::fmt::Debug for BlockCache {
@@ -350,6 +352,7 @@ impl BlockCache {
             column_values_decoded: AtomicU64::new(0),
             chunks_read: AtomicU64::new(0),
             forbidden: None,
+            scan_chunks: true,
         }
     }
 
@@ -359,6 +362,25 @@ impl BlockCache {
     pub fn with_guard(mut self, forbidden: fn() -> bool) -> Self {
         self.forbidden = Some(forbidden);
         self
+    }
+
+    /// **Test support:** no columnar scan leaves its chunks in this cache, so a test of the
+    /// scan's own read and checks runs them on a table of any size.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_scan_chunks(mut self) -> Self {
+        self.scan_chunks = false;
+        self
+    }
+
+    /// The bytes of chunks one columnar scan may leave in the cache: one part in
+    /// [`crate::run::SCAN_CACHE_SHARE`] of the capacity.
+    pub fn scan_chunk_room(&self) -> u64 {
+        if self.scan_chunks {
+            self.capacity() / crate::run::SCAN_CACHE_SHARE
+        } else {
+            0
+        }
     }
 
     fn check_allowed(&self) {
