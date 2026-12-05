@@ -687,7 +687,7 @@ impl Extremes {
 }
 
 /// A fast non-cryptographic hasher for group keys (FxHash-style multiply-rotate).
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct FxHasher(u64);
 
 impl Hasher for FxHasher {
@@ -705,6 +705,22 @@ impl Hasher for FxHasher {
     }
     fn write_u64(&mut self, n: u64) {
         self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl FxHasher {
+    /// The hash for a table that takes a bucket from the low bits and a tag from the high
+    /// ones ([`GroupTable`]). A write's multiply leaves each bit depending on the input bits
+    /// below it only, so keys that differ in high bits alone (texts by their last bytes)
+    /// differ in few bits of the state; the two halves of a full product, folded, depend on
+    /// every bit.
+    #[inline]
+    fn folded(self) -> u64 {
+        let m = u128::from(self.0) * 0x9e37_79b9_7f4a_7c15_u128;
+        // The product's two halves.
+        #[allow(clippy::cast_possible_truncation)]
+        let (low, high) = (m as u64, (m >> 64) as u64);
+        low ^ high
     }
 }
 
@@ -785,21 +801,167 @@ fn slot_physical(col: &Column, r: usize) -> Option<Physical<'_>> {
     })
 }
 
-fn hash_physical(h: &mut FxHasher, p: Physical<'_>) {
+/// What a NULL adds to a key's hash.
+const NULL_HASH: u64 = 0x6e75_6c6c;
+
+/// One value's part of a key's hash, whatever the values before it: a dictionary column's
+/// parts are computed once a code ([`rows_hash`]).
+fn value_hash(p: Physical<'_>) -> u64 {
+    let mut h = FxHasher::default();
     match p {
-        Physical::Null => h.write_u64(0x6e75_6c6c),
-        Physical::I64(x) => h.write_u64(x as u64),
-        Physical::F64(x) => x.hash(h),
-        Physical::Bool(b) => h.write_u64(u64::from(b) + 2),
+        Physical::Null => return NULL_HASH,
+        Physical::I64(x) => return x as u64,
+        Physical::Bool(b) => return u64::from(b) + 2,
+        Physical::F64(x) => x.hash(&mut h),
         Physical::Text(s) => {
             h.write(s.as_bytes());
             h.write_u64(s.len() as u64);
         }
-        Physical::Json(j) => j.hash(h),
+        Physical::Json(j) => j.hash(&mut h),
         Physical::Bytes(b) => {
             h.write(b);
             h.write_u64(b.len() as u64);
         }
+    }
+    h.0
+}
+
+fn hash_physical(h: &mut FxHasher, p: Physical<'_>) {
+    h.write_u64(value_hash(p));
+}
+
+/// [`value_hash`] of a text.
+pub(crate) fn text_hash(s: &str) -> u64 {
+    value_hash(Physical::Text(s))
+}
+
+/// [`slots_hash`] of each of `rows`, a key column at a time: integers from their slice, a
+/// column of dictionary codes from `of_code[k]` where the caller has its codes' hashes
+/// ([`text_hash`], for every code of a valid row).
+pub(crate) fn rows_hash(
+    columns: &[&Column],
+    rows: &[usize],
+    of_code: &[Option<&[u64]>],
+) -> Vec<u64> {
+    let mut hashes = vec![FxHasher::default(); rows.len()];
+    for (col, of_code) in columns.iter().zip(of_code) {
+        let valid = col.validity();
+        match (col.data(), of_code) {
+            (ColumnVec::Int64(v), _) => {
+                for (h, &r) in hashes.iter_mut().zip(rows) {
+                    h.write_u64(if valid[r] { v[r] as u64 } else { NULL_HASH });
+                }
+            }
+            (ColumnVec::Dict(d), Some(of_code)) => {
+                for (h, &r) in hashes.iter_mut().zip(rows) {
+                    h.write_u64(if valid[r] {
+                        of_code[d.codes[r] as usize]
+                    } else {
+                        NULL_HASH
+                    });
+                }
+            }
+            _ => {
+                for (h, &r) in hashes.iter_mut().zip(rows) {
+                    match slot_physical(col, r) {
+                        Some(p) => hash_physical(h, p),
+                        None => hash_physical(h, col.get(r).physical()),
+                    }
+                }
+            }
+        }
+    }
+    hashes.iter().map(|h| h.folded()).collect()
+}
+
+/// The groups of an aggregation by their keys' hashes: open addressing over slots of a
+/// hash's upper half and a group, so a probe reads one slot before it reads a key, and the
+/// table grows from the groups' stored hashes without reading a key.
+#[derive(Default)]
+pub(crate) struct GroupTable {
+    /// `0`: empty; else the hash's upper 32 bits above the group's number plus one.
+    slots: Vec<u64>,
+    /// Each group's hash, in group order.
+    hashes: Vec<u64>,
+}
+
+impl GroupTable {
+    /// The group with `hash` that `is_key` accepts.
+    #[inline]
+    pub(crate) fn find(&self, hash: u64, mut is_key: impl FnMut(usize) -> bool) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let tag = hash >> 32;
+        // Below the table's length.
+        #[allow(clippy::cast_possible_truncation)]
+        let mut i = hash as usize & mask;
+        loop {
+            let slot = self.slots[i];
+            if slot == 0 {
+                return None;
+            }
+            if slot >> 32 == tag {
+                // The lower half: the group plus one.
+                #[allow(clippy::cast_possible_truncation)]
+                let g = slot as u32 - 1;
+                if is_key(g as usize) {
+                    return Some(g);
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// Reads the first slot each of `hashes` probes, so the lookups that follow find them in
+    /// the processor's cache: the reads do not depend on one another and overlap, where a
+    /// lookup after a lookup waits for each slot in turn.
+    #[inline]
+    pub(crate) fn touch(&self, hashes: &[u64]) {
+        if self.slots.len() < 1 << 15 {
+            return; // a table that small is in the cache
+        }
+        let mask = self.slots.len() - 1;
+        let mut seen = 0;
+        for hash in hashes {
+            #[allow(clippy::cast_possible_truncation)]
+            let i = *hash as usize & mask;
+            seen ^= self.slots[i];
+        }
+        std::hint::black_box(seen);
+    }
+
+    /// A new group with `hash`: its number, the count of groups before it.
+    pub(crate) fn insert(&mut self, hash: u64) -> u32 {
+        let g = u32::try_from(self.hashes.len())
+            .ok()
+            .filter(|g| *g < u32::MAX)
+            .expect("groups fit in u32");
+        self.hashes.push(hash);
+        // At most half full.
+        if self.hashes.len() * 2 > self.slots.len() {
+            let len = (self.slots.len() * 2).max(16);
+            self.slots = vec![0; len];
+            for (g, hash) in self.hashes.iter().enumerate() {
+                // Checked above for the last group.
+                #[allow(clippy::cast_possible_truncation)]
+                Self::place(&mut self.slots, *hash, g as u32);
+            }
+        } else {
+            Self::place(&mut self.slots, hash, g);
+        }
+        g
+    }
+
+    fn place(slots: &mut [u64], hash: u64, g: u32) {
+        let mask = slots.len() - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut i = hash as usize & mask;
+        while slots[i] != 0 {
+            i = (i + 1) & mask;
+        }
+        slots[i] = (hash >> 32) << 32 | u64::from(g + 1);
     }
 }
 
@@ -810,7 +972,7 @@ pub(crate) fn key_hash(key: &[Value]) -> u64 {
     for v in key {
         hash_physical(&mut h, v.physical());
     }
-    h.finish()
+    h.folded()
 }
 
 /// [`key_hash`] of row `r` of the key `columns`.
@@ -822,7 +984,7 @@ pub(crate) fn slots_hash(columns: &[&Column], r: usize) -> u64 {
             None => hash_physical(&mut h, col.get(r).physical()),
         }
     }
-    h.finish()
+    h.folded()
 }
 
 /// Whether slot `r` of `col` holds `v`.
@@ -838,6 +1000,10 @@ pub(crate) fn slot_is(col: &Column, r: usize, v: &Value) -> bool {
 /// representation: a text and a dictionary code alike).
 #[inline]
 pub(crate) fn slots_same(a: &Column, i: usize, b: &Column, j: usize) -> bool {
+    if let (ColumnVec::Int64(x), ColumnVec::Int64(y)) = (a.data(), b.data()) {
+        let (valid, other) = (a.validity()[i], b.validity()[j]);
+        return valid == other && (!valid || x[i] == y[j]);
+    }
     match (slot_physical(a, i), slot_physical(b, j)) {
         // One shared string (a key copied from the rows of another batch): equal without
         // reading it.
@@ -1186,6 +1352,78 @@ mod tests {
         }
     }
 
+    /// Keys that differ in few bits spread over a table's buckets (the hash's low bits) and
+    /// its tags (the upper half): texts that differ in their last bytes beside a small
+    /// integer, small integers, and integers that differ in high bits only.
+    #[test]
+    fn key_hashes_spread_over_buckets_and_tags() {
+        let texts: Vec<Vec<Value>> = (0..1000)
+            .flat_map(|t| {
+                (0..10).map(move |g| vec![Value::text(&format!("tag-{t:04}")), Value::Int64(g)])
+            })
+            .collect();
+        let small: Vec<Vec<Value>> = (0..10_000).map(|i| vec![Value::Int64(i)]).collect();
+        let high: Vec<Vec<Value>> = (0..10_000).map(|i| vec![Value::Int64(i << 40)]).collect();
+        let pairs: Vec<Vec<Value>> = (0..10_000)
+            .map(|i| vec![Value::Int64(i / 100), Value::Int64(i % 100)])
+            .collect();
+        for keys in [texts, small, high, pairs] {
+            let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
+            let distinct = |f: &dyn Fn(u64) -> u64| {
+                let mut seen: Vec<u64> = hashes.iter().map(|h| f(*h)).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                seen.len()
+            };
+            assert!(distinct(&|h| h >> 32) >= 9_990, "tags of {:?}", keys[1]);
+            // 10 000 keys over 32 768 buckets fill about 8 600 when spread evenly.
+            let buckets = distinct(&|h| h & 0x7fff);
+            assert!(buckets >= 8_200, "{buckets} buckets of {:?}", keys[1]);
+        }
+    }
+
+    /// The table of groups against a map: keys whose hashes collide in the lower bits (one
+    /// probe sequence), in the upper bits (one tag) and in all bits, found again after every
+    /// growth, and a key that is not there.
+    #[test]
+    fn the_table_of_groups_equals_a_map() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(3));
+        for _ in 0..40 {
+            let mut table = GroupTable::default();
+            let mut keys: Vec<(u64, u64)> = Vec::new(); // (hash, key), by group
+            let mut map: std::collections::HashMap<(u64, u64), u32> = Default::default();
+            assert_eq!(table.find(7, |_| true), None);
+            let low_bits = rng.random_range(1..12);
+            for _ in 0..rng.random_range(0..3000) {
+                let hash = match rng.random_range(0..4) {
+                    0 => rng.random::<u64>() >> (64 - low_bits) | rng.random::<u64>() << 32,
+                    1 => u64::from(rng.random::<u32>()) | 5 << 32,
+                    2 => rng.random_range(0..4),
+                    _ => rng.random(),
+                };
+                let key = rng.random_range(0..3);
+                let found = table.find(hash, |g| keys[g] == (hash, key));
+                assert_eq!(found, map.get(&(hash, key)).copied());
+                if found.is_none() {
+                    let g = table.insert(hash);
+                    assert_eq!(g as usize, keys.len());
+                    keys.push((hash, key));
+                    map.insert((hash, key), g);
+                }
+            }
+            let hashes: Vec<u64> = keys.iter().map(|k| k.0).collect();
+            table.touch(&hashes);
+            for (g, (hash, key)) in keys.iter().enumerate() {
+                assert_eq!(
+                    table.find(*hash, |o| keys[o] == (*hash, *key)),
+                    Some(g as u32)
+                );
+                assert_eq!(table.find(*hash, |_| false), None);
+            }
+        }
+    }
+
     #[test]
     fn grouping_is_the_same_for_every_representation() {
         let values = [
@@ -1310,8 +1548,36 @@ mod tests {
                         assert_eq!(same, key == other, "{key:?}");
                     }
                 }
+                // The rows' hashes a column at a time are the hashes row by row, with a
+                // dictionary column's from its codes' texts or without.
+                let by_row: Vec<u64> = rows.iter().map(|r| slots_hash(&columns, *r)).collect();
+                let none = vec![None; columns.len()];
+                assert_eq!(rows_hash(&columns, &rows, &none), by_row);
+                let texts: Vec<Option<Vec<u64>>> = columns
+                    .iter()
+                    .map(|c| match c.data() {
+                        ColumnVec::Dict(d) if d.extra().is_empty() => {
+                            Some(d.dict.iter().map(|s| text_hash(s)).collect())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let of_code: Vec<Option<&[u64]>> = texts.iter().map(|t| t.as_deref()).collect();
+                assert_eq!(rows_hash(&columns, &rows, &of_code), by_row);
             }
         }
+        // A column of codes alone (no text outside its dictionary), hashed from the codes.
+        let mut codes = Column::new(ColumnVec::Dict(Dict::new(dict.clone())), Vec::new());
+        for i in [3, 3, 39, 0] {
+            codes.push(&Value::text(&format!("s{i:02}")));
+        }
+        codes.push(&Value::Null);
+        let of_code: Vec<u64> = dict.iter().map(|s| text_hash(s)).collect();
+        let rows = [4, 0, 2, 1, 3];
+        assert_eq!(
+            rows_hash(&[&codes], &rows, &[Some(&of_code)]),
+            rows.map(|r| key_hash(&[codes.get(r)]))
+        );
         // Exactly at and just past the dense threshold (code_count <= 2 * rows + 64).
         let one: Arc<[Arc<str>]> = (0..66).map(|i| Arc::from(format!("{i:03}"))).collect();
         let mut d = Column::new(ColumnVec::Dict(Dict::new(one)), Vec::new());

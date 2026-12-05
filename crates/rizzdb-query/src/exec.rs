@@ -264,6 +264,25 @@ pub(crate) fn top_rows_by(
         return Vec::new();
     }
     let keys: Vec<(&Column, Order)> = order_by.iter().map(|(p, o)| (outputs[*p], *o)).collect();
+    // Many rows for few: with a first key of integers without a NULL, the rows whose key is
+    // at least as good as the `limit`-th best are found on the integers alone; the full
+    // order is then taken among those.
+    if let Some((col, order)) = keys.first()
+        && let ColumnVec::Int64(v) = col.data()
+        && rows.len() >= 1024
+        && rows.len() / 8 >= limit
+        && crate::kernels::all_valid(col.validity())
+    {
+        let desc = *order == Order::Desc;
+        let mut firsts: Vec<i64> = rows.iter().map(|r| v[*r]).collect();
+        let (_, bound, _) = if desc {
+            firsts.select_nth_unstable_by(limit - 1, |a, b| b.cmp(a))
+        } else {
+            firsts.select_nth_unstable(limit - 1)
+        };
+        let bound = *bound;
+        rows.retain(|r| if desc { v[*r] >= bound } else { v[*r] <= bound });
+    }
     let cmp = |x: &usize, y: &usize| {
         for (col, order) in &keys {
             let o = cmp_slots(col, *x, *y);
@@ -278,8 +297,10 @@ pub(crate) fn top_rows_by(
         }
         tie(x, y)
     };
-    rows.select_nth_unstable_by(limit - 1, cmp);
-    rows.truncate(limit);
+    if rows.len() > limit {
+        rows.select_nth_unstable_by(limit - 1, cmp);
+        rows.truncate(limit);
+    }
     rows.sort_unstable_by(cmp);
     rows
 }
@@ -359,6 +380,15 @@ fn float_column(values: impl Iterator<Item = f64>, validity: Vec<bool>) -> Colum
 /// A dictionary column's entries (`Dict::dict`).
 type DictEntries = std::sync::Arc<[std::sync::Arc<str>]>;
 
+/// A dictionary's codes as key texts: per code seen in a valid row, its part of a key's hash
+/// and its one string ([`Aggregator::strings`]).
+#[derive(Clone)]
+struct CodeTexts {
+    dict: DictEntries,
+    hashes: Vec<u64>,
+    strings: Vec<Option<std::sync::Arc<str>>>,
+}
+
 /// The state of an aggregation folded batch by batch (Phase 21 spec, "Executor"): per group
 /// (keyed by its `GROUP BY` values; one group without `GROUP BY`) the row count, per aggregate
 /// the typed sums and the running `MIN`/`MAX`. Folding the batches of a scan in order equals
@@ -366,11 +396,22 @@ type DictEntries = std::sync::Arc<[std::sync::Arc<str>]>;
 /// extremes keep the first minimum and the last maximum, as `Iterator::min`/`max` do.
 pub(crate) struct Aggregator<'q> {
     q: &'q BoundQuery,
-    /// The hash of a group key ([`crate::kernels::key_hash`]) → the last group made with it;
-    /// `same_hash` leads from a group to the one before it with that hash (`u32::MAX`:
-    /// none). Group indexes are in first-seen order.
-    index: crate::kernels::FxMap<u64, u32>,
-    same_hash: Vec<u32>,
+    /// The groups by the hash of their keys ([`crate::kernels::key_hash`]). Group indexes
+    /// are in first-seen order.
+    table: crate::kernels::GroupTable,
+    /// One string for each text a key column of dictionary codes has given
+    /// ([`Aggregator::groups_by_hash`]): keys pushed from there hold these, so a row's key
+    /// and a group's are one text when they are one pointer, without reading the text.
+    strings: std::collections::HashSet<
+        std::sync::Arc<str>,
+        std::hash::BuildHasherDefault<crate::kernels::FxHasher>,
+    >,
+    /// Per key column, what `groups_by_hash` knows of the codes of the last dictionary it
+    /// saw there, kept while batches bring that dictionary.
+    code_texts: Vec<Option<CodeTexts>>,
+    /// The last batch grouped on its own held mostly groups of one row: the rows of the
+    /// batches after it are looked up in `table` one by one, without the batch's grouping.
+    direct: bool,
     /// One dictionary key column: the dictionary of the last batch (sorted and distinct, the
     /// `Dict` invariant) and, per code, its group (`u32::MAX`: not seen yet), so batches of one
     /// dictionary look codes up in an array.
@@ -467,8 +508,10 @@ impl<'q> Aggregator<'q> {
     pub(crate) fn new(q: &'q BoundQuery) -> Self {
         let mut a = Self {
             q,
-            index: crate::kernels::FxMap::default(),
-            same_hash: Vec::new(),
+            table: crate::kernels::GroupTable::default(),
+            direct: false,
+            strings: Default::default(),
+            code_texts: vec![None; q.group_by.len()],
             dict_groups: None,
             keys: (0..q.group_by.len())
                 .map(|k| Column::empty(q.output[k].1))
@@ -518,16 +561,7 @@ impl<'q> Aggregator<'q> {
     /// The group with a key of hash `hash` that `is_key` accepts (by the group's slot in
     /// the key columns).
     fn find_group(&self, hash: u64, is_key: impl Fn(&[Column], usize) -> bool) -> Option<u32> {
-        let mut g = *self.index.get(&hash)?;
-        loop {
-            if is_key(&self.keys, g as usize) {
-                return Some(g);
-            }
-            g = self.same_hash[g as usize];
-            if g == u32::MAX {
-                return None;
-            }
-        }
+        self.table.find(hash, |g| is_key(&self.keys, g))
     }
 
     fn group_index(&mut self, key: Vec<Value>) -> u32 {
@@ -568,19 +602,117 @@ impl<'q> Aggregator<'q> {
         }
     }
 
+    /// The group of each of `rows` by one lookup a row, the rows' hashes computed a column
+    /// at a time: for batches whose rows are mostly groups of their own.
+    fn groups_by_hash(&mut self, columns: &[&Column], rows: &[usize]) -> Vec<u32> {
+        // Per key column of dictionary codes without strings outside the dictionary: each
+        // code's hash and one string, filled for the codes of this batch's rows.
+        for (k, col) in columns.iter().enumerate() {
+            let ColumnVec::Dict(d) = col.data() else {
+                self.code_texts[k] = None;
+                continue;
+            };
+            let kept = self.code_texts[k]
+                .as_ref()
+                .is_some_and(|t| std::sync::Arc::ptr_eq(&t.dict, &d.dict));
+            if !kept {
+                // A dictionary far larger than the batch is not worth its table.
+                let fits = d.extra().is_empty() && d.dict.len() <= 16 * rows.len() + 64;
+                self.code_texts[k] = fits.then(|| CodeTexts {
+                    dict: d.dict.clone(),
+                    hashes: vec![0; d.dict.len()],
+                    strings: vec![None; d.dict.len()],
+                });
+            }
+            let Some(texts) = &mut self.code_texts[k] else {
+                continue;
+            };
+            let valid = col.validity();
+            for &r in rows {
+                let code = d.codes[r] as usize;
+                if valid[r] && texts.strings[code].is_none() {
+                    let s = &d.dict[code];
+                    let one = match self.strings.get(&**s) {
+                        Some(one) => one.clone(),
+                        None => {
+                            self.strings.insert(s.clone());
+                            s.clone()
+                        }
+                    };
+                    texts.hashes[code] = crate::kernels::text_hash(&one);
+                    texts.strings[code] = Some(one);
+                }
+            }
+        }
+        let texts = std::mem::take(&mut self.code_texts);
+        let of_code: Vec<Option<&[u64]>> = texts
+            .iter()
+            .map(|t| t.as_ref().map(|t| &t.hashes[..]))
+            .collect();
+        let hashes = crate::kernels::rows_hash(columns, rows, &of_code);
+        // The row's text of a column of codes (`None`: NULL, or another column).
+        let text_at = |k: usize, r: usize| -> Option<&std::sync::Arc<str>> {
+            let t = texts[k].as_ref()?;
+            let ColumnVec::Dict(d) = columns[k].data() else {
+                return None;
+            };
+            t.strings[d.codes[r] as usize]
+                .as_ref()
+                .filter(|_| columns[k].validity()[r])
+        };
+        let mut group_of = Vec::with_capacity(rows.len());
+        for (rows, hashes) in rows.chunks(64).zip(hashes.chunks(64)) {
+            self.table.touch(hashes);
+            for (&r, &hash) in rows.iter().zip(hashes) {
+                let found = self.find_group(hash, |keys, g| {
+                    keys.iter().zip(columns).enumerate().all(|(k, (key, col))| {
+                        match (text_at(k, r), key.data()) {
+                            (Some(s), ColumnVec::Text(v)) if key.validity()[g] => {
+                                std::sync::Arc::ptr_eq(s, &v[g]) || **s == *v[g]
+                            }
+                            _ => crate::kernels::slots_same(col, r, key, g),
+                        }
+                    })
+                });
+                group_of.push(match found {
+                    Some(g) => g,
+                    None => {
+                        for (k, (key, col)) in self.keys.iter_mut().zip(columns).enumerate() {
+                            match text_at(k, r) {
+                                Some(s) => key.push(&Value::Text(s.clone())),
+                                None => key.push_from(col, r),
+                            }
+                        }
+                        self.new_group(hash)
+                    }
+                });
+            }
+        }
+        self.code_texts = texts;
+        group_of
+    }
+
     /// The group whose key the caller has just pushed onto the key columns.
     fn new_group(&mut self, hash: u64) -> u32 {
         let g = u32::try_from(self.counts.len()).expect("groups fit in u32");
         crate::kernels::count_group_keys(1);
         crate::budget::charge(crate::budget::GROUP_BYTES);
-        let before = self.index.insert(hash, g);
-        self.same_hash.push(before.unwrap_or(u32::MAX));
+        let made = self.table.insert(hash);
+        debug_assert_eq!(made, g);
         self.counts.push(0);
-        for s in &mut self.sums {
-            s.push(Sums::default());
-        }
-        for e in &mut self.extremes {
-            e.push_group();
+        // A slot only where the aggregate reads one: sums of a column, extremes of MIN/MAX.
+        for ((s, e), agg) in self
+            .sums
+            .iter_mut()
+            .zip(&mut self.extremes)
+            .zip(&self.q.aggs)
+        {
+            if agg.column.is_some() {
+                s.push(Sums::default());
+            }
+            if matches!(agg.func, AggFunc::Min | AggFunc::Max) {
+                e.push_group();
+            }
         }
         g
     }
@@ -676,8 +808,15 @@ impl<'q> Aggregator<'q> {
                 .collect();
             match self.dict_group_of(&columns, rows) {
                 Some(group_of) => group_of,
+                None if self.direct => {
+                    let group_of = self.groups_by_hash(&columns, rows);
+                    // Few groups in all: the next batch is grouped on its own again.
+                    self.direct = self.counts.len() * 4 > rows.len();
+                    group_of
+                }
                 None => {
                     let (firsts, local) = crate::kernels::group_firsts(&columns, rows);
+                    self.direct = rows.len() >= 64 && firsts.len() * 4 > rows.len();
                     let global: Vec<u32> = firsts
                         .iter()
                         .map(|r| self.group_index_at(&columns, *r))
@@ -844,18 +983,17 @@ impl<'q> Aggregator<'q> {
         let rows = i64::try_from(rows).expect("rows fit i64");
         let mut summed = 0;
         for (a, agg) in q.aggs.iter().enumerate() {
-            let mut s = Sums::default();
             if agg.column.is_some() {
-                s.non_null = rows;
+                let mut s = Sums {
+                    non_null: rows,
+                    ..Sums::default()
+                };
                 if matches!(agg.func, AggFunc::Sum | AggFunc::Avg) {
                     s.int = sum_at(summed);
                     summed += 1;
                 }
+                self.sums[a].push(s);
             }
-            self.sums[a].push(s);
-        }
-        for e in &mut self.extremes {
-            e.push_group();
         }
     }
 

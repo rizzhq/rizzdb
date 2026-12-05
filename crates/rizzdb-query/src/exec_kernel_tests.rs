@@ -5,7 +5,8 @@
 use super::*;
 use crate::{Query, avg, count, count_star, max, min, sum};
 use proptest::prelude::*;
-use rizzdb_core::{ColumnDef, ColumnId, TableDef, TableId};
+use rizzdb_core::{ColumnDef, ColumnId, Dict, TableDef, TableId};
+use std::sync::Arc;
 
 use crate::kernels::{MAX_SPAN, group_key_values, kernel_rows};
 
@@ -561,6 +562,147 @@ fn a_limited_order_selects_the_same_groups_as_the_sort() {
             let got = run(&q, &batches, false).0;
             assert_eq!(got, sorted[..limit.min(500)].to_vec(), "{order:?} {limit}");
             assert_eq!(got, run(&q, &batches, true).0);
+        }
+    }
+}
+
+/// `batch_of` with `t` as dictionary codes over `dict` (a text not in it is kept beside it).
+fn coded(rows: &[R], dict: &DictEntries) -> (Batch, Vec<usize>) {
+    let (mut batch, sel) = all(rows.to_vec());
+    let mut text = Column::new(ColumnVec::Dict(Dict::new(dict.clone())), Vec::new());
+    for r in rows {
+        text.push(&r.4.map_or(Value::Null, |x| Value::text(&format!("s{x}"))));
+    }
+    batch.columns[4] = text;
+    (batch, sel)
+}
+
+/// Grouping by one lookup a row (batches whose rows are mostly groups of their own) equals
+/// the groups counted by hand: one, two and three keys of integers, texts and dictionary
+/// codes with NULLs, over batches of many groups, of few, of fewer than the path takes,
+/// with the same dictionary again, another one and texts outside it, and rows left out.
+#[test]
+fn many_groups_a_batch_equal_the_groups_counted_by_hand() {
+    use rand::{Rng, SeedableRng};
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(11));
+    // Dictionaries are sorted texts.
+    let dicts: Vec<DictEntries> = [(0, 400), (200, 900), (0, 40)]
+        .iter()
+        .map(|(from, to)| {
+            let mut texts: Vec<String> = (*from..*to).map(|i| format!("s{i}")).collect();
+            texts.sort();
+            texts.into_iter().map(Arc::from).collect()
+        })
+        .collect();
+    for round in 0..12 {
+        // Rows of each batch and the range their keys are drawn from: wide (every row a
+        // group), narrow (few groups), and small batches.
+        let shapes: Vec<(usize, i64)> = (0..rng.random_range(2..7))
+            .map(|_| {
+                let n = [3, 63, 64, 500, 3000][rng.random_range(0..5)];
+                (n, [4, 50, 700, 1_000_000][rng.random_range(0..4)])
+            })
+            .collect();
+        let mut batches = Vec::new();
+        let mut kept: Vec<R> = Vec::new();
+        for (n, range) in shapes {
+            let opt = |rng: &mut rand_chacha::ChaCha8Rng, range: i64| {
+                (!rng.random_bool(0.05)).then(|| rng.random_range(0..range))
+            };
+            // The batch's texts: in two of the dictionaries, in two others, or in none whole.
+            let texts = [(0, 40), (200, 400), (0, 1000)][rng.random_range(0..3)];
+            let rows: Vec<R> = (0..n)
+                .map(|_| {
+                    let k = opt(&mut rng, range).map(|k| k << 10);
+                    let v = opt(&mut rng, 1000);
+                    let t = opt(&mut rng, texts.1 - texts.0).map(|t| t + texts.0);
+                    (k, v, opt(&mut rng, range), Some(0), t)
+                })
+                .collect();
+            let (batch, mut sel) = match rng.random_range(0..3) {
+                0 => all(rows.clone()),
+                // The same dictionary for batches in a row, then another.
+                d => coded(&rows, &dicts[(round + d) % dicts.len()]),
+            };
+            if rng.random_bool(0.3) {
+                sel.retain(|_| rng.random_bool(0.8));
+            }
+            kept.extend(sel.iter().map(|i| rows[*i]));
+            batches.push((batch, sel));
+        }
+        let int = |x: Option<i64>| x.map_or(Value::Null, Value::Int64);
+        let text = |x: Option<i64>| x.map_or(Value::Null, |x| Value::text(&format!("s{x}")));
+        type Key = fn(&R) -> Vec<Option<i64>>;
+        let cases: [(&[&str], Key); 4] = [
+            (&["k", "w"], |r| vec![r.0, r.2]),
+            (&["t", "k"], |r| vec![r.4, r.0]),
+            (&["w", "t", "k"], |r| vec![r.2, r.4, r.0]),
+            (&["t", "w"], |r| vec![r.4, r.2]),
+        ];
+        for (names, key) in cases {
+            let q = Query::table("t")
+                .group_by(names.iter().copied())
+                .agg(count_star())
+                .agg(sum("v"))
+                .agg(min("v"))
+                .agg(max("v"));
+            // key -> (count, sum, min, max) of `v`.
+            type Folded = (i64, Option<i64>, Option<i64>, Option<i64>);
+            let mut expected: std::collections::BTreeMap<Vec<Option<i64>>, Folded> =
+                Default::default();
+            for r in &kept {
+                let e = expected.entry(key(r)).or_default();
+                e.0 += 1;
+                if let Some(v) = r.1 {
+                    e.1 = Some(e.1.unwrap_or(0) + v);
+                    e.2 = Some(e.2.map_or(v, |m| m.min(v)));
+                    e.3 = Some(e.3.map_or(v, |m| m.max(v)));
+                }
+            }
+            let mut expected: Vec<Vec<Value>> = expected
+                .into_iter()
+                .map(|(k, (n, s, lo, hi))| {
+                    let mut row: Vec<Value> = names
+                        .iter()
+                        .zip(k)
+                        .map(|(name, x)| if *name == "t" { text(x) } else { int(x) })
+                        .collect();
+                    row.extend([Value::Int64(n), int(s), int(lo), int(hi)]);
+                    row
+                })
+                .collect();
+            expected.sort();
+            for oracle in [false, true] {
+                let mut got = run(&q, &batches, oracle).0;
+                got.sort();
+                assert_eq!(got, expected, "round {round} {names:?}");
+            }
+        }
+    }
+}
+
+/// The first groups of many by an integer aggregate (the candidates are cut on the integers
+/// before the full order) are the sort's first: ties at the cut, NULL sums, both directions.
+#[test]
+fn the_first_of_many_groups_are_the_sorts_first() {
+    // 6000 groups; sums tie in runs of seven, every 50th group's is NULL.
+    let rows: Vec<R> = (0..6000)
+        .map(|k| {
+            let v = (k % 50 != 0).then_some((k * 7919 % 6000) / 7);
+            (Some(k), v, Some(0), Some(0), Some(0))
+        })
+        .collect();
+    let with_nulls = vec![all(rows.clone())];
+    let without: Vec<R> = rows.into_iter().filter(|r| r.1.is_some()).collect();
+    let without = vec![all(without)];
+    for batches in [&with_nulls, &without] {
+        for order in [Order::Asc, Order::Desc] {
+            let sorted = run(&summed(true).order_by("sum(v)", order), batches, false).0;
+            for limit in [1, 6, 7, 8, 100, 749, 750, 5000] {
+                let q = summed(true).order_by("sum(v)", order).limit(limit);
+                let got = run(&q, batches, false).0;
+                assert_eq!(got, sorted[..limit].to_vec(), "{order:?} {limit}");
+            }
         }
     }
 }
