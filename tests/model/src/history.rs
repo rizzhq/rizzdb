@@ -1531,6 +1531,17 @@ pub fn gen_query(rng: &mut ChaCha8Rng) -> Query {
                 push(agg, true, &mut aggs);
             }
         }
+        for (agg, sortable, p) in [
+            (count("category").distinct(), true, 0.15),
+            (count("value").distinct(), true, 0.15),
+            (sum("value").distinct(), false, 0.1),
+            (sum("id").distinct(), true, 0.1),
+            (avg("value").distinct(), false, 0.1),
+        ] {
+            if rng.random_bool(p) {
+                push(agg, sortable, &mut aggs);
+            }
+        }
         if aggs.is_empty() && groups.is_empty() {
             push(count_star(), true, &mut aggs);
         }
@@ -1538,6 +1549,7 @@ pub fn gen_query(rng: &mut ChaCha8Rng) -> Query {
             if s {
                 let name = match &agg.column {
                     None => "count(*)".to_owned(),
+                    Some(c) if agg.func.plain().1 => format!("{} {c})", agg_name(&agg)),
                     Some(c) => format!("{}({c})", agg_name(&agg)),
                 };
                 sortable.push(name);
@@ -1572,6 +1584,9 @@ fn agg_name(agg: &Agg) -> &'static str {
         AggFunc::Min => "min",
         AggFunc::Max => "max",
         AggFunc::Avg => "avg",
+        AggFunc::CountDistinct => "count(distinct",
+        AggFunc::SumDistinct => "sum(distinct",
+        AggFunc::AvgDistinct => "avg(distinct",
     }
 }
 

@@ -876,13 +876,9 @@ fn select_item_name(item: &SelectItem, idx: usize) -> String {
     match item {
         SelectItem::Wildcard => "*".to_owned(),
         SelectItem::Column { col, alias } => alias.clone().unwrap_or_else(|| col.column.clone()),
-        SelectItem::Agg { func, col, alias } => alias.clone().unwrap_or_else(|| {
-            let f = format!("{func:?}").to_lowercase();
-            match col {
-                None => format!("{f}(*)"),
-                Some(c) => format!("{f}({})", c.column),
-            }
-        }),
+        SelectItem::Agg { func, col, alias } => alias
+            .clone()
+            .unwrap_or_else(|| func.output_name(col.as_ref().map(|c| c.column.as_str()))),
         SelectItem::Expr { alias, .. } => alias.clone().unwrap_or_else(|| format!("expr_{idx}")),
     }
 }

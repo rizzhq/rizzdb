@@ -1111,6 +1111,10 @@ fn read_queries_fail_past_the_query_memory_limit() {
     assert!(over(stmt.query(&[Value::Int64(0)])));
     assert!(over(db.query("SELECT id + 1, s FROM t")));
     assert!(over(db.query("SELECT DISTINCT id, s FROM t")));
+    // A DISTINCT aggregate's set of values is metered too; ten values fit.
+    assert!(over(db.query("SELECT COUNT(DISTINCT s) FROM t")));
+    let rows = db.query("SELECT COUNT(DISTINCT g) FROM t").unwrap();
+    assert_eq!(rows.len(), 1);
     assert_eq!(pool.used(), 0);
 }
 

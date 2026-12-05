@@ -567,13 +567,7 @@ fn bind_agg_item(
     col: Option<&ColRef>,
     scope: &BindScope,
 ) -> Result<(BoundAgg, String, DataType)> {
-    let fname = match func {
-        AggFunc::Count => "count",
-        AggFunc::Sum => "sum",
-        AggFunc::Min => "min",
-        AggFunc::Max => "max",
-        AggFunc::Avg => "avg",
-    };
+    let fname = func.name();
     let Some(col) = col else {
         if func != AggFunc::Count {
             return Err(invalid("only COUNT takes *"));
@@ -589,12 +583,7 @@ fn bind_agg_item(
         ));
     };
     let sc = scope.resolve(col)?;
-    let out_type = match func {
-        AggFunc::Count => Some(DataType::Int64),
-        AggFunc::Sum => sc.data_type.sum_type(),
-        AggFunc::Avg => sc.data_type.avg_type(),
-        AggFunc::Min | AggFunc::Max => sc.data_type.is_orderable().then_some(sc.data_type),
-    };
+    let out_type = func.output_type(sc.data_type);
     let Some(out_type) = out_type else {
         return Err(invalid(format!("{fname}({:?})", sc.data_type)));
     };
@@ -604,7 +593,7 @@ fn bind_agg_item(
             column: Some(sc.col_id),
             input: sc.data_type,
         },
-        format!("{fname}({})", sc.name),
+        func.output_name(Some(&sc.name)),
         out_type,
     ))
 }

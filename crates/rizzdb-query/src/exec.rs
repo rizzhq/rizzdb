@@ -11,6 +11,7 @@ use rizzdb_core::{
     Row, RowId, Value,
 };
 
+use crate::distinct::Distinct;
 use crate::kernels::{
     Extremes, Kernel, Layout, SlotTotals, Step, Sums, accumulate, cmp_slots, group, select,
 };
@@ -361,6 +362,8 @@ pub(crate) struct Aggregator<'q> {
     sums: Vec<Vec<Sums>>,
     /// Per aggregate, per group (`MIN`, `MAX`, typed per input column).
     extremes: Vec<Extremes>,
+    /// Per aggregate: the values a `DISTINCT` one has seen (empty for another).
+    distinct: Vec<Distinct>,
     /// Phase 25a item A9: the typed kernel, when the query's shape allows it (no key or one
     /// `I64` key; only `COUNT`, and `SUM`/`AVG` of `I64` inputs), merged at `finish`.
     kernel: Option<Kernel>,
@@ -450,6 +453,7 @@ impl<'q> Aggregator<'q> {
             counts: Vec::new(),
             sums: vec![Vec::new(); q.aggs.len()],
             extremes: q.aggs.iter().map(|agg| Extremes::new(agg.input)).collect(),
+            distinct: q.aggs.iter().map(|_| Distinct::default()).collect(),
             kernel: None,
             summed: Vec::new(),
             summed_columns: Vec::new(),
@@ -610,7 +614,13 @@ impl<'q> Aggregator<'q> {
                 AggFunc::Min | AggFunc::Max => {
                     self.extremes[a].accumulate(src, rows, &group_of, agg.func == AggFunc::Min);
                 }
-                _ => accumulate(src, rows, &group_of, &mut self.sums[a]),
+                AggFunc::CountDistinct | AggFunc::SumDistinct | AggFunc::AvgDistinct => {
+                    let (rows, group_of) = self.distinct[a].first_rows(src, rows, &group_of);
+                    accumulate(src, &rows, &group_of, &mut self.sums[a]);
+                }
+                AggFunc::Count | AggFunc::Sum | AggFunc::Avg => {
+                    accumulate(src, rows, &group_of, &mut self.sums[a]);
+                }
             }
         }
     }
@@ -792,6 +802,8 @@ impl<'q> Aggregator<'q> {
                 ),
                 (AggFunc::Min | AggFunc::Max, Some(_)) => ext.into_column(out_type),
                 (func, Some(_)) => {
+                    // A distinct aggregate's sums hold each value's first row only.
+                    let func = func.plain().0;
                     let sums = &self.sums[a];
                     // NULL when no input was non-NULL (SUM/AVG); COUNT is never NULL.
                     let some: Vec<bool> = sums.iter().map(|s| s.non_null > 0).collect();
@@ -827,7 +839,7 @@ impl<'q> Aggregator<'q> {
                             sums.iter().map(|s| s.float / s.non_null.max(1) as f64),
                             some,
                         ),
-                        AggFunc::Min | AggFunc::Max => unreachable!("handled above"),
+                        _ => unreachable!("MIN and MAX are handled above, DISTINCT is taken off"),
                     }
                 }
                 (_, None) => unreachable!("only COUNT(*) has no column"),

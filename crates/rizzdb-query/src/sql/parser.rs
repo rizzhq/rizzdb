@@ -1426,6 +1426,11 @@ impl Parser {
             let name = name.clone();
             if let Some(func) = parse_agg_func_name(&name) {
                 self.pos += 2; // consume func name and '('
+                let func = if self.eat_kw("DISTINCT") {
+                    func.distinct()
+                } else {
+                    func
+                };
                 let col = if func == AggFunc::Count && self.consume_if(&Token::Star) {
                     None
                 } else {
