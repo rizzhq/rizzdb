@@ -90,4 +90,9 @@ medians of 9, two alternating runs, ms; before is commit 8b4b155):
 | ten rows by `IN` on the key, with the text | 0.05 | 0.05 | |
 | the text of 2 000 rows by a key range | 4.1 | 4.2 | |
 
-Gates: GATES
+Gates: `cargo fmt --all --check`, both clippy runs, release clippy, `cargo xtask
+check-disallowed`, `scripts/records.py check`; `cargo nextest run --workspace` 1605 passed;
+doc tests; release differentials 126 passed; rustdoc with all features;
+`RIZZDB_STORAGE=column` 1605 passed; `RIZZDB_LSM_TINY=1` 1604 passed and the known failure
+of ISS-0080. Not run: loom, `check-bench-plain.py`, the per-crate `cargo check`, rustdoc
+without features.
