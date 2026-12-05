@@ -95,4 +95,13 @@ Peak memory of the scan class: 186 MiB (before 230; SQLite 26, DuckDB 110).
 Left: about 540 ms of every scan is the load, checksum and walk of every block and the
 cursor's vector per row (ISS-0102); the cost model's constants (ISS-0103).
 
-Gates: GATES
+Gates: `cargo fmt --all --check`, both clippy runs, release clippy, `cargo xtask
+check-disallowed`, `scripts/records.py check`; `cargo nextest run --workspace` 1604 of 1605
+passed; doc tests; release differentials 126 passed; rustdoc with all features;
+`RIZZDB_STORAGE=column` 1604 of 1605; `RIZZDB_LSM_TINY=1` 1603 of 1605 with the known
+failure of ISS-0080. The one failure in all three runs was
+`measurement_runs_complete_at_small_scale`, which counted three moved columns for a result
+that now comes in two batches; its assertion now counts three a batch, and the test passes
+under the three settings (run alone; the whole suites were not run again after this
+test-only change). Not run: loom, `check-bench-plain.py`, the per-crate `cargo check`,
+rustdoc without features.
