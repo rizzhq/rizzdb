@@ -27,3 +27,18 @@ created: 2026-12-05
   amendment); the cursor builds columns without a vector per row; a column's position in
   a stored row is found without passing the columns before it (a row format change,
   ADR-0015). The comparison's scan class on the row-primary table before and after.
+
+## Notes
+
+- 2026-12-05, an experiment on commit 8b4b155 (the session, the comparison's 1M-row
+  row-primary `facts`, `COUNT(*)`, medians, ms): the lazy block decode without its walk
+  of every row's values (`skip_row`) takes 420 against 488. The walk is a framing check
+  made before any value is read; 12 % does not pay for giving it up, so that option is
+  dropped unless the others leave it as the largest part.
+- The profile without the walk (instructions): loading blocks 46 % (the checksum 12 %;
+  `read_block_bytes` 11 %, most of it a zeroed buffer that the read then fills; the rest
+  of the decode 18 %: keys copied, order checked, a cell per entry), the cursor over
+  entries 50 % (`fill_entries`; `Block::value_columns` 6.5 % even when no column is
+  read; allocation and release about 15 %).
+- So the order to try: the cursor's per-row vectors and the call for zero columns, the
+  zeroed read buffer, the decode's per-entry cells; then the row format.
