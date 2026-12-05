@@ -2136,21 +2136,22 @@ fn dict_chunks_scan_as_dictionary_columns() {
     assert_text_scans(&h);
 }
 
-/// A batch spanning row groups with different dictionaries (and a group stored PLAIN) keeps
-/// one column: the first dictionary's codes, the other groups' strings by value.
+/// Row groups with different dictionaries (and a group stored PLAIN): a chunk that holds a
+/// group's codes ends at the group's end, so each dictionary's rows are a batch of codes; a
+/// chunk of plain strings goes on into the next group, whose values it takes by value.
 #[test]
 fn a_batch_over_groups_with_different_dictionaries() {
-    let mut h = H::new(64, 64);
-    // Groups of 64 rows: the first of two strings, the second of two others, the third of
+    let mut h = H::new(32, 32);
+    // Groups of 32 rows (a chunk of codes ends at a group's end from 128 rows on): the first of two strings, the second of two others, the third of
     // distinct strings (no dictionary pays), the fourth of the first two again.
-    let text = |k: i64| match k / 64 {
+    let text = |k: i64| match k / 32 {
         0 => format!("a{}", k % 2),
         1 => format!("b{}", k % 2),
         2 => format!("distinct-{k:05}"),
         _ => format!("a{}", k % 2),
     };
     let mut muts = Vec::new();
-    for k in 0..256_i64 {
+    for k in 0..128_i64 {
         let s = h.sequence();
         let v = if k % 11 == 0 {
             Value::Null
@@ -2172,10 +2173,14 @@ fn a_batch_over_groups_with_different_dictionaries() {
             .sum();
     assert_eq!(groups, 4);
     let all = assert_text_scans(&h);
-    assert_eq!(all.len(), 1, "one batch over the four groups");
-    assert_eq!(dict_batches(&all, 1), (1, 1));
+    assert_eq!(
+        all.len(),
+        3,
+        "the two dictionaries' groups, then the plain one's and the last"
+    );
+    assert_eq!(dict_batches(&all, 1), (2, 0));
     // Per group: a batch of each group alone is its dictionary's codes, or plain strings.
-    let per_group = batches(&h, &V, &[], 64);
+    let per_group = batches(&h, &V, &[], 32);
     assert_eq!(dict_batches(&per_group, 0), (3, 0), "{}", per_group.len());
 }
 
@@ -2246,7 +2251,7 @@ fn a_second_filter_tests_the_rows_the_first_kept() {
     assert_eq!(s.values_decoded, 0, "{s:?}");
 }
 
-/// A chunk of dictionary codes with a thousand rows or more ends at the group's end: the
+/// A chunk of dictionary codes ends at the group's end: the
 /// next group's dictionary is another, and its rows start the next chunk as codes. A scan
 /// without a dictionary column fills its chunk across groups.
 #[test]
@@ -2268,6 +2273,12 @@ fn a_chunk_of_codes_ends_at_its_group() {
     let sizes: Vec<usize> = coded.iter().map(rizzdb_core::Batch::len).collect();
     assert_eq!(sizes, [2_048, 2_048, 2_048]);
     assert_eq!(dict_batches(&coded, 1), (3, 0));
+    // Chunks that do not divide a group: its last rows are a short chunk of codes, and no
+    // batch holds a string outside its dictionary.
+    let coded = batches(&h, &KV, &[], 1_000);
+    let sizes: Vec<usize> = coded.iter().map(rizzdb_core::Batch::len).collect();
+    assert_eq!(sizes, [1_000, 1_000, 48].repeat(3));
+    assert_eq!(dict_batches(&coded, 1), (9, 0));
     let keys = batches(&h, &K, &[], 100_000);
     assert_eq!(keys.len(), 1);
     assert_text_scans(&h);
