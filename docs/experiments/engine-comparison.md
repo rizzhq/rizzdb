@@ -393,6 +393,12 @@ Dated notes; the tables above are the first run's and are not edited.
 - **2026-12-05, ISS-0092:** `COUNT`, `SUM` and `AVG` take `DISTINCT`. The session,
   column-primary, ms: `COUNT(DISTINCT)` of 1000 integers in 1M rows 11.1 (DuckDB 3.9;
   before: a parse error). Left: a dense set for few values (ISS-0101).
+- **2026-12-05, ISS-0086 (gap 1):** a row-primary table's full scan goes through the
+  columnar cursor over stored rows (only the read columns decoded, ranges pushed), and a
+  stream's first batches are small. The session, row-primary, ms: every scan statement
+  2 500–3 300 → 540–1 010 (sum of one column 539; SQLite 30, DuckDB 1.5); a filtered
+  `LIMIT 10` 6.2 → 1.9 (column-primary 13 → 0.5). Left: the load and walk of every block
+  per scan (ISS-0102), the cost model's constants (ISS-0103).
 
 ## Order of work proposed
 

@@ -1,7 +1,8 @@
 ---
 id: ISS-0086
 title: "A scan of a row-primary table decodes only the columns it reads"
-status: in-progress
+status: done
+closed: 2026-12-05
 priority: P1
 milestone: MS-0008
 depends: []
@@ -54,3 +55,44 @@ created: 2026-12-04
   the whole scan's.
 - The comparison's scan class on the row-primary table before and after, with peak memory,
   and `LIMIT 10` over a filter on both storages.
+
+## Outcome
+
+Delivered as specified; the row format gives no column position without passing the
+columns before it, so the issue records what remains (ISS-0102). Three changes:
+
+- The planner's full scan of a row-primary LSM table is the table-columns scan, whose
+  cursor over stored rows already decoded only the read columns and tested pushed ranges;
+  a key range of such a table stays the alternative it was. The bitmap and ordered-index
+  cost rules take the table's storage, not the alternative scan's kind, so their choices
+  are the ones before (their constants are due for a new measurement, ISS-0103).
+- The projected decode of a stored row passes the columns before the last one read by
+  their lengths and does not read the ones after it (the block's decode has walked the
+  row).
+- A batch stream hands its first batch over at 64 rows and each next one at four times as
+  many: found when the new plan made `LIMIT 10` over a filter slower, because a stream
+  collected 8 192 passing rows first. It holds for column-primary tables too.
+
+Measurements (the session, in memory, the comparison's 1M-row `facts` of 16 columns,
+row-primary, medians, ms; before: the comparison's first results, 2.5–3.3 s for every
+scan statement, and 1 955–2 132 measured here on commit d0fab82 under a running test
+suite):
+
+| statement | before | after | SQLite | DuckDB |
+|---|---|---|---|---|
+| sum of one column | ~2 500 | 539 | 30 | 1.5 |
+| filter 10 % | ~2 500 | 540 | 140 | 2.9 |
+| filter 50 % | ~2 500 | 587 | 753 | 3.1 |
+| `LIKE` on a long text | ~2 500 | 722 | 81 | 35 |
+| group by 1000 texts | ~2 500 | 1 013 | 419 | 6.5 |
+| group by two keys | ~3 000 | 893 | 2 055 | 11.7 |
+| join to 1000 rows, group | ~3 000 | 656 | 1 664 | 8.6 |
+| `SELECT * ... WHERE qty = 3 LIMIT 10` | 6.2 | 1.9 | | |
+| the same on the column-primary table | 13 | 0.5 | | |
+
+Peak memory of the scan class: 186 MiB (before 230; SQLite 26, DuckDB 110).
+
+Left: about 540 ms of every scan is the load, checksum and walk of every block and the
+cursor's vector per row (ISS-0102); the cost model's constants (ISS-0103).
+
+Gates: GATES
