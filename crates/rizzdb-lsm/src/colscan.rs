@@ -1176,7 +1176,7 @@ impl LsmColumnScan {
 
     // ----- emission -------------------------------------------------------------------
 
-    /// Emits the candidates `puts` (ascending put indices) of source `i`'s loaded group, with
+    /// Emits the candidates `cands` (ascending puts) of source `i`'s loaded group, with
     /// their positions' row ids, keeping those that pass the filter: late materialization of a
     /// slice (the spec's "Late materialization of a slice"; item A7). With `n` candidates, put
     /// range `R` (from the first candidate to the last) and `k` kept rows:
@@ -1195,18 +1195,12 @@ impl LsmColumnScan {
     /// Without a filter `k = n`: an output slot is decoded over `R` if `8n ≥ R` (always for a
     /// bulk slice, `R = n`), else gathered at the candidates. `select` stays per decoded value
     /// (A7's per-entry DICT `select` was cut, note 9).
-    fn emit_puts(
-        &mut self,
-        i: usize,
-        puts: &[u32],
-        positions: &[usize],
-        out: &mut Out,
-    ) -> Result<()> {
-        if puts.is_empty() {
+    fn emit_puts(&mut self, i: usize, cands: Candidates<'_>, out: &mut Out) -> Result<()> {
+        let n = cands.len();
+        if n == 0 {
             return Ok(());
         }
-        let n = puts.len();
-        let r = puts[0] as usize..puts[n - 1] as usize + 1;
+        let r = cands.put(0) as usize..cands.put(n - 1) as usize + 1;
         // Step 1: which candidates pass (indices into `puts`; `None`: all of them), and the
         // filter slot's values.
         let mut kept: Option<Vec<usize>> = None;
@@ -1259,9 +1253,9 @@ impl LsmColumnScan {
                         kept = Some(match kept.take() {
                             // The candidates are the range (a bulk slice; item A10b).
                             None if n == r.len() => kept_of(0..n, |j| pass[j]),
-                            None => kept_of(0..n, |x| pass[puts[x] as usize - r.start]),
+                            None => kept_of(0..n, |x| pass[cands.put(x) as usize - r.start]),
                             Some(prev) => {
-                                kept_of(prev.into_iter(), |x| pass[puts[x] as usize - r.start])
+                                kept_of(prev.into_iter(), |x| pass[cands.put(x) as usize - r.start])
                             }
                         });
                         filtered.push((fk, Decoded::Range(col)));
@@ -1273,8 +1267,16 @@ impl LsmColumnScan {
                         };
                         let narrowed: Option<Vec<u32>> = kept
                             .as_ref()
-                            .map(|kept| kept.iter().map(|x| puts[*x]).collect());
-                        let at_puts = narrowed.as_deref().unwrap_or(puts);
+                            .map(|kept| kept.iter().map(|x| cands.put(*x)).collect());
+                        let all;
+                        let at_puts = match (&narrowed, cands) {
+                            (Some(narrowed), _) => narrowed.as_slice(),
+                            (None, Candidates::Listed { puts, .. }) => puts,
+                            (None, Candidates::Run { .. }) => {
+                                all = (0..n).map(|x| cands.put(x)).collect::<Vec<u32>>();
+                                all.as_slice()
+                            }
+                        };
                         match &dict {
                             Some(d) => vc.gather_codes(at_puts, d, &mut col),
                             None => vc.gather(at_puts, &mut col),
@@ -1312,18 +1314,19 @@ impl LsmColumnScan {
         match (&kept, dense_first) {
             (None, Some(first)) => out
                 .row_ids
-                .extend(positions.iter().map(|p| row_id(first + *p as u64))),
-            (Some(kept), Some(first)) => out
-                .row_ids
-                .extend(kept.iter().map(|x| row_id(first + positions[*x] as u64))),
+                .extend((0..n).map(|x| row_id(first + cands.position(x) as u64))),
+            (Some(kept), Some(first)) => out.row_ids.extend(
+                kept.iter()
+                    .map(|x| row_id(first + cands.position(*x) as u64)),
+            ),
             (None, None) => {
-                for p in positions {
-                    out.row_ids.push(row_id(self.seq(i, *p)?));
+                for x in 0..n {
+                    out.row_ids.push(row_id(self.seq(i, cands.position(x))?));
                 }
             }
             (Some(kept), None) => {
                 for x in kept {
-                    out.row_ids.push(row_id(self.seq(i, positions[*x])?));
+                    out.row_ids.push(row_id(self.seq(i, cands.position(*x))?));
                 }
             }
         }
@@ -1335,8 +1338,11 @@ impl LsmColumnScan {
             Vec::new()
         } else {
             match &kept {
-                Some(kept) => kept.iter().map(|x| puts[*x] as usize - r.start).collect(),
-                None => puts.iter().map(|p| *p as usize - r.start).collect(),
+                Some(kept) => kept
+                    .iter()
+                    .map(|x| cands.put(*x) as usize - r.start)
+                    .collect(),
+                None => (0..n).map(|x| cands.put(x) as usize - r.start).collect(),
             }
         };
         // Every put kept without a filter: no column below reads the list.
@@ -1399,7 +1405,7 @@ impl LsmColumnScan {
                         out.columns[c].append(&picked, 0..picked.len());
                     } else {
                         // Step 2, sparse: gathered at the kept rows.
-                        let kept_puts: Vec<u32> = kept.iter().map(|x| puts[*x]).collect();
+                        let kept_puts: Vec<u32> = kept.iter().map(|x| cands.put(*x)).collect();
                         let dict = self.dict(i, c, vc, kept_puts.len())?;
                         if out.columns[c].is_empty()
                             && let Some(d) = &dict
@@ -1951,9 +1957,12 @@ impl LsmColumnScan {
             self.stats.scan.rows_bulk += distinct as u64;
             self.count_group(i, true);
             let end = u32::try_from(q).expect("≤ 2^20");
-            let puts: Vec<u32> = (end - (q - p) as u32..end).collect();
-            let positions: Vec<usize> = (p..q).collect();
-            self.emit_puts(i, &puts, &positions, out)?;
+            let run = Candidates::Run {
+                put: end - (q - p) as u32,
+                position: p,
+                len: q - p,
+            };
+            self.emit_puts(i, run, out)?;
         } else {
             // Local: per sequence its newest entry `≤ T` decides.
             self.stats.scan.rows_local += distinct as u64;
@@ -1978,7 +1987,11 @@ impl LsmColumnScan {
                     x += 1;
                 }
             }
-            self.emit_puts(i, &puts, &positions, out)?;
+            let listed = Candidates::Listed {
+                puts: &puts,
+                positions: &positions,
+            };
+            self.emit_puts(i, listed, out)?;
         }
         self.stats.scan.rows_examined += distinct as u64;
         let Source::Groups(g) = &mut self.sources[i] else {
@@ -2059,9 +2072,50 @@ impl LsmColumnScan {
     }
 }
 
-/// Per slot of `col`, whether it is valid and its value is in `range` (the pushed filter):
-/// integers against the raw `bounds` (item A10b), a column of dictionary codes once per
-/// dictionary entry, anything else per value.
+/// The candidates of an emission: the puts of a loaded group a slice may emit, ascending, each
+/// with its entry's position. A bulk slice's are consecutive (no list is built for them).
+#[derive(Clone, Copy)]
+enum Candidates<'a> {
+    /// `len` consecutive puts from `put`, at the consecutive positions from `position`.
+    Run {
+        put: u32,
+        position: usize,
+        len: usize,
+    },
+    /// The puts and their positions, one for one.
+    Listed {
+        puts: &'a [u32],
+        positions: &'a [usize],
+    },
+}
+
+impl Candidates<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Candidates::Run { len, .. } => *len,
+            Candidates::Listed { puts, .. } => puts.len(),
+        }
+    }
+
+    /// The put index of candidate `x`.
+    #[inline]
+    fn put(&self, x: usize) -> u32 {
+        match self {
+            Candidates::Run { put, .. } => *put + x as u32,
+            Candidates::Listed { puts, .. } => puts[x],
+        }
+    }
+
+    /// The entry position of candidate `x`.
+    #[inline]
+    fn position(&self, x: usize) -> usize {
+        match self {
+            Candidates::Run { position, .. } => *position + x,
+            Candidates::Listed { positions, .. } => positions[x],
+        }
+    }
+}
+
 /// The candidates that pass, in order. Each is written and the count moved by whether it
 /// passes, so a filter that keeps about half of its rows costs no mispredicted branch a row.
 fn kept_of(
@@ -2078,6 +2132,9 @@ fn kept_of(
     kept
 }
 
+/// Per slot of `col`, whether it is valid and its value is in `range` (the pushed filter):
+/// integers against the raw `bounds` (item A10b), a column of dictionary codes once per
+/// dictionary entry, anything else per value.
 fn passing(range: &ValueRange, bounds: Option<(i64, i64)>, col: &Column) -> Vec<bool> {
     let valid = col.validity();
     match (bounds, col.data()) {
