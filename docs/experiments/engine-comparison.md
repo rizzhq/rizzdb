@@ -390,6 +390,9 @@ Dated notes; the tables above are the first run's and are not edited.
   column's strings in place (a dictionary's once per entry used). The session,
   column-primary, ms: `LIKE` on a long text 327 → 126 (DuckDB 35). Left: the scan builds
   every string before the test (ISS-0100).
+- **2026-12-05, ISS-0092:** `COUNT`, `SUM` and `AVG` take `DISTINCT`. The session,
+  column-primary, ms: `COUNT(DISTINCT)` of 1000 integers in 1M rows 11.1 (DuckDB 3.9;
+  before: a parse error). Left: a dense set for few values (ISS-0101).
 
 ## Order of work proposed
 

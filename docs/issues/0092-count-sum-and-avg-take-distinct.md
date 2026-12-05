@@ -1,7 +1,8 @@
 ---
 id: ISS-0092
 title: "COUNT, SUM and AVG take DISTINCT"
-status: in-progress
+status: done
+closed: 2026-12-05
 priority: P2
 milestone: MS-0008
 depends: []
@@ -49,3 +50,35 @@ created: 2026-12-04
 - A statement whose set exceeds the memory budget fails with the budget error.
 - `HAVING COUNT(DISTINCT x) > n` and an expression over a distinct aggregate.
 - The comparison's `COUNT(DISTINCT)` statement against DuckDB, in the session.
+
+## Outcome
+
+Delivered as specified, with these differences:
+
+- The functions are three new `AggFunc` values (`CountDistinct`, `SumDistinct`,
+  `AvgDistinct`; `AggFunc::distinct`, `Agg::distinct`), so every place that asks for a
+  plain `COUNT`, `SUM` or `AVG` (the typed kernel, the planner) leaves them alone.
+- One hash set of (group, value key) pairs per aggregate; a string or other value is kept
+  once and numbered, a dictionary code is looked up once per batch. The dense set of the
+  goal for a small integer span is not built (ISS-0101).
+- The reference model and the random query generator take `DISTINCT` aggregates, so the
+  existing differentials (engine against model, every storage) cover the new path; the
+  SQLite differential has six statements with them.
+
+Measurements (the session, in memory, the comparison's 1M-row `facts`, column-primary,
+medians, ms; before: a parse error; the digest equals DuckDB's):
+
+| statement | RizzDB | DuckDB |
+|---|---|---|
+| `COUNT(DISTINCT dim_id)` (1000 integers; the comparison's statement) | 11.1 | 3.9 |
+| `COUNT(dim_id)` (the scan alone) | 4.8 | |
+| `COUNT(DISTINCT tag)` (1000 texts) | 85 | |
+| `COUNT(DISTINCT id)` (1M integers) | 76 | |
+| `COUNT(DISTINCT dim_id) ... GROUP BY qty` (20 groups) | 19.5 | |
+
+Gates: `cargo fmt --all --check`, both clippy runs, release clippy, `cargo xtask
+check-disallowed`, `scripts/records.py check`; `cargo nextest run --workspace` 1603 passed;
+doc tests; release differentials 126 passed; rustdoc with all features;
+`RIZZDB_STORAGE=column` 1603 passed; `RIZZDB_LSM_TINY=1` 1602 passed and the known failure
+of ISS-0080. Not run: loom, `check-bench-plain.py`, the per-crate `cargo check`, rustdoc
+without features.
