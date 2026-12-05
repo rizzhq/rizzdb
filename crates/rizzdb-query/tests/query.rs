@@ -230,7 +230,7 @@ fn selection_rules_and_explain() {
         .limit(2);
     assert_eq!(
         plan_text(&e, &agg),
-        "Limit 2\n  Sort [sum(value) desc]\n    HashAggregate group=[category] aggs=[sum(value)]\n      Filter (value > 1.0)\n        RowScan items\n"
+        "Limit 2\n  Sort [sum(value) desc]\n    HashAggregate group=[category] aggs=[sum(value)]\n      TableColumnsScan items pushdown=value in (1.0, +∞)\n"
     );
     assert_eq!(
         plan_text(&e, &agg.force_access_path(AccessPath::TableColumns)),
@@ -257,13 +257,16 @@ fn only_top_level_usable_conjuncts_narrow() {
     let tx = e.begin();
     let base = Query::table("items").select(["id", "category"]);
     for (filter, scan) in [
-        (!col("category").eq(lit("books")), "RowScan items\n"),
+        (
+            !col("category").eq(lit("books")),
+            "TableColumnsScan items\n",
+        ),
         (
             col("category").eq(lit("books")).or(col("id").eq(lit(2))),
-            "RowScan items\n",
+            "TableColumnsScan items\n",
         ),
         (col("id").eq(lit(Value::Null)), "Empty items\n"),
-        (col("id").ne(lit(5)), "RowScan items\n"),
+        (col("id").ne(lit(5)), "TableColumnsScan items\n"),
         (lit(5).lt(col("id")), "RowRangeScan items range=(5, +∞)\n"),
     ] {
         let q = base.clone().filter(filter);
@@ -319,7 +322,10 @@ fn forced_paths_fail_instead_of_falling_back() {
         Err(Error::NotCovered { .. })
     ));
     let (result, trace) = execute_traced(&tx, &q).unwrap();
-    assert_eq!((trace.path, trace.fallback), (AccessPath::Row, false));
+    assert_eq!(
+        (trace.path, trace.fallback),
+        (AccessPath::TableColumns, false)
+    );
     assert_eq!(result.to_rows(), vec![vec![Value::Int64(4)]]);
     drop(tx);
     catch_up(&e);

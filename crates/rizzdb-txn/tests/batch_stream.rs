@@ -1,6 +1,6 @@
 //! Batch streams (Phase 21 spec, "Streaming"; work item 8a): `Txn::table_columns` and
 //! `Txn::rows` on every storage return the overlaid rows in `RowId` order as batches of at
-//! most `stream_batch_rows` rows (every one full but the last), whatever the chunk size, and
+//! most `stream_batch_rows` rows (the first ones smaller and growing), whatever the chunk size, and
 //! `scan_table_columns` is the stream collected.
 
 #![allow(clippy::unwrap_used)]
@@ -206,6 +206,71 @@ fn streams_are_bounded_and_equal_the_overlaid_scan() {
 }
 
 /// An empty table streams one empty batch; a table of exactly two batches streams two.
+/// A stream's first batches are small and grow by four to `stream_batch_rows`: the row
+/// path fills each exactly; a filtered column stream returns its first batch after the
+/// chunks that hold 64 passing rows, not after a full batch of them. Rows and order equal
+/// the whole scan's.
+#[test]
+fn the_first_batches_are_small_and_grow() {
+    for (name, storage, column) in [
+        ("reference", RowStorage::Reference, false),
+        ("lsm", RowStorage::Lsm, false),
+        ("column", RowStorage::Lsm, true),
+    ] {
+        let cfg = EngineConfig {
+            row_storage: storage,
+            stream_batch_rows: 1_024,
+            column_primary_tables: if column {
+                vec!["items".to_owned()]
+            } else {
+                Vec::new()
+            },
+            test: TestHooks {
+                work_batch: 100,
+                ..TestHooks::default()
+            },
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(SimVfs::new(6)), cfg).unwrap();
+        let (t, _) = e.create_table(items("items")).unwrap();
+        let mut tx = e.begin();
+        for k in 0..3_000 {
+            tx.insert(t, row(k, k % 10)).unwrap();
+        }
+        tx.commit().unwrap();
+        e.checkpoint().unwrap();
+        let tx = e.begin_read_only();
+        let sizes: Vec<usize> = tx
+            .rows(t)
+            .unwrap()
+            .map(|b| b.unwrap().row_ids.len())
+            .collect();
+        assert_eq!(sizes, vec![64, 256, 1_024, 1_024, 632], "{name}: rows");
+        // One row in ten passes: a chunk of 100 examined rows gives 10.
+        let columns = [ColumnId::ZERO, ColumnId::new(2)];
+        let filter = [ValueRange {
+            column: ColumnId::new(2),
+            lower: Bound::Included(Value::Int64(3)),
+            upper: Bound::Included(Value::Int64(3)),
+        }];
+        let batches: Vec<Batch> = tx
+            .table_columns(t, &columns, &filter)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let sizes: Vec<usize> = batches.iter().map(|b| b.row_ids.len()).collect();
+        assert_eq!(sizes.iter().sum::<usize>(), 300, "{name}");
+        assert!(
+            (64..256).contains(&sizes[0]) && sizes.len() >= 2,
+            "{name}: the first batch is early: {sizes:?}"
+        );
+        let want = expected(&tx, t, &columns, &filter);
+        let ids: Vec<RowId> = batches.iter().flat_map(|b| b.row_ids.clone()).collect();
+        assert_eq!(ids, want.row_ids, "{name}");
+    }
+}
+
 #[test]
 fn stream_edges() {
     for (name, e, _) in engines() {

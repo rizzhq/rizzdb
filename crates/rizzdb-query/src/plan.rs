@@ -472,9 +472,8 @@ fn select_bitmap(
     def: &TableDef,
     indexes: &[IndexDef],
     bound: &BoundQuery,
-    alternative: &Scan,
 ) -> Option<Scan> {
-    match bitmap_choice(reader, table, def, indexes, bound, alternative) {
+    match bitmap_choice(reader, table, def, indexes, bound) {
         BitmapChoice::Bitmap(scan) => Some(*scan),
         BitmapChoice::ScanCheaper | BitmapChoice::NoEstimate => None,
     }
@@ -496,7 +495,6 @@ fn bitmap_choice(
     def: &TableDef,
     indexes: &[IndexDef],
     bound: &BoundQuery,
-    alternative: &Scan,
 ) -> BitmapChoice {
     let mut covered = Vec::new();
     let mut best: Option<rizzdb_txn::Estimate> = None;
@@ -519,10 +517,9 @@ fn bitmap_choice(
     let Some(estimate) = best else {
         return BitmapChoice::NoEstimate;
     };
-    let storage = match alternative {
-        Scan::TableColumns { .. } => TableStorage::Column,
-        _ => TableStorage::Lsm,
-    };
+    // The table's storage, not the alternative's scan: a row-primary table's full scan
+    // reads stored rows whichever scan walks them.
+    let storage = def.storage;
     let bitmap_res = residual_for_bitmap(def, bound.filter.as_ref(), &covered);
     let scan_cols = bound.needed_columns().len();
     let fetch_cols = bound.needed_columns_with_filter(bitmap_res.as_ref()).len();
@@ -776,8 +773,7 @@ fn unbounded_ordered_or_cheaper(
     visited: rizzdb_txn::Estimate,
     alternative: Scan,
 ) -> Scan {
-    if let BitmapChoice::Bitmap(bitmap) =
-        bitmap_choice(reader, table, def, indexes, bound, &alternative)
+    if let BitmapChoice::Bitmap(bitmap) = bitmap_choice(reader, table, def, indexes, bound)
         && let Scan::Bitmap {
             estimate: Some(candidates),
             ..
@@ -786,10 +782,9 @@ fn unbounded_ordered_or_cheaper(
     {
         return *bitmap;
     }
-    let storage = match alternative {
-        Scan::TableColumns { .. } => TableStorage::Column,
-        _ => TableStorage::Lsm,
-    };
+    // The table's storage, not the alternative's scan: a row-primary table's full scan
+    // reads stored rows whichever scan walks them.
+    let storage = def.storage;
     let answered = match &ordered {
         Scan::OrderedIndex {
             eq, lower, upper, ..
@@ -965,9 +960,11 @@ fn table_columns_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) ->
 }
 
 /// Phase 15: the full scan of `def` when nothing narrower answers: the table-columns scan of a
-/// column-primary table, the row store's full scan otherwise (one place for the rule).
+/// table whose storage has a columnar cursor (column-primary, and row-primary LSM, whose
+/// cursor decodes the read columns of each stored row), the row scan otherwise (one place
+/// for the rule).
 fn full_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<Scan> {
-    (def.storage == TableStorage::Column).then(|| table_columns_scan(def, conjuncts))
+    (def.storage != TableStorage::Reference).then(|| table_columns_scan(def, conjuncts))
 }
 
 /// Fast-path check for a single-conjunct primary-key point lookup (`pk = literal`, non-NULL,
@@ -1203,7 +1200,11 @@ pub(crate) fn plan_bound(
             // ordered index, 4 ms through the bitmap).
             row => {
                 let indexes = reader.indexes_of(table);
-                let alternative = || full_scan(&def, &conjuncts).unwrap_or(row.clone());
+                // A key range (of a row-primary table here) reads less than the full scan.
+                let alternative = || match &row {
+                    Scan::RowRange { .. } => row.clone(),
+                    _ => full_scan(&def, &conjuncts).unwrap_or(row.clone()),
+                };
                 match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
                     Some(ordered) if ordered.bounded => ordered.scan,
                     Some(ordered) => {
@@ -1227,8 +1228,7 @@ pub(crate) fn plan_bound(
                     }
                     None => {
                         let alternative = alternative();
-                        select_bitmap(reader, table, &def, &indexes, &bound, &alternative)
-                            .unwrap_or(alternative)
+                        select_bitmap(reader, table, &def, &indexes, &bound).unwrap_or(alternative)
                     }
                 }
             }
