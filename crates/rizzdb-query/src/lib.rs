@@ -56,6 +56,7 @@
 mod ast;
 mod budget;
 pub mod cost;
+mod distinct;
 mod exec;
 mod facets;
 mod join;

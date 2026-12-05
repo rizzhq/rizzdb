@@ -164,16 +164,62 @@ pub enum AggFunc {
     Max,
     /// `AVG`
     Avg,
+    /// `COUNT(DISTINCT column)`: the column's distinct non-NULL values.
+    CountDistinct,
+    /// `SUM(DISTINCT column)`
+    SumDistinct,
+    /// `AVG(DISTINCT column)`
+    AvgDistinct,
 }
 
 impl AggFunc {
-    fn name(self) -> &'static str {
+    /// The function's name in an output column, without its argument's parenthesis.
+    pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Count => "count",
-            Self::Sum => "sum",
+            Self::Count | Self::CountDistinct => "count",
+            Self::Sum | Self::SumDistinct => "sum",
             Self::Min => "min",
             Self::Max => "max",
-            Self::Avg => "avg",
+            Self::Avg | Self::AvgDistinct => "avg",
+        }
+    }
+
+    /// The function over the distinct values of its input (`MIN` and `MAX` are their own).
+    #[must_use]
+    pub fn distinct(self) -> Self {
+        match self {
+            Self::Count | Self::CountDistinct => Self::CountDistinct,
+            Self::Sum | Self::SumDistinct => Self::SumDistinct,
+            Self::Avg | Self::AvgDistinct => Self::AvgDistinct,
+            Self::Min | Self::Max => self,
+        }
+    }
+
+    /// The function over every value, and whether `self` is over the distinct ones.
+    #[must_use]
+    pub fn plain(self) -> (Self, bool) {
+        match self {
+            Self::CountDistinct => (Self::Count, true),
+            Self::SumDistinct => (Self::Sum, true),
+            Self::AvgDistinct => (Self::Avg, true),
+            f => (f, false),
+        }
+    }
+
+    /// An output column's default name: `count(distinct x)`, `sum(x)`, `count(*)`.
+    pub(crate) fn output_name(self, column: Option<&str>) -> String {
+        let distinct = if self.plain().1 { "distinct " } else { "" };
+        format!("{}({distinct}{})", self.name(), column.unwrap_or("*"))
+    }
+
+    /// The result type over an input of type `input` (ADR-0026 decision 5), `None` when the
+    /// function does not take the type.
+    pub(crate) fn output_type(self, input: DataType) -> Option<DataType> {
+        match self.plain().0 {
+            Self::Sum => input.sum_type(),
+            Self::Avg => input.avg_type(),
+            Self::Min | Self::Max => input.is_orderable().then_some(input),
+            _ => Some(DataType::Int64),
         }
     }
 }
@@ -185,6 +231,15 @@ pub struct Agg {
     pub func: AggFunc,
     /// The column; `None` only for `COUNT(*)`.
     pub column: Option<String>,
+}
+
+impl Agg {
+    /// The aggregate over the column's distinct values ([`AggFunc::distinct`]).
+    #[must_use]
+    pub fn distinct(mut self) -> Self {
+        self.func = self.func.distinct();
+        self
+    }
 }
 
 /// `COUNT(*)`.
@@ -474,14 +529,7 @@ fn bind_agg(
         return Ok((bound, "count(*)".to_owned(), DataType::Int64));
     };
     let (id, input) = column(name)?;
-    // ADR-0026 decision 5: the result types come from the input type.
-    let output = match agg.func {
-        AggFunc::Count => Some(DataType::Int64),
-        AggFunc::Sum => input.sum_type(),
-        AggFunc::Avg => input.avg_type(),
-        AggFunc::Min | AggFunc::Max => input.is_orderable().then_some(input),
-    };
-    let Some(output) = output else {
+    let Some(output) = agg.func.output_type(input) else {
         return invalid(&format!("{}({input:?})", agg.func.name()));
     };
     let bound = BoundAgg {
@@ -489,7 +537,7 @@ fn bind_agg(
         column: Some(id),
         input,
     };
-    Ok((bound, format!("{}({name})", agg.func.name()), output))
+    Ok((bound, agg.func.output_name(Some(name)), output))
 }
 
 /// A bound, type-checked expression.

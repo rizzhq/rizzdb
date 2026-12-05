@@ -95,6 +95,8 @@ struct Acc {
     integral: bool,
     min: Option<Value>,
     max: Option<Value>,
+    /// The values added so far, for a `DISTINCT` aggregate.
+    seen: std::collections::BTreeSet<Value>,
 }
 
 impl Acc {
@@ -109,14 +111,19 @@ impl Acc {
             integral: true,
             min: None,
             max: None,
+            seen: std::collections::BTreeSet::new(),
         }
     }
 
-    fn add(&mut self, v: Option<&Value>) {
+    /// Adds a row's value; with `distinct`, a value added before counts as a row only.
+    fn add(&mut self, v: Option<&Value>, distinct: bool) {
         self.rows += 1;
         let Some(v) = v.filter(|v| **v != Value::Null) else {
             return;
         };
+        if distinct && !self.seen.insert(v.clone()) {
+            return;
+        }
         self.non_null += 1;
         match v {
             Value::Int64(x) => self.int_sum += i128::from(*x),
@@ -156,7 +163,8 @@ impl Acc {
             }
         };
         let none = self.non_null == 0;
-        Ok(match agg.func {
+        // A distinct aggregate's sums hold each value once.
+        Ok(match agg.func.plain().0 {
             AggFunc::Count if agg.column.is_none() => (Value::Int64(self.rows), 0.0),
             AggFunc::Count => (Value::Int64(self.non_null), 0.0),
             _ if none => (Value::Null, 0.0),
@@ -202,6 +210,7 @@ impl Acc {
             }
             AggFunc::Min => (self.min.clone().unwrap_or(Value::Null), 0.0),
             AggFunc::Max => (self.max.clone().unwrap_or(Value::Null), 0.0),
+            _ => unreachable!("DISTINCT is taken off"),
         })
     }
 }
@@ -248,7 +257,10 @@ pub fn evaluate(q: &BoundQuery, mut rows: Vec<(RowId, Row)>) -> Result<Expected,
                 .entry(key)
                 .or_insert_with(|| vec![Acc::new(); q.aggs.len()]);
             for (acc, agg) in accs.iter_mut().zip(&q.aggs) {
-                acc.add(agg.column.map(|c| &row.values()[c.index()]));
+                acc.add(
+                    agg.column.map(|c| &row.values()[c.index()]),
+                    agg.func.plain().1,
+                );
             }
         }
         let mut out = Vec::new();

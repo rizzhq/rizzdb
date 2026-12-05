@@ -422,6 +422,115 @@ fn phase44_update_arithmetic_expressions() {
     assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
 }
 
+/// `DISTINCT` in an aggregate: its values (NULLs are none), its output name, in `HAVING`
+/// and in an expression; `MIN` and `MAX` take it with no effect; `COUNT(DISTINCT *)` is an
+/// error.
+#[test]
+fn aggregates_over_distinct_values() {
+    let vfs = Arc::new(SimVfs::new(4403));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE m (id INT PRIMARY KEY, g TEXT, x INT, f FLOAT, s TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO m VALUES
+            (1, 'a', 5, 1.5, 'p'), (2, 'a', 5, 1.5, 'q'), (3, 'a', 7, 2.5, 'p'),
+            (4, 'b', NULL, NULL, NULL), (5, 'b', 5, 0.0, 'r'), (6, 'b', 5, -0.0, 'r'),
+            (7, NULL, 9, 4.0, 's')",
+    )
+    .unwrap();
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "SELECT COUNT(DISTINCT x), SUM(DISTINCT x), AVG(DISTINCT x), COUNT(DISTINCT f),
+                SUM(DISTINCT f), COUNT(DISTINCT s), COUNT(DISTINCT g), MIN(DISTINCT x),
+                MAX(DISTINCT s), COUNT(x), SUM(x) FROM m",
+    )
+    .unwrap() else {
+        panic!("a query");
+    };
+    let names: Vec<&str> = rs.columns().iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "count(distinct x)",
+            "sum(distinct x)",
+            "avg(distinct x)",
+            "count(distinct f)",
+            "sum(distinct f)",
+            "count(distinct s)",
+            "count(distinct g)",
+            "min(x)",
+            "max(s)",
+            "count(x)",
+            "sum(x)"
+        ]
+    );
+    assert_eq!(
+        rs.to_rows(),
+        vec![vec![
+            Value::Int64(3),
+            Value::Int64(21),
+            Value::float(7.0),
+            // 1.5, 2.5, 4.0 and one zero.
+            Value::Int64(4),
+            Value::float(8.0),
+            Value::Int64(4),
+            Value::Int64(2),
+            Value::Int64(5),
+            Value::text("s"),
+            Value::Int64(6),
+            Value::Int64(36),
+        ]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g, COUNT(DISTINCT x), SUM(DISTINCT x), COUNT(DISTINCT s), COUNT(*)
+             FROM m WHERE g IS NOT NULL GROUP BY g ORDER BY g ASC"
+        ),
+        vec![
+            vec![
+                Value::text("a"),
+                Value::Int64(2),
+                Value::Int64(12),
+                Value::Int64(2),
+                Value::Int64(3)
+            ],
+            vec![
+                Value::text("b"),
+                Value::Int64(1),
+                Value::Int64(5),
+                Value::Int64(1),
+                Value::Int64(3)
+            ],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT g FROM m GROUP BY g HAVING COUNT(DISTINCT x) >= 2"
+        ),
+        vec![vec![Value::text("a")]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT COUNT(DISTINCT x) * 10 + COUNT(x) FROM m"),
+        vec![vec![Value::Int64(36)]]
+    );
+    // No row: a count of 0, a NULL sum.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(DISTINCT x), SUM(DISTINCT x) FROM m WHERE id > 100"
+        ),
+        vec![vec![Value::Int64(0), Value::Null]]
+    );
+    assert!(execute_sql(&engine, "SELECT COUNT(DISTINCT *) FROM m").is_err());
+    assert!(execute_sql(&engine, "SELECT SUM(DISTINCT s) FROM m").is_err());
+}
+
 #[test]
 fn phase44_in_like_distinct_and_offset() {
     let vfs = Arc::new(SimVfs::new(4402));
