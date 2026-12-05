@@ -243,6 +243,9 @@ struct EntriesSource {
     span: Vec<u8>,
     /// The bytes the next read ahead may take (it doubles up to [`ENTRIES_SPAN`]).
     span_max: usize,
+    /// Whether the blocks this scan reads stay in the block cache
+    /// ([`crate::RunHandle::scan_keeps`]).
+    keep: bool,
 }
 
 /// The bytes of blocks an entries source reads ahead at once at first, and at most: a scan
@@ -552,6 +555,7 @@ impl LsmColumnScan {
                     ahead: std::collections::VecDeque::new(),
                     span: Vec::new(),
                     span_max: ENTRIES_SPAN_FIRST,
+                    keep: false,
                 }));
             }
         }
@@ -568,6 +572,20 @@ impl LsmColumnScan {
             stats,
             sink,
         };
+        // The table's entry runs against the cache, once for the scan.
+        let table_bytes: u64 = scan
+            .sources
+            .iter()
+            .filter_map(|s| match s {
+                Source::Entries(e) => Some(e.runs.iter().map(|r| r.data_bytes()).sum::<u64>()),
+                _ => None,
+            })
+            .sum();
+        for s in &mut scan.sources {
+            if let Source::Entries(e) = s {
+                e.keep = e.runs.first().is_some_and(|r| r.scan_keeps(table_bytes));
+            }
+        }
         for i in 0..scan.sources.len() {
             scan.fill_entries(i)?;
         }
@@ -635,7 +653,7 @@ impl LsmColumnScan {
                         }
                     }
                     match e.ahead.pop_front() {
-                        Some((_, bytes)) => handle.block_from(b, bytes)?,
+                        Some((_, bytes)) => handle.block_from(b, bytes, e.keep)?,
                         None => handle.block(b)?,
                     }
                 }

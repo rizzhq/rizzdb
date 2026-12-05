@@ -717,3 +717,47 @@ fn index_tree_runs() {
     let e = scan(&h).unwrap_err();
     assert!(reason(&e).contains("owner"), "{e:?}");
 }
+
+/// A scan's blocks ([`RunHandle::block_from`]) stay in the cache only when the table's runs
+/// are small against it ([`RunHandle::scan_keeps`]); a point read's block
+/// ([`RunHandle::block`]) always does.
+#[test]
+fn a_scan_fills_the_cache_only_with_runs_small_against_it() {
+    let (_, data, run) = fixture();
+    let vfs = with_content(&data);
+    // A scan of this run and of `others` more bytes of the same table.
+    let scan = |capacity: u64, others: u64| {
+        let cache = Arc::new(BlockCache::with_shards(capacity, 1));
+        let h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE)
+            .unwrap()
+            .with_cache(cache.clone());
+        let mut buf = Vec::new();
+        let ranges = h.read_block_span(0, 1 << 20, &mut buf).unwrap();
+        assert_eq!(ranges.len(), h.block_count());
+        let stored: u64 = ranges.iter().map(|r| r.len() as u64).sum();
+        assert_eq!(stored, h.data_bytes());
+        let keep = h.scan_keeps(stored + others);
+        for (i, range) in ranges.into_iter().enumerate() {
+            let block = h.block_from(i, buf[range].to_vec(), keep).unwrap();
+            assert!(!block.is_empty());
+        }
+        let scanned = cache.stats().inserts;
+        // A point read after the scan: a hit if the scan left the block, else a read and an
+        // insert.
+        let _ = h.block(0).unwrap();
+        (stored, h.block_count() as u64, scanned, cache.stats())
+    };
+    let (stored, blocks, scanned, after) = scan(1 << 24, 0);
+    assert!(blocks > 1);
+    assert_eq!((scanned, after.inserts, after.hits), (blocks, blocks, 1));
+    // Exactly at the share and just past it, by the cache's size and by the other runs.
+    let share = rizzdb_lsm::run::SCAN_CACHE_SHARE;
+    assert_eq!(scan(stored * share, 0).2, blocks);
+    let (_, _, scanned, after) = scan(stored * share - 1, 0);
+    assert_eq!((scanned, after.inserts, after.misses), (0, 1, 1));
+    assert_eq!(scan(stored * share * 3, stored * 2).2, blocks);
+    assert_eq!(scan(stored * share * 3, stored * 2 + 1).2, 0);
+    // Without a cache nothing is kept.
+    let h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap();
+    assert!(!h.scan_keeps(0));
+}

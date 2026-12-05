@@ -557,6 +557,11 @@ impl BlockCache {
     pub fn shard_capacity(&self) -> u64 {
         self.shard_capacity
     }
+
+    /// The capacity of all shards in charged bytes.
+    pub fn capacity(&self) -> u64 {
+        self.shard_capacity * self.shards.len() as u64
+    }
 }
 
 #[cfg(test)]

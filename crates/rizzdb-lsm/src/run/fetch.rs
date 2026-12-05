@@ -41,6 +41,11 @@ fn part_of(c: ChunkId) -> u16 {
     }
 }
 
+/// A scan leaves its blocks in the cache when the data blocks of the table's runs take at
+/// most one part in this many of the cache's capacity: decoded blocks are charged about twice
+/// their stored bytes, and the cache serves other tables and the point reads.
+pub const SCAN_CACHE_SHARE: u64 = 4;
+
 impl RunHandle {
     /// Data block `i`: from the cache if attached and cached, else read with
     /// [`RunHandle::read_block`] and inserted.
@@ -644,18 +649,40 @@ impl RunHandle {
     }
 
     /// Data block `i` of a run of entries from its `bytes` (read by
-    /// [`RunHandle::read_block_span`]): decoded, checked and inserted into the cache as
-    /// [`RunHandle::block`] does after its read.
+    /// [`RunHandle::read_block_span`]): decoded and checked as [`RunHandle::block`] does
+    /// after its read, and inserted into the cache if `keep` ([`RunHandle::scan_keeps`]).
     ///
     /// # Errors
     ///
     /// As [`RunHandle::block`].
-    pub fn block_from(&self, i: usize, bytes: Vec<u8>) -> Result<Arc<Block>> {
+    pub fn block_from(&self, i: usize, bytes: Vec<u8>, keep: bool) -> Result<Arc<Block>> {
         let block = Arc::new(self.decode_block(i, bytes, false)?);
-        if let Some(cache) = &self.cache {
+        if keep && let Some(cache) = &self.cache {
             cache.insert(self.id(), self.index.entry(i).offset, block.clone());
         }
         Ok(block)
+    }
+
+    /// The stored bytes of the run's data blocks.
+    pub fn data_bytes(&self) -> u64 {
+        match self.block_count() {
+            0 => 0,
+            n => {
+                let last = self.index.entry(n - 1);
+                last.offset + u64::from(last.len) - self.index.entry(0).offset
+            }
+        }
+    }
+
+    /// Whether a scan of runs of `table_bytes` data bytes in all ([`RunHandle::data_bytes`])
+    /// leaves its blocks in this run's cache: only when they take at most one part in
+    /// [`SCAN_CACHE_SHARE`] of the capacity. The next scan of such a table finds its blocks;
+    /// a scan of a larger one would pay an insert and an eviction per block and push out the
+    /// blocks the point reads use, to keep a part that the next scan cannot rely on.
+    pub fn scan_keeps(&self, table_bytes: u64) -> bool {
+        self.cache
+            .as_ref()
+            .is_some_and(|cache| table_bytes.saturating_mul(SCAN_CACHE_SHARE) <= cache.capacity())
     }
 
     fn decode_block(&self, i: usize, bytes: Vec<u8>, eager: bool) -> Result<Block> {
