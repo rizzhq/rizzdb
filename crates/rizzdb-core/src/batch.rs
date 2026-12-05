@@ -369,6 +369,21 @@ impl Column {
         self.validity.push(valid);
     }
 
+    /// Drops the slots from `n` on (a row appended and then rejected). A column of
+    /// dictionary codes keeps the strings it added.
+    pub fn truncate(&mut self, n: usize) {
+        match &mut self.data {
+            ColumnVec::Int64(v) => v.truncate(n),
+            ColumnVec::Float64(v) => v.truncate(n),
+            ColumnVec::Bool(v) => v.truncate(n),
+            ColumnVec::Text(v) => v.truncate(n),
+            ColumnVec::Json(v) => v.truncate(n),
+            ColumnVec::Dict(d) => d.codes.truncate(n),
+            ColumnVec::Bytes(v) => v.truncate(n),
+        }
+        self.validity.truncate(n);
+    }
+
     /// The value at `i`, built from its physical value by [`Value::from_physical`] (text,
     /// JSON, and bytes share the column's `Arc`).
     #[inline]

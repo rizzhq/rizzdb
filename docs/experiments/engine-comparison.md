@@ -412,6 +412,12 @@ Dated notes; the tables above are the first run's and are not edited.
   to 100k rows 76 → 41 (26). DuckDB with one thread equals DuckDB with four here: the gap
   left is per row, not parallelism. Left: the chunk read and check per scan (ISS-0104),
   other joins (ISS-0105), grouped `MIN` / `MAX` and float sums (ISS-0106).
+- **2026-12-05, ISS-0102 (gap 1):** a row-primary scan resolves a block's rows in one run
+  straight into columns, reads its blocks ahead in spans (50 000 file reads a scan → 500)
+  and walks a row's common values in place. The session (noisy), row-primary, ms: sum of
+  one column 590 → 336 (SQLite 32), `COUNT(*)` 613 → 318, GROUP BY 10 integers 651 → 362
+  (58), join to 1000 rows 702 → 378 (SQLite 1611). Left: the checksum, the walk and the
+  cache's turnover per block (ISS-0107, with ISS-0047).
 
 ## Order of work proposed
 

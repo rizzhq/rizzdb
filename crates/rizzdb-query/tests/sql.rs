@@ -422,6 +422,141 @@ fn phase44_update_arithmetic_expressions() {
     assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
 }
 
+/// A scan of a row-primary table over several runs equals the rows kept by hand: rows
+/// written, checkpointed, then updated, deleted and added to in later runs and in the
+/// memtable, a column added with a default after the first run, read with a filter on an
+/// output column, on a column that is not output, and on the added column.
+#[test]
+fn a_row_table_scan_over_runs_equals_the_rows_by_hand() {
+    let vfs = Arc::new(SimVfs::new(4410));
+    let config = EngineConfig {
+        row_storage: rizzdb_txn::RowStorage::Lsm,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(vfs, config).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE r (id INT PRIMARY KEY, a INT, s TEXT, m7 INT, m10 INT, m50 INT, m33 INT)",
+    )
+    .unwrap();
+    // id -> (a, s, c); `c` is the column added later (default 7).
+    type Kept = (Option<i64>, String, i64);
+    type Keep = Box<dyn Fn(&Kept) -> bool>;
+    let mut rows: std::collections::BTreeMap<i64, Kept> = Default::default();
+    let insert = |engine: &Engine, ids: std::ops::Range<i64>, with_c: bool| {
+        let values: Vec<String> = ids
+            .map(|i| {
+                let a = if i % 11 == 0 {
+                    "NULL".to_owned()
+                } else {
+                    (i * 13 % 97).to_string()
+                };
+                let c = if with_c {
+                    format!(", {}", i % 5)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "({i}, {a}, 't{}', {}, {}, {}, {}{c})",
+                    i % 4,
+                    i % 7,
+                    i % 10,
+                    i % 50,
+                    i % 33
+                )
+            })
+            .collect();
+        for chunk in values.chunks(500) {
+            execute_sql(
+                engine,
+                &format!("INSERT INTO r VALUES {}", chunk.join(", ")),
+            )
+            .unwrap();
+        }
+    };
+    let a_of = |i: i64| (i % 11 != 0).then_some(i * 13 % 97);
+    insert(&engine, 0..3000, false);
+    for i in 0..3000 {
+        rows.insert(i, (a_of(i), format!("t{}", i % 4), 7));
+    }
+    engine.checkpoint().unwrap();
+    execute_sql(&engine, "ALTER TABLE r ADD COLUMN c INT NOT NULL DEFAULT 7").unwrap();
+    execute_sql(&engine, "UPDATE r SET a = 1000 WHERE m7 = 3").unwrap();
+    execute_sql(&engine, "DELETE FROM r WHERE m10 = 9").unwrap();
+    insert(&engine, 3000..4000, true);
+    for (i, row) in rows.iter_mut() {
+        if i % 7 == 3 {
+            row.0 = Some(1000);
+        }
+    }
+    rows.retain(|i, _| i % 10 != 9);
+    for i in 3000..4000 {
+        rows.insert(i, (a_of(i), format!("t{}", i % 4), i % 5));
+    }
+    engine.checkpoint().unwrap();
+    execute_sql(&engine, "UPDATE r SET s = 'late' WHERE m50 = 1").unwrap();
+    execute_sql(&engine, "DELETE FROM r WHERE m33 = 0").unwrap();
+    for (i, row) in rows.iter_mut() {
+        if i % 50 == 1 {
+            row.1 = "late".to_owned();
+        }
+    }
+    rows.retain(|i, _| i % 33 != 0);
+
+    let int = Value::Int64;
+    let count =
+        |keep: &dyn Fn(&Kept) -> bool| int(rows.values().filter(|r| keep(r)).count() as i64);
+    let sum_a = |keep: &dyn Fn(&Kept) -> bool| {
+        let kept: Vec<i64> = rows
+            .values()
+            .filter(|r| keep(r))
+            .filter_map(|r| r.0)
+            .collect();
+        if kept.is_empty() {
+            Value::Null
+        } else {
+            int(kept.iter().sum())
+        }
+    };
+    let cases: Vec<(&str, Keep)> = vec![
+        ("", Box::new(|_| true)),
+        (" WHERE a >= 50", Box::new(|r| r.0.is_some_and(|a| a >= 50))),
+        (" WHERE s = 'late'", Box::new(|r| r.1 == "late")),
+        (" WHERE c = 7", Box::new(|r| r.2 == 7)),
+        (
+            " WHERE c < 3 AND a < 40",
+            Box::new(|r| r.2 < 3 && r.0.is_some_and(|a| a < 40)),
+        ),
+        (" WHERE a > 5000", Box::new(|_| false)),
+    ];
+    for (filter, keep) in &cases {
+        assert_eq!(
+            query_rows(&engine, &format!("SELECT COUNT(*), SUM(a) FROM r{filter}")),
+            vec![vec![count(keep), sum_a(keep)]],
+            "{filter}"
+        );
+    }
+    let want: Vec<Vec<Value>> = rows
+        .iter()
+        .filter(|(_, r)| r.2 == 7 && r.1 == "late")
+        .map(|(i, r)| {
+            vec![
+                int(*i),
+                r.0.map_or(Value::Null, int),
+                Value::text(&r.1),
+                int(r.2),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, a, s, c FROM r WHERE c = 7 AND s = 'late' ORDER BY id"
+        ),
+        want
+    );
+}
+
 /// A join by one integer key equals the pairs found by hand for every join kind, with build
 /// keys that are unique and close together (the dense table), unique and far apart, and
 /// repeated; the probe keys hold NULLs, negative values, values no build row has and values
