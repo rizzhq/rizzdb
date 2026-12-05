@@ -74,4 +74,9 @@ Left: the scan builds each row's string before the test, which is now most of th
 statement (ISS-0100); a pattern with `_` is matched token by token over characters
 (70 ns a row here), without the pieces' search.
 
-Gates: GATES
+Gates: `cargo fmt --all --check`, both clippy runs, release clippy, `cargo xtask
+check-disallowed`, `scripts/records.py check`; `cargo nextest run --workspace` 1602 passed;
+doc tests; release differentials 126 passed; rustdoc with all features;
+`RIZZDB_STORAGE=column` 1602 passed; `RIZZDB_LSM_TINY=1` 1601 passed and the known failure
+of ISS-0080. Not run: loom, `check-bench-plain.py`, the per-crate `cargo check`, rustdoc
+without features.
