@@ -504,12 +504,18 @@ impl Extremes {
         fn extreme<T: Copy + Ord>(src: &[T], valid: &[bool], is_min: bool) -> Option<T> {
             if all_valid(valid) {
                 // A fold without an early exit (it compiles to a conditional move a value).
-                let (first, rest) = src.split_first()?;
-                Some(if is_min {
-                    rest.iter().fold(*first, |m, x| m.min(*x))
-                } else {
-                    rest.iter().fold(*first, |m, x| m.max(*x))
-                })
+                // Four extremes side by side (one is a chain of comparisons, each waiting
+                // for the one before it), then theirs.
+                let first = *src.first()?;
+                let pick = |m: T, x: T| if is_min { m.min(x) } else { m.max(x) };
+                let mut lanes = [first; 4];
+                let (fours, rest) = src.as_chunks::<4>();
+                for four in fours {
+                    for (lane, x) in lanes.iter_mut().zip(four) {
+                        *lane = pick(*lane, *x);
+                    }
+                }
+                Some(lanes.iter().chain(rest).fold(first, |m, x| pick(m, *x)))
             } else {
                 let some = src
                     .iter()
@@ -1347,6 +1353,70 @@ mod tests {
                 );
                 for (v, want) in values.iter().zip(&expected) {
                     assert_eq!(list.eval(v), want.map_or(Value::Null, Value::Bool), "{v:?}");
+                }
+            }
+        }
+    }
+
+    /// The extreme of a whole column (four side by side, then theirs) is the extreme of its
+    /// values: integers and floats (NaN, signed zeros, infinities), MIN and MAX, every length
+    /// around the lanes, with and without NULLs, added to a group that holds a value or none.
+    #[test]
+    fn the_extreme_of_a_whole_column_is_the_extreme_of_its_values() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(5));
+        for n in (0..=13).chain([63, 64, 65, 1000]) {
+            for nulls in [false, true] {
+                let mut ints = Column::empty(DataType::Int64);
+                let mut floats = Column::empty(DataType::Float64);
+                for _ in 0..n {
+                    let null = nulls && rng.random_bool(0.3);
+                    ints.push(&match rng.random_range(0..6) {
+                        _ if null => Value::Null,
+                        0 => Value::Int64(i64::MIN),
+                        1 => Value::Int64(i64::MAX),
+                        _ => Value::Int64(rng.random_range(-50..50)),
+                    });
+                    floats.push(&match rng.random_range(0..7) {
+                        _ if null => Value::Null,
+                        0 => Value::float(f64::NAN),
+                        1 => Value::float(-0.0),
+                        2 => Value::float(0.0),
+                        3 => Value::float(f64::NEG_INFINITY),
+                        _ => Value::float(rng.random_range(-9.0..9.0)),
+                    });
+                }
+                for col in [&ints, &floats] {
+                    let values: Vec<Value> = (0..n)
+                        .map(|r| col.get(r))
+                        .filter(|v| *v != Value::Null)
+                        .collect();
+                    for is_min in [false, true] {
+                        for before in [None, values.first().cloned()] {
+                            let mut e = Extremes::new(col.data_type());
+                            e.push_group();
+                            let mut seen = values.clone();
+                            if let Some(v) = &before {
+                                // The group already holds a value: one row folded first.
+                                let mut one = Column::empty(col.data_type());
+                                one.push(v);
+                                assert!(e.accumulate_all(&one, is_min));
+                                seen.push(v.clone());
+                            }
+                            assert!(e.accumulate_all(col, is_min));
+                            let want = if is_min {
+                                seen.iter().min()
+                            } else {
+                                seen.iter().max()
+                            };
+                            assert_eq!(
+                                e.into_column(col.data_type()).get(0),
+                                want.cloned().unwrap_or(Value::Null),
+                                "n {n} nulls {nulls} min {is_min} {:?}",
+                                col.data_type()
+                            );
+                        }
+                    }
                 }
             }
         }

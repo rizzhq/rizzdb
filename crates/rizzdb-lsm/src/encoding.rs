@@ -1519,6 +1519,7 @@ impl ValueChunk {
         } else {
             (packed.len().saturating_sub(8) * 8 / w + 1).min(self.puts)
         };
+        let trusted = self.checked == Checked::Full && fused.is_none();
         let mut deltas = [0u64; FOR_BLOCK];
         let mut i = r.start;
         while i < r.end {
@@ -1541,6 +1542,13 @@ impl ValueChunk {
                             u64::from_le_bytes(packed[o..o + 8].try_into().expect("8 bytes"));
                         *d = (word >> (bit % 8)) & mask;
                     }
+                }
+                // A fully checked chunk's values are of the type and its sums do not
+                // overflow (G7, G12 at its check): nothing to test or fold again.
+                if trusted {
+                    each(i, &deltas[..n]);
+                    i += n;
+                    continue;
                 }
                 let (mut min, mut max) = (u64::MAX, 0u64);
                 for d in &deltas[..n] {

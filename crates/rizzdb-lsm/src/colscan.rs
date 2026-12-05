@@ -1258,14 +1258,11 @@ impl LsmColumnScan {
                         let pass = passing(range, bounds, &col);
                         kept = Some(match kept.take() {
                             // The candidates are the range (a bulk slice; item A10b).
-                            None if n == r.len() => (0..n).filter(|j| pass[*j]).collect(),
-                            None => (0..n)
-                                .filter(|x| pass[puts[*x] as usize - r.start])
-                                .collect(),
-                            Some(prev) => prev
-                                .into_iter()
-                                .filter(|x| pass[puts[*x] as usize - r.start])
-                                .collect(),
+                            None if n == r.len() => kept_of(0..n, |j| pass[j]),
+                            None => kept_of(0..n, |x| pass[puts[x] as usize - r.start]),
+                            Some(prev) => {
+                                kept_of(prev.into_iter(), |x| pass[puts[x] as usize - r.start])
+                            }
                         });
                         filtered.push((fk, Decoded::Range(col)));
                     } else {
@@ -1289,13 +1286,14 @@ impl LsmColumnScan {
                         let pass = passing(range, bounds, &col);
                         let prev = kept.take();
                         kept = Some(match &prev {
-                            None => (0..n).filter(|x| pass[*x]).collect(),
-                            Some(prev) => prev
-                                .iter()
-                                .zip(&pass)
-                                .filter(|(_, p)| **p)
-                                .map(|(x, _)| *x)
-                                .collect(),
+                            None => kept_of(0..n, |x| pass[x]),
+                            Some(prev) => {
+                                let mut at = 0;
+                                kept_of(prev.iter().copied(), |_| {
+                                    at += 1;
+                                    pass[at - 1]
+                                })
+                            }
                         });
                         filtered.push((fk, Decoded::Candidates(col, prev)));
                     }
@@ -2064,6 +2062,22 @@ impl LsmColumnScan {
 /// Per slot of `col`, whether it is valid and its value is in `range` (the pushed filter):
 /// integers against the raw `bounds` (item A10b), a column of dictionary codes once per
 /// dictionary entry, anything else per value.
+/// The candidates that pass, in order. Each is written and the count moved by whether it
+/// passes, so a filter that keeps about half of its rows costs no mispredicted branch a row.
+fn kept_of(
+    candidates: impl ExactSizeIterator<Item = usize>,
+    mut passes: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
+    let mut kept = vec![0; candidates.len()];
+    let mut n = 0;
+    for x in candidates {
+        kept[n] = x;
+        n += usize::from(passes(x));
+    }
+    kept.truncate(n);
+    kept
+}
+
 fn passing(range: &ValueRange, bounds: Option<(i64, i64)>, col: &Column) -> Vec<bool> {
     let valid = col.validity();
     match (bounds, col.data()) {
@@ -2291,5 +2305,32 @@ impl Drop for LsmColumnScan {
         self.stats.scan.values_decoded = self.stats.values_decoded;
         self.stats.scan.values_skipped = self.stats.values_skipped;
         (self.sink)(self.stats);
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::kept_of;
+
+    /// The candidates kept without a branch a row are the candidates filtered: a range and a
+    /// list, with none, some and all passing.
+    #[test]
+    fn the_kept_candidates_are_the_candidates_that_pass() {
+        let list = [3usize, 4, 9, 10, 11, 40, 41];
+        type Rule = (&'static str, fn(usize) -> bool);
+        let rules: [Rule; 4] = [
+            ("none", |_| false),
+            ("all", |_| true),
+            ("odd", |x| x % 2 == 1),
+            ("ends", |x| x == 0 || x >= 40),
+        ];
+        for (what, passes) in rules {
+            for n in [0usize, 1, 7, 64, 100] {
+                let want: Vec<usize> = (0..n).filter(|x| passes(*x)).collect();
+                assert_eq!(kept_of(0..n, passes), want, "{what} of 0..{n}");
+            }
+            let want: Vec<usize> = list.iter().copied().filter(|x| passes(*x)).collect();
+            assert_eq!(kept_of(list.iter().copied(), passes), want, "{what}");
+        }
     }
 }
