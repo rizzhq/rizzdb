@@ -27,8 +27,8 @@
 //! **Chunks** (Phase 25a item A5; spec "Run handle, cursor, writer, cache"). A format-2 run's
 //! chunks are cached encoded and checked ([`CheckedChunk`]), keyed by `(file id, group offset,
 //! part)` with `part = 1 + chunk index` (an entries block is part 0). A chunk's charge is fixed
-//! at insert ([`CheckedChunk::charge`]). A group's parts share a shard (the shard is chosen by
-//! file and offset). Nothing decoded is held: a point read decodes the values it hands out.
+//! at insert ([`CheckedChunk::charge`]). A group's parts spread over the shards (the shard is
+//! chosen by the whole key). Nothing decoded is held: a point read decodes the values it hands out.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -369,11 +369,15 @@ impl BlockCache {
     }
 
     fn shard(&self, key: &Key) -> MutexGuard<'_, Shard> {
-        // Allocation-free hash of `(file_id, offset)` so all parts of one group share a shard.
+        // Allocation-free hash of the key. The part is in it: a group's chunks spread over
+        // the shards, so groups that are large against a shard still fill the cache evenly
+        // (ADR-0034, amendment of 2026-12-05).
         let mut h = key.0.get().wrapping_mul(0x9e37_79b9_7f4a_7c15);
         h ^= key.1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= u64::from(key.2).wrapping_mul(0xd6e8_feb8_6659_fd93);
         h ^= h >> 30;
         h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
         // Below SHARDS.
         #[allow(clippy::cast_possible_truncation)]
         let i = (h % self.shards.len() as u64) as usize;

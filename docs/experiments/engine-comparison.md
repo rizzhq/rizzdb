@@ -439,6 +439,11 @@ Dated notes; the tables above are the first run's and are not edited.
   (SQLite 32), GROUP BY 10 integers 400 → 250; peak memory 190 MB → 49 MB; a 100k-row
   table's scan stays cached (5.5). Left: the checksum, the walk and the copy per block
   (ISS-0107).
+- ISS-0111 (2026-12-05): deep row groups close at 2 MiB (512 KiB before), a group takes
+  the last group's dictionary when the bytes are the same, dictionary codes are decoded a
+  block at a time. Column-primary, 1M rows, ms: `GROUP BY` 1 000 texts 32.6 → 9.1 (DuckDB
+  4.5), text and integer keys 109 → 83, the other scans 5 to 15 % faster, point reads the
+  same. Found: a key range of a column-primary table reads row by row (ISS-0112).
 
 ## Order of work proposed
 

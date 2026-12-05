@@ -319,8 +319,9 @@ fn bench_schemas() -> [Schema; 2] {
 }
 
 /// Decision 3 and R3-L1: the estimate closes groups deterministically: `order_lines` at the
-/// shallow target's 4 096 entries and deep near 38 500, `sel_col` near 1 830 and 14 600–14 900
-/// (the spec's table, give or take the generator), the same sizes on every write.
+/// shallow target's 4 096 entries and deep at the 65 536 entries (its rows fill 2 MiB later),
+/// `sel_col` near 1 830 and, deep, four times the 14 600–14 900 of the spec's table (the deep
+/// bound is 2 MiB: ADR-0034, amendment of 2026-12-05), the same sizes on every write.
 #[test]
 fn estimate_closes_groups_deterministically() {
     let [(lines, line), (sel, sel_row)] = bench_schemas();
@@ -342,14 +343,14 @@ fn estimate_closes_groups_deterministically() {
         shallow_lines[..4].iter().all(|e| *e == 4_096),
         "{shallow_lines:?}"
     );
-    let deep_lines = size_of(&lines, &*line, 45_000, true);
-    assert!((30_000..=45_000).contains(&deep_lines[0]), "{deep_lines:?}");
+    let deep_lines = size_of(&lines, &*line, 70_000, true);
+    assert_eq!(deep_lines[0], 65_536, "{deep_lines:?}");
     let shallow_sel = size_of(&sel, &*sel_row, 10_000, false);
     assert!((1_700..=1_950).contains(&shallow_sel[0]), "{shallow_sel:?}");
-    let deep_sel = size_of(&sel, &*sel_row, 16_000, true);
-    assert!((13_500..=15_500).contains(&deep_sel[0]), "{deep_sel:?}");
+    let deep_sel = size_of(&sel, &*sel_row, 64_000, true);
+    assert!((54_000..=62_000).contains(&deep_sel[0]), "{deep_sel:?}");
     assert_eq!(
-        size_of(&sel, &*sel_row, 16_000, true),
+        size_of(&sel, &*sel_row, 64_000, true),
         deep_sel,
         "deterministic"
     );

@@ -96,7 +96,7 @@ pub struct LsmConfig {
     /// below): `[4 096, 65 536]`; tiny `[16, 64]`.
     pub group_entries: [usize; 2],
     /// Phase 25a: a row group closes when its estimate reaches this, shallow then deep:
-    /// `[64 KiB, 512 KiB]`; tiny `[1 KiB, 4 KiB]`.
+    /// `[64 KiB, 2 MiB]` (ADR-0034, amendment of 2026-12-05); tiny `[1 KiB, 4 KiB]`.
     pub group_bytes: [usize; 2],
     /// Phase 25a (R3-M5): a row group closes **inside** a sequence when its entries reach this,
     /// a hard cap of at most 2^20 and at least the deep `group_entries` (2^20; tiny 128).

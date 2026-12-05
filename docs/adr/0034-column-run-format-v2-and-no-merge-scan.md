@@ -3,7 +3,7 @@ id: ADR-0034
 title: "Column run format 2: row groups, typed encodings and a scan that merges only overlaps"
 status: accepted
 created: 2026-11-19
-note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column (ISS-0068)"
+note: "(Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column (ISS-0068); deep groups close at 2 MiB (ISS-0111)"
 ---
 
 # ADR-0034 — Column run format 2: row groups, typed encodings and a scan that merges only overlaps
@@ -266,3 +266,26 @@ The body above is unchanged. What it says that is no longer true:
   open, name and retire, against ADR-0043's bound on open run files); a format of column
   blocks allocated from the file (DuckDB: a new format and a block allocator); no bound on a
   cluster (the writer's memory would follow the run's size).
+
+### 2026-12-05, ISS-0111
+
+- **Changed:** decision 3's byte bound of a group written into level 1 and below is an
+  estimated 2 MiB (it was 512 KiB); 65 536 entries, the shallow bounds (4 096 entries,
+  64 KiB) and the tiny settings stay. A writer setting: runs written before are read as they
+  are.
+- **Why:** the bound counts the row's bytes, so a table of 15 columns closed its groups at
+  about 4 200 rows and a wider one sooner, and a scan pays per group whatever it reads: a
+  read and its check per chunk, and a DICT Text slot's dictionary. Measured on 1M rows of
+  15 columns (ISS-0111): a `GROUP BY` on a text column of 1 000 values 31 ms at 512 KiB,
+  14 ms at 2 MiB and 10 ms at 8 MiB; the other scans 5 to 15 % faster at 2 MiB and little
+  more at 8 MiB; point reads and short key ranges the same at all three (cached).
+- **Cost:** the limits that follow the bound are four times what they were. A scan holds at
+  most one group's needed chunks per source: up to 2 MiB per deep source when every column
+  is read. A cold point read of a column-primary table reads at most one chunk per needed
+  column, 2 MiB per group in all ("Alternatives considered", pages inside chunks). A
+  compaction holds one group per input. The block cache held a group's chunks in one of its
+  16 shards, which a group of 2 MiB fills unevenly (a shard is 8 MiB at the default memory
+  budget): the shard is now chosen by the chunk's whole key, and with a cache the bound is at
+  most a quarter of a shard, so below a budget of 256 MiB groups are smaller. 8 MiB was not
+  taken: it gives little more and makes
+  these limits sixteen times the old ones.

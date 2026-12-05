@@ -484,9 +484,28 @@ pub struct ValueChunk {
 pub struct ChunkDict {
     chunk: Arc<[u8]>,
     entries: Arc<[Arc<str>]>,
+    /// The chunk's dictionary bytes (the offsets and the entries) the entries were read from.
+    region: Arc<[u8]>,
+}
+
+/// A dictionary's entries with the bytes they were read from, without its chunk: what a scan
+/// keeps of a group's dictionary so the next group's chunk with the same dictionary bytes
+/// takes the entries as they are ([`ValueChunk::text_dict_after`]).
+#[derive(Clone, Debug)]
+pub struct DictEntries {
+    entries: Arc<[Arc<str>]>,
+    region: Arc<[u8]>,
 }
 
 impl ChunkDict {
+    /// The entries and their bytes, for the next chunk.
+    pub fn kept(&self) -> DictEntries {
+        DictEntries {
+            entries: self.entries.clone(),
+            region: self.region.clone(),
+        }
+    }
+
     /// The entries, in code order.
     pub fn entries(&self) -> &Arc<[Arc<str>]> {
         &self.entries
@@ -1750,6 +1769,18 @@ impl ValueChunk {
     ///
     /// G9 or G12 of an entry.
     pub fn text_dict(&self) -> Result<Option<ChunkDict>, String> {
+        self.text_dict_after(None)
+    }
+
+    /// [`ValueChunk::text_dict`], taking the entries of `last` when this chunk's dictionary
+    /// bytes equal the bytes those were read from (the same offsets and the same text, so
+    /// the same entries under the same rules): batches of both chunks then hold one
+    /// dictionary, and nothing is built.
+    ///
+    /// # Errors
+    ///
+    /// As [`ValueChunk::text_dict`].
+    pub fn text_dict_after(&self, last: Option<&DictEntries>) -> Result<Option<ChunkDict>, String> {
         let Data::DictText {
             k, offsets, bytes, ..
         } = &self.data
@@ -1760,6 +1791,18 @@ impl ValueChunk {
             return Ok(None);
         }
         let b = self.body();
+        // The offsets' FOR header (base and width, 9 bytes), their packed values and the text.
+        let region = &b[offsets.at - 9..bytes.end];
+        if let Some(last) = last
+            && last.entries.len() == *k
+            && *last.region == *region
+        {
+            return Ok(Some(ChunkDict {
+                chunk: self.bytes.clone(),
+                entries: last.entries.clone(),
+                region: last.region.clone(),
+            }));
+        }
         let mut entries: Vec<Arc<str>> = Vec::with_capacity(*k);
         for c in 0..*k {
             let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
@@ -1772,6 +1815,7 @@ impl ValueChunk {
         Ok(Some(ChunkDict {
             chunk: self.bytes.clone(),
             entries: entries.into(),
+            region: region.into(),
         }))
     }
 
@@ -1834,8 +1878,43 @@ impl ValueChunk {
         d.codes.reserve(r.len());
         validity.reserve(r.len());
         let mut result = Ok(());
-        for i in r {
-            if !self.is_valid(i) {
+        // A chunk without NULLs (slot = code index): whole blocks of codes at once, each
+        // checked by its greatest code; a block that fails goes slot by slot for the error.
+        let w = usize::from(*width);
+        let packed = &b[*codes..*codes + packed_len(self.q, *width)];
+        let blocks = self.q == self.puts && (1..=32).contains(&w);
+        let mut block = [0u64; FOR_BLOCK];
+        let mut i = r.start;
+        while i < end {
+            if blocks
+                && i.is_multiple_of(8)
+                && end - i >= FOR_BLOCK
+                && (i * w + (FOR_BLOCK - 1) * w) / 8 + 8 <= packed.len()
+            {
+                unpack_block(&packed[i * w / 8..], w, &mut block);
+                let (mut min, mut max) = (u64::MAX, 0u64);
+                for c in &block {
+                    min = min.min(*c);
+                    max = max.max(*c);
+                }
+                if max < *k as u64 {
+                    if folding && let Some(f) = fused.as_deref_mut() {
+                        for c in &block {
+                            f.used[(*c / 64) as usize] |= 1 << (*c % 64);
+                        }
+                        f.fold_raw(min);
+                        f.fold_raw(max);
+                    }
+                    d.codes.extend(block.iter().map(|c| *c as u32));
+                    validity.resize(validity.len() + FOR_BLOCK, true);
+                    i += FOR_BLOCK;
+                    j += FOR_BLOCK;
+                    continue;
+                }
+            }
+            let slot = i;
+            i += 1;
+            if !self.is_valid(slot) {
                 if folding && let Some(f) = fused.as_deref_mut() {
                     f.nulls += 1;
                 }

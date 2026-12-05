@@ -734,6 +734,128 @@ fn dict_wins_a_tie_with_plain() {
     assert_eq!(decoded(&c), values);
 }
 
+fn text(k: u32) -> Value {
+    Value::Text(format!("v{k:05}").into())
+}
+
+/// The values of a column, whatever its representation.
+fn values_of(col: &Column) -> Vec<Value> {
+    (0..col.len()).map(|i| col.get(i)).collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..rizzdb_seed::proptest_config() })]
+
+    /// `decode_codes` over any slices of a DICT Text chunk gives the values `decode_range`
+    /// gives, with and without NULLs (whole blocks of codes and single slots), and its fused
+    /// check equals the full one.
+    #[test]
+    fn codes_decoded_by_blocks_equal_the_values(
+        seeds in proptest::collection::vec(0u32..600, 1..3000),
+        distinct in 1u32..600,
+        nulls in any::<bool>(),
+        cuts in proptest::collection::vec(0usize..3000, 0..6),
+    ) {
+        let values: Vec<Value> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, k)| if nulls && i % 11 == 3 { Value::Null } else { text(k % distinct) })
+            .collect();
+        let s = spec(DataType::Text, nulls);
+        let (e, bytes) = encode(s, &values);
+        prop_assume!(e == Encoding::Dict);
+        let n = values.len();
+        let c = ValueChunk::structural(bytes, s, u32::try_from(n).unwrap()).unwrap();
+        let dict = c.text_dict().unwrap().expect("a sorted dictionary");
+        let mut cuts: Vec<usize> = cuts.into_iter().map(|c| c.min(n)).chain([0, n]).collect();
+        cuts.sort_unstable();
+        let mut f = FusedCheck::new(&c);
+        let mut col = dict.column(n);
+        for w in cuts.windows(2) {
+            c.decode_codes(w[0]..w[1], &dict, &mut col, Some(&mut f)).unwrap();
+        }
+        prop_assert!(matches!(col.data(), ColumnVec::Dict(_)));
+        prop_assert_eq!(values_of(&col), values);
+        prop_assert!(f.complete(&c));
+        f.finish(&c, None).unwrap();
+    }
+}
+
+/// A chunk whose dictionary bytes equal the last chunk's takes that chunk's entries (one
+/// dictionary for the batches of both); another dictionary is built, and its values are its
+/// own.
+#[test]
+fn a_chunk_with_the_last_chunks_dictionary_shares_its_entries() {
+    let s = spec(DataType::Text, false);
+    let chunk = |values: &[Value]| {
+        let (e, bytes) = encode(s, values);
+        assert_eq!(e, Encoding::Dict);
+        ValueChunk::structural(bytes, s, u32::try_from(values.len()).unwrap()).unwrap()
+    };
+    let first: Vec<Value> = (0..300).map(|i| text(i % 7)).collect();
+    let same: Vec<Value> = (0..200).map(|i| text((i * 3 + 1) % 7)).collect();
+    let other: Vec<Value> = (0..200).map(|i| text(i % 7 + 1)).collect();
+    let (a, b, c) = (chunk(&first), chunk(&same), chunk(&other));
+    let da = a.text_dict().unwrap().unwrap();
+    let db = b.text_dict_after(Some(&da.kept())).unwrap().unwrap();
+    assert!(Arc::ptr_eq(da.entries(), db.entries()));
+    // The second chunk's codes read through the shared entries are its own values.
+    let mut col = db.column(200);
+    b.decode_codes(0..200, &db, &mut col, None).unwrap();
+    assert!(matches!(col.data(), ColumnVec::Dict(_)));
+    assert_eq!(values_of(&col), same);
+    let dc = c.text_dict_after(Some(&db.kept())).unwrap().unwrap();
+    assert!(!Arc::ptr_eq(db.entries(), dc.entries()));
+    let mut col = dc.column(200);
+    c.decode_codes(0..200, &dc, &mut col, None).unwrap();
+    assert_eq!(values_of(&col), other);
+    // The same strings cut at other offsets are another dictionary: "ab", "c" and "a", "bc".
+    let pairs = |a: &str, b: &str| -> Vec<Value> {
+        (0..40)
+            .map(|i| Value::Text(if i % 2 == 0 { a } else { b }.into()))
+            .collect()
+    };
+    let x = chunk(&pairs("ab", "c"));
+    let y = chunk(&pairs("a", "bc"));
+    let dx = x.text_dict().unwrap().unwrap();
+    let dy = y.text_dict_after(Some(&dx.kept())).unwrap().unwrap();
+    assert_eq!(
+        dy.entries().iter().map(|e| &**e).collect::<Vec<_>>(),
+        ["a", "bc"]
+    );
+}
+
+/// A code past the dictionary inside a whole block of codes is the error the per-value decode
+/// reports, and the fused check is abandoned.
+#[test]
+fn a_block_of_codes_with_one_out_of_range_fails_as_the_values_do() {
+    let s = spec(DataType::Text, false);
+    // Three entries in two bits: code 3 is out of range.
+    let values: Vec<Value> = (0..400).map(|i| text(i % 3)).collect();
+    let (e, bytes) = encode(s, &values);
+    assert_eq!(e, Encoding::Dict);
+    let c = ValueChunk::structural(bytes.clone(), s, 400).unwrap();
+    let Data::DictText { codes, width, .. } = &c.data else {
+        panic!("a DICT Text chunk")
+    };
+    assert_eq!(*width, 2);
+    let at = *codes + 50; // slots 200..204
+    let bad = resealed(&bytes, |b| b[at] = 0xff);
+    let c = ValueChunk::structural(bad, s, 400).unwrap();
+    let by_value = c
+        .decode_range(0..400, &mut Column::empty(DataType::Text), None)
+        .unwrap_err();
+    let dict = c.text_dict().unwrap().expect("a sorted dictionary");
+    let mut f = FusedCheck::new(&c);
+    let mut col = dict.column(400);
+    assert_eq!(
+        c.decode_codes(0..400, &dict, &mut col, Some(&mut f))
+            .unwrap_err(),
+        by_value
+    );
+    assert!(!f.alive());
+}
+
 /// Review of A3–A4 (L6): a slice whose decode fails part-way abandons the fused check, so it
 /// can never complete over values it did not fold (fails before: `begin` moved the next
 /// expected slot before decoding, and the check read as complete).
