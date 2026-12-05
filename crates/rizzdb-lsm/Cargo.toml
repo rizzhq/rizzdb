@@ -11,7 +11,7 @@ repository.workspace = true
 [dependencies]
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true
-crc32c.workspace = true
+crc-fast.workspace = true
 
 # Phase 11, folded in from `rizzdb-column` in Phase 29b: the delta log's atomics and set-once
 # slots (`memtable`) go through `memtable::sync`, so the loom models in `rizzdb-txn` drive the
@@ -28,6 +28,7 @@ testing = []
 
 [dev-dependencies]
 rizzdb-lsm = { path = ".", features = ["testing"] }
+crc32c.workspace = true
 rizzdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
