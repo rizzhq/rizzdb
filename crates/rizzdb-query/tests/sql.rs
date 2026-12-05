@@ -2414,6 +2414,118 @@ fn very_long_chains_run_or_are_refused() {
     assert!(execute_sql(&engine, &product).is_err());
 }
 
+/// Key ranges equal the rows kept by hand on a row-primary and a column-primary table: a
+/// count, aggregates and the rows with a text column, over keys inserted against their
+/// order, updated and deleted rows, flushed runs and the memtable.
+#[test]
+fn key_ranges_equal_the_rows_kept_by_hand() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9611)), EngineConfig::default()).unwrap();
+    let n = 3000i64;
+    // id -> (a, s); ids 7k are updated, ids 11k deleted.
+    let row_of = |i: i64| -> Option<(i64, Option<i64>, String)> {
+        if i % 11 == 0 {
+            return None;
+        }
+        let a = (i % 13 != 0).then_some(i * 31 % 1009);
+        Some(if i % 7 == 0 {
+            (i, Some(-1), "u".to_owned())
+        } else {
+            (i, a, format!("w{}", i % 37))
+        })
+    };
+    let rows: Vec<(i64, Option<i64>, String)> = (0..n).filter_map(row_of).collect();
+    let int = Value::Int64;
+    for (table, storage) in [("r", "row"), ("c", "column")] {
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, a INT, s TEXT) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        // The second half first: keys against the order of their row ids.
+        let ids: Vec<i64> = (n / 2..n).chain(0..n / 2).collect();
+        for (k, chunk) in ids.chunks(500).enumerate() {
+            let values: Vec<String> = chunk
+                .iter()
+                .map(|i| {
+                    let a = (i % 13 != 0).then_some(i * 31 % 1009);
+                    format!(
+                        "({i}, {}, 'w{}')",
+                        a.map_or("NULL".to_owned(), |a| a.to_string()),
+                        i % 37
+                    )
+                })
+                .collect();
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO {table} VALUES {}", values.join(", ")),
+            )
+            .unwrap();
+            if k == 3 {
+                engine.checkpoint().unwrap();
+            }
+        }
+        let list = |step: usize| -> String {
+            let ids: Vec<String> = (0..n).step_by(step).map(|i| i.to_string()).collect();
+            ids.join(", ")
+        };
+        execute_sql(
+            &engine,
+            &format!("DELETE FROM {table} WHERE id IN ({})", list(11)),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "UPDATE {table} SET a = -1, s = 'u' WHERE id IN ({})",
+                list(7)
+            ),
+        )
+        .unwrap();
+        for (filter, lo, hi) in [
+            ("id BETWEEN 100 AND 2200", 100, 2200),
+            ("id >= 2990", 2990, n),
+            ("id < 40", 0, 39),
+            ("id > 1400 AND id <= 1600", 1401, 1600),
+            ("id BETWEEN 5000 AND 6000", 5000, 6000),
+        ] {
+            let kept: Vec<&(i64, Option<i64>, String)> =
+                rows.iter().filter(|r| r.0 >= lo && r.0 <= hi).collect();
+            let sum: Vec<i64> = kept.iter().filter_map(|r| r.1).collect();
+            assert_eq!(
+                query_rows(
+                    &engine,
+                    &format!("SELECT COUNT(*), COUNT(a), SUM(a) FROM {table} WHERE {filter}")
+                ),
+                vec![vec![
+                    int(kept.len() as i64),
+                    int(sum.len() as i64),
+                    if sum.is_empty() {
+                        Value::Null
+                    } else {
+                        int(sum.iter().sum())
+                    }
+                ]],
+                "{table}: {filter}"
+            );
+            let want: Vec<Vec<Value>> = kept
+                .iter()
+                .map(|r| vec![int(r.0), Value::text(&r.2)])
+                .collect();
+            assert_eq!(
+                query_rows(
+                    &engine,
+                    &format!("SELECT id, s FROM {table} WHERE {filter} ORDER BY id")
+                ),
+                want,
+                "{table}: {filter}"
+            );
+        }
+    }
+}
+
 /// `IN` and `NOT IN` lists equal the rows kept by hand: short and long lists (past the bound
 /// of the point lookups), on the key, an integer, a text and a float column with NULLs, a
 /// NULL in the list, on a row-primary and a column-primary table, over flushed runs and the

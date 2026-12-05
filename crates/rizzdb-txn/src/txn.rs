@@ -756,6 +756,40 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || self.scan_range_unguarded(t, range))
     }
 
+    /// [`Txn::scan_range`] as one batch of `columns`, in the storage's key order: `None` when
+    /// the transaction has writes to `t` (their overlay is on rows) or `t` is not
+    /// column-primary: read [`Txn::scan_range`].
+    /// The storage reads only those columns, typed where it holds them so.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`; a storage read error.
+    pub fn scan_range_batch(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        columns: &[ColumnId],
+    ) -> Result<Option<Batch>> {
+        if self
+            .writes
+            .range((t, RowId::new(0))..)
+            .next()
+            .is_some_and(|((wt, _), _)| *wt == t)
+        {
+            return Ok(None);
+        }
+        // A row-primary table's key range reads whole rows, which its caches hold: faster
+        // than the same rows decoded column by column.
+        let def = self
+            .catalog
+            .catalog
+            .table_def(self.snapshot.catalog_version, t)?;
+        if def.storage != rizzdb_core::TableStorage::Column {
+            return Ok(None);
+        }
+        self.scan_range_columns(t, range, columns).map(Some)
+    }
+
     /// **Measurement only** (Phase 25 item A0, the `lsm-reads` kind "key range of 100, ids
     /// only"): [`Txn::scan_range`]'s committed rows projected to `columns` (the storage may
     /// decode only those slots of a stored row), in the storage's key order, as one batch.
@@ -803,11 +837,13 @@ impl<'e> Txn<'e> {
             loop {
                 let chunk = cursor.next_chunk(self.engine.work_batch())?;
                 if let crate::table::Fetched::Columns(b) = chunk.fetched {
-                    for j in 0..b.row_ids.len() {
-                        out.row_ids.push(b.row_ids[j]);
-                        for (col, src) in out.columns.iter_mut().zip(&b.columns) {
-                            col.push_from(src, j);
-                        }
+                    if out.row_ids.is_empty() && !chunk.more {
+                        return Ok(b);
+                    }
+                    let n = b.row_ids.len();
+                    out.row_ids.extend_from_slice(&b.row_ids);
+                    for (col, src) in out.columns.iter_mut().zip(&b.columns) {
+                        col.append(src, 0..n);
                     }
                 }
                 if !chunk.more {

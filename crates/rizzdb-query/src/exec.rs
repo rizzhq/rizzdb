@@ -63,6 +63,20 @@ fn rows_to_batch(plan: &Plan, mut rows: Vec<(RowId, Row)>) -> Batch {
     Batch { row_ids, columns }
 }
 
+/// A batch in key order put into `RowId` order, as every scan gives its rows (float sums
+/// depend on the row order).
+fn by_row_id(batch: Batch) -> Batch {
+    if batch.row_ids.windows(2).all(|w| w[0] <= w[1]) {
+        return batch;
+    }
+    let mut rows: Vec<usize> = (0..batch.row_ids.len()).collect();
+    rows.sort_by_key(|i| batch.row_ids[*i]);
+    Batch {
+        row_ids: rows.iter().map(|i| batch.row_ids[*i]).collect(),
+        columns: batch.columns.iter().map(|c| c.gather(&rows)).collect(),
+    }
+}
+
 /// What a scan yields (Phase 21): one batch, or a stream of batches in `RowId` order
 /// (`Scan::TableColumns`, `Scan::RowFull`).
 pub(crate) enum Input<'r> {
@@ -137,7 +151,10 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             }
         }
         Scan::RowRange { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
-        Scan::RowRange { range, .. } => rows_to_batch(plan, reader.scan_range(t, range)?),
+        Scan::RowRange { range, .. } => match reader.scan_range_columns(t, range, &plan.needed)? {
+            Some(batch) => by_row_id(batch),
+            None => rows_to_batch(plan, reader.scan_range(t, range)?),
+        },
         Scan::RowFull => return Ok(Input::Stream(reader.rows(t, &plan.needed)?)),
         Scan::Bitmap { .. } if plan.forced => {
             let scan = plan.scan.bitmap_scan(t).expect("a bitmap scan");

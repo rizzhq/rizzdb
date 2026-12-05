@@ -60,6 +60,25 @@ pub(crate) trait ChunkSource: Send + Sync {
         slots: Option<&[usize]>,
     ) -> Result<KeysChunk>;
 
+    /// [`ChunkSource::key_chunk`] for a column projection, as a batch of `columns` in key
+    /// order with the key to resume after: `None` where the storage has no fetch of columns
+    /// (the caller reads rows and shapes them).
+    ///
+    /// # Errors
+    ///
+    /// As [`ChunkSource::key_chunk`].
+    fn key_chunk_columns(
+        &self,
+        _ts: Timestamp,
+        _range: &KeyRange,
+        _after: Option<&Key>,
+        _max: usize,
+        _def: &rizzdb_core::TableDef,
+        _columns: &[rizzdb_core::ColumnId],
+    ) -> Result<Option<(Batch, Option<Key>)>> {
+        Ok(None)
+    }
+
     /// The visible rows among `ids` (ascending, at most [`ChunkSource::batch`] of them) under
     /// one hold; absent ids are omitted.
     ///
@@ -280,6 +299,24 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
                 fetched: shape(Vec::new(), self.projection, &[]),
                 examined_through: None,
                 more: false,
+            });
+        }
+        if let Projection::Columns { def, columns } = self.projection
+            && let Some((batch, resume)) = self.src.key_chunk_columns(
+                self.ts,
+                self.range,
+                self.after.as_ref(),
+                max,
+                def,
+                columns,
+            )?
+        {
+            self.done = resume.is_none();
+            self.after = resume;
+            return Ok(ReadChunk {
+                fetched: Fetched::Columns(batch),
+                examined_through: None,
+                more: !self.done,
             });
         }
         let chunk = self.src.key_chunk(

@@ -943,6 +943,108 @@ fn rows_by_many_keys_are_the_rows_key_by_key() {
     );
 }
 
+fn bound(b: &Bound<Vec<Value>>) -> Bound<&[Value]> {
+    match b {
+        Bound::Included(v) => Bound::Included(&v[..]),
+        Bound::Excluded(v) => Bound::Excluded(&v[..]),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+/// A key range of a column-primary table read as columns (`Txn::scan_range_batch`) is the
+/// rows of `Txn::scan_range` in their order, projected: over rows inserted in key order and
+/// against it (owners that do not ascend with the keys), updated and deleted rows, runs and
+/// a memtable, at chunks of 1, 7 and 1 000 keys; a transaction with writes to the table
+/// reads rows.
+#[test]
+fn a_key_range_as_columns_is_its_rows() {
+    for work_batch in [1, 7, 1_000] {
+        let (e, r, t) = engines_with(6, work_batch);
+        insert([&e, &r], t, 0..300, 6);
+        e.checkpoint_flushing().unwrap();
+        e.lsm_compact_all(t).unwrap();
+        for engine in [&e, &r] {
+            // Keys against the order of their row ids.
+            let mut tx = engine.begin();
+            for k in (300..500).rev() {
+                let _ = tx.insert(t, row(k, 6)).unwrap();
+            }
+            tx.commit().unwrap();
+            let mut tx = engine.begin();
+            for k in (0..500).step_by(7) {
+                let (id, _) = tx.get_by_pk(t, &[Value::Int64(k * 10)]).unwrap().unwrap();
+                if k % 3 == 0 {
+                    tx.delete(t, id).unwrap();
+                } else {
+                    let mut values: Vec<Value> = (0..6).map(|c| Value::Int64(k * 10 + c)).collect();
+                    values[4] = Value::Int64(-k);
+                    tx.update(t, id, Row::new(values)).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+        // A memtable on top.
+        insert([&e, &r], t, 500..520, 6);
+        let tx = e.begin_read_only();
+        let reference = r.begin_read_only();
+        let def = tx.table_def(t).unwrap();
+        let key = |k: i64| vec![Value::Int64(k * 10)];
+        let ranges = [
+            (Bound::Unbounded, Bound::Unbounded),
+            (Bound::Included(key(10)), Bound::Excluded(key(40))),
+            (Bound::Excluded(key(250)), Bound::Included(key(420))),
+            (Bound::Included(key(490)), Bound::Unbounded),
+            (Bound::Included(key(600)), Bound::Unbounded),
+        ];
+        let projections: [&[ColumnId]; 3] = [
+            &[],
+            &[ColumnId::new(4), ColumnId::new(1)],
+            &[ColumnId::ZERO],
+        ];
+        for (lower, upper) in &ranges {
+            let range =
+                rizzdb_core::KeyRange::from_values(&def, bound(lower), bound(upper)).unwrap();
+            let rows = tx.scan_range(t, &range).unwrap();
+            let want: Vec<Row> = reference
+                .scan_range(t, &range)
+                .unwrap()
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect();
+            assert_eq!(
+                rows.iter().map(|(_, row)| row.clone()).collect::<Vec<_>>(),
+                want,
+                "work batch {work_batch}, {range:?}"
+            );
+            for cols in projections {
+                let batch = tx.scan_range_batch(t, &range, cols).unwrap().unwrap();
+                assert_eq!(
+                    batch.row_ids,
+                    rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    "work batch {work_batch}, {range:?}, {cols:?}"
+                );
+                for (col, c) in batch.columns.iter().zip(cols) {
+                    let got: Vec<Value> = (0..col.len()).map(|i| col.get(i)).collect();
+                    let want: Vec<Value> = rows
+                        .iter()
+                        .map(|(_, row)| row.slot(&def, *c).clone())
+                        .collect();
+                    assert_eq!(got, want, "work batch {work_batch}, {range:?}, {c:?}");
+                }
+            }
+        }
+        // Own writes are an overlay on rows.
+        let mut tx = e.begin();
+        let _ = tx.insert(t, row(900, 6)).unwrap();
+        assert!(
+            tx.scan_range_batch(t, &rizzdb_core::KeyRange::all(), &[ColumnId::ZERO])
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
 /// A scan of several columns reads a group's chunks the cache does not hold together (one
 /// file read for chunks that lie together, `RunHandle::scan_chunks`), with the reference's
 /// rows, with and without a filter.

@@ -1,7 +1,8 @@
 ---
 id: ISS-0112
 title: "A key range of a column-primary table reads its rows one by one, each a row of values"
-status: planned
+status: done
+closed: 2026-12-05
 priority: P2
 milestone: MS-0008
 depends: []
@@ -59,3 +60,41 @@ created: 2026-12-05
 - `rizzdb-query` `sql`: `COUNT(*)`, an aggregate and a text column over key ranges of a
   column-primary table equal the rows kept by hand, after updates and deletes.
 - The model and differential tests cover key ranges on both storages unchanged.
+
+## Outcome
+
+Delivered as specified. `ChunkSource::key_chunk_columns` (default: none) is the LSM
+authority's key range read as columns: the key tree walk of `key_chunk` (now shared,
+`walk_owners`), then `columns_in` over the owners' row ids, the batch put back into key
+order where the ids do not ascend. `KeyCursor::next_chunk` takes it for
+`Projection::Columns`. The executor's scan of a key range asks the reader for columns first
+(`Reader::scan_range_columns`, `Txn::scan_range_batch`), which answers only for a
+column-primary table the transaction has not written.
+
+Differing from the plan: the columnar read is refused for row-primary tables at the
+transaction, not only in the authority. Taken there it cost a row table 3.6 ms where the
+row read takes 2.2 (its rows are in the key tree's leaves; the typed fetch reads them a
+second time).
+
+Measured in the session (1M-row comparison table, one thread, warm, the minimum of two
+interleaved runs of 300 repeats, milliseconds; DuckDB with `threads=1`):
+
+| statement | storage | before | after | DuckDB | SQLite |
+|---|---|---|---|---|---|
+| `COUNT(*)` over 10 000 keys | column | 20.0 | 0.9 | 0.68 | 0.25 |
+| `SUM` of a column over 10 000 keys | column | 20.4 | 0.95 | | |
+| 2 000 rows with a text column | column | 4.2 | 0.7 | 1.5 | |
+| `COUNT(*)` over 10 000 keys | row | 2.2 | 2.2 | | |
+| 2 000 rows with a text column | row | 0.67 | 0.67 | | |
+
+The row-primary range (2.2 ms against SQLite's 0.25: two tree reads a row) is ISS-0113.
+
+**Gates:** pre-push checks (fmt, both clippy runs, `check-disallowed`, `records.py check`,
+nextest `ci`: 1411 passed). Full checks on the tree holding ISS-0112 and
+ISS-0084 together: nextest 1628 passed; doc tests; the differentials in release (127
+passed); clippy in release; rustdoc with all features; `RIZZDB_STORAGE=column` 1628 passed;
+`RIZZDB_LSM_TINY=1` 1627 passed and 1 failed
+(`compact_table_rewrites_flushed_runs_into_larger_row_groups`, the known ISS-0080). Not run:
+loom, `check-bench-plain.py`, the per-crate `cargo check`, rustdoc without features,
+shellcheck.
+

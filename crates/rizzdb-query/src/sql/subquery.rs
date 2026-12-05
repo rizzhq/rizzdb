@@ -199,6 +199,18 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.scan_range(t, range)
     }
 
+    fn scan_range_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        columns: &[ColumnId],
+    ) -> Result<Option<Batch>> {
+        if self.by_id.contains_key(&t) {
+            return Ok(None);
+        }
+        self.inner.scan_range_columns(t, range, columns)
+    }
+
     fn index_range_keep(
         &self,
         i: IndexId,
