@@ -465,6 +465,14 @@ Dated notes; the tables above are the first run's and are not edited.
   Column-primary, ms: two predicates 13.3 → 6.6, sum of three columns 9.2 → 5.8 (DuckDB
   3.6), sum of one 3.1 → 2.3, filter 10 % 5.1 → 3.9, 50 % 8.3 → 6.4, `GROUP BY` 10
   integers 5.6 → 4.2, first 10 by a column 7.0 → 4.9.
+- ISS-0116 (2026-12-05): a bulk slice's candidates are a run, not two lists of a number a
+  row. Column-primary, ms: sum of one column 2.3 → 2.0, filter 10 % 3.9 → 3.5, `GROUP BY`
+  10 integers 4.2 → 3.7, 5 texts 9.0 → 8.0, 1000 texts 7.2 → 6.4.
+- ISS-0114 (2026-12-05): the statement with about 630k groups profiled. A quarter of its
+  time is memory taken from the system again by every statement (glibc returns large
+  blocks): 165 to 176 ms, 118 to 125 with mimalloc as the binary's allocator, for 45 to 60
+  MiB more resident memory (ISS-0118, a decision of the user). The rest needs another
+  layout of the groups (ISS-0119).
 
 ## Order of work proposed
 
