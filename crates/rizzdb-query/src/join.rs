@@ -223,137 +223,12 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
             }
             Ok(ResultSet::new(schema.clone(), out_batches))
         }
-        LogicalPlan::Aggregate {
-            group_by,
-            aggs,
-            schema,
-            input,
-        } => {
-            let join_input = match input.as_ref() {
-                LogicalPlan::Join {
-                    kind,
-                    left,
-                    right,
-                    on,
-                    filter: None,
-                    schema: join_schema,
-                } => Some((*kind, left, right, on, join_schema)),
-                _ => None,
-            };
-            let (needed_pos, mapped_group, mapped_aggs) =
-                if let Some((.., join_schema)) = join_input {
-                    let mut needed_pos: Vec<usize> = Vec::new();
-                    for c in group_by
-                        .iter()
-                        .chain(aggs.iter().filter_map(|a| a.column.as_ref()))
-                    {
-                        let p = c.index();
-                        if !needed_pos.contains(&p) {
-                            needed_pos.push(p);
-                        }
-                    }
-                    // For COUNT(*) with no group_by / agg columns, keep column 0 so row count is preserved.
-                    if needed_pos.is_empty() && !join_schema.is_empty() {
-                        needed_pos.push(0);
-                    }
-                    let remap = |c: ColumnId| {
-                        let new_pos = needed_pos
-                            .iter()
-                            .position(|&p| p == c.index())
-                            .expect("agg column present in needed_pos");
-                        ColumnId::new(u16::try_from(new_pos).expect("fits in u16"))
-                    };
-                    let mg = group_by.iter().map(|c| remap(*c)).collect();
-                    let ma = aggs
-                        .iter()
-                        .map(|a| crate::BoundAgg {
-                            func: a.func,
-                            column: a.column.map(remap),
-                            input: a.input,
-                        })
-                        .collect();
-                    (needed_pos, mg, ma)
-                } else {
-                    let col_pos = |c: ColumnId| resolve_one_position(input, c);
-                    let mg = group_by
-                        .iter()
-                        .map(|c| ColumnId::new(u16::try_from(col_pos(*c)).expect("fits in u16")))
-                        .collect();
-                    let ma = aggs
-                        .iter()
-                        .map(|a| crate::BoundAgg {
-                            func: a.func,
-                            column: a.column.map(|c| {
-                                ColumnId::new(u16::try_from(col_pos(c)).expect("fits in u16"))
-                            }),
-                            input: a.input,
-                        })
-                        .collect();
-                    ((0..input.schema().len()).collect(), mg, ma)
-                };
-            let bound = BoundQuery {
-                filter: None,
-                select: Vec::new(),
-                group_by: mapped_group,
-                aggs: mapped_aggs,
-                order_by: Vec::new(),
-                limit: None,
-                output: schema.clone(),
-            };
-            let needed: Vec<ColumnId> = (0..needed_pos.len())
-                .map(|i| ColumnId::new(u16::try_from(i).expect("fits in u16")))
-                .collect();
-            let layout = Layout(&needed);
-            let mut agg = Aggregator::new(&bound);
-            let mut fold = |columns: Vec<Column>, len: usize| -> Result<()> {
-                if len > 0 {
-                    let _t = profile::timer(Phase::Aggregate);
-                    profile::count(Counter::AggregateRows, len as u64);
-                    let batch = Batch {
-                        row_ids: (0..len as u64).map(RowId::new).collect(),
-                        columns,
-                    };
-                    agg.fold_all(&layout, &batch);
-                }
-                crate::budget::check()
-            };
-            // Phase 62 (ISS-0034): the join's probe side streams into the aggregate.
-            let streamed = match join_input {
-                Some((kind, left, right, on, _)) => stream::stream_join(
-                    reader,
-                    kind,
-                    left,
-                    right,
-                    on,
-                    &needed_pos,
-                    config,
-                    &mut fold,
-                )?,
-                None => false,
-            };
-            if !streamed {
-                let child = match join_input {
-                    Some((kind, left, right, on, join_schema)) => eval_join_projected(
-                        reader,
-                        kind,
-                        left,
-                        right,
-                        on,
-                        join_schema,
-                        &needed_pos,
-                        config,
-                    )?,
-                    None => eval_node(reader, input, config)?,
-                };
-                let child = charged(child)?;
-                for rb in child.batches() {
-                    fold(rb.columns().to_vec(), rb.len())?;
-                }
-            }
-            let (out, _) = agg.finish()?;
-            Ok(ResultSet::new(schema.clone(), out.into_iter().collect()))
-        }
+        LogicalPlan::Aggregate { .. } => eval_aggregate(reader, node, config, &[], None),
         LogicalPlan::Sort { keys, input } => {
+            if matches!(input.as_ref(), LogicalPlan::Aggregate { .. }) {
+                let _t = profile::timer(Phase::Aggregate);
+                return eval_aggregate(reader, input, config, keys, None);
+            }
             let child = eval_node(reader, input, config)?;
             sort_result_set(child, keys, None)
         }
@@ -363,6 +238,10 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                 input: sort_input,
             } = input.as_ref()
             {
+                if matches!(sort_input.as_ref(), LogicalPlan::Aggregate { .. }) {
+                    let _t = profile::timer(Phase::Aggregate);
+                    return eval_aggregate(reader, sort_input, config, keys, Some(*count));
+                }
                 let child = eval_node(reader, sort_input, config)?;
                 return sort_result_set(child, keys, Some(*count));
             }
@@ -485,6 +364,149 @@ fn resolve_column_positions(input: &LogicalPlan, cols: &[ColumnId]) -> Vec<usize
         .collect()
 }
 
+/// An `Aggregate` node's groups, in the order of `order_by` (positions of its output; ties
+/// and no keys: group-key order) and at most `limit` of them: the aggregate orders its own
+/// groups, the first `limit` by selection, so a sort node above it has nothing to do.
+fn eval_aggregate(
+    reader: &impl Reader,
+    node: &LogicalPlan,
+    config: ExecConfig,
+    order_by: &[(usize, Order)],
+    limit: Option<usize>,
+) -> Result<ResultSet> {
+    let LogicalPlan::Aggregate {
+        group_by,
+        aggs,
+        schema,
+        input,
+    } = node
+    else {
+        unreachable!("an aggregate node")
+    };
+    let join_input = match input.as_ref() {
+        LogicalPlan::Join {
+            kind,
+            left,
+            right,
+            on,
+            filter: None,
+            schema: join_schema,
+        } => Some((*kind, left, right, on, join_schema)),
+        _ => None,
+    };
+    let (needed_pos, mapped_group, mapped_aggs) = if let Some((.., join_schema)) = join_input {
+        let mut needed_pos: Vec<usize> = Vec::new();
+        for c in group_by
+            .iter()
+            .chain(aggs.iter().filter_map(|a| a.column.as_ref()))
+        {
+            let p = c.index();
+            if !needed_pos.contains(&p) {
+                needed_pos.push(p);
+            }
+        }
+        // For COUNT(*) with no group_by / agg columns, keep column 0 so row count is preserved.
+        if needed_pos.is_empty() && !join_schema.is_empty() {
+            needed_pos.push(0);
+        }
+        let remap = |c: ColumnId| {
+            let new_pos = needed_pos
+                .iter()
+                .position(|&p| p == c.index())
+                .expect("agg column present in needed_pos");
+            ColumnId::new(u16::try_from(new_pos).expect("fits in u16"))
+        };
+        let mg = group_by.iter().map(|c| remap(*c)).collect();
+        let ma = aggs
+            .iter()
+            .map(|a| crate::BoundAgg {
+                func: a.func,
+                column: a.column.map(remap),
+                input: a.input,
+            })
+            .collect();
+        (needed_pos, mg, ma)
+    } else {
+        let col_pos = |c: ColumnId| resolve_one_position(input, c);
+        let mg = group_by
+            .iter()
+            .map(|c| ColumnId::new(u16::try_from(col_pos(*c)).expect("fits in u16")))
+            .collect();
+        let ma = aggs
+            .iter()
+            .map(|a| crate::BoundAgg {
+                func: a.func,
+                column: a
+                    .column
+                    .map(|c| ColumnId::new(u16::try_from(col_pos(c)).expect("fits in u16"))),
+                input: a.input,
+            })
+            .collect();
+        ((0..input.schema().len()).collect(), mg, ma)
+    };
+    let bound = BoundQuery {
+        filter: None,
+        select: Vec::new(),
+        group_by: mapped_group,
+        aggs: mapped_aggs,
+        order_by: order_by.to_vec(),
+        limit,
+        output: schema.clone(),
+    };
+    let needed: Vec<ColumnId> = (0..needed_pos.len())
+        .map(|i| ColumnId::new(u16::try_from(i).expect("fits in u16")))
+        .collect();
+    let layout = Layout(&needed);
+    let mut agg = Aggregator::new(&bound);
+    let mut fold = |columns: Vec<Column>, len: usize| -> Result<()> {
+        if len > 0 {
+            let _t = profile::timer(Phase::Aggregate);
+            profile::count(Counter::AggregateRows, len as u64);
+            let batch = Batch {
+                row_ids: (0..len as u64).map(RowId::new).collect(),
+                columns,
+            };
+            agg.fold_all(&layout, &batch);
+        }
+        crate::budget::check()
+    };
+    // Phase 62 (ISS-0034): the join's probe side streams into the aggregate.
+    let streamed = match join_input {
+        Some((kind, left, right, on, _)) => stream::stream_join(
+            reader,
+            kind,
+            left,
+            right,
+            on,
+            &needed_pos,
+            config,
+            &mut fold,
+        )?,
+        None => false,
+    };
+    if !streamed {
+        let child = match join_input {
+            Some((kind, left, right, on, join_schema)) => eval_join_projected(
+                reader,
+                kind,
+                left,
+                right,
+                on,
+                join_schema,
+                &needed_pos,
+                config,
+            )?,
+            None => eval_node(reader, input, config)?,
+        };
+        let child = charged(child)?;
+        for rb in child.batches() {
+            fold(rb.columns().to_vec(), rb.len())?;
+        }
+    }
+    let (out, _) = agg.finish()?;
+    Ok(ResultSet::new(schema.clone(), out.into_iter().collect()))
+}
+
 /// Consolidates batches of `rs`, sorts by `keys`, optionally truncates to `limit`.
 fn sort_result_set(
     rs: ResultSet,
@@ -510,20 +532,28 @@ fn sort_result_set(
         .map(|(_, dt)| Column::with_capacity(*dt, total))
         .collect();
     for rb in rs.batches() {
-        for r in 0..rb.len() {
-            for (dst, src) in columns.iter_mut().zip(rb.columns()) {
-                dst.push_from(src, r);
-            }
+        for (dst, src) in columns.iter_mut().zip(rb.columns()) {
+            dst.append(src, 0..rb.len());
         }
     }
     let sel: Vec<usize> = (0..total).collect();
-    let mut order = {
+    let order = {
         let refs: Vec<&Column> = columns.iter().collect();
-        order_rows(&refs, keys, sel)
+        match limit {
+            // The first `n` rows of the order by selection; ties keep their order, as the
+            // stable sort keeps them.
+            Some(n) if n < total && !keys.is_empty() => {
+                crate::exec::top_rows_by(&refs, keys, sel, n, Ord::cmp)
+            }
+            _ => {
+                let mut order = order_rows(&refs, keys, sel);
+                if let Some(n) = limit {
+                    order.truncate(n);
+                }
+                order
+            }
+        }
     };
-    if let Some(n) = limit {
-        order.truncate(n);
-    }
     let positions: Vec<usize> = (0..columns.len()).collect();
     let (out, _) = emit(columns, total, &positions, &order);
     Ok(ResultSet::new(schema, out.into_iter().collect()))

@@ -2727,7 +2727,8 @@ fn in_lists_equal_the_rows_kept_by_hand() {
 
 /// A `GROUP BY` of several columns with many groups equals the groups by hand: a text and
 /// an integer key (one from each side of a join, and of one table), NULL keys, more rows
-/// than a batch, keys that repeat within and across batches, on both storages.
+/// than a batch, keys that repeat within and across batches, on both storages; and the
+/// groups in an order, all of them and the first few.
 #[test]
 fn group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
     let engine = Engine::create(Arc::new(SimVfs::new(9109)), EngineConfig::default()).unwrap();
@@ -2829,5 +2830,42 @@ fn group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
         );
         got.sort();
         assert_eq!(got, rows_of(&joined), "{table} joined");
+        // The groups in an order, all and the first of them: by the sum (ties by the keys)
+        // in both directions, over the join and over the one table.
+        for (groups, from) in [
+            (
+                &joined,
+                format!(
+                    "SELECT d.name AS s, f.k AS k, COUNT(*) AS n, SUM(f.v) AS t FROM {table} f \
+                     JOIN d{table} d ON d.id = f.k GROUP BY d.name, f.k"
+                ),
+            ),
+            (
+                &by_hand,
+                format!("SELECT s, k, COUNT(*) AS n, SUM(v) AS t FROM {table} GROUP BY s, k"),
+            ),
+        ] {
+            for desc in [false, true] {
+                let mut want = rows_of(groups);
+                want.sort_by(|a, b| {
+                    let by_sum = a[3].cmp(&b[3]);
+                    let by_sum = if desc { by_sum.reverse() } else { by_sum };
+                    by_sum.then_with(|| a[..2].cmp(&b[..2]))
+                });
+                let order = format!("ORDER BY t{}, s, k", if desc { " DESC" } else { "" });
+                assert_eq!(
+                    query_rows(&engine, &format!("{from} {order}")),
+                    want,
+                    "{table} {order}"
+                );
+                for limit in [1, 10, 300, 2999, 100_000] {
+                    assert_eq!(
+                        query_rows(&engine, &format!("{from} {order} LIMIT {limit}")),
+                        want[..limit.min(want.len())].to_vec(),
+                        "{table} {order} {limit}"
+                    );
+                }
+            }
+        }
     }
 }
