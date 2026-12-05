@@ -43,6 +43,14 @@ fn eval(e: &BoundExpr, row: &Row) -> Value {
             _ => Value::Null,
         },
         BoundExpr::IsNull(a) => Value::Bool(eval(a, row) == Value::Null),
+        // By the definition, not the engine's search: NULL, found, else NULL with a NULL in
+        // the list.
+        BoundExpr::InList(list) => match &row.values()[list.column().index()] {
+            Value::Null => Value::Null,
+            v if list.values().iter().any(|x| x == v) => Value::Bool(true),
+            _ if list.has_null() => Value::Null,
+            _ => Value::Bool(false),
+        },
         BoundExpr::Like {
             expr,
             pattern,

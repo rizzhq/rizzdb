@@ -653,11 +653,11 @@ fn explain_facets_names_the_path() {
     let residual = base.clone().filter(col("e").lt(lit(3_i64)));
     assert_eq!(
         explain_facets(&tx, &residual).unwrap(),
-        "Facets Scan t counts=[b, c] est=10\n  Selections b in ('x0')\n  Filter (((a = 1) OR (a = 2)) AND (e < 3))\n"
+        "Facets Scan t counts=[b, c] est=10\n  Selections b in ('x0')\n  Filter ((a IN (1, 2)) AND (e < 3))\n"
     );
     assert_eq!(
         explain_facets(&tx, &residual.force(FacetPath::Scan)).unwrap(),
-        "Facets Scan t counts=[b, c] (forced)\n  Selections b in ('x0')\n  Filter (((a = 1) OR (a = 2)) AND (e < 3))\n"
+        "Facets Scan t counts=[b, c] (forced)\n  Selections b in ('x0')\n  Filter ((a IN (1, 2)) AND (e < 3))\n"
     );
     assert_eq!(
         explain_facets(&tx, &FacetQuery::table("t").count("e")).unwrap(),

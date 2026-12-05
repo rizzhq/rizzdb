@@ -28,7 +28,8 @@ pub enum Scan {
     /// Point lookups of several values of a one-column primary key (an `IN` list or an `OR`
     /// of equalities on the key): the distinct keys, ascending, read as one projected batch.
     RowPoints {
-        /// The key column's values: distinct, ascending, at most [`MAX_POINT_KEYS`].
+        /// The key column's values: distinct, ascending; past [`MAX_POINT_KEYS`] only while
+        /// reading them by key costs less than the scan.
         keys: Vec<Value>,
     },
     /// Primary-key range scan: the bounds on the leading key column, as a range of encoded
@@ -299,6 +300,7 @@ fn row_scan(
     def: &TableDef,
     filter: Option<&BoundExpr>,
     conjuncts: &[(ColumnId, CmpOp, Value)],
+    rows: &dyn Fn() -> Option<u64>,
 ) -> Result<Scan> {
     if let [key_column] = def.primary_key[..] {
         if let Some((_, _, key)) = conjuncts
@@ -307,21 +309,40 @@ fn row_scan(
         {
             return Ok(Scan::RowPoint { key: key.clone() });
         }
-        if let Some(keys) = key_list(def, key_column, filter) {
+        if let Some(keys) = key_list(def, key_column, filter)
+            && (keys.len() <= MAX_POINT_KEYS || point_reads_pay(def.storage, keys.len(), rows()))
+        {
             return Ok(Scan::RowPoints { keys });
         }
     }
     Ok(pk_range(def, conjuncts)?.unwrap_or(Scan::RowFull))
 }
 
-/// The most keys a [`Scan::RowPoints`] reads. Past it a scan with the filter is the plan:
-/// about where reading a table's columns from memory costs as much as a point read per key
-/// (some microseconds each).
+/// The most keys a [`Scan::RowPoints`] reads whatever the table's size: some microseconds
+/// each, so some milliseconds in all. A longer list is read by key while that costs less
+/// than the scan with the list as its filter (by the table's estimated rows).
 pub const MAX_POINT_KEYS: usize = 4096;
+
+/// The most keys a [`Scan::RowPoints`] reads at all (its keys and rows are held in memory).
+const POINT_KEYS_CAP: usize = 1 << 18;
+
+/// Whether reading `keys` rows by key costs less than scanning a table of `rows` rows with
+/// the list as the filter: a point read costs about as much as the scan of 128 rows of a
+/// column-primary table's column and of 32 stored rows of a row-primary table (measured
+/// 2026-12-05 at 1M rows: 2.6 µs a key against 24 ns a row; 4 to 9 µs a key, more for a
+/// longer list, against 370 ns a row; the factors are rounded up, towards the scan).
+/// `false` without an estimate of the rows.
+fn point_reads_pay(storage: TableStorage, keys: usize, rows: Option<u64>) -> bool {
+    let rows_per_key: u64 = match storage {
+        TableStorage::Column => 128,
+        _ => 32,
+    };
+    rows.is_some_and(|rows| (keys as u64).saturating_mul(rows_per_key) <= rows)
+}
 
 /// The distinct values, ascending, of the first top-level conjunct that is an `OR` of
 /// equalities on `key_column` ([`equality_condition`]: `IN` lists are parsed into one);
-/// `None` without one or past [`MAX_POINT_KEYS`].
+/// `None` without one or past [`POINT_KEYS_CAP`].
 fn key_list(
     def: &TableDef,
     key_column: ColumnId,
@@ -339,13 +360,19 @@ fn key_list(
     let mut keys = found?;
     keys.sort();
     keys.dedup();
-    (keys.len() <= MAX_POINT_KEYS).then_some(keys)
+    (keys.len() <= POINT_KEYS_CAP).then_some(keys)
 }
 
 /// Phase 24 (spec "Bitmap scan", conditions): the column and values of a top-level conjunct
 /// that is an equality, or an `OR` tree of equalities on one column, each with a non-NULL
 /// literal its column's type admits; `None` otherwise.
 pub(crate) fn equality_condition(def: &TableDef, e: &BoundExpr) -> Option<(ColumnId, Vec<Value>)> {
+    // A list is of non-NULL literals its column's type admits (`simplify_expr`); with a
+    // NULL it is no condition here, as the `OR` with `x = NULL` is none.
+    if let BoundExpr::InList(list) = e {
+        return (!list.has_null() && !list.values().is_empty())
+            .then(|| (list.column(), list.values().to_vec()));
+    }
     fn leaves<'e>(e: &'e BoundExpr, out: &mut Vec<&'e BoundExpr>) {
         match e {
             BoundExpr::Or(a, b) => {
@@ -951,20 +978,38 @@ fn pushdown_of(
 }
 
 /// Phase 15: the table-columns scan with its pushdown on any table column.
-fn table_columns_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Scan {
+fn table_columns_scan(def: &TableDef, filter: Option<&BoundExpr>) -> Scan {
     // Phase 16: live slots only (a dropped slot is never bound).
     let all: Vec<ColumnId> = def.live_columns().map(|(c, _)| c).collect();
     Scan::TableColumns {
-        pushdown: pushdown_of(def, &all, conjuncts),
+        pushdown: pushdown_of(def, &all, &scan_conjuncts(def, filter)),
     }
+}
+
+/// The conjuncts a table-columns scan's ranges fold: the usable ones and, for each top-level
+/// list of values, the bounds from its least to its greatest value (the scan skips what
+/// lies outside; the list itself stays in the residual filter).
+fn scan_conjuncts(def: &TableDef, filter: Option<&BoundExpr>) -> Vec<(ColumnId, CmpOp, Value)> {
+    let mut out = usable_conjuncts(def, filter);
+    if let Some(filter) = filter {
+        filter.for_each_conjunct(&mut |e| {
+            if let BoundExpr::InList(list) = e
+                && let (Some(least), Some(greatest)) = (list.values().first(), list.values().last())
+            {
+                out.push((list.column(), CmpOp::Ge, least.clone()));
+                out.push((list.column(), CmpOp::Le, greatest.clone()));
+            }
+        });
+    }
+    out
 }
 
 /// Phase 15: the full scan of `def` when nothing narrower answers: the table-columns scan of a
 /// table whose storage has a columnar cursor (column-primary, and row-primary LSM, whose
 /// cursor decodes the read columns of each stored row), the row scan otherwise (one place
 /// for the rule).
-fn full_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<Scan> {
-    (def.storage != TableStorage::Reference).then(|| table_columns_scan(def, conjuncts))
+fn full_scan(def: &TableDef, filter: Option<&BoundExpr>) -> Option<Scan> {
+    (def.storage != TableStorage::Reference).then(|| table_columns_scan(def, filter))
 }
 
 /// Fast-path check for a single-conjunct primary-key point lookup (`pk = literal`, non-NULL,
@@ -1174,8 +1219,9 @@ pub(crate) fn plan_bound(
 ) -> Result<Plan> {
     let conjuncts = usable_conjuncts(&def, bound.filter.as_ref());
     let unavailable = |path| Error::AccessPathUnavailable { path };
+    let rows = || reader.table_rows_estimate(table);
     let scan = match force {
-        Some(AccessPath::Row) => row_scan(&def, bound.filter.as_ref(), &conjuncts)?,
+        Some(AccessPath::Row) => row_scan(&def, bound.filter.as_ref(), &conjuncts, &rows)?,
         Some(AccessPath::Index) => {
             let indexes = reader.indexes_of(table);
             match bitmap_scan(&def, &indexes, bound.filter.as_ref()) {
@@ -1185,8 +1231,8 @@ pub(crate) fn plan_bound(
                     .ok_or_else(|| unavailable(AccessPath::Index))?,
             }
         }
-        Some(AccessPath::TableColumns) => table_columns_scan(&def, &conjuncts),
-        None => match row_scan(&def, bound.filter.as_ref(), &conjuncts)? {
+        Some(AccessPath::TableColumns) => table_columns_scan(&def, bound.filter.as_ref()),
+        None => match row_scan(&def, bound.filter.as_ref(), &conjuncts, &rows)? {
             point @ (Scan::RowPoint { .. } | Scan::RowPoints { .. }) => point,
             // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
             // seek; then the index, the table-columns scan.
@@ -1203,7 +1249,7 @@ pub(crate) fn plan_bound(
                 // A key range (of a row-primary table here) reads less than the full scan.
                 let alternative = || match &row {
                     Scan::RowRange { .. } => row.clone(),
-                    _ => full_scan(&def, &conjuncts).unwrap_or(row.clone()),
+                    _ => full_scan(&def, bound.filter.as_ref()).unwrap_or(row.clone()),
                 };
                 match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
                     Some(ordered) if ordered.bounded => ordered.scan,
@@ -1354,7 +1400,7 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
             combine_conjuncts(kept)
         }
         Scan::TableColumns { pushdown } => {
-            let conjuncts = usable_conjuncts(def, Some(filter));
+            let conjuncts = scan_conjuncts(def, Some(filter));
             let decided = |c: ColumnId| {
                 pushdown.iter().any(|r| {
                     r.column == c
@@ -1393,8 +1439,10 @@ impl Plan {
         let conjuncts = usable_conjuncts(&self.def, self.query.filter.as_ref());
         // Phase 15: a column-primary table falls back to its table-columns scan unless the key
         // answers (a point or a range).
-        let scan = match row_scan(&self.def, self.query.filter.as_ref(), &conjuncts)? {
-            Scan::RowFull => full_scan(&self.def, &conjuncts).unwrap_or(Scan::RowFull),
+        let scan = match row_scan(&self.def, self.query.filter.as_ref(), &conjuncts, &|| None)? {
+            Scan::RowFull => {
+                full_scan(&self.def, self.query.filter.as_ref()).unwrap_or(Scan::RowFull)
+            }
             scan => scan,
         };
         Ok(Self {
@@ -1447,6 +1495,21 @@ pub(crate) fn expr_text(def: &TableDef, e: &BoundExpr) -> String {
         } => {
             let op = if *negated { "NOT LIKE" } else { "LIKE" };
             format!("({} {op} {})", x(expr), x(pattern))
+        }
+        BoundExpr::InList(list) => {
+            let shown = crate::ast::InList::SHOWN;
+            let mut items: Vec<String> = list.values().iter().take(shown).map(literal).collect();
+            if list.has_null() {
+                items.push("NULL".to_owned());
+            }
+            if list.values().len() > shown {
+                items.push(format!("... {} values", list.values().len()));
+            }
+            format!(
+                "({} IN ({}))",
+                def.columns[list.column().index()].name,
+                items.join(", ")
+            )
         }
     }
 }
@@ -1569,5 +1632,26 @@ impl fmt::Display for Plan {
             writeln!(f, "{}{line}", "  ".repeat(depth))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list past the fixed bound is read by key only while the table is large enough
+    /// for the scan to cost more, by its storage; never without an estimate of its rows.
+    #[test]
+    fn longer_key_lists_are_read_by_key_only_in_larger_tables() {
+        let keys = 5000;
+        for (storage, rows_per_key) in [(TableStorage::Column, 128), (TableStorage::Lsm, 32)] {
+            let enough = keys as u64 * rows_per_key;
+            assert!(point_reads_pay(storage, keys, Some(enough)));
+            assert!(point_reads_pay(storage, keys, Some(u64::MAX)));
+            assert!(!point_reads_pay(storage, keys, Some(enough - 1)));
+            assert!(!point_reads_pay(storage, keys, Some(0)));
+            assert!(!point_reads_pay(storage, keys, None));
+            assert!(!point_reads_pay(storage, usize::MAX, Some(u64::MAX - 1)));
+        }
     }
 }

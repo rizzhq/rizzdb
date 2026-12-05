@@ -237,7 +237,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
     let indexes = reader.indexes_of(table);
     let mut query = Query::table(&q.table);
     query.filter.clone_from(&q.filter);
-    let filter = query.bind(&def)?.filter;
+    let filter = query.bind(&def)?.filter.map(crate::rewrite::simplify_expr);
     let column = |name: &str| {
         def.live_column_named(name)
             .ok_or_else(|| Error::UnknownColumnName {

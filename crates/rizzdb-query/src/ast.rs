@@ -566,6 +566,220 @@ pub enum BoundExpr {
         /// `true` for `NOT LIKE`.
         negated: bool,
     },
+    /// `column IN (values)`: what an `OR` of equalities on one column simplifies to.
+    InList(std::sync::Arc<InList>),
+}
+
+/// A list of values a column is tested against (`x IN (...)`, or `x = a OR x = b`): NULL
+/// for a NULL value of the column, TRUE for a value in the list, otherwise NULL when the
+/// list held a NULL, else FALSE (SQL's three values).
+#[derive(Clone, Debug)]
+pub struct InList {
+    column: ColumnId,
+    data_type: DataType,
+    values: Vec<Value>,
+    has_null: bool,
+    /// Built at the first batch: the planner's lists are never probed.
+    ints: std::sync::OnceLock<Option<IntSet>>,
+}
+
+impl PartialEq for InList {
+    fn eq(&self, other: &Self) -> bool {
+        // Not the set: it is built from the values at the first use.
+        (self.column, self.data_type, self.has_null)
+            == (other.column, other.data_type, other.has_null)
+            && self.values == other.values
+    }
+}
+
+impl InList {
+    /// The values a printed list shows before their count.
+    pub(crate) const SHOWN: usize = 8;
+
+    /// The list over `column` of type `data_type`: `values` are literals the type admits
+    /// (the caller's rule), in any order and with repeats; NULLs among them set
+    /// [`InList::has_null`].
+    pub fn new(column: ColumnId, data_type: DataType, mut values: Vec<Value>) -> Self {
+        let before = values.len();
+        values.retain(|v| *v != Value::Null);
+        let has_null = values.len() != before;
+        values.sort();
+        values.dedup();
+        Self {
+            column,
+            data_type,
+            values,
+            has_null,
+            ints: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The values, for a longer list.
+    pub(crate) fn into_values(self) -> Vec<Value> {
+        self.values
+    }
+
+    /// The column.
+    pub fn column(&self) -> ColumnId {
+        self.column
+    }
+
+    /// The column's type.
+    pub fn data_type(&self) -> DataType {
+        self.data_type
+    }
+
+    /// The distinct non-NULL values, ascending.
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// Whether the list held a NULL.
+    pub fn has_null(&self) -> bool {
+        self.has_null
+    }
+
+    /// The set of the values' integers, when every value is stored as one.
+    pub(crate) fn ints(&self) -> Option<&IntSet> {
+        self.ints
+            .get_or_init(|| {
+                let ints: Option<Vec<i64>> = self
+                    .values
+                    .iter()
+                    .map(|v| match v.physical() {
+                        rizzdb_core::Physical::I64(x) => Some(x),
+                        _ => None,
+                    })
+                    .collect();
+                ints.filter(|v| !v.is_empty()).map(|v| IntSet::new(&v))
+            })
+            .as_ref()
+    }
+
+    /// The same list over another column.
+    pub(crate) fn on(&self, column: ColumnId) -> Self {
+        Self {
+            column,
+            ..self.clone()
+        }
+    }
+
+    /// The answer for a value in the list (`found`) or not, for a non-NULL value.
+    #[inline]
+    pub(crate) fn answer(&self, found: bool) -> Option<bool> {
+        if found {
+            Some(true)
+        } else if self.has_null {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    /// The three-valued result for one value of the column.
+    pub fn eval(&self, v: &Value) -> Value {
+        if *v == Value::Null {
+            return Value::Null;
+        }
+        self.answer(self.values.binary_search(v).is_ok())
+            .map_or(Value::Null, Value::Bool)
+    }
+}
+
+/// A set of integers built once and probed per row: a bitmap over the range when the range
+/// is at most [`IntSet::BITS_PER_VALUE`] bits per value, else an open-addressing table.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum IntSet {
+    /// Bit `x - lo` is set for each value `x`.
+    Bits { lo: i64, bits: Vec<u64> },
+    /// Slots of `mask + 1` (a power of two, at least twice the values): `vacant` marks an
+    /// empty slot and is itself in the set when `holds_vacant`.
+    Table {
+        slots: Vec<i64>,
+        mask: usize,
+        vacant: i64,
+        holds_vacant: bool,
+    },
+}
+
+impl IntSet {
+    const BITS_PER_VALUE: u128 = 64;
+
+    /// The set of `values` (not empty, ascending).
+    fn new(values: &[i64]) -> Self {
+        let (lo, hi) = (values[0], values[values.len() - 1]);
+        let span = (i128::from(hi) - i128::from(lo)).unsigned_abs() + 1;
+        if span <= values.len() as u128 * Self::BITS_PER_VALUE {
+            let mut bits = vec![0u64; (span as usize).div_ceil(64)];
+            for x in values {
+                let at = x.wrapping_sub(lo) as u64 as usize;
+                bits[at / 64] |= 1 << (at % 64);
+            }
+            return Self::Bits { lo, bits };
+        }
+        let vacant = i64::MIN;
+        let mask = (values.len() * 2).next_power_of_two() - 1;
+        let mut slots = vec![vacant; mask + 1];
+        let mut holds_vacant = false;
+        for &x in values {
+            if x == vacant {
+                holds_vacant = true;
+                continue;
+            }
+            let mut at = Self::slot(x, mask);
+            while slots[at] != vacant {
+                at = (at + 1) & mask;
+            }
+            slots[at] = x;
+        }
+        Self::Table {
+            slots,
+            mask,
+            vacant,
+            holds_vacant,
+        }
+    }
+
+    #[inline]
+    fn slot(x: i64, mask: usize) -> usize {
+        // Fibonacci hashing: the high bits of the product spread close keys.
+        ((x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask
+    }
+
+    /// Whether `x` is in the set.
+    #[inline]
+    pub(crate) fn contains(&self, x: i64) -> bool {
+        match self {
+            Self::Bits { lo, bits } => {
+                let at = x.wrapping_sub(*lo) as u64;
+                x >= *lo
+                    && bits
+                        .get((at / 64) as usize)
+                        .is_some_and(|w| w >> (at % 64) & 1 == 1)
+            }
+            Self::Table {
+                slots,
+                mask,
+                vacant,
+                holds_vacant,
+            } => {
+                if x == *vacant {
+                    return *holds_vacant;
+                }
+                let mut at = Self::slot(x, *mask);
+                loop {
+                    let s = slots[at];
+                    if s == x {
+                        return true;
+                    }
+                    if s == *vacant {
+                        return false;
+                    }
+                    at = (at + 1) & mask;
+                }
+            }
+        }
+    }
 }
 
 /// A compiled SQL `LIKE` pattern (`%` = 0+ chars, `_` = 1 char; Unicode scalar values; no
@@ -813,6 +1027,11 @@ impl BoundExpr {
                 pattern.columns(out);
             }
             Self::Not(a) | Self::IsNull(a) => a.columns(out),
+            Self::InList(list) => {
+                if !out.contains(&list.column) {
+                    out.push(list.column);
+                }
+            }
         }
     }
 }
@@ -834,6 +1053,19 @@ impl std::fmt::Display for BoundExpr {
             } => {
                 let op = if *negated { "NOT LIKE" } else { "LIKE" };
                 write!(f, "({expr} {op} {pattern})")
+            }
+            Self::InList(list) => {
+                write!(f, "(#{} IN (", list.column.get())?;
+                for (i, v) in list.values.iter().take(InList::SHOWN).enumerate() {
+                    write!(f, "{}{v:?}", if i == 0 { "" } else { ", " })?;
+                }
+                if list.has_null {
+                    write!(f, "{}Null", if list.values.is_empty() { "" } else { ", " })?;
+                }
+                if list.values.len() > InList::SHOWN {
+                    write!(f, ", ... {} values", list.values.len())?;
+                }
+                write!(f, "))")
             }
         }
     }

@@ -566,7 +566,7 @@ fn the_selectivity_rules_known_limits() {
     // 800 candidates, above the row-primary 2-conjunct cost crossover (~72.1 %).
     let text = planned(&tx, &ranged(&[0, 1, 2, 3]));
     assert!(
-        text.contains("RowRangeScan tr") && text.contains("(a = 3)"),
+        text.contains("RowRangeScan tr") && text.contains("(a IN (0, 1, 2, 3))"),
         "{text}"
     );
     let text = planned(&tx, &ranged(&[2]));
