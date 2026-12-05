@@ -232,6 +232,24 @@ impl Operator for TopKOp<'_> {
                 _ => (None, first.validity()),
             };
             let desc = sort_cols[0].1 == Order::Desc;
+            // With the heap full: the rows whose first key is not beyond the worst kept one,
+            // found in one pass without a branch a row (most rows of a long input are
+            // beyond it). The bound only tightens while the batch is taken, so these are
+            // all that can enter.
+            let sel = match (ints, bound) {
+                (Some(v), Some(w)) if heap.len() == self.k => {
+                    let mut may = vec![0; sel.len()];
+                    let mut n = 0;
+                    for &r in &sel {
+                        may[n] = r;
+                        let beyond = valid[r] && (if desc { v[r] < w } else { v[r] > w });
+                        n += usize::from(!beyond);
+                    }
+                    may.truncate(n);
+                    may
+                }
+                _ => sel,
+            };
             for &r in &sel {
                 let row_id = batch.row_ids[r];
                 if heap.len() == self.k {

@@ -459,6 +459,12 @@ Dated notes; the tables above are the first run's and are not edited.
   Column-primary, ms: sum of three columns 12.1 → 9.4 (DuckDB 3.6), `GROUP BY` 5 texts
   13.0 → 8.9, 1000 texts 9.2 → 6.5 (4.5), filter 10 % 6.4 → 5.2, first 10 by a column
   8.9 → 7.2. Left: the decode and the per-slice lists (ISS-0116).
+- ISS-0117 (2026-12-05): a fully checked chunk decodes without a second test a block, a
+  filter's selection is built without a branch a row, the extreme of a whole batch runs in
+  four lanes, a full top-k drops a batch's rows beyond its bound in one pass.
+  Column-primary, ms: two predicates 13.3 → 6.6, sum of three columns 9.2 → 5.8 (DuckDB
+  3.6), sum of one 3.1 → 2.3, filter 10 % 5.1 → 3.9, 50 % 8.3 → 6.4, `GROUP BY` 10
+  integers 5.6 → 4.2, first 10 by a column 7.0 → 4.9.
 
 ## Order of work proposed
 

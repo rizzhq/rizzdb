@@ -1793,3 +1793,93 @@ fn for_gather_equals_values_at_every_width() {
         "{widths:?}"
     );
 }
+
+/// A fully checked chunk's FOR values are decoded without the tests its check made (the type's
+/// range, `base + delta`): the same values as the structurally checked chunk of the same
+/// bytes, over cuts anywhere, by `decode_range` and by `select_i64`, at every width.
+#[test]
+fn a_fully_checked_chunk_decodes_as_the_structural_one() {
+    use rand::{Rng, SeedableRng};
+    let seed = rizzdb_seed::env_seed().unwrap_or(0x0117_C0DE);
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    let mut fors = 0;
+    for t in [DataType::Int64, DataType::Date] {
+        for bits in 0u32..=63 {
+            let n = rng.random_range(65..700usize);
+            let span = if t == DataType::Date {
+                bits.min(20)
+            } else {
+                bits
+            };
+            let base = if t == DataType::Date {
+                rng.random_range(-1000i64..1000)
+            } else if bits >= 62 {
+                i64::MIN
+            } else {
+                rng.random_range(-(1i64 << 61)..1 << 61)
+            };
+            let values: Vec<Value> = (0..n)
+                .map(|_| {
+                    let d = rng.random::<u64>() >> (63 - span) >> 1;
+                    Value::from_physical(t, Physical::I64(base.wrapping_add_unsigned(d)))
+                })
+                .collect();
+            let s = spec(t, false);
+            let (encoding, bytes) = encode(s, &values);
+            if encoding != Encoding::For {
+                continue;
+            }
+            fors += 1;
+            let puts = u32::try_from(n).unwrap();
+            let full = ValueChunk::full(bytes.clone(), s, puts).unwrap();
+            let structural = ValueChunk::structural(bytes, s, puts).unwrap();
+            assert_eq!(
+                (full.checked(), structural.checked()),
+                (Checked::Full, Checked::Structural)
+            );
+            let (a, b) = (rng.random_range(0..n), rng.random_range(0..n));
+            let (a, b) = (a.min(b), a.max(b));
+            for cuts in [
+                vec![0, n],
+                vec![0, a, b, n],
+                vec![0, 7, 64, 65, n],
+                vec![a, b],
+            ] {
+                let decode = |c: &ValueChunk| {
+                    let mut col = Column::empty(t);
+                    for w in cuts.windows(2) {
+                        c.decode_range(w[0]..w[1], &mut col, None).unwrap();
+                    }
+                    decoded_of(&col)
+                };
+                let at = format!("seed {seed} {t:?} bits {bits} {cuts:?}");
+                assert_eq!(decode(&full), decode(&structural), "{at}");
+                assert_eq!(
+                    decode(&full),
+                    values[cuts[0]..*cuts.last().unwrap()],
+                    "{at}"
+                );
+                // Bounds through the values.
+                let raw = |v: &Value| match v.physical() {
+                    Physical::I64(x) => x,
+                    other => panic!("{other:?}"),
+                };
+                let (x, y) = (raw(&values[a]), raw(&values[b]));
+                let bounds = (x.min(y), x.max(y));
+                let select = |c: &ValueChunk| {
+                    let mut col = Column::empty(t);
+                    let mut kept = Vec::new();
+                    for w in cuts.windows(2) {
+                        let mut part = Vec::new();
+                        c.select_i64(w[0]..w[1], bounds, None, &mut part, &mut col)
+                            .unwrap();
+                        kept.extend(part.iter().map(|k| k + w[0]));
+                    }
+                    (kept, decoded_of(&col))
+                };
+                assert_eq!(select(&full), select(&structural), "{at}");
+            }
+        }
+    }
+    assert!(fors > 100, "seed {seed}: {fors} FOR chunks");
+}

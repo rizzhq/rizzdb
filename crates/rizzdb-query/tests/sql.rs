@@ -654,7 +654,9 @@ fn top_k_equals_the_head_of_the_sorted_rows() {
     let vfs = Arc::new(SimVfs::new(4409));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT)").unwrap();
-    let rows: Vec<(i64, Option<i64>, i64)> = (0..500i64)
+    // More rows than a batch: the later batches meet a full heap (its bound on the first
+    // key), with rows that tie with the bound, rows beyond it and NULLs.
+    let rows: Vec<(i64, Option<i64>, i64)> = (0..5000i64)
         .map(|i| {
             let x = (i % 17 != 0).then_some((i * 37 % 41 - 20) * if i % 2 == 0 { 1 } else { -3 });
             (i, x, i * 7 % 5)
@@ -669,11 +671,13 @@ fn top_k_equals_the_head_of_the_sorted_rows() {
             )
         })
         .collect();
-    execute_sql(
-        &engine,
-        &format!("INSERT INTO t VALUES {}", values.join(", ")),
-    )
-    .unwrap();
+    for chunk in values.chunks(1000) {
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO t VALUES {}", chunk.join(", ")),
+        )
+        .unwrap();
+    }
     for desc in [false, true] {
         for two in [false, true] {
             let mut sorted = rows.clone();
@@ -683,7 +687,7 @@ fn top_k_equals_the_head_of_the_sorted_rows() {
                 let o = if two { o.then(b.2.cmp(&a.2)) } else { o };
                 o.then(a.0.cmp(&b.0))
             });
-            for k in [1usize, 3, 10, 64, 499] {
+            for k in [1usize, 3, 10, 64, 499, 4999] {
                 let dir = if desc { "DESC" } else { "ASC" };
                 let then = if two { ", y DESC" } else { "" };
                 let sql = format!("SELECT id, x, y FROM t ORDER BY x {dir}{then}, id LIMIT {k}");
