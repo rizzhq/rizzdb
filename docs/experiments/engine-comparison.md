@@ -473,6 +473,9 @@ Dated notes; the tables above are the first run's and are not edited.
   blocks): 165 to 176 ms, 118 to 125 with mimalloc as the binary's allocator, for 45 to 60
   MiB more resident memory (ISS-0118, a decision of the user). The rest needs another
   layout of the groups (ISS-0119).
+- ISS-0050 (2026-12-05): a select that only passes its one CTE or derived table through
+  (columns, order, limit) runs as the inner query with that order and limit. The first 10
+  of 100k groups through a CTE: 60 → 46 ms, the direct statement's time.
 
 ## Order of work proposed
 
