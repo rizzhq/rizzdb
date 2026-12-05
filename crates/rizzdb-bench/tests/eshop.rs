@@ -566,9 +566,11 @@ fn eshop_analytics_completes_at_small_scale() {
         (report.scan[0].rows_emitted, report.scan[1].rows_emitted),
         (n, n)
     );
-    // Exit 3 (item A6b): the fused check runs at the default work batch. Q1 and Q2 decode their
-    // slots whole (one check per slot completes); Q3's filter slot completes, its two gathered
-    // output slots are abandoned.
+    // Exit 3 (item A6b) was the fused check at the default work batch. These scans' columns
+    // are small against the block cache, so their chunks are read through it, fully checked
+    // at the read (ADR-0034, amendment of 2026-12-05, a scan's chunks): no fused check runs
+    // or is abandoned, and the slots decoded whole count as checked (Q1's, Q2's, Q3's filter
+    // slot; Q3's two gathered output slots count nothing).
     let checked: Vec<u64> = report
         .scan
         .iter()
@@ -580,14 +582,9 @@ fn eshop_analytics_completes_at_small_scale() {
         "Q3 checked {}",
         checked[2]
     );
-    assert_eq!(
-        (
-            report.scan[0].fused_abandoned,
-            report.scan[1].fused_abandoned
-        ),
-        (0, 0)
-    );
-    assert!(report.scan[2].fused_abandoned > 0);
+    for s in &report.scan {
+        assert_eq!((s.values_checked_fused, s.fused_abandoned), (0, 0));
+    }
     let f = report.scan[2].rows_emitted;
     assert!(f > 0 && f < n / 10, "Q3 keeps about 7 of 365 days: {f}");
     assert_eq!(

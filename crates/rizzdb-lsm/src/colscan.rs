@@ -21,7 +21,9 @@
 //! Step 2's argument (no other source holds a sequence in `[s, b)`, `b` the other heads'
 //! minimum) makes the slice paths equal to the merge (the spec's "Equivalence argument"). Dense
 //! groups (clean, no gaps) read no sequences chunk: positions are `seq − first_seq`. Chunks are
-//! read through `RunHandle::chunk_for_scan` (the cache peeked, never filled). The Phase 15 scan
+//! read through `RunHandle::chunk_for_scan_read`: the cache peeked and never filled, or, for a
+//! scan of columns small against the cache, read through it (`LsmColumnScan::keep_chunks`).
+//! The Phase 15 scan
 //! is kept as `MergeAllScan` (with `testing`), the oracle.
 //!
 //! **Checks** (item A6b; the spec's "Checks on the scan's chunks"). A chunk read from the file is
@@ -273,6 +275,9 @@ struct GroupSource {
     /// Per scan slot, the entries of the last dictionary built in this source: a group whose
     /// chunk holds the same dictionary takes them ([`ValueChunk::text_dict_after`]).
     last_dicts: Vec<Option<DictEntries>>,
+    /// Whether the chunks this scan reads stay in the block cache
+    /// ([`LsmColumnScan::keep_chunks`]).
+    keep: bool,
 }
 
 /// A group's dictionary is built once the scan has read a `1 / DICT_BUILD_RATIO` of as many of
@@ -548,6 +553,7 @@ impl LsmColumnScan {
                     pos: 0,
                     hinted: (0, 0),
                     last_dicts: Vec::new(),
+                    keep: false,
                 }));
             } else {
                 sources.push(Source::Entries(EntriesSource {
@@ -588,6 +594,12 @@ impl LsmColumnScan {
         for s in &mut scan.sources {
             if let Source::Entries(e) = s {
                 e.keep = e.runs.first().is_some_and(|r| r.scan_keeps(table_bytes));
+            }
+        }
+        let keep = scan.keep_chunks();
+        for s in &mut scan.sources {
+            if let Source::Groups(g) = s {
+                g.keep = keep;
             }
         }
         for i in 0..scan.sources.len() {
@@ -849,13 +861,14 @@ impl LsmColumnScan {
         let h = &g.runs[g.run];
         let (chunk, read) = match take(&mut l.read_ahead, c) {
             Some(chunk) => (chunk, true),
-            None => h.chunk_for_scan_read(g.g, c)?,
+            None => h.chunk_for_scan_read(g.g, c, g.keep)?,
         };
+        let structural = !g.keep;
         let len = h.groups()[g.g].chunk_range(c).len() as u64;
         self.stats.scan.chunks_read += 1;
         self.stats.bytes_read += len;
         if read {
-            self.stats.scan.chunks_checked_structural += 1;
+            self.stats.scan.chunks_checked_structural += u64::from(structural);
             self.stats.scan.crc_bytes += len;
         }
         *cell = Some(chunk.clone());
@@ -885,13 +898,14 @@ impl LsmColumnScan {
         let id = ChunkId::Slot(u16::try_from(c).expect("slots fit u16"));
         let (chunk, read) = match take(&mut l.read_ahead, id) {
             Some(chunk) => (chunk, true),
-            None => h.chunk_for_scan_read(g.g, id)?,
+            None => h.chunk_for_scan_read(g.g, id, g.keep)?,
         };
+        let structural = !g.keep;
         let len = l.meta().chunk_range(id).len() as u64;
         self.stats.scan.chunks_read += 1;
         self.stats.bytes_read += len;
         if read {
-            self.stats.scan.chunks_checked_structural += 1;
+            self.stats.scan.chunks_checked_structural += u64::from(structural);
             self.stats.scan.crc_bytes += len;
         }
         let vc = chunk.slot();
@@ -924,6 +938,32 @@ impl LsmColumnScan {
         }
         let specs = self.specs.as_ref().expect("a column table");
         meta.zone(specs, c).is_some_and(|z| !z.may_match(range))
+    }
+
+    /// Whether the chunks this scan reads stay in the block cache: when the chunks it may
+    /// read of every group of its column runs (the columns asked for, not the table) take at
+    /// most the part of the cache a scan may fill ([`RunHandle::scan_cache_room`]). The next
+    /// scan of those columns then finds them, read and checked; a scan of more than that
+    /// would turn the cache over for chunks the next scan cannot rely on, and reads as
+    /// before (ADR-0034, amendment of 2026-12-05, a scan's chunks).
+    fn keep_chunks(&self) -> bool {
+        let mut room = None;
+        let mut bytes = 0u64;
+        for s in &self.sources {
+            let Source::Groups(g) = s else { continue };
+            for run in &g.runs {
+                let room = *room.get_or_insert_with(|| run.scan_cache_room());
+                for meta in run.groups() {
+                    for c in self.chunk_ids(meta) {
+                        bytes += u64::from(meta.chunk_lens[c.index()]);
+                    }
+                    if bytes > room {
+                        return false;
+                    }
+                }
+            }
+        }
+        room.is_some_and(|room| bytes <= room)
     }
 
     /// The chunks a load of `meta`'s group may read: sequences (unless dense), timestamps
@@ -990,11 +1030,12 @@ impl LsmColumnScan {
         debug_assert!(g.loaded.is_none(), "a group loaded at its boundary");
         let h = g.runs[g.run].clone();
         let gi = g.g;
+        let keep = g.keep;
         let meta = &h.groups()[gi];
         let dense = meta.dense();
         // The chunks the scan may read, read at once when they lie together.
         let cs = self.chunk_ids(meta);
-        let read_ahead = h.scan_chunks(gi, &cs)?;
+        let read_ahead = h.scan_chunks(gi, &cs, keep)?;
         self.hint_ahead(i);
         let Source::Groups(g) = &mut self.sources[i] else {
             unreachable!("a format-2 source")

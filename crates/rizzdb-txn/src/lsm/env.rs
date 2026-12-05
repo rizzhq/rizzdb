@@ -87,14 +87,18 @@ impl LsmEnv {
         config: &crate::EngineConfig,
         counters: std::sync::Arc<StorageCounters>,
     ) -> std::sync::Arc<Self> {
+        let cache = BlockCache::new(config.lsm.cache_bytes())
+            .with_guard(rizzdb_base::locks::in_commit_section);
+        let cache = if config.lsm.scan_chunks_cached() {
+            cache
+        } else {
+            cache.without_scan_chunks()
+        };
         std::sync::Arc::new(Self {
             files: std::sync::Arc::new(RunFiles::new(vfs.clone(), config.lsm.max_open_runs)),
             vfs,
             retire,
-            cache: std::sync::Arc::new(
-                BlockCache::new(config.lsm.cache_bytes())
-                    .with_guard(rizzdb_base::locks::in_commit_section),
-            ),
+            cache: std::sync::Arc::new(cache),
             clock: config.clock.clone(),
             backoff: config.rebuild_backoff,
             run_merge_policy: config.run_merge_policy,

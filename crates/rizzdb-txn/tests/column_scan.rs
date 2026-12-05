@@ -55,8 +55,19 @@ fn engines(slots: usize) -> (Engine, Engine, TableId) {
 
 /// [`engines`] with the column engine's `work_batch` (its scan chunks) set.
 fn engines_with(slots: usize, work_batch: usize) -> (Engine, Engine, TableId) {
+    engines_of(slots, work_batch, true)
+}
+
+/// [`engines`] whose scans leave no chunk in the block cache: every scan reads its chunks
+/// from the files.
+fn engines_reading(slots: usize) -> (Engine, Engine, TableId) {
+    engines_of(slots, TestHooks::default().work_batch, false)
+}
+
+fn engines_of(slots: usize, work_batch: usize, scan_chunks: bool) -> (Engine, Engine, TableId) {
     let mut lsm = LsmConfig::tiny();
     lsm.group_entries = [16, 16];
+    lsm.scan_chunks = scan_chunks;
     let e = Engine::create(
         Arc::new(SimVfs::new(1)),
         EngineConfig {
@@ -813,7 +824,7 @@ fn bulk_append_equals_per_row_pull() {
 /// not the chunks of the groups its zones skip.
 #[test]
 fn a_scan_hints_the_chunks_of_its_next_groups() {
-    let (e, r, t) = engines(4);
+    let (e, r, t) = engines_reading(4);
     insert([&e, &r], t, 0..200, 4);
     e.checkpoint_flushing().unwrap();
     e.lsm_compact_all(t).unwrap();
@@ -856,7 +867,7 @@ fn a_scan_hints_the_chunks_of_its_next_groups() {
 /// (`FetchAhead`, `file_hints`), never more ranges than it then reads, with the scan's values.
 #[test]
 fn a_fetch_hints_the_groups_of_its_next_rows() {
-    let (e, _r, t) = engines(4);
+    let (e, _r, t) = engines_reading(4);
     insert([&e, &_r], t, 0..200, 4);
     e.checkpoint_flushing().unwrap();
     e.lsm_compact_all(t).unwrap();

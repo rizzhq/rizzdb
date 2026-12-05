@@ -91,6 +91,12 @@ pub struct LsmConfig {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub block_cache: bool,
+    /// **Test only:** `false`: no columnar scan leaves its chunks in the block cache, so the
+    /// scan's own read and checks (ADR-0034 decision 5) run on a table of any size. Only with
+    /// the `testing` feature; read through [`LsmConfig::scan_chunks_cached`].
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub scan_chunks: bool,
     /// Phase 25a (decision 3): a row group closes at this many entries at the next sequence
     /// boundary, shallow (flush, spill, level-0 outputs) then deep (rewrites into level 1 and
     /// below): `[4 096, 65 536]`; tiny `[16, 64]`.
@@ -174,6 +180,8 @@ impl LsmConfig {
             memtable_bytes: MemtableOverride(None),
             #[cfg(feature = "testing")]
             block_cache: true,
+            #[cfg(feature = "testing")]
+            scan_chunks: true,
             group_entries: rizzdb_lsm::run::DEFAULT_GROUP_ENTRIES,
             group_bytes: rizzdb_lsm::run::DEFAULT_GROUP_BYTES,
             max_group_entries: rizzdb_lsm::group::MAX_GROUP_ENTRIES,
@@ -268,6 +276,15 @@ impl LsmConfig {
     pub fn block_cache_enabled(&self) -> bool {
         #[cfg(feature = "testing")]
         return self.block_cache;
+        #[cfg(not(feature = "testing"))]
+        true
+    }
+
+    /// Whether a columnar scan may leave its chunks in the block cache: the test-only
+    /// `scan_chunks` field with the `testing` feature, always `true` without it.
+    pub fn scan_chunks_cached(&self) -> bool {
+        #[cfg(feature = "testing")]
+        return self.scan_chunks;
         #[cfg(not(feature = "testing"))]
         true
     }
