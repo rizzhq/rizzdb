@@ -476,6 +476,9 @@ Dated notes; the tables above are the first run's and are not edited.
 - ISS-0050 (2026-12-05): a select that only passes its one CTE or derived table through
   (columns, order, limit) runs as the inner query with that order and limit. The first 10
   of 100k groups through a CTE: 60 → 46 ms, the direct statement's time.
+- ISS-0120 (2026-12-05): the run files' CRC-32C by carry-less multiplication (40 to 65
+  GB/s instead of 13 to 17). Every scan of the row-primary table loses about 40 ms
+  (`SUM(amount)` 217 → 178 ms); column-primary and cached reads are unchanged.
 
 ## Order of work proposed
 

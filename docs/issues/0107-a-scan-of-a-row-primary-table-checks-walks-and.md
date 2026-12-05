@@ -40,3 +40,7 @@ created: 2026-12-05
   cache only when the table's entry runs take at most a quarter of its capacity. The
   1M-row scan fell from about 305 ms to about 190 ms (`COUNT(*)`), the process's peak memory
   from 190 MB to 49 MB. The other items stand.
+- 2026-12-05, ISS-0120: the blocks' sum is computed by carry-less multiplication: the
+  1M-row scan (`SUM(amount)`) 217 → 178 ms. The profile now: the read 17 %, the block
+  decode 26 %, the walk of every row 12 to 18 % (a build without it and without the sum:
+  134 ms; giving it up stays an integrity decision of the user), the decode mode 10 %.
