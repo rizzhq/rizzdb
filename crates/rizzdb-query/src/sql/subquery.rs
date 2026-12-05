@@ -13,7 +13,7 @@ use crate::CmpOp;
 use crate::ResultSet;
 use crate::reader::{Batches, Reader};
 
-use super::parser::{JoinClause, SelectItem, SelectStmt, SqlExpr, TableRef};
+use super::parser::{ColRef, JoinClause, OrderItem, SelectItem, SelectStmt, SqlExpr, TableRef};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
@@ -384,6 +384,13 @@ fn exec_in_virtual<R: Reader>(
     if !select_has_subqueries(select) {
         return super::exec_select_core(vreader, select);
     }
+    if let Some(through) = pass_through(select) {
+        let rs = exec_in_virtual(vreader, &through.query)?;
+        return Ok(match &through.columns {
+            None => rs,
+            Some(columns) => projected(rs, columns),
+        });
+    }
     let saved_names = vreader.by_name.clone();
     let res = (|| {
         // 1. Materialize WITH CTEs in order (later CTEs can reference earlier ones).
@@ -452,6 +459,167 @@ fn exec_in_virtual<R: Reader>(
     })();
     vreader.by_name = saved_names;
     res
+}
+
+/// A select that only passes the rows of its one CTE or derived table through (its columns
+/// by name, an order, a limit and an offset) as one query: the inner one with the outer's
+/// order, limit and offset, and the output columns to take of its result.
+struct PassThrough {
+    query: SelectStmt,
+    /// `(position in the query's result, output name)`; `None`: the result as it is.
+    columns: Option<Vec<(usize, String)>>,
+}
+
+/// `select` as a [`PassThrough`], when it is one: the inner query then orders and limits its
+/// own rows (a grouped aggregate keeps the first rows of its groups) and no table of its
+/// whole result is built. `None` leaves the statement to the materialization: whenever the
+/// outer select does more than pass rows through, the inner one has an order, limit or
+/// offset of its own, or a name cannot be traced to one inner item.
+fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
+    let from = select.from.as_ref()?;
+    if !select.joins.is_empty()
+        || select.filter.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || select.distinct
+    {
+        return None;
+    }
+    let (inner, renames) = match (select.ctes.as_slice(), &from.subquery) {
+        ([], Some(sub)) => (sub.as_ref(), None),
+        ([cte], None) if cte.name.eq_ignore_ascii_case(&from.name) => {
+            (&cte.query, cte.columns.as_deref())
+        }
+        _ => return None,
+    };
+    if !inner.order_by.is_empty() || inner.limit.is_some() || inner.offset.is_some() {
+        return None;
+    }
+    // A reference of the outer select to the table: unqualified, or by its name or alias.
+    let of_table = |col: &ColRef| {
+        col.table.as_ref().is_none_or(|t| {
+            t.eq_ignore_ascii_case(&from.name)
+                || from
+                    .alias
+                    .as_ref()
+                    .is_some_and(|a| t.eq_ignore_ascii_case(a))
+        })
+    };
+    if !select.order_by.iter().all(|o| of_table(&o.target)) {
+        return None;
+    }
+    let mut query = inner.clone();
+    query.limit = select.limit;
+    query.offset = select.offset;
+    if matches!(select.items.as_slice(), [SelectItem::Wildcard]) && renames.is_none() {
+        // Every column under its own name: the order's names are the inner output's.
+        query.order_by = select
+            .order_by
+            .iter()
+            .map(|o| OrderItem {
+                target: ColRef {
+                    table: None,
+                    column: o.target.column.clone(),
+                },
+                order: o.order,
+            })
+            .collect();
+        return Some(PassThrough {
+            query,
+            columns: None,
+        });
+    }
+    // Per inner item its own output name, where the item states one.
+    let own: Vec<Option<&str>> = inner
+        .items
+        .iter()
+        .map(|item| match item {
+            SelectItem::Wildcard => None,
+            SelectItem::Column { col, alias } => Some(alias.as_deref().unwrap_or(&col.column)),
+            SelectItem::Agg { alias, .. } | SelectItem::Expr { alias, .. } => alias.as_deref(),
+        })
+        .collect();
+    if inner
+        .items
+        .iter()
+        .any(|item| matches!(item, SelectItem::Wildcard))
+        || renames.is_some_and(|r| r.len() != own.len())
+    {
+        return None;
+    }
+    // The table's column names: the rename list's, else the items' own.
+    let named: Vec<Option<&str>> = match renames {
+        Some(r) => r.iter().map(|n| Some(n.as_str())).collect(),
+        None => own.clone(),
+    };
+    let one = |names: &[Option<&str>], name: &str| -> Option<usize> {
+        let mut at = names.iter().enumerate().filter(|(_, n)| **n == Some(name));
+        let (i, _) = at.next()?;
+        at.next().is_none().then_some(i)
+    };
+    let columns: Vec<(usize, String)> = match select.items.as_slice() {
+        [SelectItem::Wildcard] => named
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Some((i, (*n)?.to_owned())))
+            .collect::<Option<_>>()?,
+        items => items
+            .iter()
+            .map(|item| {
+                let SelectItem::Column { col, alias } = item else {
+                    return None;
+                };
+                if !of_table(col) {
+                    return None;
+                }
+                let i = one(&named, &col.column)?;
+                Some((i, alias.clone().unwrap_or_else(|| col.column.clone())))
+            })
+            .collect::<Option<_>>()?,
+    };
+    // An order key names one output column of the outer select: the inner item's own name.
+    let outputs: Vec<Option<&str>> = columns.iter().map(|(_, n)| Some(n.as_str())).collect();
+    query.order_by = select
+        .order_by
+        .iter()
+        .map(|o| {
+            let (i, _) = columns[one(&outputs, &o.target.column)?];
+            let name = own[i]?;
+            one(&own, name)?;
+            Some(OrderItem {
+                target: ColRef {
+                    table: None,
+                    column: name.to_owned(),
+                },
+                order: o.order,
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(PassThrough {
+        query,
+        columns: Some(columns),
+    })
+}
+
+/// The `columns` (`(position, name)`) of `rs`.
+fn projected(rs: ResultSet, columns: &[(usize, String)]) -> ResultSet {
+    let schema = columns
+        .iter()
+        .map(|(i, name)| (name.clone(), rs.columns()[*i].1))
+        .collect();
+    let batches = rs
+        .batches()
+        .iter()
+        .map(|b| {
+            rizzdb_core::ResultBatch::new(
+                columns
+                    .iter()
+                    .map(|(i, _)| b.columns()[*i].clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    ResultSet::new(schema, batches)
 }
 
 fn materialize_table_ref<R: Reader>(

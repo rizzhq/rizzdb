@@ -2873,3 +2873,209 @@ fn group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
         }
     }
 }
+
+/// A select that only passes the rows of its CTE or derived table through (columns by name,
+/// an order, a limit, an offset) runs as one query with the inner one: its rows equal the
+/// grouped rows computed by hand, ordered and cut. Covered: all columns and a renamed,
+/// reordered subset, a CTE's column list, qualified names, an order by an alias, an inner
+/// select with a limit, an order or DISTINCT of its own, an outer filter (not passed
+/// through), and the errors of names the table does not have.
+#[test]
+fn a_select_over_one_cte_or_derived_table_equals_the_rows_by_hand() {
+    let vfs = Arc::new(SimVfs::new(4410));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(&engine, "CREATE TABLE f (id INT PRIMARY KEY, k INT, v INT)").unwrap();
+    let rows: Vec<(i64, Option<i64>, i64)> = (0..3000i64)
+        .map(|i| ((i), (i % 29 != 0).then_some(i * 31 % 211), i * 17 % 13 - 4))
+        .collect();
+    let values: Vec<String> = rows
+        .iter()
+        .map(|(id, k, v)| {
+            format!(
+                "({id}, {}, {v})",
+                k.map_or("NULL".to_owned(), |k| k.to_string())
+            )
+        })
+        .collect();
+    for chunk in values.chunks(1000) {
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO f VALUES {}", chunk.join(", ")),
+        )
+        .unwrap();
+    }
+    // Per key (NULL is a group): the rows and the sum.
+    let mut groups: std::collections::BTreeMap<Option<i64>, (i64, i64)> = Default::default();
+    for (_, k, v) in &rows {
+        let g = groups.entry(*k).or_default();
+        g.0 += 1;
+        g.1 += v;
+    }
+    let key = |k: &Option<i64>| k.map_or(Value::Null, Value::Int64);
+    // Ordered by the sum (descending or not), then the key (NULL first).
+    let by_sum = |desc: bool| {
+        let mut all: Vec<(Option<i64>, i64, i64)> =
+            groups.iter().map(|(k, (n, s))| (*k, *n, *s)).collect();
+        all.sort_by(|a, b| {
+            let o = a.2.cmp(&b.2);
+            (if desc { o.reverse() } else { o }).then(a.0.cmp(&b.0))
+        });
+        all
+    };
+    let inner = "SELECT k, COUNT(*) AS n, SUM(v) AS s FROM f GROUP BY k";
+    for desc in [false, true] {
+        let dir = if desc { "DESC" } else { "ASC" };
+        let sorted = by_sum(desc);
+        for (limit, offset) in [(1usize, 0usize), (10, 0), (7, 3), (500, 0), (5, 208)] {
+            let cut: Vec<&(Option<i64>, i64, i64)> =
+                sorted.iter().skip(offset).take(limit).collect();
+            let all_columns: Vec<Vec<Value>> = cut
+                .iter()
+                .map(|(k, n, s)| vec![key(k), Value::Int64(*n), Value::Int64(*s)])
+                .collect();
+            let sum_and_key: Vec<Vec<Value>> = cut
+                .iter()
+                .map(|(k, _, s)| vec![Value::Int64(*s), key(k)])
+                .collect();
+            let tail = format!("LIMIT {limit} OFFSET {offset}");
+            for (sql, want) in [
+                (
+                    format!("WITH t AS ({inner}) SELECT * FROM t ORDER BY s {dir}, k {tail}"),
+                    &all_columns,
+                ),
+                (
+                    format!("SELECT * FROM ({inner}) AS d ORDER BY d.s {dir}, d.k {tail}"),
+                    &all_columns,
+                ),
+                (
+                    format!(
+                        "WITH t AS ({inner}) SELECT t.k, n, t.s FROM t ORDER BY t.s {dir}, k {tail}"
+                    ),
+                    &all_columns,
+                ),
+                (
+                    format!(
+                        "WITH t AS ({inner}) SELECT s AS total, k FROM t ORDER BY total {dir}, k {tail}"
+                    ),
+                    &sum_and_key,
+                ),
+                (
+                    format!("SELECT d.s, d.k AS key FROM ({inner}) d ORDER BY s {dir}, key {tail}"),
+                    &sum_and_key,
+                ),
+                (
+                    format!(
+                        "WITH t (a, b, c) AS ({inner}) SELECT c, a FROM t ORDER BY c {dir}, a {tail}"
+                    ),
+                    &sum_and_key,
+                ),
+                (
+                    format!(
+                        "WITH t (a, b, c) AS (SELECT k, COUNT(*), SUM(v) FROM f GROUP BY k) \
+                         SELECT c, a FROM t ORDER BY c {dir}, a {tail}"
+                    ),
+                    &sum_and_key,
+                ),
+                (
+                    format!(
+                        "WITH t (a, b, c) AS (SELECT k, COUNT(*), SUM(v) FROM f GROUP BY k) \
+                         SELECT * FROM t ORDER BY c {dir}, a {tail}"
+                    ),
+                    &all_columns,
+                ),
+            ] {
+                assert_eq!(&query_rows(&engine, &sql), want, "{sql}");
+            }
+        }
+    }
+    // Without an order: every group once, whatever the order.
+    let mut got = query_rows(&engine, &format!("SELECT s, k FROM ({inner}) AS d"));
+    got.sort();
+    let mut want: Vec<Vec<Value>> = groups
+        .iter()
+        .map(|(k, (_, s))| vec![Value::Int64(*s), key(k)])
+        .collect();
+    want.sort();
+    assert_eq!(got, want);
+    assert_eq!(
+        query_rows(&engine, &format!("SELECT * FROM ({inner}) AS d LIMIT 4")).len(),
+        4
+    );
+    // The inner select's own limit and order come first: the outer one orders its five rows.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "WITH t AS (SELECT id FROM f ORDER BY id LIMIT 5) SELECT id FROM t ORDER BY id DESC LIMIT 2"
+        ),
+        vec![vec![Value::Int64(4)], vec![Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM (SELECT id FROM f WHERE id >= 10 ORDER BY id LIMIT 3 OFFSET 1) d \
+             ORDER BY id DESC"
+        ),
+        vec![
+            vec![Value::Int64(13)],
+            vec![Value::Int64(12)],
+            vec![Value::Int64(11)]
+        ]
+    );
+    // DISTINCT inside, a column of it outside.
+    let mut distinct: Vec<i64> = rows.iter().map(|r| r.2).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "WITH t AS (SELECT DISTINCT v FROM f) SELECT v AS x FROM t ORDER BY x DESC LIMIT 4"
+        ),
+        distinct
+            .iter()
+            .rev()
+            .take(4)
+            .map(|v| vec![Value::Int64(*v)])
+            .collect::<Vec<_>>()
+    );
+    // A plain inner select with a filter, a subset outside.
+    let small: Vec<Vec<Value>> = rows
+        .iter()
+        .filter(|r| r.2 == 8)
+        .map(|r| vec![Value::Int64(r.0)])
+        .rev()
+        .take(6)
+        .collect();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM (SELECT id, k, v FROM f WHERE v = 8) AS d ORDER BY id DESC LIMIT 6"
+        ),
+        small
+    );
+    // An outer filter is not a pass-through: the groups it keeps, ordered and cut.
+    let kept: Vec<Vec<Value>> = by_sum(true)
+        .iter()
+        .filter(|(_, n, _)| *n >= 15)
+        .take(10)
+        .map(|(k, n, s)| vec![key(k), Value::Int64(*n), Value::Int64(*s)])
+        .collect();
+    assert_eq!(
+        query_rows(
+            &engine,
+            &format!(
+                "WITH t AS ({inner}) SELECT * FROM t WHERE n >= 15 ORDER BY s DESC, k LIMIT 10"
+            )
+        ),
+        kept
+    );
+    // Names the table does not have are refused, with or without the pass-through.
+    for sql in [
+        format!("WITH t AS ({inner}) SELECT v FROM t ORDER BY s LIMIT 3"),
+        format!("WITH t AS ({inner}) SELECT k FROM t ORDER BY v LIMIT 3"),
+        format!("WITH t AS ({inner}) SELECT f.k FROM t LIMIT 3"),
+        format!("WITH t (a, b, c) AS ({inner}) SELECT k FROM t LIMIT 3"),
+        format!("WITH t (a, b) AS ({inner}) SELECT a FROM t LIMIT 3"),
+    ] {
+        assert!(execute_sql(&engine, &sql).is_err(), "{sql}");
+    }
+}
