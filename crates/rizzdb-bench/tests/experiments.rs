@@ -18,9 +18,10 @@ fn measurement_runs_complete_at_small_scale() {
         ] {
             assert_eq!(t.path, path, "{p:?}");
             assert!(!t.fallback, "{p:?}");
+            // Three columns a batch (a stream's first batches are small, so there are two).
             assert_eq!(
                 (t.moved_columns, t.gathered_columns),
-                (3, 0),
+                (3 * u32::try_from(t.batches).expect("few batches"), 0),
                 "{} on {path:?}: {t:?}",
                 p.category
             );
