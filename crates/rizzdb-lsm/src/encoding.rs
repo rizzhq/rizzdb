@@ -1213,11 +1213,14 @@ impl ValueChunk {
                 }
             }
             Data::DictText { offsets, bytes, .. } => {
-                offsets_full(b, offsets, bytes, "DICT offsets")?;
+                // Each offset is unpacked once: the entries' bounds, then their order.
+                let bounds = offsets_full(b, offsets, bytes, "DICT offsets")?;
+                let entry = |c: usize| match (bounds.get(c), bounds.get(c + 1)) {
+                    (Some(lo), Some(hi)) => Ok(&b[bytes.start + lo..bytes.start + hi]),
+                    _ => slice_at(b, offsets, bytes, c, "DICT offsets"),
+                };
                 for c in 1..k {
-                    let a = slice_at(b, offsets, bytes, c - 1, "DICT offsets")?;
-                    let z = slice_at(b, offsets, bytes, c, "DICT offsets")?;
-                    if a >= z {
+                    if entry(c - 1)? >= entry(c)? {
                         return Err("G8: dictionary entries not strictly ascending".to_owned());
                     }
                 }
@@ -1893,21 +1896,32 @@ fn slice_at<'a>(
     Ok(&b[bytes.start + lo as usize..bytes.start + hi as usize])
 }
 
-/// G7 and G9 of a whole offsets array (dictionary entries).
+/// G7 and G9 of a whole offsets array (dictionary entries): its offsets, each checked
+/// against the one before it and the byte count.
 fn offsets_full(
     b: &[u8],
     offsets: &ForHdr,
     bytes: &Range<usize>,
     what: &str,
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
     offsets.check_full_padding(b, what)?;
     if offsets.width != width_of(bytes.len() as u64) {
         return Err(format!("G7: {what}: width {} not minimal", offsets.width));
     }
-    for i in 0..offsets.n - 1 {
-        slice_at(b, offsets, bytes, i, what)?;
+    let mut bounds = Vec::with_capacity(offsets.n);
+    if offsets.n > 1 {
+        let mut lo = offsets.get(b, 0, what)?;
+        bounds.push(lo as usize);
+        for i in 1..offsets.n {
+            let hi = offsets.get(b, i, what)?;
+            if lo > hi || hi > bytes.len() as u64 {
+                return Err(format!("G9: {what}: offsets {lo}..{hi} of {}", bytes.len()));
+            }
+            bounds.push(hi as usize);
+            lo = hi;
+        }
     }
-    Ok(())
+    Ok(bounds)
 }
 
 // ---------------------------------------------------------------------------------------------

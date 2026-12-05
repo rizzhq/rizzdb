@@ -650,9 +650,10 @@ fn bulk_append_equals_per_row_pull() {
         Case {
             what: "an own write at a chunk's last id",
             own: vec![Own::Update(19)],
-            // The first chunk per row leaves 4 rows in `current`: the rest is appended.
+            // The first chunk per row leaves 4 rows in `current`: they are a batch of their
+            // own and the next chunks move through.
             chunks: vec![span(0..20), span(20..60), span(60..100)],
-            pinned: Some((0, 80)),
+            pinned: Some((80, 0)),
         },
         Case {
             what: "an own write in (last id, examined_through]",
@@ -664,7 +665,7 @@ fn bulk_append_equals_per_row_pull() {
                 },
                 span(21..100),
             ],
-            pinned: Some((0, 79)),
+            pinned: Some((79, 0)),
         },
         Case {
             what: "an own delete in range",
@@ -675,15 +676,19 @@ fn bulk_append_equals_per_row_pull() {
         Case {
             what: "an own write below the chunk's first id, not merged",
             own: vec![Own::Update(40)],
-            // Moved (as batches of 16, 16 and 8), per row, appended.
+            // Moved (as batches of 16, 16 and 8), per row (a batch of its own), moved.
             chunks: vec![span(0..40), without(40..70, 40), span(70..100)],
-            pinned: Some((40, 30)),
+            pinned: Some((70, 0)),
         },
         Case {
             what: "a partly full current pushed past stream_batch_rows",
             own: vec![Own::Update(3)],
-            chunks: vec![span(0..5), span(5..40), span(40..41), span(41..100)],
-            pinned: Some((0, 95)),
+            // Chunks below the move-through size are appended one by one, over a batch's end.
+            chunks: std::iter::once(span(0..5))
+                .chain((5..30).map(|i| span(i..i + 1)))
+                .chain(std::iter::once(span(30..100)))
+                .collect(),
+            pinned: Some((70, 25)),
         },
         Case {
             what: "an empty chunk, a chunk below the move-through size, and an own insert",
@@ -697,9 +702,9 @@ fn bulk_append_equals_per_row_pull() {
                 span(1..16),
                 span(16..100),
             ],
-            // One row below the move-through size (2) and 15 into a partly full batch are
-            // appended; 84 rows into an empty batch move through.
-            pinned: Some((84, 16)),
+            // One row below the move-through size (2) is appended; the 15 and the 84 rows
+            // move through, the one row a batch of its own.
+            pinned: Some((99, 1)),
         },
         Case {
             what: "a chunk of exactly the move-through size (2 rows) into an empty batch",

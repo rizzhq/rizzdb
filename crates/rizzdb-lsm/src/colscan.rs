@@ -264,10 +264,6 @@ struct GroupSource {
 /// strings it needed.
 const DICT_BUILD_RATIO: usize = 4;
 
-/// A chunk that holds a column of dictionary codes and at least this many rows ends at a group
-/// boundary instead of taking the next group's rows (`LsmColumnScan::next_chunk`).
-const CODES_CHUNK_ROWS: usize = 1_024;
-
 /// A scan slot's dictionary in a loaded group ([`LsmColumnScan::dict`]).
 #[derive(Clone)]
 enum DictMemo {
@@ -2003,8 +1999,9 @@ impl ColumnChunks for LsmColumnScan {
                     continue;
                 }
                 // A chunk of dictionary codes ends before the next group, whose dictionary
-                // is another: its values would be added string by string.
-                if out.row_ids.len() >= CODES_CHUNK_ROWS
+                // is another: its values would be added string by string (a chunk examines
+                // at most `max` rows, so it rarely holds more than one group's end).
+                if !out.row_ids.is_empty()
                     && out
                         .columns
                         .iter()

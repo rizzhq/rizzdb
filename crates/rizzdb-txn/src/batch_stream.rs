@@ -16,7 +16,7 @@
 //! "Stream append"), each counted:
 //! - **move-through** (`stream_rows_moved`): the chunk has no own write in its id range (the
 //!   next unmerged own write's `RowId` is above its `examined_through`), the current batch is
-//!   empty and the chunk holds at least `stream_batch_rows / 8` rows (or as many as the
+//!   empty and the chunk holds at least `stream_batch_rows / 8` rows, or 128 (or as many as the
 //!   batch being built would take): its `Batch` is the next
 //!   batch returned, without a copy, split only beyond `stream_batch_rows`;
 //! - **bulk append** (`stream_rows_bulk`): no own write in range otherwise: the chunk is
@@ -41,6 +41,12 @@ use crate::txn::{Txn, WriteOp};
 /// full batch of passing rows; the size grows by four a batch, so a whole scan builds a
 /// few small batches more.
 const FIRST_BATCH_ROWS: usize = 64;
+
+/// A chunk of at least this many rows (or an eighth of `stream_batch_rows`, if that is
+/// less) is passed on as a batch of its own. A copy costs more than a small batch does:
+/// columns of dictionary codes are appended string by string when the batch being built
+/// holds another dictionary, and a columnar scan ends such a chunk at its row group's end.
+const MOVED_ROWS: usize = 128;
 
 /// A table's visible rows as batches of columns, in `RowId` order ([`Txn::table_columns`],
 /// [`Txn::rows`]). Each batch has at most `EngineConfig::stream_batch_rows` rows and at least
@@ -352,9 +358,15 @@ impl<'t> BatchStream<'t> {
                 );
                 if batch.row_ids.is_empty() {
                     // Nothing to pass.
-                } else if self.current.row_ids.is_empty()
-                    && batch.row_ids.len() >= (self.batch_rows / 8).clamp(1, self.target)
+                } else if batch.row_ids.len()
+                    >= (self.batch_rows / 8).min(MOVED_ROWS).clamp(1, self.target)
                 {
+                    // The rows before it are a batch of their own, however few.
+                    if !self.current.row_ids.is_empty() {
+                        let next = empty_batch(self.def, &self.columns);
+                        self.ready
+                            .push_back(std::mem::replace(&mut self.current, next));
+                    }
                     self.move_through(batch);
                 } else {
                     self.bulk_append(&batch);
