@@ -13,7 +13,7 @@ use rizzdb_core::{
 
 use crate::distinct::Distinct;
 use crate::kernels::{
-    Extremes, Kernel, Layout, SlotTotals, Step, Sums, accumulate, cmp_slots, group, select,
+    Extremes, Kernel, Layout, SlotTotals, Step, Sums, accumulate, cmp_slots, select,
 };
 use crate::operators::{FilterProjectOp, Operator, SortOp, TOP_K_MAX_LIMIT, TopKOp};
 use crate::plan::{Plan, Scan, plan};
@@ -234,23 +234,22 @@ pub(crate) fn order_rows(
     sel
 }
 
-/// The first `limit` rows of [`order_rows`] (`limit < sel.len()`): the same order, ties by
-/// their place in `sel`, found by selection instead of a sort of every row.
-pub(crate) fn top_rows(
+/// The first `limit` of `rows` (`limit < rows.len()`) in the order of the sort keys, ties
+/// by `tie` (a total order of the rows), found by selection instead of a sort of every row.
+pub(crate) fn top_rows_by(
     outputs: &[&Column],
     order_by: &[(usize, Order)],
-    sel: Vec<usize>,
+    mut rows: Vec<usize>,
     limit: usize,
+    tie: impl Fn(&usize, &usize) -> Ordering,
 ) -> Vec<usize> {
     if limit == 0 {
         return Vec::new();
     }
     let keys: Vec<(&Column, Order)> = order_by.iter().map(|(p, o)| (outputs[*p], *o)).collect();
-    // Each row with its place in `sel`, which breaks ties as the stable sort does.
-    let mut placed: Vec<(usize, usize)> = sel.into_iter().enumerate().collect();
-    let cmp = |x: &(usize, usize), y: &(usize, usize)| {
+    let cmp = |x: &usize, y: &usize| {
         for (col, order) in &keys {
-            let o = cmp_slots(col, x.1, y.1);
+            let o = cmp_slots(col, *x, *y);
             let o = if *order == Order::Desc {
                 o.reverse()
             } else {
@@ -260,12 +259,12 @@ pub(crate) fn top_rows(
                 return o;
             }
         }
-        x.0.cmp(&y.0)
+        tie(x, y)
     };
-    placed.select_nth_unstable_by(limit - 1, cmp);
-    placed.truncate(limit);
-    placed.sort_unstable_by(cmp);
-    placed.into_iter().map(|(_, row)| row).collect()
+    rows.select_nth_unstable_by(limit - 1, cmp);
+    rows.truncate(limit);
+    rows.sort_unstable_by(cmp);
+    rows
 }
 
 /// The output batch: `columns[positions[k]]` for every output position `k`, at the rows of
@@ -350,13 +349,17 @@ type DictEntries = std::sync::Arc<[std::sync::Arc<str>]>;
 /// extremes keep the first minimum and the last maximum, as `Iterator::min`/`max` do.
 pub(crate) struct Aggregator<'q> {
     q: &'q BoundQuery,
-    /// Group key → group index (indexes in first-seen order).
-    index: crate::kernels::FxMap<Vec<Value>, u32>,
+    /// The hash of a group key ([`crate::kernels::key_hash`]) → the last group made with it;
+    /// `same_hash` leads from a group to the one before it with that hash (`u32::MAX`:
+    /// none). Group indexes are in first-seen order.
+    index: crate::kernels::FxMap<u64, u32>,
+    same_hash: Vec<u32>,
     /// One dictionary key column: the dictionary of the last batch (sorted and distinct, the
     /// `Dict` invariant) and, per code, its group (`u32::MAX`: not seen yet), so batches of one
     /// dictionary look codes up in an array.
     dict_groups: Option<(DictEntries, Vec<u32>)>,
-    keys: Vec<Vec<Value>>,
+    /// Per `GROUP BY` column, the groups' keys (a slot per group, the output's type).
+    keys: Vec<Column>,
     counts: Vec<usize>,
     /// Per aggregate, per group (`COUNT(col)`, `SUM`, `AVG`).
     sums: Vec<Vec<Sums>>,
@@ -448,8 +451,11 @@ impl<'q> Aggregator<'q> {
         let mut a = Self {
             q,
             index: crate::kernels::FxMap::default(),
+            same_hash: Vec::new(),
             dict_groups: None,
-            keys: Vec::new(),
+            keys: (0..q.group_by.len())
+                .map(|k| Column::empty(q.output[k].1))
+                .collect(),
             counts: Vec::new(),
             sums: vec![Vec::new(); q.aggs.len()],
             extremes: q.aggs.iter().map(|agg| Extremes::new(agg.input)).collect(),
@@ -492,15 +498,66 @@ impl<'q> Aggregator<'q> {
         a
     }
 
-    fn group_index(&mut self, key: Vec<Value>) -> u32 {
-        if let Some(g) = self.index.get(&key) {
-            return *g;
+    /// The group with a key of hash `hash` that `is_key` accepts (by the group's slot in
+    /// the key columns).
+    fn find_group(&self, hash: u64, is_key: impl Fn(&[Column], usize) -> bool) -> Option<u32> {
+        let mut g = *self.index.get(&hash)?;
+        loop {
+            if is_key(&self.keys, g as usize) {
+                return Some(g);
+            }
+            g = self.same_hash[g as usize];
+            if g == u32::MAX {
+                return None;
+            }
         }
-        let g = u32::try_from(self.keys.len()).expect("groups fit in u32");
+    }
+
+    fn group_index(&mut self, key: Vec<Value>) -> u32 {
+        let hash = crate::kernels::key_hash(&key);
+        let found = self.find_group(hash, |keys, g| {
+            keys.iter()
+                .zip(&key)
+                .all(|(col, v)| crate::kernels::slot_is(col, g, v))
+        });
+        match found {
+            Some(g) => g,
+            None => {
+                for (col, v) in self.keys.iter_mut().zip(&key) {
+                    col.push(v);
+                }
+                self.new_group(hash)
+            }
+        }
+    }
+
+    /// The group of row `r` of the key `columns`, found by the row's stored values: no key
+    /// of values is built.
+    fn group_index_at(&mut self, columns: &[&Column], r: usize) -> u32 {
+        let hash = crate::kernels::slots_hash(columns, r);
+        let found = self.find_group(hash, |keys, g| {
+            keys.iter()
+                .zip(columns)
+                .all(|(key, col)| crate::kernels::slots_same(col, r, key, g))
+        });
+        match found {
+            Some(g) => g,
+            None => {
+                for (key, col) in self.keys.iter_mut().zip(columns) {
+                    key.push_from(col, r);
+                }
+                self.new_group(hash)
+            }
+        }
+    }
+
+    /// The group whose key the caller has just pushed onto the key columns.
+    fn new_group(&mut self, hash: u64) -> u32 {
+        let g = u32::try_from(self.counts.len()).expect("groups fit in u32");
         crate::kernels::count_group_keys(1);
         crate::budget::charge(crate::budget::GROUP_BYTES);
-        self.index.insert(key.clone(), g);
-        self.keys.push(key);
+        let before = self.index.insert(hash, g);
+        self.same_hash.push(before.unwrap_or(u32::MAX));
         self.counts.push(0);
         for s in &mut self.sums {
             s.push(Sums::default());
@@ -603,8 +660,11 @@ impl<'q> Aggregator<'q> {
             match self.dict_group_of(&columns, rows) {
                 Some(group_of) => group_of,
                 None => {
-                    let (keys, local) = group(&columns, rows);
-                    let global: Vec<u32> = keys.into_iter().map(|k| self.group_index(k)).collect();
+                    let (firsts, local) = crate::kernels::group_firsts(&columns, rows);
+                    let global: Vec<u32> = firsts
+                        .iter()
+                        .map(|r| self.group_index_at(&columns, *r))
+                        .collect();
                     local.iter().map(|l| global[*l as usize]).collect()
                 }
             }
@@ -719,7 +779,7 @@ impl<'q> Aggregator<'q> {
             None => Vec::new(),
         };
         let sparse = std::mem::take(&mut self.sparse);
-        if self.q.group_by.is_empty() || !self.keys.is_empty() {
+        if self.q.group_by.is_empty() || !self.counts.is_empty() {
             self.merge_totals(kernel);
             self.merge_totals(sparse.totals());
             return;
@@ -731,7 +791,6 @@ impl<'q> Aggregator<'q> {
         slots.sort_unstable_by_key(|s| sparse.keys[*s as usize]);
         let n = kernel.len() + slots.len();
         crate::budget::charge(n.saturating_mul(crate::budget::GROUP_BYTES));
-        self.keys.reserve(n);
         self.counts.reserve(n);
         let mut kernel = kernel.into_iter().peekable();
         for slot in slots {
@@ -762,7 +821,7 @@ impl<'q> Aggregator<'q> {
         let q = self.q;
         crate::kernels::count_group_keys(1);
         let key = Value::from_physical(q.output[0].1, rizzdb_core::Physical::I64(key));
-        self.keys.push(vec![key]);
+        self.keys[0].push(&key);
         self.counts
             .push(usize::try_from(rows).expect("rows fit usize"));
         let rows = i64::try_from(rows).expect("rows fit i64");
@@ -813,16 +872,10 @@ impl<'q> Aggregator<'q> {
     pub(crate) fn finish(mut self) -> Result<(Option<ResultBatch>, Moves)> {
         self.merge_kernel();
         let q = self.q;
-        let n = self.keys.len();
+        let n = self.counts.len();
         // Output columns in output order: group keys (per group, not per row), then aggregates.
         let mut columns: Vec<Column> = Vec::with_capacity(q.output.len());
-        for k in 0..q.group_by.len() {
-            let mut col = Column::with_capacity(q.output[k].1, n);
-            for key in &self.keys {
-                col.push(&key[k]);
-            }
-            columns.push(col);
-        }
+        columns.append(&mut self.keys);
         for (a, (agg, ext)) in q.aggs.iter().zip(self.extremes).enumerate() {
             let out_type = q.output[q.group_by.len() + a].1;
             let col = match (agg.func, agg.column) {
@@ -880,18 +933,29 @@ impl<'q> Aggregator<'q> {
             debug_assert_eq!(col.data_type(), out_type);
             columns.push(col);
         }
-        // Groups in key order (`Vec<Value>` order), then stably by ORDER BY on the outputs.
+        // Groups in key order (the order of the keys' values, column by column), then
+        // stably by ORDER BY on the outputs. Keys are distinct, so no two compare equal.
+        let key_columns = &columns[..q.group_by.len()];
+        let by_key = |a: &usize, b: &usize| {
+            key_columns
+                .iter()
+                .map(|col| cmp_slots(col, *a, *b))
+                .find(|o| *o != Ordering::Equal)
+                .unwrap_or(Ordering::Equal)
+        };
         let mut perm: Vec<usize> = (0..n).collect();
-        perm.sort_by(|&a, &b| self.keys[a].cmp(&self.keys[b]));
         let mut perm = {
             let outputs: Vec<&Column> = columns.iter().collect();
             match q.limit {
                 // Phase 68: the first `limit` groups of the order (ties in key order), not a
                 // sort of every group.
                 Some(limit) if limit < n && !q.order_by.is_empty() => {
-                    top_rows(&outputs, &q.order_by, perm, limit)
+                    top_rows_by(&outputs, &q.order_by, perm, limit, by_key)
                 }
-                _ => order_rows(&outputs, &q.order_by, perm),
+                _ => {
+                    perm.sort_unstable_by(by_key);
+                    order_rows(&outputs, &q.order_by, perm)
+                }
             }
         };
         if let Some(limit) = q.limit {

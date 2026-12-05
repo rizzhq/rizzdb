@@ -23,3 +23,13 @@ created: 2026-12-04
   the session) and on data other than the demo's (few groups, all-distinct groups, text
   keys); then the hash aggregate's per-row cost with many groups is cut, or the issue records
   why it cannot be.
+
+## Notes
+
+- 2026-12-05, after ISS-0109 (a group is found by its row's stored values, keys are typed
+  columns, the top groups are selected without a sort of all): the comparison's 1M rows
+  into 100k groups by a text and an integer key over a join take 317 ms against DuckDB's 40
+  with one thread; 1M groups by two integers 417 ms against 66. Of the join statement's
+  stack samples about half are the probe of the table of groups, one per row (the table's
+  entry, the group's key slots and, for a text key, the row's own string are each a cache
+  miss). References probe a batch at a time against keys stored in rows beside their hash.

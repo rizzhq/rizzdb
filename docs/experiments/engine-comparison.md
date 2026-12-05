@@ -426,6 +426,13 @@ Dated notes; the tables above are the first run's and are not edited.
   239 000 → 354 / 706 (2260, 370); `amount IN` 20 000: 39 / 410 (161, 138);
   `amount NOT IN` 20 000: 38 / 397 (11 539, 190). Left: the cost of a very long list before
   the scan (ISS-0108).
+- **2026-12-05, ISS-0109:** a `GROUP BY` outside the integer kernel finds a row's group by
+  the row's stored values (no key of values per group of a batch), keeps the keys as typed
+  columns and selects the top groups without sorting all. The session (noisy), 1M rows,
+  column-primary, ms (DuckDB with one thread): join and `GROUP BY` text and integer into
+  100k groups 549 → 317 (40); two integers into 1M groups 1085 → 417 (66); text and integer
+  into 10k groups 229 → 125 (21); 100k integers, top 10: 94 → 56 (25). Left: one probe of
+  the group table per row (ISS-0084); text keys of a row-primary table (ISS-0110).
 
 ## Order of work proposed
 
