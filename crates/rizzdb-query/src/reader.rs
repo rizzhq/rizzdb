@@ -51,6 +51,21 @@ pub trait Reader {
     }
     /// Rows with key in `range`, in key order.
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
+    /// [`Reader::scan_range`] as one batch of `columns` in key order, where the reader has
+    /// one (`Txn::scan_range_batch`); `None`: read the rows. Default: `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::scan_range`].
+    fn scan_range_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        columns: &[ColumnId],
+    ) -> Result<Option<Batch>> {
+        let _ = (t, range, columns);
+        Ok(None)
+    }
     /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
     /// order (`Txn::index_range_keep`). Default: `Unsupported`.
     fn index_range_keep(
@@ -409,6 +424,20 @@ impl Reader for Txn<'_> {
         let rows = profile::timed(Phase::Scan, || Txn::scan_range(self, t, range))?;
         profile::count(Counter::ScanRows, rows.len() as u64);
         Ok(rows)
+    }
+    fn scan_range_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        columns: &[ColumnId],
+    ) -> Result<Option<Batch>> {
+        let batch = profile::timed(Phase::Scan, || {
+            Txn::scan_range_batch(self, t, range, columns)
+        })?;
+        if let Some(b) = &batch {
+            profile::count(Counter::ScanRows, b.len() as u64);
+        }
+        Ok(batch)
     }
     fn index_range_keep(
         &self,
