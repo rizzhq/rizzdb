@@ -293,6 +293,23 @@ pub(crate) struct Sums {
 
 /// Accumulates `col` into `sums[group[k]]` for every selected row `rows[k]`, in row order.
 pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut [Sums]) {
+    // Every row (the rows ascend, so as many as the column holds are all of it) of a column
+    // of integers without a NULL: read in place.
+    if let ColumnVec::Int64(v) = col.data()
+        && rows.len() == v.len()
+        && all_valid(col.validity())
+    {
+        debug_assert!(
+            rows.iter().enumerate().all(|(i, r)| i == *r),
+            "ascending rows"
+        );
+        for (x, g) in v.iter().zip(group) {
+            let s = &mut sums[*g as usize];
+            s.non_null += 1;
+            s.int += i128::from(*x);
+        }
+        return;
+    }
     match col.data() {
         ColumnVec::Int64(v) => {
             for (&r, &g) in rows.iter().zip(group) {
@@ -316,6 +333,48 @@ pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut
                     sums[g as usize].non_null += 1;
                 }
             }
+        }
+    }
+}
+
+/// [`accumulate`] of every row of `col` into one group: the column read in place, no row list
+/// and no group per row. A `Float64` sum adds in row order, as the per-row fold.
+pub(crate) fn accumulate_all(col: &Column, sums: &mut Sums) {
+    let valid = col.validity();
+    let whole = all_valid(valid);
+    let n = i64::try_from(valid.len()).expect("a batch's rows fit i64");
+    match col.data() {
+        ColumnVec::Int64(v) if whole => {
+            sums.non_null += n;
+            sums.int += v.iter().map(|x| i128::from(*x)).sum::<i128>();
+        }
+        ColumnVec::Float64(v) if whole => {
+            sums.non_null += n;
+            let mut total = sums.float;
+            for x in v {
+                total += x.get();
+            }
+            sums.float = total;
+        }
+        ColumnVec::Int64(v) => {
+            for (x, ok) in v.iter().zip(valid) {
+                if *ok {
+                    sums.non_null += 1;
+                    sums.int += i128::from(*x);
+                }
+            }
+        }
+        ColumnVec::Float64(v) => {
+            for (x, ok) in v.iter().zip(valid) {
+                if *ok {
+                    sums.non_null += 1;
+                    sums.float += x.get();
+                }
+            }
+        }
+        _ => {
+            let some = valid.iter().filter(|ok| **ok).count();
+            sums.non_null += i64::try_from(some).expect("a batch's rows fit i64");
         }
     }
 }
@@ -375,6 +434,52 @@ impl Extremes {
                 valid.push(false);
             }
             Self::Generic(v) => v.push(Value::Null),
+        }
+    }
+
+    /// [`Extremes::accumulate`] of every row of `col` into group 0, for a column of integers
+    /// or floats: the column's extreme in place, then one comparison with the group's.
+    /// `false` (nothing done) for any other column.
+    pub(crate) fn accumulate_all(&mut self, col: &Column, is_min: bool) -> bool {
+        fn extreme<T: Copy + Ord>(src: &[T], valid: &[bool], is_min: bool) -> Option<T> {
+            if all_valid(valid) {
+                // A fold without an early exit (it compiles to a conditional move a value).
+                let (first, rest) = src.split_first()?;
+                Some(if is_min {
+                    rest.iter().fold(*first, |m, x| m.min(*x))
+                } else {
+                    rest.iter().fold(*first, |m, x| m.max(*x))
+                })
+            } else {
+                let some = src
+                    .iter()
+                    .zip(valid)
+                    .filter(|(_, ok)| **ok)
+                    .map(|(x, _)| *x);
+                if is_min { some.min() } else { some.max() }
+            }
+        }
+        fn keep<T: Copy + Ord>(value: &mut T, valid: &mut bool, x: Option<T>, is_min: bool) {
+            if let Some(x) = x
+                && (!*valid || if is_min { x < *value } else { x > *value })
+            {
+                *value = x;
+                *valid = true;
+            }
+        }
+        let src_valid = col.validity();
+        match (self, col.data()) {
+            (Self::I64 { values, valid }, ColumnVec::Int64(src)) => {
+                let x = extreme(src, src_valid, is_min);
+                keep(&mut values[0], &mut valid[0], x, is_min);
+                true
+            }
+            (Self::F64 { values, valid }, ColumnVec::Float64(src)) => {
+                let x = extreme(src, src_valid, is_min);
+                keep(&mut values[0], &mut valid[0], x, is_min);
+                true
+            }
+            _ => false,
         }
     }
 

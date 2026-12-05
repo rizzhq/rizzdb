@@ -404,6 +404,14 @@ Dated notes; the tables above are the first run's and are not edited.
   column-primary, ms: `GROUP BY` 1000 texts 77–87 → 36 (DuckDB 6.5), 5 texts 24 → 13
   (6.5), two keys 58 → 48 (11.7). Left: the dictionary built per group and scan, the
   typed fold for a text key (ISS-0094).
+- **2026-12-05, ISS-0094:** integer columns are unpacked 64 values at a time by a routine
+  of their width, aggregates without GROUP BY read the column in place, a top-K rejects rows
+  by one integer comparison, a join by a unique integer key probes a dense array. The
+  session (noisy), column-primary, ms: sum of three columns 30 → 16 (DuckDB 3.6), filter
+  50 % 20 → 11 (3.2), top 10 by a column 17 → 9.5 (3.6), join to 1000 rows 31 → 15 (8.5),
+  to 100k rows 76 → 41 (26). DuckDB with one thread equals DuckDB with four here: the gap
+  left is per row, not parallelism. Left: the chunk read and check per scan (ISS-0104),
+  other joins (ISS-0105), grouped `MIN` / `MAX` and float sums (ISS-0106).
 
 ## Order of work proposed
 

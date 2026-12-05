@@ -1113,7 +1113,9 @@ impl LsmColumnScan {
                 None => puts.iter().map(|p| *p as usize - r.start).collect(),
             }
         };
-        let kept: Vec<usize> = kept.unwrap_or_else(|| (0..n).collect());
+        // Every put kept without a filter: no column below reads the list.
+        let kept: Vec<usize> =
+            kept.unwrap_or_else(|| if whole { Vec::new() } else { (0..n).collect() });
         for c in 0..self.columns {
             // Step 3: the filter slot's kept values from step 1.
             if let Some((_, decoded)) = filtered.iter().find(|(fk, _)| *fk == c) {
@@ -1722,7 +1724,8 @@ impl LsmColumnScan {
             // Bulk: every entry is its row's only version, a visible put; puts = positions.
             self.stats.scan.rows_bulk += distinct as u64;
             self.count_group(i, true);
-            let puts: Vec<u32> = (p..q).map(|x| u32::try_from(x).expect("≤ 2^20")).collect();
+            let end = u32::try_from(q).expect("≤ 2^20");
+            let puts: Vec<u32> = (end - (q - p) as u32..end).collect();
             let positions: Vec<usize> = (p..q).collect();
             self.emit_puts(i, &puts, &positions, out)?;
         } else {
