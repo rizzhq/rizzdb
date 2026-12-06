@@ -43,7 +43,7 @@ not (
     test(=ddl_crashed_at_every_operation) |
     test(=engine_recovery_with_derived_components_crashed_at_every_operation) |
     test(=every_bit_flip_is_rejected) |
-    test(=exec::kernel_tests::typed_kernel_equals_value_fold) |
+    test(=aggregate::kernel_tests::typed_kernel_equals_value_fold) |
     test(=filtered_counts_equal_a_scan_oracle::column) |
     test(=filtered_counts_equal_a_scan_oracle::lsm) |
     test(=index::tests::dirty_on_change_matches_a_model_on_every_storage) |
