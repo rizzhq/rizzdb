@@ -61,11 +61,26 @@ struct DenseIntPairGroups {
     groups: Vec<u32>,
 }
 
-/// The state of an aggregation folded batch by batch (Phase 21 spec, "Executor"): per group
-/// (keyed by its `GROUP BY` values; one group without `GROUP BY`) the row count, per aggregate
-/// the typed sums and the running `MIN`/`MAX`. Folding the batches of a scan in order equals
-/// aggregating their concatenation in one batch: sums add in row order, and the running
-/// extremes keep the first minimum and the last maximum, as `Iterator::min`/`max` do.
+/// At most one dense direct-indexed group lookup cache is active for a given `GROUP BY` shape.
+#[derive(Default)]
+enum DenseGroups {
+    #[default]
+    None,
+    /// One dictionary key column: last batch's dictionary (sorted and distinct) and per-code group.
+    Dict(DictEntries, Vec<u32>),
+    /// One `I64` key column.
+    Int(DenseIntGroups),
+    /// Two-key `(I64, Dict)` or `(Dict, I64)`.
+    IntDict(DensePairGroups),
+    /// Two-key `(I64, I64)`.
+    IntInt(DenseIntPairGroups),
+}
+
+/// The state of an aggregation folded batch by batch: per group (keyed by its `GROUP BY`
+/// values; one group without `GROUP BY`) the row count, per aggregate the typed sums and the
+/// running `MIN`/`MAX`. Folding the batches of a scan in order equals aggregating their
+/// concatenation in one batch: sums add in row order, and the running extremes keep the first
+/// minimum and the last maximum, as `Iterator::min`/`max` do.
 pub(crate) struct Aggregator<'q> {
     q: &'q BoundQuery,
     /// The groups by the hash of their keys ([`crate::kernels::key_hash`]). Group indexes
@@ -84,16 +99,8 @@ pub(crate) struct Aggregator<'q> {
     /// The last batch grouped on its own held mostly groups of one row: the rows of the
     /// batches after it are looked up in `table` one by one, without the batch's grouping.
     direct: bool,
-    /// One dictionary key column: the dictionary of the last batch (sorted and distinct, the
-    /// `Dict` invariant) and, per code, its group (`u32::MAX`: not seen yet), so batches of one
-    /// dictionary look codes up in an array.
-    dict_groups: Option<(DictEntries, Vec<u32>)>,
-    /// One `I64` key column dense lookup cache (for queries that do not use `Kernel`).
-    int_groups: Option<DenseIntGroups>,
-    /// Two-key `(I64, Dict)` / `(Dict, I64)` dense 2D lookup cache.
-    pair_groups: Option<DensePairGroups>,
-    /// Two-key `(I64, I64)` dense 2D lookup cache.
-    int_pair_groups: Option<DenseIntPairGroups>,
+    /// Dense direct-indexed group lookup cache for the query's `GROUP BY` key shape.
+    dense: DenseGroups,
     /// Reusable per-batch group-index scratch buffer to avoid per-batch allocation.
     group_buf: Vec<u32>,
     /// Per `GROUP BY` column, the groups' keys (a slot per group, the output's type).
@@ -449,10 +456,7 @@ impl<'q> Aggregator<'q> {
             direct: false,
             strings: Default::default(),
             code_texts: vec![None; q.group_by.len()],
-            dict_groups: None,
-            int_groups: None,
-            pair_groups: None,
-            int_pair_groups: None,
+            dense: DenseGroups::None,
             group_buf: Vec::new(),
             keys: (0..q.group_by.len())
                 .map(|k| Column::empty(q.output[k].1))
@@ -860,20 +864,15 @@ impl<'q> Aggregator<'q> {
         }
     }
 
-    /// Whole-batch 1-key `Dict` direct group lookup into `out`.
-    fn dict_group_of_whole(&mut self, col: &Column, out: &mut Vec<u32>) -> bool {
-        let ColumnVec::Dict(d) = col.data() else {
-            return false;
-        };
-        if !d.extra().is_empty() {
-            return false;
-        }
-        let mut groups = match self.dict_groups.take() {
-            Some((dict, groups)) if std::sync::Arc::ptr_eq(&dict, &d.dict) => groups,
-            Some((dict, groups)) => {
-                let mut carried = vec![u32::MAX; d.dict.len()];
+    /// Takes the cached per-code group vector for `next_dict`, carrying over matching strings
+    /// via a linear merge if the dictionary changed between row groups.
+    fn take_dict_groups(&mut self, next_dict: &DictEntries) -> Vec<u32> {
+        match std::mem::take(&mut self.dense) {
+            DenseGroups::Dict(dict, groups) if std::sync::Arc::ptr_eq(&dict, next_dict) => groups,
+            DenseGroups::Dict(dict, groups) => {
+                let mut carried = vec![u32::MAX; next_dict.len()];
                 let mut old = 0;
-                for (code, s) in d.dict.iter().enumerate() {
+                for (code, s) in next_dict.iter().enumerate() {
                     while old < dict.len() && dict[old].as_ref() < s.as_ref() {
                         old += 1;
                     }
@@ -883,8 +882,19 @@ impl<'q> Aggregator<'q> {
                 }
                 carried
             }
-            None => vec![u32::MAX; d.dict.len()],
+            _ => vec![u32::MAX; next_dict.len()],
+        }
+    }
+
+    /// Whole-batch 1-key `Dict` direct group lookup into `out`.
+    fn dict_group_of_whole(&mut self, col: &Column, out: &mut Vec<u32>) -> bool {
+        let ColumnVec::Dict(d) = col.data() else {
+            return false;
         };
+        if !d.extra().is_empty() {
+            return false;
+        }
+        let mut groups = self.take_dict_groups(&d.dict);
         out.clear();
         out.reserve(d.codes.len());
         if crate::kernels::all_valid(col.validity()) {
@@ -913,7 +923,7 @@ impl<'q> Aggregator<'q> {
                 out.push(g);
             }
         }
-        self.dict_groups = Some((d.dict.clone(), groups));
+        self.dense = DenseGroups::Dict(d.dict.clone(), groups);
         true
     }
 
@@ -922,9 +932,9 @@ impl<'q> Aggregator<'q> {
         if !crate::kernels::all_valid(col.validity()) {
             return false;
         }
-        let mut cache = match self.int_groups.take() {
-            Some(c) => c,
-            None => {
+        let mut cache = match std::mem::take(&mut self.dense) {
+            DenseGroups::Int(c) => c,
+            _ => {
                 let Some((lo, span)) = Self::int_span_within(xs, DENSE_GROUP_MAX) else {
                     return false;
                 };
@@ -943,7 +953,7 @@ impl<'q> Aggregator<'q> {
             let off = (x as u64).wrapping_sub(cache.base as u64);
             if off >= cache.groups.len() as u64 {
                 let Some((b_lo, b_span)) = Self::int_span_within(&xs[i..], DENSE_GROUP_MAX) else {
-                    self.int_groups = Some(cache);
+                    self.dense = DenseGroups::Int(cache);
                     return false;
                 };
                 let b_hi = i128::from(b_lo) + b_span as i128 - 1;
@@ -953,7 +963,7 @@ impl<'q> Aggregator<'q> {
                 let new_hi = old_hi.max(b_hi);
                 let new_span = new_hi - new_lo + 1;
                 if new_span > DENSE_GROUP_MAX as i128 {
-                    self.int_groups = Some(cache);
+                    self.dense = DenseGroups::Int(cache);
                     return false;
                 }
                 let new_span = usize::try_from(new_span).expect("fits");
@@ -974,7 +984,7 @@ impl<'q> Aggregator<'q> {
             out.push(g);
             i += 1;
         }
-        self.int_groups = Some(cache);
+        self.dense = DenseGroups::Int(cache);
         true
     }
 
@@ -999,9 +1009,9 @@ impl<'q> Aggregator<'q> {
             return false;
         }
         let max_int_span = DENSE_GROUP_MAX / dict_len;
-        let mut cache = match self.pair_groups.take() {
-            Some(c) if std::sync::Arc::ptr_eq(&c.dict, &d.dict) => c,
-            Some(c) => {
+        let mut cache = match std::mem::take(&mut self.dense) {
+            DenseGroups::IntDict(c) if std::sync::Arc::ptr_eq(&c.dict, &d.dict) => c,
+            DenseGroups::IntDict(c) => {
                 if c.int_span > max_int_span {
                     return false;
                 }
@@ -1025,7 +1035,7 @@ impl<'q> Aggregator<'q> {
                     groups: carried,
                 }
             }
-            None => {
+            _ => {
                 let Some((lo, span)) = Self::int_span_within(xs, max_int_span) else {
                     return false;
                 };
@@ -1046,7 +1056,7 @@ impl<'q> Aggregator<'q> {
             let off = (x as u64).wrapping_sub(cache.base as u64);
             if off >= cache.int_span as u64 {
                 let Some((b_lo, b_span)) = Self::int_span_within(&xs[i..], max_int_span) else {
-                    self.pair_groups = Some(cache);
+                    self.dense = DenseGroups::IntDict(cache);
                     return false;
                 };
                 let b_hi = i128::from(b_lo) + b_span as i128 - 1;
@@ -1056,7 +1066,7 @@ impl<'q> Aggregator<'q> {
                 let new_hi = old_hi.max(b_hi);
                 let new_span = new_hi - new_lo + 1;
                 if new_span > max_int_span as i128 {
-                    self.pair_groups = Some(cache);
+                    self.dense = DenseGroups::IntDict(cache);
                     return false;
                 }
                 let new_span = usize::try_from(new_span).expect("fits");
@@ -1086,7 +1096,7 @@ impl<'q> Aggregator<'q> {
             out.push(g);
             i += 1;
         }
-        self.pair_groups = Some(cache);
+        self.dense = DenseGroups::IntDict(cache);
         true
     }
 
@@ -1103,9 +1113,9 @@ impl<'q> Aggregator<'q> {
         if !crate::kernels::all_valid(c0.validity()) || !crate::kernels::all_valid(c1.validity()) {
             return false;
         }
-        let mut cache = match self.int_pair_groups.take() {
-            Some(c) => c,
-            None => {
+        let mut cache = match std::mem::take(&mut self.dense) {
+            DenseGroups::IntInt(c) => c,
+            _ => {
                 let Some((lo0, span0)) = Self::int_span_within(x0, DENSE_GROUP_MAX) else {
                     return false;
                 };
@@ -1134,7 +1144,7 @@ impl<'q> Aggregator<'q> {
             let off1 = (v1 as u64).wrapping_sub(cache.base1 as u64);
             if off0 >= cache.span0 as u64 || off1 >= cache.span1 as u64 {
                 let Some((b0, s0)) = Self::int_span_within(&x0[i..], DENSE_GROUP_MAX) else {
-                    self.int_pair_groups = Some(cache);
+                    self.dense = DenseGroups::IntInt(cache);
                     return false;
                 };
                 let new_lo0 = i128::from(cache.base0).min(i128::from(b0));
@@ -1142,13 +1152,13 @@ impl<'q> Aggregator<'q> {
                     .max(i128::from(b0) + s0 as i128 - 1);
                 let new_span0 = new_hi0 - new_lo0 + 1;
                 if new_span0 > DENSE_GROUP_MAX as i128 {
-                    self.int_pair_groups = Some(cache);
+                    self.dense = DenseGroups::IntInt(cache);
                     return false;
                 }
                 let new_span0 = usize::try_from(new_span0).expect("fits");
                 let max1 = DENSE_GROUP_MAX / new_span0;
                 let Some((b1, s1)) = Self::int_span_within(&x1[i..], max1) else {
-                    self.int_pair_groups = Some(cache);
+                    self.dense = DenseGroups::IntInt(cache);
                     return false;
                 };
                 let new_lo1 = i128::from(cache.base1).min(i128::from(b1));
@@ -1156,7 +1166,7 @@ impl<'q> Aggregator<'q> {
                     .max(i128::from(b1) + s1 as i128 - 1);
                 let new_span1 = new_hi1 - new_lo1 + 1;
                 if new_span1 > max1 as i128 {
-                    self.int_pair_groups = Some(cache);
+                    self.dense = DenseGroups::IntInt(cache);
                     return false;
                 }
                 let new_span1 = usize::try_from(new_span1).expect("fits");
@@ -1188,7 +1198,7 @@ impl<'q> Aggregator<'q> {
             out.push(g);
             i += 1;
         }
-        self.int_pair_groups = Some(cache);
+        self.dense = DenseGroups::IntInt(cache);
         true
     }
 
@@ -1271,8 +1281,8 @@ impl<'q> Aggregator<'q> {
 
     /// The groups of `rows` for one key column of dictionary codes without strings outside
     /// its dictionary: each code's group from the table kept across the batches of one
-    /// dictionary ([`Aggregator::dict_groups`]), found through the key index at its first
-    /// row. `None` for any other key.
+    /// dictionary ([`DenseGroups::Dict`]), found through the key index at its first row. `None`
+    /// for any other key.
     fn dict_group_of(&mut self, columns: &[&Column], rows: &[usize]) -> Option<Vec<u32>> {
         let [col] = columns else {
             return None;
@@ -1283,25 +1293,7 @@ impl<'q> Aggregator<'q> {
         if !d.extra().is_empty() {
             return None;
         }
-        let mut groups = match self.dict_groups.take() {
-            Some((dict, groups)) if std::sync::Arc::ptr_eq(&dict, &d.dict) => groups,
-            // Another dictionary (the next row group's): the groups of the strings both hold
-            // carry over by a merge of the two sorted lists.
-            Some((dict, groups)) => {
-                let mut carried = vec![u32::MAX; d.dict.len()];
-                let mut old = 0;
-                for (code, s) in d.dict.iter().enumerate() {
-                    while old < dict.len() && dict[old].as_ref() < s.as_ref() {
-                        old += 1;
-                    }
-                    if old < dict.len() && dict[old] == *s {
-                        carried[code] = groups[old];
-                    }
-                }
-                carried
-            }
-            None => vec![u32::MAX; d.dict.len()],
-        };
+        let mut groups = self.take_dict_groups(&d.dict);
         let mut null = None;
         let mut group_of = Vec::with_capacity(rows.len());
         // Every row (the rows ascend) of a column without a NULL: the codes in place.
@@ -1313,7 +1305,7 @@ impl<'q> Aggregator<'q> {
                 }
                 group_of.push(groups[code]);
             }
-            self.dict_groups = Some((d.dict.clone(), groups));
+            self.dense = DenseGroups::Dict(d.dict.clone(), groups);
             return Some(group_of);
         }
         for &r in rows {
@@ -1331,7 +1323,7 @@ impl<'q> Aggregator<'q> {
             };
             group_of.push(g);
         }
-        self.dict_groups = Some((d.dict.clone(), groups));
+        self.dense = DenseGroups::Dict(d.dict.clone(), groups);
         Some(group_of)
     }
 
