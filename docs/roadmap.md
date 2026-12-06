@@ -13,14 +13,14 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- Architecture audit, simplification/refactoring pass, and suggestion-box cleanup after
-  closing MS-0008, before activating MS-0007.
+- [MS-0007 — Real clients over the wire](milestones/0007-real-clients-over-the-wire.md):
+  PostgreSQL drivers (`psycopg`, `sqlx`, `tokio-postgres`) work against the server, with
+  authentication, TLS and timeouts; `Session::read_at`/`sync` and unified metrics (ISS-0028);
+  SQL aggregates over expressions and `IF NOT EXISTS` (ISS-0073); and the standing GCE comparison
+  table including PostgreSQL (ISS-0013).
 
 ## Next
 
-- [MS-0007 — Real clients over the wire](milestones/0007-real-clients-over-the-wire.md):
-  PostgreSQL drivers work against the server, with authentication, TLS and timeouts, plus the
-  standing PostgreSQL comparison (ISS-0013).
 - [MS-0012 — Observability and OTel analytics with Monitoring UI](milestones/0012-observability-and-otel-analytics-with-monitoring.md):
   OTLP/HTTP ingest (traces, logs, metrics) stored in column-primary RizzDB tables, dogfooded
   by the demo, with a GCP Monitoring-style web UI.
