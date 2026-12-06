@@ -403,6 +403,33 @@ struct CodeTexts {
     strings: Vec<Option<std::sync::Arc<str>>>,
 }
 
+/// Maximum flat table size for dense group-ID lookup caches (`<= 256 KiB` of `u32`s).
+const DENSE_GROUP_MAX: usize = 65_536;
+
+/// Dense direct-indexed group cache for one `I64` key column (when `Kernel` does not apply,
+/// such as grouped `MIN`/`MAX` or `Float64` `SUM`/`AVG`).
+struct DenseIntGroups {
+    base: i64,
+    groups: Vec<u32>,
+}
+
+/// Dense 2D direct-indexed group cache for a `(I64, Dict)` or `(Dict, I64)` key pair.
+struct DensePairGroups {
+    base: i64,
+    int_span: usize,
+    dict: DictEntries,
+    groups: Vec<u32>,
+}
+
+/// Dense 2D direct-indexed group cache for an `(I64, I64)` key pair.
+struct DenseIntPairGroups {
+    base0: i64,
+    span0: usize,
+    base1: i64,
+    span1: usize,
+    groups: Vec<u32>,
+}
+
 /// The state of an aggregation folded batch by batch (Phase 21 spec, "Executor"): per group
 /// (keyed by its `GROUP BY` values; one group without `GROUP BY`) the row count, per aggregate
 /// the typed sums and the running `MIN`/`MAX`. Folding the batches of a scan in order equals
@@ -430,6 +457,14 @@ pub(crate) struct Aggregator<'q> {
     /// `Dict` invariant) and, per code, its group (`u32::MAX`: not seen yet), so batches of one
     /// dictionary look codes up in an array.
     dict_groups: Option<(DictEntries, Vec<u32>)>,
+    /// One `I64` key column dense lookup cache (for queries that do not use `Kernel`).
+    int_groups: Option<DenseIntGroups>,
+    /// Two-key `(I64, Dict)` / `(Dict, I64)` dense 2D lookup cache.
+    pair_groups: Option<DensePairGroups>,
+    /// Two-key `(I64, I64)` dense 2D lookup cache.
+    int_pair_groups: Option<DenseIntPairGroups>,
+    /// Reusable per-batch group-index scratch buffer to avoid per-batch allocation.
+    group_buf: Vec<u32>,
     /// Per `GROUP BY` column, the groups' keys (a slot per group, the output's type).
     keys: Vec<Column>,
     counts: Vec<usize>,
@@ -784,12 +819,20 @@ impl<'q> Aggregator<'q> {
             strings: Default::default(),
             code_texts: vec![None; q.group_by.len()],
             dict_groups: None,
+            int_groups: None,
+            pair_groups: None,
+            int_pair_groups: None,
+            group_buf: Vec::new(),
             keys: (0..q.group_by.len())
                 .map(|k| Column::empty(q.output[k].1))
                 .collect(),
             counts: Vec::new(),
             sums: vec![Vec::new(); q.aggs.len()],
-            extremes: q.aggs.iter().map(|agg| Extremes::new(agg.input)).collect(),
+            extremes: q
+                .aggs
+                .iter()
+                .map(|agg| Extremes::new(agg.input, agg.func == AggFunc::Min))
+                .collect(),
             distinct: q.aggs.iter().map(|_| Distinct::default()).collect(),
             kernel: None,
             summed: Vec::new(),
@@ -1056,6 +1099,8 @@ impl<'q> Aggregator<'q> {
         if done < n {
             if done == 0 && self.q.group_by.is_empty() {
                 self.fold_whole_ungrouped(layout, batch);
+            } else if done == 0 {
+                self.fold_whole_grouped(layout, batch);
             } else {
                 let rest: Vec<usize> = (done..n).collect();
                 self.fold_rows(layout, batch, &rest);
@@ -1078,9 +1123,8 @@ impl<'q> Aggregator<'q> {
                 AggFunc::Min | AggFunc::Max => {
                     let is_min = agg.func == AggFunc::Min;
                     if !self.extremes[a].accumulate_all(src, is_min) {
-                        let rows: Vec<usize> = (0..n).collect();
                         let zeros = vec![0; n];
-                        self.extremes[a].accumulate(src, &rows, &zeros, is_min);
+                        self.extremes[a].accumulate_whole(src, &zeros, is_min);
                     }
                 }
                 AggFunc::Count | AggFunc::Sum | AggFunc::Avg => {
@@ -1092,6 +1136,429 @@ impl<'q> Aggregator<'q> {
                 }
             }
         }
+    }
+
+    /// Whole-batch grouped fold (`0..batch.len()`), avoiding `(0..n)` and per-batch `group_of`
+    /// allocations whenever a dense key lookup applies, and using whole-batch typed loops for
+    /// `Extremes` and `Sums`.
+    fn fold_whole_grouped(&mut self, layout: &Layout<'_>, batch: &Batch) {
+        let q = self.q;
+        let n = batch.len();
+        let columns: Vec<&Column> = q
+            .group_by
+            .iter()
+            .map(|c| layout.column(batch, *c))
+            .collect();
+        let mut group_of = std::mem::take(&mut self.group_buf);
+        let dense = self.dense_group_of_whole(&columns, &mut group_of);
+        if !dense {
+            self.group_buf = group_of;
+            let rest: Vec<usize> = (0..n).collect();
+            self.fold_rows(layout, batch, &rest);
+            return;
+        }
+        debug_assert_eq!(group_of.len(), n);
+        for &g in &group_of {
+            self.counts[g as usize] += 1;
+        }
+        let mut rows_scratch: Option<Vec<usize>> = None;
+        for (a, agg) in q.aggs.iter().enumerate() {
+            let Some(c) = agg.column else {
+                continue;
+            };
+            let src = layout.column(batch, c);
+            match agg.func {
+                AggFunc::Min | AggFunc::Max => {
+                    let is_min = agg.func == AggFunc::Min;
+                    self.extremes[a].accumulate_whole(src, &group_of, is_min);
+                }
+                AggFunc::Count | AggFunc::Sum | AggFunc::Avg => {
+                    crate::kernels::accumulate_whole(src, &group_of, &mut self.sums[a]);
+                }
+                AggFunc::CountDistinct | AggFunc::SumDistinct | AggFunc::AvgDistinct => {
+                    let rows = rows_scratch.get_or_insert_with(|| (0..n).collect());
+                    let (r, g) = self.distinct[a].first_rows(src, rows, &group_of);
+                    accumulate(src, &r, &g, &mut self.sums[a]);
+                }
+            }
+        }
+        self.group_buf = group_of;
+    }
+
+    /// Computes `(lo, span)` of `xs` when `hi - lo + 1 <= max_span`, stopping early otherwise.
+    fn int_span_within(xs: &[i64], max_span: usize) -> Option<(i64, usize)> {
+        if xs.is_empty() || max_span == 0 {
+            return None;
+        }
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        for &x in xs {
+            lo = lo.min(x);
+            hi = hi.max(x);
+            if i128::from(hi) - i128::from(lo) >= max_span as i128 {
+                return None;
+            }
+        }
+        let span = usize::try_from(i128::from(hi) - i128::from(lo) + 1).ok()?;
+        Some((lo, span))
+    }
+
+    /// Resolves every row `0..batch.len()` of `columns` into `out` via a direct-indexed cache
+    /// (1-key `Dict`, 1-key `I64`, 2-key `(I64, Dict)`/`(Dict, I64)`, or 2-key `(I64, I64)`).
+    /// Returns `false` if the keys do not qualify (wide span, NULL integer key, extras, >2 keys).
+    fn dense_group_of_whole(&mut self, columns: &[&Column], out: &mut Vec<u32>) -> bool {
+        match columns {
+            [col] => match col.data() {
+                ColumnVec::Dict(_) => self.dict_group_of_whole(col, out),
+                ColumnVec::Int64(xs) => self.int_group_of_whole(col, xs, out),
+                _ => false,
+            },
+            [c0, c1] => match (c0.data(), c1.data()) {
+                (ColumnVec::Int64(xs), ColumnVec::Dict(d)) => {
+                    self.int_dict_pair_group_of_whole(c0, xs, c1, d, false, out)
+                }
+                (ColumnVec::Dict(d), ColumnVec::Int64(xs)) => {
+                    self.int_dict_pair_group_of_whole(c1, xs, c0, d, true, out)
+                }
+                (ColumnVec::Int64(x0), ColumnVec::Int64(x1)) => {
+                    self.int_int_pair_group_of_whole(c0, x0, c1, x1, out)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whole-batch 1-key `Dict` direct group lookup into `out`.
+    fn dict_group_of_whole(&mut self, col: &Column, out: &mut Vec<u32>) -> bool {
+        let ColumnVec::Dict(d) = col.data() else {
+            return false;
+        };
+        if !d.extra().is_empty() {
+            return false;
+        }
+        let mut groups = match self.dict_groups.take() {
+            Some((dict, groups)) if std::sync::Arc::ptr_eq(&dict, &d.dict) => groups,
+            Some((dict, groups)) => {
+                let mut carried = vec![u32::MAX; d.dict.len()];
+                let mut old = 0;
+                for (code, s) in d.dict.iter().enumerate() {
+                    while old < dict.len() && dict[old].as_ref() < s.as_ref() {
+                        old += 1;
+                    }
+                    if old < dict.len() && dict[old] == *s {
+                        carried[code] = groups[old];
+                    }
+                }
+                carried
+            }
+            None => vec![u32::MAX; d.dict.len()],
+        };
+        out.clear();
+        out.reserve(d.codes.len());
+        if crate::kernels::all_valid(col.validity()) {
+            for &code in &d.codes {
+                let code = code as usize;
+                if groups[code] == u32::MAX {
+                    groups[code] = self.group_index(vec![Value::Text(d.dict[code].clone())]);
+                }
+                out.push(groups[code]);
+            }
+        } else {
+            let mut null = None;
+            for (&code, &ok) in d.codes.iter().zip(col.validity()) {
+                let g = if ok {
+                    let code = code as usize;
+                    if groups[code] == u32::MAX {
+                        groups[code] = self.group_index(vec![Value::Text(d.dict[code].clone())]);
+                    }
+                    groups[code]
+                } else {
+                    match null {
+                        Some(g) => g,
+                        None => *null.insert(self.group_index(vec![Value::Null])),
+                    }
+                };
+                out.push(g);
+            }
+        }
+        self.dict_groups = Some((d.dict.clone(), groups));
+        true
+    }
+
+    /// Whole-batch 1-key `I64` direct group lookup into `out` (all non-NULL, span <= `DENSE_GROUP_MAX`).
+    fn int_group_of_whole(&mut self, col: &Column, xs: &[i64], out: &mut Vec<u32>) -> bool {
+        if !crate::kernels::all_valid(col.validity()) {
+            return false;
+        }
+        let mut cache = match self.int_groups.take() {
+            Some(c) => c,
+            None => {
+                let Some((lo, span)) = Self::int_span_within(xs, DENSE_GROUP_MAX) else {
+                    return false;
+                };
+                DenseIntGroups {
+                    base: lo,
+                    groups: vec![u32::MAX; span],
+                }
+            }
+        };
+        let key_type = self.q.output[0].1;
+        out.clear();
+        out.reserve(xs.len());
+        let mut i = 0;
+        while i < xs.len() {
+            let x = xs[i];
+            let off = (x as u64).wrapping_sub(cache.base as u64);
+            if off >= cache.groups.len() as u64 {
+                let Some((b_lo, b_span)) = Self::int_span_within(&xs[i..], DENSE_GROUP_MAX) else {
+                    self.int_groups = Some(cache);
+                    return false;
+                };
+                let b_hi = i128::from(b_lo) + b_span as i128 - 1;
+                let old_lo = i128::from(cache.base);
+                let old_hi = old_lo + cache.groups.len() as i128 - 1;
+                let new_lo = old_lo.min(i128::from(b_lo));
+                let new_hi = old_hi.max(b_hi);
+                let new_span = new_hi - new_lo + 1;
+                if new_span > DENSE_GROUP_MAX as i128 {
+                    self.int_groups = Some(cache);
+                    return false;
+                }
+                let new_span = usize::try_from(new_span).expect("fits");
+                let shift = usize::try_from(old_lo - new_lo).expect("fits");
+                let mut grown = vec![u32::MAX; new_span];
+                grown[shift..shift + cache.groups.len()].copy_from_slice(&cache.groups);
+                cache.base = i64::try_from(new_lo).expect("fits");
+                cache.groups = grown;
+                continue;
+            }
+            let slot = off as usize;
+            let mut g = cache.groups[slot];
+            if g == u32::MAX {
+                let key = Value::from_physical(key_type, rizzdb_core::Physical::I64(x));
+                g = self.group_index(vec![key]);
+                cache.groups[slot] = g;
+            }
+            out.push(g);
+            i += 1;
+        }
+        self.int_groups = Some(cache);
+        true
+    }
+
+    /// Whole-batch 2-key `(I64, Dict)` (`dict_first == false`) or `(Dict, I64)` (`dict_first == true`)
+    /// direct 2D group lookup into `out` (`int_span * dict.len() <= DENSE_GROUP_MAX`).
+    fn int_dict_pair_group_of_whole(
+        &mut self,
+        int_col: &Column,
+        xs: &[i64],
+        dict_col: &Column,
+        d: &rizzdb_core::Dict,
+        dict_first: bool,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        let dict_len = d.dict.len();
+        if dict_len == 0
+            || !d.extra().is_empty()
+            || dict_len > DENSE_GROUP_MAX
+            || !crate::kernels::all_valid(int_col.validity())
+            || !crate::kernels::all_valid(dict_col.validity())
+        {
+            return false;
+        }
+        let max_int_span = DENSE_GROUP_MAX / dict_len;
+        let mut cache = match self.pair_groups.take() {
+            Some(c) if std::sync::Arc::ptr_eq(&c.dict, &d.dict) => c,
+            Some(c) => {
+                if c.int_span > max_int_span {
+                    return false;
+                }
+                let mut carried = vec![u32::MAX; c.int_span * dict_len];
+                let old_dict_len = c.dict.len();
+                let mut old_c = 0;
+                for (new_c, s) in d.dict.iter().enumerate() {
+                    while old_c < old_dict_len && c.dict[old_c].as_ref() < s.as_ref() {
+                        old_c += 1;
+                    }
+                    if old_c < old_dict_len && c.dict[old_c] == *s {
+                        for row in 0..c.int_span {
+                            carried[row * dict_len + new_c] = c.groups[row * old_dict_len + old_c];
+                        }
+                    }
+                }
+                DensePairGroups {
+                    base: c.base,
+                    int_span: c.int_span,
+                    dict: d.dict.clone(),
+                    groups: carried,
+                }
+            }
+            None => {
+                let Some((lo, span)) = Self::int_span_within(xs, max_int_span) else {
+                    return false;
+                };
+                DensePairGroups {
+                    base: lo,
+                    int_span: span,
+                    dict: d.dict.clone(),
+                    groups: vec![u32::MAX; span * dict_len],
+                }
+            }
+        };
+        let int_type = self.q.output[usize::from(dict_first)].1;
+        out.clear();
+        out.reserve(xs.len());
+        let mut i = 0;
+        while i < xs.len() {
+            let x = xs[i];
+            let off = (x as u64).wrapping_sub(cache.base as u64);
+            if off >= cache.int_span as u64 {
+                let Some((b_lo, b_span)) = Self::int_span_within(&xs[i..], max_int_span) else {
+                    self.pair_groups = Some(cache);
+                    return false;
+                };
+                let b_hi = i128::from(b_lo) + b_span as i128 - 1;
+                let old_lo = i128::from(cache.base);
+                let old_hi = old_lo + cache.int_span as i128 - 1;
+                let new_lo = old_lo.min(i128::from(b_lo));
+                let new_hi = old_hi.max(b_hi);
+                let new_span = new_hi - new_lo + 1;
+                if new_span > max_int_span as i128 {
+                    self.pair_groups = Some(cache);
+                    return false;
+                }
+                let new_span = usize::try_from(new_span).expect("fits");
+                let shift = usize::try_from(old_lo - new_lo).expect("fits");
+                let mut grown = vec![u32::MAX; new_span * dict_len];
+                grown[shift * dict_len..(shift + cache.int_span) * dict_len]
+                    .copy_from_slice(&cache.groups);
+                cache.base = i64::try_from(new_lo).expect("fits");
+                cache.int_span = new_span;
+                cache.groups = grown;
+                continue;
+            }
+            let code = d.codes[i] as usize;
+            let slot = off as usize * dict_len + code;
+            let mut g = cache.groups[slot];
+            if g == u32::MAX {
+                let iv = Value::from_physical(int_type, rizzdb_core::Physical::I64(x));
+                let tv = Value::Text(d.dict[code].clone());
+                let key = if dict_first {
+                    vec![tv, iv]
+                } else {
+                    vec![iv, tv]
+                };
+                g = self.group_index(key);
+                cache.groups[slot] = g;
+            }
+            out.push(g);
+            i += 1;
+        }
+        self.pair_groups = Some(cache);
+        true
+    }
+
+    /// Whole-batch 2-key `(I64, I64)` direct 2D group lookup into `out`
+    /// (`span0 * span1 <= DENSE_GROUP_MAX`).
+    fn int_int_pair_group_of_whole(
+        &mut self,
+        c0: &Column,
+        x0: &[i64],
+        c1: &Column,
+        x1: &[i64],
+        out: &mut Vec<u32>,
+    ) -> bool {
+        if !crate::kernels::all_valid(c0.validity()) || !crate::kernels::all_valid(c1.validity()) {
+            return false;
+        }
+        let mut cache = match self.int_pair_groups.take() {
+            Some(c) => c,
+            None => {
+                let Some((lo0, span0)) = Self::int_span_within(x0, DENSE_GROUP_MAX) else {
+                    return false;
+                };
+                let max1 = DENSE_GROUP_MAX / span0;
+                let Some((lo1, span1)) = Self::int_span_within(x1, max1) else {
+                    return false;
+                };
+                DenseIntPairGroups {
+                    base0: lo0,
+                    span0,
+                    base1: lo1,
+                    span1,
+                    groups: vec![u32::MAX; span0 * span1],
+                }
+            }
+        };
+        let t0 = self.q.output[0].1;
+        let t1 = self.q.output[1].1;
+        out.clear();
+        out.reserve(x0.len());
+        let mut i = 0;
+        while i < x0.len() {
+            let v0 = x0[i];
+            let v1 = x1[i];
+            let off0 = (v0 as u64).wrapping_sub(cache.base0 as u64);
+            let off1 = (v1 as u64).wrapping_sub(cache.base1 as u64);
+            if off0 >= cache.span0 as u64 || off1 >= cache.span1 as u64 {
+                let Some((b0, s0)) = Self::int_span_within(&x0[i..], DENSE_GROUP_MAX) else {
+                    self.int_pair_groups = Some(cache);
+                    return false;
+                };
+                let new_lo0 = i128::from(cache.base0).min(i128::from(b0));
+                let new_hi0 = (i128::from(cache.base0) + cache.span0 as i128 - 1)
+                    .max(i128::from(b0) + s0 as i128 - 1);
+                let new_span0 = new_hi0 - new_lo0 + 1;
+                if new_span0 > DENSE_GROUP_MAX as i128 {
+                    self.int_pair_groups = Some(cache);
+                    return false;
+                }
+                let new_span0 = usize::try_from(new_span0).expect("fits");
+                let max1 = DENSE_GROUP_MAX / new_span0;
+                let Some((b1, s1)) = Self::int_span_within(&x1[i..], max1) else {
+                    self.int_pair_groups = Some(cache);
+                    return false;
+                };
+                let new_lo1 = i128::from(cache.base1).min(i128::from(b1));
+                let new_hi1 = (i128::from(cache.base1) + cache.span1 as i128 - 1)
+                    .max(i128::from(b1) + s1 as i128 - 1);
+                let new_span1 = new_hi1 - new_lo1 + 1;
+                if new_span1 > max1 as i128 {
+                    self.int_pair_groups = Some(cache);
+                    return false;
+                }
+                let new_span1 = usize::try_from(new_span1).expect("fits");
+                let shift0 = usize::try_from(i128::from(cache.base0) - new_lo0).expect("fits");
+                let shift1 = usize::try_from(i128::from(cache.base1) - new_lo1).expect("fits");
+                let mut grown = vec![u32::MAX; new_span0 * new_span1];
+                for r0 in 0..cache.span0 {
+                    let dst = (r0 + shift0) * new_span1 + shift1;
+                    let src = r0 * cache.span1;
+                    grown[dst..dst + cache.span1]
+                        .copy_from_slice(&cache.groups[src..src + cache.span1]);
+                }
+                cache.base0 = i64::try_from(new_lo0).expect("fits");
+                cache.span0 = new_span0;
+                cache.base1 = i64::try_from(new_lo1).expect("fits");
+                cache.span1 = new_span1;
+                cache.groups = grown;
+                continue;
+            }
+            let slot = off0 as usize * cache.span1 + off1 as usize;
+            let mut g = cache.groups[slot];
+            if g == u32::MAX {
+                g = self.group_index(vec![
+                    Value::from_physical(t0, rizzdb_core::Physical::I64(v0)),
+                    Value::from_physical(t1, rizzdb_core::Physical::I64(v1)),
+                ]);
+                cache.groups[slot] = g;
+            }
+            out.push(g);
+            i += 1;
+        }
+        self.int_pair_groups = Some(cache);
+        true
     }
 
     /// Today's per-row fold of the selected `rows` of `batch` (the kernel's oracle).
