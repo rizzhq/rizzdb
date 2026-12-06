@@ -291,7 +291,7 @@ tokio-postgres = "0.7"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros"] }
 """
 
-RUST_HARNESS_MAIN_RS = r"""\
+RUST_HARNESS_MAIN_RS = r"""
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Row as _;
 use tokio_postgres::NoTls;
