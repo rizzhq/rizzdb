@@ -3516,3 +3516,198 @@ fn predicate_update_and_delete_across_row_and_column_storage_with_indexes_and_ov
         );
     }
 }
+
+#[test]
+fn create_table_and_index_if_not_exists() {
+    let engine = Engine::create(Arc::new(SimVfs::new(7301)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE IF NOT EXISTS items (id INT PRIMARY KEY, cat TEXT NOT NULL, code INT NOT NULL, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO items VALUES (1, 'books', 10, 'hello world')",
+    )
+    .unwrap();
+
+    // Idempotent second CREATE TABLE IF NOT EXISTS preserves existing rows.
+    execute_sql(
+        &engine,
+        "CREATE TABLE IF NOT EXISTS items (id INT PRIMARY KEY, cat TEXT NOT NULL, code INT NOT NULL, body TEXT NOT NULL)",
+    )
+    .unwrap();
+    let SqlResult::Query(rs) = execute_sql(&engine, "SELECT COUNT(*) FROM items").unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int64(1)]]);
+
+    // Plain CREATE TABLE still errors with TableExists.
+    let err = execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, x INT NOT NULL)",
+    );
+    assert!(matches!(err, Err(Error::TableExists { .. })), "{err:?}");
+
+    // Ordered, unique, bitmap, and fulltext CREATE INDEX IF NOT EXISTS are all idempotent.
+    for ddl in [
+        "CREATE INDEX IF NOT EXISTS idx_cat ON items (cat)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_code ON items (code)",
+        "CREATE INDEX IF NOT EXISTS idx_cat_bm ON items USING BITMAP (cat)",
+        "CREATE FULLTEXT INDEX IF NOT EXISTS idx_body_ft ON items (body)",
+    ] {
+        execute_sql(&engine, ddl).unwrap();
+        execute_sql(&engine, ddl).unwrap();
+    }
+
+    // Plain CREATE INDEX still fails with TableExists.
+    let idx_err = execute_sql(&engine, "CREATE INDEX idx_cat ON items (cat)");
+    assert!(
+        matches!(idx_err, Err(Error::TableExists { .. })),
+        "{idx_err:?}"
+    );
+}
+
+#[test]
+fn aggregates_over_scalar_expressions() {
+    let engine = Engine::create(Arc::new(SimVfs::new(7302)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE order_items (id INT PRIMARY KEY, cat TEXT NOT NULL, qty INT, unit_price INT, discount INT)",
+    )
+    .unwrap();
+
+    // Empty table: ungrouped aggregates over expressions return 1 row (0 / NULL); grouped returns 0 rows.
+    let SqlResult::Query(empty_ungrouped) = execute_sql(
+        &engine,
+        "SELECT COUNT(qty * unit_price), SUM(qty * unit_price), AVG(qty * unit_price), MIN(qty * unit_price), MAX(qty * unit_price) FROM order_items",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(
+        empty_ungrouped.to_rows(),
+        vec![vec![
+            Value::Int64(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]]
+    );
+    let SqlResult::Query(empty_grouped) = execute_sql(
+        &engine,
+        "SELECT cat, SUM(qty * unit_price) FROM order_items GROUP BY cat",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert!(empty_grouped.to_rows().is_empty());
+
+    execute_sql(
+        &engine,
+        "INSERT INTO order_items VALUES \
+         (1, 'books', 2, 500, 50), \
+         (2, 'books', 3, 200, 0), \
+         (3, 'books', NULL, 400, 0), \
+         (4, 'games', 1, 1000, 100), \
+         (5, 'games', 2, 500, 0), \
+         (6, 'toys', 4, 100, 10)",
+    )
+    .unwrap();
+
+    // Ungrouped SUM/AVG/MIN/MAX/COUNT/DISTINCT over expressions (row 3 has NULL qty -> NULL product ignored).
+    // Non-null qty * unit_price values: 1000, 600, 1000, 1000, 400 -> sum = 4000, distinct = {400, 600, 1000} (count=3, sum=2000)
+    let SqlResult::Query(ungrouped) = execute_sql(
+        &engine,
+        "SELECT \
+             COUNT(*) AS total_rows, \
+             COUNT(qty * unit_price) AS priced_rows, \
+             SUM(qty * unit_price) AS gross_rev, \
+             SUM(DISTINCT qty * unit_price) AS distinct_rev, \
+             COUNT(DISTINCT qty * unit_price) AS distinct_cnt, \
+             AVG(unit_price - discount) AS avg_net_unit, \
+             MIN(qty * unit_price) AS min_line, \
+             MAX(qty * unit_price) AS max_line, \
+             COUNT(CASE WHEN qty >= 2 THEN 1 END) AS multi_qty \
+         FROM order_items",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(
+        ungrouped.to_rows(),
+        vec![vec![
+            Value::Int64(6),
+            Value::Int64(5),
+            Value::Int64(4000),
+            Value::Int64(2000),
+            Value::Int64(3),
+            Value::float((450.0 + 200.0 + 400.0 + 900.0 + 500.0 + 90.0) / 6.0),
+            Value::Int64(400),
+            Value::Int64(1000),
+            Value::Int64(4),
+        ]]
+    );
+
+    // Grouped SUM(qty * (unit_price - discount)) with HAVING on expression and alias, plus ORDER BY.
+    // books: 2*450 + 3*200 = 1500
+    // games: 1*900 + 2*500 = 1900
+    // toys:  4*90  = 360
+    let SqlResult::Query(grouped) = execute_sql(
+        &engine,
+        "SELECT cat, SUM(qty * (unit_price - discount)) AS net_rev \
+         FROM order_items \
+         GROUP BY cat \
+         HAVING SUM(qty * (unit_price - discount)) > 500 \
+         ORDER BY net_rev DESC",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(
+        grouped.to_rows(),
+        vec![
+            vec![Value::Text("games".into()), Value::Int64(1900)],
+            vec![Value::Text("books".into()), Value::Int64(1500)],
+        ]
+    );
+
+    // HAVING referencing SELECT alias + computed WHERE expression.
+    let SqlResult::Query(having_alias) = execute_sql(
+        &engine,
+        "SELECT cat, SUM(qty * unit_price) AS rev \
+         FROM order_items \
+         WHERE qty * unit_price >= 500 \
+         GROUP BY cat \
+         HAVING rev >= 1600 \
+         ORDER BY cat ASC",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(
+        having_alias.to_rows(),
+        vec![
+            vec![Value::Text("books".into()), Value::Int64(1600)],
+            vec![Value::Text("games".into()), Value::Int64(2000)],
+        ]
+    );
+
+    // Prepared statement parameter inside aggregate expression.
+    let prep =
+        rizzdb_query::prepare_sql("SELECT SUM(qty * $1) FROM order_items WHERE cat = $2").unwrap();
+    assert_eq!(prep.param_count(), 2);
+    let ro = engine.begin_read_only();
+    let rs = prep
+        .query(&ro, &[Value::Int64(10), Value::Text("books".into())])
+        .unwrap();
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int64(50)]]);
+
+    // Nested aggregate is cleanly rejected.
+    let nested = execute_sql(&engine, "SELECT SUM(COUNT(qty)) FROM order_items");
+    assert!(
+        matches!(nested, Err(Error::InvalidQuery { .. })),
+        "{nested:?}"
+    );
+}

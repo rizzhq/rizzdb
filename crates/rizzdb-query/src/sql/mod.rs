@@ -331,6 +331,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
         }
         Statement::CreateTable {
             name,
+            if_not_exists,
             columns,
             primary_key,
             storage,
@@ -347,18 +348,22 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                     u16::try_from(pos).expect("columns fit in u16"),
                 ));
             }
-            let _ = engine.create_table_with_storage(
+            match engine.create_table_with_storage(
                 TableDefInput {
                     name: name.clone(),
                     columns: columns.clone(),
                     primary_key: pk_ids,
                 },
                 *storage,
-            )?;
-            Ok(SqlResult::Ddl)
+            ) {
+                Ok(_) => Ok(SqlResult::Ddl),
+                Err(Error::TableExists { .. }) if *if_not_exists => Ok(SqlResult::Ddl),
+                Err(e) => Err(e),
+            }
         }
         Statement::CreateIndex {
             name,
+            if_not_exists,
             table,
             columns,
             bands,
@@ -379,11 +384,11 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                         })?;
                 col_ids.push(id);
             }
-            if *fulltext {
-                let _ = engine.create_fulltext_index(name, table_id, col_ids)?;
+            let res = if *fulltext {
+                engine.create_fulltext_index(name, table_id, col_ids)
             } else if *bitmap {
                 if col_ids.len() == 1 && bands[0].is_none() {
-                    let _ = engine.create_index(name, table_id, col_ids[0])?;
+                    engine.create_index(name, table_id, col_ids[0])
                 } else {
                     let cols = col_ids
                         .into_iter()
@@ -399,12 +404,16 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                             Ok(rizzdb_core::BitmapColumn { column, bands })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    let _ = engine.create_bitmap_index(name, table_id, &cols)?;
+                    engine.create_bitmap_index(name, table_id, &cols)
                 }
             } else {
-                let _ = engine.create_ordered_index(name, table_id, col_ids, *unique)?;
+                engine.create_ordered_index(name, table_id, col_ids, *unique)
+            };
+            match res {
+                Ok(_) => Ok(SqlResult::Ddl),
+                Err(Error::TableExists { .. }) if *if_not_exists => Ok(SqlResult::Ddl),
+                Err(e) => Err(e),
             }
-            Ok(SqlResult::Ddl)
         }
         Statement::DropIndex { name } => {
             let ro = engine.begin_read_only();
@@ -1459,7 +1468,8 @@ fn max_param_in_update_expr(expr: &SqlUpdateExpr) -> usize {
 
 fn max_param_in_expr(expr: &SqlExpr) -> usize {
     match expr {
-        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Agg { .. } => 0,
+        SqlExpr::Column(_) | SqlExpr::Literal(_) => 0,
+        SqlExpr::Agg { arg, .. } => arg.as_deref().map_or(0, max_param_in_expr),
         SqlExpr::Param(i) => *i,
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
@@ -1552,9 +1562,12 @@ fn max_param_in_stmt(stmt: &Statement) -> usize {
 fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
     Ok(match expr {
         SqlExpr::Column(c) => SqlExpr::Column(c.clone()),
-        SqlExpr::Agg { func, col } => SqlExpr::Agg {
+        SqlExpr::Agg { func, arg } => SqlExpr::Agg {
             func: *func,
-            col: col.clone(),
+            arg: arg
+                .as_deref()
+                .map(|a| subst_expr(a, params).map(Box::new))
+                .transpose()?,
         },
         SqlExpr::Literal(v) => SqlExpr::Literal(v.clone()),
         SqlExpr::Param(idx) => {

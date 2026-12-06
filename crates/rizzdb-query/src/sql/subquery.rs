@@ -40,7 +40,8 @@ pub(crate) fn select_has_subqueries(select: &SelectStmt) -> bool {
 pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => true,
-        SqlExpr::Column(_) | SqlExpr::Agg { .. } | SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
+        SqlExpr::Agg { arg, .. } => arg.as_deref().is_some_and(expr_has_subquery),
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
@@ -689,9 +690,14 @@ fn materialize_expr<R: Reader>(
     expr: &SqlExpr,
 ) -> Result<SqlExpr> {
     Ok(match expr {
-        SqlExpr::Column(_) | SqlExpr::Agg { .. } | SqlExpr::Literal(_) | SqlExpr::Param(_) => {
-            expr.clone()
-        }
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => expr.clone(),
+        SqlExpr::Agg { func, arg } => SqlExpr::Agg {
+            func: *func,
+            arg: arg
+                .as_deref()
+                .map(|a| materialize_expr(vreader, a).map(Box::new))
+                .transpose()?,
+        },
         SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
             *op,
             Box::new(materialize_expr(vreader, a)?),

@@ -128,8 +128,17 @@ fn bind_having_expr(
                 r.column
             )))
         }
-        SqlExpr::Agg { func, col } => {
-            let (bound_agg, default_name, out_type) = bind_agg_item(*func, col.as_ref(), scope)?;
+        SqlExpr::Agg { func, arg } => {
+            let col = match arg.as_deref() {
+                None => None,
+                Some(SqlExpr::Column(c)) => Some(c),
+                Some(_) => {
+                    return Err(invalid(
+                        "aggregate expression in HAVING must run via expression evaluator",
+                    ));
+                }
+            };
+            let (bound_agg, default_name, out_type) = bind_agg_item(*func, col, scope)?;
             let pos = if let Some(idx) = aggs.iter().position(|a| a == &bound_agg) {
                 group_by_ids.len() + idx
             } else {

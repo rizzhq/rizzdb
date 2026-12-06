@@ -64,10 +64,12 @@ pub enum Statement {
         /// Optional `WHERE` filter.
         filter: Option<SqlExpr>,
     },
-    /// `CREATE TABLE name (col type [NOT NULL], ..., PRIMARY KEY (cols)) [WITH (storage = 'row'|'column')]`
+    /// `CREATE TABLE [IF NOT EXISTS] name (col type [NOT NULL], ..., PRIMARY KEY (cols)) [WITH (storage = 'row'|'column')]`
     CreateTable {
         /// Table name.
         name: String,
+        /// Suppress error if table already exists.
+        if_not_exists: bool,
         /// Column definitions.
         columns: Vec<ColumnDef>,
         /// Primary-key column names.
@@ -75,11 +77,13 @@ pub enum Statement {
         /// Optional per-table physical storage override (`WITH (storage = 'row' | 'column')`).
         storage: Option<rizzdb_core::TableStorage>,
     },
-    /// `CREATE [UNIQUE | FULLTEXT] INDEX name ON table [USING BITMAP|ORDERED|FULLTEXT] (cols)`;
+    /// `CREATE [UNIQUE | FULLTEXT] INDEX [IF NOT EXISTS] name ON table [USING BITMAP|ORDERED|FULLTEXT] (cols)`;
     /// a bitmap index's column may carry `BANDS (bound, ...)` (ADR-0033).
     CreateIndex {
         /// Index name.
         name: String,
+        /// Suppress error if index already exists.
+        if_not_exists: bool,
         /// Target table name.
         table: String,
         /// Indexed column names.
@@ -291,12 +295,12 @@ pub enum SqlUpdateExpr {
 pub enum SqlExpr {
     /// Column reference.
     Column(ColRef),
-    /// Aggregate call in `HAVING` (Phase 45).
+    /// Aggregate call (`SUM(expr)`, `COUNT(*)`, `COUNT(DISTINCT expr)`, ...).
     Agg {
         /// Aggregate function.
         func: AggFunc,
-        /// Input column (`None` for `COUNT(*)`).
-        col: Option<ColRef>,
+        /// Input scalar expression (`None` for `COUNT(*)`).
+        arg: Option<Box<SqlExpr>>,
     },
     /// Constant literal.
     Literal(Value),
@@ -691,7 +695,28 @@ impl Parser {
         let alias = self.parse_optional_alias()?;
         match expr {
             SqlExpr::Column(col) => Ok(SelectItem::Column { col, alias }),
-            SqlExpr::Agg { func, col } => Ok(SelectItem::Agg { func, col, alias }),
+            SqlExpr::Agg { func, arg: None } => Ok(SelectItem::Agg {
+                func,
+                col: None,
+                alias,
+            }),
+            SqlExpr::Agg {
+                func,
+                arg: Some(inner),
+            } => match *inner {
+                SqlExpr::Column(col) => Ok(SelectItem::Agg {
+                    func,
+                    col: Some(col),
+                    alias,
+                }),
+                other => Ok(SelectItem::Expr {
+                    expr: SqlExpr::Agg {
+                        func,
+                        arg: Some(Box::new(other)),
+                    },
+                    alias,
+                }),
+            },
             other => Ok(SelectItem::Expr { expr: other, alias }),
         }
     }
@@ -862,6 +887,13 @@ impl Parser {
 
     fn parse_create(&mut self) -> Result<Statement> {
         if self.eat_kw("TABLE") {
+            let if_not_exists = if self.eat_kw("IF") {
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
             let name = self.parse_ident()?;
             self.expect(&Token::LParen)?;
             let mut columns = Vec::new();
@@ -945,6 +977,7 @@ impl Parser {
             }
             return Ok(Statement::CreateTable {
                 name,
+                if_not_exists,
                 columns,
                 primary_key,
                 storage,
@@ -953,6 +986,13 @@ impl Parser {
         let unique = self.eat_kw("UNIQUE");
         let mut fulltext = !unique && self.eat_kw("FULLTEXT");
         if self.eat_kw("INDEX") {
+            let if_not_exists = if self.eat_kw("IF") {
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
             let name = self.parse_ident()?;
             self.expect_kw("ON")?;
             let table = self.parse_ident()?;
@@ -1003,6 +1043,7 @@ impl Parser {
             }
             return Ok(Statement::CreateIndex {
                 name,
+                if_not_exists,
                 table,
                 columns,
                 bands,
@@ -1431,13 +1472,13 @@ impl Parser {
                 } else {
                     func
                 };
-                let col = if func == AggFunc::Count && self.consume_if(&Token::Star) {
+                let arg = if func == AggFunc::Count && self.consume_if(&Token::Star) {
                     None
                 } else {
-                    Some(self.parse_col_ref()?)
+                    Some(Box::new(self.parse_expr()?))
                 };
                 self.expect(&Token::RParen)?;
-                return Ok(SqlExpr::Agg { func, col });
+                return Ok(SqlExpr::Agg { func, arg });
             }
             self.pos += 2; // consume func name and '('
             let mut args = Vec::new();
