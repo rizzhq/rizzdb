@@ -146,6 +146,13 @@ scripts/bench/compare/compare.py report cmp-1.jsonl
 In a session the same comparison runs with `compare.py gen`, `build` and `run` (its header;
 `pip install duckdb chdb`, `RIZZDB_SQLBENCH=target/release/rizzdb-sqlbench`).
 
+The writing classes (`write`, `mixed`) need a disk with a real sync: the job's file system is
+memory and a session's disk answers a sync in 0.01 or 4 ms by the file's state. The VM suite
+`compare-write` runs them on the local NVMe SSD and on the `pd-balanced` volume (and `scan`
+and `serving` on the NVMe SSD), after `fio`'s fdatasync rate of each disk; its reports are
+`compare-report-nvme.txt` and `compare-report-pd.txt`, the result lines `compare-nvme.jsonl`
+and `compare-pd.jsonl`.
+
 By hand, through the gcloud MCP tool (`--project=jsedlacek-nexdb-bench`, no `--billing-project`
 for `builds submit`): `cloudrun_job.py render --demo-image REPO/rizzdb-demo-shop:SHA --tag
 REPO/rizzdb-bench-job:TAG` prints a Cloud Build config for `gcloud builds submit --no-source

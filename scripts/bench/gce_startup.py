@@ -314,7 +314,39 @@ def _close_seed(seed):
     )
 
 
+# The engine comparison's writing classes on the VM's disks: the session's disk
+# answers a sync in 0.01 or 4 ms by the file's state, the Cloud Run job's file system is
+# memory. DuckDB and ClickHouse (chDB) come from PyPI; the data (1M rows) is generated once,
+# each disk gets its own databases (a writing class runs on a copy beside them).
+COMPARE = "scripts/bench/compare/compare.py"
+COMPARE_ENV = ("env", "RIZZDB_SQLBENCH={bin}/rizzdb-sqlbench", "python3", COMPARE)
+
+
+def _compare(disk, classes):
+    """The comparison's databases built on `disk`, `classes` run there, the report."""
+    db, lines = f"{{{disk}}}/compare/db", f"{{out}}/compare-{disk}.jsonl"
+    return (
+        Cmd(f"compare-build-{disk}", (*COMPARE_ENV, "build", "--data", "{nvme}/compare/data",
+                                      "--db", db)),
+        Cmd(f"compare-run-{disk}", (*COMPARE_ENV, "run", "--data", "{nvme}/compare/data",
+                                    "--db", db, "--out", lines, "--classes", classes)),
+        Cmd(f"compare-report-{disk}", ("python3", COMPARE, "report", lines)),
+    )
+
+
+COMPARE_WRITE = (
+    Fio("nvme"),
+    Fio("pd"),
+    Cmd("compare-pip", ("apt-get", "install", "-y", "-qq", "python3-pip")),
+    Cmd("compare-engines", ("python3", "-m", "pip", "install", "-q", "--break-system-packages",
+                            "duckdb", "chdb")),
+    Cmd("compare-gen", ("python3", COMPARE, "gen", "--out", "{nvme}/compare/data")),
+    *_compare("nvme", "scan,serving,write,mixed"),
+    *_compare("pd", "write,mixed"),
+)
+
 SUITES = {
+    "compare-write": COMPARE_WRITE,
     "smoke": (
         Fio("nvme"),
         Fio("pd"),

@@ -23,3 +23,16 @@ created: 2026-12-05
   measured: what a load may skip or batch without giving up a crash's guarantees (rows
   sorted and written as runs directly, indexes built after), and whether it is a statement
   (`COPY`), an API or the existing insert made faster.
+
+## Notes
+
+- 2026-12-06, a first profile (the development session, row-primary, the machine busy
+  with other work, so the shares count, not the seconds): the rows' inserts take about 12 s
+  of 16 without indexes (23 with the three: their builds and the compaction are the rest).
+  Of the insert phase's samples the commit is two thirds: the log's append with a sync of
+  each new segment (a transaction of 5000 rows is about a third of a segment) 20 %, the
+  commit's own sync and its wait 25 %, the apply to the memtable 15 %; the statement of a
+  row (`execute_prepared`) is a fifth, reading the file a tenth. The load is bound by the
+  log and the memtable, not by SQL: a path that writes sorted runs directly (no log, no
+  memtable) is where the references' times are.
+
