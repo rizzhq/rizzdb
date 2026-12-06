@@ -45,6 +45,7 @@ jobs:
       # Phase 29a: builds no dev-dependency, so no `testing` feature.
       - run: cargo clippy --workspace --lib --bins -- -D warnings
       - run: cargo xtask check-disallowed
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - run: scripts/records.py check
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
       # per-test slow-timeout guardrail (`.config/nextest.toml`).

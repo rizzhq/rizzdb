@@ -3,7 +3,7 @@ id: ADR-0002
 title: "Logical-only WAL with checksummed commit records"
 status: accepted
 created: 2026-10-31
-amended-by: [ADR-0018, ADR-0022, ADR-0023, ADR-0027, ADR-0036]
+amended-by: [ADR-0018, ADR-0020, ADR-0022, ADR-0023, ADR-0027, ADR-0036]
 note: "amended in Phase 29a (another format is `UnsupportedFormat`)"
 ---
 

@@ -21,14 +21,17 @@ Usage:
   scripts/records.py issue start ISS-NNNN
       Set a planned issue `in-progress` (commit it with the first work); names any other issue
       already in progress, which another session may be working on.
+  scripts/records.py issue close ISS-NNNN
+      Set an open issue `done` with today's `closed: YYYY-MM-DD` (requires `## Outcome`).
   scripts/records.py check
       Every record parses and has allowed values, its heading and sections; ids are unique and
       match the file names; every reference in a front matter names a record of its kind that
-      exists; at most one milestone is active; every entry of docs/suggestions.md's `## Open`
-      has its form (`- YYYY-MM-DD (context): text`) and names only records that exist. Exit
-      status 1 with the errors otherwise. Also: no open issue's `## Goal` is still the text
-      `issue new` writes, and no commit of `origin/main..HEAD` (or HEAD alone) works on an issue
-      (its subject ends `(ISS-NNNN)`) that is still `planned` (`issue start` it).
+      exists; every ADR that amends another is listed in that ADR's `amended-by`; at most one
+      milestone is active; every entry of docs/suggestions.md's `## Open` has its form
+      (`- YYYY-MM-DD (context): text`) and names only records that exist. Exit status 1 with
+      the errors otherwise. Also: no open issue's `## Goal` is still the text `issue new`
+      writes, and no commit of `origin/main..HEAD` (or HEAD alone) works on an issue (its
+      subject ends `(ISS-NNNN)`) that is still `planned` (`issue start` it).
 """
 
 from __future__ import annotations
@@ -220,6 +223,28 @@ def check(records: list[Record]) -> list[str]:
             for ref in r.refs(key):
                 if ref not in seen:
                     errors.append(f"{r.kind.directory.name}/{r.path.name}: {ref} does not exist")
+    by_id = {r.id: r for r in records}
+    for r in records:
+        if r.kind is not ADR:
+            continue
+        header = r.body.split("## ", 1)[0]
+        for line in header.splitlines():
+            if "amends" not in line.lower():
+                continue
+            for seg in re.findall(r"amends([^;.\n]+)", line, re.IGNORECASE):
+                for target_id in (f"{p}-{n}" for p, n in REF.findall(seg) if p == "ADR"):
+                    if target_id == r.id or target_id not in by_id:
+                        continue
+                    target = by_id[target_id]
+                    back = set(
+                        target.refs("amended-by")
+                        + target.refs("superseded-by")
+                        + target.refs("superseded-in-part-by")
+                    )
+                    if r.id not in back:
+                        errors.append(
+                            f"adr/{target.path.name}: amended by {r.id} but missing from amended-by"
+                        )
     return errors
 
 
@@ -283,6 +308,24 @@ def start(records: list[Record], rid: str) -> tuple[Path, list[str]]:
                       encoding="utf-8")
     others = [x.id for x in records if x.kind is ISSUE and x.status == "in-progress"]
     return r.path, others
+
+
+def close(records: list[Record], rid: str, today: str | None = None) -> Path:
+    """Sets an open issue `done` with `closed: YYYY-MM-DD`; requires an `## Outcome` section."""
+    r = next((x for x in records if x.kind is ISSUE and x.id == rid), None)
+    if r is None:
+        raise ValueError(f"{rid} does not exist")
+    if r.status == "done":
+        raise ValueError(f"{rid} is already done")
+    if "\n## Outcome\n" not in r.body:
+        raise ValueError(f"{rid} has no '## Outcome' section")
+    date = today or datetime.datetime.now(datetime.UTC).date().isoformat()
+    text = r.path.read_text(encoding="utf-8")
+    text = text.replace(f"\nstatus: {r.status}\n", "\nstatus: done\n", 1)
+    if "closed" not in r.fields:
+        text = text.replace("\n---\n", f"\nclosed: {date}\n---\n", 1)
+    r.path.write_text(text, encoding="utf-8")
+    return r.path
 
 
 SUGGESTION = re.compile(r"- \d{4}-\d\d-\d\d \([^)]+\): \S")
@@ -461,6 +504,10 @@ def main(argv: list[str]) -> int:
             print(path.relative_to(ROOT))
             if others:
                 print(f"also in progress: {', '.join(others)} (another session's?)", file=sys.stderr)
+        elif cmd == "close" and kind is ISSUE:
+            if len(args) != 1:
+                raise ValueError("close takes one ISS-NNNN")
+            print(close(records, args[0]).relative_to(ROOT))
         elif cmd == "next-id":
             print(f"{kind.prefix}-{next_id(records):04d}")
         elif cmd == "new":

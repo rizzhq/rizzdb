@@ -3,7 +3,7 @@ id: ADR-0011
 title: "Deterministic I/O seam and simulation testing"
 status: accepted
 created: 2026-10-31
-amended-by: [ADR-0018, ADR-0038]
+amended-by: [ADR-0017, ADR-0018, ADR-0038]
 note: "no seeded deterministic executor exists"
 ---
 

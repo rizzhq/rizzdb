@@ -4,6 +4,7 @@ title: "Column segments at T0 with delta merge by RowId"
 status: superseded
 created: 2026-10-31
 superseded-by: [ADR-0035]
+amended-by: [ADR-0016, ADR-0022]
 ---
 
 # ADR-0007 — Column representation: segments at T0 with delta merge by RowId

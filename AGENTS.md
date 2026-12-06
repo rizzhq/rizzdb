@@ -36,7 +36,7 @@
 ## Commands
 
 Setup (once): `cargo install cargo-nextest --locked`. The toolchain is pinned in `rust-toolchain.toml`.
-For the script lint: `pip install ruff shellcheck-py` (`shellcheck` is missing in the cloud
+For the script lint: `pip install ruff==0.16.9 shellcheck-py` (`shellcheck` is missing in the cloud
 environment: there `CHECK_SCRIPTS_SKIP_SHELLCHECK=1`, and claims say "shellcheck not run").
 
 Before every push (a few minutes; CI runs the same on code pushes):
@@ -46,14 +46,16 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --lib --bins -- -D warnings   # no dev-dependency, so no `testing` feature
 cargo xtask check-disallowed
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 scripts/records.py check   # issues and ADRs: front matter, ids, references
 cargo nextest run --workspace --profile ci   # fast tier: skips bench/stress/slow_ tests, fails tests > 15 s (.config/nextest.toml)
 ```
 
-Full checks, once at issue close (in CI: `nightly.yml`, every night and by hand,
-`gh workflow run nightly.yml`):
+Full checks, once at issue close (run all at once via `scripts/check-closeout.py`, or in CI via
+`nightly.yml`, every night and by hand, `gh workflow run nightly.yml`):
 
 ```bash
+scripts/check-closeout.py                            # runs the full closeout matrix below (`--fast` skips lsm-tiny/storage-column)
 cargo nextest run --workspace
 cargo test --doc --workspace
 cargo nextest run --workspace --release --profile differentials   # the differentials in release (debug cross-checks off)

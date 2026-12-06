@@ -207,6 +207,29 @@ class RecordsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             records.start(self.loaded(), "ISS-0001")
 
+    def test_close_sets_done_and_closed_date_and_requires_outcome(self) -> None:
+        self.write(self.issues, "0001-a.md", issue(1, "in-progress"))
+        with self.assertRaises(ValueError):
+            records.close(self.loaded(), "ISS-0001", today="2026-12-06")
+        self.write(self.issues, "0001-a.md",
+                   issue(1, "in-progress", section="## Goal\n\nText.\n\n## Outcome"))
+        path = records.close(self.loaded(), "ISS-0001", today="2026-12-06")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("status: done\n", text)
+        self.assertIn("closed: 2026-12-06\n", text)
+        self.assertEqual(self.errors(), [])
+        with self.assertRaises(ValueError):
+            records.close(self.loaded(), "ISS-0001", today="2026-12-06")
+
+    def test_adr_amends_requires_back_link(self) -> None:
+        self.write(self.adrs, "0001-a.md", adr(1))
+        self.write(self.adrs, "0002-b.md",
+                   adr(2).replace("## Decision", "Related: amends ADR-0001.\n\n## Decision"))
+        self.assertTrue(any("amended by ADR-0002" in e for e in self.errors()), self.errors())
+        self.write(self.adrs, "0001-a.md", adr(1, extra="amended-by: [ADR-0002]\n"))
+        self.assertEqual(self.errors(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
+
