@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use rizzdb_core::{Error, IndexDef, IndexId, Result, RowId, TableDef, TableId, Timestamp};
+use rizzdb_core::{Error, IndexDef, IndexId, Result, TableDef, TableId, Timestamp};
 use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::RunRef;
 
@@ -74,7 +74,9 @@ enum Phase {
     Start,
     Scan {
         pin: SnapshotPin,
-        after: Option<RowId>,
+        /// The read of the index's columns, opened by the first step and kept between the
+        /// steps ([`crate::TableReader::scan_columns_owned`]).
+        scan: Option<Box<dyn crate::ChunkedRead + Send>>,
         buffer: Vec<(Box<[u8]>, u64)>,
         bytes: usize,
         spills: Vec<RunRef>,
@@ -406,7 +408,7 @@ impl EngineInner {
                 debug_assert!(pin.ts() >= job.t0, "a backfill snapshot at or above T0");
                 job.phase = Phase::Scan {
                     pin,
-                    after: None,
+                    scan: None,
                     buffer: Vec::new(),
                     bytes: 0,
                     spills: Vec::new(),
@@ -415,7 +417,7 @@ impl EngineInner {
             }
             Phase::Scan {
                 pin,
-                after,
+                scan,
                 mut buffer,
                 mut bytes,
                 mut spills,
@@ -436,14 +438,27 @@ impl EngineInner {
                     }
                 }
                 let reader = self.catalog_snapshot().table(job.table).reader.clone();
-                let chunk = crate::table::scan_chunk(&*reader, pin.ts(), after, self.work_batch())?;
-                for (id, _, row) in &chunk.rows {
-                    let key = job.ix.entry(&job.def, row, *id);
+                // Only the index's columns are read, and the read goes on where the step
+                // before left it.
+                let mut scan = match scan {
+                    Some(scan) => scan,
+                    None => reader.scan_columns_owned(pin.ts(), &job.def, job.ix.columns())?,
+                };
+                let chunk = scan.next_chunk(self.work_batch())?;
+                let done = !chunk.more;
+                let batch = chunk
+                    .fetched
+                    .into_batch()
+                    .expect("a read of columns gives a batch");
+                let mut tuple = Vec::with_capacity(batch.columns.len());
+                for (j, id) in batch.row_ids.iter().enumerate() {
+                    tuple.clear();
+                    tuple.extend(batch.columns.iter().map(|c| c.get(j)));
+                    let key = job.ix.entry_of(&tuple, *id);
                     bytes += key.as_bytes().len() + ENTRY_OVERHEAD;
                     buffer.push((key.as_bytes().into(), id.sequence));
                 }
                 let limit = lsm.config().backfill_buffer_bytes.max(1);
-                let done = chunk.resume_after.is_none();
                 if bytes >= limit || (done && !spills.is_empty() && !buffer.is_empty()) {
                     buffer.sort_unstable();
                     let mut it = std::mem::take(&mut buffer).into_iter().map(Ok);
@@ -461,7 +476,7 @@ impl EngineInner {
                 if !done {
                     job.phase = Phase::Scan {
                         pin,
-                        after: chunk.resume_after,
+                        scan: Some(scan),
                         buffer,
                         bytes,
                         spills,
