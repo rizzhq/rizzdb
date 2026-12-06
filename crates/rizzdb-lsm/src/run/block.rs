@@ -16,16 +16,13 @@ use crate::key::{entry_cmp, row_key};
 /// A decoded data block: what the block cache holds (rows decoded to `Row` once).
 #[derive(Debug)]
 pub struct Block {
-    pub(super) keys: Box<[u8]>,
-    pub(super) key_ends: Box<[u32]>,
-    pub(super) ts: Box<[u64]>,
     pub(super) values: Values,
     pub(super) encoded_len: usize,
     /// Heap bytes of the block when decoded (the cache's charge at insert), see
     /// [`Block::charge`].
     pub(super) charge: u64,
-    /// Heap bytes the lazy values decoded since (Phase 21 review of item 9: a lazy block is
-    /// charged what it holds, so its charge grows with each first decode).
+    /// Heap bytes the lazy values decoded since (a lazy block is charged what it holds, so
+    /// its charge grows with each first decode).
     pub(super) grown: std::sync::atomic::AtomicU64,
 }
 
@@ -37,7 +34,11 @@ type LazyCell = std::sync::OnceLock<std::result::Result<Option<RunValue>, String
 /// (`Eager`), or materialized row by row from a checked column block or cached chunks.
 #[derive(Debug)]
 pub(super) enum Values {
-    Eager(Box<[Option<RunValue>]>),
+    Eager {
+        keys: Box<[u8]>,
+        ts: Box<[u64]>,
+        values: Box<[Option<RunValue>]>,
+    },
     /// Key-tree (`Tree::Keys`) or ordered-index (`Tree::Index`) block kept in its encoded bytes
     /// with one `u32` entry offset per entry. Avoids copying keys, timestamps, and 32-byte
     /// `RunValue` slots on every uncached point read; `cells` is allocated only if a caller
@@ -58,16 +59,18 @@ pub(super) enum Values {
         decoded: Option<Arc<std::sync::atomic::AtomicU64>>,
     },
     Lazy {
+        keys: Box<[u8]>,
+        ts: Box<[u64]>,
         block: Box<CheckedGroup>,
         cells: Box<[std::sync::OnceLock<Option<RunValue>>]>,
     },
-    /// Phase 25a item A5: a row group read by a row-read cursor through the chunk cache. Only
-    /// the row keys are unpacked (8 bytes an entry, so the cursor's search and `key` work as
-    /// for any block); the timestamps, kinds and slots are read in place from the cached
-    /// checked chunks, and a row is built by the cursor when it is asked for
-    /// ([`Block::build_row`]).
+    /// A row group read by a row-read cursor through the chunk cache. Only the row keys are
+    /// unpacked (8 bytes an entry, so the cursor's search and `key` work as for any block);
+    /// the timestamps, kinds and slots are read in place from the cached checked chunks, and a
+    /// row is built by the cursor when it is asked for ([`Block::build_row`]).
     Chunks {
         n: usize,
+        keys: Box<[u8]>,
         ts: Arc<CheckedChunk>,
         kinds: Option<Arc<CheckedChunk>>,
         slots: Box<[Arc<CheckedChunk>]>,
@@ -203,10 +206,11 @@ impl Block {
             + count * (8 + std::mem::size_of::<Option<RunValue>>())
             + value_heap;
         Ok(Self {
-            keys: keys.into(),
-            key_ends: Box::default(),
-            ts: ts.into(),
-            values: Values::Eager(values.into()),
+            values: Values::Eager {
+                keys: keys.into(),
+                ts: ts.into(),
+                values: values.into(),
+            },
             encoded_len,
             charge: charge as u64,
             grown: std::sync::atomic::AtomicU64::new(0),
@@ -255,9 +259,6 @@ impl Block {
         let offsets = offsets.into_boxed_slice();
         let charge = 16 + std::mem::size_of::<Self>() + offsets.len() * 4 + raw.len();
         Ok(Self {
-            keys: Box::default(),
-            key_ends: Box::default(),
-            ts: Box::default(),
             values: Values::RawKeys {
                 raw,
                 offsets,
@@ -316,9 +317,6 @@ impl Block {
         let offsets = offsets.into_boxed_slice();
         let charge = 16 + std::mem::size_of::<Self>() + offsets.len() * 4 + raw.len();
         Ok(Self {
-            keys: Box::default(),
-            key_ends: Box::default(),
-            ts: Box::default(),
             values: Values::LazyEntries {
                 raw,
                 offsets,
@@ -331,10 +329,10 @@ impl Block {
         })
     }
 
-    /// Decodes a row group (Phase 25a, run format 2) of a run of `specs` described by `meta`:
-    /// checks it completely (keys and every slot, rules G1 and G3–G16 that need no run
-    /// context), then keeps it with its keys and materializes rows on first access. The charge
-    /// is fixed here as an upper bound of the group's heap at any time (decision 9).
+    /// Decodes a row group (run format 2) of a run of `specs` described by `meta`: checks it
+    /// completely (keys and every slot, rules G1 and G3–G16 that need no run context), then
+    /// keeps it with its keys and materializes rows on first access. The charge is fixed here
+    /// as an upper bound of the group's heap at any time.
     ///
     /// # Errors
     ///
@@ -347,10 +345,8 @@ impl Block {
         let group = CheckedGroup::check(bytes, specs, meta)?;
         let n = group.keys.sequences.len();
         let mut keys = Vec::with_capacity(8 * n);
-        let mut key_ends = Vec::with_capacity(n);
         for seq in &group.keys.sequences {
             keys.extend_from_slice(&row_key(*seq));
-            key_ends.push(u32::try_from(keys.len()).map_err(|_| "group keys too long")?);
         }
         let ts: Vec<u64> = group.keys.ts.iter().map(|t| t.get()).collect();
         let encoded_len = group.raw.encoded_len();
@@ -359,8 +355,7 @@ impl Block {
             + std::mem::size_of::<CheckedGroup>()
             + encoded_len
             + keys.len()
-            + n * (4
-                + 8
+            + n * (8
                 + 8
                 + 8
                 + 1
@@ -370,11 +365,10 @@ impl Block {
             + materialized_heap(&group);
         let cells = (0..n).map(|_| std::sync::OnceLock::new()).collect();
         Ok(Self {
-            keys: keys.into(),
-            key_ends: key_ends.into(),
-            ts: ts.into(),
             encoded_len,
             values: Values::Lazy {
+                keys: keys.into(),
+                ts: ts.into(),
                 block: Box::new(group),
                 cells,
             },
@@ -387,7 +381,7 @@ impl Block {
     pub fn column_block(&self) -> Option<&CheckedGroup> {
         match &self.values {
             Values::Lazy { block, .. } => Some(block),
-            Values::Eager(_)
+            Values::Eager { .. }
             | Values::RawKeys { .. }
             | Values::LazyEntries { .. }
             | Values::Chunks { .. } => None,
@@ -404,7 +398,7 @@ impl Block {
     /// Whether entry `i` is a put (not a tombstone), without decoding it.
     pub fn is_put(&self, i: usize) -> bool {
         match &self.values {
-            Values::Eager(v) => v[i].is_some(),
+            Values::Eager { values, .. } => values[i].is_some(),
             Values::RawKeys { raw, offsets, .. } => {
                 let off = offsets[i] as usize;
                 let klen = u32_at(raw, off) as usize;
@@ -425,7 +419,7 @@ impl Block {
         match &self.values {
             Values::RawKeys { offsets, .. } | Values::LazyEntries { offsets, .. } => offsets.len(),
             Values::Chunks { n, .. } => *n,
-            _ => self.ts.len(),
+            Values::Eager { ts, .. } | Values::Lazy { ts, .. } => ts.len(),
         }
     }
 
@@ -433,7 +427,7 @@ impl Block {
     /// per entry).
     #[inline]
     pub(super) fn is_eager(&self) -> bool {
-        matches!(self.values, Values::Eager(_) | Values::RawKeys { .. })
+        matches!(self.values, Values::Eager { .. } | Values::RawKeys { .. })
     }
 
     /// Whether the block is a compact raw-bytes key/index block.
@@ -461,15 +455,9 @@ impl Block {
                 let off = offsets[i] as usize;
                 &raw[off + 4..off + 12]
             }
-            _ if self.key_ends.is_empty() => &self.keys[8 * i..8 * i + 8],
-            _ => {
-                let start = if i == 0 {
-                    0
-                } else {
-                    self.key_ends[i - 1] as usize
-                };
-                &self.keys[start..self.key_ends[i] as usize]
-            }
+            Values::Eager { keys, .. }
+            | Values::Lazy { keys, .. }
+            | Values::Chunks { keys, .. } => &keys[8 * i..8 * i + 8],
         }
     }
 
@@ -494,7 +482,7 @@ impl Block {
                         .expect("a fully checked timestamps chunk reads every value"),
                 )
             }
-            _ => Timestamp::new(self.ts[i]),
+            Values::Eager { ts, .. } | Values::Lazy { ts, .. } => Timestamp::new(ts[i]),
         }
     }
 
@@ -518,9 +506,9 @@ impl Block {
         }
     }
 
-    /// Phase 25a item A5: entry `i`'s owned value (`None`: a tombstone). Reads `RawKeys`
-    /// owners in place without allocating `cells`, builds chunked rows on demand, and delegates
-    /// other blocks to [`Block::value`].
+    /// Entry `i`'s owned value (`None`: a tombstone). Reads `RawKeys` owners in place without
+    /// allocating `cells`, builds chunked rows on demand, and delegates other blocks to
+    /// [`Block::value`].
     ///
     /// # Errors
     ///
@@ -587,7 +575,7 @@ impl Block {
     /// error is kept, so every access reports it.
     pub fn value(&self, i: usize) -> std::result::Result<Option<&RunValue>, String> {
         match &self.values {
-            Values::Eager(v) => Ok(v[i].as_ref()),
+            Values::Eager { values, .. } => Ok(values[i].as_ref()),
             Values::RawKeys {
                 raw,
                 offsets,
@@ -641,7 +629,7 @@ impl Block {
                     Err(e) => Err(e.clone()),
                 }
             }
-            Values::Lazy { block, cells } => Ok(cells[i]
+            Values::Lazy { block, cells, .. } => Ok(cells[i]
                 .get_or_init(|| {
                     let row = block.row(i).map(RunValue::Row);
                     if row.is_some() {
