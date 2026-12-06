@@ -443,15 +443,15 @@ def compute_fingerprint(db: EngineClient) -> dict[str, Any]:
         "FROM orders GROUP BY status ORDER BY status ASC"
     )
     by_cat = db.query(
-        "SELECT c.name, SUM(oi.qty) AS units, SUM(oi.line_total_cents) AS rev "
+        "SELECT c.id, c.name, SUM(oi.qty) AS units, SUM(oi.line_total_cents) AS rev "
         "FROM order_items oi JOIN categories c ON c.id = oi.category_id "
-        "GROUP BY c.name ORDER BY c.name ASC"
+        "GROUP BY c.id, c.name ORDER BY c.id ASC"
     )
     low_stock = db.query("SELECT COUNT(*) AS c FROM products WHERE stock <= 10")
     return {
         "catalog_top10_ids": [int(r[0]) for r in cat_page],
         "orders_by_status": [(str(r[0]), int(r[1]), int(r[2])) for r in by_status],
-        "revenue_by_category": [(str(r[0]), int(r[1]), int(r[2])) for r in by_cat],
+        "revenue_by_category": [(int(r[0]), str(r[1]), int(r[2]), int(r[3])) for r in by_cat],
         "low_stock_count": int(low_stock[0][0]),
     }
 
