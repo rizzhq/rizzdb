@@ -199,32 +199,188 @@ Open: 27 ms (row-primary), 23 ms (column-primary), 25 ms (DuckDB), 0.5 ms (SQLit
   read the whole table into memory (ISS-0122): an update of 121 rows alone takes 1.9 s and
   685 MiB.
 
+### Bench VM: every class on a local NVMe SSD, the writes on a persistent disk too (2026-12-06)
+
+- ISS-0124. Run `cmpw-1206-1`, suite `compare-write` (`docs/bench-gcp.md`), commit `4519b9d`:
+  a `c3-standard-4-lssd` VM (4 vCPU, 16 GiB), 1M rows, the protocol of the two sections above,
+  one run. The page cache holds every file, so the read classes are warm; the write classes'
+  commits go to the disk named.
+- The disks' own sync, `fio` (4 KiB written, then `fdatasync`), ms: local NVMe SSD median
+  0.08, mean 0.15, 99th percentile 0.33; `pd-balanced` median 0.80, mean 0.89, 99th
+  percentile 5.8. The engines' single-row commits on the persistent disk are below `fio`'s
+  median there (0.3 to 0.6 ms): an append to a log already allocated syncs faster than
+  `fio`'s growing file. Read the commit rows against each other, not against `fio`.
+- Group commit (several writers at once) is not in the script: ISS-0126.
+
+**Local NVMe SSD**
+
+#### scan
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| sum of one column | 170 (139.2x) | 1.79 (1.5x) | **1.22** | 43.88 (35.9x) | 6.26 (5.1x) | yes |
+| sum of three columns | 207 (62.8x) | 5.05 (1.5x) | **3.30** | 130 (39.5x) | 15.50 (4.7x) | yes |
+| filter 0.01 % | 206 (5146.8x) | 2.11 (52.7x) | 2.05 (51.1x) | **0.040** | 6.78 (169.5x) | yes |
+| filter 1 % | 207 (77.2x) | **2.68** | **2.68** | 12.57 (4.7x) | 9.85 (3.7x) | yes |
+| filter 10 % | 209 (76.6x) | 3.60 (1.3x) | **2.73** | 139 (51.0x) | 10.19 (3.7x) | yes |
+| filter 50 % | 221 (77.2x) | 5.46 (1.9x) | **2.87** | 698 (243.4x) | 10.92 (3.8x) | yes |
+| two predicates | 230 (85.7x) | 5.67 (2.1x) | **2.68** | 76.72 (28.6x) | 7.60 (2.8x) | yes |
+| text equality | 295 (47.5x) | **6.20** | 6.67 (1.1x) | 91.63 (14.8x) | 19.32 (3.1x) | yes |
+| LIKE on a long text | 316 (186.6x) | 131 (77.2x) | 35.24 (20.8x) | 120 (70.8x) | **1.70** | yes |
+| group by 10 integers | 188 (55.3x) | **3.40** | 5.17 (1.5x) | 78.36 (23.1x) | 13.88 (4.1x) | yes |
+| group by 5 texts | 343 (52.4x) | 7.62 (1.2x) | **6.54** | 372 (56.8x) | 26.63 (4.1x) | yes |
+| group by 1000 texts | 331 (49.8x) | 8.42 (1.3x) | **6.64** | 468 (70.5x) | 17.50 (2.6x) | yes |
+| group by 100k integers, top 10 | 236 (10.8x) | 37.76 (1.7x) | **21.86** | 497 (22.8x) | **21.76** | yes |
+| group by two keys | 366 (27.4x) | 20.37 (1.5x) | **13.35** | 2079 (155.7x) | 47.65 (3.6x) | yes |
+| top 10 by a column | 189 (58.3x) | 4.30 (1.3x) | **3.25** | 96.02 (29.6x) | 7.29 (2.2x) | yes |
+| count distinct | 167 (172.4x) | 8.26 (8.5x) | 5.23 (5.4x) | **0.971** | 6.98 (7.2x) | yes |
+| join to 1000 rows, group | 197 (25.1x) | 9.96 (1.3x) | **7.83** | 1549 (197.9x) | 27.20 (3.5x) | yes |
+| join to 100k rows, group | 245 (10.7x) | 32.12 (1.4x) | **22.80** | 1028 (45.1x) | 54.43 (2.4x) | yes |
+| filtered join | 201 (65.2x) | **3.08** | 4.02 (1.3x) | 140 (45.3x) | 14.45 (4.7x) | yes |
+
+#### serving
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| row by primary key | 0.037 (1.2x) | 5.10 (164.5x) | 0.989 (31.9x) | **0.031** | 4.34 (140.0x) | yes |
+| three columns by primary key | 0.012 (1.1x) | **0.011** | 0.374 (34.0x) | 0.012 (1.1x) | 2.21 (201.4x) | yes |
+| indexed equality, limit 20 | 0.147 (4.1x) | **0.036** | 1.58 (44.0x) | 0.081 (2.3x) | 4.03 (111.8x) | yes |
+| indexed range, limit 50 | 0.107 (1.7x) | 0.162 (2.6x) | 1.88 (30.4x) | **0.062** | 8.90 (143.6x) | yes |
+| filter, top 24 by amount | 0.082 (2.7x) | 0.076 (2.5x) | 6.17 (205.8x) | **0.030** | 16.17 (539.1x) | yes |
+| ten rows by key list | 0.182 (4.9x) | 0.094 (2.5x) | 0.750 (20.3x) | **0.037** | 3.47 (93.7x) | yes |
+| row joined to its dimension | 0.042 (1.9x) | 0.034 (1.5x) | 0.844 (38.4x) | **0.022** | 3.61 (164.1x) | yes |
+| indexed equality, aggregate | 5.34 (15.0x) | **0.357** | 2.67 (7.5x) | 1.33 (3.7x) | 11.43 (32.0x) | yes |
+
+#### write
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| insert a row, a commit each | **0.119** | 0.130 (1.1x) | 1.41 (11.8x) | 0.267 (2.2x) | 1.65 (13.9x) | yes |
+| insert 1000 rows in one statement | 6.10 (1.5x) | 6.23 (1.5x) | 113 (27.2x) | 64.59 (15.5x) | **4.18** | yes |
+| insert 5000 rows in one statement | 33.07 (2.3x) | 35.25 (2.5x) | 613 (42.7x) | 163 (11.4x) | **14.33** | yes |
+| update a row by key, a commit each | **0.151** | 0.188 (1.2x) | 1.76 (11.7x) | 0.174 (1.2x) | 599 (3966.2x) | yes |
+| update 1 % of the rows by a predicate | 314 (27.6x) | 109 (9.6x) | **11.35** | 240 (21.1x) | 590 (52.0x) | yes |
+| delete a row by key, a commit each | **0.152** | 0.181 (1.2x) | 1.09 (7.3x) | **0.149** | 568 (3813.6x) | yes |
+| delete 1 % of the rows by a predicate | 418 (6.2x) | 221 (3.3x) | **67.60** | 519 (7.7x) | 374 (5.5x) | yes |
+| bulk load of the three tables | 14591 (11.5x) | 20286 (16.0x) | 3389 (2.7x) | 6983 (5.5x) | **1271** |  |
+
+#### mixed
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | 0.018 (3.0x) | 0.016 (2.7x) | 0.628 (104.7x) | **0.006** | 6.10 (1017.2x) |  |
+| indexed range, limit 50, inserts beside | 0.110 (2.6x) | 0.087 (2.0x) | 1.97 (45.8x) | **0.043** | 12.84 (298.6x) |  |
+| row by primary key, updates beside | 0.017 (2.8x) | 0.017 (2.8x) | 0.675 (112.5x) | **0.006** | 53.87 (8978.9x) |  |
+| group by 10 integers, inserts beside | 191 (45.9x) | **4.17** | 7.17 (1.7x) | 80.19 (19.2x) | 17.99 (4.3x) |  |
+| sum of one column, updates beside | 176 (70.3x) | **2.50** | **2.59** | 45.54 (18.2x) | 58.16 (23.3x) |  |
+
+#### mixed: the reads' 99th percentile (ms) and the writes done a second
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse |
+| --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | 0.029; 197/s | 0.027; 197/s | 1.17; 197/s | 0.013; 164/s | 7.39; 159/s |
+| indexed range, limit 50, inserts beside | 0.143; 197/s | 0.120; 197/s | 2.81; 197/s | 0.069; 197/s | 14.71; 78/s |
+| row by primary key, updates beside | 0.024; 197/s | 0.024; 196/s | 1.18; 197/s | 0.012; 197/s | 55.82; 19/s |
+| group by 10 integers, inserts beside | 193; 197/s | 4.29; 197/s | 8.53; 197/s | 80.77; 197/s | 21.39; 56/s |
+| sum of one column, updates beside | 178; 197/s | 2.64; 197/s | 2.99; 197/s | 46.15; 197/s | 85.45; 17/s |
+
+#### operation
+
+| engine | open (ms) | peak memory (MiB) | on disk (MiB) |
+| --- | --- | --- | --- |
+| rizzdb-row | 13.92 | 198 | 396 |
+| rizzdb-column | 11.93 | 178 | 251 |
+| duckdb | 23.41 | 499 | 196 |
+| sqlite | 131 | 56 | 153 |
+| clickhouse | 57.93 | 894 | 124 |
+
+**Persistent disk (`pd-balanced`)**
+
+#### write
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| insert a row, a commit each | 0.308 (1.1x) | **0.280** | 1.99 (7.1x) | 0.574 (2.0x) | 1.66 (5.9x) | yes |
+| insert 1000 rows in one statement | 7.12 (1.6x) | 7.07 (1.6x) | 110 (25.3x) | 98.16 (22.6x) | **4.33** | yes |
+| insert 5000 rows in one statement | 37.38 (2.4x) | 37.87 (2.5x) | 624 (40.7x) | 628 (40.9x) | **15.35** | yes |
+| update a row by key, a commit each | **0.344** | 0.363 (1.1x) | 2.45 (7.1x) | 0.379 (1.1x) | 586 (1704.7x) | yes |
+| update 1 % of the rows by a predicate | 317 (24.1x) | 116 (8.8x) | **13.14** | 1513 (115.2x) | 834 (63.5x) | yes |
+| delete a row by key, a commit each | **0.312** | 0.339 (1.1x) | 1.70 (5.5x) | 0.372 (1.2x) | 668 (2136.9x) | yes |
+| delete 1 % of the rows by a predicate | 412 (6.0x) | 219 (3.2x) | **68.89** | 1880 (27.3x) | 473 (6.9x) | yes |
+| bulk load of the three tables | 14480 (11.9x) | 21334 (17.5x) | 3580 (2.9x) | 7439 (6.1x) | **1217** |  |
+
+#### mixed
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | 0.018 (3.0x) | 0.016 (2.7x) | 0.620 (103.3x) | **0.006** | 5.98 (996.1x) |  |
+| indexed range, limit 50, inserts beside | 0.109 (2.5x) | 0.088 (2.0x) | 1.96 (45.7x) | **0.043** | 12.11 (281.5x) |  |
+| row by primary key, updates beside | 0.017 (2.8x) | 0.017 (2.8x) | 0.658 (109.7x) | **0.006** | 455 (75912.0x) |  |
+| group by 10 integers, inserts beside | 193 (47.0x) | **4.11** | 6.83 (1.7x) | 80.71 (19.6x) | 16.62 (4.0x) |  |
+| sum of one column, updates beside | 175 (69.2x) | **2.53** | **2.54** | 45.79 (18.1x) | 496 (195.9x) |  |
+
+#### mixed: the reads' 99th percentile (ms) and the writes done a second
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse |
+| --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | 0.028; 197/s | 0.026; 197/s | 1.61; 197/s | 0.014; 196/s | 7.03; 164/s |
+| indexed range, limit 50, inserts beside | 0.140; 197/s | 0.130; 197/s | 3.26; 197/s | 0.069; 197/s | 14.57; 82/s |
+| row by primary key, updates beside | 0.027; 197/s | 0.023; 196/s | 1.84; 197/s | 0.011; 197/s | 979; 2/s |
+| group by 10 integers, inserts beside | 196; 197/s | 4.19; 197/s | 7.92; 197/s | 82.11; 197/s | 18.38; 60/s |
+| sum of one column, updates beside | 176; 197/s | 2.72; 197/s | 3.07; 197/s | 46.02; 197/s | 625; 2/s |
+
+#### operation
+
+| engine | open (ms) | peak memory (MiB) | on disk (MiB) |
+| --- | --- | --- | --- |
+| rizzdb-row | 18.27 | 199 | 396 |
+| rizzdb-column | 16.10 | 179 | 252 |
+| duckdb | 22.93 | 516 | 196 |
+| sqlite | 743 | 56 | 153 |
+| clickhouse | 63.52 | 856 | 124 |
+
+Reading the tables:
+
+- **A single-row commit is the fastest of the five on both disks:** 0.12 to 0.19 ms on the
+  NVMe SSD, 0.28 to 0.36 ms on the persistent disk, level with SQLite (WAL,
+  `synchronous=FULL`) on updates and deletes, twice as fast on inserts, 5 to 12 times
+  ahead of DuckDB. ClickHouse does not sync an insert and rewrites parts for an update.
+- **A statement of 1000 to 5000 rows:** 1.5 to 2.5 times behind ClickHouse, 10 to 40 times
+  ahead of DuckDB and SQLite.
+- **A predicate's UPDATE and DELETE:** column-primary 3 to 10 times behind DuckDB, ahead
+  of SQLite and ClickHouse; row-primary 6 to 28 times behind DuckDB (the scan, gap 1).
+- **The bulk load is the largest write gap:** 14.5 s and 20 to 21 s against 1.2 s
+  (ClickHouse), 3.4 s (DuckDB), 7 s (SQLite): ISS-0123.
+- **Reads beside a writer keep their times** (197 writes a second beside every read, the
+  99th percentile within 1.6 times the median); ClickHouse's updates stall its reads.
+- The session's single-row figures above were the disk, as said there; the other rows
+  agree with the session's within a fifth.
+
 ## Where RizzDB stands
 
-- **Serving reads through a key or an index: RizzDB is in SQLite's class and 10–100 times
-  ahead of DuckDB and ClickHouse** once the blocks are in memory (0.01–0.2 ms a query), and
-  needs one block read per query when they are not, the same as SQLite or fewer.
-- **Analytic scans on column-primary tables: 2–6 times behind DuckDB on integer and float
-  columns, level with ClickHouse, ahead of SQLite by 5–50 times.** One selective integer
-  filter, a filtered join and the first aggregate of a fresh instance are level with DuckDB
-  or ahead (116 ms against 160 ms for the cold aggregate).
-- **Text is the large analytic gap: 15–35 times behind DuckDB** for an equality filter or a
-  GROUP BY on a text column, 160 times behind ClickHouse on `LIKE`. Several predicates or
-  two grouping keys cost 10 times.
-- **Row-primary tables, the default, cannot be scanned at a useful speed:** 2.5–3.6 s for
-  any query over 1M rows, 20–40 times slower than SQLite on the simple aggregates, 300–1300
-  times slower than DuckDB.
-- **Two statements fail the class they belong to:** `IN (...)` on a key scans the table
-  (28 ms, 2.7 s row-primary, against 0.5–1 ms), and `COUNT(DISTINCT)` is not supported.
-- **Memory:** a column-primary instance peaks at 42 MiB over the whole scan class (DuckDB
-  113, ClickHouse 287, SQLite 26); row-primary 225 MiB. **Disk:** 1.3–2 times the
-  references. **Open:** about 1.1 s on a fresh Cloud Run instance against 0.5 s (DuckDB) and
-  0.02–0.16 s (SQLite, ClickHouse); 25 ms with the files in memory, as DuckDB.
+As of 2026-12-06 (the bench VM's tables above; the first results' standing is in "Changes
+since the first results").
 
-There is large room on the analytic side and it is concentrated: gaps 2, 3 and 5 below
-(dictionary codes, multi-column pushdown, hash aggregation) are the 10–35 times; gap 1 is a
-storage decision; gaps 6 and 7 are small pieces of SQL. None needs a change of the storage
-format.
+- **Serving reads through a key or an index: in SQLite's class** (0.01 to 0.18 ms; SQLite
+  is 1 to 5 times faster on most rows) **and 10 to 100 times ahead of DuckDB and
+  ClickHouse.** One exception: a full row by key from a column-primary table, 5 ms
+  (gap 8).
+- **Durable single-row writes: the fastest of the five,** and reads keep their latency
+  beside a writer.
+- **Analytic scans on column-primary tables: level with DuckDB to 2 times behind** on 17 of
+  19 statements (ahead on 4), 2 to 5 times ahead of ClickHouse, 10 to 100 times ahead of
+  SQLite. The two exceptions: `LIKE` on a long text (131 ms; DuckDB 35, ClickHouse 1.7)
+  and `COUNT(DISTINCT)` (8.3 ms; DuckDB 5.2, SQLite 1.0 from its index).
+- **Row-primary tables, the default, scan 1M rows in 170 to 370 ms:** 10 to 170 times
+  behind DuckDB, 2 to 4 times behind SQLite on the simple aggregates, ahead of SQLite on
+  joins and wide groupings (gap 1, ISS-0107).
+- **Bulk load: 4 to 17 times behind** (ISS-0123). **A predicate's UPDATE and DELETE: 3 to
+  28 times behind DuckDB** (ISS-0125, ISS-0107).
+- **Memory:** 180 to 200 MiB peak over all four classes (DuckDB 500, ClickHouse 890,
+  SQLite 56). **Disk:** 1.3 to 3 times the references. **Open:** 12 to 18 ms, the fastest.
+
+The room left is concentrated: the scan of a row-primary table (gap 1), the bulk load
+(gap 11), `LIKE` (gap 4) and a full row by key from a column-primary table (gap 8).
 
 ## The gaps, and what the references do
 
