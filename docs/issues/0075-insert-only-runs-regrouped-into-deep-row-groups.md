@@ -3,7 +3,6 @@ id: ISS-0075
 title: "Insert-only runs regrouped into deep row groups when idle"
 status: planned
 priority: P2
-milestone: MS-0008
 depends: []
 created: 2026-12-04
 ---

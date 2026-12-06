@@ -3,7 +3,6 @@ id: ISS-0077
 title: "The index coverage wait parks instead of spinning"
 status: planned
 priority: P3
-milestone: MS-0008
 depends: []
 created: 2026-12-04
 ---

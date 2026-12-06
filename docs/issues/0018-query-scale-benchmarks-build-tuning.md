@@ -3,7 +3,6 @@ id: ISS-0018
 title: "Query/scale benchmarks & build tuning"
 status: planned
 priority: P2
-milestone: MS-0008
 depends: [ISS-0003]
 ---
 

@@ -3,7 +3,6 @@ id: ISS-0108
 title: "A statement with a very long list of values spends its time before the scan"
 status: planned
 priority: P3
-milestone: MS-0008
 depends: []
 split-from: ISS-0096
 created: 2026-12-05
