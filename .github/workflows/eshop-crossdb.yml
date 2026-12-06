@@ -54,6 +54,7 @@ jobs:
           PGPASSWORD: bench_password
           PGDATABASE: eshop_bench
         run: |
+          set -euo pipefail
           OTEL_DIR=$(mktemp -d)
           ./target/release/rizzdb-otel --data "$OTEL_DIR" --listen 127.0.0.1:4318 &
           OTEL_PID=$!
