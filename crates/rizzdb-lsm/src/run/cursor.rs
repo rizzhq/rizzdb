@@ -32,6 +32,9 @@ enum EntryValue<'a> {
     /// Entry `i` of a block of entries that keeps its puts' bytes (an isolated cursor's):
     /// checked when the cursor moved onto it, decoded only if the value is asked for.
     Stored(&'a Block, usize),
+    /// Entry `i` of a lazy row-scan block: neither checked nor decoded until projected or
+    /// materialized on a matching row.
+    Lazy(&'a Block, usize),
 }
 
 impl<'a> EntryRef<'a> {
@@ -49,9 +52,10 @@ impl<'a> EntryRef<'a> {
         match self.value {
             EntryValue::Tombstone => false,
             EntryValue::Value(_) => true,
-            EntryValue::Group(b, i) | EntryValue::Built(_, b, i) | EntryValue::Stored(b, i) => {
-                b.is_put(i)
-            }
+            EntryValue::Group(b, i)
+            | EntryValue::Built(_, b, i)
+            | EntryValue::Stored(b, i)
+            | EntryValue::Lazy(b, i) => b.is_put(i),
         }
     }
 
@@ -73,6 +77,20 @@ impl<'a> EntryRef<'a> {
                 .as_ref(),
             // The cursor checked the bytes when it moved here: the decode takes them.
             EntryValue::Stored(b, i) => b.value(i).expect("bytes that passed the check decode"),
+            EntryValue::Lazy(b, i) => b.value(i).expect("lazy entry decode"),
+        }
+    }
+
+    /// Like [`EntryRef::value`], returning any decode/validation error for lazy entries instead
+    /// of panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption reason string if a lazy row fails validation or decoding.
+    pub fn try_value(&self) -> std::result::Result<Option<&'a RunValue>, String> {
+        match self.value {
+            EntryValue::Lazy(b, i) => b.value(i),
+            _ => Ok(self.value()),
         }
     }
 
@@ -98,6 +116,35 @@ impl<'a> EntryRef<'a> {
             _ => None,
         }
     }
+
+    /// Reads only `slots` from a row-tree put into `out` without decoding the rest of the row
+    /// when stored lazily (`Lazy` / `Stored` / `Group` / `Built`). Returns `Ok(false)` for a
+    /// tombstone.
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption reason string if a lazy row fails to decode.
+    pub fn value_columns_into(
+        &self,
+        slots: &[usize],
+        out: &mut Vec<Option<rizzdb_core::Value>>,
+    ) -> std::result::Result<bool, String> {
+        match self.value {
+            EntryValue::Tombstone => Ok(false),
+            EntryValue::Value(RunValue::Row(row)) => {
+                out.clear();
+                out.extend(slots.iter().map(|s| row.values().get(*s).cloned()));
+                Ok(true)
+            }
+            EntryValue::Value(RunValue::Owner(_)) => {
+                Err("value_columns_into of a key-tree entry".to_owned())
+            }
+            EntryValue::Group(b, i)
+            | EntryValue::Built(_, b, i)
+            | EntryValue::Stored(b, i)
+            | EntryValue::Lazy(b, i) => b.value_columns_into(i, slots, out),
+        }
+    }
 }
 
 /// A cursor over a run's entries in entry order, one block in memory at a time.
@@ -106,6 +153,14 @@ pub struct RunCursor {
     run: Arc<RunHandle>,
     /// Phase 25a: a compaction's or GC rewrite's input, which reads without the cache.
     isolated: bool,
+    /// When true, entries in row-format blocks are read in coalesced spans without inserting into
+    /// the block cache and left un-decoded on advance until projected or materialized via
+    /// [`EntryRef::try_value`].
+    lazy_values: bool,
+    /// Coalesced raw blocks prefetched ahead for `lazy_values` scans.
+    ahead: std::collections::VecDeque<(usize, Vec<u8>)>,
+    span: Vec<u8>,
+    span_max: usize,
     /// The block the cursor is in (`block_count` at the end).
     block_index: usize,
     block: Option<Arc<Block>>,
@@ -139,10 +194,58 @@ impl RunCursor {
         Self::seek_as(run, to, true)
     }
 
+    /// Like [`RunCursor::seek_isolated`], leaving row-format entries un-decoded on advance so a
+    /// filtered row scan only decodes filter slots for non-matching rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunCursor::seek`].
+    pub fn seek_lazy(run: Arc<RunHandle>, to: Seek<'_>) -> Result<Self> {
+        Self::seek_mode(run, to, true, true)
+    }
+
     pub(crate) fn seek_as(run: Arc<RunHandle>, to: Seek<'_>, isolated: bool) -> Result<Self> {
+        Self::seek_mode(run, to, isolated, false)
+    }
+
+    fn load_block(&mut self, b: usize) -> Result<Arc<Block>> {
+        const MAX_SPAN: usize = 1024 * 1024;
+        if !self.lazy_values || self.run.grouped() {
+            return self.run.block_for_cursor(b, self.isolated);
+        }
+        if self.ahead.front().is_some_and(|(at, _)| *at != b) {
+            self.ahead.clear();
+        }
+        if let Some(block) = self.run.block_if_cached(b) {
+            self.ahead.pop_front();
+            return Ok(block);
+        }
+        if self.ahead.is_empty() {
+            let ranges = self.run.read_block_span(b, self.span_max, &mut self.span)?;
+            self.span_max = (2 * self.span_max).min(MAX_SPAN);
+            for (k, r) in ranges.into_iter().enumerate() {
+                self.ahead.push_back((b + k, self.span[r].to_vec()));
+            }
+        }
+        match self.ahead.pop_front() {
+            Some((_, bytes)) => self.run.block_from(b, bytes, false),
+            None => self.run.block(b),
+        }
+    }
+
+    pub(crate) fn seek_mode(
+        run: Arc<RunHandle>,
+        to: Seek<'_>,
+        isolated: bool,
+        lazy_values: bool,
+    ) -> Result<Self> {
         let before = to.before();
         let mut c = Self {
             isolated,
+            lazy_values,
+            ahead: std::collections::VecDeque::new(),
+            span: Vec::new(),
+            span_max: 64 * 1024,
             block_index: run.index.count,
             run,
             block: None,
@@ -153,13 +256,15 @@ impl RunCursor {
             scanned: matches!(to, Seek::First).then_some(0),
         };
         if let Some(b) = c.run.index.search(&before) {
-            let block = c.run.block_for_cursor(b, isolated)?;
+            let block = c.load_block(b)?;
             c.pos = block.search(&before);
             debug_assert!(c.pos < block.len(), "the block's last entry is not before");
             c.block_index = b;
             c.block = Some(block);
         }
-        c.check_value()?;
+        if !lazy_values {
+            c.check_value()?;
+        }
         Ok(c)
     }
 
@@ -176,6 +281,10 @@ impl RunCursor {
             } else {
                 EntryValue::Built(&self.row, block, self.pos)
             };
+            return Some(EntryRef { key, ts, value });
+        }
+        if self.lazy_values && !block.is_eager() {
+            let value = EntryValue::Lazy(block, self.pos);
             return Some(EntryRef { key, ts, value });
         }
         if self.isolated && !block.is_eager() {
@@ -224,7 +333,7 @@ impl RunCursor {
             *n += 1;
         }
         if self.pos < block.len() {
-            if block.is_eager() {
+            if block.is_eager() || self.lazy_values {
                 return Ok(());
             }
             return self.check_value();
@@ -233,8 +342,10 @@ impl RunCursor {
         self.pos = 0;
         self.block_index += 1;
         if self.block_index < self.run.index.count {
-            self.block = Some(self.run.block_for_cursor(self.block_index, self.isolated)?);
-            self.check_value()?;
+            self.block = Some(self.load_block(self.block_index)?);
+            if !self.lazy_values {
+                self.check_value()?;
+            }
         }
         #[cfg(debug_assertions)]
         if self.block.is_none()
@@ -263,6 +374,10 @@ impl RunCursor {
     pub fn seek_last(run: Arc<RunHandle>, upper: std::ops::Bound<&[u8]>) -> Result<Self> {
         let mut c = Self {
             isolated: false,
+            lazy_values: false,
+            ahead: std::collections::VecDeque::new(),
+            span: Vec::new(),
+            span_max: 64 * 1024,
             block_index: run.index.count,
             run,
             block: None,

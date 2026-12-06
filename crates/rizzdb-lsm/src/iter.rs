@@ -204,6 +204,7 @@ pub struct LevelCursor {
     cursor: Option<RunCursor>,
     /// Phase 25a: a compaction's input (run cursors outside the cache).
     isolated: bool,
+    lazy_values: bool,
 }
 
 impl LevelCursor {
@@ -218,6 +219,15 @@ impl LevelCursor {
     }
 
     fn new_as(runs: Vec<Arc<RunHandle>>, from: Bound<&[u8]>, isolated: bool) -> Result<Self> {
+        Self::new_mode(runs, from, isolated, false)
+    }
+
+    fn new_mode(
+        runs: Vec<Arc<RunHandle>>,
+        from: Bound<&[u8]>,
+        isolated: bool,
+        lazy_values: bool,
+    ) -> Result<Self> {
         let (at, seek) = match from {
             Bound::Unbounded => (0, Seek::First),
             Bound::Included(k) => (
@@ -234,9 +244,15 @@ impl LevelCursor {
             at,
             cursor: None,
             isolated,
+            lazy_values,
         };
         if let Some(run) = c.runs.get(at) {
-            c.cursor = Some(RunCursor::seek_as(run.clone(), seek, isolated)?);
+            c.cursor = Some(RunCursor::seek_mode(
+                run.clone(),
+                seek,
+                isolated,
+                lazy_values,
+            )?);
             c.skip_ended()?;
         }
         Ok(c)
@@ -247,7 +263,12 @@ impl LevelCursor {
         while self.cursor.as_ref().is_some_and(|c| c.entry().is_none()) {
             self.at += 1;
             self.cursor = match self.runs.get(self.at) {
-                Some(run) => Some(RunCursor::seek_as(run.clone(), Seek::First, self.isolated)?),
+                Some(run) => Some(RunCursor::seek_mode(
+                    run.clone(),
+                    Seek::First,
+                    self.isolated,
+                    self.lazy_values,
+                )?),
                 None => None,
             };
         }
@@ -594,6 +615,94 @@ impl MergeCursor {
             self.advance()?;
         }
         Ok(Some(version))
+    }
+
+    /// Like [`MergeCursor::new`] with unbounded range, reading run blocks outside the block
+    /// cache and leaving row-format entries un-decoded on advance so a filtered row scan only
+    /// decodes filter slots for non-matching rows.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn new_lazy(mems: &[Mem<'_>], levels: &Levels) -> Result<Self> {
+        let mut sources: Vec<Source> = Vec::with_capacity(mems.len() + levels.level(0).len() + 2);
+        for m in mems {
+            if !m.is_empty() {
+                let c = m.cursor(Bound::Unbounded);
+                if c.entry().is_some() {
+                    sources.push(Source::Mem(c));
+                }
+            }
+        }
+        for run in levels.level(0) {
+            let c = RunCursor::seek_lazy(run.clone(), Seek::First)?;
+            if c.entry().is_some() {
+                sources.push(Source::Run(c));
+            }
+        }
+        for l in 1..LEVELS {
+            let level = levels.level(l);
+            if level.is_empty() {
+                continue;
+            }
+            if level.len() == 1 {
+                let c = RunCursor::seek_lazy(level[0].clone(), Seek::First)?;
+                if c.entry().is_some() {
+                    sources.push(Source::Run(c));
+                }
+            } else {
+                let c = LevelCursor::new_mode(level.to_vec(), Bound::Unbounded, true, true)?;
+                if c.entry().is_some() {
+                    sources.push(Source::Level(c));
+                }
+            }
+        }
+        Ok(Self::from_sources(sources))
+    }
+
+    /// Like [`MergeCursor::next_key_into`], evaluating `pred` on the newest visible put before
+    /// decoding its full [`RunValue`]. Returns `Ok(None)` at EOF, `Ok(Some(None))` when the
+    /// key has no visible put or fails `pred`, or `Ok(Some(Some((ts, row))))` when it matches.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`, or an error from `pred`.
+    #[allow(clippy::type_complexity)]
+    pub fn next_key_filtered_row(
+        &mut self,
+        at: Timestamp,
+        key_buf: &mut Vec<u8>,
+        mut pred: impl FnMut(&EntryRef<'_>) -> Result<bool>,
+    ) -> Result<Option<Option<(Timestamp, Row)>>> {
+        let Some(e) = self.entry() else {
+            return Ok(None);
+        };
+        key_buf.clear();
+        key_buf.extend_from_slice(e.key);
+        let mut decided = false;
+        let mut matched = None;
+        while let Some(e) = self.entry() {
+            if e.key != key_buf.as_slice() {
+                break;
+            }
+            if !decided && e.ts <= at {
+                decided = true;
+                if e.is_put() && pred(&e)? {
+                    let val =
+                        e.try_value()
+                            .map_err(|reason| rizzdb_core::Error::StorageCorrupted {
+                                file: "row scan".to_owned(),
+                                offset: 0,
+                                reason,
+                            })?;
+                    if let Some(RunValue::Row(row)) = val {
+                        matched = Some((e.ts, row.clone()));
+                    }
+                }
+            }
+            self.advance()?;
+        }
+        Ok(Some(matched))
     }
 }
 

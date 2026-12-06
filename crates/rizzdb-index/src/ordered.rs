@@ -183,6 +183,11 @@ impl TxnIndexes {
         }
     }
 
+    /// Whether the committed version's old entries have been recorded for `(table, id)`.
+    pub fn has_old(&self, table: TableId, id: RowId) -> bool {
+        self.old.contains_key(&(table, id))
+    }
+
     /// Forgets a write dropped from the write set (the delete of an own insert): its tuples
     /// and probes. An own insert has no old entries.
     pub fn forget(&mut self, table: TableId, id: RowId) {

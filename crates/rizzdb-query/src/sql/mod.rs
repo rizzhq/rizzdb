@@ -687,31 +687,53 @@ fn single_pk_eq_literal(def: &rizzdb_core::TableDef, filter: Option<&SqlExpr>) -
     }
 }
 
-fn eval_update_expr(
+enum BoundUpdateExpr {
+    Literal(Value),
+    Column(ColumnId),
+    BinOp(SqlArithOp, Box<BoundUpdateExpr>, Box<BoundUpdateExpr>),
+}
+
+fn bind_update_expr(
     expr: &SqlUpdateExpr,
     def: &rizzdb_core::TableDef,
-    row: &Row,
     params: &[Value],
-) -> Result<Value> {
+) -> Result<BoundUpdateExpr> {
     match expr {
-        SqlUpdateExpr::Literal(v) => Ok(v.clone()),
+        SqlUpdateExpr::Literal(v) => Ok(BoundUpdateExpr::Literal(v.clone())),
         SqlUpdateExpr::Param(idx) => {
-            params
+            let v = params
                 .get(*idx - 1)
                 .cloned()
                 .ok_or_else(|| Error::InvalidQuery {
                     message: format!("missing parameter ${idx}"),
-                })
+                })?;
+            Ok(BoundUpdateExpr::Literal(v))
         }
         SqlUpdateExpr::Column(name) => {
             let id = def
                 .live_column_named(name)
                 .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-            Ok(row.slot(def, id).clone())
+            Ok(BoundUpdateExpr::Column(id))
         }
-        SqlUpdateExpr::BinOp(op, lhs, rhs) => {
-            let lv = eval_update_expr(lhs, def, row, params)?;
-            let rv = eval_update_expr(rhs, def, row, params)?;
+        SqlUpdateExpr::BinOp(op, lhs, rhs) => Ok(BoundUpdateExpr::BinOp(
+            *op,
+            Box::new(bind_update_expr(lhs, def, params)?),
+            Box::new(bind_update_expr(rhs, def, params)?),
+        )),
+    }
+}
+
+fn eval_bound_update_expr(
+    expr: &BoundUpdateExpr,
+    def: &rizzdb_core::TableDef,
+    row: &Row,
+) -> Result<Value> {
+    match expr {
+        BoundUpdateExpr::Literal(v) => Ok(v.clone()),
+        BoundUpdateExpr::Column(id) => Ok(row.slot(def, *id).clone()),
+        BoundUpdateExpr::BinOp(op, lhs, rhs) => {
+            let lv = eval_bound_update_expr(lhs, def, row)?;
+            let rv = eval_bound_update_expr(rhs, def, row)?;
             match (lv, rv) {
                 (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
                 (Value::Int64(a), Value::Int64(b)) => {
@@ -768,26 +790,28 @@ fn eval_update_expr(
     }
 }
 
-fn validate_update_expr_columns(expr: &SqlUpdateExpr, def: &rizzdb_core::TableDef) -> Result<()> {
+/// Picks a column already referenced by `expr` (if any) so the DML scan projects no extra column
+/// beyond what the predicate itself needs.
+fn first_filter_column<'a>(expr: &'a SqlExpr, def: &rizzdb_core::TableDef) -> Option<&'a str> {
     match expr {
-        SqlUpdateExpr::Literal(_) | SqlUpdateExpr::Param(_) => Ok(()),
-        SqlUpdateExpr::Column(name) => {
-            def.live_column_named(name)
-                .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-            Ok(())
+        SqlExpr::Column(c) => def.live_column_named(&c.column).map(|_| c.column.as_str()),
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => {
+            first_filter_column(a, def).or_else(|| first_filter_column(b, def))
         }
-        SqlUpdateExpr::BinOp(_, a, b) => {
-            validate_update_expr_columns(a, def)?;
-            validate_update_expr_columns(b, def)
-        }
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) => first_filter_column(a, def),
+        SqlExpr::Like { expr, .. } => first_filter_column(expr, def),
+        _ => None,
     }
 }
 
 /// The primary keys of the rows of `table` that pass `filter` (all rows without one), found
 /// as a `SELECT` of the key with this filter finds them: by the planner's access path (an
 /// index, a key range, a columnar scan with pushed predicates), in batches, with the
-/// transaction's own writes. An `UPDATE` or `DELETE` holds these keys and its write set, not
-/// the table.
+/// transaction's own writes. Used as fallback when a filter needs subqueries or expression
+/// evaluation outside the physical planner.
 fn keys_matching(
     txn: &Txn<'_>,
     table: &str,
@@ -825,6 +849,127 @@ fn keys_matching(
     Ok(exec_select(txn, &select)?.to_rows())
 }
 
+enum DmlTarget {
+    Empty,
+    RowIds(Vec<rizzdb_core::RowId>),
+    RowScan {
+        pushdown: Vec<rizzdb_core::ValueRange>,
+        filter: Option<crate::BoundExpr>,
+    },
+}
+
+/// Plans how an `UPDATE` or `DELETE` locates its target rows:
+/// - Single-PK equality uses `row_id_by_pk` without decoding the row.
+/// - Full-table scans on row-primary tables return `DmlTarget::RowScan` so the write executes
+///   in one pass without re-reading evicted blocks.
+/// - Column-primary scans and selective index/range scans return matching `RowId`s directly.
+/// - Subqueries and expression filters outside the physical planner fall back to `keys_matching`.
+fn plan_dml_target(
+    txn: &Txn<'_>,
+    table_id: rizzdb_core::TableId,
+    table: &str,
+    def: &rizzdb_core::TableDef,
+    filter: Option<&SqlExpr>,
+    allow_row_scan: bool,
+) -> Result<DmlTarget> {
+    if let Some(pk_val) = single_pk_eq_literal(def, filter) {
+        return Ok(match txn.row_id_by_pk(table_id, &[pk_val])? {
+            Some(row_id) => DmlTarget::RowIds(vec![row_id]),
+            None => DmlTarget::Empty,
+        });
+    }
+    let probe_col = filter
+        .and_then(|f| first_filter_column(f, def))
+        .unwrap_or_else(|| def.columns[def.primary_key[0].index()].name.as_str());
+    let select = SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        items: vec![SelectItem::Column {
+            col: ColRef {
+                table: None,
+                column: probe_col.to_owned(),
+            },
+            alias: None,
+        }],
+        from: Some(TableRef {
+            name: table.to_owned(),
+            alias: None,
+            subquery: None,
+        }),
+        joins: Vec::new(),
+        filter: filter.cloned(),
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+    };
+    if !subquery::select_has_subqueries(&select) && !expr_eval::select_needs_expr_eval(&select) {
+        let opt = optimize(binder::bind_select(txn, &select)?);
+        if matches!(opt, LogicalPlan::Empty { .. }) {
+            return Ok(DmlTarget::Empty);
+        }
+        if !contains_join(&opt)
+            && let Ok(mut physical) = plan_logical(txn, &opt)
+        {
+            if allow_row_scan && def.storage != rizzdb_core::TableStorage::Column {
+                match &physical.scan {
+                    crate::plan::Scan::TableColumns { pushdown, .. } => {
+                        return Ok(DmlTarget::RowScan {
+                            pushdown: pushdown.clone(),
+                            filter: physical.query.filter.clone(),
+                        });
+                    }
+                    crate::plan::Scan::RowFull => {
+                        return Ok(DmlTarget::RowScan {
+                            pushdown: Vec::new(),
+                            filter: physical.query.filter.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if physical.residual.is_none()
+                && matches!(physical.scan, crate::plan::Scan::OrderedIndex { .. })
+            {
+                physical.needed.clear();
+            }
+            let ids = crate::exec::matching_row_ids(txn, &physical)?;
+            return Ok(if ids.is_empty() {
+                DmlTarget::Empty
+            } else {
+                DmlTarget::RowIds(ids)
+            });
+        }
+    }
+    let keys = keys_matching(txn, table, def, filter)?;
+    let mut ids = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(id) = txn.row_id_by_pk(table_id, &key)? {
+            ids.push(id);
+        }
+    }
+    Ok(if ids.is_empty() {
+        DmlTarget::Empty
+    } else {
+        DmlTarget::RowIds(ids)
+    })
+}
+
+fn eval_row_filter(
+    filter: Option<&crate::BoundExpr>,
+    def: &rizzdb_core::TableDef,
+    row: &Row,
+) -> bool {
+    match filter {
+        None => true,
+        Some(expr) => matches!(
+            binder::eval_table_row_expr(expr, def, row),
+            Value::Bool(true)
+        ),
+    }
+}
+
 fn exec_update(
     txn: &mut Txn<'_>,
     table: &str,
@@ -834,35 +979,65 @@ fn exec_update(
 ) -> Result<SqlResult> {
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
-    let mut updates: Vec<(ColumnId, &SqlUpdateExpr)> = Vec::with_capacity(assignments.len());
+    let mut updates: Vec<(ColumnId, BoundUpdateExpr)> = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments {
         let id = def
             .live_column_named(name)
             .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-        validate_update_expr_columns(expr, &def)?;
-        updates.push((id, expr));
+        updates.push((id, bind_update_expr(expr, &def, params)?));
     }
-    if let Some(pk_val) = single_pk_eq_literal(&def, filter) {
-        let Some((row_id, row)) = txn.get_by_pk(table_id, &[pk_val])? else {
-            return Ok(SqlResult::Affected(0));
-        };
-        let mut values: Vec<Value> = (0..def.columns.len())
-            .map(|i| {
-                row.slot(&def, ColumnId::new(u16::try_from(i).expect("fits")))
-                    .clone()
-            })
-            .collect();
-        for (id, expr) in &updates {
-            values[id.index()] = eval_update_expr(expr, &def, &row, params)?;
+    let any_pk = updates.iter().any(|(id, _)| def.is_key_column(*id));
+    let target = plan_dml_target(txn, table_id, table, &def, filter, !any_pk)?;
+    if matches!(target, DmlTarget::Empty) {
+        return Ok(SqlResult::Affected(0));
+    }
+    if !any_pk {
+        let mut changed_cols: Vec<ColumnId> = Vec::with_capacity(updates.len());
+        let mut slot_pos: Vec<usize> = Vec::with_capacity(updates.len());
+        for (id, _) in &updates {
+            let pos = match changed_cols.iter().position(|c| c == id) {
+                Some(p) => p,
+                None => {
+                    let p = changed_cols.len();
+                    changed_cols.push(*id);
+                    p
+                }
+            };
+            slot_pos.push(pos);
         }
-        txn.update(table_id, row_id, Row::new(values))?;
-        return Ok(SqlResult::Affected(1));
-    }
-    let mut affected = 0;
-    for key in keys_matching(txn, table, &def, filter)? {
-        let Some((row_id, row)) = txn.get_by_pk(table_id, &key)? else {
-            continue;
+        let affected = match target {
+            DmlTarget::Empty => 0,
+            DmlTarget::RowIds(ids) => {
+                txn.update_batch_with(table_id, &ids, &changed_cols, |row, out| {
+                    for ((_, expr), &pos) in updates.iter().zip(&slot_pos) {
+                        out[pos] = eval_bound_update_expr(expr, &def, row)?;
+                    }
+                    Ok(())
+                })?
+            }
+            DmlTarget::RowScan {
+                pushdown,
+                filter: bound_filter,
+            } => txn.update_rows_where(
+                table_id,
+                &changed_cols,
+                &pushdown,
+                |row| eval_row_filter(bound_filter.as_ref(), &def, row),
+                |row, out| {
+                    for ((_, expr), &pos) in updates.iter().zip(&slot_pos) {
+                        out[pos] = eval_bound_update_expr(expr, &def, row)?;
+                    }
+                    Ok(())
+                },
+            )?,
         };
+        return Ok(SqlResult::Affected(affected));
+    }
+    let DmlTarget::RowIds(ids) = target else {
+        unreachable!("allow_row_scan is false when any_pk is true");
+    };
+    let mut affected = 0;
+    for (row_id, row) in txn.get_many(table_id, &ids)? {
         let mut values: Vec<Value> = (0..def.columns.len())
             .map(|i| {
                 row.slot(&def, ColumnId::new(u16::try_from(i).expect("fits")))
@@ -870,7 +1045,7 @@ fn exec_update(
             })
             .collect();
         for (id, expr) in &updates {
-            values[id.index()] = eval_update_expr(expr, &def, &row, params)?;
+            values[id.index()] = eval_bound_update_expr(expr, &def, &row)?;
         }
         txn.update(table_id, row_id, Row::new(values))?;
         affected += 1;
@@ -881,21 +1056,20 @@ fn exec_update(
 fn exec_delete(txn: &mut Txn<'_>, table: &str, filter: Option<&SqlExpr>) -> Result<SqlResult> {
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
-    if let Some(pk_val) = single_pk_eq_literal(&def, filter) {
-        let Some((row_id, _)) = txn.get_by_pk(table_id, &[pk_val])? else {
-            return Ok(SqlResult::Affected(0));
-        };
-        txn.delete(table_id, row_id)?;
-        return Ok(SqlResult::Affected(1));
-    }
-    let mut affected = 0;
-    for key in keys_matching(txn, table, &def, filter)? {
-        let Some((row_id, _)) = txn.get_by_pk(table_id, &key)? else {
-            continue;
-        };
-        txn.delete(table_id, row_id)?;
-        affected += 1;
-    }
+    let affected = match plan_dml_target(txn, table_id, table, &def, filter, true)? {
+        DmlTarget::Empty => 0,
+        DmlTarget::RowIds(ids) if ids.len() == 1 => {
+            txn.delete(table_id, ids[0])?;
+            1
+        }
+        DmlTarget::RowIds(ids) => txn.delete_batch(table_id, &ids)?,
+        DmlTarget::RowScan {
+            pushdown,
+            filter: bound_filter,
+        } => txn.delete_rows_where(table_id, &pushdown, |row| {
+            eval_row_filter(bound_filter.as_ref(), &def, row)
+        })?,
+    };
     Ok(SqlResult::Affected(affected))
 }
 
