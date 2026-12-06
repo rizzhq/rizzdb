@@ -779,14 +779,38 @@ impl TableReader for LsmAuthority {
         projection: Projection<'a>,
         filter: &'a [ValueRange],
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        self.scan_filtered(ts, range, projection, filter, &[])
+    }
+
+    fn scan_filtered<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: &'a [ValueRange],
+        text_filters: &'a [rizzdb_core::TextFilter],
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
         assert_outside_commit_section();
         let Projection::Columns { def, columns } = projection else {
+            if !text_filters.is_empty() {
+                return Err(Error::Unsupported {
+                    message: "a filtered read of whole rows (the filter needs a projection's \
+                              definition)"
+                        .to_owned(),
+                });
+            }
             return LsmRowScan::open(self, ts, range, projection, filter);
         };
         if range != RowIdRange::all() {
+            if !text_filters.is_empty() {
+                return Err(Error::Unsupported {
+                    message: "text filter pushdown on a row-id range scan".to_owned(),
+                });
+            }
             return LsmRowScan::open(self, ts, range, projection, filter);
         }
         let positions = crate::chunked::column_positions(def, columns, filter)?;
+        crate::chunked::validate_text_filters(def, text_filters)?;
         let counters = self.env.counters.clone();
         let sink = Box::new(move |s: colscan::ColumnScanStats| {
             use std::sync::atomic::Ordering::Relaxed;
@@ -806,8 +830,12 @@ impl TableReader for LsmAuthority {
             .iter()
             .map(|f| (f.column.index(), f.clone()))
             .collect();
+        let text_filters_vec: Vec<(usize, rizzdb_core::TextFilter)> = text_filters
+            .iter()
+            .map(|f| (f.column.index(), f.clone()))
+            .collect();
         #[cfg(feature = "testing")]
-        if merge_all_forced() {
+        if merge_all_forced() && text_filters_vec.is_empty() {
             // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
             return Ok(Box::new(ColumnRead(colscan::LsmColumnScan::merge_all(
                 LsmRoot::column_scan_input(self.load()),
@@ -819,13 +847,14 @@ impl TableReader for LsmAuthority {
                 sink,
             )?)));
         }
-        Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new(
+        Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new_filtered(
             LsmRoot::column_scan_input(self.load()),
             ts,
             &self.schema().format,
             def,
             &positions,
             filter,
+            text_filters_vec,
             sink,
         )?)))
     }

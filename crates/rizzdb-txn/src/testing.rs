@@ -547,6 +547,23 @@ mod faulty {
                 faults: &self.faults,
             }))
         }
+        fn scan_filtered<'a>(
+            &'a self,
+            ts: Timestamp,
+            range: RowIdRange,
+            projection: Projection<'a>,
+            filter: &'a [rizzdb_core::ValueRange],
+            text_filters: &'a [rizzdb_core::TextFilter],
+        ) -> Result<Box<dyn ChunkedRead + 'a>> {
+            self.faults.check_read()?;
+            let inner = self
+                .reader
+                .scan_filtered(ts, range, projection, filter, text_filters)?;
+            Ok(Box::new(FaultyCursor {
+                inner,
+                faults: &self.faults,
+            }))
+        }
         fn scan_columns_owned(
             &self,
             ts: Timestamp,

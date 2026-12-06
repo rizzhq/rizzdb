@@ -3239,3 +3239,148 @@ fn update_and_delete_by_a_predicate_change_the_rows_a_select_returns() {
         );
     }
 }
+
+/// `LIKE` and `NOT LIKE` pushdown on `TableColumnsScan` drops the predicate from the residual
+/// filter and agrees with an unpushed scan across flushed runs, memtable, uncommitted writes,
+/// NULLs, and combined range predicates on both row-primary and column-primary tables.
+#[test]
+fn like_pushdown_matches_row_scan_with_overlay_and_nulls() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(Arc::new(SimVfs::new(9817)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE docs (id INT PRIMARY KEY, grp INT, body TEXT, tag TEXT) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        let mut model: std::collections::BTreeMap<i64, (i64, Option<String>, Option<String>)> =
+            std::collections::BTreeMap::new();
+        // Flushed rows (mix of PLAIN `body`, DICT `tag`, NULLs, empty strings, UTF-8).
+        for batch_start in (0..400i64).step_by(100) {
+            let mut vals = Vec::new();
+            for i in batch_start..batch_start + 100 {
+                let grp = i % 10;
+                let body = if i % 11 == 0 {
+                    None
+                } else if i % 7 == 0 {
+                    Some(format!("doc-{i}-kiba-čř"))
+                } else if i % 13 == 0 {
+                    Some(String::new())
+                } else {
+                    Some(format!("doc-{i}-plain"))
+                };
+                let tag = if i % 9 == 0 {
+                    None
+                } else {
+                    Some(format!("tag-{}", i % 5))
+                };
+                let b_sql = body
+                    .as_deref()
+                    .map_or("NULL".to_owned(), |s| format!("'{s}'"));
+                let t_sql = tag
+                    .as_deref()
+                    .map_or("NULL".to_owned(), |s| format!("'{s}'"));
+                vals.push(format!("({i}, {grp}, {b_sql}, {t_sql})"));
+                model.insert(i, (grp, body, tag));
+            }
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO docs VALUES {}", vals.join(", ")),
+            )
+            .unwrap();
+            if batch_start == 100 {
+                engine.checkpoint_flushing().unwrap();
+            }
+        }
+
+        // Verify EXPLAIN pushes LIKE into TableColumnsScan with no Filter residual.
+        let SqlResult::Explain(plan) = execute_sql(
+            &engine,
+            "EXPLAIN SELECT COUNT(*) FROM docs WHERE body LIKE '%kiba%'",
+        )
+        .unwrap() else {
+            panic!("expected explain");
+        };
+        assert!(
+            plan.contains("TableColumnsScan docs pushdown=body LIKE '%kiba%'"),
+            "{storage}: {plan}"
+        );
+        assert!(!plan.contains("Filter"), "{storage}: {plan}");
+
+        // Open a transaction with uncommitted insert, update, and delete overlaid on the scan.
+        let mut tx = engine.begin();
+        execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO docs VALUES (500, 3, 'own-kiba-new', 'tag-2'), (501, 3, NULL, 'tag-2')",
+        )
+        .unwrap();
+        model.insert(500, (3, Some("own-kiba-new".into()), Some("tag-2".into())));
+        model.insert(501, (3, None, Some("tag-2".into())));
+        execute_sql_in_txn(
+            &mut tx,
+            "UPDATE docs SET body = 'updated-kiba' WHERE id = 1",
+        )
+        .unwrap();
+        model.get_mut(&1).unwrap().1 = Some("updated-kiba".into());
+        execute_sql_in_txn(&mut tx, "DELETE FROM docs WHERE id = 7").unwrap();
+        model.remove(&7);
+
+        type RowPred = fn(&(i64, Option<String>, Option<String>)) -> bool;
+        let queries: &[(&str, RowPred)] = &[
+            (
+                "SELECT id, body FROM docs WHERE body LIKE '%kiba%' ORDER BY id",
+                |r| r.1.as_deref().is_some_and(|s| s.contains("kiba")),
+            ),
+            (
+                "SELECT id, body FROM docs WHERE body NOT LIKE '%kiba%' ORDER BY id",
+                |r| r.1.as_deref().is_some_and(|s| !s.contains("kiba")),
+            ),
+            (
+                "SELECT id, body FROM docs WHERE grp >= 3 AND body LIKE '%kiba%' ORDER BY id",
+                |r| r.0 >= 3 && r.1.as_deref().is_some_and(|s| s.contains("kiba")),
+            ),
+            (
+                "SELECT id, body FROM docs WHERE tag LIKE '%-2' AND body LIKE 'doc-%' ORDER BY id",
+                |r| {
+                    r.2.as_deref().is_some_and(|s| s.ends_with("-2"))
+                        && r.1.as_deref().is_some_and(|s| s.starts_with("doc-"))
+                },
+            ),
+            (
+                "SELECT id, body FROM docs WHERE body LIKE '%čř%' ORDER BY id",
+                |r| r.1.as_deref().is_some_and(|s| s.contains("čř")),
+            ),
+            (
+                "SELECT id, body FROM docs WHERE body LIKE '' ORDER BY id",
+                |r| r.1.as_deref() == Some(""),
+            ),
+        ];
+        for &(sql, pred) in queries {
+            let SqlResult::Query(rs) = execute_sql_in_txn(&mut tx, sql).unwrap() else {
+                panic!("expected query");
+            };
+            let got: Vec<(i64, Option<String>)> = rs
+                .to_rows()
+                .into_iter()
+                .map(|r| {
+                    let Value::Int64(id) = r[0] else { panic!() };
+                    let body = match &r[1] {
+                        Value::Null => None,
+                        Value::Text(s) => Some(s.to_string()),
+                        other => panic!("{other:?}"),
+                    };
+                    (id, body)
+                })
+                .collect();
+            let want: Vec<(i64, Option<String>)> = model
+                .iter()
+                .filter(|(_, r)| pred(r))
+                .map(|(&id, r)| (id, r.1.clone()))
+                .collect();
+            assert_eq!(got, want, "{storage}: {sql}");
+        }
+        tx.commit().unwrap();
+    }
+}

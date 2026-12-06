@@ -1030,7 +1030,7 @@ fn pushdown(e: &Engine, filter: rizzdb_query::Expr) -> Vec<rizzdb_core::ValueRan
         .filter(filter)
         .force_access_path(AccessPath::TableColumns);
     match explain(&e.begin(), &q).unwrap().scan {
-        rizzdb_query::Scan::TableColumns { pushdown } => pushdown,
+        rizzdb_query::Scan::TableColumns { pushdown, .. } => pushdown,
         other => panic!("{other:?}"),
     }
 }

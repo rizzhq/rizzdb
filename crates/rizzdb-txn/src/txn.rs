@@ -876,8 +876,24 @@ impl<'e> Txn<'e> {
         columns: &'t [ColumnId],
         filter: &'t [ValueRange],
     ) -> Result<crate::BatchStream<'t>> {
+        self.table_columns_filtered(t, columns, filter, &[])
+    }
+
+    /// Like [`Txn::table_columns`], additionally pushing `text_filters` (`LIKE` / `NOT LIKE`)
+    /// into the storage scan.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::table_columns`].
+    pub fn table_columns_filtered<'t>(
+        &'t self,
+        t: TableId,
+        columns: &'t [ColumnId],
+        filter: &'t [ValueRange],
+        text_filters: &'t [rizzdb_core::TextFilter],
+    ) -> Result<crate::BatchStream<'t>> {
         self.guarded(Some(t), || {
-            crate::BatchStream::open(self, t, Some(columns), false, filter)
+            crate::BatchStream::open_filtered(self, t, Some(columns), false, filter, text_filters)
         })
     }
 

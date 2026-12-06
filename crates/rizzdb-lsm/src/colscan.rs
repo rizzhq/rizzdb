@@ -51,7 +51,7 @@ use crate::group::{CheckedChunk, ChunkId, GroupMeta};
 use crate::memtable::{DeltaCursor, DeltaRoot};
 use crate::{RunHandle, Version};
 use rizzdb_core::{
-    Batch, Column, ColumnVec, DataType, Result, RowId, Timestamp, Value, ValueRange,
+    Batch, Column, ColumnVec, DataType, Result, RowId, TextFilter, Timestamp, Value, ValueRange,
 };
 
 #[cfg(feature = "testing")]
@@ -312,6 +312,9 @@ struct Loaded {
     folds: Vec<Fold>,
     /// Per scan slot, its chunk's dictionary for batches of codes.
     dicts: Vec<DictMemo>,
+    /// Per `LsmColumnScan::text_filters` entry, cached per-dictionary-entry pass mask for this
+    /// group (`Some(None)` = plain chunk, `Some(Some(mask))` = dictionary mask, `None` = unread).
+    text_dict_pass: Vec<Option<Option<Arc<[bool]>>>>,
     /// Merge winners: (output row, put index), puts ascending.
     pending: Vec<(u32, u32)>,
     /// The first position of the last sequence (a `continued` group's slices stop there).
@@ -439,6 +442,8 @@ pub struct LsmColumnScan {
     /// The filters, a conjunction tested in this order: each one's index in `slots` and its
     /// range.
     filters: Arc<[(usize, ValueRange)]>,
+    /// Text predicates (`LIKE` / `NOT LIKE`), tested after `filters` directly on stored text.
+    text_filters: Arc<[(usize, TextFilter)]>,
     /// Phase 16, per entry of `slots`: whether the reader drops it (reads `Null`), and its
     /// default (what a group without the slot reads).
     reads: Vec<(bool, Value)>,
@@ -490,6 +495,26 @@ impl LsmColumnScan {
         filters: Vec<(usize, ValueRange)>,
         sink: Box<dyn Fn(ColumnScanStats) + Send>,
     ) -> Result<Self> {
+        Self::new_filtered(input, ts, format, def, columns, filters, Vec::new(), sink)
+    }
+
+    /// Like [`LsmColumnScan::new`], additionally evaluating `text_filters` directly on stored
+    /// text chunks.
+    ///
+    /// # Errors
+    ///
+    /// A read error of a first entries block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_filtered(
+        input: ColumnScanInput,
+        ts: Timestamp,
+        format: &BlockFormat,
+        def: &rizzdb_core::TableDef,
+        columns: &[usize],
+        filters: Vec<(usize, ValueRange)>,
+        text_filters: Vec<(usize, TextFilter)>,
+        sink: Box<dyn Fn(ColumnScanStats) + Send>,
+    ) -> Result<Self> {
         let types = def.columns.iter().map(|c| c.data_type).collect();
         let mut slots = columns.to_vec();
         let filters: Arc<[(usize, ValueRange)]> = filters
@@ -500,6 +525,16 @@ impl LsmColumnScan {
                     slots.len() - 1
                 });
                 (k, r)
+            })
+            .collect();
+        let text_filters: Arc<[(usize, TextFilter)]> = text_filters
+            .into_iter()
+            .map(|(c, f)| {
+                let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
+                    slots.push(c);
+                    slots.len() - 1
+                });
+                (k, f)
             })
             .collect();
         let reads: Vec<(bool, Value)> = slots
@@ -577,6 +612,7 @@ impl LsmColumnScan {
             columns: columns.len(),
             slots,
             filters,
+            text_filters,
             reads,
             sources,
             stats,
@@ -761,6 +797,16 @@ impl LsmColumnScan {
                         }
                     }
                     if pass {
+                        for (fk, tf) in self.text_filters.iter() {
+                            self.stats.scan.filter_evaluations += 1;
+                            let col = &out.columns[*fk];
+                            if !tf.matches(&col.get(col.len() - 1)) {
+                                pass = false;
+                                break;
+                            }
+                        }
+                    }
+                    if pass {
                         out.row_ids.push(row_id(s));
                         self.stats.scan.rows_emitted += 1;
                     } else {
@@ -923,6 +969,10 @@ impl LsmColumnScan {
         self.filters
             .iter()
             .any(|(k, range)| self.excludes_by(meta, *k, range))
+            || self
+                .text_filters
+                .iter()
+                .any(|(k, tf)| self.excludes_by_text(meta, *k, tf))
     }
 
     /// [`Self::excludes`] for one filter.
@@ -938,6 +988,20 @@ impl LsmColumnScan {
         }
         let specs = self.specs.as_ref().expect("a column table");
         meta.zone(specs, c).is_some_and(|z| !z.may_match(range))
+    }
+
+    /// [`Self::excludes`] for one text filter.
+    fn excludes_by_text(&self, meta: &GroupMeta, k: usize, tf: &TextFilter) -> bool {
+        let (dropped, default) = &self.reads[k];
+        let c = self.slots[k];
+        if *dropped {
+            return !tf.matches(&Value::Null);
+        }
+        if c >= usize::from(meta.slots) {
+            return !tf.matches(default);
+        }
+        let specs = self.specs.as_ref().expect("a column table");
+        meta.zone(specs, c).is_some_and(|z| !z.may_match_text(tf))
     }
 
     /// Whether the chunks this scan reads stay in the block cache: when the chunks it may
@@ -1037,6 +1101,7 @@ impl LsmColumnScan {
         let cs = self.chunk_ids(meta);
         let read_ahead = h.scan_chunks(gi, &cs, keep)?;
         self.hint_ahead(i);
+        let n_text_filters = self.text_filters.len();
         let Source::Groups(g) = &mut self.sources[i] else {
             unreachable!("a format-2 source")
         };
@@ -1049,6 +1114,7 @@ impl LsmColumnScan {
             chunks: vec![None; n_slots],
             folds: (0..n_slots).map(|_| Fold::None).collect(),
             dicts: vec![DictMemo::Unread(0); n_slots],
+            text_dict_pass: vec![None; n_text_filters],
             pending: Vec::new(),
             last_start: None,
             counted_bulk: false,
@@ -1241,7 +1307,8 @@ impl LsmColumnScan {
                         #[cfg(feature = "testing")]
                         SELECT_SLICES.with(|c| c.set(c.get() + 1));
                         // The values are the kept rows' unless a later filter drops some.
-                        let rows = (at + 1 < filters.len()).then(|| passed.clone());
+                        let rows = (at + 1 < filters.len() || !self.text_filters.is_empty())
+                            .then(|| passed.clone());
                         filtered.push((fk, Decoded::Rows(col, rows)));
                         kept = Some(passed);
                     } else if 8 * m >= r.len() {
@@ -1298,6 +1365,97 @@ impl LsmColumnScan {
                             }
                         });
                         filtered.push((fk, Decoded::Candidates(col, prev)));
+                    }
+                }
+            }
+        }
+        let text_filters = self.text_filters.clone();
+        for (at, (fk, tf)) in text_filters.iter().enumerate() {
+            let fk = *fk;
+            let m = kept.as_ref().map_or(n, Vec::len);
+            if m == 0 {
+                break;
+            }
+            let need_out = fk < self.columns && !filtered.iter().any(|(c, _)| *c == fk);
+            match self.slot(i, fk)? {
+                SlotRead::Constant(v) => {
+                    self.stats.scan.filter_evaluations += m as u64;
+                    if !tf.matches(&v) {
+                        kept = Some(Vec::new());
+                    }
+                }
+                SlotRead::Chunk(chunk) => {
+                    let vc = chunk.slot();
+                    if kept.is_none() && n == r.len() {
+                        let cached_mask = {
+                            let Source::Groups(g) = &self.sources[i] else {
+                                unreachable!()
+                            };
+                            g.loaded.as_ref().expect("loaded").text_dict_pass[at].clone()
+                        };
+                        let dict_pass = match cached_mask {
+                            Some(m) => m,
+                            None => {
+                                let computed = vc
+                                    .dict_text_matches(tf)
+                                    .map_err(|reason| self.corrupt_in(i, &reason))?;
+                                let Source::Groups(g) = &mut self.sources[i] else {
+                                    unreachable!()
+                                };
+                                g.loaded.as_mut().expect("loaded").text_dict_pass[at] =
+                                    Some(computed.clone());
+                                computed
+                            }
+                        };
+                        let mut col = need_out.then(|| Column::empty(vc.spec().data_type));
+                        let mut passed = Vec::new();
+                        let evaluated = self.folded(i, fk, vc, r.clone(), |fused| {
+                            vc.select_text(
+                                r.clone(),
+                                tf,
+                                dict_pass.as_deref(),
+                                fused,
+                                &mut passed,
+                                col.as_mut(),
+                            )
+                        })?;
+                        self.stats.values_decoded += r.len() as u64;
+                        self.stats.scan.filter_evaluations += evaluated;
+                        if let Some(col) = col {
+                            let rows = (at + 1 < text_filters.len()).then(|| passed.clone());
+                            filtered.push((fk, Decoded::Rows(col, rows)));
+                        }
+                        kept = Some(passed);
+                    } else {
+                        let narrowed: Option<Vec<u32>> = kept
+                            .as_ref()
+                            .map(|kept| kept.iter().map(|x| cands.put(*x)).collect());
+                        let all;
+                        let at_puts = match (&narrowed, cands) {
+                            (Some(narrowed), _) => narrowed.as_slice(),
+                            (None, Candidates::Listed { puts, .. }) => puts,
+                            (None, Candidates::Run { .. }) => {
+                                all = (0..n).map(|x| cands.put(x)).collect::<Vec<u32>>();
+                                all.as_slice()
+                            }
+                        };
+                        let mut col = need_out.then(|| Column::empty(vc.spec().data_type));
+                        let mut passed_idx = Vec::new();
+                        let evaluated = vc
+                            .select_text_candidates(at_puts, tf, &mut passed_idx, col.as_mut())
+                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        self.stats.values_decoded += m as u64;
+                        self.stats.scan.filter_evaluations += evaluated;
+                        let prev = kept.take();
+                        let next_kept: Vec<usize> = match &prev {
+                            None => passed_idx,
+                            Some(prev) => passed_idx.iter().map(|&idx| prev[idx]).collect(),
+                        };
+                        if let Some(col) = col {
+                            let rows = (at + 1 < text_filters.len()).then(|| next_kept.clone());
+                            filtered.push((fk, Decoded::Rows(col, rows)));
+                        }
+                        kept = Some(next_kept);
                     }
                 }
             }
@@ -1774,6 +1932,12 @@ impl LsmColumnScan {
                         return Ok(());
                     }
                 }
+                for (k, tf) in self.text_filters.iter() {
+                    self.stats.scan.filter_evaluations += 1;
+                    if !tf.matches(&values[*k]) {
+                        return Ok(());
+                    }
+                }
                 out.row_ids.push(row_id(s));
                 self.stats.scan.rows_emitted += 1;
                 for (col, v) in out.columns.iter_mut().zip(&values) {
@@ -1785,6 +1949,12 @@ impl LsmColumnScan {
                 for (k, range) in self.filters.iter() {
                     self.stats.scan.filter_evaluations += 1;
                     if !range.matches(&cols[*k].get(0)) {
+                        return Ok(());
+                    }
+                }
+                for (k, tf) in self.text_filters.iter() {
+                    self.stats.scan.filter_evaluations += 1;
+                    if !tf.matches(&cols[*k].get(0)) {
                         return Ok(());
                     }
                 }
@@ -1807,6 +1977,27 @@ impl LsmColumnScan {
                             let p = put as usize;
                             self.stats.scan.filter_evaluations += vc
                                 .select(range, p..p + 1, &mut sel, None)
+                                .map_err(|r| self.corrupt_in(src, &r))?;
+                            !sel.is_empty()
+                        }
+                    };
+                    if !pass {
+                        return Ok(());
+                    }
+                }
+                for (k, tf) in self.text_filters.clone().iter() {
+                    let k = *k;
+                    let pass = match self.slot(src, k)? {
+                        SlotRead::Constant(v) => {
+                            self.stats.scan.filter_evaluations += 1;
+                            tf.matches(&v)
+                        }
+                        SlotRead::Chunk(chunk) => {
+                            let vc = chunk.slot();
+                            let mut sel = Vec::new();
+                            self.stats.values_decoded += 1;
+                            self.stats.scan.filter_evaluations += vc
+                                .select_text_candidates(&[put], tf, &mut sel, None)
                                 .map_err(|r| self.corrupt_in(src, &r))?;
                             !sel.is_empty()
                         }
@@ -1873,29 +2064,52 @@ impl LsmColumnScan {
     #[cfg(debug_assertions)]
     fn check_skipped(&self, h: &RunHandle, g: usize) -> Result<()> {
         let meta = &h.groups()[g];
-        // The first filter that excludes the group.
-        let Some((k, range)) = self
+        if let Some((k, range)) = self
             .filters
             .iter()
             .find(|(k, range)| self.excludes_by(meta, *k, range))
-        else {
+        {
+            let c = self.slots[*k];
+            if self.reads[*k].0 || c >= usize::from(meta.slots) {
+                return Ok(());
+            }
+            let chunk =
+                h.read_chunk_unaccounted(g, ChunkId::Slot(u16::try_from(c).expect("u16")))?;
+            let vc = chunk.slot();
+            let mut col = Column::with_capacity(vc.spec().data_type, vc.len());
+            vc.decode_range(0..vc.len(), &mut col, None)
+                .map_err(|r| corrupt(h, g, &r))?;
+            for j in 0..col.len() {
+                assert!(
+                    !range.matches(&col.get(j)),
+                    "a skipped group of {} holds a matching value",
+                    h.name()
+                );
+            }
             return Ok(());
-        };
-        let c = self.slots[*k];
-        if self.reads[*k].0 || c >= usize::from(meta.slots) {
-            return Ok(()); // a constant: `excludes` tested it
         }
-        let chunk = h.read_chunk_unaccounted(g, ChunkId::Slot(u16::try_from(c).expect("u16")))?;
-        let vc = chunk.slot();
-        let mut col = Column::with_capacity(vc.spec().data_type, vc.len());
-        vc.decode_range(0..vc.len(), &mut col, None)
-            .map_err(|r| corrupt(h, g, &r))?;
-        for j in 0..col.len() {
-            assert!(
-                !range.matches(&col.get(j)),
-                "a skipped group of {} holds a matching value",
-                h.name()
-            );
+        if let Some((k, tf)) = self
+            .text_filters
+            .iter()
+            .find(|(k, tf)| self.excludes_by_text(meta, *k, tf))
+        {
+            let c = self.slots[*k];
+            if self.reads[*k].0 || c >= usize::from(meta.slots) {
+                return Ok(());
+            }
+            let chunk =
+                h.read_chunk_unaccounted(g, ChunkId::Slot(u16::try_from(c).expect("u16")))?;
+            let vc = chunk.slot();
+            let mut col = Column::with_capacity(vc.spec().data_type, vc.len());
+            vc.decode_range(0..vc.len(), &mut col, None)
+                .map_err(|r| corrupt(h, g, &r))?;
+            for j in 0..col.len() {
+                assert!(
+                    !tf.matches(&col.get(j)),
+                    "a skipped group of {} holds a matching text value",
+                    h.name()
+                );
+            }
         }
         Ok(())
     }

@@ -1998,3 +1998,174 @@ fn get_matches_decode_range_across_all_encodings() {
         }
     }
 }
+
+/// `ValueChunk::select_text` and `select_text_candidates` match decode-then-filter on both
+/// `PLAIN` and `DICT` text chunks (with and without NULLs, empty strings, multibyte UTF-8,
+/// boundary-straddling substrings, `LIKE` and `NOT LIKE`, subranges, and fused checks).
+#[test]
+fn select_text_equals_decode_then_filter() {
+    // Include adjacent rows whose concatenation forms "abcd" ("..ab" + "cd..") to verify
+    // whole-buffer search never matches across row boundaries.
+    let mut plain_vals: Vec<Value> = vec![
+        Value::text("xxab"),
+        Value::text("cdyy"),
+        Value::text(""),
+        Value::text("čřab_cdž"),
+    ];
+    for i in 0..90 {
+        plain_vals.push(if i % 9 == 0 {
+            Value::Null
+        } else if i % 13 == 0 {
+            Value::text("")
+        } else if i % 7 == 0 {
+            Value::text(&format!("row-{i}-kiba-end"))
+        } else if i % 5 == 0 {
+            Value::text(&format!("pref-čř-{i}"))
+        } else {
+            Value::text(&format!("other-{i}-tail"))
+        });
+    }
+    let dict_vals: Vec<Value> = (0..96)
+        .map(|i| match i % 6 {
+            0 => Value::Null,
+            1 => Value::text("alpha-kiba"),
+            2 => Value::text("beta-ab"),
+            3 => Value::text("cd-gamma"),
+            4 => Value::text("čř-delta"),
+            _ => Value::text(""),
+        })
+        .collect();
+    let plain_non_null: Vec<Value> = plain_vals
+        .iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            Value::Null => Value::text(&format!("nonnull-{i}")),
+            other => other.clone(),
+        })
+        .collect();
+    let dict_non_null: Vec<Value> = dict_vals
+        .iter()
+        .map(|v| match v {
+            Value::Null => Value::text("alpha-kiba"),
+            other => other.clone(),
+        })
+        .collect();
+
+    let patterns = [
+        ("%kiba%", false),
+        ("%kiba%", true),
+        ("%abcd%", false),
+        ("%abcd%", true),
+        ("%ab%", false),
+        ("%čř%", false),
+        ("pref-%", false),
+        ("%-end", false),
+        ("%row%end%", false),
+        ("____", false),
+        ("", false),
+        ("", true),
+        ("%%", false),
+        ("%%", true),
+    ];
+
+    for (name, nullable, vals, want_enc) in [
+        ("plain-null", true, &plain_vals, Encoding::Plain),
+        ("plain-nn", false, &plain_non_null, Encoding::Plain),
+        ("dict-null", true, &dict_vals, Encoding::Dict),
+        ("dict-nn", false, &dict_non_null, Encoding::Dict),
+    ] {
+        let s = spec(DataType::Text, nullable);
+        let (enc, bytes) = encode(s, vals);
+        assert_eq!(enc, want_enc, "{name}");
+        let n = vals.len();
+        let structural = ValueChunk::structural(bytes.clone(), s, n as u32).unwrap();
+        let refs: Vec<&Value> = vals.iter().filter(|v| !matches!(v, Value::Null)).collect();
+        let nulls = vals.iter().filter(|v| matches!(v, Value::Null)).count() as u32;
+        let zone = Zone::of(&refs, nulls);
+        let full = ValueChunk::full_zoned(bytes, s, n as u32, Some(&zone)).unwrap();
+
+        for (pat, negated) in patterns {
+            let tf = TextFilter::like(rizzdb_core::ColumnId::ZERO, pat, negated);
+            let want_idx: Vec<usize> = vals
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| tf.matches(v).then_some(i))
+                .collect();
+            let want_vals: Vec<Value> = want_idx.iter().map(|&i| vals[i].clone()).collect();
+
+            for (mode, chunk) in [("structural", &structural), ("full", &full)] {
+                let mask = chunk.dict_text_matches(&tf).unwrap();
+                // Whole chunk with fused check + out = Some
+                let mut f = FusedCheck::new(chunk);
+                let mut kept = Vec::new();
+                let mut col = Column::empty(DataType::Text);
+                chunk
+                    .select_text(
+                        0..n,
+                        &tf,
+                        mask.as_deref(),
+                        Some(&mut f),
+                        &mut kept,
+                        Some(&mut col),
+                    )
+                    .unwrap();
+                f.finish(chunk, Some(&zone)).unwrap();
+                assert_eq!(kept, want_idx, "{name} {mode} {pat} neg={negated}");
+                assert_eq!(
+                    decoded_of(&col),
+                    want_vals,
+                    "{name} {mode} {pat} neg={negated}"
+                );
+
+                // Sliced across boundaries with out = None and fused check
+                let mut f2 = FusedCheck::new(chunk);
+                let mut kept_sliced = Vec::new();
+                for cut in [0..17, 17..65, 65..n] {
+                    let mut part = Vec::new();
+                    chunk
+                        .select_text(
+                            cut.clone(),
+                            &tf,
+                            mask.as_deref(),
+                            Some(&mut f2),
+                            &mut part,
+                            None,
+                        )
+                        .unwrap();
+                    kept_sliced.extend(part.into_iter().map(|x| x + cut.start));
+                }
+                f2.finish(chunk, Some(&zone)).unwrap();
+                assert_eq!(
+                    kept_sliced, want_idx,
+                    "sliced {name} {mode} {pat} neg={negated}"
+                );
+
+                // Candidate selection on every 3rd row
+                let sel: Vec<u32> = (0..n as u32).step_by(3).collect();
+                let want_cand_idx: Vec<usize> = sel
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(x, &slot)| tf.matches(&vals[slot as usize]).then_some(x))
+                    .collect();
+                let want_cand_vals: Vec<Value> = want_cand_idx
+                    .iter()
+                    .map(|&x| vals[sel[x] as usize].clone())
+                    .collect();
+                let mut cand_kept = Vec::new();
+                let mut cand_col = Column::empty(DataType::Text);
+                chunk
+                    .select_text_candidates(&sel, &tf, &mut cand_kept, Some(&mut cand_col))
+                    .unwrap();
+                assert_eq!(
+                    cand_kept, want_cand_idx,
+                    "cand {name} {mode} {pat} neg={negated}"
+                );
+                assert_eq!(
+                    decoded_of(&cand_col),
+                    want_cand_vals,
+                    "cand vals {name} {mode} {pat} neg={negated}"
+                );
+            }
+        }
+    }
+}

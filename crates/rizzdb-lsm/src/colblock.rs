@@ -255,6 +255,54 @@ impl Zone {
         above && below
     }
 
+    /// Whether some non-NULL value of a `Text` slot could satisfy `filter` (no false negatives).
+    pub fn may_match_text(&self, filter: &rizzdb_core::TextFilter) -> bool {
+        let Some(ZoneValue::Bytes(min_b)) = &self.min else {
+            return false; // only NULLs: NULL never matches
+        };
+        let max_b = match &self.max {
+            Some(ZoneValue::Bytes(b)) => Some(&**b),
+            _ => None,
+        };
+        // Non-rounded equal bounds imply every non-NULL value equals `min_b` exactly.
+        if !self.rounded
+            && max_b == Some(&**min_b)
+            && let Ok(s) = std::str::from_utf8(min_b)
+        {
+            return filter.matches_str(s);
+        }
+        if !filter.negated {
+            match &filter.pattern {
+                rizzdb_core::LikePattern::Exact(p) => {
+                    let pb = p.as_bytes();
+                    if &**min_b > pb {
+                        return false;
+                    }
+                    if let Some(mb) = max_b
+                        && mb < pb
+                    {
+                        return false;
+                    }
+                }
+                rizzdb_core::LikePattern::Pieces { prefix, .. } if !prefix.is_empty() => {
+                    let pb = prefix.as_bytes();
+                    if let Some(mb) = max_b
+                        && mb < pb
+                    {
+                        return false;
+                    }
+                    if let Some(upper) = round_up(pb)
+                        && &**min_b >= upper.as_slice()
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     /// Heap bytes outside the struct (Text bounds).
     pub fn heap_bytes(&self) -> usize {
         [&self.min, &self.max]

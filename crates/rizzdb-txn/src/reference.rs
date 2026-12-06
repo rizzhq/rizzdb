@@ -701,6 +701,17 @@ impl TableReader for RefAuthority {
         chunked::scan(self, ts, range, projection, filter)
     }
 
+    fn scan_filtered<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: &'a [ValueRange],
+        text_filters: &'a [rizzdb_core::TextFilter],
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        chunked::scan_filtered(self, ts, range, projection, filter, text_filters)
+    }
+
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
