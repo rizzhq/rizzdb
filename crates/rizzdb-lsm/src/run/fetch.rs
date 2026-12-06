@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use rizzdb_core::{Error, Result, Row, Timestamp, Value};
+use rizzdb_core::{Column, Error, Result, Row, Timestamp, Value};
 
 use super::{Block, RunHandle, RunValue, Seek, Tree, Values};
 #[cfg(doc)]
@@ -319,6 +319,20 @@ impl RunHandle {
                 rizzdb_core::profile::count(rizzdb_core::profile::Counter::FileHints, 1);
                 self.file_will_need(self.chunk_at(g, c), r.len() as u64);
             }
+        }
+    }
+
+    /// A read-ahead hint for entries block `b` when not cached (`file_hints` counts the
+    /// range), overlapping upcoming block reads on a latency-bound disk.
+    fn will_need_block(&self, b: usize) {
+        let entry = self.index.entry(b);
+        let cached = self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.peek(self.id(), entry.offset).is_some());
+        if entry.len > 0 && !cached {
+            rizzdb_core::profile::count(rizzdb_core::profile::Counter::FileHints, 1);
+            self.file_will_need(entry.offset, u64::from(entry.len));
         }
     }
 
@@ -887,10 +901,7 @@ impl RunHandle {
                 let i = block.search(&before);
                 if i < block.len() && block.key(i) == key {
                     let value = match slots {
-                        None => block
-                            .value(i)
-                            .map_err(|r| self.corrupt_block(b, r))?
-                            .cloned(),
+                        None => block.build_row(i).map_err(|r| self.corrupt_block(b, r))?,
                         Some(slots) => block
                             .value_columns(i, slots)
                             .map_err(|r| self.corrupt_block(b, r))?
@@ -963,13 +974,64 @@ impl RunHandle {
         Ok(out)
     }
 
+    /// Plans which distinct entries blocks cover `pending` keys after key-range and Bloom
+    /// checks, returning `(hit_keys, block_ranges)` where each `(b, start, end)` names block
+    /// `b` and the slice `&hit_keys[start..end]` of key indices falling in `b`.
+    fn plan_entry_blocks(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        pending: &[usize],
+        at: Timestamp,
+    ) -> (Vec<usize>, Vec<(usize, usize, usize)>) {
+        let mut hit_keys = Vec::with_capacity(pending.len());
+        let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut hint = 0;
+        for &k in pending {
+            let key = keys[k];
+            if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
+                continue;
+            }
+            let passed = self.filter.may_contain(hashes[k]);
+            if let Some(cache) = &self.cache {
+                cache.count_filter_probe(passed);
+            }
+            if !passed {
+                continue;
+            }
+            let seek = Seek::At(key, at);
+            let before = seek.before();
+            match self.index.search_from(hint, &before) {
+                None => {
+                    hint = self.index.count;
+                    if let Some(cache) = &self.cache {
+                        cache.count_filter_false_positive();
+                    }
+                }
+                Some(b) => {
+                    hint = b;
+                    let idx = hit_keys.len();
+                    hit_keys.push(k);
+                    if let Some(last) = blocks.last_mut()
+                        && last.0 == b
+                    {
+                        last.2 = idx + 1;
+                    } else {
+                        blocks.push((b, idx, idx + 1));
+                    }
+                }
+            }
+        }
+        (hit_keys, blocks)
+    }
+
     /// The batched point read of a run (Phase 21 item 7): for each `pending` index `k` (keys
     /// ascending), the newest entry of `keys[k]` at or below `at`, stored in `out[k]`; keys
     /// without one are left `None`. Each key is checked against the key range and the Bloom
     /// filter (counted as in [`RunHandle::get`]); the index search gallops forward from the
-    /// previous key's block and the current block is reused while the next key falls in it,
-    /// so each needed block is touched once. With `slots`, a put of the row tree is decoded
-    /// projected ([`Block::value_columns`], packed by [`sparse_row`]).
+    /// previous key's block and each needed block is touched once (hinted ahead when more than
+    /// one block is needed). With `slots`, a put of the row tree is decoded projected
+    /// ([`Block::value_columns`], packed by [`sparse_row`]).
     ///
     /// # Errors
     ///
@@ -987,79 +1049,124 @@ impl RunHandle {
         if self.grouped() {
             return self.get_sorted_groups(keys, hashes, pending, at, slots, out);
         }
-        let mut hint = 0;
-        let mut current: Option<(usize, Arc<Block>, usize)> = None;
-        for &k in pending {
-            let key = keys[k];
-            if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
-                continue;
+        let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
+        if blocks.len() > 1 {
+            for &(b, ..) in blocks.iter().take(super::FETCH_HINT_AHEAD) {
+                self.will_need_block(b);
             }
-            let passed = self.filter.may_contain(hashes[k]);
-            if let Some(cache) = &self.cache {
-                cache.count_filter_probe(passed);
+        }
+        for (bi, &(b, start, end)) in blocks.iter().enumerate() {
+            if blocks.len() > 1
+                && let Some(&(next_b, ..)) = blocks.get(bi + super::FETCH_HINT_AHEAD)
+            {
+                self.will_need_block(next_b);
             }
-            if !passed {
-                continue;
-            }
-            let seek = Seek::At(key, at);
-            let before = seek.before();
-            // Phase 39: if the next sorted key still falls within the currently held block
-            // (its last entry is not before `(key, at)`), skip the run-index search and resume
-            // at `next_i` (O(1) for sequential RowIds).
-            let in_current = current.as_ref().is_some_and(|(_, blk, _)| {
-                let len = blk.len();
-                len > 0 && !before(blk.key(len - 1), blk.ts(len - 1))
-            });
-            let block_and_start = if in_current {
-                let (b, blk, next_i) = current.as_ref().expect("checked");
-                Some((*b, blk.clone(), *next_i))
-            } else {
-                match self.index.search_from(hint, &before) {
-                    None => {
-                        hint = self.index.count;
-                        None
-                    }
-                    Some(b) => {
-                        hint = b;
-                        let block = match &current {
-                            Some((i, blk, _)) if *i == b => blk.clone(),
-                            _ => self.block(b)?,
-                        };
-                        current = Some((b, block.clone(), 0));
-                        Some((b, block, 0))
-                    }
+            let block = self.block(b)?;
+            let mut start_i = 0;
+            for &k in &hit_keys[start..end] {
+                let key = keys[k];
+                let seek = Seek::At(key, at);
+                let before = seek.before();
+                let i = block.search_from(start_i, &before);
+                start_i = i;
+                if i < block.len() && block.key(i) == key {
+                    let value = match slots {
+                        None => block.build_row(i).map_err(|r| self.corrupt_block(b, r))?,
+                        Some(slots) => block
+                            .value_columns(i, slots)
+                            .map_err(|r| self.corrupt_block(b, r))?
+                            .map(|v| RunValue::Row(sparse_row(slots, v))),
+                    };
+                    out[k] = Some((block.ts(i), value));
+                } else if let Some(cache) = &self.cache {
+                    cache.count_filter_false_positive();
                 }
-            };
-            let found = match block_and_start {
-                None => None,
-                Some((b, block, start_i)) => {
-                    let i = block.search_from(start_i, &before);
-                    if let Some((_, _, next_i)) = &mut current {
-                        *next_i = i;
-                    }
-                    if i < block.len() && block.key(i) == key {
-                        let value = match slots {
-                            None => block
-                                .value(i)
-                                .map_err(|r| self.corrupt_block(b, r))?
-                                .cloned(),
-                            Some(slots) => block
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched columnar point read over an entries run: appends projected columns directly
+    /// from lazy row bytes via [`Block::append_columns`] without materializing a `Row` per
+    /// hit, falling back to `read` for tombstones, pre-decoded rows, or rows from an older
+    /// schema missing a requested slot.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn get_sorted_entries_columns(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        pending: &[usize],
+        at: Timestamp,
+        slots: &[usize],
+        wanted: &[(usize, usize)],
+        resolved: &mut [bool],
+        gathered: &mut [bool],
+        gathered_keys: &mut Vec<usize>,
+        cols: &mut [Column],
+        read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
+    ) -> Result<()> {
+        debug_assert!(!self.grouped(), "entries runs only");
+        let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
+        if blocks.len() > 1 {
+            for &(b, ..) in blocks.iter().take(super::FETCH_HINT_AHEAD) {
+                self.will_need_block(b);
+            }
+        }
+        let mut missing = Vec::new();
+        for (bi, &(b, start, end)) in blocks.iter().enumerate() {
+            if blocks.len() > 1
+                && let Some(&(next_b, ..)) = blocks.get(bi + super::FETCH_HINT_AHEAD)
+            {
+                self.will_need_block(next_b);
+            }
+            let block = self.block(b)?;
+            let mut start_i = 0;
+            for &k in &hit_keys[start..end] {
+                let key = keys[k];
+                let seek = Seek::At(key, at);
+                let before = seek.before();
+                let i = block.search_from(start_i, &before);
+                start_i = i;
+                if i < block.len() && block.key(i) == key {
+                    let prev_len = cols.first().map_or(0, Column::len);
+                    missing.clear();
+                    if block
+                        .append_columns(i, wanted, cols, &mut missing)
+                        .map_err(|r| self.corrupt_block(b, r))?
+                    {
+                        if missing.is_empty() {
+                            resolved[k] = true;
+                            gathered[k] = true;
+                            gathered_keys.push(k);
+                        } else {
+                            for c in cols.iter_mut() {
+                                c.truncate(prev_len);
+                            }
+                            let value = block
                                 .value_columns(i, slots)
                                 .map_err(|r| self.corrupt_block(b, r))?
-                                .map(|v| RunValue::Row(sparse_row(slots, v))),
-                        };
-                        Some((block.ts(i), value))
+                                .map(|v| RunValue::Row(sparse_row(slots, v)));
+                            resolved[k] = true;
+                            read.push((k, block.ts(i), value));
+                        }
                     } else {
-                        None
+                        let value = if block.is_put(i) {
+                            block
+                                .value_columns(i, slots)
+                                .map_err(|r| self.corrupt_block(b, r))?
+                                .map(|v| RunValue::Row(sparse_row(slots, v)))
+                        } else {
+                            None
+                        };
+                        resolved[k] = true;
+                        read.push((k, block.ts(i), value));
                     }
-                }
-            };
-            match found {
-                Some(f) => out[k] = Some(f),
-                None => {
-                    if let Some(cache) = &self.cache {
-                        cache.count_filter_false_positive();
-                    }
+                } else if let Some(cache) = &self.cache {
+                    cache.count_filter_false_positive();
                 }
             }
         }

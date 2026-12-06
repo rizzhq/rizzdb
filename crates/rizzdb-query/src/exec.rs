@@ -137,29 +137,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             }
             Batch { row_ids, columns }
         }
-        Scan::RowPoints { keys } => {
-            let mut rows: Vec<(RowId, Vec<Value>)> = reader
-                .get_many_by_pk_projected(t, keys, &plan.needed)?
-                .into_iter()
-                .flatten()
-                .collect();
-            // In `RowId` order, as every scan (float sums depend on the row order).
-            rows.sort_by_key(|(id, _)| *id);
-            let mut columns: Vec<Column> = plan
-                .needed
-                .iter()
-                .map(|c| Column::with_capacity(plan.def.columns[c.index()].data_type, rows.len()))
-                .collect();
-            for (_, values) in &rows {
-                for (col, v) in columns.iter_mut().zip(values) {
-                    col.push(v);
-                }
-            }
-            Batch {
-                row_ids: rows.iter().map(|(id, _)| *id).collect(),
-                columns,
-            }
-        }
+        Scan::RowPoints { keys } => reader.get_many_by_pk_batch(t, keys, &plan.needed)?,
         Scan::RowRange { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::RowRange { range, .. } => match reader.scan_range_columns(t, range, &plan.needed)? {
             Some(batch) => by_row_id(batch),

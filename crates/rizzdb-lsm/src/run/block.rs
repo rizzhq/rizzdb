@@ -4,9 +4,11 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use rizzdb_core::{Column, Physical, Row, Timestamp, Value};
-use rizzdb_log::codec::{Reader, append_walked_row_slots, skip_row};
+use rizzdb_log::codec::{Reader, append_walked_row_slots, skip_row_framing};
 
-use super::{RunValue, TRAILER_LEN, Tree, count_row_materialized, decode_value, get_bytes, u32_at};
+use super::{
+    RunValue, TRAILER_LEN, Tree, count_row_materialized, decode_value, get_bytes, u32_at, u64_at,
+};
 use crate::colblock::ColumnSpec;
 use crate::group::{CheckedChunk, CheckedGroup, GroupMeta};
 use crate::key::{entry_cmp, row_key};
@@ -30,18 +32,28 @@ pub struct Block {
 /// One lazily decoded put value of an entries-format block: the decode's result, kept.
 type LazyCell = std::sync::OnceLock<std::result::Result<Option<RunValue>, String>>;
 
-/// The values of a block: decoded at once (key-tree entries, 8-byte owners), decoded on
-/// first access from the kept raw bytes (row-tree entries, Phase 21: the framing was walked
-/// at decode, the value itself is checked when decoded), or materialized row by row from a
-/// checked column block (Phase 15 decision 9: infallible after the whole-block check).
+/// The values of a block: validated in place on the kept raw bytes with one offset array per
+/// entry (`RawKeys` for key/index trees, `LazyEntries` for row trees), eagerly decoded rows
+/// (`Eager`), or materialized row by row from a checked column block or cached chunks.
 #[derive(Debug)]
 pub(super) enum Values {
     Eager(Box<[Option<RunValue>]>),
+    /// Key-tree (`Tree::Keys`) or ordered-index (`Tree::Index`) block kept in its encoded bytes
+    /// with one `u32` entry offset per entry. Avoids copying keys, timestamps, and 32-byte
+    /// `RunValue` slots on every uncached point read; `cells` is allocated only if a caller
+    /// borrows `&RunValue` through [`Block::value`].
+    RawKeys {
+        raw: Box<[u8]>,
+        offsets: Box<[u32]>,
+        cells: std::sync::OnceLock<Box<[Option<RunValue>]>>,
+    },
+    /// Row-tree (`Tree::Rows`) entries block kept in its encoded bytes with one `u32` entry
+    /// offset per entry; `cells` is allocated lazily only if [`Block::value`] is called (never
+    /// for projected `value_columns` / `append_columns` / `raw_put_bytes` reads).
     LazyEntries {
         raw: Box<[u8]>,
-        /// Per entry, the put value's bytes in `raw` (`None`: a tombstone).
-        ranges: Box<[Option<(u32, u32)>]>,
-        cells: Box<[LazyCell]>,
+        offsets: Box<[u32]>,
+        cells: std::sync::OnceLock<Box<[LazyCell]>>,
         /// Counts the decodes ([`crate::cache::CacheStats::entry_values_decoded`]).
         decoded: Option<Arc<std::sync::atomic::AtomicU64>>,
     },
@@ -122,9 +134,10 @@ impl Block {
 
     /// Decodes a block of `tree` (trailer included), keeping `bytes`: checks the CRC, the
     /// framing, the entry count, the entry order and the row-key lengths. Key-tree values are
-    /// decoded at once; a row-tree value's framing is walked without allocating (type tags
-    /// and lengths: no UTF-8 check, no JSON parse) and the value itself is decoded, with every
-    /// check, on first access ([`Block::value`], Phase 21). Total on any input.
+    /// validated at once and read in place from `bytes`; a row-tree value's framing is walked
+    /// without allocating (type tags and lengths: no UTF-8 check, no JSON parse) and the value
+    /// itself is decoded, with every check, on first access ([`Block::value`]). Total on any
+    /// input.
     ///
     /// # Errors
     ///
@@ -134,7 +147,6 @@ impl Block {
     }
 
     fn decode_mode(bytes: Vec<u8>, tree: Tree, eager: bool) -> std::result::Result<Self, String> {
-        let eager = eager || tree.is_key_form();
         if bytes.len() < TRAILER_LEN {
             return Err("block truncated".to_owned());
         }
@@ -143,20 +155,23 @@ impl Block {
             return Err("block CRC".to_owned());
         }
         let count = u32_at(&bytes, body - 4) as usize;
-        let mut r = Reader::new(&bytes[..body - 4]);
+        let payload_len = body - 4;
         // Each entry takes at least 13 bytes, so the count bounds the allocations.
-        if count == 0 || count.saturating_mul(13) > r.remaining() {
+        if count == 0 || count.saturating_mul(13) > payload_len {
             return Err(format!("block entry count {count}"));
         }
-        // A row key is 8 bytes; longer keys grow the buffer.
+        if tree.is_key_form() {
+            return Self::decode_raw_keys(bytes, tree, count, payload_len);
+        }
+        if !eager {
+            return Self::decode_lazy_rows(bytes, count, payload_len);
+        }
+        let mut r = Reader::new(&bytes[..payload_len]);
         let mut keys = Vec::with_capacity(count * 8);
-        let mut key_ends = Vec::with_capacity(count);
         let mut ts = Vec::with_capacity(count);
-        let mut values = Vec::with_capacity(if eager { count } else { 0 });
-        let mut ranges = Vec::with_capacity(if eager { 0 } else { count });
-        let mut prev: Option<(usize, Timestamp)> = None;
+        let mut values = Vec::with_capacity(count);
+        let mut prev: Option<(&[u8], Timestamp)> = None;
         let mut value_heap = 0;
-        let base = bytes.as_ptr() as usize;
         for _ in 0..count {
             let key = get_bytes(&mut r)?;
             let t = Timestamp::new(r.u64()?);
@@ -165,87 +180,151 @@ impl Block {
                 1 => Some(get_bytes(&mut r)?),
                 k => return Err(format!("entry kind {k}")),
             };
-            match eager {
-                true => {
-                    let v = value.map(|v| decode_value(tree, key, v)).transpose()?;
-                    value_heap += v.as_ref().map_or(0, value_heap_bytes);
-                    values.push(v);
-                }
-                false => {
-                    let range = match value {
-                        None => None,
-                        Some(v) => {
-                            if key.len() != 8 {
-                                return Err(format!("row key of {} bytes", key.len()));
-                            }
-                            let mut vr = Reader::new(v);
-                            let (_, heap) = skip_row(&mut vr)?;
-                            vr.finish()?;
-                            value_heap += heap;
-                            let start = v.as_ptr() as usize - base;
-                            let end = start + v.len();
-                            Some((
-                                u32::try_from(start).map_err(|_| "block too long")?,
-                                u32::try_from(end).map_err(|_| "block too long")?,
-                            ))
-                        }
-                    };
-                    ranges.push(range);
-                }
+            let v = value.map(|v| decode_value(tree, key, v)).transpose()?;
+            value_heap += v.as_ref().map_or(0, value_heap_bytes);
+            values.push(v);
+            if let Some((pk, pt)) = prev
+                && entry_cmp((pk, pt), (key, t)) != Ordering::Less
+            {
+                return Err("block entries out of order".to_owned());
             }
-            if let Some((start, pt)) = prev {
-                let pk = &keys[start..];
-                if entry_cmp((pk, pt), (key, t)) != Ordering::Less {
-                    return Err("block entries out of order".to_owned());
-                }
-            }
-            if tree == Tree::Rows && key.len() != 8 {
+            if key.len() != 8 {
                 return Err(format!("row key of {} bytes", key.len()));
             }
-            if matches!(tree, Tree::Index(_)) && key.len() < 8 {
-                return Err(format!("index entry of {} bytes", key.len()));
-            }
-            prev = Some((keys.len(), t));
+            prev = Some((key, t));
             keys.extend_from_slice(key);
-            key_ends.push(u32::try_from(keys.len()).map_err(|_| "block keys too long")?);
             ts.push(t.get());
         }
         r.finish()?;
         let encoded_len = bytes.len();
-        // The cache holds an `Arc<Block>`: its counts and the struct, then the arrays and the
-        // values' own allocations. A lazy block keeps its raw bytes instead and is charged
-        // what it holds: no value yet (each first decode adds its value's heap to `grown`).
-        let (values, per_entry, value_heap, raw) = if eager {
-            (
-                Values::Eager(values.into()),
-                std::mem::size_of::<Option<RunValue>>(),
-                value_heap,
-                0,
-            )
-        } else {
-            (
-                Values::LazyEntries {
-                    raw: bytes.into_boxed_slice(),
-                    ranges: ranges.into(),
-                    cells: (0..count).map(|_| LazyCell::new()).collect(),
-                    decoded: None,
-                },
-                std::mem::size_of::<Option<(u32, u32)>>() + std::mem::size_of::<LazyCell>(),
-                0,
-                encoded_len,
-            )
-        };
         let charge = 16
             + std::mem::size_of::<Self>()
             + keys.len()
-            + count * (4 + 8 + per_entry)
-            + value_heap
-            + raw;
+            + count * (8 + std::mem::size_of::<Option<RunValue>>())
+            + value_heap;
         Ok(Self {
             keys: keys.into(),
-            key_ends: key_ends.into(),
+            key_ends: Box::default(),
             ts: ts.into(),
-            values,
+            values: Values::Eager(values.into()),
+            encoded_len,
+            charge: charge as u64,
+            grown: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Validates a `Tree::Keys` or `Tree::Index` block in place over `bytes` with a single
+    /// `offsets` allocation (`count * 4` bytes).
+    fn decode_raw_keys(
+        bytes: Vec<u8>,
+        tree: Tree,
+        count: usize,
+        payload_len: usize,
+    ) -> std::result::Result<Self, String> {
+        let mut offsets = Vec::with_capacity(count);
+        let mut prev: Option<(&[u8], Timestamp)> = None;
+        {
+            let mut r = Reader::new(&bytes[..payload_len]);
+            for _ in 0..count {
+                let entry_start = payload_len - r.remaining();
+                offsets.push(u32::try_from(entry_start).map_err(|_| "block too long")?);
+                let key = get_bytes(&mut r)?;
+                let t = Timestamp::new(r.u64()?);
+                match r.u8()? {
+                    0 => {}
+                    1 => {
+                        let v = get_bytes(&mut r)?;
+                        let _ = decode_value(tree, key, v)?;
+                    }
+                    k => return Err(format!("entry kind {k}")),
+                }
+                if let Some((pk, pt)) = prev
+                    && entry_cmp((pk, pt), (key, t)) != Ordering::Less
+                {
+                    return Err("block entries out of order".to_owned());
+                }
+                if matches!(tree, Tree::Index(_)) && key.len() < 8 {
+                    return Err(format!("index entry of {} bytes", key.len()));
+                }
+                prev = Some((key, t));
+            }
+            r.finish()?;
+        }
+        let encoded_len = bytes.len();
+        let raw = bytes.into_boxed_slice();
+        let offsets = offsets.into_boxed_slice();
+        let charge = 16 + std::mem::size_of::<Self>() + offsets.len() * 4 + raw.len();
+        Ok(Self {
+            keys: Box::default(),
+            key_ends: Box::default(),
+            ts: Box::default(),
+            values: Values::RawKeys {
+                raw,
+                offsets,
+                cells: std::sync::OnceLock::new(),
+            },
+            encoded_len,
+            charge: charge as u64,
+            grown: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Validates a `Tree::Rows` block lazily in place over `bytes` with a single `offsets`
+    /// allocation (`count * 4` bytes); `cells` is allocated only if whole-row [`Block::value`]
+    /// is called.
+    fn decode_lazy_rows(
+        bytes: Vec<u8>,
+        count: usize,
+        payload_len: usize,
+    ) -> std::result::Result<Self, String> {
+        let mut offsets = Vec::with_capacity(count);
+        let mut prev: Option<(&[u8], Timestamp)> = None;
+        {
+            let mut r = Reader::new(&bytes[..payload_len]);
+            for _ in 0..count {
+                let entry_start = payload_len - r.remaining();
+                offsets.push(u32::try_from(entry_start).map_err(|_| "block too long")?);
+                let key = get_bytes(&mut r)?;
+                let t = Timestamp::new(r.u64()?);
+                match r.u8()? {
+                    0 => {}
+                    1 => {
+                        let v = get_bytes(&mut r)?;
+                        if key.len() != 8 {
+                            return Err(format!("row key of {} bytes", key.len()));
+                        }
+                        let mut vr = Reader::new(v);
+                        skip_row_framing(&mut vr)?;
+                        vr.finish()?;
+                    }
+                    k => return Err(format!("entry kind {k}")),
+                }
+                if let Some((pk, pt)) = prev
+                    && entry_cmp((pk, pt), (key, t)) != Ordering::Less
+                {
+                    return Err("block entries out of order".to_owned());
+                }
+                if key.len() != 8 {
+                    return Err(format!("row key of {} bytes", key.len()));
+                }
+                prev = Some((key, t));
+            }
+            r.finish()?;
+        }
+        let encoded_len = bytes.len();
+        let raw = bytes.into_boxed_slice();
+        let offsets = offsets.into_boxed_slice();
+        let charge = 16 + std::mem::size_of::<Self>() + offsets.len() * 4 + raw.len();
+        Ok(Self {
+            keys: Box::default(),
+            key_ends: Box::default(),
+            ts: Box::default(),
+            values: Values::LazyEntries {
+                raw,
+                offsets,
+                cells: std::sync::OnceLock::new(),
+                decoded: None,
+            },
             encoded_len,
             charge: charge as u64,
             grown: std::sync::atomic::AtomicU64::new(0),
@@ -308,7 +387,10 @@ impl Block {
     pub fn column_block(&self) -> Option<&CheckedGroup> {
         match &self.values {
             Values::Lazy { block, .. } => Some(block),
-            Values::Eager(_) | Values::LazyEntries { .. } | Values::Chunks { .. } => None,
+            Values::Eager(_)
+            | Values::RawKeys { .. }
+            | Values::LazyEntries { .. }
+            | Values::Chunks { .. } => None,
         }
     }
 
@@ -323,7 +405,15 @@ impl Block {
     pub fn is_put(&self, i: usize) -> bool {
         match &self.values {
             Values::Eager(v) => v[i].is_some(),
-            Values::LazyEntries { ranges, .. } => ranges[i].is_some(),
+            Values::RawKeys { raw, offsets, .. } => {
+                let off = offsets[i] as usize;
+                let klen = u32_at(raw, off) as usize;
+                raw[off + 12 + klen] == 1
+            }
+            Values::LazyEntries { raw, offsets, .. } => {
+                let off = offsets[i] as usize;
+                raw[off + 20] == 1
+            }
             Values::Lazy { block, .. } => block.is_put(i),
             Values::Chunks { kinds, .. } => kinds.as_ref().is_none_or(|k| k.kinds().is_put(i)),
         }
@@ -333,15 +423,23 @@ impl Block {
     #[inline]
     pub fn len(&self) -> usize {
         match &self.values {
+            Values::RawKeys { offsets, .. } | Values::LazyEntries { offsets, .. } => offsets.len(),
             Values::Chunks { n, .. } => *n,
             _ => self.ts.len(),
         }
     }
 
-    /// Whether the block holds eagerly decoded values (no lazy decode check needed per entry).
+    /// Whether the block holds validated key/index or eager entries (no lazy decode check needed
+    /// per entry).
     #[inline]
     pub(super) fn is_eager(&self) -> bool {
-        matches!(self.values, Values::Eager(_))
+        matches!(self.values, Values::Eager(_) | Values::RawKeys { .. })
+    }
+
+    /// Whether the block is a compact raw-bytes key/index block.
+    #[inline]
+    pub(super) fn is_raw_keys(&self) -> bool {
+        matches!(self.values, Values::RawKeys { .. })
     }
 
     /// Whether the block is empty (never, for a decoded block).
@@ -353,62 +451,108 @@ impl Block {
     /// The key of entry `i`.
     #[inline]
     pub fn key(&self, i: usize) -> &[u8] {
-        if self.key_ends.is_empty() {
-            // A block of cached chunks: fixed 8-byte row keys.
-            return &self.keys[8 * i..8 * i + 8];
+        match &self.values {
+            Values::RawKeys { raw, offsets, .. } => {
+                let off = offsets[i] as usize;
+                let klen = u32_at(raw, off) as usize;
+                &raw[off + 4..off + 4 + klen]
+            }
+            Values::LazyEntries { raw, offsets, .. } => {
+                let off = offsets[i] as usize;
+                &raw[off + 4..off + 12]
+            }
+            _ if self.key_ends.is_empty() => &self.keys[8 * i..8 * i + 8],
+            _ => {
+                let start = if i == 0 {
+                    0
+                } else {
+                    self.key_ends[i - 1] as usize
+                };
+                &self.keys[start..self.key_ends[i] as usize]
+            }
         }
-        let start = if i == 0 {
-            0
-        } else {
-            self.key_ends[i - 1] as usize
-        };
-        &self.keys[start..self.key_ends[i] as usize]
     }
 
     /// The commit timestamp of entry `i`.
     #[inline]
     pub fn ts(&self, i: usize) -> Timestamp {
-        if let Values::Chunks { ts, .. } = &self.values {
-            // A fully checked key chunk (G7: no `base + delta` overflows) reads every value.
-            return Timestamp::new(
-                ts.keys()
-                    .get(i)
-                    .expect("a fully checked timestamps chunk reads every value"),
-            );
+        match &self.values {
+            Values::RawKeys { raw, offsets, .. } => {
+                let off = offsets[i] as usize;
+                let klen = u32_at(raw, off) as usize;
+                Timestamp::new(u64_at(raw, off + 4 + klen))
+            }
+            Values::LazyEntries { raw, offsets, .. } => {
+                let off = offsets[i] as usize;
+                Timestamp::new(u64_at(raw, off + 12))
+            }
+            Values::Chunks { ts, .. } => {
+                // A fully checked key chunk (G7: no `base + delta` overflows) reads every value.
+                Timestamp::new(
+                    ts.keys()
+                        .get(i)
+                        .expect("a fully checked timestamps chunk reads every value"),
+                )
+            }
+            _ => Timestamp::new(self.ts[i]),
         }
-        Timestamp::new(self.ts[i])
     }
 
-    /// Phase 25a item A5: entry `i`'s value built from a block of cached chunks (`None`: a
-    /// tombstone; a row-read cursor keeps the current one). For other blocks, the value
-    /// [`Block::value`] holds, cloned.
+    #[inline]
+    fn raw_key_owner(raw: &[u8], off: usize) -> Option<u64> {
+        let klen = u32_at(raw, off) as usize;
+        if raw[off + 12 + klen] == 1 {
+            Some(u64_at(raw, off + 17 + klen))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn lazy_row_bytes(raw: &[u8], off: usize) -> Option<&[u8]> {
+        if raw[off + 20] == 1 {
+            let vlen = u32_at(raw, off + 21) as usize;
+            Some(&raw[off + 25..off + 25 + vlen])
+        } else {
+            None
+        }
+    }
+
+    /// Phase 25a item A5: entry `i`'s owned value (`None`: a tombstone). Reads `RawKeys`
+    /// owners in place without allocating `cells`, builds chunked rows on demand, and delegates
+    /// other blocks to [`Block::value`].
     ///
     /// # Errors
     ///
-    /// A value rule a chunk breaks (`ValueChunk::get`), as [`Block::value`].
+    /// A value rule a chunk or lazy row breaks, as [`Block::value`].
     pub fn build_row(&self, i: usize) -> std::result::Result<Option<RunValue>, String> {
-        let Values::Chunks { kinds, slots, .. } = &self.values else {
-            return self.value(i).map(Option::<&RunValue>::cloned);
-        };
-        let j = match kinds {
-            None => i,
-            Some(k) if k.kinds().is_put(i) => k.kinds().rank(i),
-            Some(_) => return Ok(None),
-        };
-        let values = slots
-            .iter()
-            .enumerate()
-            .map(|(c, chunk)| chunk.slot().get(j).map_err(|e| format!("{e} (slot {c})")))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(Some(RunValue::Row(Row::new(values))))
+        match &self.values {
+            Values::RawKeys { raw, offsets, .. } => {
+                Ok(Self::raw_key_owner(raw, offsets[i] as usize).map(RunValue::Owner))
+            }
+            Values::Chunks { kinds, slots, .. } => {
+                let j = match kinds {
+                    None => i,
+                    Some(k) if k.kinds().is_put(i) => k.kinds().rank(i),
+                    Some(_) => return Ok(None),
+                };
+                let values = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(c, chunk)| chunk.slot().get(j).map_err(|e| format!("{e} (slot {c})")))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(Some(RunValue::Row(Row::new(values))))
+            }
+            _ => self.value(i).map(Option::<&RunValue>::cloned),
+        }
     }
 
     /// The stored bytes of put `i` of a row-tree entries block that keeps them (`None`: a
     /// tombstone, or a block decoded at once or of another form).
     pub fn put_bytes(&self, i: usize) -> Option<&[u8]> {
         match &self.values {
-            Values::LazyEntries { raw, ranges, .. } => {
-                ranges[i].map(|(start, end)| &raw[start as usize..end as usize])
+            Values::LazyEntries { raw, offsets, .. } => {
+                Self::lazy_row_bytes(raw, offsets[i] as usize)
             }
             _ => None,
         }
@@ -444,23 +588,46 @@ impl Block {
     pub fn value(&self, i: usize) -> std::result::Result<Option<&RunValue>, String> {
         match &self.values {
             Values::Eager(v) => Ok(v[i].as_ref()),
+            Values::RawKeys {
+                raw,
+                offsets,
+                cells,
+            } => {
+                let table = cells.get_or_init(|| {
+                    self.grown.fetch_add(
+                        (offsets.len() * std::mem::size_of::<Option<RunValue>>()) as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    offsets
+                        .iter()
+                        .map(|&off| Self::raw_key_owner(raw, off as usize).map(RunValue::Owner))
+                        .collect()
+                });
+                Ok(table[i].as_ref())
+            }
             Values::LazyEntries {
                 raw,
-                ranges,
+                offsets,
                 cells,
                 decoded,
             } => {
-                let Some((start, end)) = ranges[i] else {
+                let Some(put) = Self::lazy_row_bytes(raw, offsets[i] as usize) else {
                     return Ok(None);
                 };
+                let table = cells.get_or_init(|| {
+                    self.grown.fetch_add(
+                        (offsets.len() * std::mem::size_of::<LazyCell>()) as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    (0..offsets.len()).map(|_| LazyCell::new()).collect()
+                });
                 // Runs once per cell (the winner of a race), so each value's heap is added to
                 // the block's charge exactly once.
-                let cell = cells[i].get_or_init(|| {
+                let cell = table[i].get_or_init(|| {
                     if let Some(c) = decoded {
                         c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    let v =
-                        decode_value(Tree::Rows, self.key(i), &raw[start as usize..end as usize]);
+                    let v = decode_value(Tree::Rows, self.key(i), put);
                     if let Ok(v) = &v {
                         self.grown.fetch_add(
                             value_heap_bytes(v) as u64,
@@ -505,24 +672,24 @@ impl Block {
     ) -> std::result::Result<bool, String> {
         let Values::LazyEntries {
             raw,
-            ranges,
+            offsets,
             cells,
             decoded,
         } = &self.values
         else {
             return Ok(false);
         };
-        let Some((start, end)) = ranges[i] else {
+        let Some(put) = Self::lazy_row_bytes(raw, offsets[i] as usize) else {
             return Ok(false);
         };
-        if cells[i].get().is_some() {
+        if cells.get().is_some_and(|t| t[i].get().is_some()) {
             return Ok(false);
         }
         if let Some(c) = decoded {
             c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        // The block's decode walked the whole row (`skip_row`).
-        let mut r = Reader::new(&raw[start as usize..end as usize]);
+        // The block's decode walked the whole row (`skip_row_framing`).
+        let mut r = Reader::new(put);
         append_walked_row_slots(&mut r, wanted, cols, missing)?;
         Ok(true)
     }
@@ -561,28 +728,29 @@ impl Block {
         };
         if let Values::LazyEntries {
             raw,
-            ranges,
+            offsets,
             cells,
             decoded,
         } = &self.values
         {
-            let Some((start, end)) = ranges[i] else {
+            let Some(put) = Self::lazy_row_bytes(raw, offsets[i] as usize) else {
                 return Ok(false);
             };
-            match cells[i].get() {
-                Some(Ok(Some(RunValue::Row(row)))) => {
-                    project(row, out);
-                    return Ok(true);
+            if let Some(cell) = cells.get().and_then(|t| t[i].get()) {
+                match cell {
+                    Ok(Some(RunValue::Row(row))) => {
+                        project(row, out);
+                        return Ok(true);
+                    }
+                    Ok(_) => return Err("a row-tree value that is not a row".to_owned()),
+                    Err(e) => return Err(e.clone()),
                 }
-                Some(Ok(_)) => return Err("a row-tree value that is not a row".to_owned()),
-                Some(Err(e)) => return Err(e.clone()),
-                None => {}
             }
             if let Some(c) = decoded {
                 c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let mut r = Reader::new(&raw[start as usize..end as usize]);
-            // The block's decode walked the whole row (`skip_row`).
+            let mut r = Reader::new(put);
+            // The block's decode walked the whole row (`skip_row_framing`).
             rizzdb_log::codec::get_walked_row_slots_into(&mut r, slots, out)?;
             return Ok(true);
         }
@@ -657,21 +825,21 @@ impl Block {
     pub fn raw_put_bytes(&self, i: usize) -> Option<&[u8]> {
         let Values::LazyEntries {
             raw,
-            ranges,
+            offsets,
             cells,
             decoded,
         } = &self.values
         else {
             return None;
         };
-        let (start, end) = ranges[i]?;
-        if cells[i].get().is_some() {
+        let put = Self::lazy_row_bytes(raw, offsets[i] as usize)?;
+        if cells.get().is_some_and(|t| t[i].get().is_some()) {
             return None;
         }
         if let Some(c) = decoded {
             c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        Some(&raw[start as usize..end as usize])
+        Some(put)
     }
 }
 

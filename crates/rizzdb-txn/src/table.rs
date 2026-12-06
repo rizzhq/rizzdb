@@ -177,6 +177,16 @@ pub trait TableReader: Send + Sync {
     /// As [`TableReader::get`].
     fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>>;
 
+    /// The owner of each key in `keys` visible at `ts`, in `keys` order, without reading the
+    /// rows. A storage may batch its key-tree lookups and overlap their I/O.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::key_owner`].
+    fn key_owners(&self, ts: Timestamp, keys: &[Key]) -> Result<Vec<Option<RowId>>> {
+        keys.iter().map(|k| self.key_owner(ts, k)).collect()
+    }
+
     /// Phase 23 (ADR-0029 decision 3): a row visible at `ts` whose entry of ordered index
     /// `index` starts with `prefix` (a full non-NULL tuple's encoding), if any: the uniqueness
     /// probe. One seek. Default: `Unsupported` (a storage without ordered indexes).

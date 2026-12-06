@@ -954,6 +954,89 @@ fn rows_by_many_keys_are_the_rows_key_by_key() {
     );
 }
 
+/// `Txn::get_many_by_pk_batch` returns deduplicated present rows in ascending `RowId` order
+/// across misses, duplicate keys, `RowCache` hits, own writes, and both row and column storage.
+#[test]
+fn get_many_by_pk_batch_matches_key_by_key() {
+    for storage in [RowStorage::Column, RowStorage::Lsm] {
+        let mut lsm = LsmConfig::tiny();
+        lsm.group_entries = [16, 16];
+        let e = Engine::create(Arc::new(SimVfs::new(41)), config(storage, lsm)).unwrap();
+        let (t, _) = e.create_table(table(6)).unwrap();
+        let mut tx = e.begin();
+        for i in 0..200 {
+            tx.insert(t, row(i, 6)).unwrap();
+        }
+        tx.commit().unwrap();
+        e.checkpoint_flushing().unwrap();
+        e.lsm_compact_all(t).unwrap();
+
+        let cols = [ColumnId::new(4), ColumnId::new(1)];
+        // Prime one key in RowCache so the batch mixes RowCache hits and misses.
+        assert!(
+            e.begin_read_only()
+                .get_by_pk(t, &[Value::Int64(30)])
+                .unwrap()
+                .is_some()
+        );
+        let keys: Vec<Value> = [1500, 30, 9990, 770, 30, 1990, -5, 0]
+            .into_iter()
+            .map(Value::Int64)
+            .collect();
+        let batch = e
+            .begin_read_only()
+            .get_many_by_pk_batch(t, &keys, &cols)
+            .unwrap();
+        let mut want: Vec<(rizzdb_core::RowId, Vec<Value>)> = e
+            .begin_read_only()
+            .get_many_by_pk_projected(t, &keys, &cols)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+        want.sort_by_key(|(id, _)| *id);
+        want.dedup_by_key(|(id, _)| *id);
+        assert_eq!(batch.row_ids.len(), want.len());
+        assert_eq!(batch.row_ids.len(), 5);
+        for (i, (id, vals)) in want.iter().enumerate() {
+            assert_eq!(batch.row_ids[i], *id);
+            assert_eq!(batch.columns[0].get(i), vals[0]);
+            assert_eq!(batch.columns[1].get(i), vals[1]);
+        }
+
+        // All-miss batch returns empty columns of the right types.
+        let misses = [Value::Int64(-1), Value::Int64(-2)];
+        let empty = e
+            .begin_read_only()
+            .get_many_by_pk_batch(t, &misses, &cols)
+            .unwrap();
+        assert!(empty.row_ids.is_empty());
+        assert_eq!(empty.columns.len(), 2);
+
+        // Own writes overlay: update, delete, insert.
+        let mut tx = e.begin();
+        let (id77, _) = tx.get_by_pk(t, &[Value::Int64(770)]).unwrap().unwrap();
+        let mut vals: Vec<Value> = (0..6).map(|c| Value::Int64(770 + c)).collect();
+        vals[4] = Value::Int64(-42);
+        tx.update(t, id77, Row::new(vals)).unwrap();
+        let (id3, _) = tx.get_by_pk(t, &[Value::Int64(30)]).unwrap().unwrap();
+        tx.delete(t, id3).unwrap();
+        tx.insert(t, row(999, 6)).unwrap();
+        let overlaid = tx.get_many_by_pk_batch(t, &keys, &cols).unwrap();
+        assert_eq!(overlaid.row_ids.len(), 5);
+        let pos77 = overlaid.row_ids.binary_search(&id77).unwrap();
+        assert_eq!(overlaid.columns[0].get(pos77), Value::Int64(-42));
+        assert!(overlaid.row_ids.binary_search(&id3).is_err());
+
+        // Invalid column id fails even when all keys miss.
+        assert!(
+            e.begin_read_only()
+                .get_many_by_pk_batch(t, &misses, &[ColumnId::new(99)])
+                .is_err()
+        );
+    }
+}
+
 fn bound(b: &Bound<Vec<Value>>) -> Bound<&[Value]> {
     match b {
         Bound::Included(v) => Bound::Included(&v[..]),

@@ -729,8 +729,9 @@ mod tests {
     fn lru_order_and_charges() {
         let b = block(4);
         let c = charge(&b);
-        // Four 5-byte keys, their offsets, timestamps and value slots, and the `Arc<Block>`.
-        let slots = 4 * (5 + 4 + 8 + std::mem::size_of::<Option<crate::RunValue>>());
+        // Four 5-byte tombstone entries (4 + 5 + 8 + 1 bytes each) plus the 8-byte trailer kept
+        // zero-copy in `raw`, their `u32` offsets, and the `Arc<Block>`.
+        let slots = 4 * ((4 + 5 + 8 + 1) + std::mem::size_of::<u32>()) + 8;
         assert_eq!(c, (16 + std::mem::size_of::<Block>() + slots) as u64);
         let cache = BlockCache::with_shards(3 * c, 1);
         let f = FileId(1);

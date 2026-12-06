@@ -1178,22 +1178,77 @@ pub fn multi_point_read_columns(
     );
     assert_eq!(slots.len(), types.len(), "a type per slot");
     if !levels.runs().any(|(_, r)| !r.groups().is_empty()) {
-        // No run with groups (a format-1 tree, or memtables only): the per-key path for all.
+        // Entries runs (or memtables only): append projected columns directly from lazy row
+        // bytes without materializing an intermediate `Row` per hit.
         let keys: Vec<[u8; 8]> = seqs.iter().map(|s| row_key(*s)).collect();
         let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
-        let mut found = Vec::new();
-        multi_point_read_projected(mems, levels, &refs, at, Some(slots), &mut found)?;
-        return Ok(ColumnFetch {
-            gathered: vec![false; seqs.len()],
-            read: found
-                .into_iter()
-                .enumerate()
-                .filter_map(|(k, f)| f.map(|(t, v)| (k, t, v)))
-                .collect(),
-            columns: types
+        let mut resolved = vec![false; seqs.len()];
+        let mut is_gathered = vec![false; seqs.len()];
+        let mut read = Vec::new();
+        for m in mems {
+            debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+            if m.is_empty() {
+                continue;
+            }
+            for (k, key) in refs.iter().enumerate() {
+                if !resolved[k]
+                    && let Some((t, v)) = m.newest_at(key, at)
+                {
+                    resolved[k] = true;
+                    read.push((k, t, v));
+                }
+            }
+        }
+        let mut columns: Vec<rizzdb_core::Column> = types
+            .iter()
+            .map(|t| rizzdb_core::Column::with_capacity(*t, seqs.len()))
+            .collect();
+        let mut gathered_keys = Vec::with_capacity(seqs.len());
+        if !resolved.iter().all(|&r| r) {
+            let mut wanted: Vec<(usize, usize)> =
+                slots.iter().enumerate().map(|(c, &s)| (s, c)).collect();
+            wanted.sort_unstable();
+            let hashes: Vec<u64> = refs.iter().map(|k| key_hash(k)).collect();
+            levels.get_sorted_entries_columns(
+                &refs,
+                &hashes,
+                at,
+                slots,
+                &wanted,
+                &mut resolved,
+                &mut is_gathered,
+                &mut gathered_keys,
+                &mut columns,
+                &mut read,
+            )?;
+        }
+        if !gathered_keys.windows(2).all(|w| w[0] < w[1]) && !columns.is_empty() {
+            let mut order: Vec<usize> = (0..gathered_keys.len()).collect();
+            order.sort_unstable_by_key(|&pos| gathered_keys[pos]);
+            let mut ordered: Vec<rizzdb_core::Column> = types
                 .iter()
-                .map(|t| rizzdb_core::Column::with_capacity(*t, 0))
-                .collect(),
+                .map(|t| rizzdb_core::Column::with_capacity(*t, order.len()))
+                .collect();
+            let mut i = 0;
+            while i < order.len() {
+                let start = order[i];
+                let mut j = i + 1;
+                while j < order.len() && order[j] == start + (j - i) {
+                    j += 1;
+                }
+                let end = start + (j - i);
+                for (dst, src) in ordered.iter_mut().zip(&columns) {
+                    dst.append(src, start..end);
+                }
+                i = j;
+            }
+            columns = ordered;
+        }
+        read.sort_unstable_by_key(|(k, ..)| *k);
+        return Ok(ColumnFetch {
+            gathered: is_gathered,
+            read,
+            columns,
         });
     }
     let mems: Vec<&Mem<'_>> = mems.iter().filter(|m| !m.is_empty()).collect();

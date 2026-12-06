@@ -629,6 +629,61 @@ impl TableReader for LsmAuthority {
         Ok(Self::owner_in(&root, key_bytes, ts)?.map(row_id))
     }
 
+    fn key_owners(&self, ts: Timestamp, keys: &[Key]) -> Result<Vec<Option<RowId>>> {
+        assert_outside_commit_section();
+        let mut out = vec![None; keys.len()];
+        let mut misses = Vec::with_capacity(keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            if let Some((id, _)) = self.row_cache.get(key.as_bytes(), ts) {
+                out[i] = Some(id);
+            } else {
+                misses.push(i);
+            }
+        }
+        if misses.is_empty() {
+            return Ok(out);
+        }
+        let root = self.load();
+        if misses.len() == 1 {
+            let idx = misses[0];
+            out[idx] = Self::owner_in(&root, keys[idx].as_bytes(), ts)?.map(row_id);
+            return Ok(out);
+        }
+        misses.sort_unstable_by(|&a, &b| keys[a].as_bytes().cmp(keys[b].as_bytes()));
+        let mut unique: Vec<&[u8]> = Vec::with_capacity(misses.len());
+        let mut group_of: Vec<usize> = Vec::with_capacity(misses.len());
+        for &m in &misses {
+            let kb = keys[m].as_bytes();
+            if unique.last().copied() != Some(kb) {
+                unique.push(kb);
+            }
+            group_of.push(unique.len() - 1);
+        }
+        let mut found = Vec::new();
+        if root.frozen.is_empty() {
+            if let Some(log) = root.mem.log(Tree::Keys) {
+                let mem = [rizzdb_lsm::Mem::Keys(log)];
+                rizzdb_lsm::multi_point_read(&mem, root.version.keys(), &unique, ts, &mut found)?;
+            } else {
+                rizzdb_lsm::multi_point_read(&[], root.version.keys(), &unique, ts, &mut found)?;
+            }
+        } else {
+            rizzdb_lsm::multi_point_read(
+                &root.key_mems(),
+                root.version.keys(),
+                &unique,
+                ts,
+                &mut found,
+            )?;
+        }
+        for (m, u) in misses.into_iter().zip(group_of) {
+            if let Some((_, Some(RunValue::Owner(seq)))) = found[u] {
+                out[m] = Some(row_id(seq));
+            }
+        }
+        Ok(out)
+    }
+
     /// Phase 23 (ADR-0029 decision 3): one root; the merged index tree from `prefix`, runs
     /// skipped by their prefix filters; the first entry with the prefix visible at `ts`.
     fn index_probe(
