@@ -142,13 +142,13 @@ impl EngineInner {
                 TaskName::Index(i),
                 Box::new(move || {
                     weak.upgrade().map_or(Step::Done, |e| {
-                        e.guarded_step(TaskName::Index(i), || {
+                        e.guarded_step(TaskName::Index(i), |seen| {
                             let step = e.maintain_one(rep);
                             // Phase 30b: a rebuild backing off runs again at its retry time.
                             if step == Step::Idle && e.backing_off(rep) {
                                 e.wake_rep(rep, e.rep_retry_at(rep));
                             }
-                            e.note_step(TaskName::Index(i), step, false);
+                            e.note_step(TaskName::Index(i), step, false, seen);
                             step
                         })
                     })
@@ -173,9 +173,9 @@ impl EngineInner {
                     TaskName::Checkpoint,
                     Box::new(move || {
                         weak.upgrade().map_or(Step::Done, |e| {
-                            e.guarded_step(TaskName::Checkpoint, || {
+                            e.guarded_step(TaskName::Checkpoint, |seen| {
                                 let step = e.checkpoint_task_step();
-                                e.note_step(TaskName::Checkpoint, step, false);
+                                e.note_step(TaskName::Checkpoint, step, false, seen);
                                 step
                             })
                         })
@@ -193,7 +193,9 @@ impl EngineInner {
                     TaskName::Storage(table),
                     Box::new(move || {
                         weak.upgrade().map_or(Step::Done, |e| {
-                            e.guarded_step(TaskName::Storage(table), || e.storage_task_step(table))
+                            e.guarded_step(TaskName::Storage(table), |seen| {
+                                e.storage_task_step(table, seen)
+                            })
                         })
                     }),
                     // (`storage_task_step` notes its step for `Engine::settle`.)
@@ -231,10 +233,11 @@ impl EngineInner {
         }
     }
 
-    /// One step of `table`'s storage task (`Done` once the table is gone).
-    fn storage_task_step(&self, table: TableId) -> Step {
+    /// One step of `table`'s storage task (`Done` once the table is gone); `seen` is the work
+    /// generation it began at.
+    fn storage_task_step(&self, table: TableId, seen: u64) -> Step {
         let Some(lsm) = self.storage_of(table) else {
-            self.note_step(TaskName::Storage(table), Step::Done, false);
+            self.note_step(TaskName::Storage(table), Step::Done, false, seen);
             return Step::Done;
         };
         // A panicking step ends the task (the executor reports it); the table is marked so
@@ -248,7 +251,7 @@ impl EngineInner {
                 if step == Step::Idle {
                     self.wake_task_at(StorageTask::Table(table), self.storage_retry_at(&lsm));
                 }
-                self.note_step(TaskName::Storage(table), step, busy);
+                self.note_step(TaskName::Storage(table), step, busy, seen);
                 step
             }
             Err(panic) => {

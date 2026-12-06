@@ -391,7 +391,8 @@ impl Engine {
     /// `DatabaseLocked` while another engine holds the directory (in this process or
     /// another); `DatabaseExists` (a directory that holds a database, a manifest of an older
     /// format among them); `DirectoryNotEmpty` naming a file that is not a leftover of an
-    /// interrupted `create` (Phase 30a item 2: nothing is removed then); `UnsupportedFormat`
+    /// interrupted `create`, or a sub-directory or link (Phase 30a item 2: nothing is removed
+    /// then); `UnsupportedFormat`
     /// for a manifest of a newer format and `Unsupported` for a newer binary's manifest; the
     /// bootstrap's I/O errors.
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
@@ -1106,13 +1107,13 @@ impl EngineInner {
                     TaskName::WalSpare,
                     Box::new(move || {
                         weak.upgrade().map_or(executor::Step::Done, |e| {
-                            e.guarded_step(TaskName::WalSpare, || {
+                            e.guarded_step(TaskName::WalSpare, |seen| {
                                 let step = if e.wal_spare_step() {
                                     executor::Step::Progress
                                 } else {
                                     executor::Step::Idle
                                 };
-                                e.note_step(TaskName::WalSpare, step, false);
+                                e.note_step(TaskName::WalSpare, step, false, seen);
                                 step
                             })
                         })
@@ -1135,8 +1136,17 @@ impl EngineInner {
             .map(TaskHandle::waker)
     }
 
-    /// Phase 30b (wake points): wakes storage-side task `key` (nothing without it).
+    /// Phase 30b (wake points): wakes storage-side task `key` for new work (nothing without
+    /// it), which `Engine::settle` then waits for ([`EngineInner::note_news`]).
     pub(crate) fn wake_task(&self, key: StorageTask) {
+        if let Some(w) = self.storage_waker(key) {
+            self.note_news();
+            w.wake();
+        }
+    }
+
+    /// Wakes storage-side task `key` to look again, with no new work (`Engine::settle`).
+    pub(crate) fn wake_task_to_look(&self, key: StorageTask) {
         if let Some(w) = self.storage_waker(key) {
             w.wake();
         }
@@ -1169,9 +1179,27 @@ impl EngineInner {
             .as_ref()
             .and_then(|m| m.get(&rep).map(TaskHandle::waker));
         match (waker, at) {
-            (Some(w), None) => w.wake(),
+            (Some(w), None) => {
+                self.note_news();
+                w.wake();
+            }
             (Some(w), Some(t)) if t > self.clock().now() => w.wake_at(t),
             _ => {}
+        }
+    }
+
+    /// Wakes representation `rep`'s maintenance task to look again, with no new work
+    /// (`Engine::settle`).
+    pub(crate) fn wake_rep_to_look(&self, rep: RepId) {
+        let waker = self
+            .tasks
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|m| m.get(&rep).map(TaskHandle::waker));
+        if let Some(w) = waker {
+            w.wake();
         }
     }
 

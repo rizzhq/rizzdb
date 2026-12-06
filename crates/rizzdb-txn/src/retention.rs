@@ -88,9 +88,9 @@ impl EngineInner {
                 TaskName::Gc,
                 Box::new(move || {
                     weak.upgrade().map_or(Step::Done, |e| {
-                        e.guarded_step(TaskName::Gc, || {
+                        e.guarded_step(TaskName::Gc, |seen| {
                             let step = e.gc_task_step();
-                            e.note_step(TaskName::Gc, step, false);
+                            e.note_step(TaskName::Gc, step, false, seen);
                             step
                         })
                     })
