@@ -379,6 +379,53 @@ impl Session {
         ))
     }
 
+    /// Begins a read-only transaction at historical timestamp `ts`, pinned while it lives
+    /// (ADR-0017), as `Engine::read_at`. `ts` must be at or above the version horizon and at or
+    /// below `visible_ts`.
+    ///
+    /// # Errors
+    ///
+    /// `Closed` after the engine's close; `SnapshotTooOld` if `ts` is outside the readable
+    /// range.
+    pub fn read_at(&self, ts: Timestamp) -> Result<OwnedTxn> {
+        self.inner.close.check()?;
+        let pin = SnapshotRegistry::pin_at(
+            &self.inner.snapshots.registry,
+            ts,
+            &self.inner.commit.visible_ts,
+            PinKind::ReadOnly,
+            &*self.inner.config.clock,
+        )?;
+        Ok(Txn::new(
+            EngineRef::Shared(self.inner.clone()),
+            pin,
+            TxnId::ZERO,
+        ))
+    }
+
+    /// Makes every commit assigned so far durable (ADR-0023 decision 4) and returns
+    /// `durable_ts` after the sync, as `Engine::sync`.
+    ///
+    /// # Errors
+    ///
+    /// `Closed` after the engine's close; `Poisoned` if the engine was poisoned before;
+    /// `CommitOutcomeUnknown` if the sync failed.
+    pub fn sync(&self) -> Result<Timestamp> {
+        self.inner.close.check()?;
+        self.inner.sync()
+    }
+
+    /// The highest commit timestamp visible to new snapshots.
+    pub fn visible_ts(&self) -> Timestamp {
+        self.inner.visible_ts()
+    }
+
+    /// A point-in-time snapshot of engine-wide metrics (timestamps, WAL, GC/retention, LSM,
+    /// block cache, and secondary indexes).
+    pub fn metrics(&self) -> crate::EngineMetrics {
+        self.inner.metrics()
+    }
+
     /// Whether the engine was closed (its `Engine` handle dropped).
     pub fn is_closed(&self) -> bool {
         self.inner.close.is_closed()

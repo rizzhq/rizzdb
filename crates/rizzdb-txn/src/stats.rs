@@ -151,4 +151,125 @@ impl EngineInner {
     pub fn version_count(&self, table: TableId) -> usize {
         self.table(table).map_or(0, |t| t.version_count())
     }
+
+    /// Unified point-in-time observability snapshot covering commit watermarks, WAL bytes,
+    /// version retention and GC passes, LSM storage, block cache, and secondary indexes.
+    pub fn metrics(&self) -> EngineMetrics {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let cache = self.lsm_cache_stats();
+        let idx = self.index_stats();
+        let rep_bytes = self.representation_bytes();
+        EngineMetrics {
+            assigned_ts: self.assigned_ts(),
+            durable_ts: self.durable_ts(),
+            visible_ts: self.visible_ts(),
+            wal_appended_bytes: self.wal_appended_bytes(),
+            wal_retained_bytes: self.wal_retained_bytes(),
+            wal_segment_size: self.wal_segment_size(),
+            retention: self.retention(),
+            lsm: self.lsm_stats(),
+            block_cache: BlockCacheMetrics {
+                hits: cache.hits,
+                misses: cache.misses,
+                evictions: cache.evictions,
+                inserts: cache.inserts,
+                bytes: cache.bytes,
+                blocks: cache.blocks,
+                filter_probes: cache.filter_probes,
+                filter_negatives: cache.filter_negatives,
+                filter_false_positives: cache.filter_false_positives,
+            },
+            indexes: IndexMetrics {
+                builds: idx.builds.load(relaxed) as u64,
+                resets: idx.resets.load(relaxed) as u64,
+                disconnects: idx.disconnects.load(relaxed) as u64,
+                rebuilds: idx.rebuilds.load(relaxed) as u64,
+                index_scans: idx.index_scans.load(relaxed) as u64,
+                candidates: idx.candidates.load(relaxed) as u64,
+                false_positives: idx.false_positives.load(relaxed) as u64,
+                bits_pruned: idx.bits_pruned.load(relaxed) as u64,
+                apply_commits: idx.apply_commits.load(relaxed) as u64,
+                rows_cleaned: idx.rows_cleaned.load(relaxed) as u64,
+                ordered_entries_asked: idx.ordered_entries_asked.load(relaxed) as u64,
+                representation_bytes: rep_bytes.total() as u64,
+            },
+        }
+    }
+}
+
+/// Snapshot of LSM block-cache and Bloom-filter counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockCacheMetrics {
+    /// Lookups that found the block in cache.
+    pub hits: u64,
+    /// Lookups that missed the cache.
+    pub misses: u64,
+    /// Capacity evictions.
+    pub evictions: u64,
+    /// Blocks inserted into the cache.
+    pub inserts: u64,
+    /// Charged bytes currently held in the cache.
+    pub bytes: u64,
+    /// Blocks currently held in the cache.
+    pub blocks: u64,
+    /// Bloom filter probes on point reads.
+    pub filter_probes: u64,
+    /// Bloom filter negatives (run skipped).
+    pub filter_negatives: u64,
+    /// Bloom filter false positives.
+    pub filter_false_positives: u64,
+}
+
+/// Snapshot of secondary-index counters and resident memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexMetrics {
+    /// Bitmap index handover builds.
+    pub builds: u64,
+    /// Index resets (rebuilds + disconnects).
+    pub resets: u64,
+    /// Disconnects after a failed synchronous apply.
+    pub disconnects: u64,
+    /// Explicit rebuild requests.
+    pub rebuilds: u64,
+    /// Lookups and facet counts answered through indexes.
+    pub index_scans: u64,
+    /// Candidates rechecked against the row store.
+    pub candidates: u64,
+    /// Candidates that failed recheck.
+    pub false_positives: u64,
+    /// Bits removed by pruning.
+    pub bits_pruned: u64,
+    /// Commits applied synchronously to attached indexes.
+    pub apply_commits: u64,
+    /// Dirty-set rows cleaned by prune installs.
+    pub rows_cleaned: u64,
+    /// Entries requested from ordered indexes.
+    pub ordered_entries_asked: u64,
+    /// Estimated resident heap bytes of attached index representations.
+    pub representation_bytes: u64,
+}
+
+/// Unified point-in-time metrics snapshot for an [`crate::Engine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EngineMetrics {
+    /// Highest commit timestamp assigned so far.
+    pub assigned_ts: Timestamp,
+    /// Highest commit timestamp synced to durable storage.
+    pub durable_ts: Timestamp,
+    /// Highest commit timestamp visible to new snapshots.
+    pub visible_ts: Timestamp,
+    /// Encoded WAL frame bytes appended since open.
+    pub wal_appended_bytes: u64,
+    /// WAL bytes currently retained across uncleaned segments.
+    pub wal_retained_bytes: u64,
+    /// Configured WAL segment size in bytes.
+    pub wal_segment_size: u64,
+    /// Retention, snapshot horizons, pin ages, and GC pass counters.
+    pub retention: crate::RetentionStats,
+    /// LSM flush, compaction, freeze, stall, open-file, and scan counters.
+    pub lsm: crate::LsmStats,
+    /// LSM block cache and Bloom filter counters.
+    pub block_cache: BlockCacheMetrics,
+    /// Secondary index counters and resident memory.
+    pub indexes: IndexMetrics,
 }

@@ -583,3 +583,53 @@ fn the_gate_is_per_engine() {
     assert!(a.is_closed() && !c.is_closed());
     drop(in_c);
 }
+
+#[test]
+fn session_read_at_sync_and_metrics_follow_close_and_gc() {
+    let vfs = SimVfs::new(42);
+    let e = Engine::create(
+        shared(&vfs),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let s = e.session();
+
+    let mut tx1 = s.begin().unwrap();
+    tx1.set_durability(Durability::Async);
+    tx1.insert(t, Row::new(vec![Value::Int64(1), Value::Text("v1".into())]))
+        .unwrap();
+    let ts1 = tx1.commit().unwrap().expect("commit ts1");
+
+    // Pin ts1 before writing v2, then sync the Async commits through Session::sync.
+    let hist = s.read_at(ts1).unwrap();
+    let mut tx2 = s.begin().unwrap();
+    tx2.set_durability(Durability::Async);
+    tx2.insert(t, Row::new(vec![Value::Int64(2), Value::Text("v2".into())]))
+        .unwrap();
+    let ts2 = tx2.commit().unwrap().expect("commit ts2");
+
+    let durable = s.sync().unwrap();
+    assert!(durable >= ts2);
+
+    assert_eq!(hist.scan(t).unwrap().len(), 1);
+    assert_eq!(s.read_at(ts2).unwrap().scan(t).unwrap().len(), 2);
+
+    let m_before = s.metrics();
+    assert_eq!(m_before.retention.gc_passes, 0);
+    assert!(m_before.wal_appended_bytes > 0);
+    assert!(m_before.wal_retained_bytes > 0);
+    assert_eq!(m_before.durable_ts, durable);
+
+    drop(hist);
+    e.gc();
+    let m_after = s.metrics();
+    assert_eq!(m_after.retention.gc_passes, 1);
+
+    e.close().unwrap();
+    assert!(matches!(s.read_at(ts2), Err(Error::Closed)));
+    assert!(matches!(s.sync(), Err(Error::Closed)));
+}

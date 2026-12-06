@@ -20,6 +20,7 @@
 //! # }
 //! ```
 
+pub mod metrics;
 pub mod server;
 
 use std::path::Path;
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rizzdb_log::{SimVfs, StdVfs, Vfs};
-use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, RowStorage, Session};
+use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, RowStorage};
 
 /// Phase 67: the profile of a query — counters and exclusive phase times of what a closure
 /// did on the calling thread ([`profile::capture`]); `EXPLAIN ANALYZE` prints one.
@@ -42,14 +43,17 @@ pub mod vfs {
         LOCK_FILE, StdVfs, SyncHandle, Vfs, VfsFile, VfsLock, VfsReadFile, copy_export,
     };
 }
-pub use rizzdb_core::{DataType, Error, Result, Value};
+pub use metrics::DatabaseMetrics;
+pub use rizzdb_core::{DataType, Error, Result, Timestamp, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{
     Expr, FacetBy, FacetPath, FacetQuery, Order, QueryMemoryPool, ResultSet, SqlQueryStats,
     SqlResult, col, lit,
 };
 pub use rizzdb_txn::{
-    BackupReport, Durability, FacetCounts, FtsIndex, FtsSearchResult, FtsStats, fts_tokenize,
+    BackupReport, BlockCacheMetrics, Durability, EngineMetrics, FacetCounts, FtsIndex,
+    FtsSearchResult, FtsStats, Horizons, IndexMetrics, LsmStats, PinAge, PinAges, RetentionStats,
+    ScanStats, Session, fts_tokenize,
 };
 
 /// Default physical storage layout for newly created tables.
@@ -481,6 +485,40 @@ impl Database {
         self.engine.settle(timeout)
     }
 
+    /// The highest commit timestamp visible to new snapshots.
+    pub fn visible_ts(&self) -> Timestamp {
+        self.engine.visible_ts()
+    }
+
+    /// Makes every commit assigned so far durable (ADR-0023 decision 4) and returns `durable_ts`.
+    pub fn sync(&self) -> Result<Timestamp> {
+        self.engine.sync()
+    }
+
+    /// Executes a read-only SQL `SELECT` at historical snapshot timestamp `ts` (pinned while the
+    /// query runs; `ts` must be at or above the version horizon and at or below `visible_ts`).
+    pub fn query_at(&self, ts: Timestamp, sql: &str) -> Result<QueryRows> {
+        let ro = self.engine.read_at(ts)?;
+        let rs = self.metered(|| rizzdb_query::execute_sql_query(&ro, sql))?;
+        Ok(QueryRows::from_result_set(rs))
+    }
+
+    /// Opens an owned, `Clone + Send + Sync + 'static` low-level [`Session`] handle supporting
+    /// `begin`, `begin_read_only`, `read_at`, `sync`, and `metrics`.
+    pub fn session(&self) -> Session {
+        self.engine.session()
+    }
+
+    /// Captures a unified point-in-time [`DatabaseMetrics`] snapshot (timestamps, WAL, GC and
+    /// retention, LSM storage, block cache, indexes, and query memory pool).
+    pub fn metrics(&self) -> DatabaseMetrics {
+        DatabaseMetrics {
+            engine: self.engine.metrics(),
+            query_memory_used_bytes: self.query_pool.as_ref().map_or(0, |p| p.used() as u64),
+            query_memory_limit_bytes: self.query_pool.as_ref().map(|p| p.limit() as u64),
+        }
+    }
+
     /// Closes the database cleanly, returning any background or WAL-seal error.
     ///
     /// If any [`Connection`] still holds a reference to the database, this waits for background
@@ -569,13 +607,19 @@ impl Connection {
 
     /// Commits the active explicit transaction.
     pub fn commit(&mut self) -> Result<()> {
+        let _ = self.commit_ts()?;
+        Ok(())
+    }
+
+    /// Commits the active explicit transaction and returns its commit timestamp (`None` if the
+    /// transaction had an empty write set).
+    pub fn commit_ts(&mut self) -> Result<Option<Timestamp>> {
         let Some(tx) = self.txn.take() else {
             return Err(Error::InvalidQuery {
                 message: "no active transaction to commit".to_owned(),
             });
         };
-        let _ = tx.commit()?;
-        Ok(())
+        tx.commit()
     }
 
     /// Rolls back the active explicit transaction (releasing its snapshot pin).
@@ -587,6 +631,40 @@ impl Connection {
         };
         drop(tx);
         Ok(())
+    }
+
+    /// Makes every commit assigned so far durable (ADR-0023 decision 4) via this connection's
+    /// [`Session::sync`] and returns `durable_ts`.
+    pub fn sync(&self) -> Result<Timestamp> {
+        self.session.sync()
+    }
+
+    /// Executes a read-only SQL `SELECT` at historical snapshot timestamp `ts` via this
+    /// connection's [`Session::read_at`].
+    pub fn read_at(&self, ts: Timestamp, sql: &str) -> Result<QueryRows> {
+        let ro = self.session.read_at(ts)?;
+        let pool = self.query_pool.clone();
+        let run = || rizzdb_query::execute_sql_query(&ro, sql);
+        let rs = match &pool {
+            Some(p) => p.run(run)?,
+            None => run()?,
+        };
+        Ok(QueryRows::from_result_set(rs))
+    }
+
+    /// The highest commit timestamp visible to new snapshots.
+    pub fn visible_ts(&self) -> Timestamp {
+        self.session.visible_ts()
+    }
+
+    /// Captures a unified point-in-time [`DatabaseMetrics`] snapshot via this connection's
+    /// session.
+    pub fn metrics(&self) -> DatabaseMetrics {
+        DatabaseMetrics {
+            engine: self.session.metrics(),
+            query_memory_used_bytes: self.query_pool.as_ref().map_or(0, |p| p.used() as u64),
+            query_memory_limit_bytes: self.query_pool.as_ref().map(|p| p.limit() as u64),
+        }
     }
 
     /// Prepares a SQL statement with optional `$1, $2, ...` positional parameters.
