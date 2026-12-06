@@ -170,12 +170,38 @@ pub(crate) fn projected_slots(projection: Projection<'_>) -> Result<Option<Vec<u
     }
 }
 
+pub(crate) fn validate_text_filters(
+    def: &TableDef,
+    text_filters: &[rizzdb_core::TextFilter],
+) -> Result<()> {
+    for f in text_filters {
+        let t = def
+            .columns
+            .get(f.column.index())
+            .ok_or_else(|| Error::UnknownColumnName {
+                name: format!("column {}", f.column.index()),
+            })?
+            .data_type;
+        f.validate(t)?;
+    }
+    Ok(())
+}
+
 /// Puts rows into the shape of `projection`, keeping those that pass `filter` (only with
 /// `Projection::Columns`, checked by [`check_read`]; NULL never matches).
 pub(crate) fn shape(
     rows: Vec<(RowId, Timestamp, Row)>,
     projection: Projection<'_>,
     filter: &[ValueRange],
+) -> Fetched {
+    shape_filtered(rows, projection, filter, &[])
+}
+
+fn shape_filtered(
+    rows: Vec<(RowId, Timestamp, Row)>,
+    projection: Projection<'_>,
+    filter: &[ValueRange],
+    text_filters: &[rizzdb_core::TextFilter],
 ) -> Fetched {
     match projection {
         Projection::Rows => Fetched::Rows(rows),
@@ -186,7 +212,11 @@ pub(crate) fn shape(
                 .collect();
             let mut row_ids = Vec::with_capacity(rows.len());
             for (id, _, row) in &rows {
-                if filter.iter().any(|f| !f.matches(row.slot(def, f.column))) {
+                if filter.iter().any(|f| !f.matches(row.slot(def, f.column)))
+                    || text_filters
+                        .iter()
+                        .any(|f| !f.matches(row.slot(def, f.column)))
+                {
                     continue;
                 }
                 row_ids.push(*id);
@@ -214,13 +244,40 @@ pub(crate) fn scan<'a, S: ChunkSource + ?Sized>(
     projection: Projection<'a>,
     filter: &'a [ValueRange],
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
+    scan_filtered(src, ts, range, projection, filter, &[])
+}
+
+/// [`crate::table::TableReader::scan_filtered`] over `src`'s row chunks.
+///
+/// # Errors
+///
+/// As [`check_read`].
+pub(crate) fn scan_filtered<'a, S: ChunkSource + ?Sized>(
+    src: &'a S,
+    ts: Timestamp,
+    range: RowIdRange,
+    projection: Projection<'a>,
+    filter: &'a [ValueRange],
+    text_filters: &'a [rizzdb_core::TextFilter],
+) -> Result<Box<dyn ChunkedRead + 'a>> {
     check_read(projection, filter)?;
+    if !text_filters.is_empty() {
+        let Projection::Columns { def, .. } = projection else {
+            return Err(Error::Unsupported {
+                message: "a filtered read of whole rows (the filter needs a projection's \
+                          definition)"
+                    .to_owned(),
+            });
+        };
+        validate_text_filters(def, text_filters)?;
+    }
     Ok(Box::new(ScanCursor {
         src,
         ts,
         range,
         projection,
         filter,
+        text_filters,
         done: false,
     }))
 }
@@ -232,6 +289,7 @@ struct ScanCursor<'a, S: ?Sized> {
     range: RowIdRange,
     projection: Projection<'a>,
     filter: &'a [ValueRange],
+    text_filters: &'a [rizzdb_core::TextFilter],
     done: bool,
 }
 
@@ -251,7 +309,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
         }
         self.done = !chunk.more;
         Ok(ReadChunk {
-            fetched: shape(chunk.rows, self.projection, self.filter),
+            fetched: shape_filtered(chunk.rows, self.projection, self.filter, self.text_filters),
             examined_through: chunk.last,
             more: chunk.more,
         })

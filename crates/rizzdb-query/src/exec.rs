@@ -222,11 +222,15 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             rows_to_batch(plan, rows)
         }
         Scan::Empty => rows_to_batch(plan, Vec::new()),
-        Scan::TableColumns { pushdown } => {
-            return Ok(Input::Stream(reader.table_columns(
+        Scan::TableColumns {
+            pushdown,
+            text_pushdown,
+        } => {
+            return Ok(Input::Stream(reader.table_columns_filtered(
                 t,
                 &plan.needed,
                 pushdown,
+                text_pushdown,
             )?));
         }
     })))

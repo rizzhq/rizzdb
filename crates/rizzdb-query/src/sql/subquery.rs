@@ -365,6 +365,33 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         }
         self.inner.table_columns(t, columns, filter)
     }
+
+    fn table_columns_filtered<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: &'r [ValueRange],
+        text_filters: &'r [rizzdb_core::TextFilter],
+    ) -> Result<Batches<'r>> {
+        if self.by_id.contains_key(&t) {
+            let def = self.table_def(t)?;
+            let rows: Vec<(rizzdb_core::RowId, rizzdb_core::Row)> = self
+                .scan(t)?
+                .into_iter()
+                .filter(|(_, row)| {
+                    filter.iter().all(|f| f.matches(row.slot(&def, f.column)))
+                        && text_filters
+                            .iter()
+                            .all(|f| f.matches(row.slot(&def, f.column)))
+                })
+                .collect();
+            return Ok(Box::new(std::iter::once(Ok(crate::reader::rows_batch(
+                &def, &rows, columns,
+            )))));
+        }
+        self.inner
+            .table_columns_filtered(t, columns, filter, text_filters)
+    }
 }
 
 /// Materializes all CTEs, derived tables, and expression subqueries in `select` against `reader`

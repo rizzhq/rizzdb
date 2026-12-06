@@ -76,6 +76,8 @@ pub enum Scan {
     TableColumns {
         /// Pushed-down range.
         pushdown: Vec<ValueRange>,
+        /// Pushed-down text predicates (`LIKE` / `NOT LIKE`).
+        text_pushdown: Vec<rizzdb_core::TextFilter>,
     },
     /// Phase 31: a constant-folded empty scan (contradictory filter or `LIMIT 0`) that reads
     /// no rows from storage.
@@ -977,12 +979,48 @@ fn pushdown_of(
     out
 }
 
+fn as_text_like(def: &TableDef, e: &BoundExpr) -> Option<rizzdb_core::TextFilter> {
+    let BoundExpr::Like {
+        expr,
+        pattern,
+        negated,
+    } = e
+    else {
+        return None;
+    };
+    let BoundExpr::Column(c, _) = expr.as_ref() else {
+        return None;
+    };
+    let BoundExpr::Literal(Value::Text(pat)) = pattern.as_ref() else {
+        return None;
+    };
+    if def.columns.get(c.index())?.data_type != DataType::Text {
+        return None;
+    }
+    Some(rizzdb_core::TextFilter::like(*c, pat, *negated))
+}
+
+fn text_pushdown_of(def: &TableDef, filter: Option<&BoundExpr>) -> Vec<rizzdb_core::TextFilter> {
+    let mut out = Vec::new();
+    if let Some(filter) = filter {
+        filter.for_each_conjunct(&mut |e| {
+            if let Some(tf) = as_text_like(def, e)
+                && !out.contains(&tf)
+            {
+                out.push(tf);
+            }
+        });
+    }
+    out
+}
+
 /// Phase 15: the table-columns scan with its pushdown on any table column.
 fn table_columns_scan(def: &TableDef, filter: Option<&BoundExpr>) -> Scan {
     // Phase 16: live slots only (a dropped slot is never bound).
     let all: Vec<ColumnId> = def.live_columns().map(|(c, _)| c).collect();
     Scan::TableColumns {
         pushdown: pushdown_of(def, &all, &scan_conjuncts(def, filter)),
+        text_pushdown: text_pushdown_of(def, filter),
     }
 }
 
@@ -1399,7 +1437,10 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
             });
             combine_conjuncts(kept)
         }
-        Scan::TableColumns { pushdown } => {
+        Scan::TableColumns {
+            pushdown,
+            text_pushdown,
+        } => {
             let conjuncts = scan_conjuncts(def, Some(filter));
             let decided = |c: ColumnId| {
                 pushdown.iter().any(|r| {
@@ -1417,7 +1458,8 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
                             .get(c.index())
                             .is_some_and(|d| d.data_type.admits(v))
                         && decided(c)
-                });
+                }) || as_text_like(def, e)
+                    .is_some_and(|tf| text_pushdown.contains(&tf));
                 if !answered {
                     kept.push(e.clone());
                 }
@@ -1605,11 +1647,17 @@ impl fmt::Display for Plan {
                     Self::bound(upper, false)
                 )
             }
-            Scan::TableColumns { pushdown } if pushdown.is_empty() => {
+            Scan::TableColumns {
+                pushdown,
+                text_pushdown,
+            } if pushdown.is_empty() && text_pushdown.is_empty() => {
                 format!("TableColumnsScan {table}")
             }
-            Scan::TableColumns { pushdown } => {
-                let ranges: Vec<String> = pushdown
+            Scan::TableColumns {
+                pushdown,
+                text_pushdown,
+            } => {
+                let mut preds: Vec<String> = pushdown
                     .iter()
                     .map(|r| {
                         format!(
@@ -1620,7 +1668,15 @@ impl fmt::Display for Plan {
                         )
                     })
                     .collect();
-                format!("TableColumnsScan {table} pushdown={}", ranges.join(" AND "))
+                for tf in text_pushdown {
+                    let op = if tf.negated { "NOT LIKE" } else { "LIKE" };
+                    preds.push(format!(
+                        "{} {op} '{}'",
+                        self.column_name(tf.column),
+                        tf.pattern_text
+                    ));
+                }
+                format!("TableColumnsScan {table} pushdown={}", preds.join(" AND "))
             }
             Scan::Empty => format!("Empty {table}"),
         });

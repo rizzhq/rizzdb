@@ -6,6 +6,7 @@ pub mod chunk;
 pub mod error;
 pub mod ids;
 pub mod key;
+pub mod like;
 pub mod profile;
 pub mod range;
 pub mod result;
@@ -21,6 +22,7 @@ pub use ids::{
     CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,
 };
 pub use key::{IndexColumn, Key};
+pub use like::{LikePattern, LikeToken, TextFilter};
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
     BitmapColumn, ColumnDef, Evolution, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_INDEX_COLUMNS,

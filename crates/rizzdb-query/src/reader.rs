@@ -344,6 +344,37 @@ pub trait Reader {
         columns: &'r [ColumnId],
         filter: &'r [ValueRange],
     ) -> Result<Batches<'r>>;
+    /// Like [`Reader::table_columns`], additionally pushing `text_filters` (`LIKE` / `NOT LIKE`)
+    /// into the storage scan.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::table_columns`].
+    fn table_columns_filtered<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: &'r [ValueRange],
+        text_filters: &'r [rizzdb_core::TextFilter],
+    ) -> Result<Batches<'r>> {
+        if text_filters.is_empty() {
+            return self.table_columns(t, columns, filter);
+        }
+        let def = self.table_def(t)?;
+        let rows: Vec<(RowId, Row)> = self
+            .scan(t)?
+            .into_iter()
+            .filter(|(_, row)| {
+                filter.iter().all(|f| f.matches(row.slot(&def, f.column)))
+                    && text_filters
+                        .iter()
+                        .all(|f| f.matches(row.slot(&def, f.column)))
+            })
+            .collect();
+        Ok(Box::new(std::iter::once(Ok(rows_batch(
+            &def, &rows, columns,
+        )))))
+    }
     /// Phase 21: the row path's rows (`Reader::scan`) as a stream of batches of `columns`
     /// (table columns, in this order), `RowId` order (`Txn::rows_columns`). Default:
     /// [`Reader::scan`] as one batch.
@@ -508,6 +539,18 @@ impl Reader for Txn<'_> {
         filter: &'r [ValueRange],
     ) -> Result<Batches<'r>> {
         let scan = profile::timed(Phase::Scan, || Txn::table_columns(self, t, columns, filter))?;
+        Ok(Box::new(ProfiledScan(scan)))
+    }
+    fn table_columns_filtered<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: &'r [ValueRange],
+        text_filters: &'r [rizzdb_core::TextFilter],
+    ) -> Result<Batches<'r>> {
+        let scan = profile::timed(Phase::Scan, || {
+            Txn::table_columns_filtered(self, t, columns, filter, text_filters)
+        })?;
         Ok(Box::new(ProfiledScan(scan)))
     }
     fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {

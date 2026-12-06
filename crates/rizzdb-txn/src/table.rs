@@ -276,6 +276,27 @@ pub trait TableReader: Send + Sync {
         filter: &'a [ValueRange],
     ) -> Result<Box<dyn ChunkedRead + 'a>>;
 
+    /// Like [`TableReader::scan`], additionally filtering by `text_filters` (`LIKE` / `NOT LIKE`).
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::scan`].
+    fn scan_filtered<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: &'a [ValueRange],
+        text_filters: &'a [rizzdb_core::TextFilter],
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        if text_filters.is_empty() {
+            return self.scan(ts, range, projection, filter);
+        }
+        Err(rizzdb_core::Error::Unsupported {
+            message: "text filter pushdown on this storage".to_owned(),
+        })
+    }
+
     /// [`TableReader::scan`] of `columns` of the whole table, without a filter, as a read that
     /// borrows nothing: a background task keeps it between its steps (it holds the storage's
     /// files of its moment, no lock).

@@ -60,6 +60,8 @@ pub struct BatchStream<'t> {
     columns: Vec<ColumnId>,
     /// The filter of own rows (committed rows are filtered by the cursor).
     filter: &'t [ValueRange],
+    /// Text predicates (`LIKE` / `NOT LIKE`) of own rows.
+    text_filters: &'t [rizzdb_core::TextFilter],
     cursor: Box<dyn ChunkedRead + 't>,
     /// The table's entries of the write set, ascending.
     own: Vec<(RowId, &'t WriteOp)>,
@@ -108,22 +110,39 @@ impl<'t> BatchStream<'t> {
         row_path: bool,
         filter: &'t [ValueRange],
     ) -> Result<Self> {
+        Self::open_filtered(txn, t, columns, row_path, filter, &[])
+    }
+
+    /// Like [`BatchStream::open`], additionally pushing `text_filters` into the storage cursor
+    /// and applying them to the transaction's own buffered writes.
+    pub(crate) fn open_filtered(
+        txn: &'t Txn<'t>,
+        t: TableId,
+        columns: Option<&'t [ColumnId]>,
+        row_path: bool,
+        filter: &'t [ValueRange],
+        text_filters: &'t [rizzdb_core::TextFilter],
+    ) -> Result<Self> {
         let store = &*txn.catalog;
         let def = store.catalog.table_def(txn.snapshot.catalog_version, t)?;
         let reader = &*store.table(t).reader;
         let ts = txn.snapshot.read_ts;
         let (cursor, columns) = match (columns, row_path) {
             (Some(columns), false) => (
-                reader.scan(
+                reader.scan_filtered(
                     ts,
                     RowIdRange::all(),
                     Projection::Columns { def, columns },
                     filter,
+                    text_filters,
                 )?,
                 columns.to_vec(),
             ),
             (columns, _) => {
-                debug_assert!(filter.is_empty(), "a row-path stream has no filter");
+                debug_assert!(
+                    filter.is_empty() && text_filters.is_empty(),
+                    "a row-path stream has no filter"
+                );
                 let columns = match columns {
                     Some(columns) => {
                         crate::chunked::column_positions(def, columns, &[])?;
@@ -139,7 +158,15 @@ impl<'t> BatchStream<'t> {
                 )
             }
         };
-        Ok(Self::over(txn, t, def, columns, filter, cursor))
+        Ok(Self::over(
+            txn,
+            t,
+            def,
+            columns,
+            filter,
+            text_filters,
+            cursor,
+        ))
     }
 
     /// A stream of `columns` of `t` over `cursor`, with `txn`'s own writes of `t` overlaid.
@@ -149,6 +176,7 @@ impl<'t> BatchStream<'t> {
         def: &'t TableDef,
         columns: Vec<ColumnId>,
         filter: &'t [ValueRange],
+        text_filters: &'t [rizzdb_core::TextFilter],
         cursor: Box<dyn ChunkedRead + 't>,
     ) -> Self {
         let own = txn
@@ -164,6 +192,7 @@ impl<'t> BatchStream<'t> {
             def,
             columns,
             filter,
+            text_filters,
             cursor,
             own,
             next_own: 0,
@@ -233,6 +262,7 @@ impl<'t> BatchStream<'t> {
             def,
             columns.to_vec(),
             &[],
+            &[],
             Box::new(Replay(chunks.into())),
         ))
     }
@@ -273,6 +303,10 @@ impl<'t> BatchStream<'t> {
                 .filter
                 .iter()
                 .any(|f| !f.matches(row.slot(self.def, f.column)))
+                || self
+                    .text_filters
+                    .iter()
+                    .any(|f| !f.matches(row.slot(self.def, f.column)))
             {
                 continue;
             }
