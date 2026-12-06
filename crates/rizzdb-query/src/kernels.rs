@@ -353,43 +353,90 @@ pub(crate) struct Sums {
 
 /// Accumulates `col` into `sums[group[k]]` for every selected row `rows[k]`, in row order.
 pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut [Sums]) {
-    // Every row (the rows ascend, so as many as the column holds are all of it) of a column
-    // of integers without a NULL: read in place.
-    if let ColumnVec::Int64(v) = col.data()
-        && rows.len() == v.len()
-        && all_valid(col.validity())
-    {
+    // Every row (the rows ascend, so as many as the column holds are all of it): read in place.
+    if rows.len() == col.len() {
         debug_assert!(
             rows.iter().enumerate().all(|(i, r)| i == *r),
             "ascending rows"
         );
-        for (x, g) in v.iter().zip(group) {
-            let s = &mut sums[*g as usize];
-            s.non_null += 1;
-            s.int += i128::from(*x);
-        }
+        accumulate_whole(col, group, sums);
         return;
     }
+    let valid = col.validity();
     match col.data() {
         ColumnVec::Int64(v) => {
             for (&r, &g) in rows.iter().zip(group) {
-                if col.validity()[r] {
-                    sums[g as usize].non_null += 1;
-                    sums[g as usize].int += i128::from(v[r]);
+                if valid[r] {
+                    let s = &mut sums[g as usize];
+                    s.non_null += 1;
+                    s.int += i128::from(v[r]);
                 }
             }
         }
         ColumnVec::Float64(v) => {
             for (&r, &g) in rows.iter().zip(group) {
-                if col.validity()[r] {
-                    sums[g as usize].non_null += 1;
-                    sums[g as usize].float += v[r].get();
+                if valid[r] {
+                    let s = &mut sums[g as usize];
+                    s.non_null += 1;
+                    s.float += v[r].get();
                 }
             }
         }
         _ => {
             for (&r, &g) in rows.iter().zip(group) {
-                if col.validity()[r] {
+                if valid[r] {
+                    sums[g as usize].non_null += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Accumulates every row of `col` into `sums[group[i]]`, in row order, without a row index list.
+pub(crate) fn accumulate_whole(col: &Column, group: &[u32], sums: &mut [Sums]) {
+    let valid = col.validity();
+    let whole = all_valid(valid);
+    match col.data() {
+        ColumnVec::Int64(v) if whole => {
+            for (&x, &g) in v.iter().zip(group) {
+                let s = &mut sums[g as usize];
+                s.non_null += 1;
+                s.int += i128::from(x);
+            }
+        }
+        ColumnVec::Float64(v) if whole => {
+            for (&x, &g) in v.iter().zip(group) {
+                let s = &mut sums[g as usize];
+                s.non_null += 1;
+                s.float += x.get();
+            }
+        }
+        ColumnVec::Int64(v) => {
+            for ((&x, &ok), &g) in v.iter().zip(valid).zip(group) {
+                if ok {
+                    let s = &mut sums[g as usize];
+                    s.non_null += 1;
+                    s.int += i128::from(x);
+                }
+            }
+        }
+        ColumnVec::Float64(v) => {
+            for ((&x, &ok), &g) in v.iter().zip(valid).zip(group) {
+                if ok {
+                    let s = &mut sums[g as usize];
+                    s.non_null += 1;
+                    s.float += x.get();
+                }
+            }
+        }
+        _ if whole => {
+            for &g in group {
+                sums[g as usize].non_null += 1;
+            }
+        }
+        _ => {
+            for (&ok, &g) in valid.iter().zip(group) {
+                if ok {
                     sums[g as usize].non_null += 1;
                 }
             }
@@ -439,16 +486,29 @@ pub(crate) fn accumulate_all(col: &Column, sums: &mut Sums) {
     }
 }
 
-/// Typed per-group running `MIN` / `MAX` accumulator (Phase 32).
+/// Typed per-group running `MIN` / `MAX` accumulator.
 ///
 /// Avoids per-row `Value` allocation for `I64` (`Int64`, `Decimal`, `Date`, `Timestamp`),
 /// `Float64`, and `Bool` columns, and compares strings in place for `Text` and `Dict` columns.
+/// Unset `I64` / `F64` slots are initialized to the identity extreme (`i64::MAX` / `i64::MIN`,
+/// `F64::new(f64::NAN)` / `F64::new(f64::NEG_INFINITY)` per ADR-0010 total order) so once
+/// `unset == 0` whole-batch non-NULL folds run branchlessly without touching `valid`.
 #[derive(Clone, Debug)]
 pub(crate) enum Extremes {
     /// `Int64`, `Decimal`, `Date`, `Timestamp` (physical `i64` order equals logical order).
-    I64 { values: Vec<i64>, valid: Vec<bool> },
+    I64 {
+        values: Vec<i64>,
+        valid: Vec<bool>,
+        unset: usize,
+        is_min: bool,
+    },
     /// `Float64` (canonical `F64` total order, ADR-0010).
-    F64 { values: Vec<F64>, valid: Vec<bool> },
+    F64 {
+        values: Vec<F64>,
+        valid: Vec<bool>,
+        unset: usize,
+        is_min: bool,
+    },
     /// `Bool`.
     Bool { values: Vec<bool>, valid: Vec<bool> },
     /// `Text` / `Dict` / fallback (`Value::Null` when no non-NULL input has been seen).
@@ -456,17 +516,21 @@ pub(crate) enum Extremes {
 }
 
 impl Extremes {
-    /// An empty accumulator for `data_type`.
-    pub(crate) fn new(data_type: DataType) -> Self {
+    /// An empty accumulator for `data_type` (`is_min` = `true` for `MIN`, `false` for `MAX`).
+    pub(crate) fn new(data_type: DataType, is_min: bool) -> Self {
         if data_type.physical() == PhysicalType::I64 {
             Self::I64 {
                 values: Vec::new(),
                 valid: Vec::new(),
+                unset: 0,
+                is_min,
             }
         } else if data_type == DataType::Float64 {
             Self::F64 {
                 values: Vec::new(),
                 valid: Vec::new(),
+                unset: 0,
+                is_min,
             }
         } else if data_type == DataType::Bool {
             Self::Bool {
@@ -481,13 +545,31 @@ impl Extremes {
     /// Appends one uninitialized (NULL) group slot.
     pub(crate) fn push_group(&mut self) {
         match self {
-            Self::I64 { values, valid } => {
-                values.push(0);
+            Self::I64 {
+                values,
+                valid,
+                unset,
+                is_min,
+            } => {
+                values.push(if *is_min { i64::MAX } else { i64::MIN });
                 valid.push(false);
+                *unset += 1;
             }
-            Self::F64 { values, valid } => {
-                values.push(F64::new(0.0));
+            Self::F64 {
+                values,
+                valid,
+                unset,
+                is_min,
+            } => {
+                // ADR-0010 total order: `-inf` is the smallest `F64` and canonical `NaN` is the
+                // largest, so each is an exact identity for `max` / `min`.
+                values.push(if *is_min {
+                    F64::new(f64::NAN)
+                } else {
+                    F64::new(f64::NEG_INFINITY)
+                });
                 valid.push(false);
+                *unset += 1;
             }
             Self::Bool { values, valid } => {
                 values.push(false);
@@ -525,46 +607,205 @@ impl Extremes {
                 if is_min { some.min() } else { some.max() }
             }
         }
-        fn keep<T: Copy + Ord>(value: &mut T, valid: &mut bool, x: Option<T>, is_min: bool) {
-            if let Some(x) = x
-                && (!*valid || if is_min { x < *value } else { x > *value })
-            {
-                *value = x;
-                *valid = true;
+        fn keep<T: Copy + Ord>(
+            value: &mut T,
+            valid: &mut bool,
+            unset: &mut usize,
+            x: Option<T>,
+            is_min: bool,
+        ) {
+            if let Some(x) = x {
+                if !*valid {
+                    *value = x;
+                    *valid = true;
+                    *unset -= 1;
+                } else if if is_min { x < *value } else { x > *value } {
+                    *value = x;
+                }
             }
         }
         let src_valid = col.validity();
         match (self, col.data()) {
-            (Self::I64 { values, valid }, ColumnVec::Int64(src)) => {
+            (
+                Self::I64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
+                ColumnVec::Int64(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
                 let x = extreme(src, src_valid, is_min);
-                keep(&mut values[0], &mut valid[0], x, is_min);
+                keep(&mut values[0], &mut valid[0], unset, x, is_min);
                 true
             }
-            (Self::F64 { values, valid }, ColumnVec::Float64(src)) => {
+            (
+                Self::F64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
+                ColumnVec::Float64(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
                 let x = extreme(src, src_valid, is_min);
-                keep(&mut values[0], &mut valid[0], x, is_min);
+                keep(&mut values[0], &mut valid[0], unset, x, is_min);
                 true
             }
             _ => false,
         }
     }
 
-    /// Accumulates `col` into `self` for each selected row `rows[k]` and group `group[k]`.
-    pub(crate) fn accumulate(&mut self, col: &Column, rows: &[usize], group: &[u32], is_min: bool) {
+    /// Accumulates every row of `col` into `self` for each group `group[i]` without a row list.
+    pub(crate) fn accumulate_whole(&mut self, col: &Column, group: &[u32], is_min: bool) {
         let src_valid = col.validity();
+        let whole_valid = all_valid(src_valid);
         match (self, col.data()) {
-            (Self::I64 { values, valid }, ColumnVec::Int64(src)) => {
-                for (&r, &g) in rows.iter().zip(group) {
-                    if !src_valid[r] {
+            (
+                Self::I64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
+                ColumnVec::Int64(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
+                if whole_valid {
+                    if *unset == 0 {
+                        if is_min {
+                            for (&x, &g) in src.iter().zip(group) {
+                                let m = &mut values[g as usize];
+                                *m = (*m).min(x);
+                            }
+                        } else {
+                            for (&x, &g) in src.iter().zip(group) {
+                                let m = &mut values[g as usize];
+                                *m = (*m).max(x);
+                            }
+                        }
+                    } else if is_min {
+                        for (&x, &g) in src.iter().zip(group) {
+                            let idx = g as usize;
+                            values[idx] = values[idx].min(x);
+                            if !valid[idx] {
+                                valid[idx] = true;
+                                *unset -= 1;
+                            }
+                        }
+                    } else {
+                        for (&x, &g) in src.iter().zip(group) {
+                            let idx = g as usize;
+                            values[idx] = values[idx].max(x);
+                            if !valid[idx] {
+                                valid[idx] = true;
+                                *unset -= 1;
+                            }
+                        }
+                    }
+                } else if is_min {
+                    for ((&x, &ok), &g) in src.iter().zip(src_valid).zip(group) {
+                        if ok {
+                            let idx = g as usize;
+                            values[idx] = values[idx].min(x);
+                            if !valid[idx] {
+                                valid[idx] = true;
+                                *unset -= 1;
+                            }
+                        }
+                    }
+                } else {
+                    for ((&x, &ok), &g) in src.iter().zip(src_valid).zip(group) {
+                        if ok {
+                            let idx = g as usize;
+                            values[idx] = values[idx].max(x);
+                            if !valid[idx] {
+                                valid[idx] = true;
+                                *unset -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+            (
+                Self::F64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
+                ColumnVec::Float64(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
+                if whole_valid {
+                    if *unset == 0 {
+                        if is_min {
+                            for (&x, &g) in src.iter().zip(group) {
+                                let m = &mut values[g as usize];
+                                *m = (*m).min(x);
+                            }
+                        } else {
+                            for (&x, &g) in src.iter().zip(group) {
+                                let m = &mut values[g as usize];
+                                *m = (*m).max(x);
+                            }
+                        }
+                    } else if is_min {
+                        for (&x, &g) in src.iter().zip(group) {
+                            let idx = g as usize;
+                            values[idx] = values[idx].min(x);
+                            if !valid[idx] {
+                                valid[idx] = true;
+                                *unset -= 1;
+                            }
+                        }
+                    } else {
+                        for (&x, &g) in src.iter().zip(group) {
+                            let idx = g as usize;
+                            values[idx] = values[idx].max(x);
+                            if !valid[idx] {
+                                valid[idx] = true;
+                                *unset -= 1;
+                            }
+                        }
+                    }
+                } else if is_min {
+                    for ((&x, &ok), &g) in src.iter().zip(src_valid).zip(group) {
+                        if ok {
+                            let idx = g as usize;
+                            values[idx] = values[idx].min(x);
+                            if !valid[idx] {
+                                valid[idx] = true;
+                                *unset -= 1;
+                            }
+                        }
+                    }
+                } else {
+                    for ((&x, &ok), &g) in src.iter().zip(src_valid).zip(group) {
+                        if ok {
+                            let idx = g as usize;
+                            values[idx] = values[idx].max(x);
+                            if !valid[idx] {
+                                valid[idx] = true;
+                                *unset -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+            (Self::Bool { values, valid }, ColumnVec::Bool(src)) => {
+                for ((&x, &ok), &g) in src.iter().zip(src_valid).zip(group) {
+                    if !ok {
                         continue;
                     }
-                    let x = src[r];
                     let idx = g as usize;
                     if !valid[idx]
                         || if is_min {
-                            x < values[idx]
+                            !x && values[idx]
                         } else {
-                            x > values[idx]
+                            x && !values[idx]
                         }
                     {
                         values[idx] = x;
@@ -572,22 +813,131 @@ impl Extremes {
                     }
                 }
             }
-            (Self::F64 { values, valid }, ColumnVec::Float64(src)) => {
+            (Self::Generic(out), ColumnVec::Dict(d)) => {
+                for ((&code, &ok), &g) in d.codes.iter().zip(src_valid).zip(group) {
+                    if !ok {
+                        continue;
+                    }
+                    let s = d.string(code);
+                    let cur = &mut out[g as usize];
+                    let take = match cur {
+                        Value::Null => true,
+                        Value::Text(prev) => {
+                            if is_min {
+                                s.as_ref() < prev.as_ref()
+                            } else {
+                                s.as_ref() > prev.as_ref()
+                            }
+                        }
+                        _ => true,
+                    };
+                    if take {
+                        *cur = Value::Text(Arc::clone(s));
+                    }
+                }
+            }
+            (Self::Generic(out), ColumnVec::Text(src)) => {
+                for ((s, &ok), &g) in src.iter().zip(src_valid).zip(group) {
+                    if !ok {
+                        continue;
+                    }
+                    let cur = &mut out[g as usize];
+                    let take = match cur {
+                        Value::Null => true,
+                        Value::Text(prev) => {
+                            if is_min {
+                                s.as_ref() < prev.as_ref()
+                            } else {
+                                s.as_ref() > prev.as_ref()
+                            }
+                        }
+                        _ => true,
+                    };
+                    if take {
+                        *cur = Value::Text(Arc::clone(s));
+                    }
+                }
+            }
+            (Self::Generic(out), _) => {
+                for (r, (&ok, &g)) in src_valid.iter().zip(group).enumerate() {
+                    if !ok {
+                        continue;
+                    }
+                    let v = col.get(r);
+                    let cur = &mut out[g as usize];
+                    let take = *cur == Value::Null || if is_min { v < *cur } else { v > *cur };
+                    if take {
+                        *cur = v;
+                    }
+                }
+            }
+            _ => unreachable!("Extremes variant matches column physical type"),
+        }
+    }
+
+    /// Accumulates `col` into `self` for each selected row `rows[k]` and group `group[k]`.
+    pub(crate) fn accumulate(&mut self, col: &Column, rows: &[usize], group: &[u32], is_min: bool) {
+        if rows.len() == col.len() {
+            debug_assert!(
+                rows.iter().enumerate().all(|(i, r)| i == *r),
+                "ascending rows"
+            );
+            self.accumulate_whole(col, group, is_min);
+            return;
+        }
+        let src_valid = col.validity();
+        match (self, col.data()) {
+            (
+                Self::I64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
+                ColumnVec::Int64(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
                 for (&r, &g) in rows.iter().zip(group) {
                     if !src_valid[r] {
                         continue;
                     }
                     let x = src[r];
                     let idx = g as usize;
-                    if !valid[idx]
-                        || if is_min {
-                            x < values[idx]
-                        } else {
-                            x > values[idx]
-                        }
-                    {
-                        values[idx] = x;
+                    if is_min {
+                        values[idx] = values[idx].min(x);
+                    } else {
+                        values[idx] = values[idx].max(x);
+                    }
+                    if !valid[idx] {
                         valid[idx] = true;
+                        *unset -= 1;
+                    }
+                }
+            }
+            (
+                Self::F64 {
+                    values,
+                    valid,
+                    unset,
+                    is_min: stored_min,
+                },
+                ColumnVec::Float64(src),
+            ) => {
+                debug_assert_eq!(*stored_min, is_min);
+                for (&r, &g) in rows.iter().zip(group) {
+                    if !src_valid[r] {
+                        continue;
+                    }
+                    let x = src[r];
+                    let idx = g as usize;
+                    if is_min {
+                        values[idx] = values[idx].min(x);
+                    } else {
+                        values[idx] = values[idx].max(x);
+                    }
+                    if !valid[idx] {
+                        valid[idx] = true;
+                        *unset -= 1;
                     }
                 }
             }
@@ -676,8 +1026,10 @@ impl Extremes {
     /// Consumes the accumulator into a typed output [`Column`] of type `out_type`.
     pub(crate) fn into_column(self, out_type: DataType) -> Column {
         match self {
-            Self::I64 { values, valid } => Column::typed(out_type, ColumnVec::Int64(values), valid),
-            Self::F64 { values, valid } => {
+            Self::I64 { values, valid, .. } => {
+                Column::typed(out_type, ColumnVec::Int64(values), valid)
+            }
+            Self::F64 { values, valid, .. } => {
                 Column::typed(out_type, ColumnVec::Float64(values), valid)
             }
             Self::Bool { values, valid } => Column::typed(out_type, ColumnVec::Bool(values), valid),
@@ -1393,7 +1745,7 @@ mod tests {
                         .collect();
                     for is_min in [false, true] {
                         for before in [None, values.first().cloned()] {
-                            let mut e = Extremes::new(col.data_type());
+                            let mut e = Extremes::new(col.data_type(), is_min);
                             e.push_group();
                             let mut seen = values.clone();
                             if let Some(v) = &before {

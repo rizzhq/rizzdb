@@ -819,3 +819,162 @@ fn compact_sparse_groups_cover_zero_one_many_and_wide_jump() {
         Err(rizzdb_core::Error::NumericOverflow)
     ));
 }
+
+/// Whole-batch dense 1-key (`I64`, `Dict`) and 2-key (`(I64, Dict)`, `(Dict, I64)`,
+/// `(I64, I64)`) grouping with `MIN`/`MAX` (including `i64::MIN`/`i64::MAX`, `F64`
+/// `-inf`/`+inf`/`NaN`/`-0.0`, and NULLs) and `Float64` `SUM`/`AVG` match the per-row
+/// oracle across dict switches, span growth, and wide-span fallbacks.
+#[test]
+fn dense_grouped_extremes_and_float_sums_match_oracle() {
+    let dict1: DictEntries = ["s0", "s1", "s2", "s3"]
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+    let dict2: DictEntries = ["s1", "s2", "s3", "s4", "s5"]
+        .into_iter()
+        .map(Arc::from)
+        .collect();
+
+    // Batch 0: small span (0..5) with i64::MIN/i64::MAX values and dict1.
+    let rows0: Vec<R> = vec![
+        (Some(0), Some(i64::MAX), Some(1), Some(10), Some(0)),
+        (Some(1), Some(i64::MIN), Some(2), Some(20), Some(1)),
+        (Some(2), Some(42), Some(1), Some(30), Some(2)),
+        (Some(3), Some(-7), Some(3), Some(40), Some(3)),
+        (Some(0), Some(100), Some(2), Some(50), Some(0)),
+        (Some(1), Some(-5), Some(1), Some(60), Some(1)),
+    ];
+    // Batch 1: expands key span (-5..12), switches to dict2, includes NULL values.
+    let rows1: Vec<R> = vec![
+        (Some(-5), Some(i64::MAX), Some(-2), Some(15), Some(1)),
+        (Some(12), None, Some(5), Some(25), Some(4)),
+        (Some(0), Some(i64::MIN), Some(1), Some(35), Some(1)),
+        (Some(3), Some(i64::MAX), Some(3), Some(45), Some(2)),
+        (Some(12), Some(0), Some(5), Some(55), Some(5)),
+    ];
+    // Batch 2: NULL key + wide outlier to exercise fallback and table consistency.
+    let rows2: Vec<R> = vec![
+        (None, Some(99), Some(1), Some(5), Some(2)),
+        (Some(1_000_000), Some(-100), Some(900_000), Some(5), Some(3)),
+        (Some(0), Some(50), Some(1), Some(5), Some(0)),
+    ];
+    let batches = vec![
+        coded(&rows0, &dict1),
+        coded(&rows1, &dict2),
+        coded(&rows2, &dict1),
+    ];
+
+    for keys in [
+        vec!["k"],
+        vec!["t"],
+        vec!["k", "t"],
+        vec!["t", "k"],
+        vec!["k", "w"],
+    ] {
+        let q = Query::table("t")
+            .group_by(keys.iter().copied())
+            .agg(count_star())
+            .agg(min("v"))
+            .agg(max("v"))
+            .agg(sum("d"));
+        let def = table();
+        let bq = q.bind(&def).unwrap();
+        let layout = Layout(&ALL);
+        let mut fast = Aggregator::new(&bq);
+        let mut slow = Aggregator::new(&bq);
+        for (batch, sel) in &batches {
+            fast.fold_all(&layout, batch);
+            slow.fold_rows(&layout, batch, sel);
+        }
+        assert_eq!(
+            rows_of(fast.finish().unwrap().0),
+            rows_of(slow.finish().unwrap().0),
+            "keys={keys:?}"
+        );
+    }
+
+    // Float64 MIN/MAX/SUM/AVG with -inf, +inf, NaN, -0.0, and NULLs over 1-key I64 and 2-key (I64, Dict).
+    let ft = TableDef {
+        id: TableId::ZERO,
+        name: "f".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: true,
+            },
+            ColumnDef {
+                name: "t".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+            ColumnDef {
+                name: "x".to_owned(),
+                data_type: DataType::Float64,
+                nullable: true,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+        storage: Default::default(),
+        evolution: Default::default(),
+    };
+    let make_fbatch = |rows: &[(Option<i64>, Option<&str>, Option<f64>)], dict: &DictEntries| {
+        let mut ck = Column::empty(DataType::Int64);
+        let mut ct = Column::new(ColumnVec::Dict(Dict::new(dict.clone())), Vec::new());
+        let mut cx = Column::empty(DataType::Float64);
+        for &(k, t, x) in rows {
+            ck.push(&k.map_or(Value::Null, Value::Int64));
+            ct.push(&t.map_or(Value::Null, Value::text));
+            cx.push(&x.map_or(Value::Null, Value::float));
+        }
+        Batch {
+            row_ids: (0..rows.len() as u64).map(RowId::new).collect(),
+            columns: vec![ck, ct, cx],
+        }
+    };
+    let fd: DictEntries = ["a", "b"].into_iter().map(Arc::from).collect();
+    let fbatches = vec![
+        make_fbatch(
+            &[
+                (Some(0), Some("a"), Some(f64::NEG_INFINITY)),
+                (Some(0), Some("b"), Some(f64::NAN)),
+                (Some(1), Some("a"), Some(-0.0)),
+                (Some(1), Some("b"), Some(1.5)),
+            ],
+            &fd,
+        ),
+        make_fbatch(
+            &[
+                (Some(0), Some("a"), Some(2.5)),
+                (Some(0), Some("b"), Some(f64::INFINITY)),
+                (Some(1), Some("a"), None),
+                (Some(2), Some("b"), Some(f64::NAN)),
+            ],
+            &fd,
+        ),
+    ];
+    let needed = [ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)];
+    let layout = Layout(&needed);
+    for keys in [vec!["k"], vec!["t"], vec!["k", "t"]] {
+        let q = Query::table("f")
+            .group_by(keys.iter().copied())
+            .agg(count_star())
+            .agg(min("x"))
+            .agg(max("x"))
+            .agg(sum("x"))
+            .agg(avg("x"));
+        let b = q.bind(&ft).unwrap();
+        let mut fast = Aggregator::new(&b);
+        let mut slow = Aggregator::new(&b);
+        for batch in &fbatches {
+            fast.fold_all(&layout, batch);
+            let sel: Vec<usize> = (0..batch.len()).collect();
+            slow.fold_rows(&layout, batch, &sel);
+        }
+        assert_eq!(
+            rows_of(fast.finish().unwrap().0),
+            rows_of(slow.finish().unwrap().0),
+            "float keys={keys:?}"
+        );
+    }
+}
