@@ -109,11 +109,9 @@ impl RunHandle {
             .collect::<Result<Vec<_>>>()?;
         let block = Block {
             encoded_len: m.encoded_len(),
-            keys: keys.into(),
-            key_ends: Box::default(),
-            ts: Box::default(),
             values: Values::Chunks {
                 n,
+                keys: keys.into(),
                 ts: tss,
                 kinds,
                 slots: slots.into(),
