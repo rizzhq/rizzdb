@@ -1,0 +1,669 @@
+//! Transaction commit pipeline: prepare, conflict validation, sequencing, and cross-checks
+//! (split out of `txn/mod.rs`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use rizzdb_base::sync::Ordering;
+use rizzdb_core::{ConflictTarget, Error, Key, Result, Row, RowId, TableId, Timestamp, Value};
+use rizzdb_index::ordered::OrderedIx;
+use rizzdb_log::recovery::OwnedPrev;
+use rizzdb_log::{CommitRecord, MutationOp, Record, RowMutation};
+
+use super::{CommitTrace, Txn, TxnKind, WriteOp, prune_then_check_liveness};
+#[cfg(doc)]
+use crate::pipeline::Durability;
+use crate::pipeline::Pending;
+use crate::table::Table;
+
+/// The verdict of [`Txn::cross_check`].
+struct CrossCheck {
+    /// P0's first conflict; `None` if an authority could not answer.
+    p0: Option<Option<(TableId, ConflictTarget)>>,
+    /// A row the transaction rewrites that is not visible at its snapshot (reclaimed).
+    reclaimed: Option<RowId>,
+}
+
+impl CrossCheck {
+    /// Panics if a live pin saw a reclaimed row, or if P0's checks and the recent-change table
+    /// decide differently.
+    fn assert_agrees(self, conflict: Option<&(TableId, ConflictTarget)>, read_ts: Timestamp) {
+        // The pin keeps the horizon at or below read_ts, so GC never removes a row the
+        // transaction saw as live.
+        if let Some(id) = self.reclaimed {
+            panic!("{id:?} reclaimed under a pin");
+        }
+        if let Some(p0) = self.p0 {
+            assert_eq!(
+                p0.as_ref(),
+                conflict,
+                "the recent-change table and P0's checks disagree at read_ts {read_ts}"
+            );
+        }
+    }
+}
+
+/// What the commit pipeline's `prepare` phase computes outside the commit section.
+struct Prepared {
+    /// Each write's encoded key, in write-set order.
+    keys: Vec<Key>,
+    /// The record's mutations, in write-set order.
+    mutations: Vec<RowMutation>,
+    /// Per mutation, the superseded version (`None` for inserts): what the authorities'
+    /// `apply` receives as `Applied::prev`.
+    prevs: Vec<Option<OwnedPrev>>,
+    /// Phase 22: per mutation, a patch's after-image (`Applied::row`); `None` for puts and
+    /// deletes (item 8b2 builds patches).
+    images: Vec<Option<Row>>,
+    /// The tables the write set touches, in `TableId` order, resolved once from the
+    /// transaction's snapshot (Phase 21 spec, "Apply algorithm", step 1).
+    tables: Vec<Arc<Table>>,
+    /// Phase 23: per mutation, its ordered-index deltas (`Applied::index`).
+    deltas: Vec<Vec<crate::authority::IndexDelta>>,
+    /// Phase 23: the unique-index tuples the commit takes and frees.
+    tuples: rizzdb_index::ordered::WriteIndexes,
+}
+
+impl<'e> Txn<'e> {
+    /// The first conflict of the write set against the recent-change table: row conflicts of
+    /// updates and deletes in write-set order, then key conflicts of inserts in key order (as
+    /// in P0). `keys[i]` is the key of the `i`-th write.
+    fn find_conflict(
+        &self,
+        conflicts: &crate::conflict::ConflictTable,
+        keys: &[Key],
+        read_ts: Timestamp,
+    ) -> Option<(TableId, ConflictTarget)> {
+        for ((t, id), op) in &self.writes {
+            let rewrites = op.rewrites();
+            if rewrites && conflicts.row_changed_after(*t, *id, read_ts) {
+                return Some((*t, ConflictTarget::Row(*id)));
+            }
+        }
+        let inserted: BTreeSet<(TableId, &Key)> = self
+            .writes
+            .iter()
+            .zip(keys)
+            .filter(|((_, op), _)| matches!(op, WriteOp::Insert(_)))
+            .map(|(((t, _), _), key)| (*t, key))
+            .collect();
+        inserted
+            .into_iter()
+            .find(|(t, key)| conflicts.key_changed_after(*t, key, read_ts))
+            .map(|(t, key)| (t, ConflictTarget::Key(key.clone())))
+    }
+
+    /// Debug cross-check (Phase 8 spec): P0's checks (`changed_after`, `key_changed_after`),
+    /// answered by authorities that keep them, and whether a row the transaction rewrites was
+    /// reclaimed. Runs under the read guard (Phase 10): the caller judges the verdict only if
+    /// the pin is still live afterwards. Tables whose authority cannot answer are skipped.
+    fn cross_check(&self, keys: &[Key]) -> CrossCheck {
+        // Authority reads are allowed here, and report no work (Phase 10 spec).
+        let _cross_check = rizzdb_base::locks::enter_cross_check();
+        let read_ts = self.snapshot.read_ts;
+        let authorities: BTreeMap<TableId, Arc<Table>> = self
+            .writes
+            .keys()
+            .map(|(t, _)| (*t, self.authority_of(*t)))
+            .collect();
+        let mut verdict = CrossCheck {
+            p0: Some(None),
+            reclaimed: None,
+        };
+        for ((t, id), op) in &self.writes {
+            if op.rewrites() {
+                // A read error cannot answer the reclaimed check (the commit itself does not
+                // depend on it).
+                if verdict.reclaimed.is_none()
+                    && matches!(authorities[t].reader.get(read_ts, *id), Ok(None))
+                {
+                    verdict.reclaimed = Some(*id);
+                }
+                // The debug cross-check against P0 (Phase 8 spec).
+                match authorities[t].changed_after(*id, read_ts) {
+                    None => {
+                        verdict.p0 = None;
+                        return verdict;
+                    }
+                    Some(true) => {
+                        verdict.p0 = Some(Some((*t, ConflictTarget::Row(*id))));
+                        return verdict;
+                    }
+                    Some(false) => {}
+                }
+            }
+        }
+        let inserted: BTreeSet<(TableId, &Key)> = self
+            .writes
+            .iter()
+            .zip(keys)
+            .filter(|((_, op), _)| matches!(op, WriteOp::Insert(_)))
+            .map(|(((t, _), _), key)| (*t, key))
+            .collect();
+        for (t, key) in inserted {
+            // The debug cross-check against P0 (Phase 8 spec).
+            match authorities[&t].key_changed_after(key, read_ts) {
+                None => {
+                    verdict.p0 = None;
+                    return verdict;
+                }
+                Some(true) => {
+                    verdict.p0 = Some(Some((t, ConflictTarget::Key(key.clone()))));
+                    return verdict;
+                }
+                Some(false) => {}
+            }
+        }
+        verdict
+    }
+
+    /// Aborts the transaction.
+    pub fn abort(self) {}
+
+    /// Commits. `Ok(None)` for a transaction whose net write set is empty, and for every
+    /// read-only transaction, which never takes the commit mutex (ADR-0005, ADR-0017). A
+    /// [`Durability::Sync`] commit returns once it is durable and visible, an
+    /// [`Durability::Async`] one once it is visible (ADR-0023 decision 4).
+    ///
+    /// # Errors
+    ///
+    /// `SnapshotTooOld`, `WriteConflict`, `SchemaChanged`, `TransactionTooLarge` and admission
+    /// errors with nothing written; `Poisoned` if the engine was poisoned before the commit was
+    /// sequenced; `CommitOutcomeUnknown` for any failure after it was sequenced (its record is
+    /// in the WAL, ADR-0023 decision 6); `Closed` after the engine's close (an owned
+    /// transaction, Phase 26), with nothing written, for every kind of transaction.
+    pub fn commit(self) -> Result<Option<Timestamp>> {
+        self.commit_traced().0
+    }
+
+    /// Like [`Txn::commit`], also returning the watermarks the commit was validated against
+    /// (`None` if no validation happened). Test instrumentation for the stress test.
+    pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
+        // Phase 26 (ADR-0039 decision 3), point 1 of 3: after the close every commit returns
+        // `Closed` with nothing written, and no stall help runs.
+        if let Err(e) = self.engine.close.check() {
+            return (Err(e), None);
+        }
+        if self.kind == TxnKind::ReadOnly {
+            debug_assert!(self.writes.is_empty());
+            return (Ok(None), None);
+        }
+        if self.writes.is_empty() {
+            // ADR-0017: "at commit past it" — the age limit applies to every read-write commit.
+            return (self.enter().map(|()| None), None);
+        }
+        // The commit pipeline (Phase 10 spec, RFC question 8; Phase 20, ADR-0023): `prepare`
+        // outside the commit section; the sequence step in it (validate, append unsynced,
+        // record the keys, advance `assigned_ts`, queue); then outside it the wait for
+        // durability and visibility, publishing what is ready under the section.
+        // `prepare` fails before the commit mutex is taken and before anything is written
+        // (Phase 13b spec, review 13b-19): the error is returned as is, nothing is poisoned.
+        let engine = &*self.engine;
+        // Phase 20 item 4: where a commit spends its time (measurement only).
+        #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+        let now = || engine.locks.enabled().then(std::time::Instant::now);
+        let started = now();
+        let prepared = match self.prepare() {
+            Ok(prepared) => prepared,
+            Err(e) => return (Err(e), None),
+        };
+        let prepared_at = now();
+        // Phase 30b (wake points): the written LSM tables, whose storage tasks this commit
+        // wakes after publishing if a memtable froze (only with background maintenance).
+        let written: Vec<crate::table::LsmStorage> = if engine.tasks.executor.is_some() {
+            prepared
+                .tables
+                .iter()
+                .filter_map(|t| t.storage().cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let Some(mut section) = engine.txn_section() else {
+            return (Err(Error::Poisoned), None);
+        };
+        let entered_at = now();
+        section.set_kind(crate::anatomy::SectionKind::Commit);
+        if engine.poisoned.load(Ordering::Acquire) {
+            return (Err(Error::Poisoned), None);
+        }
+        // Phase 26, point 3: before a timestamp is assigned. The close seals the WAL in this
+        // section after setting `closed`, so a commit that passes here appends before the
+        // seal, and none appends after it (invariants 2 and 3; loom `close_races_commit`).
+        if let Err(e) = engine.close.check() {
+            return (Err(e), None);
+        }
+        let trace = CommitTrace {
+            assigned: Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)),
+            visible: Timestamp::new(engine.commit.visible_ts.load(Ordering::Acquire)),
+        };
+        let record = match self.validate_and_assign(
+            &mut section,
+            prepared.mutations,
+            &prepared.keys,
+            &prepared.tuples,
+            &prepared.tables,
+            trace,
+        ) {
+            Ok(record) => record,
+            Err(e) => {
+                // A failed validation is validate time, not publication (L2).
+                section.mark(crate::anatomy::CommitPhase::Validate);
+                return (Err(e), Some(trace));
+            }
+        };
+        section.mark(crate::anatomy::CommitPhase::Validate);
+        let commit_ts = record.commit_ts();
+        if let Err(e) = self.sequence(
+            &mut section,
+            record,
+            prepared.keys,
+            prepared.prevs,
+            prepared.images,
+            prepared.tables,
+            prepared.deltas,
+            prepared.tuples,
+        ) {
+            return (Err(e), Some(trace));
+        }
+        drop(section);
+        let sequenced_at = now();
+        let times = std::cell::Cell::new(Default::default());
+        let visible = engine.await_visible(commit_ts, started.map(|_| &times));
+        if let (Some(t0), Some(t1), Some(t2), Some(t3)) =
+            (started, prepared_at, entered_at, sequenced_at)
+        {
+            engine
+                .commit
+                .commit_times
+                .record(&crate::anatomy::CommitBreakdown {
+                    total: t0.elapsed(),
+                    prepare: t1 - t0,
+                    section_wait: t2 - t1,
+                    sequence: t3 - t2,
+                    visible_wait: t3.elapsed(),
+                    publish: times.get().0,
+                    own_sync: times.get().1,
+                });
+        }
+        drop(self.pin);
+        if visible {
+            // Outside the commit section and every tree lock (the pool's lock is a leaf).
+            engine.wake_after_commit(&written);
+            (Ok(Some(commit_ts)), Some(trace))
+        } else {
+            (Err(Error::CommitOutcomeUnknown), Some(trace))
+        }
+    }
+
+    /// Pipeline phase 1, outside the commit section: the liveness check, each written table's
+    /// admission check ([`ApplySink::admit_write`]), the liveness check again (an admission
+    /// may wait, item 6's write stall: a transaction that expired meanwhile fails before it
+    /// queues for the commit mutex; the commit section checks once more), then the record's
+    /// mutations and each write's key (at the snapshot's catalog version, which the
+    /// transaction's checks used).
+    ///
+    /// # Errors
+    ///
+    /// `SnapshotTooOld` if the pin is excluded or past the read-write age limit, before or
+    /// after the admissions (so an expired transaction never reports an admission error); an
+    /// admission check's error (Phase 13b: `StorageCorrupted` for a table with a corrupt tree,
+    /// `Io`, and from item 6 `WriteStalled`). Nothing was written and the commit mutex was
+    /// not taken: the database is unchanged; after `Io` or `WriteStalled` the caller may retry
+    /// with a new transaction.
+    fn prepare(&self) -> Result<Prepared> {
+        self.enter()?;
+        let ids: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
+        let mut tables = Vec::with_capacity(ids.len());
+        for t in ids {
+            let table = self.authority_of(t);
+            table.sink.admit_write()?;
+            // Phase 13b: the write stall (and, without an executor, its bounded help).
+            self.engine.admit_storage(&table)?;
+            tables.push(table);
+        }
+        self.enter()?;
+        let keys: Vec<Key> = {
+            let store = &*self.catalog;
+            self.writes
+                .iter()
+                .map(|((t, _), op)| match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        let def = store
+                            .catalog
+                            .table_def(self.snapshot.catalog_version, *t)
+                            .expect("validated table");
+                        def.key_of(row)
+                    }
+                    WriteOp::Delete(key, _) => key.clone(),
+                })
+                .collect()
+        };
+        let mutations: Vec<RowMutation> = self
+            .writes
+            .iter()
+            .map(|((t, id), op)| RowMutation {
+                table: *t,
+                row_id: *id,
+                op: match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) => MutationOp::Put(row.clone()),
+                    // Phase 22 (ADR-0027): the changed slots' values of the after-image.
+                    WriteOp::Patch(row, changed, _, base_ts) => MutationOp::Patch {
+                        base_ts: *base_ts,
+                        slots: changed
+                            .iter()
+                            .map(|c| (*c, row.get(*c).cloned().unwrap_or(Value::Null)))
+                            .collect(),
+                    },
+                    WriteOp::Delete(..) => MutationOp::Delete,
+                },
+            })
+            .collect();
+        let prevs = self
+            .writes
+            .values()
+            .zip(&keys)
+            .map(|(op, key)| {
+                op.prev_len().map(|len| OwnedPrev {
+                    len,
+                    key: key.clone(),
+                    // Read by replay only (a patch's base check, Phase 22).
+                    ts: Timestamp::ZERO,
+                    row: None,
+                })
+            })
+            .collect();
+        // Phase 22: a patch's after-image goes to the publish step (`Applied::row`), built
+        // here, outside the commit section.
+        let images = self
+            .writes
+            .values()
+            .map(|op| match op {
+                WriteOp::Patch(row, ..) => Some(row.clone()),
+                _ => None,
+            })
+            .collect();
+        // Phase 23 (ADR-0029 decision 5): each write's index deltas, from its recorded old
+        // entries and its after-image; no read.
+        let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
+        let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
+        let mut deltas = Vec::with_capacity(self.writes.len());
+        for ((t, id), op) in &self.writes {
+            if !ordered.contains_key(t) {
+                ordered.insert(*t, self.ordered_of(*t)?);
+            }
+            let ixs = &ordered[t];
+            if ixs.is_empty() {
+                deltas.push(Vec::new());
+                continue;
+            }
+            if let WriteOp::Patch(_, changed, ..) = op
+                && !self.indexes.has_old(*t, *id)
+                && ixs
+                    .iter()
+                    .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
+            {
+                deltas.push(Vec::new());
+                continue;
+            }
+            let after = match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    Some(row)
+                }
+                WriteOp::Delete(..) => None,
+            };
+            let mut row_deltas =
+                self.indexes
+                    .deltas(ixs, self.def_of(*t)?, *id, after, &mut tuples);
+            if self.engine.config.test_skip_index_tombstones() {
+                for d in &mut row_deltas {
+                    if d.new.is_some() {
+                        d.old = None;
+                    }
+                }
+            }
+            deltas.push(row_deltas);
+        }
+        Ok(Prepared {
+            keys,
+            mutations,
+            prevs,
+            images,
+            tables,
+            deltas,
+            tuples,
+        })
+    }
+
+    /// The sequence step's validation, in the commit section: prune the recent-change table,
+    /// check liveness, validate (against every commit up to `trace.assigned`, in-flight ones
+    /// included: their keys were recorded when they were sequenced), assign `commit_ts`
+    /// (`assigned + 1`) and build the record.
+    fn validate_and_assign(
+        &self,
+        section: &mut crate::CommitGuard<'_>,
+        mutations: Vec<RowMutation>,
+        keys: &[Key],
+        tuples: &rizzdb_index::ordered::WriteIndexes,
+        tables: &[Arc<Table>],
+        trace: CommitTrace,
+    ) -> Result<Record> {
+        let engine = &*self.engine;
+        let taken = &tuples.taken;
+        // Steps 2–3: prune the recent-change table up to the published conflict horizon
+        // (budget: twice the entries this commit records, at least the batch, so the table
+        // stays bounded at any commit size and a commit's prune is proportional to its own
+        // size, Phase 8 review finding 1, Phase 30a item 9, decision row 110), then liveness:
+        // an expired or excluded transaction fails with `SnapshotTooOld`, not counted as a
+        // conflict.
+        let recorded = crate::conflict::ConflictTable::entries_of(
+            keys.len(),
+            tuples.taken.len() + tuples.freed.len(),
+        );
+        let budget = crate::conflict::ConflictTable::prune_budget(
+            engine.config.test_conflict_prune_batch(),
+            recorded,
+        );
+        prune_then_check_liveness(
+            &mut section.conflicts,
+            &engine.snapshots.conflict_horizon,
+            budget,
+            || self.enter(),
+        )?;
+        // Step 4: validation against the recent-change table (ADR-0017), row conflicts first,
+        // then key conflicts.
+        let conflict = self.find_conflict(&section.conflicts, keys, self.snapshot.read_ts);
+        if cfg!(debug_assertions) {
+            // Under the read guard: an exclusion during the cross-check voids its verdict, and
+            // the commit fails as too old.
+            let mut verdict = self.cross_check(keys);
+            self.pin.check_live()?;
+            // Phase 20 (ADR-0023 consequences): the authorities hold the commits up to
+            // `visible_ts` only (stable here: publication needs the section). If an in-flight
+            // commit changed one of the write set's rows or keys, P0's checks cannot see it:
+            // the comparison is skipped (the reclaimed check still applies).
+            if self
+                .find_conflict(&section.conflicts, keys, trace.visible)
+                .is_some()
+            {
+                verdict.p0 = None;
+            }
+            verdict.assert_agrees(conflict.as_ref(), self.snapshot.read_ts);
+        }
+        if let Some((table, target)) = conflict {
+            return Err(Error::WriteConflict { table, target });
+        }
+        // Phase 23 (ADR-0029 decision 4): a unique-index tuple this commit takes, changed by a
+        // commit after the snapshot, conflicts (in write-set order).
+        if let Some(t) = taken.iter().find(|t| {
+            section.conflicts.index_changed_after(
+                t.table,
+                t.index,
+                &t.prefix,
+                self.snapshot.read_ts,
+            )
+        }) {
+            return Err(Error::WriteConflict {
+                table: t.table,
+                target: ConflictTarget::IndexKey {
+                    index: t.index,
+                    key: t.prefix.clone(),
+                },
+            });
+        }
+        let catalog_version = {
+            // Review finding 1: the section's snapshot, never the transaction's own (the check
+            // exists to see DDL committed after the transaction began).
+            let store = &*section.catalog;
+            let latest = store.catalog.latest_catalog_version();
+            // Phase 16 (ADR-0020): in the section, so no DDL can interleave after the check; a
+            // writer whose snapshot predates an ADD or DROP of a table it wrote would write rows
+            // of the old slot count.
+            if latest != self.snapshot.catalog_version {
+                let mut last = None;
+                // Deletes carry no row, so only puts are exposed to a slot-count change.
+                for (&(t, _), op) in &self.writes {
+                    if last == Some(t) || matches!(op, WriteOp::Delete(..)) {
+                        continue;
+                    }
+                    last = Some(t);
+                    let def = store.catalog.table_def(latest, t)?;
+                    if def.evolution.shape_version > self.snapshot.catalog_version.get() {
+                        return Err(Error::SchemaChanged { table: t });
+                    }
+                }
+                // Phase 23 (ADR-0029 decision 5): every write, deletes included, computed its
+                // entries for the snapshot's ordered indexes, which must be the latest set.
+                let written: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
+                for t in written {
+                    if store.catalog.index_version(latest, t)
+                        != store
+                            .catalog
+                            .index_version(self.snapshot.catalog_version, t)
+                    {
+                        return Err(Error::SchemaChanged { table: t });
+                    }
+                }
+            }
+            latest
+        };
+        // Phase 23 (ADR-0030 decision 4; review round 1, finding 9): on every commit, after the
+        // `index_version` rule (spec "Write path" 3.4–3.5; review of items 1–5, L5), a tuple
+        // taken by a probe that ran before its index completed is refused once it has.
+        for t in taken {
+            let table = tables
+                .iter()
+                .find(|h| h.id == t.table)
+                .expect("a written table has a handle");
+            if table.sink.index_complete(t.index)
+                && !self.indexes.probed_complete(t.table, t.row, t.index)
+            {
+                return Err(Error::SchemaChanged { table: t.table });
+            }
+        }
+        let commit_ts = section.durable.meta().visible_ts.next();
+        assert_eq!(
+            commit_ts,
+            trace.assigned.next(),
+            "the durable meta is appended through assigned_ts"
+        );
+        Ok(Record::Commit(CommitRecord {
+            commit_ts,
+            txn_id: self.txn_id,
+            catalog_version,
+            mutations,
+        }))
+    }
+
+    /// The rest of the sequence step, in the commit section (ADR-0023 decision 2.2): append
+    /// the record unsynced (`TransactionTooLarge` returns with nothing changed; any other error
+    /// poisons and returns `CommitOutcomeUnknown`), record the keys in the recent-change table,
+    /// publish the sync point, advance `durable_ts` past a rollover's sync and `assigned_ts` to
+    /// `commit_ts`, and push the commit to the publish queue.
+    #[allow(clippy::too_many_arguments)] // the parts of `Prepared` the section consumes
+    fn sequence(
+        &self,
+        section: &mut crate::CommitGuard<'_>,
+        record: Record,
+        keys: Vec<Key>,
+        prevs: Vec<Option<OwnedPrev>>,
+        images: Vec<Option<Row>>,
+        tables: Vec<Arc<Table>>,
+        deltas: Vec<Vec<crate::authority::IndexDelta>>,
+        tuples: rizzdb_index::ordered::WriteIndexes,
+    ) -> Result<()> {
+        let engine = &*self.engine;
+        // Review of items 3–4c, finding 5: one handle per table the record mutates, in
+        // `TableId` order (the publish step asserts it per run, here it fails before the WAL).
+        debug_assert!(
+            match &record {
+                Record::Commit(c) => {
+                    let mut ids: Vec<TableId> = c.mutations.iter().map(|m| m.table).collect();
+                    ids.dedup();
+                    ids.len() == tables.len() && ids.iter().zip(&tables).all(|(t, h)| *t == h.id)
+                }
+                Record::Catalog(_) => tables.is_empty(),
+            },
+            "engine bug: the commit's table handles do not match its mutations"
+        );
+        let commit_ts = record.commit_ts();
+        match section.durable.append(&record) {
+            Ok(()) => {}
+            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
+            // An earlier WAL failure, nothing written: not sequenced (code review of Phase 20,
+            // finding 4; the spec's `Poisoned` before sequencing).
+            Err(Error::Poisoned) => {
+                engine.poison();
+                return Err(Error::Poisoned);
+            }
+            Err(Error::CommitOutcomeUnknown) => {
+                engine.poison();
+                return Err(Error::CommitOutcomeUnknown);
+            }
+            Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
+        }
+        section.mark_wal();
+        section.conflicts.record(
+            commit_ts,
+            self.writes
+                .keys()
+                .zip(keys)
+                .map(|((t, id), key)| (*t, *id, key)),
+            tuples
+                .taken
+                .into_iter()
+                .map(|t| (t.table, t.index, t.prefix))
+                .chain(tuples.freed),
+        );
+        section.mark(crate::anatomy::CommitPhase::Record);
+        // The point first: a waiter that sees `assigned_ts` or `lowest_pending_sync` cover
+        // this commit finds a point that covers it.
+        match section.durable.sync_point() {
+            Ok(point) => engine.commit.leader.set_point(&engine.locks, point),
+            Err(_) => {
+                engine.poison();
+                return Err(Error::CommitOutcomeUnknown);
+            }
+        }
+        // A rollover synced the old segment.
+        engine
+            .commit
+            .durable_ts
+            .fetch_max(section.durable.synced_through().get(), Ordering::AcqRel);
+        engine
+            .commit
+            .assigned_ts
+            .store(commit_ts.get(), Ordering::Release);
+        section.queue.push_back(Pending {
+            record,
+            prevs,
+            images,
+            deltas,
+            tables,
+            durability: self.durability,
+        });
+        crate::pipeline::refresh_pending_sync(&section.queue, &engine.commit.lowest_pending_sync);
+        section.mark(crate::anatomy::CommitPhase::Sequence);
+        Ok(())
+    }
+}

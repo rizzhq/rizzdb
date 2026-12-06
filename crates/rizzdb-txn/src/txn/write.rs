@@ -1,0 +1,960 @@
+//! Transaction write buffering, batch/predicate DML, and ordered-index maintenance
+//! (split out of `txn/mod.rs`).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rizzdb_core::{ColumnId, Error, Key, Result, Row, RowId, TableId, Timestamp, Value};
+use rizzdb_index::ordered::{IndexWrite, OrderedIx};
+
+use super::{Conformer, Overlaid, Txn, WriteOp, encoded_len, sorted_ids, unsupported};
+use crate::ordered::ordered_of_table;
+use crate::table::Table;
+
+/// Pre-validated schema and ordered-index metadata shared by batch and predicate column updates.
+struct BatchUpdatePlan<'a> {
+    t: TableId,
+    def: rizzdb_core::TableDef,
+    authority: Arc<Table>,
+    changed: &'a [ColumnId],
+    changed_sorted: Vec<ColumnId>,
+    ixs: Vec<OrderedIx>,
+    has_unique: bool,
+    skip_index: bool,
+}
+
+impl<'e> Txn<'e> {
+    /// Inserts a row, allocating a new `RowId` once every check passed.
+    pub fn insert(&mut self, t: TableId, row: Row) -> Result<RowId> {
+        self.writable()?;
+        self.enter()?;
+        let checked = self.insert_check(t, &row);
+        self.pin.check_live()?; // the read guard's leave, before anything is buffered
+        let (indexed, key) = checked?;
+        let id = RowId::new(self.catalog.table(t).sink.allocate_sequence());
+        self.writes.insert((t, id), WriteOp::Insert(row));
+        self.add_own_key(t, key, id);
+        self.indexes.record(t, id, indexed);
+        Ok(id)
+    }
+
+    /// Counts a row that entered the write set with `key` (an `Insert`, or the first `Update`
+    /// or `Patch` of a committed row).
+    fn add_own_key(&mut self, t: TableId, key: Key, id: RowId) {
+        let (n, lowest) = self
+            .own_keys
+            .entry(t)
+            .or_default()
+            .entry(key)
+            .or_insert((0, id));
+        *n += 1;
+        *lowest = (*lowest).min(id);
+    }
+
+    /// Uncounts a row of the write set with `key` that left it or became a `Delete`.
+    ///
+    /// Called after `writes` changed: row `id` is no longer among the rows counted.
+    fn remove_own_key(&mut self, t: TableId, key: &Key, id: RowId) {
+        let keys = self
+            .own_keys
+            .get_mut(&t)
+            .expect("engine bug: a write without its key");
+        let (n, lowest) = keys
+            .get_mut(key)
+            .expect("engine bug: a write without its key");
+        *n -= 1;
+        if *n == 0 {
+            keys.remove(key);
+        } else if *lowest == id {
+            // Several own rows held the key (only where uniqueness is not enforced): the
+            // lowest of the others, found among the table's writes.
+            let def = self
+                .catalog
+                .catalog
+                .table_def(self.snapshot.catalog_version, t)
+                .expect("engine bug: a write to a table outside the snapshot");
+            *lowest = self
+                .writes
+                .range((t, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == t)
+                .find_map(|((_, other), op)| match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
+                        if *other != id && def.key_of(row) == *key =>
+                    {
+                        Some(*other)
+                    }
+                    _ => None,
+                })
+                .expect("engine bug: a counted key without its row");
+        }
+    }
+
+    /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
+    /// `key_owner` (ADR-0017) and the own writes; returns the row's key too.
+    fn insert_check(&self, t: TableId, row: &Row) -> Result<(IndexWrite, Key)> {
+        // Phase 43: borrow `&TableDef` and `&Table` directly from `&*self.catalog` (zero
+        // `Arc<Table>` clone per inserted row).
+        let store = &*self.catalog;
+        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        def.check_row(row)?;
+        let key = def.key_of(row);
+        let authority = store.table(t);
+        let committed = authority
+            .reader
+            .key_owner(self.snapshot.read_ts, &key)?
+            .filter(|id| !self.writes.contains_key(&(t, *id)))
+            .filter(|_| !self.engine.config.test_break_uniqueness());
+        // An own row with the key (key bytes compare as the key slots' values do: a key
+        // encoding is canonical, one NaN and no -0.0).
+        let own = self
+            .own_keys
+            .get(&t)
+            .is_some_and(|keys| keys.contains_key(&key));
+        if committed.is_some() || own {
+            return Err(Error::DuplicateKey { table: t });
+        }
+        let indexed = self.index_check(t, None, None, false, Some(row), authority)?;
+        Ok((indexed, key))
+    }
+
+    /// Replaces a visible row; the primary key must not change.
+    pub fn update(&mut self, t: TableId, id: RowId, row: Row) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        let checked = self.update_check(t, id, &row);
+        self.pin.check_live()?; // the read guard's leave, before anything is buffered
+        let (prev_len, indexed, key) = checked?;
+        let op = match prev_len {
+            None => WriteOp::Insert(row),
+            Some(len) => WriteOp::Update(row, len),
+        };
+        // A visible row's write is no `Delete`: a row without one enters the key count.
+        if self.writes.insert((t, id), op).is_none() {
+            self.add_own_key(t, key, id);
+        }
+        self.indexes.record(t, id, indexed);
+        Ok(())
+    }
+
+    /// Phase 22 (ADR-0027): replaces the slots in `changes` of a visible row and keeps the
+    /// others. The after-image is the row as this transaction sees it (its own write, else the
+    /// committed version at `read_ts`, conformed to the snapshot's definition) with `changes`
+    /// applied. It logs a `Patch` of the changed slots unless the row's write is already an
+    /// `Insert` or `Update` of this transaction (then the full image is kept, as `update`
+    /// does); patches of one row merge (the union of their slots, the first's `base_ts`).
+    /// A slot that keeps its value is still a change.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` for an empty `changes` or an unknown, dropped or repeated slot;
+    /// `Unsupported` for an insert-only table; `RowNotFound`; `PrimaryKeyChanged` if `changes`
+    /// names a key column; `TypeMismatch` / `NullViolation` per slot; the read's errors
+    /// (`SnapshotTooOld`, `Io`, `StorageCorrupted`); `ReadOnlyTransaction`.
+    pub fn update_columns(
+        &mut self,
+        t: TableId,
+        id: RowId,
+        changes: &[(ColumnId, Value)],
+    ) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        let checked = self.update_columns_check(t, id, changes);
+        self.pin.check_live()?; // the read guard's leave, before anything is buffered
+        let ((after, prev_len, base_ts), indexed, key) = checked?;
+        let mut changed: Vec<ColumnId> = changes.iter().map(|(c, _)| *c).collect();
+        changed.sort_unstable();
+        let op = match (self.writes.get(&(t, id)), prev_len, base_ts) {
+            (Some(WriteOp::Insert(_)) | None, None, _) => WriteOp::Insert(after),
+            (Some(WriteOp::Update(..)), Some(len), _) => WriteOp::Update(after, len),
+            (Some(WriteOp::Patch(_, earlier, ..)), Some(len), Some(base)) => {
+                changed.extend(earlier);
+                changed.sort_unstable();
+                changed.dedup();
+                WriteOp::Patch(after, changed, len, base)
+            }
+            (None, Some(len), Some(base)) => WriteOp::Patch(after, changed, len, base),
+            (op, _, _) => unreachable!("engine bug: update_columns over {op:?}"),
+        };
+        self.writes.insert((t, id), op);
+        if let Some(key) = key {
+            self.add_own_key(t, key, id);
+        }
+        self.indexes.record(t, id, indexed);
+        Ok(())
+    }
+
+    /// The checks of [`Txn::update_columns`]: the slots (under the catalog hold), the table's
+    /// storage, the row's read; returns the after-image and what `overlaid_with_prev` reports,
+    /// and the row's key if the row has no write yet (it enters `own_keys`).
+    fn update_columns_check(
+        &self,
+        t: TableId,
+        id: RowId,
+        changes: &[(ColumnId, Value)],
+    ) -> Result<(Overlaid, IndexWrite, Option<Key>)> {
+        let (checks, authority) = self.resolve(t, |def| {
+            if changes.is_empty() {
+                return Err(Error::InvalidSchema {
+                    message: "update_columns without changes".to_owned(),
+                });
+            }
+            let mut seen = BTreeSet::new();
+            for (c, _) in changes {
+                if c.index() >= def.columns.len() || def.is_dropped(*c) || !seen.insert(*c) {
+                    return Err(Error::InvalidSchema {
+                        message: format!(
+                            "update_columns of an unknown, dropped or repeated slot {c}"
+                        ),
+                    });
+                }
+            }
+            // The value checks come after `RowNotFound`, as `update`'s row check does.
+            let values = changes.iter().try_for_each(|(c, v)| {
+                if def.is_key_column(*c) {
+                    return Err(Error::PrimaryKeyChanged { table: t, row: id });
+                }
+                match v {
+                    Value::Null if !def.columns[c.index()].nullable => {
+                        Err(Error::NullViolation { column: *c })
+                    }
+                    Value::Null => Ok(()),
+                    v if !def.columns[c.index()].data_type.admits(v) => {
+                        Err(Error::TypeMismatch { column: *c })
+                    }
+                    _ => Ok(()),
+                }
+            });
+            Ok(values)
+        })?;
+        unsupported(&*authority.sink, t, "update")?;
+        let Some((current, prev_len, base_ts)) =
+            self.overlaid_with_prev(&*authority.reader, t, id)?
+        else {
+            return Err(Error::RowNotFound { table: t, row: id });
+        };
+        checks?;
+        let mut values = current.values().to_vec();
+        for (c, v) in changes {
+            // slot: the current row is conformed to the snapshot's definition, which has `c`
+            values[c.index()] = v.clone();
+        }
+        let after = Row::new(values);
+        let ixs = self.ordered_of(t)?;
+        let skip_index = prev_len.is_some()
+            && ixs.iter().all(|ix| {
+                !ix.unique
+                    && !ix
+                        .columns()
+                        .iter()
+                        .any(|c| changes.iter().any(|(ch, _)| ch == c))
+            });
+        let indexed = if skip_index {
+            IndexWrite::default()
+        } else {
+            self.index_check_with(
+                t,
+                Some(id),
+                Some(&current),
+                prev_len.is_some(),
+                Some(&after),
+                &authority,
+                &ixs,
+            )?
+        };
+        let key = if self.writes.contains_key(&(t, id)) {
+            None
+        } else {
+            Some(self.def_of(t)?.key_of(&after))
+        };
+        Ok(((after, prev_len, base_ts), indexed, key))
+    }
+
+    /// Resolves schema, validates `changed` columns, and precomputes index-skip metadata shared
+    /// by [`Txn::update_batch_with`] and [`Txn::update_rows_where`].
+    fn prepare_batch_update<'a>(
+        &self,
+        t: TableId,
+        changed: &'a [ColumnId],
+        op: &str,
+    ) -> Result<BatchUpdatePlan<'a>> {
+        let (def, authority) = self.resolve(t, |def| {
+            if changed.is_empty() {
+                return Err(Error::InvalidSchema {
+                    message: format!("{op} without changes"),
+                });
+            }
+            let mut seen = BTreeSet::new();
+            for &c in changed {
+                if c.index() >= def.columns.len() || def.is_dropped(c) || !seen.insert(c) {
+                    return Err(Error::InvalidSchema {
+                        message: format!("{op} of an unknown, dropped or repeated slot {c}"),
+                    });
+                }
+            }
+            Ok(def.clone())
+        })?;
+        let mut changed_sorted = changed.to_vec();
+        changed_sorted.sort_unstable();
+        let ixs = self.ordered_of(t)?;
+        let has_unique = ixs.iter().any(|ix| ix.unique);
+        let skip_index = ixs.is_empty()
+            || (!has_unique
+                && ixs
+                    .iter()
+                    .all(|ix| !ix.columns().iter().any(|c| changed_sorted.contains(c))));
+        Ok(BatchUpdatePlan {
+            t,
+            def,
+            authority,
+            changed,
+            changed_sorted,
+            ixs,
+            has_unique,
+            skip_index,
+        })
+    }
+
+    /// Validates, index-checks, and buffers one row's partial-column update into `self.writes`
+    /// and `self.indexes` (shared by [`Txn::update_batch_with`] and [`Txn::update_rows_where`]).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_row_column_update<F>(
+        &mut self,
+        plan: &BatchUpdatePlan<'_>,
+        id: RowId,
+        current: &Row,
+        prev_len: Option<u32>,
+        base_ts: Option<Timestamp>,
+        had_write: bool,
+        new_vals: &mut [Value],
+        compute: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Row, &mut [Value]) -> Result<()>,
+    {
+        for &c in plan.changed {
+            if plan.def.is_key_column(c) {
+                return Err(Error::PrimaryKeyChanged {
+                    table: plan.t,
+                    row: id,
+                });
+            }
+        }
+        compute(current, new_vals)?;
+        for (&c, v) in plan.changed.iter().zip(new_vals.iter()) {
+            match v {
+                Value::Null if !plan.def.columns[c.index()].nullable => {
+                    return Err(Error::NullViolation { column: c });
+                }
+                Value::Null => {}
+                v if !plan.def.columns[c.index()].data_type.admits(v) => {
+                    return Err(Error::TypeMismatch { column: c });
+                }
+                _ => {}
+            }
+        }
+        let mut values = current.values().to_vec();
+        for (&c, v) in plan.changed.iter().zip(new_vals.iter()) {
+            values[c.index()] = v.clone();
+        }
+        let after = Row::new(values);
+        let indexed = if plan.skip_index && prev_len.is_some() {
+            IndexWrite::default()
+        } else {
+            let w = self.index_check_with(
+                plan.t,
+                Some(id),
+                Some(current),
+                prev_len.is_some(),
+                Some(&after),
+                &plan.authority,
+                &plan.ixs,
+            )?;
+            if plan.has_unique {
+                self.pin.check_live()?;
+            }
+            w
+        };
+        let key = if had_write {
+            None
+        } else {
+            Some(plan.def.key_of(&after))
+        };
+        let op = match (self.writes.get(&(plan.t, id)), prev_len, base_ts) {
+            (Some(WriteOp::Insert(_)) | None, None, _) => WriteOp::Insert(after),
+            (Some(WriteOp::Update(..)), Some(len), _) => WriteOp::Update(after, len),
+            (Some(WriteOp::Patch(_, earlier, ..)), Some(len), Some(base)) => {
+                let mut merged = plan.changed_sorted.clone();
+                merged.extend(earlier);
+                merged.sort_unstable();
+                merged.dedup();
+                WriteOp::Patch(after, merged, len, base)
+            }
+            (None, Some(len), Some(base)) => {
+                WriteOp::Patch(after, plan.changed_sorted.clone(), len, base)
+            }
+            (op, _, _) => unreachable!("engine bug: batch column update over {op:?}"),
+        };
+        self.writes.insert((plan.t, id), op);
+        if let Some(key) = key {
+            self.add_own_key(plan.t, key, id);
+        }
+        if !plan.skip_index || prev_len.is_none() {
+            self.indexes.record(plan.t, id, indexed);
+        }
+        Ok(())
+    }
+
+    /// Buffers one row's deletion into `self.writes`, `self.own_keys`, and `self.indexes`
+    /// (shared by [`Txn::delete_batch`] and [`Txn::delete_rows_where`]).
+    fn apply_row_delete(
+        &mut self,
+        t: TableId,
+        id: RowId,
+        current: &Row,
+        prev_len: Option<u32>,
+        def: &rizzdb_core::TableDef,
+        ixs: &[OrderedIx],
+    ) {
+        let key = def.key_of(current);
+        match prev_len {
+            None => {
+                if self.writes.remove(&(t, id)).is_some() {
+                    self.remove_own_key(t, &key, id);
+                }
+                self.indexes.forget(t, id);
+            }
+            Some(len) => {
+                let indexed = if !ixs.is_empty() && !self.indexes.has_old(t, id) {
+                    IndexWrite {
+                        old: Some(rizzdb_index::ordered::old_entries(ixs, def, current, id)),
+                        ..IndexWrite::default()
+                    }
+                } else {
+                    IndexWrite::default()
+                };
+                if self
+                    .writes
+                    .insert((t, id), WriteOp::Delete(key.clone(), len))
+                    .is_some()
+                {
+                    self.remove_own_key(t, &key, id);
+                }
+                self.indexes.record(t, id, indexed);
+            }
+        }
+    }
+
+    /// Updates each visible row in `ids` by replacing `changed` columns with the values written
+    /// by `compute(current_row, out_values)`, reading committed rows in sorted `RowId` batches
+    /// (`multi_get`) and logging `Patch` records (ADR-0027) for committed rows.
+    ///
+    /// Invisible `ids` are skipped; returns the number of rows updated.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::update_columns`], plus any error returned by `compute`.
+    pub fn update_batch_with<F>(
+        &mut self,
+        t: TableId,
+        ids: &[RowId],
+        changed: &[ColumnId],
+        mut compute: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&Row, &mut [Value]) -> Result<()>,
+    {
+        const BATCH: usize = 2048;
+        self.writable()?;
+        self.enter()?;
+        let plan = self.prepare_batch_update(t, changed, "update_batch_with")?;
+        unsupported(&*plan.authority.sink, t, "update")?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ids = sorted_ids(ids);
+        let conform = Conformer::of(&plan.def);
+        let mut new_vals = vec![Value::Null; changed.len()];
+        let mut affected = 0usize;
+        let mut committed_ids = Vec::with_capacity(BATCH);
+
+        for chunk in ids.chunks(BATCH) {
+            committed_ids.clear();
+            for &id in chunk {
+                if !self.writes.contains_key(&(t, id)) {
+                    committed_ids.push(id);
+                }
+            }
+            let fetched = if committed_ids.is_empty() {
+                Vec::new()
+            } else {
+                let rows = plan
+                    .authority
+                    .reader
+                    .multi_get(
+                        self.snapshot.read_ts,
+                        &committed_ids,
+                        crate::table::Projection::Rows,
+                    )?
+                    .into_rows();
+                self.pin.check_live()?;
+                rows
+            };
+            let mut committed = fetched.into_iter().peekable();
+            for &id in chunk {
+                let (current, prev_len, base_ts, had_write) = match self.writes.get(&(t, id)) {
+                    Some(WriteOp::Insert(row)) => (row.clone(), None, None, true),
+                    Some(WriteOp::Update(row, len)) => (row.clone(), Some(*len), None, true),
+                    Some(WriteOp::Patch(row, _, len, base)) => {
+                        (row.clone(), Some(*len), Some(*base), true)
+                    }
+                    Some(WriteOp::Delete(..)) => continue,
+                    None => {
+                        let Some((_, ts, raw)) = committed.next_if(|(c, _, _)| *c == id) else {
+                            continue;
+                        };
+                        let len = encoded_len(&raw);
+                        (conform.row(raw), Some(len), Some(ts), false)
+                    }
+                };
+                self.apply_row_column_update(
+                    &plan,
+                    id,
+                    &current,
+                    prev_len,
+                    base_ts,
+                    had_write,
+                    &mut new_vals,
+                    &mut compute,
+                )?;
+                affected += 1;
+            }
+        }
+        Ok(affected)
+    }
+
+    /// Deletes each visible row in `ids`, reading committed rows in sorted `RowId` batches
+    /// (`multi_get`) instead of one point read per row.
+    ///
+    /// Invisible `ids` are skipped; returns the number of rows deleted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::delete`].
+    pub fn delete_batch(&mut self, t: TableId, ids: &[RowId]) -> Result<usize> {
+        const BATCH: usize = 2048;
+        self.writable()?;
+        self.enter()?;
+        let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+        unsupported(&*authority.sink, t, "delete")?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ids = sorted_ids(ids);
+        let ixs = self.ordered_of(t)?;
+        let conform = Conformer::of(&def);
+        let mut affected = 0usize;
+        let mut committed_ids = Vec::with_capacity(BATCH);
+
+        for chunk in ids.chunks(BATCH) {
+            committed_ids.clear();
+            for &id in chunk {
+                if !self.writes.contains_key(&(t, id)) {
+                    committed_ids.push(id);
+                }
+            }
+            let fetched = if committed_ids.is_empty() {
+                Vec::new()
+            } else {
+                let rows = authority
+                    .reader
+                    .multi_get(
+                        self.snapshot.read_ts,
+                        &committed_ids,
+                        crate::table::Projection::Rows,
+                    )?
+                    .into_rows();
+                self.pin.check_live()?;
+                rows
+            };
+            let mut committed = fetched.into_iter().peekable();
+            for &id in chunk {
+                let (current, prev_len) = match self.writes.get(&(t, id)) {
+                    Some(WriteOp::Insert(row)) => (row.clone(), None),
+                    Some(WriteOp::Update(row, len)) | Some(WriteOp::Patch(row, _, len, _)) => {
+                        (row.clone(), Some(*len))
+                    }
+                    Some(WriteOp::Delete(..)) => continue,
+                    None => {
+                        let Some((_, _, raw)) = committed.next_if(|(c, _, _)| *c == id) else {
+                            continue;
+                        };
+                        let len = encoded_len(&raw);
+                        (conform.row(raw), Some(len))
+                    }
+                };
+                self.apply_row_delete(t, id, &current, prev_len, &def, &ixs);
+                affected += 1;
+            }
+        }
+        Ok(affected)
+    }
+
+    /// One-pass predicate update over a table's committed rows (with `pushdown` evaluated on
+    /// projected slots before decoding non-matching rows) overlaid with this transaction's own
+    /// writes. Avoids a second read pass when a full-table scan is needed on row-primary storage.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::update_batch_with`].
+    pub fn update_rows_where<P, F>(
+        &mut self,
+        t: TableId,
+        changed: &[ColumnId],
+        pushdown: &[rizzdb_core::ValueRange],
+        mut predicate: P,
+        mut compute: F,
+    ) -> Result<usize>
+    where
+        P: FnMut(&Row) -> bool,
+        F: FnMut(&Row, &mut [Value]) -> Result<()>,
+    {
+        self.enter()?;
+        let plan = self.prepare_batch_update(t, changed, "update_rows_where")?;
+        let conform = Conformer::of(&plan.def);
+        let had_own: BTreeSet<RowId> = self
+            .writes
+            .range((t, RowId::new(0))..)
+            .take_while(|((wt, _), _)| *wt == t)
+            .map(|((_, id), _)| *id)
+            .collect();
+        let mut new_vals = vec![Value::Null; changed.len()];
+        let mut write_checked = false;
+        let mut affected = 0usize;
+        let work_batch = self.engine.work_batch();
+
+        let mut scan =
+            plan.authority
+                .reader
+                .scan_rows_filtered(self.snapshot.read_ts, &plan.def, pushdown)?;
+        loop {
+            let chunk = scan.next_chunk(work_batch)?;
+            self.pin.check_live()?;
+            for (id, ts, raw) in chunk.fetched.into_rows() {
+                if had_own.contains(&id) {
+                    continue;
+                }
+                let raw_len = encoded_len(&raw);
+                let current = conform.row(raw);
+                if !predicate(&current) {
+                    continue;
+                }
+                if !write_checked {
+                    self.writable()?;
+                    unsupported(&*plan.authority.sink, t, "update")?;
+                    write_checked = true;
+                }
+                self.apply_row_column_update(
+                    &plan,
+                    id,
+                    &current,
+                    Some(raw_len),
+                    Some(ts),
+                    false,
+                    &mut new_vals,
+                    &mut compute,
+                )?;
+                affected += 1;
+            }
+            if !chunk.more {
+                break;
+            }
+        }
+        drop(scan);
+
+        for id in had_own {
+            let (current, prev_len, base_ts) = match self.writes.get(&(t, id)) {
+                Some(WriteOp::Insert(row)) => (row.clone(), None, None),
+                Some(WriteOp::Update(row, len)) => (row.clone(), Some(*len), None),
+                Some(WriteOp::Patch(row, _, len, base)) => (row.clone(), Some(*len), Some(*base)),
+                Some(WriteOp::Delete(..)) | None => continue,
+            };
+            if !predicate(&current) {
+                continue;
+            }
+            if !write_checked {
+                self.writable()?;
+                unsupported(&*plan.authority.sink, t, "update")?;
+                write_checked = true;
+            }
+            self.apply_row_column_update(
+                &plan,
+                id,
+                &current,
+                prev_len,
+                base_ts,
+                true,
+                &mut new_vals,
+                &mut compute,
+            )?;
+            affected += 1;
+        }
+        Ok(affected)
+    }
+
+    /// One-pass predicate delete over a table's committed rows (with `pushdown` evaluated on
+    /// projected slots before decoding non-matching rows) overlaid with this transaction's own
+    /// writes. Avoids a second read pass when a full-table scan is needed on row-primary storage.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::delete_batch`].
+    pub fn delete_rows_where<P>(
+        &mut self,
+        t: TableId,
+        pushdown: &[rizzdb_core::ValueRange],
+        mut predicate: P,
+    ) -> Result<usize>
+    where
+        P: FnMut(&Row) -> bool,
+    {
+        self.enter()?;
+        let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+        let ixs = self.ordered_of(t)?;
+        let conform = Conformer::of(&def);
+        let had_own: BTreeSet<RowId> = self
+            .writes
+            .range((t, RowId::new(0))..)
+            .take_while(|((wt, _), _)| *wt == t)
+            .map(|((_, id), _)| *id)
+            .collect();
+        let mut write_checked = false;
+        let mut affected = 0usize;
+        let work_batch = self.engine.work_batch();
+
+        let mut scan =
+            authority
+                .reader
+                .scan_rows_filtered(self.snapshot.read_ts, &def, pushdown)?;
+        loop {
+            let chunk = scan.next_chunk(work_batch)?;
+            self.pin.check_live()?;
+            for (id, _, raw) in chunk.fetched.into_rows() {
+                if had_own.contains(&id) {
+                    continue;
+                }
+                let raw_len = encoded_len(&raw);
+                let current = conform.row(raw);
+                if !predicate(&current) {
+                    continue;
+                }
+                if !write_checked {
+                    self.writable()?;
+                    unsupported(&*authority.sink, t, "delete")?;
+                    write_checked = true;
+                }
+                self.apply_row_delete(t, id, &current, Some(raw_len), &def, &ixs);
+                affected += 1;
+            }
+            if !chunk.more {
+                break;
+            }
+        }
+        drop(scan);
+
+        for id in had_own {
+            let (current, prev_len) = match self.writes.get(&(t, id)) {
+                Some(WriteOp::Insert(row)) => (row.clone(), None),
+                Some(WriteOp::Update(row, len)) | Some(WriteOp::Patch(row, _, len, _)) => {
+                    (row.clone(), Some(*len))
+                }
+                Some(WriteOp::Delete(..)) | None => continue,
+            };
+            if !predicate(&current) {
+                continue;
+            }
+            if !write_checked {
+                self.writable()?;
+                unsupported(&*authority.sink, t, "delete")?;
+                write_checked = true;
+            }
+            self.apply_row_delete(t, id, &current, prev_len, &def, &ixs);
+            affected += 1;
+        }
+        Ok(affected)
+    }
+
+    /// The checks of [`Txn::update`]; returns the superseded committed version's length
+    /// (`None` if the row is the transaction's own insert) and the row's key.
+    fn update_check(
+        &self,
+        t: TableId,
+        id: RowId,
+        row: &Row,
+    ) -> Result<(Option<u32>, IndexWrite, Key)> {
+        // The row check runs under the catalog hold; its error comes after `RowNotFound`.
+        let (checked, authority) = self.resolve(t, |def| Ok(def.check_row(row)))?;
+        unsupported(&*authority.sink, t, "update")?;
+        let Some((current, prev_len, _)) = self.overlaid_with_prev(&*authority.reader, t, id)?
+        else {
+            return Err(Error::RowNotFound { table: t, row: id });
+        };
+        checked?;
+        let def = self.def_of(t)?;
+        let key = def.key_of(&current);
+        if def.key_of(row) != key {
+            return Err(Error::PrimaryKeyChanged { table: t, row: id });
+        }
+        let indexed = self.index_check(
+            t,
+            Some(id),
+            Some(&current),
+            prev_len.is_some(),
+            Some(row),
+            &authority,
+        )?;
+        Ok((prev_len, indexed, key))
+    }
+
+    /// Deletes a visible row.
+    pub fn delete(&mut self, t: TableId, id: RowId) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        let checked = self.delete_check(t, id);
+        self.pin.check_live()?; // the read guard's leave, before anything is buffered
+        match checked? {
+            (key, None, _) => {
+                if self.writes.remove(&(t, id)).is_some() {
+                    self.remove_own_key(t, &key, id);
+                }
+                self.indexes.forget(t, id);
+            }
+            (key, Some(len), indexed) => {
+                // A visible row's write is no `Delete`: an `Update` or `Patch` leaves the count.
+                if self
+                    .writes
+                    .insert((t, id), WriteOp::Delete(key.clone(), len))
+                    .is_some()
+                {
+                    self.remove_own_key(t, &key, id);
+                }
+                self.indexes.record(t, id, indexed);
+            }
+        }
+        Ok(())
+    }
+
+    /// The checks of [`Txn::delete`]; returns the key of the visible row and the superseded
+    /// committed version's length (`None`: the transaction's own insert).
+    fn delete_check(&self, t: TableId, id: RowId) -> Result<(Key, Option<u32>, IndexWrite)> {
+        let ((), authority) = self.resolve(t, |_| Ok(()))?;
+        unsupported(&*authority.sink, t, "delete")?;
+        let Some((current, prev_len, _)) = self.overlaid_with_prev(&*authority.reader, t, id)?
+        else {
+            return Err(Error::RowNotFound { table: t, row: id });
+        };
+        let indexed = self.index_check(
+            t,
+            Some(id),
+            Some(&current),
+            prev_len.is_some(),
+            None,
+            &authority,
+        )?;
+        Ok((self.def_of(t)?.key_of(&current), prev_len, indexed))
+    }
+
+    /// Phase 23: table `t`'s ordered indexes at the snapshot, as the write path encodes them
+    /// (empty for a table without any).
+    pub(super) fn ordered_of(&self, t: TableId) -> Result<Vec<OrderedIx>> {
+        let def = self.def_of(t)?;
+        Ok(ordered_of_table(
+            &self.catalog.catalog,
+            self.snapshot.catalog_version,
+            def,
+        ))
+    }
+
+    /// Phase 23 (ADR-0029 decisions 4–5): the index check of a write of row `id` (`None`: an
+    /// insert) whose overlaid version is `current` (`committed`: it is the committed version
+    /// the write supersedes) and whose after-image is `after` (`None`: a delete). Records the
+    /// committed version's entries at the row's first touch; for each unique index whose
+    /// non-NULL tuple `after` takes (a tuple `current` does not hold), probes the snapshot
+    /// (skipping rows this transaction rewrote; review round 1, finding 5: a dropped index is
+    /// not in the snapshot's list) and the own rows: `UniqueViolation` if either holds it.
+    fn index_check(
+        &self,
+        t: TableId,
+        id: Option<RowId>,
+        current: Option<&Row>,
+        committed: bool,
+        after: Option<&Row>,
+        authority: &Table,
+    ) -> Result<IndexWrite> {
+        let ixs = self.ordered_of(t)?;
+        self.index_check_with(t, id, current, committed, after, authority, &ixs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_check_with(
+        &self,
+        t: TableId,
+        id: Option<RowId>,
+        current: Option<&Row>,
+        committed: bool,
+        after: Option<&Row>,
+        authority: &Table,
+        ixs: &[OrderedIx],
+    ) -> Result<IndexWrite> {
+        if ixs.is_empty() {
+            return Ok(IndexWrite::default());
+        }
+        let def = self.def_of(t)?;
+        let mut w = IndexWrite::default();
+        if let (Some(id), Some(current)) = (id, current)
+            && committed
+            && !self.indexes.has_old(t, id)
+        {
+            w.old = Some(rizzdb_index::ordered::old_entries(ixs, def, current, id));
+        }
+        let Some(after) = after else {
+            return Ok(w);
+        };
+        for ix in ixs.iter().filter(|ix| ix.unique) {
+            let (prefix, null) = ix.prefix(def, after);
+            if null {
+                continue;
+            }
+            let held = current.is_some_and(|c| ix.prefix(def, c).0 == prefix);
+            if !held {
+                // The flag before the probe: a probe that may have missed backfilled entries
+                // never counts as complete (ADR-0030 decision 4).
+                let complete = authority.sink.index_complete(ix.id);
+                // Phase 23 item 8 (ADR-0030 decision 7): the probe of an index dropped since
+                // the snapshot is skipped (the drop's `index_version` refuses the commit).
+                let probed =
+                    match authority
+                        .reader
+                        .index_probe(self.snapshot.read_ts, ix.id, &prefix)
+                    {
+                        Err(Error::UnknownIndex { .. }) => None,
+                        r => r?,
+                    };
+                let committed_owner = probed
+                    .filter(|owner| Some(*owner) != id && !self.writes.contains_key(&(t, *owner)));
+                let own = self.indexes.own_holder(t, ix.id, &prefix, id);
+                if committed_owner.is_some() || own.is_some() {
+                    return Err(Error::UniqueViolation {
+                        table: t,
+                        index: ix.id,
+                    });
+                }
+                w.probes.push((ix.id, complete));
+            } else if let Some(flag) = id.and_then(|id| self.indexes.probe_flag(t, id, ix.id)) {
+                // An own row keeping its tuple keeps the probe that took it.
+                w.probes.push((ix.id, flag));
+            }
+            w.tuples.push((ix.id, prefix));
+        }
+        Ok(w)
+    }
+}

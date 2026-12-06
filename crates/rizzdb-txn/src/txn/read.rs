@@ -1,0 +1,914 @@
+//! Transaction read paths and read-your-own-writes overlay (split out of `txn/mod.rs`).
+
+use std::sync::Arc;
+
+use rizzdb_core::{
+    Batch, ColumnId, Error, IndexId, Key, KeyRange, Result, Row, RowId, TableId, Value, ValueRange,
+};
+
+use super::{Conformer, Overlaid, ProjectedRow, Txn, WriteOp, encoded_len, overlay, sorted_ids};
+use crate::table::{Projection, Table, TableReader};
+
+impl<'e> Txn<'e> {
+    /// The overlaid row with this id.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn get(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
+        self.guarded(Some(t), || self.get_unguarded(t, id))
+    }
+
+    /// The overlaid rows among `ids` (sorted and deduplicated here), in `RowId` order; ids
+    /// with no visible row are omitted. Committed rows come from one `multi_get` (Phase 21).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`; a storage read error.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn get_many(&self, t: TableId, ids: &[RowId]) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(Some(t), || {
+            let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
+            let ids = sorted_ids(ids);
+            let committed: Vec<RowId> = ids
+                .iter()
+                .copied()
+                .filter(|id| !self.writes.contains_key(&(t, *id)))
+                .collect();
+            let fetched = authority
+                .reader
+                .multi_get(self.snapshot.read_ts, &committed, Projection::Rows)?
+                .into_rows();
+            let mut committed = fetched.into_iter().peekable();
+            let mut out = Vec::new();
+            for id in ids {
+                match self.writes.get(&(t, id)) {
+                    Some(
+                        WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                    ) => {
+                        out.push((id, row.clone()));
+                    }
+                    Some(WriteOp::Delete(..)) => {}
+                    None => {
+                        if let Some((_, _, row)) = committed.next_if(|(c, _, _)| *c == id) {
+                            out.push((id, conform.row(row)));
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// [`Txn::get_many`] as a batch of `columns` of the snapshot's definition (the storage may
+    /// decode only those columns).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`; a storage read error.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn get_many_columns(
+        &self,
+        t: TableId,
+        ids: &[RowId],
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        self.guarded(Some(t), || {
+            let ids = sorted_ids(ids);
+            if self.writes.is_empty() {
+                let store = &*self.catalog;
+                let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+                return Ok(store
+                    .table(t)
+                    .reader
+                    .multi_get(
+                        self.snapshot.read_ts,
+                        &ids,
+                        Projection::Columns { def, columns },
+                    )?
+                    .into_batch()
+                    .expect("a projected read"));
+            }
+            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            let committed: Vec<RowId> = ids
+                .iter()
+                .copied()
+                .filter(|id| !self.writes.contains_key(&(t, *id)))
+                .collect();
+            let fetched = authority
+                .reader
+                .multi_get(
+                    self.snapshot.read_ts,
+                    &committed,
+                    Projection::Columns { def: &def, columns },
+                )?
+                .into_batch()
+                .expect("a projected read");
+            let mut out = Batch {
+                row_ids: Vec::new(),
+                columns: columns
+                    .iter()
+                    .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                    .collect(),
+            };
+            let mut j = 0;
+            for id in ids {
+                match self.writes.get(&(t, id)) {
+                    Some(
+                        WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                    ) => {
+                        out.row_ids.push(id);
+                        for (col, c) in out.columns.iter_mut().zip(columns) {
+                            col.push(row.slot(&def, *c));
+                        }
+                    }
+                    Some(WriteOp::Delete(..)) => {}
+                    None => {
+                        if fetched.row_ids.get(j) == Some(&id) {
+                            out.row_ids.push(id);
+                            for (col, src) in out.columns.iter_mut().zip(&fetched.columns) {
+                                col.push_from(src, j);
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// The overlaid row with this primary key: one value per key column, in key order (ADR
+    /// 0025).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`rizzdb_core::Key::encode`], checked before any storage sees the key:
+    /// `ArityMismatch` for a key of another length, `TypeMismatch` (naming the key column) for
+    /// a value its column's type does not admit, `NullViolation` for NULL; the catalog and read
+    /// errors.
+    pub fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
+        self.guarded(Some(t), || self.get_by_pk_unguarded(t, key))
+    }
+
+    /// The `RowId` of the overlaid row holding primary key `key`, without decoding the row.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::get_by_pk`].
+    pub fn row_id_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<RowId>> {
+        self.guarded(Some(t), || {
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let encoded = Key::encode(def, key)?;
+            let reader = &*store.table(t).reader;
+            if self.writes.is_empty() {
+                return reader.key_owner(self.snapshot.read_ts, &encoded);
+            }
+            let committed = reader
+                .key_owner(self.snapshot.read_ts, &encoded)?
+                .filter(|id| !self.writes.contains_key(&(t, *id)));
+            let own = self
+                .own_keys
+                .get(&t)
+                .and_then(|keys| keys.get(&encoded))
+                .map(|(_, id)| *id);
+            Ok(match (committed, own) {
+                (Some(c), Some(o)) => Some(c.min(o)),
+                (c, o) => c.or(o),
+            })
+        })
+    }
+
+    /// Like [`Txn::get_by_pk`], returning only the requested `columns` in order and decoding
+    /// only those slots from storage when the transaction has no buffered writes (Phase 37).
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::get_by_pk`], plus `UnknownColumnName` if any column ID is out of range.
+    pub fn get_by_pk_projected(
+        &self,
+        t: TableId,
+        key: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Option<(RowId, Vec<Value>)>> {
+        self.guarded(Some(t), || {
+            // Phase 42: borrow `&TableDef` and `&dyn TableReader` directly from the transaction's
+            // immutable catalog snapshot (zero `TableDef::clone`, zero `Arc::clone`).
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let encoded = Key::encode(def, key)?;
+            for c in columns {
+                if c.index() >= def.columns.len() {
+                    return Err(Error::UnknownColumnName {
+                        name: format!("column {}", c.index()),
+                    });
+                }
+            }
+            let reader = &*store.table(t).reader;
+            if self.writes.is_empty() {
+                let mut stack_slots = [0usize; 8];
+                let mut heap_slots = Vec::new();
+                let stored: &[usize] = if columns.len() <= stack_slots.len() {
+                    let mut len = 0;
+                    for c in columns {
+                        if !def.is_dropped(*c) {
+                            stack_slots[len] = c.index();
+                            len += 1;
+                        }
+                    }
+                    &stack_slots[..len]
+                } else {
+                    heap_slots.reserve(columns.len());
+                    for c in columns {
+                        if !def.is_dropped(*c) {
+                            heap_slots.push(c.index());
+                        }
+                    }
+                    &heap_slots
+                };
+                let Some((id, row)) =
+                    reader.get_by_key_projected(self.snapshot.read_ts, &encoded, stored)?
+                else {
+                    return Ok(None);
+                };
+                let mut out = Vec::with_capacity(columns.len());
+                for &c in columns {
+                    if def.is_dropped(c) {
+                        out.push(Value::Null);
+                    } else {
+                        out.push(row.slot(def, c).clone());
+                    }
+                }
+                return Ok(Some((id, out)));
+            }
+            let Some((id, row)) = self.overlaid_by_key(reader, t, &encoded)? else {
+                return Ok(None);
+            };
+            let out = columns
+                .iter()
+                .map(|&c| {
+                    if def.is_dropped(c) {
+                        Value::Null
+                    } else {
+                        row.slot(def, c).clone()
+                    }
+                })
+                .collect();
+            Ok(Some((id, out)))
+        })
+    }
+
+    /// [`Txn::get_by_pk_projected`] for each of `keys` (single-column primary keys), in their
+    /// order, with their row ids. A transaction without buffered writes finds the keys' rows
+    /// first and reads them as one batch ([`Txn::get_many_columns`]): the storage reads only
+    /// `columns`, groups its reads and hints them ahead, where key-by-key reads wait on the
+    /// disk one after another.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::get_by_pk_projected`].
+    pub fn get_many_by_pk_projected(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Vec<Option<ProjectedRow>>> {
+        if !self.writes.is_empty() || keys.len() < 2 {
+            return keys
+                .iter()
+                .map(|k| self.get_by_pk_projected(t, std::slice::from_ref(k), columns))
+                .collect();
+        }
+        let (ids, batch) = self.guarded(Some(t), || {
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            let reader = &*store.table(t).reader;
+            let encoded: Vec<Key> = keys
+                .iter()
+                .map(|k| Key::encode(def, std::slice::from_ref(k)))
+                .collect::<Result<_>>()?;
+            let ids = reader.key_owners(self.snapshot.read_ts, &encoded)?;
+            let present: Vec<RowId> =
+                sorted_ids(&ids.iter().flatten().copied().collect::<Vec<_>>());
+            let batch = reader
+                .multi_get(
+                    self.snapshot.read_ts,
+                    &present,
+                    Projection::Columns { def, columns },
+                )?
+                .into_batch()
+                .expect("a projected read");
+            Ok((ids, batch))
+        })?;
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let id = (*id)?;
+                let r = batch.row_ids.binary_search(&id).ok()?;
+                Some((id, batch.columns.iter().map(|c| c.get(r)).collect()))
+            })
+            .collect())
+    }
+
+    /// Reads the existing rows of `keys` (single-column primary keys), deduplicated and in
+    /// ascending `RowId` order, directly into a columnar [`Batch`] of `columns`. For a
+    /// read-only transaction with at least two keys, batches both the key-tree lookup and the
+    /// columnar row fetch under one read guard without materializing intermediate `Vec<Value>`
+    /// rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::get_by_pk_projected`].
+    pub fn get_many_by_pk_batch(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        if self.writes.is_empty() && keys.len() >= 2 {
+            return self.guarded(Some(t), || {
+                let store = &*self.catalog;
+                let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+                crate::chunked::column_positions(def, columns, &[])?;
+                let reader = &*store.table(t).reader;
+                let encoded: Vec<Key> = keys
+                    .iter()
+                    .map(|k| Key::encode(def, std::slice::from_ref(k)))
+                    .collect::<Result<_>>()?;
+                let ids = reader.key_owners(self.snapshot.read_ts, &encoded)?;
+                let present = sorted_ids(&ids.into_iter().flatten().collect::<Vec<_>>());
+                if present.is_empty() {
+                    return Ok(Batch {
+                        row_ids: Vec::new(),
+                        columns: columns
+                            .iter()
+                            .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                            .collect(),
+                    });
+                }
+                Ok(reader
+                    .multi_get(
+                        self.snapshot.read_ts,
+                        &present,
+                        Projection::Columns { def, columns },
+                    )?
+                    .into_batch()
+                    .expect("a projected read"))
+            });
+        }
+        let col_types: Vec<rizzdb_core::DataType> = self.guarded(Some(t), || {
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            crate::chunked::column_positions(def, columns, &[])?;
+            Ok(columns
+                .iter()
+                .map(|c| def.columns[c.index()].data_type)
+                .collect())
+        })?;
+        let mut rows: Vec<ProjectedRow> = self
+            .get_many_by_pk_projected(t, keys, columns)?
+            .into_iter()
+            .flatten()
+            .collect();
+        rows.sort_by_key(|(id, _)| *id);
+        rows.dedup_by_key(|(id, _)| *id);
+        let mut out_cols: Vec<rizzdb_core::Column> = col_types
+            .into_iter()
+            .map(|dt| rizzdb_core::Column::with_capacity(dt, rows.len()))
+            .collect();
+        let mut row_ids = Vec::with_capacity(rows.len());
+        for (id, values) in rows {
+            row_ids.push(id);
+            for (col, v) in out_cols.iter_mut().zip(&values) {
+                col.push(v);
+            }
+        }
+        Ok(Batch {
+            row_ids,
+            columns: out_cols,
+        })
+    }
+
+    /// The overlaid view of a table, in `RowId` order.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(Some(t), || self.scan_unguarded(t))
+    }
+
+    /// One chunk of the snapshot's committed rows in `RowId` order: the rows of at most `max`
+    /// row chains after `after` (the table's chunked scan; `resume_after` continues it). For
+    /// bounded `RowId` range reads of large tables (Phase 13b item 8); unlike [`Txn::scan`] it
+    /// does not overlay this transaction's own writes, so a transaction that wrote `t` gets
+    /// `Error::Unsupported`.
+    ///
+    /// `max` is clamped to the engine's `work_batch` (ADR-0019: the reference authority walks
+    /// the chains under one hold of its lock, at most `work_batch` items; code review of Phase
+    /// 13b item 8, M1). A chunk holds the visible rows among the chains walked, so it may hold
+    /// fewer than `max` rows (even none) while `resume_after` is `Some`; only `None` means the
+    /// end of the table.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for `max == 0` (a chunk of no chains could not tell where to resume) and
+    /// for a table this transaction wrote; a storage read error otherwise.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan_chunk(
+        &self,
+        t: TableId,
+        after: Option<RowId>,
+        max: usize,
+    ) -> Result<rizzdb_core::RowChunk> {
+        crate::chunked::check_chunk_max(max)?;
+        let first = RowId::new(0);
+        if self
+            .writes
+            .range((t, first)..)
+            .next()
+            .is_some_and(|((w, _), _)| *w == t)
+        {
+            return Err(Error::Unsupported {
+                message: "scan_chunk of a table this transaction wrote".to_owned(),
+            });
+        }
+        let max = max.min(self.engine.work_batch());
+        self.guarded(Some(t), || {
+            let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
+            // Phase 21: one chunk of the table's scan cursor.
+            let mut chunk =
+                crate::table::scan_chunk(&*authority.reader, self.snapshot.read_ts, after, max)?;
+            conform.in_place(&mut chunk.rows);
+            Ok(chunk)
+        })
+    }
+
+    /// The overlaid rows with key in `range`, in key order (Phase 3; ADR-0025: `range` is a
+    /// range of encoded keys of this table, built with [`KeyRange::from_values`] or
+    /// [`KeyRange::prefix`], which check its bounds).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(Some(t), || self.scan_range_unguarded(t, range))
+    }
+
+    /// [`Txn::scan_range`] as one batch of `columns`, in the storage's key order: `None` when
+    /// the transaction has writes to `t` (their overlay is on rows) or `t` is not
+    /// column-primary: read [`Txn::scan_range`].
+    /// The storage reads only those columns, typed where it holds them so.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`; a storage read error.
+    pub fn scan_range_batch(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        columns: &[ColumnId],
+    ) -> Result<Option<Batch>> {
+        if self
+            .writes
+            .range((t, RowId::new(0))..)
+            .next()
+            .is_some_and(|((wt, _), _)| *wt == t)
+        {
+            return Ok(None);
+        }
+        // A row-primary table's key range reads whole rows, which its caches hold: faster
+        // than the same rows decoded column by column.
+        let def = self
+            .catalog
+            .catalog
+            .table_def(self.snapshot.catalog_version, t)?;
+        if def.storage != rizzdb_core::TableStorage::Column {
+            return Ok(None);
+        }
+        self.scan_range_columns(t, range, columns).map(Some)
+    }
+
+    /// **Measurement only** (Phase 25 item A0, the `lsm-reads` kind "key range of 100, ids
+    /// only"): [`Txn::scan_range`]'s committed rows projected to `columns` (the storage may
+    /// decode only those slots of a stored row), in the storage's key order, as one batch.
+    /// It measures the share of the row-image decode in a key range read (decision 6).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the transaction has writes to `t` (no overlay is applied);
+    /// `UnknownTable`, `UnknownColumnName`; a storage read error.
+    #[doc(hidden)]
+    pub fn scan_range_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        if self
+            .writes
+            .range((t, RowId::new(0))..)
+            .next()
+            .is_some_and(|((wt, _), _)| *wt == t)
+        {
+            return Err(Error::Unsupported {
+                message: "scan_range_columns in a transaction that wrote the table".to_owned(),
+            });
+        }
+        self.guarded(Some(t), || {
+            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            crate::chunked::column_positions(&def, columns, &[])?;
+            let mut out = Batch {
+                row_ids: Vec::new(),
+                columns: columns
+                    .iter()
+                    .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                    .collect(),
+            };
+            if range.is_empty() {
+                return Ok(out);
+            }
+            let mut cursor = authority.reader.key_range(
+                self.snapshot.read_ts,
+                range,
+                crate::table::Projection::Columns { def: &def, columns },
+            )?;
+            loop {
+                let chunk = cursor.next_chunk(self.engine.work_batch())?;
+                if let crate::table::Fetched::Columns(b) = chunk.fetched {
+                    if out.row_ids.is_empty() && !chunk.more {
+                        return Ok(b);
+                    }
+                    let n = b.row_ids.len();
+                    out.row_ids.extend_from_slice(&b.row_ids);
+                    for (col, src) in out.columns.iter_mut().zip(&b.columns) {
+                        col.append(src, 0..n);
+                    }
+                }
+                if !chunk.more {
+                    return Ok(out);
+                }
+            }
+        })
+    }
+
+    /// The table's visible rows at the snapshot as a batch of `columns` (table columns, in this
+    /// order), keeping rows whose `filter` column lies in its range, with the write-set overlay
+    /// (Phase 15; the planner's `Scan::TableColumns`): [`Txn::table_columns`] collected into
+    /// one batch (Phase 21).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan_table_columns(
+        &self,
+        t: TableId,
+        columns: &[ColumnId],
+        filter: &[ValueRange],
+    ) -> Result<Batch> {
+        crate::batch_stream::collect(self.table_columns(t, columns, filter)?)
+    }
+
+    /// The table's visible rows at the snapshot as batches of `columns` (table columns, in this
+    /// order), `RowId` order, keeping rows whose `filter` column lies in its range, with the
+    /// write-set overlay (Phase 21 spec, "Streaming"): each batch has at most
+    /// `EngineConfig::stream_batch_rows` rows and at least one unless it is the last. Opening
+    /// the stream and each `next()` run under the read guard (`SnapshotTooOld` once the pin is
+    /// excluded); no lock is held between calls.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`, `TypeMismatch` (the filter); a storage read error.
+    pub fn table_columns<'t>(
+        &'t self,
+        t: TableId,
+        columns: &'t [ColumnId],
+        filter: &'t [ValueRange],
+    ) -> Result<crate::BatchStream<'t>> {
+        self.table_columns_filtered(t, columns, filter, &[])
+    }
+
+    /// Like [`Txn::table_columns`], additionally pushing `text_filters` (`LIKE` / `NOT LIKE`)
+    /// into the storage scan.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::table_columns`].
+    pub fn table_columns_filtered<'t>(
+        &'t self,
+        t: TableId,
+        columns: &'t [ColumnId],
+        filter: &'t [ValueRange],
+        text_filters: &'t [rizzdb_core::TextFilter],
+    ) -> Result<crate::BatchStream<'t>> {
+        self.guarded(Some(t), || {
+            crate::BatchStream::open_filtered(self, t, Some(columns), false, filter, text_filters)
+        })
+    }
+
+    /// [`Txn::table_columns`] over whole rows: every column of the snapshot's definition, no
+    /// filter.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`; a storage read error.
+    pub fn rows<'t>(&'t self, t: TableId) -> Result<crate::BatchStream<'t>> {
+        self.guarded(Some(t), || {
+            crate::BatchStream::open(self, t, None, true, &[])
+        })
+    }
+
+    /// [`Txn::rows`] as batches of `columns` only (table columns of the snapshot's definition,
+    /// in this order): the whole-row read path (the planner's `Scan::RowFull`), without
+    /// building the other columns.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`; a storage read error.
+    pub fn rows_columns<'t>(
+        &'t self,
+        t: TableId,
+        columns: &'t [ColumnId],
+    ) -> Result<crate::BatchStream<'t>> {
+        self.guarded(Some(t), || {
+            crate::BatchStream::open(self, t, Some(columns), true, &[])
+        })
+    }
+
+    /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
+    /// the bitmap index (ADR-0008); `NotCovered` if the index cannot answer this snapshot.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(None, || self.index_lookup_unguarded(i, value, true))
+    }
+
+    /// [`Txn::index_lookup`] without the re-attach wait: `NotCovered` at once while the index
+    /// does not cover the snapshot (the automatic planner, which then falls back to the row
+    /// store; Phase 11 spec, "Queries during a rebuild").
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn try_index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(None, || self.index_lookup_unguarded(i, value, false))
+    }
+
+    /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order)
+    /// (Phase 7c spec, "Index scan returning a batch").
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
+        self.guarded(None, || self.index_scan_unguarded(i, value, columns, true))
+    }
+
+    /// Number of visible rows per value of the indexed column (no zeros), in value order,
+    /// through the bitmap index (Phase 7c spec, "Facet counts").
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn facet_counts(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        self.guarded(None, || self.facet_counts_unguarded(i))
+    }
+
+    /// The index lookup computed from the row store: the reference and fallback path.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn lookup_by_scan(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(None, || self.lookup_by_scan_unguarded(i, value))
+    }
+
+    /// The facet counts computed from the row store: the reference and fallback path.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn facets_by_scan(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        self.guarded(None, || self.facets_by_scan_unguarded(i))
+    }
+
+    /// Resolves a table name in the snapshot's catalog.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn table(&self, name: &str) -> Result<TableId> {
+        self.guarded(None, || self.table_unguarded(name))
+    }
+
+    /// The table's definition in the snapshot's catalog.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn table_def(&self, t: TableId) -> Result<rizzdb_core::TableDef> {
+        self.guarded(None, || self.table_def_unguarded(t))
+    }
+
+    /// Resolves table `t` in the transaction's catalog snapshot (no lock): runs `f` on its
+    /// definition (catalog work only) and clones its table handle (Phase 8 spec, "Catalog and
+    /// tables"; Phase 21 spec, "Catalog snapshot").
+    pub(super) fn resolve<R>(
+        &self,
+        t: TableId,
+        f: impl FnOnce(&rizzdb_core::TableDef) -> Result<R>,
+    ) -> Result<(R, Arc<Table>)> {
+        let store = &*self.catalog;
+        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        let r = f(def)?;
+        Ok((r, store.table(t).clone()))
+    }
+
+    /// A table already resolved in the snapshot's catalog (tables are never dropped).
+    pub(crate) fn authority_of(&self, t: TableId) -> Arc<Table> {
+        self.catalog.table(t).clone()
+    }
+
+    /// The reads of a table already resolved in the snapshot's catalog.
+    pub(crate) fn reader_of(&self, t: TableId) -> Arc<dyn TableReader> {
+        self.authority_of(t).reader.clone()
+    }
+
+    /// Phase 16: what turns committed rows (stored under any definition of `t`) into rows of
+    /// the snapshot's definition; a no-op for a table without schema changes at the snapshot
+    /// (rows of such a table are stored with its creation's slot count).
+    pub(crate) fn conformer(&self, t: TableId) -> Result<Conformer> {
+        let store = &*self.catalog;
+        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        Ok(Conformer::of(def))
+    }
+
+    /// The overlaid row with this id.
+    fn overlaid(
+        &self,
+        authority: &dyn TableReader,
+        t: TableId,
+        id: RowId,
+        conform: &Conformer,
+    ) -> Result<Option<Row>> {
+        match self.writes.get(&(t, id)) {
+            Some(WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) => {
+                Ok(Some(row.clone()))
+            }
+            Some(WriteOp::Delete(..)) => Ok(None),
+            None => Ok(conform.opt(authority.get(self.snapshot.read_ts, id)?)),
+        }
+    }
+
+    /// [`Txn::overlaid`] with the encoded length of the committed version a write to the row
+    /// would supersede: the version read at `read_ts` (first-committer-wins makes it the one
+    /// the commit supersedes), carried over from an earlier own update; `None` for an own
+    /// insert. Phase 22: and that version's commit timestamp (a patch's `base_ts`), read
+    /// through `multi_get` or carried over from an own patch (`None` after an own insert or
+    /// update, which keep the full image).
+    pub(super) fn overlaid_with_prev(
+        &self,
+        authority: &dyn TableReader,
+        t: TableId,
+        id: RowId,
+    ) -> Result<Option<Overlaid>> {
+        Ok(match self.writes.get(&(t, id)) {
+            Some(WriteOp::Insert(row)) => Some((row.clone(), None, None)),
+            Some(WriteOp::Update(row, len)) => Some((row.clone(), Some(*len), None)),
+            Some(WriteOp::Patch(row, _, len, base)) => Some((row.clone(), Some(*len), Some(*base))),
+            Some(WriteOp::Delete(..)) => None,
+            // `prev.len` is the stored row's (review 1 finding 4), the row the snapshot's.
+            None => {
+                let conform = self.conformer(t)?;
+                authority
+                    .multi_get(self.snapshot.read_ts, &[id], crate::table::Projection::Rows)?
+                    .into_rows()
+                    .pop()
+                    .map(|(_, ts, row)| {
+                        let len = encoded_len(&row);
+                        (conform.row(row), Some(len), Some(ts))
+                    })
+            }
+        })
+    }
+
+    /// The snapshot's definition of `t`, a table already resolved in it.
+    pub(crate) fn def_of(&self, t: TableId) -> Result<&rizzdb_core::TableDef> {
+        self.catalog
+            .catalog
+            .table_def(self.snapshot.catalog_version, t)
+    }
+
+    /// The overlaid row holding the encoded `key`: the committed row holding it at `read_ts`
+    /// unless the transaction rewrote it, or an own inserted or updated row holding it. At most one row holds a key in the overlaid view; the lowest `RowId` wins, as in P0.
+    fn overlaid_by_key(
+        &self,
+        authority: &dyn TableReader,
+        t: TableId,
+        key: &Key,
+    ) -> Result<Option<(RowId, Row)>> {
+        let conform = self.conformer(t)?;
+        let committed = authority
+            .get_by_key(self.snapshot.read_ts, key)?
+            .filter(|(id, _)| !self.writes.contains_key(&(t, *id)))
+            .map(|(id, row)| (id, conform.row(row)));
+        // The own row holding the key, through the key count (key bytes compare as the key
+        // slots' values do: a key encoding is canonical).
+        let own = self
+            .own_keys
+            .get(&t)
+            .and_then(|keys| keys.get(key))
+            .map(|(_, id)| match self.writes.get(&(t, *id)) {
+                Some(WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) => {
+                    (*id, row.clone())
+                }
+                op => unreachable!("engine bug: a counted key over {op:?}"),
+            });
+        Ok(match (committed, own) {
+            (Some(c), Some(o)) => Some(if c.0 < o.0 { c } else { o }),
+            (c, o) => c.or(o),
+        })
+    }
+
+    /// Every committed row of `t` visible at `read_ts`, read in chunks of `work_batch` rows
+    /// (ADR-0019), as the snapshot's definition reads them.
+    pub(crate) fn scan_committed(
+        &self,
+        authority: &dyn TableReader,
+        t: TableId,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let conform = self.conformer(t)?;
+        let rows =
+            crate::table::read_all(authority, self.snapshot.read_ts, self.engine.work_batch())?;
+        Ok(conform.rows(rows))
+    }
+
+    /// The overlaid row with this id.
+    fn get_unguarded(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
+        let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
+        self.overlaid(&*authority.reader, t, id, &conform)
+    }
+
+    /// The overlaid row with this primary key.
+    fn get_by_pk_unguarded(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
+        let store = &*self.catalog;
+        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        let encoded = Key::encode(def, key)?;
+        let reader = &*store.table(t).reader;
+        if self.writes.is_empty() {
+            let conform = Conformer::of(def);
+            return Ok(reader
+                .get_by_key(self.snapshot.read_ts, &encoded)?
+                .map(|(id, row)| (id, conform.row(row))));
+        }
+        self.overlaid_by_key(reader, t, &encoded)
+    }
+
+    /// The overlaid view of a table, in `RowId` order.
+    fn scan_unguarded(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
+        let ((), authority) = self.resolve(t, |_| Ok(()))?;
+        let committed = self.scan_committed(&*authority.reader, t)?;
+        Ok(overlay(committed, &self.writes, t, |_| true))
+    }
+
+    /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
+    /// then an empty range returns no rows.
+    fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        let store = &*self.catalog;
+        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = &*store.table(t).reader;
+        // Phase 21: the table's key-range cursor, collected.
+        let mut cursor =
+            reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
+        let mut found = Vec::new();
+        loop {
+            let chunk = cursor.next_chunk(self.engine.work_batch())?;
+            found.extend(
+                chunk
+                    .fetched
+                    .into_rows()
+                    .into_iter()
+                    .map(|(id, _, row)| (id, row)),
+            );
+            if !chunk.more {
+                break;
+            }
+        }
+        let conform = Conformer::of(def);
+        let committed = conform.rows(found);
+        // Phase 36: `key_range` already emits rows in primary-key order; when the transaction
+        // has no buffered writes to `t`, skip both overlay and re-sorting.
+        let has_table_writes = self
+            .writes
+            .range((t, RowId::new(0))..)
+            .next()
+            .is_some_and(|((wt, _), _)| *wt == t);
+        if !has_table_writes {
+            return Ok(committed);
+        }
+        let def = self.def_of(t)?;
+        let mut rows = overlay(committed, &self.writes, t, |row| {
+            range.contains(&def.key_of(row))
+        });
+        // Key order is the order of the key columns' value tuples (ADR-0025's order
+        // property): sort by them, without encoding a key per row (Phase 22 measurement).
+        rows.sort_by(|a, b| {
+            def.primary_key
+                .iter()
+                // slot: key columns are never dropped, and the rows are conformed
+                .map(|c| a.1.values()[c.index()].cmp(&b.1.values()[c.index()]))
+                .find(|o| o.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(rows)
+    }
+}

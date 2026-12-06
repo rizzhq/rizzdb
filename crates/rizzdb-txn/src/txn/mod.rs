@@ -1,0 +1,596 @@
+//! Transactions: net-effect write sets, overlaid reads, writes and commit (Phase 0 semantics,
+//! Phase 2 spec "Transactions", "Commit section").
+
+mod commit;
+mod read;
+mod write;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use rizzdb_core::{
+    ColumnId, Error, IndexDef, Key, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value,
+};
+
+use crate::EngineInner;
+use crate::catalog::CatalogSnapshot;
+use crate::pipeline::Durability;
+use crate::registry::{PinKind, SnapshotPin};
+use crate::table::ApplySink;
+
+use rizzdb_base::sync::Ordering;
+
+/// Net effect of a transaction's writes to one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WriteOp {
+    Insert(Row),
+    /// The new row and the encoded length of the committed version it supersedes (the one
+    /// the transaction read at `read_ts`; Phase 13a, `Applied::prev`).
+    Update(Row, u32),
+    /// Carries the encoded key of the deleted row, read when the transaction saw it (ADR-0017,
+    /// 0025), and the encoded length of the committed version it supersedes.
+    Delete(Key, u32),
+    /// Phase 22 (ADR-0027): a partial-column update of a committed row. The after-image, the
+    /// changed slots (ascending, no key column), the superseded version's encoded length and
+    /// its commit timestamp (the record's `base_ts`).
+    Patch(Row, Vec<ColumnId>, u32, Timestamp),
+}
+
+impl WriteOp {
+    /// The encoded length of the committed version this write supersedes (`None`: an insert).
+    fn prev_len(&self) -> Option<u32> {
+        match self {
+            WriteOp::Insert(_) => None,
+            WriteOp::Update(_, len) | WriteOp::Delete(_, len) | WriteOp::Patch(_, _, len, _) => {
+                Some(*len)
+            }
+        }
+    }
+
+    /// Whether the write rewrites a committed row (conflicts by row, ADR-0005).
+    fn rewrites(&self) -> bool {
+        !matches!(self, WriteOp::Insert(_))
+    }
+}
+
+/// What [`Txn::overlaid_with_prev`] reads: the row as the transaction sees it, the encoded
+/// length of the committed version a write would supersede (`None` for an own insert), and that
+/// version's commit timestamp (`None` after an own insert or update).
+type Overlaid = (Row, Option<u32>, Option<Timestamp>);
+
+/// The encoded length of a committed row (`row_len`; rows are bounded by the record size).
+fn encoded_len(row: &Row) -> u32 {
+    u32::try_from(rizzdb_log::codec::row_len(row)).expect("a row fits a WAL record")
+}
+
+/// The kind of a transaction, fixed at begin (ADR-0017).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnKind {
+    /// `begin()`: reads and writes; holds the conflict horizon; limited in age.
+    ReadWrite,
+    /// `begin_read_only()` and `read_at(ts)`: rejects writes with
+    /// `Error::ReadOnlyTransaction`; holds only the version horizon.
+    ReadOnly,
+}
+
+/// How a transaction reaches the engine (Phase 26, ADR-0039 decision 1): borrowed
+/// (`Engine::begin`, a `Txn<'e>` of the engine's borrow) or shared (`Session`, an
+/// [`OwnedTxn`] that keeps the engine's state alive). Covariant in `'e`; dereferences to the
+/// engine's state, one predictable branch per access.
+pub(crate) enum EngineRef<'e> {
+    /// `Engine::begin`, `begin_read_only`, `read_at`.
+    Borrowed(&'e EngineInner),
+    /// `Session::begin`, `begin_read_only`.
+    Shared(Arc<EngineInner>),
+}
+
+impl std::ops::Deref for EngineRef<'_> {
+    type Target = EngineInner;
+    fn deref(&self) -> &EngineInner {
+        match self {
+            EngineRef::Borrowed(e) => e,
+            EngineRef::Shared(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Debug for EngineRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+/// A transaction. Dropping it without committing aborts it.
+#[derive(Debug)]
+pub struct Txn<'e> {
+    pub(crate) pin: SnapshotPin,
+    kind: TxnKind,
+    pub(crate) snapshot: Snapshot,
+    txn_id: TxnId,
+    pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
+    /// Phase 25a item 11: the primary keys of the write set's rows (its `Insert`, `Update` and
+    /// `Patch` writes; a row's key never changes) per table, each with its number of rows, so
+    /// `insert`'s check of its own writes is one lookup instead of a scan of the table's writes
+    /// (a 10 000-row load transaction was quadratic), and with the lowest `RowId` among them,
+    /// so a read by key finds its own row the same way (a statement changing 10 000 rows by
+    /// key was quadratic too). Changed with `writes`, by `insert`, `update`, `update_columns`
+    /// and `delete` only.
+    own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+    /// When `commit()` returns (Phase 20; default [`Durability::Sync`]).
+    durability: Durability,
+    /// The catalog snapshot loaded at begin, after the pin's `visible_ts` (Phase 21 spec,
+    /// "Catalog snapshot"): every catalog read of the transaction uses it, without a lock.
+    pub(crate) catalog: rizzdb_base::sync::Arc<CatalogSnapshot>,
+    /// Phase 23: ordered-index bookkeeping of the write set (`crate::ordered`).
+    indexes: rizzdb_index::ordered::TxnIndexes,
+    /// The engine (Phase 26: borrowed or shared, ADR-0039). Declared last, so an owned
+    /// transaction that holds the last reference drops its pin and catalog snapshot before
+    /// the engine's state (and its directory lock).
+    pub(crate) engine: EngineRef<'e>,
+}
+
+/// A transaction that does not borrow the engine (Phase 26, ADR-0039): from a `Session`,
+/// `Send + 'static`, so it can be stored in a connection or moved to another thread.
+pub type OwnedTxn = Txn<'static>;
+
+/// The watermarks a commit was sequenced against ([`Txn::commit_traced`]; test
+/// instrumentation for the stress test).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitTrace {
+    /// `assigned_ts` when the commit was validated: it saw every commit at or below it (its
+    /// `commit_ts`, on success, is the next one).
+    pub assigned: Timestamp,
+    /// `visible_ts` loaded at the same time (at most `assigned`; below it while commits are
+    /// in flight).
+    pub visible: Timestamp,
+}
+
+/// Kept so existing callers compile; the kind is a runtime property ([`Txn::kind`]).
+pub type ReadTxn<'e> = Txn<'e>;
+
+/// Commit steps 2–3 (Phase 10 spec, "Two horizons and the commit section"; the order is the
+/// protocol): load the published conflict horizon, prune the recent-change table up to it,
+/// **then** check the transaction's liveness. If `live` passes, the horizon loaded was not
+/// computed with this pin excluded (an exclusion happens before the horizon relying on it is
+/// published), so it is at or below `read_ts` and nothing validation needs was pruned.
+/// Runs inside the commit section (the only place the table is pruned).
+pub(crate) fn prune_then_check_liveness(
+    conflicts: &mut crate::conflict::ConflictTable,
+    conflict_horizon: &rizzdb_base::sync::AtomicU64,
+    budget: usize,
+    live: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let horizon = Timestamp::new(conflict_horizon.load(Ordering::Acquire));
+    conflicts.prune(horizon, budget);
+    live()
+}
+
+/// `Error::Unsupported` if the table's authority does not apply updates and deletes (checked
+/// at operation time, so nothing reaches the commit).
+fn unsupported(authority: &dyn ApplySink, t: TableId, op: &str) -> Result<()> {
+    if authority.supports_updates() {
+        return Ok(());
+    }
+    Err(Error::Unsupported {
+        message: format!("{op} on table {t}: its authority is append-only"),
+    })
+}
+
+/// The one write-set overlay every access path uses (ADR-0005, Phase 3 spec): removes committed
+/// rows the transaction updated or deleted, adds its inserted and updated rows for which `keep`
+/// holds, and returns rows in `RowId` order.
+pub(crate) fn overlay(
+    committed: Vec<(RowId, Row)>,
+    writes: &BTreeMap<(TableId, RowId), WriteOp>,
+    table: TableId,
+    keep: impl Fn(&Row) -> bool,
+) -> Vec<(RowId, Row)> {
+    let mut rows: BTreeMap<RowId, Row> = committed.into_iter().collect();
+    for ((t, id), op) in writes.range((table, RowId::new(0))..) {
+        if *t != table {
+            break;
+        }
+        rows.remove(id);
+        if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op
+            && keep(row)
+        {
+            rows.insert(*id, row.clone());
+        }
+    }
+    rows.into_iter().collect()
+}
+
+/// `ids` sorted and deduplicated (the `multi_get` contract).
+fn sorted_ids(ids: &[RowId]) -> Vec<RowId> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// A row's id and the values of the columns a projected read asked for, in their order.
+pub type ProjectedRow = (RowId, Vec<Value>);
+
+impl<'e> Txn<'e> {
+    pub(crate) fn new(engine: EngineRef<'e>, pin: SnapshotPin, txn_id: TxnId) -> Self {
+        let read_ts = pin.ts();
+        let kind = match pin.kind() {
+            PinKind::ReadWrite => TxnKind::ReadWrite,
+            PinKind::ReadOnly => TxnKind::ReadOnly,
+            PinKind::Maintenance(_) => unreachable!("a transaction never holds a maintenance pin"),
+        };
+        // After the pin loaded `visible_ts` (Acquire): the snapshot has every DDL at or below
+        // `read_ts` (DDL swaps the cell before it publishes `visible_ts`).
+        let catalog = engine.catalog_snapshot();
+        let catalog_version = catalog.catalog.catalog_version_at(read_ts);
+        Self {
+            engine,
+            pin,
+            kind,
+            snapshot: Snapshot {
+                read_ts,
+                catalog_version,
+            },
+            txn_id,
+            writes: BTreeMap::new(),
+            own_keys: HashMap::new(),
+            durability: Durability::default(),
+            catalog,
+            indexes: rizzdb_index::ordered::TxnIndexes::default(),
+        }
+    }
+
+    /// Sets when `commit()` returns (ADR-0023 decision 4): [`Durability::Sync`] (the default)
+    /// once the commit is durable and visible, [`Durability::Async`] once it is visible.
+    pub fn set_durability(&mut self, durability: Durability) {
+        self.durability = durability;
+    }
+
+    /// The transaction's durability.
+    pub fn durability(&self) -> Durability {
+        self.durability
+    }
+
+    /// The transaction's snapshot.
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot
+    }
+
+    /// The transaction's kind (ADR-0017).
+    pub fn kind(&self) -> TxnKind {
+        self.kind
+    }
+
+    /// `Error::ReadOnlyTransaction` for a read-only transaction: checked before anything else
+    /// by every write, which then buffers nothing.
+    fn writable(&self) -> Result<()> {
+        match self.kind {
+            TxnKind::ReadWrite => Ok(()),
+            TxnKind::ReadOnly => Err(Error::ReadOnlyTransaction),
+        }
+    }
+
+    /// The transaction's id.
+    pub fn txn_id(&self) -> TxnId {
+        self.txn_id
+    }
+
+    /// Whether the transaction has buffered writes (its reads are overlaid).
+    pub fn has_writes(&self) -> bool {
+        !self.writes.is_empty()
+    }
+
+    /// Resolves an index name in the snapshot's catalog.
+    pub fn index(&self, name: &str) -> Option<rizzdb_core::IndexId> {
+        self.catalog
+            .catalog
+            .index_by_name(self.snapshot.catalog_version, name)
+    }
+
+    /// The table's definition in the snapshot's catalog.
+    pub(crate) fn table_def_unguarded(&self, t: TableId) -> Result<rizzdb_core::TableDef> {
+        self.catalog
+            .catalog
+            .table_def(self.snapshot.catalog_version, t)
+            .cloned()
+    }
+
+    /// The table's indexes in the snapshot's catalog (not dropped there), in id order.
+    pub fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
+        let version = self.snapshot.catalog_version;
+        self.catalog
+            .catalog
+            .indexes
+            .iter()
+            .filter(|e| e.version <= version && e.def.table == t)
+            .filter(|e| !self.catalog.catalog.index_dropped(version, e.def.id))
+            .map(|e| e.def.clone())
+            .collect()
+    }
+
+    /// Resolves a table name in the snapshot's catalog.
+    fn table_unguarded(&self, name: &str) -> Result<TableId> {
+        self.catalog
+            .catalog
+            .table_by_name(self.snapshot.catalog_version, name)
+    }
+
+    /// `SnapshotTooOld` if the pin is excluded, or (read-write) older than the age limit, in
+    /// which case it is excluded now. Step 1 of the read guard, and the commit's liveness
+    /// check (Phase 10 spec, "Liveness of a snapshot").
+    fn enter(&self) -> Result<()> {
+        self.pin.check_live()?;
+        if self.kind == TxnKind::ReadWrite {
+            let age = self
+                .engine
+                .clock()
+                .now()
+                .saturating_since(self.pin.created());
+            if age > self.engine.config.pin_policy.read_write_limit {
+                self.engine
+                    .snapshots
+                    .registry
+                    .exclude(&self.pin, &self.engine.commit.visible_ts);
+                return self.pin.check_live();
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `f` under the read guard: enter, read, then re-check exclusion, discarding the
+    /// result **or error** of `f` if the pin was excluded meanwhile (a prune that followed the
+    /// exclusion may have shaped it). Debug builds check that `read_ts` is at or below
+    /// `visible_ts` (the coverage upper bound) and, for a read of `table`, that the table's
+    /// lower bound (read before the re-check) is at or below `read_ts`: a pin live
+    /// after that read was live during it.
+    pub(crate) fn guarded<R>(
+        &self,
+        table: Option<TableId>,
+        f: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        self.enter()?;
+        // ADR-0024 decision 3: the coverage upper bound is `visible_ts`, which only rises; a
+        // snapshot is never above it (it is a loaded `visible_ts` or a pin below one).
+        debug_assert!(
+            self.snapshot.read_ts <= self.engine.visible_ts(),
+            "a read at {} above visible_ts",
+            self.snapshot.read_ts
+        );
+        let result = f();
+        let lower = match table {
+            Some(t) if cfg!(debug_assertions) && result.is_ok() => {
+                self.engine.table(t).map(|a| a.reader.lower())
+            }
+            _ => None,
+        };
+        self.pin.check_live()?;
+        if let Some(lower) = lower {
+            debug_assert!(
+                lower <= self.snapshot.read_ts,
+                "table {table:?} pruned to {lower} under a live pin at {}",
+                self.snapshot.read_ts
+            );
+        }
+        result
+    }
+
+    /// `SnapshotTooOld` if the pin was excluded, else a panic: an engine bug (rows an index
+    /// names are visible under a live pin).
+    pub(crate) fn missing_index_row(&self, id: RowId) -> Result<Row> {
+        self.pin.check_live()?;
+        panic!(
+            "engine bug: index row {id:?} is not visible at {}",
+            self.snapshot.read_ts
+        );
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use crate::clock::{Clock, MonoTime, SimClock};
+    use crate::conflict::ConflictTable;
+    use crate::reference::RefAuthority;
+    use crate::registry::SnapshotRegistry;
+    use crate::table::Gc;
+    use rizzdb_base::sync::{AtomicU64, Mutex};
+    use rizzdb_core::{ColumnDef, ConflictTarget, DataType, TableDef};
+    use rizzdb_log::{MutationOp, RowMutation};
+    use std::time::Duration;
+
+    const T: TableId = TableId::ZERO;
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    fn model(f: impl Fn() + Sync + Send + 'static) {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(f);
+    }
+
+    fn id(i: u64) -> RowId {
+        RowId::new(i)
+    }
+
+    fn put(i: u64, v: i64) -> RowMutation {
+        RowMutation {
+            table: T,
+            row_id: id(i),
+            op: MutationOp::Put(Row::new(vec![
+                Value::Int64(i64::try_from(i).unwrap()),
+                Value::Int64(v),
+            ])),
+        }
+    }
+
+    /// Rows 0 and 1 inserted at 2 (`v = 0`) and updated at 3 (`v = 3`): two versions each.
+    fn two_version_rows() -> std::sync::Arc<RefAuthority> {
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        let def = TableDef {
+            id: T,
+            name: "t".to_owned(),
+            columns: vec![col("k"), col("v")],
+            primary_key: vec![ColumnId::ZERO],
+            storage: Default::default(),
+            evolution: Default::default(),
+        };
+        let a = RefAuthority::new(def, Timestamp::new(1), 2, std::sync::Arc::default());
+        a.apply_rows(Timestamp::new(2), &[&put(0, 0), &put(1, 0)]);
+        a.apply_rows(Timestamp::new(3), &[&put(0, 3), &put(1, 3)]);
+        std::sync::Arc::new(a)
+    }
+
+    /// A reader (enter, chunked authority read of two-version rows at 2, leave) against GC
+    /// (exclude the pin, compute the horizon, prune): the reader returns the exact snapshot or
+    /// `SnapshotTooOld`, never pruned data (Phase 10 spec, "Liveness of a snapshot"). Fails if
+    /// the leave check is removed (checked by hand).
+    #[test]
+    fn loom_excluded_reader_never_returns_pruned_data() {
+        model(|| {
+            let clock = SimClock::new();
+            let authority = two_version_rows();
+            let visible = Arc::new(AtomicU64::new(2));
+            let r = SnapshotRegistry::new();
+            let pin = Arc::new(SnapshotRegistry::pin_current(
+                &r,
+                &visible,
+                PinKind::ReadOnly,
+                &*clock,
+            ));
+            visible.store(3, Ordering::Release);
+            let (a, v, r2, p) = (authority.clone(), visible.clone(), r.clone(), pin.clone());
+            let gc = loom::thread::spawn(move || {
+                r2.exclude(&p, &v);
+                let h = r2.horizons(&v, MonoTime(0), Duration::MAX);
+                // Incremental GC: one change-list entry per step (Phase 10, item 4).
+                while a.prune(h.version, 1).more {}
+            });
+            let read = || -> Result<Vec<(RowId, Row)>> {
+                pin.check_live()?; // enter
+                let rows = crate::table::read_all(&*authority, Timestamp::new(2), 1)?;
+                pin.check_live()?; // leave
+                Ok(rows)
+            };
+            match read() {
+                Ok(rows) => {
+                    let expected: Vec<(RowId, Row)> = (0..2)
+                        .map(|i| {
+                            (
+                                id(i),
+                                Row::new(vec![
+                                    Value::Int64(i64::try_from(i).unwrap()),
+                                    Value::Int64(0),
+                                ]),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(rows, expected, "a live read is the snapshot at 2");
+                }
+                Err(e) => assert!(matches!(e, Error::SnapshotTooOld { .. }), "{e:?}"),
+            }
+            gc.join().unwrap();
+        });
+    }
+
+    /// Commit (lock, load the horizon, prune, liveness, validate) against GC (exclude the
+    /// expired pin, publish the conflict horizon) with a conflicting entry above `read_ts`: the
+    /// commit fails with `SnapshotTooOld` or `WriteConflict`, never succeeds. The table lives
+    /// behind the commit mutex only, and its prune asserts it runs inside the commit section.
+    /// Fails with liveness checked before the prune (checked by hand).
+    #[test]
+    fn loom_expired_commit_never_validates_against_a_pruned_table() {
+        model(|| {
+            let clock = SimClock::new();
+            let visible = Arc::new(AtomicU64::new(1));
+            let r = SnapshotRegistry::new();
+            let pin = SnapshotRegistry::pin_current(&r, &visible, PinKind::ReadWrite, &*clock);
+            // A commit at 2 changed row 0 after the transaction's read_ts 1.
+            let mut table = ConflictTable::default();
+            table.record(Timestamp::new(2), [(T, id(0), Key::from_bytes(&[0]))], []);
+            visible.store(2, Ordering::Release);
+            let section = Arc::new(Mutex::new(table));
+            let conflict_horizon = Arc::new(AtomicU64::new(1));
+            clock.advance(LIMIT * 2); // the pin expired; GC finds it first
+            let (r2, v2, h2, c2) = (
+                r.clone(),
+                visible.clone(),
+                conflict_horizon.clone(),
+                clock.clone(),
+            );
+            let gc = loom::thread::spawn(move || {
+                let h = r2.horizons(&v2, c2.now(), LIMIT);
+                h2.fetch_max(h.conflict.get(), Ordering::Release);
+            });
+            let outcome = {
+                let mut table = section.lock().unwrap();
+                let _flag = rizzdb_base::locks::enter_commit_section();
+                prune_then_check_liveness(&mut table, &conflict_horizon, 1_024, || pin.check_live())
+                    .and_then(|()| {
+                        if table.row_changed_after(T, id(0), Timestamp::new(1)) {
+                            Err(Error::WriteConflict {
+                                table: T,
+                                target: ConflictTarget::Row(id(0)),
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    })
+            };
+            assert!(
+                matches!(
+                    outcome,
+                    Err(Error::SnapshotTooOld { .. } | Error::WriteConflict { .. })
+                ),
+                "an expired commit validated against a pruned table: {outcome:?}"
+            );
+            gc.join().unwrap();
+        });
+    }
+}
+
+/// Phase 16: conforms committed rows to a snapshot's definition ([`Txn::conformer`]); `None`
+/// for a table without schema changes (rows already conform).
+pub(crate) struct Conformer(Option<rizzdb_core::TableDef>);
+
+impl Conformer {
+    /// The conformer of `def` (a snapshot's definition).
+    pub(crate) fn of(def: &rizzdb_core::TableDef) -> Self {
+        Self((def.evolution != rizzdb_core::Evolution::default()).then(|| def.clone()))
+    }
+
+    /// Conforms the rows of a chunk in place (no copy of a conforming row).
+    pub(crate) fn in_place(&self, rows: &mut [(RowId, Timestamp, Row)]) {
+        let Some(def) = &self.0 else { return };
+        for (_, _, row) in rows {
+            if let std::borrow::Cow::Owned(r) = def.conform(row) {
+                *row = r;
+            }
+        }
+    }
+
+    /// `row` as the snapshot reads it.
+    pub(crate) fn row(&self, row: Row) -> Row {
+        match &self.0 {
+            Some(def) => match def.conform(&row) {
+                std::borrow::Cow::Borrowed(_) => row,
+                std::borrow::Cow::Owned(r) => r,
+            },
+            None => row,
+        }
+    }
+
+    /// [`Conformer::row`] of an optional row.
+    pub(crate) fn opt(&self, row: Option<Row>) -> Option<Row> {
+        row.map(|r| self.row(r))
+    }
+
+    /// [`Conformer::row`] of every row.
+    pub(crate) fn rows(&self, rows: Vec<(RowId, Row)>) -> Vec<(RowId, Row)> {
+        if self.0.is_none() {
+            return rows;
+        }
+        rows.into_iter().map(|(id, r)| (id, self.row(r))).collect()
+    }
+}
