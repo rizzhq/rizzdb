@@ -706,3 +706,116 @@ fn the_first_of_many_groups_are_the_sorts_first() {
         }
     }
 }
+
+/// Compact sparse groups (`Zero`, `One`, `Many`) match the row-by-row oracle on wide-span
+/// batches (including `wide_jump` batches where the second key is within `MAX_SPAN` of the
+/// first while the full batch exceeds it), with `Decimal` keys, `ORDER BY ... LIMIT`, and
+/// exact overflow detection on direct `finish`.
+#[test]
+fn compact_sparse_groups_cover_zero_one_many_and_wide_jump() {
+    let far = 2 * i64::try_from(MAX_SPAN).unwrap();
+    // Batch 0 starts with a jump of 10_000 (inside MAX_SPAN) before exceeding MAX_SPAN,
+    // exercising the wide-jump pre-check; later rows revisit key 0 (in the 1-slot kernel).
+    let make_batch = |offset: i64| {
+        let mut rows = vec![
+            (Some(0), Some(10), Some(1), Some(25), Some(0)),
+            (Some(10_000), Some(20), Some(2), Some(50), Some(0)),
+        ];
+        rows.extend((0..1200_i64).map(|i| {
+            let k = (i * 1013 + offset) % far;
+            (Some(k), Some(i - 500), Some(i * 3), Some(i % 100), Some(0))
+        }));
+        rows.push((Some(0), Some(7), Some(9), Some(75), Some(0)));
+        all(rows)
+    };
+    let batches = vec![make_batch(0), make_batch(37), make_batch(91)];
+
+    // Zero summed columns (`SparseGroups::Zero`).
+    let q_zero = Query::table("t")
+        .group_by(["k"])
+        .agg(count_star())
+        .agg(count("v"))
+        .order_by("count(*)", Order::Desc)
+        .limit(15);
+    assert_eq!(
+        run(&q_zero, &batches, false).0,
+        run(&q_zero, &batches, true).0
+    );
+
+    // One summed column (`SparseGroups::One`) with COUNT/SUM/AVG and LIMIT.
+    let q_one = Query::table("t")
+        .group_by(["k"])
+        .agg(count_star())
+        .agg(sum("v"))
+        .agg(avg("v"))
+        .order_by("sum(v)", Order::Desc)
+        .limit(20);
+    let (got, folded) = run(&q_one, &batches, false);
+    assert_eq!(got, run(&q_one, &batches, true).0);
+    assert!(
+        folded <= 10,
+        "wide-jump pre-check keeps dense kernel compact (folded={folded})"
+    );
+
+    // One summed Decimal column with Date key.
+    let q_dec = Query::table("t")
+        .group_by(["dt"])
+        .agg(sum("d"))
+        .agg(avg("d"));
+    let dec_batches: Vec<_> = (0..2_i64)
+        .map(|b| {
+            let rows: Vec<R> = (0..300_i64)
+                .map(|i| (Some(i), Some(i), Some(0), Some(i * 10), Some(0)))
+                .collect();
+            let (mut batch, sel) = all(rows);
+            // Populate wide Date keys in the `dt` column (index 5).
+            let mut dt = Column::empty(DataType::Date);
+            for i in 0..300_i64 {
+                let day = if i == 0 {
+                    0
+                } else if i == 1 {
+                    5_000
+                } else {
+                    (i * 997 + b * 17) % far
+                };
+                dt.push_i64(day);
+            }
+            batch.columns[5] = dt;
+            (batch, sel)
+        })
+        .collect();
+    assert_eq!(
+        run(&q_dec, &dec_batches, false).0,
+        run(&q_dec, &dec_batches, true).0
+    );
+
+    // Two summed columns (`SparseGroups::Many`).
+    let q_many = Query::table("t")
+        .group_by(["k"])
+        .agg(sum("v"))
+        .agg(sum("w"))
+        .agg(count_star());
+    assert_eq!(
+        run(&q_many, &batches, false).0,
+        run(&q_many, &batches, true).0
+    );
+
+    // Overflow on direct `SparseGroups::One` finish returns `NumericOverflow`.
+    let q_ovf = Query::table("t").group_by(["k"]).agg(sum("v"));
+    let bound = q_ovf.bind(&table()).unwrap();
+    let needed = bound.needed_columns();
+    let layout = Layout(&needed);
+    let mut ovf_rows: Vec<R> = vec![
+        (Some(0), Some(1), Some(0), Some(0), Some(0)),
+        (Some(far), Some(i64::MAX), Some(0), Some(0), Some(0)),
+        (Some(far), Some(1), Some(0), Some(0), Some(0)),
+    ];
+    ovf_rows.extend((0..100_i64).map(|i| (Some(i * 2000), Some(1), Some(0), Some(0), Some(0))));
+    let (ovf_batch, _) = all(ovf_rows);
+    let mut agg = Aggregator::new(&bound);
+    agg.fold_all(&layout, &ovf_batch);
+    assert!(matches!(
+        agg.finish(),
+        Err(rizzdb_core::Error::NumericOverflow)
+    ));
+}
