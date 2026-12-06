@@ -231,12 +231,12 @@ pub struct Eshop {
 }
 
 /// A Zipf-like sampler over `0..n` with exponent `s` (inverse CDF by binary search).
-struct Zipf {
+pub(crate) struct Zipf {
     cdf: Vec<f64>,
 }
 
 impl Zipf {
-    fn new(n: usize, s: f64) -> Self {
+    pub(crate) fn new(n: usize, s: f64) -> Self {
         let mut acc = 0.0;
         let mut cdf = Vec::with_capacity(n);
         for i in 0..n {
@@ -2264,7 +2264,7 @@ pub fn analytics_query_defs(from_day: i64) -> [Query; 3] {
 }
 
 /// One generated analytics line: `(id, order, product, category, qty, price, amount, day)`.
-fn analytics_line(i: i64, rng: &mut impl Rng, category: &Zipf) -> [i64; 8] {
+pub(crate) fn analytics_line(i: i64, rng: &mut impl Rng, category: &Zipf) -> [i64; 8] {
     let qty = rng.random_range(1..=3);
     let price = rng.random_range(300..80_000);
     #[allow(clippy::cast_possible_wrap)]
@@ -2279,6 +2279,20 @@ fn analytics_line(i: i64, rng: &mut impl Rng, category: &Zipf) -> [i64; 8] {
         qty * price,
         BASE_MS / DAY_MS - rng.random_range(0..365),
     ]
+}
+
+/// Converts a generated analytics line into a `order_lines` [`Row`].
+pub(crate) fn analytics_row(l: [i64; 8]) -> Row {
+    Row::new(vec![
+        Value::Int64(l[1]),
+        Value::Int64(l[0] - 3 * l[1]),
+        Value::Int64(l[2]),
+        Value::Int64(l[3]),
+        Value::Int64(l[4]),
+        money(l[5]),
+        money(l[6]),
+        date(l[7]),
+    ])
 }
 
 /// Q3's day literal in `eshop-analytics` (the last seven days of the data).
@@ -2598,7 +2612,7 @@ fn prior_reads(engine: &Engine) -> u64 {
     engine.lsm_stats().column_blocks_read + cache.hits + cache.misses
 }
 
-fn single_query(engine: &Engine, q: usize, from_day: i64) -> Vec<(i64, i64)> {
+pub(crate) fn single_query(engine: &Engine, q: usize, from_day: i64) -> Vec<(i64, i64)> {
     let tx = engine.begin_read_only();
     let query = match q {
         0 => Query::table("order_lines").agg(sum("amount")),

@@ -22,6 +22,7 @@ pub mod recovery;
 #[cfg(feature = "verify")]
 pub mod scan_costs;
 pub mod shadow;
+pub mod standing;
 pub mod validation;
 pub mod workload;
 
