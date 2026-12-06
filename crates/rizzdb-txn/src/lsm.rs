@@ -66,6 +66,7 @@ mod apply;
 mod compact;
 mod config;
 mod durable;
+pub(crate) use durable::BulkLoadRuns;
 mod env;
 mod flush;
 mod index_trees;

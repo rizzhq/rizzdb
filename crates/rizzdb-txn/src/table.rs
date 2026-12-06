@@ -1118,6 +1118,43 @@ impl LsmStorage {
     ) -> Result<bool> {
         self.0.install_backfill(index, t0, runs, manifest)
     }
+
+    /// Whether this table can accept direct-run bulk ingestion.
+    pub(crate) fn can_bulk_load(&self) -> bool {
+        self.0.can_bulk_load()
+    }
+
+    /// Streams `rows` into sorted deep-level `Tree::Rows` and `Tree::Keys` runs at `load_ts`.
+    pub(crate) fn bulk_load_write(
+        &self,
+        def: &TableDef,
+        load_ts: Timestamp,
+        rows: impl IntoIterator<Item = Row>,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        files: &mut Vec<FileId>,
+    ) -> Result<crate::lsm::BulkLoadRuns> {
+        self.0.bulk_load_write(def, load_ts, rows, manifest, files)
+    }
+
+    /// Opens bulk-loaded runs into a `Version` and [`rizzdb_log::manifest::LsmEntry`].
+    pub(crate) fn open_bulk_runs(
+        &self,
+        load_ts: Timestamp,
+        built: &crate::lsm::BulkLoadRuns,
+    ) -> Result<(rizzdb_log::manifest::LsmEntry, rizzdb_lsm::Version)> {
+        self.0.open_bulk_runs(load_ts, built)
+    }
+
+    /// Publishes an installed bulk load into the live LSM authority.
+    pub(crate) fn install_bulk_load(
+        &self,
+        entry: rizzdb_log::manifest::LsmEntry,
+        version: rizzdb_lsm::Version,
+        load_ts: Timestamp,
+        wal_now: u64,
+    ) {
+        self.0.install_bulk_load(entry, version, load_ts, wal_now);
+    }
 }
 
 /// The LSM test and measurement hooks of a table ([`Table::lsm`]; Phase 29b), as the engine's

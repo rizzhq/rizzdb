@@ -354,6 +354,53 @@ impl Database {
         self.engine.lsm_compact_all(table_id)
     }
 
+    /// Bulk-loads rows (one [`Value`] per live column of `table`, in schema order) into `table`,
+    /// returning the number of rows loaded.
+    ///
+    /// On an empty LSM or column-primary table with no indexes, rows are validated and streamed
+    /// directly into sorted deep-level runs and installed atomically through the manifest (no
+    /// per-row WAL or memtable overhead). Otherwise falls back to batched transactions.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `ArityMismatch`, `TypeMismatch`, `NullViolation`, `DuplicateKey`, or a
+    /// storage/transaction error.
+    pub fn bulk_load<I>(&self, table: &str, rows: I) -> Result<usize>
+    where
+        I: IntoIterator<Item = Vec<Value>>,
+    {
+        let (table_id, def) = {
+            let tx = self.engine.begin_read_only();
+            let id = tx.table(table)?;
+            let def = tx.table_def(id)?;
+            (id, def)
+        };
+        let live_slots: Vec<usize> = def.live_columns().map(|(c, _)| c.index()).collect();
+        let total_slots = def.columns.len();
+        let all_live =
+            live_slots.len() == total_slots && live_slots.iter().enumerate().all(|(i, &s)| i == s);
+        if all_live {
+            self.engine
+                .bulk_load(table_id, rows.into_iter().map(rizzdb_core::Row::new))
+        } else {
+            let mut mapped = Vec::new();
+            for vals in rows {
+                if vals.len() != live_slots.len() {
+                    return Err(Error::ArityMismatch {
+                        expected: live_slots.len(),
+                        actual: vals.len(),
+                    });
+                }
+                let mut full = vec![Value::Null; total_slots];
+                for (&slot, v) in live_slots.iter().zip(vals) {
+                    full[slot] = v;
+                }
+                mapped.push(rizzdb_core::Row::new(full));
+            }
+            self.engine.bulk_load(table_id, mapped)
+        }
+    }
+
     /// Searches a live engine-managed `FULLTEXT` index by name, returning up to `limit`
     /// BM25-ranked visible rows at a consistent MVCC snapshot.
     pub fn fts_search(&self, index_name: &str, query: &str, limit: usize) -> Result<FtsRows> {
