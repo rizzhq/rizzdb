@@ -1,0 +1,147 @@
+//! Integration tests for `Session::read_at`, `Session::sync`, and unified `DatabaseMetrics`.
+
+use rizzdb::{Database, DatabaseConfig, Error, Timestamp};
+
+#[test]
+fn session_and_connection_read_at_time_travel() -> rizzdb::Result<()> {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..DatabaseConfig::default()
+    })?;
+    db.execute("CREATE TABLE accounts (id INT PRIMARY KEY, balance INT NOT NULL)")?;
+
+    let mut conn = db.connect();
+    conn.begin()?;
+    conn.execute("INSERT INTO accounts VALUES (1, 100)")?;
+    let ts1 = conn.commit_ts()?.expect("non-empty commit returns ts");
+
+    // Hold a read pin at ts1 so GC cannot prune v1 while we write v2.
+    let session = db.session();
+    let pin = session.read_at(ts1)?;
+
+    conn.begin()?;
+    conn.execute("UPDATE accounts SET balance = 250 WHERE id = 1")?;
+    let ts2 = conn.commit_ts()?.expect("update commit returns ts");
+    assert!(ts2 > ts1);
+
+    // Historical reads see v1; current reads see v2.
+    let at_ts1 = conn.read_at(ts1, "SELECT balance FROM accounts WHERE id = 1")?;
+    assert_eq!(at_ts1.row(0).get_i64("balance")?, Some(100));
+
+    let db_at_ts1 = db.query_at(ts1, "SELECT balance FROM accounts WHERE id = 1")?;
+    assert_eq!(db_at_ts1.row(0).get_i64("balance")?, Some(100));
+
+    let at_ts2 = conn.read_at(ts2, "SELECT balance FROM accounts WHERE id = 1")?;
+    assert_eq!(at_ts2.row(0).get_i64("balance")?, Some(250));
+
+    // Future timestamp beyond visible_ts is rejected.
+    let future = Timestamp::new(db.visible_ts().get() + 100);
+    assert!(session.read_at(future).is_err());
+
+    drop(pin);
+    drop(conn);
+    db.close()?;
+
+    // After close, Session::read_at and Session::sync return Error::Closed.
+    assert!(matches!(session.read_at(ts1), Err(Error::Closed)));
+    assert!(matches!(session.sync(), Err(Error::Closed)));
+    Ok(())
+}
+
+#[test]
+fn session_and_connection_sync_advances_durable_ts() -> rizzdb::Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded())?;
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY, label TEXT NOT NULL)")?;
+    db.execute("INSERT INTO items VALUES (1, 'alpha')")?;
+
+    let conn = db.connect();
+    let vis = conn.visible_ts();
+    let durable_conn = conn.sync()?;
+    let durable_db = db.sync()?;
+    let durable_sess = db.session().sync()?;
+
+    assert!(durable_conn >= vis);
+    assert!(durable_db >= vis);
+    assert!(durable_sess >= vis);
+
+    let m = db.metrics();
+    assert_eq!(m.engine.durable_ts, durable_db);
+    assert!(m.engine.wal_appended_bytes > 0);
+    assert!(m.engine.wal_retained_bytes > 0);
+
+    drop(conn);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn unified_metrics_snapshot_prometheus_and_json() -> rizzdb::Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            query_memory_limit: Some(16 * 1024 * 1024),
+            ..DatabaseConfig::embedded()
+        },
+    )?;
+    db.execute("CREATE TABLE metrics_t (id INT PRIMARY KEY, v INT NOT NULL)")?;
+    db.execute("INSERT INTO metrics_t VALUES (1, 10), (2, 20), (3, 30)")?;
+    db.checkpoint()?;
+
+    // Open a read-write transaction and observe pin counts in metrics.
+    let mut conn = db.connect();
+    conn.begin()?;
+    let during_txn = conn.metrics();
+    assert_eq!(during_txn.engine.retention.ages.read_write.count, 1);
+    assert_eq!(during_txn.query_memory_limit_bytes, Some(16 * 1024 * 1024));
+    assert!(during_txn.engine.wal_appended_bytes > 0);
+    assert!(during_txn.engine.wal_segment_size > 0);
+    assert!(during_txn.engine.lsm.flushes >= 1);
+    conn.rollback()?;
+
+    let after_rollback = db.metrics();
+    assert_eq!(after_rollback.engine.retention.ages.read_write.count, 0);
+
+    // Prometheus exposition format checks.
+    let prom = after_rollback.to_prometheus();
+    for expected in [
+        "# TYPE rizzdb_assigned_ts gauge",
+        "# TYPE rizzdb_durable_ts gauge",
+        "# TYPE rizzdb_visible_ts gauge",
+        "# TYPE rizzdb_wal_appended_bytes_total counter",
+        "# TYPE rizzdb_wal_retained_bytes gauge",
+        "# TYPE rizzdb_gc_passes_total counter",
+        "# TYPE rizzdb_gc_versions_removed_total counter",
+        "# TYPE rizzdb_lsm_flushes_total counter",
+        "# TYPE rizzdb_block_cache_hits_total counter",
+        "# TYPE rizzdb_index_representation_bytes gauge",
+        "# TYPE rizzdb_query_memory_used_bytes gauge",
+        "rizzdb_query_memory_limit_bytes 16777216",
+    ] {
+        assert!(
+            prom.contains(expected),
+            "prometheus output missing {expected:?}:\n{prom}"
+        );
+    }
+
+    // JSON output checks.
+    let json = after_rollback.to_json();
+    assert!(json.starts_with('{') && json.ends_with('}'));
+    for key in [
+        "\"timestamps\":",
+        "\"wal\":",
+        "\"retained_bytes\":",
+        "\"gc_passes\":",
+        "\"lsm\":",
+        "\"block_cache\":",
+        "\"indexes\":",
+        "\"query_memory\":{\"used_bytes\":0,\"limit_bytes\":16777216}",
+    ] {
+        assert!(json.contains(key), "json output missing {key:?}:\n{json}");
+    }
+
+    drop(conn);
+    db.close()?;
+    Ok(())
+}

@@ -104,6 +104,7 @@ pub use rizzdb_index::rep::Lifecycle;
 pub use rizzdb_index::rep::Lifecycle as SyncLifecycle;
 pub use rizzdb_index::sync_rep::SyncStats;
 pub use rizzdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
+pub use stats::{BlockCacheMetrics, EngineMetrics, IndexMetrics};
 pub use storage::LsmStats;
 #[cfg(feature = "testing")]
 pub use table::SinkCalls;
