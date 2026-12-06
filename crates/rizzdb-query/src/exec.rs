@@ -120,13 +120,23 @@ fn ordered_filter_limit_match(
 fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
     let t = plan.table;
     Ok(Input::One(Some(match &plan.scan {
-        Scan::RowPoint { key } => rows_to_batch(
-            plan,
-            reader
-                .get_by_pk(t, std::slice::from_ref(key))?
-                .into_iter()
-                .collect(),
-        ),
+        Scan::RowPoint { key } => {
+            let mut columns: Vec<Column> = plan
+                .needed
+                .iter()
+                .map(|c| Column::with_capacity(plan.def.columns[c.index()].data_type, 1))
+                .collect();
+            let mut row_ids = Vec::new();
+            if let Some((id, values)) =
+                reader.get_by_pk_projected(t, std::slice::from_ref(key), &plan.needed)?
+            {
+                row_ids.push(id);
+                for (col, v) in columns.iter_mut().zip(&values) {
+                    col.push(v);
+                }
+            }
+            Batch { row_ids, columns }
+        }
         Scan::RowPoints { keys } => {
             let mut rows: Vec<(RowId, Vec<Value>)> = reader
                 .get_many_by_pk_projected(t, keys, &plan.needed)?

@@ -584,9 +584,16 @@ impl TableReader for LsmAuthority {
         let Some(seq) = Self::owner_in(&root, key_bytes, ts)? else {
             return Ok(None);
         };
-        // When RowCache is enabled and this is a current-snapshot read, load the full row once
-        // so subsequent reads (projected or full) hit the O(1) RowCache.
-        if self.row_cache.enabled() && (wgen & 1) == 0 {
+        // When RowCache is enabled and this is a current-snapshot read on a row-primary table
+        // (or a full-row read on a column-primary table), load the full row once so subsequent
+        // reads hit the O(1) RowCache. For partial projections on a column-primary table, read
+        // only the requested column chunks instead of every column.
+        let fills_row_cache = self.def.storage != rizzdb_core::TableStorage::Column
+            || self
+                .def
+                .live_columns()
+                .all(|(c, _)| slots.contains(&c.index()));
+        if fills_row_cache && self.row_cache.enabled() && (wgen & 1) == 0 {
             let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
             if ts >= applied {
                 return match Self::row_in(&root, seq, ts)? {
