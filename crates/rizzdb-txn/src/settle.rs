@@ -1,8 +1,9 @@
 //! `Engine::settle` (Phase 30b, ADR-0042 decision 6; spec "Settle"): runs until no task has
 //! work. Without an executor the caller steps every task itself; with one, every task step
 //! reports what it found ([`EngineInner::note_step`]) and settle waits until each live task's
-//! last step found nothing to do after the last step that did work anywhere (a "work
-//! generation"), waking the tasks that have not looked since.
+//! last step found nothing to do and began after the last work made anywhere (a "work
+//! generation": a step that did work, or a wake for new work such as a commit's frozen
+//! memtable), waking the tasks that have not looked since.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -35,12 +36,15 @@ impl Default for SettleState {
 
 #[derive(Default)]
 struct Steps {
-    /// Bumped by every step that did work (`Progress`).
+    /// Bumped by every step that did work (`Progress`) and by every wake for new work
+    /// ([`EngineInner::note_news`]).
     generation: u64,
     /// Steps noted (a settle waits for the next).
     steps: u64,
-    /// Per task, the generation at which its last step found nothing to do; a task whose last
-    /// step did work, or found its tree busy, has none.
+    /// Per task, the generation its last step began at, if that step found nothing to do; a
+    /// task whose last step did work, or found its tree busy, has none. A step that began
+    /// before the last work was made may not have seen it: only an entry equal to
+    /// `generation` says the task has nothing to do.
     idle_at: BTreeMap<TaskName, u64>,
     /// Tasks whose step panicked (review of 30b, D2): the executor removed them, their
     /// handles stay in the engine's maps, and settle no longer waits for them.
@@ -48,9 +52,25 @@ struct Steps {
 }
 
 impl EngineInner {
+    /// The work generation now: what a step reads before it looks for work
+    /// ([`EngineInner::guarded_step`]) and hands to [`EngineInner::note_step`].
+    pub(crate) fn work_generation(&self) -> u64 {
+        lock(&self.tasks.settle.state).generation
+    }
+
+    /// Notes work made outside the tasks' steps, at the wake of the task it is for (a commit
+    /// that froze a memtable or crossed the checkpoint volume, a rebuild request): a step
+    /// that began before it may have missed it, so no task counts as idle until it has
+    /// looked again. Called after the work is visible, with no lock held.
+    pub(crate) fn note_news(&self) {
+        lock(&self.tasks.settle.state).generation += 1;
+        self.tasks.settle.changed.notify_all();
+    }
+
     /// Phase 30b: notes what a step of background task `task` found (`busy`: another holder
-    /// had its tree). Called by the task after its step, with no lock held.
-    pub(crate) fn note_step(&self, task: TaskName, step: Step, busy: bool) {
+    /// had its tree); `seen` is the work generation the step began at. Called by the task
+    /// after its step, with no lock held.
+    pub(crate) fn note_step(&self, task: TaskName, step: Step, busy: bool, seen: u64) {
         {
             let mut s = lock(&self.tasks.settle.state);
             s.steps += 1;
@@ -60,8 +80,7 @@ impl EngineInner {
                     s.idle_at.remove(&task);
                 }
                 Step::Idle if !busy => {
-                    let generation = s.generation;
-                    s.idle_at.insert(task, generation);
+                    s.idle_at.insert(task, seen);
                 }
                 Step::Idle | Step::Done => {
                     s.idle_at.remove(&task);
@@ -71,12 +90,14 @@ impl EngineInner {
         self.tasks.settle.changed.notify_all();
     }
 
-    /// Runs a step of background task `task` (`step`, which notes itself); a panic is
+    /// Runs a step of background task `task` (`step`, which notes itself with the work
+    /// generation it is given: the one read here, before the step looks for work); a panic is
     /// recorded as the task's background error ([`Error::TaskPanicked`], kept by later
     /// successes), the task is noted dead for `Engine::settle`, and the panic unwinds on to
     /// the executor, which ends the task (review of 30b, D2).
-    pub(crate) fn guarded_step(&self, task: TaskName, step: impl FnOnce() -> Step) -> Step {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+    pub(crate) fn guarded_step(&self, task: TaskName, step: impl FnOnce(u64) -> Step) -> Step {
+        let seen = self.work_generation();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(seen))) {
             Ok(step) => step,
             Err(panic) => {
                 let message = crate::executor::panic_message(&*panic);
@@ -237,16 +258,100 @@ impl EngineInner {
         names
     }
 
-    /// Wakes the task named `task` (no lock held).
+    /// Wakes the task named `task` to look again (no new work: the generation stays; no
+    /// lock held).
     fn wake_task_named(&self, task: TaskName) {
         let key = match task {
-            TaskName::Index(i) => return self.wake_rep(RepId::Index(i), None),
+            TaskName::Index(i) => return self.wake_rep_to_look(RepId::Index(i)),
             TaskName::Storage(t) => StorageTask::Table(t),
             TaskName::Checkpoint => StorageTask::Checkpoint,
             TaskName::WalSpare => StorageTask::WalSpare,
             TaskName::Build(i) => StorageTask::Build(i),
             TaskName::Gc => StorageTask::Gc,
         };
-        self.wake_task(key);
+        self.wake_task_to_look(key);
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
+    use rizzdb_log::SimVfs;
+
+    use crate::{
+        Engine, EngineConfig, Executor, LsmConfig, Maintenance, RowStorage, Step, TaskHandle,
+        TaskName,
+    };
+
+    /// An executor that keeps its tasks and never runs them: the test notes their steps.
+    struct Parked;
+
+    impl Executor for Parked {
+        fn spawn(&self, _: TaskName, _: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
+            TaskHandle::new(|| {})
+        }
+        fn shutdown(&self) {}
+    }
+
+    /// A step that began before a commit froze a memtable, and found nothing, does not make
+    /// its task idle for `settle`: the commit's wake is newer than what the step saw. (The
+    /// window in which a storage task looks at its tree, a commit freezes the memtable and
+    /// the step is then noted: `settle` returned `true` over a frozen memtable.) A step that
+    /// began after the work does.
+    #[test]
+    fn a_step_that_began_before_new_work_is_not_idle() {
+        let e = Engine::create(
+            Arc::new(SimVfs::new(70)),
+            EngineConfig {
+                row_storage: RowStorage::Lsm,
+                maintenance: Maintenance::Executor(Arc::new(Parked)),
+                lsm: LsmConfig::default().with_memtable_bytes(2_048),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "items".to_owned(),
+                columns: vec![col("k"), col("v")],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let note_all = |seen: u64| {
+            for task in e.live_tasks() {
+                e.note_step(task, Step::Idle, false, seen);
+            }
+        };
+        // Every task's step begins: nothing to do yet.
+        let began = e.work_generation();
+        // Commits until one freezes the memtable (and wakes the storage task).
+        let mut k = 0;
+        while e.lsm_status(t).unwrap().frozen == 0 {
+            let mut tx = e.begin();
+            tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(k)]))
+                .unwrap();
+            tx.commit().unwrap();
+            k += 1;
+        }
+        // The steps end, having found nothing: the frozen memtable is newer than their look.
+        note_all(began);
+        assert!(
+            !e.settle(Duration::ZERO).unwrap(),
+            "settled over a frozen memtable"
+        );
+        // Steps that begin after the work and find nothing are what settle waits for; with
+        // nothing new since, it stays settled.
+        note_all(e.work_generation());
+        assert!(e.settle(Duration::ZERO).unwrap());
+        assert!(e.settle(Duration::ZERO).unwrap());
     }
 }

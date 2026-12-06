@@ -650,7 +650,7 @@ impl EngineInner {
                 crate::TaskName::Build(i),
                 Box::new(move || {
                     let step = weak.upgrade().map_or(Step::Done, |e| {
-                        e.guarded_step(crate::TaskName::Build(i), || {
+                        e.guarded_step(crate::TaskName::Build(i), |seen| {
                             let step = e.build_step(i);
                             // Phase 30b: a backfill install is new work for the table's
                             // storage task; a failed attempt retries at its backoff's end.
@@ -658,7 +658,7 @@ impl EngineInner {
                             if step == Step::Idle {
                                 e.wake_task_at(key, e.build_retry_at(i));
                             }
-                            e.note_step(crate::TaskName::Build(i), step, false);
+                            e.note_step(crate::TaskName::Build(i), step, false, seen);
                             step
                         })
                     });
