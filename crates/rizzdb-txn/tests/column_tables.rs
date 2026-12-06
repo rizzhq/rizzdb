@@ -702,3 +702,83 @@ fn rowid_range_across_a_continuation() {
     );
     assert_eq!(chunk.rows.len(), 4);
 }
+
+/// A projected point read of a column-primary table with RowCache enabled reads only the
+/// requested column chunks rather than loading every column to fill the row cache.
+#[test]
+fn projected_point_read_on_column_table_reads_only_requested_chunks() {
+    let vfs = SimVfs::new(47);
+    let mut cfg = config(RowStorage::Column);
+    cfg.lsm.row_cache_bytes = 4 << 20;
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
+    let cols: Vec<ColumnDef> = (0..10)
+        .map(|i| ColumnDef {
+            name: format!("c{i}"),
+            data_type: if i % 2 == 0 {
+                DataType::Int64
+            } else {
+                DataType::Text
+            },
+            nullable: false,
+        })
+        .collect();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "wide".into(),
+            columns: cols,
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    {
+        let mut tx = e.begin();
+        for k in 0..64i64 {
+            let vals: Vec<Value> = (0..10)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        Value::Int64(k * 10 + i)
+                    } else {
+                        Value::text(&format!("v-{k}-{i}"))
+                    }
+                })
+                .collect();
+            tx.insert(t, Row::new(vals)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    e.checkpoint_flushing().unwrap();
+
+    let tx = e.begin_read_only();
+    let before = e.lsm_cache_stats().chunks_read;
+    let (_, vals) = tx
+        .get_by_pk_projected(t, &[Value::Int64(300)], &[ColumnId::new(3)])
+        .unwrap()
+        .expect("row exists");
+    let after_one = e.lsm_cache_stats().chunks_read;
+    assert_eq!(vals, vec![Value::text("v-30-3")]);
+    let delta = after_one - before;
+    // Dense clean group: at most the single requested slot chunk (plus sequences if non-dense).
+    assert!(
+        delta <= 2,
+        "projected point read of 1 of 10 columns read {delta} chunks"
+    );
+
+    // Full-row projected read reads the remaining columns and populates the RowCache so a repeat
+    // hits the RowCache without reading any chunks.
+    let all_cols: Vec<ColumnId> = (0..10).map(ColumnId::new).collect();
+    let (_, full) = tx
+        .get_by_pk_projected(t, &[Value::Int64(300)], &all_cols)
+        .unwrap()
+        .expect("row exists");
+    assert_eq!(full[3], Value::text("v-30-3"));
+    let before_cached = e.lsm_cache_stats().chunks_read;
+    let (_, cached) = tx
+        .get_by_pk_projected(t, &[Value::Int64(300)], &[ColumnId::new(5)])
+        .unwrap()
+        .expect("row exists");
+    assert_eq!(cached, vec![Value::text("v-30-5")]);
+    assert_eq!(
+        e.lsm_cache_stats().chunks_read,
+        before_cached,
+        "RowCache hit after full-row read should read zero chunks"
+    );
+}
