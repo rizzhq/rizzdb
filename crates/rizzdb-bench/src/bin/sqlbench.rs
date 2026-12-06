@@ -305,19 +305,84 @@ fn run(db: &Database, plan: &Json) -> Res<Vec<Json>> {
     Ok(queries.iter().map(|q| run_query(db, plan, q)).collect())
 }
 
+/// Runs `sql` partitioned across `writers` concurrent threads synchronized at a barrier,
+/// stopping each worker past `budget` ms (after at least one statement). Reports per-commit
+/// latencies in `ms` and total committed count and wall seconds in `concurrent`.
+fn run_concurrent(db: &Database, name: &str, sql: &[&str], writers: usize, budget: f64) -> Json {
+    if writers == 0 {
+        return json!({"name": name, "error": "concurrent writers must be >= 1"});
+    }
+    let ready = std::sync::Barrier::new(writers);
+    let go = std::sync::Barrier::new(writers);
+    let started = std::sync::OnceLock::new();
+    let per_worker: Vec<Res<Vec<f64>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..writers)
+            .map(|tid| {
+                let ready = &ready;
+                let go = &go;
+                let started = &started;
+                scope.spawn(move || -> Res<Vec<f64>> {
+                    let mut lat = Vec::new();
+                    if ready.wait().is_leader() {
+                        let _ = started.set(Instant::now());
+                    }
+                    go.wait();
+                    let t0 = *started.get().expect("leader set start");
+                    for (idx, s) in sql.iter().skip(tid).step_by(writers).enumerate() {
+                        if idx > 0 && budget > 0.0 && ms(t0.elapsed()) >= budget {
+                            break;
+                        }
+                        let t = Instant::now();
+                        statement(db, s)?;
+                        lat.push(ms(t.elapsed()));
+                    }
+                    Ok(lat)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("concurrent writer thread"))
+            .collect()
+    });
+    let elapsed_s = started
+        .get()
+        .map_or(0.0, |t0| (t0.elapsed().as_secs_f64() * 1e6).round() / 1e6);
+    let mut times = Vec::new();
+    for res in per_worker {
+        match res {
+            Ok(lat) => times.extend(lat),
+            Err(e) => return json!({"name": name, "error": format!("concurrent: {e}")}),
+        }
+    }
+    json!({
+        "name": name,
+        "ms": times,
+        "rows": [],
+        "concurrent": {"writers": writers, "done": times.len(), "s": elapsed_s},
+    })
+}
+
 /// One query of a plan. Its own `warmups` and `repeats` stand for the plan's. With
 /// `background` statements, a second thread runs them (a start every `pace_ms`) from before
 /// the first run until after the last, and the line reports how many it did and in what
-/// time. With a `check` statement, the line's rows are that statement's after the runs (what
+/// time. With `concurrent`, `n` threads each run their disjoint slice of `sql` at once.
+/// With a `check` statement, the line's rows are that statement's after the runs (what
 /// the writes of the query left), else the first run's.
 fn run_query(db: &Database, plan: &Json, q: &Json) -> Json {
     let count = |k: &str| q[k].as_u64().or(plan[k].as_u64()).unwrap_or(0) as usize;
     let (warmups, repeats) = (count("warmups"), count("repeats").max(1));
-    let budget = plan["budget_ms"].as_f64().unwrap_or(0.0);
+    let budget = q["budget_ms"]
+        .as_f64()
+        .or(plan["budget_ms"].as_f64())
+        .unwrap_or(0.0);
     let name = q["name"].as_str().unwrap_or("?");
     let sql = texts(q, "sql");
     if sql.is_empty() {
         return json!({"name": name, "error": "no statement"});
+    }
+    if let Some(writers) = q["concurrent"].as_u64() {
+        return run_concurrent(db, name, &sql, writers as usize, budget);
     }
     let behind = texts(q, "background");
     let pace = Duration::from_secs_f64(q["pace_ms"].as_f64().unwrap_or(0.0) / 1000.0);
@@ -489,6 +554,39 @@ mod tests {
                 .is_some_and(|e| e.starts_with("background: ")),
             "{}",
             lines[4]
+        );
+    }
+
+    #[test]
+    fn a_plan_runs_concurrent_writers_and_reports_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create_with(dir.path().join("db"), DatabaseConfig::embedded())
+            .expect("create");
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .expect("table");
+        let inserts: Vec<String> = (1..=32)
+            .map(|i| format!("INSERT INTO t VALUES ({i}, {i})"))
+            .collect();
+        let plan = json!({"warmups": 0, "repeats": 1, "queries": [
+            {"name": "4 writers", "sql": inserts, "concurrent": 4, "budget_ms": 5000},
+            {"name": "dup error", "sql": ["INSERT INTO t VALUES (1, 1)", "INSERT INTO t VALUES (1, 1)"],
+             "concurrent": 2, "budget_ms": 5000},
+        ]});
+        let lines = run(&db, &plan).expect("run");
+        assert_eq!(lines[0]["concurrent"]["writers"], 4);
+        assert_eq!(lines[0]["concurrent"]["done"], 32);
+        assert_eq!(lines[0]["ms"].as_array().map(Vec::len), Some(32));
+        let n = db
+            .query("SELECT COUNT(*) AS n FROM t")
+            .expect("count")
+            .into_raw();
+        assert_eq!(n, vec![vec![Value::Int64(32)]]);
+        assert!(
+            lines[1]["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("concurrent: ")),
+            "{}",
+            lines[1]
         );
     }
 
