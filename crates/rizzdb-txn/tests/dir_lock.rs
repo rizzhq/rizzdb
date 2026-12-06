@@ -329,3 +329,43 @@ fn open_race_has_one_winner() {
         );
     }
 }
+
+/// `create` refuses a directory that holds an entry no engine makes, with `DirectoryNotEmpty`
+/// naming it and nothing removed: a sub-directory, a symbolic link (also one to a file with
+/// an engine's name), beside an interrupted create's lock file. Once they are gone, `create`
+/// succeeds.
+#[test]
+fn create_refuses_a_directory_holding_a_sub_directory_or_a_link() {
+    let dir = TempDir::new("foreign-entries");
+    let outside = TempDir::new("foreign-target");
+    std::fs::write(outside.0.join("MANIFEST-1"), b"not a manifest").unwrap();
+    type Make<'a> = Box<dyn Fn(&Path) + 'a>;
+    let cases: [(&str, Make<'_>); 3] = [
+        ("attic", Box::new(|p| std::fs::create_dir(p).unwrap())),
+        (
+            "link",
+            Box::new(|p| std::os::unix::fs::symlink(&outside.0, p).unwrap()),
+        ),
+        (
+            "MANIFEST-1",
+            Box::new(|p| std::os::unix::fs::symlink(outside.0.join("MANIFEST-1"), p).unwrap()),
+        ),
+    ];
+    for (name, make) in &cases {
+        let entry = dir.0.join(name);
+        make(&entry);
+        match Engine::create(std_vfs(&dir.0), EngineConfig::default()) {
+            Err(Error::DirectoryNotEmpty { name: found }) => assert_eq!(found, *name),
+            Err(e) => panic!("{name}: expected DirectoryNotEmpty, got {e:?}"),
+            Ok(_) => panic!("{name}: created beside a foreign entry"),
+        }
+        assert!(entry.symlink_metadata().is_ok(), "{name} stays");
+        if entry.is_dir() && !entry.is_symlink() {
+            std::fs::remove_dir(&entry).unwrap();
+        } else {
+            std::fs::remove_file(&entry).unwrap();
+        }
+    }
+    let engine = Engine::create(std_vfs(&dir.0), EngineConfig::default()).unwrap();
+    engine.create_table(kv()).unwrap();
+}

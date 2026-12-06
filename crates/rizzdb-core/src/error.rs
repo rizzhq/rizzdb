@@ -244,11 +244,12 @@ pub enum Error {
     /// The directory already holds a database.
     #[error("database already exists")]
     DatabaseExists,
-    /// `create` found a file that no interrupted `create` writes (Phase 30a item 2, ADR-0038
-    /// amendment): the directory is not a database and not empty. Nothing was removed.
+    /// `create` found a file that no interrupted `create` writes, or an entry that is no
+    /// regular file (Phase 30a item 2, ADR-0038 amendment): the directory is not a database
+    /// and not empty. Nothing was removed.
     #[error("directory not empty: {name} is not a file of an interrupted create")]
     DirectoryNotEmpty {
-        /// The first such file name, in listing order.
+        /// The first such name, in listing order (files first).
         name: String,
     },
     /// Another engine holds the directory's lock (Phase 26, ADR-0038): in this process or in

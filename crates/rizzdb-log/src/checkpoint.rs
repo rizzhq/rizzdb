@@ -1297,9 +1297,13 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
         return Err(Error::DatabaseExists);
     }
     // Phase 30a item 2: only a name an interrupted `create` writes is a leftover; anything
-    // else refuses the directory before a file is removed.
+    // else refuses the directory before a file is removed. So does an entry that is no
+    // regular file (a sub-directory, a symbolic link): the engine makes none.
     if let Some(name) = names.iter().find(|n| !is_create_leftover(n)) {
         return Err(Error::DirectoryNotEmpty { name: name.clone() });
+    }
+    if let Some(name) = vfs.list_other()?.into_iter().next() {
+        return Err(Error::DirectoryNotEmpty { name });
     }
     // Phase 26 (ADR-0038): the lock file is never deleted.
     let leftovers: Vec<&String> = names.iter().filter(|n| *n != crate::LOCK_FILE).collect();
