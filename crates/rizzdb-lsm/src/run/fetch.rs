@@ -71,6 +71,13 @@ impl RunHandle {
     /// rows built on first access), which it shares with point reads.
     pub(super) fn block_for_cursor(&self, i: usize, isolated: bool) -> Result<Arc<Block>> {
         if !self.grouped() {
+            if isolated && self.tree == Tree::Rows {
+                // A compaction's input: a block read here keeps its puts' bytes, which the
+                // cursor checks when it moves onto each and the output copies without a
+                // decode (a block a scan decoded is in the cache as it is and is copied by
+                // its values).
+                return self.block_as(i, false);
+            }
             return self.block_for_scan(i);
         }
         if isolated {

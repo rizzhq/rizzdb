@@ -403,6 +403,36 @@ impl Block {
         Ok(Some(RunValue::Row(Row::new(values))))
     }
 
+    /// The stored bytes of put `i` of a row-tree entries block that keeps them (`None`: a
+    /// tombstone, or a block decoded at once or of another form).
+    pub fn put_bytes(&self, i: usize) -> Option<&[u8]> {
+        match &self.values {
+            Values::LazyEntries { raw, ranges, .. } => {
+                ranges[i].map(|(start, end)| &raw[start as usize..end as usize])
+            }
+            _ => None,
+        }
+    }
+
+    /// Checks put `i`'s stored bytes ([`Block::put_bytes`]) as its decode checks them
+    /// ([`Block::value`]), building no row: a copy of bytes that pass is the encoding of the
+    /// row they decode to (`rizzdb_log::codec::check_row`).
+    ///
+    /// # Errors
+    ///
+    /// The decode rule the value broke.
+    pub fn check_put_bytes(&self, i: usize) -> std::result::Result<(), String> {
+        let Some(bytes) = self.put_bytes(i) else {
+            return Ok(());
+        };
+        if self.key(i).len() != 8 {
+            return Err(format!("row key of {} bytes", self.key(i).len()));
+        }
+        let mut r = rizzdb_log::codec::Reader::new(bytes);
+        rizzdb_log::codec::check_row(&mut r)?;
+        r.finish()
+    }
+
     /// The value of entry `i` (`None`: tombstone). A row-tree entries block decodes it on
     /// first access, with every check (UTF-8, JSON), and keeps the result; a column block
     /// materializes the row on first access.

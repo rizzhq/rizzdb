@@ -150,7 +150,7 @@ pub enum RunValue {
 
 /// The encoded value of a row-tree put (`put_row`).
 pub fn encode_row_value(row: &Row) -> Vec<u8> {
-    let mut w = Writer::new();
+    let mut w = Writer::with_capacity(rizzdb_log::codec::row_len(row));
     put_row(&mut w, row);
     w.into_bytes()
 }

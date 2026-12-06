@@ -248,6 +248,12 @@ impl RunWriter {
         self.push_with(key, ts, value.map(Put::Bytes))
     }
 
+    /// Whether the run is one of entries, which takes a put's encoded bytes as they are
+    /// ([`RunWriter::push`]); a run of row groups takes rows or columns.
+    pub fn is_entries(&self) -> bool {
+        self.columns.is_none()
+    }
+
     /// [`RunWriter::push`] of a decoded value (flushes and compactions): a column run takes the
     /// row directly (no `put_row` encode and decode, code review of Phase 15 items 1a–1b); an
     /// entries run encodes it.

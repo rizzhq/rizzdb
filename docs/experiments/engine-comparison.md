@@ -111,6 +111,76 @@ each) and answers from memory afterwards; "three columns by primary key" and the
 serving queries reuse blocks the queries before them read. The open times likewise include
 reading the files' metadata from the image for the first time.
 
+### Cloud Run job again, after the changes (2026-12-06)
+
+Run `cmp-1206-1` (commit `6d61f1c`, the changes of "Changes since the first results" up to
+ISS-0122): the same job and protocol, 45 of 45 tasks succeeded. The tables above stay as the
+first results; the gaps below quote them.
+
+#### scan
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| sum of one column | 288 (182.9x) | 2.40 (1.5x) | **1.58** | 72.77 (46.2x) | 24.15 (15.3x) | yes |
+| sum of three columns | 338 (73.3x) | 6.67 (1.4x) | **4.61** | 201 (43.5x) | 68.34 (14.8x) | yes |
+| filter 0.01 % | 328 (5566.1x) | 3.32 (56.3x) | 2.92 (49.4x) | **0.059** | 39.79 (674.3x) | yes |
+| filter 1 % | 332 (83.8x) | 4.52 (1.1x) | **3.96** | 19.65 (5.0x) | 42.29 (10.7x) | yes |
+| filter 10 % | 338 (83.4x) | 5.24 (1.3x) | **4.05** | 238 (58.8x) | 42.87 (10.6x) | yes |
+| filter 50 % | 369 (84.6x) | 8.58 (2.0x) | **4.35** | 1177 (270.3x) | 48.39 (11.1x) | yes |
+| two predicates | 367 (93.2x) | 10.35 (2.6x) | **3.94** | 118 (29.9x) | 29.64 (7.5x) | yes |
+| text equality | 474 (66.9x) | 9.60 (1.4x) | **7.08** | 140 (19.8x) | 74.20 (10.5x) | yes |
+| LIKE on a long text | 544 (155.4x) | 186 (53.2x) | 63.93 (18.2x) | 179 (51.2x) | **3.50** | yes |
+| group by 10 integers | 299 (47.3x) | **6.33** | 8.73 (1.4x) | 114 (18.0x) | 56.94 (9.0x) | yes |
+| group by 5 texts | 560 (53.8x) | 11.70 (1.1x) | **10.40** | 621 (59.7x) | 85.50 (8.2x) | yes |
+| group by 1000 texts | 616 (46.9x) | 15.77 (1.2x) | **13.12** | 732 (55.8x) | 79.43 (6.1x) | yes |
+| group by 100k integers, top 10 | 517 (15.5x) | 83.47 (2.5x) | **33.44** | 721 (21.6x) | 98.86 (3.0x) | yes |
+| group by two keys | 595 (21.1x) | **28.13** | **29.19** | 3312 (117.7x) | 174 (6.2x) | yes |
+| top 10 by a column | 315 (71.1x) | 9.32 (2.1x) | **4.43** | 149 (33.7x) | 27.37 (6.2x) | yes |
+| count distinct | 284 (178.4x) | 11.21 (7.0x) | 6.20 (3.9x) | **1.59** | 23.31 (14.6x) | yes |
+| join to 1000 rows, group | 340 (20.9x) | 18.01 (1.1x) | **16.23** | 2631 (162.1x) | 111 (6.8x) | yes |
+| join to 100k rows, group | 429 (10.2x) | 71.80 (1.7x) | **42.11** | 1742 (41.4x) | 184 (4.4x) | yes |
+| filtered join | 324 (50.9x) | **6.36** | **6.56** | 223 (35.0x) | 53.99 (8.5x) | yes |
+
+#### serving
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| row by primary key | 4.70 (1.9x) | 11.27 (4.6x) | **2.45** | 17.97 (7.3x) | 18.58 (7.6x) | yes |
+| three columns by primary key | 0.021 (1.2x) | **0.017** | 0.585 (34.4x) | 0.031 (1.8x) | 5.21 (306.2x) | yes |
+| indexed equality, limit 20 | 13.23 (15.2x) | 10.42 (12.0x) | 2.41 (2.8x) | **0.868** | 12.51 (14.4x) | yes |
+| indexed range, limit 50 | 18.94 (6.7x) | 11.98 (4.2x) | **2.84** | 13.39 (4.7x) | 28.35 (10.0x) | yes |
+| filter, top 24 by amount | 0.292 (2.5x) | 0.189 (1.6x) | 10.52 (89.2x) | **0.118** | 71.98 (610.0x) | yes |
+| ten rows by key list | 12.11 (27.3x) | 0.699 (1.6x) | 1.01 (2.3x) | **0.443** | 9.46 (21.4x) | yes |
+| row joined to its dimension | 0.080 (1.8x) | 0.066 (1.5x) | 1.11 (24.6x) | **0.045** | 7.68 (170.6x) | yes |
+| indexed equality, aggregate | 50.77 (62.1x) | **0.818** | 4.14 (5.1x) | 26.32 (32.2x) | 38.27 (46.8x) | yes |
+
+#### cold
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| first query: aggregate | 1634 (19.5x) | **83.64** | 134 (1.6x) | 172 (2.1x) | 131 (1.6x) | yes |
+| first query: row by key | **1.27** | 26.54 (20.9x) | 98.70 (77.6x) | 30.95 (24.3x) | 268 (211.0x) | yes |
+| first query: indexed range | 14.80 (24.1x) | 15.68 (25.5x) | 10.14 (16.5x) | **0.614** | 89.75 (146.2x) | yes |
+
+#### operation
+
+| engine | open (ms) | peak memory (MiB) | on disk (MiB) |
+| --- | --- | --- | --- |
+| rizzdb-row | 1347 | 127 | 396 |
+| rizzdb-column | 913 | 67 | 252 |
+| duckdb | 343 | 114 | 196 |
+| sqlite | 15.28 | 27 | 153 |
+| clickhouse | 163 | 288 | 124 |
+
+Against the first run, on the same kind of instance: a scan of a row-primary table 2.5–3.6 s
+→ 0.28–0.6 s; of a column-primary table, text equality 162 → 9.6 ms, a grouping by a text
+137–250 → 12–16 ms, two predicates 30 → 10 ms, `COUNT(DISTINCT)` an error → 11 ms; ten rows
+by a key list 28 → 0.7 ms (column-primary; row-primary 2.7 s → 12 ms, which is block reads).
+Column-primary scans are now level with DuckDB to 2.6 times behind on every statement but
+`LIKE` and `COUNT(DISTINCT)`. The serving rows with 5–19 ms are reads of blocks not in
+memory, as said above; the open (0.9–1.3 s against 0.34 s for DuckDB) is the largest
+remaining difference of a fresh instance.
+
 ### Development session (files in memory)
 
 The same script and data on the session's container, one run. The scan class agrees with the

@@ -29,6 +29,9 @@ enum EntryValue<'a> {
     /// Entry `i` of a block of cached chunks (a row-read cursor's): the row is built on the
     /// first call into the cursor's cell for its current entry.
     Built(&'a std::cell::OnceCell<Option<RunValue>>, &'a Block, usize),
+    /// Entry `i` of a block of entries that keeps its puts' bytes (an isolated cursor's):
+    /// checked when the cursor moved onto it, decoded only if the value is asked for.
+    Stored(&'a Block, usize),
 }
 
 impl<'a> EntryRef<'a> {
@@ -46,7 +49,9 @@ impl<'a> EntryRef<'a> {
         match self.value {
             EntryValue::Tombstone => false,
             EntryValue::Value(_) => true,
-            EntryValue::Group(b, i) | EntryValue::Built(_, b, i) => b.is_put(i),
+            EntryValue::Group(b, i) | EntryValue::Built(_, b, i) | EntryValue::Stored(b, i) => {
+                b.is_put(i)
+            }
         }
     }
 
@@ -66,6 +71,18 @@ impl<'a> EntryRef<'a> {
                         .expect("a fully checked chunk hands out every value")
                 })
                 .as_ref(),
+            // The cursor checked the bytes when it moved here: the decode takes them.
+            EntryValue::Stored(b, i) => b.value(i).expect("bytes that passed the check decode"),
+        }
+    }
+
+    /// The stored encoding of a put of a run of entries read by an isolated cursor (a
+    /// compaction's input), checked as a decode checks it: an output of entries takes these
+    /// bytes as they are. `None` for a tombstone and for any other entry.
+    pub fn stored_bytes(&self) -> Option<&'a [u8]> {
+        match self.value {
+            EntryValue::Stored(b, i) => b.put_bytes(i),
+            _ => None,
         }
     }
 
@@ -96,6 +113,9 @@ pub struct RunCursor {
     /// Phase 25a: a row-read cursor's current row over cached chunks, built on first use
     /// and dropped at the next move.
     row: std::cell::OnceCell<Option<RunValue>>,
+    /// The current put's stored bytes failed their check (an isolated cursor's): the move
+    /// returned the error and the cursor shows no entry.
+    refused: bool,
     /// Entries passed since `Seek::First` (debug builds: checked against `props.entries` at
     /// the end; `None` for other seeks).
     #[cfg(debug_assertions)]
@@ -128,6 +148,7 @@ impl RunCursor {
             block: None,
             pos: 0,
             row: std::cell::OnceCell::new(),
+            refused: false,
             #[cfg(debug_assertions)]
             scanned: matches!(to, Seek::First).then_some(0),
         };
@@ -157,6 +178,15 @@ impl RunCursor {
             };
             return Some(EntryRef { key, ts, value });
         }
+        if self.isolated && !block.is_eager() {
+            // Bytes that failed the check: the move onto them returned the error, and the
+            // cursor shows no entry there (never a panic).
+            if self.refused {
+                return None;
+            }
+            let value = EntryValue::Stored(block, self.pos);
+            return Some(EntryRef { key, ts, value });
+        }
         // A value that failed to decode: the move onto it returned the error, and the
         // cursor shows no entry there (never a panic).
         Some(EntryRef::new(key, ts, block.value(self.pos).ok()?))
@@ -164,16 +194,19 @@ impl RunCursor {
 
     /// Decodes the current entry's value (lazy blocks), mapping a failure to
     /// `StorageCorrupted` naming the run and the block.
-    fn check_value(&self) -> Result<()> {
-        if let Some(block) = &self.block
-            && !self.run.grouped()
-            && !block.is_eager()
-        {
-            block
-                .value(self.pos)
-                .map_err(|r| self.run.corrupt_block(self.block_index, r))?;
-        }
-        Ok(())
+    fn check_value(&mut self) -> Result<()> {
+        let checked = match &self.block {
+            Some(block) if !self.run.grouped() && !block.is_eager() => {
+                if self.isolated {
+                    block.check_put_bytes(self.pos)
+                } else {
+                    block.value(self.pos).map(|_| ())
+                }
+            }
+            _ => Ok(()),
+        };
+        self.refused = checked.is_err();
+        checked.map_err(|r| self.run.corrupt_block(self.block_index, r))
     }
 
     /// Moves to the next entry (reading the next block when the current one ends). At the end
@@ -235,6 +268,7 @@ impl RunCursor {
             block: None,
             pos: 0,
             row: std::cell::OnceCell::new(),
+            refused: false,
             #[cfg(debug_assertions)]
             scanned: None,
         };

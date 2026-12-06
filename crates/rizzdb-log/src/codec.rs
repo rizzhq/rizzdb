@@ -48,6 +48,13 @@ impl Writer {
         Self::default()
     }
 
+    /// An empty writer with room for `bytes`.
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(bytes),
+        }
+    }
+
     /// The encoded bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.buf
@@ -399,6 +406,34 @@ pub fn skip_row(r: &mut Reader<'_>) -> DecodeResult<(usize, usize)> {
         }
     }
     Ok((n, heap))
+}
+
+/// Checks one encoded row as [`get_row`] checks it, building no [`Row`]: the framing by
+/// [`skip_value`], text for UTF-8, JSON by its parse. The encoding is canonical ([`get_row`]
+/// refuses any other form of a value), so a row that passes is the bytes [`put_row`] writes
+/// for the row decoded from it, and a copy of them needs no decode.
+///
+/// # Errors
+///
+/// The rule that failed.
+pub fn check_row(r: &mut Reader<'_>) -> DecodeResult<()> {
+    let n = r.count(1)?;
+    for _ in 0..n {
+        match r.data.get(r.pos) {
+            Some(4) => {
+                r.pos += 1;
+                let len = r.count(1)?;
+                std::str::from_utf8(r.bytes(len)?).map_err(|_| "invalid UTF-8".to_owned())?;
+            }
+            Some(5) => {
+                get_value(r)?;
+            }
+            _ => {
+                skip_value(r)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Passes one encoded value of a row that [`skip_row`] has walked: by its tag and length
@@ -1196,6 +1231,40 @@ mod tests {
             let mut w = Writer::new();
             put_row(&mut w, &row);
             prop_assert_eq!(row_len(&row), w.into_bytes().len());
+        }
+
+        /// `check_row` accepts exactly what `get_row` accepts: an encoded row, and the same
+        /// bytes with one changed, cut short or followed by another.
+        #[test]
+        fn check_row_accepts_what_get_row_accepts(
+            values in prop::collection::vec(value(), 0..6),
+            at in any::<prop::sample::Index>(),
+            byte in any::<u8>(),
+            cut in any::<bool>(),
+        ) {
+            let mut w = Writer::new();
+            put_row(&mut w, &Row::new(values));
+            let good = w.into_bytes();
+            let mut changed = good.clone();
+            let i = at.index(changed.len());
+            if cut {
+                changed.truncate(i);
+            } else {
+                changed[i] = byte;
+            }
+            let mut longer = good.clone();
+            longer.push(byte);
+            for bytes in [good, changed, longer] {
+                let decode = {
+                    let mut r = Reader::new(&bytes);
+                    get_row(&mut r).and_then(|_| r.finish())
+                };
+                let check = {
+                    let mut r = Reader::new(&bytes);
+                    check_row(&mut r).and_then(|()| r.finish())
+                };
+                prop_assert_eq!(decode.is_ok(), check.is_ok(), "{:?} / {:?}", decode, check);
+            }
         }
 
         /// The projected decode of a walked row equals the whole row's slots, for any slots

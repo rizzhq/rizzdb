@@ -356,3 +356,75 @@ fn scan_cursors_load_eager_blocks_and_point_reads_lazy_ones() {
     pointed.block(0).unwrap();
     assert_eq!(cache.stats().bytes, lazy.charge());
 }
+
+/// An isolated cursor (a compaction's input) hands out each put's stored bytes: they are the
+/// encoding of the row the entry decodes to, a tombstone has none, and a cursor of the read
+/// path has none either (its values come decoded).
+#[test]
+fn an_isolated_cursor_hands_out_the_stored_bytes_of_each_put() {
+    let texts = ["", "a", "žluťoučký kůň", "zzzz"];
+    let rows: Vec<Option<Row>> = (0..40)
+        .map(|n| (n % 3 != 2).then(|| row(n, texts[n as usize % 4], n % 5 == 0)))
+        .collect();
+    let (_vfs, h) = write_rows(&rows, None);
+    let mut c = RunCursor::seek_isolated(h.clone(), Seek::First).unwrap();
+    for r in &rows {
+        let e = c.entry().unwrap();
+        assert_eq!(e.is_put(), r.is_some());
+        assert_eq!(
+            e.stored_bytes().map(<[u8]>::to_vec),
+            r.as_ref().map(encode_row_value)
+        );
+        assert_eq!(e.value(), r.clone().map(RunValue::Row).as_ref());
+        c.advance().unwrap();
+    }
+    assert!(c.entry().is_none());
+    let plain = RunCursor::seek(h, Seek::First).unwrap();
+    assert!(plain.entry().unwrap().stored_bytes().is_none());
+}
+
+/// Bytes a decode refuses are refused by an isolated cursor too, at the move onto them and
+/// with the same error: a compaction copies no value that a read would not return.
+#[test]
+fn an_isolated_cursor_refuses_what_a_decode_refuses() {
+    let rows: Vec<Option<Row>> = (0..30).map(|n| Some(row(n, "zzzz", false))).collect();
+    let good = encode_row_value(&row(7, "zzzz", false));
+    let at = good.windows(4).position(|w| w == b"zzzz").unwrap();
+    let mut not_utf8 = good.clone();
+    not_utf8[at] = 0xFF;
+    let mut trailing = good.clone();
+    trailing.push(0);
+    let mut bad_bool = encode_row_value(&row(8, "zzzz", true));
+    let flag = bad_bool.len() - 10; // the Bool's byte, before the float's tag and 8 bytes
+    assert_eq!(bad_bool[flag - 1], 1, "the Bool's tag");
+    bad_bool[flag] = 2;
+    for bad in [not_utf8, trailing, bad_bool] {
+        let (_vfs, h) = write_rows(&rows, Some((7, bad)));
+        let failure = |isolated: bool| {
+            let mut c = if isolated {
+                RunCursor::seek_isolated(h.clone(), Seek::First).unwrap()
+            } else {
+                RunCursor::seek(h.clone(), Seek::First).unwrap()
+            };
+            let mut seen = 0;
+            loop {
+                match c.advance() {
+                    Ok(()) => seen += 1,
+                    Err(e) => {
+                        assert!(c.entry().is_none(), "no entry after a refused move");
+                        break (seen, format!("{e:?}"));
+                    }
+                }
+            }
+        };
+        // The scan's cursor decodes a block's values when it loads the block, so it stops
+        // before the block; the isolated one stops there for a broken framing and at the
+        // value itself for the rest.
+        let (seen, error) = failure(true);
+        assert!(seen <= 6);
+        assert!(error.contains("StorageCorrupted"), "{error}");
+        let (before, of_scan) = failure(false);
+        assert!(before <= seen);
+        assert_eq!(error, of_scan);
+    }
+}

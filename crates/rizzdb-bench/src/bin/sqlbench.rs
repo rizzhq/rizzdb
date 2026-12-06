@@ -199,26 +199,42 @@ fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json
         names.push(name.to_owned());
     }
     let loaded = t0.elapsed();
+    // The phases after the rows, each to its end: where a load's time goes.
+    let mut phases = Vec::new();
+    let mut phase = |name: &str, t: Instant| phases.push(json!([name, t.elapsed().as_secs_f64()]));
+    let t = Instant::now();
     for s in statements(after) {
         db.execute(s).map_err(|e| format!("{s}: {e}"))?;
     }
+    phase("after", t);
+    let t = Instant::now();
     db.checkpoint().map_err(err)?;
+    phase("checkpoint", t);
     for name in &names {
+        let t = Instant::now();
         db.compact_table(name).map_err(err)?;
+        phase("compact", t);
+        let t = Instant::now();
         if !db
             .wait_indexes_ready(name, Duration::from_secs(1800))
             .map_err(err)?
         {
             return Err(format!("the indexes of {name} are not ready"));
         }
+        phase("indexes", t);
     }
+    let t = Instant::now();
     if !db.settle(Duration::from_secs(1800)).map_err(err)? {
         return Err("the maintenance did not settle".into());
     }
+    phase("settle", t);
+    let t = Instant::now();
     db.checkpoint().map_err(err)?;
+    phase("checkpoint", t);
     Ok(json!({
         "rows": rows,
         "load_s": loaded.as_secs_f64(),
+        "phases_s": phases,
         "total_s": t0.elapsed().as_secs_f64(),
     }))
 }

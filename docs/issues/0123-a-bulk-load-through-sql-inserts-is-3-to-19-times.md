@@ -35,4 +35,12 @@ created: 2026-12-05
   row (`execute_prepared`) is a fifth, reading the file a tenth. The load is bound by the
   log and the memtable, not by SQL: a path that writes sorted runs directly (no log, no
   memtable) is where the references' times are.
+- 2026-12-06, the phases measured with the files in memory (so no sync is in them; the
+  first profile's shares of syncs were this session's disk), row-primary / column-primary,
+  s: the inserts 9.8 / 9.9, `compact_table` of the large table 6.2 / 4.5, waiting for the
+  three index builds 1.7 / 8.8; without indexes the compaction is 2.3 / 4.4. The bench VM
+  loads in 14.5 s on both of its disks, so the load is bound by the processor there too.
+  ISS-0127 took the compaction of row-primary tables to 0.7–1.9 s; ISS-0128 is the index
+  builds. What is left for this issue is the inserts: the statement, the write set, the
+  log record, the memtable and its flush.
 
