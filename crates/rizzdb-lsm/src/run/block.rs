@@ -649,4 +649,150 @@ impl Block {
     pub fn charge(&self) -> u64 {
         self.charge + self.grown.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// Raw encoded row bytes for entry `i` of a lazy row-tree block whose value has not been
+    /// materialized into a `Row` yet (`None` for tombstones, eager/column blocks, or already
+    /// materialized cells).
+    #[inline]
+    pub fn raw_put_bytes(&self, i: usize) -> Option<&[u8]> {
+        let Values::LazyEntries {
+            raw,
+            ranges,
+            cells,
+            decoded,
+        } = &self.values
+        else {
+            return None;
+        };
+        let (start, end) = ranges[i]?;
+        if cells[i].get().is_some() {
+            return None;
+        }
+        if let Some(c) = decoded {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(&raw[start as usize..end as usize])
+    }
+}
+
+/// Reusable zero-copy decoded view of one uncached row-tree entries block: borrows its raw
+/// bytes from the scan's span buffer without copying the block or allocating per-entry `OnceLock`
+/// cells, while running the exact same CRC-32C, ordering, key-length and row-framing checks as
+/// [`Block::decode_owned`].
+#[derive(Default)]
+pub struct RowBlockScratch {
+    pub(crate) seqs: Vec<u64>,
+    pub(crate) ts: Vec<u64>,
+    /// Per entry, byte range `(start, end)` relative to the block slice (`None`: tombstone).
+    pub(crate) values: Vec<Option<(u32, u32)>>,
+    pub(crate) encoded_len: usize,
+}
+
+impl RowBlockScratch {
+    /// Decodes and validates a row-tree entries block `bytes` into `self`, reusing its vectors.
+    ///
+    /// # Errors
+    ///
+    /// The check that failed (CRC, truncation, entry count, key length, entry order, row framing).
+    pub fn decode_into(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+        if bytes.len() < TRAILER_LEN {
+            return Err("block truncated".to_owned());
+        }
+        let body = bytes.len() - 4;
+        if crate::sum::crc32c(&bytes[..body]) != u32_at(bytes, body) {
+            return Err("block CRC".to_owned());
+        }
+        let count = u32_at(bytes, body - 4) as usize;
+        let mut r = Reader::new(&bytes[..body - 4]);
+        if count == 0 || count.saturating_mul(13) > r.remaining() {
+            return Err(format!("block entry count {count}"));
+        }
+        self.seqs.clear();
+        self.ts.clear();
+        self.values.clear();
+        self.seqs.reserve(count);
+        self.ts.reserve(count);
+        self.values.reserve(count);
+        let base = bytes.as_ptr() as usize;
+        let mut prev: Option<(u64, u64)> = None;
+        for _ in 0..count {
+            let key = get_bytes(&mut r)?;
+            if key.len() != 8 {
+                return Err(format!("row key of {} bytes", key.len()));
+            }
+            let seq = u64::from_be_bytes(key.try_into().expect("8 bytes"));
+            let t = r.u64()?;
+            let range = match r.u8()? {
+                0 => None,
+                1 => {
+                    let v = get_bytes(&mut r)?;
+                    let mut vr = Reader::new(v);
+                    rizzdb_log::codec::skip_row_framing(&mut vr)?;
+                    vr.finish()?;
+                    let start = v.as_ptr() as usize - base;
+                    let end = start + v.len();
+                    Some((
+                        u32::try_from(start).map_err(|_| "block too long")?,
+                        u32::try_from(end).map_err(|_| "block too long")?,
+                    ))
+                }
+                k => return Err(format!("entry kind {k}")),
+            };
+            if let Some((ps, pt)) = prev
+                && (ps > seq || (ps == seq && pt <= t))
+            {
+                return Err("block entries out of order".to_owned());
+            }
+            prev = Some((seq, t));
+            self.seqs.push(seq);
+            self.ts.push(t);
+            self.values.push(range);
+        }
+        r.finish()?;
+        self.encoded_len = bytes.len();
+        Ok(())
+    }
+
+    /// Number of entries in the decoded block.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.seqs.len()
+    }
+
+    /// Whether the decoded block is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.seqs.is_empty()
+    }
+
+    /// Sequence slice of all entries in the decoded block.
+    #[inline]
+    pub fn seqs(&self) -> &[u64] {
+        &self.seqs
+    }
+
+    /// Commit timestamp of entry `i`.
+    #[inline]
+    pub fn ts(&self, i: usize) -> Timestamp {
+        Timestamp::new(self.ts[i])
+    }
+
+    /// Whether entry `i` is a put (vs tombstone).
+    #[inline]
+    pub fn is_put(&self, i: usize) -> bool {
+        self.values[i].is_some()
+    }
+
+    /// Encoded row bytes of entry `i` within `block_bytes` (`None` for a tombstone).
+    #[inline]
+    pub fn put_bytes<'a>(&self, block_bytes: &'a [u8], i: usize) -> Option<&'a [u8]> {
+        let (start, end) = self.values[i]?;
+        Some(&block_bytes[start as usize..end as usize])
+    }
+
+    /// Encoded block length on disk, trailer included.
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        self.encoded_len
+    }
 }

@@ -700,6 +700,40 @@ impl RunHandle {
         Ok(block)
     }
 
+    /// Decodes an uncached row-tree entries block `i` directly from `bytes` into `out` without
+    /// copying the block or inserting it into the block cache, running the exact same CRC-32C,
+    /// entry-order, row-framing and index-bound checks as [`RunHandle::block_from`].
+    ///
+    /// # Errors
+    ///
+    /// `StorageCorrupted` naming block `i` and the check that failed.
+    pub fn decode_row_block_into(
+        &self,
+        i: usize,
+        bytes: &[u8],
+        out: &mut super::RowBlockScratch,
+    ) -> Result<()> {
+        debug_assert!(self.tree == Tree::Rows && !self.grouped());
+        let corrupt = |reason: String| self.corrupt_block(i, reason);
+        out.decode_into(bytes).map_err(corrupt)?;
+        let last = out.len() - 1;
+        let first_key = crate::key::row_key(out.seqs[0]);
+        let last_key = crate::key::row_key(out.seqs[last]);
+        self.check_bounds(i, (&first_key, out.ts(0)), (&last_key, out.ts(last)))
+            .map_err(|r| corrupt(r.into()))?;
+        Ok(())
+    }
+
+    /// Records `n` decoded row values in the block cache's stats counter, if a cache is attached.
+    #[inline]
+    pub fn count_entry_values_decoded(&self, n: u64) {
+        if let Some(cache) = &self.cache {
+            cache
+                .entry_values_counter()
+                .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The stored bytes of the run's data blocks.
     pub fn data_bytes(&self) -> u64 {
         match self.block_count() {

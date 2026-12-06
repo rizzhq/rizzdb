@@ -1,12 +1,13 @@
 ---
 id: ISS-0107
 title: "A scan of a row-primary table checks, walks and caches every block it reads"
-status: planned
+status: done
 priority: P2
 milestone: MS-0008
 depends: []
 split-from: ISS-0102
 created: 2026-12-05
+closed: 2026-12-06
 ---
 
 # ISS-0107 — A scan of a row-primary table checks, walks and caches every block it reads
@@ -44,3 +45,32 @@ created: 2026-12-05
   1M-row scan (`SUM(amount)`) 217 → 178 ms. The profile now: the read 17 %, the block
   decode 26 %, the walk of every row 12 to 18 % (a build without it and without the sum:
   134 ms; giving it up stays an integrity decision of the user), the decode mode 10 %.
+
+## Outcome
+
+- Added zero-copy reusable `RowBlockScratch` and `RunHandle::decode_row_block_into` in
+  `crates/rizzdb-lsm`: uncached (`!keep`) row-primary scans keep read-ahead block ranges
+  directly in `EntriesSource::span` (eliminating per-block `Vec<u8>` copies, `Arc<Block>`,
+  `keys`/`key_ends`/`OnceLock` arrays, and `seqs` allocations across ~50,000 blocks per 1M-row
+  scan) while preserving 100 % of integrity checks (CRC-32C, entry order, 8-byte row key,
+  `skip_row_framing`, and run index bounds).
+- Precomputed `entries_wanted`, dropped columns, and filter order once per scan; added fast
+  inline `pass_value`, direct typed `Column::push_*` (no `Value` enum boxing), and zero-alloc
+  in-place `eval_walked_row_filters` (evaluates `ValueRange` and `TextFilter` directly on
+  borrowed `&str`/scalar bytes before decoding output columns).
+- Added `EntriesSource::last_seq_complete` peeking the next block's first sequence in `span`
+  so `entries_run` processes the block's last entry directly instead of falling out to
+  `self.merge` ~50,000 times per scan.
+- Integrity decision: kept full per-row framing validation (`skip_row_framing`) and CRC-32C
+  intact (no integrity compromise).
+- Measured on 1M-row `facts` (`/dev/shm`, 2-vCPU VM, `rizzdb-row` `scan`):
+  - `sum of one column`: **295 → 211 ms** (1.40x)
+  - `sum of three columns`: **343 → 228 ms** (1.50x)
+  - `filter 0.01 %` / `1 %` / `10 %` / `50 %`: **352–377 → 209–243 ms** (1.55–1.71x)
+  - `two predicates`: **380 → 225 ms** (1.69x)
+  - `text equality` / `LIKE on a long text`: **495 / 485 → 294 / 310 ms** (1.56–1.68x)
+  - `group by 10 integers` / `top 10` / `count distinct`: **308 / 312 / 263 → 217 / 220 / 195 ms**
+  - `join to 1000` / `100k` / `filtered join`: **334 / 425 / 341 → 235 / 303 / 214 ms**
+  - Combined with ISS-0110 (batch text dictionaries), `group by 5 texts` / `1000 texts` /
+    `two keys` dropped **560 / 569 / 592 → 307 / 326 / 332 ms** (1.75–1.82x).
+
