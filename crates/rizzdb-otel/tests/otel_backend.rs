@@ -1,0 +1,299 @@
+//! End-to-end integration tests for `rizzdb-otel`: OTLP/HTTP JSON ingest (`v1/traces`, `v1/logs`,
+//! `v1/metrics`), overview/trace/log/metric analytics, TTL retention, persistence across reopen,
+//! and Prometheus `/metrics`.
+
+use std::sync::Arc;
+
+use rizzdb::{Database, DatabaseConfig};
+use rizzdb_otel::{OtelConfig, OtelHttpServer, OtelStore, now_unix_ns};
+use serde_json::{Value, json};
+
+fn post_json(url: &str, body: &Value) -> Value {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut resp = agent
+        .post(url)
+        .header("content-type", "application/json")
+        .send(body.to_string().as_bytes())
+        .expect("POST ok");
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().expect("read body");
+    assert_eq!(status, 200, "POST {url} failed ({status}): {text}");
+    serde_json::from_str(&text).expect("valid json response")
+}
+
+fn get_json(url: &str) -> Value {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut resp = agent.get(url).call().expect("GET ok");
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().expect("read body");
+    assert_eq!(status, 200, "GET {url} failed ({status}): {text}");
+    serde_json::from_str(&text).expect("valid json response")
+}
+
+#[test]
+fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = now_unix_ns();
+    let old = now - 7_200_000_000_000; // 2 hours ago
+
+    let trace_ok = "0123456789abcdef0123456789abcdef";
+    let trace_err = "fedcba9876543210fedcba9876543210";
+    let trace_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    {
+        let db = Arc::new(
+            Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"),
+        );
+        let store = Arc::new(
+            OtelStore::new(
+                db,
+                OtelConfig {
+                    retention_secs: 0,
+                    ..OtelConfig::default()
+                },
+            )
+            .expect("init OtelStore"),
+        );
+        let srv = OtelHttpServer::bind("127.0.0.1:0", Arc::clone(&store)).expect("bind");
+        let base = format!("http://{}", srv.local_addr());
+
+        // 1. Ingest traces (2 fresh, 1 aged) via standard OTLP/HTTP JSON.
+        let traces_payload = json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [{"key": "service.name", "value": {"stringValue": "rizzdb-demo-shop"}}]
+                },
+                "scopeSpans": [{
+                    "spans": [
+                        {
+                            "traceId": trace_ok,
+                            "spanId": "1111111111111111",
+                            "name": "GET /api/products",
+                            "kind": 2,
+                            "startTimeUnixNano": (now - 20_000_000).to_string(),
+                            "endTimeUnixNano": (now - 10_000_000).to_string(),
+                            "status": {"code": 1},
+                            "attributes": [
+                                {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                                {"key": "url.path", "value": {"stringValue": "/api/products"}},
+                                {"key": "http.response.status_code", "value": {"intValue": "200"}}
+                            ]
+                        },
+                        {
+                            "traceId": trace_ok,
+                            "spanId": "2222222222222222",
+                            "parentSpanId": "1111111111111111",
+                            "name": "rizzdb.facets",
+                            "kind": 3,
+                            "startTimeUnixNano": (now - 19_000_000).to_string(),
+                            "endTimeUnixNano": (now - 13_000_000).to_string(),
+                            "status": {"code": 1},
+                            "attributes": [
+                                {"key": "db.statement", "value": {"stringValue": "FACETS products category=1"}},
+                                {"key": "rizzdb.plan", "value": {"stringValue": "Bitmap idx_products_facets"}}
+                            ]
+                        },
+                        {
+                            "traceId": trace_err,
+                            "spanId": "3333333333333333",
+                            "name": "POST /api/checkout",
+                            "kind": 2,
+                            "startTimeUnixNano": (now - 5_000_000).to_string(),
+                            "endTimeUnixNano": now.to_string(),
+                            "status": {"code": 2},
+                            "attributes": [
+                                {"key": "http.request.method", "value": {"stringValue": "POST"}},
+                                {"key": "url.path", "value": {"stringValue": "/api/checkout"}},
+                                {"key": "http.response.status_code", "value": {"intValue": "500"}}
+                            ]
+                        },
+                        {
+                            "traceId": trace_old,
+                            "spanId": "4444444444444444",
+                            "name": "GET /api/old",
+                            "kind": 2,
+                            "startTimeUnixNano": old.to_string(),
+                            "endTimeUnixNano": (old + 2_000_000).to_string(),
+                            "status": {"code": 1}
+                        }
+                    ]
+                }]
+            }]
+        });
+        let tr_res = post_json(&format!("{base}/v1/traces"), &traces_payload);
+        assert_eq!(tr_res["ingested"], 4);
+
+        // 2. Ingest logs (correlated to trace_ok and trace_err, plus 1 aged log).
+        let logs_payload = json!({
+            "resourceLogs": [{
+                "resource": {
+                    "attributes": [{"key": "service.name", "value": {"stringValue": "rizzdb-demo-shop"}}]
+                },
+                "scopeLogs": [{
+                    "logRecords": [
+                        {
+                            "timeUnixNano": (now - 15_000_000).to_string(),
+                            "severityNumber": 9,
+                            "severityText": "INFO",
+                            "traceId": trace_ok,
+                            "spanId": "1111111111111111",
+                            "body": {"stringValue": "GET /api/products -> 200 (10.0 ms)"},
+                            "attributes": [{"key": "http.status", "value": {"intValue": "200"}}]
+                        },
+                        {
+                            "timeUnixNano": (now - 1_000_000).to_string(),
+                            "severityNumber": 17,
+                            "severityText": "ERROR",
+                            "traceId": trace_err,
+                            "spanId": "3333333333333333",
+                            "body": {"stringValue": "checkout inventory conflict"},
+                            "attributes": [{"key": "order.id", "value": {"intValue": "42"}}]
+                        },
+                        {
+                            "timeUnixNano": old.to_string(),
+                            "severityNumber": 9,
+                            "severityText": "INFO",
+                            "body": {"stringValue": "ancient log entry"}
+                        }
+                    ]
+                }]
+            }]
+        });
+        let lg_res = post_json(&format!("{base}/v1/logs"), &logs_payload);
+        assert_eq!(lg_res["ingested"], 3);
+
+        // 3. Ingest metrics (gauge + sum + histogram + 1 aged point).
+        let metrics_payload = json!({
+            "resourceMetrics": [{
+                "resource": {
+                    "attributes": [{"key": "service.name", "value": {"stringValue": "rizzdb-demo-shop"}}]
+                },
+                "scopeMetrics": [{
+                    "metrics": [
+                        {
+                            "name": "http.server.duration",
+                            "unit": "ms",
+                            "histogram": {
+                                "dataPoints": [
+                                    {
+                                        "timeUnixNano": (now - 10_000_000).to_string(),
+                                        "count": "2",
+                                        "sum": 15.0,
+                                        "min": 5.0,
+                                        "max": 10.0
+                                    },
+                                    {
+                                        "timeUnixNano": old.to_string(),
+                                        "count": "1",
+                                        "sum": 99.0
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "name": "rizzdb.wal.retained_bytes",
+                            "unit": "By",
+                            "gauge": {
+                                "dataPoints": [
+                                    {"timeUnixNano": now.to_string(), "asInt": "65536"}
+                                ]
+                            }
+                        }
+                    ]
+                }]
+            }]
+        });
+        let mt_res = post_json(&format!("{base}/v1/metrics"), &metrics_payload);
+        assert_eq!(mt_res["ingested"], 3);
+
+        // 4. Verify Overview API (1h window excludes aged records).
+        let ov = get_json(&format!("{base}/api/otel/overview?window_secs=3600"));
+        assert_eq!(ov["kpis"]["total_requests"], 2);
+        assert_eq!(ov["kpis"]["error_requests"], 1);
+        assert_eq!(ov["kpis"]["db_spans"], 1);
+        assert_eq!(ov["kpis"]["total_logs"], 2);
+        assert_eq!(ov["kpis"]["error_logs"], 1);
+        assert_eq!(ov["kpis"]["total_metrics"], 2);
+        assert!(ov["engine"]["wal_appended_bytes"].as_u64().is_some());
+
+        // 5. Verify Trace Explorer list + Waterfall detail with correlated logs.
+        let tr_list = get_json(&format!("{base}/api/otel/traces?window_secs=3600"));
+        assert_eq!(tr_list["traces"].as_array().expect("traces").len(), 2);
+
+        let err_list = get_json(&format!(
+            "{base}/api/otel/traces?window_secs=3600&status=error"
+        ));
+        assert_eq!(err_list["traces"].as_array().expect("err traces").len(), 1);
+        assert_eq!(err_list["traces"][0]["trace_id"], trace_err);
+
+        let wf = get_json(&format!("{base}/api/otel/traces/{trace_ok}"));
+        assert_eq!(wf["spans"].as_array().expect("spans").len(), 2);
+        assert_eq!(wf["spans"][1]["db_plan"], "Bitmap idx_products_facets");
+        assert_eq!(wf["logs"].as_array().expect("logs").len(), 1);
+
+        // 6. Verify Log Explorer filters.
+        let err_logs = get_json(&format!(
+            "{base}/api/otel/logs?window_secs=3600&severity=ERROR&q=inventory"
+        ));
+        assert_eq!(err_logs["logs"].as_array().expect("logs").len(), 1);
+        assert_eq!(err_logs["logs"][0]["trace_id"], trace_err);
+
+        // 7. Verify Metrics Explorer.
+        let m = get_json(&format!(
+            "{base}/api/otel/metrics?window_secs=3600&name=http.server.duration"
+        ));
+        assert_eq!(m["selected"], "http.server.duration");
+        assert_eq!(m["latest"], 7.5);
+        assert_eq!(m["metrics"].as_array().expect("metrics").len(), 2);
+
+        // 8. Verify Prometheus /metrics and static UI assets.
+        let prom = ureq::get(&format!("{base}/metrics"))
+            .call()
+            .expect("GET /metrics")
+            .body_mut()
+            .read_to_string()
+            .expect("prom text");
+        assert!(prom.contains("rizzdb_wal_appended_bytes_total"));
+        let html = ureq::get(&format!("{base}/"))
+            .call()
+            .expect("GET /")
+            .body_mut()
+            .read_to_string()
+            .expect("html");
+        assert!(html.contains("RizzDB Observability"));
+
+        // 9. Enforce retention (1h cutoff) -> removes the 2h-old span, log, and metric point.
+        let ret = post_json(
+            &format!("{base}/api/otel/retention"),
+            &json!({"retention_secs": 3600}),
+        );
+        assert_eq!(ret["deleted_spans"], 1);
+        assert_eq!(ret["deleted_logs"], 1);
+        assert_eq!(ret["deleted_metrics"], 1);
+
+        srv.shutdown();
+    }
+
+    // 10. Reopen database and verify persisted telemetry + non-colliding IDs.
+    let db2 = Arc::new(
+        Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("reopen db"),
+    );
+    let store2 = OtelStore::new(db2, OtelConfig::default()).expect("reopen store");
+    let wf2 = store2.get_trace(trace_ok).expect("get persisted trace");
+    assert_eq!(wf2["spans"].as_array().expect("spans").len(), 2);
+    let n = store2
+        .ingest_logs_json(&json!({
+            "resourceLogs": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc2"}}]},
+                "scopeLogs": [{"logRecords": [{"timeUnixNano": now.to_string(), "body": {"stringValue": "after reopen"}}]}]
+            }]
+        }))
+        .expect("insert after reopen");
+    assert_eq!(n, 1);
+}

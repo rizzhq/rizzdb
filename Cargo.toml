@@ -20,6 +20,7 @@ rizzdb-query = { path = "crates/rizzdb-query" }
 rizzdb-lsm = { path = "crates/rizzdb-lsm" }
 rizzdb-events = { path = "crates/rizzdb-events" }
 rizzdb = { path = "crates/rizzdb" }
+rizzdb-otel = { path = "crates/rizzdb-otel" }
 rizzdb-model = { path = "tests/model" }
 rizzdb-seed = { path = "tests/seed" }
 crc32c = "0.6"

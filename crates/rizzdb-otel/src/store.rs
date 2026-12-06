@@ -1,0 +1,1429 @@
+//! RizzDB-backed OpenTelemetry store: OTLP/HTTP JSON ingest (`v1/traces`, `v1/logs`, `v1/metrics`),
+//! TTL retention enforcement, and real-time analytical queries (overview rollups, trace waterfall,
+//! structured log explorer, and time-bucketed metrics explorer).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rizzdb::{Database, PreparedStatement, Result, Value};
+use serde_json::{Map, json};
+
+use crate::schema::ensure_schema;
+
+/// Configuration for [`OtelStore`].
+#[derive(Clone, Debug)]
+pub struct OtelConfig {
+    /// Default retention window in seconds (`0` disables automatic background retention).
+    pub retention_secs: u64,
+    /// Maximum rows scanned per overview/metrics rollup query to keep UI latency bounded.
+    pub max_scan_rows: usize,
+}
+
+impl Default for OtelConfig {
+    fn default() -> Self {
+        Self {
+            retention_secs: 24 * 3600,
+            max_scan_rows: 50_000,
+        }
+    }
+}
+
+/// Counts of telemetry records ingested by one or more OTLP calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IngestReport {
+    /// Number of spans inserted into `otel_spans`.
+    pub spans: usize,
+    /// Number of log records inserted into `otel_logs`.
+    pub logs: usize,
+    /// Number of metric data points inserted into `otel_metrics`.
+    pub metrics: usize,
+}
+
+/// Summary returned by [`OtelStore::enforce_retention`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionReport {
+    /// Cutoff timestamp in Unix nanoseconds (rows strictly older than this were deleted).
+    pub cutoff_ns: i64,
+    /// Spans deleted.
+    pub deleted_spans: u64,
+    /// Logs deleted.
+    pub deleted_logs: u64,
+    /// Metric points deleted.
+    pub deleted_metrics: u64,
+}
+
+/// Filter criteria for [`OtelStore::list_traces`].
+#[derive(Clone, Debug, Default)]
+pub struct TraceFilter {
+    /// Optional exact service name filter.
+    pub service: Option<String>,
+    /// Optional substring filter on route/name/statement.
+    pub query: Option<String>,
+    /// Optional status filter: `"error"` or `"ok"`.
+    pub status: Option<String>,
+    /// Optional minimum trace duration in milliseconds.
+    pub min_ms: Option<f64>,
+    /// Lookback window in seconds (`0` = all time).
+    pub window_secs: i64,
+    /// Maximum traces returned (default 50, capped at 500).
+    pub limit: usize,
+}
+
+/// Filter criteria for [`OtelStore::query_logs`].
+#[derive(Clone, Debug, Default)]
+pub struct LogFilter {
+    /// Optional exact service name filter.
+    pub service: Option<String>,
+    /// Optional severity filter (`"INFO"`, `"WARN"`, `"WARNING"`, `"ERROR"`, `"DEBUG"`).
+    pub severity: Option<String>,
+    /// Optional exact `trace_id` filter.
+    pub trace_id: Option<String>,
+    /// Optional full-text / substring filter over log body and attributes.
+    pub query: Option<String>,
+    /// Lookback window in seconds (`0` = all time).
+    pub window_secs: i64,
+    /// Maximum log records returned (default 100, capped at 500).
+    pub limit: usize,
+}
+
+/// Returns the current wall-clock Unix timestamp in nanoseconds.
+// Wall-clock telemetry timestamps sit outside deterministic storage simulation (ADR-0011).
+#[allow(clippy::disallowed_methods)]
+#[must_use]
+pub fn now_unix_ns() -> i64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    i64::try_from(nanos).unwrap_or(i64::MAX)
+}
+
+/// OpenTelemetry observability store backed by column-primary RizzDB tables.
+pub struct OtelStore {
+    db: Arc<Database>,
+    config: OtelConfig,
+    next_span_id: AtomicI64,
+    next_log_id: AtomicI64,
+    next_metric_id: AtomicI64,
+    ins_span: PreparedStatement,
+    ins_log: PreparedStatement,
+    ins_metric: PreparedStatement,
+}
+
+impl OtelStore {
+    /// Ensures the column-primary OTel schema and secondary indexes exist on `db` and
+    /// initializes monotonic row IDs above any existing persisted rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns any schema creation or query error from RizzDB.
+    pub fn new(db: Arc<Database>, config: OtelConfig) -> Result<Self> {
+        ensure_schema(&db)?;
+        let max_span = max_table_id(&db, "otel_spans")?;
+        let max_log = max_table_id(&db, "otel_logs")?;
+        let max_metric = max_table_id(&db, "otel_metrics")?;
+
+        let ins_span = db.prepare(
+            "INSERT INTO otel_spans VALUES (\
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17\
+             )",
+        )?;
+        let ins_log =
+            db.prepare("INSERT INTO otel_logs VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
+        let ins_metric =
+            db.prepare("INSERT INTO otel_metrics VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
+
+        Ok(Self {
+            db,
+            config,
+            next_span_id: AtomicI64::new(max_span + 1),
+            next_log_id: AtomicI64::new(max_log + 1),
+            next_metric_id: AtomicI64::new(max_metric + 1),
+            ins_span,
+            ins_log,
+            ins_metric,
+        })
+    }
+
+    /// Underlying RizzDB [`Database`] handle.
+    #[must_use]
+    pub fn db(&self) -> &Arc<Database> {
+        &self.db
+    }
+
+    /// Store configuration.
+    #[must_use]
+    pub fn config(&self) -> &OtelConfig {
+        &self.config
+    }
+
+    /// Ingests an OTLP/HTTP JSON `ExportTraceServiceRequest` (`{"resourceSpans": [...]}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns any RizzDB write error.
+    pub fn ingest_traces_json(&self, payload: &serde_json::Value) -> Result<usize> {
+        let Some(resource_spans) = payload
+            .get("resourceSpans")
+            .and_then(serde_json::Value::as_array)
+        else {
+            return Ok(0);
+        };
+        let mut rows_to_insert = Vec::new();
+        for rs in resource_spans {
+            let service = extract_service_name(rs.get("resource"));
+            let Some(scope_spans) = rs.get("scopeSpans").and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for ss in scope_spans {
+                let Some(spans) = ss.get("spans").and_then(serde_json::Value::as_array) else {
+                    continue;
+                };
+                for sp in spans {
+                    let trace_id = json_str(sp.get("traceId"));
+                    let span_id = json_str(sp.get("spanId"));
+                    if trace_id.is_empty() || span_id.is_empty() {
+                        continue;
+                    }
+                    let parent_span_id = json_str(sp.get("parentSpanId"));
+                    let name = json_str(sp.get("name"));
+                    let kind = json_i64(sp.get("kind")).unwrap_or(0);
+                    let start_ns =
+                        json_i64(sp.get("startTimeUnixNano")).unwrap_or_else(now_unix_ns);
+                    let end_ns = json_i64(sp.get("endTimeUnixNano")).unwrap_or(start_ns);
+                    let duration_us = end_ns.saturating_sub(start_ns) / 1_000;
+                    let status_code = sp
+                        .get("status")
+                        .and_then(|s| json_i64(s.get("code")))
+                        .unwrap_or(0);
+
+                    let attrs = parse_otlp_attributes(sp.get("attributes"));
+                    let http_method = attr_str(&attrs, &["http.request.method", "http.method"]);
+                    let http_route = attr_str(&attrs, &["http.route", "url.path", "http.target"]);
+                    let http_status =
+                        attr_i64(&attrs, &["http.response.status_code", "http.status_code"]);
+                    let db_statement = attr_str(&attrs, &["db.statement"]);
+                    let db_plan = attr_str(&attrs, &["db.rizzdb.plan", "rizzdb.plan"]);
+                    let attrs_json = serde_json::Value::Object(attrs).to_string();
+                    let effective_status = if status_code == 2 || http_status >= 500 {
+                        2
+                    } else if status_code == 1 || (200..400).contains(&http_status) {
+                        1
+                    } else {
+                        status_code
+                    };
+
+                    let id = self.next_span_id.fetch_add(1, Ordering::Relaxed);
+                    rows_to_insert.push(vec![
+                        Value::Int64(id),
+                        Value::text(&trace_id),
+                        Value::text(&span_id),
+                        Value::text(&parent_span_id),
+                        Value::text(&service),
+                        Value::text(&name),
+                        Value::Int64(kind),
+                        Value::Int64(start_ns),
+                        Value::Int64(end_ns),
+                        Value::Int64(duration_us),
+                        Value::Int64(effective_status),
+                        Value::text(&http_method),
+                        Value::text(&http_route),
+                        Value::Int64(http_status),
+                        Value::text(&db_statement),
+                        Value::text(&db_plan),
+                        Value::text(&attrs_json),
+                    ]);
+                }
+            }
+        }
+        if rows_to_insert.is_empty() {
+            return Ok(0);
+        }
+        let count = rows_to_insert.len();
+        let mut conn = self.db.connect();
+        conn.begin()?;
+        for params in &rows_to_insert {
+            conn.execute_prepared(&self.ins_span, params)?;
+        }
+        conn.commit()?;
+        Ok(count)
+    }
+
+    /// Ingests an OTLP/HTTP JSON `ExportLogsServiceRequest` (`{"resourceLogs": [...]}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns any RizzDB write error.
+    pub fn ingest_logs_json(&self, payload: &serde_json::Value) -> Result<usize> {
+        let Some(resource_logs) = payload
+            .get("resourceLogs")
+            .and_then(serde_json::Value::as_array)
+        else {
+            return Ok(0);
+        };
+        let mut rows_to_insert = Vec::new();
+        for rl in resource_logs {
+            let service = extract_service_name(rl.get("resource"));
+            let Some(scope_logs) = rl.get("scopeLogs").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            for sl in scope_logs {
+                let Some(records) = sl.get("logRecords").and_then(serde_json::Value::as_array)
+                else {
+                    continue;
+                };
+                for rec in records {
+                    let ts_ns = json_i64(rec.get("timeUnixNano"))
+                        .or_else(|| json_i64(rec.get("observedTimeUnixNano")))
+                        .unwrap_or_else(now_unix_ns);
+                    let sev_num = json_i64(rec.get("severityNumber")).unwrap_or(9);
+                    let raw_sev_text = json_str(rec.get("severityText"));
+                    let sev_text = normalize_severity(&raw_sev_text, sev_num);
+                    let trace_id = json_str(rec.get("traceId"));
+                    let span_id = json_str(rec.get("spanId"));
+                    let body = extract_any_value_text(rec.get("body"));
+                    let attrs = parse_otlp_attributes(rec.get("attributes"));
+                    let attrs_json = serde_json::Value::Object(attrs).to_string();
+
+                    let id = self.next_log_id.fetch_add(1, Ordering::Relaxed);
+                    rows_to_insert.push(vec![
+                        Value::Int64(id),
+                        Value::Int64(ts_ns),
+                        Value::text(&service),
+                        Value::Int64(sev_num),
+                        Value::text(sev_text),
+                        Value::text(&trace_id),
+                        Value::text(&span_id),
+                        Value::text(&body),
+                        Value::text(&attrs_json),
+                    ]);
+                }
+            }
+        }
+        if rows_to_insert.is_empty() {
+            return Ok(0);
+        }
+        let count = rows_to_insert.len();
+        let mut conn = self.db.connect();
+        conn.begin()?;
+        for params in &rows_to_insert {
+            conn.execute_prepared(&self.ins_log, params)?;
+        }
+        conn.commit()?;
+        Ok(count)
+    }
+
+    /// Ingests an OTLP/HTTP JSON `ExportMetricsServiceRequest` (`{"resourceMetrics": [...]}`).
+    ///
+    /// Supports `gauge`, `sum`, and `histogram` metric types.
+    ///
+    /// # Errors
+    ///
+    /// Returns any RizzDB write error.
+    pub fn ingest_metrics_json(&self, payload: &serde_json::Value) -> Result<usize> {
+        let Some(resource_metrics) = payload
+            .get("resourceMetrics")
+            .and_then(serde_json::Value::as_array)
+        else {
+            return Ok(0);
+        };
+        let mut rows_to_insert = Vec::new();
+        for rm in resource_metrics {
+            let service = extract_service_name(rm.get("resource"));
+            let Some(scope_metrics) = rm.get("scopeMetrics").and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for sm in scope_metrics {
+                let Some(metrics) = sm.get("metrics").and_then(serde_json::Value::as_array) else {
+                    continue;
+                };
+                for m in metrics {
+                    let name = json_str(m.get("name"));
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let unit = json_str(m.get("unit"));
+                    if let Some(gauge) = m.get("gauge") {
+                        collect_number_points(
+                            &self.next_metric_id,
+                            &service,
+                            &name,
+                            "gauge",
+                            &unit,
+                            gauge.get("dataPoints"),
+                            &mut rows_to_insert,
+                        );
+                    }
+                    if let Some(sum) = m.get("sum") {
+                        collect_number_points(
+                            &self.next_metric_id,
+                            &service,
+                            &name,
+                            "sum",
+                            &unit,
+                            sum.get("dataPoints"),
+                            &mut rows_to_insert,
+                        );
+                    }
+                    if let Some(hist) = m.get("histogram")
+                        && let Some(dps) =
+                            hist.get("dataPoints").and_then(serde_json::Value::as_array)
+                    {
+                        for dp in dps {
+                            let ts_ns =
+                                json_i64(dp.get("timeUnixNano")).unwrap_or_else(now_unix_ns);
+                            let count = json_i64(dp.get("count")).unwrap_or(1).max(1);
+                            #[allow(clippy::cast_precision_loss)]
+                            let sum_val = json_f64(dp.get("sum")).unwrap_or(0.0);
+                            #[allow(clippy::cast_precision_loss)]
+                            let avg_val = sum_val / (count as f64);
+                            let mut attrs = parse_otlp_attributes(dp.get("attributes"));
+                            attrs.insert("histogram.sum".to_owned(), json!(sum_val));
+                            attrs.insert("histogram.count".to_owned(), json!(count));
+                            if let Some(mn) = json_f64(dp.get("min")) {
+                                attrs.insert("histogram.min".to_owned(), json!(mn));
+                            }
+                            if let Some(mx) = json_f64(dp.get("max")) {
+                                attrs.insert("histogram.max".to_owned(), json!(mx));
+                            }
+                            let attrs_json = serde_json::Value::Object(attrs).to_string();
+                            let id = self.next_metric_id.fetch_add(1, Ordering::Relaxed);
+                            rows_to_insert.push(vec![
+                                Value::Int64(id),
+                                Value::Int64(ts_ns),
+                                Value::text(&service),
+                                Value::text(&name),
+                                Value::text("histogram"),
+                                Value::text(&unit),
+                                Value::float(avg_val),
+                                Value::Int64(count),
+                                Value::text(&attrs_json),
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        if rows_to_insert.is_empty() {
+            return Ok(0);
+        }
+        let count = rows_to_insert.len();
+        let mut conn = self.db.connect();
+        conn.begin()?;
+        for params in &rows_to_insert {
+            conn.execute_prepared(&self.ins_metric, params)?;
+        }
+        conn.commit()?;
+        Ok(count)
+    }
+
+    /// Deletes telemetry rows older than `cutoff_ns` across `otel_spans`, `otel_logs`, and
+    /// `otel_metrics`, then triggers a checkpoint so aged storage can be reclaimed.
+    ///
+    /// # Errors
+    ///
+    /// Returns any RizzDB delete or checkpoint error.
+    pub fn enforce_retention(&self, cutoff_ns: i64) -> Result<RetentionReport> {
+        let del_spans_stmt = self
+            .db
+            .prepare("DELETE FROM otel_spans WHERE start_ns < $1")?;
+        let del_logs_stmt = self
+            .db
+            .prepare("DELETE FROM otel_logs WHERE timestamp_ns < $1")?;
+        let del_metrics_stmt = self
+            .db
+            .prepare("DELETE FROM otel_metrics WHERE timestamp_ns < $1")?;
+
+        let mut conn = self.db.connect();
+        conn.begin()?;
+        let deleted_spans =
+            match conn.execute_prepared(&del_spans_stmt, &[Value::Int64(cutoff_ns)])? {
+                rizzdb::SqlResult::Affected(n) => n as u64,
+                _ => 0,
+            };
+        let deleted_logs =
+            match conn.execute_prepared(&del_logs_stmt, &[Value::Int64(cutoff_ns)])? {
+                rizzdb::SqlResult::Affected(n) => n as u64,
+                _ => 0,
+            };
+        let deleted_metrics =
+            match conn.execute_prepared(&del_metrics_stmt, &[Value::Int64(cutoff_ns)])? {
+                rizzdb::SqlResult::Affected(n) => n as u64,
+                _ => 0,
+            };
+        conn.commit()?;
+
+        self.db.checkpoint()?;
+        Ok(RetentionReport {
+            cutoff_ns,
+            deleted_spans,
+            deleted_logs,
+            deleted_metrics,
+        })
+    }
+
+    /// Computes the GCP Monitoring-style overview dashboard payload: KPI summary cards,
+    /// time-bucketed latency (p50/p95/p99) & throughput series, per-route breakdown, and live
+    /// RizzDB engine health metrics.
+    ///
+    /// # Errors
+    ///
+    /// Returns any RizzDB query error.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub fn overview(&self, window_secs: i64, service: Option<&str>) -> Result<serde_json::Value> {
+        let now_ns = now_unix_ns();
+        let effective_window = window_secs.clamp(60, 7 * 86_400);
+        let since_ns = now_ns.saturating_sub(effective_window.saturating_mul(1_000_000_000));
+        let limit = self.config.max_scan_rows;
+
+        let mut conn = self.db.connect();
+        let spans_rows = if let Some(svc) = service.filter(|s| !s.is_empty()) {
+            let stmt = self.db.prepare(&format!(
+                "SELECT trace_id, parent_span_id, service, name, start_ns, duration_us, \
+                        status_code, http_method, http_route, http_status \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND service = $2 \
+                 ORDER BY start_ns DESC LIMIT {limit}"
+            ))?;
+            conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
+        } else {
+            let stmt = self.db.prepare(&format!(
+                "SELECT trace_id, parent_span_id, service, name, start_ns, duration_us, \
+                        status_code, http_method, http_route, http_status \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 \
+                 ORDER BY start_ns DESC LIMIT {limit}"
+            ))?;
+            conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
+        };
+
+        let mut services = BTreeSet::new();
+        let mut root_lats_ms: Vec<f64> = Vec::new();
+        let mut db_lats_ms: Vec<f64> = Vec::new();
+        let mut error_requests = 0u64;
+        let mut total_spans = 0u64;
+
+        let bucket_count = 30usize;
+        let bucket_span_ns =
+            ((effective_window as i128 * 1_000_000_000) / bucket_count as i128).max(1);
+        let mut bucket_lats: Vec<Vec<f64>> = vec![Vec::new(); bucket_count];
+        let mut bucket_errors: Vec<u64> = vec![0; bucket_count];
+        let mut bucket_db_ms: Vec<(f64, u64)> = vec![(0.0, 0); bucket_count];
+
+        let mut per_route: BTreeMap<String, (Vec<f64>, u64)> = BTreeMap::new();
+
+        for row in spans_rows.iter() {
+            total_spans += 1;
+            let parent = row.get_str("parent_span_id")?.unwrap_or("");
+            let svc = row.get_str("service")?.unwrap_or("unknown");
+            services.insert(svc.to_owned());
+            let name = row.get_str("name")?.unwrap_or("");
+            let start_ns = row.get_i64("start_ns")?.unwrap_or(since_ns);
+            let dur_ms = row.get_i64("duration_us")?.unwrap_or(0) as f64 / 1_000.0;
+            let status_code = row.get_i64("status_code")?.unwrap_or(0);
+            let http_method = row.get_str("http_method")?.unwrap_or("");
+            let http_route = row.get_str("http_route")?.unwrap_or("");
+            let http_status = row.get_i64("http_status")?.unwrap_or(0);
+
+            let rel = i128::from(start_ns.saturating_sub(since_ns));
+            let b_idx =
+                usize::try_from((rel / bucket_span_ns).clamp(0, (bucket_count - 1) as i128))
+                    .unwrap_or(0);
+
+            if name.starts_with("rizzdb.") {
+                db_lats_ms.push(dur_ms);
+                bucket_db_ms[b_idx].0 += dur_ms;
+                bucket_db_ms[b_idx].1 += 1;
+            }
+            if parent.is_empty() {
+                root_lats_ms.push(dur_ms);
+                bucket_lats[b_idx].push(dur_ms);
+                let is_err = status_code == 2 || http_status >= 500;
+                if is_err {
+                    error_requests += 1;
+                    bucket_errors[b_idx] += 1;
+                }
+                let route_key = if !http_route.is_empty() {
+                    if http_method.is_empty() {
+                        http_route.to_owned()
+                    } else {
+                        format!("{http_method} {http_route}")
+                    }
+                } else {
+                    name.to_owned()
+                };
+                let entry = per_route.entry(route_key).or_default();
+                entry.0.push(dur_ms);
+                if is_err {
+                    entry.1 += 1;
+                }
+            }
+        }
+
+        // Also include services present in logs or metrics.
+        let total_logs = count_since(&self.db, "otel_logs", "timestamp_ns", since_ns, service)?;
+        let error_logs = count_error_logs_since(&self.db, since_ns, service)?;
+        let total_metrics =
+            count_since(&self.db, "otel_metrics", "timestamp_ns", since_ns, service)?;
+
+        root_lats_ms.sort_by(f64::total_cmp);
+        let total_requests = root_lats_ms.len() as u64;
+        let error_rate_pct = if total_requests == 0 {
+            0.0
+        } else {
+            (error_requests as f64 / total_requests as f64) * 100.0
+        };
+        let p50_ms = percentile_f64(&root_lats_ms, 50.0);
+        let p95_ms = percentile_f64(&root_lats_ms, 95.0);
+        let p99_ms = percentile_f64(&root_lats_ms, 99.0);
+        let avg_ms = if root_lats_ms.is_empty() {
+            0.0
+        } else {
+            root_lats_ms.iter().sum::<f64>() / root_lats_ms.len() as f64
+        };
+        let avg_db_ms = if db_lats_ms.is_empty() {
+            0.0
+        } else {
+            db_lats_ms.iter().sum::<f64>() / db_lats_ms.len() as f64
+        };
+
+        let mut buckets = Vec::with_capacity(bucket_count);
+        for i in 0..bucket_count {
+            let ts_ms = ((i128::from(since_ns) + i as i128 * bucket_span_ns) / 1_000_000) as i64;
+            let mut lats = std::mem::take(&mut bucket_lats[i]);
+            lats.sort_by(f64::total_cmp);
+            let db_avg = if bucket_db_ms[i].1 == 0 {
+                0.0
+            } else {
+                bucket_db_ms[i].0 / bucket_db_ms[i].1 as f64
+            };
+            buckets.push(json!({
+                "ts_ms": ts_ms,
+                "requests": lats.len(),
+                "errors": bucket_errors[i],
+                "p50_ms": round3(percentile_f64(&lats, 50.0)),
+                "p95_ms": round3(percentile_f64(&lats, 95.0)),
+                "p99_ms": round3(percentile_f64(&lats, 99.0)),
+                "avg_db_ms": round3(db_avg),
+            }));
+        }
+
+        let mut routes: Vec<serde_json::Value> = per_route
+            .into_iter()
+            .map(|(route, (mut lats, errs))| {
+                lats.sort_by(f64::total_cmp);
+                let count = lats.len() as u64;
+                let err_pct = if count == 0 {
+                    0.0
+                } else {
+                    (errs as f64 / count as f64) * 100.0
+                };
+                json!({
+                    "route": route,
+                    "requests": count,
+                    "errors": errs,
+                    "error_rate_pct": round3(err_pct),
+                    "p50_ms": round3(percentile_f64(&lats, 50.0)),
+                    "p95_ms": round3(percentile_f64(&lats, 95.0)),
+                    "p99_ms": round3(percentile_f64(&lats, 99.0)),
+                })
+            })
+            .collect();
+        routes.sort_by(|a, b| b["requests"].as_u64().cmp(&a["requests"].as_u64()));
+        routes.truncate(20);
+
+        let engine_metrics = self.db.metrics();
+        let bc = &engine_metrics.engine.block_cache;
+        let cache_total = bc.hits + bc.misses;
+        let cache_hit_pct = if cache_total == 0 {
+            100.0
+        } else {
+            (bc.hits as f64 / cache_total as f64) * 100.0
+        };
+
+        Ok(json!({
+            "window_secs": effective_window,
+            "services": services.into_iter().collect::<Vec<_>>(),
+            "kpis": {
+                "total_requests": total_requests,
+                "error_requests": error_requests,
+                "error_rate_pct": round3(error_rate_pct),
+                "throughput_rps": round3(total_requests as f64 / effective_window as f64),
+                "p50_ms": round3(p50_ms),
+                "p95_ms": round3(p95_ms),
+                "p99_ms": round3(p99_ms),
+                "avg_ms": round3(avg_ms),
+                "total_spans": total_spans,
+                "db_spans": db_lats_ms.len(),
+                "avg_db_ms": round3(avg_db_ms),
+                "total_logs": total_logs,
+                "error_logs": error_logs,
+                "total_metrics": total_metrics,
+            },
+            "engine": {
+                "wal_appended_bytes": engine_metrics.engine.wal_appended_bytes,
+                "wal_retained_bytes": engine_metrics.engine.wal_retained_bytes,
+                "gc_passes": engine_metrics.engine.retention.gc_passes,
+                "active_pins": engine_metrics.engine.retention.ages.read_write.count
+                    + engine_metrics.engine.retention.ages.read_only.count,
+                "cache_hit_pct": round3(cache_hit_pct),
+                "cache_bytes": bc.bytes,
+                "lsm_flushes": engine_metrics.engine.lsm.flushes,
+                "lsm_compactions": engine_metrics.engine.lsm.compactions,
+            },
+            "buckets": buckets,
+            "routes": routes,
+        }))
+    }
+
+    /// Lists recent traces matching `filter`, aggregating child spans per `trace_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any RizzDB query error.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn list_traces(&self, filter: &TraceFilter) -> Result<serde_json::Value> {
+        let limit = if filter.limit == 0 {
+            50
+        } else {
+            filter.limit.min(500)
+        };
+        let since_ns = if filter.window_secs > 0 {
+            now_unix_ns().saturating_sub(filter.window_secs.saturating_mul(1_000_000_000))
+        } else {
+            0
+        };
+        let scan_limit = (limit * 20).clamp(500, self.config.max_scan_rows);
+
+        let mut conn = self.db.connect();
+        let rows = if let Some(svc) = filter.service.as_deref().filter(|s| !s.is_empty()) {
+            let stmt = self.db.prepare(&format!(
+                "SELECT trace_id, parent_span_id, service, name, start_ns, duration_us, \
+                        status_code, http_method, http_route, http_status, db_statement \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 AND service = $2 \
+                 ORDER BY start_ns DESC LIMIT {scan_limit}"
+            ))?;
+            conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
+        } else {
+            let stmt = self.db.prepare(&format!(
+                "SELECT trace_id, parent_span_id, service, name, start_ns, duration_us, \
+                        status_code, http_method, http_route, http_status, db_statement \
+                 FROM otel_spans \
+                 WHERE start_ns >= $1 \
+                 ORDER BY start_ns DESC LIMIT {scan_limit}"
+            ))?;
+            conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
+        };
+
+        struct TraceAgg {
+            trace_id: String,
+            service: String,
+            root_name: String,
+            route: String,
+            http_status: i64,
+            status_code: i64,
+            start_ns: i64,
+            duration_us: i64,
+            span_count: usize,
+            db_span_count: usize,
+            matched_query: bool,
+        }
+
+        let needle = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut map: BTreeMap<String, TraceAgg> = BTreeMap::new();
+        for row in rows.iter() {
+            let trace_id = row.get_str("trace_id")?.unwrap_or("").to_owned();
+            if trace_id.is_empty() {
+                continue;
+            }
+            let parent = row.get_str("parent_span_id")?.unwrap_or("");
+            let service = row.get_str("service")?.unwrap_or("unknown");
+            let name = row.get_str("name")?.unwrap_or("");
+            let start_ns = row.get_i64("start_ns")?.unwrap_or(0);
+            let dur_us = row.get_i64("duration_us")?.unwrap_or(0);
+            let status_code = row.get_i64("status_code")?.unwrap_or(0);
+            let http_method = row.get_str("http_method")?.unwrap_or("");
+            let http_route = row.get_str("http_route")?.unwrap_or("");
+            let http_status = row.get_i64("http_status")?.unwrap_or(0);
+            let db_stmt = row.get_str("db_statement")?.unwrap_or("");
+
+            let matches_text = needle.as_ref().is_none_or(|q| {
+                trace_id.to_ascii_lowercase().contains(q)
+                    || name.to_ascii_lowercase().contains(q)
+                    || http_route.to_ascii_lowercase().contains(q)
+                    || db_stmt.to_ascii_lowercase().contains(q)
+                    || service.to_ascii_lowercase().contains(q)
+            });
+
+            let entry = map.entry(trace_id.clone()).or_insert_with(|| TraceAgg {
+                trace_id,
+                service: service.to_owned(),
+                root_name: name.to_owned(),
+                route: http_route.to_owned(),
+                http_status,
+                status_code,
+                start_ns,
+                duration_us: dur_us,
+                span_count: 0,
+                db_span_count: 0,
+                matched_query: false,
+            });
+            entry.span_count += 1;
+            if name.starts_with("rizzdb.") {
+                entry.db_span_count += 1;
+            }
+            if matches_text {
+                entry.matched_query = true;
+            }
+            if status_code == 2 || http_status >= 500 {
+                entry.status_code = 2;
+            }
+            if parent.is_empty() {
+                entry.service = service.to_owned();
+                entry.root_name = name.to_owned();
+                entry.route = if http_route.is_empty() {
+                    name.to_owned()
+                } else if http_method.is_empty() {
+                    http_route.to_owned()
+                } else {
+                    format!("{http_method} {http_route}")
+                };
+                entry.http_status = http_status;
+                entry.start_ns = start_ns;
+                entry.duration_us = dur_us;
+            } else if start_ns < entry.start_ns {
+                entry.start_ns = start_ns;
+            }
+        }
+
+        let mut traces: Vec<TraceAgg> = map
+            .into_values()
+            .filter(|t| t.matched_query)
+            .filter(|t| match filter.status.as_deref() {
+                Some("error") => t.status_code == 2 || t.http_status >= 500,
+                Some("ok") => t.status_code != 2 && t.http_status < 500,
+                _ => true,
+            })
+            .filter(|t| {
+                filter
+                    .min_ms
+                    .is_none_or(|min_ms| (t.duration_us as f64 / 1_000.0) >= min_ms)
+            })
+            .collect();
+
+        traces.sort_by_key(|a| std::cmp::Reverse(a.start_ns));
+        traces.truncate(limit);
+
+        let out: Vec<serde_json::Value> = traces
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "trace_id": t.trace_id,
+                    "service": t.service,
+                    "name": t.root_name,
+                    "route": t.route,
+                    "http_status": t.http_status,
+                    "status": if t.status_code == 2 || t.http_status >= 500 { "error" } else { "ok" },
+                    "start_ms": t.start_ns / 1_000_000,
+                    "duration_ms": round3(t.duration_us as f64 / 1_000.0),
+                    "span_count": t.span_count,
+                    "db_span_count": t.db_span_count,
+                })
+            })
+            .collect();
+
+        Ok(json!({ "traces": out }))
+    }
+
+    /// Returns all spans (sorted for waterfall rendering) and correlated logs for `trace_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any RizzDB query error.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn get_trace(&self, trace_id: &str) -> Result<serde_json::Value> {
+        let mut conn = self.db.connect();
+        let span_stmt = self.db.prepare(
+            "SELECT id, span_id, parent_span_id, service, name, kind, start_ns, end_ns, \
+                    duration_us, status_code, http_method, http_route, http_status, \
+                    db_statement, db_plan, attributes_json \
+             FROM otel_spans \
+             WHERE trace_id = $1 \
+             ORDER BY start_ns ASC, id ASC",
+        )?;
+        let span_rows = conn.query_prepared(&span_stmt, &[Value::text(trace_id)])?;
+
+        let mut trace_start_ns = i64::MAX;
+        let mut trace_end_ns = i64::MIN;
+        let mut spans = Vec::with_capacity(span_rows.len());
+        for row in span_rows.iter() {
+            let start_ns = row.get_i64("start_ns")?.unwrap_or(0);
+            let end_ns = row.get_i64("end_ns")?.unwrap_or(start_ns);
+            trace_start_ns = trace_start_ns.min(start_ns);
+            trace_end_ns = trace_end_ns.max(end_ns);
+            let dur_us = row.get_i64("duration_us")?.unwrap_or(0);
+            let attrs_raw = row.get_str("attributes_json")?.unwrap_or("{}");
+            let attrs: serde_json::Value =
+                serde_json::from_str(attrs_raw).unwrap_or_else(|_| json!({}));
+            spans.push(json!({
+                "span_id": row.get_str("span_id")?.unwrap_or(""),
+                "parent_span_id": row.get_str("parent_span_id")?.unwrap_or(""),
+                "service": row.get_str("service")?.unwrap_or(""),
+                "name": row.get_str("name")?.unwrap_or(""),
+                "kind": row.get_i64("kind")?.unwrap_or(0),
+                "start_ns": start_ns,
+                "end_ns": end_ns,
+                "duration_ms": round3(dur_us as f64 / 1_000.0),
+                "status_code": row.get_i64("status_code")?.unwrap_or(0),
+                "http_method": row.get_str("http_method")?.unwrap_or(""),
+                "http_route": row.get_str("http_route")?.unwrap_or(""),
+                "http_status": row.get_i64("http_status")?.unwrap_or(0),
+                "db_statement": row.get_str("db_statement")?.unwrap_or(""),
+                "db_plan": row.get_str("db_plan")?.unwrap_or(""),
+                "attributes": attrs,
+            }));
+        }
+        if trace_start_ns == i64::MAX {
+            trace_start_ns = 0;
+            trace_end_ns = 0;
+        }
+        let total_ms = (trace_end_ns.saturating_sub(trace_start_ns) as f64) / 1_000_000.0;
+        for sp in &mut spans {
+            let s = sp["start_ns"].as_i64().unwrap_or(trace_start_ns);
+            let offset_ms = (s.saturating_sub(trace_start_ns) as f64) / 1_000_000.0;
+            if let Some(obj) = sp.as_object_mut() {
+                obj.insert("offset_ms".to_owned(), json!(round3(offset_ms)));
+            }
+        }
+
+        let log_stmt = self.db.prepare(
+            "SELECT id, timestamp_ns, service, severity_text, span_id, body, attributes_json \
+             FROM otel_logs \
+             WHERE trace_id = $1 \
+             ORDER BY timestamp_ns ASC, id ASC",
+        )?;
+        let log_rows = conn.query_prepared(&log_stmt, &[Value::text(trace_id)])?;
+        let mut logs = Vec::with_capacity(log_rows.len());
+        for row in log_rows.iter() {
+            let ts_ns = row.get_i64("timestamp_ns")?.unwrap_or(0);
+            let attrs_raw = row.get_str("attributes_json")?.unwrap_or("{}");
+            let attrs: serde_json::Value =
+                serde_json::from_str(attrs_raw).unwrap_or_else(|_| json!({}));
+            logs.push(json!({
+                "timestamp_ms": ts_ns / 1_000_000,
+                "service": row.get_str("service")?.unwrap_or(""),
+                "severity": row.get_str("severity_text")?.unwrap_or("INFO"),
+                "span_id": row.get_str("span_id")?.unwrap_or(""),
+                "body": row.get_str("body")?.unwrap_or(""),
+                "attributes": attrs,
+            }));
+        }
+
+        Ok(json!({
+            "trace_id": trace_id,
+            "start_ms": trace_start_ns / 1_000_000,
+            "total_ms": round3(total_ms),
+            "spans": spans,
+            "logs": logs,
+        }))
+    }
+
+    /// Queries structured logs with service, severity, `trace_id`, and keyword filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns any RizzDB query error.
+    pub fn query_logs(&self, filter: &LogFilter) -> Result<serde_json::Value> {
+        let limit = if filter.limit == 0 {
+            100
+        } else {
+            filter.limit.min(500)
+        };
+        let since_ns = if filter.window_secs > 0 {
+            now_unix_ns().saturating_sub(filter.window_secs.saturating_mul(1_000_000_000))
+        } else {
+            0
+        };
+        let scan_limit = (limit * 10).clamp(500, self.config.max_scan_rows);
+
+        let mut conn = self.db.connect();
+        let rows = if let Some(tid) = filter.trace_id.as_deref().filter(|s| !s.is_empty()) {
+            let stmt = self.db.prepare(&format!(
+                "SELECT id, timestamp_ns, service, severity_num, severity_text, trace_id, \
+                        span_id, body, attributes_json \
+                 FROM otel_logs \
+                 WHERE trace_id = $1 \
+                 ORDER BY timestamp_ns DESC, id DESC LIMIT {scan_limit}"
+            ))?;
+            conn.query_prepared(&stmt, &[Value::text(tid)])?
+        } else {
+            let stmt = self.db.prepare(&format!(
+                "SELECT id, timestamp_ns, service, severity_num, severity_text, trace_id, \
+                        span_id, body, attributes_json \
+                 FROM otel_logs \
+                 WHERE timestamp_ns >= $1 \
+                 ORDER BY timestamp_ns DESC, id DESC LIMIT {scan_limit}"
+            ))?;
+            conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
+        };
+
+        let svc_filter = filter.service.as_deref().filter(|s| !s.is_empty());
+        let sev_filter = filter
+            .severity
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let needle = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut out = Vec::new();
+        for row in rows.iter() {
+            let service = row.get_str("service")?.unwrap_or("");
+            let severity = row.get_str("severity_text")?.unwrap_or("INFO");
+            let body = row.get_str("body")?.unwrap_or("");
+            let attrs_raw = row.get_str("attributes_json")?.unwrap_or("{}");
+            if let Some(s) = svc_filter
+                && service != s
+            {
+                continue;
+            }
+            if let Some(sev) = &sev_filter {
+                let norm = if sev == "WARNING" {
+                    "WARN"
+                } else {
+                    sev.as_str()
+                };
+                if severity != norm {
+                    continue;
+                }
+            }
+            if let Some(q) = &needle
+                && !body.to_ascii_lowercase().contains(q)
+                && !attrs_raw.to_ascii_lowercase().contains(q)
+                && !service.to_ascii_lowercase().contains(q)
+            {
+                continue;
+            }
+            let ts_ns = row.get_i64("timestamp_ns")?.unwrap_or(0);
+            let attrs: serde_json::Value =
+                serde_json::from_str(attrs_raw).unwrap_or_else(|_| json!({}));
+            out.push(json!({
+                "id": row.get_i64("id")?.unwrap_or(0),
+                "timestamp_ms": ts_ns / 1_000_000,
+                "service": service,
+                "severity": severity,
+                "severity_num": row.get_i64("severity_num")?.unwrap_or(9),
+                "trace_id": row.get_str("trace_id")?.unwrap_or(""),
+                "span_id": row.get_str("span_id")?.unwrap_or(""),
+                "body": body,
+                "attributes": attrs,
+            }));
+            if out.len() >= limit {
+                break;
+            }
+        }
+
+        Ok(json!({ "logs": out }))
+    }
+
+    /// Lists available metric descriptors and returns time-bucketed series (`min`, `avg`, `max`,
+    /// `sum`, `count`) for the selected metric name.
+    ///
+    /// # Errors
+    ///
+    /// Returns any RizzDB query error.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn query_metrics(
+        &self,
+        name: Option<&str>,
+        service: Option<&str>,
+        window_secs: i64,
+    ) -> Result<serde_json::Value> {
+        let now_ns = now_unix_ns();
+        let effective_window = window_secs.clamp(60, 7 * 86_400);
+        let since_ns = now_ns.saturating_sub(effective_window.saturating_mul(1_000_000_000));
+        let limit = self.config.max_scan_rows;
+
+        let mut conn = self.db.connect();
+        let cat_stmt = self.db.prepare(&format!(
+            "SELECT timestamp_ns, name, metric_type, unit, service \
+             FROM otel_metrics \
+             WHERE timestamp_ns >= $1 \
+             ORDER BY timestamp_ns DESC LIMIT {limit}"
+        ))?;
+        let cat_rows = conn.query_prepared(&cat_stmt, &[Value::Int64(since_ns)])?;
+
+        let mut catalog: BTreeMap<String, (String, String, BTreeSet<String>, u64)> =
+            BTreeMap::new();
+        for row in cat_rows.iter() {
+            let mname = row.get_str("name")?.unwrap_or("").to_owned();
+            if mname.is_empty() {
+                continue;
+            }
+            let mtype = row.get_str("metric_type")?.unwrap_or("gauge");
+            let unit = row.get_str("unit")?.unwrap_or("");
+            let svc = row.get_str("service")?.unwrap_or("unknown");
+            let entry = catalog
+                .entry(mname)
+                .or_insert_with(|| (mtype.to_owned(), unit.to_owned(), BTreeSet::new(), 0));
+            entry.2.insert(svc.to_owned());
+            entry.3 += 1;
+        }
+
+        let selected_name = name
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| catalog.keys().next().cloned());
+
+        let metrics_list: Vec<serde_json::Value> = catalog
+            .iter()
+            .map(|(mname, (mtype, unit, svcs, pts))| {
+                json!({
+                    "name": mname,
+                    "type": mtype,
+                    "unit": unit,
+                    "services": svcs.iter().cloned().collect::<Vec<_>>(),
+                    "points": pts,
+                })
+            })
+            .collect();
+
+        let mut series = Vec::new();
+        let mut latest_value: Option<f64> = None;
+        let mut selected_unit = String::new();
+        let mut selected_type = String::new();
+
+        if let Some(target) = &selected_name {
+            if let Some((t, u, _, _)) = catalog.get(target) {
+                selected_type.clone_from(t);
+                selected_unit.clone_from(u);
+            }
+            let pts_rows = if let Some(svc) = service.filter(|s| !s.is_empty()) {
+                let stmt = self.db.prepare(&format!(
+                    "SELECT timestamp_ns, value_f64, count \
+                     FROM otel_metrics \
+                     WHERE name = $1 AND timestamp_ns >= $2 AND service = $3 \
+                     ORDER BY timestamp_ns ASC LIMIT {limit}"
+                ))?;
+                conn.query_prepared(
+                    &stmt,
+                    &[
+                        Value::text(target),
+                        Value::Int64(since_ns),
+                        Value::text(svc),
+                    ],
+                )?
+            } else {
+                let stmt = self.db.prepare(&format!(
+                    "SELECT timestamp_ns, value_f64, count \
+                     FROM otel_metrics \
+                     WHERE name = $1 AND timestamp_ns >= $2 \
+                     ORDER BY timestamp_ns ASC LIMIT {limit}"
+                ))?;
+                conn.query_prepared(&stmt, &[Value::text(target), Value::Int64(since_ns)])?
+            };
+
+            let bucket_count = 30usize;
+            let bucket_span_ns =
+                ((effective_window as i128 * 1_000_000_000) / bucket_count as i128).max(1);
+            let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); bucket_count];
+
+            for row in pts_rows.iter() {
+                let ts_ns = row.get_i64("timestamp_ns")?.unwrap_or(since_ns);
+                let val = row.get_f64("value_f64")?.unwrap_or(0.0);
+                latest_value = Some(val);
+                let rel = i128::from(ts_ns.saturating_sub(since_ns));
+                let idx =
+                    usize::try_from((rel / bucket_span_ns).clamp(0, (bucket_count - 1) as i128))
+                        .unwrap_or(0);
+                buckets[idx].push(val);
+            }
+
+            for (i, vals) in buckets.into_iter().enumerate() {
+                let ts_ms =
+                    ((i128::from(since_ns) + i as i128 * bucket_span_ns) / 1_000_000) as i64;
+                if vals.is_empty() {
+                    series.push(json!({
+                        "ts_ms": ts_ms,
+                        "count": 0,
+                        "min": serde_json::Value::Null,
+                        "avg": serde_json::Value::Null,
+                        "max": serde_json::Value::Null,
+                        "sum": 0.0,
+                    }));
+                } else {
+                    let sum: f64 = vals.iter().sum();
+                    let mn = vals.iter().copied().fold(f64::INFINITY, f64::min);
+                    let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    series.push(json!({
+                        "ts_ms": ts_ms,
+                        "count": vals.len(),
+                        "min": round3(mn),
+                        "avg": round3(sum / vals.len() as f64),
+                        "max": round3(mx),
+                        "sum": round3(sum),
+                    }));
+                }
+            }
+        }
+
+        Ok(json!({
+            "window_secs": effective_window,
+            "selected": selected_name,
+            "type": selected_type,
+            "unit": selected_unit,
+            "latest": latest_value.map(round3),
+            "metrics": metrics_list,
+            "series": series,
+        }))
+    }
+}
+
+fn max_table_id(db: &Database, table: &str) -> Result<i64> {
+    let rows = db.query(&format!("SELECT MAX(id) AS m FROM {table}"))?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    Ok(rows.row(0).get_i64("m")?.unwrap_or(0))
+}
+
+fn count_since(
+    db: &Database,
+    table: &str,
+    ts_col: &str,
+    since_ns: i64,
+    service: Option<&str>,
+) -> Result<u64> {
+    let mut conn = db.connect();
+    let rows = if let Some(svc) = service.filter(|s| !s.is_empty()) {
+        let stmt = db.prepare(&format!(
+            "SELECT COUNT(*) AS c FROM {table} WHERE {ts_col} >= $1 AND service = $2"
+        ))?;
+        conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
+    } else {
+        let stmt = db.prepare(&format!(
+            "SELECT COUNT(*) AS c FROM {table} WHERE {ts_col} >= $1"
+        ))?;
+        conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
+    };
+    let c = rows.row(0).get_i64("c")?.unwrap_or(0);
+    Ok(u64::try_from(c).unwrap_or(0))
+}
+
+fn count_error_logs_since(db: &Database, since_ns: i64, service: Option<&str>) -> Result<u64> {
+    let mut conn = db.connect();
+    let rows = if let Some(svc) = service.filter(|s| !s.is_empty()) {
+        let stmt = db.prepare(
+            "SELECT COUNT(*) AS c FROM otel_logs \
+             WHERE timestamp_ns >= $1 AND service = $2 AND severity_num >= 17",
+        )?;
+        conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
+    } else {
+        let stmt = db.prepare(
+            "SELECT COUNT(*) AS c FROM otel_logs \
+             WHERE timestamp_ns >= $1 AND severity_num >= 17",
+        )?;
+        conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
+    };
+    let c = rows.row(0).get_i64("c")?.unwrap_or(0);
+    Ok(u64::try_from(c).unwrap_or(0))
+}
+
+fn collect_number_points(
+    next_id: &AtomicI64,
+    service: &str,
+    name: &str,
+    metric_type: &str,
+    unit: &str,
+    dps: Option<&serde_json::Value>,
+    out: &mut Vec<Vec<Value>>,
+) {
+    let Some(arr) = dps.and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    for dp in arr {
+        let ts_ns = json_i64(dp.get("timeUnixNano")).unwrap_or_else(now_unix_ns);
+        #[allow(clippy::cast_precision_loss)]
+        let val = json_f64(dp.get("asDouble"))
+            .or_else(|| json_i64(dp.get("asInt")).map(|i| i as f64))
+            .unwrap_or(0.0);
+        let attrs = parse_otlp_attributes(dp.get("attributes"));
+        let attrs_json = serde_json::Value::Object(attrs).to_string();
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        out.push(vec![
+            Value::Int64(id),
+            Value::Int64(ts_ns),
+            Value::text(service),
+            Value::text(name),
+            Value::text(metric_type),
+            Value::text(unit),
+            Value::float(val),
+            Value::Int64(1),
+            Value::text(&attrs_json),
+        ]);
+    }
+}
+
+fn extract_service_name(resource: Option<&serde_json::Value>) -> String {
+    let attrs = parse_otlp_attributes(resource.and_then(|r| r.get("attributes")));
+    let s = attr_str(&attrs, &["service.name"]);
+    if s.is_empty() {
+        "unknown".to_owned()
+    } else {
+        s
+    }
+}
+
+fn parse_otlp_attributes(val: Option<&serde_json::Value>) -> Map<String, serde_json::Value> {
+    let mut out = Map::new();
+    let Some(arr) = val.and_then(serde_json::Value::as_array) else {
+        return out;
+    };
+    for item in arr {
+        let Some(key) = item.get("key").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if let Some(v) = item.get("value") {
+            out.insert(key.to_owned(), decode_otlp_any_value(v));
+        }
+    }
+    out
+}
+
+fn decode_otlp_any_value(v: &serde_json::Value) -> serde_json::Value {
+    if let Some(s) = v.get("stringValue").and_then(serde_json::Value::as_str) {
+        return serde_json::Value::String(s.to_owned());
+    }
+    if let Some(i) = json_i64(v.get("intValue")) {
+        return json!(i);
+    }
+    if let Some(f) = json_f64(v.get("doubleValue")) {
+        return json!(f);
+    }
+    if let Some(b) = v.get("boolValue").and_then(serde_json::Value::as_bool) {
+        return serde_json::Value::Bool(b);
+    }
+    if let Some(arr) = v
+        .get("arrayValue")
+        .and_then(|a| a.get("values"))
+        .and_then(serde_json::Value::as_array)
+    {
+        return serde_json::Value::Array(arr.iter().map(decode_otlp_any_value).collect());
+    }
+    if let Some(kv) = v.get("kvlistValue").and_then(|k| k.get("values")) {
+        return serde_json::Value::Object(parse_otlp_attributes(Some(kv)));
+    }
+    v.clone()
+}
+
+fn extract_any_value_text(v: Option<&serde_json::Value>) -> String {
+    let Some(v) = v else {
+        return String::new();
+    };
+    if let Some(s) = v.get("stringValue").and_then(serde_json::Value::as_str) {
+        return s.to_owned();
+    }
+    if let Some(s) = v.as_str() {
+        return s.to_owned();
+    }
+    decode_otlp_any_value(v).to_string()
+}
+
+fn attr_str(attrs: &Map<String, serde_json::Value>, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(v) = attrs.get(*k) {
+            if let Some(s) = v.as_str() {
+                return s.to_owned();
+            }
+            if !v.is_null() {
+                return v.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn attr_i64(attrs: &Map<String, serde_json::Value>, keys: &[&str]) -> i64 {
+    for k in keys {
+        if let Some(v) = attrs.get(*k)
+            && let Some(i) = json_i64(Some(v))
+        {
+            return i;
+        }
+    }
+    0
+}
+
+fn json_str(v: Option<&serde_json::Value>) -> String {
+    v.and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn json_i64(v: Option<&serde_json::Value>) -> Option<i64> {
+    let v = v?;
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    if let Some(u) = v.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    v.as_str().and_then(|s| s.parse::<i64>().ok())
+}
+
+fn json_f64(v: Option<&serde_json::Value>) -> Option<f64> {
+    let v = v?;
+    if let Some(f) = v.as_f64() {
+        return Some(f);
+    }
+    v.as_str().and_then(|s| s.parse::<f64>().ok())
+}
+
+fn normalize_severity(raw: &str, sev_num: i64) -> &'static str {
+    match raw.to_ascii_uppercase().as_str() {
+        "TRACE" => "TRACE",
+        "DEBUG" => "DEBUG",
+        "INFO" => "INFO",
+        "WARN" | "WARNING" => "WARN",
+        "ERROR" => "ERROR",
+        "FATAL" | "CRITICAL" => "FATAL",
+        _ => match sev_num {
+            1..=4 => "TRACE",
+            5..=8 => "DEBUG",
+            9..=12 => "INFO",
+            13..=16 => "WARN",
+            17..=20 => "ERROR",
+            21.. => "FATAL",
+            _ => "INFO",
+        },
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((p / 100.0) * sorted.len() as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[idx]
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1_000.0).round() / 1_000.0
+}
