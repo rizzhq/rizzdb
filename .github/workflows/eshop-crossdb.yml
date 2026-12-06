@@ -1,0 +1,75 @@
+name: E-Shop Cross-DB Benchmark
+
+# Reproducible 3-way e-shop domain benchmark (RizzDB pgwire vs PostgreSQL 16 vs SQLite WAL)
+# exercising identical storefront + administration OLTP and live HTAP queries, checking exact
+# result agreement (`results_agree == true`), and validating OTLP export into `rizzdb-otel`.
+on:
+  workflow_dispatch:
+    inputs:
+      products:
+        description: "Catalog products count"
+        default: "2000"
+      users:
+        description: "Users count"
+        default: "2000"
+      orders:
+        description: "Initial orders count"
+        default: "6000"
+      ops:
+        description: "Measured operations per scenario"
+        default: "200"
+
+jobs:
+  eshop-crossdb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: bench_password
+          POSTGRES_DB: eshop_bench
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install psycopg v3
+        run: python3 -m pip install --quiet "psycopg[binary]>=3.2"
+      - name: Build release rizzdb-server and rizzdb-otel
+        run: cargo build --release -p rizzdb --bin rizzdb-server -p rizzdb-otel --bin rizzdb-otel
+      - name: Run 3-way e-shop cross-DB benchmark with live rizzdb-otel collector
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: postgres
+          PGPASSWORD: bench_password
+          PGDATABASE: eshop_bench
+        run: |
+          OTEL_DIR=$(mktemp -d)
+          ./target/release/rizzdb-otel --data "$OTEL_DIR" --listen 127.0.0.1:4318 &
+          OTEL_PID=$!
+          trap 'kill "$OTEL_PID" 2>/dev/null || true' EXIT
+          sleep 1
+          python3 scripts/bench/eshop_crossdb.py \
+            --engines rizzdb-pgwire,postgres,sqlite \
+            --rizzdb-server-bin target/release/rizzdb-server \
+            --products "${{ inputs.products || '2000' }}" \
+            --users "${{ inputs.users || '2000' }}" \
+            --orders "${{ inputs.orders || '6000' }}" \
+            --ops "${{ inputs.ops || '200' }}" \
+            --otlp-endpoint http://127.0.0.1:4318 \
+            --out-json eshop-crossdb.json | tee "$GITHUB_STEP_SUMMARY"
+          curl -sf http://127.0.0.1:4318/api/otel/overview | jq '{requests: .kpis.total_requests, spans: .kpis.total_spans, metrics: .kpis.total_metrics}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eshop-crossdb-results
+          path: eshop-crossdb.json
