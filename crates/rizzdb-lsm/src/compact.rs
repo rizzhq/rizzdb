@@ -1038,6 +1038,14 @@ impl Compaction {
                     self.stats.values_nulled += 1;
                 }
                 w.push_columns(e.key, e.ts, columns, j, &self.nulled)?;
+            } else if let Some(bytes) = e
+                .stored_bytes()
+                .filter(|_| self.nulled.is_empty() && w.is_entries())
+            {
+                // An input of entries into an output of entries: the cursor checked the
+                // bytes as a decode does, and the codec is canonical, so they are what an
+                // encode of the decoded row writes.
+                w.push(e.key, e.ts, Some(bytes))?;
             } else {
                 let nulled = match e.value() {
                     Some(RunValue::Row(row))
