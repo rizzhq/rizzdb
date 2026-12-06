@@ -613,6 +613,7 @@ name = "rizzdb-demo-shop"
 version = "0.1.0"
 dependencies = [
  "rizzdb",
+ "rizzdb-otel",
  "serde_json",
  "tempfile",
  "ureq",
@@ -690,6 +691,16 @@ dependencies = [
  "rizzdb-core",
  "rizzdb-query",
  "rizzdb-seed",
+]
+
+[[package]]
+name = "rizzdb-otel"
+version = "0.1.0"
+dependencies = [
+ "rizzdb",
+ "serde_json",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

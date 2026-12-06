@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, read, write};
+use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, RwLock, lock, read, write};
 use rizzdb_core::{
     ColumnId, Error, IndexDef, IndexId, IndexKind, Result, Row, RowId, TableDef, TableId,
     Timestamp, Value,
@@ -83,6 +83,7 @@ pub(crate) struct LiveFts {
     pub(crate) inner: RwLock<FtsIndex>,
     pub(crate) dirty: AtomicBool,
     pub(crate) last_ts: AtomicU64,
+    pub(crate) persist_lock: Mutex<()>,
 }
 
 /// Registry of all live [`IndexKind::Fulltext`] indexes on an [`EngineInner`].
@@ -124,6 +125,7 @@ impl FtsStore {
             inner: RwLock::new(index),
             dirty: AtomicBool::new(dirty),
             last_ts: AtomicU64::new(ts.get()),
+            persist_lock: Mutex::new(()),
         });
         {
             let mut map = write(&self.by_index);
@@ -205,6 +207,7 @@ impl FtsStore {
 
     /// Atomically persists a single [`LiveFts`] to `fts-{id:08}.fts` via `vfs`.
     pub(crate) fn persist_one(live: &LiveFts, vfs: &dyn Vfs, through_ts: Timestamp) -> Result<()> {
+        let _persist_guard = lock(&live.persist_lock);
         let ts = through_ts.get().max(live.last_ts.load(Ordering::Acquire));
         let bytes = {
             let fts = read(&live.inner);

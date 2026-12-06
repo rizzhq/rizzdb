@@ -1,0 +1,20 @@
+[package]
+name = "rizzdb-otel"
+version = "0.1.0"
+description = "Self-contained OpenTelemetry (OTLP/HTTP JSON) observability backend and Monitoring UI on RizzDB."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rizzdb.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+ureq.workspace = true
