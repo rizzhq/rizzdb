@@ -13,9 +13,8 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0013 — Complete e-shop with administration and cross-DB benchmark](milestones/0013-complete-e-shop-with-administration-and-cross-db.md):
-  end-to-end e-shop (users, full order lifecycle, inventory, logistics, reviews, admin
-  analytics) running identical workloads against RizzDB, PostgreSQL, and SQLite.
+- No active milestone — ready to select the next milestone with the user (`MS-0009`, `MS-0010`,
+  or `MS-0011`).
 
 ## Next
 
@@ -49,3 +48,7 @@ scripts/records.py issue next                       # what to work on
 - [MS-0012 — Observability and OTel analytics with Monitoring UI](milestones/0012-observability-and-otel-analytics-with-monitoring.md):
   closed on 2026-12-06; E1–E4 met (`rizzdb-otel` OTLP/HTTP JSON ingest on column-primary tables,
   retention, GCP Monitoring-style UI, and live demo-shop dogfooding at `/monitoring`).
+- [MS-0013 — Complete e-shop with administration and cross-DB benchmark](milestones/0013-complete-e-shop-with-administration-and-cross-db.md):
+  closed on 2026-12-06; E1–E4 met (complete e-shop storefront + 6-tab `/admin` console over
+  live RizzDB tables, verified under hot-SKU contention and Playwright walkthrough, plus 3-way
+  cross-DB benchmark against PostgreSQL 16 and SQLite WAL with `results_agree = true`).
