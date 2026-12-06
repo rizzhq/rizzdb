@@ -1385,7 +1385,7 @@ impl<'a> Touched<'a> {
         // A group of a cluster holds each column's chunk in another place: the chunks this
         // row still needs are hinted together, so a latency-bound disk has them in flight
         // while they are read one after another (ADR-0034, amendment of 2026-12-04).
-        if !self.run.group_is_contiguous(self.g) {
+        if !self.run.group_is_contiguous(self.g) && self.slots.iter().any(Option::is_none) {
             let all: Vec<usize> = match slots {
                 None => (0..width).collect(),
                 Some(slots) => slots.iter().copied().filter(|c| *c < width).collect(),

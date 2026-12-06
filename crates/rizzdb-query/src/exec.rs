@@ -1310,6 +1310,46 @@ pub(crate) fn run_each(
     Ok(())
 }
 
+/// Runs `plan`'s scan and residual predicate, collecting only matching `RowId`s without
+/// materializing projected output columns.
+pub(crate) fn matching_row_ids(reader: &impl Reader, plan: &Plan) -> Result<Vec<RowId>> {
+    if reader.table_def(plan.table)? != plan.def {
+        return Err(Error::SchemaChanged { table: plan.table });
+    }
+    let layout = Layout(&plan.needed);
+    let mut out = Vec::new();
+    let mut consume = |batch: Batch| -> Result<()> {
+        if batch.row_ids.is_empty() {
+            return Ok(());
+        }
+        if plan.residual.is_some() {
+            let sel = select(plan.residual.as_ref(), &batch, &layout);
+            out.reserve(sel.len());
+            for i in sel {
+                out.push(batch.row_ids[i]);
+            }
+        } else {
+            out.extend_from_slice(&batch.row_ids);
+        }
+        crate::budget::check()?;
+        Ok(())
+    };
+    match scan(reader, plan)? {
+        Input::One(Some(batch)) => {
+            crate::budget::charge_batch(&batch);
+            crate::budget::check()?;
+            consume(batch)?;
+        }
+        Input::One(None) => {}
+        Input::Stream(stream) => {
+            for batch in stream {
+                consume(batch?)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Runs a plan to a result set (columnar; one batch per non-empty result today, not
 /// guaranteed). A plan whose table's definition at `reader`'s snapshot differs from the one
 /// it was made under (a column added, dropped or renamed since) returns `SchemaChanged`: its

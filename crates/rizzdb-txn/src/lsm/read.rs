@@ -621,8 +621,12 @@ impl TableReader for LsmAuthority {
 
     fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
+        let key_bytes = key.as_bytes();
+        if let Some((id, _)) = self.row_cache.get(key_bytes, ts) {
+            return Ok(Some(id));
+        }
         let root = self.load();
-        Ok(Self::owner_in(&root, key.as_bytes(), ts)?.map(row_id))
+        Ok(Self::owner_in(&root, key_bytes, ts)?.map(row_id))
     }
 
     /// Phase 23 (ADR-0029 decision 3): one root; the merged index tree from `prefix`, runs
@@ -888,6 +892,16 @@ impl TableReader for LsmAuthority {
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         crate::chunked::key_range(self, ts, range, projection)
     }
+
+    fn scan_rows_filtered<'a>(
+        &'a self,
+        ts: Timestamp,
+        def: &'a TableDef,
+        filter: &'a [ValueRange],
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        assert_outside_commit_section();
+        LsmFilteredRowScan::open(self, ts, def, filter)
+    }
 }
 
 /// Walks at most `max ≥ 1` keys of `cursor` (the row tree) at `ts`, stopping after `until`;
@@ -923,6 +937,134 @@ fn walk_rows(
         if let Some((t, Some(RunValue::Row(row)))) = kv.version {
             chunk.rows.push((row_id(seq), t, row));
         }
+    }
+}
+
+/// One-pass whole-row scan over an LSM row tree reading blocks outside the cache and checking
+/// pushed [`ValueRange`] predicates on projected slots before decoding non-matching rows.
+struct LsmFilteredRowScan<'a> {
+    _root: rizzdb_base::sync::Arc<LsmRoot>,
+    cursor: MergeCursor,
+    ts: Timestamp,
+    table_id: rizzdb_core::TableId,
+    slots: Vec<usize>,
+    checks: Vec<(usize, &'a ValueRange, &'a Value)>,
+    vals_buf: Vec<Option<Value>>,
+    key_buf: Vec<u8>,
+    done: bool,
+}
+
+impl<'a> LsmFilteredRowScan<'a> {
+    fn open(
+        table: &LsmAuthority,
+        ts: Timestamp,
+        def: &'a TableDef,
+        filter: &'a [ValueRange],
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        let mut slots = Vec::new();
+        let mut checks = Vec::with_capacity(filter.len());
+        let mut empty = false;
+        for range in filter {
+            if range.column.index() >= def.columns.len() {
+                return Err(Error::UnknownColumnName {
+                    name: format!("column {}", range.column.index()),
+                });
+            }
+            if def.is_dropped(range.column) {
+                empty = true;
+                break;
+            }
+            let slot = range.column.index();
+            let pos = match slots.iter().position(|&s| s == slot) {
+                Some(p) => p,
+                None => {
+                    let p = slots.len();
+                    slots.push(slot);
+                    p
+                }
+            };
+            checks.push((pos, range, def.default_of(range.column)));
+        }
+        let root = table.load();
+        let cursor = MergeCursor::new_lazy(&root.row_mems(), root.version.rows())?;
+        let vals_buf = Vec::with_capacity(slots.len());
+        Ok(Box::new(Self {
+            _root: root,
+            cursor,
+            ts,
+            table_id: table.def.id,
+            slots,
+            checks,
+            vals_buf,
+            key_buf: Vec::with_capacity(8),
+            done: empty,
+        }))
+    }
+}
+
+impl ChunkedRead for LsmFilteredRowScan<'_> {
+    fn next_chunk(&mut self, max: usize) -> Result<crate::table::ReadChunk> {
+        crate::chunked::check_chunk_max(max)?;
+        assert_outside_commit_section();
+        if self.done {
+            return Ok(crate::table::ReadChunk {
+                fetched: Fetched::Rows(Vec::new()),
+                examined_through: None,
+                more: false,
+            });
+        }
+        let mut rows = Vec::new();
+        let mut last = None;
+        let mut visited = 0;
+        let slots = &self.slots;
+        let checks = &self.checks;
+        let vals_buf = &mut self.vals_buf;
+        let table_id = self.table_id;
+        while visited < max {
+            let next = self
+                .cursor
+                .next_key_filtered_row(self.ts, &mut self.key_buf, |e| {
+                    if checks.is_empty() {
+                        return Ok(true);
+                    }
+                    let is_put = e.value_columns_into(slots, vals_buf).map_err(|reason| {
+                        Error::StorageCorrupted {
+                            file: format!("table {table_id}"),
+                            offset: 0,
+                            reason,
+                        }
+                    })?;
+                    if !is_put {
+                        return Ok(false);
+                    }
+                    for &(pos, range, default) in checks {
+                        let v = vals_buf[pos].as_ref().unwrap_or(default);
+                        if !range.matches(v) {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })?;
+            let Some(matched) = next else {
+                self.done = true;
+                return Ok(crate::table::ReadChunk {
+                    fetched: Fetched::Rows(rows),
+                    examined_through: last,
+                    more: false,
+                });
+            };
+            let seq = rizzdb_lsm::key::row_sequence(&self.key_buf).expect("row keys are 8 bytes");
+            visited += 1;
+            last = Some(row_id(seq));
+            if let Some((t, row)) = matched {
+                rows.push((row_id(seq), t, row));
+            }
+        }
+        Ok(crate::table::ReadChunk {
+            fetched: Fetched::Rows(rows),
+            examined_through: last,
+            more: true,
+        })
     }
 }
 

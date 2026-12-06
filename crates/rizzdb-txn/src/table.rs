@@ -297,6 +297,22 @@ pub trait TableReader: Send + Sync {
         })
     }
 
+    /// Scans committed rows visible at `ts` in `RowId` order as [`Fetched::Rows`], optionally
+    /// evaluating `filter` ranges on projected slots before decoding non-matching rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::scan`].
+    fn scan_rows_filtered<'a>(
+        &'a self,
+        ts: Timestamp,
+        def: &'a TableDef,
+        filter: &'a [ValueRange],
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        let _ = (def, filter);
+        self.scan(ts, RowIdRange::all(), Projection::Rows, &[])
+    }
+
     /// [`TableReader::scan`] of `columns` of the whole table, without a filter, as a read that
     /// borrows nothing: a background task keeps it between its steps (it holds the storage's
     /// files of its moment, no lock).

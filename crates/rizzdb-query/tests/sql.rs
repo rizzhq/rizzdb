@@ -3384,3 +3384,135 @@ fn like_pushdown_matches_row_scan_with_overlay_and_nulls() {
         tx.commit().unwrap();
     }
 }
+
+#[test]
+fn predicate_update_and_delete_across_row_and_column_storage_with_indexes_and_overlay() {
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(1250));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, code INT NOT NULL, qty INT NOT NULL, note TEXT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE INDEX items_grp ON items (grp)").unwrap();
+        execute_sql(&engine, "CREATE UNIQUE INDEX items_code ON items (code)").unwrap();
+        assert!(engine.settle(std::time::Duration::from_secs(5)).unwrap());
+
+        let mut tx = engine.begin();
+        for i in 1..=60i64 {
+            execute_sql_in_txn(
+                &mut tx,
+                &format!(
+                    "INSERT INTO items VALUES ({i}, {}, {}, {}, 'row-{i}')",
+                    i % 5,
+                    i * 10,
+                    i
+                ),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        engine.checkpoint_flushing().unwrap();
+
+        // 1. Predicate UPDATE touching a non-indexed column (writes WAL Patch) and a second
+        //    statement in the same transaction touching an indexed column + own-write overlay.
+        let mut tx = engine.begin();
+        execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO items VALUES (101, 2, 1010, 5, 'own-101')",
+        )
+        .unwrap();
+        let SqlResult::Affected(n) = execute_sql_in_txn(
+            &mut tx,
+            "UPDATE items SET qty = qty + 10, note = 'patched' WHERE qty <= 15",
+        )
+        .unwrap() else {
+            panic!("expected affected");
+        };
+        assert_eq!(n, 16, "{storage}: 15 committed + 1 own insert");
+
+        // Follow-up UPDATE on an indexed column of already-patched rows must keep index entries exact.
+        let SqlResult::Affected(n2) = execute_sql_in_txn(
+            &mut tx,
+            "UPDATE items SET grp = 9 WHERE note = 'patched' AND qty >= 20 AND qty <= 25",
+        )
+        .unwrap() else {
+            panic!("expected affected");
+        };
+        assert_eq!(n2, 6, "{storage}: ids 10..=15");
+
+        // Predicate DELETE covering both committed rows, previously patched rows, and own insert.
+        let SqlResult::Affected(del_n) =
+            execute_sql_in_txn(&mut tx, "DELETE FROM items WHERE grp = 9 OR id = 101").unwrap()
+        else {
+            panic!("expected affected");
+        };
+        assert_eq!(del_n, 7, "{storage}: 6 moved to grp=9 + own insert 101");
+        tx.commit().unwrap();
+
+        // Verify via table scan, index scan, and after reopen (WAL Patch + Delete replay).
+        drop(engine);
+        let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+        let SqlResult::Query(rs) = execute_sql(
+            &reopened,
+            "SELECT COUNT(*), SUM(qty) FROM items WHERE note = 'patched'",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        // ids 1..=9 remain patched (ids 10..=15 and 101 were deleted): sum(11..=19) = 135.
+        assert_eq!(
+            rs.to_rows(),
+            vec![vec![Value::Int64(9), Value::Int64(135)]],
+            "{storage}: reopened patched rows"
+        );
+        let SqlResult::Query(ix_rs) =
+            execute_sql(&reopened, "SELECT COUNT(*) FROM items WHERE grp = 9").unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(ix_rs.to_rows(), vec![vec![Value::Int64(0)]], "{storage}");
+
+        // Unique violation within one predicate UPDATE batch is rejected cleanly.
+        let err = execute_sql(&reopened, "UPDATE items SET code = 9999 WHERE id <= 3");
+        assert!(
+            matches!(err, Err(Error::UniqueViolation { .. })),
+            "{storage}: expected UniqueViolation, got {err:?}"
+        );
+
+        // Primary key unchanged succeeds, primary key changed fails.
+        let SqlResult::Affected(same_pk) =
+            execute_sql(&reopened, "UPDATE items SET id = id WHERE id = 1").unwrap()
+        else {
+            panic!("expected affected");
+        };
+        assert_eq!(same_pk, 1, "{storage}");
+        let pk_err = execute_sql(&reopened, "UPDATE items SET id = id + 1000 WHERE id = 1");
+        assert!(
+            matches!(pk_err, Err(Error::PrimaryKeyChanged { .. })),
+            "{storage}: expected PrimaryKeyChanged, got {pk_err:?}"
+        );
+
+        // Indexed predicate DELETE (empty column projection on OrderedIndex scan).
+        let SqlResult::Affected(idx_del) =
+            execute_sql(&reopened, "DELETE FROM items WHERE grp = 1").unwrap()
+        else {
+            panic!("expected affected");
+        };
+        assert!(idx_del > 0, "{storage}");
+        let SqlResult::Query(after_idx_del) =
+            execute_sql(&reopened, "SELECT COUNT(*) FROM items WHERE grp = 1").unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            after_idx_del.to_rows(),
+            vec![vec![Value::Int64(0)]],
+            "{storage}"
+        );
+    }
+}

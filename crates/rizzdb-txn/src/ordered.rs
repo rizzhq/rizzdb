@@ -93,6 +93,14 @@ impl crate::Txn<'_> {
                 // The Phase 30a recheck of every committed row against its entry.
                 drop(self.index_rows(i, table, read.clone())?);
             }
+            if columns.is_empty() {
+                let mut row_ids: Vec<RowId> = read.into_iter().map(|(_, id, _)| id).collect();
+                row_ids.sort_unstable();
+                return Ok(rizzdb_core::Batch {
+                    row_ids,
+                    columns: Vec::new(),
+                });
+            }
             let def = self.def_of(table)?.clone();
             let mut own: Vec<(RowId, &Row)> = read
                 .iter()

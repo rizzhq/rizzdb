@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use rizzdb_core::{Column, Physical, Row, Timestamp, Value};
-use rizzdb_log::codec::{Reader, append_walked_row_slots, get_walked_row_slots, skip_row};
+use rizzdb_log::codec::{Reader, append_walked_row_slots, skip_row};
 
 use super::{RunValue, TRAILER_LEN, Tree, count_row_materialized, decode_value, get_bytes, u32_at};
 use crate::colblock::ColumnSpec;
@@ -539,11 +539,25 @@ impl Block {
         i: usize,
         slots: &[usize],
     ) -> std::result::Result<Option<Vec<Option<Value>>>, String> {
-        let project = |row: &Row| {
-            slots
-                .iter()
-                .map(|s| row.values().get(*s).cloned())
-                .collect::<Vec<_>>()
+        let mut out = Vec::with_capacity(slots.len());
+        if self.value_columns_into(i, slots, &mut out)? {
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Like [`Block::value_columns`], reusing `out` and returning `Ok(true)` for a put or
+    /// `Ok(false)` for a tombstone.
+    pub fn value_columns_into(
+        &self,
+        i: usize,
+        slots: &[usize],
+        out: &mut Vec<Option<Value>>,
+    ) -> std::result::Result<bool, String> {
+        let project = |row: &Row, out: &mut Vec<Option<Value>>| {
+            out.clear();
+            out.extend(slots.iter().map(|s| row.values().get(*s).cloned()));
         };
         if let Values::LazyEntries {
             raw,
@@ -553,10 +567,13 @@ impl Block {
         } = &self.values
         {
             let Some((start, end)) = ranges[i] else {
-                return Ok(None);
+                return Ok(false);
             };
             match cells[i].get() {
-                Some(Ok(Some(RunValue::Row(row)))) => return Ok(Some(project(row))),
+                Some(Ok(Some(RunValue::Row(row)))) => {
+                    project(row, out);
+                    return Ok(true);
+                }
                 Some(Ok(_)) => return Err("a row-tree value that is not a row".to_owned()),
                 Some(Err(e)) => return Err(e.clone()),
                 None => {}
@@ -566,11 +583,15 @@ impl Block {
             }
             let mut r = Reader::new(&raw[start as usize..end as usize]);
             // The block's decode walked the whole row (`skip_row`).
-            return Ok(Some(get_walked_row_slots(&mut r, slots)?));
+            rizzdb_log::codec::get_walked_row_slots_into(&mut r, slots, out)?;
+            return Ok(true);
         }
         match self.value(i)? {
-            None => Ok(None),
-            Some(RunValue::Row(row)) => Ok(Some(project(row))),
+            None => Ok(false),
+            Some(RunValue::Row(row)) => {
+                project(row, out);
+                Ok(true)
+            }
             Some(RunValue::Owner(_)) => Err("value_columns of a key-tree entry".to_owned()),
         }
     }

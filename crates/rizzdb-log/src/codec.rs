@@ -467,10 +467,26 @@ pub fn get_walked_row_slots(
     r: &mut Reader<'_>,
     slots: &[usize],
 ) -> DecodeResult<Vec<Option<Value>>> {
+    let mut out = Vec::with_capacity(slots.len());
+    get_walked_row_slots_into(r, slots, &mut out)?;
+    Ok(out)
+}
+
+/// Like [`get_walked_row_slots`], writing into `out` to avoid a per-row vector allocation.
+///
+/// # Errors
+///
+/// The rule that failed.
+pub fn get_walked_row_slots_into(
+    r: &mut Reader<'_>,
+    slots: &[usize],
+    out: &mut Vec<Option<Value>>,
+) -> DecodeResult<()> {
     let n = r.count(1)?;
-    let mut out = vec![None; slots.len()];
+    out.clear();
+    out.resize(slots.len(), None);
     let Some(last) = slots.iter().max() else {
-        return Ok(out);
+        return Ok(());
     };
     for slot in 0..n.min(last + 1) {
         if slots.contains(&slot) {
@@ -484,7 +500,7 @@ pub fn get_walked_row_slots(
             pass_value(r)?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// [`get_walked_row_slots`] into columns: appends to `cols[c]` the value of stored slot `s`
