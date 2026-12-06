@@ -1,0 +1,13 @@
+[package]
+name = "rizzdb-standing-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Single multi-engine standing comparison driver for RizzDB, PostgreSQL, and SQLite."
+
+[dependencies]
+rizzdb-bench = { path = "../../crates/rizzdb-bench" }
+rizzdb-txn = { path = "../../crates/rizzdb-txn" }
+postgres = "0.19"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"

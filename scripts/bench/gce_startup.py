@@ -345,8 +345,44 @@ COMPARE_WRITE = (
     *_compare("pd", "write,mixed"),
 )
 
+# Standing comparison table (docs/experiments/comparison-table.md): 4-thread OLTP vs PostgreSQL,
+# 1-thread embedded vs SQLite (bundled rusqlite), and 10M order_lines analytics vs DuckDB
+# (v1.5.6 default/1-thread and v1.1.3 1-thread), 3 seeds/runs each, plus per-command wall times.
+STANDING = "scripts/bench/standing_table.py"
+STANDING_DRIVER = "target/standing/release/rizzdb-standing-driver"
+STANDING_TABLE = (
+    Cmd("standing-setup", ("python3", STANDING, "setup", "--repo", ".", "--out", "{out}")),
+    *(
+        Cmd(
+            f"standing-oltp-pg-s{s}",
+            ("python3", STANDING, "oltp-pg", "--driver", STANDING_DRIVER, "--nvme", "{nvme}",
+             "--out", "{out}", "--seed", str(s)),
+        )
+        for s in (1, 2, 3)
+    ),
+    *(
+        Cmd(
+            f"standing-oltp-sqlite-s{s}",
+            ("python3", STANDING, "oltp-sqlite", "--driver", STANDING_DRIVER, "--nvme", "{nvme}",
+             "--out", "{out}", "--seed", str(s)),
+        )
+        for s in (1, 2, 3)
+    ),
+    *(
+        Cmd(
+            f"standing-analytics-r{r}",
+            ("python3", STANDING, "analytics", "--driver", STANDING_DRIVER,
+             "--compare", "scripts/bench/compare-results.py",
+             "--nvme", "{nvme}", "--out", "{out}", "--run-idx", str(r)),
+        )
+        for r in (1, 2, 3)
+    ),
+    Cmd("standing-summary", ("python3", STANDING, "summarize", "--out", "{out}")),
+)
+
 SUITES = {
     "compare-write": COMPARE_WRITE,
+    "standing-table": STANDING_TABLE,
     "smoke": (
         Fio("nvme"),
         Fio("pd"),
