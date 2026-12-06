@@ -269,6 +269,7 @@ fn pgwire_server_end_to_end_tcp_sessions_transactions_and_clean_shutdown() {
         db,
         ServerConfig {
             listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
         },
     )
     .unwrap();

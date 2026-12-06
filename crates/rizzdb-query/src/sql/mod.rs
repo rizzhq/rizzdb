@@ -3,6 +3,7 @@
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX`.
 
 pub(crate) mod binder;
+mod describe;
 mod expr_eval;
 mod lexer;
 mod parser;
@@ -20,6 +21,7 @@ use crate::reader::Reader;
 use crate::rewrite::optimize;
 use crate::{CmpOp, Order, ResultSet, run};
 
+pub use describe::PreparedDescription;
 pub use parser::{
     AlterTableOp, ColRef, CteDef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt,
     SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
@@ -139,6 +141,29 @@ impl PreparedSql {
             }
         }
         exec_stmt_on_engine(engine, &self.stmt, params)
+    }
+
+    /// Describes this prepared statement's parameter types and output columns against `reader`
+    /// without executing it (used by PostgreSQL Extended Query `Describe`).
+    pub fn describe(&self, reader: &impl Reader) -> Result<PreparedDescription> {
+        describe::describe_stmt(reader, &self.stmt, self.param_count)
+    }
+
+    /// Formats the PostgreSQL `CommandComplete` tag for this statement and its execution result.
+    pub fn command_tag(&self, affected: Option<usize>) -> String {
+        match &self.stmt {
+            Statement::Select(_) => format!("SELECT {}", affected.unwrap_or(0)),
+            Statement::Explain { .. } => "EXPLAIN".to_owned(),
+            Statement::Insert { .. } => format!("INSERT 0 {}", affected.unwrap_or(0)),
+            Statement::Update { .. } => format!("UPDATE {}", affected.unwrap_or(0)),
+            Statement::Delete { .. } => format!("DELETE {}", affected.unwrap_or(0)),
+            Statement::CreateTable { .. } => "CREATE TABLE".to_owned(),
+            Statement::CreateIndex { .. } => "CREATE INDEX".to_owned(),
+            Statement::DropTable { .. } => "DROP TABLE".to_owned(),
+            Statement::DropIndex { .. } => "DROP INDEX".to_owned(),
+            Statement::AlterTable { .. } => "ALTER TABLE".to_owned(),
+            Statement::Truncate { .. } => "TRUNCATE TABLE".to_owned(),
+        }
     }
 
     fn check_params(&self, params: &[Value]) -> Result<()> {
