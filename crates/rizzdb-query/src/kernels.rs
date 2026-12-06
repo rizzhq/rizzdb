@@ -1927,15 +1927,28 @@ impl Kernel {
             if stop == len {
                 return Step::Done;
             }
-            if !self.grow(keys[stop]) {
-                let (lo, hi) = keys[stop..]
-                    .iter()
-                    .fold((i64::MAX, i64::MIN), |(lo, hi), &k| (lo.min(k), hi.max(k)));
-                let span = i128::from(hi) - i128::from(lo) + 1;
-                return if span > MAX_SPAN as i128 || self.since_rebase < self.slots as u64 {
-                    Step::Rest { from: stop }
-                } else {
-                    Step::Rebase { from: stop, lo, hi }
+            let key = keys[stop];
+            // Before growing the dense window by a wide jump on very few rows, check whether
+            // the remaining batch already exceeds `MAX_SPAN`; if so, hand straight to the
+            // sparse table without allocating a multi-megabyte dense array that will overflow.
+            let wide_jump = if self.slots > 0 && self.since_rebase < 256 && len - stop >= 64 {
+                let base = i128::from(self.base);
+                let top = base + self.slots as i128 - 1;
+                let span = top.max(i128::from(key)) - base.min(i128::from(key)) + 1;
+                span > 256 && span <= MAX_SPAN as i128
+            } else {
+                false
+            };
+            if wide_jump && batch_span_within_max(&keys[stop..]).is_none() {
+                return Step::Rest { from: stop };
+            }
+            if !self.grow(key) {
+                if self.since_rebase < self.slots as u64 {
+                    return Step::Rest { from: stop };
+                }
+                return match batch_span_within_max(&keys[stop..]) {
+                    Some((lo, hi)) => Step::Rebase { from: stop, lo, hi },
+                    None => Step::Rest { from: stop },
                 };
             }
             from = stop;
@@ -2040,6 +2053,22 @@ impl Kernel {
             })
             .collect()
     }
+}
+
+/// Returns `(lo, hi)` of `keys` if its span fits within [`MAX_SPAN`], stopping as soon as the
+/// running span exceeds [`MAX_SPAN`].
+fn batch_span_within_max(keys: &[i64]) -> Option<(i64, i64)> {
+    debug_assert!(!keys.is_empty());
+    let mut lo = i64::MAX;
+    let mut hi = i64::MIN;
+    for &k in keys {
+        lo = lo.min(k);
+        hi = hi.max(k);
+        if i128::from(hi) - i128::from(lo) >= MAX_SPAN as i128 {
+            return None;
+        }
+    }
+    Some((lo, hi))
 }
 
 /// [`Kernel::grouped_any`] for one summed input (Q2's shape), on borrowed slices. Not
