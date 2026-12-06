@@ -44,6 +44,13 @@ pub trait Vfs: Send + Sync {
     }
     /// Lists file names, sorted.
     fn list(&self) -> Result<Vec<String>>;
+    /// The names of the directory's entries that are not regular files (sub-directories,
+    /// symbolic links, special files), sorted: an engine makes none, so `create` refuses a
+    /// directory that holds one. The default is none (a file system of files only); a
+    /// wrapper forwards it.
+    fn list_other(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
     /// Renames a file, replacing `to` if it exists.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     /// Removes a file.
@@ -269,6 +276,26 @@ fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Pat
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The directories whose sync a failed [`create_dir_durable`] of this process still owes
+/// (canonical paths): the parents of the levels it made, or found made by a concurrent
+/// creator, and did not get to sync. A later call syncs those among its path's ancestors.
+#[cfg(unix)]
+static OWED_SYNCS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(unix)]
+fn owed_syncs() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    OWED_SYNCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `dir` as the owed set names it (canonical where it resolves).
+#[cfg(unix)]
+fn owed_name(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
 /// Creates `path` and its missing ancestors, then calls `sync` on the parent of each directory
 /// the probe found missing, deepest first (Phase 30a item 3): a new directory's entry is
 /// durable only once its parent is synced. The parent of `path` is synced also when `path`
@@ -278,8 +305,14 @@ fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Pat
 /// The levels are created one by one with `create_dir`, shallowest first; a level whose
 /// `create_dir` finds it existing was made by someone else (batch D review, finding 1). The
 /// first failure is returned: `create_dir` on `path`, or `sync_dir` on the parent whose sync
-/// failed. On either, the levels this call made are removed first (`remove_dir`, deepest first,
-/// best effort; a level that is no longer empty stays), so a retry creates and syncs each again.
+/// failed.
+///
+/// A failed call removes nothing: a concurrent creator of the same path, whose `create_dir`
+/// found a level this call made and who returned `Ok`, keeps its directory (a removal here
+/// could take it away after that `Ok`). The syncs the failed call did not get to are owed
+/// instead ([`OWED_SYNCS`]): the next call in this process whose path lies below such a
+/// directory syncs it too, after its own, so a retry still makes every level's entry
+/// durable. A retry in another process syncs the parent of `path` only.
 #[cfg(unix)]
 fn create_dir_durable(path: &Path, sync: &dyn Fn(&Path) -> std::io::Result<()>) -> Result<()> {
     create_dir_durable_probed(path, sync, &|| {})
@@ -307,42 +340,62 @@ fn create_dir_durable_probed(
         }
     }
     after_probe();
-    // The levels this call made, shallowest first.
-    let mut made = Vec::new();
-    let remove_made = |made: &[&Path]| {
-        for dir in made.iter().rev() {
-            let _ = fs::remove_dir(dir);
-        }
-    };
-    for dir in missing.iter().rev() {
-        match fs::create_dir(dir) {
-            Ok(()) => made.push(*dir),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                remove_made(&made);
-                return Err(created(e));
-            }
+    fn parent_of(dir: &Path) -> Option<&Path> {
+        match dir.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Some(Path::new(".")),
+            parent => parent,
         }
     }
-    if !path.is_dir() {
-        remove_made(&made);
-        return Err(created(ErrorKind::AlreadyExists.into()));
-    }
+    // The directories to sync: the parent of each level the probe found missing (deepest
+    // first), or of `path` when it exists; then what an earlier failed call owes among the
+    // path's ancestors.
     let to_sync = if missing.is_empty() {
         &[path][..]
     } else {
         &missing[..]
     };
-    for dir in to_sync {
-        let parent = match dir.parent() {
-            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
-            Some(parent) => parent,
-            None => continue,
-        };
+    let mut parents: Vec<&Path> = to_sync.iter().filter_map(|dir| parent_of(dir)).collect();
+    // A failure from here on owes the syncs it did not get to.
+    let owe = |parents: &[&Path]| {
+        let mut owed = owed_syncs();
+        for parent in parents {
+            owed.insert(owed_name(parent));
+        }
+    };
+    for (made, dir) in missing.iter().rev().enumerate() {
+        match fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                // The parents of the levels made so far (the last `made` of `missing`).
+                owe(&parents[parents.len().saturating_sub(made)..]);
+                return Err(created(e));
+            }
+        }
+    }
+    if !path.is_dir() {
+        owe(&parents);
+        return Err(created(ErrorKind::AlreadyExists.into()));
+    }
+    if !owed_syncs().is_empty() {
+        let mut level = parent_of(path);
+        while let Some(dir) = level {
+            if !parents.contains(&dir) && owed_syncs().contains(&owed_name(dir)) {
+                parents.push(dir);
+            }
+            level = if dir == Path::new(".") {
+                None
+            } else {
+                parent_of(dir)
+            };
+        }
+    }
+    for (done, parent) in parents.iter().enumerate() {
         if let Err(e) = sync(parent) {
-            remove_made(&made);
+            owe(&parents[done..]);
             return Err(io_error("sync_dir", &parent.display().to_string(), e));
         }
+        owed_syncs().remove(&owed_name(parent));
     }
     Ok(())
 }
@@ -373,11 +426,11 @@ impl StdVfs {
     /// `dir` is synced also when `dir` exists, so a retry after a failed first call still makes
     /// its entry durable.
     ///
-    /// A failed call removes the directories it created (only those its own `create_dir`
-    /// made), so a retry creates and syncs them again. When that cleanup could not run (a
-    /// file appeared in a new directory, a removal failed, the process died), a retry
-    /// guarantees the sync of `dir`'s parent only: an ancestor the failed call created may stay
-    /// unsynced (Phase 30a batch D review, decision-log row 111).
+    /// A failed call removes nothing (a concurrent `new` of the same path that returned `Ok`
+    /// keeps its directory) and owes the syncs it did not get to: a retry in this process
+    /// syncs them too. A retry in another process (the first one died, or gave up) guarantees
+    /// the sync of `dir`'s parent only: an ancestor the failed call created may stay unsynced
+    /// (Phase 30a batch D review, decision-log row 111).
     ///
     /// # Errors
     ///
@@ -461,6 +514,22 @@ impl Vfs for StdVfs {
         for entry in fs::read_dir(&self.dir).map_err(|e| io_error("list", "", e))? {
             let entry = entry.map_err(|e| io_error("list", "", e))?;
             if entry
+                .file_type()
+                .map_err(|e| io_error("list", "", e))?
+                .is_file()
+            {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn list_other(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(|e| io_error("list", "", e))? {
+            let entry = entry.map_err(|e| io_error("list", "", e))?;
+            if !entry
                 .file_type()
                 .map_err(|e| io_error("list", "", e))?
                 .is_file()
@@ -720,26 +789,26 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(!root.join("d").exists(), "the failed creation is removed");
+        assert!(root.join("d").is_dir(), "a failed creation removes nothing");
+        synced.lock().unwrap().clear();
+        create_dir_durable(&root.join("d"), &record).unwrap();
+        assert_eq!(*synced.lock().unwrap(), vec![root.clone()], "the retry");
         fs::remove_dir_all(&root).unwrap();
     }
 
     /// Phase 30a batch A review, finding 1: a first attempt that created two levels and whose
-    /// parent sync failed removes what it created, so the retry creates both again and syncs
-    /// each created level's parent; the retry of an existing directory still syncs its parent
-    /// (an interrupted first attempt leaves the directory), or the entry may never be durable.
+    /// parent sync failed leaves them and owes their parents' syncs, so the retry (which finds
+    /// both existing) syncs the directory's parent and the owed one; the next call syncs the
+    /// directory's parent only.
     #[test]
-    fn a_retry_after_a_failed_parent_sync_syncs_the_parent_again() {
+    fn a_retry_after_a_failed_parent_sync_syncs_the_parents_again() {
         let root = std::env::temp_dir().join(format!("rizzdb-dir-retry-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
         let dir = root.join("a").join("db");
         assert!(create_dir_durable(&dir, &failing).is_err());
-        assert!(
-            !root.join("a").exists(),
-            "the failed attempt removes the directories it created"
-        );
+        assert!(dir.is_dir(), "the failed attempt removes nothing");
         let synced = std::sync::Mutex::new(Vec::new());
         let record = |p: &Path| {
             synced.lock().unwrap().push(p.to_path_buf());
@@ -749,7 +818,7 @@ mod tests {
         assert_eq!(
             *synced.lock().unwrap(),
             vec![root.join("a"), root.clone()],
-            "the retry syncs the parent of every level it created"
+            "the retry syncs the parent of every level the failed attempt made"
         );
         synced.lock().unwrap().clear();
         create_dir_durable(&dir, &record).unwrap();
@@ -764,13 +833,13 @@ mod tests {
         root
     }
 
-    /// Phase 30a batch D review, finding 1: a failed attempt removes only the levels its own
-    /// `create_dir` made. A second creator that runs between the first one's probe and its
-    /// creation (here: inside the probe seam) made the levels; its `Ok` directory stays. A
-    /// level another creator made is kept while this call's deeper level goes; and the levels
-    /// the probe found missing all have their parent synced, whoever made them.
+    /// A creator that returned `Ok` keeps its directory when a concurrent creator of the same
+    /// path fails (the failing one removes nothing): the other one running between the
+    /// failing one's probe and its creation (the probe seam), after it made the levels (inside
+    /// its failing sync: the other's `create_dir` finds them made), and on real threads.
+    /// The levels the probe found missing all have their parent synced, whoever made them.
     #[test]
-    fn a_failed_sync_removes_only_the_levels_this_call_created() {
+    fn a_failed_creation_leaves_a_concurrent_creator_s_directory() {
         let root = fresh_root("concurrent");
         let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
         let ok = |_: &Path| Ok(());
@@ -779,14 +848,15 @@ mod tests {
         let e = create_dir_durable_probed(&dir, &failing, &other).unwrap_err();
         assert!(matches!(e, Error::Io { op: "sync_dir", .. }), "{e:?}");
         assert!(dir.is_dir(), "the other creator's directory is removed");
+        // The failing creator made the levels; the other one found them and returned `Ok`
+        // before the failure.
         let dir = root.join("s").join("db");
-        let shallower = || fs::create_dir(root.join("s")).unwrap();
-        assert!(create_dir_durable_probed(&dir, &failing, &shallower).is_err());
-        assert!(
-            root.join("s").is_dir(),
-            "a level another creator made stays"
-        );
-        assert!(!dir.exists(), "the level this call made is removed");
+        let other_then_fail = |_: &Path| {
+            create_dir_durable(&dir, &ok).unwrap();
+            Err(std::io::Error::other("injected sync failure"))
+        };
+        assert!(create_dir_durable(&dir, &other_then_fail).is_err());
+        assert!(dir.is_dir(), "the other creator's directory is removed");
         let synced = std::sync::Mutex::new(Vec::new());
         let record = |p: &Path| {
             synced.lock().unwrap().push(p.to_path_buf());
@@ -796,16 +866,29 @@ mod tests {
         let other = || create_dir_durable(&dir, &ok).unwrap();
         create_dir_durable_probed(&dir, &record, &other).unwrap();
         assert_eq!(*synced.lock().unwrap(), vec![root.join("t"), root.clone()]);
+        // Two threads, one whose syncs fail: after an `Ok` the directory is there.
+        for round in 0..200 {
+            let dir = root.join(format!("race-{round}")).join("db");
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _ = create_dir_durable(&dir, &failing);
+                });
+                s.spawn(|| {
+                    create_dir_durable(&dir, &ok).unwrap();
+                    assert!(dir.is_dir(), "round {round}");
+                });
+            });
+            assert!(dir.is_dir(), "round {round}: removed after the other's Ok");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Phase 30a batch D review, finding 2: a creation that fails below a level this call made
-    /// removes that level (a name too long for the file system fails the second `create_dir`).
-    /// When the cleanup cannot run, here because a file appeared in the new directory, the
-    /// retry syncs the parent of the directory only (the residual accepted in decision row
-    /// 111, documented on `StdVfs::new`), and the file stays.
+    /// A creation that fails below a level this call made leaves that level and owes its
+    /// parent's sync (a name too long for the file system fails the second `create_dir`): the
+    /// next creation below it syncs the owed parent too. The same after a failed sync, whatever
+    /// appeared in the new directory meanwhile.
     #[test]
-    fn a_failed_creation_removes_the_levels_it_created() {
+    fn a_failed_creation_owes_the_syncs_it_did_not_reach() {
         let root = fresh_root("create-fails");
         let ok = |_: &Path| Ok(());
         let dir = root.join("a").join("x".repeat(300));
@@ -820,10 +903,19 @@ mod tests {
             ),
             "{e:?}"
         );
-        assert!(
-            !root.join("a").exists(),
-            "the level this call made is removed"
+        assert!(root.join("a").is_dir(), "the level this call made stays");
+        let synced = std::sync::Mutex::new(Vec::new());
+        let record = |p: &Path| {
+            synced.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        };
+        create_dir_durable(&root.join("a").join("db"), &record).unwrap();
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![root.join("a"), root.clone()],
+            "the new level's parent, then the owed one"
         );
+        synced.lock().unwrap().clear();
         let dir = root.join("b").join("db");
         let foreign = |_: &Path| {
             fs::write(dir.join("LOCK"), b"x").unwrap();
@@ -831,27 +923,22 @@ mod tests {
         };
         let e = create_dir_durable(&dir, &foreign).unwrap_err();
         assert!(matches!(e, Error::Io { op: "sync_dir", .. }), "{e:?}");
-        assert!(dir.join("LOCK").is_file(), "the foreign file stays");
-        let synced = std::sync::Mutex::new(Vec::new());
-        let record = |p: &Path| {
-            synced.lock().unwrap().push(p.to_path_buf());
-            Ok(())
-        };
+        assert!(dir.join("LOCK").is_file(), "the file stays");
         create_dir_durable(&dir, &record).unwrap();
-        assert_eq!(*synced.lock().unwrap(), vec![root.join("b")]);
+        assert_eq!(*synced.lock().unwrap(), vec![root.join("b"), root.clone()]);
         fs::remove_dir_all(&root).unwrap();
     }
 
     /// Phase 30a batch D review, finding 3: `.` components and a trailing slash are dropped
     /// before the probe, so `root/a/db/.` on a fresh path is created with each level's parent
-    /// synced, and a failed attempt removes both levels.
+    /// synced (by the retry of a failed attempt too).
     #[test]
-    fn a_path_with_dot_components_is_created_and_cleaned_up() {
+    fn a_path_with_dot_components_is_created() {
         let root = fresh_root("dot");
         let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
         let dir = root.join("a").join("db").join(".");
         assert!(create_dir_durable(&dir, &failing).is_err());
-        assert!(!root.join("a").exists(), "the failed attempt left `a`");
+        assert!(root.join("a").join("db").is_dir());
         let synced = std::sync::Mutex::new(Vec::new());
         let record = |p: &Path| {
             synced.lock().unwrap().push(p.to_path_buf());

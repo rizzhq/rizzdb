@@ -154,6 +154,10 @@ impl Vfs for ReadAheadVfs {
         self.inner.list()
     }
 
+    fn list_other(&self) -> Result<Vec<String>> {
+        self.inner.list_other()
+    }
+
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         self.inner.rename(from, to)
     }

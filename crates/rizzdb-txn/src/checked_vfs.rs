@@ -146,6 +146,11 @@ impl Vfs for CheckedVfs {
         self.inner.list()
     }
 
+    fn list_other(&self) -> Result<Vec<String>> {
+        self.check.op("list", Some("the directory listing"));
+        self.inner.list_other()
+    }
+
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         self.check.op("rename", Some(from));
         self.check.op("rename", Some(to));
