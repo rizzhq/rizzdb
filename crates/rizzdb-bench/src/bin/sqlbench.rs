@@ -341,6 +341,9 @@ fn run_query(db: &Database, plan: &Json, q: &Json) -> Json {
                 spent > budget / 4.0
             };
             if budget > 0.0 && over {
+                if measured {
+                    break;
+                }
                 continue;
             }
             let t = Instant::now();

@@ -212,7 +212,7 @@ def queries(rows, cls):
             (BULK_LOAD, [], {"build": True}),
         ]
     if cls == "mixed":
-        n = 32
+        n = 2048
         ids = [rng.randint(1, rows) for _ in range(n)]
         times = [TS0 + rng.randint(1, rows) * 60 for _ in range(n)]
         point = [f"SELECT * FROM facts WHERE id = {i}" for i in ids]

@@ -99,6 +99,7 @@ class Data(unittest.TestCase):
 
             # Mixed: the reads are timed while a second connection writes.
             p = compare.plan(3000, "mixed")
+            self.assertGreater(len(set(p["queries"][0]["sql"])), 500)
             p.update(warmups=1, repeats=100_000, budget_ms=150)
             out = compare.Sqlite().run(other, p, 0)
             self.assertEqual([q["name"] for q in out["queries"]], [q[0] for q in compare.queries(3000, "mixed")])
