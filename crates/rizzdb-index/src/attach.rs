@@ -58,11 +58,11 @@ pub enum Attach {
 }
 
 /// Step 5 of the handover, under the commit section (`sync` and `subscriptions` are the
-/// section's): if `epoch` is current, at most `max` records and at most
-/// `FORCED_ATTACH_FACTOR × bound` mutations are queued, applies them (more than `bound`, N,
-/// records only on a handover's last attempt, `max` > `bound`: counted as a forced attach;
-/// above the mutation cap a non-final attempt returns [`Attach::Retry`], the last one
-/// [`Attach::Overflow`]),
+/// section's): if `epoch` is current, at most `bound` records (or all queued records when
+/// `last_attempt` is true) and at most `FORCED_ATTACH_FACTOR × bound` mutations are queued,
+/// applies them (more than `bound`, N, records only on the handover's last attempt: counted as
+/// a forced attach; above the mutation cap a non-final attempt returns [`Attach::Retry`], the
+/// last one [`Attach::Overflow`]),
 /// publishes the root, stores `Attached`, then `applied` (= `visible`), cancels the
 /// subscription and inserts the writer. Removes and cancels `sub` unless it returns
 /// [`Attach::Retry`].
@@ -75,8 +75,8 @@ pub fn try_attach(
     sub: &std::sync::Arc<Subscription>,
     visible: Timestamp,
     epoch: u64,
-    max: usize,
     bound: usize,
+    last_attempt: bool,
     locks: &LockStats,
     stats: &SyncStats,
 ) -> Attach {
@@ -86,14 +86,15 @@ pub fn try_attach(
         sync.retired.push(writer);
         return Attach::Aborted;
     }
+    let max = if last_attempt { usize::MAX } else { bound };
     if sub.len() > max {
         return Attach::Retry(writer, applied);
     }
-    // The mutation cap holds on every attempt, also with at most N records queued (Phase 30a
-    // item 12): a non-final attempt (`max` = `bound`) catches up outside the section.
+    // The mutation cap holds on every attempt, also with at most N records queued: a non-final
+    // attempt catches up outside the section.
     let cap = u64::try_from(bound.saturating_mul(FORCED_ATTACH_FACTOR)).unwrap_or(u64::MAX);
     if sub.queued_mutations() > cap {
-        if max <= bound {
+        if !last_attempt {
             return Attach::Retry(writer, applied);
         }
         sync.retired.push(writer);
@@ -291,7 +292,7 @@ mod loom_tests {
                     visible,
                     0,
                     1,
-                    1,
+                    false,
                     &locks,
                     &stats,
                 ) {

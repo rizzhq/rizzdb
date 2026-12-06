@@ -277,6 +277,31 @@ class Results(unittest.TestCase):
             "| insert a row, 8 writers at once | **5120/s**; 2.50 ms | 512/s; 25.00 ms |",
         )
 
+    def test_diff_reports_latency_and_concurrent_deltas(self):
+        diff_path = PATH.parents[1] / "compare-diff.py"
+        dspec = importlib.util.spec_from_file_location("compare_diff", diff_path)
+        diff_mod = importlib.util.module_from_spec(dspec)
+        dspec.loader.exec_module(diff_mod)
+
+        before = [
+            {"engine": "rizzdb-row", "class": "serving", "open_ms": 10.0, "peak_rss_kb": 137216, "disk_bytes": 10 << 20,
+             "queries": [{"name": "indexed equality", "ms": [24.0]}]},
+            {"engine": "rizzdb-row", "class": "write",
+             "queries": [{"name": "insert a row, 8 writers at once", "ms": [2.0] * 99 + [4.0],
+                          "concurrent": {"writers": 8, "done": 1000, "s": 0.1}}]},
+        ]
+        after = [
+            {"engine": "rizzdb-row", "class": "serving", "open_ms": 8.0, "peak_rss_kb": 117760, "disk_bytes": 10 << 20,
+             "queries": [{"name": "indexed equality", "ms": [4.8]}]},
+            {"engine": "rizzdb-row", "class": "write",
+             "queries": [{"name": "insert a row, 8 writers at once", "ms": [1.0] * 99 + [2.0],
+                          "concurrent": {"writers": 8, "done": 2000, "s": 0.1}}]},
+        ]
+        text = diff_mod.diff_reports(before, after)
+        self.assertIn("24.00 -> 4.80 (**5.00x faster**)", text)
+        self.assertIn("10000 -> 20000/s (**2.00x**); p99 4.00 -> 2.00 ms", text)
+        self.assertIn("134 -> 115", text)
+
 
 class Job(unittest.TestCase):
     def test_each_engine_and_class_is_a_task_three_times(self):
@@ -309,3 +334,4 @@ class Job(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

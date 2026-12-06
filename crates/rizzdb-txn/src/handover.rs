@@ -282,11 +282,7 @@ impl EngineInner {
             // `FORCED_ATTACH_FACTOR × N` mutations; otherwise the handover restarts after a
             // backoff (code review of items 6 and 7, finding 2; of item 8, finding 1), so the
             // commit section never applies more than 4 N mutations for an attach.
-            let limit = if attempts >= ATTACH_ATTEMPTS {
-                usize::MAX
-            } else {
-                max
-            };
+            let last_attempt = attempts >= ATTACH_ATTEMPTS;
             // 5. Attach under the commit section, with maintenance priority.
             build.before_attach(self);
             let Some(mut section) = self.maintenance_section() else {
@@ -304,8 +300,8 @@ impl EngineInner {
                     &sub,
                     visible,
                     epoch,
-                    limit,
                     max,
+                    last_attempt,
                     &self.locks,
                     &self.reps.sync_stats,
                 )

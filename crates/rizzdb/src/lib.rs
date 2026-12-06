@@ -149,6 +149,27 @@ pub struct Database {
 
 impl Database {
     /// Creates a new database in an empty directory at `path` with the default configuration.
+    ///
+    /// ```
+    /// use rizzdb::Database;
+    ///
+    /// # fn main() -> rizzdb::Result<()> {
+    /// let dir = std::env::temp_dir().join(format!("rizzdb-doctest-{}", std::process::id()));
+    /// let _ = std::fs::remove_dir_all(&dir);
+    /// {
+    ///     let db = Database::create(&dir)?;
+    ///     db.execute("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL)")?;
+    ///     db.execute("INSERT INTO items VALUES (1, 'widget')")?;
+    ///     db.close()?;
+    /// }
+    /// let reopened = Database::open(&dir)?;
+    /// let rows = reopened.query("SELECT name FROM items WHERE id = 1")?;
+    /// assert_eq!(rows.row(0).get_str("name")?, Some("widget"));
+    /// reopened.close()?;
+    /// let _ = std::fs::remove_dir_all(&dir);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
         Self::create_with(path, DatabaseConfig::default())
     }
