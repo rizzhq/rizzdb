@@ -345,18 +345,31 @@ def job_running():
     return any(not e.get("completionTime") for e in r.json().get("executions", []))
 
 
-def job_results(run):
-    """The result lines the tasks of `run` logged (JSON lines with "run": run)."""
+# The pages of `entries:list` read for one answer: an empty page with a token only says the
+# search has not finished.
+MAX_LOG_PAGES = 30
+
+
+def job_results(run, since=""):
+    """The result lines the tasks of `run` logged (JSON lines with "run": run), from `since`
+    (the execution's creation time; without a bound the search covers the whole retention)."""
     body = {
         "resourceNames": [f"projects/{PROJECT}"],
         "filter": (f'resource.type="cloud_run_job" AND resource.labels.job_name="{JOB_NAME}" '
-                   f'AND jsonPayload.run="{run}"'),
+                   f'AND jsonPayload.run="{run}"' + (f' AND timestamp>="{since}"' if since else "")),
         "orderBy": "timestamp asc",
         "pageSize": 1000,
     }
-    r = call("POST", "https://logging.googleapis.com/v2/entries:list", json=body)
-    r.raise_for_status()
-    return [e["jsonPayload"] for e in r.json().get("entries", []) if "jsonPayload" in e]
+    lines = []
+    for _ in range(MAX_LOG_PAGES):
+        r = call("POST", "https://logging.googleapis.com/v2/entries:list", json=body)
+        r.raise_for_status()
+        answer = r.json()
+        lines += [e["jsonPayload"] for e in answer.get("entries", []) if "jsonPayload" in e]
+        if not answer.get("nextPageToken"):
+            break
+        body["pageToken"] = answer["nextPageToken"]
+    return lines
 
 
 @app.post("/jobs")
@@ -403,7 +416,7 @@ def get_job(run):
     r = call("GET", f"{CLOUDBUILD}/{build}")
     build_status = r.json().get("status") if r.status_code == 200 else None
     execution = job_execution(run)
-    results = job_results(run)
+    results = job_results(run, (execution or {}).get("createTime", ""))
     failed = build_status in ("FAILURE", "INTERNAL_ERROR", "TIMEOUT", "CANCELLED", "EXPIRED")
     return jsonify(
         run=run, commit=commit, tasks=int(tasks), build=build_status,

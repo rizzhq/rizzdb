@@ -9,12 +9,6 @@ File those as an issue (`scripts/records.py issue new`), with no milestone or wi
 belongs to.
 
 **Form.** One entry is one list item under `## Open`
-- 2026-12-06 (ISS-0124; the Cloud Run job `cmp-1206-1`): the gateway's `GET /jobs/RUN`
-  answered `results: 0` for a completed execution (45 of 45 tasks succeeded) whose result
-  lines are in Cloud Logging (`jsonPayload.run="cmp-1206-1"` finds them with `gcloud logging
-  read`). `job_results` in `scripts/bench/gateway/main.py` reads one page of `entries:list`
-  with no time bound; the API may answer an empty page with a `nextPageToken`. Suggested:
-  follow `nextPageToken`, and bound the filter by the launch's time.
 : the date, in parentheses the issue it was
 found in (or what else gives the context), then the text. The text says what happened, what
 it cost, and what would avoid it. It may wrap; indent continuation lines by two spaces.

@@ -325,6 +325,27 @@ class Jobs(unittest.TestCase):
                      "--cpu=1", "--memory=512Mi", "--set-env-vars=BENCH_RUN=r1", "--execute-now"):
             self.assertIn(flag, deploy["args"])
 
+    def test_the_results_follow_the_log_pages_from_the_execution_start(self):
+        gw = self.gw
+        pages = [{"nextPageToken": "t1"},
+                 {"entries": [{"jsonPayload": {"run": "r1", "n": 1}}, {"textPayload": "x"}],
+                  "nextPageToken": "t2"},
+                 {"entries": [{"jsonPayload": {"run": "r1", "n": 2}}]}]
+        bodies = []
+
+        def call(method, url, json=None):
+            bodies.append(dict(json))
+            return FakeResponse(200, pages[len(bodies) - 1])
+
+        real, gw.call = gw.call, call
+        try:
+            lines = gw.job_results("r1", "2026-12-06T01:00:00Z")
+        finally:
+            gw.call = real
+        self.assertEqual([line["n"] for line in lines], [1, 2])
+        self.assertEqual([b.get("pageToken") for b in bodies], [None, "t1", "t2"])
+        self.assertIn('timestamp>="2026-12-06T01:00:00Z"', bodies[0]["filter"])
+
     def test_a_launch_is_validated_before_anything_is_sent(self):
         gw, req = self.gw, self.request
         good = {"run": "r1", "commit": "a" * 40, "src": "QUJD", "tasks": 30}
