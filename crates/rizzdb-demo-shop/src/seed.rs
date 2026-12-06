@@ -98,6 +98,54 @@ const CITIES: &[&str] = &[
 
 const ORDER_STATUSES: &[&str] = &["paid", "shipped", "delivered", "delivered", "cancelled"];
 
+/// Fulfillment warehouses: `(id, code, name, city, country)`.
+pub const WAREHOUSES: &[(i64, &str, &str, &str, &str)] = &[
+    (1, "PRG-1", "Prague Central Hub", "Prague", "CZ"),
+    (2, "BER-1", "Berlin North Depot", "Berlin", "DE"),
+    (3, "VIE-1", "Vienna South Hub", "Vienna", "AT"),
+];
+
+/// Shipping carriers used by the logistics module.
+pub const CARRIERS: &[&str] = &[
+    "DHL Express",
+    "UPS Standard",
+    "DPD Parcel",
+    "FedEx Priority",
+];
+
+const COUNTRIES: &[(&str, &str)] = &[
+    ("Prague", "CZ"),
+    ("Brno", "CZ"),
+    ("Berlin", "DE"),
+    ("Munich", "DE"),
+    ("Vienna", "AT"),
+    ("Zurich", "CH"),
+    ("London", "GB"),
+    ("Amsterdam", "NL"),
+    ("Warsaw", "PL"),
+    ("Stockholm", "SE"),
+];
+
+const REVIEW_TITLES: &[&str] = &[
+    "Outstanding build quality and speed",
+    "Great value for everyday workstation use",
+    "Quiet thermals even under heavy load",
+    "Solid hardware, minor setup quirks",
+    "Exceeded expectations out of the box",
+    "Fast shipping and crisp display",
+    "Good overall but battery could be longer",
+    "Reliable daily driver for engineering work",
+];
+
+const REVIEW_BODIES: &[&str] = &[
+    "Used this across two sprints of local builds and heavy multitasking with zero hiccups.",
+    "Packaging was spotless from the Prague hub and setup took under five minutes.",
+    "Measured thermals and acoustics stay remarkably low compared to last year's model.",
+    "Excellent ergonomics and crisp finish. Firmware update fixed the initial sleep issue.",
+    "Exactly as specified in the technical sheet. Would order again for the rest of the team.",
+    "Delivery arrived a day early and everything worked immediately with USB-C docking.",
+];
+
 /// Deterministic xorshift64* PRNG (zero dependencies, reproducible across runs).
 struct Rng(u64);
 
@@ -123,12 +171,12 @@ impl Rng {
 /// Creates the demo e-shop tables (without secondary indexes) if not already present.
 pub fn ensure_tables(db: &Database) -> Result<()> {
     let tables = [
-        "CREATE TABLE categories (
+        "CREATE TABLE IF NOT EXISTS categories (
             id INT PRIMARY KEY,
             slug TEXT NOT NULL,
             name TEXT NOT NULL
         )",
-        "CREATE TABLE products (
+        "CREATE TABLE IF NOT EXISTS products (
             id INT PRIMARY KEY,
             sku TEXT NOT NULL,
             name TEXT NOT NULL,
@@ -153,21 +201,21 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             attr_b3 BOOL NOT NULL,
             tags TEXT NOT NULL
         ) WITH (storage = 'column')",
-        "CREATE TABLE users (
+        "CREATE TABLE IF NOT EXISTS users (
             id INT PRIMARY KEY,
             email TEXT NOT NULL,
             name TEXT NOT NULL,
             city TEXT NOT NULL,
             signup_week INT NOT NULL
         )",
-        "CREATE TABLE orders (
+        "CREATE TABLE IF NOT EXISTS orders (
             id INT PRIMARY KEY,
             user_id INT NOT NULL,
             status TEXT NOT NULL,
             total_cents INT NOT NULL,
             week INT NOT NULL
         ) WITH (storage = 'column')",
-        "CREATE TABLE order_items (
+        "CREATE TABLE IF NOT EXISTS order_items (
             id INT PRIMARY KEY,
             order_id INT NOT NULL,
             product_id INT NOT NULL,
@@ -176,6 +224,68 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             unit_price_cents INT NOT NULL,
             line_total_cents INT NOT NULL
         ) WITH (storage = 'column')",
+        "CREATE TABLE IF NOT EXISTS user_profiles (
+            user_id INT PRIMARY KEY,
+            role TEXT NOT NULL,
+            status TEXT NOT NULL,
+            loyalty_tier TEXT NOT NULL,
+            address TEXT NOT NULL,
+            country TEXT NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS warehouses (
+            id INT PRIMARY KEY,
+            code TEXT NOT NULL,
+            name TEXT NOT NULL,
+            city TEXT NOT NULL,
+            country TEXT NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS inventory_movements (
+            id INT PRIMARY KEY,
+            product_id INT NOT NULL,
+            warehouse_id INT NOT NULL,
+            delta_qty INT NOT NULL,
+            reason TEXT NOT NULL,
+            ref_order_id INT NOT NULL,
+            created_at_ms INT NOT NULL
+        ) WITH (storage = 'column')",
+        "CREATE TABLE IF NOT EXISTS shipments (
+            id INT PRIMARY KEY,
+            order_id INT NOT NULL,
+            warehouse_id INT NOT NULL,
+            carrier TEXT NOT NULL,
+            tracking_no TEXT NOT NULL,
+            status TEXT NOT NULL,
+            shipped_at_ms INT NOT NULL,
+            delivered_at_ms INT NOT NULL,
+            updated_at_ms INT NOT NULL
+        ) WITH (storage = 'column')",
+        "CREATE TABLE IF NOT EXISTS order_events (
+            id INT PRIMARY KEY,
+            order_id INT NOT NULL,
+            from_status TEXT NOT NULL,
+            to_status TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            note TEXT NOT NULL,
+            created_at_ms INT NOT NULL
+        ) WITH (storage = 'column')",
+        "CREATE TABLE IF NOT EXISTS reviews (
+            id INT PRIMARY KEY,
+            product_id INT NOT NULL,
+            user_id INT NOT NULL,
+            rating INT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            verified_purchase BOOL NOT NULL,
+            status TEXT NOT NULL,
+            created_at_ms INT NOT NULL
+        ) WITH (storage = 'column')",
+        "CREATE TABLE IF NOT EXISTS cart_items (
+            id INT PRIMARY KEY,
+            user_id INT NOT NULL,
+            product_id INT NOT NULL,
+            qty INT NOT NULL,
+            updated_at_ms INT NOT NULL
+        )",
     ];
     for ddl in tables {
         match db.execute(ddl) {
@@ -193,7 +303,7 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
     // answered by the bands it covers, and only its edge bands' rows are read (ADR-0044).
     let price_bands: Vec<String> = (1..=250).map(|k| (k * 2_000).to_string()).collect();
     let facets = format!(
-        "CREATE INDEX idx_products_facets ON products USING BITMAP (category_id, brand, color, warranty_months, in_stock, rating_tenths, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, attr_b1, attr_b2, attr_b3, price_cents BANDS ({}))",
+        "CREATE INDEX IF NOT EXISTS idx_products_facets ON products USING BITMAP (category_id, brand, color, warranty_months, in_stock, rating_tenths, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, attr_b1, attr_b2, attr_b3, price_cents BANDS ({}))",
         price_bands.join(", ")
     );
     let indexes = [
@@ -202,18 +312,28 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
         facets.as_str(),
         // Trailing PK `id` makes ordered-index keys unique so `ORDER BY ..., id` LIMIT pushdown
         // never expands thousands of ties.
-        "CREATE INDEX idx_products_price ON products USING ORDERED (price_cents, id)",
-        "CREATE INDEX idx_products_cat_price ON products USING ORDERED (category_id, price_cents, id)",
-        "CREATE INDEX idx_products_rating_ord ON products USING ORDERED (rating_tenths, id)",
-        "CREATE INDEX idx_products_cat_rating ON products USING ORDERED (category_id, rating_tenths, id)",
-        // Phase 66 (ISS-0035): the facet requests' `attr_n` range filters as row sets (no fetch).
-        "CREATE INDEX idx_products_n1 ON products USING ORDERED (attr_n1, id)",
-        "CREATE INDEX idx_products_n2 ON products USING ORDERED (attr_n2, id)",
-        "CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand, color, tags, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6)",
-        "CREATE INDEX idx_orders_user ON orders USING ORDERED (user_id)",
-        "CREATE INDEX idx_orders_status ON orders USING BITMAP (status)",
-        "CREATE INDEX idx_items_order ON order_items USING ORDERED (order_id)",
-        "CREATE INDEX idx_items_cat ON order_items USING BITMAP (category_id)",
+        "CREATE INDEX IF NOT EXISTS idx_products_price ON products USING ORDERED (price_cents, id)",
+        "CREATE INDEX IF NOT EXISTS idx_products_cat_price ON products USING ORDERED (category_id, price_cents, id)",
+        "CREATE INDEX IF NOT EXISTS idx_products_rating_ord ON products USING ORDERED (rating_tenths, id)",
+        "CREATE INDEX IF NOT EXISTS idx_products_cat_rating ON products USING ORDERED (category_id, rating_tenths, id)",
+        // Ordered indexes on numeric attributes answer range filters as row sets (no fetch).
+        "CREATE INDEX IF NOT EXISTS idx_products_n1 ON products USING ORDERED (attr_n1, id)",
+        "CREATE INDEX IF NOT EXISTS idx_products_n2 ON products USING ORDERED (attr_n2, id)",
+        "CREATE INDEX IF NOT EXISTS idx_products_stock ON products USING ORDERED (stock, id)",
+        "CREATE FULLTEXT INDEX IF NOT EXISTS idx_products_fts ON products (name, brand, color, tags, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6)",
+        "CREATE INDEX IF NOT EXISTS idx_orders_user ON orders USING ORDERED (user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_orders_status ON orders USING BITMAP (status)",
+        "CREATE INDEX IF NOT EXISTS idx_items_order ON order_items USING ORDERED (order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_items_cat ON order_items USING BITMAP (category_id)",
+        "CREATE INDEX IF NOT EXISTS idx_user_profiles_role ON user_profiles USING BITMAP (role, status, loyalty_tier)",
+        "CREATE INDEX IF NOT EXISTS idx_inv_mov_product ON inventory_movements USING ORDERED (product_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_inv_mov_wh ON inventory_movements USING ORDERED (warehouse_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_shipments_order ON shipments USING ORDERED (order_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_shipments_status ON shipments USING BITMAP (status, carrier, warehouse_id)",
+        "CREATE INDEX IF NOT EXISTS idx_order_events_order ON order_events USING ORDERED (order_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_reviews_product ON reviews USING ORDERED (product_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_reviews_status ON reviews USING BITMAP (status, rating)",
+        "CREATE INDEX IF NOT EXISTS idx_cart_items_user ON cart_items USING ORDERED (user_id, id)",
     ];
     for ddl in indexes {
         match db.execute(ddl) {
@@ -265,6 +385,7 @@ pub fn seed_database(
         .get_i64("c")?
         .unwrap_or(0);
     if existing > 0 {
+        ensure_extended_seed(db)?;
         ensure_indexes(db)?;
         return Ok(None);
     }
@@ -526,12 +647,26 @@ pub fn seed_database(
     }
     events.flush()?;
 
+    // 6. Extended operational tables (warehouses, user profiles, shipments, order events,
+    //    inventory movements, and product reviews).
+    ensure_extended_seed(db)?;
+
     // Build all secondary indexes AFTER bulk load (far faster and lower WAL/memtable churn),
     // wait for all background index builds to attach, then checkpoint to persist .idx + .run
     // files and reclaim WAL segments.
     ensure_indexes(db)?;
     let wait = std::time::Duration::from_secs(300);
-    for tbl in ["products", "orders", "order_items"] {
+    for tbl in [
+        "products",
+        "orders",
+        "order_items",
+        "user_profiles",
+        "inventory_movements",
+        "shipments",
+        "order_events",
+        "reviews",
+        "cart_items",
+    ] {
         if !db.wait_indexes_ready(tbl, wait)? {
             return Err(rizzdb::Error::InvalidQuery {
                 message: format!("timed out waiting for secondary indexes on `{tbl}`"),
@@ -541,7 +676,15 @@ pub fn seed_database(
     // A served, read-mostly image: the bulk load's flushes moved down without a rewrite keep
     // a flush's small row groups (a scan of one column reads a group at a time); one rewrite
     // gives them the deep levels' (MS-0006 E2: a fresh instance's first scans).
-    for tbl in ["products", "orders", "order_items"] {
+    for tbl in [
+        "products",
+        "orders",
+        "order_items",
+        "inventory_movements",
+        "shipments",
+        "order_events",
+        "reviews",
+    ] {
         db.compact_table(tbl)?;
     }
     db.checkpoint()?;
@@ -554,6 +697,272 @@ pub fn seed_database(
         order_items: order_items_total,
         event_marks: total_marks,
     }))
+}
+
+/// Populates the operational administration tables (`warehouses`, `user_profiles`, `shipments`,
+/// `order_events`, `inventory_movements`, `reviews`) idempotently if `warehouses` is empty.
+pub fn ensure_extended_seed(db: &Database) -> Result<()> {
+    ensure_tables(db)?;
+    let existing = db
+        .query("SELECT COUNT(*) AS c FROM warehouses")?
+        .row(0)
+        .get_i64("c")?
+        .unwrap_or(0);
+    if existing > 0 {
+        return Ok(());
+    }
+
+    let mut rng = Rng::new(0x5249_5A5A_4144_4D4E);
+    let mut conn = db.connect();
+    let base_ts_ms: i64 = 1_760_000_000_000;
+    const BATCH: usize = 2_000;
+
+    // 1. Warehouses
+    let ins_wh = db.prepare("INSERT INTO warehouses VALUES ($1, $2, $3, $4, $5)")?;
+    conn.begin()?;
+    for &(id, code, name, city, country) in WAREHOUSES {
+        conn.execute_prepared(
+            &ins_wh,
+            &[
+                Value::Int64(id),
+                Value::text(code),
+                Value::text(name),
+                Value::text(city),
+                Value::text(country),
+            ],
+        )?;
+    }
+    conn.commit()?;
+
+    // 2. User profiles (roles, status, loyalty tier, shipping address)
+    let users_rs = db.query("SELECT id, city FROM users ORDER BY id ASC")?;
+    let mut users_meta: Vec<(i64, String)> = Vec::with_capacity(users_rs.len());
+    for row in users_rs.iter() {
+        users_meta.push((
+            row.get_i64("id")?.unwrap_or(0),
+            row.get_str("city")?.unwrap_or("Prague").to_owned(),
+        ));
+    }
+    let ins_prof = db.prepare("INSERT INTO user_profiles VALUES ($1, $2, $3, $4, $5, $6)")?;
+    for chunk in users_meta.chunks(BATCH) {
+        conn.begin()?;
+        for (uid, city) in chunk {
+            let role = match *uid {
+                1..=3 => "admin",
+                4..=10 => "staff",
+                _ => "customer",
+            };
+            let status = if *uid > 10 && rng.range(100) < 3 {
+                "suspended"
+            } else {
+                "active"
+            };
+            let tier = match rng.range(100) {
+                0..=54 => "bronze",
+                55..=81 => "silver",
+                82..=94 => "gold",
+                _ => "platinum",
+            };
+            let country = COUNTRIES
+                .iter()
+                .find(|(c, _)| *c == city.as_str())
+                .map_or("CZ", |(_, co)| *co);
+            let addr = format!("{} Tech Boulevard, {city}", 10 + (uid % 240));
+            conn.execute_prepared(
+                &ins_prof,
+                &[
+                    Value::Int64(*uid),
+                    Value::text(role),
+                    Value::text(status),
+                    Value::text(tier),
+                    Value::text(&addr),
+                    Value::text(country),
+                ],
+            )?;
+        }
+        conn.commit()?;
+    }
+
+    // 3. Initial warehouse stock movements (capped at 10,000 SKUs so XL startup stays fast)
+    let prod_rs = db.query("SELECT id, stock FROM products ORDER BY id ASC LIMIT 10000")?;
+    let mut prod_stocks: Vec<(i64, i64)> = Vec::with_capacity(prod_rs.len());
+    for row in prod_rs.iter() {
+        prod_stocks.push((
+            row.get_i64("id")?.unwrap_or(0),
+            row.get_i64("stock")?.unwrap_or(0),
+        ));
+    }
+    let ins_mov =
+        db.prepare("INSERT INTO inventory_movements VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
+    let mut next_mov_id = 1i64;
+    for chunk in prod_stocks.chunks(BATCH) {
+        conn.begin()?;
+        for &(pid, stock) in chunk {
+            let wh_id = (pid % WAREHOUSES.len() as i64) + 1;
+            let qty = stock.max(10);
+            let ts = base_ts_ms + (pid * 1_000);
+            conn.execute_prepared(
+                &ins_mov,
+                &[
+                    Value::Int64(next_mov_id),
+                    Value::Int64(pid),
+                    Value::Int64(wh_id),
+                    Value::Int64(qty),
+                    Value::text("initial_restock"),
+                    Value::Int64(0),
+                    Value::Int64(ts),
+                ],
+            )?;
+            next_mov_id += 1;
+        }
+        conn.commit()?;
+    }
+
+    // 4. Order lifecycle audit events + Shipments (for shipped/delivered orders)
+    let orders_rs = db.query("SELECT id, status, week FROM orders ORDER BY id ASC")?;
+    let mut orders_meta: Vec<(i64, String, i64)> = Vec::with_capacity(orders_rs.len());
+    for row in orders_rs.iter() {
+        orders_meta.push((
+            row.get_i64("id")?.unwrap_or(0),
+            row.get_str("status")?.unwrap_or("paid").to_owned(),
+            row.get_i64("week")?.unwrap_or(0),
+        ));
+    }
+    let ins_ev = db.prepare("INSERT INTO order_events VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
+    let ins_ship =
+        db.prepare("INSERT INTO shipments VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
+    let mut next_ev_id = 1i64;
+    let mut next_ship_id = 1i64;
+    for chunk in orders_meta.chunks(BATCH) {
+        conn.begin()?;
+        for (oid, status, week) in chunk {
+            let ts = base_ts_ms + (*week * 604_800_000) + (*oid * 1_000);
+            let note = match status.as_str() {
+                "delivered" => "Delivered to recipient and signed",
+                "shipped" => "Dispatched from fulfillment hub",
+                "cancelled" => "Cancelled prior to dispatch; stock restored",
+                _ => "Payment authorized at checkout",
+            };
+            let from_st = match status.as_str() {
+                "delivered" => "shipped",
+                "shipped" => "packed",
+                "cancelled" => "paid",
+                _ => "pending",
+            };
+            conn.execute_prepared(
+                &ins_ev,
+                &[
+                    Value::Int64(next_ev_id),
+                    Value::Int64(*oid),
+                    Value::text(from_st),
+                    Value::text(status),
+                    Value::text("system"),
+                    Value::text(note),
+                    Value::Int64(ts),
+                ],
+            )?;
+            next_ev_id += 1;
+
+            if status == "shipped" || status == "delivered" {
+                let wh_id = (*oid % WAREHOUSES.len() as i64) + 1;
+                let carrier = CARRIERS[rng.range(CARRIERS.len())];
+                let prefix = match carrier {
+                    "DHL Express" => "DHL",
+                    "UPS Standard" => "UPS",
+                    "DPD Parcel" => "DPD",
+                    _ => "FDX",
+                };
+                let tracking = format!("RZ-{prefix}-{oid:07}");
+                let ship_st = if status == "delivered" {
+                    "delivered"
+                } else if rng.range(3) == 0 {
+                    "out_for_delivery"
+                } else {
+                    "in_transit"
+                };
+                let shipped_ms = ts;
+                let delivered_ms = if status == "delivered" {
+                    ts + 172_800_000
+                } else {
+                    0
+                };
+                let updated_ms = if delivered_ms > 0 {
+                    delivered_ms
+                } else {
+                    shipped_ms + 43_200_000
+                };
+                conn.execute_prepared(
+                    &ins_ship,
+                    &[
+                        Value::Int64(next_ship_id),
+                        Value::Int64(*oid),
+                        Value::Int64(wh_id),
+                        Value::text(carrier),
+                        Value::text(&tracking),
+                        Value::text(ship_st),
+                        Value::Int64(shipped_ms),
+                        Value::Int64(delivered_ms),
+                        Value::Int64(updated_ms),
+                    ],
+                )?;
+                next_ship_id += 1;
+            }
+        }
+        conn.commit()?;
+    }
+
+    // 5. Product reviews (realistic rating mix + moderation states)
+    let num_products = prod_stocks.len().max(1);
+    let num_users = users_meta.len().max(1);
+    let num_reviews = (num_products * 2).min(10_000);
+    let ins_rev = db.prepare("INSERT INTO reviews VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
+    let mut rev_id = 1i64;
+    for chunk_start in (0..num_reviews).step_by(BATCH) {
+        let chunk_end = (chunk_start + BATCH).min(num_reviews);
+        conn.begin()?;
+        for i in chunk_start..chunk_end {
+            // Ensure first 200 products always have multiple reviews for demo browsing.
+            let pid = if i < 400 {
+                ((i % 200) % num_products + 1) as i64
+            } else {
+                (rng.range(num_products) + 1) as i64
+            };
+            let uid = (rng.range(num_users) + 1) as i64;
+            let rating = match rng.range(100) {
+                0..=5 => 2,
+                6..=17 => 3,
+                18..=54 => 4,
+                _ => 5,
+            };
+            let title = REVIEW_TITLES[rng.range(REVIEW_TITLES.len())];
+            let body = REVIEW_BODIES[rng.range(REVIEW_BODIES.len())];
+            let verified = rng.range(100) < 78;
+            let status = match rng.range(100) {
+                0..=91 => "published",
+                92..=96 => "pending",
+                _ => "hidden",
+            };
+            let ts = base_ts_ms + (rev_id * 60_000);
+            conn.execute_prepared(
+                &ins_rev,
+                &[
+                    Value::Int64(rev_id),
+                    Value::Int64(pid),
+                    Value::Int64(uid),
+                    Value::Int64(rating),
+                    Value::text(title),
+                    Value::text(body),
+                    Value::Bool(verified),
+                    Value::text(status),
+                    Value::Int64(ts),
+                ],
+            )?;
+            rev_id += 1;
+        }
+        conn.commit()?;
+    }
+
+    Ok(())
 }
 
 /// The demo's query memory limit (`DatabaseConfig::query_memory_limit`).

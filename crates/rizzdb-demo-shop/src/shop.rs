@@ -36,7 +36,7 @@ pub struct QueryTrace {
 }
 
 impl QueryTrace {
-    fn to_json(&self) -> serde_json::Value {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
         let mut v = json!({
             "sql": self.sql,
             "ms": (self.ms * 1000.0).round() / 1000.0,
@@ -130,11 +130,17 @@ const ATTR_B_COLS: [&str; 3] = ["attr_b1", "attr_b2", "attr_b3"];
 
 /// Shared application state for the demo e-shop.
 pub struct ShopApp {
-    db: Database,
-    events: Arc<EventStore>,
+    pub(crate) db: Arc<Database>,
+    pub(crate) events: Arc<EventStore>,
+    otel: Arc<rizzdb_otel::OtelStore>,
     next_order_id: AtomicI64,
     next_item_id: AtomicI64,
-    current_week: i64,
+    pub(crate) next_shipment_id: AtomicI64,
+    pub(crate) next_event_id: AtomicI64,
+    pub(crate) next_movement_id: AtomicI64,
+    pub(crate) next_review_id: AtomicI64,
+    pub(crate) next_cart_item_id: AtomicI64,
+    pub(crate) current_week: i64,
 }
 
 impl ShopApp {
@@ -143,31 +149,61 @@ impl ShopApp {
     /// The `idx_products_fts` full-text index is managed and persisted by RizzDB itself
     /// (`CREATE FULLTEXT INDEX`), so startup requires zero table scans.
     pub fn new(db: Database, events: Arc<EventStore>) -> Result<Self> {
-        let max_order = db
-            .query("SELECT MAX(id) AS m FROM orders")?
-            .row(0)
-            .get_i64("m")?
-            .unwrap_or(0);
-        let max_item = db
-            .query("SELECT MAX(id) AS m FROM order_items")?
-            .row(0)
-            .get_i64("m")?
-            .unwrap_or(0);
+        crate::seed::ensure_extended_seed(&db)?;
+        let db = Arc::new(db);
+        let otel = Arc::new(rizzdb_otel::OtelStore::new(
+            Arc::clone(&db),
+            rizzdb_otel::OtelConfig::default(),
+        )?);
+        let max_id = |tbl: &str| -> Result<i64> {
+            Ok(db
+                .query(&format!("SELECT MAX(id) AS m FROM {tbl}"))?
+                .row(0)
+                .get_i64("m")?
+                .unwrap_or(0))
+        };
+        let max_order = max_id("orders")?;
+        let max_item = max_id("order_items")?;
+        let max_shipment = max_id("shipments")?;
+        let max_event = max_id("order_events")?;
+        let max_movement = max_id("inventory_movements")?;
+        let max_review = max_id("reviews")?;
+        let max_cart = max_id("cart_items")?;
 
         Ok(Self {
             db,
             events,
+            otel,
             next_order_id: AtomicI64::new(max_order + 1),
             next_item_id: AtomicI64::new(max_item + 1),
+            next_shipment_id: AtomicI64::new(max_shipment + 1),
+            next_event_id: AtomicI64::new(max_event + 1),
+            next_movement_id: AtomicI64::new(max_movement + 1),
+            next_review_id: AtomicI64::new(max_review + 1),
+            next_cart_item_id: AtomicI64::new(max_cart + 1),
             current_week: 11,
         })
+    }
+
+    /// Embedded OpenTelemetry observability store sharing this database.
+    pub fn otel_store(&self) -> &Arc<rizzdb_otel::OtelStore> {
+        &self.otel
+    }
+
+    /// Current unified engine & query-memory metrics snapshot.
+    pub fn db_metrics(&self) -> rizzdb::DatabaseMetrics {
+        self.db.metrics()
     }
 
     /// Consumes `self` and cleanly closes the underlying database.
     pub fn close(self) -> Result<()> {
         let _ = self.events.flush();
+        drop(self.otel);
         drop(self.events);
-        self.db.close()
+        match Arc::try_unwrap(self.db) {
+            Ok(db) => db.close(),
+            Err(_) => Ok(()),
+        }
     }
 
     /// Health and high-level table counts.
@@ -798,6 +834,7 @@ impl ShopApp {
         }
 
         let order_id = self.next_order_id.fetch_add(1, Ordering::Relaxed);
+        let now_ms = (crate::otel::now_unix_ns() / 1_000_000) as i64;
         let upd = self
             .db
             .prepare("UPDATE products SET stock = $1, in_stock = $2 WHERE id = $3")?;
@@ -807,6 +844,12 @@ impl ShopApp {
         let ins_item = self
             .db
             .prepare("INSERT INTO order_items VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
+        let ins_mov = self
+            .db
+            .prepare("INSERT INTO inventory_movements VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
+        let ins_ev = self
+            .db
+            .prepare("INSERT INTO order_events VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
 
         for &(product_id, cat_id, qty, price, new_stock) in &line_details {
             conn.execute_prepared(
@@ -830,6 +873,20 @@ impl ShopApp {
                     Value::Int64(price * qty),
                 ],
             )?;
+            let mov_id = self.next_movement_id.fetch_add(1, Ordering::Relaxed);
+            let wh_id = (product_id % crate::seed::WAREHOUSES.len() as i64) + 1;
+            conn.execute_prepared(
+                &ins_mov,
+                &[
+                    Value::Int64(mov_id),
+                    Value::Int64(product_id),
+                    Value::Int64(wh_id),
+                    Value::Int64(-qty),
+                    Value::text("order_checkout"),
+                    Value::Int64(order_id),
+                    Value::Int64(now_ms),
+                ],
+            )?;
         }
 
         conn.execute_prepared(
@@ -842,6 +899,23 @@ impl ShopApp {
                 Value::Int64(self.current_week),
             ],
         )?;
+        let ev_id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
+        conn.execute_prepared(
+            &ins_ev,
+            &[
+                Value::Int64(ev_id),
+                Value::Int64(order_id),
+                Value::text("pending"),
+                Value::text("paid"),
+                Value::text(&format!("customer:{user_id}")),
+                Value::text("Order placed and payment captured"),
+                Value::Int64(now_ms),
+            ],
+        )?;
+        let del_cart = self
+            .db
+            .prepare("DELETE FROM cart_items WHERE user_id = $1")?;
+        conn.execute_prepared(&del_cart, &[Value::Int64(user_id)])?;
         conn.commit()?;
 
         traces.push(QueryTrace {
@@ -1424,7 +1498,7 @@ fn product_row_to_json(row: rizzdb::NamedRow<'_>) -> Result<serde_json::Value> {
     }))
 }
 
-fn sql_escape(s: &str) -> String {
+pub(crate) fn sql_escape(s: &str) -> String {
     s.replace('\'', "''")
 }
 

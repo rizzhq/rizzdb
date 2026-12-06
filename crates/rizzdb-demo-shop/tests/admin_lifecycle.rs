@@ -1,0 +1,308 @@
+//! End-to-end integration tests for the complete e-shop operational workflows and
+//! administration console (cart persistence, hot-SKU checkout contention, full order
+//! lifecycle with stock release, warehouse inventory adjustments, shipment tracking sync,
+//! user role/status management, product reviews + moderation, and zero-ETL admin HTAP).
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::disallowed_methods)] // OS client threads racing HTTP requests against live server (ADR-0011)
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::thread;
+
+use rizzdb_demo_shop::http::DemoHttpServer;
+use rizzdb_demo_shop::seed::{Scale, open_or_create, seed_database};
+use rizzdb_demo_shop::shop::ShopApp;
+use serde_json::json;
+
+fn http_json(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_nodelay(true).unwrap();
+    let body_str = body.map(ToString::to_string).unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+        body_str.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let mut content_len = 0usize;
+    loop {
+        let mut hdr = String::new();
+        reader.read_line(&mut hdr).unwrap();
+        let t = hdr.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap();
+        }
+    }
+    let mut buf = vec![0u8; content_len];
+    reader.read_exact(&mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    (status, serde_json::from_str(&text).unwrap())
+}
+
+#[test]
+fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, events) = open_or_create(dir.path()).unwrap();
+    seed_database(&db, &events, Scale::Small).unwrap();
+    let app = Arc::new(ShopApp::new(db, events).unwrap());
+    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    let addr = srv.local_addr();
+
+    // 1. Admin overview (zero-ETL live HTAP dashboard).
+    let (st, ov) = http_json(addr, "GET", "/api/admin/overview", None);
+    assert_eq!(st, 200, "{ov}");
+    assert_eq!(ov["kpis"]["total_orders"], 3000);
+    assert_eq!(ov["kpis"]["total_users"], 1000);
+    assert_eq!(ov["warehouses"].as_array().unwrap().len(), 3);
+    assert!(!ov["carriers"].as_array().unwrap().is_empty());
+
+    // 2. Inventory adjustment & negative-stock guard.
+    let (st, prod1) = http_json(addr, "GET", "/api/products/1?user_id=42", None);
+    assert_eq!(st, 200);
+    let init_stock = prod1["product"]["stock"].as_i64().unwrap();
+    let (st, adj) = http_json(
+        addr,
+        "POST",
+        "/api/admin/inventory/adjust",
+        Some(&json!({
+            "product_id": 1,
+            "warehouse_id": 1,
+            "delta_qty": 15,
+            "reason": "supplier_restock"
+        })),
+    );
+    assert_eq!(st, 200, "{adj}");
+    assert_eq!(adj["new_stock"], init_stock + 15);
+
+    let (st, neg_err) = http_json(
+        addr,
+        "POST",
+        "/api/admin/inventory/adjust",
+        Some(&json!({
+            "product_id": 1,
+            "warehouse_id": 1,
+            "delta_qty": -(init_stock + 999),
+            "reason": "bad_adjustment"
+        })),
+    );
+    assert_eq!(st, 409, "{neg_err}");
+
+    // 3. Persistent cart -> checkout -> full order lifecycle (paid -> packed -> shipped -> delivered -> returned).
+    let (st, cart) = http_json(
+        addr,
+        "POST",
+        "/api/cart/items",
+        Some(&json!({"user_id": 42, "product_id": 1, "qty": 3})),
+    );
+    assert_eq!(st, 200, "{cart}");
+    assert_eq!(cart["items"].as_array().unwrap().len(), 1);
+    assert_eq!(cart["items"][0]["qty"], 3);
+
+    let (st, co) = http_json(
+        addr,
+        "POST",
+        "/api/checkout",
+        Some(&json!({"user_id": 42, "items": [{"product_id": 1, "qty": 3}]})),
+    );
+    assert_eq!(st, 200, "{co}");
+    let order_id = co["order_id"].as_i64().unwrap();
+
+    // Checkout cleared persisted cart and decremented stock.
+    let (st, cart_after) = http_json(addr, "GET", "/api/cart?user_id=42", None);
+    assert_eq!(st, 200);
+    assert!(cart_after["items"].as_array().unwrap().is_empty());
+
+    let (st, prod_after_co) = http_json(addr, "GET", "/api/products/1?user_id=42", None);
+    assert_eq!(st, 200);
+    assert_eq!(prod_after_co["product"]["stock"], init_stock + 12);
+
+    // Transition paid -> packed -> shipped (creates shipment) -> shipment delivered syncs order!
+    let (st, tr1) = http_json(
+        addr,
+        "POST",
+        &format!("/api/admin/orders/{order_id}/transition"),
+        Some(&json!({
+            "to_status": "packed",
+            "actor": "staff:4",
+            "warehouse_id": 1,
+            "carrier": "DHL Express",
+            "note": "Packed at Prague hub"
+        })),
+    );
+    assert_eq!(st, 200, "{tr1}");
+    let shipment_id = tr1["shipment_id"].as_i64().unwrap();
+
+    let (st, sh_upd) = http_json(
+        addr,
+        "POST",
+        &format!("/api/admin/shipments/{shipment_id}/status"),
+        Some(
+            &json!({"status": "delivered", "actor": "dhl-webhook", "note": "Signed at front desk"}),
+        ),
+    );
+    assert_eq!(st, 200, "{sh_upd}");
+    assert_eq!(sh_upd["order_status"], "delivered");
+
+    // Full order detail shows line items, shipment, and audit trail.
+    let (st, det) = http_json(addr, "GET", &format!("/api/orders/{order_id}"), None);
+    assert_eq!(st, 200, "{det}");
+    assert_eq!(det["order"]["status"], "delivered");
+    assert_eq!(det["shipment"]["status"], "delivered");
+    assert!(det["events"].as_array().unwrap().len() >= 3);
+
+    // Return restores stock atomically!
+    let (st, ret) = http_json(
+        addr,
+        "POST",
+        &format!("/api/admin/orders/{order_id}/transition"),
+        Some(&json!({"to_status": "returned", "actor": "admin:1", "note": "Customer RMA"})),
+    );
+    assert_eq!(st, 200, "{ret}");
+    assert_eq!(ret["stock_restored_units"], 3);
+    let (st, prod_after_ret) = http_json(addr, "GET", "/api/products/1?user_id=42", None);
+    assert_eq!(st, 200);
+    assert_eq!(prod_after_ret["product"]["stock"], init_stock + 15);
+
+    // 4. Customer self-cancellation also restores stock atomically.
+    let (st, co2) = http_json(
+        addr,
+        "POST",
+        "/api/checkout",
+        Some(&json!({"user_id": 42, "items": [{"product_id": 1, "qty": 2}]})),
+    );
+    assert_eq!(st, 200);
+    let order2_id = co2["order_id"].as_i64().unwrap();
+    let (st, canc) = http_json(
+        addr,
+        "POST",
+        &format!("/api/orders/{order2_id}/cancel"),
+        Some(&json!({"user_id": 42})),
+    );
+    assert_eq!(st, 200, "{canc}");
+    assert_eq!(canc["stock_restored_units"], 2);
+    let (st, prod_after_canc) = http_json(addr, "GET", "/api/products/1?user_id=42", None);
+    assert_eq!(st, 200);
+    assert_eq!(prod_after_canc["product"]["stock"], init_stock + 15);
+
+    // 5. Reviews: submit verified review, inspect list, moderate to hidden -> rating recomputes!
+    let (st, rev_new) = http_json(
+        addr,
+        "POST",
+        "/api/products/1/reviews",
+        Some(&json!({
+            "user_id": 42,
+            "rating": 5,
+            "title": "Rock-solid daily driver",
+            "body": "Tested end-to-end with RizzDB admin console."
+        })),
+    );
+    assert_eq!(st, 201, "{rev_new}");
+    assert_eq!(rev_new["verified_purchase"], true);
+    let rev_id = rev_new["review_id"].as_i64().unwrap();
+
+    let (st, revs) = http_json(addr, "GET", "/api/products/1/reviews", None);
+    assert_eq!(st, 200, "{revs}");
+    assert!(
+        revs["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == rev_id)
+    );
+
+    let (st, mod_res) = http_json(
+        addr,
+        "POST",
+        &format!("/api/admin/reviews/{rev_id}/moderate"),
+        Some(&json!({"status": "hidden"})),
+    );
+    assert_eq!(st, 200, "{mod_res}");
+    assert_eq!(mod_res["status"], "hidden");
+
+    // 6. User management: list + update role/status/loyalty_tier.
+    let (st, usr_upd) = http_json(
+        addr,
+        "POST",
+        "/api/admin/users/42/update",
+        Some(&json!({"role": "staff", "status": "active", "loyalty_tier": "platinum"})),
+    );
+    assert_eq!(st, 200, "{usr_upd}");
+    let (st, users_res) = http_json(addr, "GET", "/api/admin/users?q=42", None);
+    assert_eq!(st, 200, "{users_res}");
+    assert_eq!(users_res["users"][0]["role"], "staff");
+    assert_eq!(users_res["users"][0]["loyalty_tier"], "platinum");
+
+    // 7. Concurrent hot-SKU checkout contention: set product 2 to stock = 5, race 10 threads
+    //    buying qty=1 each -> total committed must never oversell (stock stays >= 0 and
+    //    committed_count + final_stock == 5)!
+    let (st, p2) = http_json(addr, "GET", "/api/products/2?user_id=42", None);
+    assert_eq!(st, 200);
+    let p2_stock = p2["product"]["stock"].as_i64().unwrap();
+    let delta_to_five = 5 - p2_stock;
+    if delta_to_five != 0 {
+        let (st, _) = http_json(
+            addr,
+            "POST",
+            "/api/admin/inventory/adjust",
+            Some(&json!({
+                "product_id": 2,
+                "warehouse_id": 1,
+                "delta_qty": delta_to_five,
+                "reason": "contention_test_setup"
+            })),
+        );
+        assert_eq!(st, 200);
+    }
+
+    let mut handles = Vec::new();
+    for t in 0..10 {
+        handles.push(thread::spawn(move || {
+            let (st, _v) = http_json(
+                addr,
+                "POST",
+                "/api/checkout",
+                Some(&json!({"user_id": 50 + t, "items": [{"product_id": 2, "qty": 1}]})),
+            );
+            st == 200
+        }));
+    }
+    let committed: i64 = handles
+        .into_iter()
+        .map(|h| i64::from(h.join().unwrap()))
+        .sum();
+    let (st, p2_after) = http_json(addr, "GET", "/api/products/2?user_id=42", None);
+    assert_eq!(st, 200);
+    let final_stock = p2_after["product"]["stock"].as_i64().unwrap();
+    assert!(final_stock >= 0, "stock oversold: {final_stock}");
+    assert!(committed >= 1, "at least one checkout must succeed");
+    assert_eq!(
+        committed + final_stock,
+        5,
+        "exact inventory conservation under concurrent contention (committed={committed}, final_stock={final_stock})"
+    );
+
+    srv.shutdown();
+    Arc::try_unwrap(app).ok().unwrap().close().unwrap();
+}

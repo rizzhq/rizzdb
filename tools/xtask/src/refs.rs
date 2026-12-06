@@ -22,7 +22,7 @@ type Res<T> = Result<T, String>;
 
 /// The `Phase N` and `ISS-NNNN` references in Rust under `crates/` and `tests/` (fixtures
 /// excluded). Lower it when references are removed; never raise it.
-pub(crate) const HISTORY_REFS: usize = 3380;
+pub(crate) const HISTORY_REFS: usize = 3378;
 
 /// A reference found on a line.
 #[derive(Debug, PartialEq, Eq)]

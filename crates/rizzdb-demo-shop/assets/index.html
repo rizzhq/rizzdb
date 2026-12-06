@@ -44,6 +44,8 @@
         <a class="nav-tab" href="/analytics" data-route="analytics">Analytics</a>
         <a class="nav-tab" href="/sql" data-route="sql">SQL</a>
         <a class="nav-tab" href="/orders" data-route="orders">Orders</a>
+        <a class="nav-tab" href="/admin" data-route="admin">Admin</a>
+        <a class="nav-tab" href="/monitoring">Monitoring</a>
         <button class="cart-btn" id="btn-cart" title="Shopping Cart" aria-label="Shopping Cart">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
             <circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/>
@@ -189,7 +191,38 @@ ORDER BY products DESC</textarea>
       </div>
       <div class="card" id="orders-list"></div>
     </section>
+
+    <!-- ADMIN CONSOLE VIEW (/admin) -->
+    <section id="view-admin" class="panel-view hidden">
+      <div class="panel-head">
+        <div>
+          <h1>Store Administration</h1>
+          <p class="muted">Zero-ETL operational console over live RizzDB transactional tables: orders, warehouse inventory, logistics, users, and review moderation.</p>
+        </div>
+        <button class="btn-outline" id="btn-refresh-admin">Refresh</button>
+      </div>
+      <div class="admin-tabs" id="admin-tabs">
+        <button class="admin-tab active" data-admin-tab="overview">Overview</button>
+        <button class="admin-tab" data-admin-tab="orders">Orders</button>
+        <button class="admin-tab" data-admin-tab="inventory">Inventory</button>
+        <button class="admin-tab" data-admin-tab="logistics">Logistics</button>
+        <button class="admin-tab" data-admin-tab="users">Users</button>
+        <button class="admin-tab" data-admin-tab="reviews">Reviews</button>
+      </div>
+      <div id="admin-content"></div>
+    </section>
   </main>
+
+  <!-- Order Detail & Audit Timeline Modal -->
+  <div class="modal-backdrop hidden" id="order-detail-modal">
+    <div class="detail-modal-panel" role="dialog" aria-modal="true">
+      <div class="cart-head">
+        <h2 id="order-detail-title">Order Detail</h2>
+        <button class="modal-close" id="btn-close-order-detail" aria-label="Close">&times;</button>
+      </div>
+      <div class="detail-modal-body" id="order-detail-body"></div>
+    </div>
+  </div>
 
   <!-- Cart Slide-Over Drawer -->
   <div class="modal-backdrop hidden" id="cart-drawer">

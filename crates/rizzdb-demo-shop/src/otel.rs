@@ -167,14 +167,27 @@ fn runtime() -> &'static OtelRuntime {
             .filter(|s| !s.is_empty());
 
         let tx = endpoint.and_then(|ep| {
-            let url = if ep.ends_with("/v1/traces") {
-                ep
+            let (url, logs_url, metrics_url) = if ep.ends_with("/v1/traces") {
+                let base = ep.trim_end_matches("/v1/traces");
+                let is_gcp = base.contains("googleapis.com");
+                (
+                    ep.clone(),
+                    (!is_gcp).then(|| format!("{base}/v1/logs")),
+                    (!is_gcp).then(|| format!("{base}/v1/metrics")),
+                )
             } else {
-                format!("{ep}/v1/traces")
+                let is_gcp = ep.contains("googleapis.com");
+                (
+                    format!("{ep}/v1/traces"),
+                    (!is_gcp).then(|| format!("{ep}/v1/logs")),
+                    (!is_gcp).then(|| format!("{ep}/v1/metrics")),
+                )
             };
             let (tx, rx) = mpsc::sync_channel::<CompletedRequest>(QUEUE_CAPACITY);
             let exporter = Exporter {
                 url,
+                logs_url,
+                metrics_url,
                 service_name,
                 gcp_project: gcp_project.clone(),
                 json_logs,
@@ -203,6 +216,8 @@ fn runtime() -> &'static OtelRuntime {
 /// between requests and the export times out (docs/deploy-demo-shop.md, "Observability").
 struct Exporter {
     url: String,
+    logs_url: Option<String>,
+    metrics_url: Option<String>,
     service_name: String,
     gcp_project: Option<String>,
     json_logs: bool,
@@ -240,6 +255,30 @@ impl Exporter {
                     self.report_failure(&err, &phases, batch.len(), unreported);
                     last_report = Some(Instant::now());
                     unreported = 0;
+                }
+            } else {
+                if let Some(logs_url) = &self.logs_url {
+                    let logs_payload = build_otlp_logs_payload(&batch, &self.service_name);
+                    let mut p = ExportPhases::default();
+                    let _ = post_otlp(
+                        &self.agent,
+                        logs_url,
+                        &logs_payload,
+                        &self.token_cache,
+                        &mut p,
+                    );
+                }
+                if let Some(metrics_url) = &self.metrics_url {
+                    let metrics_payload =
+                        build_otlp_metrics_payload(&batch, &self.service_name, None);
+                    let mut p = ExportPhases::default();
+                    let _ = post_otlp(
+                        &self.agent,
+                        metrics_url,
+                        &metrics_payload,
+                        &self.token_cache,
+                        &mut p,
+                    );
                 }
             }
             batch.clear();
@@ -555,6 +594,255 @@ fn build_otlp_payload(
             }]
         }]
     })
+}
+
+fn build_otlp_logs_payload(batch: &[CompletedRequest], service_name: &str) -> Value {
+    let mut records = Vec::with_capacity(batch.len());
+    for req in batch {
+        let total_ms = (req.end_unix_ns.saturating_sub(req.start_unix_ns) as f64) / 1_000_000.0;
+        let (sev_num, sev_text) = if req.status >= 500 {
+            (17, "ERROR")
+        } else if req.status >= 400 {
+            (13, "WARN")
+        } else {
+            (9, "INFO")
+        };
+        let url_str = if req.query_str.is_empty() {
+            req.path.clone()
+        } else {
+            format!("{}?{}", req.path, req.query_str)
+        };
+        records.push(json!({
+            "timeUnixNano": req.end_unix_ns.to_string(),
+            "severityNumber": sev_num,
+            "severityText": sev_text,
+            "traceId": req.ctx.trace_id,
+            "spanId": req.ctx.span_id,
+            "body": { "stringValue": format!("{} {} -> {} ({total_ms:.2} ms)", req.method, url_str, req.status) },
+            "attributes": [
+                kv_str("http.request.method", &req.method),
+                kv_str("url.path", &req.path),
+                kv_int("http.response.status_code", i64::from(req.status)),
+                kv_double("rizzdb.total_ms", (total_ms * 1000.0).round() / 1000.0),
+                kv_int("rizzdb.query_count", req.db_spans.len() as i64),
+            ],
+        }));
+    }
+    json!({
+        "resourceLogs": [{
+            "resource": { "attributes": [kv_str("service.name", service_name)] },
+            "scopeLogs": [{
+                "scope": { "name": "rizzdb-demo-shop", "version": env!("CARGO_PKG_VERSION") },
+                "logRecords": records,
+            }]
+        }]
+    })
+}
+
+fn build_otlp_metrics_payload(
+    batch: &[CompletedRequest],
+    service_name: &str,
+    db_metrics: Option<&rizzdb::DatabaseMetrics>,
+) -> Value {
+    let now_ns = batch
+        .last()
+        .map_or_else(now_unix_ns, |r| r.end_unix_ns)
+        .to_string();
+    let mut http_sum = 0.0_f64;
+    let mut http_min = f64::INFINITY;
+    let mut http_max = 0.0_f64;
+    let mut db_sum = 0.0_f64;
+    let mut db_count = 0usize;
+    let mut db_min = f64::INFINITY;
+    let mut db_max = 0.0_f64;
+
+    for req in batch {
+        let ms = (req.end_unix_ns.saturating_sub(req.start_unix_ns) as f64) / 1_000_000.0;
+        http_sum += ms;
+        http_min = http_min.min(ms);
+        http_max = http_max.max(ms);
+        for d in &req.db_spans {
+            db_sum += d.ms;
+            db_count += 1;
+            db_min = db_min.min(d.ms);
+            db_max = db_max.max(d.ms);
+        }
+    }
+
+    let mut metrics = vec![
+        json!({
+            "name": "http.server.requests",
+            "unit": "1",
+            "sum": {
+                "dataPoints": [{
+                    "timeUnixNano": now_ns,
+                    "asInt": batch.len().to_string(),
+                }]
+            }
+        }),
+        json!({
+            "name": "http.server.duration",
+            "unit": "ms",
+            "histogram": {
+                "dataPoints": [{
+                    "timeUnixNano": now_ns,
+                    "count": batch.len().to_string(),
+                    "sum": http_sum,
+                    "min": if http_min.is_finite() { http_min } else { 0.0 },
+                    "max": http_max,
+                }]
+            }
+        }),
+    ];
+
+    if db_count > 0 {
+        metrics.push(json!({
+            "name": "rizzdb.query.duration",
+            "unit": "ms",
+            "histogram": {
+                "dataPoints": [{
+                    "timeUnixNano": now_ns,
+                    "count": db_count.to_string(),
+                    "sum": db_sum,
+                    "min": if db_min.is_finite() { db_min } else { 0.0 },
+                    "max": db_max,
+                }]
+            }
+        }));
+    }
+
+    if let Some(m) = db_metrics {
+        let bc = &m.engine.block_cache;
+        let total = bc.hits + bc.misses;
+        let hit_pct = if total == 0 {
+            100.0
+        } else {
+            (bc.hits as f64 / total as f64) * 100.0
+        };
+        metrics.push(json!({
+            "name": "rizzdb.wal.retained_bytes",
+            "unit": "By",
+            "gauge": {
+                "dataPoints": [{
+                    "timeUnixNano": now_ns,
+                    "asInt": m.engine.wal_retained_bytes.to_string(),
+                }]
+            }
+        }));
+        metrics.push(json!({
+            "name": "rizzdb.gc.passes",
+            "unit": "1",
+            "sum": {
+                "dataPoints": [{
+                    "timeUnixNano": now_ns,
+                    "asInt": m.engine.retention.gc_passes.to_string(),
+                }]
+            }
+        }));
+        metrics.push(json!({
+            "name": "rizzdb.cache.hit_ratio",
+            "unit": "%",
+            "gauge": {
+                "dataPoints": [{
+                    "timeUnixNano": now_ns,
+                    "asDouble": (hit_pct * 100.0).round() / 100.0,
+                }]
+            }
+        }));
+    }
+
+    json!({
+        "resourceMetrics": [{
+            "resource": { "attributes": [kv_str("service.name", service_name)] },
+            "scopeMetrics": [{
+                "scope": { "name": "rizzdb-demo-shop", "version": env!("CARGO_PKG_VERSION") },
+                "metrics": metrics,
+            }]
+        }]
+    })
+}
+
+/// Asynchronous non-blocking sink writing demo-shop traces, logs, and metrics into the embedded
+/// [`rizzdb_otel::OtelStore`] without adding latency to storefront HTTP responses.
+pub struct LocalTelemetrySink {
+    tx: Option<SyncSender<CompletedRequest>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl LocalTelemetrySink {
+    /// Spawns a bounded background telemetry ingestion worker writing into `store`.
+    pub fn spawn(store: std::sync::Arc<rizzdb_otel::OtelStore>) -> Self {
+        let service_name = std::env::var("OTEL_SERVICE_NAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "rizzdb-demo-shop".to_owned());
+        let (tx, rx) = mpsc::sync_channel::<CompletedRequest>(QUEUE_CAPACITY);
+        let worker = thread::Builder::new()
+            .name("rizzdb-local-otel".to_owned())
+            .spawn(move || {
+                let mut batch = Vec::with_capacity(MAX_BATCH);
+                while let Ok(first) = rx.recv() {
+                    batch.push(first);
+                    while batch.len() < MAX_BATCH {
+                        match rx.try_recv() {
+                            Ok(more) => batch.push(more),
+                            Err(_) => break,
+                        }
+                    }
+                    let traces = build_otlp_payload(&batch, &service_name, None);
+                    let logs = build_otlp_logs_payload(&batch, &service_name);
+                    let db_m = store.db().metrics();
+                    let metrics = build_otlp_metrics_payload(&batch, &service_name, Some(&db_m));
+                    let _ = store.ingest_traces_json(&traces);
+                    let _ = store.ingest_logs_json(&logs);
+                    let _ = store.ingest_metrics_json(&metrics);
+                    batch.clear();
+                }
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            worker,
+        }
+    }
+
+    /// Queues one completed API request for local observability storage (drops if full).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        ctx: TraceContext,
+        method: &str,
+        path: &str,
+        query_str: &str,
+        status: u16,
+        start_unix_ns: u64,
+        end_unix_ns: u64,
+        response_json: Option<&Value>,
+    ) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let db_spans = response_json.map(extract_db_spans).unwrap_or_default();
+        let _ = tx.try_send(CompletedRequest {
+            ctx,
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query_str: query_str.to_owned(),
+            status,
+            start_unix_ns,
+            end_unix_ns,
+            db_spans,
+        });
+    }
+}
+
+impl Drop for LocalTelemetrySink {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn kv_str(key: &str, val: &str) -> Value {
