@@ -187,6 +187,34 @@ impl Zone {
         }
     }
 
+    /// The zone of a `Text` slot from its minimum and maximum UTF-8 byte slices and `nulls`
+    /// NULLs (C11), without allocating `Value`s for every row.
+    pub(crate) fn of_text_bytes(min: Option<&[u8]>, max: Option<&[u8]>, nulls: u32) -> Self {
+        let (Some(lo), Some(hi)) = (min, max) else {
+            return Zone {
+                nulls,
+                min: None,
+                max: None,
+                rounded: false,
+            };
+        };
+        let lo = ZoneValue::Bytes(lo[..lo.len().min(ZONE_TEXT_LEN)].into());
+        let (max, rounded) = if hi.len() <= ZONE_TEXT_LEN {
+            (Some(ZoneValue::Bytes(hi.into())), false)
+        } else {
+            match round_up(&hi[..ZONE_TEXT_LEN]) {
+                Some(up) => (Some(ZoneValue::Bytes(up.into())), true),
+                None => (None, false),
+            }
+        };
+        Zone {
+            nulls,
+            min: Some(lo),
+            max,
+            rounded,
+        }
+    }
+
     /// The prefix with its last byte below 0xFF incremented and the bytes after it dropped:
     /// greater than every byte string that starts with `prefix`; `None` if all are 0xFF.
     #[cfg(test)]
