@@ -185,10 +185,30 @@ impl ForHdr {
             return Ok(());
         }
         let (mut min, mut max) = (u64::MAX, 0);
-        for i in 0..self.n {
-            let d = unpack_one(packed, self.width, i);
-            min = min.min(d);
-            max = max.max(d);
+        let w = usize::from(self.width);
+        if w == 0 {
+            min = 0;
+            max = 0;
+        } else {
+            let mut i = 0;
+            if (1..=56).contains(&w) && packed.len() >= 8 {
+                let wide = (packed.len() - 8) * 8 / w + 1;
+                let mut block = [0u64; FOR_BLOCK];
+                while i + FOR_BLOCK <= self.n && i + FOR_BLOCK <= wide {
+                    unpack_block(&packed[i * w / 8..], w, &mut block);
+                    for d in &block {
+                        min = min.min(*d);
+                        max = max.max(*d);
+                    }
+                    i += FOR_BLOCK;
+                }
+            }
+            while i < self.n {
+                let d = unpack_one(packed, self.width, i);
+                min = min.min(d);
+                max = max.max(d);
+                i += 1;
+            }
         }
         check_for_extremes(self, min, max, what)
     }
@@ -724,6 +744,21 @@ fn text_value(t: DataType, raw: &[u8]) -> Result<Value, String> {
     }
 }
 
+/// Checks a Text, Json, or Bytes slice (G12) without allocating a `Value` for Text or Bytes.
+fn check_text_bytes(t: DataType, raw: &[u8]) -> Result<(), String> {
+    if t.physical() == PhysicalType::Bytes {
+        return Ok(());
+    }
+    let s = std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+    if t.physical() == PhysicalType::Json {
+        let j = Json::parse(s).map_err(|e| format!("G12: invalid JSON: {e}"))?;
+        if j.as_str() != s {
+            return Err("G12: JSON not normalized".to_owned());
+        }
+    }
+    Ok(())
+}
+
 impl ValueChunk {
     /// The structural check of `bytes` (the chunk with its CRC) as slot `spec` of a group with
     /// `puts` puts; builds the validity rank (one `u32` per 512 slots). Total on any input; the
@@ -877,19 +912,15 @@ impl ValueChunk {
     /// The violated rule.
     pub fn full(bytes: Arc<[u8]>, spec: ColumnSpec, puts: u32) -> Result<Self, String> {
         let mut c = Self::structural(bytes, spec, puts)?;
-        let mut scratch = Column::with_capacity(spec.data_type, c.puts);
-        let mut fused = FusedCheck::new(&c);
-        c.decode_range(0..c.puts, &mut scratch, Some(&mut fused))?;
-        fused.finish(&c, None)?;
+        c.check_all(None, false)?;
         c.checked = Checked::Full;
         Ok(c)
     }
 
-    /// [`ValueChunk::full`] with G13 against the directory's `zone`, in one pass (Phase 70; the
-    /// cache insert of a point read): the fused check's minimum, maximum and NULL count give
-    /// the zone, as in a scan; a PLAIN Text slot, exempt from the fused G13, takes its zone
-    /// from the values this pass decoded. A DICT Text slot is checked without building its
-    /// values: every code, and each dictionary entry once.
+    /// [`ValueChunk::full`] with G13 against the directory's `zone`, in one pass without
+    /// materializing decoded columns or values (ADR-0034 decision 5): every encoding is
+    /// checked in place from its packed bytes, and `PLAIN` Text zones are computed directly
+    /// from the slice extremes.
     ///
     /// # Errors
     ///
@@ -901,59 +932,337 @@ impl ValueChunk {
         zone: Option<&Zone>,
     ) -> Result<Self, String> {
         let mut c = Self::structural(bytes, spec, puts)?;
-        // A slot without zones folds none (its presence is checked below).
-        let fold_zone = zone.filter(|_| crate::colblock::zoned(spec.data_type));
-        let mut fused = FusedCheck::new(&c);
-        if matches!(c.data, Data::DictText { .. }) {
-            c.fold_dict_text(&mut fused)?;
-            fused.finish(&c, fold_zone)?;
-        } else {
-            let mut scratch = Column::with_capacity(spec.data_type, c.puts);
-            c.decode_range(0..c.puts, &mut scratch, Some(&mut fused))?;
-            fused.finish(&c, fold_zone)?;
-            if zone.is_some() && matches!(c.data, Data::Plain { .. }) {
-                c.check_zone_of(&scratch, zone)?;
-            }
-        }
-        // The zone's presence, after the chunk's own rules (as `check_zone` after `full`).
-        if crate::colblock::zoned(spec.data_type) != zone.is_some() {
-            return Err(format!(
-                "G13: the zone {zone:?} of a {:?} slot",
-                spec.data_type
-            ));
-        }
+        c.check_all(zone, true)?;
         c.checked = Checked::Full;
         Ok(c)
     }
 
-    /// Folds a DICT Text chunk into `fused` whole, without building a value per slot: every
-    /// code (G8 its range), the entries the codes use (G9 their offsets, G12 their text, once
-    /// each), and the NULL count (the validity popcount is structural).
-    fn fold_dict_text(&self, fused: &mut FusedCheck) -> Result<(), String> {
-        let Data::DictText {
-            k,
-            offsets,
-            bytes,
-            width,
-            codes,
-        } = &self.data
-        else {
-            unreachable!("not a DICT Text chunk");
-        };
+    /// Checks every value and canonical rule (G7–G12) in place without building a decoded
+    /// column, and with `check_zone` also checks G13 against `zone`.
+    #[allow(clippy::too_many_lines)]
+    fn check_all(&self, zone: Option<&Zone>, check_zone: bool) -> Result<(), String> {
         let b = self.body();
-        for j in 0..self.q {
-            fused.fold_code(self.code(b, *codes, *width, j, *k)?);
-        }
-        for c in 0..*k {
-            if fused.used[c / 64] >> (c % 64) & 1 == 1 {
-                text_value(
-                    self.spec.data_type,
-                    slice_at(b, offsets, bytes, c, "DICT offsets")?,
-                )?;
-            }
-        }
+        let t = self.spec.data_type;
+        let zoned = crate::colblock::zoned(t);
+        let fold_zone = if check_zone {
+            zone.filter(|_| zoned)
+        } else {
+            None
+        };
+        let mut fused = FusedCheck::new(self);
         fused.nulls = u32::try_from(self.puts - self.q).expect("fits");
         fused.next = self.puts;
+        match &self.data {
+            Data::For(h) => {
+                if self.q > 0 {
+                    let (lo, hi) = t.i64_range().expect("a FOR slot is of an I64 type");
+                    let packed = h.packed(b);
+                    let w = usize::from(h.width);
+                    let (mut min, mut max) = (u64::MAX, 0u64);
+                    if w == 0 {
+                        min = 0;
+                        max = 0;
+                    } else {
+                        let mut i = 0;
+                        if (1..=56).contains(&w) && packed.len() >= 8 {
+                            let wide = (packed.len() - 8) * 8 / w + 1;
+                            let mut block = [0u64; FOR_BLOCK];
+                            while i + FOR_BLOCK <= self.q && i + FOR_BLOCK <= wide {
+                                unpack_block(&packed[i * w / 8..], w, &mut block);
+                                for d in &block {
+                                    min = min.min(*d);
+                                    max = max.max(*d);
+                                }
+                                i += FOR_BLOCK;
+                            }
+                        }
+                        while i < self.q {
+                            let d = unpack_one(packed, h.width, i);
+                            min = min.min(d);
+                            max = max.max(d);
+                            i += 1;
+                        }
+                    }
+                    let Some(top) = h.base.checked_add(max) else {
+                        return Err("G7: FOR: base + delta overflows".to_owned());
+                    };
+                    let min_v = unbias(h.base + min);
+                    let max_v = unbias(top);
+                    if min_v < lo || max_v > hi {
+                        return Err(format!("G12: value outside {t:?}"));
+                    }
+                    fused.fold_raw(min);
+                    fused.fold_raw(max);
+                }
+                fused.finish(self, fold_zone)?;
+            }
+            Data::Float(at) => {
+                if self.q > 0 {
+                    let nan_bits = F64::new(f64::NAN).get().to_bits();
+                    let neg_zero_bits = (-0.0f64).to_bits();
+                    let mut fmin = f64::INFINITY;
+                    let mut fmax = f64::NEG_INFINITY;
+                    let mut any_non_nan = false;
+                    let mut any_nan = false;
+                    for word in b[*at..*at + 8 * self.q].as_chunks::<8>().0 {
+                        let bits = u64::from_le_bytes(*word);
+                        let v = f64::from_bits(bits);
+                        if v.is_nan() {
+                            if bits != nan_bits {
+                                return Err("G12: float not canonical".to_owned());
+                            }
+                            any_nan = true;
+                        } else {
+                            if bits == neg_zero_bits {
+                                return Err("G12: float not canonical".to_owned());
+                            }
+                            any_non_nan = true;
+                            if v < fmin {
+                                fmin = v;
+                            }
+                            if v > fmax {
+                                fmax = v;
+                            }
+                        }
+                    }
+                    fused.fmin = Some(if any_non_nan {
+                        F64::new(fmin)
+                    } else {
+                        F64::new(f64::NAN)
+                    });
+                    fused.fmax = Some(if any_nan {
+                        F64::new(f64::NAN)
+                    } else {
+                        F64::new(fmax)
+                    });
+                }
+                fused.finish(self, fold_zone)?;
+            }
+            Data::Bool(at) => {
+                let full_bytes = self.q / 8;
+                let rem = self.q % 8;
+                for &byte in &b[*at..*at + full_bytes] {
+                    fused.any_true |= byte != 0;
+                    fused.any_false |= byte != 0xFF;
+                }
+                if rem > 0 {
+                    let last = b[*at + full_bytes];
+                    let mask = (1u8 << rem) - 1;
+                    fused.any_true |= (last & mask) != 0;
+                    fused.any_false |= (last & mask) != mask;
+                }
+                fused.finish(self, fold_zone)?;
+            }
+            Data::DictI64 {
+                k,
+                entries,
+                width,
+                codes,
+            } => {
+                self.fold_codes(b, *codes, *width, *k, &mut fused)?;
+                for c in 0..*k {
+                    if fused.used[c / 64] >> (c % 64) & 1 == 1 {
+                        let x = unbias(entries.get(b, c, "DICT entries")?);
+                        if !i64_ok(t, x) {
+                            return Err(format!("G12: {x} is not a value of {t:?}"));
+                        }
+                    }
+                }
+                fused.finish(self, fold_zone)?;
+            }
+            Data::DictText {
+                k,
+                offsets,
+                bytes,
+                width,
+                codes,
+            } => {
+                self.fold_codes(b, *codes, *width, *k, &mut fused)?;
+                self.check_dict_codes_canonical(b, *k, *width, *codes, &fused.used)?;
+                offsets.check_full_padding(b, "DICT offsets")?;
+                if offsets.width != width_of(bytes.len() as u64) {
+                    return Err(format!(
+                        "G7: DICT offsets: width {} not minimal",
+                        offsets.width
+                    ));
+                }
+                let data_bytes = &b[bytes.clone()];
+                let total = data_bytes.len() as u64;
+                let is_text = t.physical() == PhysicalType::Text;
+                let is_json = t.physical() == PhysicalType::Json;
+                let mut lo = 0usize;
+                let mut first: Option<&[u8]> = None;
+                let mut prev: Option<&[u8]> = None;
+                for_each_offset(b, offsets, |hi_u64| {
+                    if hi_u64 < lo as u64 || hi_u64 > total {
+                        return Err(format!(
+                            "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                        ));
+                    }
+                    let hi = hi_u64 as usize;
+                    if is_text && hi < data_bytes.len() && (data_bytes[hi] & 0xC0) == 0x80 {
+                        return Err("G12: invalid UTF-8".to_owned());
+                    }
+                    let cur = &data_bytes[lo..hi];
+                    if is_json {
+                        check_text_bytes(t, cur)?;
+                    }
+                    if let Some(p) = prev {
+                        if !slice_lt(p, cur) {
+                            return Err("G8: dictionary entries not strictly ascending".to_owned());
+                        }
+                    } else {
+                        first = Some(cur);
+                    }
+                    prev = Some(cur);
+                    lo = hi;
+                    Ok(())
+                })?;
+                if is_text {
+                    std::str::from_utf8(data_bytes).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                }
+                if let Some(z) = fold_zone {
+                    let want = Zone::of_text_bytes(first, prev, fused.nulls);
+                    if &want != z {
+                        return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
+                    }
+                }
+            }
+            Data::Plain { offsets, bytes } => {
+                let data_bytes = &b[bytes.clone()];
+                let total = data_bytes.len() as u64;
+                let is_text = t.physical() == PhysicalType::Text;
+                let is_json = t.physical() == PhysicalType::Json;
+                let need_zone = fold_zone.is_some() && is_text;
+                let mut min_slice: Option<&[u8]> = None;
+                let mut max_slice: Option<&[u8]> = None;
+                if self.q > 0 {
+                    let mut lo = 0usize;
+                    if need_zone {
+                        for_each_offset(b, offsets, |hi_u64| {
+                            if hi_u64 < lo as u64 || hi_u64 > total {
+                                return Err(format!(
+                                    "G9: PLAIN offsets: offsets {lo}..{hi_u64} of {total}"
+                                ));
+                            }
+                            let hi = hi_u64 as usize;
+                            if hi < data_bytes.len() && (data_bytes[hi] & 0xC0) == 0x80 {
+                                return Err("G12: invalid UTF-8".to_owned());
+                            }
+                            let s = &data_bytes[lo..hi];
+                            match (min_slice, max_slice) {
+                                (Some(m), Some(mx)) => {
+                                    if slice_lt(s, m) {
+                                        min_slice = Some(s);
+                                    } else if slice_lt(mx, s) {
+                                        max_slice = Some(s);
+                                    }
+                                }
+                                _ => {
+                                    min_slice = Some(s);
+                                    max_slice = Some(s);
+                                }
+                            }
+                            lo = hi;
+                            Ok(())
+                        })?;
+                        std::str::from_utf8(data_bytes)
+                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    } else if is_text {
+                        for_each_offset(b, offsets, |hi_u64| {
+                            if hi_u64 < lo as u64 || hi_u64 > total {
+                                return Err(format!(
+                                    "G9: PLAIN offsets: offsets {lo}..{hi_u64} of {total}"
+                                ));
+                            }
+                            let hi = hi_u64 as usize;
+                            if hi < data_bytes.len() && (data_bytes[hi] & 0xC0) == 0x80 {
+                                return Err("G12: invalid UTF-8".to_owned());
+                            }
+                            lo = hi;
+                            Ok(())
+                        })?;
+                        std::str::from_utf8(data_bytes)
+                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    } else if is_json {
+                        for_each_offset(b, offsets, |hi_u64| {
+                            if hi_u64 < lo as u64 || hi_u64 > total {
+                                return Err(format!(
+                                    "G9: PLAIN offsets: offsets {lo}..{hi_u64} of {total}"
+                                ));
+                            }
+                            let hi = hi_u64 as usize;
+                            check_text_bytes(t, &data_bytes[lo..hi])?;
+                            lo = hi;
+                            Ok(())
+                        })?;
+                    } else {
+                        for_each_offset(b, offsets, |hi_u64| {
+                            if hi_u64 < lo as u64 || hi_u64 > total {
+                                return Err(format!(
+                                    "G9: PLAIN offsets: offsets {lo}..{hi_u64} of {total}"
+                                ));
+                            }
+                            lo = hi_u64 as usize;
+                            Ok(())
+                        })?;
+                    }
+                }
+                self.check_plain_offsets_canonical(offsets, bytes)?;
+                if let Some(z) = fold_zone {
+                    let want = Zone::of_text_bytes(min_slice, max_slice, fused.nulls);
+                    if &want != z {
+                        return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
+                    }
+                }
+            }
+        }
+        // The zone's presence, after the chunk's own rules (as `check_zone` after `full`).
+        if check_zone && zoned != zone.is_some() {
+            return Err(format!("G13: the zone {zone:?} of a {t:?} slot"));
+        }
+        Ok(())
+    }
+
+    /// Folds all `q` dictionary codes into `fused` (G8 range, `used` bitmap, extremes),
+    /// unpacking 64 codes at a time where possible.
+    fn fold_codes(
+        &self,
+        b: &[u8],
+        codes: usize,
+        width: u8,
+        k: usize,
+        fused: &mut FusedCheck,
+    ) -> Result<(), String> {
+        let w = usize::from(width);
+        let packed = &b[codes..codes + packed_len(self.q, width)];
+        let mut j = 0usize;
+        if (1..=32).contains(&w) && packed.len() >= 8 {
+            let wide = (packed.len() - 8) * 8 / w + 1;
+            let mut block = [0u64; FOR_BLOCK];
+            while j + FOR_BLOCK <= self.q && j + FOR_BLOCK <= wide {
+                unpack_block(&packed[j * w / 8..], w, &mut block);
+                let (mut min, mut max) = (u64::MAX, 0u64);
+                for &c in &block {
+                    min = min.min(c);
+                    max = max.max(c);
+                }
+                if max >= k as u64 {
+                    return Err(format!("G8: code {max} of a dictionary of {k}"));
+                }
+                for &c in &block {
+                    let c = c as usize;
+                    fused.used[c / 64] |= 1 << (c % 64);
+                }
+                fused.fold_raw(min);
+                fused.fold_raw(max);
+                j += FOR_BLOCK;
+            }
+        }
+        while j < self.q {
+            fused.fold_code(self.code(b, codes, width, j, k)?);
+            j += 1;
+        }
         Ok(())
     }
 
@@ -1068,26 +1377,57 @@ impl ValueChunk {
         if !self.is_valid(i) {
             return Ok(Value::Null);
         }
-        // Item A10b: a FOR value without an intermediate column (point reads and fetches read
-        // values one at a time; the column cost about 100 ns a value).
-        if let Data::For(h) = &self.data {
-            let t = self.spec.data_type;
-            let x = unbias(
-                h.base
-                    .checked_add(h.delta(self.body(), self.data_index(i)))
-                    .ok_or_else(|| "G7: FOR: base + delta overflows".to_owned())?,
-            );
-            if !i64_ok(t, x) {
-                return Err(format!("G12: {x} is not a value of {t:?}"));
+        let b = self.body();
+        let t = self.spec.data_type;
+        let j = self.data_index(i);
+        match &self.data {
+            Data::For(h) => {
+                let x = unbias(
+                    h.base
+                        .checked_add(h.delta(b, j))
+                        .ok_or_else(|| "G7: FOR: base + delta overflows".to_owned())?,
+                );
+                if !i64_ok(t, x) {
+                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                }
+                Ok(Value::from_physical(t, Physical::I64(x)))
             }
-            return Ok(Value::from_physical(t, Physical::I64(x)));
+            Data::Float(at) => {
+                let bits = u64::from_le_bytes(b[at + 8 * j..at + 8 * j + 8].try_into().expect("8"));
+                let x = F64::new(f64::from_bits(bits));
+                if x.get().to_bits() != bits {
+                    return Err("G12: float not canonical".to_owned());
+                }
+                Ok(Value::Float64(x))
+            }
+            Data::Bool(at) => Ok(Value::Bool(bit(b, at * 8 + j))),
+            Data::DictI64 {
+                k,
+                entries,
+                width,
+                codes,
+            } => {
+                let code = self.code(b, *codes, *width, j, *k)?;
+                let x = unbias(entries.get(b, code, "DICT entries")?);
+                if !i64_ok(t, x) {
+                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                }
+                Ok(Value::from_physical(t, Physical::I64(x)))
+            }
+            Data::DictText {
+                k,
+                offsets,
+                bytes,
+                width,
+                codes,
+            } => {
+                let code = self.code(b, *codes, *width, j, *k)?;
+                text_value(t, slice_at(b, offsets, bytes, code, "DICT offsets")?)
+            }
+            Data::Plain { offsets, bytes } => {
+                text_value(t, slice_at(b, offsets, bytes, j, "PLAIN offsets")?)
+            }
         }
-        let mut col = Column::with_capacity(self.spec.data_type, 1);
-        let (data, validity) = col.raw_parts_mut();
-        let pushed = self.push_value(self.data_index(i), data, validity, None);
-        col.debug_assert_parts();
-        pushed?;
-        Ok(col.get(0))
     }
 
     /// Appends data value `j` (a non-NULL slot) to a column's parts (`Column::raw_parts_mut`;
@@ -1213,6 +1553,36 @@ impl ValueChunk {
         }
     }
 
+    /// Checks G8 code width, G7 code padding bits, and that every dictionary entry `0..k` is used.
+    fn check_dict_codes_canonical(
+        &self,
+        b: &[u8],
+        k: usize,
+        width: u8,
+        codes: usize,
+        used: &[u64],
+    ) -> Result<(), String> {
+        if width != width_of((k - 1) as u64) {
+            return Err(format!("G8: code width {width} for {k} entries"));
+        }
+        let packed = &b[codes..codes + packed_len(self.q, width)];
+        let rem = (self.q * usize::from(width)) % 8;
+        if rem != 0 && packed.last().is_some_and(|x| x >> rem != 0) {
+            return Err("G7: DICT codes: padding bits".to_owned());
+        }
+        let full = k / 64;
+        let rem_bits = k % 64;
+        let all_used = used[..full].iter().all(|&w| w == u64::MAX)
+            && (rem_bits == 0 || {
+                let mask = (1u64 << rem_bits) - 1;
+                (used[full] & mask) == mask
+            });
+        if !all_used {
+            return Err("G8: a dictionary entry is unused".to_owned());
+        }
+        Ok(())
+    }
+
     /// G8's full part: every entry used (`used`, or a scan of the codes), entries strictly
     /// ascending, the code width `width_of(k − 1)`, the entries' FOR canonical (G7), and for
     /// Text and Json the offsets non-decreasing (G9).
@@ -1226,14 +1596,6 @@ impl ValueChunk {
             } => (*k, *width, *codes),
             _ => unreachable!("not a dictionary"),
         };
-        if width != width_of((k - 1) as u64) {
-            return Err(format!("G8: code width {width} for {k} entries"));
-        }
-        let packed = &b[codes..codes + packed_len(self.q, width)];
-        let rem = (self.q * usize::from(width)) % 8;
-        if rem != 0 && packed.last().is_some_and(|x| x >> rem != 0) {
-            return Err("G7: DICT codes: padding bits".to_owned());
-        }
         let scanned;
         let used = if let Some(u) = used {
             u
@@ -1246,9 +1608,7 @@ impl ValueChunk {
             scanned = u;
             &scanned
         };
-        if (0..k).any(|c| used[c / 64] >> (c % 64) & 1 == 0) {
-            return Err("G8: a dictionary entry is unused".to_owned());
-        }
+        self.check_dict_codes_canonical(b, k, width, codes, used)?;
         match &self.data {
             Data::DictI64 { entries, .. } => {
                 entries.check_full(b, "DICT entries")?;
@@ -1261,17 +1621,34 @@ impl ValueChunk {
                 }
             }
             Data::DictText { offsets, bytes, .. } => {
-                // Each offset is unpacked once: the entries' bounds, then their order.
-                let bounds = offsets_full(b, offsets, bytes, "DICT offsets")?;
-                let entry = |c: usize| match (bounds.get(c), bounds.get(c + 1)) {
-                    (Some(lo), Some(hi)) => Ok(&b[bytes.start + lo..bytes.start + hi]),
-                    _ => slice_at(b, offsets, bytes, c, "DICT offsets"),
-                };
-                for c in 1..k {
-                    if entry(c - 1)? >= entry(c)? {
+                offsets.check_full_padding(b, "DICT offsets")?;
+                if offsets.width != width_of(bytes.len() as u64) {
+                    return Err(format!(
+                        "G7: DICT offsets: width {} not minimal",
+                        offsets.width
+                    ));
+                }
+                let data_bytes = &b[bytes.clone()];
+                let total = data_bytes.len() as u64;
+                let mut lo = 0usize;
+                let mut prev: Option<&[u8]> = None;
+                for_each_offset(b, offsets, |hi_u64| {
+                    if hi_u64 < lo as u64 || hi_u64 > total {
+                        return Err(format!(
+                            "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                        ));
+                    }
+                    let hi = hi_u64 as usize;
+                    let cur = &data_bytes[lo..hi];
+                    if let Some(p) = prev
+                        && !slice_lt(p, cur)
+                    {
                         return Err("G8: dictionary entries not strictly ascending".to_owned());
                     }
-                }
+                    prev = Some(cur);
+                    lo = hi;
+                    Ok(())
+                })?;
             }
             _ => unreachable!("not a dictionary"),
         }
@@ -2116,32 +2493,71 @@ fn slice_at<'a>(
     Ok(&b[bytes.start + lo as usize..bytes.start + hi as usize])
 }
 
-/// G7 and G9 of a whole offsets array (dictionary entries): its offsets, each checked
-/// against the one before it and the byte count.
-fn offsets_full(
+/// Unpacks offsets `1..offsets.n` (given `offsets.base == 0` from `plain_ends`) in blocks of 64
+/// and passes each to `f`.
+#[inline]
+fn for_each_offset(
     b: &[u8],
     offsets: &ForHdr,
-    bytes: &Range<usize>,
-    what: &str,
-) -> Result<Vec<usize>, String> {
-    offsets.check_full_padding(b, what)?;
-    if offsets.width != width_of(bytes.len() as u64) {
-        return Err(format!("G7: {what}: width {} not minimal", offsets.width));
+    mut f: impl FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let n = offsets.n;
+    if n <= 1 {
+        return Ok(());
     }
-    let mut bounds = Vec::with_capacity(offsets.n);
-    if offsets.n > 1 {
-        let mut lo = offsets.get(b, 0, what)?;
-        bounds.push(lo as usize);
-        for i in 1..offsets.n {
-            let hi = offsets.get(b, i, what)?;
-            if lo > hi || hi > bytes.len() as u64 {
-                return Err(format!("G9: {what}: offsets {lo}..{hi} of {}", bytes.len()));
+    let w = usize::from(offsets.width);
+    if w == 0 {
+        for _ in 1..n {
+            f(0)?;
+        }
+        return Ok(());
+    }
+    let packed = offsets.packed(b);
+    let mut i = 1usize;
+    if (1..=56).contains(&w) && packed.len() >= 8 {
+        let wide = (packed.len() - 8) * 8 / w + 1;
+        // Advance to index 8 so `i * w` is byte-aligned for every width `w`.
+        let first_aligned = n.min(8);
+        while i < first_aligned {
+            f(unpack_one(packed, offsets.width, i))?;
+            i += 1;
+        }
+        let mut block = [0u64; FOR_BLOCK];
+        while i + FOR_BLOCK <= n && i + FOR_BLOCK <= wide {
+            unpack_block(&packed[i * w / 8..], w, &mut block);
+            for &hi_u64 in &block {
+                f(hi_u64)?;
             }
-            bounds.push(hi as usize);
-            lo = hi;
+            i += FOR_BLOCK;
         }
     }
-    Ok(bounds)
+    while i < n {
+        f(unpack_one(packed, offsets.width, i))?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Inline lexicographical byte-slice `<`, avoiding per-row `memcmp` call overhead on short slices.
+#[inline]
+fn slice_lt(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let aw = u64::from_be_bytes(a[i..i + 8].try_into().expect("8 bytes"));
+        let bw = u64::from_be_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+        if aw != bw {
+            return aw < bw;
+        }
+        i += 8;
+    }
+    while i < n {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
 }
 
 // ---------------------------------------------------------------------------------------------

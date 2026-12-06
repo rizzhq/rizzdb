@@ -1883,3 +1883,118 @@ fn a_fully_checked_chunk_decodes_as_the_structural_one() {
     }
     assert!(fors > 100, "seed {seed}: {fors} FOR chunks");
 }
+
+/// Splitting a multibyte UTF-8 codepoint across PLAIN or DICT offsets is rejected (G12) even
+/// though the concatenated byte buffer is valid UTF-8.
+#[test]
+fn full_zoned_rejects_utf8_split_across_offsets() {
+    let s = spec(DataType::Text, false);
+    // "éa" = [0xC3, 0xA9, 0x61]; offsets [0, 1, 3] cut inside 'é' (0xA9 is a continuation byte).
+    let mut plain = vec![Encoding::Plain as u8, 0];
+    put_for_u64(&[0, 1, 3], &mut plain);
+    plain.extend_from_slice("éa".as_bytes());
+    let crc = crc32c::crc32c(&plain);
+    plain.extend_from_slice(&crc.to_le_bytes());
+    let plain_bytes: Arc<[u8]> = plain.into();
+    let err = ValueChunk::full(plain_bytes.clone(), s, 2).unwrap_err();
+    assert!(err.starts_with("G12"), "{err}");
+    let err = ValueChunk::full_zoned(plain_bytes, s, 2, None).unwrap_err();
+    assert!(err.starts_with("G12"), "{err}");
+
+    // Same split inside a DICT Text chunk's 2-entry dictionary (entries [0..1] and [1..3]).
+    let mut dict = vec![Encoding::Dict as u8, 0];
+    dict.extend_from_slice(&2u32.to_le_bytes());
+    put_for_u64(&[0, 1, 3], &mut dict);
+    dict.extend_from_slice("éa".as_bytes());
+    dict.push(1); // code width = 1 bit
+    dict.push(0b10); // codes [0, 1]
+    let crc = crc32c::crc32c(&dict);
+    dict.extend_from_slice(&crc.to_le_bytes());
+    let dict_bytes: Arc<[u8]> = dict.into();
+    let err = ValueChunk::full(dict_bytes.clone(), s, 2).unwrap_err();
+    assert!(err.starts_with("G12"), "{err}");
+    let err = ValueChunk::full_zoned(dict_bytes, s, 2, None).unwrap_err();
+    assert!(err.starts_with("G12"), "{err}");
+}
+
+/// `ValueChunk::get` decodes each encoding directly and matches `decode_range` for every slot,
+/// including NULLs, edge floats, extreme integers, and multibyte UTF-8.
+#[test]
+fn get_matches_decode_range_across_all_encodings() {
+    let cases: Vec<(DataType, bool, Vec<Value>)> = vec![
+        (
+            DataType::Int64,
+            true,
+            vec![
+                Value::Int64(i64::MIN),
+                Value::Null,
+                Value::Int64(0),
+                Value::Int64(42),
+                Value::Int64(i64::MAX),
+            ],
+        ),
+        (
+            DataType::Int64,
+            false,
+            (0..64)
+                .map(|i| Value::Int64(if i % 2 == 0 { -1_000_000 } else { 1_000_000 }))
+                .collect(),
+        ),
+        (
+            DataType::Float64,
+            true,
+            vec![
+                Value::Float64(F64::new(f64::NEG_INFINITY)),
+                Value::Null,
+                Value::Float64(F64::new(0.0)),
+                Value::Float64(F64::new(3.5)),
+                Value::Float64(F64::new(f64::INFINITY)),
+                Value::Float64(F64::new(f64::NAN)),
+            ],
+        ),
+        (
+            DataType::Bool,
+            true,
+            vec![
+                Value::Bool(false),
+                Value::Null,
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(true),
+            ],
+        ),
+        (
+            DataType::Text,
+            true,
+            (0..32)
+                .map(|i| match i % 4 {
+                    0 => Value::Null,
+                    1 => Value::text(""),
+                    2 => Value::text("café"),
+                    _ => Value::text("žluťoučký"),
+                })
+                .collect(),
+        ),
+        (
+            DataType::Text,
+            false,
+            (0..12)
+                .map(|i| Value::text(&format!("unique-{i}-čřšž")))
+                .collect(),
+        ),
+    ];
+    for (dt, nullable, vals) in cases {
+        let s = spec(dt, nullable);
+        let (_, bytes) = encode(s, &vals);
+        let refs: Vec<&Value> = vals.iter().filter(|v| !matches!(v, Value::Null)).collect();
+        let nulls = vals.iter().filter(|v| matches!(v, Value::Null)).count() as u32;
+        let zone = crate::colblock::zoned(dt).then(|| Zone::of(&refs, nulls));
+        let chunk = ValueChunk::full_zoned(bytes, s, vals.len() as u32, zone.as_ref()).unwrap();
+        let mut col = Column::with_capacity(dt, vals.len());
+        chunk.decode_range(0..vals.len(), &mut col, None).unwrap();
+        for (i, want) in vals.iter().enumerate() {
+            assert_eq!(chunk.get(i).unwrap(), *want, "{dt:?} slot {i}");
+            assert_eq!(col.get(i), *want, "{dt:?} decode_range slot {i}");
+        }
+    }
+}

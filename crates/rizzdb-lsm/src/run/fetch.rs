@@ -352,11 +352,12 @@ impl RunHandle {
         if range.is_empty() {
             return Err(corrupt("G1: the chunk is absent".into()));
         }
-        let bytes = self.file_read_at(self.chunk_at(g, c), range.len())?;
-        if bytes.len() != range.len() {
+        let mut bytes: Arc<[u8]> = std::iter::repeat_n(0u8, range.len()).collect();
+        let buf = Arc::get_mut(&mut bytes).expect("unique chunk buffer");
+        if self.file_read_into(self.chunk_at(g, c), buf)? != range.len() {
             return Err(corrupt("G1: chunk truncated".into()));
         }
-        self.check_chunk(g, c, mode, bytes.into())
+        self.check_chunk(g, c, mode, bytes)
     }
 
     /// Chunks `cs` of group `g` (distinct), cached or read, fully checked and inserted, in the
