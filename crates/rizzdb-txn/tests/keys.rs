@@ -488,7 +488,8 @@ fn own_write_uniqueness_follows_every_write_kind() {
 
 /// Phase 25a item 11: random inserts, updates, patches and deletes over a small key space in
 /// transactions that commit or abort; every insert fails with `DuplicateKey` exactly when a
-/// model of the overlaid view holds its key, and the committed rows equal the model's.
+/// model of the overlaid view holds its key, a read by key after each write returns the
+/// model's row, and the committed rows equal the model's.
 /// Seeded: `RIZZDB_SEED`.
 #[test]
 fn own_write_uniqueness_matches_a_model() {
@@ -545,6 +546,14 @@ fn own_write_uniqueness_matches_a_model() {
                         model.remove(&k);
                     }
                 }
+                // A read by key sees the overlaid view: the own or committed row holding the
+                // key, or none (the write set's keys answer it, not a scan of the writes).
+                let seen = tx
+                    .get_by_pk(t, &key(k.0, skus[k.1], k.2))
+                    .unwrap()
+                    .map(|(id, r)| (id, r.values().to_vec()));
+                let held = model.get(&k).map(|&(id, q)| (id, r(q).values().to_vec()));
+                assert_eq!(seen, held, "seed {seed} {storage:?}");
             }
             if round % 3 == 2 {
                 drop(tx);

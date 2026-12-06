@@ -433,8 +433,9 @@ factor of two, except where noted.
   reads beside writes: a point read keeps its 0.02 ms (p99 0.05) with 195 writes a second
   beside it, and the column-primary scans their 3 to 5 ms; DuckDB's point read takes
   0.8 ms, ClickHouse's 10 ms and its updates stop its scans.
-- **Issues:** ISS-0122 (the predicate's rows through the query engine, bounded memory),
-  ISS-0123 (a bulk load), ISS-0124 (the commits on a real disk).
+- **Issues:** ISS-0122 (the predicate's rows through the query engine, bounded memory;
+  done, see "Changes since the first results"), ISS-0125 (one read a row), ISS-0123 (a
+  bulk load), ISS-0124 (the commits on a real disk).
 
 ### What RizzDB already does as well as the best
 
@@ -563,6 +564,10 @@ Dated notes; the tables above are the first run's and are not edited.
   (`SUM(amount)` 217 → 178 ms); column-primary and cached reads are unchanged.
 - ISS-0095 (2026-12-05): the comparison has a write and a mixed class ("Writes and a
   mixed load" above; gap 11).
+- ISS-0122 (2026-12-06): an UPDATE or DELETE by a predicate finds its rows as a SELECT
+  does and reads its own writes by key in one lookup. 1 % of 1M rows: UPDATE 2105 → 348 ms
+  (row) and 2723 → 126 ms (column), DELETE 2291 → 488 and 2949 → 286 ms; the write class's
+  peak memory 703 → 200 MiB. DuckDB 13 and 77 ms, SQLite 214 and 412 (ISS-0125 for the rest).
 
 ## Order of work proposed
 

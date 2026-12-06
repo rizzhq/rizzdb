@@ -59,16 +59,6 @@ impl WriteOp {
 /// version's commit timestamp (`None` after an own insert or update).
 type Overlaid = (Row, Option<u32>, Option<Timestamp>);
 
-/// Whether `row` (an own write, a row of the snapshot's definition) holds `values` in `def`'s
-/// key columns: the key compared slot by slot, without encoding it (one value per key column,
-/// which `Key::encode` of `values` has checked).
-fn holds_key(def: &rizzdb_core::TableDef, row: &Row, values: &[Value]) -> bool {
-    def.primary_key
-        .iter()
-        .zip(values)
-        .all(|(c, v)| row.get(*c) == Some(v))
-}
-
 /// The encoded length of a committed row (`row_len`; rows are bounded by the record size).
 fn encoded_len(row: &Row) -> u32 {
     u32::try_from(rizzdb_log::codec::row_len(row)).expect("a row fits a WAL record")
@@ -122,9 +112,11 @@ pub struct Txn<'e> {
     /// Phase 25a item 11: the primary keys of the write set's rows (its `Insert`, `Update` and
     /// `Patch` writes; a row's key never changes) per table, each with its number of rows, so
     /// `insert`'s check of its own writes is one lookup instead of a scan of the table's writes
-    /// (a 10 000-row load transaction was quadratic). Changed with `writes`, by `insert`,
-    /// `update`, `update_columns` and `delete` only.
-    own_keys: HashMap<TableId, HashMap<Key, u32>>,
+    /// (a 10 000-row load transaction was quadratic), and with the lowest `RowId` among them,
+    /// so a read by key finds its own row the same way (a statement changing 10 000 rows by
+    /// key was quadratic too). Changed with `writes`, by `insert`, `update`, `update_columns`
+    /// and `delete` only.
+    own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
     /// When `commit()` returns (Phase 20; default [`Durability::Sync`]).
     durability: Durability,
     /// The catalog snapshot loaded at begin, after the pin's `visible_ts` (Phase 21 spec,
@@ -632,7 +624,7 @@ impl<'e> Txn<'e> {
                 }
                 return Ok(Some((id, out)));
             }
-            let Some((id, row)) = self.overlaid_by_key(reader, t, key, &encoded)? else {
+            let Some((id, row)) = self.overlaid_by_key(reader, t, &encoded)? else {
                 return Ok(None);
             };
             let out = columns
@@ -1074,27 +1066,24 @@ impl<'e> Txn<'e> {
         &self,
         authority: &dyn TableReader,
         t: TableId,
-        values: &[Value],
         key: &Key,
     ) -> Result<Option<(RowId, Row)>> {
         let conform = self.conformer(t)?;
-        let def = self.def_of(t)?;
         let committed = authority
             .get_by_key(self.snapshot.read_ts, key)?
             .filter(|(id, _)| !self.writes.contains_key(&(t, *id)))
             .map(|(id, row)| (id, conform.row(row)));
+        // The own row holding the key, through the key count (key bytes compare as the key
+        // slots' values do: a key encoding is canonical).
         let own = self
-            .writes
-            .range((t, RowId::new(0))..)
-            .take_while(|((wt, _), _)| *wt == t)
-            .find_map(|((_, id), op)| match op {
-                // Own rows compare their key slots (no encoding per write).
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
-                    if holds_key(def, row, values) =>
-                {
-                    Some((*id, row.clone()))
+            .own_keys
+            .get(&t)
+            .and_then(|keys| keys.get(key))
+            .map(|(_, id)| match self.writes.get(&(t, *id)) {
+                Some(WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) => {
+                    (*id, row.clone())
                 }
-                _ => None,
+                op => unreachable!("engine bug: a counted key over {op:?}"),
             });
         Ok(match (committed, own) {
             (Some(c), Some(o)) => Some(if c.0 < o.0 { c } else { o }),
@@ -1133,7 +1122,7 @@ impl<'e> Txn<'e> {
                 .get_by_key(self.snapshot.read_ts, &encoded)?
                 .map(|(id, row)| (id, conform.row(row))));
         }
-        self.overlaid_by_key(reader, t, key, &encoded)
+        self.overlaid_by_key(reader, t, &encoded)
     }
 
     /// The overlaid view of a table, in `RowId` order.
@@ -1207,29 +1196,59 @@ impl<'e> Txn<'e> {
         let (indexed, key) = checked?;
         let id = RowId::new(self.catalog.table(t).sink.allocate_sequence());
         self.writes.insert((t, id), WriteOp::Insert(row));
-        self.add_own_key(t, key);
+        self.add_own_key(t, key, id);
         self.indexes.record(t, id, indexed);
         Ok(id)
     }
 
     /// Counts a row that entered the write set with `key` (an `Insert`, or the first `Update`
     /// or `Patch` of a committed row).
-    fn add_own_key(&mut self, t: TableId, key: Key) {
-        *self.own_keys.entry(t).or_default().entry(key).or_insert(0) += 1;
+    fn add_own_key(&mut self, t: TableId, key: Key, id: RowId) {
+        let (n, lowest) = self
+            .own_keys
+            .entry(t)
+            .or_default()
+            .entry(key)
+            .or_insert((0, id));
+        *n += 1;
+        *lowest = (*lowest).min(id);
     }
 
     /// Uncounts a row of the write set with `key` that left it or became a `Delete`.
-    fn remove_own_key(&mut self, t: TableId, key: &Key) {
+    ///
+    /// Called after `writes` changed: row `id` is no longer among the rows counted.
+    fn remove_own_key(&mut self, t: TableId, key: &Key, id: RowId) {
         let keys = self
             .own_keys
             .get_mut(&t)
             .expect("engine bug: a write without its key");
-        let n = keys
+        let (n, lowest) = keys
             .get_mut(key)
             .expect("engine bug: a write without its key");
         *n -= 1;
         if *n == 0 {
             keys.remove(key);
+        } else if *lowest == id {
+            // Several own rows held the key (only where uniqueness is not enforced): the
+            // lowest of the others, found among the table's writes.
+            let def = self
+                .catalog
+                .catalog
+                .table_def(self.snapshot.catalog_version, t)
+                .expect("engine bug: a write to a table outside the snapshot");
+            *lowest = self
+                .writes
+                .range((t, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == t)
+                .find_map(|((_, other), op)| match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
+                        if *other != id && def.key_of(row) == *key =>
+                    {
+                        Some(*other)
+                    }
+                    _ => None,
+                })
+                .expect("engine bug: a counted key without its row");
         }
     }
 
@@ -1274,7 +1293,7 @@ impl<'e> Txn<'e> {
         };
         // A visible row's write is no `Delete`: a row without one enters the key count.
         if self.writes.insert((t, id), op).is_none() {
-            self.add_own_key(t, key);
+            self.add_own_key(t, key, id);
         }
         self.indexes.record(t, id, indexed);
         Ok(())
@@ -1321,7 +1340,7 @@ impl<'e> Txn<'e> {
         };
         self.writes.insert((t, id), op);
         if let Some(key) = key {
-            self.add_own_key(t, key);
+            self.add_own_key(t, key, id);
         }
         self.indexes.record(t, id, indexed);
         Ok(())
@@ -1440,7 +1459,7 @@ impl<'e> Txn<'e> {
         match checked? {
             (key, None, _) => {
                 if self.writes.remove(&(t, id)).is_some() {
-                    self.remove_own_key(t, &key);
+                    self.remove_own_key(t, &key, id);
                 }
                 self.indexes.forget(t, id);
             }
@@ -1451,7 +1470,7 @@ impl<'e> Txn<'e> {
                     .insert((t, id), WriteOp::Delete(key.clone(), len))
                     .is_some()
                 {
-                    self.remove_own_key(t, &key);
+                    self.remove_own_key(t, &key, id);
                 }
                 self.indexes.record(t, id, indexed);
             }

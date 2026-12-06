@@ -231,21 +231,6 @@ where
     })
 }
 
-/// Binds a single-table `WHERE` expression (for `UPDATE` / `DELETE`).
-pub(crate) fn bind_table_filter(def: &TableDef, expr: &SqlExpr) -> Result<BoundExpr> {
-    let tr = TableRef {
-        name: def.name.clone(),
-        alias: None,
-        subquery: None,
-    };
-    let scope = BindScope::from_table(&tr, def, false);
-    let bound = bind_sql_expr(expr, &scope)?;
-    if !is_boolean(&bound) {
-        return Err(invalid("the WHERE filter is not boolean"));
-    }
-    Ok(bound)
-}
-
 /// Binds a parsed [`SelectStmt`] into a typed [`LogicalPlan`].
 pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<LogicalPlan> {
     let from = stmt
