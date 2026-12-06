@@ -1,12 +1,13 @@
 ---
 id: ISS-0118
 title: "A statement that builds a large state pays the system for its memory again every time: the binaries' allocator"
-status: planned
+status: done
 priority: P2
 milestone: MS-0008
 depends: []
 split-from: ISS-0114
 created: 2026-12-05
+closed: 2026-12-06
 ---
 
 # ISS-0118 — A statement that builds a large state pays the system for its memory again every time: the binaries' allocator
@@ -42,3 +43,10 @@ created: 2026-12-05
 - When closed: the decision is an ADR; if taken, the three binaries use the allocator, the
   comparison's figures and the peak memory before and after are recorded, and the demo's
   memory under its load is checked against its service's limit before the deploy.
+
+## Outcome
+
+- Decision recorded in **ADR-0045** (2026-12-06, confirmed by the user): keep the system
+  allocator in all workspace binaries. With ISS-0119 already bringing `group by 100k integers,
+  top 10` to 21.02 ms on glibc (ahead of DuckDB), the +45–60 MiB RSS cost and C dependency of
+  `mimalloc` are not worth the marginal gain.
