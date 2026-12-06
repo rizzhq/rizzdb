@@ -136,6 +136,7 @@ pub struct DemoHttpServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    _telemetry_sink: Arc<crate::otel::LocalTelemetrySink>,
 }
 
 impl DemoHttpServer {
@@ -152,6 +153,10 @@ impl DemoHttpServer {
         listener.set_nonblocking(true)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
+        let telemetry_sink = Arc::new(crate::otel::LocalTelemetrySink::spawn(Arc::clone(
+            app.otel_store(),
+        )));
+        let sink_for_accept = Arc::clone(&telemetry_sink);
 
         let handle = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -163,8 +168,9 @@ impl DemoHttpServer {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                         let a = Arc::clone(&app);
                         let st_stop = Arc::clone(&stop);
+                        let sink = Arc::clone(&sink_for_accept);
                         workers.push(thread::spawn(move || {
-                            handle_connection(stream, a, st_stop);
+                            handle_connection(stream, a, sink, st_stop);
                         }));
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -183,6 +189,7 @@ impl DemoHttpServer {
             addr: local_addr,
             shutdown,
             accept_thread: Some(handle),
+            _telemetry_sink: telemetry_sink,
         })
     }
 
@@ -211,10 +218,16 @@ impl Drop for DemoHttpServer {
 
 enum ResponseBody {
     Static(&'static str, &'static str),
+    Text(&'static str, String),
     Json(serde_json::Value),
 }
 
-fn handle_connection(stream: TcpStream, app: Arc<ShopApp>, stop: Arc<AtomicBool>) {
+fn handle_connection(
+    stream: TcpStream,
+    app: Arc<ShopApp>,
+    telemetry_sink: Arc<crate::otel::LocalTelemetrySink>,
+    stop: Arc<AtomicBool>,
+) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -311,7 +324,7 @@ fn handle_connection(stream: TcpStream, app: Arc<ShopApp>, stop: Arc<AtomicBool>
         let (path, query_str) = raw_target
             .split_once('?')
             .unwrap_or((raw_target.as_str(), ""));
-        let is_api = path.starts_with("/api/");
+        let is_api = path.starts_with("/api/") && !path.starts_with("/api/otel/");
         let trace_ctx = if is_api {
             Some(crate::otel::TraceContext::from_headers(
                 traceparent_hdr.as_deref(),
@@ -331,8 +344,18 @@ fn handle_connection(stream: TcpStream, app: Arc<ShopApp>, stop: Arc<AtomicBool>
             let end_ns = crate::otel::now_unix_ns();
             let resp_json = match &resp_body {
                 ResponseBody::Json(v) => Some(v),
-                ResponseBody::Static(_, _) => None,
+                ResponseBody::Static(_, _) | ResponseBody::Text(_, _) => None,
             };
+            telemetry_sink.record(
+                ctx.clone(),
+                &method,
+                path,
+                query_str,
+                status,
+                start_ns,
+                end_ns,
+                resp_json,
+            );
             crate::otel::record_api_request(
                 ctx.clone(),
                 &method,
@@ -375,6 +398,7 @@ fn write_resp(
 ) -> io::Result<()> {
     let (ctype, bytes): (&str, Vec<u8>) = match body {
         ResponseBody::Static(ct, s) => (ct, s.as_bytes().to_vec()),
+        ResponseBody::Text(ct, s) => (ct, s.into_bytes()),
         ResponseBody::Json(v) => ("application/json", v.to_string().into_bytes()),
     };
     let conn = if close { "close" } else { "keep-alive" };
@@ -425,17 +449,38 @@ fn dispatch(
     query: &HashMap<String, String>,
     body: &[u8],
 ) -> (u16, &'static str, ResponseBody) {
+    // Embedded OpenTelemetry ingest, Monitoring UI (/monitoring), and Prometheus /metrics.
+    let is_otel_route = path == "/monitoring"
+        || path.starts_with("/monitoring/")
+        || path == "/otel.css"
+        || path == "/otel.js"
+        || path.starts_with("/api/otel/")
+        || path.starts_with("/v1/")
+        || path == "/metrics";
+    if is_otel_route
+        && let Some((status, reason, otel_body)) =
+            rizzdb_otel::dispatch_otel_request(app.otel_store(), method, path, query, body)
+    {
+        let mapped = match otel_body {
+            rizzdb_otel::http::OtelResponseBody::Static(ct, s) => ResponseBody::Static(ct, s),
+            rizzdb_otel::http::OtelResponseBody::Text(ct, s) => ResponseBody::Text(ct, s),
+            rizzdb_otel::http::OtelResponseBody::Json(v) => ResponseBody::Json(v),
+        };
+        return (status, reason, mapped);
+    }
+
     match (method, path) {
         ("GET", "/")
         | ("GET", "/index.html")
         | ("GET", "/analytics")
         | ("GET", "/sql")
-        | ("GET", "/orders") => (
+        | ("GET", "/orders")
+        | ("GET", "/admin") => (
             200,
             "OK",
             ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
         ),
-        ("GET", p) if p.starts_with("/c/") || p.starts_with("/p/") => (
+        ("GET", p) if p.starts_with("/c/") || p.starts_with("/p/") || p.starts_with("/admin/") => (
             200,
             "OK",
             ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
@@ -502,6 +547,47 @@ fn dispatch(
             };
             json_result(app.list_products(&filter))
         }
+        ("GET", p) if p.starts_with("/api/products/") && p.ends_with("/reviews") => {
+            let id_str = &p["/api/products/".len()..p.len() - "/reviews".len()];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid product id");
+            };
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20);
+            json_result(app.list_product_reviews(id, limit))
+        }
+        ("POST", p) if p.starts_with("/api/products/") && p.ends_with("/reviews") => {
+            let id_str = &p["/api/products/".len()..p.len() - "/reviews".len()];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid product id");
+            };
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let user_id = val
+                .get("user_id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(42);
+            let rating = val
+                .get("rating")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let title = val
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let review_body = val
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            match app.submit_product_review(id, user_id, rating, title, review_body) {
+                Ok(Ok(v)) => (201, "Created", ResponseBody::Json(v)),
+                Ok(Err(msg)) => bad_req(&msg),
+                Err(e) => server_err(e),
+            }
+        }
         ("GET", p) if p.starts_with("/api/products/") => {
             let id_str = &p["/api/products/".len()..];
             let Ok(id) = id_str.parse::<i64>() else {
@@ -518,6 +604,48 @@ fn dispatch(
                     "Not Found",
                     ResponseBody::Json(json!({"error": format!("product {id} not found")})),
                 ),
+                Err(e) => server_err(e),
+            }
+        }
+        ("GET", "/api/cart") => {
+            let user_id = query
+                .get("user_id")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(42);
+            json_result(app.get_cart(user_id))
+        }
+        ("POST", "/api/cart/items") => {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let user_id = val
+                .get("user_id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(42);
+            let Some(product_id) = val.get("product_id").and_then(serde_json::Value::as_i64) else {
+                return bad_req("missing integer 'product_id'");
+            };
+            let Some(qty) = val.get("qty").and_then(serde_json::Value::as_i64) else {
+                return bad_req("missing integer 'qty'");
+            };
+            match app.upsert_cart_item(user_id, product_id, qty) {
+                Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(Err(msg)) => (409, "Conflict", ResponseBody::Json(json!({"error": msg}))),
+                Err(e) => server_err(e),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/cart/items/") => {
+            let id_str = &p["/api/cart/items/".len()..];
+            let Ok(product_id) = id_str.parse::<i64>() else {
+                return bad_req("invalid product id");
+            };
+            let user_id = query
+                .get("user_id")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(42);
+            match app.upsert_cart_item(user_id, product_id, 0) {
+                Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(Err(msg)) => bad_req(&msg),
                 Err(e) => server_err(e),
             }
         }
@@ -568,6 +696,202 @@ fn dispatch(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(20);
             json_result(app.list_orders(user_id, limit))
+        }
+        ("POST", p) if p.starts_with("/api/orders/") && p.ends_with("/cancel") => {
+            let id_str = &p["/api/orders/".len()..p.len() - "/cancel".len()];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid order id");
+            };
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let user_id = val
+                .get("user_id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(42);
+            match app.cancel_order_customer(id, user_id) {
+                Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(Err(msg)) => (409, "Conflict", ResponseBody::Json(json!({"error": msg}))),
+                Err(e) => server_err(e),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/orders/") => {
+            let id_str = &p["/api/orders/".len()..];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid order id");
+            };
+            match app.get_order_detail(id) {
+                Ok(Some(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(None) => (
+                    404,
+                    "Not Found",
+                    ResponseBody::Json(json!({"error": format!("order {id} not found")})),
+                ),
+                Err(e) => server_err(e),
+            }
+        }
+        ("GET", "/api/admin/overview") => json_result(app.admin_overview()),
+        ("GET", "/api/admin/users") => {
+            let role = query.get("role").map(String::as_str);
+            let status = query.get("status").map(String::as_str);
+            let q = query.get("q").map(String::as_str);
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(40);
+            json_result(app.admin_list_users(role, status, q, limit))
+        }
+        ("POST", p) if p.starts_with("/api/admin/users/") && p.ends_with("/update") => {
+            let id_str = &p["/api/admin/users/".len()..p.len() - "/update".len()];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid user id");
+            };
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let role = val.get("role").and_then(serde_json::Value::as_str);
+            let status = val.get("status").and_then(serde_json::Value::as_str);
+            let tier = val.get("loyalty_tier").and_then(serde_json::Value::as_str);
+            match app.admin_update_user(id, role, status, tier) {
+                Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(Err(msg)) => bad_req(&msg),
+                Err(e) => server_err(e),
+            }
+        }
+        ("GET", "/api/admin/orders") => {
+            let status = query.get("status").map(String::as_str);
+            let user_id = query.get("user_id").and_then(|s| s.parse::<i64>().ok());
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(40);
+            json_result(app.admin_list_orders(status, user_id, limit))
+        }
+        ("POST", p) if p.starts_with("/api/admin/orders/") && p.ends_with("/transition") => {
+            let id_str = &p["/api/admin/orders/".len()..p.len() - "/transition".len()];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid order id");
+            };
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let Some(to_status) = val.get("to_status").and_then(serde_json::Value::as_str) else {
+                return bad_req("missing string 'to_status'");
+            };
+            let actor = val
+                .get("actor")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("admin");
+            let note = val
+                .get("note")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let warehouse_id = val.get("warehouse_id").and_then(serde_json::Value::as_i64);
+            let carrier = val.get("carrier").and_then(serde_json::Value::as_str);
+            match app.admin_transition_order(id, to_status, actor, note, warehouse_id, carrier) {
+                Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(Err(msg)) => (409, "Conflict", ResponseBody::Json(json!({"error": msg}))),
+                Err(e) => server_err(e),
+            }
+        }
+        ("GET", "/api/admin/inventory") => {
+            let wh = query
+                .get("warehouse_id")
+                .and_then(|s| s.parse::<i64>().ok());
+            let low = parse_bool(query.get("low_stock")).unwrap_or(false);
+            let q = query.get("q").map(String::as_str);
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(40);
+            json_result(app.admin_inventory(wh, low, q, limit))
+        }
+        ("POST", "/api/admin/inventory/adjust") => {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let Some(product_id) = val.get("product_id").and_then(serde_json::Value::as_i64) else {
+                return bad_req("missing integer 'product_id'");
+            };
+            let warehouse_id = val
+                .get("warehouse_id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1);
+            let Some(delta_qty) = val.get("delta_qty").and_then(serde_json::Value::as_i64) else {
+                return bad_req("missing integer 'delta_qty'");
+            };
+            let reason = val
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("manual_adjustment");
+            match app.admin_adjust_inventory(product_id, warehouse_id, delta_qty, reason) {
+                Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(Err(msg)) => (409, "Conflict", ResponseBody::Json(json!({"error": msg}))),
+                Err(e) => server_err(e),
+            }
+        }
+        ("GET", "/api/admin/shipments") => {
+            let status = query.get("status").map(String::as_str);
+            let carrier = query.get("carrier").map(String::as_str);
+            let wh = query
+                .get("warehouse_id")
+                .and_then(|s| s.parse::<i64>().ok());
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(40);
+            json_result(app.admin_list_shipments(status, carrier, wh, limit))
+        }
+        ("POST", p) if p.starts_with("/api/admin/shipments/") && p.ends_with("/status") => {
+            let id_str = &p["/api/admin/shipments/".len()..p.len() - "/status".len()];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid shipment id");
+            };
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let Some(status) = val.get("status").and_then(serde_json::Value::as_str) else {
+                return bad_req("missing string 'status'");
+            };
+            let actor = val
+                .get("actor")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("logistics");
+            let note = val
+                .get("note")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            match app.admin_update_shipment(id, status, actor, note) {
+                Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(Err(msg)) => bad_req(&msg),
+                Err(e) => server_err(e),
+            }
+        }
+        ("GET", "/api/admin/reviews") => {
+            let status = query.get("status").map(String::as_str);
+            let min_rating = query.get("min_rating").and_then(|s| s.parse::<i64>().ok());
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(40);
+            json_result(app.admin_list_reviews(status, min_rating, limit))
+        }
+        ("POST", p) if p.starts_with("/api/admin/reviews/") && p.ends_with("/moderate") => {
+            let id_str = &p["/api/admin/reviews/".len()..p.len() - "/moderate".len()];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid review id");
+            };
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let Some(status) = val.get("status").and_then(serde_json::Value::as_str) else {
+                return bad_req("missing string 'status'");
+            };
+            match app.admin_moderate_review(id, status) {
+                Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(Err(msg)) => bad_req(&msg),
+                Err(e) => server_err(e),
+            }
         }
         ("GET", "/api/analytics") => json_result(app.analytics()),
         ("POST", "/api/sql") => {

@@ -13,25 +13,17 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0007 — Real clients over the wire](milestones/0007-real-clients-over-the-wire.md):
-  PostgreSQL drivers (`psycopg`, `sqlx`, `tokio-postgres`) work against the server, with
-  authentication, TLS and timeouts; `Session::read_at`/`sync` and unified metrics (ISS-0028);
-  SQL aggregates over expressions and `IF NOT EXISTS` (ISS-0073); and the standing GCE comparison
-  table including PostgreSQL (ISS-0013).
+- [MS-0013 — Complete e-shop with administration and cross-DB benchmark](milestones/0013-complete-e-shop-with-administration-and-cross-db.md):
+  end-to-end e-shop (users, full order lifecycle, inventory, logistics, reviews, admin
+  analytics) running identical workloads against RizzDB, PostgreSQL, and SQLite.
 
 ## Next
 
-- [MS-0012 — Observability and OTel analytics with Monitoring UI](milestones/0012-observability-and-otel-analytics-with-monitoring.md):
-  OTLP/HTTP ingest (traces, logs, metrics) stored in column-primary RizzDB tables, dogfooded
-  by the demo, with a GCP Monitoring-style web UI.
-- [MS-0013 — Complete e-shop with administration and cross-DB benchmark](milestones/0013-complete-e-shop-with-administration-and-cross-db.md):
-  end-to-end e-shop (users, full order lifecycle, inventory, logistics, reviews, admin
-  analytics) running identical workloads against RizzDB and alternative databases.
+- [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md): crash
+  loops with concurrent writers, fuzzing, more loom models, fault injection.
 
 ## Later
 
-- [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md): crash
-  loops with concurrent writers, fuzzing, more loom models, fault injection.
 - [MS-0010 — Scaling on one node and beyond](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel scan execution (ISS-0016), multi-way joins and spilling, partitions, replication.
 - [MS-0011 — Extensions](milestones/0011-extensions.md): new index families, an extension
@@ -49,3 +41,11 @@ scripts/records.py issue next                       # what to work on
   closed on 2026-12-06; C1–C5 met across scans, serving, writes, 32-writer group commit, and
   mixed loads against DuckDB, SQLite, and ClickHouse (PostgreSQL standing table ISS-0013
   moved to MS-0007).
+- [MS-0007 — Real clients over the wire](milestones/0007-real-clients-over-the-wire.md):
+  closed on 2026-12-06; E1–E5 met (pgwire Extended Query + TLS/auth/timeouts/backup/metrics
+  verified with `psycopg`, `tokio-postgres`, and `sqlx`; `Session::read_at`/`sync`; SQL
+  expression aggregates & `IF NOT EXISTS`; and GCE standing comparison table against PG 15.20,
+  SQLite 3.46.0, and DuckDB v1.5.6/v1.1.3).
+- [MS-0012 — Observability and OTel analytics with Monitoring UI](milestones/0012-observability-and-otel-analytics-with-monitoring.md):
+  closed on 2026-12-06; E1–E4 met (`rizzdb-otel` OTLP/HTTP JSON ingest on column-primary tables,
+  retention, GCP Monitoring-style UI, and live demo-shop dogfooding at `/monitoring`).

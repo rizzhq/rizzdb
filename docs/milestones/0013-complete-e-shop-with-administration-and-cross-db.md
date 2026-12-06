@@ -1,7 +1,7 @@
 ---
 id: MS-0013
 title: "Complete e-shop with administration and cross-DB benchmark"
-status: planned
+status: active
 created: 2026-12-06
 ---
 
@@ -15,11 +15,29 @@ cancellation/returns), warehouse stock, logistics, product reviews, and real-tim
 analytics, backed by RizzDB and benchmarked head-to-head against alternative databases
 (PostgreSQL, SQLite) on the same domain scenarios.
 
-- **Full OLTP + HTAP workflows:** Multi-table transactions, contention on hot inventory rows,
-  secondary indexes under sustained writes, review and sales aggregations, and live admin
-  dashboards reading from the same database with zero ETL.
-- **Cross-DB comparison:** Shared SQL/client layer (over pgwire from MS-0007) and
-  reproducible load harness running the identical storefront + admin workload against RizzDB
-  and reference databases, instrumented with the OTel backend from MS-0012.
+## Exit criteria
 
-Exit criteria and a protocol are set with the user before the milestone becomes active.
+- **E1 (Full operational schema & ACID workflows):** Storefront + Admin cover users & roles,
+  persistent cart, full order lifecycle (`pending -> paid -> packed -> shipped -> delivered ->
+  returned` + `cancelled` with atomic stock restoration), multi-warehouse inventory ledger,
+  shipment tracking synced to orders, product reviews + moderation recalculating product
+  ratings, and live zero-ETL admin HTAP overview — verified under concurrent hot-SKU checkout
+  contention with zero oversells.
+- **E2 (Interactive Storefront & 6-Tab Admin UI):** PDP Customer Reviews, Order Detail &
+  Audit Timeline modal, and `/admin` console (`Overview`, `Orders`, `Inventory`, `Logistics`,
+  `Users`, `Reviews`) pass `node --check` and a headless Playwright + Chrome walkthrough with
+  zero console/page errors and visually verified screenshots.
+- **E3 (Reproducible Cross-DB Domain Benchmark):** `scripts/bench/eshop_crossdb.py` runs the
+  identical 7-scenario storefront + admin OLTP/HTAP workload across RizzDB (pgwire),
+  PostgreSQL 16, and SQLite (WAL + `synchronous=FULL`), verifies exact cross-engine result
+  agreement (`results_agree == true`), and exports OTLP telemetry into `rizzdb-otel`.
+- **E4 (Recorded Results):** Measured 3-way numbers (RizzDB pgwire vs PostgreSQL 16 vs SQLite)
+  are recorded in `docs/experiments/eshop-crossdb-results.md`.
+
+## Protocol
+
+1. Run `cargo test -p rizzdb-demo-shop --test admin_lifecycle` and headless Playwright + Chrome
+   walkthrough across PDP Reviews, Order Detail modal, and all 6 Admin sub-tabs.
+2. Run `.github/workflows/eshop-crossdb.yml` (3-way RizzDB pgwire vs PostgreSQL 16 vs SQLite +
+   live `rizzdb-otel`) and record exact results in `docs/experiments/eshop-crossdb-results.md`.
+3. Verify `scripts/check-scripts.py`, `scripts/records.py check`, and full workspace checks.
