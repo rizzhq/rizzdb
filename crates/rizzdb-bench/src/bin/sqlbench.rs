@@ -35,9 +35,6 @@ use rizzdb::{Database, DatabaseConfig, StorageKind};
 use rizzdb_core::Value;
 use serde_json::{Value as Json, json};
 
-/// Rows inserted per transaction by `load`.
-const LOAD_BATCH: usize = 5_000;
-
 type Res<T> = std::result::Result<T, String>;
 
 fn main() {
@@ -147,8 +144,8 @@ fn field(t: char, s: &str) -> Res<Value> {
     })
 }
 
-/// `load`: the schema, the tables' rows, the statements after, then a settled database.
-/// Returns a JSON line with the rows and the seconds of each step.
+/// `load`: the schema, the tables' rows via `Database::bulk_load`, the statements after, then a
+/// settled database. Returns a JSON line with the rows and the seconds of each step.
 fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json> {
     let t0 = Instant::now();
     for s in statements(schema) {
@@ -163,37 +160,44 @@ fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json
             return Err(format!("--table {spec}: NAME:TYPES:FILE"));
         };
         let types: Vec<char> = types.chars().collect();
-        let params: Vec<String> = (1..=types.len()).map(|i| format!("${i}")).collect();
-        let insert = db
-            .prepare(&format!(
-                "INSERT INTO {name} VALUES ({})",
-                params.join(", ")
-            ))
-            .map_err(err)?;
         let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-        let mut conn = db.connect();
-        let mut n = 0usize;
-        for line in BufReader::new(file).lines() {
-            let line = line.map_err(|e| e.to_string())?;
-            let values = line
-                .split('\t')
-                .zip(&types)
-                .map(|(s, t)| field(*t, s))
-                .collect::<Res<Vec<Value>>>()?;
-            if values.len() != types.len() {
-                return Err(format!("{path}: row {n} has {} fields", values.len()));
+        let mut reader = BufReader::with_capacity(256 << 10, file);
+        let mut line = String::new();
+        let mut row_idx = 0usize;
+        let mut parse_err: Option<String> = None;
+        let iter = std::iter::from_fn(|| {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => None,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let mut values = Vec::with_capacity(types.len());
+                    for (s, t) in trimmed.split('\t').zip(&types) {
+                        match field(*t, s) {
+                            Ok(v) => values.push(v),
+                            Err(e) => {
+                                parse_err = Some(e);
+                                return None;
+                            }
+                        }
+                    }
+                    if values.len() != types.len() {
+                        parse_err =
+                            Some(format!("{path}: row {row_idx} has {} fields", values.len()));
+                        return None;
+                    }
+                    row_idx += 1;
+                    Some(values)
+                }
+                Err(e) => {
+                    parse_err = Some(e.to_string());
+                    None
+                }
             }
-            if n.is_multiple_of(LOAD_BATCH) {
-                conn.begin().map_err(err)?;
-            }
-            conn.execute_prepared(&insert, &values).map_err(err)?;
-            n += 1;
-            if n.is_multiple_of(LOAD_BATCH) {
-                conn.commit().map_err(err)?;
-            }
-        }
-        if !n.is_multiple_of(LOAD_BATCH) {
-            conn.commit().map_err(err)?;
+        });
+        let n = db.bulk_load(name, iter).map_err(err)?;
+        if let Some(e) = parse_err {
+            return Err(e);
         }
         rows.insert(name.to_owned(), n);
         names.push(name.to_owned());
@@ -207,13 +211,7 @@ fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json
         db.execute(s).map_err(|e| format!("{s}: {e}"))?;
     }
     phase("after", t);
-    let t = Instant::now();
-    db.checkpoint().map_err(err)?;
-    phase("checkpoint", t);
     for name in &names {
-        let t = Instant::now();
-        db.compact_table(name).map_err(err)?;
-        phase("compact", t);
         let t = Instant::now();
         if !db
             .wait_indexes_ready(name, Duration::from_secs(1800))

@@ -702,3 +702,228 @@ impl DurableComponent for LsmAuthority {
         self.lower.fetch_max(visible_ts.get(), Ordering::AcqRel);
     }
 }
+
+/// Output of [`LsmAuthority::bulk_load_write`].
+pub(crate) struct BulkLoadRuns {
+    pub(crate) rows: Vec<RunRef>,
+    pub(crate) keys: Vec<RunRef>,
+    pub(crate) count: u64,
+    pub(crate) live_bytes: u64,
+}
+
+impl LsmAuthority {
+    /// Whether this empty LSM/Column table can accept direct-run bulk ingestion (storage active,
+    /// no rows, no memtable or run data, no attached ordered indexes, not corrupt).
+    pub(crate) fn can_bulk_load(&self) -> bool {
+        if !self.storage.load(Ordering::Acquire) || self.any_corrupt.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.next_sequence.load(Ordering::Acquire) != 0
+            || self.committed_next.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        if !std_lock(&self.index_states).is_empty() {
+            return false;
+        }
+        if std_lock(&self.durability)
+            .component
+            .as_ref()
+            .is_some_and(|e| !e.indexes.is_empty())
+        {
+            return false;
+        }
+        let root = self.load();
+        root.mem.bytes == 0
+            && root.mem.rows.version_count() == 0
+            && root.frozen.is_empty()
+            && root.uninstalled == 0
+            && root
+                .version
+                .trees()
+                .iter()
+                .all(|t| t.runs().next().is_none())
+    }
+
+    /// Streams `rows` directly into sorted `Tree::Rows` and `Tree::Keys` runs at `load_ts`
+    /// using deep level group bounds (no WAL, no memtable, no L0 compaction). Validates every
+    /// row against `def` and rejects duplicate primary keys before returning. Every created
+    /// `FileId` is pushed to `files` so the caller can retire them on error.
+    pub(crate) fn bulk_load_write(
+        &self,
+        def: &TableDef,
+        load_ts: Timestamp,
+        rows: impl IntoIterator<Item = rizzdb_core::Row>,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        files: &mut Vec<FileId>,
+    ) -> Result<BulkLoadRuns> {
+        let schema = self.schema();
+        let [_, deep] = self.group_bounds();
+        let rows_opts = rizzdb_lsm::RunOptions {
+            block_bytes: self.config.block_bytes.max(1),
+            bloom_bits_per_key: self.config.bloom_bits_per_key,
+            origin: rizzdb_lsm::Origin::Compaction,
+            format: schema.format.clone(),
+            group_entries: deep.group_entries,
+            group_bytes: deep.group_bytes,
+            max_group_entries: deep.max_group_entries,
+            cluster_bytes: self.config.cluster_bytes,
+        };
+        let keys_opts = rizzdb_lsm::RunOptions {
+            format: rizzdb_lsm::colblock::BlockFormat::Entries,
+            ..rows_opts.clone()
+        };
+        let target = self.config.compaction().run_target_bytes.max(1);
+        let slot_count = schema.slot_count();
+
+        let mut row_runs = Vec::new();
+        let mut row_writer: Option<rizzdb_lsm::RunWriter> = None;
+        let mut keys: Vec<(rizzdb_core::Key, u64)> = Vec::new();
+        let mut keys_strictly_ascending = true;
+        let mut seq = 0u64;
+        let mut live_bytes = 0u64;
+
+        for row in rows {
+            def.check_row(&row)?;
+            let key = def.key_of(&row);
+            live_bytes += rizzdb_log::codec::row_len(&row) as u64;
+            if row_writer.is_none() {
+                let id = Self::allocate(manifest)?;
+                files.push(id);
+                row_writer = Some(rizzdb_lsm::RunWriter::new(
+                    &*self.env.vfs,
+                    id,
+                    Tree::Rows,
+                    self.def.id,
+                    slot_count,
+                    rows_opts.clone(),
+                )?);
+            }
+            let w = row_writer.as_mut().expect("created above");
+            let rk = rizzdb_lsm::key::row_key(seq);
+            w.push_value(&rk, load_ts, Some(&rizzdb_lsm::RunValue::Row(row)))?;
+            if w.bytes() >= target {
+                row_runs.push(row_writer.take().expect("open").finish()?);
+            }
+            if keys_strictly_ascending
+                && let Some((prev, _)) = keys.last()
+                && key <= *prev
+            {
+                keys_strictly_ascending = false;
+            }
+            keys.push((key, seq));
+            seq += 1;
+        }
+        if let Some(w) = row_writer {
+            row_runs.push(w.finish()?);
+        }
+        if seq == 0 {
+            return Ok(BulkLoadRuns {
+                rows: Vec::new(),
+                keys: Vec::new(),
+                count: 0,
+                live_bytes: 0,
+            });
+        }
+
+        if !keys_strictly_ascending {
+            keys.sort_unstable();
+            if keys.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(Error::DuplicateKey { table: self.def.id });
+            }
+        }
+
+        let mut key_runs = Vec::new();
+        let mut key_writer: Option<rizzdb_lsm::RunWriter> = None;
+        for (key, owner) in keys {
+            if key_writer.is_none() {
+                let id = Self::allocate(manifest)?;
+                files.push(id);
+                key_writer = Some(rizzdb_lsm::RunWriter::new(
+                    &*self.env.vfs,
+                    id,
+                    Tree::Keys,
+                    self.def.id,
+                    slot_count,
+                    keys_opts.clone(),
+                )?);
+            }
+            let w = key_writer.as_mut().expect("created above");
+            w.push(key.as_bytes(), load_ts, Some(&owner.to_le_bytes()))?;
+            if w.bytes() >= target {
+                key_runs.push(key_writer.take().expect("open").finish()?);
+            }
+        }
+        if let Some(w) = key_writer {
+            key_runs.push(w.finish()?);
+        }
+
+        Ok(BulkLoadRuns {
+            rows: row_runs,
+            keys: key_runs,
+            count: seq,
+            live_bytes,
+        })
+    }
+
+    /// Opens the runs written by [`Self::bulk_load_write`] into a `Version` placing them at the
+    /// deepest level (`LEVELS - 1`) and builds the corresponding [`LsmEntry`].
+    pub(crate) fn open_bulk_runs(
+        &self,
+        load_ts: Timestamp,
+        built: &BulkLoadRuns,
+    ) -> Result<(LsmEntry, Version)> {
+        let id = self.def.id;
+        let format = self.schema().format.clone();
+        let mut entry = LsmEntry::empty(id, load_ts, built.count, built.live_bytes);
+        let mut row_levels = vec![Vec::new(); LEVELS];
+        row_levels[LEVELS - 1] = built.rows.clone();
+        entry.rows = LsmTree { levels: row_levels };
+        let mut key_levels = vec![Vec::new(); LEVELS];
+        key_levels[LEVELS - 1] = built.keys.clone();
+        entry.keys = LsmTree { levels: key_levels };
+
+        let open_tree = |tree: Tree, runs: &[RunRef]| -> Result<Levels> {
+            let mut levels: Vec<Vec<Handle>> = vec![Vec::new(); LEVELS];
+            for r in runs {
+                levels[LEVELS - 1].push(self.env.open_run(r, tree, id, &format)?);
+            }
+            Levels::new(tree, id, levels)
+        };
+        let version = Version::from_trees(vec![
+            open_tree(Tree::Rows, &built.rows)?,
+            open_tree(Tree::Keys, &built.keys)?,
+        ]);
+        Ok((entry, version))
+    }
+
+    /// Publishes an already manifest-installed bulk load into the live in-memory authority.
+    pub(crate) fn install_bulk_load(
+        &self,
+        entry: LsmEntry,
+        version: Version,
+        load_ts: Timestamp,
+        wal_now: u64,
+    ) {
+        self.write_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.row_cache.clear();
+        self.next_sequence
+            .store(entry.next_sequence, Ordering::Relaxed);
+        self.committed_next
+            .store(entry.next_sequence, Ordering::Relaxed);
+        self.live_bytes.store(entry.live_bytes, Ordering::Relaxed);
+        self.durable_through
+            .fetch_max(load_ts.get(), Ordering::AcqRel);
+        self.replay_wal.fetch_max(wal_now, Ordering::Relaxed);
+        {
+            let mut d = std_lock(&self.durability);
+            d.component = Some(entry);
+            d.uninstalled.clear();
+        }
+        self.swap_version(version, None, 0);
+        self.applied.store(load_ts.get(), Ordering::Release);
+        self.write_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}

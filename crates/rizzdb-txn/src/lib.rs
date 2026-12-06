@@ -198,6 +198,9 @@ pub(crate) struct CommitGuard<'a> {
     /// The hold's anatomy while lock statistics are on (Phase 13b item 2a), ended just before
     /// the release and recorded into the engine's counters just after it.
     anatomy: Option<(anatomy::Recorder, &'a anatomy::AnatomyStats)>,
+    /// Shared read lock held while in the commit section so direct-run bulk loads can install
+    /// a manifest edit atomically without racing commits (dropped after the commit mutex).
+    _bulk: Option<std::sync::RwLockReadGuard<'a, ()>>,
 }
 
 impl CommitGuard<'_> {
@@ -519,6 +522,9 @@ struct CommitPipeline {
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
     /// Notified when a waiting maintenance install got the commit mutex.
     priority_gate: (std::sync::Mutex<()>, std::sync::Condvar),
+    /// Shared by commit sections; held exclusively only while a direct-run bulk load installs its
+    /// manifest edit and advances the commit watermarks atomically.
+    pub(crate) bulk_gate: std::sync::RwLock<()>,
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) section: std::sync::Mutex<CommitSection>,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
@@ -750,6 +756,20 @@ impl EngineInner {
     /// While the guard lives, this thread is inside the commit section: its holds report no
     /// work and authority reads are engine bugs (ADR-0019 amendment 2).
     fn lock_section(&self) -> Option<CommitGuard<'_>> {
+        self.lock_section_mode(true)
+    }
+
+    fn lock_section_mode(&self, take_bulk_read: bool) -> Option<CommitGuard<'_>> {
+        let _bulk = if take_bulk_read {
+            Some(
+                self.commit
+                    .bulk_gate
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        } else {
+            None
+        };
         let flag = rizzdb_base::locks::enter_commit_section();
         let timed = self
             .locks
@@ -763,6 +783,7 @@ impl EngineInner {
             flag: Some(flag),
             maintenance: None,
             anatomy,
+            _bulk,
         })
     }
 
@@ -783,6 +804,13 @@ impl EngineInner {
     /// poisoned with commits in flight or not durable (the drain cannot finish).
     pub(crate) fn commit_section(&self) -> Option<CommitGuard<'_>> {
         let mut section = self.lock_section()?;
+        self.drain(&mut section).then_some(section)
+    }
+
+    /// Like [`EngineInner::commit_section`] when the caller already holds `bulk_gate`'s write
+    /// lock.
+    pub(crate) fn commit_section_under_bulk_gate(&self) -> Option<CommitGuard<'_>> {
+        let mut section = self.lock_section_mode(false)?;
         self.drain(&mut section).then_some(section)
     }
 

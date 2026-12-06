@@ -170,6 +170,27 @@ impl Durable {
         Ok(())
     }
 
+    /// Advances the WAL and durable metadata past a direct-run bulk load installed in the
+    /// manifest at `load_ts` (no WAL frame is written for the bulk rows; a fresh WAL segment
+    /// starts at `load_ts + 1`).
+    ///
+    /// # Errors
+    ///
+    /// As [`wal::WalWriter::advance_to`].
+    pub fn advance_for_bulk_load(
+        &mut self,
+        table: rizzdb_core::TableId,
+        load_ts: Timestamp,
+        next_sequence: u64,
+    ) -> Result<()> {
+        self.wal.advance_to(load_ts)?;
+        self.meta.visible_ts = load_ts;
+        if let Some(t) = self.meta.tables.get_mut(&table) {
+            t.next_sequence = t.next_sequence.max(next_sequence);
+        }
+        Ok(())
+    }
+
     /// The WAL's current sync point: every record appended so far and a handle that makes them
     /// durable with no lock held (ADR-0023 decision 2.3).
     ///

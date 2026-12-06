@@ -245,6 +245,7 @@ impl EngineInner {
                 commit_times: anatomy::CommitTimes::default(),
                 maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
                 priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+                bulk_gate: std::sync::RwLock::new(()),
                 section: std::sync::Mutex::new(CommitSection {
                     durable,
                     conflicts: conflict::ConflictTable::default(),

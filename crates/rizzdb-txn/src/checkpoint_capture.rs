@@ -959,3 +959,273 @@ pub(crate) fn check_full_state_file(
         )),
     }
 }
+
+/// Retires files created by an aborted direct-run bulk load when dropped without installation.
+struct BulkFileGuard {
+    queue: rizzdb_log::checkpoint::RetireQueue,
+    files: Vec<(rizzdb_log::files::FileId, rizzdb_log::files::FileKind)>,
+    installed: bool,
+}
+
+impl Drop for BulkFileGuard {
+    fn drop(&mut self) {
+        if !self.installed && !self.files.is_empty() {
+            self.queue.retire_all(self.files.iter().copied());
+        }
+    }
+}
+
+impl EngineInner {
+    /// Bulk-loads `rows` into `table`, returning the number of rows loaded.
+    ///
+    /// When `table` is an empty LSM or column-primary table with storage active, no indexes on
+    /// `table`, and no persisted derived bitmap entries in the manifest, rows are validated and
+    /// streamed directly into sorted deep-level (`LEVELS - 1`) `Tree::Rows` and `Tree::Keys` runs
+    /// and installed atomically through the manifest (skipping WAL row frames, memtable inserts,
+    /// L0 flushes, and L0→L1 compaction) while preserving full crash atomicity and MVCC snapshot
+    /// isolation. Otherwise falls back to batched transactions of 5,000 rows each.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `Closed`, `Poisoned`, `DuplicateKey`, `ArityMismatch`, `TypeMismatch`,
+    /// `NullViolation`, `WriteConflict` (if a concurrent commit raced during a direct bulk load),
+    /// or a storage/manifest I/O error.
+    pub fn bulk_load(
+        &self,
+        table: TableId,
+        rows: impl IntoIterator<Item = rizzdb_core::Row>,
+    ) -> Result<usize> {
+        let gate = self.close.enter()?;
+        let eligible_lsm = {
+            let snap = self.catalog_snapshot();
+            let def = snap
+                .catalog
+                .table_def(snap.catalog.latest_catalog_version(), table)?;
+            let tbl = snap.table(table).clone();
+            if def.storage.is_lsm()
+                && let Some(lsm) = tbl.storage().cloned()
+                && lsm.can_bulk_load()
+            {
+                Some((def.clone(), lsm))
+            } else {
+                None
+            }
+        };
+        let Some((def, lsm)) = eligible_lsm else {
+            drop(gate);
+            return self.bulk_load_batched(table, rows);
+        };
+
+        // Bring all existing tables and manifest entries up to a clean checkpoint before
+        // installing direct runs at `t0 + 1`.
+        self.checkpoint_flushing()?;
+
+        let _rank = ranked(locks::rank::CHECKPOINT_RUN);
+        let _run = self
+            .checkpoint
+            .checkpoint_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let (t0, load_ts, history, next_txn_id, still_ok) = {
+            let derived_empty = lock_manifest(&self.checkpoint.manifest)
+                .0
+                .current()
+                .derived
+                .is_empty();
+            let Some(section) = self.commit_section() else {
+                return Err(Error::Poisoned);
+            };
+            if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
+                return Err(Error::Poisoned);
+            }
+            let meta = section.durable.meta();
+            let has_index = meta.indexes.values().any(|(ix, _)| ix.table == table);
+            let cur_def_matches = meta.tables.get(&table).is_some_and(|m| m.def == def)
+                && !meta.lifecycle.table_dropped.contains_key(&table);
+            let ok = derived_empty && !has_index && cur_def_matches && lsm.can_bulk_load();
+            let t0 = Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire));
+            (t0, t0.next(), section.history.clone(), meta.next_txn_id, ok)
+        };
+        if !still_ok {
+            drop(_run);
+            drop(_rank);
+            drop(gate);
+            return self.bulk_load_batched(table, rows);
+        }
+
+        let retire_queue = lock_manifest(&self.checkpoint.manifest).0.retire_queue();
+        let mut guard = BulkFileGuard {
+            queue: retire_queue,
+            files: Vec::new(),
+            installed: false,
+        };
+        let mut run_ids = Vec::new();
+        let write_res =
+            lsm.bulk_load_write(&def, load_ts, rows, &self.checkpoint.manifest, &mut run_ids);
+        guard.files.extend(
+            run_ids
+                .into_iter()
+                .map(|id| (id, rizzdb_log::files::FileKind::Run)),
+        );
+        let built = write_res?;
+        if built.count == 0 {
+            return Ok(0);
+        }
+
+        let sys_id = lock_manifest(&self.checkpoint.manifest).0.allocate()?;
+        guard
+            .files
+            .push((sys_id, rizzdb_log::files::FileKind::System));
+        let system = write_system_file(self.vfs.as_ref(), sys_id, load_ts, next_txn_id, &history)?;
+        self.vfs.sync_dir()?;
+        let (entry, version) = lsm.open_bulk_runs(load_ts, &built)?;
+
+        // Hold `bulk_gate` exclusively across manifest install (rank 6) and commit watermark
+        // advancement (rank 4) so no commit can interleave at `load_ts` or `load_ts + 1`, while
+        // never holding `COMMIT` across `MANIFEST`.
+        let _bulk_write = self
+            .commit
+            .bulk_gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.commit.assigned_ts.load(Ordering::Acquire) != t0.get()
+            || self.commit.visible_ts.load(Ordering::Acquire) != t0.get()
+            || !lsm.can_bulk_load()
+        {
+            return Err(Error::WriteConflict {
+                table,
+                target: rizzdb_core::ConflictTarget::Row(rizzdb_core::RowId::new(0)),
+            });
+        }
+
+        let installed_entry = {
+            let (mut manifest, _mrank) = lock_manifest(&self.checkpoint.manifest);
+            let previous = manifest.current();
+            if previous.checkpoint_ts != t0 || !previous.derived.is_empty() {
+                return Err(Error::WriteConflict {
+                    table,
+                    target: rizzdb_core::ConflictTarget::Row(rizzdb_core::RowId::new(0)),
+                });
+            }
+            let mut ops = vec![EditOp::Checkpoint {
+                checkpoint_ts: load_ts,
+                system,
+            }];
+            if previous.tables.contains_key(&table) {
+                ops.push(EditOp::Table {
+                    table,
+                    edit: ComponentEdit::AddL0Runs {
+                        runs: Vec::new(),
+                        indexes: Vec::new(),
+                        ts: load_ts,
+                        next_sequence: built.count,
+                        live_bytes: built.live_bytes,
+                    },
+                });
+                ops.push(EditOp::Table {
+                    table,
+                    edit: ComponentEdit::ApplyLevelEdit {
+                        tree: rizzdb_log::manifest::LsmTreeKind::Rows,
+                        removed: Vec::new(),
+                        level: rizzdb_lsm::LEVELS - 1,
+                        added: built.rows.clone(),
+                    },
+                });
+                ops.push(EditOp::Table {
+                    table,
+                    edit: ComponentEdit::ApplyLevelEdit {
+                        tree: rizzdb_log::manifest::LsmTreeKind::Keys,
+                        removed: Vec::new(),
+                        level: rizzdb_lsm::LEVELS - 1,
+                        added: built.keys.clone(),
+                    },
+                });
+            } else {
+                ops.push(EditOp::Table {
+                    table,
+                    edit: ComponentEdit::Replace(TableComponent::Lsm(entry.clone())),
+                });
+            }
+            for (&other_id, comp) in &previous.tables {
+                if other_id == table {
+                    continue;
+                }
+                let next_seq = match comp {
+                    TableComponent::Lsm(e) => e.next_sequence,
+                    TableComponent::FullState(e) => e.next_sequence,
+                };
+                ops.push(EditOp::Table {
+                    table: other_id,
+                    edit: ComponentEdit::RaiseReplayFrom {
+                        ts: load_ts,
+                        next_sequence: next_seq,
+                    },
+                });
+            }
+            manifest.install_edit(&ManifestEdit::new(ops))?;
+            guard.installed = true;
+            let snap = self.catalog_snapshot();
+            for (&other_id, t) in &snap.tables {
+                if other_id != table
+                    && let Some(comp) = manifest.current().tables.get(&other_id)
+                {
+                    t.durable.installed(comp);
+                    t.durable.checkpoint_installed(load_ts);
+                }
+            }
+            match manifest.current().tables.get(&table) {
+                Some(TableComponent::Lsm(e)) => e.clone(),
+                _ => entry,
+            }
+        };
+
+        {
+            let Some(mut section) = self.commit_section_under_bulk_gate() else {
+                self.poison();
+                return Err(Error::CommitOutcomeUnknown);
+            };
+            let wal_now = self
+                .commit
+                .wal_appended
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if let Err(e) = section
+                .durable
+                .advance_for_bulk_load(table, load_ts, built.count)
+            {
+                self.poison();
+                return Err(e);
+            }
+            lsm.install_bulk_load(installed_entry, version, load_ts, wal_now);
+            self.note_durable_append(&section, load_ts);
+            self.commit
+                .visible_ts
+                .store(load_ts.get(), Ordering::Release);
+        }
+
+        Ok(usize::try_from(built.count).expect("row count fits usize"))
+    }
+
+    fn bulk_load_batched(
+        &self,
+        table: TableId,
+        rows: impl IntoIterator<Item = rizzdb_core::Row>,
+    ) -> Result<usize> {
+        const BATCH: usize = 5_000;
+        let mut iter = rows.into_iter().peekable();
+        let mut total = 0usize;
+        while iter.peek().is_some() {
+            let mut tx = self.begin();
+            let mut in_batch = 0usize;
+            while in_batch < BATCH
+                && let Some(row) = iter.next()
+            {
+                tx.insert(table, row)?;
+                in_batch += 1;
+            }
+            tx.commit()?;
+            total += in_batch;
+        }
+        Ok(total)
+    }
+}

@@ -1162,6 +1162,33 @@ impl WalWriter {
         })
     }
 
+    /// Advances the WAL past `synced_ts` (made durable directly in the manifest, e.g. by a bulk
+    /// load): syncs the current segment if non-empty, opens a fresh segment starting at
+    /// `synced_ts + 1`, and raises `appended_through` and `durable` to `synced_ts`.
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` if the writer failed earlier; `CommitOutcomeUnknown` if the sync or segment
+    /// creation fails (which poisons the writer).
+    pub fn advance_to(&mut self, synced_ts: Timestamp) -> Result<()> {
+        if self.shared.failed() {
+            return Err(Error::Poisoned);
+        }
+        if self.frames > 0 {
+            self.shared
+                .sync(self.handle.as_ref(), self.appended_through)?;
+        }
+        self.next_segment(synced_ts.next()).map_err(|_| {
+            self.shared.fail();
+            Error::CommitOutcomeUnknown
+        })?;
+        self.appended_through = synced_ts;
+        self.shared
+            .durable
+            .fetch_max(synced_ts.get(), Ordering::Release);
+        Ok(())
+    }
+
     /// Starts the segment at `first_commit_ts` (the old one is synced): a preallocated spare
     /// prepared outside the commit section ([`SpareMaker`]) is renamed to the segment's name and
     /// given its header (header sync, directory sync), so no zero-fill runs on the commit path;
