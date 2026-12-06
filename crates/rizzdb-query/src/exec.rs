@@ -797,8 +797,43 @@ impl<'q> Aggregator<'q> {
             self.merge_totals(totals);
         }
         if done < n {
-            let rest: Vec<usize> = (done..n).collect();
-            self.fold_rows(layout, batch, &rest);
+            if done == 0 && self.q.group_by.is_empty() {
+                self.fold_whole_ungrouped(layout, batch);
+            } else {
+                let rest: Vec<usize> = (done..n).collect();
+                self.fold_rows(layout, batch, &rest);
+            }
+        }
+    }
+
+    /// Whole-batch ungrouped fold (`0..batch.len()`, group `0`), avoiding `(0..n)` and `group_of`
+    /// allocations on every batch.
+    fn fold_whole_ungrouped(&mut self, layout: &Layout<'_>, batch: &Batch) {
+        let q = self.q;
+        let n = batch.len();
+        self.counts[0] += n;
+        for (a, agg) in q.aggs.iter().enumerate() {
+            let Some(c) = agg.column else {
+                continue;
+            };
+            let src = layout.column(batch, c);
+            match agg.func {
+                AggFunc::Min | AggFunc::Max => {
+                    let is_min = agg.func == AggFunc::Min;
+                    if !self.extremes[a].accumulate_all(src, is_min) {
+                        let rows: Vec<usize> = (0..n).collect();
+                        let zeros = vec![0; n];
+                        self.extremes[a].accumulate(src, &rows, &zeros, is_min);
+                    }
+                }
+                AggFunc::Count | AggFunc::Sum | AggFunc::Avg => {
+                    crate::kernels::accumulate_all(src, &mut self.sums[a][0]);
+                }
+                AggFunc::CountDistinct | AggFunc::SumDistinct | AggFunc::AvgDistinct => {
+                    let (rows, group_of) = self.distinct[a].first_rows_whole(src);
+                    accumulate(src, &rows, &group_of, &mut self.sums[a]);
+                }
+            }
         }
     }
 
@@ -808,8 +843,7 @@ impl<'q> Aggregator<'q> {
         // Every row of the batch into the one group of a query without GROUP BY: the columns
         // folded in place.
         let whole = q.group_by.is_empty() && !rows.is_empty() && rows.len() == batch.len();
-        let distinct = q.aggs.iter().any(|a| a.func.plain().1);
-        let group_of: Vec<u32> = if whole && !distinct {
+        let group_of: Vec<u32> = if whole {
             self.counts[0] += rows.len();
             Vec::new()
         } else if q.group_by.is_empty() {
@@ -864,6 +898,10 @@ impl<'q> Aggregator<'q> {
                 }
                 AggFunc::Count | AggFunc::Sum | AggFunc::Avg if whole => {
                     crate::kernels::accumulate_all(src, &mut self.sums[a][0]);
+                }
+                AggFunc::CountDistinct | AggFunc::SumDistinct | AggFunc::AvgDistinct if whole => {
+                    let (rows, group_of) = self.distinct[a].first_rows_whole(src);
+                    accumulate(src, &rows, &group_of, &mut self.sums[a]);
                 }
                 AggFunc::CountDistinct | AggFunc::SumDistinct | AggFunc::AvgDistinct => {
                     let (rows, group_of) = self.distinct[a].first_rows(src, rows, &group_of);
