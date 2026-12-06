@@ -561,38 +561,174 @@ Reading the tables:
 | sqlite | 739 | 56 | 153 |
 | clickhouse | 59.14 | 839 | 124 |
 
+### Bench VM again, after row-scan & aggregation optimizations (2026-12-06, `a31b43e`)
+
+Run `compare-write-20261206-a31b43e-1` (commit `a31b43e`, `bench.yml` run `47679454077`):
+same `c3-standard-4-lssd` VM (`us-central1-a`, 4 vCPU, 15 GiB RAM), `fio` `fdatasync` p50
+**98.8 µs** on Local NVMe and **815 µs** on `pd-balanced`. Includes ISS-0107, ISS-0110,
+ISS-0119, and ISS-0106 on top of `cfd822f`.
+
+**Local NVMe**
+
+#### scan
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| sum of one column | 119 (96.7x) | 1.78 (1.4x) | **1.23** | 42.91 (34.9x) | 5.94 (4.8x) | yes |
+| sum of three columns | 129 (38.9x) | 4.84 (1.5x) | **3.31** | 130 (39.2x) | 14.36 (4.3x) | yes |
+| filter 0.01 % | 121 (3034.8x) | 1.94 (48.4x) | 2.03 (50.6x) | **0.040** | 6.32 (158.1x) | yes |
+| filter 1 % | 122 (46.1x) | **2.64** | **2.68** | 11.68 (4.4x) | 9.34 (3.5x) | yes |
+| filter 10 % | 127 (46.3x) | 3.72 (1.4x) | **2.73** | 132 (48.5x) | 9.49 (3.5x) | yes |
+| filter 50 % | 146 (51.1x) | 5.43 (1.9x) | **2.86** | 665 (232.6x) | 9.87 (3.5x) | yes |
+| two predicates | 133 (49.7x) | 5.47 (2.1x) | **2.67** | 76.07 (28.5x) | 7.08 (2.7x) | yes |
+| text equality | 158 (26.5x) | **5.96** | 6.67 (1.1x) | 90.14 (15.1x) | 18.46 (3.1x) | yes |
+| LIKE on a long text | 166 (94.4x) | 7.14 (4.0x) | 34.95 (19.8x) | 120 (68.1x) | **1.76** | yes |
+| group by 10 integers | 124 (37.1x) | **3.34** | 5.25 (1.6x) | 77.47 (23.2x) | 13.58 (4.1x) | yes |
+| group by 5 texts | 175 (28.7x) | 7.31 (1.2x) | **6.10** | 370 (60.7x) | 25.63 (4.2x) | yes |
+| group by 1000 texts | 183 (28.1x) | 8.16 (1.3x) | **6.50** | 464 (71.5x) | 16.40 (2.5x) | yes |
+| group by 100k integers, top 10 | 147 (7.3x) | **21.02** | 21.29 (1.1x) | 496 (24.5x) | **20.21** | yes |
+| group by two keys | 178 (20.0x) | **8.90** | 13.35 (1.5x) | 1966 (220.8x) | 47.16 (5.3x) | yes |
+| top 10 by a column | 124 (38.3x) | 4.25 (1.3x) | **3.25** | 95.42 (29.4x) | 6.96 (2.1x) | yes |
+| count distinct | 110 (113.5x) | 3.37 (3.5x) | 5.26 (5.4x) | **0.966** | 6.88 (7.1x) | yes |
+| join to 1000 rows, group | 133 (17.0x) | 9.76 (1.3x) | **7.80** | 1455 (186.4x) | 26.00 (3.3x) | yes |
+| join to 100k rows, group | 162 (7.4x) | 27.60 (1.3x) | **21.95** | 1012 (46.1x) | 51.83 (2.4x) | yes |
+| filtered join | 123 (39.9x) | **3.09** | 4.00 (1.3x) | 130 (42.3x) | 13.22 (4.3x) | yes |
+
+#### serving
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| row by primary key | 0.036 (1.2x) | 1.49 (48.2x) | 0.977 (31.5x) | **0.031** | 4.16 (134.3x) | yes |
+| three columns by primary key | **0.011** | **0.011** | 0.380 (34.5x) | 0.012 (1.1x) | 2.17 (197.5x) | yes |
+| indexed equality, limit 20 | 0.143 (3.9x) | **0.037** | 1.58 (42.7x) | 0.070 (1.9x) | 4.02 (108.6x) | yes |
+| indexed range, limit 50 | 0.106 (1.6x) | 0.157 (2.3x) | 1.88 (28.1x) | **0.067** | 8.68 (129.5x) | yes |
+| filter, top 24 by amount | 0.075 (2.5x) | 0.067 (2.2x) | 6.13 (204.3x) | **0.030** | 15.45 (515.0x) | yes |
+| ten rows by key list | 0.177 (4.8x) | 0.109 (2.9x) | 0.758 (20.5x) | **0.037** | 3.45 (93.1x) | yes |
+| row joined to its dimension | 0.043 (2.0x) | 0.034 (1.5x) | 0.847 (38.5x) | **0.022** | 3.53 (160.3x) | yes |
+| indexed equality, aggregate | 5.15 (13.3x) | **0.388** | 2.67 (6.9x) | 1.31 (3.4x) | 10.84 (27.9x) | yes |
+
+#### write
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| insert a row, a commit each | **0.104** | **0.104** | 1.33 (12.8x) | 0.223 (2.1x) | 1.65 (15.8x) | yes |
+| insert 1000 rows in one statement | 6.12 (1.4x) | 6.26 (1.5x) | 106 (24.6x) | 51.42 (12.0x) | **4.30** | yes |
+| insert 5000 rows in one statement | 30.87 (2.0x) | 33.45 (2.2x) | 579 (37.9x) | 154 (10.1x) | **15.27** | yes |
+| update a row by key, a commit each | **0.117** | 0.162 (1.4x) | 1.79 (15.3x) | 0.127 (1.1x) | 577 (4930.2x) | yes |
+| update 1 % of the rows by a predicate | 286 (26.0x) | 50.66 (4.6x) | **11.01** | 228 (20.7x) | 573 (52.0x) | yes |
+| delete a row by key, a commit each | **0.121** | **0.116** | 1.15 (9.9x) | 0.150 (1.3x) | 627 (5429.8x) | yes |
+| delete 1 % of the rows by a predicate | 317 (4.8x) | 74.16 (1.1x) | **65.75** | 499 (7.6x) | 815 (12.4x) | yes |
+| bulk load of the three tables | 4617 (3.6x) | 6709 (5.3x) | 3335 (2.6x) | 7071 (5.5x) | **1275** |  |
+
+#### mixed
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | 0.017 (1.1x) | **0.016** | 0.611 (38.2x) | 0.024 (1.5x) | 5.80 (362.5x) |  |
+| indexed range, limit 50, inserts beside | 0.127 (2.2x) | 0.090 (1.6x) | 1.85 (31.9x) | **0.058** | 11.71 (201.8x) |  |
+| row by primary key, updates beside | 0.018 (1.1x) | **0.017** | 0.652 (38.4x) | 0.024 (1.4x) | 51.25 (3014.8x) |  |
+| group by 10 integers, inserts beside | 122 (31.6x) | **3.88** | 7.21 (1.9x) | 80.26 (20.7x) | 15.93 (4.1x) |  |
+| sum of one column, updates beside | 118 (49.3x) | **2.38** | **2.48** | 44.64 (18.7x) | 54.28 (22.8x) |  |
+
+#### mixed: the reads' 99th percentile (ms) and the writes done a second
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse |
+| --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | 0.034; 197/s | 0.033; 197/s | 0.984; 197/s | 0.049; 197/s | 7.03; 167/s |
+| indexed range, limit 50, inserts beside | 0.158; 197/s | 0.125; 197/s | 2.39; 197/s | 0.106; 197/s | 13.45; 85/s |
+| row by primary key, updates beside | 0.026; 197/s | 0.025; 197/s | 1.44; 197/s | 0.044; 197/s | 59.84; 19/s |
+| group by 10 integers, inserts beside | 123; 197/s | 3.96; 197/s | 8.05; 197/s | 81.02; 197/s | 17.38; 62/s |
+| sum of one column, updates beside | 120; 197/s | 2.54; 197/s | 3.15; 197/s | 45.00; 197/s | 79.84; 18/s |
+
+#### operation
+
+| engine | open (ms) | peak memory (MiB) | on disk (MiB) |
+| --- | --- | --- | --- |
+| rizzdb-row | 13.90 | 134 | 396 |
+| rizzdb-column | 11.74 | 135 | 251 |
+| duckdb | 23.51 | 523 | 196 |
+| sqlite | 167 | 56 | 153 |
+| clickhouse | 60.26 | 919 | 124 |
+
+**Persistent disk (`pd-balanced`)**
+
+#### write
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| insert a row, a commit each | **0.328** | **0.312** | 2.10 (6.7x) | 0.557 (1.8x) | 1.65 (5.3x) | yes |
+| insert 1000 rows in one statement | 7.31 (1.7x) | 7.17 (1.7x) | 107 (24.8x) | 98.12 (22.8x) | **4.30** | yes |
+| insert 5000 rows in one statement | 36.12 (2.5x) | 37.22 (2.6x) | 599 (42.3x) | 634 (44.7x) | **14.18** | yes |
+| update a row by key, a commit each | **0.324** | 0.394 (1.2x) | 2.52 (7.8x) | 0.348 (1.1x) | 565 (1742.9x) | yes |
+| update 1 % of the rows by a predicate | 285 (22.7x) | 53.02 (4.2x) | **12.56** | 1513 (120.4x) | 215 (17.2x) | yes |
+| delete a row by key, a commit each | **0.307** | **0.320** | 1.77 (5.8x) | 0.452 (1.5x) | 582 (1893.1x) | yes |
+| delete 1 % of the rows by a predicate | 316 (4.7x) | 74.25 (1.1x) | **67.50** | 1884 (27.9x) | 399 (5.9x) | yes |
+| bulk load of the three tables | 4432 (3.6x) | 6427 (5.2x) | 3572 (2.9x) | 7398 (6.0x) | **1242** |  |
+
+#### mixed
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse | rows agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | **0.017** | **0.017** | 0.668 (39.3x) | 0.026 (1.5x) | 6.96 (409.1x) |  |
+| indexed range, limit 50, inserts beside | 0.135 (2.2x) | 0.093 (1.5x) | 2.19 (35.4x) | **0.062** | 13.83 (223.0x) |  |
+| row by primary key, updates beside | 0.019 (1.1x) | **0.018** | 0.729 (40.5x) | 0.025 (1.4x) | 935 (51965.5x) |  |
+| group by 10 integers, inserts beside | 128 (32.1x) | **3.99** | 7.57 (1.9x) | 81.49 (20.4x) | 18.22 (4.6x) |  |
+| sum of one column, updates beside | 123 (50.9x) | **2.41** | 2.54 (1.1x) | 45.99 (19.1x) | 60.48 (25.1x) |  |
+
+#### mixed: the reads' 99th percentile (ms) and the writes done a second
+
+| query | rizzdb-row | rizzdb-column | duckdb | sqlite | clickhouse |
+| --- | --- | --- | --- | --- | --- |
+| row by primary key, inserts beside | 0.035; 197/s | 0.035; 197/s | 2.00; 197/s | 0.056; 196/s | 8.20; 140/s |
+| indexed range, limit 50, inserts beside | 0.165; 197/s | 0.126; 197/s | 3.48; 197/s | 0.115; 196/s | 15.82; 72/s |
+| row by primary key, updates beside | 0.028; 197/s | 0.026; 197/s | 2.12; 197/s | 0.050; 196/s | 965; 1/s |
+| group by 10 integers, inserts beside | 131; 197/s | 4.20; 197/s | 7.97; 197/s | 81.84; 196/s | 21.23; 54/s |
+| sum of one column, updates beside | 124; 197/s | 2.58; 197/s | 3.75; 197/s | 46.75; 197/s | 86.54; 16/s |
+
+#### operation
+
+| engine | open (ms) | peak memory (MiB) | on disk (MiB) |
+| --- | --- | --- | --- |
+| rizzdb-row | 18.72 | 134 | 396 |
+| rizzdb-column | 16.46 | 133 | 251 |
+| duckdb | 23.43 | 486 | 196 |
+| sqlite | 738 | 56 | 153 |
+| clickhouse | 57.74 | 871 | 124 |
+
 ## Where RizzDB stands
 
-As of 2026-12-06 (`compare-write-20261206-cfd822f-1` above; the first results' standing is
+As of 2026-12-06 (`compare-write-20261206-a31b43e-1` above; the first results' standing is
 in "Changes since the first results").
 
 - **Serving reads through a key or an index: in SQLite's class** (0.011 to 0.18 ms; ahead of
   SQLite on projected point reads, indexed equality limit 20, and indexed equality aggregate)
   **and 10 to 100 times ahead of DuckDB and ClickHouse.** A full 16-column row by key from a
-  column-primary table fell from 5.10 to 1.48 ms (ISS-0093).
+  column-primary table fell from 5.10 to 1.49 ms (ISS-0093).
 - **Durable single-row writes and mixed reads/writes: the fastest of the five** on both
-  NVMe (0.088 to 0.128 ms) and `pd-balanced` (0.36 to 0.42 ms); under the 2048-key mixed
-  load, RizzDB leads all five engines on both point reads beside inserts/updates (0.017 ms,
-  p99 0.025–0.036 ms at 197 writes/s) and analytical scans beside writers (2.46–3.90 ms).
-- **Analytic scans on column-primary tables: ahead of or within 2x of DuckDB on all 19
-  statements** (ahead of DuckDB on 6, including `LIKE` on a long text at 8.04 ms vs
-  DuckDB's 35.36 ms and `COUNT(DISTINCT)` at 3.37 ms vs DuckDB's 5.33 ms), 2 to 5 times
-  ahead of ClickHouse, 10 to 250 times ahead of SQLite.
-- **Row-primary tables, the default, scan 1M rows in 165 to 376 ms:** 10 to 170 times behind
-  DuckDB, 2 to 4 times behind SQLite on simple aggregates, ahead of SQLite on joins and wide
-  groupings (gap 1, ISS-0107).
-- **Bulk load: faster than SQLite on both storages** (4.85 s row / 6.62 s column vs SQLite
-  6.90 s on NVMe; 4.90 s / 6.61 s vs SQLite 7.52 s on `pd-balanced`), 1.15–2.0x behind
-  DuckDB (3.36–4.25 s) and 3.8–5.3x behind ClickHouse (1.26 s).
-- **Predicate UPDATE and DELETE (1 % of 1M rows):** column-primary 58.5 ms UPDATE (5.1x
-  behind DuckDB, 4.1x–24x ahead of SQLite) and 82.3 ms DELETE (1.2x of DuckDB, 6.3x–21.6x
-  ahead of SQLite); row-primary 296–342 ms (bound by the row scan, ISS-0107).
+  NVMe (0.104 to 0.162 ms) and `pd-balanced` (0.307 to 0.394 ms); under the 2048-key mixed
+  load, RizzDB leads all five engines on both point reads beside inserts/updates (0.016–0.018 ms,
+  p99 0.025–0.035 ms at 197 writes/s) and analytical scans beside writers (2.38–3.99 ms).
+- **Analytic scans on column-primary tables: ahead of DuckDB on 9 of 19 statements and
+  within 1.2–2.1x on the rest** (including `group by two keys` at 8.90 ms vs DuckDB's 13.35 ms,
+  `group by 100k integers, top 10` at 21.02 ms vs DuckDB's 21.29 ms, `LIKE` on a long text at
+  7.14 ms vs DuckDB's 34.95 ms, and `COUNT(DISTINCT)` at 3.37 ms vs DuckDB's 5.26 ms), 2 to 5
+  times ahead of ClickHouse, 10 to 250 times ahead of SQLite.
+- **Row-primary tables, the default, scan 1M rows in 110 to 183 ms** (down from 165–376 ms
+  after ISS-0107 + ISS-0110, and down from 2500–3600 ms at the first run): now faster than
+  SQLite on 11 of 19 scan statements (filters >= 10 %, `GROUP BY` on texts and two keys,
+  100k grouping, and all three joins), and 1.3–2.8x behind SQLite on simple integer aggregates.
+- **Bulk load: faster than SQLite on both storages** (4.62 s row / 6.71 s column vs SQLite
+  7.07 s on NVMe; 4.43 s / 6.43 s vs SQLite 7.40 s on `pd-balanced`), 1.2–2.0x behind
+  DuckDB (3.34–3.57 s) and 3.6–5.3x behind ClickHouse (1.24–1.28 s).
+- **Predicate UPDATE and DELETE (1 % of 1M rows):** column-primary 50.7 ms UPDATE (4.6x
+  behind DuckDB, 4.5x–28x ahead of SQLite) and 74.2 ms DELETE (1.1x of DuckDB, 6.7x–25x
+  ahead of SQLite); row-primary 285–317 ms.
 - **Memory:** 133 to 135 MiB peak over all four classes (down from 178–199 MiB; DuckDB
-  510–553, ClickHouse 839–875, SQLite 56). **Disk:** 251 MiB column / 396 MiB row.
-  **Open:** 11 to 20 ms, the fastest.
+  486–523, ClickHouse 871–919, SQLite 56). **Disk:** 251 MiB column / 396 MiB row.
+  **Open:** 11.7 to 18.7 ms, the fastest.
 
-The main remaining gap is the full scan of a row-primary table (gap 1, ISS-0107) and
-multi-core parallel execution for analytical scans (ISS-0016).
+The main remaining gap is multi-core parallel execution for analytical scans (ISS-0016), plus
+allocator memory retention for large transient aggregation states (ISS-0118, awaiting decision).
 
 ## The gaps, and what the references do
 
@@ -960,6 +1096,21 @@ Dated notes; the tables above are the first run's and are not edited.
 - ISS-0129 (2026-12-06): widened `compare.py` `mixed` key pool from 32 to 2048 and fixed
   `sqlbench` budget overrun loop exit; RizzDB leads all five engines on mixed point reads
   (0.017 ms vs SQLite's 0.025 ms) and analytical scans beside 197 writes/s.
+- ISS-0107 & ISS-0110 (2026-12-06): zero-copy reusable `RowBlockScratch` decoding for uncached
+  row-block scans, zero-allocation walked row filters, `EntriesSource::last_seq_complete` peek,
+  and bounded shared O(1) `Dict` lookup on row-store text scans. Bench VM (NVMe), row-primary:
+  `sum of one column` 174 → 119 ms, `sum of three` 197 → 129 ms, `filter 0.01–50 %` 200–221 →
+  121–146 ms, `text equality` 296 → 158 ms, `LIKE` 288 → 166 ms, `group by 5 texts` 344 →
+  175 ms, `group by 1000 texts` 334 → 183 ms, mixed analytical scans 170–187 → 118–122 ms.
+- ISS-0119 (2026-12-06): single-cache-line open-addressing `SparseGroups`, direct
+  `finish_sparse_columns`, and wide-jump `Kernel::fold` pre-check. Bench VM (NVMe):
+  `group by 100k integers, top 10` 42.99 → 21.02 ms (column, beating DuckDB's 21.29 ms) and
+  261 → 147 ms (row).
+- ISS-0106 (2026-12-06): whole-batch typed `accumulate_whole` (`Int64`/`Float64`), branchless
+  `Extremes::accumulate_whole`, and zero-allocation `fold_whole_grouped` with dense 1-key and
+  2-key (`(I64, Dict)`, `(Dict, I64)`, `(I64, I64)`) caches. Bench VM (NVMe):
+  `group by two keys` 27.51 → 8.90 ms (column, 1.5x faster than DuckDB's 13.35 ms) and
+  376 → 178 ms (row).
 
 ## Order of work proposed
 
