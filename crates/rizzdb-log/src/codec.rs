@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use rizzdb_core::{
     CatalogVersion, Column, ColumnDef, ColumnId, DataType, Date, Decimal, F64, IndexDef, IndexId,
-    IndexKind, Json, MAX_KEY_COLUMNS, Row, RowId, SchemaChange, TableDef, TableId, TableStorage,
-    Timestamp, TimestampMicros, TxnId, Value,
+    IndexKind, Json, MAX_KEY_COLUMNS, Physical, Row, RowId, SchemaChange, TableDef, TableId,
+    TableStorage, TextFilter, Timestamp, TimestampMicros, TxnId, Value, ValueRange,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -408,6 +408,39 @@ pub fn skip_row(r: &mut Reader<'_>) -> DecodeResult<(usize, usize)> {
     Ok((n, heap))
 }
 
+/// Like [`skip_row`], checking the exact same framing rules without computing the unused heap
+/// estimate (used when decoding uncached row-tree scan blocks).
+///
+/// # Errors
+///
+/// The framing rule that failed.
+pub fn skip_row_framing(r: &mut Reader<'_>) -> DecodeResult<usize> {
+    let n = r.count(1)?;
+    let data = r.data;
+    for _ in 0..n {
+        let p = r.pos;
+        let rest = data.len() - p;
+        match data.get(p) {
+            Some(0) => r.pos = p + 1,
+            Some(2) if rest >= 9 => r.pos = p + 9,
+            Some(1) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
+            Some(4 | 5 | 9) if rest >= 5 => {
+                let len =
+                    u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
+                if len > rest - 5 {
+                    skip_value(r)?;
+                } else {
+                    r.pos = p + 5 + len;
+                }
+            }
+            _ => {
+                skip_value(r)?;
+            }
+        }
+    }
+    Ok(n)
+}
+
 /// Checks one encoded row as [`get_row`] checks it, building no [`Row`]: the framing by
 /// [`skip_value`], text for UTF-8, JSON by its parse. The encoding is canonical ([`get_row`]
 /// refuses any other form of a value), so a row that passes is the bytes [`put_row`] writes
@@ -440,6 +473,39 @@ pub fn check_row(r: &mut Reader<'_>) -> DecodeResult<()> {
 /// alone (the fixed-size parts were checked then).
 #[inline]
 fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
+    let data = r.data;
+    let p = r.pos;
+    let rest = data.len() - p;
+    match data.get(p) {
+        Some(0) => {
+            r.pos = p + 1;
+            return Ok(());
+        }
+        Some(1) if rest >= 2 => {
+            r.pos = p + 2;
+            return Ok(());
+        }
+        Some(2 | 3 | 8) if rest >= 9 => {
+            r.pos = p + 9;
+            return Ok(());
+        }
+        Some(4 | 5 | 9) if rest >= 5 => {
+            let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
+            if len <= rest - 5 {
+                r.pos = p + 5 + len;
+                return Ok(());
+            }
+        }
+        Some(6) if rest >= 10 => {
+            r.pos = p + 10;
+            return Ok(());
+        }
+        Some(7) if rest >= 5 => {
+            r.pos = p + 5;
+            return Ok(());
+        }
+        _ => {}
+    }
     let n = match r.u8()? {
         0 => 0,
         1 => 1,
@@ -503,6 +569,250 @@ pub fn get_walked_row_slots_into(
     Ok(())
 }
 
+/// Decodes one value from a walked row directly into `cols[first]` (and any duplicate target
+/// columns in `dups`) without constructing a boxed [`Value`] for common types.
+#[inline]
+fn push_walked_value(
+    r: &mut Reader<'_>,
+    cols: &mut [Column],
+    first: usize,
+    dups: &[(usize, usize)],
+) -> DecodeResult<()> {
+    let data = r.data;
+    let p = r.pos;
+    let rest = data.len() - p;
+    match data.get(p) {
+        Some(0) => {
+            r.pos = p + 1;
+            cols[first].push_null();
+            for &(_, c) in dups {
+                cols[c].push_null();
+            }
+            return Ok(());
+        }
+        Some(1) if rest >= 2 && data[p + 1] <= 1 => {
+            let b = data[p + 1] != 0;
+            r.pos = p + 2;
+            cols[first].push_bool(b);
+            for &(_, c) in dups {
+                cols[c].push_bool(b);
+            }
+            return Ok(());
+        }
+        Some(2) if rest >= 9 => {
+            let x = i64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
+            r.pos = p + 9;
+            cols[first].push_i64(x);
+            for &(_, c) in dups {
+                cols[c].push_i64(x);
+            }
+            return Ok(());
+        }
+        Some(3) if rest >= 9 => {
+            let bits = u64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
+            let f = F64::new(f64::from_bits(bits));
+            if f.get().to_bits() != bits {
+                return Err("non-canonical float".to_owned());
+            }
+            r.pos = p + 9;
+            cols[first].push_f64(f);
+            for &(_, c) in dups {
+                cols[c].push_f64(f);
+            }
+            return Ok(());
+        }
+        Some(4) if rest >= 5 => {
+            let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
+            if len <= rest - 5 {
+                let s = std::str::from_utf8(&data[p + 5..p + 5 + len])
+                    .map_err(|_| "invalid UTF-8".to_owned())?;
+                r.pos = p + 5 + len;
+                cols[first].push_str(s);
+                for &(_, c) in dups {
+                    cols[c].push_str(s);
+                }
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    let v = get_value(r)?;
+    cols[first].push(&v);
+    for &(_, c) in dups {
+        cols[c].push(&v);
+    }
+    Ok(())
+}
+
+/// One predicate evaluated in place by [`eval_walked_row_filters`].
+pub enum RowSlotFilter<'a> {
+    /// Range predicate on a column of logical type `DataType`.
+    Range(&'a ValueRange, DataType),
+    /// Text predicate (`LIKE` / `NOT LIKE`).
+    Text(&'a TextFilter),
+}
+
+impl RowSlotFilter<'_> {
+    #[inline]
+    fn matches_value(&self, v: &Value) -> bool {
+        match self {
+            RowSlotFilter::Range(range, _) => range.matches(v),
+            RowSlotFilter::Text(tf) => tf.matches(v),
+        }
+    }
+
+    #[inline]
+    fn matches_physical(&self, p: Physical<'_>) -> bool {
+        match self {
+            RowSlotFilter::Range(range, dt) => range.matches_physical(*dt, p),
+            RowSlotFilter::Text(tf) => match p {
+                Physical::Text(s) => tf.matches_str(s),
+                _ => false,
+            },
+        }
+    }
+}
+
+/// Evaluates `filters` (sorted ascending by `stored_slot`) directly against a walked encoded
+/// row without allocating `Arc<str>` or boxing common values. Each entry is
+/// `(stored_slot, filter, dropped, default_value)`. Returns `Ok(true)` if every filter matches
+/// and adds the number of evaluated predicates to `evals`.
+///
+/// # Errors
+///
+/// The rule that failed while decoding a filtered slot (e.g. invalid UTF-8).
+pub fn eval_walked_row_filters(
+    r: &mut Reader<'_>,
+    filters: &[(usize, RowSlotFilter<'_>, bool, &Value)],
+    evals: &mut u64,
+) -> DecodeResult<bool> {
+    let n = r.count(1)?;
+    let mut slot = 0usize;
+    let mut f = 0usize;
+    while f < filters.len() {
+        let (want, _, dropped, default_val) = filters[f];
+        let mut end = f + 1;
+        while end < filters.len() && filters[end].0 == want {
+            end += 1;
+        }
+        if dropped || want >= n {
+            let val = if dropped { &Value::Null } else { default_val };
+            for item in &filters[f..end] {
+                *evals += 1;
+                if !item.1.matches_value(val) {
+                    return Ok(false);
+                }
+            }
+            f = end;
+            continue;
+        }
+        while slot < want {
+            pass_value(r)?;
+            slot += 1;
+        }
+        let data = r.data;
+        let p = r.pos;
+        let rest = data.len() - p;
+        let matched = match data.get(p) {
+            Some(0) => {
+                r.pos = p + 1;
+                *evals += 1;
+                false
+            }
+            Some(1) if rest >= 2 && data[p + 1] <= 1 => {
+                let b = data[p + 1] != 0;
+                r.pos = p + 2;
+                let mut ok = true;
+                for item in &filters[f..end] {
+                    *evals += 1;
+                    if !item.1.matches_physical(Physical::Bool(b)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+            Some(2) if rest >= 9 => {
+                let x = i64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
+                r.pos = p + 9;
+                let mut ok = true;
+                for item in &filters[f..end] {
+                    *evals += 1;
+                    if !item.1.matches_physical(Physical::I64(x)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+            Some(3) if rest >= 9 => {
+                let bits = u64::from_le_bytes(data[p + 1..p + 9].try_into().expect("8 bytes"));
+                let fl = F64::new(f64::from_bits(bits));
+                if fl.get().to_bits() != bits {
+                    return Err("non-canonical float".to_owned());
+                }
+                r.pos = p + 9;
+                let mut ok = true;
+                for item in &filters[f..end] {
+                    *evals += 1;
+                    if !item.1.matches_physical(Physical::F64(fl)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+            Some(4) if rest >= 5 => {
+                let len =
+                    u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
+                if len <= rest - 5 {
+                    let s = std::str::from_utf8(&data[p + 5..p + 5 + len])
+                        .map_err(|_| "invalid UTF-8".to_owned())?;
+                    r.pos = p + 5 + len;
+                    let mut ok = true;
+                    for item in &filters[f..end] {
+                        *evals += 1;
+                        if !item.1.matches_physical(Physical::Text(s)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                } else {
+                    let v = get_value(r)?;
+                    let mut ok = true;
+                    for item in &filters[f..end] {
+                        *evals += 1;
+                        if !item.1.matches_value(&v) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                }
+            }
+            _ => {
+                let v = get_value(r)?;
+                let mut ok = true;
+                for item in &filters[f..end] {
+                    *evals += 1;
+                    if !item.1.matches_value(&v) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+        };
+        if !matched {
+            return Ok(false);
+        }
+        slot += 1;
+        f = end;
+    }
+    Ok(true)
+}
+
 /// [`get_walked_row_slots`] into columns: appends to `cols[c]` the value of stored slot `s`
 /// for every `(s, c)` of `wanted` (ascending by `s`), without a list of values per row.
 /// The columns of slots the stored row does not have are appended to `missing` and get no
@@ -526,14 +836,13 @@ pub fn append_walked_row_slots(
             pass_value(r)?;
             slot += 1;
         }
-        let v = get_value(r)?;
-        slot += 1;
-        cols[first].push(&v);
-        w += 1;
-        while w < wanted.len() && wanted[w].0 == want {
-            cols[wanted[w].1].push(&v);
-            w += 1;
+        let mut end = w + 1;
+        while end < wanted.len() && wanted[end].0 == want {
+            end += 1;
         }
+        push_walked_value(r, cols, first, &wanted[w + 1..end])?;
+        slot += 1;
+        w = end;
     }
     missing.extend(wanted[w..].iter().map(|(_, c)| *c));
     Ok(())

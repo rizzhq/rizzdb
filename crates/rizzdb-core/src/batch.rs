@@ -81,6 +81,17 @@ impl ColumnVec {
     }
 }
 
+#[inline]
+fn dict_hash(s: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h as usize
+}
+
 /// Dictionary-encoded text: codes below `dict.len()` index `dict`, the others index `extra`.
 ///
 /// Invariant: equal codes if and only if equal strings (`extra` holds no string of `dict` and
@@ -96,6 +107,9 @@ pub struct Dict {
     pub codes: Vec<u32>,
     /// Code of each `extra` string.
     extra_codes: HashMap<Arc<str>, u32>,
+    /// Optional shared open-addressing lookup table (`slot -> code in 0..dict.len()`, `u32::MAX`
+    /// empty) for O(1) `code_of_str` on medium/large shared dictionaries.
+    dict_lookup: Option<Arc<[u32]>>,
 }
 
 impl Dict {
@@ -107,6 +121,35 @@ impl Dict {
             extra: Vec::new(),
             codes: Vec::new(),
             extra_codes: HashMap::new(),
+            dict_lookup: None,
+        }
+    }
+
+    /// Builds a shared open-addressing lookup table for `dict` (pass to [`Dict::with_lookup`]).
+    pub fn build_lookup(dict: &[Arc<str>]) -> Arc<[u32]> {
+        let cap = (dict.len().saturating_mul(2)).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut table = vec![u32::MAX; cap];
+        for (i, s) in dict.iter().enumerate() {
+            let mut slot = dict_hash(s) & mask;
+            while table[slot] != u32::MAX {
+                slot = (slot + 1) & mask;
+            }
+            table[slot] = u32::try_from(i).expect("dictionary codes fit in u32");
+        }
+        Arc::from(table)
+    }
+
+    /// An empty column over `dict` with a prebuilt lookup table ([`Dict::build_lookup`]) and
+    /// preallocated code capacity.
+    pub fn with_lookup(dict: Arc<[Arc<str>]>, lookup: Option<Arc<[u32]>>, capacity: usize) -> Self {
+        debug_assert!(dict.windows(2).all(|w| w[0] < w[1]), "sorted, distinct");
+        Self {
+            dict,
+            extra: Vec::new(),
+            codes: Vec::with_capacity(capacity),
+            extra_codes: HashMap::new(),
+            dict_lookup: lookup,
         }
     }
 
@@ -145,6 +188,43 @@ impl Dict {
             u32::try_from(self.dict.len() + self.extra.len()).expect("dictionary codes fit in u32");
         self.extra.push(s.clone());
         self.extra_codes.insert(s.clone(), code);
+        code
+    }
+
+    /// Like [`Dict::code_of`], borrowing `s` so repeated strings hit `dict` or `extra_codes`
+    /// without allocating an `Arc<str>`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the code space (`u32`) is exhausted.
+    #[inline]
+    pub fn code_of_str(&mut self, s: &str) -> u32 {
+        if !self.dict.is_empty() {
+            if let Some(table) = &self.dict_lookup {
+                let mask = table.len() - 1;
+                let mut slot = dict_hash(s) & mask;
+                loop {
+                    let c = table[slot];
+                    if c == u32::MAX {
+                        break;
+                    }
+                    if self.dict[c as usize].as_ref() == s {
+                        return c;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            } else if let Ok(c) = self.dict.binary_search_by(|e| e.as_ref().cmp(s)) {
+                return u32::try_from(c).expect("dictionary codes fit in u32");
+            }
+        }
+        if let Some(&c) = self.extra_codes.get(s) {
+            return c;
+        }
+        let code =
+            u32::try_from(self.dict.len() + self.extra.len()).expect("dictionary codes fit in u32");
+        let arc: Arc<str> = Arc::from(s);
+        self.extra.push(Arc::clone(&arc));
+        self.extra_codes.insert(arc, code);
         code
     }
 }
@@ -367,6 +447,87 @@ impl Column {
         );
         let valid = self.data.push_value(value);
         self.validity.push(valid);
+    }
+
+    /// Appends SQL `NULL` directly without building a `Value`.
+    #[inline]
+    pub fn push_null(&mut self) {
+        match &mut self.data {
+            ColumnVec::Int64(v) => v.push(0),
+            ColumnVec::Float64(v) => v.push(F64::new(0.0)),
+            ColumnVec::Bool(v) => v.push(false),
+            ColumnVec::Text(v) => v.push(Arc::from("")),
+            ColumnVec::Dict(d) => d.codes.push(0),
+            ColumnVec::Json(v) => v.push(Json::parse("null").expect("valid JSON")),
+            ColumnVec::Bytes(v) => v.push(Arc::from(&[][..])),
+        }
+        self.validity.push(false);
+    }
+
+    /// Appends a non-NULL `Bool` directly.
+    #[inline]
+    pub fn push_bool(&mut self, b: bool) {
+        let ColumnVec::Bool(v) = &mut self.data else {
+            panic!("Bool does not fit column {}", variant_name(&self.data));
+        };
+        v.push(b);
+        self.validity.push(true);
+    }
+
+    /// Appends a non-NULL `I64` physical value (`Int64`, `Decimal`, `Date`, `Timestamp`) directly.
+    #[inline]
+    pub fn push_i64(&mut self, x: i64) {
+        let ColumnVec::Int64(v) = &mut self.data else {
+            panic!("I64 does not fit column {}", variant_name(&self.data));
+        };
+        v.push(x);
+        self.validity.push(true);
+    }
+
+    /// Appends a non-NULL `Float64` directly.
+    #[inline]
+    pub fn push_f64(&mut self, f: F64) {
+        let ColumnVec::Float64(v) = &mut self.data else {
+            panic!("Float64 does not fit column {}", variant_name(&self.data));
+        };
+        v.push(f);
+        self.validity.push(true);
+    }
+
+    /// Appends a non-NULL borrowed text string directly; for `ColumnVec::Dict`, avoids
+    /// allocating an `Arc<str>` when the string is already in the dictionary.
+    #[inline]
+    pub fn push_str(&mut self, s: &str) {
+        match &mut self.data {
+            ColumnVec::Text(v) => v.push(Arc::from(s)),
+            ColumnVec::Dict(d) => {
+                let code = d.code_of_str(s);
+                d.codes.push(code);
+            }
+            other => panic!("Text does not fit column {}", variant_name(other)),
+        }
+        self.validity.push(true);
+    }
+
+    /// If this column is `ColumnVec::Dict` with more than `max_codes` distinct entries,
+    /// materializes it in place into `ColumnVec::Text` and returns `true`.
+    pub fn materialize_dict_if_over(&mut self, max_codes: usize) -> bool {
+        let ColumnVec::Dict(d) = &self.data else {
+            return false;
+        };
+        if d.code_count() <= max_codes {
+            return false;
+        }
+        let mut out = Vec::with_capacity(d.codes.len());
+        for (&code, &valid) in d.codes.iter().zip(&self.validity) {
+            if valid {
+                out.push(d.string(code).clone());
+            } else {
+                out.push(Arc::from(""));
+            }
+        }
+        self.data = ColumnVec::Text(out);
+        true
     }
 
     /// Drops the slots from `n` on (a row appended and then rejected). A column of
@@ -619,6 +780,7 @@ impl Column {
                 extra: d.extra.clone(),
                 codes: pick(&d.codes, rows),
                 extra_codes: d.extra_codes.clone(),
+                dict_lookup: d.dict_lookup.clone(),
             }),
         };
         Column {
@@ -855,6 +1017,76 @@ impl ValueRange {
             Bound::Excluded(u) => value < u,
         };
         above && below
+    }
+
+    /// Like [`ValueRange::matches`], checking a borrowed [`Physical`] value of column type `t`
+    /// without allocating an `Arc<str>` or boxing a `Value` in the common cases.
+    #[inline]
+    pub fn matches_physical(&self, t: DataType, p: Physical<'_>) -> bool {
+        match (t, p) {
+            (_, Physical::Null) => false,
+            (DataType::Text, Physical::Text(s)) => {
+                let above = match &self.lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(Value::Text(l)) => s >= l.as_ref(),
+                    Bound::Excluded(Value::Text(l)) => s > l.as_ref(),
+                    _ => return self.matches(&Value::from_physical(t, p)),
+                };
+                let below = match &self.upper {
+                    Bound::Unbounded => true,
+                    Bound::Included(Value::Text(u)) => s <= u.as_ref(),
+                    Bound::Excluded(Value::Text(u)) => s < u.as_ref(),
+                    _ => return self.matches(&Value::from_physical(t, p)),
+                };
+                above && below
+            }
+            (DataType::Int64, Physical::I64(x)) => {
+                let above = match &self.lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(Value::Int64(l)) => x >= *l,
+                    Bound::Excluded(Value::Int64(l)) => x > *l,
+                    _ => return self.matches(&Value::from_physical(t, p)),
+                };
+                let below = match &self.upper {
+                    Bound::Unbounded => true,
+                    Bound::Included(Value::Int64(u)) => x <= *u,
+                    Bound::Excluded(Value::Int64(u)) => x < *u,
+                    _ => return self.matches(&Value::from_physical(t, p)),
+                };
+                above && below
+            }
+            (DataType::Bool, Physical::Bool(b)) => {
+                let above = match &self.lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(Value::Bool(l)) => b.cmp(l).is_ge(),
+                    Bound::Excluded(Value::Bool(l)) => b.cmp(l).is_gt(),
+                    _ => return self.matches(&Value::from_physical(t, p)),
+                };
+                let below = match &self.upper {
+                    Bound::Unbounded => true,
+                    Bound::Included(Value::Bool(u)) => b.cmp(u).is_le(),
+                    Bound::Excluded(Value::Bool(u)) => b.cmp(u).is_lt(),
+                    _ => return self.matches(&Value::from_physical(t, p)),
+                };
+                above && below
+            }
+            (DataType::Float64, Physical::F64(f)) => {
+                let above = match &self.lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(Value::Float64(l)) => f >= *l,
+                    Bound::Excluded(Value::Float64(l)) => f > *l,
+                    _ => return self.matches(&Value::from_physical(t, p)),
+                };
+                let below = match &self.upper {
+                    Bound::Unbounded => true,
+                    Bound::Included(Value::Float64(u)) => f <= *u,
+                    Bound::Excluded(Value::Float64(u)) => f < *u,
+                    _ => return self.matches(&Value::from_physical(t, p)),
+                };
+                above && below
+            }
+            _ => self.matches(&Value::from_physical(t, p)),
+        }
     }
 
     /// Whether some non-NULL value in `[min, max]` could match (zone-map test; false positives

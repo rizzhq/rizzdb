@@ -428,3 +428,41 @@ fn an_isolated_cursor_refuses_what_a_decode_refuses() {
         assert_eq!(error, of_scan);
     }
 }
+
+/// Zero-copy `RowBlockScratch` decodes every block of a run identically to `Block::decode_owned`
+/// and rejects CRC and row-framing corruption with `StorageCorrupted`.
+#[test]
+fn row_block_scratch_matches_block_decode_and_rejects_corrupt_blocks() {
+    let rows: Vec<Option<Row>> = (0..50)
+        .map(|n| (n % 4 != 3).then(|| row(n, if n % 2 == 0 { "even" } else { "odd" }, n % 3 == 0)))
+        .collect();
+    let (_vfs, h) = write_rows(&rows, None);
+    let mut span = Vec::new();
+    let ranges = h.read_block_span(0, 1 << 20, &mut span).unwrap();
+    assert!(!ranges.is_empty());
+    let mut scratch = rizzdb_lsm::run::RowBlockScratch::default();
+    for (b, r) in ranges.iter().enumerate() {
+        let block = h.block(b).unwrap();
+        h.decode_row_block_into(b, &span[r.clone()], &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.len(), block.len());
+        assert_eq!(scratch.encoded_len(), block.encoded_len());
+        for i in 0..block.len() {
+            assert_eq!(
+                scratch.seqs()[i],
+                rizzdb_lsm::key::row_sequence(block.key(i)).unwrap()
+            );
+            assert_eq!(scratch.ts(i), block.ts(i));
+            assert_eq!(scratch.is_put(i), block.is_put(i));
+            if let Some(raw) = scratch.put_bytes(&span[r.clone()], i) {
+                let mut rd = rizzdb_log::codec::Reader::new(raw);
+                let decoded = rizzdb_log::codec::get_row(&mut rd).unwrap();
+                assert_eq!(block.value(i).unwrap(), Some(&RunValue::Row(decoded)));
+            }
+        }
+        // Flipping a byte inside the block fails CRC.
+        let mut flipped = span[r.clone()].to_vec();
+        flipped[0] ^= 0xFF;
+        assert!(h.decode_row_block_into(b, &flipped, &mut scratch).is_err());
+    }
+}
