@@ -1,8 +1,9 @@
 ---
 id: MS-0007
 title: "Real clients over the wire"
-status: active
+status: done
 created: 2026-12-03
+closed: 2026-12-06
 ---
 
 # MS-0007 — Real clients over the wire
@@ -36,3 +37,12 @@ table includes PostgreSQL, SQLite, and DuckDB.
   production demo) per `docs/experiments/comparison-table.md` with pinned reference engine versions
   (selecting DuckDB CLI releases deterministically without GitHub API), storing raw results and a
   per-command wall-time table in the repository.
+
+## Outcome
+
+All five exit criteria met on 2026-12-06:
+
+- **E1–E2 (`ISS-0011`):** Full pgwire v3 Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`), password auth, TLS (`rustls`), connection & idle-in-transaction timeouts with pin release, online `BACKUP`, and HTTP `/metrics` verified end-to-end against real `psycopg` v3, `tokio-postgres`, and `sqlx::PgPool` (`PG Drivers E2E` green).
+- **E3 (`ISS-0028`):** `Session::read_at`, `Session::sync`, and unified `DatabaseMetrics` shipped.
+- **E4 (`ISS-0073`):** Aggregates over arbitrary scalar expressions and `CREATE TABLE/INDEX IF NOT EXISTS` shipped.
+- **E5 (`ISS-0013`):** Full GCE `c3-standard-4-lssd` standing comparison table completed (`Bench` run `47711429525`, `status=ok`, `results_agree=true`), recorded in [comparison-table.md](../experiments/comparison-table.md) and [issue-13-results.md](../experiments/issue-13-results.md).

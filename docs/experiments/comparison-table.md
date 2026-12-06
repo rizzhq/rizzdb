@@ -148,15 +148,15 @@ WAL segments, PostgreSQL's `pg_wal`, SQLite's `-wal` and `-shm` files).
 
 ## Table
 
-| Comparison | Metric | P3 close |
-| --- | --- | --- |
-| OLTP, 4 threads | tx/s: RizzDB; PostgreSQL; ratio | not yet measured |
-| OLTP, 4 threads | p50 / p99 / p99.9: RizzDB; PostgreSQL | not yet measured |
-| OLTP, 4 threads | size, total and without WAL: RizzDB; PostgreSQL | not yet measured |
-| Embedded, 1 thread | tx/s: RizzDB; SQLite; ratio | not yet measured |
-| Embedded, 1 thread | p50 / p99 / p99.9: RizzDB; SQLite | not yet measured |
-| Embedded, 1 thread | size, total and without WAL: RizzDB; SQLite | not yet measured |
-| Analytics Q1 | RizzDB ms; ratio to DuckDB current at default threads; at 1 thread; to 1.1.3 at 1 thread | not yet measured |
-| Analytics Q2 | as Q1 | not yet measured |
-| Analytics Q3 | as Q1 | not yet measured |
-| Analytics | size: RizzDB; DuckDB | not yet measured |
+| Comparison | Metric | P3 close | 2026-12-06 (`1059575`, [results](issue-13-results.md)) |
+| --- | --- | --- | --- |
+| OLTP, 4 threads | tx/s: RizzDB; PostgreSQL; ratio | not yet measured | 32,070.1 (30,627.7–32,554.6); 25,589.4 (25,259.6–25,683.0); **1.25x** |
+| OLTP, 4 threads | p50 / p99 / p99.9: RizzDB; PostgreSQL | not yet measured | 114.3 (110.3–118.0) / 314.6 (288.3–513.7) / 2,340.9 (2,325.2–2,494.6) µs; 148.3 (141.6–148.4) / 474.8 (474.1–550.8) / 2,380.3 (2,377.4–2,384.3) µs |
+| OLTP, 4 threads | size, total and without WAL: RizzDB; PostgreSQL | not yet measured | 706.7 (662.8–716.7) / 578.7 MiB (128.0 MiB WAL retained); 960.4 (814.6–994.1) / 272.4 (270.6–274.1) MiB |
+| Embedded, 1 thread | tx/s: RizzDB; SQLite; ratio | not yet measured | 17,067.3 (16,983.1–18,089.0); 9,830.1 (9,577.7–10,120.5); **1.74x** |
+| Embedded, 1 thread | p50 / p99 / p99.9: RizzDB; SQLite | not yet measured | 78.5 (77.4–79.4) / 142.7 (142.6–159.2) / 493.8 (441.9–494.0) µs; 77.4 (25.8–77.6) / 2,121.0 (2,111.6–2,121.8) / 2,862.5 (2,395.6–3,225.6) µs |
+| Embedded, 1 thread | size, total and without WAL: RizzDB; SQLite | not yet measured | 639.3 (639.0–641.7) / 511.3 MiB (128.0 MiB WAL retained); 125.0 (124.3–125.2) / 125.0 (124.3–125.2) MiB |
+| Analytics Q1 | RizzDB ms; ratio to DuckDB current at default threads; at 1 thread; to 1.1.3 at 1 thread | not yet measured | 23.13 (22.88–23.15) ms; **3.86x** (6.00 ms); **1.93x** (12.00 ms); **2.31x** (10.00 ms) |
+| Analytics Q2 | as Q1 | not yet measured | 44.94 (44.77–44.99) ms; **2.37x** (19.00 ms); **1.12x** (40.00 ms); **1.25x** (36.00 ms) |
+| Analytics Q3 | as Q1 | not yet measured | 40.48 (40.41–40.58) ms; **2.53x** (16.00 ms); **1.19x** (34.00 ms); **1.27x** (32.00 ms) |
+| Analytics | size: RizzDB; DuckDB | not yet measured | 666.3 (666.3–666.3) MiB; 185.0 (185.0–185.3) MiB |
