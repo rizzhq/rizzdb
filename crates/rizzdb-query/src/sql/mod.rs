@@ -783,6 +783,48 @@ fn validate_update_expr_columns(expr: &SqlUpdateExpr, def: &rizzdb_core::TableDe
     }
 }
 
+/// The primary keys of the rows of `table` that pass `filter` (all rows without one), found
+/// as a `SELECT` of the key with this filter finds them: by the planner's access path (an
+/// index, a key range, a columnar scan with pushed predicates), in batches, with the
+/// transaction's own writes. An `UPDATE` or `DELETE` holds these keys and its write set, not
+/// the table.
+fn keys_matching(
+    txn: &Txn<'_>,
+    table: &str,
+    def: &rizzdb_core::TableDef,
+    filter: Option<&SqlExpr>,
+) -> Result<Vec<Vec<Value>>> {
+    let items = def
+        .primary_key
+        .iter()
+        .map(|id| SelectItem::Column {
+            col: ColRef {
+                table: None,
+                column: def.columns[id.index()].name.clone(),
+            },
+            alias: None,
+        })
+        .collect();
+    let select = SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        items,
+        from: Some(TableRef {
+            name: table.to_owned(),
+            alias: None,
+            subquery: None,
+        }),
+        joins: Vec::new(),
+        filter: filter.cloned(),
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+    };
+    Ok(exec_select(txn, &select)?.to_rows())
+}
+
 fn exec_update(
     txn: &mut Txn<'_>,
     table: &str,
@@ -816,18 +858,11 @@ fn exec_update(
         txn.update(table_id, row_id, Row::new(values))?;
         return Ok(SqlResult::Affected(1));
     }
-    let bound_filter = filter
-        .map(|f| binder::bind_table_filter(&def, f))
-        .transpose()?
-        .map(crate::rewrite::simplify_expr);
-    let rows = txn.scan(table_id)?;
     let mut affected = 0;
-    for (row_id, row) in rows {
-        if let Some(f) = &bound_filter
-            && binder::eval_table_row_expr(f, &def, &row) != Value::Bool(true)
-        {
+    for key in keys_matching(txn, table, &def, filter)? {
+        let Some((row_id, row)) = txn.get_by_pk(table_id, &key)? else {
             continue;
-        }
+        };
         let mut values: Vec<Value> = (0..def.columns.len())
             .map(|i| {
                 row.slot(&def, ColumnId::new(u16::try_from(i).expect("fits")))
@@ -853,18 +888,11 @@ fn exec_delete(txn: &mut Txn<'_>, table: &str, filter: Option<&SqlExpr>) -> Resu
         txn.delete(table_id, row_id)?;
         return Ok(SqlResult::Affected(1));
     }
-    let bound_filter = filter
-        .map(|f| binder::bind_table_filter(&def, f))
-        .transpose()?
-        .map(crate::rewrite::simplify_expr);
-    let rows = txn.scan(table_id)?;
     let mut affected = 0;
-    for (row_id, row) in rows {
-        if let Some(f) = &bound_filter
-            && binder::eval_table_row_expr(f, &def, &row) != Value::Bool(true)
-        {
+    for key in keys_matching(txn, table, &def, filter)? {
+        let Some((row_id, _)) = txn.get_by_pk(table_id, &key)? else {
             continue;
-        }
+        };
         txn.delete(table_id, row_id)?;
         affected += 1;
     }

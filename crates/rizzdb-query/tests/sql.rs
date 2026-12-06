@@ -3079,3 +3079,163 @@ fn a_select_over_one_cte_or_derived_table_equals_the_rows_by_hand() {
         assert!(execute_sql(&engine, &sql).is_err(), "{sql}");
     }
 }
+
+/// `UPDATE` and `DELETE` by a predicate change the rows a `SELECT` with that filter returns,
+/// on a row-primary and a column-primary table, with rows in runs, in the memtable and in the
+/// transaction's own writes: by a range of an unindexed column, by an indexed column, by a
+/// list, by a predicate over a nullable column, twice over the same rows in one transaction,
+/// and without a filter. The rows equal a model's after every statement.
+#[test]
+fn update_and_delete_by_a_predicate_change_the_rows_a_select_returns() {
+    use std::collections::BTreeMap;
+    for storage in ["row", "column"] {
+        let config = EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Lsm,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::new(SimVfs::new(12201)), config).unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE w (id INT PRIMARY KEY, g INT NOT NULL, a INT, s TEXT NOT NULL) \
+                 WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE INDEX w_g ON w (g, id)").unwrap();
+        // id -> (g, a, s)
+        let mut model: BTreeMap<i64, (i64, Option<i64>, String)> = BTreeMap::new();
+        let a_of = |i: i64| (i % 9 != 0).then_some(i * 31 % 1000);
+        let insert = |tx: &mut rizzdb_txn::Txn<'_>,
+                      model: &mut BTreeMap<i64, (i64, Option<i64>, String)>,
+                      ids: std::ops::Range<i64>| {
+            let values: Vec<String> = ids
+                .clone()
+                .map(|i| {
+                    let a = a_of(i).map_or("NULL".to_owned(), |a| a.to_string());
+                    format!("({i}, {}, {a}, 's{}')", i % 20, i % 3)
+                })
+                .collect();
+            execute_sql_in_txn(tx, &format!("INSERT INTO w VALUES {}", values.join(", "))).unwrap();
+            for i in ids {
+                model.insert(i, (i % 20, a_of(i), format!("s{}", i % 3)));
+            }
+        };
+        let check = |tx: &mut rizzdb_txn::Txn<'_>,
+                     model: &BTreeMap<i64, (i64, Option<i64>, String)>,
+                     at: &str| {
+            let SqlResult::Query(rs) =
+                execute_sql_in_txn(tx, "SELECT id, g, a, s FROM w ORDER BY id").unwrap()
+            else {
+                panic!("a query");
+            };
+            let expected: Vec<Vec<Value>> = model
+                .iter()
+                .map(|(id, (g, a, s))| {
+                    vec![
+                        Value::Int64(*id),
+                        Value::Int64(*g),
+                        a.map_or(Value::Null, Value::Int64),
+                        Value::text(s),
+                    ]
+                })
+                .collect();
+            assert_eq!(rs.to_rows(), expected, "{storage}: {at}");
+        };
+        let affected = |tx: &mut rizzdb_txn::Txn<'_>, sql: &str| match execute_sql_in_txn(tx, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        {
+            SqlResult::Affected(n) => n,
+            other => panic!("{sql}: {other:?}"),
+        };
+
+        let mut tx = engine.begin();
+        insert(&mut tx, &mut model, 0..4000);
+        tx.commit().unwrap();
+        engine.checkpoint().unwrap();
+        let mut tx = engine.begin();
+        insert(&mut tx, &mut model, 4000..4500);
+        tx.commit().unwrap();
+
+        let mut tx = engine.begin();
+        // Own rows beside the committed ones.
+        insert(&mut tx, &mut model, 4500..4600);
+        // A range of an unindexed column (NULL passes no comparison).
+        let n = affected(
+            &mut tx,
+            "UPDATE w SET a = a + 1000 WHERE a >= 100 AND a < 300",
+        );
+        let mut hit = 0;
+        for row in model.values_mut() {
+            if row.1.is_some_and(|a| (100..300).contains(&a)) {
+                row.1 = row.1.map(|a| a + 1000);
+                hit += 1;
+            }
+        }
+        assert_eq!(n, hit, "{storage}");
+        check(&mut tx, &model, "a range");
+        // The same rows again, now own writes; then an indexed column.
+        let n = affected(
+            &mut tx,
+            "UPDATE w SET s = 'twice' WHERE a >= 1100 AND a < 1300",
+        );
+        assert_eq!(n, hit, "{storage}");
+        for row in model.values_mut() {
+            if row.1.is_some_and(|a| (1100..1300).contains(&a)) {
+                row.2 = "twice".to_owned();
+            }
+        }
+        check(&mut tx, &model, "the same rows again");
+        let n = affected(&mut tx, "UPDATE w SET a = 5 WHERE g = 7");
+        assert_eq!(n, model.values().filter(|r| r.0 == 7).count(), "{storage}");
+        for row in model.values_mut() {
+            if row.0 == 7 {
+                row.1 = Some(5);
+            }
+        }
+        check(&mut tx, &model, "an indexed column");
+        // A list of keys, a nullable column, a text column.
+        let n = affected(&mut tx, "DELETE FROM w WHERE id IN (3, 4001, 4550, 99999)");
+        assert_eq!(n, 3, "{storage}");
+        for id in [3, 4001, 4550] {
+            model.remove(&id);
+        }
+        let n = affected(&mut tx, "DELETE FROM w WHERE a IS NULL AND g < 10");
+        let before = model.len();
+        model.retain(|_, r| !(r.1.is_none() && r.0 < 10));
+        assert_eq!(n, before - model.len(), "{storage}");
+        let n = affected(&mut tx, "DELETE FROM w WHERE s = 'twice' OR g = 19");
+        let before = model.len();
+        model.retain(|_, r| !(r.2 == "twice" || r.0 == 19));
+        assert_eq!(n, before - model.len(), "{storage}");
+        check(&mut tx, &model, "deletes");
+        // No row passes; an unknown column is an error and changes nothing.
+        assert_eq!(affected(&mut tx, "UPDATE w SET a = 1 WHERE a < 0"), 0);
+        assert!(execute_sql_in_txn(&mut tx, "DELETE FROM w WHERE nope = 1").is_err());
+        check(&mut tx, &model, "nothing");
+        tx.commit().unwrap();
+
+        // Committed, and autocommitted statements without a filter.
+        let mut tx = engine.begin();
+        check(&mut tx, &model, "after the commit");
+        drop(tx);
+        let SqlResult::Affected(n) = execute_sql(&engine, "UPDATE w SET g = g + 1").unwrap() else {
+            panic!("an update");
+        };
+        assert_eq!(n, model.len(), "{storage}");
+        for row in model.values_mut() {
+            row.0 += 1;
+        }
+        let mut tx = engine.begin();
+        check(&mut tx, &model, "every row updated");
+        drop(tx);
+        let SqlResult::Affected(n) = execute_sql(&engine, "DELETE FROM w").unwrap() else {
+            panic!("a delete");
+        };
+        assert_eq!(n, model.len(), "{storage}");
+        assert!(
+            query_rows(&engine, "SELECT id FROM w").is_empty(),
+            "{storage}"
+        );
+    }
+}
