@@ -1,7 +1,7 @@
 ---
 id: ISS-0126
 title: "The comparison measures group commit: several writers at once"
-status: planned
+status: in-progress
 priority: P3
 milestone: MS-0008
 depends: []

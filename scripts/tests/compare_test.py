@@ -83,16 +83,23 @@ class Data(unittest.TestCase):
             for q in p["queries"]:
                 got = by_name[q["name"]]
                 self.assertNotIn("error", got, got)
-                # Every statement once; the bulk load is one reading.
-                self.assertEqual(len(got["ms"]), len(q["sql"]) or 1)
+                if q.get("concurrent"):
+                    self.assertEqual(got["concurrent"]["writers"], q["concurrent"])
+                    self.assertGreater(got["concurrent"]["done"], 0)
+                    self.assertEqual(len(got["ms"]), got["concurrent"]["done"])
+                    self.assertNotIn("digest", got)
+                else:
+                    # Every statement once; the bulk load is one reading.
+                    self.assertEqual(len(got["ms"]), len(q["sql"]) or 1)
             con = sqlite3.connect(work)
             after = con.execute("SELECT COUNT(*), SUM(amount), SUM(qty) FROM facts").fetchone()
-            # 200 + 5000 + 20 000 rows inserted, 200 deleted by key, some by the predicates.
-            deleted = before[0] + 25_200 - after[0]
+            conc_done = sum(by_name[q["name"]]["concurrent"]["done"] for q in p["queries"] if q.get("concurrent"))
+            self.assertGreater(conc_done, 0)
+            # 200 + 5000 + 20 000 + concurrent rows inserted, 200 deleted by key, some by the predicates.
+            deleted = before[0] + 25_200 + conc_done - after[0]
             self.assertGreater(deleted, 200)
             self.assertLess(deleted, 200 + 0.1 * (before[0] + 25_200))
-            # The last check is the state the statements left.
-            self.assertEqual(by_name["delete 1 % of the rows by a predicate"]["digest"], compare.digest([after]))
+            self.assertIn("digest", by_name["delete 1 % of the rows by a predicate"])
             self.assertNotIn("digest", by_name[compare.BULK_LOAD])
             con.close()
             self.assertFalse(pathlib.Path(work + ".load").exists())
@@ -252,6 +259,23 @@ class Results(unittest.TestCase):
         self.assertIn("| q | 3.00 (3.0x) | **1.00** |  |", lines)
         at = lines.index("### mixed: the reads' 99th percentile (ms) and the writes done a second")
         self.assertEqual(lines[at + 4], "| q | 4.00; 90/s | 50.00; 150/s |")
+
+    def test_the_report_of_concurrent_writes_has_rates_and_p99(self):
+        def result(engine, ms, writers, done, seconds):
+            return {"engine": engine, "class": "write",
+                    "queries": [{"name": "insert a row, 8 writers at once", "ms": ms, "nrows": 0,
+                                 "concurrent": {"writers": writers, "done": done, "s": seconds}}]}
+
+        text = compare.report([
+            result("rizzdb-row", [0.8] * 99 + [2.5], 8, 512, 0.1),
+            result("sqlite", [4.0] * 99 + [25.0], 8, 512, 1.0),
+        ])
+        lines = text.splitlines()
+        at = lines.index("### write: concurrent commits (rows/s; p99 ms)")
+        self.assertEqual(
+            lines[at + 4],
+            "| insert a row, 8 writers at once | **5120/s**; 2.50 ms | 512/s; 25.00 ms |",
+        )
 
 
 class Job(unittest.TestCase):

@@ -201,6 +201,12 @@ def queries(rows, cls):
         delete = [f"DELETE FROM facts WHERE id = {k}" for k in keys[200:]]
         delete_many = [f"DELETE FROM facts WHERE amount > {sel(0.5 + 0.01 * k)} AND amount <= {sel(0.51 + 0.01 * k)}"
                        for k in range(3)]
+        concurrent = [
+            (f"insert a row, {w} writers at once",
+             [insert(1) for _ in range(max(200, w * 64))],
+             {"concurrent": w, "budget_ms": CONCURRENT_BUDGET_MS})
+            for w in CONCURRENT_WRITERS
+        ]
         return [
             ("insert a row, a commit each", one, each(one)),
             ("insert 1000 rows in one statement", thousand, each(thousand)),
@@ -209,6 +215,7 @@ def queries(rows, cls):
             ("update 1 % of the rows by a predicate", update_many, each(update_many)),
             ("delete a row by key, a commit each", delete, each(delete)),
             ("delete 1 % of the rows by a predicate", delete_many, each(delete_many)),
+            *concurrent,
             (BULK_LOAD, [], {"build": True}),
         ]
     if cls == "mixed":
@@ -235,6 +242,10 @@ def queries(rows, cls):
 
 
 BULK_LOAD = "bulk load of the three tables"
+# Concurrent single-row commits in the write class: 2, 8 and 32 connections at once, stopped
+# after `CONCURRENT_BUDGET_MS` so slow engines still report a steady rate and tail latency.
+CONCURRENT_WRITERS = (2, 8, 32)
+CONCURRENT_BUDGET_MS = 3000
 # A mixed query: a write starts every `MIXED_PACE_MS` at most (200 a second), for as long as
 # the reads are measured (the plan's budget); `MIXED_WRITES` statements are more than that.
 MIXED_PACE_MS = 5
@@ -317,18 +328,76 @@ def background(execute, statements, pace_ms, stop, done):
     done.update(done=n, s=round(time.perf_counter() - started, 3), error=error)
 
 
+def run_concurrent(beside, sql, writers, budget_ms, clock):
+    """Runs `sql` partitioned across `writers` connections at once, synchronized at a barrier,
+    stopping each worker past `budget_ms` (after at least one statement)."""
+    if beside is None:
+        raise RuntimeError("no second connection for concurrent statements")
+    if writers < 1:
+        raise RuntimeError("concurrent writers must be >= 1")
+    conns = [beside() for _ in range(writers)]
+    t0 = []
+    barrier = threading.Barrier(writers, action=lambda: t0.append(clock()))
+    per_worker = [[] for _ in range(writers)]
+    errors = []
+
+    def worker(tid, fn, mine):
+        lat = per_worker[tid]
+        try:
+            barrier.wait()
+            start = t0[0]
+            for idx, stmt in enumerate(mine):
+                if idx > 0 and budget_ms and (clock() - start) * 1000 >= budget_ms:
+                    break
+                t = clock()
+                fn(stmt)
+                lat.append(round((clock() - t) * 1000, 3))
+        except Exception as e:  # noqa: BLE001 - an engine's own error type
+            errors.append(f"{type(e).__name__}: {e}"[:300])
+
+    threads = [
+        threading.Thread(target=worker, args=(i, conns[i], sql[i::writers]))
+        for i in range(writers)
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    elapsed = round(max(clock() - t0[0], 0.0), 6) if t0 else 0.0
+    if errors:
+        raise RuntimeError(f"concurrent: {errors[0]}")
+    times = [t for lat in per_worker for t in lat]
+    return times, elapsed
+
+
 def run_queries(execute, p, clock=time.perf_counter, beside=None):
     """Runs plan `p` with `execute(sql) -> rows`; one result per query. A query that is slow
     against the plan's `budget_ms` warms up less (until a quarter of the budget) and stops
     repeating once past the budget, with one reading at least. A query may state `warmups` and
-    `repeats` of its own, a `check` statement (its rows are the query's, after the runs) and
-    `background` statements, run by a thread through `beside()` (an `execute` of its own)
-    while the query's own statements are timed."""
+    `repeats` of its own, a `check` statement (its rows are the query's, after the runs),
+    `background` statements run by a thread through `beside()` while the query's own statements
+    are timed, or `concurrent` writers running disjoint slices of `sql` at once through
+    `beside()`."""
     out = []
-    budget = p.get("budget_ms") or 0
+    plan_budget = p.get("budget_ms") or 0
     for q in p["queries"]:
         if q.get("build"):
             continue  # the bulk load: `run_engine`
+        budget = q.get("budget_ms", plan_budget) or 0
+        if q.get("concurrent"):
+            try:
+                w = int(q["concurrent"])
+                times, elapsed = run_concurrent(beside, q["sql"], w, budget, clock)
+            except Exception as e:  # noqa: BLE001 - an engine's own error type
+                out.append({"name": q["name"], "error": f"{type(e).__name__}: {e}"[:300]})
+                continue
+            out.append({
+                "name": q["name"],
+                "ms": times,
+                "nrows": 0,
+                "concurrent": {"writers": w, "done": len(times), "s": elapsed},
+            })
+            continue
         times, rows, started, k = [], [], clock(), 0
         warmups, repeats = q.get("warmups", p["warmups"]), q.get("repeats", p["repeats"])
         writer, stop, wrote = None, threading.Event(), {}
@@ -457,7 +526,7 @@ class Rizz:
                 if "rows" in r:
                     rows = r.pop("rows")
                     r.update(nrows=len(rows))
-                    if "background" not in r:  # a mixed query's rows depend on the moment
+                    if "background" not in r and "concurrent" not in r:  # row count depends on the moment
                         r["digest"] = digest(rows)
                 out["queries"].append(r)
             else:
@@ -649,9 +718,9 @@ def run_class(name, db, cls, rows, memory_mb, data=None):
 # ---- report ------------------------------------------------------------------------------------
 
 def collect(results):
-    """{class: {query: {engine: [reading, ...] or {"error": ...}}}}, the digests by query, and
-    the per-engine figures."""
-    table, digests, figures, beside = {}, {}, {}, {}
+    """{class: {query: {engine: [reading, ...] or {"error": ...}}}}, the digests by query, the
+    per-engine figures, the background-write figures, and the concurrent-commit figures."""
+    table, digests, figures, beside, conc = {}, {}, {}, {}, {}
     for r in results:
         eng, cls = r["engine"], r["class"]
         fig = figures.setdefault(eng, {"open_ms": [], "peak_rss_kb": [], "disk_bytes": None})
@@ -678,7 +747,12 @@ def collect(results):
                 tail = sorted(q["ms"])[min(len(q["ms"]) - 1, len(q["ms"]) * 99 // 100)]
                 rate = q["background"]["done"] / max(q["background"]["s"], 1e-9)
                 beside.setdefault((cls, q["name"]), {}).setdefault(eng, []).append((tail, rate))
-    return table, digests, figures, beside
+            if q.get("concurrent"):
+                # The commits' rows a second and 99th percentile latency.
+                tail = sorted(q["ms"])[min(len(q["ms"]) - 1, len(q["ms"]) * 99 // 100)]
+                rate = q["concurrent"]["done"] / max(q["concurrent"]["s"], 1e-9)
+                conc.setdefault((cls, q["name"]), {}).setdefault(eng, []).append((tail, rate))
+    return table, digests, figures, beside, conc
 
 
 def fmt_ms(v):
@@ -686,7 +760,7 @@ def fmt_ms(v):
 
 
 def report(results):
-    table, digests, figures, beside = collect(results)
+    table, digests, figures, beside, conc = collect(results)
     engines = [e for e in ENGINES if e in figures]
     lines = []
     for cls in CLASSES:
@@ -723,6 +797,24 @@ def report(results):
                         tail = statistics.median(t for t, _ in cell[e])
                         rate = statistics.median(r for _, r in cell[e])
                         cols.append(f"{fmt_ms(tail)}; {rate:.0f}/s")
+                    else:
+                        cols.append("")
+                lines.append(f"| {name} | " + " | ".join(cols) + " |")
+            lines.append("")
+        grouped = [(name, conc[(cls, name)]) for name in table[cls] if (cls, name) in conc]
+        if grouped:
+            lines += [f"### {cls}: concurrent commits (rows/s; p99 ms)", "",
+                      "| query | " + " | ".join(engines) + " |", "| --- |" + " --- |" * len(engines)]
+            for name, cell in grouped:
+                rates = {e: statistics.median(r for _, r in v) for e, v in cell.items()}
+                best = max(rates.values()) if rates else None
+                cols = []
+                for e in engines:
+                    if e in cell:
+                        tail = statistics.median(t for t, _ in cell[e])
+                        rate = rates[e]
+                        label = f"**{rate:.0f}/s**" if best and rate >= best * 0.95 else f"{rate:.0f}/s"
+                        cols.append(f"{label}; {fmt_ms(tail)} ms")
                     else:
                         cols.append("")
                 lines.append(f"| {name} | " + " | ".join(cols) + " |")
