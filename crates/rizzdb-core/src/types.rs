@@ -756,6 +756,156 @@ impl DataType {
             Self::Decimal { .. } => 1700, // NUMERICOID
         }
     }
+
+    /// Maps a PostgreSQL wire type OID to a RizzDB [`DataType`], if supported.
+    pub fn from_pg_oid(oid: i32) -> Option<Self> {
+        match oid {
+            16 => Some(Self::Bool),
+            17 => Some(Self::Bytes),
+            20 | 21 | 23 => Some(Self::Int64),
+            19 | 25 | 1042 | 1043 => Some(Self::Text),
+            114 | 3802 => Some(Self::Json),
+            700 | 701 => Some(Self::Float64),
+            1082 => Some(Self::Date),
+            1114 | 1184 => Some(Self::Timestamp),
+            _ => None,
+        }
+    }
+
+    /// Fixed PostgreSQL `RowDescription` type size (`-1` for variable-length types).
+    pub fn pg_type_size(self) -> i16 {
+        match self {
+            Self::Bool => 1,
+            Self::Date => 4,
+            Self::Int64 | Self::Float64 | Self::Timestamp => 8,
+            Self::Text | Self::Json | Self::Bytes | Self::Decimal { .. } => -1,
+        }
+    }
+
+    /// Whether this type supports PostgreSQL v3 binary wire format in `RowDescription` / `DataRow`.
+    pub fn pg_supports_binary(self) -> bool {
+        !matches!(self, Self::Decimal { .. })
+    }
+
+    /// Decodes a PostgreSQL v3 binary parameter cell when the client declared `oid` explicitly.
+    /// Returns `None` if `oid` is `0` (unspecified) or unrecognized.
+    pub fn decode_pg_binary_oid(oid: i32, bytes: &[u8]) -> Option<Result<Value>> {
+        const PG_EPOCH_DAYS_OFFSET: i32 = 10_957;
+        const PG_EPOCH_MICROS_OFFSET: i64 = 946_684_800_000_000;
+
+        Some(match oid {
+            16 => {
+                if bytes.len() != 1 {
+                    Err(invalid_value("binary BOOL expects 1 byte"))
+                } else {
+                    Ok(Value::Bool(bytes[0] != 0))
+                }
+            }
+            21 => bytes
+                .try_into()
+                .map(|arr: [u8; 2]| Value::Int64(i64::from(i16::from_be_bytes(arr))))
+                .map_err(|_| invalid_value("binary INT2 expects 2 bytes")),
+            23 => bytes
+                .try_into()
+                .map(|arr: [u8; 4]| Value::Int64(i64::from(i32::from_be_bytes(arr))))
+                .map_err(|_| invalid_value("binary INT4 expects 4 bytes")),
+            20 => bytes
+                .try_into()
+                .map(|arr: [u8; 8]| Value::Int64(i64::from_be_bytes(arr)))
+                .map_err(|_| invalid_value("binary INT8 expects 8 bytes")),
+            700 => bytes
+                .try_into()
+                .map(|arr: [u8; 4]| Value::float(f64::from(f32::from_be_bytes(arr))))
+                .map_err(|_| invalid_value("binary FLOAT4 expects 4 bytes")),
+            701 => bytes
+                .try_into()
+                .map(|arr: [u8; 8]| Value::float(f64::from_be_bytes(arr)))
+                .map_err(|_| invalid_value("binary FLOAT8 expects 8 bytes")),
+            17 => Ok(Value::bytes(bytes.to_vec())),
+            19 | 25 | 705 | 1042 | 1043 => std::str::from_utf8(bytes)
+                .map(Value::text)
+                .map_err(|e| invalid_value(format!("invalid UTF-8 binary text: {e}"))),
+            114 => std::str::from_utf8(bytes)
+                .map_err(|e| invalid_value(format!("invalid UTF-8 binary json: {e}")))
+                .and_then(|s| Self::Json.parse_value(s)),
+            3802 => {
+                let payload = bytes.strip_prefix(&[1]).unwrap_or(bytes);
+                std::str::from_utf8(payload)
+                    .map_err(|e| invalid_value(format!("invalid UTF-8 binary jsonb: {e}")))
+                    .and_then(|s| Self::Json.parse_value(s))
+            }
+            1082 => bytes
+                .try_into()
+                .map_err(|_| invalid_value("binary DATE expects 4 bytes"))
+                .and_then(|arr: [u8; 4]| {
+                    Value::date_days(i32::from_be_bytes(arr).saturating_add(PG_EPOCH_DAYS_OFFSET))
+                }),
+            1114 | 1184 => bytes
+                .try_into()
+                .map_err(|_| invalid_value("binary TIMESTAMP expects 8 bytes"))
+                .and_then(|arr: [u8; 8]| {
+                    Value::timestamp_micros(
+                        i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
+                    )
+                }),
+            _ => return None,
+        })
+    }
+
+    /// Decodes a PostgreSQL v3 binary parameter cell according to this [`DataType`].
+    pub fn decode_pg_binary(self, bytes: &[u8]) -> Result<Value> {
+        const PG_EPOCH_DAYS_OFFSET: i32 = 10_957;
+        const PG_EPOCH_MICROS_OFFSET: i64 = 946_684_800_000_000;
+
+        match self {
+            Self::Bool if bytes.len() == 1 => Ok(Value::Bool(bytes[0] != 0)),
+            Self::Int64 if bytes.len() == 8 => {
+                let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
+                Ok(Value::Int64(i64::from_be_bytes(arr)))
+            }
+            Self::Int64 if bytes.len() == 4 => {
+                let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
+                Ok(Value::Int64(i64::from(i32::from_be_bytes(arr))))
+            }
+            Self::Int64 if bytes.len() == 2 => {
+                let arr: [u8; 2] = bytes.try_into().expect("2 bytes");
+                Ok(Value::Int64(i64::from(i16::from_be_bytes(arr))))
+            }
+            Self::Float64 if bytes.len() == 8 => {
+                let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
+                Ok(Value::float(f64::from_be_bytes(arr)))
+            }
+            Self::Float64 if bytes.len() == 4 => {
+                let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
+                Ok(Value::float(f64::from(f32::from_be_bytes(arr))))
+            }
+            Self::Bytes => Ok(Value::bytes(bytes.to_vec())),
+            Self::Date if bytes.len() == 4 => {
+                let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
+                Value::date_days(i32::from_be_bytes(arr).saturating_add(PG_EPOCH_DAYS_OFFSET))
+            }
+            Self::Timestamp if bytes.len() == 8 => {
+                let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
+                Value::timestamp_micros(
+                    i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
+                )
+            }
+            Self::Json => {
+                let s = std::str::from_utf8(bytes)
+                    .map_err(|e| invalid_value(format!("invalid UTF-8 binary json: {e}")))?;
+                Self::Json.parse_value(s)
+            }
+            Self::Text => {
+                let s = std::str::from_utf8(bytes)
+                    .map_err(|e| invalid_value(format!("invalid UTF-8 binary text: {e}")))?;
+                Ok(Value::text(s))
+            }
+            other => Err(invalid_value(format!(
+                "unsupported binary parameter length {} for {other:?}",
+                bytes.len()
+            ))),
+        }
+    }
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -793,6 +943,35 @@ impl Value {
             Value::Date(d) => Some(d.to_string()),
             Value::Timestamp(t) => Some(t.to_string()),
             Value::Bytes(b) => Some(bytes_to_pg_hex(b)),
+        }
+    }
+
+    /// Encodes `self` in PostgreSQL v3 binary wire format (`None` for SQL `NULL`).
+    pub fn pg_binary(&self) -> Option<Vec<u8>> {
+        const PG_EPOCH_DAYS_OFFSET: i32 = 10_957;
+        const PG_EPOCH_MICROS_OFFSET: i64 = 946_684_800_000_000;
+
+        match self {
+            Value::Null => None,
+            Value::Bool(b) => Some(vec![u8::from(*b)]),
+            Value::Int64(n) => Some(n.to_be_bytes().to_vec()),
+            Value::Float64(f) => Some(f.get().to_be_bytes().to_vec()),
+            Value::Text(s) => Some(s.as_bytes().to_vec()),
+            Value::Json(j) => Some(j.as_str().as_bytes().to_vec()),
+            Value::Bytes(b) => Some(b.as_ref().to_vec()),
+            Value::Date(d) => Some(
+                d.days()
+                    .saturating_sub(PG_EPOCH_DAYS_OFFSET)
+                    .to_be_bytes()
+                    .to_vec(),
+            ),
+            Value::Timestamp(t) => Some(
+                t.micros()
+                    .saturating_sub(PG_EPOCH_MICROS_OFFSET)
+                    .to_be_bytes()
+                    .to_vec(),
+            ),
+            Value::Decimal(d) => Some(d.to_string().into_bytes()),
         }
     }
 

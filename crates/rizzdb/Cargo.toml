@@ -16,6 +16,8 @@ rizzdb-log = { workspace = true }
 rizzdb-query = { workspace = true }
 rizzdb-txn = { workspace = true }
 rizzdb-events = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"

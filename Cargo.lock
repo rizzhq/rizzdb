@@ -564,6 +564,8 @@ dependencies = [
  "rizzdb-log",
  "rizzdb-query",
  "rizzdb-txn",
+ "rustls",
+ "rustls-pki-types",
  "tempfile",
 ]
 

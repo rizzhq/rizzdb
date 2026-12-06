@@ -1,0 +1,34 @@
+name: PG Drivers E2E
+
+# End-to-end tests of real PostgreSQL drivers (psycopg v3, tokio-postgres, sqlx) against
+# `rizzdb-server` over TCP and TLS with password auth, Extended Query, transactions, and metrics.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/rizzdb/**"
+      - "crates/rizzdb-query/**"
+      - "crates/rizzdb-core/**"
+      - "scripts/test-pg-drivers.py"
+      - ".github/workflows/pg-drivers.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: pg-drivers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pg-drivers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install psycopg v3
+        run: python3 -m pip install --quiet "psycopg[binary]>=3.2"
+      - name: Build rizzdb-server
+        run: cargo build -p rizzdb --bin rizzdb-server
+      - name: Run psycopg, tokio-postgres, and sqlx E2E tests
+        run: python3 scripts/test-pg-drivers.py --server-bin target/debug/rizzdb-server
