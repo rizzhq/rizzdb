@@ -3,6 +3,7 @@
 //! `ABS`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`), and `SELECT` without `FROM`.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, Value};
 
@@ -21,12 +22,15 @@ fn value_data_type(v: &Value) -> Option<DataType> {
     crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
-/// Returns `true` if `expr` uses Phase 46 computed constructs (`BinOp`, `Neg`, `Case`, `Func`).
+/// Returns `true` if `expr` uses Phase 46 computed constructs (`BinOp`, `Neg`, `Case`, `Func`,
+/// or an aggregate over a non-column expression).
 pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::BinOp(..) | SqlExpr::Neg(_) | SqlExpr::Case { .. } | SqlExpr::Func { .. } => true,
+        SqlExpr::Agg { arg, .. } => arg
+            .as_deref()
+            .is_some_and(|a| !matches!(a, SqlExpr::Column(_))),
         SqlExpr::Column(_)
-        | SqlExpr::Agg { .. }
         | SqlExpr::Literal(_)
         | SqlExpr::Param(_)
         | SqlExpr::InSubquery { .. }
@@ -86,10 +90,13 @@ pub(crate) fn select_needs_expr_eval(select: &SelectStmt) -> bool {
         || select.having.as_ref().is_some_and(expr_needs_row_eval)
 }
 
-fn collect_aggs(expr: &SqlExpr, out: &mut Vec<(AggFunc, Option<ColRef>)>) {
+fn collect_aggs(expr: &SqlExpr, out: &mut Vec<(AggFunc, Option<SqlExpr>)>) -> Result<()> {
     match expr {
-        SqlExpr::Agg { func, col } => {
-            let key = (*func, col.clone());
+        SqlExpr::Agg { func, arg } => {
+            if arg.as_deref().is_some_and(expr_contains_agg) {
+                return Err(invalid("nested aggregate functions are not allowed"));
+            }
+            let key = (*func, arg.as_deref().cloned());
             if !out.contains(&key) {
                 out.push(key);
             }
@@ -104,13 +111,13 @@ fn collect_aggs(expr: &SqlExpr, out: &mut Vec<(AggFunc, Option<ColRef>)>) {
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
         | SqlExpr::BinOp(_, a, b) => {
-            collect_aggs(a, out);
-            collect_aggs(b, out);
+            collect_aggs(a, out)?;
+            collect_aggs(b, out)?;
         }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => collect_aggs(a, out),
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => collect_aggs(a, out)?,
         SqlExpr::Like { expr, pattern, .. } => {
-            collect_aggs(expr, out);
-            collect_aggs(pattern, out);
+            collect_aggs(expr, out)?;
+            collect_aggs(pattern, out)?;
         }
         SqlExpr::Case {
             operand,
@@ -118,22 +125,23 @@ fn collect_aggs(expr: &SqlExpr, out: &mut Vec<(AggFunc, Option<ColRef>)>) {
             else_expr,
         } => {
             if let Some(op) = operand {
-                collect_aggs(op, out);
+                collect_aggs(op, out)?;
             }
             for (w, t) in branches {
-                collect_aggs(w, out);
-                collect_aggs(t, out);
+                collect_aggs(w, out)?;
+                collect_aggs(t, out)?;
             }
             if let Some(el) = else_expr {
-                collect_aggs(el, out);
+                collect_aggs(el, out)?;
             }
         }
         SqlExpr::Func { args, .. } => {
             for a in args {
-                collect_aggs(a, out);
+                collect_aggs(a, out)?;
             }
         }
     }
+    Ok(())
 }
 
 /// Evaluates a `SqlArithOp` on two runtime values with checked `Int64` overflow / divide-by-zero
@@ -185,11 +193,11 @@ pub(crate) fn eval_arith(op: SqlArithOp, lhs: Value, rhs: Value) -> Result<Value
 pub(crate) fn eval_sql_expr(
     expr: &SqlExpr,
     resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
-    resolve_agg: &dyn Fn(AggFunc, Option<&ColRef>) -> Result<Value>,
+    resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
 ) -> Result<Value> {
     match expr {
         SqlExpr::Column(c) => resolve_col(c),
-        SqlExpr::Agg { func, col } => resolve_agg(*func, col.as_ref()),
+        SqlExpr::Agg { func, arg } => resolve_agg(*func, arg.as_deref()),
         SqlExpr::Literal(v) => Ok(v.clone()),
         SqlExpr::Param(idx) => Err(invalid(format!(
             "unbound parameter ${idx}; execute via PreparedSql with params"
@@ -308,7 +316,7 @@ fn eval_scalar_func(
     name: &str,
     args: &[SqlExpr],
     resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
-    resolve_agg: &dyn Fn(AggFunc, Option<&ColRef>) -> Result<Value>,
+    resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
 ) -> Result<Value> {
     match name {
         "COALESCE" => {
@@ -454,7 +462,7 @@ pub(crate) fn exec_select_with_exprs(
         });
 
     if is_agg {
-        exec_agg_with_exprs(select, exec_plain)
+        exec_agg_with_exprs(reader, select, exec_plain)
     } else {
         exec_scan_with_exprs(reader, select, exec_plain)
     }
@@ -470,7 +478,7 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
             c.column
         )))
     };
-    let no_agg = |f: AggFunc, _: Option<&ColRef>| -> Result<Value> {
+    let no_agg = |f: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
         Err(invalid(format!("aggregate {f:?} requires a FROM clause")))
     };
     if let Some(f) = &select.filter
@@ -490,7 +498,10 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
         let val = match item {
             SelectItem::Wildcard => return Err(invalid("SELECT * requires a FROM clause")),
             SelectItem::Column { col, .. } => no_col(col)?,
-            SelectItem::Agg { func, col, .. } => no_agg(*func, col.as_ref())?,
+            SelectItem::Agg { func, col, .. } => {
+                let arg = col.clone().map(SqlExpr::Column);
+                no_agg(*func, arg.as_ref())?
+            }
             SelectItem::Expr { expr, .. } => eval_sql_expr(expr, &no_col, &no_agg)?,
         };
         let dt = value_data_type(&val).unwrap_or(DataType::Int64);
@@ -544,7 +555,7 @@ fn exec_scan_with_exprs(
     }
     let base_rows = base_rs.to_rows();
 
-    let no_agg = |_: AggFunc, _: Option<&ColRef>| -> Result<Value> {
+    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
         Err(invalid("aggregate functions are not allowed here"))
     };
 
@@ -644,27 +655,240 @@ fn exec_scan_with_exprs(
     Ok(rows_to_result_set(meta, out_rows))
 }
 
+enum ExprAggState {
+    Count(i64),
+    CountDistinct(HashSet<Value>),
+    Sum {
+        distinct: Option<HashSet<Value>>,
+        int_sum: i64,
+        float_sum: f64,
+        is_float: Option<bool>,
+    },
+    Avg {
+        distinct: Option<HashSet<Value>>,
+        int_sum: i128,
+        float_sum: f64,
+        is_float: Option<bool>,
+        count: u64,
+    },
+    Extreme {
+        is_min: bool,
+        best: Option<Value>,
+    },
+}
+
+impl ExprAggState {
+    fn new(func: AggFunc) -> Self {
+        match func {
+            AggFunc::Count => Self::Count(0),
+            AggFunc::CountDistinct => Self::CountDistinct(HashSet::new()),
+            AggFunc::Sum => Self::Sum {
+                distinct: None,
+                int_sum: 0,
+                float_sum: 0.0,
+                is_float: None,
+            },
+            AggFunc::SumDistinct => Self::Sum {
+                distinct: Some(HashSet::new()),
+                int_sum: 0,
+                float_sum: 0.0,
+                is_float: None,
+            },
+            AggFunc::Avg => Self::Avg {
+                distinct: None,
+                int_sum: 0,
+                float_sum: 0.0,
+                is_float: None,
+                count: 0,
+            },
+            AggFunc::AvgDistinct => Self::Avg {
+                distinct: Some(HashSet::new()),
+                int_sum: 0,
+                float_sum: 0.0,
+                is_float: None,
+                count: 0,
+            },
+            AggFunc::Min => Self::Extreme {
+                is_min: true,
+                best: None,
+            },
+            AggFunc::Max => Self::Extreme {
+                is_min: false,
+                best: None,
+            },
+        }
+    }
+
+    fn push_star(&mut self) {
+        if let Self::Count(n) = self {
+            *n += 1;
+        }
+    }
+
+    fn push(&mut self, val: Value) -> Result<()> {
+        if val == Value::Null {
+            return Ok(());
+        }
+        match self {
+            Self::Count(n) => {
+                *n += 1;
+            }
+            Self::CountDistinct(set) => {
+                set.insert(val);
+            }
+            Self::Sum {
+                distinct,
+                int_sum,
+                float_sum,
+                is_float,
+            } => {
+                if let Some(set) = distinct
+                    && !set.insert(val.clone())
+                {
+                    return Ok(());
+                }
+                match val {
+                    Value::Int64(x) => {
+                        if *is_float == Some(true) {
+                            return Err(invalid("SUM expression produced mixed Int64 and Float64"));
+                        }
+                        *is_float = Some(false);
+                        *int_sum = int_sum
+                            .checked_add(x)
+                            .ok_or_else(|| invalid("SUM integer overflow"))?;
+                    }
+                    Value::Float64(f) => {
+                        if *is_float == Some(false) {
+                            return Err(invalid("SUM expression produced mixed Int64 and Float64"));
+                        }
+                        *is_float = Some(true);
+                        *float_sum += f.get();
+                    }
+                    other => {
+                        return Err(invalid(format!(
+                            "SUM requires numeric expression, found {:?}",
+                            value_data_type(&other)
+                        )));
+                    }
+                }
+            }
+            Self::Avg {
+                distinct,
+                int_sum,
+                float_sum,
+                is_float,
+                count,
+            } => {
+                if let Some(set) = distinct
+                    && !set.insert(val.clone())
+                {
+                    return Ok(());
+                }
+                match val {
+                    Value::Int64(x) => {
+                        if *is_float == Some(true) {
+                            return Err(invalid("AVG expression produced mixed Int64 and Float64"));
+                        }
+                        *is_float = Some(false);
+                        *int_sum += i128::from(x);
+                        *count += 1;
+                    }
+                    Value::Float64(f) => {
+                        if *is_float == Some(false) {
+                            return Err(invalid("AVG expression produced mixed Int64 and Float64"));
+                        }
+                        *is_float = Some(true);
+                        *float_sum += f.get();
+                        *count += 1;
+                    }
+                    other => {
+                        return Err(invalid(format!(
+                            "AVG requires numeric expression, found {:?}",
+                            value_data_type(&other)
+                        )));
+                    }
+                }
+            }
+            Self::Extreme { is_min, best } => match best {
+                None => *best = Some(val),
+                Some(cur) => {
+                    let ord = val.sql_cmp(cur).ok_or_else(|| {
+                        invalid("MIN/MAX expression produced non-comparable values")
+                    })?;
+                    let replace = if *is_min {
+                        ord == Ordering::Less
+                    } else {
+                        ord == Ordering::Greater
+                    };
+                    if replace {
+                        *cur = val;
+                    }
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            Self::Count(n) => Value::Int64(n),
+            Self::CountDistinct(set) => Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)),
+            Self::Sum {
+                int_sum,
+                float_sum,
+                is_float,
+                ..
+            } => match is_float {
+                None => Value::Null,
+                Some(false) => Value::Int64(int_sum),
+                Some(true) => Value::float(float_sum),
+            },
+            Self::Avg {
+                int_sum,
+                float_sum,
+                is_float,
+                count,
+                ..
+            } => {
+                if count == 0 {
+                    Value::Null
+                } else {
+                    let total = match is_float {
+                        Some(true) => float_sum,
+                        _ => int_sum as f64,
+                    };
+                    Value::float(total / count as f64)
+                }
+            }
+            Self::Extreme { best, .. } => best.unwrap_or(Value::Null),
+        }
+    }
+}
+
+fn default_agg_type(func: AggFunc) -> DataType {
+    match func {
+        AggFunc::Count | AggFunc::CountDistinct => DataType::Int64,
+        AggFunc::Avg | AggFunc::AvgDistinct => DataType::Float64,
+        _ => DataType::Int64,
+    }
+}
+
 fn exec_agg_with_exprs(
+    reader: &impl Reader,
     select: &SelectStmt,
     exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<ResultSet> {
-    if select.filter.as_ref().is_some_and(expr_needs_row_eval) {
-        return Err(invalid(
-            "computed WHERE expressions with GROUP BY/aggregates are not supported yet",
-        ));
-    }
-
     // Collect every aggregate call referenced in SELECT items and HAVING.
-    let mut aggs: Vec<(AggFunc, Option<ColRef>)> = Vec::new();
+    let mut aggs: Vec<(AggFunc, Option<SqlExpr>)> = Vec::new();
     for item in &select.items {
         match item {
             SelectItem::Agg { func, col, .. } => {
-                let k = (*func, col.clone());
+                let k = (*func, col.clone().map(SqlExpr::Column));
                 if !aggs.contains(&k) {
                     aggs.push(k);
                 }
             }
-            SelectItem::Expr { expr, .. } => collect_aggs(expr, &mut aggs),
+            SelectItem::Expr { expr, .. } => collect_aggs(expr, &mut aggs)?,
             SelectItem::Wildcard => {
                 return Err(invalid("SELECT * cannot be used with aggregates"));
             }
@@ -672,7 +896,14 @@ fn exec_agg_with_exprs(
         }
     }
     if let Some(h) = &select.having {
-        collect_aggs(h, &mut aggs);
+        collect_aggs(h, &mut aggs)?;
+    }
+
+    let all_plain_aggs = aggs
+        .iter()
+        .all(|(_, arg)| arg.is_none() || matches!(arg.as_ref(), Some(SqlExpr::Column(_))));
+    if !all_plain_aggs || select.filter.as_ref().is_some_and(expr_needs_row_eval) {
+        return exec_agg_from_rows(reader, select, &aggs, exec_plain);
     }
 
     let mut base_items: Vec<SelectItem> = Vec::new();
@@ -682,10 +913,15 @@ fn exec_agg_with_exprs(
             alias: None,
         });
     }
-    for (func, col) in &aggs {
+    for (func, arg) in &aggs {
+        let col = match arg {
+            None => None,
+            Some(SqlExpr::Column(c)) => Some(c.clone()),
+            Some(_) => unreachable!("checked all_plain_aggs"),
+        };
         base_items.push(SelectItem::Agg {
             func: *func,
-            col: col.clone(),
+            col,
             alias: None,
         });
     }
@@ -715,10 +951,132 @@ fn exec_agg_with_exprs(
     let base_rows = base_rs.to_rows();
     let gb_len = select.group_by.len();
 
+    finish_agg_rows(select, &aggs, &base_cols, &base_rows, gb_len)
+}
+
+fn exec_agg_from_rows(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    aggs: &[(AggFunc, Option<SqlExpr>)],
+    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
+) -> Result<ResultSet> {
+    let col_qualifiers = build_scan_qualifiers(reader, select)?;
+    let pushable_filter = select
+        .filter
+        .as_ref()
+        .filter(|f| !expr_needs_row_eval(f))
+        .cloned();
+    let post_filter = select.filter.as_ref().filter(|f| expr_needs_row_eval(f));
+
+    let base_stmt = SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        items: vec![SelectItem::Wildcard],
+        from: select.from.clone(),
+        joins: select.joins.clone(),
+        filter: pushable_filter,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+    };
+    let base_rs = exec_plain(&base_stmt)?;
+    let scan_cols = base_rs.columns().to_vec();
+    if crate::budget::metered() {
+        crate::budget::charge_checked(crate::budget::result_rows_bytes(&base_rs))?;
+    }
+    let scan_rows = base_rs.to_rows();
+
+    let gb_indices: Vec<usize> = select
+        .group_by
+        .iter()
+        .map(|g| resolve_col_in_meta(g, &scan_cols, &col_qualifiers))
+        .collect::<Result<_>>()?;
+
+    let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
+        Err(invalid("nested aggregate functions are not allowed"))
+    };
+
+    let mut group_map: HashMap<Vec<Value>, usize> = HashMap::new();
+    let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
+
+    for row in &scan_rows {
+        let resolve_col = |c: &ColRef| -> Result<Value> {
+            let idx = resolve_col_in_meta(c, &scan_cols, &col_qualifiers)?;
+            Ok(row[idx].clone())
+        };
+        if let Some(pf) = post_filter
+            && eval_sql_expr(pf, &resolve_col, &no_agg)? != Value::Bool(true)
+        {
+            continue;
+        }
+        let key: Vec<Value> = gb_indices.iter().map(|&idx| row[idx].clone()).collect();
+        let gid = match group_map.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = groups.len();
+                let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
+                group_map.insert(key.clone(), id);
+                groups.push((key, states));
+                id
+            }
+        };
+        let states = &mut groups[gid].1;
+        for (state, (_, arg)) in states.iter_mut().zip(aggs.iter()) {
+            match arg {
+                None => state.push_star(),
+                Some(expr) => {
+                    let v = eval_sql_expr(expr, &resolve_col, &no_agg)?;
+                    state.push(v)?;
+                }
+            }
+        }
+    }
+
+    if groups.is_empty() && select.group_by.is_empty() {
+        let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
+        groups.push((Vec::new(), states));
+    }
+
+    let gb_len = select.group_by.len();
+    let mut agg_cols: Vec<(String, DataType)> = Vec::with_capacity(gb_len + aggs.len());
+    for &idx in &gb_indices {
+        agg_cols.push(scan_cols[idx].clone());
+    }
+    for (i, (func, _)) in aggs.iter().enumerate() {
+        agg_cols.push((format!("agg_{i}"), default_agg_type(*func)));
+    }
+
+    let mut agg_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
+    for (mut key, states) in groups {
+        for state in states {
+            key.push(state.finish());
+        }
+        agg_rows.push(key);
+    }
+
+    // Refine aggregate column metadata from observed non-null values.
+    for (ci, (_, dt)) in agg_cols.iter_mut().enumerate().skip(gb_len) {
+        if let Some(found) = agg_rows.iter().find_map(|r| value_data_type(&r[ci])) {
+            *dt = found;
+        }
+    }
+
+    finish_agg_rows(select, aggs, &agg_cols, &agg_rows, gb_len)
+}
+
+fn finish_agg_rows(
+    select: &SelectStmt,
+    aggs: &[(AggFunc, Option<SqlExpr>)],
+    base_cols: &[(String, DataType)],
+    base_rows: &[Vec<Value>],
+    gb_len: usize,
+) -> Result<ResultSet> {
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut out_meta: Option<Vec<(String, DataType)>> = None;
 
-    for row in &base_rows {
+    for row in base_rows {
         let resolve_col = |c: &ColRef| -> Result<Value> {
             for (i, g) in select.group_by.iter().enumerate() {
                 if col_ref_matches(c, g) {
@@ -730,18 +1088,54 @@ fn exec_agg_with_exprs(
                 c.column
             )))
         };
-        let resolve_agg = |func: AggFunc, col: Option<&ColRef>| -> Result<Value> {
+        let resolve_agg = |func: AggFunc, arg: Option<&SqlExpr>| -> Result<Value> {
             let pos = aggs
                 .iter()
-                .position(|(f, c)| *f == func && c.as_ref() == col)
+                .position(|(f, a)| *f == func && a.as_ref() == arg)
                 .ok_or_else(|| invalid(format!("aggregate {func:?} not found")))?;
             Ok(row[gb_len + pos].clone())
         };
 
-        if let Some(h) = &select.having
-            && eval_sql_expr(h, &resolve_col, &resolve_agg)? != Value::Bool(true)
-        {
-            continue;
+        if let Some(h) = &select.having {
+            let resolve_having_col = |c: &ColRef| -> Result<Value> {
+                if let Ok(v) = resolve_col(c) {
+                    return Ok(v);
+                }
+                if c.table.is_none() {
+                    let matches: Vec<&SelectItem> = select
+                        .items
+                        .iter()
+                        .filter(|it| match it {
+                            SelectItem::Column { alias: Some(a), .. }
+                            | SelectItem::Agg { alias: Some(a), .. }
+                            | SelectItem::Expr { alias: Some(a), .. } => {
+                                a.eq_ignore_ascii_case(&c.column)
+                            }
+                            _ => false,
+                        })
+                        .collect();
+                    if let [item] = matches.as_slice() {
+                        return match item {
+                            SelectItem::Column { col, .. } => resolve_col(col),
+                            SelectItem::Agg { func, col, .. } => {
+                                let arg = col.clone().map(SqlExpr::Column);
+                                resolve_agg(*func, arg.as_ref())
+                            }
+                            SelectItem::Expr { expr, .. } => {
+                                eval_sql_expr(expr, &resolve_col, &resolve_agg)
+                            }
+                            SelectItem::Wildcard => unreachable!(),
+                        };
+                    }
+                }
+                Err(invalid(format!(
+                    "HAVING column {:?} must appear in GROUP BY or be an aggregate alias",
+                    c.column
+                )))
+            };
+            if eval_sql_expr(h, &resolve_having_col, &resolve_agg)? != Value::Bool(true) {
+                continue;
+            }
         }
 
         let mut out_row = Vec::with_capacity(select.items.len());
@@ -754,11 +1148,21 @@ fn exec_agg_with_exprs(
             let val = match item {
                 SelectItem::Wildcard => unreachable!(),
                 SelectItem::Column { col, .. } => resolve_col(col)?,
-                SelectItem::Agg { func, col, .. } => resolve_agg(*func, col.as_ref())?,
+                SelectItem::Agg { func, col, .. } => {
+                    let arg = col.clone().map(SqlExpr::Column);
+                    resolve_agg(*func, arg.as_ref())?
+                }
                 SelectItem::Expr { expr, .. } => eval_sql_expr(expr, &resolve_col, &resolve_agg)?,
             };
             if let Some(mb) = meta_builder.as_mut() {
-                let dt = value_data_type(&val).unwrap_or(DataType::Int64);
+                let dt = value_data_type(&val).unwrap_or_else(|| match item {
+                    SelectItem::Agg { func, .. } => default_agg_type(*func),
+                    SelectItem::Expr {
+                        expr: SqlExpr::Agg { func, .. },
+                        ..
+                    } => default_agg_type(*func),
+                    _ => DataType::Int64,
+                });
                 mb.push((select_item_name(item, i), dt));
             }
             out_row.push(val);
@@ -789,10 +1193,16 @@ fn exec_agg_with_exprs(
                         .iter()
                         .position(|g| col_ref_matches(col, g))
                         .map_or(DataType::Int64, |p| base_cols[p].1),
-                    SelectItem::Agg { func, col, .. } => aggs
-                        .iter()
-                        .position(|(f, c)| f == func && c == col)
-                        .map_or(DataType::Int64, |p| base_cols[gb_len + p].1),
+                    SelectItem::Agg { func, col, .. } => {
+                        let arg = col.clone().map(SqlExpr::Column);
+                        aggs.iter()
+                            .position(|(f, a)| f == func && a == &arg)
+                            .map_or_else(|| default_agg_type(*func), |p| base_cols[gb_len + p].1)
+                    }
+                    SelectItem::Expr {
+                        expr: SqlExpr::Agg { func, .. },
+                        ..
+                    } => default_agg_type(*func),
                     _ => DataType::Int64,
                 };
                 (select_item_name(it, i), dt)
