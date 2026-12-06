@@ -497,8 +497,22 @@ impl<'e> Txn<'e> {
         columns: &[ColumnId],
     ) -> Result<Batch> {
         self.guarded(Some(t), || {
-            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
             let ids = sorted_ids(ids);
+            if self.writes.is_empty() {
+                let store = &*self.catalog;
+                let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+                return Ok(store
+                    .table(t)
+                    .reader
+                    .multi_get(
+                        self.snapshot.read_ts,
+                        &ids,
+                        Projection::Columns { def, columns },
+                    )?
+                    .into_batch()
+                    .expect("a projected read"));
+            }
+            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
             let committed: Vec<RowId> = ids
                 .iter()
                 .copied()
@@ -693,19 +707,27 @@ impl<'e> Txn<'e> {
                 .map(|k| self.get_by_pk_projected(t, std::slice::from_ref(k), columns))
                 .collect();
         }
-        let ids = self.guarded(Some(t), || {
+        let (ids, batch) = self.guarded(Some(t), || {
             let store = &*self.catalog;
             let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
             let reader = &*store.table(t).reader;
-            keys.iter()
-                .map(|k| {
-                    let encoded = Key::encode(def, std::slice::from_ref(k))?;
-                    reader.key_owner(self.snapshot.read_ts, &encoded)
-                })
-                .collect::<Result<Vec<Option<RowId>>>>()
+            let encoded: Vec<Key> = keys
+                .iter()
+                .map(|k| Key::encode(def, std::slice::from_ref(k)))
+                .collect::<Result<_>>()?;
+            let ids = reader.key_owners(self.snapshot.read_ts, &encoded)?;
+            let present: Vec<RowId> =
+                sorted_ids(&ids.iter().flatten().copied().collect::<Vec<_>>());
+            let batch = reader
+                .multi_get(
+                    self.snapshot.read_ts,
+                    &present,
+                    Projection::Columns { def, columns },
+                )?
+                .into_batch()
+                .expect("a projected read");
+            Ok((ids, batch))
         })?;
-        let present: Vec<RowId> = ids.iter().flatten().copied().collect();
-        let batch = self.get_many_columns(t, &present, columns)?;
         Ok(ids
             .iter()
             .map(|id| {
@@ -714,6 +736,85 @@ impl<'e> Txn<'e> {
                 Some((id, batch.columns.iter().map(|c| c.get(r)).collect()))
             })
             .collect())
+    }
+
+    /// Reads the existing rows of `keys` (single-column primary keys), deduplicated and in
+    /// ascending `RowId` order, directly into a columnar [`Batch`] of `columns`. For a
+    /// read-only transaction with at least two keys, batches both the key-tree lookup and the
+    /// columnar row fetch under one read guard without materializing intermediate `Vec<Value>`
+    /// rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::get_by_pk_projected`].
+    pub fn get_many_by_pk_batch(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        if self.writes.is_empty() && keys.len() >= 2 {
+            return self.guarded(Some(t), || {
+                let store = &*self.catalog;
+                let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+                crate::chunked::column_positions(def, columns, &[])?;
+                let reader = &*store.table(t).reader;
+                let encoded: Vec<Key> = keys
+                    .iter()
+                    .map(|k| Key::encode(def, std::slice::from_ref(k)))
+                    .collect::<Result<_>>()?;
+                let ids = reader.key_owners(self.snapshot.read_ts, &encoded)?;
+                let present = sorted_ids(&ids.into_iter().flatten().collect::<Vec<_>>());
+                if present.is_empty() {
+                    return Ok(Batch {
+                        row_ids: Vec::new(),
+                        columns: columns
+                            .iter()
+                            .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                            .collect(),
+                    });
+                }
+                Ok(reader
+                    .multi_get(
+                        self.snapshot.read_ts,
+                        &present,
+                        Projection::Columns { def, columns },
+                    )?
+                    .into_batch()
+                    .expect("a projected read"))
+            });
+        }
+        let col_types: Vec<rizzdb_core::DataType> = self.guarded(Some(t), || {
+            let store = &*self.catalog;
+            let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+            crate::chunked::column_positions(def, columns, &[])?;
+            Ok(columns
+                .iter()
+                .map(|c| def.columns[c.index()].data_type)
+                .collect())
+        })?;
+        let mut rows: Vec<ProjectedRow> = self
+            .get_many_by_pk_projected(t, keys, columns)?
+            .into_iter()
+            .flatten()
+            .collect();
+        rows.sort_by_key(|(id, _)| *id);
+        rows.dedup_by_key(|(id, _)| *id);
+        let mut out_cols: Vec<rizzdb_core::Column> = col_types
+            .into_iter()
+            .map(|dt| rizzdb_core::Column::with_capacity(dt, rows.len()))
+            .collect();
+        let mut row_ids = Vec::with_capacity(rows.len());
+        for (id, values) in rows {
+            row_ids.push(id);
+            for (col, v) in out_cols.iter_mut().zip(&values) {
+                col.push(v);
+            }
+        }
+        Ok(Batch {
+            row_ids,
+            columns: out_cols,
+        })
     }
 
     /// The overlaid view of a table, in `RowId` order.

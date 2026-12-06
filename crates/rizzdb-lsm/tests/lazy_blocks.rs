@@ -466,3 +466,211 @@ fn row_block_scratch_matches_block_decode_and_rejects_corrupt_blocks() {
         assert!(h.decode_row_block_into(b, &flipped, &mut scratch).is_err());
     }
 }
+
+/// Compact `RawKeys` blocks serve point reads, batched reads, and cursors without allocating a
+/// `cells` table; calling `Block::value` populates `cells` once and accounts for its growth.
+#[test]
+fn raw_keys_block_reads_without_allocating_cells_and_tracks_lazy_growth() {
+    let vfs = SimVfs::new(11);
+    let mut w = RunWriter::new(
+        &vfs,
+        FileId(90),
+        Tree::Keys,
+        TABLE,
+        1,
+        RunOptions {
+            block_bytes: 256,
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    for i in 0u64..120 {
+        let key = format!("k{i:06}");
+        let owner = (i + 10).to_le_bytes();
+        let val = (!i.is_multiple_of(5)).then_some(&owner[..]);
+        w.push(key.as_bytes(), Timestamp::new(5), val).unwrap();
+    }
+    let run = w.finish().unwrap();
+    let cache = Arc::new(BlockCache::new(64 << 20));
+    let h = Arc::new(
+        RunHandle::open(&vfs, &run, Tree::Keys, TABLE)
+            .unwrap()
+            .with_cache(cache.clone()),
+    );
+    assert!(h.block_count() >= 4);
+
+    // Point reads and batched reads must not grow block charge.
+    let b0 = h.block(0).unwrap();
+    let base_charge = b0.charge();
+    let k1 = b"k000001";
+    assert_eq!(
+        h.get(k1, key_hash(k1), Timestamp::new(10)).unwrap(),
+        Some((Timestamp::new(5), Some(RunValue::Owner(11))))
+    );
+    let k0 = b"k000000";
+    assert_eq!(
+        h.get(k0, key_hash(k0), Timestamp::new(10)).unwrap(),
+        Some((Timestamp::new(5), None))
+    );
+    let keys_owned: Vec<String> = (0u64..120).step_by(7).map(|i| format!("k{i:06}")).collect();
+    let key_refs: Vec<&[u8]> = keys_owned.iter().map(String::as_bytes).collect();
+    let hashes: Vec<u64> = key_refs.iter().map(|k| key_hash(k)).collect();
+    let pending: Vec<usize> = (0..key_refs.len()).collect();
+    let mut out = vec![None; key_refs.len()];
+    h.get_sorted(
+        &key_refs,
+        &hashes,
+        &pending,
+        Timestamp::new(10),
+        None,
+        &mut out,
+    )
+    .unwrap();
+    for (idx, &k_idx) in pending.iter().enumerate() {
+        let i = (k_idx * 7) as u64;
+        let expected = (!i.is_multiple_of(5)).then_some(RunValue::Owner(i + 10));
+        assert_eq!(out[idx], Some((Timestamp::new(5), expected)));
+    }
+    // Forward and reverse cursors read values via `build_row` without allocating `cells`.
+    let mut cur = RunCursor::seek(h.clone(), Seek::First).unwrap();
+    let mut seen = 0u64;
+    while let Some(e) = cur.entry() {
+        let expected = (!seen.is_multiple_of(5)).then_some(RunValue::Owner(seen + 10));
+        assert_eq!(e.value().cloned(), expected);
+        cur.advance().unwrap();
+        seen += 1;
+    }
+    assert_eq!(seen, 120);
+    let mut rev = RunCursor::seek_last(h.clone(), std::ops::Bound::Unbounded).unwrap();
+    let mut rev_seen = 0u64;
+    while let Some(e) = rev.entry() {
+        let i = 119 - rev_seen;
+        let expected = (!i.is_multiple_of(5)).then_some(RunValue::Owner(i + 10));
+        assert_eq!(e.value().cloned(), expected);
+        rev.retreat().unwrap();
+        rev_seen += 1;
+    }
+    assert_eq!(rev_seen, 120);
+    assert_eq!(b0.charge(), base_charge, "no cells table allocated yet");
+
+    // Calling `Block::value` populates `cells` once and reports the growth.
+    assert_eq!(b0.value(1).unwrap(), Some(&RunValue::Owner(11)));
+    let grown = b0.charge();
+    assert!(grown > base_charge);
+    assert_eq!(b0.value(0).unwrap(), None);
+    assert_eq!(b0.charge(), grown, "second access adds nothing");
+}
+
+/// Format-1 `multi_point_read_columns` matches `multi_point_read_projected` across multiple
+/// levels (L0 + L1 overrides, tombstones, older-schema short rows, duplicate slots, empty slots).
+#[test]
+fn multi_point_read_columns_entries_matches_projected_across_levels() {
+    use rizzdb_core::DataType;
+    use rizzdb_lsm::{Levels, multi_point_read_columns, multi_point_read_projected};
+
+    let vfs = SimVfs::new(12);
+    let cache = Arc::new(BlockCache::new(64 << 20));
+    let opts = RunOptions {
+        block_bytes: 512,
+        ..RunOptions::default()
+    };
+
+    // L1 base run: sequences 0..100, some with only 2 columns (older schema).
+    let mut w1 = RunWriter::new(&vfs, FileId(91), Tree::Rows, TABLE, 5, opts.clone()).unwrap();
+    for s in 0u64..100 {
+        let r = if s.is_multiple_of(11) {
+            Row::new(vec![
+                Value::Int64(i64::try_from(s).unwrap()),
+                Value::text(&format!("short-{s}")),
+            ])
+        } else {
+            row(i64::try_from(s).unwrap(), &format!("base-{s}"), true)
+        };
+        let bytes = encode_row_value(&r);
+        w1.push(&row_key(s), Timestamp::new(1), Some(&bytes))
+            .unwrap();
+    }
+    let run1 = Arc::new(
+        RunHandle::open(&vfs, &w1.finish().unwrap(), Tree::Rows, TABLE)
+            .unwrap()
+            .with_cache(cache.clone()),
+    );
+
+    // L0 overlay run: updates every 4th sequence and deletes every 7th sequence.
+    let mut w0 = RunWriter::new(&vfs, FileId(92), Tree::Rows, TABLE, 5, opts).unwrap();
+    for s in 0u64..100 {
+        if s.is_multiple_of(7) {
+            w0.push(&row_key(s), Timestamp::new(2), None).unwrap();
+        } else if s.is_multiple_of(4) {
+            let r = row(i64::try_from(s + 1000).unwrap(), &format!("l0-{s}"), true);
+            let bytes = encode_row_value(&r);
+            w0.push(&row_key(s), Timestamp::new(2), Some(&bytes))
+                .unwrap();
+        }
+    }
+    let run0 = Arc::new(
+        RunHandle::open(&vfs, &w0.finish().unwrap(), Tree::Rows, TABLE)
+            .unwrap()
+            .with_cache(cache),
+    );
+
+    let levels = Levels::new(Tree::Rows, TABLE, vec![vec![run0], vec![run1]]).unwrap();
+
+    let seqs: Vec<u64> = (0u64..105).collect();
+    let keys: Vec<[u8; 8]> = seqs.iter().map(|s| row_key(*s)).collect();
+    let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+
+    for (slots, types) in [
+        (
+            vec![0usize, 1, 3],
+            vec![DataType::Int64, DataType::Text, DataType::Bool],
+        ),
+        (
+            vec![3usize, 0, 3],
+            vec![DataType::Bool, DataType::Int64, DataType::Bool],
+        ),
+        (vec![], vec![]),
+    ] {
+        let fetch =
+            multi_point_read_columns(&[], &levels, &seqs, Timestamp::new(5), &slots, &types)
+                .unwrap();
+        let mut expected = Vec::new();
+        multi_point_read_projected(
+            &[],
+            &levels,
+            &refs,
+            Timestamp::new(5),
+            Some(&slots),
+            &mut expected,
+        )
+        .unwrap();
+
+        let mut read_it = fetch.read.iter().peekable();
+        let mut g_idx = 0usize;
+        for (k, exp) in expected.iter().enumerate() {
+            if fetch.gathered[k] {
+                let Some((_, Some(RunValue::Row(exp_row)))) = exp else {
+                    panic!("key {k} gathered but expected {exp:?}");
+                };
+                for (c, &slot) in slots.iter().enumerate() {
+                    assert_eq!(fetch.columns[c].get(g_idx), exp_row.values()[slot]);
+                }
+                g_idx += 1;
+            } else {
+                let got = read_it.next_if(|(j, ..)| *j == k);
+                match (got, exp) {
+                    (None, None) => {}
+                    (Some((_, t, v)), Some((et, ev))) => {
+                        assert_eq!(t, et);
+                        assert_eq!(v, ev);
+                    }
+                    other => panic!("mismatch at key {k}: {other:?}"),
+                }
+            }
+        }
+        assert!(read_it.next().is_none());
+        for col in &fetch.columns {
+            assert_eq!(col.len(), g_idx);
+        }
+    }
+}

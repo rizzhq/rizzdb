@@ -347,7 +347,15 @@ fn run_query(db: &Database, plan: &Json, q: &Json) -> Json {
                 continue;
             }
             let t = Instant::now();
-            match statement(db, sql[k % sql.len()]) {
+            let result = if run == warmups && std::env::var_os("RIZZDB_SQLBENCH_PROFILE").is_some()
+            {
+                let (r, prof) = rizzdb_core::profile::capture(|| statement(db, sql[k % sql.len()]));
+                eprintln!("[profile] {name}: {prof}");
+                r
+            } else {
+                statement(db, sql[k % sql.len()])
+            };
+            match result {
                 Ok(rows) => {
                     if measured {
                         times.push(ms(t.elapsed()));

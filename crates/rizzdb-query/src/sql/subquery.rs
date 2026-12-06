@@ -192,6 +192,25 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.get_many_by_pk_projected(t, keys, columns)
     }
 
+    fn get_many_by_pk_batch(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        if self.by_id.contains_key(&t) {
+            let def = self.table_def(t)?;
+            return Ok(Batch {
+                row_ids: Vec::new(),
+                columns: columns
+                    .iter()
+                    .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                    .collect(),
+            });
+        }
+        self.inner.get_many_by_pk_batch(t, keys, columns)
+    }
+
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         if self.by_id.contains_key(&t) {
             return Ok(Vec::new());

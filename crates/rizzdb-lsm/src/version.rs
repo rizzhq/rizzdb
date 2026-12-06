@@ -514,6 +514,107 @@ impl Levels {
         Ok(())
     }
 
+    /// Batched columnar point read across format-1 entries runs, newest first, appending
+    /// projected columns directly into `cols` via [`RunHandle::get_sorted_entries_columns`].
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn get_sorted_entries_columns(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        at: Timestamp,
+        slots: &[usize],
+        wanted: &[(usize, usize)],
+        resolved: &mut [bool],
+        gathered: &mut [bool],
+        gathered_keys: &mut Vec<usize>,
+        cols: &mut [rizzdb_core::Column],
+        read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
+    ) -> Result<()> {
+        let pending = |resolved: &[bool]| -> Vec<usize> {
+            (0..keys.len()).filter(|k| !resolved[*k]).collect()
+        };
+        for run in &self.levels[0] {
+            let p = pending(resolved);
+            if p.is_empty() {
+                return Ok(());
+            }
+            run.get_sorted_entries_columns(
+                keys,
+                hashes,
+                &p,
+                at,
+                slots,
+                wanted,
+                resolved,
+                gathered,
+                gathered_keys,
+                cols,
+                read,
+            )?;
+        }
+        for l in 1..LEVELS {
+            let runs = &self.levels[l];
+            if runs.is_empty() {
+                continue;
+            }
+            let p = pending(resolved);
+            if p.is_empty() {
+                return Ok(());
+            }
+            let mut r = 0;
+            let mut group: Vec<usize> = Vec::new();
+            for k in p {
+                let key = keys[k];
+                let at_run = r;
+                while r < runs.len() && *runs[r].props().max_key < *key {
+                    r += 1;
+                }
+                if r != at_run && !group.is_empty() {
+                    runs[at_run].get_sorted_entries_columns(
+                        keys,
+                        hashes,
+                        &group,
+                        at,
+                        slots,
+                        wanted,
+                        resolved,
+                        gathered,
+                        gathered_keys,
+                        cols,
+                        read,
+                    )?;
+                    group.clear();
+                }
+                if r == runs.len() {
+                    break;
+                }
+                if *runs[r].props().min_key <= *key {
+                    group.push(k);
+                }
+            }
+            if !group.is_empty() {
+                runs[r].get_sorted_entries_columns(
+                    keys,
+                    hashes,
+                    &group,
+                    at,
+                    slots,
+                    wanted,
+                    resolved,
+                    gathered,
+                    gathered_keys,
+                    cols,
+                    read,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every entry of `key` in the runs, newest first (`retained_values`); runs whose filter or
     /// key range excludes `key` are skipped.
     ///

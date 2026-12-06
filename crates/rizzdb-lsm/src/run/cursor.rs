@@ -283,6 +283,10 @@ impl RunCursor {
             };
             return Some(EntryRef { key, ts, value });
         }
+        if block.is_raw_keys() {
+            let value = EntryValue::Built(&self.row, block, self.pos);
+            return Some(EntryRef { key, ts, value });
+        }
         if self.lazy_values && !block.is_eager() {
             let value = EntryValue::Lazy(block, self.pos);
             return Some(EntryRef { key, ts, value });
@@ -325,7 +329,7 @@ impl RunCursor {
             return Ok(());
         };
         self.pos += 1;
-        if self.run.grouped() {
+        if self.run.grouped() || block.is_raw_keys() {
             self.row = std::cell::OnceCell::new();
         }
         #[cfg(debug_assertions)]
@@ -450,7 +454,7 @@ impl RunCursor {
         let Some(block) = &self.block else {
             return Ok(());
         };
-        if self.run.grouped() {
+        if self.run.grouped() || block.is_raw_keys() {
             self.row = std::cell::OnceCell::new();
         }
         if self.pos > 0 {

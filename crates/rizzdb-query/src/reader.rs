@@ -49,6 +49,38 @@ pub trait Reader {
             .map(|k| self.get_by_pk_projected(t, std::slice::from_ref(k), columns))
             .collect()
     }
+    /// Existing rows of `keys` (single-column primary keys) deduplicated and in ascending
+    /// `RowId` order as a columnar [`Batch`] of `columns`.
+    fn get_many_by_pk_batch(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        let def = self.table_def(t)?;
+        let mut rows: Vec<rizzdb_txn::ProjectedRow> = self
+            .get_many_by_pk_projected(t, keys, columns)?
+            .into_iter()
+            .flatten()
+            .collect();
+        rows.sort_by_key(|(id, _)| *id);
+        rows.dedup_by_key(|(id, _)| *id);
+        let mut cols: Vec<Column> = columns
+            .iter()
+            .map(|c| Column::with_capacity(def.columns[c.index()].data_type, rows.len()))
+            .collect();
+        let mut row_ids = Vec::with_capacity(rows.len());
+        for (id, values) in rows {
+            row_ids.push(id);
+            for (col, v) in cols.iter_mut().zip(&values) {
+                col.push(v);
+            }
+        }
+        Ok(Batch {
+            row_ids,
+            columns: cols,
+        })
+    }
     /// Rows with key in `range`, in key order.
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
     /// [`Reader::scan_range`] as one batch of `columns` in key order, where the reader has
@@ -449,6 +481,17 @@ impl Reader for Txn<'_> {
         profile::count(Counter::PointReads, keys.len() as u64);
         profile::timed(Phase::PointRead, || {
             Txn::get_many_by_pk_projected(self, t, keys, columns)
+        })
+    }
+    fn get_many_by_pk_batch(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        profile::count(Counter::PointReads, keys.len() as u64);
+        profile::timed(Phase::PointRead, || {
+            Txn::get_many_by_pk_batch(self, t, keys, columns)
         })
     }
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
