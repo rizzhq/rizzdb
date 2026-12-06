@@ -276,6 +276,25 @@ pub trait TableReader: Send + Sync {
         filter: &'a [ValueRange],
     ) -> Result<Box<dyn ChunkedRead + 'a>>;
 
+    /// [`TableReader::scan`] of `columns` of the whole table, without a filter, as a read that
+    /// borrows nothing: a background task keeps it between its steps (it holds the storage's
+    /// files of its moment, no lock).
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::scan`]; `Unsupported` from a storage that has no such read (one
+    /// without index trees, which no build reads).
+    fn scan_columns_owned(
+        &self,
+        _ts: Timestamp,
+        _def: &TableDef,
+        _columns: &[ColumnId],
+    ) -> Result<Box<dyn ChunkedRead + Send>> {
+        Err(rizzdb_core::Error::Unsupported {
+            message: "a kept read of columns of this storage".to_owned(),
+        })
+    }
+
     /// A chunked read of the rows whose primary key is in a non-empty `range`, in key order
     /// (`Fetched` is then in key order, not `RowId` order); `max` of `next_chunk` counts keys
     /// walked.

@@ -1,7 +1,8 @@
 ---
 id: ISS-0128
 title: "An index build reads whole rows chunk by chunk to take the index's columns"
-status: planned
+status: done
+closed: 2026-12-06
 priority: P2
 milestone: MS-0008
 depends: []
@@ -41,3 +42,22 @@ created: 2026-12-06
   storages.
 - The existing build tests: read errors counted as failed attempts (the fault now arrives
   through the kept read), unique validation, drops during a build, the differentials.
+
+## Outcome
+
+- Delivered: `TableReader::scan_columns_owned` (implemented on `LsmAuthority` and
+  `FaultyTable`), `OrderedIx::columns` / `OrderedIx::entry_of`, and `Phase::Scan` in
+  `rizzdb-txn/src/build.rs` holding a single columnar scan of only the index's columns
+  between steps instead of reopening a whole-row scan every work batch.
+- Added `an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default` in
+  `crates/rizzdb/tests/facade_and_server.rs` covering rows written before and after
+  `ALTER TABLE ... ADD COLUMN ... DEFAULT`, updates, and deletes on both `Row` and `Column`
+  storages.
+- Measured in `/dev/shm` on the comparison's 1M + 100k + 1000-row load (2 vCPU session VM,
+  `rizzdb-sqlbench load` with three ordered indexes on `facts`): `indexes` phase 4.58 s
+  (row-primary, `compact` 1.95 s, total 19.9 s) and 4.89 s (column-primary, `compact` 7.11 s,
+  total 24.6 s) — column-primary index builds no longer materialize all 16 columns and match
+  row-primary build speed.
+- Gates: `cargo fmt --all --check`, both clippy runs, `cargo xtask check-disallowed`,
+  `scripts/records.py check`, `cargo nextest run --workspace --profile ci` (1429 passed).
+

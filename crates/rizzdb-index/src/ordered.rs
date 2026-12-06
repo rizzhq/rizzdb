@@ -77,6 +77,16 @@ impl OrderedIx {
         key.decode_index(&self.cols)
     }
 
+    /// The table's columns the index is over, in the tuple's order.
+    pub fn columns(&self) -> &[ColumnId] {
+        &self.columns
+    }
+
+    /// The entry of a row with `tuple` (its values of [`OrderedIx::columns`]) and row id `id`.
+    pub fn entry_of(&self, tuple: &[Value], id: RowId) -> Key {
+        Key::encode_index(&self.cols, tuple, id).expect("a checked row encodes")
+    }
+
     /// The entry of `row` for row id `id`.
     pub fn entry(&self, def: &TableDef, row: &Row, id: RowId) -> Key {
         Key::encode_index(&self.cols, &self.tuple(def, row), id).expect("a checked row encodes")

@@ -1676,3 +1676,75 @@ fn compact_table_rewrites_flushed_runs_into_larger_row_groups() {
     assert_eq!(chunks_after, 1, "{storage:?}");
     assert!(db.compact_table("missing").is_err());
 }
+
+/// An index built over rows of two shapes (stored before and after `ADD COLUMN` with a
+/// default), some in runs and some in the memtable, some updated and some deleted, holds
+/// what the table holds: a query through it equals the model, on both storages.
+#[test]
+fn an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default() {
+    for storage in [StorageKind::Row, StorageKind::Column] {
+        let dir = tempdir().unwrap();
+        let db = Database::create_with(
+            dir.path(),
+            DatabaseConfig {
+                storage,
+                ..DatabaseConfig::embedded()
+            },
+        )
+        .unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL)")
+            .unwrap();
+        let insert = |from: i64, to: i64, with_c: bool| {
+            let rows: Vec<String> = (from..to)
+                .map(|i| {
+                    if with_c {
+                        format!("({i}, {}, {})", i % 11, i % 5 + 5)
+                    } else {
+                        format!("({i}, {})", i % 11)
+                    }
+                })
+                .collect();
+            db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+                .unwrap();
+        };
+        // More rows than a build's step reads, in a run and then in the memtable.
+        insert(0, 2_500, false);
+        db.checkpoint().unwrap();
+        insert(2_500, 3_000, false);
+        db.execute("ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 7")
+            .unwrap();
+        insert(3_000, 3_600, true);
+        db.checkpoint().unwrap();
+        db.execute("UPDATE t SET c = 9 WHERE id < 40").unwrap();
+        db.execute("DELETE FROM t WHERE id >= 100 AND id < 130")
+            .unwrap();
+        db.execute("CREATE INDEX t_c ON t USING ORDERED (c, id)")
+            .unwrap();
+        assert!(
+            db.wait_indexes_ready("t", Duration::from_secs(30)).unwrap(),
+            "{storage:?}"
+        );
+        let c_of = |i: i64| match i {
+            0..40 => Some(9),
+            100..130 => None,
+            40..100 | 130..3_000 => Some(7),
+            _ => Some(i % 5 + 5),
+        };
+        for c in [5, 7, 9] {
+            let sql = format!("SELECT id FROM t WHERE c = {c} ORDER BY id");
+            let SqlResult::Explain(plan) = db.execute(&format!("EXPLAIN {sql}")).unwrap() else {
+                panic!("EXPLAIN did not explain")
+            };
+            assert!(
+                plan.contains("t_c"),
+                "{storage:?}: the plan reads the index: {plan}"
+            );
+            let rows = db.query(&sql).unwrap();
+            let got: Vec<i64> = (0..rows.len())
+                .map(|r| rows.row(r).get_i64("id").unwrap().unwrap())
+                .collect();
+            let want: Vec<i64> = (0..3_600).filter(|i| c_of(*i) == Some(c)).collect();
+            assert_eq!(got, want, "{storage:?}, c = {c}");
+        }
+    }
+}

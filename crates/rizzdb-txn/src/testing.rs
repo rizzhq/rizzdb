@@ -458,6 +458,19 @@ mod faulty {
         }
     }
 
+    /// [`FaultyCursor`] of a read that borrows nothing.
+    struct OwnedFaultyCursor {
+        inner: Box<dyn ChunkedRead + Send>,
+        faults: std::sync::Arc<super::ReadFaults>,
+    }
+
+    impl ChunkedRead for OwnedFaultyCursor {
+        fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
+            self.faults.check_read()?;
+            self.inner.next_chunk(max)
+        }
+    }
+
     impl TableReader for FaultyTable {
         fn lower(&self) -> Timestamp {
             self.reader.lower()
@@ -532,6 +545,19 @@ mod faulty {
             Ok(Box::new(FaultyCursor {
                 inner,
                 faults: &self.faults,
+            }))
+        }
+        fn scan_columns_owned(
+            &self,
+            ts: Timestamp,
+            def: &rizzdb_core::TableDef,
+            columns: &[rizzdb_core::ColumnId],
+        ) -> Result<Box<dyn ChunkedRead + Send>> {
+            self.faults.check_read()?;
+            let inner = self.reader.scan_columns_owned(ts, def, columns)?;
+            Ok(Box::new(OwnedFaultyCursor {
+                inner,
+                faults: self.faults.clone(),
             }))
         }
         fn key_range<'a>(

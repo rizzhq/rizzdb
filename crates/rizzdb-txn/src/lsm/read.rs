@@ -823,6 +823,27 @@ impl TableReader for LsmAuthority {
         )?)))
     }
 
+    fn scan_columns_owned(
+        &self,
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+    ) -> Result<Box<dyn ChunkedRead + Send>> {
+        assert_outside_commit_section();
+        let positions = crate::chunked::column_positions(def, columns, &[])?;
+        // A build's read: not counted among the queries' scans.
+        let sink = Box::new(|_: colscan::ColumnScanStats| {});
+        Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new(
+            LsmRoot::column_scan_input(self.load()),
+            ts,
+            &self.schema().format,
+            def,
+            &positions,
+            Vec::new(),
+            sink,
+        )?)))
+    }
+
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
