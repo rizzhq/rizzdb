@@ -53,6 +53,7 @@
 //! # }
 //! ```
 
+mod aggregate;
 mod ast;
 mod budget;
 pub mod cost;

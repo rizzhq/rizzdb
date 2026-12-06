@@ -3,9 +3,9 @@
 //! across lanes and batches, NULLs, filters, empty batches and the typed array's span bound.
 
 use super::*;
-use crate::{Query, avg, count, count_star, max, min, sum};
+use crate::{Order, Query, avg, count, count_star, max, min, sum};
 use proptest::prelude::*;
-use rizzdb_core::{ColumnDef, ColumnId, Dict, TableDef, TableId};
+use rizzdb_core::{ColumnDef, ColumnId, Dict, RowId, TableDef, TableId};
 use std::sync::Arc;
 
 use crate::kernels::{MAX_SPAN, group_key_values, kernel_rows};
