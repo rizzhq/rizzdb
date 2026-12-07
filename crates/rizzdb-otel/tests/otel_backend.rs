@@ -297,3 +297,96 @@ fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
         .expect("insert after reopen");
     assert_eq!(n, 1);
 }
+
+#[test]
+fn external_parent_span_id_is_detected_as_entry_point_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = now_unix_ns();
+    let trace_id = "deadbeefcafebabe0123456789abcdef";
+    let lb_parent_span = "9999999999999999"; // External LB span not stored in otel_spans
+    let http_span = "aaaa1111bbbb2222";
+    let db_span = "cccc3333dddd4444";
+
+    let db =
+        Arc::new(Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"));
+    let store = OtelStore::new(db, OtelConfig::default()).expect("init OtelStore");
+
+    let payload = json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [{"key": "service.name", "value": {"stringValue": "rizzdb-demo-shop"}}]
+            },
+            "scopeSpans": [{
+                "spans": [
+                    {
+                        "traceId": trace_id,
+                        "spanId": http_span,
+                        "parentSpanId": lb_parent_span,
+                        "name": "GET /api/products",
+                        "kind": 2,
+                        "startTimeUnixNano": (now - 15_000_000).to_string(),
+                        "endTimeUnixNano": (now - 3_000_000).to_string(),
+                        "status": {"code": 1},
+                        "attributes": [
+                            {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                            {"key": "http.route", "value": {"stringValue": "/api/products"}},
+                            {"key": "http.response.status_code", "value": {"intValue": "200"}}
+                        ]
+                    },
+                    {
+                        "traceId": trace_id,
+                        "spanId": db_span,
+                        "parentSpanId": http_span,
+                        "name": "rizzdb.sql",
+                        "kind": 3,
+                        "startTimeUnixNano": (now - 14_000_000).to_string(),
+                        "endTimeUnixNano": (now - 9_000_000).to_string(),
+                        "status": {"code": 1},
+                        "attributes": [
+                            {"key": "db.system", "value": {"stringValue": "rizzdb"}},
+                            {"key": "db.statement", "value": {"stringValue": "SELECT * FROM products LIMIT 24"}}
+                        ]
+                    }
+                ]
+            }]
+        }]
+    });
+    assert_eq!(store.ingest_traces_json(&payload).expect("ingest"), 2);
+
+    let ov = store.overview(3600, None).expect("overview");
+    assert_eq!(ov["kpis"]["total_requests"], 1);
+    assert_eq!(ov["kpis"]["error_requests"], 0);
+    assert_eq!(ov["kpis"]["db_spans"], 1);
+    let routes = ov["routes"].as_array().expect("routes");
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["route"], "GET /api/products");
+    let active_buckets: usize = ov["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .filter(|b| b["requests"].as_u64().unwrap_or(0) > 0)
+        .count();
+    assert!(
+        active_buckets >= 1,
+        "expected at least one populated chart bucket"
+    );
+
+    let list = store
+        .list_traces(&rizzdb_otel::TraceFilter {
+            window_secs: 3600,
+            limit: 20,
+            ..Default::default()
+        })
+        .expect("list_traces");
+    let traces = list["traces"].as_array().expect("traces");
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0]["name"], "GET /api/products");
+    assert_eq!(traces[0]["route"], "GET /api/products");
+    assert_eq!(traces[0]["span_count"], 2);
+    assert_eq!(traces[0]["db_span_count"], 1);
+    let dur_ms = traces[0]["duration_ms"].as_f64().expect("duration_ms");
+    assert!(
+        (dur_ms - 12.0).abs() < 0.1,
+        "expected HTTP span full duration (~12ms), got {dur_ms}"
+    );
+}

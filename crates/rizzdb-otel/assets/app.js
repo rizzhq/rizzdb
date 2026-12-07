@@ -112,20 +112,47 @@
   }
 
   function renderLatencyChart(el, buckets) {
-    if (!buckets.length || buckets.every((b) => b.requests === 0)) {
+    const active = buckets
+      .map((b, idx) => ({ ...b, idx }))
+      .filter((b) => b.requests > 0);
+    if (!active.length) {
       el.innerHTML = '<div class="empty-state">No trace samples in this window yet.</div>';
       return;
     }
-    const W = 620, H = 210, padL = 46, padR = 14, padT = 14, padB = 26;
+    const W = 620, H = 210, padL = 46, padR = 16, padT = 16, padB = 26;
     const plotW = W - padL - padR, plotH = H - padT - padB;
-    const maxY = Math.max(1, ...buckets.map((b) => Math.max(b.p99_ms, b.p95_ms, b.p50_ms)));
-    const xAt = (i) => padL + (buckets.length <= 1 ? 0 : (i / (buckets.length - 1)) * plotW);
+    const maxY = Math.max(1, ...active.map((b) => Math.max(b.p99_ms, b.p95_ms, b.p50_ms))) * 1.1;
+
+    // When only a few buckets have traffic (e.g. fresh session), zoom into the active buckets
+    // so points and latency spread are clearly readable instead of crushed at one edge.
+    const series = active.length <= 6 ? active : buckets;
+    const xAt = (i) => {
+      if (series.length <= 1) return padL + plotW / 2;
+      return padL + (i / (series.length - 1)) * plotW;
+    };
     const yAt = (v) => padT + plotH - (v / maxY) * plotH;
 
     const poly = (key, color) => {
-      const pts = buckets.map((b, i) => `${xAt(i).toFixed(1)},${yAt(b[key]).toFixed(1)}`).join(" ");
-      return `<polyline fill="none" stroke="${color}" stroke-width="2.2" points="${pts}" />`;
+      const pts = series
+        .map((b, i) => (b.requests > 0 ? `${xAt(i).toFixed(1)},${yAt(b[key]).toFixed(1)}` : null))
+        .filter(Boolean);
+      if (pts.length < 2) return "";
+      return `<polyline fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" points="${pts.join(" ")}" />`;
     };
+
+    const dots = (key, color, r) => series.map((b, i) => {
+      if (b.requests <= 0) return "";
+      const cx = xAt(i).toFixed(1);
+      const cy = yAt(b[key]).toFixed(1);
+      return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" stroke="#ffffff" stroke-width="1.5">
+        <title>${fmtTime(b.ts_ms)} · ${key.replace("_ms", "")}: ${b[key]} ms (${b.requests} reqs)</title>
+      </circle>`;
+    }).join("");
+
+    const singleGuide = series.length === 1
+      ? `<line x1="${padL}" y1="${yAt(series[0].p50_ms).toFixed(1)}" x2="${W - padR}" y2="${yAt(series[0].p50_ms).toFixed(1)}" stroke="#93c5fd" stroke-dasharray="4,4" />
+         <text x="${(padL + plotW / 2 + 10).toFixed(1)}" y="${(yAt(series[0].p99_ms) - 4).toFixed(1)}" font-size="10.5" font-weight="600" fill="#0f172a">p50 ${series[0].p50_ms}ms · p95 ${series[0].p95_ms}ms</text>`
+      : "";
 
     const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => {
       const y = (padT + plotH - f * plotH).toFixed(1);
@@ -134,28 +161,40 @@
               <text x="${padL - 6}" y="${Number(y) + 4}" text-anchor="end" font-size="10" fill="#64748b">${val}</text>`;
     }).join("");
 
-    const labels = [0, Math.floor(buckets.length / 2), buckets.length - 1].map((i) => {
-      return `<text x="${xAt(i).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="#64748b">${fmtTime(buckets[i].ts_ms)}</text>`;
+    const labelIdx = series.length === 1
+      ? [0]
+      : series.length <= 6
+        ? series.map((_, i) => i)
+        : [0, Math.floor(series.length / 2), series.length - 1];
+    const labels = labelIdx.map((i) => {
+      return `<text x="${xAt(i).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="#64748b">${fmtTime(series[i].ts_ms)}</text>`;
     }).join("");
 
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">
       ${grid}
+      ${singleGuide}
       ${poly("p99_ms", "#dc2626")}
       ${poly("p95_ms", "#d97706")}
       ${poly("p50_ms", "#1a73e8")}
+      ${dots("p99_ms", "#dc2626", series.length <= 6 ? 4.5 : 3)}
+      ${dots("p95_ms", "#d97706", series.length <= 6 ? 4.5 : 3)}
+      ${dots("p50_ms", "#1a73e8", series.length <= 6 ? 4.5 : 3)}
       ${labels}
     </svg>`;
   }
 
   function renderThroughputChart(el, buckets) {
-    if (!buckets.length || buckets.every((b) => b.requests === 0)) {
+    const active = buckets.filter((b) => b.requests > 0);
+    if (!active.length) {
       el.innerHTML = '<div class="empty-state">No request volume in this window yet.</div>';
       return;
     }
-    const W = 620, H = 210, padL = 42, padR = 14, padT = 14, padB = 26;
+    const W = 620, H = 210, padL = 42, padR = 14, padT = 18, padB = 26;
     const plotW = W - padL - padR, plotH = H - padT - padB;
-    const maxY = Math.max(1, ...buckets.map((b) => b.requests));
-    const barW = Math.max(4, plotW / buckets.length - 4);
+    const series = active.length <= 6 ? active : buckets;
+    const maxY = Math.max(1, ...series.map((b) => b.requests));
+    const slotW = plotW / series.length;
+    const barW = Math.min(48, Math.max(6, slotW - 8));
 
     const grid = [0, 0.5, 1].map((f) => {
       const y = (padT + plotH - f * plotH).toFixed(1);
@@ -163,24 +202,34 @@
               <text x="${padL - 6}" y="${Number(y) + 4}" text-anchor="end" font-size="10" fill="#64748b">${Math.round(maxY * f)}</text>`;
     }).join("");
 
-    const bars = buckets.map((b, i) => {
-      const x = padL + (i / buckets.length) * plotW + 2;
-      const totH = (b.requests / maxY) * plotH;
-      const errH = (b.errors / maxY) * plotH;
+    const bars = series.map((b, i) => {
+      const cx = padL + (i + 0.5) * slotW;
+      const x = cx - barW / 2;
+      const totH = b.requests > 0 ? Math.max(3, (b.requests / maxY) * plotH) : 0;
+      const errH = b.errors > 0 ? Math.max(2, (b.errors / maxY) * plotH) : 0;
       const okH = Math.max(0, totH - errH);
       const yOk = padT + plotH - okH;
       const yErr = yOk - errH;
+      const valLabel = series.length <= 8 && b.requests > 0
+        ? `<text x="${cx.toFixed(1)}" y="${Math.max(11, yErr - 4).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#334155">${b.requests}</text>`
+        : "";
       return `
-        <rect x="${x.toFixed(1)}" y="${yOk.toFixed(1)}" width="${barW.toFixed(1)}" height="${okH.toFixed(1)}" fill="#1a73e8" rx="2">
+        <rect x="${x.toFixed(1)}" y="${yOk.toFixed(1)}" width="${barW.toFixed(1)}" height="${okH.toFixed(1)}" fill="#1a73e8" rx="3">
           <title>${fmtTime(b.ts_ms)}: ${b.requests} req, ${b.errors} err</title>
         </rect>
-        ${errH > 0 ? `<rect x="${x.toFixed(1)}" y="${yErr.toFixed(1)}" width="${barW.toFixed(1)}" height="${errH.toFixed(1)}" fill="#dc2626" rx="2"/>` : ""}
+        ${errH > 0 ? `<rect x="${x.toFixed(1)}" y="${yErr.toFixed(1)}" width="${barW.toFixed(1)}" height="${errH.toFixed(1)}" fill="#dc2626" rx="3"/>` : ""}
+        ${valLabel}
       `;
     }).join("");
 
-    const labels = [0, Math.floor(buckets.length / 2), buckets.length - 1].map((i) => {
-      const x = padL + ((i + 0.5) / buckets.length) * plotW;
-      return `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="#64748b">${fmtTime(buckets[i].ts_ms)}</text>`;
+    const labelIdx = series.length === 1
+      ? [0]
+      : series.length <= 6
+        ? series.map((_, i) => i)
+        : [0, Math.floor(series.length / 2), series.length - 1];
+    const labels = labelIdx.map((i) => {
+      const cx = padL + (i + 0.5) * slotW;
+      return `<text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="#64748b">${fmtTime(series[i].ts_ms)}</text>`;
     }).join("");
 
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${grid}${bars}${labels}</svg>`;

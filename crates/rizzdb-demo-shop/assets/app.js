@@ -355,6 +355,13 @@
       if (stripEl) stripEl.innerHTML = "";
     }
 
+    const openMonBtn = $("btn-insp-monitoring");
+    if (openMonBtn) {
+      const tabParam = state.inspTab === "logs" ? "logs" : "traces";
+      openMonBtn.href = `/monitoring?tab=${tabParam}`;
+      openMonBtn.title = state.inspTab === "logs" ? "Open Log Explorer in Monitoring" : "Open Trace Explorer in Monitoring";
+    }
+
     if (document.body.classList.contains("insp-collapsed")) return;
 
     const el = $("inspector-log");
@@ -371,18 +378,18 @@
           ? `/monitoring?tab=traces&trace=${encodeURIComponent(l.trace_id)}`
           : "/monitoring?tab=logs";
         const linkLabel = l.trace_id ? "Trace &rarr;" : "Logs &rarr;";
-        return `<div class="insp-log-row">
+        return `<a class="insp-log-row" href="${href}">
           <span class="muted">${fmtShortTime(l.timestamp_ms)}</span>
           <span class="insp-sev ${sevCls}">${esc(sev)}</span>
           <span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.service || "rizzdb")}</span>
           <span class="insp-sql" title="${esc(l.body)}">${esc(l.body)}</span>
-          <a class="insp-trace-link" href="${href}">${linkLabel}</a>
-        </div>`;
+          <span class="insp-trace-link">${linkLabel}</span>
+        </a>`;
       }).join("");
       return;
     }
 
-    // Default tab: live Monitoring traces with direct deep-links into Monitoring Trace Explorer.
+    // Default tab: live Monitoring traces with direct full-row deep-links into Trace Explorer.
     const traces = state.otelTraces || [];
     if (!traces.length) {
       el.innerHTML = `<div class="muted" style="padding:14px 4px">Interact with the store to stream live OTel traces from Monitoring… <a class="insp-trace-link" href="/monitoring?tab=traces">Open Trace Explorer &rarr;</a></div>`;
@@ -397,13 +404,13 @@
       const spanMeta = `${t.span_count || 1} spans (${t.db_span_count || 0} DB)`;
       const routeText = `${fmtShortTime(t.start_ms)}  ${t.route || t.name}`;
       const href = `/monitoring?tab=traces&trace=${encodeURIComponent(t.trace_id)}`;
-      return `<div class="insp-row">
+      return `<a class="insp-row" href="${href}">
         <span class="insp-tag ${tagCls}">${tagLabel}</span>
         <span class="${msCls}">${msVal.toFixed(2)} ms</span>
         <span class="insp-rows">${esc(spanMeta)}</span>
         <span class="insp-sql" title="${esc(routeText)}">${esc(routeText)}</span>
-        <a class="insp-trace-link" href="${href}">Inspect &rarr;</a>
-      </div>`;
+        <span class="insp-trace-link">Inspect &rarr;</span>
+      </a>`;
     }).join("");
   }
 

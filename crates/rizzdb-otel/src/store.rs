@@ -482,8 +482,8 @@ impl OtelStore {
         let mut conn = self.db.connect();
         let spans_rows = if let Some(svc) = service.filter(|s| !s.is_empty()) {
             let stmt = self.db.prepare(&format!(
-                "SELECT trace_id, parent_span_id, service, name, start_ns, duration_us, \
-                        status_code, http_method, http_route, http_status \
+                "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
+                        duration_us, status_code, http_method, http_route, http_status \
                  FROM otel_spans \
                  WHERE start_ns >= $1 AND service = $2 \
                  ORDER BY start_ns DESC LIMIT {limit}"
@@ -491,8 +491,8 @@ impl OtelStore {
             conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
         } else {
             let stmt = self.db.prepare(&format!(
-                "SELECT trace_id, parent_span_id, service, name, start_ns, duration_us, \
-                        status_code, http_method, http_route, http_status \
+                "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
+                        duration_us, status_code, http_method, http_route, http_status \
                  FROM otel_spans \
                  WHERE start_ns >= $1 \
                  ORDER BY start_ns DESC LIMIT {limit}"
@@ -500,11 +500,51 @@ impl OtelStore {
             conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
         };
 
+        struct OverviewSpan {
+            trace_id: String,
+            parent_span_id: String,
+            kind: i64,
+            name: String,
+            start_ns: i64,
+            dur_ms: f64,
+            status_code: i64,
+            http_method: String,
+            http_route: String,
+            http_status: i64,
+        }
+
         let mut services = BTreeSet::new();
+        let mut known_spans: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut parsed_spans: Vec<OverviewSpan> = Vec::with_capacity(spans_rows.len());
+
+        for row in spans_rows.iter() {
+            let trace_id = row.get_str("trace_id")?.unwrap_or("").to_owned();
+            let span_id = row.get_str("span_id")?.unwrap_or("").to_owned();
+            let parent_span_id = row.get_str("parent_span_id")?.unwrap_or("").to_owned();
+            let kind = row.get_i64("kind")?.unwrap_or(0);
+            let svc = row.get_str("service")?.unwrap_or("unknown");
+            services.insert(svc.to_owned());
+            if !trace_id.is_empty() && !span_id.is_empty() {
+                known_spans.insert((trace_id.clone(), span_id));
+            }
+            parsed_spans.push(OverviewSpan {
+                trace_id,
+                parent_span_id,
+                kind,
+                name: row.get_str("name")?.unwrap_or("").to_owned(),
+                start_ns: row.get_i64("start_ns")?.unwrap_or(since_ns),
+                dur_ms: row.get_i64("duration_us")?.unwrap_or(0) as f64 / 1_000.0,
+                status_code: row.get_i64("status_code")?.unwrap_or(0),
+                http_method: row.get_str("http_method")?.unwrap_or("").to_owned(),
+                http_route: row.get_str("http_route")?.unwrap_or("").to_owned(),
+                http_status: row.get_i64("http_status")?.unwrap_or(0),
+            });
+        }
+
         let mut root_lats_ms: Vec<f64> = Vec::new();
         let mut db_lats_ms: Vec<f64> = Vec::new();
         let mut error_requests = 0u64;
-        let mut total_spans = 0u64;
+        let total_spans = parsed_spans.len() as u64;
 
         let bucket_count = 30usize;
         let bucket_span_ns =
@@ -515,48 +555,46 @@ impl OtelStore {
 
         let mut per_route: BTreeMap<String, (Vec<f64>, u64)> = BTreeMap::new();
 
-        for row in spans_rows.iter() {
-            total_spans += 1;
-            let parent = row.get_str("parent_span_id")?.unwrap_or("");
-            let svc = row.get_str("service")?.unwrap_or("unknown");
-            services.insert(svc.to_owned());
-            let name = row.get_str("name")?.unwrap_or("");
-            let start_ns = row.get_i64("start_ns")?.unwrap_or(since_ns);
-            let dur_ms = row.get_i64("duration_us")?.unwrap_or(0) as f64 / 1_000.0;
-            let status_code = row.get_i64("status_code")?.unwrap_or(0);
-            let http_method = row.get_str("http_method")?.unwrap_or("");
-            let http_route = row.get_str("http_route")?.unwrap_or("");
-            let http_status = row.get_i64("http_status")?.unwrap_or(0);
-
-            let rel = i128::from(start_ns.saturating_sub(since_ns));
+        for sp in &parsed_spans {
+            let rel = i128::from(sp.start_ns.saturating_sub(since_ns));
             let b_idx =
                 usize::try_from((rel / bucket_span_ns).clamp(0, (bucket_count - 1) as i128))
                     .unwrap_or(0);
 
-            if name.starts_with("rizzdb.") {
-                db_lats_ms.push(dur_ms);
-                bucket_db_ms[b_idx].0 += dur_ms;
+            if sp.name.starts_with("rizzdb.") {
+                db_lats_ms.push(sp.dur_ms);
+                bucket_db_ms[b_idx].0 += sp.dur_ms;
                 bucket_db_ms[b_idx].1 += 1;
             }
-            if parent.is_empty() {
-                root_lats_ms.push(dur_ms);
-                bucket_lats[b_idx].push(dur_ms);
-                let is_err = status_code == 2 || http_status >= 500;
+            // Treat a span as an entry-point request if it has no parent, OR its parent is an
+            // external upstream span (e.g. Cloud Run / load balancer `traceparent`) and it is a
+            // server/HTTP/non-DB span rather than an orphaned DB child span.
+            let has_local_parent = !sp.parent_span_id.is_empty()
+                && known_spans.contains(&(sp.trace_id.clone(), sp.parent_span_id.clone()));
+            let is_entry = sp.parent_span_id.is_empty()
+                || (!has_local_parent
+                    && (sp.kind == 2
+                        || !sp.http_route.is_empty()
+                        || !sp.name.starts_with("rizzdb.")));
+            if is_entry {
+                root_lats_ms.push(sp.dur_ms);
+                bucket_lats[b_idx].push(sp.dur_ms);
+                let is_err = sp.status_code == 2 || sp.http_status >= 500;
                 if is_err {
                     error_requests += 1;
                     bucket_errors[b_idx] += 1;
                 }
-                let route_key = if !http_route.is_empty() {
-                    if http_method.is_empty() {
-                        http_route.to_owned()
+                let route_key = if !sp.http_route.is_empty() {
+                    if sp.http_method.is_empty() {
+                        sp.http_route.clone()
                     } else {
-                        format!("{http_method} {http_route}")
+                        format!("{} {}", sp.http_method, sp.http_route)
                     }
                 } else {
-                    name.to_owned()
+                    sp.name.clone()
                 };
                 let entry = per_route.entry(route_key).or_default();
-                entry.0.push(dur_ms);
+                entry.0.push(sp.dur_ms);
                 if is_err {
                     entry.1 += 1;
                 }
@@ -701,8 +739,8 @@ impl OtelStore {
         let mut conn = self.db.connect();
         let rows = if let Some(svc) = filter.service.as_deref().filter(|s| !s.is_empty()) {
             let stmt = self.db.prepare(&format!(
-                "SELECT trace_id, parent_span_id, service, name, start_ns, duration_us, \
-                        status_code, http_method, http_route, http_status, db_statement \
+                "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
+                        duration_us, status_code, http_method, http_route, http_status, db_statement \
                  FROM otel_spans \
                  WHERE start_ns >= $1 AND service = $2 \
                  ORDER BY start_ns DESC LIMIT {scan_limit}"
@@ -710,8 +748,8 @@ impl OtelStore {
             conn.query_prepared(&stmt, &[Value::Int64(since_ns), Value::text(svc)])?
         } else {
             let stmt = self.db.prepare(&format!(
-                "SELECT trace_id, parent_span_id, service, name, start_ns, duration_us, \
-                        status_code, http_method, http_route, http_status, db_statement \
+                "SELECT trace_id, span_id, parent_span_id, kind, service, name, start_ns, \
+                        duration_us, status_code, http_method, http_route, http_status, db_statement \
                  FROM otel_spans \
                  WHERE start_ns >= $1 \
                  ORDER BY start_ns DESC LIMIT {scan_limit}"
@@ -719,11 +757,54 @@ impl OtelStore {
             conn.query_prepared(&stmt, &[Value::Int64(since_ns)])?
         };
 
+        struct TraceSpanRow {
+            trace_id: String,
+            parent_span_id: String,
+            kind: i64,
+            service: String,
+            name: String,
+            start_ns: i64,
+            dur_us: i64,
+            status_code: i64,
+            http_method: String,
+            http_route: String,
+            http_status: i64,
+            db_stmt: String,
+        }
+
+        let mut known_spans: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut parsed: Vec<TraceSpanRow> = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let trace_id = row.get_str("trace_id")?.unwrap_or("").to_owned();
+            if trace_id.is_empty() {
+                continue;
+            }
+            let span_id = row.get_str("span_id")?.unwrap_or("").to_owned();
+            if !span_id.is_empty() {
+                known_spans.insert((trace_id.clone(), span_id));
+            }
+            parsed.push(TraceSpanRow {
+                trace_id,
+                parent_span_id: row.get_str("parent_span_id")?.unwrap_or("").to_owned(),
+                kind: row.get_i64("kind")?.unwrap_or(0),
+                service: row.get_str("service")?.unwrap_or("unknown").to_owned(),
+                name: row.get_str("name")?.unwrap_or("").to_owned(),
+                start_ns: row.get_i64("start_ns")?.unwrap_or(0),
+                dur_us: row.get_i64("duration_us")?.unwrap_or(0),
+                status_code: row.get_i64("status_code")?.unwrap_or(0),
+                http_method: row.get_str("http_method")?.unwrap_or("").to_owned(),
+                http_route: row.get_str("http_route")?.unwrap_or("").to_owned(),
+                http_status: row.get_i64("http_status")?.unwrap_or(0),
+                db_stmt: row.get_str("db_statement")?.unwrap_or("").to_owned(),
+            });
+        }
+
         struct TraceAgg {
             trace_id: String,
             service: String,
             root_name: String,
             route: String,
+            root_rank: u8,
             http_status: i64,
             status_code: i64,
             start_ns: i64,
@@ -740,69 +821,77 @@ impl OtelStore {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
-        let mut map: BTreeMap<String, TraceAgg> = BTreeMap::new();
-        for row in rows.iter() {
-            let trace_id = row.get_str("trace_id")?.unwrap_or("").to_owned();
-            if trace_id.is_empty() {
-                continue;
+        let format_route = |name: &str, method: &str, route: &str| -> String {
+            if route.is_empty() {
+                name.to_owned()
+            } else if method.is_empty() {
+                route.to_owned()
+            } else {
+                format!("{method} {route}")
             }
-            let parent = row.get_str("parent_span_id")?.unwrap_or("");
-            let service = row.get_str("service")?.unwrap_or("unknown");
-            let name = row.get_str("name")?.unwrap_or("");
-            let start_ns = row.get_i64("start_ns")?.unwrap_or(0);
-            let dur_us = row.get_i64("duration_us")?.unwrap_or(0);
-            let status_code = row.get_i64("status_code")?.unwrap_or(0);
-            let http_method = row.get_str("http_method")?.unwrap_or("");
-            let http_route = row.get_str("http_route")?.unwrap_or("");
-            let http_status = row.get_i64("http_status")?.unwrap_or(0);
-            let db_stmt = row.get_str("db_statement")?.unwrap_or("");
+        };
 
+        let mut map: BTreeMap<String, TraceAgg> = BTreeMap::new();
+        for sp in parsed {
             let matches_text = needle.as_ref().is_none_or(|q| {
-                trace_id.to_ascii_lowercase().contains(q)
-                    || name.to_ascii_lowercase().contains(q)
-                    || http_route.to_ascii_lowercase().contains(q)
-                    || db_stmt.to_ascii_lowercase().contains(q)
-                    || service.to_ascii_lowercase().contains(q)
+                sp.trace_id.to_ascii_lowercase().contains(q)
+                    || sp.name.to_ascii_lowercase().contains(q)
+                    || sp.http_route.to_ascii_lowercase().contains(q)
+                    || sp.db_stmt.to_ascii_lowercase().contains(q)
+                    || sp.service.to_ascii_lowercase().contains(q)
             });
 
-            let entry = map.entry(trace_id.clone()).or_insert_with(|| TraceAgg {
-                trace_id,
-                service: service.to_owned(),
-                root_name: name.to_owned(),
-                route: http_route.to_owned(),
-                http_status,
-                status_code,
-                start_ns,
-                duration_us: dur_us,
+            let has_local_parent = !sp.parent_span_id.is_empty()
+                && known_spans.contains(&(sp.trace_id.clone(), sp.parent_span_id.clone()));
+            let rank: u8 = if sp.parent_span_id.is_empty() {
+                4
+            } else if !has_local_parent && (sp.kind == 2 || !sp.http_route.is_empty()) {
+                3
+            } else if !has_local_parent && !sp.name.starts_with("rizzdb.") {
+                2
+            } else if !sp.name.starts_with("rizzdb.") {
+                1
+            } else {
+                0
+            };
+
+            let route_str = format_route(&sp.name, &sp.http_method, &sp.http_route);
+            let entry = map.entry(sp.trace_id.clone()).or_insert_with(|| TraceAgg {
+                trace_id: sp.trace_id.clone(),
+                service: sp.service.clone(),
+                root_name: sp.name.clone(),
+                route: route_str.clone(),
+                root_rank: rank,
+                http_status: sp.http_status,
+                status_code: sp.status_code,
+                start_ns: sp.start_ns,
+                duration_us: sp.dur_us,
                 span_count: 0,
                 db_span_count: 0,
                 matched_query: false,
             });
             entry.span_count += 1;
-            if name.starts_with("rizzdb.") {
+            if sp.name.starts_with("rizzdb.") {
                 entry.db_span_count += 1;
             }
             if matches_text {
                 entry.matched_query = true;
             }
-            if status_code == 2 || http_status >= 500 {
+            if sp.status_code == 2 || sp.http_status >= 500 {
                 entry.status_code = 2;
             }
-            if parent.is_empty() {
-                entry.service = service.to_owned();
-                entry.root_name = name.to_owned();
-                entry.route = if http_route.is_empty() {
-                    name.to_owned()
-                } else if http_method.is_empty() {
-                    http_route.to_owned()
-                } else {
-                    format!("{http_method} {http_route}")
-                };
-                entry.http_status = http_status;
-                entry.start_ns = start_ns;
-                entry.duration_us = dur_us;
-            } else if start_ns < entry.start_ns {
-                entry.start_ns = start_ns;
+            let better_root =
+                rank > entry.root_rank || (rank == entry.root_rank && sp.start_ns < entry.start_ns);
+            if better_root {
+                entry.service = sp.service;
+                entry.root_name = sp.name;
+                entry.route = route_str;
+                entry.root_rank = rank;
+                entry.http_status = sp.http_status;
+                entry.start_ns = sp.start_ns;
+                entry.duration_us = sp.dur_us;
+            } else if sp.start_ns < entry.start_ns {
+                entry.start_ns = sp.start_ns;
             }
         }
 
