@@ -161,21 +161,31 @@ pub fn dispatch_otel_request(
     body: &[u8],
 ) -> Option<(u16, &'static str, OtelResponseBody)> {
     match (method, path) {
-        // Standalone UI + embedded /monitoring mount
-        ("GET", "/")
-        | ("GET", "/index.html")
-        | ("GET", "/traces")
-        | ("GET", "/logs")
-        | ("GET", "/metrics-explorer")
-        | ("GET", "/monitoring")
-        | ("GET", "/monitoring/")
-        | ("GET", "/monitoring/traces")
-        | ("GET", "/monitoring/logs")
-        | ("GET", "/monitoring/metrics") => Some((
-            200,
-            "OK",
-            OtelResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
-        )),
+        // Standalone UI + embedded /monitoring mount (clean path-based routing)
+        ("GET", p)
+            if matches!(
+                p,
+                "/" | "/index.html"
+                    | "/traces"
+                    | "/logs"
+                    | "/metrics-explorer"
+                    | "/monitoring"
+                    | "/monitoring/"
+                    | "/monitoring/overview"
+                    | "/monitoring/traces"
+                    | "/monitoring/logs"
+                    | "/monitoring/metrics"
+            ) || p.starts_with("/monitoring/traces/")
+                || p.starts_with("/monitoring/logs/")
+                || p.starts_with("/traces/")
+                || p.starts_with("/logs/") =>
+        {
+            Some((
+                200,
+                "OK",
+                OtelResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
+            ))
+        }
         ("GET", "/otel.css") | ("GET", "/monitoring/otel.css") => Some((
             200,
             "OK",

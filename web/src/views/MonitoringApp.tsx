@@ -335,14 +335,154 @@ function ThroughputChart({ buckets }: { buckets: OtelOverview["buckets"] }) {
   );
 }
 
-export function MonitoringApp() {
-  const embeddedInShop = window.location.pathname.startsWith("/monitoring");
-  const initQs = new URLSearchParams(window.location.search);
-  const rawTab = initQs.get("tab") || "";
-  const initTab: MonTab =
-    rawTab === "traces" || rawTab === "logs" ? rawTab : "overview";
+interface ParsedMonRoute {
+  basePath: string;
+  tab: MonTab;
+  traceId: string | null;
+  spanId: string | null;
+  logId: string | null;
+  q: string;
+  status: string;
+  minMs: string;
+  sev: string;
+  sql: boolean;
+  wasLegacyQuery: boolean;
+}
 
-  const [tab, setTab] = useState<MonTab>(initTab);
+function parseMonitoringLocation(pathname: string, search: string): ParsedMonRoute {
+  const qs = new URLSearchParams(search);
+  const embedded = pathname === "/monitoring" || pathname.startsWith("/monitoring/");
+  const basePath = embedded ? "/monitoring" : "";
+  const rest = (embedded ? pathname.slice("/monitoring".length) : pathname)
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "");
+  const segs = rest ? rest.split("/") : [];
+
+  let tab: MonTab = "overview";
+  let traceId: string | null = null;
+  let logId: string | null = null;
+  let wasLegacyQuery = false;
+
+  if (segs[0] === "traces") {
+    tab = "traces";
+    if (segs[1]) traceId = decodeURIComponent(segs[1]);
+  } else if (segs[0] === "logs") {
+    tab = "logs";
+    if (segs[1]) logId = decodeURIComponent(segs[1]);
+  } else if (segs[0] === "overview" || segs.length === 0) {
+    const legacyTab = qs.get("tab");
+    if (legacyTab === "traces" || legacyTab === "logs") {
+      tab = legacyTab;
+      wasLegacyQuery = true;
+    } else if (legacyTab === "overview") {
+      wasLegacyQuery = true;
+    }
+  }
+
+  if (!traceId && qs.get("trace")) {
+    traceId = qs.get("trace");
+    tab = "traces";
+    wasLegacyQuery = true;
+  }
+  if (!logId && qs.get("log")) {
+    logId = qs.get("log");
+    tab = "logs";
+    wasLegacyQuery = true;
+  }
+
+  return {
+    basePath,
+    tab,
+    traceId,
+    spanId: qs.get("span"),
+    logId,
+    q: qs.get("q") || "",
+    status: qs.get("status") || "",
+    minMs: qs.get("min_ms") || "",
+    sev: qs.get("sev") || "",
+    sql: embedded && qs.get("sql") === "1",
+    wasLegacyQuery,
+  };
+}
+
+function buildMonitoringUrl(
+  basePath: string,
+  opts: {
+    tab: MonTab;
+    traceId?: string | null;
+    spanId?: string | null;
+    logId?: string | null;
+    q?: string;
+    status?: string;
+    minMs?: string;
+    sev?: string;
+    sql?: boolean;
+  },
+): string {
+  let path = basePath || "/";
+  if (opts.tab === "traces") {
+    path = opts.traceId
+      ? `${basePath}/traces/${encodeURIComponent(opts.traceId)}`
+      : `${basePath}/traces`;
+  } else if (opts.tab === "logs") {
+    path = opts.logId
+      ? `${basePath}/logs/${encodeURIComponent(opts.logId)}`
+      : `${basePath}/logs`;
+  }
+  const qs = new URLSearchParams();
+  if (opts.tab === "traces") {
+    if (opts.spanId && opts.traceId) qs.set("span", opts.spanId);
+    if (opts.q?.trim()) qs.set("q", opts.q.trim());
+    if (opts.status) qs.set("status", opts.status);
+    if (opts.minMs?.trim()) qs.set("min_ms", opts.minMs.trim());
+  } else if (opts.tab === "logs") {
+    if (opts.q?.trim()) qs.set("q", opts.q.trim());
+    if (opts.sev) qs.set("sev", opts.sev);
+  }
+  if (opts.sql) qs.set("sql", "1");
+  const s = qs.toString();
+  return s ? `${path}?${s}` : path;
+}
+
+const SPAN_PHASE_COLORS: Record<string, string> = {
+  plan: "#6366f1",
+  scan: "#2563eb",
+  file_read: "#d97706",
+  ordered_read: "#0891b2",
+  point_read: "#0d9488",
+  facet_candidates: "#7c3aed",
+  facet_count: "#16a34a",
+  aggregate: "#16a34a",
+  join_build: "#9333ea",
+  join_probe: "#7c3aed",
+  sort: "#db2777",
+  materialize: "#64748b",
+  other: "#94a3b8",
+};
+
+function extractSpanPhases(span: OtelSpanDetail | null): [string, number][] {
+  if (!span?.attributes) return [];
+  const phases: [string, number][] = [];
+  for (const [k, v] of Object.entries(span.attributes)) {
+    if (k.startsWith("db.rizzdb.phase_ms.")) {
+      const ms = Number(v);
+      if (Number.isFinite(ms) && ms > 0) {
+        phases.push([k.slice("db.rizzdb.phase_ms.".length), ms]);
+      }
+    }
+  }
+  phases.sort((a, b) => b[1] - a[1]);
+  return phases;
+}
+
+export function MonitoringApp() {
+  const embeddedInShop =
+    window.location.pathname === "/monitoring" ||
+    window.location.pathname.startsWith("/monitoring/");
+  const initRoute = parseMonitoringLocation(window.location.pathname, window.location.search);
+  const basePath = initRoute.basePath;
+
+  const [tab, setTab] = useState<MonTab>(initRoute.tab);
   const [windowSecs, setWindowSecs] = useState(3600);
   const [service, setService] = useState("");
   const [services, setServices] = useState<string[]>([]);
@@ -352,26 +492,72 @@ export function MonitoringApp() {
   const [routeSort, setRouteSort] = useState<"requests" | "p95">("requests");
 
   const [traces, setTraces] = useState<OtelTraceSummary[]>([]);
-  const [traceFilterQ, setTraceFilterQ] = useState(initQs.get("q") || "");
-  const [traceFilterStatus, setTraceFilterStatus] = useState("");
-  const [traceFilterMinMs, setTraceFilterMinMs] = useState("");
-  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(initQs.get("trace"));
+  const [traceFilterQ, setTraceFilterQ] = useState(initRoute.tab === "traces" ? initRoute.q : "");
+  const [traceFilterStatus, setTraceFilterStatus] = useState(initRoute.status);
+  const [traceFilterMinMs, setTraceFilterMinMs] = useState(initRoute.minMs);
+  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(initRoute.traceId);
+  const [targetSpanId, setTargetSpanId] = useState<string | null>(initRoute.spanId);
   const [traceDetail, setTraceDetail] = useState<TraceDetailResp | null>(null);
   const [selectedSpan, setSelectedSpan] = useState<OtelSpanDetail | null>(null);
 
-  const initLogParam = initQs.get("log");
   const [logs, setLogs] = useState<OtelLogEntry[]>([]);
-  const [logSev, setLogSev] = useState("");
-  const [logQ, setLogQ] = useState("");
-  const [hideNoise, setHideNoise] = useState(!initLogParam);
-  const [expandedLogKey, setExpandedLogKey] = useState<string | null>(initLogParam);
-  const [targetLogId, setTargetLogId] = useState<string | null>(initLogParam);
+  const [logSev, setLogSev] = useState(initRoute.sev);
+  const [logQ, setLogQ] = useState(initRoute.tab === "logs" ? initRoute.q : "");
+  const [hideNoise, setHideNoise] = useState(!initRoute.logId);
+  const [expandedLogKey, setExpandedLogKey] = useState<string | null>(initRoute.logId);
+  const [targetLogId, setTargetLogId] = useState<string | null>(initRoute.logId);
   const [expandedTraceLogKey, setExpandedTraceLogKey] = useState<string | null>(null);
   const [copiedLogKey, setCopiedLogKey] = useState<string | null>(null);
 
-  const [sqlOpen, setSqlOpen] = useState(embeddedInShop && initQs.get("sql") === "1");
+  const [sqlOpen, setSqlOpen] = useState(initRoute.sql);
   const [sqlInitial, setSqlInitial] = useState<string>("");
   const [sqlAutoMode, setSqlAutoMode] = useState<"run" | "explain" | null>(null);
+
+  // Normalize legacy ?tab=... query links to clean path URLs on first load.
+  useEffect(() => {
+    if (initRoute.wasLegacyQuery) {
+      const canonical = buildMonitoringUrl(basePath, {
+        tab: initRoute.tab,
+        traceId: initRoute.traceId,
+        spanId: initRoute.spanId,
+        logId: initRoute.logId,
+        q: initRoute.q,
+        status: initRoute.status,
+        minMs: initRoute.minMs,
+        sev: initRoute.sev,
+        sql: initRoute.sql,
+      });
+      window.history.replaceState(null, "", canonical);
+    }
+  }, []);
+
+  // Handle browser Back / Forward across clean Monitoring paths.
+  useEffect(() => {
+    const onPop = () => {
+      const r = parseMonitoringLocation(window.location.pathname, window.location.search);
+      setTab(r.tab);
+      setSelectedTraceId(r.traceId);
+      setTargetSpanId(r.spanId);
+      if (r.tab === "traces") {
+        setTraceFilterQ(r.q);
+        setTraceFilterStatus(r.status);
+        setTraceFilterMinMs(r.minMs);
+        if (!r.traceId) {
+          setTraceDetail(null);
+          setSelectedSpan(null);
+        }
+      } else if (r.tab === "logs") {
+        setLogQ(r.q);
+        setLogSev(r.sev);
+        setTargetLogId(r.logId);
+        setExpandedLogKey(r.logId);
+        if (r.logId) setHideNoise(false);
+      }
+      setSqlOpen(r.sql);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
 
   const openSqlWorkbench = (sql = "", mode: "run" | "explain" | null = null) => {
     setSqlInitial(sql);
@@ -410,12 +596,14 @@ export function MonitoringApp() {
     setTraces(data.traces || []);
   };
 
-  const loadTraceDetail = async (tid: string) => {
+  const loadTraceDetail = async (tid: string, focusSpanId: string | null = null) => {
     setSelectedTraceId(tid);
     setExpandedTraceLogKey(null);
     const data = await apiJson<TraceDetailResp>(`/api/otel/traces/${encodeURIComponent(tid)}`);
     setTraceDetail(data);
-    setSelectedSpan(data.spans?.[0] || null);
+    const wanted = focusSpanId || targetSpanId;
+    const matched = wanted ? data.spans?.find((s) => s.span_id === wanted) || null : null;
+    setSelectedSpan(matched || data.spans?.[0] || null);
   };
 
   const loadLogs = async (overrides?: { sev?: string; q?: string }) => {
@@ -445,9 +633,9 @@ export function MonitoringApp() {
 
   useEffect(() => {
     if (selectedTraceId && tab === "traces") {
-      void loadTraceDetail(selectedTraceId);
+      void loadTraceDetail(selectedTraceId, targetSpanId);
     }
-  }, [selectedTraceId, tab]);
+  }, [selectedTraceId, targetSpanId, tab]);
 
   useEffect(() => {
     if (tab !== "logs" || !targetLogId) return;
@@ -467,22 +655,49 @@ export function MonitoringApp() {
 
   const switchTab = (next: MonTab) => {
     setTab(next);
-    const url = new URL(window.location.href);
-    url.searchParams.set("tab", next);
-    if (next !== "traces") url.searchParams.delete("trace");
-    if (next !== "logs") url.searchParams.delete("log");
-    window.history.replaceState(null, "", url.pathname + url.search);
+    const nextUrl = buildMonitoringUrl(basePath, {
+      tab: next,
+      traceId: next === "traces" ? selectedTraceId : null,
+      spanId: next === "traces" ? targetSpanId : null,
+      logId: next === "logs" ? targetLogId : null,
+      q: next === "traces" ? traceFilterQ : next === "logs" ? logQ : "",
+      status: next === "traces" ? traceFilterStatus : "",
+      minMs: next === "traces" ? traceFilterMinMs : "",
+      sev: next === "logs" ? logSev : "",
+    });
+    window.history.pushState(null, "", nextUrl);
   };
 
-  const openTraceFromAnywhere = (tid: string) => {
+  const openTraceFromAnywhere = (tid: string, focusSpanId: string | null = null) => {
     setTab("traces");
     setSelectedTraceId(tid);
-    const url = new URL(window.location.href);
-    url.searchParams.set("tab", "traces");
-    url.searchParams.set("trace", tid);
-    url.searchParams.delete("log");
-    window.history.replaceState(null, "", url.pathname + url.search);
-    void loadTraceDetail(tid);
+    setTargetSpanId(focusSpanId);
+    const nextUrl = buildMonitoringUrl(basePath, {
+      tab: "traces",
+      traceId: tid,
+      spanId: focusSpanId,
+      q: traceFilterQ,
+      status: traceFilterStatus,
+      minMs: traceFilterMinMs,
+    });
+    window.history.pushState(null, "", nextUrl);
+    void loadTraceDetail(tid, focusSpanId);
+  };
+
+  const selectSpanInWaterfall = (sp: OtelSpanDetail) => {
+    setSelectedSpan(sp);
+    setTargetSpanId(sp.span_id);
+    if (selectedTraceId) {
+      const nextUrl = buildMonitoringUrl(basePath, {
+        tab: "traces",
+        traceId: selectedTraceId,
+        spanId: sp.span_id,
+        q: traceFilterQ,
+        status: traceFilterStatus,
+        minMs: traceFilterMinMs,
+      });
+      window.history.replaceState(null, "", nextUrl);
+    }
   };
 
   const openLogFromAnywhere = (logKey: string, fallbackQuery = "") => {
@@ -492,30 +707,32 @@ export function MonitoringApp() {
     setLogQ(fallbackQuery);
     setTargetLogId(logKey);
     setExpandedLogKey(logKey);
-    const url = new URL(window.location.href);
-    url.searchParams.set("tab", "logs");
-    url.searchParams.set("log", logKey);
-    url.searchParams.delete("trace");
-    window.history.replaceState(null, "", url.pathname + url.search);
+    const nextUrl = buildMonitoringUrl(basePath, {
+      tab: "logs",
+      logId: logKey,
+      q: fallbackQuery,
+    });
+    window.history.pushState(null, "", nextUrl);
     void loadLogs({ sev: "", q: fallbackQuery });
   };
 
   const toggleExpandLogRow = (rowKey: string, nextOpen: boolean) => {
     setExpandedLogKey(nextOpen ? rowKey : null);
     setTargetLogId(nextOpen ? rowKey : null);
-    const url = new URL(window.location.href);
-    if (nextOpen) url.searchParams.set("log", rowKey);
-    else url.searchParams.delete("log");
-    window.history.replaceState(null, "", url.pathname + url.search);
+    const nextUrl = buildMonitoringUrl(basePath, {
+      tab: "logs",
+      logId: nextOpen ? rowKey : null,
+      q: logQ,
+      sev: logSev,
+    });
+    window.history.replaceState(null, "", nextUrl);
   };
 
   const copyLogPermalink = (rowKey: string) => {
-    const url = new URL(window.location.href);
-    url.searchParams.set("tab", "logs");
-    url.searchParams.set("log", rowKey);
-    url.searchParams.delete("trace");
+    const cleanPath = buildMonitoringUrl(basePath, { tab: "logs", logId: rowKey });
+    const fullUrl = `${window.location.origin}${cleanPath}`;
     try {
-      void navigator.clipboard.writeText(url.toString());
+      void navigator.clipboard.writeText(fullUrl);
     } catch {
       /* ignore */
     }
@@ -527,12 +744,11 @@ export function MonitoringApp() {
     setTraceFilterQ(route);
     setTraceFilterStatus("");
     setTraceFilterMinMs("");
+    setSelectedTraceId(null);
+    setTargetSpanId(null);
     setTab("traces");
-    const url = new URL(window.location.href);
-    url.searchParams.set("tab", "traces");
-    url.searchParams.delete("trace");
-    url.searchParams.delete("log");
-    window.history.replaceState(null, "", url.pathname + url.search);
+    const nextUrl = buildMonitoringUrl(basePath, { tab: "traces", q: route });
+    window.history.pushState(null, "", nextUrl);
     void loadTraces({ q: route, status: "", minMs: "" });
   };
 
@@ -547,6 +763,15 @@ export function MonitoringApp() {
     setTraceFilterQ(q);
     setTraceFilterStatus(status);
     setTraceFilterMinMs(minMs);
+    const nextUrl = buildMonitoringUrl(basePath, {
+      tab: "traces",
+      traceId: selectedTraceId,
+      spanId: targetSpanId,
+      q,
+      status,
+      minMs,
+    });
+    window.history.replaceState(null, "", nextUrl);
     void loadTraces({ q, status, minMs });
   };
 
@@ -951,7 +1176,7 @@ export function MonitoringApp() {
                         <div
                           key={sp.span_id}
                           class={`wf-row${selectedSpan?.span_id === sp.span_id ? " active" : ""}`}
-                          onClick={() => setSelectedSpan(sp)}
+                          onClick={() => selectSpanInWaterfall(sp)}
                         >
                           <div class="wf-name" title={sp.db_statement || sp.name}>
                             {depth > 0 && (
@@ -979,67 +1204,105 @@ export function MonitoringApp() {
                       );
                     })}
 
-                    {selectedSpan && (
-                      <div class="span-inspector">
-                        <h4>Span Inspector · {selectedSpan.name}</h4>
-                        <div class="kv-grid">
-                          <span class="muted">Service</span><span>{selectedSpan.service}</span>
-                          <span class="muted">Duration</span><span><strong>{fmtMs(selectedSpan.duration_ms)}</strong></span>
-                          {(selectedSpan.http_method || selectedSpan.http_route) && (
+                    {selectedSpan && (() => {
+                      const spanPhases = extractSpanPhases(selectedSpan);
+                      const spanPhaseTotal = spanPhases.reduce((acc, [, ms]) => acc + ms, 0);
+                      const runnable = isRunnableSql(selectedSpan.db_statement);
+                      return (
+                        <div class="span-inspector">
+                          <h4>Span Inspector · {selectedSpan.name}</h4>
+                          <div class="kv-grid">
+                            <span class="muted">Service</span><span>{selectedSpan.service}</span>
+                            <span class="muted">Duration</span><span><strong>{fmtMs(selectedSpan.duration_ms)}</strong></span>
+                            {(selectedSpan.http_method || selectedSpan.http_route) && (
+                              <>
+                                <span class="muted">HTTP</span>
+                                <span class="mono">
+                                  {selectedSpan.http_method} {selectedSpan.http_route}
+                                  {selectedSpan.http_status ? ` (${selectedSpan.http_status})` : ""}
+                                </span>
+                              </>
+                            )}
+                            {selectedSpan.db_plan && (
+                              <>
+                                <span class="muted">RizzDB Plan</span>
+                                <span class="mono">{selectedSpan.db_plan}</span>
+                              </>
+                            )}
+                          </div>
+
+                          {selectedSpan.db_statement && (
                             <>
-                              <span class="muted">HTTP</span>
-                              <span class="mono">
-                                {selectedSpan.http_method} {selectedSpan.http_route}
-                                {selectedSpan.http_status ? ` (${selectedSpan.http_status})` : ""}
-                              </span>
+                              <div class="span-sql-box">{selectedSpan.db_statement}</div>
+                              {embeddedInShop && runnable ? (
+                                <div class="span-sql-actions">
+                                  <button
+                                    type="button"
+                                    class="btn-primary"
+                                    onClick={() => openSqlWorkbench(selectedSpan.db_statement, "run")}
+                                  >
+                                    ▶ Run in SQL Workbench
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn-explain"
+                                    onClick={() => openSqlWorkbench(selectedSpan.db_statement, "explain")}
+                                  >
+                                    EXPLAIN ANALYZE →
+                                  </button>
+                                </div>
+                              ) : (
+                                <div class="span-native-note">
+                                  Native RizzDB Rust API{selectedSpan.db_plan ? ` (${selectedSpan.db_plan})` : ""} — not a SQL query; execution phase breakdown &amp; engine counters are shown below.
+                                </div>
+                              )}
                             </>
                           )}
-                          {selectedSpan.db_plan && (
-                            <>
-                              <span class="muted">RizzDB Plan</span>
-                              <span class="mono">{selectedSpan.db_plan}</span>
-                            </>
+
+                          {spanPhases.length > 0 && spanPhaseTotal > 0 && (
+                            <div class="span-phase-box">
+                              <div class="span-phase-head">
+                                <span>Execution Phase Breakdown</span>
+                                <span class="mono">{fmtMs(spanPhaseTotal)}</span>
+                              </div>
+                              <div class="sql-phase-bar">
+                                {spanPhases.map(([name, ms]) => (
+                                  <div
+                                    key={name}
+                                    style={{
+                                      width: `${Math.max(1.5, (ms / spanPhaseTotal) * 100)}%`,
+                                      background: SPAN_PHASE_COLORS[name] || "#64748b",
+                                    }}
+                                    title={`${name}: ${ms.toFixed(2)} ms`}
+                                  />
+                                ))}
+                              </div>
+                              <div class="sql-phase-legend">
+                                {spanPhases.slice(0, 7).map(([name, ms]) => (
+                                  <span key={name}>
+                                    <i style={{ background: SPAN_PHASE_COLORS[name] || "#64748b" }} />
+                                    {name} <strong>{ms.toFixed(2)} ms</strong>
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {spanAttrEntries.length > 0 && (
+                            <div class="attr-grid">
+                              {spanAttrEntries.map(([attrKey, attrVal]) => (
+                                <div key={attrKey} class="attr-kv">
+                                  <div class="attr-k">{attrKey}</div>
+                                  <div class="attr-v">
+                                    {typeof attrVal === "object" ? JSON.stringify(attrVal) : String(attrVal)}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
                           )}
                         </div>
-
-                        {selectedSpan.db_statement && (
-                          <>
-                            <div class="span-sql-box">{selectedSpan.db_statement}</div>
-                            {embeddedInShop && isRunnableSql(selectedSpan.db_statement) && (
-                              <div class="span-sql-actions">
-                                <button
-                                  type="button"
-                                  class="btn-primary"
-                                  onClick={() => openSqlWorkbench(selectedSpan.db_statement, "run")}
-                                >
-                                  ▶ Run in SQL Workbench
-                                </button>
-                                <button
-                                  type="button"
-                                  class="btn-explain"
-                                  onClick={() => openSqlWorkbench(selectedSpan.db_statement, "explain")}
-                                >
-                                  EXPLAIN ANALYZE →
-                                </button>
-                              </div>
-                            )}
-                          </>
-                        )}
-
-                        {spanAttrEntries.length > 0 && (
-                          <div class="attr-grid">
-                            {spanAttrEntries.map(([attrKey, attrVal]) => (
-                              <div key={attrKey} class="attr-kv">
-                                <div class="attr-k">{attrKey}</div>
-                                <div class="attr-v">
-                                  {typeof attrVal === "object" ? JSON.stringify(attrVal) : String(attrVal)}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {traceDetail.logs && traceDetail.logs.length > 0 && (
                       <div class="span-inspector" style={{ marginTop: "12px" }}>
@@ -1078,13 +1341,28 @@ export function MonitoringApp() {
                               </div>
                               {isOpen && (
                                 <div class="corr-log-attrs">
+                                  {l.span_id && (
+                                    <div class="muted mono" style={{ fontSize: "11.5px", marginBottom: "6px" }}>
+                                      Span:{" "}
+                                      <button
+                                        type="button"
+                                        class="link-btn mono"
+                                        onClick={() => {
+                                          const sp = wfSpans.find((s) => s.span_id === l.span_id);
+                                          if (sp) selectSpanInWaterfall(sp);
+                                        }}
+                                      >
+                                        {l.span_id}
+                                      </button>
+                                    </div>
+                                  )}
                                   {hasAttrs ? (
                                     <pre class="log-attrs-pre">
                                       {JSON.stringify(l.attributes, null, 2)}
                                     </pre>
                                   ) : (
                                     <div class="muted" style={{ fontSize: "12px" }}>
-                                      Service: {l.service} · Span: <code>{l.span_id || "—"}</code>
+                                      Service: {l.service}
                                     </div>
                                   )}
                                   {embeddedInShop && logSql && (
@@ -1138,6 +1416,13 @@ export function MonitoringApp() {
                     class={`qchip${logSev === sevVal ? " active" : ""}`}
                     onClick={() => {
                       setLogSev(sevVal);
+                      const nextUrl = buildMonitoringUrl(basePath, {
+                        tab: "logs",
+                        logId: targetLogId,
+                        q: logQ,
+                        sev: sevVal,
+                      });
+                      window.history.replaceState(null, "", nextUrl);
                       void loadLogs({ sev: sevVal });
                     }}
                   >
@@ -1241,7 +1526,7 @@ export function MonitoringApp() {
                                         class="link-btn mono"
                                         onClick={(e) => {
                                           e.stopPropagation();
-                                          openTraceFromAnywhere(tid);
+                                          openTraceFromAnywhere(tid, l.span_id || null);
                                         }}
                                       >
                                         {tid.slice(0, 12)}… →
@@ -1259,7 +1544,24 @@ export function MonitoringApp() {
                                   <div class="log-attrs-toolbar">
                                     <span class="muted mono" style={{ fontSize: "11.5px" }}>
                                       Log #{rowKey} · Service: {l.service}
-                                      {l.span_id ? ` · Span: ${l.span_id}` : ""}
+                                      {l.span_id && (
+                                        <>
+                                          {" · Span: "}
+                                          {l.trace_id ? (
+                                            <button
+                                              type="button"
+                                              class="link-btn mono"
+                                              onClick={() =>
+                                                openTraceFromAnywhere(l.trace_id || "", l.span_id)
+                                              }
+                                            >
+                                              {l.span_id} →
+                                            </button>
+                                          ) : (
+                                            <code>{l.span_id}</code>
+                                          )}
+                                        </>
+                                      )}
                                     </span>
                                     <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
                                       <button
