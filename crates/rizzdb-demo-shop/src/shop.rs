@@ -1106,44 +1106,6 @@ impl ShopApp {
         })))
     }
 
-    /// Recent orders for `user_id`.
-    pub fn list_orders(&self, user_id: i64, limit: usize) -> Result<serde_json::Value> {
-        let mut traces = Vec::new();
-        let lim = limit.clamp(1, 50);
-        let sql = format!(
-            "SELECT id, user_id, status, total_cents, week, created_at_ms FROM orders \
-             WHERE user_id = {user_id} ORDER BY id DESC LIMIT {lim}"
-        );
-        let t0 = Instant::now();
-        let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(&sql));
-        let (rs, stats) = res?;
-        traces.push(QueryTrace {
-            sql,
-            ms: t0.elapsed().as_secs_f64() * 1_000.0,
-            start_unix_ns: crate::otel::unix_ns_at(t0),
-            profile: Some(profile),
-            rows: rs.len(),
-            plan: Some(stats.plan),
-            rows_fetched: Some(stats.rows_fetched),
-            ordered_entries_asked: Some(stats.ordered_entries_asked),
-        });
-        let mut orders = Vec::with_capacity(rs.len());
-        for row in rs.iter() {
-            orders.push(json!({
-                "id": row.get_i64("id")?,
-                "user_id": row.get_i64("user_id")?,
-                "status": row.get_str("status")?,
-                "total_cents": row.get_i64("total_cents")?,
-                "week": row.get_i64("week")?,
-                "created_at_ms": row.get_i64("created_at_ms")?,
-            }));
-        }
-        Ok(json!({
-            "orders": orders,
-            "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
-        }))
-    }
-
     /// Combined SQL OLAP + `rizzdb-events` funnel & `12×8` retention cohort dashboard.
     pub fn analytics(&self) -> Result<serde_json::Value> {
         let mut traces = Vec::new();

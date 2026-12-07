@@ -167,7 +167,7 @@ interface AdminUsersResp {
   limit: number;
   total: number;
   total_pages: number;
-  users: {
+  customers: {
     id: number;
     name: string;
     email: string;
@@ -519,14 +519,14 @@ export function AdminView({
       setError(null);
       try {
         if (tab === "dashboard") {
-          const d = await apiJson<DashboardResp>(`/api/admin/dashboard?window=${query.window}`);
+          const d = await apiJson<DashboardResp>(`/api/dashboard?window=${query.window}`);
           if (!cancelled) setDashboard(d);
         } else if (tab === "products") {
-          const qs = new URLSearchParams({ page: String(query.page), limit: "25" });
+          const qs = new URLSearchParams({ view: "table", page: String(query.page), limit: "25" });
           if (query.q.trim()) qs.set("q", query.q.trim());
           if (query.category !== null) qs.set("category_id", String(query.category));
           if (query.stock !== "all") qs.set("stock", query.stock);
-          const d = await apiJson<AdminProductsResp>(`/api/admin/products?${qs.toString()}`);
+          const d = await apiJson<AdminProductsResp>(`/api/products?${qs.toString()}`);
           if (!cancelled) setProductsData(d);
         } else if (tab === "orders") {
           const qs = new URLSearchParams({ page: String(query.page), limit: "25" });
@@ -534,7 +534,7 @@ export function AdminView({
           if (query.q.trim()) qs.set("q", query.q.trim());
           if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
           if (query.to_ms !== null) qs.set("to_ms", String(query.to_ms));
-          const d = await apiJson<AdminOrdersResp>(`/api/admin/orders?${qs.toString()}`);
+          const d = await apiJson<AdminOrdersResp>(`/api/orders?${qs.toString()}`);
           if (!cancelled) setOrdersData(d);
         } else if (tab === "customers") {
           const qs = new URLSearchParams({ page: String(query.page), limit: "25" });
@@ -543,7 +543,7 @@ export function AdminView({
           if (query.online) qs.set("online", "1");
           if (query.event) qs.set("event", query.event);
           if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
-          const d = await apiJson<AdminUsersResp>(`/api/admin/users?${qs.toString()}`);
+          const d = await apiJson<AdminUsersResp>(`/api/customers?${qs.toString()}`);
           if (!cancelled) setCustomersData(d);
         }
       } catch (err) {
@@ -577,7 +577,7 @@ export function AdminView({
   const loadProductDetail = async (id: number) => {
     setLoadingProdDetail(true);
     try {
-      const d = await apiJson<AdminProductDetailResp>(`/api/admin/products/${id}`);
+      const d = await apiJson<AdminProductDetailResp>(`/api/products/${id}?view=manage`);
       setProdDetail(d);
       setEditName(d.product.name);
       setEditPriceDollars((d.product.price_cents / 100).toFixed(2));
@@ -606,7 +606,7 @@ export function AdminView({
     }
     let cancelled = false;
     setLoadingCustDetail(true);
-    apiJson<AdminCustomerDetailResp>(`/api/admin/customers/${inspectCustomerId}`)
+    apiJson<AdminCustomerDetailResp>(`/api/customers/${inspectCustomerId}`)
       .then((d) => {
         if (!cancelled) setCustDetail(d);
       })
@@ -636,8 +636,8 @@ export function AdminView({
     const warranty = parseInt(editWarranty, 10) || 24;
     setSavingProduct(true);
     try {
-      await apiJson(`/api/admin/products/${editProductId}`, {
-        method: "POST",
+      await apiJson(`/api/products/${editProductId}`, {
+        method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: editName.trim(),
@@ -665,7 +665,7 @@ export function AdminView({
 
   const handleModerateReview = async (reviewId: number, status: string) => {
     try {
-      await apiJson(`/api/admin/reviews/${reviewId}/moderate`, {
+      await apiJson(`/api/reviews/${reviewId}/moderate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status }),
@@ -1482,14 +1482,14 @@ export function AdminView({
                   </tr>
                 </thead>
                 <tbody>
-                  {!customersData || customersData.users.length === 0 ? (
+                  {!customersData || customersData.customers.length === 0 ? (
                     <tr>
                       <td colSpan={6} class="muted" style={{ textAlign: "center", padding: "24px" }}>
                         {loading ? "Loading customers..." : "No matching customers."}
                       </td>
                     </tr>
                   ) : (
-                    customersData.users.map((u) => (
+                    customersData.customers.map((u) => (
                       <tr
                         key={u.id}
                         class="row-clickable"
@@ -1533,7 +1533,7 @@ export function AdminView({
                 page={customersData.page}
                 totalPages={customersData.total_pages}
                 total={customersData.total}
-                showingCount={customersData.users.length}
+                showingCount={customersData.customers.length}
                 onPageChange={(nextPage) =>
                   onUpdateQuery((cur) => ({ ...cur, page: nextPage }), false)
                 }

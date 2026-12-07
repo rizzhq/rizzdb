@@ -780,14 +780,14 @@ export function MonitoringApp() {
     }
   };
 
-  const applyTraceQuickChip = (preset: "all" | "slow" | "errors" | "store" | "admin") => {
+  const applyTraceQuickChip = (preset: "all" | "slow" | "errors" | "products" | "orders") => {
     let q = "";
     let status = "";
     let minMs = "";
     if (preset === "slow") minMs = "50";
     else if (preset === "errors") status = "error";
-    else if (preset === "store") q = "/api/products";
-    else if (preset === "admin") q = "/api/admin";
+    else if (preset === "products") q = "/api/products";
+    else if (preset === "orders") q = "/api/orders";
     setTraceFilterQ(q);
     setTraceFilterStatus(status);
     setTraceFilterMinMs(minMs);
@@ -798,6 +798,7 @@ export function MonitoringApp() {
       q,
       status,
       minMs,
+      windowSecs,
     });
     window.history.replaceState(null, "", nextUrl);
     void loadTraces({ q, status, minMs });
@@ -811,9 +812,9 @@ export function MonitoringApp() {
         : traceFilterStatus === "error" && !traceFilterQ && !traceFilterMinMs
           ? "errors"
           : traceFilterQ === "/api/products" && !traceFilterStatus && !traceFilterMinMs
-            ? "store"
-            : traceFilterQ === "/api/admin" && !traceFilterStatus && !traceFilterMinMs
-              ? "admin"
+            ? "products"
+            : traceFilterQ === "/api/orders" && !traceFilterStatus && !traceFilterMinMs
+              ? "orders"
               : null;
 
   const subbar = (
@@ -1081,8 +1082,8 @@ export function MonitoringApp() {
                     ["all", "All"],
                     ["slow", "Slow >50ms"],
                     ["errors", "Errors only"],
-                    ["store", "Store API"],
-                    ["admin", "Admin API"],
+                    ["products", "Products API"],
+                    ["orders", "Orders API"],
                   ] as const
                 ).map(([id, label]) => (
                   <button

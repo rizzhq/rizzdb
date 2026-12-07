@@ -109,7 +109,7 @@ export function OrderDetailModal({
   const handleTransition = async (id: number, nextStatus: string) => {
     try {
       const res = await apiJson<{ status?: string; tracking_no?: string }>(
-        `/api/admin/orders/${id}/transition`,
+        `/api/orders/${id}/transition`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
