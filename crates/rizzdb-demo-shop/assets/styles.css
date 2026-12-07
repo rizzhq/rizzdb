@@ -1649,12 +1649,17 @@ body.insp-collapsed .inspector-bar:hover {
   display: grid;
   grid-template-columns: 74px 68px 124px 1fr auto;
   gap: 12px;
-  padding: 5px 4px;
+  padding: 5px 6px;
   border-bottom: 1px solid #f1f3f5;
   align-items: center;
   border-radius: 6px;
+  text-decoration: none;
+  color: inherit;
+  cursor: pointer;
 }
-.insp-row:hover { background: #f8fafc; }
+.insp-row:hover { background: #f1f5f9; }
+.insp-row:hover .insp-trace-link,
+.insp-log-row:hover .insp-trace-link { background: var(--primary-soft); text-decoration: underline; }
 .insp-row.has-profile { cursor: pointer; }
 .insp-row.has-profile:focus-visible { background: #f8fafc; outline: none; }
 .insp-row.has-profile .insp-sql::before { content: "▸ "; color: var(--text-muted); }
@@ -1669,17 +1674,19 @@ body.insp-collapsed .inspector-bar:hover {
   padding: 2px 7px;
   border-radius: 6px;
 }
-.insp-trace-link:hover { background: var(--primary-soft); text-decoration: underline; }
 .insp-log-row {
   display: grid;
   grid-template-columns: 64px 58px 130px 1fr auto;
   gap: 10px;
-  padding: 5px 4px;
+  padding: 5px 6px;
   border-bottom: 1px solid #f1f3f5;
   align-items: center;
   border-radius: 6px;
+  text-decoration: none;
+  color: inherit;
+  cursor: pointer;
 }
-.insp-log-row:hover { background: #f8fafc; }
+.insp-log-row:hover { background: #f1f5f9; }
 .insp-sev {
   font-size: 10.5px;
   font-weight: 700;
