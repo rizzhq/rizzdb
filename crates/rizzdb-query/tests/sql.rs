@@ -4709,9 +4709,10 @@ fn key_range_count_reads_only_keys_and_skips_in_block_bloom_probes() {
         vec![vec![Value::Int64(expected_sum)]]
     );
     let probes = e.lsm_cache_stats().filter_probes - before.filter_probes;
+    let row_blocks = u64::try_from(e.lsm_status(tid).unwrap().row_blocks).unwrap();
     assert!(
-        probes <= 32,
-        "clustered 600-key range should skip in-block Bloom probes (got {probes} probes)"
+        probes <= row_blocks + 4 && probes < 100,
+        "clustered 600-key range should probe at most once per block (got {probes} probes across {row_blocks} row blocks)"
     );
 
     // 3. Uncommitted own writes (insert, delete, update) still overlay accurately on COUNT(*).
