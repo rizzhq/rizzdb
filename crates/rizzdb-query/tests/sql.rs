@@ -4652,3 +4652,104 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
         );
     }
 }
+
+/// A key-range `COUNT(*)` on a single-column primary key strips its answered range conjuncts
+/// and reads only the key tree (zero Bloom probes / zero row-tree lookups), while a projected
+/// key-range read over consecutive keys skips Bloom probes for keys falling in the held block.
+#[test]
+fn key_range_count_reads_only_keys_and_skips_in_block_bloom_probes() {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(9713)),
+        EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Lsm,
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE kv (id INT PRIMARY KEY, v INT NOT NULL, note TEXT NOT NULL) WITH (storage = 'row')",
+    )
+    .unwrap();
+    for base in (0..1_000_i64).step_by(200) {
+        let vals: Vec<String> = (base..base + 200)
+            .map(|i| format!("({i}, {}, 'row-{i:04}-payload-padding')", i * 3))
+            .collect();
+        execute_sql(&e, &format!("INSERT INTO kv VALUES {}", vals.join(", "))).unwrap();
+    }
+    let tid = e.begin_read_only().table("kv").unwrap();
+    e.checkpoint_flushing().unwrap();
+    e.lsm_compact_all(tid).unwrap();
+
+    // 1. COUNT(*) over PK range: no residual Filter and zero row-tree Bloom probes.
+    let count_sql = "SELECT COUNT(*) FROM kv WHERE id BETWEEN 200 AND 799";
+    let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {count_sql}")).unwrap() else {
+        panic!("expected EXPLAIN");
+    };
+    assert!(
+        plan.contains("RowRangeScan kv range=[200, 799]") && !plan.contains("Filter"),
+        "expected answered PK range without residual Filter:\n{plan}"
+    );
+    let before = e.lsm_cache_stats();
+    assert_eq!(query_rows(&e, count_sql), vec![vec![Value::Int64(600)]]);
+    let after = e.lsm_cache_stats();
+    assert_eq!(
+        after.filter_probes - before.filter_probes,
+        0,
+        "COUNT(*) over PK range must not probe row-tree Bloom filters"
+    );
+
+    // 2. Projected key range over 600 consecutive keys: Bloom filter is probed at most once per
+    // block held rather than once per key.
+    let before = e.lsm_cache_stats();
+    let expected_sum: i64 = (200..=799).map(|i| i * 3).sum();
+    assert_eq!(
+        query_rows(&e, "SELECT SUM(v) FROM kv WHERE id BETWEEN 200 AND 799"),
+        vec![vec![Value::Int64(expected_sum)]]
+    );
+    let probes = e.lsm_cache_stats().filter_probes - before.filter_probes;
+    assert!(
+        probes <= 32,
+        "clustered 600-key range should skip in-block Bloom probes (got {probes} probes)"
+    );
+
+    // 3. Uncommitted own writes (insert, delete, update) still overlay accurately on COUNT(*).
+    let mut tx = e.begin();
+    let SqlResult::Affected(1) =
+        rizzdb_query::execute_sql_in_txn(&mut tx, "DELETE FROM kv WHERE id = 250").unwrap()
+    else {
+        panic!("expected delete");
+    };
+    let SqlResult::Affected(1) =
+        rizzdb_query::execute_sql_in_txn(&mut tx, "INSERT INTO kv VALUES (1000, 1, 'new')")
+            .unwrap()
+    else {
+        panic!("expected insert");
+    };
+    let SqlResult::Query(rs) = rizzdb_query::execute_sql_in_txn(
+        &mut tx,
+        "SELECT COUNT(*) FROM kv WHERE id BETWEEN 200 AND 1000",
+    )
+    .unwrap() else {
+        panic!("expected query");
+    };
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int64(800)]]);
+    drop(tx);
+
+    // 4. Composite primary key keeps residual filter for exact range evaluation.
+    execute_sql(
+        &e,
+        "CREATE TABLE cpk (a INT NOT NULL, b INT NOT NULL, v INT, PRIMARY KEY (a, b)) WITH (storage = 'row')",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "INSERT INTO cpk VALUES (1, 1, 10), (2, 1, 20), (2, 2, 30), (3, 1, 40)",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&e, "SELECT COUNT(*) FROM cpk WHERE a > 1 AND a < 3"),
+        vec![vec![Value::Int64(2)]]
+    );
+}

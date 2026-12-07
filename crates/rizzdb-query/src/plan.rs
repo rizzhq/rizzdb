@@ -2080,6 +2080,25 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
             });
             combine_conjuncts(kept)
         }
+        Scan::RowRange { .. } => {
+            let [pk] = def.primary_key[..] else {
+                return Some(filter.clone());
+            };
+            let dt = def.columns[pk.index()].data_type;
+            if !dt.is_key_type() || dt == DataType::Float64 {
+                return Some(filter.clone());
+            }
+            let mut kept = Vec::new();
+            filter.for_each_conjunct(&mut |e| {
+                let answered = e
+                    .as_column_cmp()
+                    .is_some_and(|(c, op, v)| c == pk && op != CmpOp::Ne && dt.admits(v));
+                if !answered {
+                    kept.push(e.clone());
+                }
+            });
+            combine_conjuncts(kept)
+        }
         Scan::OrderedIndex {
             index,
             eq,

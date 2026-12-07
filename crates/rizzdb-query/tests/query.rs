@@ -252,7 +252,7 @@ fn selection_rules_and_explain() {
             &q.clone()
                 .filter(col("id").ge(lit(2)).and(lit(5).gt(col("id"))))
         ),
-        "Project [id, category, value, payload]\n  Filter ((id >= 2) AND (id < 5))\n    RowRangeScan items range=[2, 5)\n"
+        "Project [id, category, value, payload]\n  RowRangeScan items range=[2, 5)\n"
     );
     assert_eq!(
         plan_text(&e, &q.clone().force_access_path(AccessPath::Row)),
@@ -700,7 +700,7 @@ fn column_table_planner_rules_and_explain() {
     );
     assert_eq!(
         plan_text(&e, &q.clone().filter(col("id").ge(lit(2)))),
-        "Project [id, category, value, payload]\n  Filter (id >= 2)\n    RowRangeScan items range=[2, +∞)\n"
+        "Project [id, category, value, payload]\n  RowRangeScan items range=[2, +∞)\n"
     );
     let agg = q
         .clone()

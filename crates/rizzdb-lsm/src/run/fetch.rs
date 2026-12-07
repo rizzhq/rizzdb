@@ -1117,19 +1117,34 @@ impl RunHandle {
 
     /// Plans which distinct entries blocks cover `pending` keys after key-range and Bloom
     /// checks, returning `(hit_keys, block_ranges)` where each `(b, start, end)` names block
-    /// `b` and the slice `&hit_keys[start..end]` of key indices falling in `b`.
+    /// `b` and the slice `&hit_keys[start..end]` of `(key_index, bloom_probed)` entries falling
+    /// in `b`. When a sorted key falls at or before the last entry of the block already held
+    /// (`blocks.last()`), that block will be loaded regardless, so both the Bloom probe and the
+    /// index search are skipped.
+    #[allow(clippy::type_complexity)]
     fn plan_entry_blocks(
         &self,
         keys: &[&[u8]],
         hashes: &[u64],
         pending: &[usize],
         at: Timestamp,
-    ) -> (Vec<usize>, Vec<(usize, usize, usize)>) {
+    ) -> (Vec<(usize, bool)>, Vec<(usize, usize, usize)>) {
         let mut hit_keys = Vec::with_capacity(pending.len());
         let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
         let mut hint = 0;
+        let mut held_last: Option<(&[u8], Timestamp)> = None;
         for &k in pending {
             let key = keys[k];
+            let seek = Seek::At(key, at);
+            let before = seek.before();
+            if let Some((last_key, last_ts)) = held_last
+                && !before(last_key, last_ts)
+            {
+                let idx = hit_keys.len();
+                hit_keys.push((k, false));
+                blocks.last_mut().expect("held_last implies a block").2 = idx + 1;
+                continue;
+            }
             if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
                 continue;
             }
@@ -1140,19 +1155,20 @@ impl RunHandle {
             if !passed {
                 continue;
             }
-            let seek = Seek::At(key, at);
-            let before = seek.before();
             match self.index.search_from(hint, &before) {
                 None => {
                     hint = self.index.count;
+                    held_last = None;
                     if let Some(cache) = &self.cache {
                         cache.count_filter_false_positive();
                     }
                 }
                 Some(b) => {
                     hint = b;
+                    let e = self.index.entry(b);
+                    held_last = Some((e.last_key, e.last_ts));
                     let idx = hit_keys.len();
-                    hit_keys.push(k);
+                    hit_keys.push((k, true));
                     if let Some(last) = blocks.last_mut()
                         && last.0 == b
                     {
@@ -1169,10 +1185,11 @@ impl RunHandle {
     /// The batched point read of a run (Phase 21 item 7): for each `pending` index `k` (keys
     /// ascending), the newest entry of `keys[k]` at or below `at`, stored in `out[k]`; keys
     /// without one are left `None`. Each key is checked against the key range and the Bloom
-    /// filter (counted as in [`RunHandle::get`]); the index search gallops forward from the
-    /// previous key's block and each needed block is touched once (hinted ahead when more than
-    /// one block is needed). With `slots`, a put of the row tree is decoded projected
-    /// ([`Block::value_columns`], packed by [`sparse_row`]).
+    /// filter (counted as in [`RunHandle::get`], skipped when the key falls inside the block
+    /// already held); the index search gallops forward from the previous key's block and each
+    /// needed block is touched once (hinted ahead when more than one block is needed). With
+    /// `slots`, a put of the row tree is decoded projected ([`Block::value_columns`], packed by
+    /// [`sparse_row`]).
     ///
     /// # Errors
     ///
@@ -1204,7 +1221,7 @@ impl RunHandle {
             }
             let block = self.block(b)?;
             let mut start_i = 0;
-            for &k in &hit_keys[start..end] {
+            for &(k, probed) in &hit_keys[start..end] {
                 let key = keys[k];
                 let seek = Seek::At(key, at);
                 let before = seek.before();
@@ -1219,7 +1236,7 @@ impl RunHandle {
                             .map(|v| RunValue::Row(sparse_row(slots, v))),
                     };
                     out[k] = Some((block.ts(i), value));
-                } else if let Some(cache) = &self.cache {
+                } else if probed && let Some(cache) = &self.cache {
                     cache.count_filter_false_positive();
                 }
             }
@@ -1266,7 +1283,7 @@ impl RunHandle {
             }
             let block = self.block(b)?;
             let mut start_i = 0;
-            for &k in &hit_keys[start..end] {
+            for &(k, probed) in &hit_keys[start..end] {
                 let key = keys[k];
                 let seek = Seek::At(key, at);
                 let before = seek.before();
@@ -1306,7 +1323,7 @@ impl RunHandle {
                         resolved[k] = true;
                         read.push((k, block.ts(i), value));
                     }
-                } else if let Some(cache) = &self.cache {
+                } else if probed && let Some(cache) = &self.cache {
                     cache.count_filter_false_positive();
                 }
             }
