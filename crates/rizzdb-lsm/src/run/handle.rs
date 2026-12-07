@@ -488,6 +488,12 @@ impl RunHandle {
             .is_none()
     }
 
+    /// If group `g` belongs to a multi-group cluster (ADR-0034, column-by-column layout),
+    /// returns that cluster's group index range `first..end`.
+    pub fn cluster_bounds(&self, g: usize) -> Option<std::ops::Range<usize>> {
+        self.clusters.as_ref().and_then(|cl| cl.group_cluster(g))
+    }
+
     /// Reads data blocks through `cache` (lookup by `(file id, offset)`, insert on a miss) and
     /// evicts the run's blocks from it when the handle drops.
     #[must_use]
@@ -771,6 +777,13 @@ impl Clusters {
         let (first, _) = *self.bounds.get(k)?;
         let columns = &self.columns[k];
         (!columns.is_empty()).then_some((first as usize, &**columns))
+    }
+
+    /// Group `g`'s multi-group cluster range `first..end` (`None` for single-group clusters).
+    fn group_cluster(&self, g: usize) -> Option<std::ops::Range<usize>> {
+        let k = self.bounds.partition_point(|b| b.1 as usize <= g);
+        let (first, end) = *self.bounds.get(k)?;
+        (!self.columns[k].is_empty()).then_some(first as usize..end as usize)
     }
 
     /// The bytes pinned.

@@ -360,30 +360,45 @@ fn stream_peak(e: &Engine, t: TableId, cols: &[ColumnId]) -> (usize, i64, rizzdb
     (rows, peak, stats)
 }
 
-/// Review of A6b (1): the bound from the real chunks. A source holds one loaded group at a
-/// time, so the scan's chunks are at most, per run, its largest group's chunks that a scan of
-/// `cols` can read (sequences, timestamps, kinds and the output slots), plus `per_chunk` bytes
-/// of each chunk's own structures. A scan that kept a group it left (a leak) holds more.
+/// Review of A6b (1), updated for cluster-column read coalescing: the bound from the real
+/// chunks. A source holds one loaded group at a time plus bounded raw bytes prefetched for
+/// remaining groups of the current multi-group cluster (at most
+/// `RunHandle::CLUSTER_READ_MAX_BYTES` across all sources). A scan that kept a group or
+/// cluster it left (a leak) holds more.
 fn chunk_bound(e: &Engine, t: TableId, cols: &[ColumnId], per_chunk: i64) -> i64 {
-    e.lsm_row_runs(t)
-        .unwrap()
-        .iter()
+    let runs = e.lsm_row_runs(t).unwrap();
+    let per_source_cap =
+        i64::try_from(rizzdb_lsm::RunHandle::CLUSTER_READ_MAX_BYTES / runs.len().max(1)).unwrap();
+    let group_bytes = |g: &rizzdb_lsm::group::GroupMeta| -> i64 {
+        let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
+        ids.extend(
+            cols.iter()
+                .filter(|c| c.index() < usize::from(g.slots))
+                .map(|c| ChunkId::Slot(u16::try_from(c.index()).unwrap())),
+        );
+        ids.iter()
+            .map(|c| i64::try_from(g.chunk_range(*c).len()).unwrap() + per_chunk)
+            .sum::<i64>()
+    };
+    runs.iter()
         .map(|run| {
-            run.groups()
-                .iter()
-                .map(|g| {
-                    let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
-                    ids.extend(
-                        cols.iter()
-                            .filter(|c| c.index() < usize::from(g.slots))
-                            .map(|c| ChunkId::Slot(u16::try_from(c.index()).unwrap())),
-                    );
-                    ids.iter()
-                        .map(|c| i64::try_from(g.chunk_range(*c).len()).unwrap() + per_chunk)
-                        .sum::<i64>()
-                })
-                .max()
-                .unwrap_or(0)
+            let groups = run.groups();
+            let mut max_cluster = 0i64;
+            let mut g_idx = 0;
+            while g_idx < groups.len() {
+                let end = run.cluster_bounds(g_idx).map_or(g_idx + 1, |r| r.end);
+                let mut loaded_max = 0i64;
+                let mut cluster_sum = 0i64;
+                for m in &groups[g_idx..end] {
+                    let gb = group_bytes(m);
+                    loaded_max = loaded_max.max(gb);
+                    cluster_sum += gb;
+                }
+                let prefetched = (cluster_sum - loaded_max).min(per_source_cap);
+                max_cluster = max_cluster.max(loaded_max + prefetched);
+                g_idx = end;
+            }
+            max_cluster
         })
         .sum()
 }
@@ -1176,4 +1191,121 @@ fn a_group_s_chunks_are_read_together() {
             s.groups_loaded
         );
     }
+}
+
+/// Cold scan of few columns over a multi-group clustered column run coalesces each column's
+/// chunks across consecutive groups of a cluster into one bounded file read; warm re-scans hit
+/// the block cache with zero file reads; selective zone-skipping scans read only non-excluded
+/// groups.
+#[test]
+fn a_cluster_s_column_chunks_are_read_together() {
+    let mut lsm = LsmConfig::tiny();
+    lsm.group_entries = [32, 32];
+    lsm.cluster_bytes = 256 << 10; // pack ~32 groups into one multi-group cluster
+    let vfs = SimVfs::new(83);
+    let cfg = config(RowStorage::Column, lsm);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let r = Engine::create(
+        Arc::new(SimVfs::new(84)),
+        config(RowStorage::Reference, LsmConfig::default()),
+    )
+    .unwrap();
+    let (t, _) = e.create_table(table(8)).unwrap();
+    r.create_table(table(8)).unwrap();
+    insert([&e, &r], t, 0..1024, 8);
+    e.checkpoint_flushing().unwrap();
+    e.lsm_compact_all(t).unwrap();
+    drop(e);
+
+    // Cold reopen: empty block cache.
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    let runs = e.lsm_row_runs(t).unwrap();
+    assert_eq!(runs.len(), 1);
+    let n_groups = runs[0].groups().len();
+    assert!(n_groups >= 20, "expected >= 20 groups, got {n_groups}");
+    let cluster = runs[0]
+        .cluster_bounds(0)
+        .expect("expected multi-group cluster");
+    assert!(
+        cluster.len() >= 10,
+        "expected >= 10 groups in first cluster, got {cluster:?}"
+    );
+    let mut n_clusters = 0usize;
+    let mut g = 0;
+    while g < n_groups {
+        g = runs[0].cluster_bounds(g).map_or(g + 1, |c| c.end);
+        n_clusters += 1;
+    }
+
+    let cols = [ColumnId::ZERO, ColumnId::new(3)];
+    let read = |engine: &Engine, f: Option<&ValueRange>| {
+        engine
+            .begin_read_only()
+            .scan_table_columns(t, &cols, f.map_or(&[][..], std::slice::from_ref))
+            .unwrap()
+            .rows()
+    };
+
+    // 1. Cold unfiltered scan of 2 columns across 32 groups: ~1 read per column per cluster
+    // In debug builds, each loaded dense group runs an unaccounted sequence cross-check read
+    // and each zone-skipped group runs an unaccounted filter-column cross-check read.
+    let debug_extra = |s: &rizzdb_txn::ScanStats| -> u64 {
+        if cfg!(debug_assertions) {
+            s.groups_loaded + s.groups_skipped
+        } else {
+            0
+        }
+    };
+    let ((got, s_cold), p_cold) =
+        rizzdb_core::profile::capture(|| capture_scan_stats(|| read(&e, None)));
+    assert_eq!(got, read(&r, None));
+    let cold_reads = p_cold.counter(rizzdb_core::profile::Counter::FileReads);
+    assert!(
+        s_cold.chunks_read >= (n_groups * cols.len()) as u64,
+        "expected >= {} chunks_read, got {}",
+        n_groups * cols.len(),
+        s_cold.chunks_read
+    );
+    let cold_data_reads = cold_reads.saturating_sub(debug_extra(&s_cold));
+    assert!(
+        cold_data_reads <= (n_clusters * cols.len()) as u64,
+        "cold scan did {cold_data_reads} data file reads ({cold_reads} total) for {} chunks across {n_groups} groups in {n_clusters} cluster(s)",
+        s_cold.chunks_read
+    );
+
+    // 2. Warm re-scan hits the block cache with zero data file reads and exact same rows.
+    let ((got_warm, s_warm), p_warm) =
+        rizzdb_core::profile::capture(|| capture_scan_stats(|| read(&e, None)));
+    assert_eq!(got_warm, got);
+    assert_eq!(
+        p_warm
+            .counter(rizzdb_core::profile::Counter::FileReads)
+            .saturating_sub(debug_extra(&s_warm)),
+        0,
+        "warm re-scan should hit cache with 0 data file reads"
+    );
+
+    // 3. Cold selective scan that skips most groups via zone maps (reopen to clear cache).
+    drop(e);
+    let mut lsm_nocache = lsm;
+    lsm_nocache.scan_chunks = false;
+    let e = Engine::open(shared(&vfs), config(RowStorage::Column, lsm_nocache)).unwrap();
+    let filter = ValueRange {
+        column: ColumnId::new(3),
+        lower: Bound::Included(Value::Int64(2_000)),
+        upper: Bound::Excluded(Value::Int64(4_000)),
+    };
+    let ((got_sel, s_sel), p_sel) =
+        rizzdb_core::profile::capture(|| capture_scan_stats(|| read(&e, Some(&filter))));
+    assert_eq!(got_sel, read(&r, Some(&filter)));
+    assert!(s_sel.groups_skipped > 0, "expected zone-skipped groups");
+    let sel_data_reads = p_sel
+        .counter(rizzdb_core::profile::Counter::FileReads)
+        .saturating_sub(debug_extra(&s_sel));
+    assert!(
+        sel_data_reads <= (n_clusters * cols.len()) as u64,
+        "selective cold scan did {sel_data_reads} data file reads for {} loaded groups ({} skipped)",
+        s_sel.groups_loaded,
+        s_sel.groups_skipped
+    );
 }

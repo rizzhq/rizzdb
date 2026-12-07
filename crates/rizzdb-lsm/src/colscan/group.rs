@@ -36,6 +36,14 @@ pub(super) struct GroupSource {
     /// Whether the chunks this scan reads stay in the block cache
     /// ([`LsmColumnScan::keep_chunks`]).
     pub(super) keep: bool,
+    /// Raw chunk bytes prefetched across consecutive non-excluded groups of the current
+    /// multi-group cluster by [`RunHandle::read_cluster_column_bytes`]; each group's slice is
+    /// removed on consumption and the map is cleared when leaving the cluster or advancing runs.
+    pub(super) cluster_prefetch: std::collections::HashMap<(usize, ChunkId), Arc<[u8]>>,
+    /// Exclusive upper group bound of the cluster whose slices live in `cluster_prefetch`.
+    pub(super) prefetch_cluster_end: usize,
+    /// Total live bytes currently held in `cluster_prefetch`.
+    pub(super) prefetch_bytes: usize,
 }
 
 /// A group's dictionary is built once the scan has read a `1 / DICT_BUILD_RATIO` of as many of
@@ -167,6 +175,13 @@ impl GroupSource {
         if self.handle().is_some_and(|h| self.g >= h.groups().len()) {
             self.run += 1;
             self.g = 0;
+            self.cluster_prefetch.clear();
+            self.prefetch_cluster_end = 0;
+            self.prefetch_bytes = 0;
+        } else if self.g >= self.prefetch_cluster_end && !self.cluster_prefetch.is_empty() {
+            self.cluster_prefetch.clear();
+            self.prefetch_cluster_end = 0;
+            self.prefetch_bytes = 0;
         }
         abandoned
     }
@@ -183,35 +198,130 @@ fn seq_at(h: &RunHandle, g: usize, l: &Loaded, i: usize) -> Result<u64> {
 impl LsmColumnScan {
     // ----- chunk access ---------------------------------------------------------------
 
+    /// Total bytes currently held across all sources' cluster prefetch buffers.
+    fn total_prefetch_bytes(&self) -> usize {
+        self.sources
+            .iter()
+            .map(|s| match s {
+                Source::Groups(g) => g.prefetch_bytes,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Reads chunk `c` of source `i`'s loaded group: from single-group `read_ahead`, from
+    /// `cluster_prefetch`, from the block cache, or — on a miss inside a multi-group cluster —
+    /// by coalescing `c`'s chunks across the cluster's consecutive non-excluded groups into one
+    /// bounded file read.
+    fn read_loaded_chunk(&mut self, i: usize, c: ChunkId) -> Result<(Arc<CheckedChunk>, bool)> {
+        let (h, gi, keep, from_ahead, from_cluster) = {
+            let Source::Groups(g) = &mut self.sources[i] else {
+                unreachable!("a format-2 source")
+            };
+            let h = g.runs[g.run].clone();
+            let gi = g.g;
+            let keep = g.keep;
+            let l = g.loaded.as_mut().expect("a loaded group");
+            let from_ahead = take(&mut l.read_ahead, c);
+            let from_cluster = if from_ahead.is_none() {
+                g.cluster_prefetch.remove(&(gi, c)).inspect(|buf| {
+                    g.prefetch_bytes = g.prefetch_bytes.saturating_sub(buf.len());
+                })
+            } else {
+                None
+            };
+            (h, gi, keep, from_ahead, from_cluster)
+        };
+        if let Some(chunk) = from_ahead {
+            return Ok((chunk, true));
+        }
+        if let Some(own) = from_cluster {
+            return h.check_prefetched_chunk(gi, c, own, keep);
+        }
+        if let Some(chunk) = h.peek_scan_chunk(gi, c, keep) {
+            return Ok((chunk, false));
+        }
+        if let Some(cluster) = h.cluster_bounds(gi) {
+            let n_group_sources = self
+                .sources
+                .iter()
+                .filter(|s| matches!(s, Source::Groups(_)))
+                .count()
+                .max(1);
+            let remaining =
+                RunHandle::CLUSTER_READ_MAX_BYTES.saturating_sub(self.total_prefetch_bytes());
+            let budget = remaining.min(RunHandle::CLUSTER_READ_MAX_BYTES / n_group_sources);
+            let mut groups = Vec::with_capacity(cluster.end - gi);
+            groups.push(gi);
+            for next_g in (gi + 1)..cluster.end {
+                let meta = &h.groups()[next_g];
+                if !self.excludes(meta) {
+                    groups.push(next_g);
+                }
+            }
+            if groups.len() >= 2 && budget > 0 {
+                let fetched = h.read_cluster_column_bytes(&groups, c, budget)?;
+                let mut iter = fetched.into_iter();
+                if let Some((first_g, own)) = iter.next() {
+                    debug_assert_eq!(first_g, gi);
+                    let Source::Groups(g) = &mut self.sources[i] else {
+                        unreachable!("a format-2 source")
+                    };
+                    g.prefetch_cluster_end = g.prefetch_cluster_end.max(cluster.end);
+                    for (fg, fbuf) in iter {
+                        let len = fbuf.len();
+                        if let Some(old) = g.cluster_prefetch.insert((fg, c), fbuf) {
+                            g.prefetch_bytes = g.prefetch_bytes.saturating_sub(old.len());
+                        }
+                        g.prefetch_bytes = g.prefetch_bytes.saturating_add(len);
+                    }
+                    return h.check_prefetched_chunk(gi, c, own, keep);
+                }
+            }
+        }
+        h.chunk_for_scan_read(gi, c, keep)
+    }
+
     /// Chunk `c` of source `i`'s loaded group, read once (structurally checked unless cached).
     fn chunk(&mut self, i: usize, c: ChunkId) -> Result<Arc<CheckedChunk>> {
-        let Source::Groups(g) = &mut self.sources[i] else {
-            unreachable!("a format-2 source")
-        };
-        let l = g.loaded.as_mut().expect("a loaded group");
-        let cell = match c {
-            ChunkId::Sequences => &mut l.seqs,
-            ChunkId::Timestamps => &mut l.ts,
-            ChunkId::Kinds => &mut l.kinds,
-            ChunkId::Slot(_) => unreachable!("slot chunks are read by `slot_chunk`"),
-        };
-        if let Some(chunk) = cell {
-            return Ok(chunk.clone());
+        {
+            let Source::Groups(g) = &mut self.sources[i] else {
+                unreachable!("a format-2 source")
+            };
+            let l = g.loaded.as_mut().expect("a loaded group");
+            let cell = match c {
+                ChunkId::Sequences => &l.seqs,
+                ChunkId::Timestamps => &l.ts,
+                ChunkId::Kinds => &l.kinds,
+                ChunkId::Slot(_) => unreachable!("slot chunks are read by `slot_chunk`"),
+            };
+            if let Some(chunk) = cell {
+                return Ok(chunk.clone());
+            }
         }
-        let h = &g.runs[g.run];
-        let (chunk, read) = match take(&mut l.read_ahead, c) {
-            Some(chunk) => (chunk, true),
-            None => h.chunk_for_scan_read(g.g, c, g.keep)?,
+        let (chunk, read) = self.read_loaded_chunk(i, c)?;
+        let (structural, len) = {
+            let Source::Groups(g) = &mut self.sources[i] else {
+                unreachable!("a format-2 source")
+            };
+            let structural = !g.keep;
+            let len = g.runs[g.run].groups()[g.g].chunk_range(c).len() as u64;
+            let l = g.loaded.as_mut().expect("a loaded group");
+            let cell = match c {
+                ChunkId::Sequences => &mut l.seqs,
+                ChunkId::Timestamps => &mut l.ts,
+                ChunkId::Kinds => &mut l.kinds,
+                ChunkId::Slot(_) => unreachable!("slot chunks are read by `slot_chunk`"),
+            };
+            *cell = Some(chunk.clone());
+            (structural, len)
         };
-        let structural = !g.keep;
-        let len = h.groups()[g.g].chunk_range(c).len() as u64;
         self.stats.scan.chunks_read += 1;
         self.stats.bytes_read += len;
         if read {
             self.stats.scan.chunks_checked_structural += u64::from(structural);
             self.stats.scan.crc_bytes += len;
         }
-        *cell = Some(chunk.clone());
         Ok(chunk)
     }
 
@@ -220,40 +330,45 @@ impl LsmColumnScan {
     /// group's reads its default).
     pub(super) fn slot(&mut self, i: usize, k: usize) -> Result<SlotRead> {
         let (dropped, default) = &self.reads[k];
-        let Source::Groups(g) = &mut self.sources[i] else {
-            unreachable!("a format-2 source")
-        };
-        let l = g.loaded.as_mut().expect("a loaded group");
         let c = self.slots[k];
         if *dropped {
             return Ok(SlotRead::Constant(Value::Null));
         }
-        if c >= usize::from(l.meta().slots) {
-            return Ok(SlotRead::Constant(default.clone()));
+        {
+            let Source::Groups(g) = &self.sources[i] else {
+                unreachable!("a format-2 source")
+            };
+            let l = g.loaded.as_ref().expect("a loaded group");
+            if c >= usize::from(l.meta().slots) {
+                return Ok(SlotRead::Constant(default.clone()));
+            }
+            if let Some(chunk) = &l.chunks[k] {
+                return Ok(SlotRead::Chunk(chunk.clone()));
+            }
         }
-        if let Some(chunk) = &l.chunks[k] {
-            return Ok(SlotRead::Chunk(chunk.clone()));
-        }
-        let h = &g.runs[g.run];
         let id = ChunkId::Slot(u16::try_from(c).expect("slots fit u16"));
-        let (chunk, read) = match take(&mut l.read_ahead, id) {
-            Some(chunk) => (chunk, true),
-            None => h.chunk_for_scan_read(g.g, id, g.keep)?,
+        let (chunk, read) = self.read_loaded_chunk(i, id)?;
+        let (structural, len) = {
+            let Source::Groups(g) = &mut self.sources[i] else {
+                unreachable!("a format-2 source")
+            };
+            let structural = !g.keep;
+            let l = g.loaded.as_mut().expect("a loaded group");
+            let len = l.meta().chunk_range(id).len() as u64;
+            let vc = chunk.slot();
+            l.folds[k] = match vc.checked() {
+                Checked::Full => Fold::Cached(0),
+                Checked::Structural => Fold::Fused(FusedCheck::new(vc)),
+            };
+            l.chunks[k] = Some(chunk.clone());
+            (structural, len)
         };
-        let structural = !g.keep;
-        let len = l.meta().chunk_range(id).len() as u64;
         self.stats.scan.chunks_read += 1;
         self.stats.bytes_read += len;
         if read {
             self.stats.scan.chunks_checked_structural += u64::from(structural);
             self.stats.scan.crc_bytes += len;
         }
-        let vc = chunk.slot();
-        l.folds[k] = match vc.checked() {
-            Checked::Full => Fold::Cached(0),
-            Checked::Structural => Fold::Fused(FusedCheck::new(vc)),
-        };
-        l.chunks[k] = Some(chunk.clone());
         Ok(SlotRead::Chunk(chunk))
     }
 
@@ -391,9 +506,15 @@ impl LsmColumnScan {
         let keep = g.keep;
         let meta = &h.groups()[gi];
         let dense = meta.dense();
-        // The chunks the scan may read, read at once when they lie together.
-        let cs = self.chunk_ids(meta);
-        let read_ahead = h.scan_chunks(gi, &cs, keep)?;
+        // The chunks the scan may read, read at once when they lie together (single-group
+        // clusters only; multi-group clusters coalesce per column across consecutive groups in
+        // `read_loaded_chunk`).
+        let read_ahead = if h.cluster_bounds(gi).is_some() {
+            Vec::new()
+        } else {
+            let cs = self.chunk_ids(meta);
+            h.scan_chunks(gi, &cs, keep)?
+        };
         self.hint_ahead(i);
         let n_text_filters = self.text_filters.len();
         let Source::Groups(g) = &mut self.sources[i] else {

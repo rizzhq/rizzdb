@@ -412,6 +412,9 @@ impl LsmColumnScan {
                     hinted: (0, 0),
                     last_dicts: Vec::new(),
                     keep: false,
+                    cluster_prefetch: std::collections::HashMap::new(),
+                    prefetch_cluster_end: 0,
+                    prefetch_bytes: 0,
                 }));
             } else {
                 sources.push(Source::Entries(EntriesSource {
