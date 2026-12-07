@@ -3,6 +3,7 @@ id: ISS-0121
 title: "A filter over a CTE or derived table builds the whole inner result as a table of rows"
 status: planned
 priority: P3
+milestone: MS-0014
 depends: []
 split-from: ISS-0050
 created: 2026-12-05

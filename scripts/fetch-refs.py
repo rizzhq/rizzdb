@@ -34,11 +34,21 @@ REPOS = [
     ("sqllogictest-rs", "https://github.com/risinglightdb/sqllogictest-rs.git"),
     ("pgwire", "https://github.com/sunng87/pgwire.git"),
     ("clickhouse", "https://github.com/ClickHouse/ClickHouse.git"),
+    ("tantivy", "https://github.com/quickwit-oss/tantivy.git"),
+    ("meilisearch", "https://github.com/meilisearch/meilisearch.git"),
+    ("mysql", "https://github.com/mysql/mysql-server.git"),
+    ("fsst", "https://github.com/cwida/fsst.git"),
+    ("lucene", "https://github.com/apache/lucene.git"),
+    ("victoriametrics", "https://github.com/VictoriaMetrics/VictoriaMetrics.git"),
 ]
 
 # Giant monorepos where full checkout carries hundreds of MB of docs/tests we never read.
 SPARSE_PATHS: dict[str, tuple[str, ...]] = {
     "clickhouse": ("src", "base", "programs"),
+    "meilisearch": ("crates/milli", "crates/index-scheduler"),
+    "mysql": ("storage/innobase", "sql/range_optimizer", "sql/join_optimizer"),
+    "lucene": ("lucene/core/src/java",),
+    "victoriametrics": ("lib/storage", "lib/mergeset", "lib/encoding"),
 }
 
 

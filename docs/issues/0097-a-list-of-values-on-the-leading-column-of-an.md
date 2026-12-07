@@ -3,6 +3,7 @@ id: ISS-0097
 title: "A list of values on the leading column of an ordered index is a seek per value"
 status: planned
 priority: P2
+milestone: MS-0014
 depends: []
 split-from: ISS-0091
 created: 2026-12-04

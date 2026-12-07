@@ -13,18 +13,32 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- No active milestone — ready to select the next milestone with the user (`MS-0009`, `MS-0010`,
-  or `MS-0011`).
+- No active milestone — ready to select the next milestone with the user (`MS-0014`, `MS-0015`,
+  `MS-0016`, `MS-0009`, `MS-0010`, or `MS-0011`).
 
 ## Next
 
+- [MS-0014 — Performance quick wins, storage compression and footprint](milestones/0014-performance-quick-wins-storage-compression-and.md):
+  FSST + RLE column compression (`ISS-0135`), LZ4/Zstd + prefix compression for row/index runs
+  (`ISS-0136`), per-column `DESC` ordered indexes (`ISS-0134`), `MIN`/`MAX` from index ends
+  (`ISS-0074`), `IN` on ordered indexes (`ISS-0097`), `ORDER BY` aggregates (`ISS-0137`), CTE
+  filter pushdown (`ISS-0121`), and pgwire `IN` optimization (`ISS-0138`).
+- [MS-0015 — Full-text search and facets at Tantivy scale](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md):
+  $O(\text{terms})$ incremental FTS updates (`ISS-0139`), lazy disk-backed FST & posting blocks
+  for sub-5 ms open (`ISS-0140`), Block-Max WAND exact top-K BM25 (`ISS-0141`), FST Levenshtein
+  typo search & SQL FTS syntax (`ISS-0142`).
+- [MS-0016 — Observability OTel rollups, ingest and time-series compression](milestones/0016-observability-otel-rollups-ingest-and-time.md):
+  SQL-pushed OTel `overview()` rollup (`ISS-0143`), batched OTLP ingest & adaptive WAL sizing
+  (`ISS-0144`), delta-of-delta timestamp/metric encoding & Zstd (`ISS-0145`).
 - [MS-0009 — Verification gaps closed](milestones/0009-verification-gaps-closed.md): crash
   loops with concurrent writers, fuzzing, more loom models, fault injection.
 
 ## Later
 
 - [MS-0010 — Scaling on one node and beyond](milestones/0010-scaling-on-one-node-and-beyond.md):
-  parallel scan execution (ISS-0016), multi-way joins and spilling, partitions, replication.
+  parallel scan execution (`ISS-0016`), pipelined multi-way joins and spilling (`ISS-0019`,
+  `ISS-0105`), whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`),
+  partitions, replication.
 - [MS-0011 — Extensions](milestones/0011-extensions.md): new index families, an extension
   framework, serializable isolation.
 

@@ -3,6 +3,7 @@ id: ISS-0113
 title: "A key range of a row-primary table costs two tree reads a row"
 status: planned
 priority: P3
+milestone: MS-0014
 depends: []
 split-from: ISS-0112
 created: 2026-12-05

@@ -2,7 +2,8 @@
 id: ISS-0105
 title: "A join by keys that repeat or lie far apart probes a hash table of row lists"
 status: planned
-priority: P3
+priority: P2
+milestone: MS-0010
 depends: []
 split-from: ISS-0094
 created: 2026-12-05

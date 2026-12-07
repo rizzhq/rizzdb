@@ -39,6 +39,11 @@ the spec or ADR.
 | Vectorized `PREWHERE`/lazy reads and `GROUP BY` hash tables (`Q2`) | `clickhouse/src/Storages/MergeTree/MergeTreeRangeReader.cpp`, `clickhouse/src/Interpreters/Aggregator.cpp`, `clickhouse/src/Common/HashTable/TwoLevelHashTable.h` |
 | Event, bitmap and cohort analytics (`E1`) | `clickhouse/src/AggregateFunctions/AggregateFunctionGroupBitmap.cpp`, `AggregateFunctionGroupBitmapData.h`, `AggregateFunctionRetention.cpp`, `AggregateFunctionWindowFunnel.cpp` |
 | Partition pruning and skipping indexes (`P1`, `X1`) | `clickhouse/src/Storages/MergeTree/PartitionPruner.cpp`, `MergeTreeIndexMinMax.cpp`, `MergeTreeIndexBloomFilter.cpp`, `MergeTreeIndexBloomFilterText.cpp` |
+| Full-text search: Block-Max WAND, BM25, SIMD postings, FST | `tantivy/src/query/bm25.rs`, `tantivy/src/query/boolean_query/block_wand_union.rs`, `tantivy/src/query/boolean_query/block_wand_intersection.rs`, `tantivy/src/postings/skip.rs`, `tantivy/src/postings/block_segment_postings.rs`; `lucene/lucene/core/src/java/org/apache/lucene/search/WANDScorer.java`, `similarities/BM25Similarity.java`, `util/bkd/BKDReader.java` |
+| Typo-tolerant e-shop search and roaring-bitmap faceted filtering | `meilisearch/crates/milli/src/search/facet/facet_distribution.rs`, `facet_range_search.rs`, `meilisearch/crates/milli/src/search/fst_utils.rs` |
+| Clustered B-tree OLTP, buffer pool LRU, redo group commit, range/skip-scan optimizer | `mysql/storage/innobase/buf/buf0lru.cc`, `mysql/storage/innobase/log/log0write.cc`; `mysql/sql/range_optimizer/range_optimizer.cc`, `index_skip_scan.cc`, `group_index_skip_scan.cc`, `index_merge.cc` |
+| Fast random-access string compression for columnar scans | `fsst/fsst.h`, `fsst/fsst.cpp`, `fsst/fsst12.h` |
+| Time-series / OTel merge-tree storage and delta/zstd encodings | `victoriametrics/lib/mergeset/block_stream_writer.go`, `block_stream_reader.go`, `encoding.go`; `victoriametrics/lib/encoding/nearest_delta2.go`, `int.go`, `float.go` |
 | Overall architecture of a small Rust SQL database | `toydb/docs/architecture.md`, `toydb/docs/architecture/` |
 
 ## Repositories
@@ -62,6 +67,12 @@ the spec or ADR.
 | sqllogictest-rs | github.com/risinglightdb/sqllogictest-rs | Rust | MIT / Apache-2.0 | `sqllogictest` runner and file format (P4 SQL corpus) |
 | pgwire | github.com/sunng87/pgwire | Rust | MIT / Apache-2.0 | PostgreSQL wire protocol in Rust (P4 server) |
 | clickhouse | github.com/ClickHouse/ClickHouse | C++ | Apache-2.0 | Vectorized execution (`PREWHERE`, two-level `GROUP BY` hash tables), bitmap/cohort/funnel analytics (`E1`), MergeTree partition pruning and skipping indexes (`P1`, `X1`); sparse checkout (`src`, `base`, `programs`) |
+| tantivy | github.com/quickwit-oss/tantivy | Rust | MIT | Rust full-text search engine: Block-Max WAND, BM25, SIMD bitpacked postings, FST term dictionary, columnar fast fields |
+| meilisearch | github.com/meilisearch/meilisearch | Rust | MIT | E-shop typo-tolerant prefix search and roaring-bitmap faceted filtering (`milli`); sparse checkout (`crates/milli`, `crates/index-scheduler`) |
+| mysql | github.com/mysql/mysql-server | C++ | GPL-2.0 | InnoDB buffer pool LRU, redo group commit, range/skip-scan/index-merge optimizer; sparse checkout (`storage/innobase`, `sql/range_optimizer`, `sql/join_optimizer`) |
+| fsst | github.com/cwida/fsst | C++ | MIT | Fast Static Symbol Table string compression with random access for columnar scans |
+| lucene | github.com/apache/lucene | Java | Apache-2.0 | Core search algorithms behind Elasticsearch: WANDScorer, BM25, BKD point trees; sparse checkout (`lucene/core/src/java`) |
+| victoriametrics | github.com/VictoriaMetrics/VictoriaMetrics | Go | Apache-2.0 | High-compression time-series/OTel merge-tree storage and delta/zstd encodings; sparse checkout (`lib/storage`, `lib/mergeset`, `lib/encoding`) |
 
 Candidates for later, not cloned yet: FoundationDB (simulation testing at scale), CockroachDB
 and Pebble (distributed MVCC, a Go LSM; M8), Lance (versioned columnar format).

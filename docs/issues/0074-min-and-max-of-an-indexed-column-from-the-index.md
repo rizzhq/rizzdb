@@ -2,7 +2,8 @@
 id: ISS-0074
 title: "MIN and MAX of an indexed column from the index's ends"
 status: planned
-priority: P3
+priority: P2
+milestone: MS-0014
 depends: []
 created: 2026-12-04
 ---

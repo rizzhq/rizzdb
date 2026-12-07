@@ -3,6 +3,7 @@ id: ISS-0103
 title: "The cost model's row-table constants after the projected full scan"
 status: planned
 priority: P2
+milestone: MS-0014
 depends: []
 split-from: ISS-0086
 created: 2026-12-05

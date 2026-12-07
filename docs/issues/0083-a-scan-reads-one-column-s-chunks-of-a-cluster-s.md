@@ -3,6 +3,7 @@ id: ISS-0083
 title: "A scan reads one column's chunks of a cluster's groups in one file read"
 status: planned
 priority: P2
+milestone: MS-0014
 depends: []
 split-from: ISS-0068
 created: 2026-12-04
