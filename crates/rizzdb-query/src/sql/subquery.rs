@@ -299,6 +299,65 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.scan_range_columns(t, range, columns)
     }
 
+    fn scan_range_keep_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        if self.by_id.contains_key(&t) {
+            let def = self.table_def(t)?;
+            let mut rows = self.scan_range(t, range)?;
+            rows.sort_by_key(|(id, _)| *id);
+            let mut out: Vec<rizzdb_core::Column> = columns
+                .iter()
+                .map(|c| {
+                    rizzdb_core::Column::with_capacity(def.columns[c.index()].data_type, rows.len())
+                })
+                .collect();
+            let mut row_ids = Vec::with_capacity(rows.len());
+            for (id, row) in &rows {
+                row_ids.push(*id);
+                for (col, c) in out.iter_mut().zip(columns) {
+                    col.push(row.slot(&def, *c));
+                }
+            }
+            return Ok(Batch {
+                row_ids,
+                columns: out,
+            });
+        }
+        self.inner.scan_range_keep_columns(t, range, keep, columns)
+    }
+
+    fn scan_range_filter_limit(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        prefilter: Option<&rizzdb_txn::BitmapScan>,
+        predicate_columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&Row) -> bool,
+    ) -> Result<Vec<(RowId, Row)>> {
+        if self.by_id.contains_key(&t) {
+            let rows = self.scan_range(t, range)?;
+            return Ok(rows.into_iter().filter(|(_, row)| predicate(row)).collect());
+        }
+        self.inner.scan_range_filter_limit(
+            t,
+            range,
+            desc,
+            limit,
+            tie,
+            prefilter,
+            predicate_columns,
+            predicate,
+        )
+    }
+
     fn index_range_keep(
         &self,
         i: IndexId,

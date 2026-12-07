@@ -583,7 +583,7 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
         LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
         execute_logical(reader, &opt)?
     };
-    if !select.distinct && select.offset.is_none() {
+    if !select.distinct && select.offset.unwrap_or(0) == 0 {
         return Ok(rs);
     }
     apply_distinct_and_offset(

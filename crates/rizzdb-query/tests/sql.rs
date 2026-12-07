@@ -4898,3 +4898,269 @@ fn cte_and_derived_filter_pushdown_and_columnar_materialization() {
         query_rows(&e, "SELECT COUNT(*) FROM f WHERE id <= 20 AND amt >= 50")
     );
 }
+
+/// `ORDER BY <pk> [ASC|DESC] LIMIT n` pushes down onto the primary-key tree (`RowRangeScan`
+/// with `keep=first(n)` / `keep=last(n)`) for both unfiltered pagination and keyset PK ranges,
+/// on both column-primary and row-primary tables, including composite PKs, write-set overlay,
+/// and chunked early-stopping with a residual filter.
+#[test]
+fn pk_order_by_limit_pushdown_and_early_stop() {
+    for storage in ["column", "row"] {
+        let e = Engine::create(
+            Arc::new(SimVfs::new(9743)),
+            EngineConfig {
+                row_storage: rizzdb_txn::RowStorage::Lsm,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, tag TEXT NOT NULL, val INT NOT NULL) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&e, "CREATE INDEX idx_items_tag ON items USING BITMAP (tag)").unwrap();
+        for base in (1..=2_000_i64).step_by(200) {
+            let vals: Vec<String> = (base..base + 200)
+                .map(|i| {
+                    let tag = if i % 10 == 0 { "hit" } else { "miss" };
+                    format!("({i}, {}, '{tag}', {})", i % 50, i * 10)
+                })
+                .collect();
+            execute_sql(&e, &format!("INSERT INTO items VALUES {}", vals.join(", "))).unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+        let ro = e.begin_read_only();
+        let tid = ro.table("items").unwrap();
+        let ts = ro.snapshot().read_ts;
+        let indexes = ro.indexes_of(tid);
+        drop(ro);
+        e.lsm_compact_all(tid).unwrap();
+        for ix in indexes {
+            assert!(e.wait_for_index(ix.id, ts, std::time::Duration::from_secs(5)));
+        }
+
+        // 1. Unfiltered ORDER BY id ASC LIMIT 10 OFFSET 0: uses RowRangeScan keep=first(10)
+        //    and fetches only 10 rows instead of scanning all 2,000.
+        let asc_sql = "SELECT id, tag, val FROM items ORDER BY id ASC LIMIT 10 OFFSET 0";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {asc_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("RowRangeScan items range=(-∞, +∞), keep=first(10)"),
+            "storage={storage}: expected unfiltered PK keep=first(10):\n{plan}"
+        );
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, asc_sql));
+        assert_eq!(
+            rows,
+            (1..=10_i64)
+                .map(|i| vec![
+                    Value::Int64(i),
+                    Value::text(if i % 10 == 0 { "hit" } else { "miss" }),
+                    Value::Int64(i * 10),
+                ])
+                .collect::<Vec<_>>()
+        );
+        let fetched = prof.counter(rizzdb_core::profile::Counter::RowsFetched);
+        assert_eq!(
+            fetched, 10,
+            "storage={storage}: expected 10 fetched rows, got {fetched}"
+        );
+
+        // 2. Unfiltered ORDER BY id DESC LIMIT 10 (plus extra trailing column on unique PK).
+        let desc_sql = "SELECT id, val FROM items ORDER BY id DESC, val ASC LIMIT 10";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {desc_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("RowRangeScan items range=(-∞, +∞), keep=last(10)"),
+            "storage={storage}: expected unfiltered PK keep=last(10):\n{plan}"
+        );
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, desc_sql));
+        assert_eq!(
+            rows,
+            (1991..=2000_i64)
+                .rev()
+                .map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 10);
+
+        // 3. Keyset pagination forward & backward (`WHERE id > ...` / `WHERE id < ...`).
+        let fwd_sql = "SELECT id, val FROM items WHERE id > 500 ORDER BY id ASC LIMIT 7";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {fwd_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("RowRangeScan items range=(500, +∞), keep=first(7)")
+                && !plan.contains("Filter"),
+            "storage={storage}: expected keyset PK keep=first(7):\n{plan}"
+        );
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, fwd_sql));
+        assert_eq!(
+            rows,
+            (501..=507_i64)
+                .map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 7);
+
+        let rev_sql = "SELECT id, val FROM items WHERE id < 500 ORDER BY id DESC LIMIT 7";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {rev_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("RowRangeScan items range=(-∞, 500), keep=last(7)")
+                && !plan.contains("Filter"),
+            "storage={storage}: expected reverse keyset PK keep=last(7):\n{plan}"
+        );
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, rev_sql));
+        assert_eq!(
+            rows,
+            (493..=499_i64)
+                .rev()
+                .map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 7);
+
+        // 4. Non-zero OFFSET and empty / LIMIT 0 edge cases.
+        assert_eq!(
+            query_rows(&e, "SELECT id FROM items ORDER BY id ASC LIMIT 5 OFFSET 10"),
+            (11..=15_i64)
+                .map(|i| vec![Value::Int64(i)])
+                .collect::<Vec<_>>()
+        );
+        assert!(query_rows(&e, "SELECT id FROM items ORDER BY id DESC LIMIT 0").is_empty());
+        assert!(
+            query_rows(
+                &e,
+                "SELECT id FROM items WHERE id > 9999 ORDER BY id ASC LIMIT 5"
+            )
+            .is_empty()
+        );
+
+        // 5. Residual filter early-stop on PK-ranged queries (`WHERE id > 100 AND tag = 'hit'`).
+        let res_asc =
+            "SELECT id, val FROM items WHERE id > 100 AND tag = 'hit' ORDER BY id ASC LIMIT 5";
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, res_asc));
+        assert_eq!(
+            rows,
+            vec![110, 120, 130, 140, 150]
+                .into_iter()
+                .map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
+                .collect::<Vec<_>>()
+        );
+        if storage == "column" {
+            assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 5);
+        }
+
+        let res_desc =
+            "SELECT id, val FROM items WHERE id < 500 AND grp = 0 ORDER BY id DESC LIMIT 4";
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, res_desc));
+        assert_eq!(
+            rows,
+            vec![450, 400, 350, 300]
+                .into_iter()
+                .map(|i| vec![Value::Int64(i), Value::Int64(i * 10)])
+                .collect::<Vec<_>>()
+        );
+        if storage == "column" {
+            assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 4);
+        }
+
+        // 6. Uncommitted write-set overlay (delete, update, insert at both ends).
+        let mut tx = e.begin();
+        rizzdb_query::execute_sql_in_txn(&mut tx, "DELETE FROM items WHERE id IN (1, 2, 2000)")
+            .unwrap();
+        rizzdb_query::execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO items VALUES (-5, 0, 'hit', -50), (2500, 0, 'hit', 25000)",
+        )
+        .unwrap();
+        rizzdb_query::execute_sql_in_txn(&mut tx, "UPDATE items SET val = 999 WHERE id = 3")
+            .unwrap();
+        let SqlResult::Query(rs) = rizzdb_query::execute_sql_in_txn(
+            &mut tx,
+            "SELECT id, val FROM items ORDER BY id ASC LIMIT 4",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            rs.to_rows(),
+            vec![
+                vec![Value::Int64(-5), Value::Int64(-50)],
+                vec![Value::Int64(3), Value::Int64(999)],
+                vec![Value::Int64(4), Value::Int64(40)],
+                vec![Value::Int64(5), Value::Int64(50)],
+            ]
+        );
+        let SqlResult::Query(rs) = rizzdb_query::execute_sql_in_txn(
+            &mut tx,
+            "SELECT id, val FROM items ORDER BY id DESC LIMIT 3",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            rs.to_rows(),
+            vec![
+                vec![Value::Int64(2500), Value::Int64(25000)],
+                vec![Value::Int64(1999), Value::Int64(19990)],
+                vec![Value::Int64(1998), Value::Int64(19980)],
+            ]
+        );
+        drop(tx);
+
+        // 7. Composite PK: prefix ties + equality-prefix ordered suffix.
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE cpk (a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, PRIMARY KEY (a, b)) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO cpk VALUES \
+             (1, 10, 100), (1, 20, 200), \
+             (2, 10, 300), (2, 20, 400), (2, 30, 500), (2, 40, 600), \
+             (3, 10, 700), (3, 20, 800)",
+        )
+        .unwrap();
+        // Prefix tie at cut (a = 2 spans rows 3..6): must match TableColumnsScan deterministically.
+        let tie_rows = query_rows(&e, "SELECT a, b FROM cpk ORDER BY a ASC LIMIT 4");
+        assert_eq!(tie_rows.len(), 4);
+        assert_eq!(tie_rows[0][0], Value::Int64(1));
+        assert_eq!(tie_rows[1][0], Value::Int64(1));
+        assert_eq!(tie_rows[2][0], Value::Int64(2));
+        assert_eq!(tie_rows[3][0], Value::Int64(2));
+
+        // Equality on leading PK column + ORDER BY second PK column DESC LIMIT 2.
+        let eq_suffix_sql = "SELECT a, b, v FROM cpk WHERE a = 2 ORDER BY b DESC LIMIT 2";
+        let SqlResult::Explain(plan) =
+            execute_sql(&e, &format!("EXPLAIN {eq_suffix_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("RowRangeScan cpk range=[2, 2], keep=last(2)")
+                && !plan.contains("Filter"),
+            "storage={storage}: expected composite PK suffix keep=last(2):\n{plan}"
+        );
+        assert_eq!(
+            query_rows(&e, eq_suffix_sql),
+            vec![
+                vec![Value::Int64(2), Value::Int64(40), Value::Int64(600)],
+                vec![Value::Int64(2), Value::Int64(30), Value::Int64(500)],
+            ]
+        );
+    }
+}
