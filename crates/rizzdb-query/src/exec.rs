@@ -610,8 +610,71 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
             1,
         ));
     }
-    let layout = Layout(&plan.needed);
     let q = &plan.query;
+    // Fast path for ungrouped `COUNT(*)` over an answered `OrderedIndex` / `OrderedIndexIn`
+    // range: counts visible entries directly in one merged cursor pass without materializing
+    // `RowId`s or running the row aggregator.
+    if q.is_aggregate()
+        && q.group_by.is_empty()
+        && plan.residual.is_none()
+        && !q.aggs.is_empty()
+        && q.aggs
+            .iter()
+            .all(|a| matches!(a.func, crate::AggFunc::Count) && a.column.is_none())
+    {
+        let counted = match &plan.scan {
+            Scan::OrderedIndex {
+                index,
+                range,
+                keep: rizzdb_txn::IndexKeep::All,
+                ..
+            } => Some(if range.is_empty() {
+                0u64
+            } else {
+                reader.index_range_count(index.id, range)?
+            }),
+            Scan::OrderedIndexIn {
+                index,
+                ranges,
+                keep: rizzdb_txn::IndexKeep::All,
+                ..
+            } => {
+                let mut total = 0u64;
+                for r in ranges {
+                    if !r.is_empty() {
+                        total = total.saturating_add(reader.index_range_count(index.id, r)?);
+                    }
+                }
+                Some(total)
+            }
+            _ => None,
+        };
+        if let Some(count) = counted {
+            let _t = profile::timer(Phase::Aggregate);
+            if q.limit == Some(0) {
+                return Ok((
+                    ResultSet::new(q.output.clone(), Vec::new()),
+                    Moves::default(),
+                    0,
+                ));
+            }
+            let val = Value::Int64(i64::try_from(count).unwrap_or(i64::MAX));
+            let mut columns = Vec::with_capacity(q.output.len());
+            for (_, ty) in &q.output {
+                let mut col = Column::with_capacity(*ty, 1);
+                col.push(&val);
+                columns.push(col);
+            }
+            let batch = ResultBatch::new(columns);
+            let moved = u32::try_from(q.output.len()).unwrap_or(u32::MAX);
+            return Ok((
+                ResultSet::new(q.output.clone(), vec![batch]),
+                Moves { moved, gathered: 0 },
+                1,
+            ));
+        }
+    }
+    let layout = Layout(&plan.needed);
     let input = scan(reader, plan)?;
     // Phase 64 (ISS-0037): a scan batch held whole counts against the query memory pool.
     if let Input::One(Some(batch)) = &input {

@@ -180,6 +180,17 @@ pub trait Reader {
         let _ = (i, range, reverse);
         Err(unsupported("index_extreme"))
     }
+    /// Counts visible entries of ordered index `i` in `range` without reading rows
+    /// (`Txn::index_range_count`). Default: counts [`Reader::index_range_keep`] with `All`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::index_range_keep`].
+    fn index_range_count(&self, i: IndexId, range: &KeyRange) -> Result<u64> {
+        Ok(self
+            .index_range_keep(i, range, &rizzdb_txn::IndexKeep::All)?
+            .len() as u64)
+    }
     /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
     /// order (`Txn::index_range_keep`). Default: `Unsupported`.
     fn index_range_keep(
@@ -651,6 +662,11 @@ impl Reader for Txn<'_> {
     ) -> Result<Option<Vec<Value>>> {
         profile::timed(Phase::OrderedRead, || {
             Txn::index_extreme(self, i, range, reverse)
+        })
+    }
+    fn index_range_count(&self, i: IndexId, range: &KeyRange) -> Result<u64> {
+        profile::timed(Phase::OrderedRead, || {
+            Txn::index_range_count(self, i, range)
         })
     }
     fn index_range_keep(

@@ -5418,3 +5418,147 @@ fn expr_eval_pushes_down_pruning_order_limit_and_plain_conjuncts() {
     assert_eq!(join_rows[0][0], Value::Int64(2_000));
     assert_eq!(join_rows[0][2], Value::text("Office"));
 }
+
+/// Single-cursor `index_range_count` answers ungrouped `COUNT(*)` over `OrderedIndex` and
+/// `OrderedIndexIn` without fetching rows (including write-set overlay and `LIMIT 0`), while the
+/// calibrated unbounded ordered-index cost model switches column-primary wide counts to
+/// `TableColumnsScan` and keeps row-primary counts on `OrderedIndex`.
+#[test]
+fn ordered_index_single_cursor_count_and_cost_crossover() {
+    for storage in ["column", "row"] {
+        let e = Engine::create(
+            Arc::new(SimVfs::new(9791)),
+            EngineConfig {
+                row_storage: rizzdb_txn::RowStorage::Lsm,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE inv (id INT PRIMARY KEY, stock INT NOT NULL, price INT NOT NULL) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_inv_stock ON inv USING ORDERED (stock, id)",
+        )
+        .unwrap();
+        // 25,000 rows: stock in 0..1000 uniformly (25 rows per stock value).
+        for base in (1..=25_000_i64).step_by(1_000) {
+            let vals: Vec<String> = (base..base + 1_000)
+                .map(|i| format!("({i}, {}, {})", (i - 1) % 1000, 100 + (i % 500)))
+                .collect();
+            execute_sql(&e, &format!("INSERT INTO inv VALUES {}", vals.join(", "))).unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+        let tid = e.begin_read_only().table("inv").unwrap();
+        e.lsm_compact_all(tid).unwrap();
+
+        // 1. Narrow range (stock < 20 -> 500 rows): uses OrderedIndex and counts directly with
+        //    zero RowsFetched on both storage modes.
+        let narrow_sql = "SELECT COUNT(*) FROM inv WHERE stock < 20";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {narrow_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("OrderedIndex idx_inv_stock"),
+            "storage={storage}: expected narrow OrderedIndex count:\n{plan}"
+        );
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, narrow_sql));
+        assert_eq!(rows, vec![vec![Value::Int64(500)]]);
+        assert_eq!(
+            prof.counter(rizzdb_core::profile::Counter::RowsFetched),
+            0,
+            "storage={storage}: single-cursor index_range_count must not fetch rows"
+        );
+        assert_eq!(
+            prof.counter(rizzdb_core::profile::Counter::OrderedEntries),
+            500
+        );
+
+        // 2. OrderedIndexIn COUNT(*) (`IN (...)`) also uses index_range_count with 0 RowsFetched.
+        let in_sql = "SELECT COUNT(*) FROM inv WHERE stock IN (5, 10, 15)";
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, in_sql));
+        assert_eq!(rows, vec![vec![Value::Int64(75)]]);
+        assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 0);
+
+        // 3. LIMIT 0 and empty range edge cases.
+        assert!(query_rows(&e, "SELECT COUNT(*) FROM inv WHERE stock < 20 LIMIT 0").is_empty());
+        assert_eq!(
+            query_rows(&e, "SELECT COUNT(*) FROM inv WHERE stock < 0"),
+            vec![vec![Value::Int64(0)]]
+        );
+
+        // 4. Uncommitted write-set overlay (insert in/out, delete in, update into/out of range).
+        let mut tx = e.begin();
+        // Delete id = 1 (stock = 0, inside stock < 20) -> -1
+        rizzdb_query::execute_sql_in_txn(&mut tx, "DELETE FROM inv WHERE id = 1").unwrap();
+        // Update id = 2 (stock = 1 -> 500, leaves stock < 20) -> -1
+        rizzdb_query::execute_sql_in_txn(&mut tx, "UPDATE inv SET stock = 500 WHERE id = 2")
+            .unwrap();
+        // Update id = 100 (stock = 99 -> 3, enters stock < 20) -> +1
+        rizzdb_query::execute_sql_in_txn(&mut tx, "UPDATE inv SET stock = 3 WHERE id = 100")
+            .unwrap();
+        // Insert two new rows: one in range (stock = 7) and one out of range (stock = 777) -> +1
+        rizzdb_query::execute_sql_in_txn(
+            &mut tx,
+            "INSERT INTO inv VALUES (30001, 7, 10), (30002, 777, 10)",
+        )
+        .unwrap();
+        let SqlResult::Query(rs) = rizzdb_query::execute_sql_in_txn(&mut tx, narrow_sql).unwrap()
+        else {
+            panic!("expected query");
+        };
+        // 500 - 1 - 1 + 1 + 1 = 500
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(500)]]);
+        let SqlResult::Query(rs) =
+            rizzdb_query::execute_sql_in_txn(&mut tx, "SELECT COUNT(*) FROM inv WHERE stock = 7")
+                .unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(rs.to_rows(), vec![vec![Value::Int64(26)]]);
+        drop(tx);
+
+        // 5. Calibrated cost crossover at 25% selectivity (6,250 of 25,000 rows, above
+        //    RANGE_ESTIMATE_MIN_ENTRIES = 4096):
+        //    - Column-primary COUNT(*) chooses TableColumnsScan (crossover ~5.5%).
+        //    - Row-primary COUNT(*) chooses OrderedIndex (crossover ~61%) with 0 RowsFetched.
+        //    - Row-primary SUM(price) chooses TableColumnsScan (1-col fetch crossover ~11%).
+        let wide_cnt_sql = "SELECT COUNT(*) FROM inv WHERE stock < 250";
+        let SqlResult::Explain(wide_plan) =
+            execute_sql(&e, &format!("EXPLAIN {wide_cnt_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        let (rows, prof) = rizzdb_core::profile::capture(|| query_rows(&e, wide_cnt_sql));
+        assert_eq!(rows, vec![vec![Value::Int64(6_250)]]);
+        if storage == "column" {
+            assert!(
+                wide_plan.contains("TableColumnsScan inv"),
+                "column-primary 25% COUNT(*) should choose TableColumnsScan:\n{wide_plan}"
+            );
+        } else {
+            assert!(
+                wide_plan.contains("OrderedIndex idx_inv_stock"),
+                "row-primary 25% COUNT(*) should keep OrderedIndex:\n{wide_plan}"
+            );
+            assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 0);
+        }
+
+        let wide_sum_sql = "SELECT SUM(price) FROM inv WHERE stock < 250";
+        let SqlResult::Explain(sum_plan) =
+            execute_sql(&e, &format!("EXPLAIN {wide_sum_sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            sum_plan.contains("TableColumnsScan inv"),
+            "storage={storage}: 25% SUM(price) should choose TableColumnsScan:\n{sum_plan}"
+        );
+    }
+}

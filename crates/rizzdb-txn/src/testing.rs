@@ -522,6 +522,16 @@ mod faulty {
             self.faults.check_read()?;
             self.reader.index_entries_rev(ts, index, range, before, max)
         }
+        fn index_entries_count(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            range: &rizzdb_core::KeyRange,
+            shadowed: Option<&std::collections::HashSet<RowId>>,
+        ) -> Result<u64> {
+            self.faults.check_read()?;
+            self.reader.index_entries_count(ts, index, range, shadowed)
+        }
         fn key_entries(
             &self,
             ts: Timestamp,

@@ -598,27 +598,33 @@ impl<'e> Txn<'e> {
             }
             cursor = chunk.last;
         }
-        let own = self
+        let before_own = committed.len();
+        for ((_, id), op) in self
             .writes
             .range((t, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == t)
-            .filter_map(|((_, id), op)| match op {
+        {
+            match op {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
                     let key = def.key_of(row);
-                    range.contains(&key).then(|| (key, *id, Some(row.clone())))
+                    if range.contains(&key) {
+                        committed.push((key, *id, Some(row.clone())));
+                    }
                 }
-                WriteOp::Delete(..) => None,
-            });
-        let mut all: Vec<(Key, RowId, Option<Row>)> = committed.into_iter().chain(own).collect();
-        if rev {
-            all.sort_by(|a, b| b.0.cmp(&a.0));
-        } else {
-            all.sort_by(|a, b| a.0.cmp(&b.0));
+                WriteOp::Delete(..) => {}
+            }
+        }
+        if committed.len() != before_own {
+            if rev {
+                committed.sort_by(|a, b| b.0.cmp(&a.0));
+            } else {
+                committed.sort_by(|a, b| a.0.cmp(&b.0));
+            }
         }
         if let Some(n) = limit {
-            all.truncate(n);
+            committed.truncate(n);
         }
-        Ok(all)
+        Ok(committed)
     }
 
     /// Reads the primary-key entries in `range` selected by `keep`, with write-set overlay.

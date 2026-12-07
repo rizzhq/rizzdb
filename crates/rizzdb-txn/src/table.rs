@@ -252,6 +252,39 @@ pub trait TableReader: Send + Sync {
         Err(Error::UnknownIndex { index })
     }
 
+    /// Counts visible entries of ordered index `index` in `range` at `ts`, excluding any
+    /// `RowId` present in `shadowed`. Default: walks [`TableReader::index_entries`] in chunks.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::index_entries`].
+    fn index_entries_count(
+        &self,
+        ts: Timestamp,
+        index: rizzdb_core::IndexId,
+        range: &KeyRange,
+        shadowed: Option<&std::collections::HashSet<RowId>>,
+    ) -> Result<u64> {
+        if range.is_empty() {
+            return Ok(0);
+        }
+        let mut count = 0u64;
+        let mut after: Option<Key> = None;
+        loop {
+            let chunk = self.index_entries(ts, index, range, after.as_ref(), 4096)?;
+            for (_, id) in &chunk.entries {
+                if shadowed.is_none_or(|s| !s.contains(id)) {
+                    count += 1;
+                }
+            }
+            if !chunk.more {
+                break;
+            }
+            after = chunk.last;
+        }
+        Ok(count)
+    }
+
     /// One chunk of primary-key entries in `range` visible at `ts`, in ascending key order,
     /// after `after` (exclusive; `None`: from the range's start), without reading rows. At most
     /// `max ≥ 1` keys are walked (tombstones and invisible versions count), so `entries` may be

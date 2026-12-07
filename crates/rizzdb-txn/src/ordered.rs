@@ -119,6 +119,83 @@ impl crate::Txn<'_> {
         })
     }
 
+    /// Counts visible entries of ordered index `i` in `range` at the transaction's snapshot with
+    /// its write set overlaid, without reading rows or materializing entry vectors.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`].
+    pub fn index_range_count(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+    ) -> rizzdb_core::Result<u64> {
+        let table = self.ordered_index_table(i)?;
+        self.guarded(Some(table), || {
+            let version = self.snapshot.catalog_version;
+            let def = self.catalog.catalog.index_def(version, i)?;
+            let latest = self.engine.catalog_snapshot();
+            let dropped = latest
+                .catalog
+                .index_dropped(latest.catalog.latest_catalog_version(), i);
+            let not_covered = || rizzdb_core::Error::NotCovered {
+                table,
+                requested: self.snapshot.read_ts,
+                coverage: None,
+            };
+            if self.catalog.catalog.index_ready(version, i).is_none() || dropped {
+                return Err(not_covered());
+            }
+            if range.is_empty() {
+                return Ok(0);
+            }
+            let table_def = self.def_of(table)?;
+            let mut shadowed: Option<std::collections::HashSet<RowId>> = None;
+            let mut own_in_range = 0u64;
+            let has_writes = self
+                .writes
+                .range((table, RowId::new(0))..)
+                .next()
+                .is_some_and(|((wt, _), _)| *wt == table);
+            if has_writes {
+                let ix = OrderedIx::new(def, table_def);
+                let mut set = std::collections::HashSet::new();
+                for ((_, id), op) in self
+                    .writes
+                    .range((table, RowId::new(0))..)
+                    .take_while(|((wt, _), _)| *wt == table)
+                {
+                    set.insert(*id);
+                    match op {
+                        crate::txn::WriteOp::Insert(row)
+                        | crate::txn::WriteOp::Update(row, _)
+                        | crate::txn::WriteOp::Patch(row, ..) => {
+                            let key = ix.entry(table_def, row, *id);
+                            if range.contains(&key) {
+                                own_in_range += 1;
+                            }
+                        }
+                        crate::txn::WriteOp::Delete(..) => {}
+                    }
+                }
+                shadowed = Some(set);
+            }
+            let reader = self.reader_of(table);
+            let committed = match reader.index_entries_count(
+                self.snapshot.read_ts,
+                i,
+                range,
+                shadowed.as_ref(),
+            ) {
+                Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
+                r => r?,
+            };
+            let total = committed + own_in_range;
+            rizzdb_core::profile::count(rizzdb_core::profile::Counter::OrderedEntries, total);
+            Ok(total)
+        })
+    }
+
     /// The first (`!reverse`) or last (`reverse`) visible entry tuple of ordered index `i` in
     /// `range`, decoded directly from the index without reading the row store.
     ///
@@ -659,25 +736,31 @@ impl crate::Txn<'_> {
             }
             after = chunk.last;
         }
-        let own = self
+        let before_own = committed.len();
+        for ((_, id), op) in self
             .writes
             .range((table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == table)
-            .filter_map(|((_, id), op)| match op {
+        {
+            match op {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
                     let key = ix.entry(table_def, row, *id);
-                    range.contains(&key).then(|| (key, *id, Some(row.clone())))
+                    if range.contains(&key) {
+                        committed.push((key, *id, Some(row.clone())));
+                    }
                 }
-                crate::txn::WriteOp::Delete(..) => None,
-            });
-        let mut all: Vec<(Key, RowId, Option<Row>)> = committed.into_iter().chain(own).collect();
-        all.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some(n) = limit {
-            all.truncate(n);
+                crate::txn::WriteOp::Delete(..) => {}
+            }
         }
-        Ok((ix, all))
+        if committed.len() != before_own {
+            committed.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        if let Some(n) = limit {
+            committed.truncate(n);
+        }
+        Ok((ix, committed))
     }
 
     /// Phase 55: reverse mirror of [`Self::index_read`], returning up to `limit` overlaid entries
@@ -753,25 +836,31 @@ impl crate::Txn<'_> {
             }
             before = chunk.last;
         }
-        let own = self
+        let before_own = committed.len();
+        for ((_, id), op) in self
             .writes
             .range((table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == table)
-            .filter_map(|((_, id), op)| match op {
+        {
+            match op {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
                     let key = ix.entry(table_def, row, *id);
-                    range.contains(&key).then(|| (key, *id, Some(row.clone())))
+                    if range.contains(&key) {
+                        committed.push((key, *id, Some(row.clone())));
+                    }
                 }
-                crate::txn::WriteOp::Delete(..) => None,
-            });
-        let mut all: Vec<(Key, RowId, Option<Row>)> = committed.into_iter().chain(own).collect();
-        all.sort_by(|a, b| b.0.cmp(&a.0));
-        if let Some(n) = limit {
-            all.truncate(n);
+                crate::txn::WriteOp::Delete(..) => {}
+            }
         }
-        Ok((ix, all))
+        if committed.len() != before_own {
+            committed.sort_by(|a, b| b.0.cmp(&a.0));
+        }
+        if let Some(n) = limit {
+            committed.truncate(n);
+        }
+        Ok((ix, committed))
     }
 
     /// The rows of an overlaid read of index `i`, in its order: own images as they are,

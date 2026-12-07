@@ -287,6 +287,10 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.index_extreme(i, range, reverse)
     }
 
+    fn index_range_count(&self, i: IndexId, range: &KeyRange) -> Result<u64> {
+        self.inner.index_range_count(i, range)
+    }
+
     fn scan_range_columns(
         &self,
         t: TableId,
