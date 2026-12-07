@@ -811,13 +811,18 @@ fn leading_in_values(
 /// unique-key seeks without competing against the full-scan cost model.
 const MAX_BOUNDED_IN_VALUES: usize = 64;
 
+/// Maximum `LIMIT` (including `OFFSET`) eligible for chunked early-stopping filter+limit pushdown
+/// on ordered-index or primary-key scans instead of falling back to full-set `BitmapScan`
+/// materialization.
+const MAX_FILTER_LIMIT_PUSH: usize = 16_384;
+
 /// `ORDER BY … LIMIT` pushdown for [`Scan::OrderedIndexIn`].
 ///
 /// Returns `(keep, stop_across_ranges, reverse_lead)`:
 /// - When `ORDER BY` starts with `cols[0]` (the `IN` column) and any trailing order keys match
-///   `cols[m..]` in one index direction, `stop_across_ranges` is `true` and `reverse_lead`
-///   indicates whether `lead_values` should be iterated descending.
-/// - When `ORDER BY` matches `cols[m..]` after the equality prefix, `keep` bounds each range
+///   `cols[m..]` in one index direction (skipping equality-pinned columns), `stop_across_ranges`
+///   is `true` and `reverse_lead` indicates whether `lead_values` should be iterated descending.
+/// - When `ORDER BY` matches `cols[m..]` after the equality tail, `keep` bounds each range
 ///   to the top `limit` (+ ties) rows and `SortOp` merges across ranges.
 fn keep_of_in(
     def: &TableDef,
@@ -887,35 +892,23 @@ fn keep_of_in(
             return (IndexKeep::First { n, tie: 0..1 }, true, reverse_lead);
         }
         let tail_order = &order[1..];
-        let j = tail_order.len();
-        if let Some(reverse) = match_ordered_direction(index, m, tail_order)
-            && cols[m..m + j]
-                .iter()
-                .all(|c| def.columns[c.index()].data_type != DataType::Float64)
-        {
+        if let Some((reverse, tie)) = match_ordered_order_pinned(def, index, m, 0, tail_order) {
             let keep = if reverse {
-                IndexKeep::Last { n, tie: m..m + j }
+                IndexKeep::Last { n, tie }
             } else {
-                IndexKeep::First { n, tie: m..m + j }
+                IndexKeep::First { n, tie }
             };
             return (keep, true, reverse_lead);
         }
         return (IndexKeep::All, false, false);
     }
-    let j = order.len();
-    let Some(reverse) = match_ordered_direction(index, m, &order) else {
+    let Some((reverse, tie)) = match_ordered_order_pinned(def, index, m, 1, &order) else {
         return (IndexKeep::All, false, false);
     };
-    if cols[m..m + j]
-        .iter()
-        .any(|c| def.columns[c.index()].data_type == DataType::Float64)
-    {
-        return (IndexKeep::All, false, false);
-    }
     let keep = if reverse {
-        IndexKeep::Last { n, tie: m..m + j }
+        IndexKeep::Last { n, tie }
     } else {
-        IndexKeep::First { n, tie: m..m + j }
+        IndexKeep::First { n, tie }
     };
     (keep, false, false)
 }
@@ -931,6 +924,20 @@ fn ordered_scan(
     // tail match with residual filter, single-value over IN list, a range, lowest id): higher wins.
     type Score = (bool, usize, bool, bool, bool, bool, std::cmp::Reverse<u32>);
     let mut best: Option<((Score, bool), Scan)> = None;
+    let eligible_filter_limit = !bound.is_aggregate()
+        && bound
+            .limit
+            .is_some_and(|n| n > 0 && n <= MAX_FILTER_LIMIT_PUSH)
+        && !bound.order_by.is_empty();
+    let order: Vec<(ColumnId, Order)> = if eligible_filter_limit {
+        bound
+            .order_by
+            .iter()
+            .map(|(p, o)| (bound.select[*p], *o))
+            .collect()
+    } else {
+        Vec::new()
+    };
     for index in indexes
         .iter()
         .filter(|i| i.is_ordered() && reader.index_readable(i.id))
@@ -965,26 +972,14 @@ fn ordered_scan(
         }
         let keep = keep_of(def, bound, index, m, ranged, conjuncts);
         let has_keep = !matches!(keep, rizzdb_txn::IndexKeep::All);
-        let matches_order_limit = !bound.is_aggregate()
-            && bound.limit.is_some_and(|n| n <= 1024)
-            && !bound.order_by.is_empty()
-            && {
-                let order: Vec<(ColumnId, Order)> = bound
-                    .order_by
-                    .iter()
-                    .map(|(p, o)| (bound.select[*p], *o))
-                    .collect();
-                match_ordered_direction(index, m, &order).is_some()
-                    && cols[m..m + order.len()]
-                        .iter()
-                        .all(|c| def.columns[c.index()].data_type != DataType::Float64)
-            };
+        let matches_order_limit =
+            eligible_filter_limit && match_ordered_order(def, index, m, &order).is_some();
         let index_cols = index.ordered_index_columns(def);
         if m > 0 || ranged || has_keep || matches_order_limit {
             // Review of 8, 7b, 9 (H2): an equality prefix alone is the prefix range, NULLs of the
             // next columns included (`KeyRange::index_prefix`; `KeyRange::index` starts an
             // unbounded lower side above a nullable column's NULLs, which only a range conjunct
-            // may exclude). Phase 55: unfiltered `ORDER BY ... LIMIT` scans the full index range.
+            // may exclude). Unfiltered `ORDER BY ... LIMIT` scans the full index range.
             let range = if ranged {
                 KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?
             } else if m > 0 {
@@ -1002,8 +997,8 @@ fn ordered_scan(
                 std::cmp::Reverse(index.id.get()),
             );
             if best.as_ref().is_none_or(|((b, _), _)| score > *b) {
-                // Phase 61 (ISS-0036): a range alone no longer bounds the work (a range over 1M entries
-                // read them all); with an estimate it competes on cost like an equality prefix.
+                // A range alone does not bound work; with an estimate it competes on cost like an
+                // equality prefix.
                 let bounded = score.0 || has_keep || matches_order_limit;
                 best = Some((
                     (score, bounded),
@@ -1063,20 +1058,8 @@ fn ordered_scan(
                 lead_values.reverse();
             }
             let in_has_keep = !matches!(in_keep, rizzdb_txn::IndexKeep::All);
-            let in_matches_order_limit = !bound.is_aggregate()
-                && bound.limit.is_some_and(|n| n <= 1024)
-                && !bound.order_by.is_empty()
-                && {
-                    let order: Vec<(ColumnId, Order)> = bound
-                        .order_by
-                        .iter()
-                        .map(|(p, o)| (bound.select[*p], *o))
-                        .collect();
-                    match_ordered_direction(index, m_in, &order).is_some()
-                        && cols[m_in..m_in + order.len()]
-                            .iter()
-                            .all(|c| def.columns[c.index()].data_type != DataType::Float64)
-                };
+            let in_matches_order_limit = eligible_filter_limit
+                && match_ordered_order_pinned(def, index, m_in, 1, &order).is_some();
             let mut ranges = Vec::with_capacity(lead_values.len());
             let mut eq_buf = Vec::with_capacity(m_in);
             for v in &lead_values {
@@ -1378,6 +1361,61 @@ pub(crate) fn match_ordered_direction(
     None
 }
 
+/// Matches `order` against `index`'s columns after `m` equality-pinned prefix columns.
+///
+/// Any `ORDER BY` item whose column appears in the non-`Float64` equality prefix
+/// `cols[pinned_start..m]` holds a constant value across all matching rows and does not affect
+/// ordering, so it is skipped before matching the remaining non-empty suffix against `cols[m..]`.
+/// Returns `(reverse, tie_range)` where `tie_range` is `m..m + matched` in `index`'s columns, or
+/// `None` when no non-pinned ordering column remains (preserving deterministic `RowId`
+/// tie-breaking) or any involved column is `Float64`.
+fn match_ordered_order_pinned(
+    def: &TableDef,
+    index: &IndexDef,
+    m: usize,
+    pinned_start: usize,
+    order: &[(ColumnId, Order)],
+) -> Option<(bool, std::ops::Range<usize>)> {
+    if order.is_empty() {
+        return None;
+    }
+    let cols = index.ordered_columns();
+    let pinned = cols.get(pinned_start..m)?;
+    let mut effective: Vec<(ColumnId, Order)> = Vec::with_capacity(order.len());
+    for &(col, dir) in order {
+        if pinned.contains(&col) {
+            if def.columns[col.index()].data_type == DataType::Float64 {
+                return None;
+            }
+            continue;
+        }
+        effective.push((col, dir));
+    }
+    if effective.is_empty() {
+        return None;
+    }
+    let reverse = match_ordered_direction(index, m, &effective)?;
+    let j = effective.len();
+    if cols[m..m + j]
+        .iter()
+        .any(|c| def.columns[c.index()].data_type == DataType::Float64)
+    {
+        return None;
+    }
+    Some((reverse, m..m + j))
+}
+
+/// Matches `order` against `index`'s columns after `m` equality-pinned prefix columns
+/// (`cols[0..m]`), returning `(reverse, tie_range)`.
+pub(crate) fn match_ordered_order(
+    def: &TableDef,
+    index: &IndexDef,
+    m: usize,
+    order: &[(ColumnId, Order)],
+) -> Option<(bool, std::ops::Range<usize>)> {
+    match_ordered_order_pinned(def, index, m, 0, order)
+}
+
 /// The `ORDER BY … LIMIT` pushdown of an ordered read over `index` with `m` equal columns and
 /// `ranged` (a range on column `m`): see [`ordered_scan`].
 fn keep_of(
@@ -1424,20 +1462,13 @@ fn keep_of(
         .iter()
         .map(|(p, o)| (bound.select[*p], *o))
         .collect();
-    let j = order.len();
-    let Some(reverse) = match_ordered_direction(index, m, &order) else {
+    let Some((reverse, tie)) = match_ordered_order(def, index, m, &order) else {
         return IndexKeep::All;
     };
-    if cols[m..m + j]
-        .iter()
-        .any(|c| def.columns[c.index()].data_type == DataType::Float64)
-    {
-        return IndexKeep::All;
-    }
     if reverse {
-        IndexKeep::Last { n, tie: m..m + j }
+        IndexKeep::Last { n, tie }
     } else {
-        IndexKeep::First { n, tie: m..m + j }
+        IndexKeep::First { n, tie }
     }
 }
 
@@ -2015,6 +2046,95 @@ fn index_extremes_scan(
     Ok(Some(Scan::IndexExtremes { sources }))
 }
 
+/// Returns a primary-key `RowRange` scan for chunked early-stopping filter+limit pushdown
+/// (`scan_range_filter_limit`) when `bound` is a non-aggregate `ORDER BY <pk> ... LIMIT` query
+/// whose bitmap-indexed filter is dense enough that walking the key tree with a bitmap prefilter
+/// beats materializing the full bitmap candidate set or scanning the whole table.
+fn pk_filter_limit_scan(
+    reader: &impl Reader,
+    table: TableId,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    bound: &BoundQuery,
+    existing_row: &Scan,
+) -> Option<Scan> {
+    if bound.is_aggregate() || bound.order_by.is_empty() {
+        return None;
+    }
+    let n = bound.limit?;
+    if n == 0 || n > MAX_FILTER_LIMIT_PUSH {
+        return None;
+    }
+    let (range, lower, upper) = match existing_row {
+        Scan::RowRange {
+            range,
+            lower,
+            upper,
+            ..
+        } => (range.clone(), lower.clone(), upper.clone()),
+        _ => (KeyRange::all(), Bound::Unbounded, Bound::Unbounded),
+    };
+    let order: Vec<(ColumnId, Order)> = bound
+        .order_by
+        .iter()
+        .map(|(p, o)| (bound.select[*p], *o))
+        .collect();
+    match_pk_order(def, &lower, &upper, &order)?;
+
+    // Estimate filtered candidate count from covered bitmap conditions so we only walk the key
+    // tree when the filter is dense enough to stop early (sparse filters stay on `BitmapScan`).
+    let conds = bitmap_conditions(def, indexes, bound.filter.as_ref());
+    if conds.is_empty() {
+        return None;
+    }
+    let mut covered = Vec::new();
+    let mut min_est: Option<rizzdb_txn::Estimate> = None;
+    for cond in conds {
+        let one = rizzdb_txn::BitmapScan {
+            table,
+            conds: vec![cond.select()],
+        };
+        if let Some(e) = reader.bitmap_estimate(&one) {
+            min_est = Some(match min_est {
+                None => e,
+                Some(b) => rizzdb_txn::Estimate {
+                    candidates: b.candidates.min(e.candidates),
+                    rows: b.rows.min(e.rows),
+                },
+            });
+            covered.push(cond);
+        }
+    }
+    let est = if covered.len() > 1 {
+        let combined = rizzdb_txn::BitmapScan {
+            table,
+            conds: covered.iter().map(BitmapCond::select).collect(),
+        };
+        reader.bitmap_estimate(&combined).or(min_est)?
+    } else {
+        min_est?
+    };
+    let n64 = n as u64;
+    if est.candidates == 0 || n64 >= est.candidates {
+        return None;
+    }
+    // Expected key-tree entries visited before collecting `n` matches:
+    // `expected_walk = n * rows / candidates`. Prefer key-tree early-stop over full bitmap
+    // materialization when `expected_walk <= candidates * 8`, i.e. `n * rows <= 8 * candidates^2`.
+    let lhs = u128::from(n64).saturating_mul(u128::from(est.rows));
+    let c = u128::from(est.candidates);
+    let rhs = c.saturating_mul(c).saturating_mul(8);
+    if lhs > rhs {
+        return None;
+    }
+    Some(Scan::RowRange {
+        range,
+        lower,
+        upper,
+        keep: rizzdb_txn::IndexKeep::All,
+    })
+}
+
 /// Physical access-path selection over a bound single-table query. Fetches `Reader::indexes_of`
 /// lazily only when primary-key rules do not already decide the scan.
 pub(crate) fn plan_bound(
@@ -2077,32 +2197,69 @@ pub(crate) fn plan_bound(
                             Scan::RowRange { .. } => row.clone(),
                             _ => full_scan(&def, bound.filter.as_ref()).unwrap_or(row.clone()),
                         };
+                        let pk_filter_limit =
+                            || pk_filter_limit_scan(reader, table, &def, &indexes, &bound, &row);
                         match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
-                            Some(ordered) if ordered.bounded => ordered.scan,
-                            Some(ordered) => {
-                                match ordered_estimate(reader, table, &def, &indexes, &ordered.scan)
+                            Some(ordered) if ordered.bounded => {
+                                if let Scan::OrderedIndex {
+                                    index,
+                                    eq,
+                                    keep: rizzdb_txn::IndexKeep::All,
+                                    ..
+                                } = &ordered.scan
+                                    && !(index.is_unique()
+                                        && eq.len() == index.ordered_columns().len())
+                                    && let Some(n) = bound.limit
+                                    && let BitmapChoice::Bitmap(bitmap) =
+                                        bitmap_choice(reader, table, &def, &indexes, &bound)
+                                    && let Scan::Bitmap {
+                                        estimate: Some(cands),
+                                        ..
+                                    } = bitmap.as_ref()
+                                    && *cands <= n as u64
                                 {
-                                    // The index's own rows cannot be estimated: today's rule.
-                                    None => ordered.scan,
-                                    Some(visited) => {
-                                        let alternative = alternative();
-                                        unbounded_ordered_or_cheaper(
-                                            reader,
-                                            table,
-                                            &def,
-                                            &indexes,
-                                            &bound,
-                                            ordered.scan,
-                                            visited,
-                                            alternative,
-                                        )
+                                    *bitmap
+                                } else {
+                                    ordered.scan
+                                }
+                            }
+                            Some(ordered) => {
+                                if let Some(pk_scan) = pk_filter_limit() {
+                                    pk_scan
+                                } else {
+                                    match ordered_estimate(
+                                        reader,
+                                        table,
+                                        &def,
+                                        &indexes,
+                                        &ordered.scan,
+                                    ) {
+                                        // The index's own rows cannot be estimated: today's rule.
+                                        None => ordered.scan,
+                                        Some(visited) => {
+                                            let alternative = alternative();
+                                            unbounded_ordered_or_cheaper(
+                                                reader,
+                                                table,
+                                                &def,
+                                                &indexes,
+                                                &bound,
+                                                ordered.scan,
+                                                visited,
+                                                alternative,
+                                            )
+                                        }
                                     }
                                 }
                             }
                             None => {
-                                let alternative = alternative();
-                                select_bitmap(reader, table, &def, &indexes, &bound)
-                                    .unwrap_or(alternative)
+                                if let Some(pk_scan) = pk_filter_limit() {
+                                    pk_scan
+                                } else {
+                                    let alternative = alternative();
+                                    select_bitmap(reader, table, &def, &indexes, &bound)
+                                        .unwrap_or(alternative)
+                                }
                             }
                         }
                     }
