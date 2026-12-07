@@ -1,35 +1,67 @@
 //! Native inverted roaring-bitmap Full-Text Search index (Phase 56, ISS-0027).
 //!
 //! Designed for embedded HTAP and faceted catalog search under tight memory budgets
-//! (e.g. 1,000,000 products inside 512 MiB RAM):
+//! (e.g. 1,000,000 products with unique SKU tokens inside 512 MiB RAM):
 //!
 //! - **Normalization:** ASCII lowercasing, Latin diacritics folding (`á→a`, `č→c`, `ř→r`,
-//!   `ü→u`, `é→e`, …), and hyphen/slash compound folding so `"wifi"` matches `"Wi-Fi 7"` and
-//!   `"usbc"` matches `"USB-C"`.
-//! - **Inverted roaring bitmaps:** `BTreeMap<Box<str>, RoaringBitmap>` over `u32` document IDs,
-//!   giving ~10–18 MiB RAM at 1M documents and microsecond bitwise intersections with
-//!   faceted bitmap filters.
-//! - **Matching:** Multi-token AND, exact + prefix expansion via `BTreeMap::range`, and
-//!   Damerau-Levenshtein edit-distance-1 typo fallback when a token (len ≥ 4) has no exact or
-//!   prefix match.
+//!   `ü→u`, `é→e`, …), light English plural stemming, and hyphen/slash compound folding so
+//!   `"wifi"` matches `"Wi-Fi 7"` and `"usbc"` matches `"USB-C"`.
+//! - **Lazy disk-backed blocked dictionary (`RZFTS003`, format v3):** Persisted `.fts` segments
+//!   store a compact front-coded sorted term dictionary in 128-term CRC32C-checked blocks with
+//!   a tiny sparse index loaded at open (`O(vocab / 128)` RAM). Singleton postings (`df == 1`,
+//!   such as unique SKUs) are stored inline as a 4-byte `doc_id` inside the dictionary entry
+//!   (zero extra disk I/O), while multi-doc roaring bitmaps are loaded on demand into a bounded
+//!   cache. Live commits write into a small in-memory delta + tombstone bitmap merged lazily on
+//!   query and streamed out in a single sequential pass on checkpoint.
+//! - **Matching:** Multi-token AND, exact + prefix expansion, and Damerau-Levenshtein
+//!   edit-distance-1 typo fallback when a token (len ≥ 4) has no exact or prefix match.
 //! - **Ranking:** BM25 (`k1 = 1.2`, `b = 0.75`) with 2× title-field boost and exact-match
 //!   boost, bounded over top candidates so broad queries stay sub-5 ms even at 1M documents.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 
+use rizzdb_base::sync::{Arc, Mutex, lock};
+use rizzdb_core::{Error, Result};
+use rizzdb_log::VfsReadFile;
 use roaring::RoaringBitmap;
 
 /// Maximum prefix terms expanded per query token (prevents 1-char prefixes from unioning the
 /// entire vocabulary).
 const MAX_PREFIX_EXPANSIONS: usize = 64;
 
-/// The `.fts` file format version: 2 since Phase 63's stemming (the file holds the terms, so a
-/// file of another tokenizer must not load; it is rebuilt from the table).
-const FORMAT_VERSION: u32 = 2;
+/// Magic header & footer tag for lazy disk-backed blocked `.fts` files.
+const MAGIC_V3: &[u8; 8] = b"RZFTS003";
+
+/// The `.fts` file format version: 3 uses a lazy disk-backed front-coded term dictionary with
+/// inline singleton postings and CRC32C-checked on-demand blocks; older versions (1, 2) are
+/// automatically rebuilt on open.
+const FORMAT_VERSION: u32 = 3;
+
+/// Number of sorted terms packed into each front-coded dictionary block.
+const DICT_BLOCK_TERMS: usize = 128;
+
+/// Fixed footer length in bytes at the end of a v3 `.fts` file.
+const FOOTER_LEN: usize = 76;
+
+/// Header length in bytes at offset 0 of a v3 `.fts` file (`MAGIC_V3` + `FORMAT_VERSION`).
+const HEADER_LEN: usize = 12;
+
+/// Maximum decoded dictionary blocks retained in the per-segment bounded cache.
+const MAX_CACHED_DICT_BLOCKS: usize = 64;
+
+/// Maximum deserialized roaring bitmaps retained in the per-segment bounded posting cache.
+const MAX_CACHED_POSTINGS: usize = 256;
+
+/// Maximum aggregate serialized bytes retained in the per-segment bounded posting cache.
+const MAX_CACHED_POSTING_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum typo-matched vocabulary terms unioned per query token.
 const MAX_TYPO_EXPANSIONS: usize = 16;
+
+/// Vocabulary threshold above which typo fallback probes exact distance-1 candidates instead
+/// of scanning every dictionary block.
+const TYPO_SCAN_VOCAB_LIMIT: usize = 4_096;
 
 /// Maximum candidate documents scored with BM25 per query (keeps broad queries like `"pro"` on
 /// 1M docs fast while still returning exact `total_hits` and `matched_bitmap`).
@@ -253,13 +285,498 @@ impl PartialOrd for ScoredDoc {
     }
 }
 
-/// Compact in-memory inverted roaring-bitmap Full-Text Search index.
+/// Compact in-memory posting set that avoids heap-allocating a `RoaringBitmap` for singleton
+/// terms (such as unique SKU codes).
+#[derive(Clone, Debug)]
+enum PostingSet {
+    One(u32),
+    Many(RoaringBitmap),
+}
+
+impl PostingSet {
+    fn insert(&mut self, doc_id: u32) {
+        match self {
+            Self::One(existing) => {
+                if *existing != doc_id {
+                    let mut bm = RoaringBitmap::new();
+                    bm.insert(*existing);
+                    bm.insert(doc_id);
+                    *self = Self::Many(bm);
+                }
+            }
+            Self::Many(bm) => {
+                bm.insert(doc_id);
+            }
+        }
+    }
+
+    fn remove(&mut self, doc_id: u32) -> bool {
+        match self {
+            Self::One(existing) => *existing != doc_id,
+            Self::Many(bm) => {
+                bm.remove(doc_id);
+                if bm.len() == 1
+                    && let Some(only) = bm.iter().next()
+                {
+                    *self = Self::One(only);
+                    return true;
+                }
+                !bm.is_empty()
+            }
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(bm) => bm.len(),
+        }
+    }
+
+    fn to_bitmap(&self) -> RoaringBitmap {
+        match self {
+            Self::One(id) => {
+                let mut bm = RoaringBitmap::new();
+                bm.insert(*id);
+                bm
+            }
+            Self::Many(bm) => bm.clone(),
+        }
+    }
+
+    fn union_into(&self, dst: &mut RoaringBitmap) {
+        match self {
+            Self::One(id) => {
+                dst.insert(*id);
+            }
+            Self::Many(bm) => {
+                *dst |= bm;
+            }
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::One(_) => 0,
+            Self::Many(bm) => bm.serialized_size(),
+        }
+    }
+}
+
+/// Sparse index entry pointing to one 128-term front-coded dictionary block on disk.
+#[derive(Clone, Debug)]
+struct SparseBlockRef {
+    first_term: Box<str>,
+    block_off: u64,
+    block_len: u32,
+}
+
+/// On-disk posting pointer inside a decoded dictionary entry.
+#[derive(Clone, Copy, Debug)]
+enum DiskPostingRef {
+    Singleton(u32),
+    Range { df: u32, offset: u64, len: u32 },
+}
+
+impl DiskPostingRef {
+    fn df(self) -> u64 {
+        match self {
+            Self::Singleton(_) => 1,
+            Self::Range { df, .. } => u64::from(df),
+        }
+    }
+}
+
+/// One decoded term entry from a dictionary block.
+#[derive(Clone, Debug)]
+struct DictEntry {
+    term: Box<str>,
+    all: DiskPostingRef,
+    title: Option<DiskPostingRef>,
+}
+
+/// Simple bounded FIFO cache (deterministic, zero extra dependencies, loom-safe under `Mutex`).
+struct BoundedCache<K: Eq + std::hash::Hash + Clone, V> {
+    map: HashMap<K, (V, usize)>,
+    order: VecDeque<K>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&self, k: &K) -> Option<V> {
+        self.map.get(k).map(|(v, _)| v.clone())
+    }
+
+    fn insert(&mut self, k: K, v: V, bytes: usize) {
+        if self.map.contains_key(&k) {
+            return;
+        }
+        while !self.order.is_empty()
+            && (self.map.len() >= self.max_entries
+                || (self.total_bytes + bytes > self.max_bytes && !self.map.is_empty()))
+        {
+            if let Some(old_k) = self.order.pop_front()
+                && let Some((_, old_b)) = self.map.remove(&old_k)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(old_b);
+            }
+        }
+        self.total_bytes += bytes;
+        self.order.push_back(k.clone());
+        self.map.insert(k, (v, bytes));
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+/// Immutable lazy disk-backed FTS segment (`RZFTS003`).
+struct DiskFtsSegment {
+    file_name: String,
+    reader: Box<dyn VfsReadFile>,
+    file_len: u64,
+    vocab_size: usize,
+    blocks: Vec<SparseBlockRef>,
+    block_cache: Mutex<BoundedCache<usize, Arc<Vec<DictEntry>>>>,
+    posting_cache: Mutex<BoundedCache<(u64, u32), Arc<RoaringBitmap>>>,
+}
+
+impl std::fmt::Debug for DiskFtsSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskFtsSegment")
+            .field("file_name", &self.file_name)
+            .field("file_len", &self.file_len)
+            .field("vocab_size", &self.vocab_size)
+            .field("blocks", &self.blocks.len())
+            .finish()
+    }
+}
+
+impl DiskFtsSegment {
+    fn corrupt(&self, offset: u64, reason: &str) -> Error {
+        Error::StorageCorrupted {
+            file: self.file_name.clone(),
+            offset,
+            reason: reason.to_owned(),
+        }
+    }
+
+    fn sparse_index_bytes(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| b.first_term.len() + std::mem::size_of::<SparseBlockRef>())
+            .sum()
+    }
+
+    fn memory_bytes(&self) -> usize {
+        let bc = lock(&self.block_cache).total_bytes();
+        let pc = lock(&self.posting_cache).total_bytes();
+        self.sparse_index_bytes() + bc + pc
+    }
+
+    /// Finds the index of the dictionary block that could contain `term` (or `None` if `term`
+    /// sorts before the first term in the segment).
+    fn block_for_term(&self, term: &str) -> Option<usize> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        match self
+            .blocks
+            .binary_search_by(|b| b.first_term.as_ref().cmp(term))
+        {
+            Ok(i) => Some(i),
+            Err(0) => None,
+            Err(i) => Some(i - 1),
+        }
+    }
+
+    /// Finds the first dictionary block that could contain any term starting with `prefix`.
+    fn first_block_for_prefix(&self, prefix: &str) -> usize {
+        match self
+            .blocks
+            .binary_search_by(|b| b.first_term.as_ref().cmp(prefix))
+        {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        }
+    }
+
+    fn read_dict_block(&self, block_idx: usize) -> Result<Arc<Vec<DictEntry>>> {
+        if let Some(hit) = lock(&self.block_cache).get(&block_idx) {
+            return Ok(hit);
+        }
+        let b = &self.blocks[block_idx];
+        let raw = self.reader.read_at(b.block_off, b.block_len as usize)?;
+        if raw.len() != b.block_len as usize || raw.len() < 6 {
+            return Err(self.corrupt(b.block_off, "truncated fts dict block"));
+        }
+        let body_len = raw.len() - 4;
+        let expected_crc = u32::from_le_bytes(raw[body_len..].try_into().expect("4-byte crc"));
+        if crc32c::crc32c(&raw[..body_len]) != expected_crc {
+            return Err(self.corrupt(b.block_off + body_len as u64, "fts dict block crc mismatch"));
+        }
+
+        let mut pos = 0usize;
+        let read_u8 = |p: &mut usize| -> Result<u8> {
+            if *p + 1 > body_len {
+                return Err(self.corrupt(b.block_off + *p as u64, "truncated u8 in dict block"));
+            }
+            let v = raw[*p];
+            *p += 1;
+            Ok(v)
+        };
+        let read_u16 = |p: &mut usize| -> Result<u16> {
+            if *p + 2 > body_len {
+                return Err(self.corrupt(b.block_off + *p as u64, "truncated u16 in dict block"));
+            }
+            let v = u16::from_le_bytes(raw[*p..*p + 2].try_into().expect("u16"));
+            *p += 2;
+            Ok(v)
+        };
+        let read_u32 = |p: &mut usize| -> Result<u32> {
+            if *p + 4 > body_len {
+                return Err(self.corrupt(b.block_off + *p as u64, "truncated u32 in dict block"));
+            }
+            let v = u32::from_le_bytes(raw[*p..*p + 4].try_into().expect("u32"));
+            *p += 4;
+            Ok(v)
+        };
+        let read_u64 = |p: &mut usize| -> Result<u64> {
+            if *p + 8 > body_len {
+                return Err(self.corrupt(b.block_off + *p as u64, "truncated u64 in dict block"));
+            }
+            let v = u64::from_le_bytes(raw[*p..*p + 8].try_into().expect("u64"));
+            *p += 8;
+            Ok(v)
+        };
+
+        let entry_count = read_u16(&mut pos)? as usize;
+        let mut entries = Vec::with_capacity(entry_count);
+        let mut prev_bytes: Vec<u8> = Vec::new();
+        let mut approx_bytes = entry_count * std::mem::size_of::<DictEntry>();
+
+        for _ in 0..entry_count {
+            let shared = read_u16(&mut pos)? as usize;
+            let suff_len = read_u16(&mut pos)? as usize;
+            if shared > prev_bytes.len() || pos + suff_len > body_len {
+                return Err(self.corrupt(
+                    b.block_off + pos as u64,
+                    "invalid prefix coding in dict block",
+                ));
+            }
+            prev_bytes.truncate(shared);
+            prev_bytes.extend_from_slice(&raw[pos..pos + suff_len]);
+            pos += suff_len;
+            let term_str = std::str::from_utf8(&prev_bytes).map_err(|_| {
+                self.corrupt(b.block_off + pos as u64, "invalid utf8 in dict block")
+            })?;
+            approx_bytes += term_str.len();
+
+            let flags = read_u8(&mut pos)?;
+            let all = if flags & 0x01 != 0 {
+                DiskPostingRef::Singleton(read_u32(&mut pos)?)
+            } else {
+                let df = read_u32(&mut pos)?;
+                let offset = read_u64(&mut pos)?;
+                let len = read_u32(&mut pos)?;
+                DiskPostingRef::Range { df, offset, len }
+            };
+            let title = if flags & 0x02 != 0 {
+                if flags & 0x04 != 0 {
+                    Some(DiskPostingRef::Singleton(read_u32(&mut pos)?))
+                } else {
+                    let df = read_u32(&mut pos)?;
+                    let offset = read_u64(&mut pos)?;
+                    let len = read_u32(&mut pos)?;
+                    Some(DiskPostingRef::Range { df, offset, len })
+                }
+            } else {
+                None
+            };
+            entries.push(DictEntry {
+                term: term_str.into(),
+                all,
+                title,
+            });
+        }
+        if pos != body_len {
+            return Err(self.corrupt(b.block_off + pos as u64, "trailing bytes in dict block"));
+        }
+
+        let arc = Arc::new(entries);
+        lock(&self.block_cache).insert(block_idx, Arc::clone(&arc), approx_bytes);
+        Ok(arc)
+    }
+
+    fn lookup_entry(&self, term: &str) -> Result<Option<DictEntry>> {
+        let Some(bi) = self.block_for_term(term) else {
+            return Ok(None);
+        };
+        let block = self.read_dict_block(bi)?;
+        match block.binary_search_by(|e| e.term.as_ref().cmp(term)) {
+            Ok(i) => Ok(Some(block[i].clone())),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn read_posting(&self, pref: DiskPostingRef) -> Result<Arc<RoaringBitmap>> {
+        match pref {
+            DiskPostingRef::Singleton(doc_id) => {
+                let mut bm = RoaringBitmap::new();
+                bm.insert(doc_id);
+                Ok(Arc::new(bm))
+            }
+            DiskPostingRef::Range { offset, len, .. } => {
+                let key = (offset, len);
+                if let Some(hit) = lock(&self.posting_cache).get(&key) {
+                    return Ok(hit);
+                }
+                let raw_len = (len as usize) + 4;
+                let raw = self.reader.read_at(offset, raw_len)?;
+                if raw.len() != raw_len {
+                    return Err(self.corrupt(offset, "truncated fts posting bitmap"));
+                }
+                let expected_crc =
+                    u32::from_le_bytes(raw[len as usize..].try_into().expect("4-byte crc"));
+                if crc32c::crc32c(&raw[..len as usize]) != expected_crc {
+                    return Err(self.corrupt(offset + u64::from(len), "fts posting crc mismatch"));
+                }
+                let bm = RoaringBitmap::deserialize_from(&raw[..len as usize])
+                    .map_err(|_| self.corrupt(offset, "corrupt roaring bitmap in fts file"))?;
+                let arc = Arc::new(bm);
+                lock(&self.posting_cache).insert(key, Arc::clone(&arc), len as usize + 64);
+                Ok(arc)
+            }
+        }
+    }
+}
+
+/// In-memory `VfsReadFile` adapter so [`FtsIndex::decode_with_ts`] works over `&[u8]`.
+struct SliceReadFile(Box<[u8]>);
+
+impl VfsReadFile for SliceReadFile {
+    fn len(&self) -> Result<u64> {
+        Ok(self.0.len() as u64)
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let start = usize::try_from(offset)
+            .unwrap_or(self.0.len())
+            .min(self.0.len());
+        let end = start.saturating_add(len).min(self.0.len());
+        Ok(self.0[start..end].to_vec())
+    }
+}
+
+/// Buffered sequential writer used to stream v3 `.fts` files with O(1) memory.
+struct StreamWriter<'a, F: FnMut(&[u8]) -> Result<()>> {
+    sink: &'a mut F,
+    buf: Vec<u8>,
+    written: u64,
+}
+
+impl<'a, F: FnMut(&[u8]) -> Result<()>> StreamWriter<'a, F> {
+    fn new(sink: &'a mut F) -> Self {
+        Self {
+            sink,
+            buf: Vec::with_capacity(64 * 1024),
+            written: 0,
+        }
+    }
+
+    fn offset(&self) -> u64 {
+        self.written + self.buf.len() as u64
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        if self.buf.len() + data.len() > 64 * 1024 {
+            self.flush()?;
+        }
+        if data.len() > 64 * 1024 {
+            (self.sink)(data)?;
+            self.written += data.len() as u64;
+        } else {
+            self.buf.extend_from_slice(data);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.buf.is_empty() {
+            (self.sink)(&self.buf)?;
+            self.written += self.buf.len() as u64;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+/// Streaming cursor over all sorted entries of an optional [`DiskFtsSegment`] (reads one
+/// 128-term block at a time during checkpoint merge).
+struct BaseTermCursor<'a> {
+    seg: &'a DiskFtsSegment,
+    block_idx: usize,
+    entry_idx: usize,
+    cur_block: Option<Arc<Vec<DictEntry>>>,
+}
+
+impl<'a> BaseTermCursor<'a> {
+    fn new(seg: &'a DiskFtsSegment) -> Self {
+        Self {
+            seg,
+            block_idx: 0,
+            entry_idx: 0,
+            cur_block: None,
+        }
+    }
+
+    fn next_entry(&mut self) -> Result<Option<DictEntry>> {
+        loop {
+            if let Some(ref blk) = self.cur_block {
+                if self.entry_idx < blk.len() {
+                    let e = blk[self.entry_idx].clone();
+                    self.entry_idx += 1;
+                    return Ok(Some(e));
+                }
+                self.cur_block = None;
+                self.block_idx += 1;
+                self.entry_idx = 0;
+            }
+            if self.block_idx >= self.seg.blocks.len() {
+                return Ok(None);
+            }
+            self.cur_block = Some(self.seg.read_dict_block(self.block_idx)?);
+        }
+    }
+}
+
+/// Compact hybrid inverted roaring-bitmap Full-Text Search index: an optional lazy disk-backed
+/// base segment (`RZFTS003`) overlaid with a small in-memory delta and tombstone bitmap for
+/// recent commits.
 #[derive(Clone, Debug, Default)]
 pub struct FtsIndex {
-    /// Term -> roaring bitmap of all documents containing the term (title or body).
-    postings: BTreeMap<Box<str>, RoaringBitmap>,
-    /// Term -> roaring bitmap of documents containing the term in the primary/title field.
-    title_postings: BTreeMap<Box<str>, RoaringBitmap>,
+    /// Immutable lazy disk-backed segment (populated on `open_reader` / after `persist_one`).
+    base: Option<Arc<DiskFtsSegment>>,
+    /// In-memory delta: term -> posting set of documents added/updated since `base`.
+    postings: BTreeMap<Box<str>, PostingSet>,
+    /// In-memory delta: term -> title-field posting set since `base`.
+    title_postings: BTreeMap<Box<str>, PostingSet>,
+    /// Document IDs deleted or replaced since `base` (subtracted from `base` postings on read).
+    tombstones: RoaringBitmap,
     /// Dense document token lengths indexed by `doc_id` (`0` = absent/removed).
     doc_lengths: Vec<u16>,
     /// Number of live indexed documents.
@@ -279,9 +796,18 @@ impl FtsIndex {
         self.doc_count
     }
 
-    /// Number of distinct normalized terms in the vocabulary.
+    /// Approximate number of distinct normalized terms in the vocabulary.
     pub fn vocab_size(&self) -> usize {
-        self.postings.len()
+        match &self.base {
+            None => self.postings.len(),
+            Some(seg) => {
+                if self.postings.is_empty() {
+                    seg.vocab_size
+                } else {
+                    seg.vocab_size.max(self.postings.len())
+                }
+            }
+        }
     }
 
     /// Inserts or replaces document `doc_id` with `title` (2× BM25 boost) and `body` text.
@@ -298,32 +824,29 @@ impl FtsIndex {
 
         for tok in &title_tokens {
             if seen_title.insert(tok.as_str()) {
-                if let Some(bm) = self.title_postings.get_mut(tok.as_str()) {
-                    bm.insert(doc_id);
+                if let Some(ps) = self.title_postings.get_mut(tok.as_str()) {
+                    ps.insert(doc_id);
                 } else {
-                    let mut bm = RoaringBitmap::new();
-                    bm.insert(doc_id);
-                    self.title_postings.insert(tok.clone().into_boxed_str(), bm);
+                    self.title_postings
+                        .insert(tok.clone().into_boxed_str(), PostingSet::One(doc_id));
                 }
             }
             if seen_all.insert(tok.as_str()) {
-                if let Some(bm) = self.postings.get_mut(tok.as_str()) {
-                    bm.insert(doc_id);
+                if let Some(ps) = self.postings.get_mut(tok.as_str()) {
+                    ps.insert(doc_id);
                 } else {
-                    let mut bm = RoaringBitmap::new();
-                    bm.insert(doc_id);
-                    self.postings.insert(tok.clone().into_boxed_str(), bm);
+                    self.postings
+                        .insert(tok.clone().into_boxed_str(), PostingSet::One(doc_id));
                 }
             }
         }
         for tok in &body_tokens {
             if seen_all.insert(tok.as_str()) {
-                if let Some(bm) = self.postings.get_mut(tok.as_str()) {
-                    bm.insert(doc_id);
+                if let Some(ps) = self.postings.get_mut(tok.as_str()) {
+                    ps.insert(doc_id);
                 } else {
-                    let mut bm = RoaringBitmap::new();
-                    bm.insert(doc_id);
-                    self.postings.insert(tok.clone().into_boxed_str(), bm);
+                    self.postings
+                        .insert(tok.clone().into_boxed_str(), PostingSet::One(doc_id));
                 }
             }
         }
@@ -347,14 +870,15 @@ impl FtsIndex {
         self.doc_lengths[idx] = 0;
         self.doc_count = self.doc_count.saturating_sub(1);
         self.total_doc_len = self.total_doc_len.saturating_sub(u64::from(dl));
-        self.postings.retain(|_, bm| {
-            bm.remove(doc_id);
-            !bm.is_empty()
-        });
-        self.title_postings.retain(|_, bm| {
-            bm.remove(doc_id);
-            !bm.is_empty()
-        });
+        if self.base.is_some() {
+            self.tombstones.insert(doc_id);
+        }
+        if !self.postings.is_empty() {
+            self.postings.retain(|_, ps| ps.remove(doc_id));
+        }
+        if !self.title_postings.is_empty() {
+            self.title_postings.retain(|_, ps| ps.remove(doc_id));
+        }
     }
 
     /// Shrinks internal vector allocations after bulk loading.
@@ -362,169 +886,651 @@ impl FtsIndex {
         self.doc_lengths.shrink_to_fit();
     }
 
-    /// Approximate heap memory footprint in bytes.
+    /// Approximate heap memory footprint in bytes (including sparse index and bounded caches).
     pub fn memory_bytes(&self) -> usize {
-        let map_bytes = |m: &BTreeMap<Box<str>, RoaringBitmap>| -> usize {
+        let map_bytes = |m: &BTreeMap<Box<str>, PostingSet>| -> usize {
             m.iter()
-                .map(|(k, bm)| k.len() + 48 + bm.serialized_size())
+                .map(|(k, ps)| k.len() + 32 + ps.approx_bytes())
                 .sum()
         };
-        map_bytes(&self.postings)
+        let base_bytes = self.base.as_ref().map_or(0, |s| s.memory_bytes());
+        base_bytes
+            + map_bytes(&self.postings)
             + map_bytes(&self.title_postings)
+            + self.tombstones.serialized_size()
             + self.doc_lengths.capacity() * std::mem::size_of::<u16>()
     }
 
-    /// Encodes this [`FtsIndex`] and its covered `persisted_ts` into a self-describing,
-    /// CRC32C-checked binary buffer (`RZFTS001`, format version 2 since Phase 63).
-    pub fn encode_with_ts(&self, persisted_ts: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.memory_bytes().min(64 * 1024 * 1024));
-        out.extend_from_slice(b"RZFTS001");
-        // Format version 2 (Phase 63): stemmed terms; a version 1 file is rebuilt on open.
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        out.extend_from_slice(&persisted_ts.to_le_bytes());
-        out.extend_from_slice(&self.doc_count.to_le_bytes());
-        out.extend_from_slice(&self.total_doc_len.to_le_bytes());
-
-        // Dense doc_lengths (2 B/doc; 1M docs = 2 MiB).
-        out.extend_from_slice(&(self.doc_lengths.len() as u32).to_le_bytes());
-        for &dl in &self.doc_lengths {
-            out.extend_from_slice(&dl.to_le_bytes());
-        }
-
-        let write_map = |out: &mut Vec<u8>, m: &BTreeMap<Box<str>, RoaringBitmap>| {
-            out.extend_from_slice(&(m.len() as u32).to_le_bytes());
-            for (term, bm) in m {
-                let tb = term.as_bytes();
-                out.extend_from_slice(&(tb.len() as u16).to_le_bytes());
-                out.extend_from_slice(tb);
-                let sz = bm.serialized_size();
-                out.extend_from_slice(&(sz as u32).to_le_bytes());
-                let start = out.len();
-                out.reserve(sz);
-                let _ = bm.serialize_into(&mut *out);
-                debug_assert_eq!(out.len() - start, sz);
-            }
-        };
-        write_map(&mut out, &self.postings);
-        write_map(&mut out, &self.title_postings);
-
-        let crc = crc32c::crc32c(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out
-    }
-
-    /// Decodes a CRC32C-checked `RZFTS001` buffer written by [`FtsIndex::encode_with_ts`].
+    /// Streams this [`FtsIndex`] (merging any lazy disk base + live delta + tombstones in O(1)
+    /// memory) and its `persisted_ts` into an append-only byte sink in format v3 (`RZFTS003`).
     ///
     /// # Errors
     ///
-    /// Returns [`rizzdb_core::Error::StorageCorrupted`] on bad magic, unsupported version,
-    /// checksum mismatch, or truncated payload.
-    pub fn decode_with_ts(file: &str, bytes: &[u8]) -> rizzdb_core::Result<(u64, Self)> {
-        let corrupt = |offset: u64, reason: &str| rizzdb_core::Error::StorageCorrupted {
+    /// Propagates sink I/O errors or disk-segment read errors.
+    pub fn write_with_ts<F>(&self, persisted_ts: u64, mut sink: F) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let mut w = StreamWriter::new(&mut sink);
+
+        // 1. Fixed 12-byte file header.
+        w.write_all(MAGIC_V3)?;
+        w.write_all(&FORMAT_VERSION.to_le_bytes())?;
+
+        // 2. Dense doc_lengths section with CRC32C.
+        let doc_lengths_offset = w.offset();
+        let mut dl_crc = 0u32;
+        for &dl in &self.doc_lengths {
+            let b = dl.to_le_bytes();
+            dl_crc = crc32c::crc32c_append(dl_crc, &b);
+            w.write_all(&b)?;
+        }
+        w.write_all(&dl_crc.to_le_bytes())?;
+
+        // 3. Streaming 2-way merge of base disk segment (minus tombstones) and live delta.
+        let mut base_cur = self.base.as_deref().map(BaseTermCursor::new);
+        let mut base_next = match base_cur.as_mut() {
+            Some(c) => c.next_entry()?,
+            None => None,
+        };
+        let mut delta_iter = self.postings.iter().peekable();
+
+        let mut vocab_size: u32 = 0;
+        let mut sparse_index: Vec<SparseBlockRef> = Vec::new();
+        let mut pending_block: Vec<DictEntry> = Vec::with_capacity(DICT_BLOCK_TERMS);
+
+        let flush_block = |w: &mut StreamWriter<'_, F>,
+                           pending: &mut Vec<DictEntry>,
+                           sparse: &mut Vec<SparseBlockRef>|
+         -> Result<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let block_off = w.offset();
+            let first_term = pending[0].term.clone();
+            let mut blk = Vec::with_capacity(pending.len() * 24 + 8);
+            blk.extend_from_slice(&(pending.len() as u16).to_le_bytes());
+            let mut prev: &[u8] = &[];
+            for e in pending.iter() {
+                let tb = e.term.as_bytes();
+                let shared = prev
+                    .iter()
+                    .zip(tb.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(u16::MAX as usize);
+                let suffix = &tb[shared..];
+                blk.extend_from_slice(&(shared as u16).to_le_bytes());
+                blk.extend_from_slice(&(suffix.len() as u16).to_le_bytes());
+                blk.extend_from_slice(suffix);
+
+                let mut flags = 0u8;
+                if matches!(e.all, DiskPostingRef::Singleton(_)) {
+                    flags |= 0x01;
+                }
+                if let Some(t) = e.title {
+                    flags |= 0x02;
+                    if matches!(t, DiskPostingRef::Singleton(_)) {
+                        flags |= 0x04;
+                    }
+                }
+                blk.push(flags);
+                match e.all {
+                    DiskPostingRef::Singleton(id) => blk.extend_from_slice(&id.to_le_bytes()),
+                    DiskPostingRef::Range { df, offset, len } => {
+                        blk.extend_from_slice(&df.to_le_bytes());
+                        blk.extend_from_slice(&offset.to_le_bytes());
+                        blk.extend_from_slice(&len.to_le_bytes());
+                    }
+                }
+                if let Some(t) = e.title {
+                    match t {
+                        DiskPostingRef::Singleton(id) => blk.extend_from_slice(&id.to_le_bytes()),
+                        DiskPostingRef::Range { df, offset, len } => {
+                            blk.extend_from_slice(&df.to_le_bytes());
+                            blk.extend_from_slice(&offset.to_le_bytes());
+                            blk.extend_from_slice(&len.to_le_bytes());
+                        }
+                    }
+                }
+                prev = tb;
+            }
+            let crc = crc32c::crc32c(&blk);
+            blk.extend_from_slice(&crc.to_le_bytes());
+            let block_len = blk.len() as u32;
+            w.write_all(&blk)?;
+            sparse.push(SparseBlockRef {
+                first_term,
+                block_off,
+                block_len,
+            });
+            pending.clear();
+            Ok(())
+        };
+
+        let write_posting_bm =
+            |w: &mut StreamWriter<'_, F>, bm: &RoaringBitmap| -> Result<Option<DiskPostingRef>> {
+                let n = bm.len();
+                if n == 0 {
+                    return Ok(None);
+                }
+                if n == 1
+                    && let Some(only) = bm.iter().next()
+                {
+                    return Ok(Some(DiskPostingRef::Singleton(only)));
+                }
+                let mut tmp = Vec::with_capacity(bm.serialized_size());
+                let _ = bm.serialize_into(&mut tmp);
+                let offset = w.offset();
+                let len = tmp.len() as u32;
+                let crc = crc32c::crc32c(&tmp);
+                w.write_all(&tmp)?;
+                w.write_all(&crc.to_le_bytes())?;
+                Ok(Some(DiskPostingRef::Range {
+                    df: n.min(u64::from(u32::MAX)) as u32,
+                    offset,
+                    len,
+                }))
+            };
+
+        let write_posting_set =
+            |w: &mut StreamWriter<'_, F>, ps: &PostingSet| -> Result<Option<DiskPostingRef>> {
+                match ps {
+                    PostingSet::One(id) => Ok(Some(DiskPostingRef::Singleton(*id))),
+                    PostingSet::Many(bm) => write_posting_bm(w, bm),
+                }
+            };
+
+        loop {
+            enum Pick {
+                Base,
+                Delta,
+                Both,
+                Done,
+            }
+            let pick = match (&base_next, delta_iter.peek()) {
+                (Some(b), Some((d, _))) => match b.term.as_ref().cmp(d.as_ref()) {
+                    Ordering::Less => Pick::Base,
+                    Ordering::Greater => Pick::Delta,
+                    Ordering::Equal => Pick::Both,
+                },
+                (Some(_), None) => Pick::Base,
+                (None, Some(_)) => Pick::Delta,
+                (None, None) => Pick::Done,
+            };
+
+            let maybe_entry: Option<DictEntry> = match pick {
+                Pick::Done => break,
+                Pick::Delta => {
+                    let (term, ps) = delta_iter.next().expect("peeked");
+                    if let Some(all_ref) = write_posting_set(&mut w, ps)? {
+                        let title_ref = match self.title_postings.get(term.as_ref()) {
+                            Some(tps) => write_posting_set(&mut w, tps)?,
+                            None => None,
+                        };
+                        Some(DictEntry {
+                            term: term.clone(),
+                            all: all_ref,
+                            title: title_ref,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Pick::Base => {
+                    let b = base_next.take().expect("base_next");
+                    base_next = match base_cur.as_mut() {
+                        Some(c) => c.next_entry()?,
+                        None => None,
+                    };
+                    let seg = self.base.as_deref().expect("base seg");
+                    let mut all_bm = seg.read_posting(b.all)?.as_ref().clone();
+                    if !self.tombstones.is_empty() {
+                        all_bm -= &self.tombstones;
+                    }
+                    if let Some(all_ref) = write_posting_bm(&mut w, &all_bm)? {
+                        let title_ref = if let Some(tp) = b.title {
+                            let mut t_bm = seg.read_posting(tp)?.as_ref().clone();
+                            if !self.tombstones.is_empty() {
+                                t_bm -= &self.tombstones;
+                            }
+                            write_posting_bm(&mut w, &t_bm)?
+                        } else {
+                            None
+                        };
+                        Some(DictEntry {
+                            term: b.term,
+                            all: all_ref,
+                            title: title_ref,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Pick::Both => {
+                    let b = base_next.take().expect("base_next");
+                    base_next = match base_cur.as_mut() {
+                        Some(c) => c.next_entry()?,
+                        None => None,
+                    };
+                    let (term, ps) = delta_iter.next().expect("peeked");
+                    let seg = self.base.as_deref().expect("base seg");
+                    let mut all_bm = seg.read_posting(b.all)?.as_ref().clone();
+                    if !self.tombstones.is_empty() {
+                        all_bm -= &self.tombstones;
+                    }
+                    ps.union_into(&mut all_bm);
+                    if let Some(all_ref) = write_posting_bm(&mut w, &all_bm)? {
+                        let mut t_bm = if let Some(tp) = b.title {
+                            let mut bm = seg.read_posting(tp)?.as_ref().clone();
+                            if !self.tombstones.is_empty() {
+                                bm -= &self.tombstones;
+                            }
+                            bm
+                        } else {
+                            RoaringBitmap::new()
+                        };
+                        if let Some(tps) = self.title_postings.get(term.as_ref()) {
+                            tps.union_into(&mut t_bm);
+                        }
+                        let title_ref = write_posting_bm(&mut w, &t_bm)?;
+                        Some(DictEntry {
+                            term: term.clone(),
+                            all: all_ref,
+                            title: title_ref,
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(entry) = maybe_entry {
+                vocab_size += 1;
+                pending_block.push(entry);
+                if pending_block.len() >= DICT_BLOCK_TERMS {
+                    flush_block(&mut w, &mut pending_block, &mut sparse_index)?;
+                }
+            }
+        }
+        flush_block(&mut w, &mut pending_block, &mut sparse_index)?;
+
+        // 4. Sparse dictionary index with CRC32C.
+        let dict_index_offset = w.offset();
+        let dict_block_count = sparse_index.len() as u32;
+        let mut idx_crc = 0u32;
+        for b in &sparse_index {
+            let tb = b.first_term.as_bytes();
+            let tlen = (tb.len() as u16).to_le_bytes();
+            let off = b.block_off.to_le_bytes();
+            let len = b.block_len.to_le_bytes();
+            idx_crc = crc32c::crc32c_append(idx_crc, &tlen);
+            idx_crc = crc32c::crc32c_append(idx_crc, tb);
+            idx_crc = crc32c::crc32c_append(idx_crc, &off);
+            idx_crc = crc32c::crc32c_append(idx_crc, &len);
+            w.write_all(&tlen)?;
+            w.write_all(tb)?;
+            w.write_all(&off)?;
+            w.write_all(&len)?;
+        }
+        w.write_all(&idx_crc.to_le_bytes())?;
+        let dict_index_len = (w.offset() - dict_index_offset) as u32;
+
+        // 5. Fixed 76-byte CRC32C-checked footer.
+        let mut footer = [0u8; FOOTER_LEN];
+        footer[0..8].copy_from_slice(&persisted_ts.to_le_bytes());
+        footer[8..16].copy_from_slice(&self.doc_count.to_le_bytes());
+        footer[16..24].copy_from_slice(&self.total_doc_len.to_le_bytes());
+        footer[24..28].copy_from_slice(&(self.doc_lengths.len() as u32).to_le_bytes());
+        footer[28..36].copy_from_slice(&doc_lengths_offset.to_le_bytes());
+        footer[36..40].copy_from_slice(&vocab_size.to_le_bytes());
+        footer[40..44].copy_from_slice(&dict_block_count.to_le_bytes());
+        footer[44..52].copy_from_slice(&dict_index_offset.to_le_bytes());
+        footer[52..56].copy_from_slice(&dict_index_len.to_le_bytes());
+        footer[56..64].copy_from_slice(MAGIC_V3);
+        footer[64..68].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        // [68..72] reserved = 0
+        let f_crc = crc32c::crc32c(&footer[..72]);
+        footer[72..76].copy_from_slice(&f_crc.to_le_bytes());
+        w.write_all(&footer)?;
+        w.flush()
+    }
+
+    /// Encodes this [`FtsIndex`] and its covered `persisted_ts` into a self-describing,
+    /// CRC32C-checked v3 (`RZFTS003`) binary buffer.
+    pub fn encode_with_ts(&self, persisted_ts: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.memory_bytes().min(16 * 1024 * 1024));
+        let _ = self.write_with_ts(persisted_ts, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        });
+        out
+    }
+
+    /// Lazily opens a persisted v3 (`RZFTS003`) `.fts` file from a random-access
+    /// [`VfsReadFile`]: reads only the 12-byte header, 76-byte footer, `doc_lengths`, and the
+    /// tiny sparse block index (`O(vocab / 128)`), leaving dictionary blocks and posting bitmaps
+    /// on disk until queried.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageCorrupted`] on bad magic, unsupported version, checksum mismatch,
+    /// or truncated metadata, or propagates VFS read errors.
+    pub fn open_reader(file: &str, reader: Box<dyn VfsReadFile>) -> Result<(u64, Self)> {
+        let corrupt = |offset: u64, reason: &str| Error::StorageCorrupted {
             file: file.to_owned(),
             offset,
             reason: reason.to_owned(),
         };
-        if bytes.len() < 8 + 4 + 8 + 8 + 8 + 4 + 4 {
-            return Err(corrupt(0, "truncated fts file header"));
+
+        let file_len = reader.len()?;
+        if file_len < (HEADER_LEN + FOOTER_LEN) as u64 {
+            return Err(corrupt(0, "truncated fts file"));
         }
-        if &bytes[..8] != b"RZFTS001" {
+
+        // 1. Verify leading magic & format version.
+        let hdr = reader.read_at(0, HEADER_LEN)?;
+        if hdr.len() != HEADER_LEN || &hdr[0..8] != MAGIC_V3 {
             return Err(corrupt(0, "invalid fts magic"));
         }
-        let body_len = bytes.len() - 4;
-        let expected_crc =
-            u32::from_le_bytes(bytes[body_len..bytes.len()].try_into().expect("4-byte crc"));
-        let actual_crc = crc32c::crc32c(&bytes[..body_len]);
-        if actual_crc != expected_crc {
-            return Err(corrupt(body_len as u64, "fts crc32c mismatch"));
-        }
-
-        let mut pos = 8usize;
-        let read_u16 = |p: &mut usize| -> rizzdb_core::Result<u16> {
-            if *p + 2 > body_len {
-                return Err(corrupt(*p as u64, "truncated u16"));
-            }
-            let v = u16::from_le_bytes(bytes[*p..*p + 2].try_into().expect("u16"));
-            *p += 2;
-            Ok(v)
-        };
-        let read_u32 = |p: &mut usize| -> rizzdb_core::Result<u32> {
-            if *p + 4 > body_len {
-                return Err(corrupt(*p as u64, "truncated u32"));
-            }
-            let v = u32::from_le_bytes(bytes[*p..*p + 4].try_into().expect("u32"));
-            *p += 4;
-            Ok(v)
-        };
-        let read_u64 = |p: &mut usize| -> rizzdb_core::Result<u64> {
-            if *p + 8 > body_len {
-                return Err(corrupt(*p as u64, "truncated u64"));
-            }
-            let v = u64::from_le_bytes(bytes[*p..*p + 8].try_into().expect("u64"));
-            *p += 8;
-            Ok(v)
-        };
-
-        let ver = read_u32(&mut pos)?;
-        if ver != FORMAT_VERSION {
+        let hdr_ver = u32::from_le_bytes(hdr[8..12].try_into().expect("u32"));
+        if hdr_ver != FORMAT_VERSION {
             return Err(corrupt(8, "unsupported fts format version"));
         }
-        let persisted_ts = read_u64(&mut pos)?;
-        let doc_count = read_u64(&mut pos)?;
-        let total_doc_len = read_u64(&mut pos)?;
 
-        let dl_len = read_u32(&mut pos)? as usize;
+        // 2. Verify trailing 76-byte footer & CRC32C.
+        let footer_off = file_len - FOOTER_LEN as u64;
+        let footer = reader.read_at(footer_off, FOOTER_LEN)?;
+        if footer.len() != FOOTER_LEN {
+            return Err(corrupt(footer_off, "truncated fts footer"));
+        }
+        let expected_fcrc = u32::from_le_bytes(footer[72..76].try_into().expect("crc"));
+        if crc32c::crc32c(&footer[..72]) != expected_fcrc {
+            return Err(corrupt(footer_off + 72, "fts footer crc32c mismatch"));
+        }
+        if &footer[56..64] != MAGIC_V3 {
+            return Err(corrupt(footer_off + 56, "invalid fts footer magic"));
+        }
+        let f_ver = u32::from_le_bytes(footer[64..68].try_into().expect("ver"));
+        if f_ver != FORMAT_VERSION {
+            return Err(corrupt(footer_off + 64, "unsupported fts footer version"));
+        }
+
+        let persisted_ts = u64::from_le_bytes(footer[0..8].try_into().expect("u64"));
+        let doc_count = u64::from_le_bytes(footer[8..16].try_into().expect("u64"));
+        let total_doc_len = u64::from_le_bytes(footer[16..24].try_into().expect("u64"));
+        let dl_len = u32::from_le_bytes(footer[24..28].try_into().expect("u32")) as usize;
+        let dl_offset = u64::from_le_bytes(footer[28..36].try_into().expect("u64"));
+        let vocab_size = u32::from_le_bytes(footer[36..40].try_into().expect("u32")) as usize;
+        let dict_block_count = u32::from_le_bytes(footer[40..44].try_into().expect("u32")) as usize;
+        let dict_index_offset = u64::from_le_bytes(footer[44..52].try_into().expect("u64"));
+        let dict_index_len = u32::from_le_bytes(footer[52..56].try_into().expect("u32")) as usize;
+
+        // 3. Read & verify dense doc_lengths section.
         let dl_bytes = dl_len
             .checked_mul(2)
-            .ok_or_else(|| corrupt(pos as u64, "doc_lengths overflow"))?;
-        if pos + dl_bytes > body_len {
-            return Err(corrupt(pos as u64, "truncated doc_lengths"));
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(|| corrupt(dl_offset, "doc_lengths overflow"))?;
+        if dl_offset + dl_bytes as u64 > footer_off {
+            return Err(corrupt(dl_offset, "doc_lengths out of bounds"));
+        }
+        let dl_raw = reader.read_at(dl_offset, dl_bytes)?;
+        if dl_raw.len() != dl_bytes {
+            return Err(corrupt(dl_offset, "truncated doc_lengths"));
+        }
+        let dl_body = dl_bytes - 4;
+        let dl_crc = u32::from_le_bytes(dl_raw[dl_body..].try_into().expect("crc"));
+        if crc32c::crc32c(&dl_raw[..dl_body]) != dl_crc {
+            return Err(corrupt(
+                dl_offset + dl_body as u64,
+                "fts doc_lengths crc mismatch",
+            ));
         }
         let mut doc_lengths = Vec::with_capacity(dl_len);
-        for &chunk in bytes[pos..pos + dl_bytes].as_chunks::<2>().0 {
+        for &chunk in dl_raw[..dl_body].as_chunks::<2>().0 {
             doc_lengths.push(u16::from_le_bytes(chunk));
         }
-        pos += dl_bytes;
 
-        let read_map = |p: &mut usize| -> rizzdb_core::Result<BTreeMap<Box<str>, RoaringBitmap>> {
-            let count = read_u32(p)? as usize;
-            let mut map = BTreeMap::new();
-            for _ in 0..count {
-                let tlen = read_u16(p)? as usize;
-                if *p + tlen > body_len {
-                    return Err(corrupt(*p as u64, "truncated fts term"));
-                }
-                let term = std::str::from_utf8(&bytes[*p..*p + tlen])
-                    .map_err(|_| corrupt(*p as u64, "invalid utf8 in fts term"))?;
-                *p += tlen;
-                let blen = read_u32(p)? as usize;
-                if *p + blen > body_len {
-                    return Err(corrupt(*p as u64, "truncated fts roaring bitmap"));
-                }
-                let bm = RoaringBitmap::deserialize_from(&bytes[*p..*p + blen])
-                    .map_err(|_| corrupt(*p as u64, "corrupt roaring bitmap in fts file"))?;
-                *p += blen;
-                map.insert(term.into(), bm);
-            }
-            Ok(map)
-        };
-
-        let postings = read_map(&mut pos)?;
-        let title_postings = read_map(&mut pos)?;
-        if pos != body_len {
-            return Err(corrupt(pos as u64, "trailing bytes in fts file"));
+        // 4. Read & verify sparse dictionary block index.
+        if dict_index_len < 4 || dict_index_offset + dict_index_len as u64 != footer_off {
+            return Err(corrupt(dict_index_offset, "dict_index out of bounds"));
         }
+        let idx_raw = reader.read_at(dict_index_offset, dict_index_len)?;
+        if idx_raw.len() != dict_index_len {
+            return Err(corrupt(dict_index_offset, "truncated dict_index"));
+        }
+        let idx_body = dict_index_len - 4;
+        let idx_crc = u32::from_le_bytes(idx_raw[idx_body..].try_into().expect("crc"));
+        if crc32c::crc32c(&idx_raw[..idx_body]) != idx_crc {
+            return Err(corrupt(
+                dict_index_offset + idx_body as u64,
+                "fts dict_index crc mismatch",
+            ));
+        }
+
+        let mut blocks = Vec::with_capacity(dict_block_count);
+        let mut pos = 0usize;
+        for _ in 0..dict_block_count {
+            if pos + 2 > idx_body {
+                return Err(corrupt(
+                    dict_index_offset + pos as u64,
+                    "truncated sparse term len",
+                ));
+            }
+            let tlen = u16::from_le_bytes(idx_raw[pos..pos + 2].try_into().expect("u16")) as usize;
+            pos += 2;
+            if pos + tlen + 12 > idx_body {
+                return Err(corrupt(
+                    dict_index_offset + pos as u64,
+                    "truncated sparse index entry",
+                ));
+            }
+            let term = std::str::from_utf8(&idx_raw[pos..pos + tlen]).map_err(|_| {
+                corrupt(dict_index_offset + pos as u64, "invalid utf8 in dict_index")
+            })?;
+            pos += tlen;
+            let block_off = u64::from_le_bytes(idx_raw[pos..pos + 8].try_into().expect("u64"));
+            pos += 8;
+            let block_len = u32::from_le_bytes(idx_raw[pos..pos + 4].try_into().expect("u32"));
+            pos += 4;
+            if block_off + u64::from(block_len) > dict_index_offset {
+                return Err(corrupt(
+                    dict_index_offset + pos as u64,
+                    "dict block offset out of bounds",
+                ));
+            }
+            blocks.push(SparseBlockRef {
+                first_term: term.into(),
+                block_off,
+                block_len,
+            });
+        }
+        if pos != idx_body {
+            return Err(corrupt(
+                dict_index_offset + pos as u64,
+                "trailing bytes in dict_index",
+            ));
+        }
+
+        let seg = Arc::new(DiskFtsSegment {
+            file_name: file.to_owned(),
+            reader,
+            file_len,
+            vocab_size,
+            blocks,
+            block_cache: Mutex::new(BoundedCache::new(
+                MAX_CACHED_DICT_BLOCKS,
+                MAX_CACHED_DICT_BLOCKS * 16 * 1024,
+            )),
+            posting_cache: Mutex::new(BoundedCache::new(
+                MAX_CACHED_POSTINGS,
+                MAX_CACHED_POSTING_BYTES,
+            )),
+        });
 
         Ok((
             persisted_ts,
             Self {
-                postings,
-                title_postings,
+                base: Some(seg),
+                postings: BTreeMap::new(),
+                title_postings: BTreeMap::new(),
+                tombstones: RoaringBitmap::new(),
                 doc_lengths,
                 doc_count,
                 total_doc_len,
             },
         ))
+    }
+
+    /// Decodes a CRC32C-checked v3 (`RZFTS003`) buffer written by [`FtsIndex::encode_with_ts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::StorageCorrupted`] on bad magic, unsupported version, checksum mismatch,
+    /// or truncated payload.
+    pub fn decode_with_ts(file: &str, bytes: &[u8]) -> Result<(u64, Self)> {
+        let reader: Box<dyn VfsReadFile> = Box::new(SliceReadFile(bytes.into()));
+        Self::open_reader(file, reader)
+    }
+
+    /// Resolves the live `(all_bitmap, optional_title_bitmap)` for one exact normalized `term`,
+    /// merging the lazy disk segment (minus tombstones) with the in-memory delta.
+    fn resolve_exact_term(
+        &self,
+        term: &str,
+    ) -> Option<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> {
+        let base_entry = self
+            .base
+            .as_deref()
+            .and_then(|seg| seg.lookup_entry(term).ok().flatten());
+        let delta_all = self.postings.get(term);
+        let delta_title = self.title_postings.get(term);
+
+        match (base_entry, delta_all) {
+            (None, None) => None,
+            (None, Some(ps)) => {
+                let all = Arc::new(ps.to_bitmap());
+                let title = delta_title.map(|tps| Arc::new(tps.to_bitmap()));
+                Some((all, title))
+            }
+            (Some(be), None) => {
+                let seg = self.base.as_deref()?;
+                let all_arc = seg.read_posting(be.all).ok()?;
+                let all = if self.tombstones.is_empty() {
+                    all_arc
+                } else {
+                    let mut bm = all_arc.as_ref().clone();
+                    bm -= &self.tombstones;
+                    if bm.is_empty() {
+                        return None;
+                    }
+                    Arc::new(bm)
+                };
+                let title = be.title.and_then(|tp| {
+                    let t_arc = seg.read_posting(tp).ok()?;
+                    if self.tombstones.is_empty() {
+                        Some(t_arc)
+                    } else {
+                        let mut bm = t_arc.as_ref().clone();
+                        bm -= &self.tombstones;
+                        (!bm.is_empty()).then(|| Arc::new(bm))
+                    }
+                });
+                Some((all, title))
+            }
+            (Some(be), Some(ps)) => {
+                let seg = self.base.as_deref()?;
+                let mut bm = seg.read_posting(be.all).ok()?.as_ref().clone();
+                if !self.tombstones.is_empty() {
+                    bm -= &self.tombstones;
+                }
+                ps.union_into(&mut bm);
+                if bm.is_empty() {
+                    return None;
+                }
+                let mut t_bm = be
+                    .title
+                    .and_then(|tp| seg.read_posting(tp).ok())
+                    .map(|arc| {
+                        let mut b = arc.as_ref().clone();
+                        if !self.tombstones.is_empty() {
+                            b -= &self.tombstones;
+                        }
+                        b
+                    })
+                    .unwrap_or_default();
+                if let Some(tps) = delta_title {
+                    tps.union_into(&mut t_bm);
+                }
+                let title = (!t_bm.is_empty()).then(|| Arc::new(t_bm));
+                Some((Arc::new(bm), title))
+            }
+        }
+    }
+
+    /// Collects up to `max` distinct normalized terms starting with `prefix` (optionally skipping
+    /// `prefix` itself) across both the lazy disk base and the live delta.
+    fn collect_prefix_terms(
+        &self,
+        prefix: &str,
+        max: usize,
+        skip_exact: bool,
+    ) -> Vec<(String, u64)> {
+        let mut seen: BTreeMap<String, u64> = BTreeMap::new();
+
+        if let Some(seg) = self.base.as_deref()
+            && !seg.blocks.is_empty()
+        {
+            let mut bi = seg.first_block_for_prefix(prefix);
+            'blocks: while bi < seg.blocks.len() {
+                if bi > 0
+                    && !seg.blocks[bi].first_term.starts_with(prefix)
+                    && seg.blocks[bi].first_term.as_ref() > prefix
+                {
+                    break;
+                }
+                let Ok(block) = seg.read_dict_block(bi) else {
+                    break;
+                };
+                for e in block.iter() {
+                    let t = e.term.as_ref();
+                    if t < prefix {
+                        continue;
+                    }
+                    if !t.starts_with(prefix) {
+                        break 'blocks;
+                    }
+                    if skip_exact && t == prefix {
+                        continue;
+                    }
+                    seen.insert(t.to_owned(), e.all.df());
+                    if seen.len() >= max {
+                        break 'blocks;
+                    }
+                }
+                bi += 1;
+            }
+        }
+
+        for (term, ps) in self.postings.range::<str, _>((
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !term.starts_with(prefix) {
+                break;
+            }
+            if skip_exact && term.as_ref() == prefix {
+                continue;
+            }
+            seen.entry(term.to_string())
+                .and_modify(|df| *df += ps.len())
+                .or_insert_with(|| ps.len());
+            if seen.len() >= max * 2 {
+                break;
+            }
+        }
+
+        seen.into_iter().take(max).collect()
     }
 
     /// Returns up to `limit` vocabulary terms starting with the normalized `prefix`, ordered by
@@ -537,22 +1543,147 @@ impl FtsIndex {
         let Some(last) = tokens.last() else {
             return Vec::new();
         };
-        let mut hits: Vec<(String, u64)> = Vec::new();
-        for (term, bm) in self.postings.range::<str, _>((
-            std::ops::Bound::Included(last.as_str()),
-            std::ops::Bound::Unbounded,
-        )) {
-            if !term.starts_with(last.as_str()) {
-                break;
-            }
-            hits.push((term.to_string(), bm.len()));
-            if hits.len() >= MAX_PREFIX_EXPANSIONS * 2 {
-                break;
-            }
-        }
+        let mut hits = self.collect_prefix_terms(last.as_str(), MAX_PREFIX_EXPANSIONS * 2, false);
         hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         hits.truncate(limit);
         hits
+    }
+
+    /// Finds up to [`MAX_TYPO_EXPANSIONS`] terms within Damerau-Levenshtein distance 1 of `tok`
+    /// without scanning huge multi-million-term dictionaries.
+    fn collect_typo_matches(
+        &self,
+        tok: &str,
+    ) -> Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> {
+        let mut matches: Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+
+        // Small dictionary path: direct scan of delta + blocks.
+        let use_candidate_probe = self
+            .base
+            .as_deref()
+            .is_some_and(|seg| seg.vocab_size > TYPO_SCAN_VOCAB_LIMIT);
+
+        if !use_candidate_probe {
+            if let Some(seg) = self.base.as_deref() {
+                for bi in 0..seg.blocks.len() {
+                    let Ok(block) = seg.read_dict_block(bi) else {
+                        break;
+                    };
+                    for e in block.iter() {
+                        if within_edit_distance_one(tok, e.term.as_ref())
+                            && visited.insert(e.term.to_string())
+                            && let Some(pair) = self.resolve_exact_term(e.term.as_ref())
+                        {
+                            matches.push(pair);
+                            if matches.len() >= MAX_TYPO_EXPANSIONS {
+                                return matches;
+                            }
+                        }
+                    }
+                }
+            }
+            for term in self.postings.keys() {
+                if within_edit_distance_one(tok, term.as_ref())
+                    && visited.insert(term.to_string())
+                    && let Some(pair) = self.resolve_exact_term(term.as_ref())
+                {
+                    matches.push(pair);
+                    if matches.len() >= MAX_TYPO_EXPANSIONS {
+                        return matches;
+                    }
+                }
+            }
+            return matches;
+        }
+
+        // Large vocabulary path: probe exact ASCII edit-distance-1 candidates against the
+        // sparse block index (same-first-char edits first for best block cache locality).
+        if tok.len() <= 24 {
+            const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+            let tb = tok.as_bytes();
+            let mut same_first: Vec<String> = Vec::new();
+            let mut diff_first: Vec<String> = Vec::new();
+            let mut push_cand = |s: String| {
+                if s.as_bytes().first() == tb.first() {
+                    same_first.push(s);
+                } else {
+                    diff_first.push(s);
+                }
+            };
+
+            // Deletions
+            for i in 0..tb.len() {
+                let mut s = String::with_capacity(tb.len() - 1);
+                s.push_str(&tok[..i]);
+                s.push_str(&tok[i + 1..]);
+                push_cand(s);
+            }
+            // Adjacent transpositions
+            for i in 0..tb.len().saturating_sub(1) {
+                if tb[i] != tb[i + 1] {
+                    let mut v = tb.to_vec();
+                    v.swap(i, i + 1);
+                    if let Ok(s) = String::from_utf8(v) {
+                        push_cand(s);
+                    }
+                }
+            }
+            // Substitutions
+            for i in 0..tb.len() {
+                for &ch in ALPHABET {
+                    if ch != tb[i] {
+                        let mut v = tb.to_vec();
+                        v[i] = ch;
+                        if let Ok(s) = String::from_utf8(v) {
+                            push_cand(s);
+                        }
+                    }
+                }
+            }
+            // Insertions
+            for i in 0..=tb.len() {
+                for &ch in ALPHABET {
+                    let mut v = Vec::with_capacity(tb.len() + 1);
+                    v.extend_from_slice(&tb[..i]);
+                    v.push(ch);
+                    v.extend_from_slice(&tb[i..]);
+                    if let Ok(s) = String::from_utf8(v) {
+                        push_cand(s);
+                    }
+                }
+            }
+
+            same_first.sort_unstable();
+            same_first.dedup();
+            diff_first.sort_unstable();
+            diff_first.dedup();
+
+            for cand in same_first.into_iter().chain(diff_first) {
+                if visited.insert(cand.clone())
+                    && let Some(pair) = self.resolve_exact_term(&cand)
+                {
+                    matches.push(pair);
+                    if matches.len() >= MAX_TYPO_EXPANSIONS {
+                        return matches;
+                    }
+                }
+            }
+        }
+
+        // Also check the small live delta in case a freshly inserted term matches.
+        for term in self.postings.keys() {
+            if within_edit_distance_one(tok, term.as_ref())
+                && visited.insert(term.to_string())
+                && let Some(pair) = self.resolve_exact_term(term.as_ref())
+            {
+                matches.push(pair);
+                if matches.len() >= MAX_TYPO_EXPANSIONS {
+                    return matches;
+                }
+            }
+        }
+        matches
     }
 
     /// Searches the index for `query`, optionally intersecting with a pre-computed `filter`
@@ -574,14 +1705,13 @@ impl FtsIndex {
             };
         }
 
-        // Resolve each query token into (union bitmap, exact/prefix/typo term refs for BM25).
-        struct ResolvedToken<'a> {
+        struct ResolvedToken {
             bitmap: RoaringBitmap,
-            exact: Option<(&'a RoaringBitmap, Option<&'a RoaringBitmap>)>,
-            expanded: Vec<(&'a RoaringBitmap, Option<&'a RoaringBitmap>, f32)>,
+            exact: Option<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>)>,
+            expanded: Vec<(Arc<RoaringBitmap>, Option<Arc<RoaringBitmap>>, f32)>,
         }
 
-        let mut resolved: Vec<ResolvedToken<'_>> = Vec::with_capacity(tokens.len());
+        let mut resolved: Vec<ResolvedToken> = Vec::with_capacity(tokens.len());
         let mut used_typo_fallback = false;
 
         for tok in &tokens {
@@ -589,46 +1719,28 @@ impl FtsIndex {
             let mut exact = None;
             let mut expanded = Vec::new();
 
-            if let Some(exact_bm) = self.postings.get(tok.as_str()) {
-                bm |= exact_bm;
-                exact = Some((exact_bm, self.title_postings.get(tok.as_str())));
+            if let Some((exact_bm, title_bm)) = self.resolve_exact_term(tok.as_str()) {
+                bm |= exact_bm.as_ref();
+                exact = Some((exact_bm, title_bm));
             }
 
-            // Prefix expansion via BTreeMap::range (skip exact term already added).
-            let mut prefix_count = 0usize;
-            for (term, post) in self.postings.range::<str, _>((
-                std::ops::Bound::Included(tok.as_str()),
-                std::ops::Bound::Unbounded,
-            )) {
-                if !term.starts_with(tok.as_str()) {
-                    break;
-                }
-                if term.as_ref() == tok.as_str() {
-                    continue;
-                }
-                bm |= post;
-                expanded.push((post, self.title_postings.get(term.as_ref()), 0.75));
-                prefix_count += 1;
-                if prefix_count >= MAX_PREFIX_EXPANSIONS {
-                    break;
+            // Prefix expansion across sorted disk blocks + live delta.
+            for (term, _) in self.collect_prefix_terms(tok.as_str(), MAX_PREFIX_EXPANSIONS, true) {
+                if let Some((post, title_post)) = self.resolve_exact_term(&term) {
+                    bm |= post.as_ref();
+                    expanded.push((post, title_post, 0.75));
                 }
             }
 
             // Typo fallback (Damerau-Levenshtein <= 1) if exact + prefix found nothing.
             if bm.is_empty() && tok.len() >= 4 {
-                let mut typo_count = 0usize;
-                for (term, post) in &self.postings {
-                    if within_edit_distance_one(tok.as_str(), term.as_ref()) {
-                        bm |= post;
-                        expanded.push((post, self.title_postings.get(term.as_ref()), 0.55));
-                        typo_count += 1;
-                        if typo_count >= MAX_TYPO_EXPANSIONS {
-                            break;
-                        }
-                    }
-                }
-                if typo_count > 0 {
+                let typos = self.collect_typo_matches(tok.as_str());
+                if !typos.is_empty() {
                     used_typo_fallback = true;
+                    for (post, title_post) in typos {
+                        bm |= post.as_ref();
+                        expanded.push((post, title_post, 0.55));
+                    }
                 }
             }
 
@@ -714,15 +1826,15 @@ impl FtsIndex {
             let mut score = 0.0_f32;
             for (rt, &idf) in resolved.iter().zip(&idfs) {
                 let mut tf_weight = 0.0_f32;
-                if let Some((exact_bm, title_bm)) = rt.exact
+                if let Some((exact_bm, title_bm)) = &rt.exact
                     && exact_bm.contains(doc_id)
                 {
-                    let in_title = title_bm.is_some_and(|tb| tb.contains(doc_id));
+                    let in_title = title_bm.as_ref().is_some_and(|tb| tb.contains(doc_id));
                     tf_weight = if in_title { 2.4 } else { 1.2 };
                 } else {
                     for (exp_bm, title_bm, mult) in &rt.expanded {
                         if exp_bm.contains(doc_id) {
-                            let in_title = title_bm.is_some_and(|tb| tb.contains(doc_id));
+                            let in_title = title_bm.as_ref().is_some_and(|tb| tb.contains(doc_id));
                             let w = if in_title { *mult * 1.8 } else { *mult };
                             if w > tf_weight {
                                 tf_weight = w;
@@ -766,6 +1878,49 @@ impl FtsIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rizzdb_base::sync::{AtomicU64, Ordering as AtomicOrdering};
+
+    struct CountingInner {
+        data: Vec<u8>,
+        bytes_read: AtomicU64,
+        reads: AtomicU64,
+    }
+
+    #[derive(Clone)]
+    struct CountingReadFile(Arc<CountingInner>);
+
+    impl CountingReadFile {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self(Arc::new(CountingInner {
+                data: bytes,
+                bytes_read: AtomicU64::new(0),
+                reads: AtomicU64::new(0),
+            }))
+        }
+
+        fn bytes_read(&self) -> u64 {
+            self.0.bytes_read.load(AtomicOrdering::Relaxed)
+        }
+    }
+
+    impl VfsReadFile for CountingReadFile {
+        fn len(&self) -> Result<u64> {
+            Ok(self.0.data.len() as u64)
+        }
+
+        fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+            let start = usize::try_from(offset)
+                .unwrap_or(self.0.data.len())
+                .min(self.0.data.len());
+            let end = start.saturating_add(len).min(self.0.data.len());
+            let slice = &self.0.data[start..end];
+            self.0
+                .bytes_read
+                .fetch_add(slice.len() as u64, AtomicOrdering::Relaxed);
+            self.0.reads.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(slice.to_vec())
+        }
+    }
 
     #[test]
     fn plurals_stem_to_their_singular_on_both_sides() {
@@ -876,12 +2031,81 @@ mod tests {
         bad[16] ^= 0x01;
         assert!(matches!(
             FtsIndex::decode_with_ts("test.fts", &bad),
-            Err(rizzdb_core::Error::StorageCorrupted { .. })
+            Err(Error::StorageCorrupted { .. })
         ));
         // Truncation detection.
         assert!(matches!(
             FtsIndex::decode_with_ts("test.fts", &bytes[..bytes.len() - 5]),
-            Err(rizzdb_core::Error::StorageCorrupted { .. })
+            Err(Error::StorageCorrupted { .. })
         ));
+    }
+
+    #[test]
+    fn lazy_disk_fts_opens_without_reading_blocks_handles_high_cardinality_skus_and_delta_merges() {
+        // 6,000 docs with unique SKUs -> >12,000 distinct terms (crosses both DICT_BLOCK_TERMS
+        // and TYPO_SCAN_VOCAB_LIMIT).
+        let mut idx = FtsIndex::new();
+        for id in 1..=6_000u32 {
+            let sku = format!("RZ-01-{id:06}");
+            let title = if id % 10 == 0 {
+                format!("{sku} NordTech OLED Ultrabook")
+            } else {
+                format!("{sku} Aether Studio Monitor")
+            };
+            idx.insert_doc(id, &title, "USB-C Wi-Fi 7 Thunderbolt");
+        }
+        let bytes = idx.encode_with_ts(100);
+        let file_size = bytes.len() as u64;
+
+        let counter = CountingReadFile::new(bytes);
+        let reader: Box<dyn VfsReadFile> = Box::new(counter.clone());
+        let (ts, mut lazy) = FtsIndex::open_reader("sku.fts", reader).unwrap();
+        assert_eq!(ts, 100);
+        assert_eq!(lazy.doc_count(), 6_000);
+        assert!(lazy.vocab_size() >= 12_000);
+
+        // Lazy open must read ONLY header + footer + doc_lengths + sparse index (a small fraction
+        // of the total file size!).
+        let open_bytes = counter.bytes_read();
+        assert!(
+            open_bytes < file_size / 3,
+            "lazy open read too much: {open_bytes} of {file_size} bytes"
+        );
+        assert!(
+            lazy.memory_bytes() < 64 * 1024,
+            "lazy open heap too large: {} bytes",
+            lazy.memory_bytes()
+        );
+
+        // Exact SKU lookup (inline singleton -> zero posting-section seek!).
+        let r_sku = lazy.search("RZ-01-004242", None, 5);
+        assert_eq!(r_sku.total_hits, 1);
+        assert_eq!(r_sku.top_docs[0].0, 4242);
+
+        // Prefix + BM25 + typo fallback on >4,096-term disk dictionary.
+        let r_oled = lazy.search("oled", None, 10);
+        assert_eq!(r_oled.total_hits, 600);
+        let r_typo = lazy.search("ultrabok", None, 10);
+        assert_eq!(r_typo.total_hits, 600);
+        assert!(r_typo.used_typo_fallback);
+
+        // Live mutations on top of disk base: update #4242, delete #10, insert #6001.
+        lazy.insert_doc(4242, "RZ-01-004242 Quantum Keyboard", "Hall-Effect QMK");
+        lazy.remove_doc(10);
+        lazy.insert_doc(6001, "RZ-09-006001 Quantum Mouse", "Optical 8K");
+
+        assert_eq!(lazy.search("quantum", None, 10).total_hits, 2);
+        assert_eq!(lazy.search("oled", None, 10).total_hits, 599);
+        assert!(!lazy.search("aether", None, 10).matched.contains(4242));
+
+        // Stream-merge base + delta + tombstones into a fresh v3 file and reopen cleanly.
+        let merged_bytes = lazy.encode_with_ts(200);
+        let (ts2, reopened) = FtsIndex::decode_with_ts("merged.fts", &merged_bytes).unwrap();
+        assert_eq!(ts2, 200);
+        assert_eq!(reopened.doc_count(), 6_000);
+        assert_eq!(reopened.search("quantum", None, 10).total_hits, 2);
+        assert_eq!(reopened.search("oled", None, 10).total_hits, 599);
+        assert!(!reopened.search("aether", None, 10).matched.contains(4242));
+        assert_eq!(reopened.search("RZ-09-006001", None, 5).total_hits, 1);
     }
 }

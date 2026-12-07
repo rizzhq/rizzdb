@@ -205,25 +205,40 @@ impl FtsStore {
         }
     }
 
-    /// Atomically persists a single [`LiveFts`] to `fts-{id:08}.fts` via `vfs`.
+    /// Atomically persists a single [`LiveFts`] to `fts-{id:08}.fts` via `vfs` using a streaming
+    /// single-pass write (no giant intermediate buffer), then swaps the live index to a lazy
+    /// disk-backed segment if no new commits landed concurrently.
     pub(crate) fn persist_one(live: &LiveFts, vfs: &dyn Vfs, through_ts: Timestamp) -> Result<()> {
         let _persist_guard = lock(&live.persist_lock);
-        let ts = through_ts.get().max(live.last_ts.load(Ordering::Acquire));
-        let bytes = {
-            let fts = read(&live.inner);
-            fts.encode_with_ts(ts)
-        };
+        let snap_ts = live.last_ts.load(Ordering::Acquire);
+        let ts = through_ts.get().max(snap_ts);
         let final_name = fts_filename(live.id);
         let tmp_name = format!("{final_name}.tmp");
         let _ = vfs.remove(&tmp_name);
         {
             let mut f = vfs.create(&tmp_name)?;
-            f.append(&bytes)?;
+            {
+                let fts = read(&live.inner);
+                fts.write_with_ts(ts, |chunk| f.append(chunk))?;
+            }
             f.sync()?;
         }
         vfs.rename(&tmp_name, &final_name)?;
         vfs.sync_dir()?;
-        live.dirty.store(false, Ordering::Release);
+
+        // Swap the live in-memory build/delta to the freshly persisted lazy disk-backed segment
+        // so heap memory is released immediately after CREATE FULLTEXT INDEX / checkpoint.
+        if let Ok(rf) = vfs.open_read(&final_name)
+            && let Ok((_, disk_fts)) = FtsIndex::open_reader(&final_name, rf)
+        {
+            let mut fts = write(&live.inner);
+            if live.last_ts.load(Ordering::Acquire) == snap_ts {
+                *fts = disk_fts;
+                live.dirty.store(false, Ordering::Release);
+            }
+        } else if live.last_ts.load(Ordering::Acquire) == snap_ts {
+            live.dirty.store(false, Ordering::Release);
+        }
         live.last_ts.fetch_max(ts, Ordering::AcqRel);
         Ok(())
     }
@@ -293,12 +308,12 @@ impl EngineInner {
             let cols = def.fulltext_columns().to_vec();
             let file_name = fts_filename(def.id);
             let loaded = if self.vfs.exists(&file_name).unwrap_or(false) {
-                // Read-only: the file is replaced, never written in place.
+                // Lazy open: reads only header + footer + doc_lengths + sparse dict index;
+                // dictionary blocks and posting bitmaps stay on disk until queried.
                 self.vfs
                     .open_read(&file_name)
-                    .and_then(|f| f.read_all())
                     .ok()
-                    .and_then(|bytes| FtsIndex::decode_with_ts(&file_name, &bytes).ok())
+                    .and_then(|rf| FtsIndex::open_reader(&file_name, rf).ok())
                     .filter(|(persisted_ts, _)| *persisted_ts >= visible_ts.get())
             } else {
                 None
