@@ -139,3 +139,12 @@ Decision 6's "refused at open with `Unsupported`" no longer holds: a manifest, W
 record payload of another format is refused with `Error::UnsupportedFormat { file, kind, found,
 expected }` ([Phase 29a spec](../archive/phases/phase-29a-deletion.md), "Format check"; see ADR-0036 and
 0018).
+
+### 2026-12-07, ISS-0134
+
+Ordered-index keys (`ADR-0029`) now support per-column `DESC` sort direction in
+`crates/rizzdb-core/src/key.rs`: a `DESC` component bitwise-inverts every encoded byte (`!b`)
+while preserving prefix-free framing, and nullable `DESC` `NULL`s encode as `0xFF` (sorting last
+in forward `DESC` scans and first in reverse `ASC` scans, matching `Order::Desc`). Primary keys
+remain ascending.
+

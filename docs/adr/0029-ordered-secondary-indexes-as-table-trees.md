@@ -190,3 +190,20 @@ formerly in `crates/rizzdb-txn/src/ordered.rs`) is the module `rizzdb_index::ord
 unchanged. The engine keeps what names the catalog and the LSM index trees
 (`ordered_of_table`, the transaction's ordered reads, the commit path's writes, recovery's
 replay of the deltas), in `ordered.rs`, `txn.rs` and `recovery.rs` (ADR-0041 decision 4).
+
+### 2026-12-07, ISS-0134
+
+Decision 2 (`enc(c1, …, ck) ‖ seq`): `IndexKind::Ordered` now carries per-column sort directions
+(`desc: Vec<bool>` in `crates/rizzdb-core/src/schema.rs`), serialized in the WAL catalog with
+existing tag `2` for all-ASC indexes and tag `4` (`desc_mask: u16`) when any column is `DESC`
+(`crates/rizzdb-log/src/codec.rs`). `DESC` key components are bitwise-inverted (`!b`) in
+`crates/rizzdb-core/src/key.rs` (see `ADR-0025`), allowing forward (`keep=first(N)`) and exact
+reverse (`keep=last(N)`) scans to push down mixed-direction `ORDER BY ... LIMIT` queries.
+
+### 2026-12-07, ISS-0136
+
+Decision 2 (run value format): entries-format index runs (`Tree::Index`) now write format 3
+(`ADR-0014` amendment of 2026-12-07) with key-prefix compression and optional LZ4 block
+compression, omitting the redundant 8-byte owner value on index puts (reconstructed from the
+entry key's trailing 8 big-endian `RowId` sequence bytes).
+
