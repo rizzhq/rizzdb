@@ -4249,3 +4249,83 @@ fn pk_in_list_fast_path_matches_full_planner() {
         );
     }
 }
+
+#[test]
+fn order_by_aggregates_ordinals_and_expressions() {
+    for storage in ["row", "column"] {
+        let e = Engine::create(Arc::new(SimVfs::new(137)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE sales (id INT PRIMARY KEY, grp TEXT NOT NULL, amount INT NOT NULL) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO sales VALUES (1,'a',10),(2,'a',40),(3,'b',100),(4,'c',30),(5,'c',30)",
+        )
+        .unwrap();
+
+        // Projected aggregate without alias stays on the plain planner (Aggregate + Sort + Limit).
+        let q = "SELECT grp, SUM(amount) FROM sales GROUP BY grp ORDER BY SUM(amount) DESC LIMIT 2";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {q}")).unwrap() else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("Aggregate") && plan.contains("Sort") && plan.contains("Limit 2"),
+            "storage={storage}: expected plain planner top-K aggregate, got:\n{plan}"
+        );
+        assert_eq!(
+            query_rows(&e, q),
+            vec![
+                vec![Value::text("b"), Value::Int64(100)],
+                vec![Value::text("c"), Value::Int64(60)],
+            ],
+            "storage={storage}"
+        );
+
+        // Unprojected aggregate in ORDER BY computes, sorts, limits, then projects.
+        assert_eq!(
+            query_rows(
+                &e,
+                "SELECT grp FROM sales GROUP BY grp ORDER BY SUM(amount) DESC LIMIT 2"
+            ),
+            vec![vec![Value::text("b")], vec![Value::text("c")]],
+            "storage={storage} unprojected agg"
+        );
+
+        // Unprojected GROUP BY column in ORDER BY.
+        assert_eq!(
+            query_rows(
+                &e,
+                "SELECT SUM(amount) FROM sales GROUP BY grp ORDER BY grp ASC"
+            ),
+            vec![
+                vec![Value::Int64(50)],
+                vec![Value::Int64(100)],
+                vec![Value::Int64(60)],
+            ],
+            "storage={storage} unprojected group_by"
+        );
+
+        // 1-based ordinals in both grouped and non-grouped queries.
+        assert_eq!(
+            query_rows(
+                &e,
+                "SELECT grp, COUNT(*), SUM(amount) FROM sales GROUP BY grp ORDER BY 3 DESC, 1 ASC"
+            ),
+            vec![
+                vec![Value::text("b"), Value::Int64(1), Value::Int64(100)],
+                vec![Value::text("c"), Value::Int64(2), Value::Int64(60)],
+                vec![Value::text("a"), Value::Int64(2), Value::Int64(50)],
+            ],
+            "storage={storage} ordinal agg"
+        );
+
+        // Error diagnostics: out-of-range ordinals and aggregate without GROUP BY.
+        assert!(execute_sql(&e, "SELECT grp FROM sales ORDER BY 0").is_err());
+        assert!(execute_sql(&e, "SELECT grp FROM sales ORDER BY 5").is_err());
+        assert!(execute_sql(&e, "SELECT grp FROM sales ORDER BY SUM(amount) DESC").is_err());
+    }
+}

@@ -1166,6 +1166,11 @@ pub fn plan_logical(reader: &impl Reader, logical: &LogicalPlan) -> Result<Plan>
                             .to_owned(),
                     });
                 }
+                if !select.is_empty() {
+                    return Err(Error::Unsupported {
+                        message: "post-aggregate projection requires execute_logical".to_owned(),
+                    });
+                }
                 group_by.clone_from(gb);
                 aggs.clone_from(ag);
                 output.clone_from(schema);

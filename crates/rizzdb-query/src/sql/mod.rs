@@ -23,8 +23,8 @@ use crate::{CmpOp, Order, ResultSet, run};
 
 pub use describe::PreparedDescription;
 pub use parser::{
-    AlterTableOp, ColRef, CteDef, JoinClause, MAX_EXPR_DEPTH, OrderItem, SelectItem, SelectStmt,
-    SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
+    AlterTableOp, ColRef, CteDef, JoinClause, MAX_EXPR_DEPTH, OrderItem, OrderTarget, SelectItem,
+    SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
 };
 
 /// A pre-parsed SQL statement with optional positional parameters (`$1`, `$2`, ...).
@@ -1487,10 +1487,10 @@ fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
             return None;
         }
         let o = &select.order_by[0];
-        if o.order != Order::Asc
-            || !col_matches_table(&o.target, from)
-            || o.target.column != key_col
-        {
+        let OrderTarget::Col(ref col) = o.target else {
+            return None;
+        };
+        if o.order != Order::Asc || !col_matches_table(col, from) || col.column != key_col {
             return None;
         }
     }
@@ -1704,6 +1704,11 @@ fn max_param_in_select(select: &SelectStmt) -> usize {
             m = m.max(max_param_in_expr(expr));
         }
     }
+    for o in &select.order_by {
+        if let OrderTarget::Expr(expr) = &o.target {
+            m = m.max(max_param_in_expr(expr));
+        }
+    }
     for j in &select.joins {
         if let Some(sub) = &j.table.subquery {
             m = m.max(max_param_in_select(sub));
@@ -1885,6 +1890,17 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
             on: j.on.as_ref().map(|e| subst_expr(e, params)).transpose()?,
         });
     }
+    let mut order_by = Vec::with_capacity(select.order_by.len());
+    for o in &select.order_by {
+        let target = match &o.target {
+            OrderTarget::Expr(e) => OrderTarget::Expr(subst_expr(e, params)?),
+            other => other.clone(),
+        };
+        order_by.push(OrderItem {
+            target,
+            order: o.order,
+        });
+    }
     Ok(SelectStmt {
         ctes,
         distinct: select.distinct,
@@ -1902,7 +1918,7 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
             .as_ref()
             .map(|e| subst_expr(e, params))
             .transpose()?,
-        order_by: select.order_by.clone(),
+        order_by,
         limit: select.limit,
         offset: select.offset,
     })

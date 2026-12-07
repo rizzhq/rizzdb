@@ -10,7 +10,7 @@ use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, Value};
 use crate::reader::Reader;
 use crate::{AggFunc, Order, ResultSet};
 
-use super::parser::{ColRef, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
+use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
@@ -88,6 +88,10 @@ pub(crate) fn select_needs_expr_eval(select: &SelectStmt) -> bool {
             .any(|it| matches!(it, SelectItem::Expr { .. }))
         || select.filter.as_ref().is_some_and(expr_needs_row_eval)
         || select.having.as_ref().is_some_and(expr_needs_row_eval)
+        || select
+            .order_by
+            .iter()
+            .any(|o| matches!(o.target, OrderTarget::Expr(_)))
 }
 
 fn collect_aggs(expr: &SqlExpr, out: &mut Vec<(AggFunc, Option<SqlExpr>)>) -> Result<()> {
@@ -459,6 +463,11 @@ pub(crate) fn exec_select_with_exprs(
             SelectItem::Agg { .. } => true,
             SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
             _ => false,
+        })
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Agg { .. } => true,
+            OrderTarget::Expr(e) => expr_contains_agg(e),
+            OrderTarget::Col(_) | OrderTarget::Ordinal(_) => false,
         });
 
     if is_agg {
@@ -508,9 +517,25 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
         meta.push((select_item_name(item, i), dt));
         row.push(val);
     }
+    let eval_order_keys = select
+        .order_by
+        .iter()
+        .any(|o| matches!(o.target, OrderTarget::Expr(_) | OrderTarget::Agg { .. }));
+    let sort_keys = if eval_order_keys {
+        Some(vec![eval_row_order_keys(
+            &select.order_by,
+            &row,
+            &meta,
+            &no_col,
+            &no_agg,
+        )?])
+    } else {
+        None
+    };
     let mut rows = vec![row];
-    apply_post_ops(
+    apply_post_ops_with_keys(
         &mut rows,
+        sort_keys,
         &meta,
         &select.order_by,
         select.distinct,
@@ -560,6 +585,11 @@ fn exec_scan_with_exprs(
     };
 
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
+    let eval_order_keys = select
+        .order_by
+        .iter()
+        .any(|o| matches!(o.target, OrderTarget::Expr(_) | OrderTarget::Agg { .. }));
+    let mut sort_keys: Vec<Vec<Value>> = Vec::new();
     let mut out_meta: Option<Vec<(String, DataType)>> = None;
     let metered = crate::budget::metered();
     let mut pending_bytes = 0usize;
@@ -614,6 +644,16 @@ fn exec_scan_with_exprs(
         if let Some(mb) = meta_builder {
             out_meta = Some(mb);
         }
+        if eval_order_keys {
+            let cur_meta = out_meta.as_deref().unwrap_or(&[]);
+            sort_keys.push(eval_row_order_keys(
+                &select.order_by,
+                &out_row,
+                cur_meta,
+                &resolve_col,
+                &no_agg,
+            )?);
+        }
         if metered {
             pending_bytes += std::mem::size_of::<Vec<Value>>()
                 + out_row
@@ -644,8 +684,9 @@ fn exec_scan_with_exprs(
         None => infer_empty_meta(&select.items, &base_cols, &col_qualifiers)?,
     };
 
-    apply_post_ops(
+    apply_post_ops_with_keys(
         &mut out_rows,
+        eval_order_keys.then_some(sort_keys),
         &meta,
         &select.order_by,
         select.distinct,
@@ -898,6 +939,21 @@ fn exec_agg_with_exprs(
     if let Some(h) = &select.having {
         collect_aggs(h, &mut aggs)?;
     }
+    for o in &select.order_by {
+        match &o.target {
+            OrderTarget::Agg { func, col } => {
+                let expr = SqlExpr::Agg {
+                    func: *func,
+                    arg: col.clone().map(|c| Box::new(SqlExpr::Column(c))),
+                };
+                collect_aggs(&expr, &mut aggs)?;
+            }
+            OrderTarget::Expr(e) => {
+                collect_aggs(e, &mut aggs)?;
+            }
+            OrderTarget::Col(_) | OrderTarget::Ordinal(_) => {}
+        }
+    }
 
     let all_plain_aggs = aggs
         .iter()
@@ -1073,6 +1129,11 @@ fn finish_agg_rows(
     base_rows: &[Vec<Value>],
     gb_len: usize,
 ) -> Result<ResultSet> {
+    let eval_order_keys = select
+        .order_by
+        .iter()
+        .any(|o| matches!(o.target, OrderTarget::Expr(_) | OrderTarget::Agg { .. }));
+    let mut sort_keys: Vec<Vec<Value>> = Vec::new();
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut out_meta: Option<Vec<(String, DataType)>> = None;
 
@@ -1170,6 +1231,16 @@ fn finish_agg_rows(
         if let Some(mb) = meta_builder {
             out_meta = Some(mb);
         }
+        if eval_order_keys {
+            let cur_meta = out_meta.as_deref().unwrap_or(&[]);
+            sort_keys.push(eval_row_order_keys(
+                &select.order_by,
+                &out_row,
+                cur_meta,
+                &resolve_col,
+                &resolve_agg,
+            )?);
+        }
         out_rows.push(out_row);
     }
 
@@ -1210,8 +1281,9 @@ fn finish_agg_rows(
             .collect(),
     };
 
-    apply_post_ops(
+    apply_post_ops_with_keys(
         &mut out_rows,
+        eval_order_keys.then_some(sort_keys),
         &meta,
         &select.order_by,
         select.distinct,
@@ -1315,57 +1387,149 @@ fn infer_empty_meta(
     Ok(meta)
 }
 
-fn apply_post_ops(
-    rows: &mut Vec<Vec<Value>>,
+fn eval_row_order_keys(
+    order_by: &[OrderItem],
+    out_row: &[Value],
     meta: &[(String, DataType)],
-    order_by: &[super::parser::OrderItem],
+    resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
+    resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    let mut keys = Vec::with_capacity(order_by.len());
+    for item in order_by {
+        let v = match &item.target {
+            OrderTarget::Col(col) => {
+                let matches: Vec<usize> = meta
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (name, _))| name.eq_ignore_ascii_case(&col.column))
+                    .map(|(i, _)| i)
+                    .collect();
+                match matches.as_slice() {
+                    [one] => out_row[*one].clone(),
+                    [] => resolve_col(col)?,
+                    _ => {
+                        return Err(invalid(format!(
+                            "ambiguous ORDER BY column {:?}",
+                            col.column
+                        )));
+                    }
+                }
+            }
+            OrderTarget::Ordinal(n) => {
+                if *n == 0 || *n > out_row.len() {
+                    return Err(invalid(format!(
+                        "ORDER BY position {n} is not in select list"
+                    )));
+                }
+                out_row[*n - 1].clone()
+            }
+            OrderTarget::Agg { func, col } => {
+                let arg = col.clone().map(SqlExpr::Column);
+                resolve_agg(*func, arg.as_ref())?
+            }
+            OrderTarget::Expr(expr) => eval_sql_expr(expr, resolve_col, resolve_agg)?,
+        };
+        if matches!(v, Value::Json(_)) {
+            return Err(invalid("ORDER BY on Json"));
+        }
+        keys.push(v);
+    }
+    Ok(keys)
+}
+
+fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {
+    let ord = match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Less,
+        (_, Value::Null) => Ordering::Greater,
+        (x, y) => x.sql_cmp(y).unwrap_or(Ordering::Equal),
+    };
+    match order {
+        Order::Asc => ord,
+        Order::Desc => ord.reverse(),
+    }
+}
+
+fn apply_post_ops_with_keys(
+    rows: &mut Vec<Vec<Value>>,
+    sort_keys: Option<Vec<Vec<Value>>>,
+    meta: &[(String, DataType)],
+    order_by: &[OrderItem],
     distinct: bool,
     offset: usize,
     limit: Option<usize>,
 ) -> Result<()> {
     if !order_by.is_empty() {
-        let mut keys: Vec<(usize, Order)> = Vec::with_capacity(order_by.len());
-        for item in order_by {
-            let matches: Vec<usize> = meta
-                .iter()
-                .enumerate()
-                .filter(|(_, (name, _))| name.eq_ignore_ascii_case(&item.target.column))
-                .map(|(i, _)| i)
-                .collect();
-            let pos = match matches.as_slice() {
-                [one] => *one,
-                [] => {
-                    return Err(Error::UnknownColumnName {
-                        name: item.target.column.clone(),
-                    });
+        if let Some(keys) = sort_keys {
+            let mut idx: Vec<usize> = (0..rows.len()).collect();
+            idx.sort_by(|&ai, &bi| {
+                for (ki, item) in order_by.iter().enumerate() {
+                    let ord = cmp_order_val(&keys[ai][ki], &keys[bi][ki], item.order);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
                 }
-                _ => {
-                    return Err(invalid(format!(
-                        "ambiguous ORDER BY column {:?}",
-                        item.target.column
-                    )));
-                }
-            };
-            keys.push((pos, item.order));
-        }
-        rows.sort_by(|a, b| {
-            for &(pos, order) in &keys {
-                let ord = match (&a[pos], &b[pos]) {
-                    (Value::Null, Value::Null) => Ordering::Equal,
-                    (Value::Null, _) => Ordering::Less,
-                    (_, Value::Null) => Ordering::Greater,
-                    (x, y) => x.sql_cmp(y).unwrap_or(Ordering::Equal),
-                };
-                let ord = match order {
-                    Order::Asc => ord,
-                    Order::Desc => ord.reverse(),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+                Ordering::Equal
+            });
+            let old = std::mem::take(rows);
+            let mut slots: Vec<Option<Vec<Value>>> = old.into_iter().map(Some).collect();
+            rows.reserve(idx.len());
+            for i in idx {
+                rows.push(slots[i].take().expect("unique index"));
             }
-            Ordering::Equal
-        });
+        } else {
+            let mut keys: Vec<(usize, Order)> = Vec::with_capacity(order_by.len());
+            for item in order_by {
+                let pos = match &item.target {
+                    OrderTarget::Col(col) => {
+                        let matches: Vec<usize> = meta
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (name, _))| name.eq_ignore_ascii_case(&col.column))
+                            .map(|(i, _)| i)
+                            .collect();
+                        match matches.as_slice() {
+                            [one] => *one,
+                            [] => {
+                                return Err(Error::UnknownColumnName {
+                                    name: col.column.clone(),
+                                });
+                            }
+                            _ => {
+                                return Err(invalid(format!(
+                                    "ambiguous ORDER BY column {:?}",
+                                    col.column
+                                )));
+                            }
+                        }
+                    }
+                    OrderTarget::Ordinal(n) => {
+                        if *n == 0 || *n > meta.len() {
+                            return Err(invalid(format!(
+                                "ORDER BY position {n} is not in select list"
+                            )));
+                        }
+                        *n - 1
+                    }
+                    OrderTarget::Agg { .. } | OrderTarget::Expr(_) => {
+                        unreachable!("pre-evaluated in sort_keys")
+                    }
+                };
+                if !meta[pos].1.is_orderable() {
+                    return Err(invalid("ORDER BY on Json"));
+                }
+                keys.push((pos, item.order));
+            }
+            rows.sort_by(|a, b| {
+                for &(pos, order) in &keys {
+                    let ord = cmp_order_val(&a[pos], &b[pos], order);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                Ordering::Equal
+            });
+        }
     }
     if distinct {
         let mut unique: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
