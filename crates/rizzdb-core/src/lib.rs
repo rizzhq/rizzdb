@@ -5,6 +5,7 @@ pub mod batch;
 pub mod chunk;
 pub mod error;
 pub mod ids;
+pub mod json;
 pub mod key;
 pub mod like;
 pub mod profile;
@@ -20,6 +21,11 @@ pub use chunk::RowChunk;
 pub use error::{ConflictTarget, Error, FormatKind, Result};
 pub use ids::{
     CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,
+};
+pub use json::{
+    MAX_JSON_FLATTEN_DEPTH, json_extract_bool, json_extract_f64, json_extract_i64,
+    json_extract_path, json_extract_raw, json_extract_text, json_flatten_scalars,
+    json_scalar_value,
 };
 pub use key::{IndexColumn, Key};
 pub use like::{LikePattern, LikeToken, TextFilter};

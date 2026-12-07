@@ -126,13 +126,19 @@ fn infer_expr_type(
                     .and_then(|e| infer_expr_type(e, scope, params))
             }),
         SqlExpr::Func { name, args } => match name.as_str() {
-            "LENGTH" | "CHAR_LENGTH" => Some(DataType::Int64),
-            "LOWER" | "UPPER" | "TRIM" | "SUBSTR" | "SUBSTRING" => Some(DataType::Text),
+            "LENGTH" | "CHAR_LENGTH" | "JSON_INT" => Some(DataType::Int64),
+            "JSON_FLOAT" => Some(DataType::Float64),
+            "JSON_BOOL" => Some(DataType::Bool),
+            "JSON_EXTRACT" => Some(DataType::Json),
+            "LOWER" | "UPPER" | "TRIM" | "SUBSTR" | "SUBSTRING" | "JSON_TEXT" => {
+                Some(DataType::Text)
+            }
             "ABS" | "COALESCE" | "NULLIF" => {
                 args.iter().find_map(|a| infer_expr_type(a, scope, params))
             }
             _ => None,
         },
+        SqlExpr::Cast { data_type, .. } => Some(*data_type),
         SqlExpr::ScalarSubquery(_) => None,
     }
 }
@@ -178,7 +184,9 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
                 set_param(params, *idx, DataType::Bool);
             }
         }
-        SqlExpr::IsNull(a) | SqlExpr::Neg(a) => infer_expr_params(a, scope, params),
+        SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
+            infer_expr_params(a, scope, params);
+        }
         SqlExpr::Like { expr, pattern, .. } => {
             infer_expr_params(expr, scope, params);
             infer_expr_params(pattern, scope, params);
@@ -226,6 +234,17 @@ fn infer_expr_params(expr: &SqlExpr, scope: &[ScopeCol], params: &mut [Option<Da
             ) && let Some(SqlExpr::Param(idx)) = args.first()
             {
                 set_param(params, *idx, DataType::Text);
+            }
+            if matches!(
+                name.as_str(),
+                "JSON_EXTRACT" | "JSON_TEXT" | "JSON_INT" | "JSON_FLOAT" | "JSON_BOOL"
+            ) {
+                if let Some(SqlExpr::Param(idx)) = args.first() {
+                    set_param(params, *idx, DataType::Json);
+                }
+                if let Some(SqlExpr::Param(idx)) = args.get(1) {
+                    set_param(params, *idx, DataType::Text);
+                }
             }
         }
         SqlExpr::Column(_)
@@ -278,6 +297,8 @@ fn describe_select(
     outer_ctes: &[(String, Vec<(String, DataType)>)],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<(String, DataType)>> {
+    let rewritten = super::rewrite_json_dot_paths(reader, select);
+    let select = rewritten.as_ref().unwrap_or(select);
     let mut ctes = outer_ctes.to_vec();
     for cte in &select.ctes {
         let mut cols = describe_select(reader, &cte.query, &ctes, params)?;
@@ -301,6 +322,9 @@ fn describe_select(
     }
     if let Some(f) = &select.filter {
         infer_expr_params(f, &scope, params);
+    }
+    for g in &select.group_by {
+        infer_expr_params(g, &scope, params);
     }
     if let Some(h) = &select.having {
         infer_expr_params(h, &scope, params);

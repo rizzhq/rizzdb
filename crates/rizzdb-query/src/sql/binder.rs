@@ -230,11 +230,12 @@ where
         | SqlExpr::Neg(_)
         | SqlExpr::Case { .. }
         | SqlExpr::Func { .. }
+        | SqlExpr::Cast { .. }
         | SqlExpr::InSubquery { .. }
         | SqlExpr::Exists { .. }
         | SqlExpr::ScalarSubquery(_) => {
             return Err(invalid(
-                "arithmetic, CASE, scalar functions, and subqueries are not supported in this clause",
+                "arithmetic, CASE, scalar functions, CAST, and subqueries are not supported in this clause",
             ));
         }
     })
@@ -351,7 +352,12 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
         let mut group_by_ids = Vec::new();
         let mut group_by_meta: Vec<(ColumnId, String, Option<String>, DataType)> = Vec::new();
         for g in &stmt.group_by {
-            let sc = scope.resolve(g)?;
+            let SqlExpr::Column(col_ref) = g else {
+                return Err(invalid(
+                    "expression GROUP BY must run via expression evaluator",
+                ));
+            };
+            let sc = scope.resolve(col_ref)?;
             if sc.data_type == DataType::Json {
                 return Err(invalid("GROUP BY on Json"));
             }

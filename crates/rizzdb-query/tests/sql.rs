@@ -5562,3 +5562,298 @@ fn ordered_index_single_cursor_count_and_cost_crossover() {
         );
     }
 }
+
+#[test]
+fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
+    for storage in ["row", "column"] {
+        let e = Engine::create(Arc::new(SimVfs::new(4601)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE products (
+                    id INT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    price INT NOT NULL,
+                    specs JSON
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&e, "CREATE INDEX idx_cat ON products (category)").unwrap();
+        execute_sql(
+            &e,
+            "CREATE TABLE categories (slug TEXT PRIMARY KEY, label TEXT NOT NULL)",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO categories VALUES ('laptop', 'Laptops'), ('phone', 'Phones')",
+        )
+        .unwrap();
+
+        execute_sql(
+            &e,
+            r#"INSERT INTO products VALUES
+                (1, 'laptop', 2000, JSON '{"processor":"M3","ram":16,"weight":1.24,"touch":false,"gpu":{"name":"M3-10","vram":16},"note":null}'),
+                (2, 'laptop', 2500, JSON '{"processor":"M3","ram":32,"weight":1.55,"touch":false,"gpu":{"name":"M3-Pro","vram":18}}'),
+                (3, 'laptop', 1500, JSON '{"processor":"Intel i7","ram":16,"weight":1.4,"touch":true,"gpu":{"name":"Iris","vram":0}}'),
+                (4, 'phone',   999, JSON '{"processor":"A17","ram":"8","weight":0.19,"touch":true,"screen":"6.1"}'),
+                (5, 'laptop', 1200, NULL)"#,
+        )
+        .unwrap();
+        e.checkpoint_flushing().unwrap();
+
+        // 1. ->, ->>, chained ->/->>, dot-path sugar, and typed extractors.
+        let rows = query_rows(
+            &e,
+            "SELECT
+                id,
+                specs->>'processor',
+                specs.processor,
+                specs->'gpu'->>'name',
+                specs.gpu.name,
+                JSON_INT(specs, 'ram'),
+                JSON_INT(specs, '$.gpu.vram'),
+                JSON_FLOAT(specs, 'weight'),
+                JSON_BOOL(specs, 'touch'),
+                JSON_EXTRACT(specs, 'note')
+             FROM products
+             ORDER BY id",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::Int64(1),
+                    Value::text("M3"),
+                    Value::text("M3"),
+                    Value::text("M3-10"),
+                    Value::text("M3-10"),
+                    Value::Int64(16),
+                    Value::Int64(16),
+                    Value::float(1.24),
+                    Value::Bool(false),
+                    Value::Json(rizzdb_core::Json::parse("null").unwrap()),
+                ],
+                vec![
+                    Value::Int64(2),
+                    Value::text("M3"),
+                    Value::text("M3"),
+                    Value::text("M3-Pro"),
+                    Value::text("M3-Pro"),
+                    Value::Int64(32),
+                    Value::Int64(18),
+                    Value::float(1.55),
+                    Value::Bool(false),
+                    Value::Null,
+                ],
+                vec![
+                    Value::Int64(3),
+                    Value::text("Intel i7"),
+                    Value::text("Intel i7"),
+                    Value::text("Iris"),
+                    Value::text("Iris"),
+                    Value::Int64(16),
+                    Value::Int64(0),
+                    Value::float(1.4),
+                    Value::Bool(true),
+                    Value::Null,
+                ],
+                vec![
+                    Value::Int64(4),
+                    Value::text("A17"),
+                    Value::text("A17"),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null, // "8" is a JSON string, not a JSON integer
+                    Value::Null,
+                    Value::float(0.19),
+                    Value::Bool(true),
+                    Value::Null,
+                ],
+                vec![
+                    Value::Int64(5),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+            ],
+            "{storage}"
+        );
+
+        // 2. Qualified alias dot-path in JOIN (`p.specs.processor`, `p.specs.gpu.name`).
+        let joined = query_rows(
+            &e,
+            "SELECT c.label, p.specs.processor, p.specs.gpu.name
+             FROM products p
+             JOIN categories c ON c.slug = p.category
+             WHERE p.id IN (1, 4)
+             ORDER BY p.id",
+        );
+        assert_eq!(
+            joined,
+            vec![
+                vec![
+                    Value::text("Laptops"),
+                    Value::text("M3"),
+                    Value::text("M3-10"),
+                ],
+                vec![Value::text("Phones"), Value::text("A17"), Value::Null],
+            ],
+            "{storage}"
+        );
+
+        // 3. CAST(expr AS TYPE) and :: postfix cast (including string-encoded JSON numbers).
+        let casted = query_rows(
+            &e,
+            "SELECT
+                id,
+                (specs->>'ram')::INT,
+                CAST(specs->>'screen' AS FLOAT),
+                CAST(specs->'touch' AS BOOL),
+                CAST(price AS TEXT),
+                CAST(NULL AS INT)
+             FROM products
+             WHERE id = 4",
+        );
+        assert_eq!(
+            casted,
+            vec![vec![
+                Value::Int64(4),
+                Value::Int64(8),
+                Value::float(6.1),
+                Value::Bool(true),
+                Value::text("999"),
+                Value::Null,
+            ]],
+            "{storage}"
+        );
+        assert!(
+            execute_sql(&e, "SELECT CAST('not-a-number' AS INT)").is_err(),
+            "{storage}"
+        );
+        assert!(
+            execute_sql(&e, "SELECT (specs->'gpu')::INT FROM products WHERE id = 1").is_err(),
+            "{storage}"
+        );
+
+        // 4. WHERE splits pushable plain conjunct (`category = 'laptop'`) from JSON predicate.
+        let SqlResult::Explain(plan) = execute_sql(
+            &e,
+            "EXPLAIN ANALYZE SELECT id FROM products WHERE category = 'laptop' AND specs->>'processor' = 'M3'",
+        )
+        .unwrap() else {
+            panic!("expected explain");
+        };
+        assert!(plan.contains("OrderedIndex idx_cat"), "{storage}: {plan}");
+        assert!(plan.contains("Rows: 2"), "{storage}: {plan}");
+
+        // 5. GROUP BY JSON expression + HAVING + ORDER BY expression & alias + aggregates over JSON_INT.
+        let grouped = query_rows(
+            &e,
+            "SELECT
+                specs->>'processor' AS cpu,
+                COUNT(*) AS cnt,
+                SUM(JSON_INT(specs, 'ram')) AS total_ram,
+                AVG(JSON_FLOAT(specs, 'weight')) AS avg_wt
+             FROM products
+             WHERE category = 'laptop' AND specs IS NOT NULL
+             GROUP BY specs->>'processor'
+             HAVING COUNT(*) >= 1
+             ORDER BY total_ram DESC, cpu ASC",
+        );
+        assert_eq!(
+            grouped,
+            vec![
+                vec![
+                    Value::text("M3"),
+                    Value::Int64(2),
+                    Value::Int64(48),
+                    Value::float((1.24 + 1.55) / 2.0),
+                ],
+                vec![
+                    Value::text("Intel i7"),
+                    Value::Int64(1),
+                    Value::Int64(16),
+                    Value::float(1.4),
+                ],
+            ],
+            "{storage}"
+        );
+
+        // GROUP BY SELECT alias + ORDER BY expression.
+        let grouped_alias = query_rows(
+            &e,
+            "SELECT specs.processor AS cpu, COUNT(*) AS n
+             FROM products
+             WHERE specs IS NOT NULL
+             GROUP BY cpu
+             ORDER BY specs.processor ASC",
+        );
+        assert_eq!(
+            grouped_alias,
+            vec![
+                vec![Value::text("A17"), Value::Int64(1)],
+                vec![Value::text("Intel i7"), Value::Int64(1)],
+                vec![Value::text("M3"), Value::Int64(2)],
+            ],
+            "{storage}"
+        );
+
+        // GROUP BY / ORDER BY raw JSON is rejected.
+        assert!(
+            execute_sql(&e, "SELECT specs, COUNT(*) FROM products GROUP BY specs").is_err(),
+            "{storage}"
+        );
+        assert!(
+            execute_sql(&e, "SELECT id FROM products ORDER BY specs->'gpu'").is_err(),
+            "{storage}"
+        );
+
+        // 6. Prepared statement params ($1, $2) and PreparedSql::describe on JSON + CAST + dot-path.
+        let prep = rizzdb_query::prepare_sql(
+            "SELECT specs.processor, JSON_INT(specs, 'ram') AS ram_gb, (specs->>'weight')::FLOAT AS wt
+             FROM products
+             WHERE specs.processor = $1 AND JSON_INT(specs, 'ram') >= $2
+             ORDER BY id",
+        )
+        .unwrap();
+        let ro = e.begin_read_only();
+        let desc = prep.describe(&ro).unwrap();
+        assert_eq!(
+            desc.param_types,
+            vec![
+                Some(rizzdb_core::DataType::Text),
+                Some(rizzdb_core::DataType::Int64),
+            ],
+            "{storage}"
+        );
+        assert_eq!(
+            desc.columns,
+            Some(vec![
+                ("processor".to_owned(), rizzdb_core::DataType::Text),
+                ("ram_gb".to_owned(), rizzdb_core::DataType::Int64),
+                ("wt".to_owned(), rizzdb_core::DataType::Float64),
+            ]),
+            "{storage}"
+        );
+        let rs = prep
+            .query(&ro, &[Value::text("M3"), Value::Int64(20)])
+            .unwrap();
+        assert_eq!(
+            rs.to_rows(),
+            vec![vec![
+                Value::text("M3"),
+                Value::Int64(32),
+                Value::float(1.55),
+            ]],
+            "{storage}"
+        );
+    }
+}

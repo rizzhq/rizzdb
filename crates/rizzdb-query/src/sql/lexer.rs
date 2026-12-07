@@ -32,6 +32,12 @@ pub(crate) enum Token {
     Plus,
     /// `-`
     Minus,
+    /// `->` (JSON extract)
+    Arrow,
+    /// `->>` (JSON extract as text)
+    ArrowText,
+    /// `::` (PostgreSQL-style type cast)
+    DoubleColon,
     /// `/`
     Slash,
     /// `=`
@@ -106,8 +112,22 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token>> {
                 i += 1;
             }
             b'-' => {
-                out.push(Token::Minus);
-                i += 1;
+                if bytes.get(i + 1) == Some(&b'>') {
+                    if bytes.get(i + 2) == Some(&b'>') {
+                        out.push(Token::ArrowText);
+                        i += 3;
+                    } else {
+                        out.push(Token::Arrow);
+                        i += 2;
+                    }
+                } else {
+                    out.push(Token::Minus);
+                    i += 1;
+                }
+            }
+            b':' if bytes.get(i + 1) == Some(&b':') => {
+                out.push(Token::DoubleColon);
+                i += 2;
             }
             b'/' => {
                 out.push(Token::Slash);

@@ -32,6 +32,7 @@ pub(crate) fn select_has_subqueries(select: &SelectStmt) -> bool {
             .iter()
             .any(|j| j.table.subquery.is_some() || j.on.as_ref().is_some_and(expr_has_subquery))
         || select.filter.as_ref().is_some_and(expr_has_subquery)
+        || select.group_by.iter().any(expr_has_subquery)
         || select.having.as_ref().is_some_and(expr_has_subquery)
         || select.items.iter().any(|it| match it {
             SelectItem::Expr { expr, .. } => expr_has_subquery(expr),
@@ -52,7 +53,9 @@ pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
         | SqlExpr::BinOp(_, a, b) => expr_has_subquery(a) || expr_has_subquery(b),
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => expr_has_subquery(a),
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
+            expr_has_subquery(a)
+        }
         SqlExpr::Like { expr, pattern, .. } => {
             expr_has_subquery(expr) || expr_has_subquery(pattern)
         }
@@ -690,6 +693,12 @@ fn exec_in_virtual<R: Reader>(
             });
         }
 
+        let group_by = select
+            .group_by
+            .iter()
+            .map(|g| materialize_expr(vreader, g))
+            .collect::<Result<Vec<_>>>()?;
+
         let resolved = SelectStmt {
             ctes: Vec::new(),
             distinct: select.distinct,
@@ -697,7 +706,7 @@ fn exec_in_virtual<R: Reader>(
             from,
             joins,
             filter,
-            group_by: select.group_by.clone(),
+            group_by,
             having,
             order_by,
             limit: select.limit,
@@ -742,6 +751,7 @@ fn expr_has_agg(expr: &SqlExpr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_agg)
         }
         SqlExpr::Func { args, .. } => args.iter().any(expr_has_agg),
+        SqlExpr::Cast { expr, .. } => expr_has_agg(expr),
         SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => false,
     }
 }
@@ -822,6 +832,10 @@ fn rewrite_filter_expr(
                 .iter()
                 .map(|a| rewrite_filter_expr(a, resolve))
                 .collect::<Option<Vec<_>>>()?,
+        },
+        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+            expr: Box::new(rewrite_filter_expr(expr, resolve)?),
+            data_type: *data_type,
         },
         SqlExpr::Agg { .. }
         | SqlExpr::InSubquery { .. }
@@ -1143,6 +1157,10 @@ fn materialize_expr<R: Reader>(
                 .iter()
                 .map(|a| materialize_expr(vreader, a))
                 .collect::<Result<Vec<_>>>()?,
+        },
+        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+            expr: Box::new(materialize_expr(vreader, expr)?),
+            data_type: *data_type,
         },
         SqlExpr::InSubquery {
             expr,
