@@ -52,9 +52,18 @@ ORDER BY stock ASC, id ASC
 LIMIT 25`,
   },
   {
+    label: "Laptop Specs (JSON)",
+    sql: `SELECT specs->>'processor' AS processor, specs->>'ram' AS ram, COUNT(*) AS models, AVG(price_cents) / 100.0 AS avg_usd
+FROM products
+WHERE category_id = 1 AND in_stock = true
+GROUP BY specs->>'processor', specs->>'ram'
+ORDER BY models DESC
+LIMIT 20`,
+  },
+  {
     label: "EXPLAIN Filtered Scan",
     mode: "explain",
-    sql: `SELECT category_id, COUNT(*) AS cnt, AVG(price_cents) / 100 AS avg_usd
+    sql: `SELECT category_id, COUNT(*) AS cnt, AVG(price_cents) / 100.0 AS avg_usd
 FROM products
 WHERE in_stock = true AND rating_tenths >= 45
 GROUP BY category_id`,
@@ -69,7 +78,7 @@ LIMIT 25`,
 ];
 
 const SCHEMA_TABLES = [
-  "products (id, sku, name, category_id, brand, color, warranty_months, price_cents, stock, in_stock, rating_tenths)",
+  "products (id, sku, name, category_id, brand, color, warranty_months, price_cents, stock, in_stock, rating_tenths, specs)",
   "categories (id, slug, name)",
   "orders (id, user_id, status, total_cents, week, created_at_ms)",
   "order_items (id, order_id, product_id, category_id, qty, unit_price_cents, line_total_cents)",

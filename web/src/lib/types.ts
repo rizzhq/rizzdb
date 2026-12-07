@@ -78,7 +78,7 @@ export interface FacetCounts {
   price_buckets?: { label: string; min: number; max: number; count: number }[];
   text?: Record<string, FacetValueCount[]>;
   num?: Record<string, { min: number; max: number }>;
-  bool?: Record<string, { true: number; false: number }>;
+  bools?: Record<string, { true: number; false: number }>;
 }
 
 export interface StoreFilter {

@@ -22,9 +22,9 @@ const RANGE: u64 = 4 << 20;
 /// Threads reading ahead.
 const THREADS: usize = 4;
 
-/// The ranges of the files in `dir` that the open reads whole: bitmap index files (`.idx`),
-/// largest files first. Full-text index files (`.fts`, format v3) are opened lazily on demand
-/// and are intentionally not read whole into the page cache.
+/// The ranges of the files in `dir` that the open reads whole: bitmap index files (`.idx` and
+/// `.jbm`), largest files first. Full-text index files (`.fts`, format v3) are opened lazily on
+/// demand and are intentionally not read whole into the page cache.
 pub fn ranges(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -34,7 +34,7 @@ pub fn ranges(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
             let e = e.ok()?;
             let path = e.path();
             let ext = path.extension()?.to_str()?;
-            if ext != "idx" {
+            if ext != "idx" && ext != "jbm" {
                 return None;
             }
             Some((path, e.metadata().ok()?.len()))

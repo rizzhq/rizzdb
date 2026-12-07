@@ -489,6 +489,26 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     assert_eq!(st, 200);
     assert_eq!(v["rows"][0][0], 8);
 
+    let (st, v) = http_json(
+        &mut reader,
+        &mut writer,
+        "POST",
+        "/api/sql",
+        Some(&json!({
+            "sql": "SELECT specs->>'processor' AS cpu, specs->>'ram' AS ram, COUNT(*) AS cnt \
+                    FROM products WHERE category_id = 1 \
+                    GROUP BY specs->>'processor', specs->>'ram' \
+                    ORDER BY cnt DESC LIMIT 5"
+        })),
+    );
+    assert_eq!(st, 200, "JSON path SQL error: {v}");
+    let json_rows = v["rows"].as_array().unwrap();
+    assert!(!json_rows.is_empty(), "expected laptop spec groups: {v}");
+    assert!(
+        json_rows[0][0].as_str().is_some_and(|s| !s.is_empty()),
+        "expected non-empty cpu text: {v}"
+    );
+
     let (st, _) = http_json(
         &mut reader,
         &mut writer,

@@ -440,7 +440,7 @@ export function FacetSidebar({
             </div>
             <div class="facet-body">
               {schema.bool_facets.map((bf) => {
-                const cnt = fc.bool?.[bf.key]?.true || 0;
+                const cnt = fc.bools?.[bf.key]?.true || 0;
                 return (
                   <label key={bf.key} class="toggle-row">
                     <span class="toggle-label">

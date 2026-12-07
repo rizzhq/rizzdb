@@ -85,12 +85,12 @@ REQUESTS = (
          "MAX(p.price_cents)/100 AS max_usd\nFROM products p\nJOIN categories c ON c.id = "
          "p.category_id\nGROUP BY c.name\nORDER BY products DESC"),
     _sql("preset-laptops-cpu-ram",
-         "SELECT attr_s1 AS processor, attr_s2 AS ram, COUNT(*) AS models, AVG(price_cents) / "
-         "100.0 AS avg_usd\nFROM products\nWHERE category_id = 1 AND in_stock = true\nGROUP BY "
-         "attr_s1, attr_s2\nORDER BY models DESC\nLIMIT 20"),
+         "SELECT specs->>'processor' AS processor, specs->>'ram' AS ram, COUNT(*) AS models, "
+         "AVG(price_cents) / 100.0 AS avg_usd\nFROM products\nWHERE category_id = 1 AND in_stock "
+         "= true\nGROUP BY specs->>'processor', specs->>'ram'\nORDER BY models DESC\nLIMIT 20"),
     _sql("preset-explain-bitmap",
          "EXPLAIN SELECT id, name, price_cents FROM products WHERE category_id = 1 AND brand = "
-         "'NordTech' AND attr_s2 = '64 GB'"),
+         "'NordTech' AND specs->>'ram' = '64 GB'"),
     _sql("preset-explain-analyze-join",
          "EXPLAIN ANALYZE SELECT c.name AS category, SUM(oi.qty) AS units, "
          "SUM(oi.line_total_cents)/100 AS revenue_usd\nFROM order_items oi\nJOIN categories c "
