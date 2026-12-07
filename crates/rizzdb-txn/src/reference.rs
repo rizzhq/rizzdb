@@ -673,6 +673,84 @@ impl TableReader for RefAuthority {
         Ok(chunk)
     }
 
+    fn key_entries(
+        &self,
+        ts: Timestamp,
+        range: &KeyRange,
+        after: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        let sub = KeyRange {
+            lower: after
+                .cloned()
+                .map_or_else(|| range.lower.clone(), Bound::Excluded),
+            upper: range.upper.clone(),
+        };
+        if sub.is_empty() {
+            return Ok(chunk);
+        }
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let limit = max.max(1);
+        let mut walked = 0;
+        for (key, ids) in v.keys.range::<Key, _>(sub.bounds()) {
+            if walked == limit {
+                chunk.more = true;
+                break;
+            }
+            walked += 1;
+            chunk.last = Some(key.clone());
+            if let Some(&id) = ids
+                .iter()
+                .find(|id| version_at(&v.rows[id], ts).is_some_and(|x| x.row.is_some()))
+            {
+                chunk.entries.push((key.clone(), id));
+            }
+        }
+        v.work(walked);
+        Ok(chunk)
+    }
+
+    fn key_entries_rev(
+        &self,
+        ts: Timestamp,
+        range: &KeyRange,
+        before: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        let sub = KeyRange {
+            lower: range.lower.clone(),
+            upper: before
+                .cloned()
+                .map_or_else(|| range.upper.clone(), Bound::Excluded),
+        };
+        if sub.is_empty() {
+            return Ok(chunk);
+        }
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let limit = max.max(1);
+        let mut walked = 0;
+        for (key, ids) in v.keys.range::<Key, _>(sub.bounds()).rev() {
+            if walked == limit {
+                chunk.more = true;
+                break;
+            }
+            walked += 1;
+            chunk.last = Some(key.clone());
+            if let Some(&id) = ids
+                .iter()
+                .find(|id| version_at(&v.rows[id], ts).is_some_and(|x| x.row.is_some()))
+            {
+                chunk.entries.push((key.clone(), id));
+            }
+        }
+        v.work(walked);
+        Ok(chunk)
+    }
+
     fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);

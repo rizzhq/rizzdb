@@ -354,6 +354,9 @@ fn sql_differential_against_sqlite() {
         "INSERT INTO customers VALUES (1, 'Alice', 'gold'), (2, 'Bob', 'silver'), (3, 'Carol', NULL), (4, 'Dave', 'gold')",
         "INSERT INTO orders VALUES (10, 1, 'paid', 2, 50), (11, 1, 'paid', 3, 20), (12, 2, 'paid', 1, 200), (13, 2, 'cancelled', 5, 10), (14, 3, 'paid', NULL, 40), (15, NULL, 'paid', 4, 15)",
         "UPDATE orders SET price = (price + 10) * 2 / 2 WHERE id = 10",
+        "CREATE INDEX idx_orders_price ON orders (price)",
+        "CREATE INDEX idx_orders_qty_desc ON orders (qty DESC)",
+        "CREATE INDEX idx_orders_status_price ON orders (status, price DESC)",
     ];
 
     let queries: &[&str] = &[
@@ -403,6 +406,15 @@ fn sql_differential_against_sqlite() {
         "SELECT id, price FROM orders ORDER BY 2 DESC, 1 ASC LIMIT 5",
         "SELECT status, COUNT(*) FROM orders GROUP BY status ORDER BY SUM(price) / COUNT(*) DESC, status ASC",
         "SELECT id, price FROM orders ORDER BY ABS(price - 50) ASC, id ASC LIMIT 5",
+        // MIN/MAX from primary-key and ordered-index ends (ASC, DESC, nullable, prefix + range, empty).
+        "SELECT MIN(id), MAX(id) FROM orders",
+        "SELECT MIN(id), MAX(id) FROM orders WHERE id >= 11 AND id < 15",
+        "SELECT MIN(id), MAX(id) FROM orders WHERE id > 100",
+        "SELECT MIN(price), MAX(price), MIN(qty), MAX(qty) FROM orders",
+        "SELECT MIN(price), MAX(price) FROM orders WHERE status = 'paid'",
+        "SELECT MIN(price), MAX(price) FROM orders WHERE status = 'paid' AND price >= 20 AND price < 200",
+        "SELECT MIN(price), MAX(price) FROM orders WHERE status = 'missing'",
+        "SELECT MIN(id), MAX(price) FROM orders LIMIT 0",
     ];
 
     // Execute on SQLite 3 via Python stdlib sqlite3 (zero extra Rust dependencies).
@@ -464,6 +476,21 @@ print(json.dumps(out))
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     for stmt in setup {
         execute_sql(&engine, stmt).unwrap_or_else(|e| panic!("setup failed: {stmt}\n{e}"));
+    }
+    let ro = engine.begin_read_only();
+    let idx_ids: Vec<_> = [
+        "idx_orders_price",
+        "idx_orders_qty_desc",
+        "idx_orders_status_price",
+    ]
+    .into_iter()
+    .filter_map(|n| ro.index(n))
+    .collect();
+    drop(ro);
+    for idx_id in idx_ids {
+        engine
+            .wait_index_ready(idx_id, std::time::Duration::from_secs(10))
+            .unwrap();
     }
 
     let mut rizz_results: Vec<Vec<Vec<String>>> = Vec::with_capacity(queries.len());

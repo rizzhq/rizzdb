@@ -80,7 +80,7 @@ pub use join::{
 #[cfg(feature = "testing")]
 pub use kernels::{group_key_values, kernel_rows};
 pub use logical::{JoinKind, LogicalPlan, Schema, explain_logical, logical_plan};
-pub use plan::{BitmapCond, MAX_POINT_KEYS, Plan, Scan, plan, plan_logical};
+pub use plan::{BitmapCond, ExtremeSource, MAX_POINT_KEYS, Plan, Scan, plan, plan_logical};
 pub use reader::{Batches, Reader};
 pub use rewrite::{optimize, simplify_expr};
 pub use sql::{

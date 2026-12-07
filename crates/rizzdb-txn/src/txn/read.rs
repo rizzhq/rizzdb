@@ -457,6 +457,101 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || self.scan_range_unguarded(t, range))
     }
 
+    /// The smallest (`!max`) or largest (`max`) visible primary-key tuple of table `t` in
+    /// `range`, with the transaction's write set overlaid, without reading rows from the row
+    /// store.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `SnapshotTooOld`, or a storage read/corruption error.
+    pub fn pk_extreme(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        max: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        self.guarded(Some(t), || {
+            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            if range.is_empty() {
+                return Ok(None);
+            }
+            let batch = self.engine.work_batch();
+            let mut cursor: Option<Key> = None;
+            let mut ask = 1usize;
+            let mut best: Option<Key> = None;
+            loop {
+                let limit = ask.min(batch);
+                let chunk = if max {
+                    authority.reader.key_entries_rev(
+                        self.snapshot.read_ts,
+                        range,
+                        cursor.as_ref(),
+                        limit,
+                    )?
+                } else {
+                    authority.reader.key_entries(
+                        self.snapshot.read_ts,
+                        range,
+                        cursor.as_ref(),
+                        limit,
+                    )?
+                };
+                if let Some((key, _)) = chunk
+                    .entries
+                    .into_iter()
+                    .find(|(_, id)| !self.writes.contains_key(&(t, *id)))
+                {
+                    best = Some(key);
+                    break;
+                }
+                if !chunk.more {
+                    break;
+                }
+                cursor = chunk.last;
+                ask = ask.saturating_mul(2).min(batch);
+            }
+            for ((_, _), op) in self
+                .writes
+                .range((t, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == t)
+            {
+                let row = match op {
+                    crate::txn::WriteOp::Insert(row)
+                    | crate::txn::WriteOp::Update(row, _)
+                    | crate::txn::WriteOp::Patch(row, ..) => row,
+                    crate::txn::WriteOp::Delete(..) => continue,
+                };
+                let key = def.key_of(row);
+                if !range.contains(&key) {
+                    continue;
+                }
+                let better = match &best {
+                    None => true,
+                    Some(cur) => {
+                        if max {
+                            key > *cur
+                        } else {
+                            key < *cur
+                        }
+                    }
+                };
+                if better {
+                    best = Some(key);
+                }
+            }
+            let Some(key) = best else {
+                return Ok(None);
+            };
+            key.decode(&def)
+                .ok_or_else(|| Error::StorageCorrupted {
+                    file: format!("table {t}"),
+                    offset: 0,
+                    reason: "an undecodable primary key in the key tree".to_owned(),
+                })
+                .map(Some)
+        })
+    }
+
     /// [`Txn::scan_range`] as one batch of `columns`, in the storage's key order: `None` when
     /// the transaction has writes to `t` (their overlay is on rows) or `t` is not
     /// column-primary: read [`Txn::scan_range`].

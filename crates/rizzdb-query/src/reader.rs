@@ -98,6 +98,29 @@ pub trait Reader {
         let _ = (t, range, columns);
         Ok(None)
     }
+    /// Whether this reader supports answering ungrouped `MIN`/`MAX` queries directly from
+    /// primary-key or ordered-index ends via [`Reader::pk_extreme`] and [`Reader::index_extreme`].
+    fn supports_index_extremes(&self, t: TableId) -> bool {
+        let _ = t;
+        false
+    }
+    /// Smallest (`!max`) or largest (`max`) visible primary-key tuple of table `t` in `range`,
+    /// without reading row payloads (`Txn::pk_extreme`).
+    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
+        let _ = (t, range, max);
+        Err(unsupported("pk_extreme"))
+    }
+    /// First (`!reverse`) or last (`reverse`) visible ordered-index tuple of index `i` in `range`,
+    /// without reading row payloads (`Txn::index_extreme`).
+    fn index_extreme(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        reverse: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        let _ = (i, range, reverse);
+        Err(unsupported("index_extreme"))
+    }
     /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
     /// order (`Txn::index_range_keep`). Default: `Unsupported`.
     fn index_range_keep(
@@ -512,6 +535,22 @@ impl Reader for Txn<'_> {
             profile::count(Counter::ScanRows, b.len() as u64);
         }
         Ok(batch)
+    }
+    fn supports_index_extremes(&self, _t: TableId) -> bool {
+        true
+    }
+    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
+        profile::timed(Phase::PointRead, || Txn::pk_extreme(self, t, range, max))
+    }
+    fn index_extreme(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        reverse: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        profile::timed(Phase::OrderedRead, || {
+            Txn::index_extreme(self, i, range, reverse)
+        })
     }
     fn index_range_keep(
         &self,

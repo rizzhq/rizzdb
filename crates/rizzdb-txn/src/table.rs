@@ -252,6 +252,36 @@ pub trait TableReader: Send + Sync {
         Err(Error::UnknownIndex { index })
     }
 
+    /// One chunk of primary-key entries in `range` visible at `ts`, in ascending key order,
+    /// after `after` (exclusive; `None`: from the range's start), without reading rows. At most
+    /// `max ≥ 1` keys are walked (tombstones and invisible versions count), so `entries` may be
+    /// empty while `more` is set.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::key_owner`].
+    fn key_entries(
+        &self,
+        ts: Timestamp,
+        range: &KeyRange,
+        after: Option<&Key>,
+        max: usize,
+    ) -> Result<IndexChunk>;
+
+    /// Reverse mirror of [`TableReader::key_entries`], walking backwards from `before`
+    /// (exclusive; `None`: from `range.upper`) in strictly descending key order.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::key_owner`].
+    fn key_entries_rev(
+        &self,
+        ts: Timestamp,
+        range: &KeyRange,
+        before: Option<&Key>,
+        max: usize,
+    ) -> Result<IndexChunk>;
+
     /// The visible rows among `ids`, which must be strictly ascending (`debug_assert`); ids
     /// with no visible row are omitted. At most the table's work batch of ids per lock hold
     /// (implementations that lock chunk internally); the LSM table reads one root for the
