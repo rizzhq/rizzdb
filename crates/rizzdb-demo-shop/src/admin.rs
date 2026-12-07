@@ -2177,7 +2177,7 @@ impl ShopApp {
         }))
     }
 
-    // ==================== USE-CASE-DRIVEN ADMIN APIS (ISS-0152) ====================
+    // ==================== USE-CASE-DRIVEN ADMIN APIS ====================
 
     /// Time-windowed business dashboard (`24h` | `7d` | `30d`) with period-over-period comparisons,
     /// daily/hourly revenue series, top selling categories & products, storefront funnel, and live

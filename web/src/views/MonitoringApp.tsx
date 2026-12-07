@@ -1,5 +1,7 @@
+import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { AppHeader } from "../components/AppHeader";
+import { SqlWorkbench } from "../components/SqlWorkbench";
 import { apiJson } from "../lib/api";
 import { fmtBytes, fmtMs, fmtTimeFull } from "../lib/format";
 import type {
@@ -9,7 +11,7 @@ import type {
   OtelTraceSummary,
 } from "../lib/types";
 
-type MonTab = "overview" | "traces" | "logs" | "metrics";
+type MonTab = "overview" | "traces" | "logs";
 
 interface TraceDetailResp {
   trace_id: string;
@@ -18,19 +20,29 @@ interface TraceDetailResp {
   logs: OtelLogEntry[];
 }
 
-interface MetricCatalogItem {
-  name: string;
-  unit: string;
-  metric_type: string;
-  points: number;
-  latest: number;
+function isRunnableSql(stmt: string | undefined): boolean {
+  if (!stmt) return false;
+  const first = stmt.trim().split(/\s+/)[0]?.toUpperCase() || "";
+  return first === "SELECT" || first === "WITH" || first === "EXPLAIN";
 }
 
-interface MetricsResp {
-  metrics: MetricCatalogItem[];
-  selected: string | null;
-  latest: number;
-  series: { ts_ms: number; value: number }[];
+function summarizeSpanName(sp: OtelSpanDetail): string {
+  const stmt = (sp.db_statement || "").trim().replace(/\s+/g, " ");
+  if (stmt && sp.name.startsWith("rizzdb.")) {
+    if (stmt.length <= 44) return stmt;
+    const fromMatch = stmt.match(/FROM\s+([a-zA-Z0-9_]+)/i);
+    const verb = stmt.split(/\s+/)[0]?.toUpperCase() || "SQL";
+    if (fromMatch) {
+      return `${verb} ${fromMatch[1]} · ${stmt.slice(0, 26)}…`;
+    }
+    return `${stmt.slice(0, 42)}…`;
+  }
+  return sp.name;
+}
+
+const NOISE_LOG_PATHS = ["/api/health", "/api/categories", "/api/session/customer", "/api/memory"];
+function isNoiseLog(body: string): boolean {
+  return NOISE_LOG_PATHS.some((p) => body.includes(p));
 }
 
 function LatencyChart({ buckets }: { buckets: OtelOverview["buckets"] }) {
@@ -240,66 +252,12 @@ function ThroughputChart({ buckets }: { buckets: OtelOverview["buckets"] }) {
   );
 }
 
-function MetricSeriesChart({ series }: { series: { ts_ms: number; value: number }[] }) {
-  if (!series.length) {
-    return (
-      <svg class="chart-svg" viewBox="0 0 600 180">
-        <text x="300" y="92" text-anchor="middle" fill="#64748b" font-size="13">
-          No points for this metric in the selected window.
-        </text>
-      </svg>
-    );
-  }
-  const w = 600;
-  const h = 180;
-  const padL = 54;
-  const padR = 16;
-  const padT = 16;
-  const padB = 26;
-  const vals = series.map((p) => p.value);
-  const minV = Math.min(...vals);
-  const maxV = Math.max(minV + 1e-6, ...vals);
-  const xOf = (i: number) =>
-    series.length <= 1
-      ? padL + (w - padL - padR) / 2
-      : padL + (i / (series.length - 1)) * (w - padL - padR);
-  const yOf = (v: number) => h - padB - ((v - minV) / (maxV - minV)) * (h - padT - padB);
-  const pts = series.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.value).toFixed(1)}`).join(" ");
-
-  return (
-    <svg class="chart-svg" viewBox={`0 0 ${w} ${h}`}>
-      {[0, 0.5, 1].map((t) => {
-        const y = padT + t * (h - padT - padB);
-        const v = maxV - t * (maxV - minV);
-        return (
-          <g key={t}>
-            <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="#e2e8f0" stroke-width="1" />
-            <text x={padL - 6} y={y + 4} text-anchor="end" fill="#64748b" font-size="10">
-              {v >= 100 ? v.toFixed(0) : v.toFixed(2)}
-            </text>
-          </g>
-        );
-      })}
-      {series.length >= 2 && (
-        <polyline fill="none" stroke="#0891b2" stroke-width="2.2" points={pts} />
-      )}
-      {series.slice(-40).map((p, idx) => {
-        const i = series.length - Math.min(40, series.length) + idx;
-        return (
-          <circle key={i} cx={xOf(i)} cy={yOf(p.value)} r={series.length <= 8 ? 4.5 : 2.8} fill="#0891b2">
-            <title>{`${p.value.toFixed(2)} @ ${fmtTimeFull(p.ts_ms)}`}</title>
-          </circle>
-        );
-      })}
-    </svg>
-  );
-}
-
 export function MonitoringApp() {
+  const embeddedInShop = window.location.pathname.startsWith("/monitoring");
   const initQs = new URLSearchParams(window.location.search);
-  const initTab = (["overview", "traces", "logs", "metrics"].includes(initQs.get("tab") || "")
-    ? initQs.get("tab")
-    : "overview") as MonTab;
+  const rawTab = initQs.get("tab") || "";
+  const initTab: MonTab =
+    rawTab === "traces" || rawTab === "logs" ? rawTab : "overview";
 
   const [tab, setTab] = useState<MonTab>(initTab);
   const [windowSecs, setWindowSecs] = useState(3600);
@@ -308,8 +266,10 @@ export function MonitoringApp() {
   const [live, setLive] = useState(true);
 
   const [overview, setOverview] = useState<OtelOverview | null>(null);
+  const [routeSort, setRouteSort] = useState<"requests" | "p95">("requests");
+
   const [traces, setTraces] = useState<OtelTraceSummary[]>([]);
-  const [traceFilterQ, setTraceFilterQ] = useState("");
+  const [traceFilterQ, setTraceFilterQ] = useState(initQs.get("q") || "");
   const [traceFilterStatus, setTraceFilterStatus] = useState("");
   const [traceFilterMinMs, setTraceFilterMinMs] = useState("");
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(initQs.get("trace"));
@@ -319,9 +279,28 @@ export function MonitoringApp() {
   const [logs, setLogs] = useState<OtelLogEntry[]>([]);
   const [logSev, setLogSev] = useState("");
   const [logQ, setLogQ] = useState("");
+  const [hideNoise, setHideNoise] = useState(true);
+  const [expandedLogKey, setExpandedLogKey] = useState<string | null>(null);
 
-  const [metricsData, setMetricsData] = useState<MetricsResp | null>(null);
-  const [selectedMetric, setSelectedMetric] = useState<string>("");
+  const [sqlOpen, setSqlOpen] = useState(embeddedInShop && initQs.get("sql") === "1");
+  const [sqlInitial, setSqlInitial] = useState<string>("");
+  const [sqlAutoMode, setSqlAutoMode] = useState<"run" | "explain" | null>(null);
+
+  const openSqlWorkbench = (sql = "", mode: "run" | "explain" | null = null) => {
+    setSqlInitial(sql);
+    setSqlAutoMode(mode);
+    setSqlOpen(true);
+  };
+
+  const closeSqlWorkbench = () => {
+    setSqlOpen(false);
+    setSqlAutoMode(null);
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("sql")) {
+      url.searchParams.delete("sql");
+      window.history.replaceState(null, "", url.pathname + url.search);
+    }
+  };
 
   const loadOverview = async () => {
     const qs = new URLSearchParams({ window_secs: String(windowSecs) });
@@ -331,12 +310,15 @@ export function MonitoringApp() {
     if (data.services) setServices(data.services);
   };
 
-  const loadTraces = async () => {
+  const loadTraces = async (overrides?: { q?: string; status?: string; minMs?: string }) => {
+    const q = overrides?.q !== undefined ? overrides.q : traceFilterQ;
+    const status = overrides?.status !== undefined ? overrides.status : traceFilterStatus;
+    const minMs = overrides?.minMs !== undefined ? overrides.minMs : traceFilterMinMs;
     const qs = new URLSearchParams({ window_secs: String(windowSecs), limit: "60" });
     if (service) qs.set("service", service);
-    if (traceFilterQ.trim()) qs.set("q", traceFilterQ.trim());
-    if (traceFilterStatus) qs.set("status", traceFilterStatus);
-    if (traceFilterMinMs.trim()) qs.set("min_ms", traceFilterMinMs.trim());
+    if (q.trim()) qs.set("q", q.trim());
+    if (status) qs.set("status", status);
+    if (minMs.trim()) qs.set("min_ms", minMs.trim());
     const data = await apiJson<{ traces: OtelTraceSummary[] }>(`/api/otel/traces?${qs.toString()}`);
     setTraces(data.traces || []);
   };
@@ -348,22 +330,15 @@ export function MonitoringApp() {
     setSelectedSpan(data.spans?.[0] || null);
   };
 
-  const loadLogs = async () => {
-    const qs = new URLSearchParams({ window_secs: String(windowSecs), limit: "120" });
+  const loadLogs = async (overrides?: { sev?: string; q?: string }) => {
+    const sev = overrides?.sev !== undefined ? overrides.sev : logSev;
+    const q = overrides?.q !== undefined ? overrides.q : logQ;
+    const qs = new URLSearchParams({ window_secs: String(windowSecs), limit: "150" });
     if (service) qs.set("service", service);
-    if (logSev) qs.set("severity", logSev);
-    if (logQ.trim()) qs.set("q", logQ.trim());
+    if (sev) qs.set("severity", sev);
+    if (q.trim()) qs.set("q", q.trim());
     const data = await apiJson<{ logs: OtelLogEntry[] }>(`/api/otel/logs?${qs.toString()}`);
     setLogs(data.logs || []);
-  };
-
-  const loadMetrics = async (metricName = selectedMetric) => {
-    const qs = new URLSearchParams({ window_secs: String(windowSecs) });
-    if (service) qs.set("service", service);
-    if (metricName) qs.set("name", metricName);
-    const data = await apiJson<MetricsResp>(`/api/otel/metrics?${qs.toString()}`);
-    setMetricsData(data);
-    if (!metricName && data.selected) setSelectedMetric(data.selected);
   };
 
   const refreshActive = async () => {
@@ -371,7 +346,6 @@ export function MonitoringApp() {
       if (tab === "overview") await loadOverview();
       else if (tab === "traces") await loadTraces();
       else if (tab === "logs") await loadLogs();
-      else if (tab === "metrics") await loadMetrics();
     } catch {
       /* keep last good data */
     }
@@ -393,7 +367,7 @@ export function MonitoringApp() {
       if (!document.hidden) void refreshActive();
     }, 3000);
     return () => window.clearInterval(iv);
-  }, [live, tab, windowSecs, service, traceFilterQ, traceFilterStatus, traceFilterMinMs, logSev, logQ, selectedMetric]);
+  }, [live, tab, windowSecs, service, traceFilterQ, traceFilterStatus, traceFilterMinMs, logSev, logQ]);
 
   const switchTab = (next: MonTab) => {
     setTab(next);
@@ -413,6 +387,45 @@ export function MonitoringApp() {
     void loadTraceDetail(tid);
   };
 
+  const jumpToRouteTraces = (route: string) => {
+    setTraceFilterQ(route);
+    setTraceFilterStatus("");
+    setTraceFilterMinMs("");
+    setTab("traces");
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", "traces");
+    url.searchParams.delete("trace");
+    window.history.replaceState(null, "", url.pathname + url.search);
+    void loadTraces({ q: route, status: "", minMs: "" });
+  };
+
+  const applyTraceQuickChip = (preset: "all" | "slow" | "errors" | "store" | "admin") => {
+    let q = "";
+    let status = "";
+    let minMs = "";
+    if (preset === "slow") minMs = "50";
+    else if (preset === "errors") status = "error";
+    else if (preset === "store") q = "/api/products";
+    else if (preset === "admin") q = "/api/admin";
+    setTraceFilterQ(q);
+    setTraceFilterStatus(status);
+    setTraceFilterMinMs(minMs);
+    void loadTraces({ q, status, minMs });
+  };
+
+  const activeTracePreset =
+    !traceFilterQ && !traceFilterStatus && !traceFilterMinMs
+      ? "all"
+      : traceFilterMinMs === "50" && !traceFilterQ && !traceFilterStatus
+        ? "slow"
+        : traceFilterStatus === "error" && !traceFilterQ && !traceFilterMinMs
+          ? "errors"
+          : traceFilterQ === "/api/products" && !traceFilterStatus && !traceFilterMinMs
+            ? "store"
+            : traceFilterQ === "/api/admin" && !traceFilterStatus && !traceFilterMinMs
+              ? "admin"
+              : null;
+
   const subbar = (
     <div class="subbar-wrap">
       <div class="subbar-inner">
@@ -420,9 +433,8 @@ export function MonitoringApp() {
           {(
             [
               ["overview", "Overview"],
-              ["traces", "Trace Explorer"],
-              ["logs", "Log Explorer"],
-              ["metrics", "Metrics Explorer"],
+              ["traces", "Traces"],
+              ["logs", "Logs"],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -439,6 +451,7 @@ export function MonitoringApp() {
         <div class="subbar-controls">
           <select
             class="ctrl-select"
+            aria-label="Filter by service"
             value={service}
             onChange={(e) => setService((e.currentTarget as HTMLSelectElement).value)}
           >
@@ -449,6 +462,7 @@ export function MonitoringApp() {
           </select>
           <select
             class="ctrl-select"
+            aria-label="Time window"
             value={windowSecs}
             onChange={(e) => setWindowSecs(parseInt((e.currentTarget as HTMLSelectElement).value, 10))}
           >
@@ -467,6 +481,15 @@ export function MonitoringApp() {
             <span class="live-dot" />
             <span>Live</span>
           </label>
+          {embeddedInShop && (
+            <button
+              type="button"
+              class="btn-sql-trigger"
+              onClick={() => openSqlWorkbench("", null)}
+            >
+              SQL / Explain
+            </button>
+          )}
           <button type="button" class="btn-primary" onClick={() => void refreshActive()}>
             Refresh
           </button>
@@ -478,6 +501,13 @@ export function MonitoringApp() {
   const k = overview?.kpis;
   const eng = overview?.engine;
 
+  const sortedRoutes = [...(overview?.routes || [])].sort((a, b) =>
+    routeSort === "p95" ? b.p95_ms - a.p95_ms : b.requests - a.requests,
+  );
+
+  const visibleLogs = hideNoise ? logs.filter((l) => !isNoiseLog(l.body || "")) : logs;
+  const hiddenNoiseCount = logs.length - visibleLogs.length;
+
   // Waterfall math when traceDetail is loaded (server provides total_ms and per-span offset_ms).
   const wfSpans = traceDetail?.spans || [];
   const wfTotalMs = Math.max(
@@ -485,6 +515,17 @@ export function MonitoringApp() {
     traceDetail?.total_ms ||
       Math.max(...wfSpans.map((s) => (s.offset_ms || 0) + Math.max(0.01, s.duration_ms)), 0.1),
   );
+
+  const spanAttrEntries = selectedSpan?.attributes
+    ? Object.entries(selectedSpan.attributes).filter(
+        ([kName, v]) =>
+          v !== null &&
+          v !== undefined &&
+          v !== "" &&
+          kName !== "db.statement" &&
+          kName !== "rizzdb.plan",
+      )
+    : [];
 
   return (
     <>
@@ -502,7 +543,7 @@ export function MonitoringApp() {
               <div class="kpi-card">
                 <div class="kpi-label">Requests</div>
                 <div class="kpi-val">{k ? k.total_requests.toLocaleString() : "—"}</div>
-                <div class="kpi-sub">{k ? `${k.throughput_rps.toFixed(2)} req/s` : "—"}</div>
+                <div class="kpi-sub">{k ? `${Number(k.throughput_rps || 0).toFixed(2)} req/s` : "—"}</div>
               </div>
               <div class="kpi-card">
                 <div class="kpi-label">Latency (p50 / p95 / p99)</div>
@@ -514,7 +555,7 @@ export function MonitoringApp() {
               <div class="kpi-card">
                 <div class="kpi-label">Error Rate</div>
                 <div class={`kpi-val${k && k.error_rate_pct > 0 ? " val-err" : ""}`}>
-                  {k ? `${k.error_rate_pct.toFixed(2)}%` : "—"}
+                  {k ? `${Number(k.error_rate_pct || 0).toFixed(2)}%` : "—"}
                 </div>
                 <div class="kpi-sub">
                   {k ? `${k.error_requests} error req · ${k.error_logs} error logs` : "—"}
@@ -555,8 +596,23 @@ export function MonitoringApp() {
             <div class="grid-2" style={{ marginTop: "14px" }}>
               <div class="card">
                 <div class="card-head">
-                  <h3>Top Routes</h3>
-                  <span class="muted">sorted by request count</span>
+                  <h3>Endpoints</h3>
+                  <div class="quick-chips">
+                    <button
+                      type="button"
+                      class={`qchip${routeSort === "requests" ? " active" : ""}`}
+                      onClick={() => setRouteSort("requests")}
+                    >
+                      Most Frequent
+                    </button>
+                    <button
+                      type="button"
+                      class={`qchip${routeSort === "p95" ? " active" : ""}`}
+                      onClick={() => setRouteSort("p95")}
+                    >
+                      Slowest p95
+                    </button>
+                  </div>
                 </div>
                 <div class="table-wrap">
                   <table>
@@ -570,18 +626,27 @@ export function MonitoringApp() {
                       </tr>
                     </thead>
                     <tbody>
-                      {!overview || overview.routes.length === 0 ? (
+                      {sortedRoutes.length === 0 ? (
                         <tr>
                           <td colSpan={5} class="muted">No traced routes in this window yet.</td>
                         </tr>
                       ) : (
-                        overview.routes.map((r) => (
-                          <tr key={r.route}>
+                        sortedRoutes.map((r) => (
+                          <tr
+                            key={r.route}
+                            class="row-click"
+                            title="Click to inspect traces for this route"
+                            onClick={() => jumpToRouteTraces(r.route)}
+                          >
                             <td class="mono">{r.route}</td>
                             <td><strong>{r.requests}</strong></td>
-                            <td>{r.error_rate_pct.toFixed(1)}%</td>
+                            <td>
+                              <span class={r.error_rate_pct > 0 ? "val-err" : "muted"}>
+                                {Number(r.error_rate_pct || 0).toFixed(1)}%
+                              </span>
+                            </td>
                             <td>{fmtMs(r.p50_ms)}</td>
-                            <td>{fmtMs(r.p95_ms)}</td>
+                            <td><strong>{fmtMs(r.p95_ms)}</strong></td>
                           </tr>
                         ))
                       )}
@@ -598,7 +663,7 @@ export function MonitoringApp() {
                 <div class="engine-grid">
                   <div class="eng-stat">
                     <span class="muted">Block Cache Hit</span>
-                    <strong>{eng ? `${eng.cache_hit_pct.toFixed(1)}%` : "—"}</strong>
+                    <strong>{eng ? `${Number(eng.cache_hit_pct || 0).toFixed(1)}%` : "—"}</strong>
                   </div>
                   <div class="eng-stat">
                     <span class="muted">Cache Footprint</span>
@@ -630,6 +695,26 @@ export function MonitoringApp() {
         {tab === "traces" && (
           <section class="panel">
             <div class="filter-bar">
+              <div class="quick-chips">
+                {(
+                  [
+                    ["all", "All"],
+                    ["slow", "Slow >50ms"],
+                    ["errors", "Errors only"],
+                    ["store", "Store API"],
+                    ["admin", "Admin API"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    class={`qchip${activeTracePreset === id ? " active" : ""}`}
+                    onClick={() => applyTraceQuickChip(id)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
               <input
                 class="ctrl-input"
                 placeholder="Search route, SQL, trace ID..."
@@ -641,8 +726,13 @@ export function MonitoringApp() {
               />
               <select
                 class="ctrl-select"
+                aria-label="Filter by trace status"
                 value={traceFilterStatus}
-                onChange={(e) => setTraceFilterStatus((e.currentTarget as HTMLSelectElement).value)}
+                onChange={(e) => {
+                  const val = (e.currentTarget as HTMLSelectElement).value;
+                  setTraceFilterStatus(val);
+                  void loadTraces({ status: val });
+                }}
               >
                 <option value="">All statuses</option>
                 <option value="ok">OK</option>
@@ -654,6 +744,9 @@ export function MonitoringApp() {
                 placeholder="Min ms"
                 value={traceFilterMinMs}
                 onInput={(e) => setTraceFilterMinMs((e.currentTarget as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void loadTraces();
+                }}
               />
               <button type="button" class="btn-primary" onClick={() => void loadTraces()}>
                 Search
@@ -686,8 +779,7 @@ export function MonitoringApp() {
                         traces.map((t) => (
                           <tr
                             key={t.trace_id}
-                            class={selectedTraceId === t.trace_id ? "row-selected" : ""}
-                            style={{ cursor: "pointer" }}
+                            class={selectedTraceId === t.trace_id ? "row-selected row-click" : "row-click"}
                             onClick={() => openTraceFromAnywhere(t.trace_id)}
                           >
                             <td class="mono">{t.route || t.name}</td>
@@ -710,12 +802,12 @@ export function MonitoringApp() {
               <div class="card">
                 <div class="card-head">
                   <h3>Span Waterfall</h3>
-                  {traceDetail && <span class="mono muted">{traceDetail.trace_id}</span>}
+                  {traceDetail && <span class="mono muted">{traceDetail.trace_id.slice(0, 16)}…</span>}
                 </div>
                 {!traceDetail ? (
-                  <p class="muted" style={{ padding: "16px" }}>
-                    Select any trace on the left to inspect its HTTP + RizzDB query span waterfall
-                    and correlated logs.
+                  <p class="muted" style={{ padding: "16px 4px" }}>
+                    Select any trace on the left to inspect its HTTP + RizzDB query span waterfall,
+                    run or EXPLAIN ANALYZE captured SQL, and view correlated logs.
                   </p>
                 ) : (
                   <div class="waterfall-body">
@@ -725,15 +817,16 @@ export function MonitoringApp() {
                       const widthPct = Math.max(2, (sp.duration_ms / wfTotalMs) * 100);
                       const isDb = sp.name.startsWith("rizzdb.");
                       const isErr = sp.status === "error" || sp.status_code === 2 || sp.http_status >= 500;
+                      const label = summarizeSpanName(sp);
                       return (
                         <div
                           key={sp.span_id}
                           class={`wf-row${selectedSpan?.span_id === sp.span_id ? " active" : ""}`}
                           onClick={() => setSelectedSpan(sp)}
                         >
-                          <div class="wf-name" title={sp.name}>
+                          <div class="wf-name" title={sp.db_statement || sp.name}>
                             <span class={`wf-dot ${isErr ? "err" : isDb ? "db" : "http"}`} />
-                            <span>{sp.name}</span>
+                            <span>{label}</span>
                           </div>
                           <div class="wf-track">
                             <div
@@ -748,23 +841,63 @@ export function MonitoringApp() {
 
                     {selectedSpan && (
                       <div class="span-inspector">
-                        <h4>Span Detail: {selectedSpan.name}</h4>
+                        <h4>Span Inspector · {selectedSpan.name}</h4>
                         <div class="kv-grid">
                           <span class="muted">Service</span><span>{selectedSpan.service}</span>
-                          <span class="muted">Duration</span><span>{fmtMs(selectedSpan.duration_ms)}</span>
+                          <span class="muted">Duration</span><span><strong>{fmtMs(selectedSpan.duration_ms)}</strong></span>
+                          {(selectedSpan.http_method || selectedSpan.http_route) && (
+                            <>
+                              <span class="muted">HTTP</span>
+                              <span class="mono">
+                                {selectedSpan.http_method} {selectedSpan.http_route}
+                                {selectedSpan.http_status ? ` (${selectedSpan.http_status})` : ""}
+                              </span>
+                            </>
+                          )}
                           {selectedSpan.db_plan && (
                             <>
                               <span class="muted">RizzDB Plan</span>
                               <span class="mono">{selectedSpan.db_plan}</span>
                             </>
                           )}
-                          {selectedSpan.db_statement && (
-                            <>
-                              <span class="muted">Statement</span>
-                              <code class="mono">{selectedSpan.db_statement}</code>
-                            </>
-                          )}
                         </div>
+
+                        {selectedSpan.db_statement && (
+                          <>
+                            <div class="span-sql-box">{selectedSpan.db_statement}</div>
+                            {embeddedInShop && isRunnableSql(selectedSpan.db_statement) && (
+                              <div class="span-sql-actions">
+                                <button
+                                  type="button"
+                                  class="btn-primary"
+                                  onClick={() => openSqlWorkbench(selectedSpan.db_statement, "run")}
+                                >
+                                  ▶ Run in SQL Workbench
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn-explain"
+                                  onClick={() => openSqlWorkbench(selectedSpan.db_statement, "explain")}
+                                >
+                                  EXPLAIN ANALYZE →
+                                </button>
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {spanAttrEntries.length > 0 && (
+                          <div class="attr-grid">
+                            {spanAttrEntries.map(([attrKey, attrVal]) => (
+                              <div key={attrKey} class="attr-kv">
+                                <div class="attr-k">{attrKey}</div>
+                                <div class="attr-v">
+                                  {typeof attrVal === "object" ? JSON.stringify(attrVal) : String(attrVal)}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -796,16 +929,28 @@ export function MonitoringApp() {
         {tab === "logs" && (
           <section class="panel">
             <div class="filter-bar">
-              <select
-                class="ctrl-select"
-                value={logSev}
-                onChange={(e) => setLogSev((e.currentTarget as HTMLSelectElement).value)}
-              >
-                <option value="">All severities</option>
-                <option value="INFO">INFO</option>
-                <option value="WARN">WARN</option>
-                <option value="ERROR">ERROR</option>
-              </select>
+              <div class="quick-chips">
+                {(
+                  [
+                    ["", "All"],
+                    ["INFO", "INFO"],
+                    ["WARN", "WARN"],
+                    ["ERROR", "ERROR"],
+                  ] as const
+                ).map(([sevVal, label]) => (
+                  <button
+                    key={sevVal || "all"}
+                    type="button"
+                    class={`qchip${logSev === sevVal ? " active" : ""}`}
+                    onClick={() => {
+                      setLogSev(sevVal);
+                      void loadLogs({ sev: sevVal });
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
               <input
                 class="ctrl-input"
                 placeholder="Filter log message or trace ID..."
@@ -815,6 +960,14 @@ export function MonitoringApp() {
                   if (e.key === "Enter") void loadLogs();
                 }}
               />
+              <label class="live-toggle">
+                <input
+                  type="checkbox"
+                  checked={hideNoise}
+                  onChange={(e) => setHideNoise((e.currentTarget as HTMLInputElement).checked)}
+                />
+                <span>Hide polling noise</span>
+              </label>
               <button type="button" class="btn-primary" onClick={() => void loadLogs()}>
                 Filter
               </button>
@@ -823,7 +976,10 @@ export function MonitoringApp() {
             <div class="card">
               <div class="card-head">
                 <h3>Structured Log Stream</h3>
-                <span class="muted">{logs.length} entries</span>
+                <span class="muted">
+                  {visibleLogs.length} entries
+                  {hiddenNoiseCount > 0 ? ` (${hiddenNoiseCount} polling hidden)` : ""}
+                </span>
               </div>
               <div class="table-wrap">
                 <table>
@@ -837,49 +993,85 @@ export function MonitoringApp() {
                     </tr>
                   </thead>
                   <tbody>
-                    {logs.length === 0 ? (
+                    {visibleLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={5} class="muted">No logs in this window.</td>
+                        <td colSpan={5} class="muted">
+                          {logs.length > 0
+                            ? "All logs in this window were polling noise. Uncheck \"Hide polling noise\" to view them."
+                            : "No logs in this window."}
+                        </td>
                       </tr>
                     ) : (
-                      logs.map((l) => (
-                        <tr key={l.id}>
-                          <td class="mono muted">{fmtTimeFull(l.timestamp_ms)}</td>
-                          <td>
-                            <span
-                              class={`pill ${
-                                l.severity_text === "ERROR"
-                                  ? "pill-err"
-                                  : l.severity_text === "WARN"
-                                    ? "pill-warn"
-                                    : "pill-info"
-                              }`}
+                      visibleLogs.map((l, idx) => {
+                        const rowKey = String(l.id ?? `${l.timestamp_ms}-${idx}`);
+                        const sev = String(l.severity || l.severity_text || "INFO").toUpperCase();
+                        const hasAttrs = l.attributes && Object.keys(l.attributes).length > 0;
+                        const expanded = expandedLogKey === rowKey;
+                        return (
+                          <Fragment key={rowKey}>
+                            <tr
+                              class={hasAttrs ? "row-click" : ""}
+                              onClick={() => {
+                                if (hasAttrs) setExpandedLogKey(expanded ? null : rowKey);
+                              }}
                             >
-                              {l.severity_text}
-                            </span>
-                          </td>
-                          <td>{l.service}</td>
-                          <td class="mono">{l.body}</td>
-                          <td>
-                            {l.trace_id ? (
-                              (() => {
-                                const tid = l.trace_id;
-                                return (
-                                  <button
-                                    type="button"
-                                    class="link-btn mono"
-                                    onClick={() => openTraceFromAnywhere(tid)}
-                                  >
-                                    {tid.slice(0, 12)}…
-                                  </button>
-                                );
-                              })()
-                            ) : (
-                              <span class="muted">—</span>
+                              <td class="mono muted">{fmtTimeFull(l.timestamp_ms)}</td>
+                              <td>
+                                <span
+                                  class={`pill ${
+                                    sev === "ERROR"
+                                      ? "pill-err"
+                                      : sev === "WARN"
+                                        ? "pill-warn"
+                                        : "pill-info"
+                                  }`}
+                                >
+                                  {sev}
+                                </span>
+                              </td>
+                              <td>{l.service}</td>
+                              <td class="mono">
+                                {hasAttrs && (
+                                  <span class="muted" style={{ marginRight: "6px" }}>
+                                    {expanded ? "▾" : "▸"}
+                                  </span>
+                                )}
+                                {l.body}
+                              </td>
+                              <td>
+                                {l.trace_id ? (
+                                  (() => {
+                                    const tid = l.trace_id;
+                                    return (
+                                      <button
+                                        type="button"
+                                        class="link-btn mono"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openTraceFromAnywhere(tid);
+                                        }}
+                                      >
+                                        {tid.slice(0, 12)}… →
+                                      </button>
+                                    );
+                                  })()
+                                ) : (
+                                  <span class="muted">—</span>
+                                )}
+                              </td>
+                            </tr>
+                            {expanded && hasAttrs && (
+                              <tr class="log-attrs-row">
+                                <td colSpan={5}>
+                                  <pre class="log-attrs-pre">
+                                    {JSON.stringify(l.attributes, null, 2)}
+                                  </pre>
+                                </td>
+                              </tr>
                             )}
-                          </td>
-                        </tr>
-                      ))
+                          </Fragment>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -887,69 +1079,16 @@ export function MonitoringApp() {
             </div>
           </section>
         )}
-
-        {/* METRICS TAB */}
-        {tab === "metrics" && (
-          <section class="panel">
-            <div class="grid-2">
-              <div class="card">
-                <div class="card-head">
-                  <h3>Metric Catalog</h3>
-                  <span class="muted">{metricsData?.metrics.length || 0} series</span>
-                </div>
-                <div class="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Metric Name</th>
-                        <th>Unit</th>
-                        <th>Latest</th>
-                        <th>Points</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {!metricsData || metricsData.metrics.length === 0 ? (
-                        <tr>
-                          <td colSpan={4} class="muted">No metrics ingested in this window.</td>
-                        </tr>
-                      ) : (
-                        metricsData.metrics.map((m) => (
-                          <tr
-                            key={m.name}
-                            class={selectedMetric === m.name ? "row-selected" : ""}
-                            style={{ cursor: "pointer" }}
-                            onClick={() => {
-                              setSelectedMetric(m.name);
-                              void loadMetrics(m.name);
-                            }}
-                          >
-                            <td class="mono">{m.name}</td>
-                            <td class="muted">{m.unit || "—"}</td>
-                            <td><strong>{Number(m.latest || 0).toFixed(2)}</strong></td>
-                            <td class="muted">{m.points}</td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              <div class="card">
-                <div class="card-head">
-                  <h3>{metricsData?.selected || "Select a Metric"}</h3>
-                  {metricsData?.selected && (
-                    <span class="muted">
-                      Latest: <strong>{Number(metricsData.latest || 0).toFixed(2)}</strong>
-                    </span>
-                  )}
-                </div>
-                <MetricSeriesChart series={metricsData?.series || []} />
-              </div>
-            </div>
-          </section>
-        )}
       </main>
+
+      {embeddedInShop && (
+        <SqlWorkbench
+          open={sqlOpen}
+          initialSql={sqlInitial}
+          autoRunMode={sqlAutoMode}
+          onClose={closeSqlWorkbench}
+        />
+      )}
     </>
   );
 }
