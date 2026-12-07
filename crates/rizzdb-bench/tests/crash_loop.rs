@@ -268,8 +268,10 @@ const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
 // from 195 (of 0–800 only 192 and 238 tear a group).
 // 2026-12-02 (as for `PIN_REFERENCE`): 192, the first of a `release-checked` search from 0
 // (of 0–378 only 192 and 378 tear a group).
+// 2026-12-07 (format-3 LZ4/prefix run compression reduced VFS write counts): 847, the first
+// of a `release-checked` search from 0 (0–846 passed every recovery check without tearing a group).
 const PIN_LSM: Pinned = Pinned {
-    seed: 192,
+    seed: 847,
     torn: true,
 };
 /// LSM storage, preallocated: seed 32 tears, loses, checkpoints, loads `side_v` (the review of
@@ -281,8 +283,9 @@ const PIN_LSM: Pinned = Pinned {
 // for `PIN_LSM`; 63 no longer tears a group): 98, the first of a `release-checked` search
 // from 0.
 // 2026-12-02 (as for `PIN_REFERENCE`): 32, the first of a `release-checked` search from 0.
+// 2026-12-07 (as for `PIN_LSM`): 38, the first of a `release-checked` search from 0.
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 32,
+    seed: 38,
     torn: true,
 };
 
@@ -525,9 +528,11 @@ fn backup_crash_points() {
 /// is the first of a `release-checked` search from 1 (2026-11-23) whose driver halt lands in a
 /// backup (10 restores, 2 refusals, one halt on each side); `backup_crash_points` covers every
 /// operation of both sides deterministically.
+// 2026-12-07 (format-3 run compression): seed 3 is the first of a `release-checked` search from 1
+// whose driver halt lands on both sides of a backup (9 restores, 7 refusals, halts [1, 6]).
 #[test]
 fn crash_loop_with_backup_stream() {
-    let seed = seed::env_seed().unwrap_or(10);
+    let seed = seed::env_seed().unwrap_or(3);
     let stats = crash_loop_durability(
         1_000,
         4,
