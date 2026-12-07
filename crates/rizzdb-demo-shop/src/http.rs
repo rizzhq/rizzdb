@@ -730,16 +730,24 @@ fn dispatch(
                 Err(e) => server_err(e),
             }
         }
+        ("GET", "/api/session/customer") => {
+            let requested = query.get("user_id").and_then(|s| s.parse::<i64>().ok());
+            json_result(app.session_customer(requested))
+        }
         ("GET", "/api/admin/overview") => json_result(app.admin_overview()),
         ("GET", "/api/admin/users") => {
             let role = query.get("role").map(String::as_str);
             let status = query.get("status").map(String::as_str);
             let q = query.get("q").map(String::as_str);
+            let page = query
+                .get("page")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
             let limit = query
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(40);
-            json_result(app.admin_list_users(role, status, q, limit))
+                .unwrap_or(25);
+            json_result(app.admin_list_users(role, status, q, page, limit))
         }
         ("POST", p) if p.starts_with("/api/admin/users/") && p.ends_with("/update") => {
             let id_str = &p["/api/admin/users/".len()..p.len() - "/update".len()];
@@ -761,11 +769,15 @@ fn dispatch(
         ("GET", "/api/admin/orders") => {
             let status = query.get("status").map(String::as_str);
             let user_id = query.get("user_id").and_then(|s| s.parse::<i64>().ok());
+            let page = query
+                .get("page")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
             let limit = query
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(40);
-            json_result(app.admin_list_orders(status, user_id, limit))
+                .unwrap_or(25);
+            json_result(app.admin_list_orders(status, user_id, page, limit))
         }
         ("POST", p) if p.starts_with("/api/admin/orders/") && p.ends_with("/transition") => {
             let id_str = &p["/api/admin/orders/".len()..p.len() - "/transition".len()];
@@ -800,11 +812,23 @@ fn dispatch(
                 .and_then(|s| s.parse::<i64>().ok());
             let low = parse_bool(query.get("low_stock")).unwrap_or(false);
             let q = query.get("q").map(String::as_str);
+            let page = query
+                .get("page")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
             let limit = query
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(40);
-            json_result(app.admin_inventory(wh, low, q, limit))
+                .unwrap_or(25);
+            let mov_page = query
+                .get("mov_page")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            let mov_limit = query
+                .get("mov_limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(25);
+            json_result(app.admin_inventory(wh, low, q, page, limit, mov_page, mov_limit))
         }
         ("POST", "/api/admin/inventory/adjust") => {
             let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -836,11 +860,15 @@ fn dispatch(
             let wh = query
                 .get("warehouse_id")
                 .and_then(|s| s.parse::<i64>().ok());
+            let page = query
+                .get("page")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
             let limit = query
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(40);
-            json_result(app.admin_list_shipments(status, carrier, wh, limit))
+                .unwrap_or(25);
+            json_result(app.admin_list_shipments(status, carrier, wh, page, limit))
         }
         ("POST", p) if p.starts_with("/api/admin/shipments/") && p.ends_with("/status") => {
             let id_str = &p["/api/admin/shipments/".len()..p.len() - "/status".len()];
@@ -870,11 +898,15 @@ fn dispatch(
         ("GET", "/api/admin/reviews") => {
             let status = query.get("status").map(String::as_str);
             let min_rating = query.get("min_rating").and_then(|s| s.parse::<i64>().ok());
+            let page = query
+                .get("page")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
             let limit = query
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(40);
-            json_result(app.admin_list_reviews(status, min_rating, limit))
+                .unwrap_or(25);
+            json_result(app.admin_list_reviews(status, min_rating, page, limit))
         }
         ("POST", p) if p.starts_with("/api/admin/reviews/") && p.ends_with("/moderate") => {
             let id_str = &p["/api/admin/reviews/".len()..p.len() - "/moderate".len()];

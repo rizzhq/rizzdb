@@ -37,7 +37,10 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
     let mut overview = Value::Null;
     while Instant::now() < deadline {
         overview = get_json(&format!("{base}/api/otel/overview?window_secs=3600"));
-        if overview["kpis"]["total_requests"].as_u64().unwrap_or(0) >= 3 {
+        if overview["kpis"]["total_requests"].as_u64().unwrap_or(0) >= 3
+            && overview["kpis"]["total_logs"].as_u64().unwrap_or(0) >= 3
+            && overview["kpis"]["total_metrics"].as_u64().unwrap_or(0) >= 3
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));

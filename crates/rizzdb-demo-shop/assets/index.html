@@ -158,14 +158,10 @@
       <div class="panel-head">
         <div>
           <h1>My Orders</h1>
-          <p class="muted">Order history, tracking, and self-service cancellation for Customer #<span id="orders-user-label">42</span>.</p>
+          <p class="muted">Order history, tracking, and self-service cancellation for <strong id="orders-user-label">Demo Customer</strong>.</p>
         </div>
         <div class="orders-controls">
-          <label class="inline-field">
-            <span>Customer ID</span>
-            <input id="orders-user-input" type="number" min="1" max="100000" value="42" />
-          </label>
-          <button class="btn-outline" id="btn-refresh-orders">Load</button>
+          <button class="btn-outline" id="btn-refresh-orders">Refresh</button>
         </div>
       </div>
       <div class="card" id="orders-list"></div>
@@ -198,8 +194,8 @@
       <div class="cart-items" id="cart-items"></div>
       <div class="cart-foot">
         <div class="cart-user-row">
-          <span class="muted">Customer ID</span>
-          <input id="cart-user-input" type="number" min="1" max="100000" value="42" />
+          <span class="muted">Signed in as</span>
+          <strong id="cart-customer-name">Demo Customer</strong>
         </div>
         <div class="cart-total-row">
           <span>Total</span>

@@ -365,6 +365,106 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
         );
     }
 
+    // 9. DB-backed zero-state & global FTS typeahead (including SKU + accurate spec matching).
+    let (st, z_sug) = http_json(addr, "GET", "/api/suggest", None);
+    assert_eq!(st, 200, "{z_sug}");
+    assert_eq!(z_sug["zero_state"], true);
+    assert_eq!(z_sug["categories"].as_array().unwrap().len(), 8);
+    assert_eq!(z_sug["products"].as_array().unwrap().len(), 4);
+    let pop_searches = z_sug["popular_searches"].as_array().unwrap();
+    assert!(
+        !pop_searches.is_empty(),
+        "expected DB-backed popular searches in zero-state suggest: {z_sug}"
+    );
+    assert!(
+        pop_searches
+            .iter()
+            .all(|s| !s["query"].as_str().unwrap_or("").is_empty()
+                && s["count"].as_i64().unwrap_or(0) >= 1),
+        "invalid popular_searches entries: {pop_searches:?}"
+    );
+
+    let (st, lap_sug) = http_json(addr, "GET", "/api/suggest?q=laptop", None);
+    assert_eq!(st, 200, "{lap_sug}");
+    assert!(
+        lap_sug["specs"].as_array().unwrap().is_empty(),
+        "searching 'laptop' must not return unrelated specs matched only via category name: {lap_sug}"
+    );
+    assert!(!lap_sug["categories"].as_array().unwrap().is_empty());
+    assert!(!lap_sug["products"].as_array().unwrap().is_empty());
+
+    let (st, oled_sug) = http_json(addr, "GET", "/api/suggest?q=oled", None);
+    assert_eq!(st, 200, "{oled_sug}");
+    assert!(
+        !oled_sug["specs"].as_array().unwrap().is_empty(),
+        "searching 'oled' should match Panel: OLED spec: {oled_sug}"
+    );
+
+    let prod1_sku = prod1["product"]["sku"].as_str().unwrap();
+    let (st, sku_sug) = http_json(addr, "GET", &format!("/api/suggest?q={prod1_sku}"), None);
+    assert_eq!(st, 200, "{sku_sug}");
+    assert!(
+        sku_sug["products"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["sku"] == prod1_sku),
+        "searching SKU '{prod1_sku}' must find product via idx_products_fts: {sku_sug}"
+    );
+
+    // 10. Automatic demo customer session from RizzDB.
+    let (st, sc) = http_json(addr, "GET", "/api/session/customer", None);
+    assert_eq!(st, 200, "{sc}");
+    let cid = sc["customer"]["id"].as_i64().unwrap();
+    assert!(cid >= 1);
+    assert!(!sc["customer"]["name"].as_str().unwrap().is_empty());
+    let (st, sc2) = http_json(
+        addr,
+        "GET",
+        &format!("/api/session/customer?user_id={cid}"),
+        None,
+    );
+    assert_eq!(st, 200, "{sc2}");
+    assert_eq!(sc2["customer"]["id"], cid);
+
+    // 11. Admin SQL LIMIT/OFFSET pagination across all 5 admin tables.
+    for (endpoint, list_key) in [
+        ("/api/admin/orders", "orders"),
+        ("/api/admin/inventory", "products"),
+        ("/api/admin/shipments", "shipments"),
+        ("/api/admin/users", "users"),
+        ("/api/admin/reviews", "reviews"),
+    ] {
+        let (st1, p1) = http_json(addr, "GET", &format!("{endpoint}?page=1&limit=5"), None);
+        assert_eq!(st1, 200, "{endpoint} p1: {p1}");
+        let (st2, p2) = http_json(addr, "GET", &format!("{endpoint}?page=2&limit=5"), None);
+        assert_eq!(st2, 200, "{endpoint} p2: {p2}");
+        assert_eq!(p1["page"], 1);
+        assert_eq!(p2["page"], 2);
+        assert!(p1["total"].as_u64().unwrap() > 5, "{endpoint}: {p1}");
+        assert!(p1["total_pages"].as_u64().unwrap() > 1, "{endpoint}: {p1}");
+        let ids1: Vec<i64> = p1[list_key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        let ids2: Vec<i64> = p2[list_key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids1.len(), 5, "{endpoint} p1 len");
+        assert_eq!(ids2.len(), 5, "{endpoint} p2 len");
+        for id in &ids2 {
+            assert!(
+                !ids1.contains(id),
+                "{endpoint} page 2 overlapped with page 1: p1={ids1:?} p2={ids2:?}"
+            );
+        }
+    }
+
     srv.shutdown();
     Arc::try_unwrap(app).ok().unwrap().close().unwrap();
 }
