@@ -120,7 +120,7 @@ function AdminOverviewTab({ nonce, onToast }: { nonce: number; onToast: (m: stri
           <div class="kpi-label">Customers &amp; Reviews</div>
           <div class="kpi-val">{fmtInt(k.total_users)}</div>
           <div class="kpi-sub">
-            {k.avg_review_rating.toFixed(2)}★ avg · {fmtInt(k.pending_reviews)} pending
+            {Number(k.avg_review_rating ?? 0).toFixed(2)}★ avg · {fmtInt(k.pending_reviews ?? 0)} pending
           </div>
         </div>
       </div>

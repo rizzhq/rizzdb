@@ -764,3 +764,111 @@ details.log-attrs pre {
 @media (max-width: 900px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ================= UNIFIED RESPONSIVE LAYOUT SYSTEM (ISS-0151) ================= */
+.topbar-inner,
+.subbar-inner,
+.shell,
+.main-wrap {
+  max-width: 1380px;
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+.main-wrap,
+.shell {
+  padding-top: 22px;
+  padding-bottom: 40px;
+}
+
+.card,
+.kpi-card {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.tabs::-webkit-scrollbar { display: none; }
+.tabs button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 720px) {
+  .topbar-inner,
+  .subbar-inner,
+  .shell,
+  .main-wrap {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .topbar-inner {
+    height: auto;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .context-badge {
+    display: none;
+  }
+  .brand {
+    font-size: 14.5px;
+    gap: 7px;
+  }
+  .brand-mark {
+    width: 25px;
+    height: 25px;
+    font-size: 12.5px;
+  }
+  .top-nav {
+    margin-left: auto;
+    flex-shrink: 1;
+    min-width: 0;
+  }
+  .section-switcher {
+    padding: 2px;
+  }
+  .nav-tab {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .subbar-inner {
+    gap: 4px 8px;
+    padding-top: 2px;
+    padding-bottom: 6px;
+  }
+  .subbar-controls {
+    width: 100%;
+    padding: 4px 0 2px;
+    gap: 6px;
+  }
+  .main-wrap,
+  .shell {
+    padding-top: 14px;
+  }
+  .kpi-grid {
+    gap: 10px;
+  }
+  .engine-grid {
+    grid-template-columns: 1fr;
+  }
+}

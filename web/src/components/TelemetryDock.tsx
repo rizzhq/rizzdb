@@ -120,16 +120,16 @@ export function TelemetryDock() {
           <span class="insp-title">Live Telemetry</span>
           <span class="insp-metrics-strip" id="insp-metrics-strip">
             <span class="insp-metric">
-              p50 <strong>{k ? `${k.p50_ms.toFixed(1)} ms` : "—"}</strong>
+              p50 <strong>{k ? `${Number(k.p50_ms ?? 0).toFixed(1)} ms` : "—"}</strong>
             </span>
             <span class="insp-metric">
-              p95 <strong>{k ? `${k.p95_ms.toFixed(1)} ms` : "—"}</strong>
+              p95 <strong>{k ? `${Number(k.p95_ms ?? 0).toFixed(1)} ms` : "—"}</strong>
             </span>
             <span class="insp-metric">
-              cache <strong>{eng ? `${eng.cache_hit_pct.toFixed(0)}%` : "—"}</strong>
+              cache <strong>{eng ? `${Number(eng.cache_hit_pct ?? 0).toFixed(0)}%` : "—"}</strong>
             </span>
             <span class="insp-metric">
-              {k ? `${k.total_requests} req · ${k.total_logs} logs` : "—"}
+              {k ? `${k.total_requests ?? 0} req · ${k.total_logs ?? 0} logs` : "—"}
             </span>
           </span>
         </div>
