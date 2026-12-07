@@ -286,6 +286,18 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             qty INT NOT NULL,
             updated_at_ms INT NOT NULL
         )",
+        "CREATE TABLE IF NOT EXISTS product_events (
+            id INT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            user_id INT NOT NULL,
+            event_type TEXT NOT NULL,
+            page_path TEXT NOT NULL,
+            category_id INT NOT NULL,
+            product_id INT NOT NULL,
+            order_id INT NOT NULL,
+            detail_json TEXT NOT NULL,
+            created_at_ms INT NOT NULL
+        ) WITH (storage = 'column')",
     ];
     for ddl in tables {
         match db.execute(ddl) {
@@ -334,6 +346,9 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_reviews_product ON reviews USING ORDERED (product_id, id)",
         "CREATE INDEX IF NOT EXISTS idx_reviews_status ON reviews USING BITMAP (status, rating)",
         "CREATE INDEX IF NOT EXISTS idx_cart_items_user ON cart_items USING ORDERED (user_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_prod_events_time ON product_events USING ORDERED (created_at_ms, id)",
+        "CREATE INDEX IF NOT EXISTS idx_prod_events_type ON product_events USING BITMAP (event_type, category_id)",
+        "CREATE INDEX IF NOT EXISTS idx_prod_events_session ON product_events USING ORDERED (session_id, id)",
     ];
     for ddl in indexes {
         match db.execute(ddl) {
@@ -666,6 +681,7 @@ pub fn seed_database(
         "order_events",
         "reviews",
         "cart_items",
+        "product_events",
     ] {
         if !db.wait_indexes_ready(tbl, wait)? {
             return Err(rizzdb::Error::InvalidQuery {
@@ -684,6 +700,7 @@ pub fn seed_database(
         "shipments",
         "order_events",
         "reviews",
+        "product_events",
     ] {
         db.compact_table(tbl)?;
     }
@@ -700,7 +717,7 @@ pub fn seed_database(
 }
 
 /// Populates the operational administration tables (`warehouses`, `user_profiles`, `shipments`,
-/// `order_events`, `inventory_movements`, `reviews`) idempotently if `warehouses` is empty.
+/// `order_events`, `inventory_movements`, `reviews`, `product_events`) idempotently.
 pub fn ensure_extended_seed(db: &Database) -> Result<()> {
     ensure_tables(db)?;
     let existing = db
@@ -709,6 +726,7 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
         .get_i64("c")?
         .unwrap_or(0);
     if existing > 0 {
+        ensure_product_events_seed(db)?;
         return Ok(());
     }
 
@@ -962,6 +980,189 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
         conn.commit()?;
     }
 
+    ensure_product_events_seed(db)?;
+    Ok(())
+}
+
+/// Seeds realistic end-to-end e-shop journey events into `product_events` if empty.
+pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
+    ensure_tables(db)?;
+    let existing = db
+        .query("SELECT COUNT(*) AS c FROM product_events")?
+        .row(0)
+        .get_i64("c")?
+        .unwrap_or(0);
+    if existing > 0 {
+        return Ok(());
+    }
+
+    let mut rng = Rng::new(0x5249_5A5A_5052_4F44);
+    let mut conn = db.connect();
+    let now_ms = (crate::otel::now_unix_ns() / 1_000_000) as i64;
+    let start_ms = now_ms - 3_600_000;
+    let ins =
+        db.prepare("INSERT INTO product_events VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")?;
+    const SAMPLE_FILTERS: &[(&str, &str)] = &[
+        ("brand", "NordTech"),
+        ("brand", "Aether"),
+        ("in_stock", "true"),
+        ("price", "0-1500"),
+        ("rating", "4.5+"),
+        ("color", "Obsidian Black"),
+    ];
+    const SAMPLE_SORTS: &[&str] = &["price", "-price", "-rating", "id"];
+    const SAMPLE_SEARCHES: &[&str] = &["OLED", "M4 Pro", "64 GB", "Wi-Fi 7", "NVMe", "Mechanical"];
+
+    let mut next_id = 1i64;
+    conn.begin()?;
+    for s_idx in 0..80usize {
+        let sess = format!("sess_seed_{:03}", s_idx + 1);
+        let uid = ((s_idx % 200) + 1) as i64;
+        let cat = &CATEGORIES[rng.range(CATEGORIES.len())];
+        let pid = (rng.range(200) + 1) as i64;
+        let mut ts = start_ms + (s_idx as i64) * 40_000;
+
+        let mut emit = |ev_type: &str,
+                        path: &str,
+                        cat_id: i64,
+                        prod_id: i64,
+                        ord_id: i64,
+                        detail: &str,
+                        ts_val: i64|
+         -> Result<()> {
+            conn.execute_prepared(
+                &ins,
+                &[
+                    Value::Int64(next_id),
+                    Value::text(&sess),
+                    Value::Int64(uid),
+                    Value::text(ev_type),
+                    Value::text(path),
+                    Value::Int64(cat_id),
+                    Value::Int64(prod_id),
+                    Value::Int64(ord_id),
+                    Value::text(detail),
+                    Value::Int64(ts_val),
+                ],
+            )?;
+            next_id += 1;
+            Ok(())
+        };
+
+        // 1. Page view (100% of sessions)
+        emit("page_view", "/", 0, 0, 0, r#"{"view":"store"}"#, ts)?;
+        ts += 2_000;
+
+        // 2. Category select / filter / search / sort (~82%)
+        if rng.range(100) < 82 {
+            let cat_path = format!("/c/{}", cat.1);
+            emit(
+                "category_select",
+                &cat_path,
+                cat.0,
+                0,
+                0,
+                &format!(r#"{{"category":"{}"}}"#, cat.2),
+                ts,
+            )?;
+            ts += 3_000;
+
+            let (fk, fv) = SAMPLE_FILTERS[rng.range(SAMPLE_FILTERS.len())];
+            emit(
+                "filter_apply",
+                &cat_path,
+                cat.0,
+                0,
+                0,
+                &format!(r#"{{"filter":"{fk}","value":"{fv}"}}"#),
+                ts,
+            )?;
+            ts += 2_500;
+
+            if rng.range(100) < 48 {
+                let sort = SAMPLE_SORTS[rng.range(SAMPLE_SORTS.len())];
+                emit(
+                    "sort_change",
+                    &cat_path,
+                    cat.0,
+                    0,
+                    0,
+                    &format!(r#"{{"sort":"{sort}"}}"#),
+                    ts,
+                )?;
+                ts += 1_500;
+            }
+            if rng.range(100) < 38 {
+                let q = SAMPLE_SEARCHES[rng.range(SAMPLE_SEARCHES.len())];
+                emit(
+                    "search",
+                    &cat_path,
+                    cat.0,
+                    0,
+                    0,
+                    &format!(r#"{{"query":"{q}"}}"#),
+                    ts,
+                )?;
+                ts += 2_000;
+            }
+        }
+
+        // 3. Product detail view (~68%)
+        if rng.range(100) < 68 {
+            let pdp_path = format!("/p/{pid}");
+            emit("product_view", &pdp_path, cat.0, pid, 0, "{}", ts)?;
+            ts += 5_000;
+
+            // 4. Add to cart (~42% of sessions)
+            if rng.range(100) < 62 {
+                emit("add_to_cart", &pdp_path, cat.0, pid, 0, r#"{"qty":1}"#, ts)?;
+                ts += 4_000;
+
+                // 5. Purchase (~22% of sessions)
+                if rng.range(100) < 55 {
+                    let oid = (s_idx + 1) as i64;
+                    emit(
+                        "purchase",
+                        "/api/checkout",
+                        cat.0,
+                        pid,
+                        oid,
+                        r#"{"item_count":1}"#,
+                        ts,
+                    )?;
+                    ts += 8_000;
+
+                    // 6. Order shipped (~80% of purchases)
+                    if rng.range(100) < 80 {
+                        emit(
+                            "order_shipped",
+                            "/admin/orders",
+                            cat.0,
+                            pid,
+                            oid,
+                            r#"{"carrier":"DHL Express"}"#,
+                            ts,
+                        )?;
+                        ts += 12_000;
+
+                        // 7. Order delivered (~75% of shipped)
+                        if rng.range(100) < 75 {
+                            emit(
+                                "order_delivered",
+                                "/admin/logistics",
+                                cat.0,
+                                pid,
+                                oid,
+                                r#"{"status":"delivered"}"#,
+                                ts,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    conn.commit()?;
     Ok(())
 }
 

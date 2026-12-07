@@ -893,6 +893,53 @@ fn dispatch(
                 Err(e) => server_err(e),
             }
         }
+        ("POST", "/api/events/track") => {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let Some(event_type) = val.get("event_type").and_then(serde_json::Value::as_str) else {
+                return bad_req("missing string 'event_type'");
+            };
+            let session_id = val
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("anon");
+            let user_id = val
+                .get("user_id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(42);
+            let page_path = val
+                .get("page_path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("/");
+            let category_id = val
+                .get("category_id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let product_id = val
+                .get("product_id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let order_id = val
+                .get("order_id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let detail_json = val
+                .get("detail")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "{}".to_owned());
+            json_result(app.track_product_event(
+                session_id,
+                user_id,
+                event_type,
+                page_path,
+                category_id,
+                product_id,
+                order_id,
+                &detail_json,
+            ))
+        }
+        ("GET", "/api/admin/product-analytics") => json_result(app.admin_product_analytics()),
         ("GET", "/api/analytics") => json_result(app.analytics()),
         ("POST", "/api/sql") => {
             let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {

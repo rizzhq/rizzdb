@@ -9,43 +9,51 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand">
-        <span class="brand-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-            <polyline points="3 17 8 11 13 15 19 6 22 10"></polyline>
-          </svg>
-        </span>
-        <div>
-          <div class="brand-title">RizzDB Observability</div>
-          <div class="brand-sub">OTLP Traces &middot; Logs &middot; Metrics on Column-Primary Storage</div>
-        </div>
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <a class="brand" href="/" id="brand-home-link">
+          <span class="brand-mark">R</span>
+          <span class="brand-name">RizzShop</span>
+        </a>
+        <span class="context-badge">Observability</span>
       </div>
-      <nav class="tabs" role="tablist">
-        <button class="tab active" data-tab="overview">Overview</button>
-        <button class="tab" data-tab="traces">Trace Explorer</button>
-        <button class="tab" data-tab="logs">Log Explorer</button>
-        <button class="tab" data-tab="metrics">Metrics Explorer</button>
+
+      <nav class="top-nav" aria-label="Primary sections">
+        <div class="section-switcher" id="section-switcher">
+          <a class="nav-tab hidden" id="nav-store" href="/">Store</a>
+          <a class="nav-tab hidden" id="nav-admin" href="/admin">Admin</a>
+          <a class="nav-tab active" id="nav-monitoring" href="/monitoring">Monitoring</a>
+        </div>
       </nav>
     </div>
-    <div class="topbar-right">
-      <select id="service-select" class="ctrl-select" aria-label="Service filter">
-        <option value="">All services</option>
-      </select>
-      <select id="window-select" class="ctrl-select" aria-label="Time window">
-        <option value="300">Last 5m</option>
-        <option value="900">Last 15m</option>
-        <option value="3600" selected>Last 1h</option>
-        <option value="21600">Last 6h</option>
-        <option value="86400">Last 24h</option>
-      </select>
-      <label class="live-toggle">
-        <input type="checkbox" id="live-checkbox" />
-        <span class="live-dot"></span>
-        <span>Live</span>
-      </label>
-      <button id="btn-refresh" class="btn-primary">Refresh</button>
-      <a id="shop-back-link" href="/" class="btn-ghost hidden">&larr; Storefront</a>
+
+    <div class="subbar-wrap">
+      <div class="subbar-inner">
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="overview">Overview</button>
+          <button class="tab" data-tab="traces">Trace Explorer</button>
+          <button class="tab" data-tab="logs">Log Explorer</button>
+          <button class="tab" data-tab="metrics">Metrics Explorer</button>
+        </nav>
+        <div class="subbar-controls">
+          <select id="service-select" class="ctrl-select" aria-label="Service filter">
+            <option value="">All services</option>
+          </select>
+          <select id="window-select" class="ctrl-select" aria-label="Time window">
+            <option value="300">Last 5m</option>
+            <option value="900">Last 15m</option>
+            <option value="3600" selected>Last 1h</option>
+            <option value="21600">Last 6h</option>
+            <option value="86400">Last 24h</option>
+          </select>
+          <label class="live-toggle">
+            <input type="checkbox" id="live-checkbox" />
+            <span class="live-dot"></span>
+            <span>Live</span>
+          </label>
+          <button id="btn-refresh" class="btn-primary">Refresh</button>
+        </div>
+      </div>
     </div>
   </header>
 

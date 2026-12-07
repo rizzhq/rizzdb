@@ -535,7 +535,11 @@
 
   function wireEvents() {
     if (window.location.pathname.startsWith("/monitoring")) {
-      $("shop-back-link").classList.remove("hidden");
+      $("nav-store").classList.remove("hidden");
+      $("nav-admin").classList.remove("hidden");
+    } else {
+      $("brand-home-link").href = "/";
+      $("nav-monitoring").href = "/";
     }
     document.querySelectorAll(".tab").forEach((btn) => {
       btn.addEventListener("click", () => setTab(btn.dataset.tab));
@@ -580,8 +584,18 @@
       });
     });
 
+    const params = new URLSearchParams(window.location.search);
+    const qTab = params.get("tab");
+    const qTrace = params.get("trace");
+    if (qTrace) {
+      state.selectedTraceId = qTrace;
+      $("trace-q").value = qTrace;
+      $("log-trace").value = qTrace;
+    }
+
     const p = window.location.pathname;
-    if (p.endsWith("/traces")) setTab("traces");
+    if (qTab && ["overview", "traces", "logs", "metrics"].includes(qTab)) setTab(qTab);
+    else if (p.endsWith("/traces")) setTab("traces");
     else if (p.endsWith("/logs")) setTab("logs");
     else if (p.endsWith("/metrics") || p.endsWith("/metrics-explorer")) setTab("metrics");
     else setTab("overview");

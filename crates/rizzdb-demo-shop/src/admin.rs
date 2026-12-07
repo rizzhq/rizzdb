@@ -4,7 +4,7 @@
 //! user/role management, and real-time zero-ETL admin HTAP analytics.
 #![allow(clippy::disallowed_methods)] // wall-clock latency measurements for UI inspector and OTel
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -444,6 +444,16 @@ impl ShopApp {
 
         let new_rating_tenths = self.recompute_product_rating_in_tx(&mut conn, product_id)?;
         conn.commit()?;
+        let _ = self.track_product_event(
+            &format!("user_{user_id}"),
+            user_id,
+            "review_submit",
+            &format!("/p/{product_id}"),
+            0,
+            product_id,
+            0,
+            &json!({"rating": rating, "verified": verified}).to_string(),
+        );
         traces.push(QueryTrace {
             sql: format!(
                 "BEGIN; INSERT reviews ({rev_id}) + UPDATE products.rating_tenths={new_rating_tenths}; COMMIT"
@@ -1112,6 +1122,25 @@ impl ShopApp {
         )?;
         conn.commit()?;
 
+        let ev_name = match to_status {
+            "packed" => "order_packed",
+            "shipped" => "order_shipped",
+            "delivered" => "order_delivered",
+            "cancelled" => "order_cancelled",
+            "returned" => "order_returned",
+            _ => "order_updated",
+        };
+        let _ = self.track_product_event(
+            &format!("order_{order_id}"),
+            0,
+            ev_name,
+            "/admin/orders",
+            0,
+            0,
+            order_id,
+            &json!({"from": from_status, "to": to_status, "actor": actor_str}).to_string(),
+        );
+
         traces.push(QueryTrace {
             sql: format!(
                 "BEGIN; UPDATE orders ({order_id}: {from_status} -> {to_status}) + order_events + stock/shipment sync; COMMIT"
@@ -1501,6 +1530,23 @@ impl ShopApp {
             order_status = tos.to_owned();
         }
         conn.commit()?;
+        if matches!(new_status, "in_transit" | "out_for_delivery" | "delivered") {
+            let ev_name = if new_status == "delivered" {
+                "order_delivered"
+            } else {
+                "order_shipped"
+            };
+            let _ = self.track_product_event(
+                &format!("order_{order_id}"),
+                0,
+                ev_name,
+                "/admin/logistics",
+                0,
+                0,
+                order_id,
+                &json!({"shipment_id": shipment_id, "shipment_status": new_status}).to_string(),
+            );
+        }
 
         let trace = QueryTrace {
             sql: format!(
@@ -1619,5 +1665,263 @@ impl ShopApp {
             "new_rating_tenths": rating_tenths,
             "queries": [trace.to_json()],
         })))
+    }
+
+    // ==================== LIVE PRODUCT JOURNEY ANALYTICS ====================
+
+    /// Appends a real storefront or fulfillment journey event into `product_events`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_product_event(
+        &self,
+        session_id: &str,
+        user_id: i64,
+        event_type: &str,
+        page_path: &str,
+        category_id: i64,
+        product_id: i64,
+        order_id: i64,
+        detail_json: &str,
+    ) -> Result<serde_json::Value> {
+        let ev = event_type.trim();
+        let sess = if session_id.trim().is_empty() {
+            "anon"
+        } else {
+            session_id.trim()
+        };
+        let path = if page_path.trim().is_empty() {
+            "/"
+        } else {
+            page_path.trim()
+        };
+        let detail = if detail_json.trim().is_empty() {
+            "{}"
+        } else {
+            detail_json.trim()
+        };
+        let id = self.next_prod_event_id.fetch_add(1, Ordering::Relaxed);
+        let ts = now_ms();
+        let t0 = Instant::now();
+        let mut conn = self.db.connect();
+        conn.begin()?;
+        let ins = self.db.prepare(
+            "INSERT INTO product_events VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )?;
+        conn.execute_prepared(
+            &ins,
+            &[
+                Value::Int64(id),
+                Value::text(sess),
+                Value::Int64(user_id),
+                Value::text(ev),
+                Value::text(path),
+                Value::Int64(category_id),
+                Value::Int64(product_id),
+                Value::Int64(order_id),
+                Value::text(detail),
+                Value::Int64(ts),
+            ],
+        )?;
+        conn.commit()?;
+        let trace = QueryTrace {
+            sql: format!("INSERT INTO product_events ({id}, '{ev}', '{path}')"),
+            ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
+            rows: 1,
+            ..Default::default()
+        };
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "event_type": ev,
+            "queries": [trace.to_json()],
+        }))
+    }
+
+    /// Live product journey analytics computed directly over column-primary `product_events`.
+    pub fn admin_product_analytics(&self) -> Result<serde_json::Value> {
+        let mut traces = Vec::new();
+
+        // 1. Event counts by type (SQL aggregation).
+        let by_type_rs = self.timed_query(
+            "SELECT event_type, COUNT(*) AS cnt \
+             FROM product_events \
+             GROUP BY event_type \
+             ORDER BY cnt DESC",
+            &mut traces,
+        )?;
+        let mut event_counts: BTreeMap<String, i64> = BTreeMap::new();
+        let mut total_events = 0i64;
+        for row in by_type_rs.iter() {
+            let et = row.get_str("event_type")?.unwrap_or("").to_owned();
+            let cnt = row.get_i64("cnt")?.unwrap_or(0);
+            total_events += cnt;
+            event_counts.insert(et, cnt);
+        }
+
+        // 2. Session-level journey funnel + top filters / sorts / searches.
+        let sample_rs = self.timed_query(
+            "SELECT id, session_id, user_id, event_type, page_path, category_id, \
+                    product_id, order_id, detail_json, created_at_ms \
+             FROM product_events \
+             ORDER BY id DESC LIMIT 2000",
+            &mut traces,
+        )?;
+
+        let mut all_sessions: BTreeSet<String> = BTreeSet::new();
+        let mut step_sessions: [BTreeSet<String>; 7] = Default::default();
+        let mut step_events: [i64; 7] = [0; 7];
+        let mut top_filters: BTreeMap<String, i64> = BTreeMap::new();
+        let mut top_sorts: BTreeMap<String, i64> = BTreeMap::new();
+        let mut top_searches: BTreeMap<String, i64> = BTreeMap::new();
+        let mut recent_stream: Vec<serde_json::Value> = Vec::with_capacity(40);
+
+        for row in sample_rs.iter() {
+            let id = row.get_i64("id")?.unwrap_or(0);
+            let sess = row.get_str("session_id")?.unwrap_or("").to_owned();
+            let uid = row.get_i64("user_id")?.unwrap_or(0);
+            let et = row.get_str("event_type")?.unwrap_or("").to_owned();
+            let path = row.get_str("page_path")?.unwrap_or("").to_owned();
+            let cat_id = row.get_i64("category_id")?.unwrap_or(0);
+            let prod_id = row.get_i64("product_id")?.unwrap_or(0);
+            let ord_id = row.get_i64("order_id")?.unwrap_or(0);
+            let detail_raw = row.get_str("detail_json")?.unwrap_or("{}");
+            let ts_ms = row.get_i64("created_at_ms")?.unwrap_or(0);
+
+            if !sess.is_empty() && !sess.starts_with("order_") {
+                all_sessions.insert(sess.clone());
+            }
+            let detail: serde_json::Value =
+                serde_json::from_str(detail_raw).unwrap_or_else(|_| json!({}));
+
+            match et.as_str() {
+                "page_view" => {
+                    step_sessions[0].insert(sess.clone());
+                    step_events[0] += 1;
+                }
+                "category_select" | "filter_apply" | "search" | "sort_change" => {
+                    step_sessions[1].insert(sess.clone());
+                    step_events[1] += 1;
+                    if et == "filter_apply" {
+                        let fk = detail
+                            .get("filter")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("filter");
+                        let fv = detail
+                            .get("value")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let key = if fv.is_empty() {
+                            fk.to_owned()
+                        } else {
+                            format!("{fk}: {fv}")
+                        };
+                        *top_filters.entry(key).or_insert(0) += 1;
+                    } else if et == "sort_change"
+                        && let Some(sv) = detail.get("sort").and_then(serde_json::Value::as_str)
+                    {
+                        *top_sorts.entry(sv.to_owned()).or_insert(0) += 1;
+                    } else if et == "search"
+                        && let Some(qv) = detail.get("query").and_then(serde_json::Value::as_str)
+                        && !qv.trim().is_empty()
+                    {
+                        *top_searches.entry(qv.trim().to_owned()).or_insert(0) += 1;
+                    }
+                }
+                "product_view" => {
+                    step_sessions[2].insert(sess.clone());
+                    step_events[2] += 1;
+                }
+                "add_to_cart" => {
+                    step_sessions[3].insert(sess.clone());
+                    step_events[3] += 1;
+                }
+                "purchase" => {
+                    step_sessions[4].insert(sess.clone());
+                    step_events[4] += 1;
+                }
+                "order_shipped" => {
+                    step_sessions[5].insert(sess.clone());
+                    step_events[5] += 1;
+                }
+                "order_delivered" => {
+                    step_sessions[6].insert(sess.clone());
+                    step_events[6] += 1;
+                }
+                _ => {}
+            }
+
+            if recent_stream.len() < 40 {
+                recent_stream.push(json!({
+                    "id": id,
+                    "session_id": sess,
+                    "user_id": uid,
+                    "event_type": et,
+                    "page_path": path,
+                    "category_id": cat_id,
+                    "product_id": prod_id,
+                    "order_id": ord_id,
+                    "detail": detail,
+                    "created_at_ms": ts_ms,
+                }));
+            }
+        }
+
+        let stage_names = [
+            ("Page View", "page_view"),
+            ("Explore (Filter / Search / Sort)", "explore"),
+            ("Product View", "product_view"),
+            ("Add to Cart", "add_to_cart"),
+            ("Purchase", "purchase"),
+            ("Order Shipped", "order_shipped"),
+            ("Order Delivered", "order_delivered"),
+        ];
+        let base_sessions = step_sessions[0].len().max(1) as f64;
+        let journey_funnel: Vec<serde_json::Value> = stage_names
+            .iter()
+            .enumerate()
+            .map(|(i, (label, key))| {
+                let s_cnt = step_sessions[i].len();
+                let pct = ((s_cnt as f64 / base_sessions) * 1000.0).round() / 10.0;
+                json!({
+                    "key": key,
+                    "stage": label,
+                    "sessions": s_cnt,
+                    "events": step_events[i],
+                    "pct_of_visits": pct.min(100.0),
+                })
+            })
+            .collect();
+
+        let top_n = |map: BTreeMap<String, i64>, lim: usize| -> Vec<serde_json::Value> {
+            let mut items: Vec<(String, i64)> = map.into_iter().collect();
+            items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            items.truncate(lim);
+            items
+                .into_iter()
+                .map(|(k, c)| json!({"label": k, "count": c}))
+                .collect()
+        };
+
+        let breakdown: Vec<serde_json::Value> = event_counts
+            .into_iter()
+            .map(|(k, c)| json!({"event_type": k, "count": c}))
+            .collect();
+
+        Ok(json!({
+            "kpis": {
+                "total_events": total_events,
+                "unique_sessions": all_sessions.len(),
+                "purchases": step_events[4],
+                "shipped": step_events[5],
+                "delivered": step_events[6],
+            },
+            "journey_funnel": journey_funnel,
+            "event_breakdown": breakdown,
+            "top_filters": top_n(top_filters, 8),
+            "top_sorts": top_n(top_sorts, 6),
+            "top_searches": top_n(top_searches, 8),
+            "recent_events": recent_stream,
+            "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
+        }))
     }
 }

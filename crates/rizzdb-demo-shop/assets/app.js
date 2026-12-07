@@ -90,9 +90,25 @@
 
   const CHEV_SVG = `<svg class="facet-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>`;
 
+  // ================= SESSION & PRODUCT ANALYTICS TRACKER =================
+  function getOrCreateSessionId() {
+    const key = "rizzshop.sid";
+    try {
+      let sid = window.sessionStorage.getItem(key);
+      if (!sid) {
+        sid = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        window.sessionStorage.setItem(key, sid);
+      }
+      return sid;
+    } catch (_) {
+      return `s_${Date.now().toString(36)}`;
+    }
+  }
+
   // ================= STATE =================
   const state = {
     view: "store",
+    sessionId: getOrCreateSessionId(),
     categories: [],
     brands: [],
     colors: [],
@@ -105,12 +121,12 @@
     cart: [],
     logs: [],
     customerId: 42,
-    collapsedGroups: new Set(["warranty", "rating"]),
+    collapsedGroups: new Set(["warranty", "rating", "color"]),
+    expandedFacets: new Set(),
     facetSearchText: {},
     suggestItems: [],
     suggestActiveIdx: -1,
     filter: makeEmptyFilter(),
-    analyticsLoaded: false,
     ordersLoadedFor: null,
     adminTab: "overview",
     adminOrderStatus: "",
@@ -120,6 +136,11 @@
     adminUserRole: "",
     adminUserSearch: "",
     adminReviewStatus: "",
+    inspTab: "traces",
+    otelOverview: null,
+    otelTraces: [],
+    otelLogs: [],
+    lastTrackedPath: "",
   };
 
   function makeEmptyFilter() {
@@ -147,6 +168,14 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmtMoney = (cents) => "$" + ((cents || 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
   const fmtInt = (n) => (n || 0).toLocaleString("en-US");
+  function fmtShortTime(ms) {
+    if (!ms) return "--:--:--";
+    try {
+      return new Date(ms).toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    } catch (_) {
+      return "--:--:--";
+    }
+  }
 
   let progTimer = null;
   function startProgress() {
@@ -171,7 +200,27 @@
     return state.categories.find((c) => c.id === state.filter.category) || null;
   }
 
-  // ================= API & ENGINE LOG =================
+  // Fire-and-forget product journey analytics event stored in RizzDB `product_events`.
+  function trackEvent(eventType, { pagePath = null, categoryId = 0, productId = 0, orderId = 0, detail = {} } = {}) {
+    const payload = {
+      session_id: state.sessionId,
+      user_id: state.customerId,
+      event_type: eventType,
+      page_path: pagePath || (window.location.pathname + window.location.search),
+      category_id: categoryId || state.filter.category || 0,
+      product_id: productId || 0,
+      order_id: orderId || 0,
+      detail,
+    };
+    fetch("/api/events/track", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  // ================= API & LIVE TELEMETRY DOCK =================
   async function api(url, opts) {
     let res;
     try {
@@ -186,6 +235,7 @@
     if (data && Array.isArray(data.queries)) {
       logTraces(data.queries);
     }
+    scheduleTelemetryRefresh(260);
     if (!res.ok) {
       if (data && data.error) throw new Error(data.error);
       if (res.status === 503 || res.status === 502 || res.status === 504) {
@@ -229,14 +279,7 @@
     showToast(r && r.message ? r.message : "Something went wrong. Try again.");
   });
 
-  function classifyTrace(sql) {
-    if (sql.startsWith("FACETS ") && sql.includes("[Bitmap]")) return { cls: "bitmap", label: "BITMAP" };
-    if (sql.startsWith("FACETS ") || sql.startsWith("DISJUNCTIVE")) return { cls: "fetch", label: "FACETS" };
-    if (sql.startsWith("EventStore::")) return { cls: "event", label: "EVENT" };
-    return { cls: "sql", label: "SQL" };
-  }
-
-  // A query's profile (Phase 67): its phases as bars of exclusive time, then its counters.
+  // A query's profile: its phases as bars of exclusive time, then its counters.
   function profileHtml(p) {
     if (!p || !Array.isArray(p.phases)) return "";
     const total = p.phases.reduce((a, ph) => a + ph[1], 0) || 1;
@@ -261,63 +304,122 @@
 
   function logTraces(traces) {
     for (const t of traces) state.logs.unshift(t);
-    if (state.logs.length > 150) state.logs.length = 150;
-    renderInspector();
+    if (state.logs.length > 60) state.logs.length = 60;
+  }
+
+  let telemetryTimer = null;
+  let telemetryBusy = false;
+  function scheduleTelemetryRefresh(delayMs = 300) {
+    clearTimeout(telemetryTimer);
+    telemetryTimer = setTimeout(() => { refreshTelemetryDock(); }, delayMs);
+  }
+
+  async function refreshTelemetryDock() {
+    if (telemetryBusy) return;
+    telemetryBusy = true;
+    try {
+      const isOpen = !document.body.classList.contains("insp-collapsed");
+      const reqs = [fetch("/api/otel/overview?window_secs=900").then((r) => (r.ok ? r.json() : null)).catch(() => null)];
+      if (isOpen) {
+        reqs.push(fetch("/api/otel/traces?window_secs=900&limit=30").then((r) => (r.ok ? r.json() : null)).catch(() => null));
+        reqs.push(fetch("/api/otel/logs?window_secs=900&limit=40").then((r) => (r.ok ? r.json() : null)).catch(() => null));
+      }
+      const [ov, tr, lg] = await Promise.all(reqs);
+      if (ov && ov.kpis) state.otelOverview = ov;
+      if (tr && Array.isArray(tr.traces)) state.otelTraces = tr.traces;
+      if (lg && Array.isArray(lg.logs)) state.otelLogs = lg.logs;
+      renderInspector();
+    } finally {
+      telemetryBusy = false;
+    }
   }
 
   function renderInspector() {
+    const ov = state.otelOverview;
+    const summaryEl = $("inspector-summary");
+    const stripEl = $("insp-metrics-strip");
+    if (ov && ov.kpis) {
+      const k = ov.kpis;
+      summaryEl.textContent = `${fmtInt(k.total_requests)} reqs · p50 ${k.p50_ms} ms · p95 ${k.p95_ms} ms · ${k.error_rate_pct}% err`;
+      if (stripEl) {
+        stripEl.innerHTML = `
+          <span class="insp-metric-pill">p50 <b>${k.p50_ms}ms</b></span>
+          <span class="insp-metric-pill">p95 <b>${k.p95_ms}ms</b></span>
+          <span class="insp-metric-pill">DB <b>${k.avg_db_ms}ms</b></span>
+          <span class="insp-metric-pill${k.error_rate_pct > 0 ? " err" : ""}">err <b>${k.error_rate_pct}%</b></span>
+        `;
+      }
+    } else {
+      const lastMs = state.logs.length ? state.logs[0].ms.toFixed(2) : "0.00";
+      summaryEl.textContent = `${state.logs.length} ops · latest ${lastMs} ms`;
+      if (stripEl) stripEl.innerHTML = "";
+    }
+
+    if (document.body.classList.contains("insp-collapsed")) return;
+
     const el = $("inspector-log");
-    const lastMs = state.logs.length ? state.logs[0].ms.toFixed(2) : "0.00";
-    $("inspector-summary").textContent = `${state.logs.length} ops · latest ${lastMs} ms`;
-    el.innerHTML = state.logs
-      .map((t, i) => {
-        const tag = classifyTrace(t.sql);
-        const msCls = t.ms > 20 ? "insp-ms slow" : "insp-ms";
-        const metaParts = [];
-        if (t.plan) metaParts.push(t.plan);
-        if (typeof t.rows_fetched === "number" && t.rows_fetched > 0) {
-          metaParts.push(`fetched=${fmtInt(t.rows_fetched)}`);
-        }
-        if (typeof t.ordered_entries_asked === "number" && t.ordered_entries_asked > 0) {
-          metaParts.push(`entries=${fmtInt(t.ordered_entries_asked)}`);
-        }
-        const metaStr = metaParts.length ? ` [${metaParts.join(" · ")}]` : "";
-        const fullText = `${t.sql}${metaStr}`;
-        const rowCls = t.profile ? `insp-row has-profile${t.open ? " open" : ""}` : "insp-row";
-        const toggle = t.profile
-          ? ` data-log="${i}" role="button" tabindex="0" aria-expanded="${t.open ? "true" : "false"}"`
-          : "";
-        return `<div class="${rowCls}"${toggle}>
-          <span class="insp-tag ${tag.cls}">${tag.label}</span>
-          <span class="${msCls}">${t.ms.toFixed(2)} ms</span>
-          <span class="insp-rows">${fmtInt(t.rows)} rows</span>
-          <span class="insp-sql" title="${esc(fullText)}">${esc(fullText)}</span>
-        </div>${t.open ? profileHtml(t.profile) : ""}`;
-      })
-      .join("");
+    if (state.inspTab === "logs") {
+      const logs = state.otelLogs || [];
+      if (!logs.length) {
+        el.innerHTML = `<div class="muted" style="padding:14px 4px">Waiting for live Monitoring logs… <a class="insp-trace-link" href="/monitoring?tab=logs">Open Log Explorer &rarr;</a></div>`;
+        return;
+      }
+      el.innerHTML = logs.map((l) => {
+        const sev = String(l.severity || "INFO").toUpperCase();
+        const sevCls = sev === "ERROR" || sev === "FATAL" ? "error" : sev === "WARN" ? "warn" : sev === "DEBUG" ? "debug" : "info";
+        const href = l.trace_id
+          ? `/monitoring?tab=traces&trace=${encodeURIComponent(l.trace_id)}`
+          : "/monitoring?tab=logs";
+        const linkLabel = l.trace_id ? "Trace &rarr;" : "Logs &rarr;";
+        return `<div class="insp-log-row">
+          <span class="muted">${fmtShortTime(l.timestamp_ms)}</span>
+          <span class="insp-sev ${sevCls}">${esc(sev)}</span>
+          <span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.service || "rizzdb")}</span>
+          <span class="insp-sql" title="${esc(l.body)}">${esc(l.body)}</span>
+          <a class="insp-trace-link" href="${href}">${linkLabel}</a>
+        </div>`;
+      }).join("");
+      return;
+    }
+
+    // Default tab: live Monitoring traces with direct deep-links into Monitoring Trace Explorer.
+    const traces = state.otelTraces || [];
+    if (!traces.length) {
+      el.innerHTML = `<div class="muted" style="padding:14px 4px">Interact with the store to stream live OTel traces from Monitoring… <a class="insp-trace-link" href="/monitoring?tab=traces">Open Trace Explorer &rarr;</a></div>`;
+      return;
+    }
+    el.innerHTML = traces.map((t) => {
+      const isErr = t.status === "error";
+      const tagCls = isErr ? "fetch" : (t.db_span_count > 0 ? "bitmap" : "sql");
+      const tagLabel = isErr ? "ERR" : (t.db_span_count > 0 ? "TRACE+DB" : "TRACE");
+      const msVal = Number(t.duration_ms || 0);
+      const msCls = msVal > 40 ? "insp-ms slow" : "insp-ms";
+      const spanMeta = `${t.span_count || 1} spans (${t.db_span_count || 0} DB)`;
+      const routeText = `${fmtShortTime(t.start_ms)}  ${t.route || t.name}`;
+      const href = `/monitoring?tab=traces&trace=${encodeURIComponent(t.trace_id)}`;
+      return `<div class="insp-row">
+        <span class="insp-tag ${tagCls}">${tagLabel}</span>
+        <span class="${msCls}">${msVal.toFixed(2)} ms</span>
+        <span class="insp-rows">${esc(spanMeta)}</span>
+        <span class="insp-sql" title="${esc(routeText)}">${esc(routeText)}</span>
+        <a class="insp-trace-link" href="${href}">Inspect &rarr;</a>
+      </div>`;
+    }).join("");
   }
 
-  // A click (or Enter) on an operation with a profile shows where its time went.
-  function initInspectorProfiles() {
-    const el = $("inspector-log");
-    const toggle = (target) => {
-      const row = target.closest("[data-log]");
-      if (!row) return;
-      const t = state.logs[parseInt(row.dataset.log, 10)];
-      if (!t) return;
-      t.open = !t.open;
-      renderInspector();
-    };
-    el.addEventListener("click", (e) => toggle(e.target));
-    el.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        toggle(e.target);
-      }
-    });
+  function setInspectorCollapsed(collapsed) {
+    document.body.classList.toggle("insp-collapsed", collapsed);
+    rememberInspector(collapsed ? "collapsed" : "open");
+    const bar = $("inspector-bar");
+    if (bar) bar.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    if (!collapsed) {
+      refreshTelemetryDock();
+    }
   }
 
   // ================= REAL HISTORY API SPA ROUTER =================
+  const VALID_ADMIN_TABS = ["overview", "analytics", "orders", "inventory", "logistics", "users", "reviews", "sql"];
+
   function buildApiParams() {
     const f = state.filter;
     const p = new URLSearchParams();
@@ -360,13 +462,12 @@
 
   function parseRouteFromLocation() {
     const path = window.location.pathname;
-    if (path === "/analytics") return { view: "analytics" };
-    if (path === "/sql") return { view: "sql" };
+    if (path === "/analytics") return { view: "admin", adminTab: "analytics" };
+    if (path === "/sql") return { view: "admin", adminTab: "sql" };
     if (path === "/orders") return { view: "orders" };
     if (path === "/admin" || path.startsWith("/admin/")) {
       const sub = path.startsWith("/admin/") ? path.slice(7).replace(/\/$/, "") : "overview";
-      const valid = ["overview", "orders", "inventory", "logistics", "users", "reviews"];
-      return { view: "admin", adminTab: valid.includes(sub) ? sub : "overview" };
+      return { view: "admin", adminTab: VALID_ADMIN_TABS.includes(sub) ? sub : "overview" };
     }
 
     if (path.startsWith("/p/")) {
@@ -407,12 +508,34 @@
 
   function setVisibleView(name) {
     state.view = name;
-    const navMatch = name === "product" ? "store" : name;
-    document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.route === navMatch));
-    ["store", "product", "analytics", "sql", "orders", "admin"].forEach((v) => {
-      $(`view-${v}`).classList.toggle("hidden", v !== name);
+    const isAdmin = name === "admin";
+    const isStoreBrowse = name === "store" || name === "product";
+    const navMatch = isAdmin ? "admin" : "store";
+    document.querySelectorAll(".section-switcher .nav-tab").forEach((t) => {
+      t.classList.toggle("active", t.dataset.route === navMatch);
     });
-    $("cat-strip-wrap").classList.toggle("hidden", name !== "store" && name !== "product");
+    const ordBtn = $("btn-my-orders");
+    if (ordBtn) ordBtn.classList.toggle("active", name === "orders");
+    ["store", "product", "orders", "admin"].forEach((v) => {
+      const el = $(`view-${v}`);
+      if (el) el.classList.toggle("hidden", v !== name);
+    });
+    $("search-wrap").classList.toggle("hidden", !isStoreBrowse);
+    $("store-actions").classList.toggle("hidden", isAdmin);
+    $("cat-strip-wrap").classList.toggle("hidden", !isStoreBrowse);
+    $("admin-subbar-wrap").classList.toggle("hidden", !isAdmin);
+    const badge = $("header-context-badge");
+    if (badge) {
+      if (isAdmin) {
+        badge.textContent = "Admin";
+        badge.classList.remove("hidden");
+      } else if (name === "orders") {
+        badge.textContent = "Customer Orders";
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+    }
   }
 
   // Zero-flicker navigation: fetches data BEFORE swapping visible view!
@@ -426,34 +549,22 @@
           setVisibleView("product");
           showLoadError("pdp-content", err, () => navigate("product", { push: false, productId }));
         }
-      } else if (view === "analytics") {
-        await loadAnalytics();
-        if (push && window.location.pathname !== "/analytics") {
-          window.history.pushState(null, "", "/analytics");
-        }
-        setVisibleView("analytics");
-        window.scrollTo({ top: 0 });
       } else if (view === "orders") {
         await loadOrders();
         if (push && window.location.pathname !== "/orders") {
           window.history.pushState(null, "", "/orders");
         }
         setVisibleView("orders");
+        trackEvent("page_view", { pagePath: "/orders", detail: { page: "orders" } });
         window.scrollTo({ top: 0 });
       } else if (view === "admin") {
-        if (adminTab) state.adminTab = adminTab;
+        if (adminTab) state.adminTab = VALID_ADMIN_TABS.includes(adminTab) ? adminTab : "overview";
         const target = state.adminTab === "overview" ? "/admin" : `/admin/${state.adminTab}`;
-        await loadAdmin(state.adminTab);
         if (push && window.location.pathname !== target) {
           window.history.pushState(null, "", target);
         }
         setVisibleView("admin");
-        window.scrollTo({ top: 0 });
-      } else if (view === "sql") {
-        if (push && window.location.pathname !== "/sql") {
-          window.history.pushState(null, "", "/sql");
-        }
-        setVisibleView("sql");
+        await loadAdmin(state.adminTab);
         window.scrollTo({ top: 0 });
       } else {
         if (push) {
@@ -464,6 +575,11 @@
         }
         await loadProducts({ syncUrl: false });
         setVisibleView("store");
+        const curPath = window.location.pathname + window.location.search;
+        if (state.lastTrackedPath !== curPath) {
+          state.lastTrackedPath = curPath;
+          trackEvent("page_view", { pagePath: curPath, categoryId: state.filter.category || 0, detail: { page: "store" } });
+        }
       }
     } finally {
       stopProgress();
@@ -489,6 +605,7 @@
       state.facetPath = data.facet_path || "Bitmap";
       renderCategoryStrip();
       if (!skipSidebar) renderSidebar();
+      renderQuickFilters();
       renderActiveChips();
       renderCatalogHeader();
       renderProducts();
@@ -503,7 +620,7 @@
   }
 
   function applyCategoryCollapsedDefaults() {
-    state.collapsedGroups = new Set(["warranty", "rating"]);
+    state.collapsedGroups = new Set(["warranty", "rating", "color"]);
     const sc = currentCatSchema();
     if (sc) {
       sc.text_facets.forEach((tf) => { if (!tf.default_open) state.collapsedGroups.add(`text_${tf.key}`); });
@@ -522,8 +639,16 @@
       state.filter.page = 1;
       applyCategoryCollapsedDefaults();
     }
+    const sc = currentCatSchema();
     setVisibleView("store");
-    window.history.pushState(null, "", buildStoreUrl());
+    const nextUrl = buildStoreUrl();
+    window.history.pushState(null, "", nextUrl);
+    state.lastTrackedPath = nextUrl;
+    trackEvent("category_select", {
+      pagePath: nextUrl,
+      categoryId: catId || 0,
+      detail: { category: sc ? sc.name : "All" },
+    });
     loadProducts({ syncUrl: false });
   }
 
@@ -588,6 +713,44 @@
     pill.textContent = state.facetPath;
     // "FTS+Bitmap": a full-text search answered as a facet query (the engine restricts the path).
     pill.className = "engine-pill" + (state.facetPath.endsWith("Fetch") ? " fetch" : state.facetPath.endsWith("Bitmap") ? "" : " scan");
+  }
+
+  function renderQuickFilters() {
+    const el = $("quick-filters");
+    if (!el) return;
+    const f = state.filter;
+    const sc = currentCatSchema();
+    const budgetCap = sc && sc.price_max_cents > 120000 ? 1000 : 500;
+    const items = [
+      { id: "in_stock", label: "In Stock", active: f.in_stock === true },
+      { id: "top_rated", label: "4.5★ & up", active: f.min_rating === 45 },
+      { id: "budget", label: `Under $${budgetCap}`, active: f.max_price === budgetCap && f.min_price === null },
+    ];
+    el.innerHTML = items.map((it) => `
+      <button type="button" class="quick-chip${it.active ? " active" : ""}" data-quick="${it.id}">${esc(it.label)}</button>
+    `).join("");
+    el.querySelectorAll("[data-quick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.quick;
+        if (id === "in_stock") {
+          f.in_stock = f.in_stock === true ? null : true;
+          trackEvent("filter_apply", { detail: { filter: "in_stock", value: String(!!f.in_stock) } });
+        } else if (id === "top_rated") {
+          f.min_rating = f.min_rating === 45 ? null : 45;
+          trackEvent("filter_apply", { detail: { filter: "min_rating", value: f.min_rating ? "4.5+" : "any" } });
+        } else if (id === "budget") {
+          if (f.max_price === budgetCap && f.min_price === null) {
+            f.max_price = null;
+          } else {
+            f.min_price = null;
+            f.max_price = budgetCap;
+          }
+          trackEvent("filter_apply", { detail: { filter: "price", value: f.max_price ? `<=$${budgetCap}` : "any" } });
+        }
+        f.page = 1;
+        loadProducts();
+      });
+    });
   }
 
   // ================= PARAMETRIC DISJUNCTIVE FACET SIDEBAR =================
@@ -671,11 +834,18 @@
       rangeWidgetHtml("price", pMin, pMax, 10, f.min_price, f.max_price)
     ));
 
-    // 3. Brand (multi-select checkboxes + search)
+    // 3. Brand (compact top 5 + "Show all" toggle so technical category specs stay above the fold)
+    const allBrands = fc.brands || [];
     const brandSearch = (state.facetSearchText.brand || "").toLowerCase();
-    let brandHtml = `<input class="facet-filter-input" type="text" placeholder="Filter brands…" data-facet-search="brand" value="${esc(state.facetSearchText.brand || "")}" />`;
-    for (const b of (fc.brands || [])) {
-      if (brandSearch && !b.value.toLowerCase().includes(brandSearch)) continue;
+    const brandExpanded = state.expandedFacets.has("brand") || brandSearch.length > 0;
+    let brandHtml = allBrands.length > 6
+      ? `<input class="facet-filter-input" type="text" placeholder="Filter brands…" data-facet-search="brand" value="${esc(state.facetSearchText.brand || "")}" />`
+      : "";
+    const filteredBrands = allBrands.filter((b) => !brandSearch || b.value.toLowerCase().includes(brandSearch));
+    const visibleBrands = brandExpanded
+      ? filteredBrands
+      : filteredBrands.filter((b, idx) => idx < 5 || f.brands.has(b.value));
+    for (const b of visibleBrands) {
       const checked = f.brands.has(b.value);
       const zero = b.count === 0 && !checked ? "zero" : "";
       brandHtml += `<label class="facet-opt ${zero}">
@@ -685,6 +855,10 @@
         </span>
         <span class="facet-cnt">${fmtInt(b.count)}</span>
       </label>`;
+    }
+    if (!brandSearch && filteredBrands.length > 5) {
+      const expanded = state.expandedFacets.has("brand");
+      brandHtml += `<button type="button" class="facet-more-btn" data-expand-facet="brand">${expanded ? "Show fewer" : `Show all (${filteredBrands.length})`}</button>`;
     }
     sections.push(facetGroupHtml("brand", "Brand", f.brands.size, brandHtml));
 
@@ -716,7 +890,7 @@
       swatchHtml += `<button type="button" class="swatch-btn ${sel ? "selected" : ""} ${zero}" data-swatch="${esc(c.value)}" title="${esc(c.value)}">
         <span class="swatch-dot" style="background:${c.hex}"></span>
         <span class="swatch-name">${esc(c.value.split(" ")[0])}</span>
-        <span class="facet-cnt">${c.count}</span>
+        <span class="facet-cnt">${fmtInt(c.count)}</span>
       </button>`;
     }
     swatchHtml += `</div>`;
@@ -754,9 +928,10 @@
   }
 
   function renderCategoryTextFacet(tf, entries, selectedSet) {
+    const list = entries || [];
     if (tf.widget === "chips") {
       let html = `<div class="chip-grid">`;
-      for (const e of (entries || [])) {
+      for (const e of list) {
         const sel = selectedSet.has(e.value);
         const zero = e.count === 0 && !sel ? "zero" : "";
         html += `<button type="button" class="facet-chip ${sel ? "selected" : ""} ${zero}" data-chip="${tf.key}" data-val="${esc(e.value)}">
@@ -767,8 +942,11 @@
       return facetGroupHtml(`text_${tf.key}`, tf.label, selectedSet.size, html);
     }
 
+    const facetId = `text_${tf.key}`;
+    const expanded = state.expandedFacets.has(facetId);
+    const visible = expanded ? list : list.filter((e, idx) => idx < 5 || selectedSet.has(e.value));
     let html = "";
-    for (const e of (entries || [])) {
+    for (const e of visible) {
       const checked = selectedSet.has(e.value);
       const zero = e.count === 0 && !checked ? "zero" : "";
       html += `<label class="facet-opt ${zero}">
@@ -779,7 +957,10 @@
         <span class="facet-cnt">${fmtInt(e.count)}</span>
       </label>`;
     }
-    return facetGroupHtml(`text_${tf.key}`, tf.label, selectedSet.size, html);
+    if (list.length > 5) {
+      html += `<button type="button" class="facet-more-btn" data-expand-facet="${facetId}">${expanded ? "Show fewer" : `Show all (${list.length})`}</button>`;
+    }
+    return facetGroupHtml(facetId, tf.label, selectedSet.size, html);
   }
 
   let rangeTimer = null;
@@ -790,6 +971,15 @@
         if (state.collapsedGroups.has(g)) state.collapsedGroups.delete(g);
         else state.collapsedGroups.add(g);
         btn.closest(".facet-group").classList.toggle("collapsed");
+      });
+    });
+
+    root.querySelectorAll("[data-expand-facet]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fid = btn.dataset.expandFacet;
+        if (state.expandedFacets.has(fid)) state.expandedFacets.delete(fid);
+        else state.expandedFacets.add(fid);
+        renderSidebar();
       });
     });
 
@@ -809,6 +999,7 @@
         const set = key === "brand" ? state.filter.brands : state.filter.s[key];
         if (cb.checked) set.add(cb.value); else set.delete(cb.value);
         state.filter.page = 1;
+        if (cb.checked) trackEvent("filter_apply", { detail: { filter: key, value: cb.value } });
         loadProducts();
       });
     });
@@ -817,8 +1008,10 @@
       btn.addEventListener("click", () => {
         const set = state.filter.s[btn.dataset.chip];
         const val = btn.dataset.val;
-        if (set.has(val)) set.delete(val); else set.add(val);
+        const adding = !set.has(val);
+        if (adding) set.add(val); else set.delete(val);
         state.filter.page = 1;
+        if (adding) trackEvent("filter_apply", { detail: { filter: btn.dataset.chip, value: val } });
         loadProducts();
       });
     });
@@ -826,9 +1019,11 @@
     root.querySelectorAll("button[data-swatch]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const val = btn.dataset.swatch;
-        if (state.filter.colors.has(val)) state.filter.colors.delete(val);
-        else state.filter.colors.add(val);
+        const adding = !state.filter.colors.has(val);
+        if (adding) state.filter.colors.add(val);
+        else state.filter.colors.delete(val);
         state.filter.page = 1;
+        if (adding) trackEvent("filter_apply", { detail: { filter: "color", value: val } });
         loadProducts();
       });
     });
@@ -836,9 +1031,11 @@
     root.querySelectorAll("button[data-warranty]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const val = parseInt(btn.dataset.warranty, 10);
-        if (state.filter.warranties.has(val)) state.filter.warranties.delete(val);
-        else state.filter.warranties.add(val);
+        const adding = !state.filter.warranties.has(val);
+        if (adding) state.filter.warranties.add(val);
+        else state.filter.warranties.delete(val);
         state.filter.page = 1;
+        if (adding) trackEvent("filter_apply", { detail: { filter: "warranty", value: `${val}m` } });
         loadProducts();
       });
     });
@@ -848,6 +1045,9 @@
         const val = parseInt(btn.dataset.rating, 10);
         state.filter.min_rating = state.filter.min_rating === val ? null : val;
         state.filter.page = 1;
+        if (state.filter.min_rating) {
+          trackEvent("filter_apply", { detail: { filter: "min_rating", value: `${(val / 10).toFixed(1)}+` } });
+        }
         loadProducts();
       });
     });
@@ -858,6 +1058,7 @@
         if (key === "in_stock") state.filter.in_stock = cb.checked ? true : null;
         else state.filter.b[key] = cb.checked ? true : null;
         state.filter.page = 1;
+        if (cb.checked) trackEvent("filter_apply", { detail: { filter: key, value: "true" } });
         loadProducts();
       });
     });
@@ -873,7 +1074,12 @@
       }
       state.filter.page = 1;
       clearTimeout(rangeTimer);
-      rangeTimer = setTimeout(() => loadProducts({ skipSidebar }), immediate ? 0 : 120);
+      rangeTimer = setTimeout(() => {
+        if (!skipSidebar) {
+          trackEvent("filter_apply", { detail: { filter: key, value: `${bound}=${val}` } });
+        }
+        loadProducts({ skipSidebar });
+      }, immediate ? 0 : 120);
     };
 
     root.querySelectorAll("[data-range-slider]").forEach((sl) => {
@@ -953,6 +1159,11 @@
     const bar = $("active-chips");
     $("btn-sidebar-clear").classList.toggle("hidden", chips.length === 0);
     $("mobile-filter-count").textContent = chips.length ? `(${chips.length})` : "";
+    const activeBadge = $("sidebar-active-badge");
+    if (activeBadge) {
+      activeBadge.textContent = String(chips.length);
+      activeBadge.classList.toggle("hidden", chips.length === 0);
+    }
 
     if (!chips.length) {
       bar.classList.add("hidden");
@@ -1028,7 +1239,15 @@
         e.stopPropagation();
         const pid = parseInt(btn.dataset.add, 10);
         const prod = state.products.find((x) => x.id === pid);
-        if (prod) addToCart(prod);
+        if (prod) {
+          addToCart(prod);
+          btn.classList.add("added");
+          btn.textContent = "✓ Added";
+          setTimeout(() => {
+            btn.classList.remove("added");
+            btn.textContent = "+ Add";
+          }, 950);
+        }
       });
     });
   }
@@ -1399,6 +1618,12 @@
       }
       setVisibleView("product");
       window.scrollTo({ top: 0 });
+      trackEvent("product_view", {
+        pagePath: targetUrl,
+        categoryId: cachedProduct.category_id || 0,
+        productId,
+        detail: { name: cachedProduct.name, brand: cachedProduct.brand },
+      });
       // Silently record EventStore::mark('view') & refresh stock
       api(`/api/products/${productId}?user_id=${state.customerId}`)
         .then((data) => {
@@ -1415,6 +1640,12 @@
       }
       setVisibleView("product");
       window.scrollTo({ top: 0 });
+      trackEvent("product_view", {
+        pagePath: targetUrl,
+        categoryId: data.product?.category_id || 0,
+        productId,
+        detail: { name: data.product?.name || "", brand: data.product?.brand || "" },
+      });
     }
   }
 
@@ -1424,6 +1655,11 @@
     if (existing) existing.qty += 1;
     else state.cart.push({ id: product.id, name: product.name, price_cents: product.price_cents, qty: 1 });
     renderCart();
+    trackEvent("add_to_cart", {
+      categoryId: product.category_id || state.filter.category || 0,
+      productId: product.id,
+      detail: { name: product.name, price_cents: product.price_cents },
+    });
     api("/api/cart/event", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1494,59 +1730,148 @@
     }
   }
 
-  // ================= ANALYTICS, SQL, ORDERS =================
-  async function loadAnalytics() {
-    try {
-      await loadAnalyticsData();
-    } catch (err) {
-      state.analyticsLoaded = false;
-      ["analytics-funnel", "analytics-categories", "analytics-top", "analytics-cohort"].forEach((id) => { if ($(id)) $(id).innerHTML = ""; });
-      showLoadError("analytics-kpis", err, async () => { startProgress(); await loadAnalytics(); stopProgress(); });
-    }
+  // ================= ADMIN PRODUCT ANALYTICS & SQL PLAYGROUND =================
+  function formatEventDetail(ev) {
+    const d = ev.detail || {};
+    const parts = [];
+    if (ev.product_id) parts.push(`product #${ev.product_id}`);
+    if (ev.order_id) parts.push(`order #${ev.order_id}`);
+    if (d.filter) parts.push(`${d.filter}=${d.value ?? ""}`);
+    if (d.sort) parts.push(`sort=${d.sort}`);
+    if (d.query) parts.push(`q="${d.query}"`);
+    if (d.category) parts.push(d.category);
+    if (d.name && !d.filter) parts.push(d.name);
+    if (d.total_cents) parts.push(fmtMoney(d.total_cents));
+    if (d.carrier) parts.push(d.carrier);
+    if (d.rating) parts.push(`${d.rating}★`);
+    return parts.join(" · ") || ev.page_path || "—";
   }
 
-  async function loadAnalyticsData() {
-    const data = await api("/api/analytics");
-    state.analyticsLoaded = true;
-    $("analytics-kpis").innerHTML = `
-      <div class="kpi-card"><div class="kpi-label">Total Orders</div><div class="kpi-val">${fmtInt(data.kpis.total_orders)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Gross Revenue</div><div class="kpi-val">${fmtMoney(data.kpis.gross_revenue_cents)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Catalog Products</div><div class="kpi-val">${fmtInt(state.totalCatalog)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Converted Buyers</div><div class="kpi-val">${fmtInt(data.funnel[3]?.users || 0)}</div></div>
-    `;
-    const maxF = Math.max(1, data.funnel[0]?.users || 1);
-    $("analytics-funnel").innerHTML = data.funnel.map((s) => {
-      const pct = ((s.users / maxF) * 100).toFixed(1);
-      return `<div class="bar-row"><div class="bar-head"><strong>${esc(s.stage)}</strong><span class="muted">${fmtInt(s.users)} (${pct}%)</span></div>
-        <div class="bar-track"><div class="bar-fill violet" style="width:${pct}%"></div></div></div>`;
+  async function renderAdminAnalytics() {
+    const [pa, rev] = await Promise.all([
+      api("/api/admin/product-analytics"),
+      api("/api/analytics"),
+    ]);
+    const pk = pa.kpis || {};
+    const rk = rev.kpis || {};
+    const funnel = pa.journey_funnel || [];
+    const maxSess = Math.max(1, ...funnel.map((f) => f.sessions || 0));
+
+    const funnelHtml = funnel.map((s) => {
+      const w = Math.max(2, Math.round(((s.sessions || 0) / maxSess) * 100));
+      const isPost = s.key === "order_shipped" || s.key === "order_delivered" || s.key === "purchase";
+      return `<div class="funnel-row">
+        <span class="funnel-label">${esc(s.stage)}</span>
+        <div class="funnel-track"><div class="funnel-bar${isPost ? " post" : ""}" style="width:${w}%"></div></div>
+        <span class="funnel-meta"><b>${fmtInt(s.sessions)}</b> · ${s.pct_of_visits}%</span>
+      </div>`;
     }).join("");
 
-    const maxRev = Math.max(1, ...data.by_category.map((c) => c.revenue_cents));
-    $("analytics-categories").innerHTML = data.by_category.map((c) => {
+    const renderTopList = (title, pill, items, emptyMsg) => {
+      const maxC = Math.max(1, ...(items || []).map((x) => x.count || 0));
+      const body = (items && items.length)
+        ? items.map((it) => {
+            const pct = Math.round(((it.count || 0) / maxC) * 100);
+            return `<div class="bar-row">
+              <div class="bar-head"><span>${esc(it.label)}</span><span class="muted">${fmtInt(it.count)}</span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+            </div>`;
+          }).join("")
+        : `<p class="muted" style="margin:0">${esc(emptyMsg)}</p>`;
+      return `<div class="card"><div class="card-head"><h3>${esc(title)}</h3><span class="pill-blue">${esc(pill)}</span></div>${body}</div>`;
+    };
+
+    const streamRows = (pa.recent_events || []).slice(0, 25).map((ev) => `<tr>
+      <td class="muted">${fmtShortTime(ev.created_at_ms)}</td>
+      <td><span class="ev-badge ev-${esc(ev.event_type)}">${esc(ev.event_type)}</span></td>
+      <td><code>${esc(ev.session_id)}</code></td>
+      <td>#${ev.user_id || 0}</td>
+      <td class="muted">${esc(ev.page_path || "/")}</td>
+      <td>${esc(formatEventDetail(ev))}</td>
+    </tr>`).join("");
+
+    const maxRev = Math.max(1, ...(rev.by_category || []).map((c) => c.revenue_cents));
+    const catHtml = (rev.by_category || []).map((c) => {
       const pct = ((c.revenue_cents / maxRev) * 100).toFixed(1);
       return `<div class="bar-row"><div class="bar-head"><strong>${esc(c.category)}</strong><span class="muted">${fmtMoney(c.revenue_cents)}</span></div>
         <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`;
     }).join("");
 
-    const cRows = data.cohort.rows || [];
-    let cHtml = `<table class="data-table"><thead><tr><th>Cohort</th><th>Signups</th>${[0, 1, 2, 3, 4, 5, 6, 7].map((w) => `<th>W+${w}</th>`).join("")}</tr></thead><tbody>`;
+    const cRows = (rev.cohort && rev.cohort.rows) || [];
+    let cohortHtml = `<table class="data-table"><thead><tr><th>Cohort</th><th>Signups</th>${[0, 1, 2, 3, 4, 5, 6, 7].map((w) => `<th>W+${w}</th>`).join("")}</tr></thead><tbody>`;
     for (const r of cRows) {
-      cHtml += `<tr><td><strong>Week ${r.bucket}</strong></td><td>${fmtInt(r.base_count)}</td>` +
+      cohortHtml += `<tr><td><strong>Week ${r.bucket}</strong></td><td>${fmtInt(r.base_count)}</td>` +
         r.pct.map((p) => {
           const alpha = Math.max(0.06, Math.min(0.82, p / 100));
           const fg = p > 55 ? "#fff" : "#111827";
           return `<td class="cohort-cell" style="background:rgba(37,99,235,${alpha});color:${fg}">${p.toFixed(0)}%</td>`;
         }).join("") + `</tr>`;
     }
-    cHtml += `</tbody></table>`;
-    $("analytics-cohort").innerHTML = cHtml;
+    cohortHtml += `</tbody></table>`;
 
-    $("analytics-top").innerHTML = `<table class="data-table"><thead><tr><th>Product</th><th>Brand</th><th>Units</th><th>Revenue</th></tr></thead><tbody>` +
-      data.top_products.map((p) => `<tr><td><strong>${esc(p.name)}</strong></td><td>${esc(p.brand)}</td><td>${fmtInt(p.units)}</td><td><strong>${fmtMoney(p.revenue_cents)}</strong></td></tr>`).join("") +
+    const topProdHtml = `<table class="data-table"><thead><tr><th>Product</th><th>Brand</th><th>Units</th><th>Revenue</th></tr></thead><tbody>` +
+      (rev.top_products || []).map((p) => `<tr><td><strong>${esc(p.name)}</strong></td><td>${esc(p.brand)}</td><td>${fmtInt(p.units)}</td><td><strong>${fmtMoney(p.revenue_cents)}</strong></td></tr>`).join("") +
       `</tbody></table>`;
+
+    $("admin-content").innerHTML = `
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">Tracked Journey Events</div><div class="kpi-val">${fmtInt(pk.total_events)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Tracked Sessions</div><div class="kpi-val">${fmtInt(pk.unique_sessions)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Purchases / Delivered</div><div class="kpi-val">${fmtInt(pk.purchases)} <span class="muted" style="font-size:14px">/ ${fmtInt(pk.delivered)}</span></div></div>
+        <div class="kpi-card"><div class="kpi-label">Total Orders</div><div class="kpi-val">${fmtInt(rk.total_orders)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Gross Revenue</div><div class="kpi-val">${fmtMoney(rk.gross_revenue_cents)}</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>Storefront &amp; Fulfillment Journey Funnel</h3>
+          <span class="pill-violet">Column-Primary product_events</span>
+        </div>
+        <div class="funnel-list">${funnelHtml}</div>
+      </div>
+
+      <div class="analytics-grid-3">
+        ${renderTopList("Top Filters Applied", "filter_apply", pa.top_filters, "Apply filters in Store to see live counts.")}
+        ${renderTopList("Top Sort Orders", "sort_change", pa.top_sorts, "Change sort order in Store to record events.")}
+        ${renderTopList("Top Search Queries", "search", pa.top_searches, "Search in Store to populate query analytics.")}
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head">
+          <h3>Live User Journey Event Stream</h3>
+          <span class="pill-blue">Latest ${(pa.recent_events || []).slice(0, 25).length} events</span>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead><tr><th>Time</th><th>Event</th><th>Session</th><th>User</th><th>Path</th><th>Details</th></tr></thead>
+            <tbody>${streamRows}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="analytics-two-col" style="margin-top:16px">
+        <div class="card">
+          <div class="card-head"><h3>Revenue by Category</h3><span class="pill-blue">Column-Primary SQL</span></div>
+          ${catHtml}
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Top 10 Products</h3><span class="pill-blue">ORDER BY + LIMIT</span></div>
+          <div class="table-scroll">${topProdHtml}</div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head"><h3>12 &times; 8 Weekly Retention Cohort</h3><span class="pill-violet">EventStore::cohort</span></div>
+        <div class="table-scroll">${cohortHtml}</div>
+      </div>
+    `;
   }
 
   const SQL_PRESETS = [
+    {
+      name: "Product Journey Funnel",
+      sql: "SELECT event_type, COUNT(*) AS events\nFROM product_events\nGROUP BY event_type\nORDER BY events DESC",
+    },
     {
       name: "Category Price Stats",
       sql: "SELECT c.name AS category, COUNT(*) AS products, MIN(p.price_cents)/100 AS min_usd, MAX(p.price_cents)/100 AS max_usd\nFROM products p\nJOIN categories c ON c.id = p.category_id\nGROUP BY c.name\nORDER BY products DESC",
@@ -1569,29 +1894,54 @@
     },
   ];
 
-  function initSqlPresets() {
-    $("sql-presets").innerHTML = SQL_PRESETS.map((p, i) => `<button class="preset-btn" data-preset="${i}">${esc(p.name)}</button>`).join("");
+  // One playground query at a time: a preset click runs its query, so a Run click right after
+  // it would start the same heavy query twice (running queries share the server's memory limit).
+  let sqlRunning = false;
+  function setSqlRunning(on) {
+    sqlRunning = on;
+    const runBtn = $("btn-run-sql");
+    if (runBtn) runBtn.disabled = on;
+    const presets = $("sql-presets");
+    if (presets) presets.querySelectorAll("[data-preset]").forEach((b) => { b.disabled = on; });
+  }
+
+  function renderAdminSql() {
+    const defaultSql = SQL_PRESETS[0].sql;
+    $("admin-content").innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <h3>Read-Only SQL Playground</h3>
+          <span class="pill-blue">SELECT · EXPLAIN · EXPLAIN ANALYZE</span>
+        </div>
+        <div class="sql-presets" id="sql-presets">
+          ${SQL_PRESETS.map((p, i) => `<button type="button" class="preset-btn" data-preset="${i}">${esc(p.name)}</button>`).join("")}
+        </div>
+        <textarea id="sql-input" class="sql-editor" rows="5" spellcheck="false">${esc(defaultSql)}</textarea>
+        <div class="sql-actions">
+          <button type="button" class="btn-primary" id="btn-run-sql">Run Query</button>
+          <span class="muted" id="sql-meta">Press Ctrl/Cmd + Enter to execute</span>
+        </div>
+      </div>
+      <div class="card hidden" id="sql-result-card" style="margin-top:16px"></div>
+    `;
     $("sql-presets").querySelectorAll("[data-preset]").forEach((b) => {
       b.addEventListener("click", () => {
         $("sql-input").value = SQL_PRESETS[parseInt(b.dataset.preset, 10)].sql;
         runSql();
       });
     });
-  }
-
-  // One playground query at a time: a preset click runs its query, so a Run click right after
-  // it would start the same heavy query twice (running queries share the server's memory limit).
-  let sqlRunning = false;
-  function setSqlRunning(on) {
-    sqlRunning = on;
-    $("btn-run-sql").disabled = on;
-    $("sql-presets").querySelectorAll("[data-preset]").forEach((b) => { b.disabled = on; });
+    $("btn-run-sql").addEventListener("click", runSql);
+    $("sql-input").addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") runSql();
+    });
   }
 
   async function runSql() {
     if (sqlRunning) return;
-    const sql = $("sql-input").value;
+    const inp = $("sql-input");
     const card = $("sql-result-card");
+    if (!inp || !card) return;
+    const sql = inp.value;
     setSqlRunning(true);
     startProgress();
     try {
@@ -1755,16 +2105,18 @@
 
   // ================= ADMIN CONSOLE =================
   async function loadAdmin(tab = state.adminTab) {
-    state.adminTab = tab || "overview";
-    document.querySelectorAll("#admin-tabs .admin-tab").forEach((b) => {
+    state.adminTab = VALID_ADMIN_TABS.includes(tab) ? tab : "overview";
+    document.querySelectorAll("#admin-tabs .admin-subtab").forEach((b) => {
       b.classList.toggle("active", b.dataset.adminTab === state.adminTab);
     });
     try {
-      if (state.adminTab === "orders") await renderAdminOrders();
+      if (state.adminTab === "analytics") await renderAdminAnalytics();
+      else if (state.adminTab === "orders") await renderAdminOrders();
       else if (state.adminTab === "inventory") await renderAdminInventory();
       else if (state.adminTab === "logistics") await renderAdminLogistics();
       else if (state.adminTab === "users") await renderAdminUsers();
       else if (state.adminTab === "reviews") await renderAdminReviews();
+      else if (state.adminTab === "sql") renderAdminSql();
       else await renderAdminOverview();
     } catch (err) {
       showLoadError("admin-content", err, () => loadAdmin(state.adminTab));
@@ -2157,7 +2509,7 @@
       navigate("store", { push: true });
     });
 
-    document.querySelectorAll(".nav-tab").forEach((link) => {
+    document.querySelectorAll("[data-route]").forEach((link) => {
       link.addEventListener("click", (e) => {
         if (e.metaKey || e.ctrlKey || !link.dataset.route) return;
         e.preventDefault();
@@ -2165,7 +2517,7 @@
       });
     });
 
-    document.querySelectorAll("#admin-tabs .admin-tab").forEach((btn) => {
+    document.querySelectorAll("#admin-tabs .admin-subtab").forEach((btn) => {
       btn.addEventListener("click", () => {
         navigate("admin", { push: true, adminTab: btn.dataset.adminTab });
       });
@@ -2226,6 +2578,7 @@
           cancelSuggest();
           state.filter.q = sInp.value.trim();
           state.filter.page = 1;
+          if (state.filter.q) trackEvent("search", { detail: { query: state.filter.q } });
           setVisibleView("store");
           loadProducts();
         }
@@ -2249,8 +2602,10 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
-        e.preventDefault();
-        sInp.focus();
+        if (!$("search-wrap").classList.contains("hidden")) {
+          e.preventDefault();
+          sInp.focus();
+        }
       } else if (e.key === "Escape") {
         $("cart-drawer").classList.add("hidden");
         $("order-detail-modal").classList.add("hidden");
@@ -2260,6 +2615,7 @@
     $("sort-select").addEventListener("change", () => {
       state.filter.sort = $("sort-select").value;
       state.filter.page = 1;
+      trackEvent("sort_change", { detail: { sort: state.filter.sort } });
       loadProducts();
     });
 
@@ -2274,39 +2630,62 @@
     $("btn-drawer-apply").addEventListener("click", () => toggleDrawer(false));
     $("drawer-backdrop").addEventListener("click", () => toggleDrawer(false));
 
-    $("btn-cart").addEventListener("click", () => { $("checkout-msg").classList.add("hidden"); $("cart-drawer").classList.remove("hidden"); });
+    $("btn-cart").addEventListener("click", () => {
+      $("checkout-msg").classList.add("hidden");
+      $("cart-drawer").classList.remove("hidden");
+      trackEvent("cart_open", { detail: { items: state.cart.reduce((s, x) => s + x.qty, 0) } });
+    });
     $("btn-close-cart").addEventListener("click", () => $("cart-drawer").classList.add("hidden"));
     $("cart-drawer").addEventListener("click", (e) => { if (e.target.id === "cart-drawer") $("cart-drawer").classList.add("hidden"); });
     $("btn-checkout").addEventListener("click", doCheckout);
 
-    $("btn-refresh-analytics").addEventListener("click", async () => { startProgress(); await loadAnalytics(); stopProgress(); });
     $("btn-refresh-orders").addEventListener("click", async () => { startProgress(); await loadOrders(); stopProgress(); });
-    $("btn-run-sql").addEventListener("click", runSql);
-    $("sql-input").addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") runSql(); });
 
-    $("btn-insp-clear").addEventListener("click", () => { state.logs = []; renderInspector(); });
-    $("btn-insp-toggle").addEventListener("click", () => {
-      const collapsed = document.body.classList.toggle("insp-collapsed");
-      $("btn-insp-toggle").textContent = collapsed ? "Show" : "Hide";
-      rememberInspector(collapsed ? "collapsed" : "open");
+    // Live Telemetry Dock: whole bar opens when collapsed; icon actions control when expanded.
+    const inspBar = $("inspector-bar");
+    inspBar.addEventListener("click", (e) => {
+      if (document.body.classList.contains("insp-collapsed")) {
+        e.preventDefault();
+        setInspectorCollapsed(false);
+      }
     });
-    $("btn-insp-size").addEventListener("click", () => {
+    inspBar.addEventListener("keydown", (e) => {
+      if (document.body.classList.contains("insp-collapsed") && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        setInspectorCollapsed(false);
+      }
+    });
+    $("btn-insp-toggle").addEventListener("click", (e) => {
+      e.stopPropagation();
+      setInspectorCollapsed(true);
+    });
+    $("btn-insp-size").addEventListener("click", (e) => {
+      e.stopPropagation();
       document.body.classList.remove("insp-collapsed");
       rememberInspector("open");
       document.documentElement.style.removeProperty("--insp-height");
-      $("btn-insp-toggle").textContent = "Hide";
       const expanded = document.body.classList.toggle("insp-expanded");
-      $("btn-insp-size").textContent = expanded ? "Compact" : "Expand";
+      $("btn-insp-size").title = expanded ? "Compact panel height" : "Expand panel height";
+      $("btn-insp-size").setAttribute("aria-label", expanded ? "Compact panel height" : "Expand panel height");
+    });
+    document.querySelectorAll("#insp-tabs .insp-tab").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.inspTab = btn.dataset.inspTab || "traces";
+        document.querySelectorAll("#insp-tabs .insp-tab").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        renderInspector();
+      });
     });
 
-    // Drag-to-resize top edge of Engine Log
+    // Drag-to-resize top edge of Live Telemetry Dock
     const resizer = $("inspector-resize");
     resizer.addEventListener("mousedown", (e) => {
       e.preventDefault();
       document.body.classList.remove("insp-collapsed", "insp-expanded");
-      $("btn-insp-toggle").textContent = "Hide";
       const onMove = (ev) => {
-        const h = Math.max(96, Math.min(window.innerHeight - 180, window.innerHeight - ev.clientY));
+        const h = Math.max(104, Math.min(window.innerHeight - 180, window.innerHeight - ev.clientY));
         document.documentElement.style.setProperty("--insp-height", `${h}px`);
       };
       const onUp = () => {
@@ -2316,10 +2695,15 @@
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     });
+
+    // Live polling from Monitoring backend while tab is visible.
+    window.setInterval(() => {
+      if (!document.hidden) refreshTelemetryDock();
+    }, 3000);
   }
 
-  // The Engine Log starts collapsed to its summary bar (it took ~23 % of a desktop screen over
-  // the content); "Show" opens it, and the choice is remembered on this device.
+  // The Live Telemetry Dock starts collapsed to its summary bar; clicking the bar opens it,
+  // and the choice is remembered on this device.
   const INSPECTOR_KEY = "rizzshop.inspector";
   function rememberInspector(value) {
     try { window.localStorage.setItem(INSPECTOR_KEY, value); } catch (_) { /* storage unavailable */ }
@@ -2330,13 +2714,12 @@
 
   // ================= ZERO-FLICKER BOOT =================
   async function boot() {
-    if (!inspectorStartsOpen()) {
-      document.body.classList.add("insp-collapsed");
-      $("btn-insp-toggle").textContent = "Show";
-    }
+    const startCollapsed = !inspectorStartsOpen();
+    document.body.classList.toggle("insp-collapsed", startCollapsed);
+    const bar = $("inspector-bar");
+    if (bar) bar.setAttribute("aria-expanded", startCollapsed ? "false" : "true");
+
     bindGlobalEvents();
-    initSqlPresets();
-    initInspectorProfiles();
     renderCart();
 
     let cats;
@@ -2364,7 +2747,9 @@
 
     await navigate(route.view, { push: false, productId: route.productId || null, adminTab: route.adminTab || null });
     document.body.classList.remove("booting");
+    refreshTelemetryDock();
   }
 
   boot();
 })();
+
