@@ -1,0 +1,914 @@
+//! Engine-managed persistent dynamic JSON path roaring-bitmap indexes (`ADR-0049`).
+//!
+//! Each `IndexKind::JsonBitmap` index is maintained automatically on `INSERT`/`UPDATE`/`PATCH`/
+//! `DELETE` commits, persisted as a CRC32C-checked `jbm-{id:08}.jbm` file via the engine's
+//! [`Vfs`] on `CREATE INDEX`, `checkpoint()`, and `close()`, and loaded directly from disk on
+//! `Engine::open()` when `persisted_ts >= visible_ts` (falling back to a full rebuild from the
+//! recovered table if missing, stale after a crash, or corrupted).
+//!
+//! MVCC snapshot isolation and uncommitted write overlays are exact: `LiveJsonBitmap` records the
+//! row IDs mutated by each recent commit, so a query at `snapshot.read_ts` excludes rows mutated
+//! after `read_ts`, uncommitted own writes, and cardinality-overflow rows from bitmap math and
+//! rechecks only those rows against the snapshot.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
+
+use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, RwLock, lock, read, write};
+use rizzdb_core::{
+    ColumnId, DataType, Error, IndexDef, IndexId, Result, Row, RowId, TableId, Timestamp, Value,
+    ValueRange, coerce_shredded_scalar, json_extract_scalar, json_extract_typed,
+};
+use rizzdb_index::RoaringBitmap;
+use rizzdb_index::json_bitmap::{JsonBitmapIndex, JsonBitmapStats};
+use rizzdb_index::pbitmap::Candidates;
+use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, Vfs};
+
+use crate::catalog::IndexEntry;
+use crate::table::{Projection, RowIdRange};
+use crate::txn::WriteOp;
+use crate::{Engine, EngineInner, anatomy};
+
+/// Maximum number of recent commit entries retained per [`LiveJsonBitmap`] for snapshot rechecks.
+/// Snapshots older than the oldest retained commit receive `Error::NotCovered` and fall back to
+/// a scan.
+const MAX_RECENT_COMMITS: usize = 4_096;
+
+/// File name of a persisted dynamic JSON path bitmap index in the database directory.
+pub(crate) fn jbm_filename(id: IndexId) -> String {
+    format!("jbm-{:08}.jbm", id.get())
+}
+
+/// One predicate evaluated against a live [`rizzdb_core::IndexKind::JsonBitmap`] index.
+#[derive(Clone, Debug)]
+pub enum JsonBitmapPred<'a> {
+    /// Path equals any of `values` (OR).
+    Values {
+        /// Dot-separated JSON path (optional leading `"$."`).
+        path: &'a str,
+        /// Candidate scalar values.
+        values: &'a [Value],
+    },
+    /// Path interpreted as `target_type` falls within `range`.
+    Range {
+        /// Dot-separated JSON path (optional leading `"$."`).
+        path: &'a str,
+        /// Target SQL scalar type (`Text`, `Int64`, `Float64`, `Bool`).
+        target_type: DataType,
+        /// Inclusive/exclusive range bounds.
+        range: &'a ValueRange,
+    },
+}
+
+/// Result of [`crate::Txn::json_bitmap_facet_counts`] (`ADR-0049`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JsonFacetResult {
+    /// Rows matching all base, range, and selection conditions.
+    pub matched: usize,
+    /// Per counted JSON path: `(value, count)` pairs in sorted `Value` order, excluding zeros.
+    pub columns: Vec<Vec<(Value, usize)>>,
+    /// Number of committed rows fetched from storage for MVCC/overflow rechecks.
+    pub rows_fetched: usize,
+}
+
+/// Internal state of a [`LiveJsonBitmap`] guarded by its `RwLock`.
+struct LiveJsonBitmapState {
+    index: JsonBitmapIndex,
+    /// Minimum snapshot `read_ts` covered by `recent_commits` (all commits with `ts > read_ts`
+    /// are still present in `recent_commits`).
+    min_covered_ts: u64,
+    /// Commit timestamp -> doc IDs mutated by that commit.
+    recent_commits: BTreeMap<u64, Vec<u32>>,
+}
+
+impl LiveJsonBitmapState {
+    fn new(index: JsonBitmapIndex, min_covered_ts: u64) -> Self {
+        Self {
+            index,
+            min_covered_ts,
+            recent_commits: BTreeMap::new(),
+        }
+    }
+
+    fn dirty_after(&self, read_ts: u64) -> Option<RoaringBitmap> {
+        if read_ts < self.min_covered_ts {
+            return None;
+        }
+        let mut dirty = RoaringBitmap::new();
+        for (_, docs) in self
+            .recent_commits
+            .range((Bound::Excluded(read_ts), Bound::Unbounded))
+        {
+            for &doc in docs {
+                dirty.insert(doc);
+            }
+        }
+        Some(dirty)
+    }
+
+    fn record_commit(&mut self, commit_ts: u64, docs: Vec<u32>) {
+        if docs.is_empty() {
+            return;
+        }
+        self.recent_commits
+            .entry(commit_ts)
+            .or_default()
+            .extend(docs);
+        while self.recent_commits.len() > MAX_RECENT_COMMITS {
+            if let Some((oldest_ts, _)) = self.recent_commits.pop_first() {
+                self.min_covered_ts = self.min_covered_ts.max(oldest_ts);
+            }
+        }
+    }
+}
+
+/// One live dynamic JSON path bitmap index managed by the engine.
+pub(crate) struct LiveJsonBitmap {
+    pub(crate) id: IndexId,
+    pub(crate) table: TableId,
+    pub(crate) column: ColumnId,
+    inner: RwLock<LiveJsonBitmapState>,
+    pub(crate) dirty: AtomicBool,
+    pub(crate) last_ts: AtomicU64,
+    pub(crate) persist_lock: Mutex<()>,
+}
+
+/// Registry of all live [`rizzdb_core::IndexKind::JsonBitmap`] indexes on an [`EngineInner`].
+pub(crate) struct JsonBitmapStore {
+    /// Fast-path count so commits on databases without JSON bitmap indexes take zero locks.
+    count: AtomicU64,
+    by_index: RwLock<HashMap<IndexId, Arc<LiveJsonBitmap>>>,
+    by_table: RwLock<HashMap<TableId, Vec<Arc<LiveJsonBitmap>>>>,
+}
+
+impl Default for JsonBitmapStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JsonBitmapStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            by_index: RwLock::new(HashMap::new()),
+            by_table: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn register(
+        &self,
+        def: &IndexDef,
+        column: ColumnId,
+        index: JsonBitmapIndex,
+        dirty: bool,
+        ts: Timestamp,
+        min_covered_ts: Timestamp,
+    ) -> Arc<LiveJsonBitmap> {
+        let id = def.id;
+        let table = def.table;
+        let live = Arc::new(LiveJsonBitmap {
+            id,
+            table,
+            column,
+            inner: RwLock::new(LiveJsonBitmapState::new(index, min_covered_ts.get())),
+            dirty: AtomicBool::new(dirty),
+            last_ts: AtomicU64::new(ts.get()),
+            persist_lock: Mutex::new(()),
+        });
+        {
+            let mut map = write(&self.by_index);
+            map.insert(id, Arc::clone(&live));
+            self.count.store(map.len() as u64, Ordering::Release);
+        }
+        {
+            let mut by_t = write(&self.by_table);
+            let list = by_t.entry(table).or_default();
+            list.retain(|x| x.id != id);
+            list.push(Arc::clone(&live));
+        }
+        live
+    }
+
+    pub(crate) fn get(&self, id: IndexId) -> Option<Arc<LiveJsonBitmap>> {
+        read(&self.by_index).get(&id).cloned()
+    }
+
+    pub(crate) fn remove_index(&self, id: IndexId, vfs: &dyn Vfs) {
+        let removed = {
+            let mut map = write(&self.by_index);
+            let r = map.remove(&id);
+            self.count.store(map.len() as u64, Ordering::Release);
+            r
+        };
+        if let Some(live) = removed {
+            let mut by_t = write(&self.by_table);
+            if let Some(list) = by_t.get_mut(&live.table) {
+                list.retain(|x| x.id != id);
+                if list.is_empty() {
+                    by_t.remove(&live.table);
+                }
+            }
+        }
+        let name = jbm_filename(id);
+        let _ = vfs.remove(&name);
+    }
+
+    /// Applies committed row mutations to any JSON bitmap indexes on the touched tables.
+    pub(crate) fn apply_commit(&self, commit: &CommitRecord, images: &[Option<Row>]) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let by_t = read(&self.by_table);
+        if by_t.is_empty() {
+            return;
+        }
+        for (m, img) in commit.mutations.iter().zip(images.iter()) {
+            let Some(indexes) = by_t.get(&m.table) else {
+                continue;
+            };
+            let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                continue;
+            };
+            for live in indexes {
+                let mut state = write(&live.inner);
+                match &m.op {
+                    MutationOp::Delete => {
+                        state.index.remove_doc(doc_id);
+                    }
+                    MutationOp::Put(row) => {
+                        let json = match row.get(live.column) {
+                            Some(Value::Json(j)) => Some(j),
+                            _ => None,
+                        };
+                        state.index.insert_doc_json(doc_id, json);
+                    }
+                    MutationOp::Patch { .. } => {
+                        if let Some(row) = img {
+                            let json = match row.get(live.column) {
+                                Some(Value::Json(j)) => Some(j),
+                                _ => None,
+                            };
+                            state.index.insert_doc_json(doc_id, json);
+                        }
+                    }
+                }
+                state.record_commit(commit.commit_ts.get(), vec![doc_id]);
+                live.dirty.store(true, Ordering::Release);
+                live.last_ts
+                    .fetch_max(commit.commit_ts.get(), Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Atomically persists a single [`LiveJsonBitmap`] to `jbm-{id:08}.jbm` via `vfs`.
+    pub(crate) fn persist_one(
+        live: &LiveJsonBitmap,
+        vfs: &dyn Vfs,
+        through_ts: Timestamp,
+    ) -> Result<()> {
+        let _persist_guard = lock(&live.persist_lock);
+        let snap_ts = live.last_ts.load(Ordering::Acquire);
+        let ts = through_ts.get().max(snap_ts);
+        let bytes = {
+            let state = read(&live.inner);
+            state.index.encode_with_ts(ts)?
+        };
+        let final_name = jbm_filename(live.id);
+        let tmp_name = format!("{final_name}.tmp");
+        let _ = vfs.remove(&tmp_name);
+        {
+            let mut f = vfs.create(&tmp_name)?;
+            f.append(&bytes)?;
+            f.sync()?;
+        }
+        vfs.rename(&tmp_name, &final_name)?;
+        vfs.sync_dir()?;
+        if live.last_ts.load(Ordering::Acquire) == snap_ts {
+            live.dirty.store(false, Ordering::Release);
+        }
+        live.last_ts.fetch_max(ts, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Persists all dirty (or behind-`through_ts`) JSON bitmap indexes to disk (called on
+    /// `checkpoint()` and `close()`).
+    pub(crate) fn persist_dirty(&self, vfs: &dyn Vfs, through_ts: Timestamp) -> Result<()> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let all: Vec<Arc<LiveJsonBitmap>> = read(&self.by_index).values().cloned().collect();
+        for live in all {
+            if live.dirty.load(Ordering::Acquire)
+                || live.last_ts.load(Ordering::Acquire) < through_ts.get()
+            {
+                Self::persist_one(&live, vfs, through_ts)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl EngineInner {
+    fn build_json_bitmap_from_table(
+        &self,
+        table: TableId,
+        column: ColumnId,
+        ts: Timestamp,
+    ) -> Result<JsonBitmapIndex> {
+        let cat = self.catalog_snapshot();
+        let reader = cat.table(table).reader.clone();
+        let mut idx = JsonBitmapIndex::new();
+        let mut cursor = reader.scan(ts, RowIdRange::all(), Projection::Rows, &[])?;
+        loop {
+            let chunk = cursor.next_chunk(4_096)?;
+            for (row_id, _vts, row) in chunk.fetched.into_rows() {
+                if let Ok(doc_id) = u32::try_from(row_id.sequence) {
+                    let json = match row.get(column) {
+                        Some(Value::Json(j)) => Some(j),
+                        _ => None,
+                    };
+                    idx.insert_doc_json(doc_id, json);
+                }
+            }
+            if !chunk.more {
+                break;
+            }
+        }
+        Ok(idx)
+    }
+
+    /// Called on `Engine::open()`: loads every live [`rizzdb_core::IndexKind::JsonBitmap`] index directly from
+    /// its persisted `jbm-{id:08}.jbm` file if present, CRC-valid, and `persisted_ts >= visible_ts`;
+    /// otherwise rebuilds it from the recovered table and persists it.
+    pub(crate) fn load_or_rebuild_json_bitmaps(&self) -> Result<()> {
+        let cat = self.catalog_snapshot();
+        let latest = cat.catalog.latest_catalog_version();
+        let visible_ts = self.visible_ts();
+        let mut defs: Vec<IndexDef> = Vec::new();
+        for entry in &cat.catalog.indexes {
+            if entry.def.is_json_bitmap() && !cat.catalog.index_dropped(latest, entry.def.id) {
+                defs.push(entry.def.clone());
+            }
+        }
+        drop(cat);
+
+        for def in defs {
+            let Some(col) = def.json_bitmap_column() else {
+                continue;
+            };
+            let file_name = jbm_filename(def.id);
+            let loaded = if self.vfs.exists(&file_name).unwrap_or(false) {
+                self.vfs
+                    .open_read(&file_name)
+                    .ok()
+                    .and_then(|rf| {
+                        let len = usize::try_from(rf.len().ok()?).ok()?;
+                        rf.read_at(0, len).ok()
+                    })
+                    .and_then(|bytes| JsonBitmapIndex::decode_with_ts(&bytes).ok())
+                    .filter(|(persisted_ts, _)| *persisted_ts >= visible_ts.get())
+            } else {
+                None
+            };
+
+            if let Some((persisted_ts, idx)) = loaded {
+                self.json_bitmaps.register(
+                    &def,
+                    col,
+                    idx,
+                    false,
+                    Timestamp::new(persisted_ts),
+                    Timestamp::ZERO,
+                );
+            } else {
+                let idx = self.build_json_bitmap_from_table(def.table, col, visible_ts)?;
+                let live =
+                    self.json_bitmaps
+                        .register(&def, col, idx, true, visible_ts, Timestamp::ZERO);
+                JsonBitmapStore::persist_one(&live, self.vfs.as_ref(), visible_ts)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits `CREATE INDEX ... USING BITMAP (json_col)`, builds the dynamic JSON path bitmap
+    /// index over existing rows, and persists `jbm-{id:08}.jbm` to disk.
+    pub(crate) fn create_json_bitmap_index_inner(
+        &self,
+        name: &str,
+        table: TableId,
+        column: ColumnId,
+    ) -> Result<(IndexId, Timestamp)> {
+        let Some(mut section) = self.committer_section() else {
+            return Err(Error::Poisoned);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let commit_ts = section.durable.meta().visible_ts.next();
+        let (def, version) =
+            {
+                let store = section.catalog.clone();
+                let latest = store.catalog.latest_catalog_version();
+                let table_def = store.catalog.table_def(latest, table)?.clone();
+                let id =
+                    IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
+                        Error::InvalidSchema {
+                            message: "too many indexes".to_owned(),
+                        }
+                    })?);
+                let def = IndexDef::json_bitmap(id, name, table, column);
+                def.validate(&table_def)?;
+                if store.catalog.indexes.iter().any(|e| {
+                    e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id)
+                }) {
+                    return Err(Error::TableExists { name: def.name });
+                }
+                (def, latest.next())
+            };
+
+        let create = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change: CatalogChange::CreateIndex(def.clone()),
+        });
+        self.ddl_append(&mut section, &create, "create_json_bitmap_index")?;
+        section.push_history(&create);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+
+        let entry_def = def.clone();
+        let previous = self.publish_ddl(
+            &mut section,
+            commit_ts,
+            |next| {
+                next.catalog.add_index(IndexEntry {
+                    commit_ts,
+                    version,
+                    def: entry_def,
+                });
+            },
+            |section| section.publish(&create, &[]),
+        );
+        drop(section);
+        drop(previous);
+
+        let idx = self.build_json_bitmap_from_table(table, column, commit_ts)?;
+        let live = self
+            .json_bitmaps
+            .register(&def, column, idx, true, commit_ts, commit_ts);
+        JsonBitmapStore::persist_one(&live, self.vfs.as_ref(), commit_ts)?;
+        Ok((def.id, commit_ts))
+    }
+}
+
+impl Engine {
+    /// Creates an engine-managed persistent [`rizzdb_core::IndexKind::JsonBitmap`] index over a `Json` column
+    /// (`ADR-0049`).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `TableExists`, `InvalidSchema`, `Poisoned`, or VFS I/O errors.
+    pub fn create_json_bitmap_index(
+        &self,
+        name: &str,
+        table: TableId,
+        column: ColumnId,
+    ) -> Result<(IndexId, Timestamp)> {
+        self.inner
+            .create_json_bitmap_index_inner(name, table, column)
+    }
+
+    /// Returns statistics (`doc_count`, `path_count`, `value_count`, `memory_bytes`) for a live
+    /// dynamic JSON path bitmap index.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` / `UnknownIndex` if `index_name` is not a live JSON bitmap index.
+    pub fn json_bitmap_stats(&self, index_name: &str) -> Result<JsonBitmapStats> {
+        let ro = self.begin_read_only();
+        let idx_id = ro.index(index_name).ok_or_else(|| Error::InvalidQuery {
+            message: format!("unknown json bitmap index {index_name:?}"),
+        })?;
+        let live = self
+            .inner
+            .json_bitmaps
+            .get(idx_id)
+            .ok_or(Error::UnknownIndex { index: idx_id })?;
+        let state = read(&live.inner);
+        Ok(state.index.stats())
+    }
+}
+
+fn eval_json_scalar(val: &Value, path: &str) -> Option<Value> {
+    let Value::Json(j) = val else {
+        return None;
+    };
+    json_extract_scalar(j, path).ok().flatten()
+}
+
+fn match_json_values_row(val: &Value, path: &str, values: &[Value]) -> bool {
+    let Some(sv) = eval_json_scalar(val, path) else {
+        return false;
+    };
+    values.iter().any(|target| {
+        if sv == *target {
+            return true;
+        }
+        match target {
+            Value::Float64(_) => coerce_shredded_scalar(&sv, DataType::Float64) == *target,
+            Value::Text(_) => coerce_shredded_scalar(&sv, DataType::Text) == *target,
+            _ => false,
+        }
+    })
+}
+
+fn match_json_range_row(
+    val: &Value,
+    path: &str,
+    target_type: DataType,
+    range: &ValueRange,
+) -> bool {
+    let Value::Json(j) = val else {
+        return false;
+    };
+    let Ok(extracted) = json_extract_typed(j, path, target_type) else {
+        return false;
+    };
+    if extracted == Value::Null {
+        return false;
+    }
+    let lo_ok = match &range.lower {
+        Bound::Unbounded => true,
+        Bound::Included(l) => extracted >= *l,
+        Bound::Excluded(l) => extracted > *l,
+    };
+    if !lo_ok {
+        return false;
+    }
+    match &range.upper {
+        Bound::Unbounded => true,
+        Bound::Included(u) => extracted <= *u,
+        Bound::Excluded(u) => extracted < *u,
+    }
+}
+
+impl crate::Txn<'_> {
+    /// Collects own-write `(doc_id, Option<&Value>)` entries for `(table, column)`.
+    fn own_json_writes(
+        &self,
+        table: TableId,
+        column: ColumnId,
+    ) -> (RoaringBitmap, HashMap<u32, Option<Value>>) {
+        let mut bm = RoaringBitmap::new();
+        let mut map = HashMap::new();
+        for ((_, id), op) in self
+            .writes
+            .range((table, RowId::new(0))..)
+            .take_while(|((t, _), _)| *t == table)
+        {
+            if let Ok(doc_id) = u32::try_from(id.sequence) {
+                bm.insert(doc_id);
+                let val = match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        Some(
+                            row.values()
+                                .get(column.index())
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        )
+                    }
+                    WriteOp::Delete(..) => None,
+                };
+                map.insert(doc_id, val);
+            }
+        }
+        (bm, map)
+    }
+
+    /// Evaluates a conjunction of [`JsonBitmapPred`]s on `index` at the transaction's snapshot
+    /// with uncommitted writes overlaid, returning exact matching [`Candidates`] (`ADR-0049`).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex`, `InvalidQuery`, `NotCovered`, `SnapshotTooOld`, or storage read errors.
+    pub fn json_bitmap_eval(
+        &self,
+        index: IndexId,
+        preds: &[JsonBitmapPred<'_>],
+    ) -> Result<Candidates> {
+        let def = self
+            .catalog
+            .catalog
+            .index_def(self.snapshot.catalog_version, index)?
+            .clone();
+        let Some(col) = def.json_bitmap_column() else {
+            return Err(Error::InvalidQuery {
+                message: format!("index {:?} is not a JSON bitmap index", def.name),
+            });
+        };
+        let table = def.table;
+        let read_ts = self.snapshot.read_ts;
+        self.guarded(Some(table), || {
+            let live = self
+                .engine
+                .json_bitmaps
+                .get(index)
+                .ok_or(Error::NotCovered {
+                    table,
+                    requested: read_ts,
+                    coverage: None,
+                })?;
+            let (mut hits, uncertain, dirty) = {
+                let state = read(&live.inner);
+                let Some(dirty) = state.dirty_after(read_ts.get()) else {
+                    return Err(Error::NotCovered {
+                        table,
+                        requested: read_ts,
+                        coverage: None,
+                    });
+                };
+                let mut unc = RoaringBitmap::new();
+                let mut acc: Option<RoaringBitmap> = None;
+                for pred in preds {
+                    let (h, u) = match pred {
+                        JsonBitmapPred::Values { path, values } => {
+                            state.index.match_values(path, values)
+                        }
+                        JsonBitmapPred::Range {
+                            path,
+                            target_type,
+                            range,
+                        } => state.index.match_range(path, *target_type, range),
+                    };
+                    unc |= u;
+                    acc = Some(match acc {
+                        Some(prev) => prev & h,
+                        None => h,
+                    });
+                }
+                let hits = acc.unwrap_or_else(|| state.index.live_docs().clone());
+                (hits, unc, dirty)
+            };
+
+            let (own_bm, own_map) = self.own_json_writes(table, col);
+            let mut recheck = dirty;
+            recheck |= &own_bm;
+            recheck |= &uncertain;
+
+            if !recheck.is_empty() {
+                hits -= &recheck;
+                let to_fetch: Vec<RowId> = (&recheck - &own_bm)
+                    .iter()
+                    .map(|d| RowId::new(u64::from(d)))
+                    .collect();
+                if !to_fetch.is_empty() {
+                    let table_def = self.table_def_unguarded(table)?;
+                    let authority = self.reader_of(table);
+                    let batch = authority
+                        .multi_get(
+                            read_ts,
+                            &to_fetch,
+                            Projection::Columns {
+                                def: &table_def,
+                                columns: &[col],
+                            },
+                        )?
+                        .into_batch()
+                        .expect("projected multi_get");
+                    for (r, row_id) in batch.row_ids.iter().enumerate() {
+                        let val = batch.columns[0].get(r);
+                        let ok = preds.iter().all(|p| match p {
+                            JsonBitmapPred::Values { path, values } => {
+                                match_json_values_row(&val, path, values)
+                            }
+                            JsonBitmapPred::Range {
+                                path,
+                                target_type,
+                                range,
+                            } => match_json_range_row(&val, path, *target_type, range),
+                        });
+                        if ok && let Ok(d) = u32::try_from(row_id.sequence) {
+                            hits.insert(d);
+                        }
+                    }
+                }
+                for (doc_id, opt_val) in own_map {
+                    let Some(val) = opt_val else {
+                        continue;
+                    };
+                    let ok = preds.iter().all(|p| match p {
+                        JsonBitmapPred::Values { path, values } => {
+                            match_json_values_row(&val, path, values)
+                        }
+                        JsonBitmapPred::Range {
+                            path,
+                            target_type,
+                            range,
+                        } => match_json_range_row(&val, path, *target_type, range),
+                    });
+                    if ok {
+                        hits.insert(doc_id);
+                    }
+                }
+            }
+
+            Ok(Candidates::from_u32(&hits))
+        })
+    }
+
+    /// Computes exact disjunctive JSON path facet counts and total matched rows over `index`
+    /// restricted to optional scalar `base` rows (`ADR-0049`).
+    ///
+    /// Returns `(matched, json_columns, rows_fetched)` at the transaction's snapshot with
+    /// uncommitted writes overlaid.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex`, `InvalidQuery`, `NotCovered`, `SnapshotTooOld`, or storage read errors.
+    pub fn json_bitmap_facet_counts(
+        &self,
+        index: IndexId,
+        base: Option<&Candidates>,
+        base_not: Option<&Candidates>,
+        ranges: &[(String, DataType, ValueRange)],
+        selections: &[(String, Vec<Value>)],
+        counts: &[String],
+    ) -> Result<JsonFacetResult> {
+        let def = self
+            .catalog
+            .catalog
+            .index_def(self.snapshot.catalog_version, index)?
+            .clone();
+        let Some(col) = def.json_bitmap_column() else {
+            return Err(Error::InvalidQuery {
+                message: format!("index {:?} is not a JSON bitmap index", def.name),
+            });
+        };
+        let table = def.table;
+        let read_ts = self.snapshot.read_ts;
+        self.guarded(Some(table), || {
+            let live = self
+                .engine
+                .json_bitmaps
+                .get(index)
+                .ok_or(Error::NotCovered {
+                    table,
+                    requested: read_ts,
+                    coverage: None,
+                })?;
+            let (own_bm, own_map) = self.own_json_writes(table, col);
+            let base_u32 = base.map(Candidates::to_u32);
+            let not_u32 = base_not.map(Candidates::to_u32);
+
+            let (mut matched, mut count_maps, recheck) = {
+                let state = read(&live.inner);
+                let Some(dirty) = state.dirty_after(read_ts.get()) else {
+                    return Err(Error::NotCovered {
+                        table,
+                        requested: read_ts,
+                        coverage: None,
+                    });
+                };
+                let mut uncertain = RoaringBitmap::new();
+                let mut range_bms: Vec<RoaringBitmap> = Vec::with_capacity(ranges.len());
+                for (path, ty, range) in ranges {
+                    let (h, u) = state.index.match_range(path, *ty, range);
+                    uncertain |= u;
+                    range_bms.push(h);
+                }
+                let mut sel_bms: Vec<RoaringBitmap> = Vec::with_capacity(selections.len());
+                for (path, values) in selections {
+                    let (h, u) = state.index.match_values(path, values);
+                    uncertain |= u;
+                    sel_bms.push(h);
+                }
+                let mut live_or_base = match &base_u32 {
+                    Some(b) => b.clone(),
+                    None => state.index.live_docs().clone(),
+                };
+                if let Some(not) = &not_u32 {
+                    live_or_base -= not;
+                }
+                // Also capture any overflow docs for counted paths up front.
+                for path in counts {
+                    let (_, u) = state.index.count_path(path, &live_or_base);
+                    uncertain |= u;
+                }
+
+                let mut recheck = dirty;
+                recheck |= &own_bm;
+                recheck |= &uncertain;
+                if let Some(b) = &base_u32 {
+                    recheck &= b;
+                }
+                if let Some(not) = &not_u32 {
+                    recheck -= not;
+                }
+
+                let mut clean_base = live_or_base;
+                clean_base -= &recheck;
+                for rbm in &range_bms {
+                    clean_base &= rbm;
+                }
+
+                let mut all_matched = clean_base.clone();
+                for sbm in &sel_bms {
+                    all_matched &= sbm;
+                }
+                let matched = usize::try_from(all_matched.len()).unwrap_or(usize::MAX);
+
+                let mut count_maps: Vec<BTreeMap<Value, usize>> = Vec::with_capacity(counts.len());
+                for path in counts {
+                    let norm = path.strip_prefix("$.").unwrap_or(path);
+                    let mut path_base = clean_base.clone();
+                    for ((sel_path, _), sbm) in selections.iter().zip(&sel_bms) {
+                        let sel_norm = sel_path.strip_prefix("$.").unwrap_or(sel_path);
+                        if sel_norm != norm {
+                            path_base &= sbm;
+                        }
+                    }
+                    let (entries, _) = state.index.count_path(norm, &path_base);
+                    let mut m = BTreeMap::new();
+                    for (v, n) in entries {
+                        m.insert(v, n);
+                    }
+                    count_maps.push(m);
+                }
+                (matched, count_maps, recheck)
+            };
+
+            let mut rows_fetched = 0usize;
+            if !recheck.is_empty() {
+                let mut eval_row = |val: &Value| {
+                    for (path, ty, range) in ranges {
+                        if !match_json_range_row(val, path, *ty, range) {
+                            return;
+                        }
+                    }
+                    let meets: Vec<bool> = selections
+                        .iter()
+                        .map(|(path, vals)| match_json_values_row(val, path, vals))
+                        .collect();
+                    if meets.iter().all(|&m| m) {
+                        matched += 1;
+                    }
+                    for (map, path) in count_maps.iter_mut().zip(counts) {
+                        let norm = path.strip_prefix("$.").unwrap_or(path);
+                        let meets_others = selections
+                            .iter()
+                            .zip(&meets)
+                            .all(|((sp, _), &m)| m || sp.strip_prefix("$.").unwrap_or(sp) == norm);
+                        if meets_others && let Some(sv) = eval_json_scalar(val, norm) {
+                            *map.entry(sv).or_default() += 1;
+                        }
+                    }
+                };
+
+                let to_fetch: Vec<RowId> = (&recheck - &own_bm)
+                    .iter()
+                    .map(|d| RowId::new(u64::from(d)))
+                    .collect();
+                if !to_fetch.is_empty() {
+                    let table_def = self.table_def_unguarded(table)?;
+                    let authority = self.reader_of(table);
+                    let batch = authority
+                        .multi_get(
+                            read_ts,
+                            &to_fetch,
+                            Projection::Columns {
+                                def: &table_def,
+                                columns: &[col],
+                            },
+                        )?
+                        .into_batch()
+                        .expect("projected multi_get");
+                    rows_fetched = batch.row_ids.len();
+                    for r in 0..batch.row_ids.len() {
+                        let val = batch.columns[0].get(r);
+                        eval_row(&val);
+                    }
+                }
+                for (doc_id, opt_val) in own_map {
+                    if !recheck.contains(doc_id) {
+                        continue;
+                    }
+                    if let Some(val) = opt_val {
+                        eval_row(&val);
+                    }
+                }
+            }
+
+            let out_cols = count_maps
+                .into_iter()
+                .map(|m| m.into_iter().filter(|(_, n)| *n > 0).collect())
+                .collect();
+            Ok(JsonFacetResult {
+                matched,
+                columns: out_cols,
+                rows_fetched,
+            })
+        })
+    }
+}

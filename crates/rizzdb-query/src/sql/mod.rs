@@ -439,7 +439,11 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                 engine.create_fulltext_index(name, table_id, col_ids)
             } else if *bitmap {
                 if col_ids.len() == 1 && bands[0].is_none() {
-                    engine.create_index(name, table_id, col_ids[0])
+                    if def.columns[col_ids[0].index()].data_type == rizzdb_core::DataType::Json {
+                        engine.create_json_bitmap_index(name, table_id, col_ids[0])
+                    } else {
+                        engine.create_index(name, table_id, col_ids[0])
+                    }
                 } else {
                     let cols = col_ids
                         .into_iter()

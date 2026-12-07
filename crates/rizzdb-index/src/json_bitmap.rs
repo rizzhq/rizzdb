@@ -1,0 +1,790 @@
+//! Dynamic JSON path roaring-bitmap index (`ADR-0049`).
+//!
+//! Maps `(dot_path, typed_scalar_value)` pairs flattened from a `DataType::Json` column to
+//! [`RoaringBitmap`] document sets (`u32` row sequences). Path and per-path value cardinalities
+//! are bounded by [`MAX_JSON_BITMAP_PATHS`] and [`MAX_JSON_BITMAP_VALUES_PER_PATH`]; rows whose
+//! paths or values exceed those caps are recorded in overflow bitmaps so callers can recheck
+//! them against row storage with zero false negatives (`ADR-0008` superset discipline).
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
+
+use rizzdb_core::{
+    DataType, Error, F64, Json, MAX_JSON_FLATTEN_DEPTH, Result, Value, ValueRange,
+    coerce_shredded_scalar, json_flatten_scalars,
+};
+use roaring::RoaringBitmap;
+
+/// Maximum distinct JSON dot-paths tracked in a single [`JsonBitmapIndex`].
+pub const MAX_JSON_BITMAP_PATHS: usize = 256;
+
+/// Maximum distinct typed scalar values tracked per JSON dot-path.
+pub const MAX_JSON_BITMAP_VALUES_PER_PATH: usize = 65_536;
+
+/// Maximum UTF-8 byte length of a single indexed JSON dot-path.
+pub const MAX_JSON_BITMAP_PATH_LEN: usize = 256;
+
+const MAGIC: &[u8; 4] = b"RJBM";
+const FORMAT_VERSION: u32 = 1;
+
+const TYPE_BOOL: u8 = 1 << 0;
+const TYPE_INT64: u8 = 1 << 1;
+const TYPE_FLOAT64: u8 = 1 << 2;
+const TYPE_TEXT: u8 = 1 << 3;
+
+/// Summary statistics for a live [`JsonBitmapIndex`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JsonBitmapStats {
+    /// Number of indexed live documents.
+    pub doc_count: u64,
+    /// Number of distinct tracked JSON dot-paths.
+    pub path_count: usize,
+    /// Total number of distinct `(path, value)` posting bitmaps.
+    pub value_count: usize,
+    /// Approximate heap memory footprint in bytes.
+    pub memory_bytes: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PathBitmap {
+    values: BTreeMap<Value, RoaringBitmap>,
+    overflow_docs: RoaringBitmap,
+    type_mask: u8,
+}
+
+impl PathBitmap {
+    fn insert(&mut self, val: Value, doc_id: u32) {
+        self.type_mask |= scalar_type_bit(&val);
+        self.values.entry(val).or_default().insert(doc_id);
+    }
+
+    fn remove(&mut self, val: &Value, doc_id: u32) {
+        let remove_key = if let Some(bm) = self.values.get_mut(val) {
+            bm.remove(doc_id);
+            bm.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.values.remove(val);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.overflow_docs.is_empty()
+    }
+}
+
+fn scalar_type_bit(v: &Value) -> u8 {
+    match v {
+        Value::Bool(_) => TYPE_BOOL,
+        Value::Int64(_) => TYPE_INT64,
+        Value::Float64(_) => TYPE_FLOAT64,
+        Value::Text(_) => TYPE_TEXT,
+        _ => 0,
+    }
+}
+
+fn normalize_path(path: &str) -> &str {
+    path.strip_prefix("$.").unwrap_or(path)
+}
+
+fn value_in_range(val: &Value, lower: &Bound<Value>, upper: &Bound<Value>) -> bool {
+    let lo_ok = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(l) => val >= l,
+        Bound::Excluded(l) => val > l,
+    };
+    if !lo_ok {
+        return false;
+    }
+    match upper {
+        Bound::Unbounded => true,
+        Bound::Included(u) => val <= u,
+        Bound::Excluded(u) => val < u,
+    }
+}
+
+/// In-memory dynamic JSON path roaring-bitmap index (`ADR-0049`).
+#[derive(Clone, Debug, Default)]
+pub struct JsonBitmapIndex {
+    paths: BTreeMap<String, PathBitmap>,
+    overflow_path_docs: RoaringBitmap,
+    doc_entries: HashMap<u32, Vec<(String, Value)>>,
+    overflow_paths_by_doc: HashMap<u32, Vec<String>>,
+    live_docs: RoaringBitmap,
+}
+
+impl JsonBitmapIndex {
+    /// Creates an empty index.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// All currently indexed live document IDs (row sequences).
+    pub fn live_docs(&self) -> &RoaringBitmap {
+        &self.live_docs
+    }
+
+    /// Number of indexed live documents.
+    pub fn doc_count(&self) -> u64 {
+        self.live_docs.len()
+    }
+
+    /// Summary statistics for diagnostics and memory reporting.
+    pub fn stats(&self) -> JsonBitmapStats {
+        let mut value_count = 0usize;
+        let mut memory_bytes = self.live_docs.serialized_size()
+            + self.overflow_path_docs.serialized_size()
+            + self.doc_entries.capacity() * std::mem::size_of::<(u32, Vec<(String, Value)>)>();
+        for (path, pb) in &self.paths {
+            memory_bytes += path.capacity() + pb.overflow_docs.serialized_size();
+            value_count += pb.values.len();
+            for (val, bm) in &pb.values {
+                memory_bytes += std::mem::size_of::<Value>() + bm.serialized_size();
+                if let Value::Text(s) = val {
+                    memory_bytes += s.len();
+                }
+            }
+        }
+        for entries in self.doc_entries.values() {
+            memory_bytes += entries.capacity() * std::mem::size_of::<(String, Value)>();
+            for (p, v) in entries {
+                memory_bytes += p.capacity();
+                if let Value::Text(s) = v {
+                    memory_bytes += s.len();
+                }
+            }
+        }
+        JsonBitmapStats {
+            doc_count: self.live_docs.len(),
+            path_count: self.paths.len(),
+            value_count,
+            memory_bytes,
+        }
+    }
+
+    /// Removes `doc_id` from all posting bitmaps and live tracking.
+    pub fn remove_doc(&mut self, doc_id: u32) {
+        if !self.live_docs.remove(doc_id) {
+            return;
+        }
+        self.overflow_path_docs.remove(doc_id);
+        if let Some(entries) = self.doc_entries.remove(&doc_id) {
+            for (path, val) in entries {
+                let empty = if let Some(pb) = self.paths.get_mut(&path) {
+                    pb.remove(&val, doc_id);
+                    pb.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.paths.remove(&path);
+                }
+            }
+        }
+        if let Some(ov_paths) = self.overflow_paths_by_doc.remove(&doc_id) {
+            for path in ov_paths {
+                let empty = if let Some(pb) = self.paths.get_mut(&path) {
+                    pb.overflow_docs.remove(doc_id);
+                    pb.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.paths.remove(&path);
+                }
+            }
+        }
+    }
+
+    /// Indexes a document from its optional `Json` column value (`None` for SQL `NULL`).
+    pub fn insert_doc_json(&mut self, doc_id: u32, json: Option<&Json>) {
+        let pairs = match json {
+            Some(j) => json_flatten_scalars(j, MAX_JSON_FLATTEN_DEPTH).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.insert_doc_pairs(doc_id, pairs);
+    }
+
+    /// Indexes a document from pre-flattened `(dot_path, scalar_value)` pairs.
+    pub fn insert_doc_pairs(&mut self, doc_id: u32, pairs: Vec<(String, Value)>) {
+        self.insert_doc_pairs_with_caps(
+            doc_id,
+            pairs,
+            MAX_JSON_BITMAP_PATHS,
+            MAX_JSON_BITMAP_VALUES_PER_PATH,
+        );
+    }
+
+    /// Indexes a document with explicit path/value cardinality caps (exposed for tests).
+    pub fn insert_doc_pairs_with_caps(
+        &mut self,
+        doc_id: u32,
+        pairs: Vec<(String, Value)>,
+        max_paths: usize,
+        max_values_per_path: usize,
+    ) {
+        if self.live_docs.contains(doc_id) {
+            self.remove_doc(doc_id);
+        }
+        self.live_docs.insert(doc_id);
+        let mut kept: Vec<(String, Value)> = Vec::new();
+        let mut ov_paths: Vec<String> = Vec::new();
+        for (path, val) in pairs {
+            if scalar_type_bit(&val) == 0 {
+                continue;
+            }
+            if path.is_empty()
+                || path.len() > MAX_JSON_BITMAP_PATH_LEN
+                || (!self.paths.contains_key(&path) && self.paths.len() >= max_paths)
+            {
+                self.overflow_path_docs.insert(doc_id);
+                continue;
+            }
+            let pb = self.paths.entry(path.clone()).or_default();
+            if pb.values.contains_key(&val) || pb.values.len() < max_values_per_path {
+                pb.insert(val.clone(), doc_id);
+                kept.push((path, val));
+            } else {
+                pb.overflow_docs.insert(doc_id);
+                ov_paths.push(path);
+            }
+        }
+        if !kept.is_empty() {
+            self.doc_entries.insert(doc_id, kept);
+        }
+        if !ov_paths.is_empty() {
+            self.overflow_paths_by_doc.insert(doc_id, ov_paths);
+        }
+    }
+
+    /// Returns `(exact_hits, uncertain_overflow_docs)` for documents where `path` equals any value
+    /// in `values`.
+    ///
+    /// `uncertain_overflow_docs` is empty unless cardinality caps were exceeded, in which case the
+    /// caller must recheck those rows against storage to guarantee zero false negatives.
+    pub fn match_values(&self, path: &str, values: &[Value]) -> (RoaringBitmap, RoaringBitmap) {
+        let path = normalize_path(path);
+        let mut hits = RoaringBitmap::new();
+        let mut uncertain = self.overflow_path_docs.clone();
+        let Some(pb) = self.paths.get(path) else {
+            return (hits, uncertain);
+        };
+        uncertain |= &pb.overflow_docs;
+        if values.is_empty() {
+            return (hits, uncertain);
+        }
+        for v in values {
+            if let Some(bm) = pb.values.get(v) {
+                hits |= bm;
+            }
+            match v {
+                Value::Float64(f) if (pb.type_mask & TYPE_INT64) != 0 => {
+                    let fv = f.get();
+                    if fv.fract() == 0.0 && fv >= i64::MIN as f64 && fv < (i64::MAX as f64) {
+                        let iv = fv as i64;
+                        if (iv as f64) == fv
+                            && let Some(bm) = pb.values.get(&Value::Int64(iv))
+                        {
+                            hits |= bm;
+                        }
+                    }
+                }
+                Value::Text(_) if (pb.type_mask & !TYPE_TEXT) != 0 => {
+                    for (k, bm) in &pb.values {
+                        if !matches!(k, Value::Text(_))
+                            && coerce_shredded_scalar(k, DataType::Text) == *v
+                        {
+                            hits |= bm;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (hits, uncertain)
+    }
+
+    /// Returns `(exact_hits, uncertain_overflow_docs)` for documents where `path`, interpreted as
+    /// `target_type`, falls within `range`.
+    pub fn match_range(
+        &self,
+        path: &str,
+        target_type: DataType,
+        range: &ValueRange,
+    ) -> (RoaringBitmap, RoaringBitmap) {
+        let path = normalize_path(path);
+        let mut hits = RoaringBitmap::new();
+        let mut uncertain = self.overflow_path_docs.clone();
+        let Some(pb) = self.paths.get(path) else {
+            return (hits, uncertain);
+        };
+        uncertain |= &pb.overflow_docs;
+        match target_type {
+            DataType::Int64 => {
+                if (pb.type_mask & TYPE_INT64) == 0 {
+                    return (hits, uncertain);
+                }
+                let lo = match &range.lower {
+                    Bound::Unbounded => Bound::Included(Value::Int64(i64::MIN)),
+                    Bound::Included(v) => Bound::Included(v.clone()),
+                    Bound::Excluded(v) => Bound::Excluded(v.clone()),
+                };
+                let hi = match &range.upper {
+                    Bound::Unbounded => Bound::Included(Value::Int64(i64::MAX)),
+                    Bound::Included(v) => Bound::Included(v.clone()),
+                    Bound::Excluded(v) => Bound::Excluded(v.clone()),
+                };
+                if lower_exceeds_upper(&lo, &hi) {
+                    return (hits, uncertain);
+                }
+                for (k, bm) in pb.values.range((lo, hi)) {
+                    if matches!(k, Value::Int64(_)) {
+                        hits |= bm;
+                    }
+                }
+            }
+            DataType::Bool => {
+                if (pb.type_mask & TYPE_BOOL) == 0 {
+                    return (hits, uncertain);
+                }
+                for b in [false, true] {
+                    let v = Value::Bool(b);
+                    if value_in_range(&v, &range.lower, &range.upper)
+                        && let Some(bm) = pb.values.get(&v)
+                    {
+                        hits |= bm;
+                    }
+                }
+            }
+            DataType::Text => {
+                if (pb.type_mask & !TYPE_TEXT) == 0 {
+                    if !lower_exceeds_upper(&range.lower, &range.upper) {
+                        for (k, bm) in pb.values.range((range.lower.clone(), range.upper.clone())) {
+                            if matches!(k, Value::Text(_)) {
+                                hits |= bm;
+                            }
+                        }
+                    }
+                } else {
+                    for (k, bm) in &pb.values {
+                        let coerced = coerce_shredded_scalar(k, DataType::Text);
+                        if coerced != Value::Null
+                            && value_in_range(&coerced, &range.lower, &range.upper)
+                        {
+                            hits |= bm;
+                        }
+                    }
+                }
+            }
+            DataType::Float64 => {
+                for (k, bm) in &pb.values {
+                    let coerced = coerce_shredded_scalar(k, DataType::Float64);
+                    if coerced != Value::Null
+                        && value_in_range(&coerced, &range.lower, &range.upper)
+                    {
+                        hits |= bm;
+                    }
+                }
+            }
+            _ => {}
+        }
+        (hits, uncertain)
+    }
+
+    /// Counts distinct scalar values of `path` within `base` (`RoaringBitmap` of candidate rows).
+    ///
+    /// Returns `(counts, uncertain_docs_in_base)` where `counts` is sorted in [`Value`] order with
+    /// zero counts omitted, and `uncertain_docs_in_base` are rows in `base` that overflowed
+    /// cardinality caps and must be counted from row storage.
+    pub fn count_path(
+        &self,
+        path: &str,
+        base: &RoaringBitmap,
+    ) -> (Vec<(Value, usize)>, RoaringBitmap) {
+        let path = normalize_path(path);
+        let mut uncertain = &self.overflow_path_docs & base;
+        let Some(pb) = self.paths.get(path) else {
+            return (Vec::new(), uncertain);
+        };
+        if !pb.overflow_docs.is_empty() {
+            uncertain |= &pb.overflow_docs & base;
+        }
+        let mut counts = Vec::new();
+        for (val, bm) in &pb.values {
+            let n = bm.intersection_len(base);
+            if n > 0 {
+                counts.push((val.clone(), usize::try_from(n).unwrap_or(usize::MAX)));
+            }
+        }
+        (counts, uncertain)
+    }
+
+    /// Serializes the index with `persisted_ts` and a trailing CRC32C checksum (`RJBM` v1).
+    pub fn encode_with_ts(&self, persisted_ts: u64) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&persisted_ts.to_le_bytes());
+        write_bitmap(&mut out, &self.live_docs)?;
+        write_bitmap(&mut out, &self.overflow_path_docs)?;
+        let path_count = u32::try_from(self.paths.len())
+            .map_err(|_| corrupt("json bitmap path count overflow"))?;
+        out.extend_from_slice(&path_count.to_le_bytes());
+        for (path, pb) in &self.paths {
+            let plen = u32::try_from(path.len())
+                .map_err(|_| corrupt("json bitmap path length overflow"))?;
+            out.extend_from_slice(&plen.to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+            write_bitmap(&mut out, &pb.overflow_docs)?;
+            let vcount = u32::try_from(pb.values.len())
+                .map_err(|_| corrupt("json bitmap value count overflow"))?;
+            out.extend_from_slice(&vcount.to_le_bytes());
+            for (val, bm) in &pb.values {
+                write_scalar(&mut out, val)?;
+                write_bitmap(&mut out, bm)?;
+            }
+        }
+        let crc = crc32c::crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Decodes a CRC32C-checked `RJBM` v1 payload, returning `(persisted_ts, index)`.
+    ///
+    /// Rejects truncated inputs, unknown versions, CRC mismatches, non-canonical floats, invalid
+    /// UTF-8, and trailing bytes.
+    pub fn decode_with_ts(bytes: &[u8]) -> Result<(u64, Self)> {
+        if bytes.len() < 20 {
+            return Err(corrupt("truncated header/trailer"));
+        }
+        let body_len = bytes.len() - 4;
+        let expected_crc = u32::from_le_bytes(
+            bytes[body_len..]
+                .try_into()
+                .map_err(|_| corrupt("truncated crc"))?,
+        );
+        let actual_crc = crc32c::crc32c(&bytes[..body_len]);
+        if actual_crc != expected_crc {
+            return Err(corrupt("crc32c mismatch"));
+        }
+        let mut r = SliceReader::new(&bytes[..body_len]);
+        let magic = r.take(4)?;
+        if magic != MAGIC {
+            return Err(corrupt("bad magic"));
+        }
+        let version = r.u32()?;
+        if version != FORMAT_VERSION {
+            return Err(corrupt("unsupported format version"));
+        }
+        let persisted_ts = r.u64()?;
+        let live_docs = read_bitmap(&mut r)?;
+        let overflow_path_docs = read_bitmap(&mut r)?;
+        let path_count = r.u32()? as usize;
+        if path_count > MAX_JSON_BITMAP_PATHS {
+            return Err(corrupt("path count exceeds limit"));
+        }
+        let mut index = Self {
+            live_docs,
+            overflow_path_docs,
+            ..Self::default()
+        };
+        for _ in 0..path_count {
+            let plen = r.u32()? as usize;
+            if plen == 0 || plen > MAX_JSON_BITMAP_PATH_LEN {
+                return Err(corrupt("invalid path length"));
+            }
+            let pbytes = r.take(plen)?;
+            let path = std::str::from_utf8(pbytes)
+                .map_err(|_| corrupt("invalid utf-8 path"))?
+                .to_owned();
+            let overflow_docs = read_bitmap(&mut r)?;
+            for doc_id in &overflow_docs {
+                index
+                    .overflow_paths_by_doc
+                    .entry(doc_id)
+                    .or_default()
+                    .push(path.clone());
+            }
+            let vcount = r.u32()? as usize;
+            if vcount > MAX_JSON_BITMAP_VALUES_PER_PATH {
+                return Err(corrupt("value count exceeds limit"));
+            }
+            let mut pb = PathBitmap {
+                values: BTreeMap::new(),
+                overflow_docs,
+                type_mask: 0,
+            };
+            for _ in 0..vcount {
+                let val = read_scalar(&mut r)?;
+                let bm = read_bitmap(&mut r)?;
+                pb.type_mask |= scalar_type_bit(&val);
+                for doc_id in &bm {
+                    index
+                        .doc_entries
+                        .entry(doc_id)
+                        .or_default()
+                        .push((path.clone(), val.clone()));
+                }
+                pb.values.insert(val, bm);
+            }
+            index.paths.insert(path, pb);
+        }
+        if !r.is_empty() {
+            return Err(corrupt("trailing bytes"));
+        }
+        Ok((persisted_ts, index))
+    }
+}
+
+fn corrupt(reason: impl Into<String>) -> Error {
+    Error::StorageCorrupted {
+        file: "json_bitmap".to_owned(),
+        offset: 0,
+        reason: reason.into(),
+    }
+}
+
+fn lower_exceeds_upper(lo: &Bound<Value>, hi: &Bound<Value>) -> bool {
+    match (lo, hi) {
+        (Bound::Included(a), Bound::Included(b)) => a > b,
+        (Bound::Included(a), Bound::Excluded(b))
+        | (Bound::Excluded(a), Bound::Included(b))
+        | (Bound::Excluded(a), Bound::Excluded(b)) => a >= b,
+        _ => false,
+    }
+}
+
+fn write_bitmap(out: &mut Vec<u8>, bm: &RoaringBitmap) -> Result<()> {
+    let mut buf = Vec::with_capacity(bm.serialized_size());
+    bm.serialize_into(&mut buf)
+        .map_err(|e| corrupt(format!("serialize roaring bitmap: {e}")))?;
+    let len = u32::try_from(buf.len()).map_err(|_| corrupt("roaring bitmap length overflow"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&buf);
+    Ok(())
+}
+
+fn read_bitmap(r: &mut SliceReader<'_>) -> Result<RoaringBitmap> {
+    let len = r.u32()? as usize;
+    let slice = r.take(len)?;
+    RoaringBitmap::deserialize_from(slice)
+        .map_err(|e| corrupt(format!("corrupt roaring bitmap: {e}")))
+}
+
+fn write_scalar(out: &mut Vec<u8>, val: &Value) -> Result<()> {
+    match val {
+        Value::Bool(b) => {
+            out.push(1);
+            out.push(u8::from(*b));
+        }
+        Value::Int64(n) => {
+            out.push(2);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        Value::Float64(f) => {
+            out.push(3);
+            out.extend_from_slice(&f.get().to_bits().to_le_bytes());
+        }
+        Value::Text(s) => {
+            out.push(4);
+            let len =
+                u32::try_from(s.len()).map_err(|_| corrupt("json bitmap text length overflow"))?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        _ => {
+            return Err(corrupt("non-scalar value in json bitmap"));
+        }
+    }
+    Ok(())
+}
+
+fn read_scalar(r: &mut SliceReader<'_>) -> Result<Value> {
+    let tag = r.u8()?;
+    match tag {
+        1 => {
+            let b = r.u8()?;
+            if b > 1 {
+                return Err(corrupt("invalid bool byte"));
+            }
+            Ok(Value::Bool(b != 0))
+        }
+        2 => Ok(Value::Int64(i64::from_le_bytes(
+            r.take(8)?.try_into().expect("8"),
+        ))),
+        3 => {
+            let bits = u64::from_le_bytes(r.take(8)?.try_into().expect("8"));
+            let f = F64::new(f64::from_bits(bits));
+            if f.get().to_bits() != bits {
+                return Err(corrupt("non-canonical float"));
+            }
+            Ok(Value::Float64(f))
+        }
+        4 => {
+            let len = r.u32()? as usize;
+            let s =
+                std::str::from_utf8(r.take(len)?).map_err(|_| corrupt("invalid utf-8 string"))?;
+            Ok(Value::text(s))
+        }
+        _ => Err(corrupt(format!("invalid scalar tag {tag}"))),
+    }
+}
+
+struct SliceReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SliceReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos == self.data.len()
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| corrupt("length overflow"))?;
+        if end > self.data.len() {
+            return Err(corrupt("unexpected eof"));
+        }
+        let out = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4")))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::ColumnId;
+
+    #[test]
+    fn insert_update_delete_range_and_count() {
+        let mut idx = JsonBitmapIndex::new();
+        idx.insert_doc_json(
+            1,
+            Some(&Json::parse(r#"{"cpu":"M4 Pro","ram_gb":32,"touch":true}"#).unwrap()),
+        );
+        idx.insert_doc_json(
+            2,
+            Some(&Json::parse(r#"{"cpu":"M4 Max","ram_gb":64,"touch":false}"#).unwrap()),
+        );
+        idx.insert_doc_json(
+            3,
+            Some(&Json::parse(r#"{"cpu":"M4 Pro","ram_gb":16,"touch":true}"#).unwrap()),
+        );
+        idx.insert_doc_json(4, None);
+
+        assert_eq!(idx.doc_count(), 4);
+
+        let (hits, unc) = idx.match_values("cpu", &[Value::text("M4 Pro")]);
+        assert!(unc.is_empty());
+        assert_eq!(hits.iter().collect::<Vec<_>>(), vec![1, 3]);
+
+        let (hits, unc) = idx.match_range(
+            "ram_gb",
+            DataType::Int64,
+            &ValueRange {
+                column: ColumnId::ZERO,
+                lower: Bound::Included(Value::Int64(24)),
+                upper: Bound::Included(Value::Int64(64)),
+            },
+        );
+        assert!(unc.is_empty());
+        assert_eq!(hits.iter().collect::<Vec<_>>(), vec![1, 2]);
+
+        let (hits, unc) = idx.match_range(
+            "ram_gb",
+            DataType::Float64,
+            &ValueRange {
+                column: ColumnId::ZERO,
+                lower: Bound::Included(Value::float(32.0)),
+                upper: Bound::Unbounded,
+            },
+        );
+        assert!(unc.is_empty());
+        assert_eq!(hits.iter().collect::<Vec<_>>(), vec![1, 2]);
+
+        // Update doc 1 and delete doc 3.
+        idx.insert_doc_json(
+            1,
+            Some(&Json::parse(r#"{"cpu":"Ryzen 9","ram_gb":128,"touch":false}"#).unwrap()),
+        );
+        idx.remove_doc(3);
+
+        let (counts, unc) = idx.count_path("cpu", idx.live_docs());
+        assert!(unc.is_empty());
+        assert_eq!(
+            counts,
+            vec![(Value::text("M4 Max"), 1), (Value::text("Ryzen 9"), 1)]
+        );
+        assert_eq!(idx.doc_count(), 3);
+    }
+
+    #[test]
+    fn overflow_caps_flag_uncertain_docs() {
+        let mut idx = JsonBitmapIndex::new();
+        idx.insert_doc_pairs_with_caps(1, vec![("k".to_owned(), Value::Int64(10))], 2, 1);
+        idx.insert_doc_pairs_with_caps(2, vec![("k".to_owned(), Value::Int64(20))], 2, 1);
+        let (hits, unc) = idx.match_values("k", &[Value::Int64(20)]);
+        assert!(hits.is_empty());
+        assert!(unc.contains(2));
+
+        // Removing doc 2 clears its overflow entry.
+        idx.remove_doc(2);
+        let (_, unc) = idx.match_values("k", &[Value::Int64(20)]);
+        assert!(unc.is_empty());
+    }
+
+    #[test]
+    fn encode_decode_round_trip_and_corruption_rejected() {
+        let mut idx = JsonBitmapIndex::new();
+        idx.insert_doc_json(
+            10,
+            Some(&Json::parse(r#"{"brand":"Kinetix","weight":1.45,"ok":true,"n":42}"#).unwrap()),
+        );
+        idx.insert_doc_json(
+            20,
+            Some(&Json::parse(r#"{"brand":"Solstice","weight":2.1,"ok":false,"n":7}"#).unwrap()),
+        );
+        let bytes = idx.encode_with_ts(99).unwrap();
+        let (ts, decoded) = JsonBitmapIndex::decode_with_ts(&bytes).unwrap();
+        assert_eq!(ts, 99);
+        assert_eq!(decoded.doc_count(), 2);
+        let (hits, unc) = decoded.match_values("brand", &[Value::text("Kinetix")]);
+        assert!(unc.is_empty());
+        assert_eq!(hits.iter().collect::<Vec<_>>(), vec![10]);
+
+        // Corruption: flip one byte.
+        let mut bad = bytes.clone();
+        bad[10] ^= 0xFF;
+        assert!(JsonBitmapIndex::decode_with_ts(&bad).is_err());
+
+        // Truncation.
+        assert!(JsonBitmapIndex::decode_with_ts(&bytes[..bytes.len() - 1]).is_err());
+
+        // Trailing byte.
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(JsonBitmapIndex::decode_with_ts(&trailing).is_err());
+    }
+}

@@ -377,6 +377,38 @@ pub trait Reader {
         let _ = (i, desc, limit, tie, allowed, max_entries);
         Ok(None)
     }
+    /// Evaluates dynamic JSON path predicates against a live `IndexKind::JsonBitmap` index
+    /// (`ADR-0049`). Default: `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::json_bitmap_eval`.
+    fn json_bitmap_eval(
+        &self,
+        index: IndexId,
+        preds: &[rizzdb_txn::JsonBitmapPred<'_>],
+    ) -> Result<rizzdb_txn::Candidates> {
+        let _ = (index, preds);
+        Err(unsupported("json_bitmap_eval"))
+    }
+    /// Computes disjunctive JSON path facet counts over a live `IndexKind::JsonBitmap` index
+    /// (`ADR-0049`). Default: `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::json_bitmap_facet_counts`.
+    fn json_bitmap_facet_counts(
+        &self,
+        index: IndexId,
+        base: Option<&rizzdb_txn::Candidates>,
+        base_not: Option<&rizzdb_txn::Candidates>,
+        ranges: &[(String, rizzdb_core::DataType, rizzdb_core::ValueRange)],
+        selections: &[(String, Vec<rizzdb_core::Value>)],
+        counts: &[String],
+    ) -> Result<rizzdb_txn::JsonFacetResult> {
+        let _ = (index, base, base_not, ranges, selections, counts);
+        Err(unsupported("json_bitmap_facet_counts"))
+    }
     /// Phase 63: [`rizzdb_txn::Txn::fts_search`]. Default: `Unsupported`.
     ///
     /// # Errors
@@ -899,6 +931,28 @@ impl Reader for Txn<'_> {
     ) -> Result<Option<rizzdb_txn::IndexEntries>> {
         profile::timed(Phase::OrderedRead, || {
             Txn::index_entries_within(self, i, desc, limit, tie, allowed, max_entries)
+        })
+    }
+    fn json_bitmap_eval(
+        &self,
+        index: IndexId,
+        preds: &[rizzdb_txn::JsonBitmapPred<'_>],
+    ) -> Result<rizzdb_txn::Candidates> {
+        profile::timed(Phase::FacetCandidates, || {
+            Txn::json_bitmap_eval(self, index, preds)
+        })
+    }
+    fn json_bitmap_facet_counts(
+        &self,
+        index: IndexId,
+        base: Option<&rizzdb_txn::Candidates>,
+        base_not: Option<&rizzdb_txn::Candidates>,
+        ranges: &[(String, rizzdb_core::DataType, rizzdb_core::ValueRange)],
+        selections: &[(String, Vec<rizzdb_core::Value>)],
+        counts: &[String],
+    ) -> Result<rizzdb_txn::JsonFacetResult> {
+        profile::timed(Phase::FacetCount, || {
+            Txn::json_bitmap_facet_counts(self, index, base, base_not, ranges, selections, counts)
         })
     }
     fn fts_search(

@@ -469,6 +469,27 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.fts_search(index, query, within, limit)
     }
 
+    fn json_bitmap_eval(
+        &self,
+        index: IndexId,
+        preds: &[rizzdb_txn::JsonBitmapPred<'_>],
+    ) -> Result<rizzdb_txn::Candidates> {
+        self.inner.json_bitmap_eval(index, preds)
+    }
+
+    fn json_bitmap_facet_counts(
+        &self,
+        index: IndexId,
+        base: Option<&rizzdb_txn::Candidates>,
+        base_not: Option<&rizzdb_txn::Candidates>,
+        ranges: &[(String, rizzdb_core::DataType, rizzdb_core::ValueRange)],
+        selections: &[(String, Vec<rizzdb_core::Value>)],
+        counts: &[String],
+    ) -> Result<rizzdb_txn::JsonFacetResult> {
+        self.inner
+            .json_bitmap_facet_counts(index, base, base_not, ranges, selections, counts)
+    }
+
     fn fts_rank(
         &self,
         index: &str,

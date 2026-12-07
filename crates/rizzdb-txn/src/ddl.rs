@@ -779,6 +779,7 @@ impl EngineInner {
         self.remove_rep(rep);
         self.end_dropped_build(i);
         self.fts.remove_index(i, self.vfs.as_ref());
+        self.json_bitmaps.remove_index(i, self.vfs.as_ref());
         self.lsm_env.progress.bump();
         Ok(commit_ts)
     }

@@ -1,7 +1,7 @@
 ---
 id: ADR-0049
 title: "JSON dynamic subcolumns, SQL path expressions, and JSON path indexing"
-status: proposed
+status: accepted
 created: 2026-12-07
 ---
 

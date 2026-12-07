@@ -101,6 +101,9 @@ pub struct FacetCounts {
     /// Per counted position, in request order: `(value, rows)` in value order, no zeros; at a
     /// banded position `(Value::Int64(band), rows)` in band order.
     pub columns: Vec<Vec<(Value, usize)>>,
+    /// Per counted JSON path, in query order (`ADR-0049`): `(value, rows)` in value order, no
+    /// zeros.
+    pub json_columns: Vec<Vec<(Value, usize)>>,
     /// Phase 24b (review round 1 L5): per counted position, in request order, its bands
     /// (`None`: unbanded), so a band number maps to its bounds.
     pub bands: Vec<Option<Bands>>,
@@ -607,6 +610,7 @@ pub fn facet_counts<R: RowSource + ?Sized>(
             .into_iter()
             .map(|m| m.into_iter().filter(|(_, n)| *n > 0).collect())
             .collect(),
+        json_columns: Vec::new(),
         rows_fetched: ids.len(),
         bands: r
             .counts

@@ -390,11 +390,17 @@ pub enum IndexKind {
         unique: bool,
     },
     /// Phase 58 (ISS-0030): an inverted roaring-bitmap full-text index over 1 to 16 distinct live
-    /// `Text` columns (`columns[0]` receives 2× title boost in BM25; `columns[1..]` form the
-    /// body).
+    /// `Text` or `Json` columns (`columns[0]` receives 2× title boost in BM25; `columns[1..]` form
+    /// the body; `ADR-0049` tokenizes leaf string values of `Json` columns).
     Fulltext {
-        /// The indexed `Text` columns (`columns[0]` is primary/title-boosted).
+        /// The indexed `Text` or `Json` columns (`columns[0]` is primary/title-boosted).
         columns: Vec<ColumnId>,
+    },
+    /// Dynamic JSON path roaring-bitmap index over a single live `Json` column (`ADR-0049`),
+    /// mapping `(dot_path, typed_scalar_value)` pairs to document bitmaps.
+    JsonBitmap {
+        /// The indexed `Json` column.
+        column: ColumnId,
     },
 }
 
@@ -433,10 +439,11 @@ impl BitmapColumn {
     }
 }
 
-/// An index of a table: a bitmap index (ADR-0008) or an ordered index (ADR-0029).
+/// An index of a table: a bitmap index (ADR-0008), an ordered index (ADR-0029), a full-text
+/// index, or a dynamic JSON path bitmap index (`ADR-0049`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexDef {
-    /// Index identifier (bitmap and ordered indexes share one id space; ids are never reused).
+    /// Index identifier (all index kinds share one id space; ids are never reused).
     pub id: IndexId,
     /// Name, unique among indexes.
     pub name: String,
@@ -459,32 +466,47 @@ impl IndexDef {
         }
     }
 
+    /// A dynamic JSON path bitmap index on `column` (`ADR-0049`).
+    pub fn json_bitmap(id: IndexId, name: &str, table: TableId, column: ColumnId) -> Self {
+        Self {
+            id,
+            name: name.to_owned(),
+            table,
+            kind: IndexKind::JsonBitmap { column },
+        }
+    }
+
     /// The indexed columns, in index order (a bitmap index's positions' columns).
     pub fn columns(&self) -> Vec<ColumnId> {
         match &self.kind {
             IndexKind::Bitmap { columns } => columns.iter().map(|p| p.column).collect(),
             IndexKind::Ordered { columns, .. } | IndexKind::Fulltext { columns } => columns.clone(),
+            IndexKind::JsonBitmap { column } => vec![*column],
         }
     }
 
-    /// An ordered index's columns, borrowed (empty for a bitmap or fulltext index).
+    /// An ordered index's columns, borrowed (empty for other index kinds).
     pub fn ordered_columns(&self) -> &[ColumnId] {
         match &self.kind {
             IndexKind::Ordered { columns, .. } => columns,
-            IndexKind::Bitmap { .. } | IndexKind::Fulltext { .. } => &[],
+            IndexKind::Bitmap { .. }
+            | IndexKind::Fulltext { .. }
+            | IndexKind::JsonBitmap { .. } => &[],
         }
     }
 
-    /// An ordered index's per-column `DESC` flags, borrowed (empty for a bitmap or fulltext index).
+    /// An ordered index's per-column `DESC` flags, borrowed (empty for other index kinds).
     pub fn ordered_desc(&self) -> &[bool] {
         match &self.kind {
             IndexKind::Ordered { desc, .. } => desc,
-            IndexKind::Bitmap { .. } | IndexKind::Fulltext { .. } => &[],
+            IndexKind::Bitmap { .. }
+            | IndexKind::Fulltext { .. }
+            | IndexKind::JsonBitmap { .. } => &[],
         }
     }
 
     /// An ordered index's [`crate::IndexColumn`] descriptors for `table` (including per-column
-    /// `DESC` ordering); empty for a bitmap or fulltext index.
+    /// `DESC` ordering); empty for other index kinds.
     pub fn ordered_index_columns(&self, table: &TableDef) -> Vec<crate::IndexColumn> {
         match &self.kind {
             IndexKind::Ordered { columns, desc, .. } => columns
@@ -494,23 +516,39 @@ impl IndexDef {
                     crate::IndexColumn::of_ordered(table, *c, desc.get(i).copied().unwrap_or(false))
                 })
                 .collect(),
-            IndexKind::Bitmap { .. } | IndexKind::Fulltext { .. } => Vec::new(),
+            IndexKind::Bitmap { .. }
+            | IndexKind::Fulltext { .. }
+            | IndexKind::JsonBitmap { .. } => Vec::new(),
         }
     }
 
-    /// A bitmap index's positions, borrowed (empty for an ordered or fulltext index).
+    /// A bitmap index's positions, borrowed (empty for other index kinds).
     pub fn bitmap_positions(&self) -> &[BitmapColumn] {
         match &self.kind {
             IndexKind::Bitmap { columns } => columns,
-            IndexKind::Ordered { .. } | IndexKind::Fulltext { .. } => &[],
+            IndexKind::Ordered { .. }
+            | IndexKind::Fulltext { .. }
+            | IndexKind::JsonBitmap { .. } => &[],
         }
     }
 
-    /// A fulltext index's columns, borrowed (empty for a bitmap or ordered index).
+    /// A fulltext index's columns, borrowed (empty for other index kinds).
     pub fn fulltext_columns(&self) -> &[ColumnId] {
         match &self.kind {
             IndexKind::Fulltext { columns } => columns,
-            IndexKind::Bitmap { .. } | IndexKind::Ordered { .. } => &[],
+            IndexKind::Bitmap { .. } | IndexKind::Ordered { .. } | IndexKind::JsonBitmap { .. } => {
+                &[]
+            }
+        }
+    }
+
+    /// The indexed `Json` column for a dynamic JSON path bitmap index (`None` for other kinds).
+    pub fn json_bitmap_column(&self) -> Option<ColumnId> {
+        match &self.kind {
+            IndexKind::JsonBitmap { column } => Some(*column),
+            IndexKind::Bitmap { .. } | IndexKind::Ordered { .. } | IndexKind::Fulltext { .. } => {
+                None
+            }
         }
     }
 
@@ -527,6 +565,11 @@ impl IndexDef {
     /// Whether this is a full-text search index.
     pub fn is_fulltext(&self) -> bool {
         matches!(self.kind, IndexKind::Fulltext { .. })
+    }
+
+    /// Whether this is a dynamic JSON path bitmap index (`ADR-0049`).
+    pub fn is_json_bitmap(&self) -> bool {
+        matches!(self.kind, IndexKind::JsonBitmap { .. })
     }
 
     /// Whether this is a unique ordered index.
@@ -637,9 +680,14 @@ impl IndexDef {
                     if !seen.insert(*c) {
                         return invalid("a fulltext index column is repeated");
                     }
-                    if live(*c)?.data_type != DataType::Text {
-                        return invalid("a fulltext index column must be of type Text");
+                    if !matches!(live(*c)?.data_type, DataType::Text | DataType::Json) {
+                        return invalid("a fulltext index column must be of type Text or Json");
                     }
+                }
+            }
+            IndexKind::JsonBitmap { column } => {
+                if live(*column)?.data_type != DataType::Json {
+                    return invalid("a JSON bitmap index column must be of type Json");
                 }
             }
         }
