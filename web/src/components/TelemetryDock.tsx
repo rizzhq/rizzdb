@@ -160,6 +160,14 @@ export function TelemetryDock() {
             </button>
           </div>
           <a
+            href="/monitoring?sql=1"
+            class="insp-sql-btn"
+            title="Open SQL & EXPLAIN Workbench"
+            onClick={(e) => e.stopPropagation()}
+          >
+            SQL
+          </a>
+          <a
             href={monitoringHref}
             class="insp-icon-btn"
             id="btn-insp-monitoring"
@@ -248,7 +256,7 @@ export function TelemetryDock() {
           </div>
         ) : (
           logs.map((l) => {
-            const sev = String(l.severity_text || "INFO").toUpperCase();
+            const sev = String(l.severity || l.severity_text || "INFO").toUpperCase();
             const sevCls =
               sev === "ERROR" ? "sev-err" : sev === "WARN" ? "sev-warn" : "sev-info";
             const href = l.trace_id

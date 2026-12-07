@@ -3016,7 +3016,7 @@ body.insp-collapsed .inspector-bar:hover {
   box-shadow: var(--shadow-lg);
 }
 
-/* ================= UNIFIED RESPONSIVE LAYOUT SYSTEM (ISS-0151) ================= */
+/* ================= UNIFIED RESPONSIVE LAYOUT SYSTEM ================= */
 :root {
   --container-max: 1380px;
   --pdp-max: 1120px;
@@ -3184,6 +3184,23 @@ body.insp-collapsed .inspector-bar:hover {
   color: var(--text);
   border-color: var(--border-strong);
 }
+.insp-sql-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-decoration: none;
+  flex-shrink: 0;
+  transition: background 0.14s;
+}
+.insp-sql-btn:hover { background: #dbeafe; }
 
 /* Safe scrollable tables */
 .table-wrap {
@@ -3352,7 +3369,7 @@ body.insp-collapsed .inspector-bar:hover {
   }
 }
 
-/* ================= ADMIN V2: DASHBOARD, DRAWERS & TIMELINES (ISS-0152) ================= */
+/* ================= ADMIN V2: DASHBOARD, DRAWERS & TIMELINES ================= */
 .admin-stack {
   display: flex;
   flex-direction: column;
