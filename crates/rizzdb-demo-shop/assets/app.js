@@ -120,7 +120,9 @@
     total: 0,
     cart: [],
     logs: [],
-    customerId: 42,
+    customerId: 1,
+    customerName: "Demo Customer",
+    customerCity: "",
     collapsedGroups: new Set(["warranty", "rating", "color"]),
     expandedFacets: new Set(),
     facetSearchText: {},
@@ -130,12 +132,18 @@
     ordersLoadedFor: null,
     adminTab: "overview",
     adminOrderStatus: "",
+    adminOrderPage: 1,
     adminLowStock: false,
     adminWhId: "",
+    adminInvPage: 1,
+    adminInvMovPage: 1,
     adminShipStatus: "",
+    adminShipPage: 1,
     adminUserRole: "",
     adminUserSearch: "",
+    adminUserPage: 1,
     adminReviewStatus: "",
+    adminReviewPage: 1,
     inspTab: "traces",
     otelOverview: null,
     otelTraces: [],
@@ -188,11 +196,22 @@
   }
 
   function highlightMatch(text, query) {
-    const safe = esc(text);
+    const raw = String(text ?? "");
     const toks = (query || "").trim().split(/\s+/).filter(Boolean);
-    if (!toks.length) return safe;
+    if (!toks.length) return esc(raw);
     const pat = toks.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-    return safe.replace(new RegExp(`(${pat})`, "ig"), "<mark>$1</mark>");
+    const re = new RegExp(`(${pat})`, "ig");
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      if (m.index > last) out += esc(raw.slice(last, m.index));
+      out += `<mark>${esc(m[0])}</mark>`;
+      last = m.index + m[0].length;
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    if (last < raw.length) out += esc(raw.slice(last));
+    return out;
   }
 
   function currentCatSchema() {
@@ -637,13 +656,11 @@
 
   function selectCategory(catId) {
     if (state.filter.category !== catId) {
+      state.filter = makeEmptyFilter();
       state.filter.category = catId;
-      state.filter.s = { s1: new Set(), s2: new Set(), s3: new Set(), s4: new Set(), s5: new Set(), s6: new Set() };
-      state.filter.n = { n1: { min: null, max: null }, n2: { min: null, max: null } };
-      state.filter.b = { b1: null, b2: null, b3: null };
-      state.filter.min_price = null;
-      state.filter.max_price = null;
-      state.filter.page = 1;
+      $("search-input").value = "";
+      $("search-clear").classList.add("hidden");
+      $("sort-select").value = "featured";
       applyCategoryCollapsedDefaults();
     }
     const sc = currentCatSchema();
@@ -671,16 +688,15 @@
 
   function renderCategoryStrip() {
     const f = state.filter;
-    const hasCatSpecific = f.category !== null && (
-      Object.values(f.s).some((set) => set.size > 0) ||
-      Object.values(f.n).some((r) => r.min !== null || r.max !== null) ||
-      Object.values(f.b).some((v) => v !== null)
-    );
+    // Show live filtered counts when searching globally across All categories;
+    // when browsing a specific category, show each category's catalog total since
+    // switching categories starts a clean category view without carrying stale filters.
+    const useFilteredCounts = f.category === null && state.facetCounts && state.facetCounts.categories;
     const countsById = new Map();
-    if (!hasCatSpecific && state.facetCounts && state.facetCounts.categories) {
+    if (useFilteredCounts) {
       for (const c of state.facetCounts.categories) countsById.set(c.id, c.count);
     }
-    const allTotal = (!hasCatSpecific && state.facetCounts && state.facetCounts.categories)
+    const allTotal = useFilteredCounts
       ? state.facetCounts.categories.reduce((acc, c) => acc + c.count, 0)
       : state.totalCatalog;
 
@@ -1293,13 +1309,12 @@
     closeSuggest();
   }
   async function fetchSuggestions(q) {
-    const trimmed = q.trim();
-    if (!trimmed) { closeSuggest(); return; }
+    const trimmed = (q || "").trim();
     const seq = ++suggestSeq;
-    const qs = new URLSearchParams({ q: trimmed });
-    if (state.filter.category) qs.set("category", String(state.filter.category));
+    // Global search across the whole catalog (including zero-state when q is empty).
+    const url = trimmed ? `/api/suggest?${new URLSearchParams({ q: trimmed }).toString()}` : "/api/suggest";
     try {
-      const data = await api(`/api/suggest?${qs.toString()}`);
+      const data = await api(url);
       if (seq !== suggestSeq) return;
       renderSuggest(data, trimmed);
     } catch (_) {
@@ -1311,15 +1326,29 @@
     const dd = $("suggest-dropdown");
     const items = [];
     let html = "";
+    const isZero = !q && data.zero_state;
+
+    if (isZero && data.popular_searches && data.popular_searches.length) {
+      html += `<div class="sug-section-title">Popular Searches</div>`;
+      for (const ps of data.popular_searches) {
+        const idx = items.length;
+        items.push({ type: "query", data: ps });
+        html += `<button class="sug-item" data-sug-idx="${idx}" role="option">
+          <span class="sug-left"><span class="sug-name">${esc(ps.query)}</span></span>
+          <span class="sug-pill">${fmtInt(ps.count)} searches</span>
+        </button>`;
+      }
+    }
 
     if (data.categories && data.categories.length) {
-      html += `<div class="sug-section-title">Categories</div>`;
-      for (const c of data.categories) {
+      html += `<div class="sug-section-title">${isZero ? "Browse Categories" : "Categories"}</div>`;
+      for (const c of (isZero ? data.categories.slice(0, 4) : data.categories)) {
         const idx = items.length;
         items.push({ type: "category", data: c });
+        const pill = c.product_count != null ? fmtInt(c.product_count) : "Category";
         html += `<button class="sug-item" data-sug-idx="${idx}" role="option">
           <span class="sug-left"><span><div class="sug-name">${highlightMatch(c.name, q)}</div><div class="sug-meta">${esc(c.tagline)}</div></span></span>
-          <span class="sug-pill">Category</span>
+          <span class="sug-pill">${esc(pill)}</span>
         </button>`;
       }
     }
@@ -1349,7 +1378,7 @@
     }
 
     if (data.products && data.products.length) {
-      html += `<div class="sug-section-title">Products</div>`;
+      html += `<div class="sug-section-title">${isZero ? "Top Rated Products" : "Products"}</div>`;
       for (const p of data.products) {
         const idx = items.length;
         items.push({ type: "product", data: p });
@@ -1386,27 +1415,33 @@
   function applySuggestion(item) {
     cancelSuggest();
     if (!item) return;
-    if (item.type === "category") {
+    if (item.type === "query") {
+      const q = item.data.query || "";
+      state.filter = makeEmptyFilter();
+      state.filter.q = q;
+      $("search-input").value = q;
+      $("search-clear").classList.toggle("hidden", !q);
+      if (q) trackEvent("search", { detail: { query: q } });
+      setVisibleView("store");
+      loadProducts();
+    } else if (item.type === "category") {
       state.filter.q = "";
       $("search-input").value = "";
       $("search-clear").classList.add("hidden");
       selectCategory(item.data.id);
     } else if (item.type === "brand") {
-      state.filter.q = "";
+      state.filter = makeEmptyFilter();
       $("search-input").value = "";
       $("search-clear").classList.add("hidden");
       state.filter.brands.add(item.data.brand);
-      state.filter.page = 1;
       setVisibleView("store");
       loadProducts();
     } else if (item.type === "spec") {
-      state.filter.q = "";
+      state.filter = makeEmptyFilter();
       $("search-input").value = "";
       $("search-clear").classList.add("hidden");
       state.filter.category = item.data.category_id;
-      state.filter.s = { s1: new Set(), s2: new Set(), s3: new Set(), s4: new Set(), s5: new Set(), s6: new Set() };
       state.filter.s[item.data.facet_key].add(item.data.value);
-      state.filter.page = 1;
       applyCategoryCollapsedDefaults();
       setVisibleView("store");
       loadProducts();
@@ -2065,14 +2100,13 @@
 
   async function loadOrdersData() {
     const uid = state.customerId;
-    $("orders-user-label").textContent = String(uid);
-    $("orders-user-input").value = String(uid);
-    $("cart-user-input").value = String(uid);
+    const label = state.customerName ? `${state.customerName} (#${uid})` : `Customer #${uid}`;
+    if ($("orders-user-label")) $("orders-user-label").textContent = label;
     const data = await api(`/api/orders?user_id=${uid}&limit=30`);
     state.ordersLoadedFor = uid;
     const list = $("orders-list");
     if (!data.orders.length) {
-      list.innerHTML = `<p class="muted">No orders yet for Customer #${uid}.</p>`;
+      list.innerHTML = `<p class="muted">No orders yet for ${esc(label)}.</p>`;
       return;
     }
     list.innerHTML = `<div class="table-scroll"><table class="data-table"><thead><tr><th>Order</th><th>Status</th><th>Week</th><th>Total</th><th>Actions</th></tr></thead><tbody>` +
@@ -2204,8 +2238,20 @@
     });
   }
 
+  function adminPagerHtml(idPrefix, page, totalPages, total, count) {
+    const p = Math.max(1, page || 1);
+    const tp = Math.max(1, totalPages || 1);
+    return `<div class="admin-pager" style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-top:1px solid var(--border);font-size:12.5px">
+      <span class="muted">Showing ${fmtInt(count)} of ${fmtInt(total)} · Page <strong>${fmtInt(p)}</strong> of <strong>${fmtInt(tp)}</strong></span>
+      <div style="display:flex;gap:6px">
+        <button class="btn-xs" data-pager="${idPrefix}" data-page="${p - 1}"${p <= 1 ? " disabled" : ""}>← Prev</button>
+        <button class="btn-xs" data-pager="${idPrefix}" data-page="${p + 1}"${p >= tp ? " disabled" : ""}>Next →</button>
+      </div>
+    </div>`;
+  }
+
   async function renderAdminOrders() {
-    const qs = new URLSearchParams({ limit: "40" });
+    const qs = new URLSearchParams({ page: String(state.adminOrderPage), limit: "25" });
     if (state.adminOrderStatus) qs.set("status", state.adminOrderStatus);
     const data = await api(`/api/admin/orders?${qs.toString()}`);
     const statuses = ["", "paid", "packed", "shipped", "delivered", "cancelled", "returned"];
@@ -2227,11 +2273,17 @@
       </tr>`;
     }).join("");
     $("admin-content").innerHTML = `
-      <div class="admin-toolbar"><div class="admin-pills">${pills}</div><span class="muted" style="font-size:12.5px">Showing latest ${(data.orders || []).length} orders</span></div>
-      <div class="card"><div class="table-scroll"><table class="data-table"><thead><tr><th>Order</th><th>Customer</th><th>Status</th><th>Total</th><th>Shipment</th><th>Lifecycle Actions</th></tr></thead><tbody>${rows}</tbody></table></div></div>
+      <div class="admin-toolbar"><div class="admin-pills">${pills}</div><span class="muted" style="font-size:12.5px">${fmtInt(data.total)} orders</span></div>
+      <div class="card">
+        <div class="table-scroll"><table class="data-table"><thead><tr><th>Order</th><th>Customer</th><th>Status</th><th>Total</th><th>Shipment</th><th>Lifecycle Actions</th></tr></thead><tbody>${rows}</tbody></table></div>
+        ${adminPagerHtml("orders", data.page, data.total_pages, data.total, (data.orders || []).length)}
+      </div>
     `;
     $("admin-content").querySelectorAll("[data-ord-st]").forEach((b) => {
-      b.addEventListener("click", () => { state.adminOrderStatus = b.dataset.ordSt; renderAdminOrders(); });
+      b.addEventListener("click", () => { state.adminOrderStatus = b.dataset.ordSt; state.adminOrderPage = 1; renderAdminOrders(); });
+    });
+    $("admin-content").querySelectorAll('[data-pager="orders"]').forEach((b) => {
+      b.addEventListener("click", () => { state.adminOrderPage = parseInt(b.dataset.page, 10); renderAdminOrders(); });
     });
     $("admin-content").querySelectorAll("[data-ord-detail]").forEach((b) => {
       b.addEventListener("click", () => openOrderDetail(parseInt(b.dataset.ordDetail, 10)));
@@ -2255,7 +2307,12 @@
   }
 
   async function renderAdminInventory() {
-    const qs = new URLSearchParams({ limit: "35" });
+    const qs = new URLSearchParams({
+      page: String(state.adminInvPage),
+      limit: "25",
+      mov_page: String(state.adminInvMovPage),
+      mov_limit: "25",
+    });
     if (state.adminLowStock) qs.set("low_stock", "true");
     if (state.adminWhId) qs.set("warehouse_id", state.adminWhId);
     const data = await api(`/api/admin/inventory?${qs.toString()}`);
@@ -2306,10 +2363,12 @@
       <div class="card" style="margin-bottom:16px">
         <div class="card-head"><h3>SKU Stock Levels</h3></div>
         <div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>SKU</th><th>Product</th><th>Price</th><th>Stock</th><th>Adjust</th></tr></thead><tbody>${prodRows}</tbody></table></div>
+        ${adminPagerHtml("inv", data.page, data.total_pages, data.total, (data.products || []).length)}
       </div>
       <div class="card">
         <div class="card-head"><h3>Recent Inventory Movement Ledger</h3></div>
         <div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Hub</th><th>Product</th><th>Delta</th><th>Reason</th><th>Order</th></tr></thead><tbody>${movRows}</tbody></table></div>
+        ${adminPagerHtml("inv-mov", data.mov_page, data.mov_total_pages, data.mov_total, (data.movements || []).length)}
       </div>
     `;
     $("inv-adjust-form").addEventListener("submit", async (e) => {
@@ -2330,7 +2389,13 @@
       } catch (err) { showToast(err.message); }
     });
     $("admin-content").querySelectorAll("[data-low]").forEach((b) => {
-      b.addEventListener("click", () => { state.adminLowStock = b.dataset.low === "1"; renderAdminInventory(); });
+      b.addEventListener("click", () => { state.adminLowStock = b.dataset.low === "1"; state.adminInvPage = 1; renderAdminInventory(); });
+    });
+    $("admin-content").querySelectorAll('[data-pager="inv"]').forEach((b) => {
+      b.addEventListener("click", () => { state.adminInvPage = parseInt(b.dataset.page, 10); renderAdminInventory(); });
+    });
+    $("admin-content").querySelectorAll('[data-pager="inv-mov"]').forEach((b) => {
+      b.addEventListener("click", () => { state.adminInvMovPage = parseInt(b.dataset.page, 10); renderAdminInventory(); });
     });
     $("admin-content").querySelectorAll("[data-inv-adj]").forEach((b) => {
       b.addEventListener("click", async () => {
@@ -2353,7 +2418,7 @@
   }
 
   async function renderAdminLogistics() {
-    const qs = new URLSearchParams({ limit: "40" });
+    const qs = new URLSearchParams({ page: String(state.adminShipPage), limit: "25" });
     if (state.adminShipStatus) qs.set("status", state.adminShipStatus);
     const data = await api(`/api/admin/shipments?${qs.toString()}`);
     const statuses = ["", "label_created", "in_transit", "out_for_delivery", "delivered", "exception"];
@@ -2376,10 +2441,16 @@
     }).join("");
     $("admin-content").innerHTML = `
       <div class="admin-toolbar"><div class="admin-pills">${pills}</div></div>
-      <div class="card"><div class="table-scroll"><table class="data-table"><thead><tr><th>Shipment</th><th>Order</th><th>Hub</th><th>Carrier</th><th>Tracking</th><th>Shipment Status</th><th>Order Status</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div></div>
+      <div class="card">
+        <div class="table-scroll"><table class="data-table"><thead><tr><th>Shipment</th><th>Order</th><th>Hub</th><th>Carrier</th><th>Tracking</th><th>Shipment Status</th><th>Order Status</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>
+        ${adminPagerHtml("ship", data.page, data.total_pages, data.total, (data.shipments || []).length)}
+      </div>
     `;
     $("admin-content").querySelectorAll("[data-sh-st]").forEach((b) => {
-      b.addEventListener("click", () => { state.adminShipStatus = b.dataset.shSt; renderAdminLogistics(); });
+      b.addEventListener("click", () => { state.adminShipStatus = b.dataset.shSt; state.adminShipPage = 1; renderAdminLogistics(); });
+    });
+    $("admin-content").querySelectorAll('[data-pager="ship"]').forEach((b) => {
+      b.addEventListener("click", () => { state.adminShipPage = parseInt(b.dataset.page, 10); renderAdminLogistics(); });
     });
     $("admin-content").querySelectorAll("[data-ord-detail]").forEach((b) => {
       b.addEventListener("click", () => openOrderDetail(parseInt(b.dataset.ordDetail, 10)));
@@ -2402,7 +2473,7 @@
   }
 
   async function renderAdminUsers() {
-    const qs = new URLSearchParams({ limit: "40" });
+    const qs = new URLSearchParams({ page: String(state.adminUserPage), limit: "25" });
     if (state.adminUserRole) qs.set("role", state.adminUserRole);
     if (state.adminUserSearch) qs.set("q", state.adminUserSearch);
     const data = await api(`/api/admin/users?${qs.toString()}`);
@@ -2434,14 +2505,21 @@
           <button type="submit" class="btn-xs">Filter</button>
         </form>
       </div>
-      <div class="card"><div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Account</th><th>Location</th><th>Tier</th><th>Lifetime Orders</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>
+      <div class="card">
+        <div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Account</th><th>Location</th><th>Tier</th><th>Lifetime Orders</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+        ${adminPagerHtml("users", data.page, data.total_pages, data.total, (data.users || []).length)}
+      </div>
     `;
     $("admin-content").querySelectorAll("[data-usr-role]").forEach((b) => {
-      b.addEventListener("click", () => { state.adminUserRole = b.dataset.usrRole; renderAdminUsers(); });
+      b.addEventListener("click", () => { state.adminUserRole = b.dataset.usrRole; state.adminUserPage = 1; renderAdminUsers(); });
+    });
+    $("admin-content").querySelectorAll('[data-pager="users"]').forEach((b) => {
+      b.addEventListener("click", () => { state.adminUserPage = parseInt(b.dataset.page, 10); renderAdminUsers(); });
     });
     $("admin-user-search-form").addEventListener("submit", (e) => {
       e.preventDefault();
       state.adminUserSearch = $("admin-user-q").value.trim();
+      state.adminUserPage = 1;
       renderAdminUsers();
     });
     $("admin-content").querySelectorAll("[data-u-save]").forEach((b) => {
@@ -2463,7 +2541,7 @@
   }
 
   async function renderAdminReviews() {
-    const qs = new URLSearchParams({ limit: "40" });
+    const qs = new URLSearchParams({ page: String(state.adminReviewPage), limit: "25" });
     if (state.adminReviewStatus) qs.set("status", state.adminReviewStatus);
     const data = await api(`/api/admin/reviews?${qs.toString()}`);
     const statuses = ["", "pending", "published", "hidden"];
@@ -2482,10 +2560,16 @@
     </tr>`).join("");
     $("admin-content").innerHTML = `
       <div class="admin-toolbar"><div class="admin-pills">${pills}</div></div>
-      <div class="card"><div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Product</th><th>Rating</th><th>Review</th><th>Author</th><th>Status</th><th>Moderation</th></tr></thead><tbody>${rows}</tbody></table></div></div>
+      <div class="card">
+        <div class="table-scroll"><table class="data-table"><thead><tr><th>ID</th><th>Product</th><th>Rating</th><th>Review</th><th>Author</th><th>Status</th><th>Moderation</th></tr></thead><tbody>${rows}</tbody></table></div>
+        ${adminPagerHtml("reviews", data.page, data.total_pages, data.total, (data.reviews || []).length)}
+      </div>
     `;
     $("admin-content").querySelectorAll("[data-rev-st]").forEach((b) => {
-      b.addEventListener("click", () => { state.adminReviewStatus = b.dataset.revSt; renderAdminReviews(); });
+      b.addEventListener("click", () => { state.adminReviewStatus = b.dataset.revSt; state.adminReviewPage = 1; renderAdminReviews(); });
+    });
+    $("admin-content").querySelectorAll('[data-pager="reviews"]').forEach((b) => {
+      b.addEventListener("click", () => { state.adminReviewPage = parseInt(b.dataset.page, 10); renderAdminReviews(); });
     });
     $("admin-content").querySelectorAll("[data-rev-mod]").forEach((b) => {
       b.addEventListener("click", async () => {
@@ -2551,18 +2635,13 @@
       navigate(route.view, { push: false, productId: route.productId || null, adminTab: route.adminTab || null });
     });
 
-    const syncUser = (val) => {
-      const n = Math.max(1, parseInt(val, 10) || 42);
-      state.customerId = n;
-      $("orders-user-input").value = String(n);
-      $("cart-user-input").value = String(n);
-    };
-    $("cart-user-input").addEventListener("change", (e) => syncUser(e.target.value));
-    $("orders-user-input").addEventListener("change", (e) => { syncUser(e.target.value); loadOrders(); });
-
-    // Search + debounced grouped typeahead
+    // Search + debounced grouped typeahead (global across all categories + DB-backed zero-state on focus)
     const sInp = $("search-input");
     const sClr = $("search-clear");
+    sInp.addEventListener("focus", () => {
+      clearTimeout(suggestTimer);
+      fetchSuggestions(sInp.value);
+    });
     sInp.addEventListener("input", () => {
       sClr.classList.toggle("hidden", !sInp.value);
       clearTimeout(suggestTimer);
@@ -2583,9 +2662,10 @@
           applySuggestion(state.suggestItems[state.suggestActiveIdx]);
         } else {
           cancelSuggest();
-          state.filter.q = sInp.value.trim();
-          state.filter.page = 1;
-          if (state.filter.q) trackEvent("search", { detail: { query: state.filter.q } });
+          const q = sInp.value.trim();
+          state.filter = makeEmptyFilter();
+          state.filter.q = q;
+          if (q) trackEvent("search", { detail: { query: q } });
           setVisibleView("store");
           loadProducts();
         }
@@ -2719,6 +2799,27 @@
     try { return window.localStorage.getItem(INSPECTOR_KEY) === "open"; } catch (_) { return false; }
   }
 
+  const CUSTOMER_KEY = "rizzshop.customer_id";
+  async function initDemoCustomer() {
+    let saved = null;
+    try { saved = window.localStorage.getItem(CUSTOMER_KEY); } catch (_) { /* ignore */ }
+    const url = saved ? `/api/session/customer?user_id=${encodeURIComponent(saved)}` : "/api/session/customer";
+    try {
+      const res = await api(url);
+      if (res && res.customer && res.customer.id) {
+        state.customerId = res.customer.id;
+        state.customerName = res.customer.name || `Customer #${res.customer.id}`;
+        state.customerCity = res.customer.city || "";
+        try { window.localStorage.setItem(CUSTOMER_KEY, String(state.customerId)); } catch (_) { /* ignore */ }
+      }
+    } catch (_) {
+      // Fallback stays at Customer #1
+    }
+    const label = state.customerName ? `${state.customerName} (#${state.customerId})` : `Customer #${state.customerId}`;
+    if ($("cart-customer-name")) $("cart-customer-name").textContent = label;
+    if ($("orders-user-label")) $("orders-user-label").textContent = label;
+  }
+
   // ================= ZERO-FLICKER BOOT =================
   async function boot() {
     const startCollapsed = !inspectorStartsOpen();
@@ -2731,7 +2832,8 @@
 
     let cats;
     try {
-      cats = await api("/api/categories");
+      const [cRes] = await Promise.all([api("/api/categories"), initDemoCustomer()]);
+      cats = cRes;
     } catch (err) {
       setVisibleView("store");
       showLoadError("product-grid", err, () => window.location.reload());

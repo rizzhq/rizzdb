@@ -289,17 +289,153 @@ impl ShopApp {
     }
 
     /// Live grouped typeahead / autocomplete (`GET /api/suggest?q=...&category=...`).
+    ///
+    /// When `raw_q` is empty (zero-state on search focus), serves popular searches from
+    /// `product_events`, live category counts, and top-rated in-stock products directly from
+    /// RizzDB without hard-coded suggestions.
     pub fn suggest(&self, raw_q: &str, category_id: Option<i64>) -> Result<serde_json::Value> {
+        const SUGGEST_COLUMNS: &[&str] = &[
+            "id",
+            "sku",
+            "name",
+            "category_id",
+            "brand",
+            "color",
+            "price_cents",
+            "in_stock",
+            "rating_tenths",
+        ];
+
         let mut traces = Vec::new();
         let tokens = fts_tokenize(raw_q, false);
         if tokens.is_empty() {
+            // Zero-state suggestions sourced 100% from RizzDB:
+            // 1. Recent popular searches from `product_events`.
+            let t_ev = Instant::now();
+            let ev_sql = "SELECT id, detail_json FROM product_events \
+                          WHERE event_type = 'search' ORDER BY id DESC LIMIT 200";
+            let (ev_res, ev_prof) = rizzdb::profile::capture(|| self.db.query_with_stats(ev_sql));
+            let mut popular_searches: Vec<serde_json::Value> = Vec::new();
+            if let Ok((ev_rs, ev_stats)) = ev_res {
+                let mut counts: std::collections::BTreeMap<String, i64> =
+                    std::collections::BTreeMap::new();
+                for row in ev_rs.iter() {
+                    if let Ok(Some(raw)) = row.get_str("detail_json")
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw)
+                        && let Some(q) = v.get("query").and_then(serde_json::Value::as_str)
+                    {
+                        let trimmed = q.trim();
+                        if !trimmed.is_empty() {
+                            *counts.entry(trimmed.to_owned()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                let mut sorted: Vec<(String, i64)> = counts.into_iter().collect();
+                sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                sorted.truncate(5);
+                for (q, cnt) in sorted {
+                    popular_searches.push(json!({"query": q, "count": cnt}));
+                }
+                traces.push(QueryTrace {
+                    sql: ev_sql.to_owned(),
+                    ms: t_ev.elapsed().as_secs_f64() * 1_000.0,
+                    start_unix_ns: crate::otel::unix_ns_at(t_ev),
+                    profile: Some(ev_prof),
+                    rows: ev_rs.len(),
+                    plan: Some(ev_stats.plan),
+                    rows_fetched: Some(ev_stats.rows_fetched),
+                    ordered_entries_asked: Some(ev_stats.ordered_entries_asked),
+                });
+            }
+
+            // 2. Live category product counts from bitmap facet index.
+            let t_cat = Instant::now();
+            let cat_fq = FacetQuery::table("products").count("category_id");
+            let (cat_res, cat_prof) = rizzdb::profile::capture(|| self.db.facets(&cat_fq));
+            let (cat_fc, cat_path) = cat_res?;
+            traces.push(QueryTrace {
+                sql: format!("FACETS products [{cat_path:?}] count(category_id) (zero-state)"),
+                ms: t_cat.elapsed().as_secs_f64() * 1_000.0,
+                start_unix_ns: crate::otel::unix_ns_at(t_cat),
+                profile: Some(cat_prof),
+                rows: CATEGORY_SCHEMAS.len(),
+                plan: Some(format!("FacetPath::{cat_path:?}")),
+                ..Default::default()
+            });
+            let mut cat_counts: BTreeMap<i64, usize> = BTreeMap::new();
+            if let Some(vals) = cat_fc.columns.first() {
+                for (v, cnt) in vals {
+                    if let Value::Int64(id) = v {
+                        cat_counts.insert(*id, *cnt);
+                    }
+                }
+            }
+            let categories: Vec<serde_json::Value> = CATEGORY_SCHEMAS
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "slug": c.slug,
+                        "name": c.name,
+                        "tagline": c.tagline,
+                        "icon": c.icon,
+                        "product_count": cat_counts.get(&c.id).copied().unwrap_or(0),
+                    })
+                })
+                .collect();
+
+            // 3. Top-rated in-stock products directly from RizzDB via facet_rows.
+            let t_top = Instant::now();
+            let top_fq = FacetQuery::table("products").select("in_stock", vec![Value::Bool(true)]);
+            let (top_res, top_prof) = rizzdb::profile::capture(|| {
+                self.db.facet_rows(
+                    &top_fq,
+                    SUGGEST_COLUMNS,
+                    &[("rating_tenths", Order::Desc), ("id", Order::Asc)],
+                    0,
+                    4,
+                )
+            });
+            let (_, top_rows) = top_res?;
+            traces.push(QueryTrace {
+                sql: "FACET ROWS products WHERE in_stock = true ORDER BY rating_tenths DESC, id ASC LIMIT 4".to_owned(),
+                ms: t_top.elapsed().as_secs_f64() * 1_000.0,
+                start_unix_ns: crate::otel::unix_ns_at(t_top),
+                profile: Some(top_prof),
+                rows: top_rows.len(),
+                plan: Some("FacetRows (top-rated in-stock)".to_owned()),
+                rows_fetched: Some(top_rows.len()),
+                ..Default::default()
+            });
+            let mut products = Vec::with_capacity(top_rows.len());
+            for row in top_rows.iter() {
+                let cid = row.get_i64("category_id")?.unwrap_or(0);
+                let cname = category_by_id(cid).map_or("Other", |c| c.name);
+                let color = row.get_str("color")?.unwrap_or("Obsidian Black");
+                products.push(json!({
+                    "id": row.get_i64("id")?,
+                    "sku": row.get_str("sku")?,
+                    "name": row.get_str("name")?,
+                    "category_id": cid,
+                    "category_name": cname,
+                    "brand": row.get_str("brand")?,
+                    "color": color,
+                    "color_hex": color_hex(color),
+                    "price_cents": row.get_i64("price_cents")?,
+                    "in_stock": row.get_bool("in_stock")?,
+                    "rating_tenths": row.get_i64("rating_tenths")?,
+                }));
+            }
+
             return Ok(json!({
                 "query": raw_q,
-                "categories": [],
+                "zero_state": true,
+                "popular_searches": popular_searches,
+                "categories": categories,
                 "brands": [],
                 "specs": [],
-                "products": [],
-                "queries": [],
+                "products": products,
+                "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
             }));
         }
 
@@ -308,6 +444,12 @@ impl ShopApp {
             tokens
                 .iter()
                 .all(|qt| hay_toks.iter().any(|ht| ht.starts_with(qt.as_str())))
+        };
+        let norm_matches_any = |hay: &str| -> bool {
+            let hay_toks = fts_tokenize(hay, true);
+            tokens
+                .iter()
+                .any(|qt| hay_toks.iter().any(|ht| ht.starts_with(qt.as_str())))
         };
 
         // 1. Matching categories (by name, slug, tagline, or noun).
@@ -340,7 +482,9 @@ impl ShopApp {
             }
         }
 
-        // 3. Matching category-specific attribute values (jump directly into category + facet!).
+        // 3. Matching category-specific attribute values: require at least one query token
+        //    to directly match the spec label or value (not solely the category name), while
+        //    still allowing combined queries like "oled laptop" or "64gb laptop".
         let mut spec_matches = Vec::new();
         for c in CATEGORY_SCHEMAS {
             if let Some(cid) = category_id
@@ -350,8 +494,9 @@ impl ShopApp {
             }
             for tf in &c.text_facets {
                 for &val in tf.values {
-                    let hay = format!("{} {} {}", tf.label, val, c.name);
-                    if norm_matches(&hay) {
+                    let direct_hay = format!("{} {}", tf.label, val);
+                    let full_hay = format!("{direct_hay} {}", c.name);
+                    if norm_matches_any(&direct_hay) && norm_matches(&full_hay) {
                         spec_matches.push(json!({
                             "category_id": c.id,
                             "category_name": c.name,
@@ -373,20 +518,7 @@ impl ShopApp {
             }
         }
 
-        // 4. Top 6 products by full text (Phase 63: a category word such as "laptop" matches
-        //    the products' `tags`; when scoped to a category, intersect FTS with the category
-        //    bitmap inside RizzDB via `facet_rows` instead of post-filtering a global sample).
-        const SUGGEST_COLUMNS: &[&str] = &[
-            "id",
-            "sku",
-            "name",
-            "category_id",
-            "brand",
-            "color",
-            "price_cents",
-            "in_stock",
-            "rating_tenths",
-        ];
+        // 4. Top 6 products by full text (global across all categories unless explicitly scoped).
         let rows = if let Some(cid) = category_id {
             let fq = FacetQuery::table("products")
                 .select("category_id", vec![Value::Int64(cid)])
