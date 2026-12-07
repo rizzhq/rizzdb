@@ -73,6 +73,7 @@ function ShopAppRoot() {
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [detailOrderId, setDetailOrderId] = useState<number | null>(null);
+  const [inspectCustomerId, setInspectCustomerId] = useState<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const fetchSeqRef = useRef(0);
@@ -565,9 +566,17 @@ function ShopAppRoot() {
             query={adminQuery}
             categories={categories}
             refreshNonce={adminRefreshNonce}
+            inspectCustomerId={inspectCustomerId}
+            onInspectCustomer={(id) => {
+              if (id !== null) setDetailOrderId(null);
+              setInspectCustomerId(id);
+            }}
             onSwitchTab={handleOpenAdmin}
             onUpdateQuery={handleUpdateAdminQuery}
-            onOpenOrderDetail={(id) => setDetailOrderId(id)}
+            onOpenOrderDetail={(id) => {
+              setInspectCustomerId(null);
+              setDetailOrderId(id);
+            }}
             onToast={showToast}
           />
         )}
@@ -597,6 +606,15 @@ function ShopAppRoot() {
       <OrderDetailModal
         orderId={detailOrderId}
         allowAdminActions={view === "admin"}
+        customerId={customer.id}
+        onOpenCustomer={
+          view === "admin"
+            ? (uid) => {
+                setDetailOrderId(null);
+                setInspectCustomerId(uid);
+              }
+            : undefined
+        }
         onOrderUpdated={() => {
           setAdminRefreshNonce((n) => n + 1);
           setOrdersRefreshNonce((n) => n + 1);

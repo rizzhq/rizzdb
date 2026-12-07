@@ -467,13 +467,18 @@ body.insp-expanded { --insp-height: 380px; }
   color: var(--text-2);
   padding: 11px 12px;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
   transition: color 0.14s;
 }
 .admin-subtab:hover { color: var(--text); }
-.admin-subtab.active { color: var(--primary); font-weight: 600; }
+.admin-subtab:focus:not(:focus-visible),
+.cat-pill:focus:not(:focus-visible),
+.nav-tab:focus:not(:focus-visible) {
+  outline: none;
+}
+.admin-subtab.active { color: var(--primary); }
 .admin-subtab.active::after {
   content: "";
   position: absolute;
@@ -591,15 +596,22 @@ body.insp-collapsed .sidebar { max-height: calc(100vh - 156px); }
   background: none;
   border: none;
   padding: 11px 0;
+  min-height: 40px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   cursor: pointer;
   font-size: 13px;
+  line-height: 18px;
   font-weight: 600;
   color: var(--text);
   text-align: left;
+}
+.facet-head > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
 }
 .facet-head-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .facet-active-dot {
@@ -705,7 +717,6 @@ body.insp-collapsed .sidebar { max-height: calc(100vh - 156px); }
   border-color: var(--primary);
   background: var(--primary-soft);
   color: var(--primary);
-  font-weight: 600;
 }
 .facet-chip.selected .facet-cnt { color: var(--primary); opacity: 0.8; }
 .facet-chip.zero { opacity: 0.38; }
@@ -722,9 +733,10 @@ body.insp-collapsed .sidebar { max-height: calc(100vh - 156px); }
   background: #fff;
   cursor: pointer;
   font-size: 12px;
+  font-weight: 500;
   color: var(--text-2);
   text-align: left;
-  transition: all 0.12s;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
   min-width: 0;
   width: 100%;
   overflow: hidden;
@@ -734,7 +746,6 @@ body.insp-collapsed .sidebar { max-height: calc(100vh - 156px); }
   border-color: var(--primary);
   background: var(--primary-soft);
   color: var(--text);
-  font-weight: 600;
 }
 .swatch-btn.zero { opacity: 0.4; }
 .swatch-dot {
@@ -796,11 +807,12 @@ body.insp-collapsed .sidebar { max-height: calc(100vh - 156px); }
   background: transparent;
   cursor: pointer;
   font-size: 12.5px;
+  font-weight: 500;
   color: var(--text-2);
   min-width: 0;
 }
 .rating-btn:hover { background: var(--bg); }
-.rating-btn.selected { background: var(--primary-soft); border-color: rgba(37, 99, 235, 0.3); color: var(--text); font-weight: 600; }
+.rating-btn.selected { background: var(--primary-soft); border-color: rgba(37, 99, 235, 0.3); color: var(--text); }
 .stars { color: var(--amber); letter-spacing: 1px; font-size: 13px; }
 
 /* Dual-Thumb Range Slider */
@@ -967,7 +979,6 @@ body.insp-collapsed .sidebar { max-height: calc(100vh - 156px); }
   background: var(--primary-soft);
   border-color: var(--primary);
   color: var(--primary);
-  font-weight: 600;
 }
 
 /* Active Filter Chips */
@@ -2646,6 +2657,7 @@ body.insp-collapsed .inspector-bar:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  vertical-align: middle;
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
@@ -2654,6 +2666,7 @@ body.insp-collapsed .inspector-bar:hover {
   background: var(--primary-soft);
   color: var(--primary);
   font-size: 11px;
+  line-height: 1;
   font-weight: 700;
 }
 .facet-search {
@@ -2751,7 +2764,6 @@ body.insp-collapsed .inspector-bar:hover {
   background: var(--primary-soft);
   border-color: var(--primary);
   color: var(--primary);
-  font-weight: 600;
 }
 .chip-cnt {
   font-size: 11px;
@@ -2770,19 +2782,29 @@ body.insp-collapsed .inspector-bar:hover {
   width: 100%;
   padding: 5px 7px;
   border-radius: 7px;
-  border: 1px solid transparent;
-  background: transparent;
+  border: 1px solid var(--border);
+  background: #ffffff;
   cursor: pointer;
   font-size: 12.5px;
+  font-weight: 500;
   color: var(--text-2);
   text-align: left;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
-.swatch-btn:hover { background: var(--bg); color: var(--text); }
+.swatch-btn:hover { background: var(--bg); color: var(--text); border-color: var(--border-strong); }
+.swatch-btn:focus:not(:focus-visible),
+.facet-chip:focus:not(:focus-visible),
+.qf-pill:focus:not(:focus-visible),
+.admin-pill:focus:not(:focus-visible),
+.drawer-tab:focus:not(:focus-visible),
+.seg-btn:focus:not(:focus-visible) {
+  outline: none;
+}
 .swatch-btn.active {
   background: var(--primary-soft);
   border-color: var(--primary);
   color: var(--primary);
-  font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.25);
 }
 .swatch-dot {
   width: 12px;
@@ -3653,6 +3675,7 @@ body.insp-collapsed .inspector-bar:hover {
 .admin-drawer {
   width: min(640px, 100vw);
   height: 100vh;
+  max-height: 100dvh;
   background: #ffffff;
   box-shadow: -12px 0 36px rgba(15, 23, 42, 0.16);
   display: flex;
@@ -3667,6 +3690,7 @@ body.insp-collapsed .inspector-bar:hover {
   justify-content: space-between;
   gap: 12px;
   background: #ffffff;
+  flex-shrink: 0;
 }
 .icon-close-btn {
   width: 32px;
@@ -3685,10 +3709,15 @@ body.insp-collapsed .inspector-bar:hover {
 .admin-drawer-body {
   padding: 18px 22px 28px;
   overflow-y: auto;
-  flex: 1;
+  overscroll-behavior: contain;
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+.admin-drawer-body > * {
+  flex-shrink: 0;
 }
 
 .drawer-stat-grid {
@@ -3932,18 +3961,35 @@ body.insp-collapsed .inspector-bar:hover {
   from { opacity: 0; }
   to { opacity: 1; }
 }
+@keyframes backdropFadeOut {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
 @keyframes drawerSlideIn {
   from { transform: translateX(100%); }
   to { transform: translateX(0); }
+}
+@keyframes drawerSlideOut {
+  from { transform: translateX(0); }
+  to { transform: translateX(100%); }
 }
 
 .admin-drawer-backdrop,
 .modal-backdrop {
   animation: backdropFadeIn 0.18s ease-out both;
 }
+.admin-drawer-backdrop.is-closing,
+.modal-backdrop.is-closing {
+  animation: backdropFadeOut 0.18s ease-in forwards;
+  pointer-events: none;
+}
 .admin-drawer,
 .cart-panel {
   animation: drawerSlideIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.admin-drawer.is-closing,
+.cart-panel.is-closing {
+  animation: drawerSlideOut 0.2s cubic-bezier(0.4, 0, 1, 1) forwards;
 }
 
 .product-svg {

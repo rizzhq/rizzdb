@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
-import { OrderActionButtons } from "../components/OrderActions";
 import { Pagination } from "../components/Pagination";
+import { SlideDrawer } from "../components/SlideDrawer";
 import { StatusBadge } from "../components/StatusBadge";
 import { apiJson } from "../lib/api";
 import { fmtDateTimeShort, fmtInt, fmtMoney, fmtShortTime, fmtStatus } from "../lib/format";
@@ -12,6 +12,8 @@ export interface AdminViewProps {
   query: AdminQueryState;
   categories: CategorySchema[];
   refreshNonce: number;
+  inspectCustomerId: number | null;
+  onInspectCustomer: (userId: number | null) => void;
   onSwitchTab: (tab: AdminTab, nextQuery?: Partial<AdminQueryState>) => void;
   onUpdateQuery: (updater: (cur: AdminQueryState) => AdminQueryState, push?: boolean) => void;
   onOpenOrderDetail: (orderId: number) => void;
@@ -460,11 +462,14 @@ export function AdminView({
   query,
   categories,
   refreshNonce,
+  inspectCustomerId,
+  onInspectCustomer,
   onSwitchTab,
   onUpdateQuery,
   onOpenOrderDetail,
   onToast,
 }: AdminViewProps) {
+  const setInspectCustomerId = onInspectCustomer;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localNonce, setLocalNonce] = useState(0);
@@ -501,8 +506,7 @@ export function AdminView({
   const [editReason, setEditReason] = useState("supplier_delivery");
   const [savingProduct, setSavingProduct] = useState(false);
 
-  // Customer 360° Drawer state (accessible from Customers tab OR Orders tab!)
-  const [inspectCustomerId, setInspectCustomerId] = useState<number | null>(null);
+  // Customer 360° Drawer state (accessible from Customers tab, Orders tab, or Order Detail drawer!)
   const [custDetail, setCustDetail] = useState<AdminCustomerDetailResp | null>(null);
   const [loadingCustDetail, setLoadingCustDetail] = useState(false);
   const [custDrawerTab, setCustDrawerTab] = useState<"orders" | "events">("orders");
@@ -590,7 +594,6 @@ export function AdminView({
 
   useEffect(() => {
     if (editProductId === null) {
-      setProdDetail(null);
       return;
     }
     void loadProductDetail(editProductId);
@@ -599,7 +602,6 @@ export function AdminView({
   // Load Customer 360° Drawer
   useEffect(() => {
     if (inspectCustomerId === null) {
-      setCustDetail(null);
       return;
     }
     let cancelled = false;
@@ -621,18 +623,6 @@ export function AdminView({
       cancelled = true;
     };
   }, [inspectCustomerId]);
-
-  // Escape key closes open drawer
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (editProductId !== null) setEditProductId(null);
-        else if (inspectCustomerId !== null) setInspectCustomerId(null);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [editProductId, inspectCustomerId]);
 
   const handleSaveProduct = async (e: Event) => {
     e.preventDefault();
@@ -684,24 +674,6 @@ export function AdminView({
       if (editProductId !== null) await loadProductDetail(editProductId);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Moderation failed");
-    }
-  };
-
-  const handleTransitionOrder = async (orderId: number, toStatus: string) => {
-    try {
-      await apiJson(`/api/admin/orders/${orderId}/transition`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          to_status: toStatus,
-          actor: "admin",
-          note: `Transitioned to ${toStatus}`,
-        }),
-      });
-      onToast(`Order #${orderId} → ${toStatus}.`);
-      setLocalNonce((n) => n + 1);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Transition failed");
     }
   };
 
@@ -1303,13 +1275,12 @@ export function AdminView({
                     <th>Status</th>
                     <th style={{ textAlign: "right" }}>Total</th>
                     <th>Shipment &amp; Hub</th>
-                    <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {!ordersData || ordersData.orders.length === 0 ? (
                     <tr>
-                      <td colSpan={6} class="muted" style={{ textAlign: "center", padding: "24px" }}>
+                      <td colSpan={5} class="muted" style={{ textAlign: "center", padding: "24px" }}>
                         {loading ? "Loading orders..." : "No matching orders."}
                       </td>
                     </tr>
@@ -1363,18 +1334,6 @@ export function AdminView({
                             </div>
                           ) : (
                             <span class="muted">Not dispatched</span>
-                          )}
-                        </td>
-                        <td>
-                          {o.allowed_transitions.length > 0 ? (
-                            <OrderActionButtons
-                              orderId={o.id}
-                              transitions={o.allowed_transitions}
-                              onConfirm={handleTransitionOrder}
-                              compact
-                            />
-                          ) : (
-                            <span class="muted" style={{ fontSize: "12px" }}>Completed</span>
                           )}
                         </td>
                       </tr>
@@ -1585,18 +1544,15 @@ export function AdminView({
       )}
 
       {/* ==================== PRODUCT EDITOR DRAWER ==================== */}
-      {editProductId !== null && (
-        <div
-          class="admin-drawer-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setEditProductId(null);
-          }}
-        >
-          <aside class="admin-drawer" role="dialog" aria-label="Edit Product">
+      <SlideDrawer
+        open={editProductId !== null}
+        onClose={() => setEditProductId(null)}
+        ariaLabel="Edit Product"
+      >
             <div class="admin-drawer-head">
               <div>
                 <h2 style={{ margin: 0, fontSize: "17px" }}>
-                  {prodDetail ? prodDetail.product.name : `Product #${editProductId}`}
+                  {prodDetail ? prodDetail.product.name : `Product #${editProductId ?? ""}`}
                 </h2>
                 {prodDetail && (
                   <div class="muted" style={{ fontSize: "12px", marginTop: "2px" }}>
@@ -1800,23 +1756,18 @@ export function AdminView({
                 </>
               )}
             </div>
-          </aside>
-        </div>
-      )}
+      </SlideDrawer>
 
       {/* ==================== CUSTOMER 360° DRAWER ==================== */}
-      {inspectCustomerId !== null && (
-        <div
-          class="admin-drawer-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setInspectCustomerId(null);
-          }}
-        >
-          <aside class="admin-drawer" role="dialog" aria-label="Customer 360 Profile">
+      <SlideDrawer
+        open={inspectCustomerId !== null}
+        onClose={() => setInspectCustomerId(null)}
+        ariaLabel="Customer 360 Profile"
+      >
             <div class="admin-drawer-head">
               <div>
                 <h2 style={{ margin: 0, fontSize: "17px" }}>
-                  {custDetail ? custDetail.customer.name : `Customer #${inspectCustomerId}`}
+                  {custDetail ? custDetail.customer.name : `Customer #${inspectCustomerId ?? ""}`}
                 </h2>
                 {custDetail && (
                   <div class="muted" style={{ fontSize: "12px", marginTop: "2px" }}>
@@ -1945,9 +1896,7 @@ export function AdminView({
                 </>
               )}
             </div>
-          </aside>
-        </div>
-      )}
+      </SlideDrawer>
     </section>
   );
 }

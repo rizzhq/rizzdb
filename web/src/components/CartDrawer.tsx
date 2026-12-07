@@ -2,6 +2,7 @@ import { useState } from "preact/hooks";
 import { apiJson } from "../lib/api";
 import { fmtMoney } from "../lib/format";
 import type { CartItem, CustomerSession } from "../lib/types";
+import { SlideDrawer } from "./SlideDrawer";
 
 export interface CartDrawerProps {
   open: boolean;
@@ -24,8 +25,6 @@ export function CartDrawer({
 }: CartDrawerProps) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
-
-  if (!open) return null;
 
   const totalCents = items.reduce((acc, it) => acc + it.price_cents * it.qty, 0);
 
@@ -58,26 +57,26 @@ export function CartDrawer({
   };
 
   return (
-    <div
-      class="modal-backdrop"
+    <SlideDrawer
+      open={open}
+      onClose={onClose}
       id="cart-drawer"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      ariaLabel="Shopping Cart"
+      backdropClass="modal-backdrop"
+      panelClass="cart-panel"
     >
-      <div class="cart-panel" role="dialog" aria-modal="true">
-        <div class="cart-head">
-          <h2>Cart</h2>
-          <button
-            type="button"
-            class="modal-close"
-            id="btn-close-cart"
-            aria-label="Close"
-            onClick={onClose}
-          >
-            ×
-          </button>
-        </div>
+      <div class="cart-head">
+        <h2>Cart</h2>
+        <button
+          type="button"
+          class="modal-close"
+          id="btn-close-cart"
+          aria-label="Close"
+          onClick={onClose}
+        >
+          ×
+        </button>
+      </div>
 
         <div class="cart-items" id="cart-items">
           {items.length === 0 ? (
@@ -147,7 +146,6 @@ export function CartDrawer({
             {busy ? "Placing order..." : "Place Order"}
           </button>
         </div>
-      </div>
-    </div>
+    </SlideDrawer>
   );
 }
