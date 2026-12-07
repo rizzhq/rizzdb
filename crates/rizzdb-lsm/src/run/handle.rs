@@ -438,6 +438,7 @@ impl RunHandle {
         }
         let schema_columns = props.schema_columns as usize;
         let clusters = Clusters::of(&groups, |g| index.entry(g).offset);
+        let parallel_reads = file.supports_parallel_reads();
         Ok(Self {
             file: RunFile::Own(file),
             name,
@@ -460,6 +461,7 @@ impl RunHandle {
             clusters,
             groups,
             dir_bytes: zone_bytes.len(),
+            parallel_reads,
         })
     }
 
@@ -515,6 +517,11 @@ impl RunHandle {
         self
     }
 
+    /// Whether this run's VFS handle executes [`rizzdb_log::VfsReadFile::read_many`] concurrently.
+    pub(crate) fn supports_parallel_reads(&self) -> bool {
+        self.parallel_reads
+    }
+
     /// Reads `len` bytes at `offset` of the run's file ([`rizzdb_log::VfsReadFile::read_at`]).
     pub(super) fn file_read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         use rizzdb_core::profile::{self, Counter, Phase};
@@ -526,6 +533,24 @@ impl RunHandle {
             RunFile::Shared(files) => files
                 .get(self.id(), self.run.file.len)?
                 .read_at(offset, len),
+        }
+    }
+
+    /// Reads every `(offset, len)` range of the run's file
+    /// ([`rizzdb_log::VfsReadFile::read_many`]), recording wall-clock `Phase::FileRead` and
+    /// exact read/byte counters on the calling thread.
+    pub(super) fn file_read_many(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        use rizzdb_core::profile::{self, Counter, Phase};
+        let _t = profile::timer(Phase::FileRead);
+        profile::count(Counter::FileReads, ranges.len() as u64);
+        let bytes: u64 = ranges.iter().map(|&(_, len)| len as u64).sum();
+        profile::count(Counter::FileReadBytes, bytes);
+        match &self.file {
+            RunFile::Own(f) => f.read_many(ranges),
+            RunFile::Shared(files) => files.get(self.id(), self.run.file.len)?.read_many(ranges),
         }
     }
 

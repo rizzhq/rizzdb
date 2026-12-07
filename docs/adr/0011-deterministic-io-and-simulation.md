@@ -84,3 +84,13 @@ The body above is unchanged. What it says that is no longer true:
 
 `Vfs::local_dir` is removed with the vestiges of the cut hard-link export, and `Vfs::export`
 returns the bytes copied (ADR-0038's Phase 29a amendment).
+
+### 2026-12-07, ISS-0166
+
+`VfsReadFile` adds `supports_parallel_reads(&self) -> bool` (default `false`) and
+`read_many(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>>` (default sequential loop over
+`read_at`). `StdVfs`'s Unix read handle (`StdFile`) returns `true` and backs multi-range
+`read_many` calls with a lazy, bounded process-wide OS `pread` worker pool (16 threads, caller
+participates so batches cannot deadlock), keeping `rizzdb-lsm` and all higher engine crates
+thread-free and `loom`-clean while `SimVfs` remains strictly sequential and deterministic.
+Wrappers (`ReadAheadFile`, `CheckedReadFile`) forward both methods.

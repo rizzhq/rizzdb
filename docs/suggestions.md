@@ -31,3 +31,4 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 ## Open
 
 - 2026-12-07 (process): MS-0017 is still active with zero open issues while MS-0014 work has already landed while still marked planned; closing MS-0017 and activating MS-0014 will make records.py issue next return the right queue again.
+- 2026-12-07 (ISS-0166): process_kill_keeps_acknowledged_commits failed under full parallel nextest CPU load (0 recoveries loaded persisted representations across 20 10-150ms kill delays) and passed immediately in 4.3s when rerun with the same seed (2454167516836694479); marking process_kill with a nextest threads-required or longer checkpoint window would avoid spurious CI flakes

@@ -1392,3 +1392,83 @@ fn clusters_reject_a_flag_on_the_first_group_and_a_corrupt_chunk() {
     assert!(!reason.is_empty(), "the corrupt chunk was accepted");
     assert!(h.chunk(g.saturating_sub(1), ChunkId::Slot(0)).is_ok());
 }
+
+/// `RunHandle::chunks` probes the cache once per missed chunk (never double-counting misses)
+/// and greedily coalesces adjacent missed chunks even when another requested chunk lies more
+/// than `COALESCE_SPAN` bytes away.
+#[test]
+fn chunks_counts_each_miss_once_and_coalesces_adjacent_subsets() {
+    use rizzdb_core::profile::{Counter, capture};
+
+    let specs: Arc<[ColumnSpec]> = vec![
+        spec(DataType::Int64, false),
+        spec(DataType::Int64, false),
+        spec(DataType::Text, false),
+        spec(DataType::Int64, false),
+    ]
+    .into();
+    // Make Slot(2) incompressible and larger than `COALESCE_SPAN` (64 KiB) so Slot(0) and
+    // Slot(1) are adjacent while Slot(3) lies more than `COALESCE_SPAN` bytes past them.
+    let mut entries = Vec::with_capacity(128);
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    for s in 0..128u64 {
+        let mut text = String::with_capacity(800);
+        for _ in 0..100 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let bytes = rng.to_le_bytes();
+            for b in bytes {
+                text.push((b'a' + (b % 26)) as char);
+            }
+        }
+        entries.push((
+            s,
+            100,
+            Some(Row::new(vec![
+                Value::Int64(s as i64),
+                Value::Int64((s * 3) as i64),
+                Value::text(&text),
+                Value::Int64((s * 7) as i64),
+            ])),
+        ));
+    }
+    let vfs = SimVfs::new(1);
+    let o = RunOptions {
+        format: BlockFormat::Columns(specs.clone()),
+        group_entries: 128,
+        group_bytes: 1 << 20,
+        max_group_entries: 256,
+        cluster_bytes: 0,
+        ..RunOptions::default()
+    };
+    let run = write_with(&vfs, specs.clone(), &entries, o);
+    let cache = Arc::new(rizzdb_lsm::BlockCache::new(4 << 20));
+    let h = open_with(&vfs, &run, specs).unwrap().with_cache(cache);
+    assert_eq!(h.groups().len(), 1);
+    assert!(
+        h.groups()[0].chunk_range(ChunkId::Slot(2)).len() > rizzdb_lsm::run::COALESCE_SPAN,
+        "Slot(2) must exceed COALESCE_SPAN to separate Slot(0..=1) from Slot(3)"
+    );
+
+    let want = [ChunkId::Slot(0), ChunkId::Slot(1), ChunkId::Slot(3)];
+    let (chunks, cold) = capture(|| h.chunks(0, &want).unwrap());
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(
+        cold.counter(Counter::BlockCacheMisses),
+        3,
+        "each missed chunk must be counted once, not twice"
+    );
+    assert_eq!(cold.counter(Counter::BlockCacheHits), 0);
+    assert_eq!(
+        cold.counter(Counter::FileReads),
+        2,
+        "Slot(0)+Slot(1) must coalesce into 1 read while distant Slot(3) takes 1 read"
+    );
+
+    let (warm_chunks, warm) = capture(|| h.chunks(0, &want).unwrap());
+    assert_eq!(warm_chunks.len(), 3);
+    assert_eq!(warm.counter(Counter::FileReads), 0);
+    assert_eq!(warm.counter(Counter::BlockCacheMisses), 0);
+    assert_eq!(warm.counter(Counter::BlockCacheHits), 3);
+}

@@ -284,6 +284,17 @@ impl VfsReadFile for CheckedReadFile {
         self.check.op("read_at", Some(&self.name));
         self.inner.read_into(offset, buf)
     }
+
+    fn supports_parallel_reads(&self) -> bool {
+        self.inner.supports_parallel_reads()
+    }
+
+    fn read_many(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        for _ in ranges {
+            self.check.op("read_at", Some(&self.name));
+        }
+        self.inner.read_many(ranges)
+    }
 }
 
 #[cfg(all(test, not(loom)))]
