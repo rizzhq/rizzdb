@@ -52,6 +52,7 @@ export function AppHeader({
         {centerSlot}
 
         <nav class="top-nav" aria-label="Primary sections">
+          {rightSlot}
           {showAllSections && (
             <div class="section-switcher" role="navigation" aria-label="Workspace sections">
               <a
@@ -77,7 +78,6 @@ export function AppHeader({
               </a>
             </div>
           )}
-          {rightSlot}
         </nav>
       </div>
       {subbar}

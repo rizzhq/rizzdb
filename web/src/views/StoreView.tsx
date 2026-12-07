@@ -2,6 +2,7 @@ import { useState } from "preact/hooks";
 import { fmtInt, fmtMoney } from "../lib/format";
 import type { CategorySchema, ColorOption, FacetCounts, Product, StoreFilter } from "../lib/types";
 import { FacetSidebar } from "../components/FacetSidebar";
+import { ProductIllustration } from "../components/ProductIllustration";
 
 export interface StoreViewProps {
   filter: StoreFilter;
@@ -334,7 +335,12 @@ export function StoreView({
                   }}
                 >
                   <div class="p-visual">
-                    <span class="p-swatch" style={{ background: p.color_hex }} />
+                    <ProductIllustration
+                      categoryId={p.category_id}
+                      categorySlug={p.category_name}
+                      colorHex={p.color_hex}
+                      size="card"
+                    />
                     <span class="p-brand-pill">{p.brand}</span>
                     {!p.in_stock && <span class="p-oos-pill">Sold out</span>}
                   </div>

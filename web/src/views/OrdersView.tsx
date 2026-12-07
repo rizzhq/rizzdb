@@ -66,9 +66,7 @@ export function OrdersView({
     }
   };
 
-  const customerLabel = customer.name.includes(`#${customer.id}`)
-    ? customer.name
-    : `${customer.name} (#${customer.id})`;
+  const customerLabel = customer.name;
 
   return (
     <section id="view-orders" class="panel-view">
@@ -79,11 +77,6 @@ export function OrdersView({
             Order history, tracking, and self-service cancellation for{" "}
             <strong id="orders-user-label">{customerLabel}</strong>.
           </p>
-        </div>
-        <div class="orders-controls">
-          <button type="button" class="btn-outline" id="btn-refresh-orders" onClick={load}>
-            Refresh
-          </button>
         </div>
       </div>
 

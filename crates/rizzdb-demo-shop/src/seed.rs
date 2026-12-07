@@ -96,6 +96,21 @@ const CITIES: &[&str] = &[
     "Stockholm",
 ];
 
+const FIRST_NAMES: &[&str] = &[
+    "Elena", "Lukas", "Clara", "Martin", "Sofia", "Jakub", "Hannah", "Tomas", "Maja", "Oliver",
+    "Tereza", "Daniel", "Nora", "Filip", "Emma", "Jan", "Lea", "David", "Amelie", "Marek",
+    "Freya", "Adam", "Julia", "Ondrej", "Astrid", "Simon", "Klara", "Max", "Helena", "Viktor",
+    "Laura", "Matej", "Nina", "Stefan", "Eva", "Jonas", "Zuzana", "Liam", "Mia", "Petr",
+];
+
+const LAST_NAMES: &[&str] = &[
+    "Novak", "Richter", "Lindqvist", "Dvorak", "Weber", "Kowalski", "Fischer", "Svoboda",
+    "Meyer", "Horak", "Bauer", "Nielsen", "Kral", "Berger", "De Vries", "Prochazka", "Hoffmann",
+    "Svensson", "Benes", "Wagner", "Nowak", "Cerny", "Keller", "Bakker", "Fiala", "Schulz",
+    "Holm", "Vesely", "Schneider", "Wisniewski", "Marek", "Hartmann", "Eriksen", "Pokorny",
+    "Klein", "Jansen", "Kucera", "Vogel", "Hansen", "Ruzicka",
+];
+
 const ORDER_STATUSES: &[&str] = &["paid", "shipped", "delivered", "delivered", "cancelled"];
 
 /// Fulfillment warehouses: `(id, code, name, city, country)`.
@@ -563,7 +578,9 @@ pub fn seed_database(
             let week = (i % 12) as i64;
             let city = CITIES[rng.range(CITIES.len())];
             let email = format!("user{id}@demo.rizzdb.dev");
-            let name = format!("Customer #{id}");
+            let first = FIRST_NAMES[i % FIRST_NAMES.len()];
+            let last = LAST_NAMES[(i / FIRST_NAMES.len() + i * 7) % LAST_NAMES.len()];
+            let name = format!("{first} {last}");
             user_signup_week.push(week);
             conn.execute_prepared(
                 &ins_user,
@@ -579,12 +596,16 @@ pub fn seed_database(
         conn.commit()?;
     }
 
-    // 4. Orders + Order Items (distributed across the last 90 days with realistic recency growth)
+    // 4. Orders + Order Items + matching customer journey events in `product_events`
+    //    (distributed across the last 90 days with realistic recency growth).
     let now_ms = (crate::otel::now_unix_ns() / 1_000_000) as i64;
     const DAY_MS: i64 = 86_400_000;
     let ins_order = db.prepare("INSERT INTO orders VALUES ($1, $2, $3, $4, $5, $6)")?;
     let ins_item = db.prepare("INSERT INTO order_items VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
+    let ins_prod_ev =
+        db.prepare("INSERT INTO product_events VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")?;
     let mut next_item_id = 1i64;
+    let mut next_prod_ev_id = 1i64;
     let mut order_items_total = 0usize;
     let mut event_marks_buf: Vec<(&'static str, i64, u64)> =
         Vec::with_capacity(num_users * 5 + num_orders * 2);
@@ -622,11 +643,17 @@ pub fn seed_database(
             };
             let n_items = 1 + rng.range(4); // 1..=4 items
             let mut total_cents = 0i64;
+            let mut first_prod_id = 0i64;
+            let mut first_cat_id = 0i64;
 
-            for _ in 0..n_items {
+            for item_idx in 0..n_items {
                 let prod_idx = rng.range(num_products);
                 let prod_id = (prod_idx + 1) as i64;
                 let (cat_id, unit_price) = prod_meta[prod_idx];
+                if item_idx == 0 {
+                    first_prod_id = prod_id;
+                    first_cat_id = cat_id;
+                }
                 let qty = (1 + rng.range(3)) as i64;
                 let line_total = unit_price * qty;
                 total_cents += line_total;
@@ -657,6 +684,52 @@ pub fn seed_database(
                     Value::Int64(created_at_ms),
                 ],
             )?;
+
+            // Emit matching behavioral journey events so every customer with orders also has
+            // a consistent storefront event timeline (product_view -> add_to_cart -> purchase).
+            let ord_sess = format!("sess_ord_{order_id}");
+            let pdp_path = format!("/p/{first_prod_id}");
+            for (ev_type, path, ord_ref, detail, ts_val) in [
+                (
+                    "product_view",
+                    pdp_path.as_str(),
+                    0i64,
+                    "{}".to_owned(),
+                    created_at_ms - 180_000,
+                ),
+                (
+                    "add_to_cart",
+                    pdp_path.as_str(),
+                    0i64,
+                    format!(r#"{{"items":{n_items}}}"#),
+                    created_at_ms - 60_000,
+                ),
+                (
+                    "purchase",
+                    "/api/checkout",
+                    order_id,
+                    format!(r#"{{"total_cents":{total_cents},"items":{n_items}}}"#),
+                    created_at_ms,
+                ),
+            ] {
+                conn.execute_prepared(
+                    &ins_prod_ev,
+                    &[
+                        Value::Int64(next_prod_ev_id),
+                        Value::text(&ord_sess),
+                        Value::Int64(user_id),
+                        Value::text(ev_type),
+                        Value::text(path),
+                        Value::Int64(first_cat_id),
+                        Value::Int64(first_prod_id),
+                        Value::Int64(ord_ref),
+                        Value::text(&detail),
+                        Value::Int64(ts_val),
+                    ],
+                )?;
+                next_prod_ev_id += 1;
+            }
+
             if status != "cancelled" {
                 event_marks_buf.push(("purchase", week, user_id as u64));
             }
@@ -1011,17 +1084,23 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
     Ok(())
 }
 
-/// Seeds realistic end-to-end e-shop journey events into `product_events` if empty.
+/// Seeds realistic end-to-end e-shop browsing and live sessions into `product_events` idempotently.
 pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
     ensure_tables(db)?;
     let existing = db
-        .query("SELECT COUNT(*) AS c FROM product_events")?
+        .query("SELECT COUNT(*) AS c FROM product_events WHERE session_id = 'sess_seed_001'")?
         .row(0)
         .get_i64("c")?
         .unwrap_or(0);
     if existing > 0 {
         return Ok(());
     }
+
+    let max_existing_id = db
+        .query("SELECT MAX(id) AS m FROM product_events")?
+        .row(0)
+        .get_i64("m")?
+        .unwrap_or(0);
 
     let mut rng = Rng::new(0x5249_5A5A_5052_4F44);
     let mut conn = db.connect();
@@ -1039,7 +1118,7 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
     const SAMPLE_SORTS: &[&str] = &["price", "-price", "-rating", "id"];
     const SAMPLE_SEARCHES: &[&str] = &["OLED", "M4 Pro", "64 GB", "Wi-Fi 7", "NVMe", "Mechanical"];
 
-    let mut next_id = 1i64;
+    let mut next_id = max_existing_id + 1;
     conn.begin()?;
     for s_idx in 0..140usize {
         let sess = format!("sess_seed_{:03}", s_idx + 1);

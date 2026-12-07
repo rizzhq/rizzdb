@@ -2431,6 +2431,15 @@ impl ShopApp {
             }
         }
 
+        // Any session that reached a deeper funnel step (e.g. product_view -> purchase)
+        // also participated in the preceding stages.
+        for i in (0..4).rev() {
+            let deeper: Vec<String> = step_sessions[i + 1].iter().cloned().collect();
+            for s in deeper {
+                step_sessions[i].insert(s);
+            }
+        }
+
         let base_s = step_sessions[0].len().max(1) as f64;
         let conversion_pct = ((step_sessions[4].len() as f64 / base_s) * 1000.0).round() / 10.0;
         let funnel_labels = [

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
+import { ProductIllustration } from "../components/ProductIllustration";
 import { apiJson } from "../lib/api";
 import { fmtInt, fmtMoney } from "../lib/format";
 import type { CustomerSession, Product } from "../lib/types";
@@ -143,7 +144,12 @@ export function ProductDetailView({
 
       <div class="pdp-hero card">
         <div class="pdp-visual">
-          <span class="pdp-swatch-lg" style={{ background: p.color_hex }} />
+          <ProductIllustration
+            categoryId={p.category_id}
+            categorySlug={p.category_name}
+            colorHex={p.color_hex}
+            size="pdp"
+          />
           <div class="muted" style={{ marginTop: "12px", fontSize: "12.5px" }}>
             {p.color} · <code>{p.sku}</code>
           </div>
@@ -164,8 +170,7 @@ export function ProductDetailView({
           </div>
           {p.warranty_months != null && (
             <p class="muted" style={{ margin: "8px 0 16px" }}>
-              Includes {p.warranty_months}-month manufacturer warranty · Instant ACID stock
-              reservation at checkout.
+              Includes {p.warranty_months}-month manufacturer warranty · Fast tracked dispatch.
             </p>
           )}
           <div style={{ display: "flex", gap: "10px" }}>
@@ -292,7 +297,12 @@ export function ProductDetailView({
                   }}
                 >
                   <div class="p-visual">
-                    <span class="p-swatch" style={{ background: rp.color_hex }} />
+                    <ProductIllustration
+                      categoryId={rp.category_id}
+                      categorySlug={rp.category_name}
+                      colorHex={rp.color_hex}
+                      size="card"
+                    />
                     <span class="p-brand-pill">{rp.brand}</span>
                   </div>
                   <div class="p-body">
