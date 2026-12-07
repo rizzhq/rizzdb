@@ -248,11 +248,29 @@ pub enum SelectItem {
     },
 }
 
+/// Target of an `ORDER BY` key.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OrderTarget {
+    /// Column reference or output alias (`col` or `table.col`).
+    Col(ColRef),
+    /// 1-based ordinal position in the `SELECT` list (`ORDER BY 2 DESC`).
+    Ordinal(usize),
+    /// Aggregate over `*` or a column (`ORDER BY SUM(amount) DESC`, `ORDER BY COUNT(*) DESC`).
+    Agg {
+        /// Aggregate function.
+        func: AggFunc,
+        /// Input column (`None` for `COUNT(*)`).
+        col: Option<ColRef>,
+    },
+    /// General scalar or aggregate expression (evaluated by the expression evaluator).
+    Expr(SqlExpr),
+}
+
 /// One `ORDER BY` key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OrderItem {
-    /// Column name / alias (or `table.col`).
-    pub target: ColRef,
+    /// Sort key target (column/alias, 1-based ordinal, aggregate, or general expression).
+    pub target: OrderTarget,
     /// Direction (`Asc` by default).
     pub order: Order,
 }
@@ -630,7 +648,35 @@ impl Parser {
         if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
             loop {
-                let target = self.parse_col_ref()?;
+                let expr = self.parse_expr()?;
+                let target = match expr {
+                    SqlExpr::Column(col) => OrderTarget::Col(col),
+                    SqlExpr::Literal(Value::Int64(n)) => {
+                        if n < 1 {
+                            return Err(
+                                self.err(format!("ORDER BY position {n} is not in select list"))
+                            );
+                        }
+                        let pos = usize::try_from(n)
+                            .map_err(|_| self.err("ORDER BY position out of range"))?;
+                        OrderTarget::Ordinal(pos)
+                    }
+                    SqlExpr::Agg { func, arg: None } => OrderTarget::Agg { func, col: None },
+                    SqlExpr::Agg {
+                        func,
+                        arg: Some(inner),
+                    } => match *inner {
+                        SqlExpr::Column(col) => OrderTarget::Agg {
+                            func,
+                            col: Some(col),
+                        },
+                        other => OrderTarget::Expr(SqlExpr::Agg {
+                            func,
+                            arg: Some(Box::new(other)),
+                        }),
+                    },
+                    other => OrderTarget::Expr(other),
+                };
                 let order = if self.eat_kw("DESC") {
                     Order::Desc
                 } else {

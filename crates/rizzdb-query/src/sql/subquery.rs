@@ -13,7 +13,9 @@ use crate::CmpOp;
 use crate::ResultSet;
 use crate::reader::{Batches, Reader};
 
-use super::parser::{ColRef, JoinClause, OrderItem, SelectItem, SelectStmt, SqlExpr, TableRef};
+use super::parser::{
+    ColRef, JoinClause, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr, TableRef,
+};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
@@ -33,6 +35,10 @@ pub(crate) fn select_has_subqueries(select: &SelectStmt) -> bool {
         || select.having.as_ref().is_some_and(expr_has_subquery)
         || select.items.iter().any(|it| match it {
             SelectItem::Expr { expr, .. } => expr_has_subquery(expr),
+            _ => false,
+        })
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Expr(e) => expr_has_subquery(e),
             _ => false,
         })
 }
@@ -488,6 +494,18 @@ fn exec_in_virtual<R: Reader>(
             .map(|e| materialize_expr(vreader, e))
             .transpose()?;
 
+        let mut order_by = Vec::with_capacity(select.order_by.len());
+        for o in &select.order_by {
+            let target = match &o.target {
+                OrderTarget::Expr(e) => OrderTarget::Expr(materialize_expr(vreader, e)?),
+                other => other.clone(),
+            };
+            order_by.push(OrderItem {
+                target,
+                order: o.order,
+            });
+        }
+
         let resolved = SelectStmt {
             ctes: Vec::new(),
             distinct: select.distinct,
@@ -497,7 +515,7 @@ fn exec_in_virtual<R: Reader>(
             filter,
             group_by: select.group_by.clone(),
             having,
-            order_by: select.order_by.clone(),
+            order_by,
             limit: select.limit,
             offset: select.offset,
         };
@@ -552,7 +570,10 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
                     .is_some_and(|a| t.eq_ignore_ascii_case(a))
         })
     };
-    if !select.order_by.iter().all(|o| of_table(&o.target)) {
+    if !select.order_by.iter().all(|o| match &o.target {
+        OrderTarget::Col(c) => of_table(c),
+        _ => false,
+    }) {
         return None;
     }
     let mut query = inner.clone();
@@ -563,12 +584,17 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         query.order_by = select
             .order_by
             .iter()
-            .map(|o| OrderItem {
-                target: ColRef {
-                    table: None,
-                    column: o.target.column.clone(),
-                },
-                order: o.order,
+            .map(|o| {
+                let OrderTarget::Col(ref col) = o.target else {
+                    unreachable!("checked Col above");
+                };
+                OrderItem {
+                    target: OrderTarget::Col(ColRef {
+                        table: None,
+                        column: col.column.clone(),
+                    }),
+                    order: o.order,
+                }
             })
             .collect();
         return Some(PassThrough {
@@ -630,14 +656,17 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         .order_by
         .iter()
         .map(|o| {
-            let (i, _) = columns[one(&outputs, &o.target.column)?];
+            let OrderTarget::Col(ref col) = o.target else {
+                unreachable!("checked Col above");
+            };
+            let (i, _) = columns[one(&outputs, &col.column)?];
             let name = own[i]?;
             one(&own, name)?;
             Some(OrderItem {
-                target: ColRef {
+                target: OrderTarget::Col(ColRef {
                     table: None,
                     column: name.to_owned(),
-                },
+                }),
                 order: o.order,
             })
         })

@@ -394,6 +394,15 @@ fn sql_differential_against_sqlite() {
         "SELECT COUNT(*) FROM customers WHERE NOT EXISTS (SELECT id FROM orders WHERE status = 'refunded')",
         "SELECT id FROM orders WHERE price = (SELECT MAX(price) FROM orders)",
         "SELECT (SELECT price FROM orders WHERE id = 9999)",
+        // ORDER BY projected aggregate, unprojected aggregate, ordinals, and expressions.
+        "SELECT status, COUNT(*), SUM(price) FROM orders GROUP BY status ORDER BY SUM(price) DESC, status ASC",
+        "SELECT status, SUM(price) FROM orders GROUP BY status ORDER BY SUM(price) DESC LIMIT 2",
+        "SELECT status FROM orders GROUP BY status ORDER BY SUM(price) DESC, status ASC",
+        "SELECT status FROM orders GROUP BY status ORDER BY COUNT(*) DESC, SUM(price) DESC, status ASC LIMIT 2",
+        "SELECT cust_id, SUM(price) FROM orders WHERE cust_id IS NOT NULL GROUP BY cust_id ORDER BY 2 DESC, 1 ASC",
+        "SELECT id, price FROM orders ORDER BY 2 DESC, 1 ASC LIMIT 5",
+        "SELECT status, COUNT(*) FROM orders GROUP BY status ORDER BY SUM(price) / COUNT(*) DESC, status ASC",
+        "SELECT id, price FROM orders ORDER BY ABS(price - 50) ASC, id ASC LIMIT 5",
     ];
 
     // Execute on SQLite 3 via Python stdlib sqlite3 (zero extra Rust dependencies).

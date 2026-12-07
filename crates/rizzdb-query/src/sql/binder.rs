@@ -7,7 +7,7 @@ use rizzdb_core::{ColumnId, DataType, Error, Result, TableDef, Value};
 use crate::logical::{JoinKind, LogicalPlan, Schema};
 use crate::reader::Reader;
 use crate::rewrite::combine_conjuncts;
-use crate::sql::parser::{ColRef, SelectItem, SelectStmt, SqlExpr, TableRef};
+use crate::sql::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr, TableRef};
 use crate::{AggFunc, BoundAgg, BoundExpr, CmpOp, Order};
 
 #[derive(Clone, Debug)]
@@ -427,8 +427,139 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
             None
         };
 
+        let mut agg_order_keys: Vec<(usize, Option<usize>, Order)> =
+            Vec::with_capacity(stmt.order_by.len());
+        for item in &stmt.order_by {
+            let (agg_pos, out_pos, dt) = match &item.target {
+                OrderTarget::Col(col) => {
+                    let matches: Vec<usize> = output_meta
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (name, qual, _))| {
+                            name == &col.column
+                                && col.table.as_ref().is_none_or(|t| {
+                                    qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
+                                })
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    match matches.as_slice() {
+                        [one] => (proj_positions[*one], Some(*one), output_meta[*one].2),
+                        [] => {
+                            let gb_matches: Vec<usize> = group_by_meta
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, (_, name, qual, _))| {
+                                    name == &col.column
+                                        && col.table.as_ref().is_none_or(|t| {
+                                            qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
+                                        })
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            match gb_matches.as_slice() {
+                                [one] => (*one, None, group_by_meta[*one].3),
+                                [] => {
+                                    return Err(Error::UnknownColumnName {
+                                        name: col.column.clone(),
+                                    });
+                                }
+                                _ => {
+                                    return Err(invalid(format!(
+                                        "ambiguous ORDER BY column {:?}",
+                                        col.column
+                                    )));
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(invalid(format!(
+                                "ambiguous ORDER BY column {:?}",
+                                col.column
+                            )));
+                        }
+                    }
+                }
+                OrderTarget::Ordinal(n) => {
+                    if *n == 0 || *n > output_meta.len() {
+                        return Err(invalid(format!(
+                            "ORDER BY position {n} is not in select list"
+                        )));
+                    }
+                    let pos = *n - 1;
+                    (proj_positions[pos], Some(pos), output_meta[pos].2)
+                }
+                OrderTarget::Agg { func, col } => {
+                    let (bound_agg, default_name, out_type) =
+                        bind_agg_item(*func, col.as_ref(), &scope)?;
+                    let agg_pos = if let Some(existing) = aggs.iter().position(|a| a == &bound_agg)
+                    {
+                        group_by_ids.len() + existing
+                    } else {
+                        let pos = group_by_ids.len() + aggs.len();
+                        aggs.push(bound_agg);
+                        agg_schema.push((default_name, out_type));
+                        pos
+                    };
+                    let out_pos = proj_positions.iter().position(|&p| p == agg_pos);
+                    (agg_pos, out_pos, out_type)
+                }
+                OrderTarget::Expr(_) => {
+                    return Err(invalid(
+                        "ORDER BY expression is evaluated outside the plain planner",
+                    ));
+                }
+            };
+            if !dt.is_orderable() {
+                return Err(invalid("ORDER BY on Json"));
+            }
+            agg_order_keys.push((agg_pos, out_pos, item.order));
+        }
+
+        let has_unprojected_order = agg_order_keys.iter().any(|(_, out, _)| out.is_none());
         let identity_proj = proj_positions.len() == agg_schema.len()
             && proj_positions.iter().enumerate().all(|(i, &p)| i == p);
+
+        if has_unprojected_order {
+            plan = LogicalPlan::Aggregate {
+                group_by: group_by_ids,
+                aggs,
+                schema: agg_schema,
+                input: Box::new(plan),
+            };
+            if let Some(pred) = having_pred {
+                plan = LogicalPlan::Filter {
+                    predicate: pred,
+                    input: Box::new(plan),
+                };
+            }
+            let keys: Vec<(usize, Order)> = agg_order_keys
+                .into_iter()
+                .map(|(agg_pos, _, order)| (agg_pos, order))
+                .collect();
+            plan = LogicalPlan::Sort {
+                keys,
+                input: Box::new(plan),
+            };
+            if !stmt.distinct
+                && let Some(count) = stmt.limit
+            {
+                let fetch = count.saturating_add(stmt.offset.unwrap_or(0));
+                plan = LogicalPlan::Limit {
+                    count: fetch,
+                    input: Box::new(plan),
+                };
+            }
+            plan = LogicalPlan::Project {
+                columns: proj_positions
+                    .into_iter()
+                    .map(|p| ColumnId::new(u16::try_from(p).expect("fits in u16")))
+                    .collect(),
+                schema: proj_schema,
+                input: Box::new(plan),
+            };
+            return Ok(plan);
+        }
 
         if identity_proj {
             // Apply any column aliases directly to the Aggregate schema.
@@ -466,6 +597,27 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
                 input: Box::new(plan),
             };
         }
+
+        if !agg_order_keys.is_empty() {
+            let keys: Vec<(usize, Order)> = agg_order_keys
+                .into_iter()
+                .map(|(_, out_pos, order)| (out_pos.expect("checked projected above"), order))
+                .collect();
+            plan = LogicalPlan::Sort {
+                keys,
+                input: Box::new(plan),
+            };
+        }
+        if !stmt.distinct
+            && let Some(count) = stmt.limit
+        {
+            let fetch = count.saturating_add(stmt.offset.unwrap_or(0));
+            plan = LogicalPlan::Limit {
+                count: fetch,
+                input: Box::new(plan),
+            };
+        }
+        return Ok(plan);
     } else {
         let mut proj_cols = Vec::new();
         let mut proj_schema: Schema = Vec::new();
@@ -507,29 +659,51 @@ pub(crate) fn bind_select(reader: &impl Reader, stmt: &SelectStmt) -> Result<Log
     if !stmt.order_by.is_empty() {
         let mut keys: Vec<(usize, Order)> = Vec::with_capacity(stmt.order_by.len());
         for item in &stmt.order_by {
-            let matches: Vec<usize> = output_meta
-                .iter()
-                .enumerate()
-                .filter(|(_, (name, qual, _))| {
-                    name == &item.target.column
-                        && item.target.table.as_ref().is_none_or(|t| {
-                            qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
+            let pos = match &item.target {
+                OrderTarget::Col(col) => {
+                    let matches: Vec<usize> = output_meta
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (name, qual, _))| {
+                            name == &col.column
+                                && col.table.as_ref().is_none_or(|t| {
+                                    qual.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t))
+                                })
                         })
-                })
-                .map(|(i, _)| i)
-                .collect();
-            let pos = match matches.as_slice() {
-                [one] => *one,
-                [] => {
-                    return Err(Error::UnknownColumnName {
-                        name: item.target.column.clone(),
-                    });
+                        .map(|(i, _)| i)
+                        .collect();
+                    match matches.as_slice() {
+                        [one] => *one,
+                        [] => {
+                            return Err(Error::UnknownColumnName {
+                                name: col.column.clone(),
+                            });
+                        }
+                        _ => {
+                            return Err(invalid(format!(
+                                "ambiguous ORDER BY column {:?}",
+                                col.column
+                            )));
+                        }
+                    }
                 }
-                _ => {
-                    return Err(invalid(format!(
-                        "ambiguous ORDER BY column {:?}",
-                        item.target.column
-                    )));
+                OrderTarget::Ordinal(n) => {
+                    if *n == 0 || *n > output_meta.len() {
+                        return Err(invalid(format!(
+                            "ORDER BY position {n} is not in select list"
+                        )));
+                    }
+                    *n - 1
+                }
+                OrderTarget::Agg { .. } => {
+                    return Err(invalid(
+                        "aggregate in ORDER BY requires GROUP BY or an aggregate query",
+                    ));
+                }
+                OrderTarget::Expr(_) => {
+                    return Err(invalid(
+                        "ORDER BY expression is evaluated outside the plain planner",
+                    ));
                 }
             };
             if !output_meta[pos].2.is_orderable() {
