@@ -17,6 +17,7 @@ pub mod compact;
 pub mod encoding;
 pub mod files;
 pub mod flush;
+pub mod fsst;
 pub mod group;
 pub mod hash;
 pub mod iter;
