@@ -1286,14 +1286,7 @@ fn exec_scan_with_json_pushdown(
     plan: &super::json_pushdown::JsonSubcolPlan,
 ) -> Result<ResultSet> {
     super::record_analyze_plan(plan.plan_line());
-    let stream = reader.table_columns_json(
-        plan.table_id,
-        &plan.needed_cols,
-        &plan.range_filters,
-        &plan.text_filters,
-        &plan.json_filters,
-        &plan.json_projs,
-    )?;
+    let stream = plan.open_batches(reader)?;
 
     let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
         Err(invalid("aggregate functions are not allowed here"))
@@ -1579,14 +1572,7 @@ fn exec_agg_with_json_pushdown(
     plan: &super::json_pushdown::JsonSubcolPlan,
 ) -> Result<ResultSet> {
     super::record_analyze_plan(plan.plan_line());
-    let stream = reader.table_columns_json(
-        plan.table_id,
-        &plan.needed_cols,
-        &plan.range_filters,
-        &plan.text_filters,
-        &plan.json_filters,
-        &plan.json_projs,
-    )?;
+    let stream = plan.open_batches(reader)?;
 
     let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
         Err(invalid("nested aggregate functions are not allowed"))

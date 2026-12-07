@@ -25,13 +25,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::ops::Bound;
 
 use crate::{BoundExpr, CmpOp, Expr, Query, ResultSet};
 use rizzdb_core::profile::{self, Phase};
 use rizzdb_core::{
-    Bands, Batch, ColumnId, Error, IndexDef, Result, RowId, TableDef, TableId, TableStorage, Value,
+    Bands, Batch, ColumnId, DataType, Error, IndexDef, IndexId, Result, RowId, TableDef, TableId,
+    TableStorage, Value, ValueRange, coerce_shredded_scalar, json_extract_scalar,
+    json_extract_typed,
 };
-use rizzdb_txn::{Candidates, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn};
+use rizzdb_txn::{
+    Candidates, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn, JsonBitmapPred,
+};
 
 use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
 use crate::kernels::{Layout, select};
@@ -51,6 +56,21 @@ pub enum FacetBy {
     Band,
 }
 
+/// A typed range predicate on a JSON dot-path for [`FacetQuery`] (`ADR-0049`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonFacetRange {
+    /// Name of the `DataType::Json` column.
+    pub column: String,
+    /// Dot-separated JSON path (optional leading `"$."`).
+    pub path: String,
+    /// Target scalar SQL type (`Int64`, `Float64`, `Text`, `Bool`).
+    pub target_type: DataType,
+    /// Lower bound.
+    pub lower: Bound<Value>,
+    /// Upper bound.
+    pub upper: Bound<Value>,
+}
+
 /// A facet query on one table (spec "Query layer").
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacetQuery {
@@ -65,6 +85,14 @@ pub struct FacetQuery {
     pub selections: Vec<(String, Vec<Value>, FacetBy)>,
     /// The counted columns, each by value or by band.
     pub counts: Vec<(String, FacetBy)>,
+    /// JSON path selections (`(json_column, path, values)`): OR within `(column, path)`, AND
+    /// across facets, disjunctive (`ADR-0049`).
+    pub json_selections: Vec<(String, String, Vec<Value>)>,
+    /// Counted JSON paths (`(json_column, path)`), returned in `FacetCounts::json_columns`
+    /// (`ADR-0049`).
+    pub json_counts: Vec<(String, String)>,
+    /// Typed JSON path range filters applied to every count and `matched` (`ADR-0049`).
+    pub json_ranges: Vec<JsonFacetRange>,
     /// A forced path (no fallback); `None` chooses by rule.
     pub force: Option<FacetPath>,
     /// Phase 63: `(fulltext index, query)`: only the rows the full-text query matches are
@@ -80,6 +108,9 @@ impl FacetQuery {
             filter: None,
             selections: Vec::new(),
             counts: Vec::new(),
+            json_selections: Vec::new(),
+            json_counts: Vec::new(),
+            json_ranges: Vec::new(),
             force: None,
             text: None,
         }
@@ -118,6 +149,43 @@ impl FacetQuery {
     #[must_use]
     pub fn count(mut self, column: &str) -> Self {
         self.counts.push((column.to_owned(), FacetBy::Value));
+        self
+    }
+
+    /// Adds a disjunctive JSON path selection (`ADR-0049`): rows where `path` inside `column`
+    /// equals any of `values` (OR within `(column, path)`, AND across facets).
+    #[must_use]
+    pub fn select_json(mut self, column: &str, path: &str, values: Vec<Value>) -> Self {
+        self.json_selections
+            .push((column.to_owned(), path.to_owned(), values));
+        self
+    }
+
+    /// Adds a counted JSON path (`ADR-0049`); counts are returned in `FacetCounts::json_columns`
+    /// in the same order.
+    #[must_use]
+    pub fn count_json(mut self, column: &str, path: &str) -> Self {
+        self.json_counts.push((column.to_owned(), path.to_owned()));
+        self
+    }
+
+    /// Adds a typed JSON path range filter applied to every count and `matched` (`ADR-0049`).
+    #[must_use]
+    pub fn filter_json_range(
+        mut self,
+        column: &str,
+        path: &str,
+        target_type: DataType,
+        lower: Bound<Value>,
+        upper: Bound<Value>,
+    ) -> Self {
+        self.json_ranges.push(JsonFacetRange {
+            column: column.to_owned(),
+            path: path.to_owned(),
+            target_type,
+            lower,
+            upper,
+        });
         self
     }
 
@@ -194,6 +262,16 @@ struct FacetPlan {
     selections: Vec<(ColumnId, Vec<Value>)>,
     /// The counted columns.
     counts: Vec<ColumnId>,
+    /// Bound JSON path selections: `(json_col, norm_path, values)`.
+    json_selections: Vec<(ColumnId, String, Vec<Value>)>,
+    /// Bound counted JSON paths: `(json_col, norm_path)`.
+    json_counts: Vec<(ColumnId, String)>,
+    /// Bound JSON path range filters: `(json_col, norm_path, target_type, ValueRange)`.
+    json_ranges: Vec<(ColumnId, String, DataType, ValueRange)>,
+    /// Lowest-id live `IndexKind::JsonBitmap` for each referenced JSON column that has one.
+    json_indexes: BTreeMap<ColumnId, IndexId>,
+    /// Whether every referenced JSON column has a live `JsonBitmap` index.
+    json_indexed: bool,
     /// Phase 24b: the columns addressed by band, each with the lowest `(index, position)`
     /// that bands it and its bands.
     banded: BTreeMap<ColumnId, (IndexDef, u8, Bands)>,
@@ -228,6 +306,12 @@ impl FacetPlan {
             Some(b) => b.band_value(&v),
             None => v,
         }
+    }
+
+    fn has_json_facets(&self) -> bool {
+        !self.json_selections.is_empty()
+            || !self.json_counts.is_empty()
+            || !self.json_ranges.is_empty()
     }
 }
 
@@ -373,6 +457,99 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         .iter()
         .map(|(name, _)| column(name))
         .collect::<Result<Vec<_>>>()?;
+    // Bind JSON path selections, counts, and typed range filters (`ADR-0049`).
+    let json_col = |name: &str| -> Result<ColumnId> {
+        let c = column(name)?;
+        if def.columns[c.index()].data_type != DataType::Json {
+            return Err(invalid(format!("column {name:?} is not of type Json")));
+        }
+        Ok(c)
+    };
+    let norm_json_path = |raw: &str| -> Result<String> {
+        let p = raw.strip_prefix("$.").unwrap_or(raw);
+        if p.is_empty() {
+            return Err(invalid("empty JSON facet path".to_owned()));
+        }
+        Ok(p.to_owned())
+    };
+    let mut json_selections: Vec<(ColumnId, String, Vec<Value>)> =
+        Vec::with_capacity(q.json_selections.len());
+    for (col_name, raw_path, values) in &q.json_selections {
+        let c = json_col(col_name)?;
+        let path = norm_json_path(raw_path)?;
+        if json_selections
+            .iter()
+            .any(|(x, p, _)| *x == c && *p == path)
+        {
+            return Err(invalid(format!(
+                "two selections on JSON path {col_name}.{path}"
+            )));
+        }
+        json_selections.push((c, path, values.clone()));
+    }
+    let mut json_counts: Vec<(ColumnId, String)> = Vec::with_capacity(q.json_counts.len());
+    for (col_name, raw_path) in &q.json_counts {
+        let c = json_col(col_name)?;
+        let path = norm_json_path(raw_path)?;
+        json_counts.push((c, path));
+    }
+    let mut json_ranges: Vec<(ColumnId, String, DataType, ValueRange)> =
+        Vec::with_capacity(q.json_ranges.len());
+    for jr in &q.json_ranges {
+        let c = json_col(&jr.column)?;
+        let path = norm_json_path(&jr.path)?;
+        if !matches!(
+            jr.target_type,
+            DataType::Int64 | DataType::Float64 | DataType::Text | DataType::Bool
+        ) {
+            return Err(invalid(format!(
+                "unsupported JSON range target type {:?}",
+                jr.target_type
+            )));
+        }
+        for b in [&jr.lower, &jr.upper] {
+            if let Bound::Included(v) | Bound::Excluded(v) = b
+                && !jr.target_type.admits(v)
+            {
+                return Err(invalid(format!(
+                    "{v:?} is not admitted by JSON range type {:?}",
+                    jr.target_type
+                )));
+            }
+        }
+        json_ranges.push((
+            c,
+            path,
+            jr.target_type,
+            ValueRange {
+                column: c,
+                lower: jr.lower.clone(),
+                upper: jr.upper.clone(),
+            },
+        ));
+    }
+    let mut json_cols_used: BTreeSet<ColumnId> = BTreeSet::new();
+    for (c, _, _) in &json_selections {
+        json_cols_used.insert(*c);
+    }
+    for (c, _) in &json_counts {
+        json_cols_used.insert(*c);
+    }
+    for (c, _, _, _) in &json_ranges {
+        json_cols_used.insert(*c);
+    }
+    let mut json_indexes: BTreeMap<ColumnId, IndexId> = BTreeMap::new();
+    for &c in &json_cols_used {
+        if let Some(idx) = indexes
+            .iter()
+            .filter(|i| i.json_bitmap_column() == Some(c))
+            .min_by_key(|i| i.id)
+        {
+            json_indexes.insert(c, idx.id);
+        }
+    }
+    let has_json_facets = !json_cols_used.is_empty();
+    let json_indexed = json_cols_used.iter().all(|c| json_indexes.contains_key(c));
     // A column's position: the banded one it resolved to, else the lowest unbanded one.
     let position_of = |c: ColumnId| match banded.get(&c) {
         Some((index, p, _)) => Some(IndexColumn::new(index.id, *p)),
@@ -397,7 +574,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         (a, b) => a.or(b),
     };
     let rows_not = ranged.rows_not;
-    let request = (|| {
+    let request_raw = (|| {
         Some(FacetRequest {
             rows: rows.clone(),
             rows_not: rows_not.clone(),
@@ -415,37 +592,50 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
                 .map(|c| position_of(*c))
                 .collect::<Option<_>>()?,
         })
-    })()
-    // A request naming no index is not one (`Scan`, or the engine's error when forced).
-    .filter(|r| {
-        q.force.is_some()
+    })();
+    let scalar_all_indexed = request_raw.is_some();
+    // A request naming no scalar index is omitted unless forced on a scalar-only query.
+    let request = request_raw.filter(|r| {
+        (q.force.is_some() && !has_json_facets)
             || !(r.filters.is_empty() && r.counts.is_empty() && r.selections.is_empty())
     });
     let mut needed: Vec<ColumnId> = selections.iter().map(|(c, _)| *c).collect();
     needed.extend(&counts);
+    needed.extend(&json_cols_used);
     if let Some(f) = &filter {
         f.columns(&mut needed);
     }
     needed.sort_unstable();
     needed.dedup();
     let mut estimate = None;
-    let path = match (q.force, &request) {
-        (Some(FacetPath::Bitmap), None) | (Some(FacetPath::Fetch), None) => {
+    let can_bitmap = if has_json_facets {
+        scalar_all_indexed && json_indexed
+    } else {
+        request.is_some()
+    };
+    let path = match (q.force, can_bitmap, &request) {
+        (Some(FacetPath::Bitmap), false, _) => {
             return Err(invalid(format!(
                 "a selection or counted column of {:?} has no bitmap index",
                 def.name
             )));
         }
-        (Some(FacetPath::Bitmap), Some(_)) if residual.is_some() => {
+        (Some(FacetPath::Fetch), _, None) if !has_json_facets || !json_indexed => {
+            return Err(invalid(format!(
+                "a selection or counted column of {:?} has no bitmap index",
+                def.name
+            )));
+        }
+        (Some(FacetPath::Bitmap), true, _) if residual.is_some() => {
             return Err(invalid(format!(
                 "the bitmap facet path cannot answer the filter conjunct {}",
                 expr_text(&def, residual.as_ref().expect("a residual"))
             )));
         }
-        (Some(path), _) => path,
-        (None, None) => FacetPath::Scan,
-        (None, Some(_)) if residual.is_none() => FacetPath::Bitmap,
-        (None, Some(r)) => {
+        (Some(path), _, _) => path,
+        (None, true, _) if residual.is_none() => FacetPath::Bitmap,
+        (None, _, None) => FacetPath::Scan,
+        (None, _, Some(r)) => {
             estimate = reader.facet_candidates_estimate(r);
             let mut filter_conjuncts = 0usize;
             if let Some(f) = &filter {
@@ -478,6 +668,11 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         residual,
         selections,
         counts,
+        json_selections,
+        json_counts,
+        json_ranges,
+        json_indexes,
+        json_indexed,
         banded,
         request,
         needed,
@@ -882,11 +1077,260 @@ fn ordered_ranges(
     Ok(out)
 }
 
+fn match_json_row_values(val: &Value, path: &str, values: &[Value]) -> bool {
+    let Value::Json(j) = val else {
+        return false;
+    };
+    let Ok(Some(sv)) = json_extract_scalar(j, path) else {
+        return false;
+    };
+    values.iter().any(|target| {
+        if sv == *target {
+            return true;
+        }
+        match target {
+            Value::Float64(_) => coerce_shredded_scalar(&sv, DataType::Float64) == *target,
+            Value::Text(_) => coerce_shredded_scalar(&sv, DataType::Text) == *target,
+            _ => false,
+        }
+    })
+}
+
+fn match_json_row_range(
+    val: &Value,
+    path: &str,
+    target_type: DataType,
+    range: &ValueRange,
+) -> bool {
+    let Value::Json(j) = val else {
+        return false;
+    };
+    let Ok(extracted) = json_extract_typed(j, path, target_type) else {
+        return false;
+    };
+    if extracted == Value::Null {
+        return false;
+    }
+    let lo_ok = match &range.lower {
+        Bound::Unbounded => true,
+        Bound::Included(l) => extracted >= *l,
+        Bound::Excluded(l) => extracted > *l,
+    };
+    if !lo_ok {
+        return false;
+    }
+    match &range.upper {
+        Bound::Unbounded => true,
+        Bound::Included(u) => extracted <= *u,
+        Bound::Excluded(u) => extracted < *u,
+    }
+}
+
+/// Evaluates all JSON range + selection predicates on `plan` via live `JsonBitmap` indexes,
+/// returning per-column `Candidates` and their intersection.
+fn eval_json_by_col(
+    reader: &impl Reader,
+    plan: &FacetPlan,
+    include_selections: bool,
+) -> Result<BTreeMap<ColumnId, Candidates>> {
+    let mut by_col: BTreeMap<ColumnId, Vec<JsonBitmapPred<'_>>> = BTreeMap::new();
+    for (c, path, ty, range) in &plan.json_ranges {
+        by_col.entry(*c).or_default().push(JsonBitmapPred::Range {
+            path,
+            target_type: *ty,
+            range,
+        });
+    }
+    if include_selections {
+        for (c, path, values) in &plan.json_selections {
+            by_col
+                .entry(*c)
+                .or_default()
+                .push(JsonBitmapPred::Values { path, values });
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (c, preds) in by_col {
+        let idx = *plan
+            .json_indexes
+            .get(&c)
+            .expect("json_indexed checked before calling eval_json_by_col");
+        let set = reader.json_bitmap_eval(idx, &preds)?;
+        out.insert(c, set);
+    }
+    Ok(out)
+}
+
+fn intersect_candidates(a: Option<Candidates>, b: Option<Candidates>) -> Option<Candidates> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.and(&y)),
+        (x, y) => x.or(y),
+    }
+}
+
+/// Executes `FacetPath::Bitmap` when `plan.has_json_facets()` is true (`ADR-0049`).
+fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Result<FacetCounts> {
+    let json_by_col = eval_json_by_col(reader, plan, true)?;
+    let mut json_all: Option<Candidates> = None;
+    for set in json_by_col.values() {
+        json_all = Some(match json_all {
+            Some(prev) => prev.and(set),
+            None => set.clone(),
+        });
+    }
+
+    // 1. Scalar facet counts + `matched` (when scalar request is present).
+    let mut result = if let Some(req) = &plan.request {
+        let mut scalar_req = req.clone();
+        scalar_req.rows = intersect_candidates(scalar_req.rows, json_all.clone());
+        if plan.forced {
+            reader.facet_counts_filtered(&scalar_req)?
+        } else {
+            reader.try_facet_counts_filtered(&scalar_req)?
+        }
+    } else {
+        FacetCounts {
+            matched: 0,
+            columns: Vec::new(),
+            json_columns: Vec::new(),
+            bands: Vec::new(),
+            rows_fetched: 0,
+        }
+    };
+
+    // 2. Disjunctive JSON path counts (and `matched` when there was no scalar request).
+    if plan.json_counts.is_empty() {
+        if plan.request.is_none() {
+            // Pure JSON filter/selection query with no counts: compute exact `matched`.
+            let combined = intersect_candidates(plan.rows.clone(), json_all);
+            result.matched = match (combined, &plan.rows_not) {
+                (Some(mut c), Some(not)) => {
+                    let mut bm = c.to_u32();
+                    bm -= &not.to_u32();
+                    c = Candidates::from_u32(&bm);
+                    usize::try_from(c.len()).unwrap_or(usize::MAX)
+                }
+                (Some(c), None) => usize::try_from(c.len()).unwrap_or(usize::MAX),
+                (None, _) => {
+                    // Only possible if a JSON column was referenced without ranges/selections/counts.
+                    0
+                }
+            };
+        }
+        return Ok(result);
+    }
+
+    // Compute exact scalar base rows (all scalar filters + ALL scalar selections + FTS/ordered ranges).
+    let (scalar_base, scalar_base_not) = if plan.conds.is_empty() && plan.selections.is_empty() {
+        (plan.rows.clone(), plan.rows_not.clone())
+    } else {
+        let req = plan
+            .request
+            .as_ref()
+            .expect("scalar conditions imply a scalar request");
+        let base_req = FacetRequest {
+            table: plan.table,
+            rows: plan.rows.clone(),
+            rows_not: plan.rows_not.clone(),
+            filters: req.filters.clone(),
+            selections: req.selections.clone(),
+            counts: Vec::new(),
+        };
+        match reader.try_facet_matched_rows(&base_req)? {
+            Some(rows) => (Some(rows), None),
+            None => {
+                // Transaction has uncommitted writes on the table: evaluate exact counts from
+                // scalar candidates overlaid with own writes.
+                let batch = if plan.forced {
+                    reader.facet_candidates(req, &plan.needed)?
+                } else {
+                    reader.try_facet_candidates(req, &plan.needed)?
+                };
+                crate::budget::charge_batch(&batch);
+                crate::budget::check()?;
+                return Ok(fetch_counts(plan, &batch));
+            }
+        }
+    };
+
+    // Group counted JSON paths by JSON column while preserving original output order.
+    let mut counts_by_col: BTreeMap<ColumnId, Vec<(usize, String)>> = BTreeMap::new();
+    for (idx, (c, path)) in plan.json_counts.iter().enumerate() {
+        counts_by_col
+            .entry(*c)
+            .or_default()
+            .push((idx, path.clone()));
+    }
+
+    let mut json_columns = vec![Vec::new(); plan.json_counts.len()];
+    let mut single_col_matched: Option<usize> = None;
+    for (col, entries) in &counts_by_col {
+        let idx = *plan
+            .json_indexes
+            .get(col)
+            .expect("json_indexed checked before calling bitmap_json_counts");
+        let mut col_base = scalar_base.clone();
+        for (other_col, other_set) in &json_by_col {
+            if other_col != col {
+                col_base = intersect_candidates(col_base, Some(other_set.clone()));
+            }
+        }
+        let col_ranges: Vec<(String, DataType, ValueRange)> = plan
+            .json_ranges
+            .iter()
+            .filter(|(c, ..)| c == col)
+            .map(|(_, p, ty, r)| (p.clone(), *ty, r.clone()))
+            .collect();
+        let col_sels: Vec<(String, Vec<Value>)> = plan
+            .json_selections
+            .iter()
+            .filter(|(c, ..)| c == col)
+            .map(|(_, p, vs)| (p.clone(), vs.clone()))
+            .collect();
+        let col_paths: Vec<String> = entries.iter().map(|(_, p)| p.clone()).collect();
+        let jres = reader.json_bitmap_facet_counts(
+            idx,
+            col_base.as_ref(),
+            scalar_base_not.as_ref(),
+            &col_ranges,
+            &col_sels,
+            &col_paths,
+        )?;
+        result.rows_fetched += jres.rows_fetched;
+        if counts_by_col.len() == 1 {
+            single_col_matched = Some(jres.matched);
+        }
+        for ((out_idx, _), vals) in entries.iter().zip(jres.columns) {
+            json_columns[*out_idx] = vals;
+        }
+    }
+    result.json_columns = json_columns;
+    if plan.request.is_none() {
+        if let Some(m) = single_col_matched {
+            result.matched = m;
+        } else {
+            let mut bm = match intersect_candidates(scalar_base, json_all) {
+                Some(c) => c.to_u32(),
+                None => {
+                    let first_idx = *plan.json_indexes.values().next().expect("at least one");
+                    reader.json_bitmap_eval(first_idx, &[])?.to_u32()
+                }
+            };
+            if let Some(not) = &scalar_base_not {
+                bm -= &not.to_u32();
+            }
+            result.matched = usize::try_from(bm.len()).unwrap_or(usize::MAX);
+        }
+    }
+    Ok(result)
+}
+
 /// The counts of the `Fetch` and `Scan` paths, folded batch by batch.
 struct Counter<'p> {
     plan: &'p FacetPlan,
     matched: usize,
     columns: Vec<BTreeMap<Value, usize>>,
+    json_columns: Vec<BTreeMap<Value, usize>>,
     rows: usize,
 }
 
@@ -896,6 +1340,7 @@ impl<'p> Counter<'p> {
             plan,
             matched: 0,
             columns: vec![BTreeMap::new(); plan.counts.len()],
+            json_columns: vec![BTreeMap::new(); plan.json_counts.len()],
             rows: 0,
         }
     }
@@ -913,6 +1358,14 @@ impl<'p> Counter<'p> {
         if let Some(not) = &plan.rows_not {
             rows.retain(|&r| !not.contains(batch.row_ids[r].sequence));
         }
+        if !plan.json_ranges.is_empty() {
+            rows.retain(|&r| {
+                plan.json_ranges.iter().all(|(c, path, ty, range)| {
+                    let val = layout.column(batch, *c).get(r);
+                    match_json_row_range(&val, path, *ty, range)
+                })
+            });
+        }
         let selected: Vec<_> = plan
             .selections
             .iter()
@@ -923,19 +1376,51 @@ impl<'p> Counter<'p> {
             .iter()
             .map(|c| (*c, layout.column(batch, *c)))
             .collect();
+        let json_selected: Vec<_> = plan
+            .json_selections
+            .iter()
+            .map(|(c, path, values)| (*c, path.as_str(), values, layout.column(batch, *c)))
+            .collect();
+        let json_counted: Vec<_> = plan
+            .json_counts
+            .iter()
+            .map(|(c, path)| (*c, path.as_str(), layout.column(batch, *c)))
+            .collect();
         let mut meets = vec![false; selected.len()];
+        let mut json_meets = vec![false; json_selected.len()];
         // Phase 24b: a column addressed by band is compared and counted by its band.
         for r in rows {
             for (m, (c, values, column)) in meets.iter_mut().zip(&selected) {
                 *m = values.contains(&plan.code(*c, column.get(r)));
             }
-            if meets.iter().all(|m| *m) {
+            for (m, (_, path, values, column)) in json_meets.iter_mut().zip(&json_selected) {
+                *m = match_json_row_values(&column.get(r), path, values);
+            }
+            let all_scalar = meets.iter().all(|m| *m);
+            let all_json = json_meets.iter().all(|m| *m);
+            if all_scalar && all_json {
                 self.matched += 1;
             }
-            for (counts, (c, column)) in self.columns.iter_mut().zip(&counted) {
-                let meets_others = selected.iter().zip(&meets).all(|((s, ..), m)| *m || s == c);
-                if meets_others {
-                    *counts.entry(plan.code(*c, column.get(r))).or_default() += 1;
+            if all_json {
+                for (counts, (c, column)) in self.columns.iter_mut().zip(&counted) {
+                    let meets_others = selected.iter().zip(&meets).all(|((s, ..), m)| *m || s == c);
+                    if meets_others {
+                        *counts.entry(plan.code(*c, column.get(r))).or_default() += 1;
+                    }
+                }
+            }
+            if all_scalar {
+                for (counts, (c, path, column)) in self.json_columns.iter_mut().zip(&json_counted) {
+                    let meets_others = json_selected
+                        .iter()
+                        .zip(&json_meets)
+                        .all(|((sc, sp, ..), m)| *m || (sc == c && sp == path));
+                    if meets_others
+                        && let Value::Json(j) = column.get(r)
+                        && let Ok(Some(sv)) = json_extract_scalar(&j, path)
+                    {
+                        *counts.entry(sv).or_default() += 1;
+                    }
                 }
             }
         }
@@ -946,6 +1431,11 @@ impl<'p> Counter<'p> {
             matched: self.matched,
             columns: self
                 .columns
+                .into_iter()
+                .map(|c| c.into_iter().collect())
+                .collect(),
+            json_columns: self
+                .json_columns
                 .into_iter()
                 .map(|c| c.into_iter().collect())
                 .collect(),
@@ -1000,7 +1490,12 @@ pub fn facets(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, Face
     profile::count(profile::Counter::FacetCandidates, counts.matched as u64);
     profile::count(
         profile::Counter::FacetValues,
-        counts.columns.iter().map(|c| c.len() as u64).sum(),
+        counts.columns.iter().map(|c| c.len() as u64).sum::<u64>()
+            + counts
+                .json_columns
+                .iter()
+                .map(|c| c.len() as u64)
+                .sum::<u64>(),
     );
     Ok((counts, path))
 }
@@ -1011,11 +1506,15 @@ fn facets_on_path(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, 
     let not_covered = |e: &Error| matches!(e, Error::NotCovered { .. });
     match plan.path {
         FacetPath::Bitmap => {
-            let r = request.expect("a request");
-            let counts = if plan.forced {
-                reader.facet_counts_filtered(r)
+            let counts = if plan.has_json_facets() {
+                bitmap_json_counts(reader, &plan)
             } else {
-                reader.try_facet_counts_filtered(r)
+                let r = request.expect("a request");
+                if plan.forced {
+                    reader.facet_counts_filtered(r)
+                } else {
+                    reader.try_facet_counts_filtered(r)
+                }
             };
             match counts {
                 Err(e) if !plan.forced && not_covered(&e) => {
@@ -1025,11 +1524,69 @@ fn facets_on_path(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, 
             }
         }
         FacetPath::Fetch => {
-            let r = request.expect("a request");
-            let batch = if plan.forced {
-                reader.facet_candidates(r, &plan.needed)
+            let batch = if let Some(r) = request {
+                // On Fetch, restrict candidates by JSON ranges (which apply to every count),
+                // leaving JSON selections for disjunctive evaluation in `Counter::fold`.
+                let mut fetch_req = r.clone();
+                if plan.has_json_facets() && plan.json_indexed && !plan.json_ranges.is_empty() {
+                    match eval_json_by_col(reader, &plan, false) {
+                        Ok(by_col) => {
+                            for set in by_col.values() {
+                                fetch_req.rows =
+                                    intersect_candidates(fetch_req.rows, Some(set.clone()));
+                            }
+                        }
+                        Err(e) if !plan.forced && not_covered(&e) => {
+                            return Ok((scan_counts(reader, &plan)?, FacetPath::Scan));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if plan.forced {
+                    reader.facet_candidates(&fetch_req, &plan.needed)
+                } else {
+                    reader.try_facet_candidates(&fetch_req, &plan.needed)
+                }
             } else {
-                reader.try_facet_candidates(r, &plan.needed)
+                // Pure JSON query on Fetch: fetch candidate rows matching JSON ranges (or all live
+                // rows from the JSON bitmap when no range exists) and evaluate disjunctive counts.
+                let cand = if !plan.json_ranges.is_empty() {
+                    let by_col = match eval_json_by_col(reader, &plan, false) {
+                        Ok(m) => m,
+                        Err(e) if !plan.forced && not_covered(&e) => {
+                            return Ok((scan_counts(reader, &plan)?, FacetPath::Scan));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let mut acc = plan.rows.clone();
+                    for set in by_col.values() {
+                        acc = intersect_candidates(acc, Some(set.clone()));
+                    }
+                    acc
+                } else if let Some(first_idx) = plan.json_indexes.values().next().copied() {
+                    match reader.json_bitmap_eval(first_idx, &[]) {
+                        Ok(live) => intersect_candidates(plan.rows.clone(), Some(live)),
+                        Err(e) if !plan.forced && not_covered(&e) => {
+                            return Ok((scan_counts(reader, &plan)?, FacetPath::Scan));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+                match cand {
+                    Some(c) => {
+                        let ids: Vec<RowId> = c
+                            .iter()
+                            .filter(|&seq| {
+                                plan.rows_not.as_ref().is_none_or(|not| !not.contains(seq))
+                            })
+                            .map(RowId::new)
+                            .collect();
+                        reader.fetch_rows_columns(plan.table, &ids, &plan.needed)
+                    }
+                    None => return Ok((scan_counts(reader, &plan)?, FacetPath::Scan)),
+                }
             };
             match batch {
                 Err(e) if !plan.forced && not_covered(&e) => {
@@ -1081,8 +1638,25 @@ pub fn facet_rows(
 ) -> Result<FacetRows> {
     let mut query = q.clone();
     query.counts.clear();
+    query.json_counts.clear();
     query.force = None;
-    let plan = profile::timed(Phase::Plan, || plan_facets(reader, &query))?;
+    let mut plan = profile::timed(Phase::Plan, || plan_facets(reader, &query))?;
+    let mut json_applied_in_rows = !plan.has_json_facets();
+    if plan.has_json_facets() && plan.json_indexed {
+        match eval_json_by_col(reader, &plan, true) {
+            Ok(by_col) => {
+                for set in by_col.values() {
+                    plan.rows = intersect_candidates(plan.rows.take(), Some(set.clone()));
+                }
+                if let Some(req) = &mut plan.request {
+                    req.rows.clone_from(&plan.rows);
+                }
+                json_applied_in_rows = true;
+            }
+            Err(Error::NotCovered { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
     let column = |name: &str| {
         plan.def
             .live_column_named(name)
@@ -1123,10 +1697,14 @@ pub fn facet_rows(
     // Phase 68 (ISS-0040): when the engine request is the whole query, its rows as a set (no row
     // read), and the page from the set: BM25 within it, or the sort column's ordered index
     // walked within it, or the rows' sort columns alone.
-    let whole = match (&plan.request, &request) {
-        (Some(r), _) if plan.residual.is_none() => Some(r),
-        (None, Some(r)) if plan.filter.is_none() && plan.selections.is_empty() => Some(r),
-        _ => None,
+    let whole = if json_applied_in_rows {
+        match (&plan.request, &request) {
+            (Some(r), _) if plan.residual.is_none() => Some(r),
+            (None, Some(r)) if plan.filter.is_none() && plan.selections.is_empty() => Some(r),
+            _ => None,
+        }
+    } else {
+        None
     };
     let matched = match whole.map(|r| reader.try_facet_matched_rows(r)) {
         Some(Ok(set)) => set,
@@ -1632,6 +2210,12 @@ fn plan_select(plan: &FacetPlan, batch: &Batch, layout: &Layout<'_>) -> Vec<usiz
         plan.selections
             .iter()
             .all(|(c, values)| values.contains(&plan.code(*c, layout.column(batch, *c).get(r))))
+            && plan.json_ranges.iter().all(|(c, path, ty, range)| {
+                match_json_row_range(&layout.column(batch, *c).get(r), path, *ty, range)
+            })
+            && plan.json_selections.iter().all(|(c, path, values)| {
+                match_json_row_values(&layout.column(batch, *c).get(r), path, values)
+            })
     });
     rows
 }

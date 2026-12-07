@@ -47,13 +47,13 @@ pub use metrics::DatabaseMetrics;
 pub use rizzdb_core::{DataType, Error, Result, Timestamp, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{
-    Expr, FacetBy, FacetPath, FacetQuery, Order, QueryMemoryPool, ResultSet, SqlQueryStats,
-    SqlResult, col, lit,
+    Expr, FacetBy, FacetPath, FacetQuery, JsonFacetRange, Order, QueryMemoryPool, ResultSet,
+    SqlQueryStats, SqlResult, col, lit,
 };
 pub use rizzdb_txn::{
     BackupReport, BlockCacheMetrics, Durability, EngineMetrics, FacetCounts, FtsIndex,
-    FtsSearchResult, FtsStats, Horizons, IndexMetrics, LsmStats, PinAge, PinAges, RetentionStats,
-    ScanStats, Session, fts_tokenize,
+    FtsSearchResult, FtsStats, Horizons, IndexMetrics, JsonBitmapStats, LsmStats, PinAge, PinAges,
+    RetentionStats, ScanStats, Session, fts_tokenize,
 };
 
 /// Default physical storage layout for newly created tables.
@@ -456,6 +456,12 @@ impl Database {
     /// Returns live statistics (`doc_count`, `vocab_size`, `memory_bytes`) for a `FULLTEXT` index.
     pub fn fts_stats(&self, index_name: &str) -> Result<FtsStats> {
         self.engine.fts_stats(index_name)
+    }
+
+    /// Returns statistics (`doc_count`, `path_count`, `value_count`, `memory_bytes`) for a live
+    /// dynamic JSON path bitmap index (`ADR-0049`).
+    pub fn json_bitmap_stats(&self, index_name: &str) -> Result<JsonBitmapStats> {
+        self.engine.json_bitmap_stats(index_name)
     }
 
     /// Opens (or creates) a durable, `bitmapist`-style [`events::EventStore`] backed by

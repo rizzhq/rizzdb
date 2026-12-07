@@ -301,6 +301,7 @@ impl EngineInner {
                 build_failures: std::sync::Mutex::default(),
             },
             fts: crate::fts::FtsStore::new(),
+            json_bitmaps: crate::json_bitmap::JsonBitmapStore::new(),
             close: crate::close::CloseState::default(),
             dir_lock: None,
         }

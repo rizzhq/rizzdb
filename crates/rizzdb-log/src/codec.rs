@@ -1044,6 +1044,10 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
                 w.u16(c.get());
             }
         }
+        IndexKind::JsonBitmap { column } => {
+            w.u8(5);
+            w.u16(column.get());
+        }
     }
 }
 
@@ -1104,6 +1108,9 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
                     unique,
                 }
             }
+            5 => IndexKind::JsonBitmap {
+                column: ColumnId::new(r.u16()?),
+            },
             t => return Err(format!("invalid index kind {t}")),
         },
     })
@@ -2375,12 +2382,19 @@ mod tests {
         expected.extend_from_slice(&[3, 2, 2, 0, 3, 1]);
         assert_eq!(encode_record(&fulltext), expected);
         assert_eq!(decode_record(&expected), Ok(fulltext));
+        let json_bm = rec(CatalogChange::CreateIndex(index(IndexKind::JsonBitmap {
+            column: ColumnId::new(0x0104),
+        })));
+        let mut expected = def_head();
+        expected.extend_from_slice(&[5, 4, 1]);
+        assert_eq!(encode_record(&json_bm), expected);
+        assert_eq!(decode_record(&expected), Ok(json_bm));
         let mut bad_kind = def_head();
-        bad_kind.extend_from_slice(&[5, 0]);
+        bad_kind.extend_from_slice(&[6, 0]);
         assert!(
             decode_record(&bad_kind)
                 .unwrap_err()
-                .contains("invalid index kind 5")
+                .contains("invalid index kind 6")
         );
         for (tag, change) in [
             (

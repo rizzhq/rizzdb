@@ -87,7 +87,9 @@ impl EngineInner {
             self.send_event(&event);
         }
         result?;
-        self.fts.persist_dirty(self.vfs.as_ref(), self.visible_ts())
+        let ts = self.visible_ts();
+        self.fts.persist_dirty(self.vfs.as_ref(), ts)?;
+        self.json_bitmaps.persist_dirty(self.vfs.as_ref(), ts)
     }
 
     /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one

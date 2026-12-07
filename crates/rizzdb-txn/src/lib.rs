@@ -32,6 +32,7 @@ mod facets;
 pub mod fts;
 mod handover;
 mod index;
+pub mod json_bitmap;
 pub mod locks;
 #[cfg(all(test, loom))]
 mod loom_read_guard;
@@ -78,6 +79,7 @@ pub use executor::SeededExecutor;
 pub use executor::{DEFAULT_TICK, Executor, PoolStats, Step, TaskHandle, TaskName, WorkerPool};
 pub use fts::{FtsHits, FtsStats};
 pub use index::IndexStats;
+pub use json_bitmap::{JsonBitmapPred, JsonFacetResult};
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
 pub use ordered::IndexEntries;
@@ -96,6 +98,7 @@ pub use rizzdb_index::facets::{
     BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn,
 };
 pub use rizzdb_index::fts::{FtsIndex, FtsSearchResult, tokenize as fts_tokenize};
+pub use rizzdb_index::json_bitmap::{JsonBitmapIndex, JsonBitmapStats};
 pub use rizzdb_index::ordered::IndexKeep;
 pub use rizzdb_index::pbitmap::Candidates;
 pub use rizzdb_index::rep::Lifecycle;
@@ -462,6 +465,7 @@ impl Engine {
         config.resolve_preallocation(vfs.as_ref());
         let engine = Self::start(recovery::open(vfs, config)?, dir_lock);
         engine.inner.load_or_rebuild_fts()?;
+        engine.inner.load_or_rebuild_json_bitmaps()?;
         Ok(engine)
     }
 }
@@ -499,6 +503,8 @@ pub struct EngineInner {
     builds: IndexBuilds,
     /// Phase 58: engine-managed persistent full-text search indexes (`FtsStore`).
     pub(crate) fts: fts::FtsStore,
+    /// Engine-managed persistent dynamic JSON path bitmap indexes (`ADR-0049`).
+    pub(crate) json_bitmaps: json_bitmap::JsonBitmapStore,
     /// The close's `closed` flag and storage gate (Phase 26, ADR-0039 decision 3;
     /// `crate::close`).
     pub(crate) close: close::CloseState,
@@ -929,6 +935,7 @@ impl EngineInner {
                     .apply(&record, &images, &self.locks, &self.reps.sync_stats);
                 if let Record::Commit(c) = &record {
                     self.fts.apply_commit(c, &images);
+                    self.json_bitmaps.apply_commit(c, &images);
                 }
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.publish(&record, &images);
@@ -1077,7 +1084,11 @@ impl EngineInner {
             executor.shutdown();
         }
         // (4)
-        if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), self.visible_ts()) {
+        let close_ts = self.visible_ts();
+        if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), close_ts) {
+            first.get_or_insert(e);
+        }
+        if let Err(e) = self.json_bitmaps.persist_dirty(self.vfs.as_ref(), close_ts) {
             first.get_or_insert(e);
         }
         if let Err(e) = self.seal_on_close() {

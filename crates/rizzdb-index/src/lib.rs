@@ -28,6 +28,7 @@ pub mod codes;
 pub mod facets;
 pub mod file;
 pub mod fts;
+pub mod json_bitmap;
 pub mod keep;
 pub mod ordered;
 pub mod pbitmap;

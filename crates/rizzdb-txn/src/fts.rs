@@ -53,24 +53,46 @@ pub(crate) fn fts_filename(id: IndexId) -> String {
     format!("fts-{:08}.fts", id.get())
 }
 
+/// Appends text extracted from column `c` of `row` into `out` (space-separated).
+/// For `Value::Json`, appends all leaf string values flattened up to `MAX_JSON_FLATTEN_DEPTH`
+/// (`ADR-0049`).
+fn append_col_text(row: &Row, c: ColumnId, out: &mut String) {
+    match row.get(c) {
+        Some(Value::Text(s)) if !s.is_empty() => {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(s);
+        }
+        Some(Value::Json(j)) => {
+            if let Ok(pairs) =
+                rizzdb_core::json_flatten_scalars(j, rizzdb_core::MAX_JSON_FLATTEN_DEPTH)
+            {
+                for (_, val) in pairs {
+                    if let Value::Text(s) = val
+                        && !s.is_empty()
+                    {
+                        if !out.is_empty() {
+                            out.push(' ');
+                        }
+                        out.push_str(&s);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Extracts `(title, body)` text from `row` for `columns` (`columns[0]` = title, `columns[1..]` = body).
 fn extract_title_body(row: &Row, columns: &[ColumnId]) -> (String, String) {
-    let col_str = |c: ColumnId| -> &str {
-        match row.get(c) {
-            Some(Value::Text(s)) => s.as_ref(),
-            _ => "",
-        }
-    };
-    let title = columns.first().map_or("", |&c| col_str(c)).to_owned();
+    let mut title = String::new();
+    if let Some(&c) = columns.first() {
+        append_col_text(row, c, &mut title);
+    }
     let mut body = String::new();
-    for (i, &c) in columns.iter().skip(1).enumerate() {
-        let s = col_str(c);
-        if !s.is_empty() {
-            if i > 0 && !body.is_empty() {
-                body.push(' ');
-            }
-            body.push_str(s);
-        }
+    for &c in columns.iter().skip(1) {
+        append_col_text(row, c, &mut body);
     }
     (title, body)
 }

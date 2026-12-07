@@ -6061,3 +6061,551 @@ fn json_shredded_subcolumn_pushdown_zone_pruning_and_overlay() {
         tx.commit().unwrap();
     }
 }
+
+#[test]
+fn json_fulltext_index_searches_json_leaf_strings_across_mutations_and_reopen() {
+    let vfs = Arc::new(SimVfs::new(9700));
+    {
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE catalog (id INT PRIMARY KEY, name TEXT NOT NULL, specs JSON NOT NULL)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE FULLTEXT INDEX idx_catalog_fts ON catalog (name, specs)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            r#"INSERT INTO catalog VALUES
+                (1, 'Apex Book 16', JSON '{"processor":"M4 Max","panel":"OLED 120Hz","nested":{"gpu":"RTX 4090"}}'),
+                (2, 'Solstice Cans', JSON '{"driver":"Planar Magnetic","codec":"LDAC"}'),
+                (3, 'Kinetix Display', JSON '{"panel":"QD-OLED","resolution":"4K UHD"}')"#,
+        )
+        .unwrap();
+
+        let hits = engine.fts_search("idx_catalog_fts", "oled", 10).unwrap();
+        assert_eq!(hits.total_hits, 2);
+
+        let hits = engine.fts_search("idx_catalog_fts", "4090", 10).unwrap();
+        assert_eq!(hits.total_hits, 1);
+
+        // Update JSON and delete a row: FTS stays in sync.
+        execute_sql(
+            &engine,
+            r#"UPDATE catalog SET specs = JSON '{"processor":"M4 Max","panel":"Mini-LED","nested":{"gpu":"Radeon RX"}}' WHERE id = 1"#,
+        )
+        .unwrap();
+        execute_sql(&engine, "DELETE FROM catalog WHERE id = 2").unwrap();
+
+        assert_eq!(
+            engine
+                .fts_search("idx_catalog_fts", "4090", 10)
+                .unwrap()
+                .total_hits,
+            0
+        );
+        assert_eq!(
+            engine
+                .fts_search("idx_catalog_fts", "radeon", 10)
+                .unwrap()
+                .total_hits,
+            1
+        );
+        assert_eq!(
+            engine
+                .fts_search("idx_catalog_fts", "planar", 10)
+                .unwrap()
+                .total_hits,
+            0
+        );
+        assert_eq!(
+            engine
+                .fts_search("idx_catalog_fts", "oled", 10)
+                .unwrap()
+                .total_hits,
+            1
+        );
+
+        engine.checkpoint().unwrap();
+        engine.close().unwrap();
+    }
+
+    // Reopen and confirm persisted FTS reflects JSON leaf strings.
+    let engine = Engine::open(vfs, EngineConfig::default()).unwrap();
+    assert_eq!(
+        engine
+            .fts_search("idx_catalog_fts", "radeon", 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+    assert_eq!(
+        engine
+            .fts_search("idx_catalog_fts", "oled", 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+    engine.close().unwrap();
+}
+
+#[test]
+fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
+    use rizzdb_log::Vfs as _;
+    use rizzdb_query::{FacetPath, FacetQuery, facets};
+
+    let vfs = Arc::new(SimVfs::new(9703));
+    {
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, specs JSON NOT NULL)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_items_cat ON items USING BITMAP (cat)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_items_specs ON items USING BITMAP (specs)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            r#"INSERT INTO items VALUES
+                (1, 1, JSON '{"cpu":"M4 Pro","ram":32,"touch":true}'),
+                (2, 1, JSON '{"cpu":"M4 Max","ram":64,"touch":false}'),
+                (3, 1, JSON '{"cpu":"M4 Pro","ram":16,"touch":true}'),
+                (4, 2, JSON '{"driver":"Planar","ohms":32}')"#,
+        )
+        .unwrap();
+
+        let stats = engine.json_bitmap_stats("idx_items_specs").unwrap();
+        assert_eq!(stats.doc_count, 4);
+        assert!(stats.path_count >= 5);
+
+        // Hold an older MVCC snapshot across committed mutations.
+        let snap1 = engine.begin_read_only();
+
+        execute_sql(
+            &engine,
+            r#"UPDATE items SET specs = JSON '{"cpu":"Ryzen 9","ram":128,"touch":false}' WHERE id = 1"#,
+        )
+        .unwrap();
+        execute_sql(&engine, "DELETE FROM items WHERE id = 3").unwrap();
+        execute_sql(
+            &engine,
+            r#"INSERT INTO items VALUES (5, 1, JSON '{"cpu":"M4 Max","ram":32,"touch":true}')"#,
+        )
+        .unwrap();
+
+        // Older snapshot still sees the exact pre-mutation counts via JsonBitmap dirty recheck!
+        let fq_old = FacetQuery::table("items")
+            .count_json("specs", "cpu")
+            .count_json("specs", "touch");
+        let (bm_old, path_old) = facets(&snap1, &fq_old.clone().force(FacetPath::Bitmap)).unwrap();
+        let (sc_old, _) = facets(&snap1, &fq_old.clone().force(FacetPath::Scan)).unwrap();
+        assert_eq!(path_old, FacetPath::Bitmap);
+        assert_eq!(bm_old.matched, sc_old.matched);
+        assert_eq!(bm_old.json_columns, sc_old.json_columns);
+        assert_eq!(bm_old.matched, 4);
+        assert_eq!(
+            bm_old.json_columns[0],
+            vec![(Value::text("M4 Max"), 1), (Value::text("M4 Pro"), 2)]
+        );
+        drop(snap1);
+
+        let fq = FacetQuery::table("items")
+            .select("cat", vec![Value::Int64(1)])
+            .count_json("specs", "cpu")
+            .count_json("specs", "touch");
+
+        // Uncommitted write overlay in a read-write transaction matches identically on Bitmap/Fetch/Scan.
+        let mut wtx = engine.begin();
+        execute_sql_in_txn(
+            &mut wtx,
+            r#"INSERT INTO items VALUES (6, 1, JSON '{"cpu":"M4 Pro","ram":64,"touch":true}')"#,
+        )
+        .unwrap();
+        execute_sql_in_txn(&mut wtx, "DELETE FROM items WHERE id = 2").unwrap();
+        let (bm_w, _) = facets(&wtx, &fq.clone().force(FacetPath::Bitmap)).unwrap();
+        let (ft_w, _) = facets(&wtx, &fq.clone().force(FacetPath::Fetch)).unwrap();
+        let (sc_w, _) = facets(&wtx, &fq.clone().force(FacetPath::Scan)).unwrap();
+        assert_eq!(bm_w.matched, sc_w.matched);
+        assert_eq!(ft_w.matched, sc_w.matched);
+        assert_eq!(bm_w.json_columns, sc_w.json_columns);
+        assert_eq!(ft_w.json_columns, sc_w.json_columns);
+        drop(wtx);
+
+        engine.checkpoint().unwrap();
+        engine.close().unwrap();
+    }
+
+    // Verify jbm file exists in VFS and fast reopen works.
+    let jbm_name = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|name| name.ends_with(".jbm"))
+        .expect("persisted .jbm file");
+    {
+        let engine = Engine::open(vfs.clone(), EngineConfig::default()).unwrap();
+        let ro = engine.begin_read_only();
+        let fq = FacetQuery::table("items")
+            .select_json("specs", "cpu", vec![Value::text("M4 Max")])
+            .count_json("specs", "cpu");
+        let (fc, path) = facets(&ro, &fq).unwrap();
+        assert_eq!(path, FacetPath::Bitmap);
+        assert_eq!(fc.matched, 2);
+        assert_eq!(
+            fc.json_columns[0],
+            vec![(Value::text("M4 Max"), 2), (Value::text("Ryzen 9"), 1)]
+        );
+        drop(ro);
+        engine.close().unwrap();
+    }
+
+    // Corrupt .jbm file -> Engine::open automatically rebuilds from table.
+    vfs.remove(&jbm_name).unwrap();
+    {
+        let mut f = vfs.create(&jbm_name).unwrap();
+        f.append(b"corrupted-json-bitmap-bytes").unwrap();
+        f.sync().unwrap();
+    }
+    {
+        let engine = Engine::open(vfs.clone(), EngineConfig::default()).unwrap();
+        let ro = engine.begin_read_only();
+        let fq = FacetQuery::table("items")
+            .select_json("specs", "cpu", vec![Value::text("M4 Max")])
+            .count_json("specs", "cpu");
+        let (fc, path) = facets(&ro, &fq).unwrap();
+        assert_eq!(path, FacetPath::Bitmap);
+        assert_eq!(fc.matched, 2);
+        assert_eq!(
+            fc.json_columns[0],
+            vec![(Value::text("M4 Max"), 2), (Value::text("Ryzen 9"), 1)]
+        );
+        drop(ro);
+
+        // Drop the JSON bitmap index -> .jbm file removed, Scan path still answers identically.
+        execute_sql(&engine, "DROP INDEX idx_items_specs").unwrap();
+        assert!(!vfs.exists(&jbm_name).unwrap());
+        let ro2 = engine.begin_read_only();
+        let (fc2, path2) = facets(&ro2, &fq).unwrap();
+        assert_eq!(path2, FacetPath::Scan);
+        assert_eq!(fc2.matched, 2);
+        assert_eq!(fc2.json_columns, fc.json_columns);
+        drop(ro2);
+        engine.close().unwrap();
+    }
+}
+
+#[test]
+fn json_facets_differential_bitmap_vs_fetch_vs_scan_and_facet_rows() {
+    use rizzdb_core::DataType;
+    use rizzdb_query::{FacetPath, FacetQuery, Order, col, facet_rows, facets, lit};
+    use std::ops::Bound;
+
+    for storage in ["row", "column"] {
+        let engine = Engine::create(Arc::new(SimVfs::new(9701)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE products (
+                    id INT PRIMARY KEY,
+                    category_id INT NOT NULL,
+                    brand TEXT NOT NULL,
+                    in_stock BOOL NOT NULL,
+                    price_cents INT NOT NULL,
+                    name TEXT NOT NULL,
+                    specs JSON NOT NULL
+                 ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_cat ON products USING BITMAP (category_id)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_brand ON products USING BITMAP (brand)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_stock ON products USING BITMAP (in_stock)",
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE INDEX idx_price ON products (price_cents)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_specs ON products USING BITMAP (specs)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE FULLTEXT INDEX idx_fts ON products (name, specs)",
+        )
+        .unwrap();
+
+        let brands = ["Kinetix", "Solstice", "Nordic", "Vanguard"];
+        let cpus = ["M4 Pro", "M4 Max", "Core Ultra 9", "Ryzen AI 9"];
+        let rams = ["16 GB", "32 GB", "64 GB"];
+        let panels = ["OLED 120Hz", "Mini-LED", "IPS 165Hz"];
+        let screens = [13_i64, 14, 15, 16, 17];
+        let mut vals = Vec::new();
+        for i in 1..=160_i64 {
+            let cat = if i <= 120 { 1 } else { 2 };
+            let brand = brands[(i as usize) % brands.len()];
+            let stock = i % 5 != 0;
+            let price = 80_000 + (i % 25) * 10_000;
+            let specs = if cat == 1 {
+                let cpu = cpus[(i as usize) % cpus.len()];
+                let ram = rams[(i as usize / 2) % rams.len()];
+                let panel = panels[(i as usize / 3) % panels.len()];
+                let screen = screens[(i as usize) % screens.len()];
+                let touch = i % 3 == 0;
+                format!(
+                    r#"{{"processor":"{cpu}","ram":"{ram}","panel":"{panel}","screen_size":{screen},"touchscreen":{touch}}}"#
+                )
+            } else {
+                let codec = if i % 2 == 0 { "LDAC" } else { "AAC" };
+                format!(
+                    r#"{{"codec":"{codec}","battery_hrs":{}}}"#,
+                    20 + (i % 4) * 10
+                )
+            };
+            vals.push(format!(
+                "({i}, {cat}, '{brand}', {stock}, {price}, 'Model {i}', JSON '{specs}')"
+            ));
+        }
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO products VALUES {}", vals.join(", ")),
+        )
+        .unwrap();
+
+        let queries = [
+            // Pure JSON facets (no scalar conditions).
+            FacetQuery::table("products")
+                .select_json(
+                    "specs",
+                    "processor",
+                    vec![Value::text("M4 Pro"), Value::text("M4 Max")],
+                )
+                .filter_json_range(
+                    "specs",
+                    "screen_size",
+                    DataType::Int64,
+                    Bound::Included(Value::Int64(14)),
+                    Bound::Included(Value::Int64(16)),
+                )
+                .count_json("specs", "processor")
+                .count_json("specs", "ram")
+                .count_json("specs", "touchscreen"),
+            // Combined scalar + ordered range + JSON selection + JSON range + scalar & JSON counts.
+            FacetQuery::table("products")
+                .filter(col("price_cents").ge(lit(100_000_i64)))
+                .filter(col("price_cents").le(lit(250_000_i64)))
+                .select("category_id", vec![Value::Int64(1)])
+                .select(
+                    "brand",
+                    vec![Value::text("Kinetix"), Value::text("Solstice")],
+                )
+                .select_json("specs", "processor", vec![Value::text("M4 Pro")])
+                .select_json("specs", "touchscreen", vec![Value::Bool(true)])
+                .filter_json_range(
+                    "specs",
+                    "screen_size",
+                    DataType::Int64,
+                    Bound::Included(Value::Int64(14)),
+                    Bound::Unbounded,
+                )
+                .count("brand")
+                .count("in_stock")
+                .count_json("specs", "processor")
+                .count_json("specs", "ram")
+                .count_json("specs", "touchscreen"),
+            // FTS over JSON leaf string ("oled") + scalar & JSON disjunctive facets.
+            FacetQuery::table("products")
+                .matching("idx_fts", "oled")
+                .select("in_stock", vec![Value::Bool(true)])
+                .select_json(
+                    "specs",
+                    "ram",
+                    vec![Value::text("32 GB"), Value::text("64 GB")],
+                )
+                .count("brand")
+                .count_json("specs", "processor")
+                .count_json("specs", "ram"),
+        ];
+
+        let ro = engine.begin_read_only();
+        for (qi, fq) in queries.iter().enumerate() {
+            let (auto_fc, auto_path) = facets(&ro, fq).unwrap();
+            assert_eq!(auto_path, FacetPath::Bitmap, "{storage} query {qi}");
+            let (ft_fc, _) = facets(&ro, &fq.clone().force(FacetPath::Fetch)).unwrap();
+            let (sc_fc, _) = facets(&ro, &fq.clone().force(FacetPath::Scan)).unwrap();
+
+            assert_eq!(auto_fc.matched, sc_fc.matched, "{storage} q{qi} matched");
+            assert_eq!(ft_fc.matched, sc_fc.matched, "{storage} q{qi} ft matched");
+            assert_eq!(
+                auto_fc.columns, sc_fc.columns,
+                "{storage} q{qi} scalar cols"
+            );
+            assert_eq!(ft_fc.columns, sc_fc.columns, "{storage} q{qi} ft cols");
+            assert_eq!(
+                auto_fc.json_columns, sc_fc.json_columns,
+                "{storage} q{qi} json cols"
+            );
+            assert_eq!(
+                ft_fc.json_columns, sc_fc.json_columns,
+                "{storage} q{qi} ft json cols"
+            );
+            if fq.filter.is_none() {
+                let (bm_fc, _) = facets(&ro, &fq.clone().force(FacetPath::Bitmap)).unwrap();
+                assert_eq!(bm_fc.matched, sc_fc.matched, "{storage} q{qi} bm matched");
+                assert_eq!(bm_fc.columns, sc_fc.columns, "{storage} q{qi} bm cols");
+                assert_eq!(
+                    bm_fc.json_columns, sc_fc.json_columns,
+                    "{storage} q{qi} bm json cols"
+                );
+            }
+
+            // Verify facet_rows total matches `matched` and pages consistently.
+            let fr_price = facet_rows(
+                &ro,
+                fq,
+                &["id", "price_cents"],
+                &[("price_cents", Order::Asc), ("id", Order::Asc)],
+                0,
+                10,
+            )
+            .unwrap();
+            assert_eq!(
+                fr_price.total, sc_fc.matched,
+                "{storage} q{qi} facet_rows total"
+            );
+            assert_eq!(fr_price.row_ids.len(), sc_fc.matched.min(10));
+        }
+        drop(ro);
+
+        // Drop JsonBitmap index and verify facet_rows produces exact same rows on Scan.
+        let ro_before = engine.begin_read_only();
+        let before = facet_rows(
+            &ro_before,
+            &queries[1],
+            &["id", "brand", "price_cents"],
+            &[("price_cents", Order::Desc), ("id", Order::Asc)],
+            0,
+            20,
+        )
+        .unwrap();
+        drop(ro_before);
+
+        execute_sql(&engine, "DROP INDEX idx_specs").unwrap();
+        let ro_after = engine.begin_read_only();
+        let after = facet_rows(
+            &ro_after,
+            &queries[1],
+            &["id", "brand", "price_cents"],
+            &[("price_cents", Order::Desc), ("id", Order::Asc)],
+            0,
+            20,
+        )
+        .unwrap();
+        assert_eq!(before.total, after.total, "{storage}");
+        assert_eq!(before.row_ids, after.row_ids, "{storage}");
+        assert_eq!(before.rows.to_rows(), after.rows.to_rows(), "{storage}");
+    }
+}
+
+#[test]
+fn sql_json_bitmap_scan_vs_table_columns_scan() {
+    let engine = Engine::create(Arc::new(SimVfs::new(9702)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE gear (id INT PRIMARY KEY, price INT NOT NULL, specs JSON NOT NULL)
+         WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_gear_specs ON gear USING BITMAP (specs)",
+    )
+    .unwrap();
+
+    let mut vals = Vec::new();
+    for i in 1..=300_i64 {
+        let cpu = if i <= 6 {
+            "M4 Ultra"
+        } else {
+            ["M4 Pro", "Core Ultra 7", "Ryzen 7"][(i as usize) % 3]
+        };
+        let ram = [16_i64, 32, 64][(i as usize) % 3];
+        let touch = i % 2 == 0;
+        vals.push(format!(
+            r#"({i}, {}, JSON '{{"processor":"{cpu}","ram":{ram},"touch":{touch},"tag":"m{i}"}}')"#,
+            1000 + i
+        ));
+    }
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO gear VALUES {}", vals.join(", ")),
+    )
+    .unwrap();
+    engine.checkpoint().unwrap();
+
+    let ro = engine.begin_read_only();
+
+    // 1. Selective JSON predicate -> planner chooses JsonBitmapScan.
+    let (rs, stats) = rizzdb_query::execute_sql_query_with_stats(
+        &ro,
+        "SELECT id, specs->>'processor', JSON_INT(specs, 'ram')
+         FROM gear
+         WHERE specs->>'processor' = 'M4 Ultra' AND JSON_BOOL(specs, 'touch') = true
+         ORDER BY id ASC",
+    )
+    .unwrap();
+    assert!(
+        stats.plan.contains("JsonBitmapScan idx_gear_specs"),
+        "expected JsonBitmapScan, got: {}",
+        stats.plan
+    );
+    assert_eq!(
+        rs.to_rows(),
+        vec![
+            vec![Value::Int64(2), Value::text("M4 Ultra"), Value::Int64(64)],
+            vec![Value::Int64(4), Value::text("M4 Ultra"), Value::Int64(32)],
+            vec![Value::Int64(6), Value::text("M4 Ultra"), Value::Int64(16)],
+        ]
+    );
+
+    // 2. Wide analytical GROUP BY -> planner stays on TableColumnsScan (shredded subcolumns).
+    let (agg_rs, agg_stats) = rizzdb_query::execute_sql_query_with_stats(
+        &ro,
+        "SELECT specs->>'processor', COUNT(*) FROM gear GROUP BY specs->>'processor' ORDER BY 1 ASC",
+    )
+    .unwrap();
+    assert!(
+        agg_stats.plan.contains("TableColumnsScan gear"),
+        "expected TableColumnsScan, got: {}",
+        agg_stats.plan
+    );
+    let total: i64 = agg_rs
+        .to_rows()
+        .iter()
+        .map(|r| match r[1] {
+            Value::Int64(n) => n,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(total, 300);
+}

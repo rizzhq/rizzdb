@@ -140,6 +140,13 @@ pub fn json_scalar_value(v: &serde_json::Value) -> Option<Value> {
     }
 }
 
+/// Extracts `path` from `json` directly into a typed scalar [`Value`] (`Bool`, `Int64`, `Float64`,
+/// or `Text`), returning `Ok(None)` if missing, JSON `null`, array, object, or non-canonical `-0.0`.
+pub fn json_extract_scalar(json: &Json, path: &str) -> Result<Option<Value>> {
+    let doc = parse_doc(json)?;
+    Ok(json_extract_path(&doc, path).and_then(json_scalar_value))
+}
+
 /// Flattens all scalar leaf values of a JSON object into `(dot_path, typed_scalar_value)` pairs,
 /// up to `max_depth` nesting levels.
 ///
