@@ -44,7 +44,7 @@ pub mod vfs {
     };
 }
 pub use metrics::DatabaseMetrics;
-pub use rizzdb_core::{DataType, Error, Result, Timestamp, Value};
+pub use rizzdb_core::{DataType, Error, Json, Result, Timestamp, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{
     Expr, FacetBy, FacetPath, FacetQuery, JsonFacetRange, Order, QueryMemoryPool, ResultSet,
@@ -345,7 +345,7 @@ impl Database {
         let ts = ro.snapshot().read_ts;
         drop(ro);
         for idx in indexes {
-            if idx.is_fulltext() {
+            if idx.is_fulltext() || idx.is_json_bitmap() {
                 continue;
             }
             if idx.is_ordered() {
@@ -890,6 +890,17 @@ impl<'a> NamedRow<'a> {
             Value::Bytes(b) => Ok(Some(b.as_ref())),
             other => Err(Error::InvalidQuery {
                 message: format!("column {name:?} is not Bytes: {other:?}"),
+            }),
+        }
+    }
+
+    /// Reads a `Json` column by name as its canonical JSON string (`Ok(None)` for SQL `NULL`).
+    pub fn get_json(&self, name: &str) -> Result<Option<&'a str>> {
+        match self.get(name)? {
+            Value::Null => Ok(None),
+            Value::Json(j) => Ok(Some(j.as_str())),
+            other => Err(Error::InvalidQuery {
+                message: format!("column {name:?} is not Json: {other:?}"),
             }),
         }
     }

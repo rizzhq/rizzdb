@@ -3,12 +3,15 @@
 #![allow(clippy::disallowed_methods)] // wall-clock latency measurements for the UI SQL inspector
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Instant;
 
 use rizzdb::events::{CohortQuery, EventExpr, EventStore};
-use rizzdb::{Database, FacetPath, FacetQuery, Order, Result, Value, col, fts_tokenize, lit};
+use rizzdb::{
+    DataType, Database, FacetPath, FacetQuery, Order, Result, Value, col, fts_tokenize, lit,
+};
 use serde_json::json;
 
 use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES, category_by_id, color_hex};
@@ -104,15 +107,15 @@ pub struct ProductFilter {
     pub min_price_cents: Option<i64>,
     /// Optional maximum price in cents.
     pub max_price_cents: Option<i64>,
-    /// Multi-select category text attributes `attr_s1..attr_s6` (OR within each facet).
+    /// Multi-select category text attributes in `products.specs` (OR within each facet).
     pub attr_s: [Vec<String>; 6],
-    /// Optional numeric range lower bounds for `attr_n1..attr_n2`.
+    /// Optional numeric range lower bounds for category numeric specs in `products.specs`.
     pub attr_n_min: [Option<i64>; 2],
-    /// Optional numeric range upper bounds for `attr_n1..attr_n2`.
+    /// Optional numeric range upper bounds for category numeric specs in `products.specs`.
     pub attr_n_max: [Option<i64>; 2],
-    /// Optional boolean feature toggles for `attr_b1..attr_b3`.
+    /// Optional boolean feature toggles for category boolean specs in `products.specs`.
     pub attr_b: [Option<bool>; 3],
-    /// Optional case-insensitive multi-token search over `search_text`.
+    /// Optional case-insensitive multi-token search over full-text indexed columns (including `specs`).
     pub q: Option<String>,
     /// Sort mode: `"featured"`, `"price"`, `"-price"`, `"rating"`, `"-rating"`, `"id"`, `"-id"`.
     pub sort: String,
@@ -121,12 +124,6 @@ pub struct ProductFilter {
     /// Page size (`1..=100`).
     pub limit: usize,
 }
-
-const ATTR_S_COLS: [&str; 6] = [
-    "attr_s1", "attr_s2", "attr_s3", "attr_s4", "attr_s5", "attr_s6",
-];
-const ATTR_N_COLS: [&str; 2] = ["attr_n1", "attr_n2"];
-const ATTR_B_COLS: [&str; 3] = ["attr_b1", "attr_b2", "attr_b3"];
 
 /// Shared application state for the demo e-shop.
 pub struct ShopApp {
@@ -633,10 +630,14 @@ impl ShopApp {
             }));
         }
 
-        // 2. Paginated products via SQL (hits OrderedIndex keep=first/last or chunked
-        //    early-stopping filter-limit with zero tie expansion thanks to trailing `id`).
-        let where_clause = build_product_where(f);
-        let order_by = match f.sort.as_str() {
+        // 2. Paginated products:
+        //    - When no JSON spec filter is active, run SQL ORDER BY ... LIMIT/OFFSET (hits
+        //      OrderedIndex keep=first/last or chunked early-stopping filter-limit with zero tie
+        //      expansion thanks to trailing `id`).
+        //    - When category JSON spec filters are active, use `Database::facet_rows` so the
+        //      `idx_products_specs` JsonBitmap index intersects with `idx_products_facets`
+        //      directly without scanning the category.
+        let order_by_sql = match f.sort.as_str() {
             "price" => "price_cents ASC, id ASC",
             "-price" => "price_cents DESC, id DESC",
             "rating" => "rating_tenths ASC, id ASC",
@@ -644,6 +645,15 @@ impl ShopApp {
             "id" => "id ASC",
             "-id" => "id DESC",
             _ => "rating_tenths DESC, id DESC",
+        };
+        let order_by_slice: &[(&str, Order)] = match f.sort.as_str() {
+            "price" => &[("price_cents", Order::Asc), ("id", Order::Asc)],
+            "-price" => &[("price_cents", Order::Desc), ("id", Order::Desc)],
+            "rating" => &[("rating_tenths", Order::Asc), ("id", Order::Asc)],
+            "-rating" => &[("rating_tenths", Order::Desc), ("id", Order::Desc)],
+            "id" => &[("id", Order::Asc)],
+            "-id" => &[("id", Order::Desc)],
+            _ => &[("rating_tenths", Order::Desc), ("id", Order::Desc)],
         };
 
         // "Featured" (the default sort) lists in-stock products first, then the sold-out ones,
@@ -654,7 +664,7 @@ impl ShopApp {
             f.sort.as_str(),
             "price" | "-price" | "rating" | "-rating" | "id" | "-id"
         );
-        let parts: Vec<(String, usize, usize)> = if featured && f.in_stock.is_none() {
+        let parts: Vec<(ProductFilter, usize, usize)> = if featured && f.in_stock.is_none() {
             let in_stock_total = facets_json["in_stock"]["true"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -664,51 +674,74 @@ impl ShopApp {
             if offset < in_stock_total {
                 let mut g = f.clone();
                 g.in_stock = Some(true);
-                parts.push((
-                    build_product_where(&g),
-                    end.min(in_stock_total) - offset,
-                    offset,
-                ));
+                parts.push((g, end.min(in_stock_total) - offset, offset));
             }
             if end > in_stock_total {
                 let mut g = f.clone();
                 g.in_stock = Some(false);
                 let skip = offset.saturating_sub(in_stock_total);
-                parts.push((
-                    build_product_where(&g),
-                    end - offset.max(in_stock_total),
-                    skip,
-                ));
+                parts.push((g, end - offset.max(in_stock_total), skip));
             }
             parts
         } else {
-            vec![(where_clause, limit, offset)]
+            vec![(f.clone(), limit, offset)]
         };
 
+        let use_json_facet_rows = has_spec_filters(f);
         let mut items = Vec::with_capacity(limit);
-        for (where_part, part_limit, part_offset) in parts {
-            let list_sql = format!(
-                "SELECT id, sku, name, category_id, brand, color, warranty_months, \
-                        price_cents, stock, in_stock, rating_tenths, \
-                        attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, \
-                        attr_n1, attr_n2, attr_b1, attr_b2, attr_b3 \
-                 FROM products{where_part} ORDER BY {order_by} LIMIT {part_limit} OFFSET {part_offset}"
-            );
-            let t0 = Instant::now();
-            let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(&list_sql));
-            let (rs, stats) = res?;
-            traces.push(QueryTrace {
-                sql: list_sql,
-                ms: t0.elapsed().as_secs_f64() * 1_000.0,
-                start_unix_ns: crate::otel::unix_ns_at(t0),
-                profile: Some(profile),
-                rows: rs.len(),
-                plan: Some(stats.plan),
-                rows_fetched: Some(stats.rows_fetched),
-                ordered_entries_asked: Some(stats.ordered_entries_asked),
-            });
-            for row in rs.iter() {
-                items.push(product_row_to_json(row)?);
+        for (part_filter, part_limit, part_offset) in parts {
+            if use_json_facet_rows {
+                let part_fq = product_facet_query(&part_filter, None);
+                let t0 = Instant::now();
+                let (res, profile) = rizzdb::profile::capture(|| {
+                    self.db.facet_rows(
+                        &part_fq,
+                        PRODUCT_COLUMNS,
+                        order_by_slice,
+                        part_offset,
+                        part_limit,
+                    )
+                });
+                let (_, rs) = res?;
+                traces.push(QueryTrace {
+                    sql: format!(
+                        "FACET ROWS products (specs JSON bitmap) ORDER BY {order_by_sql} LIMIT {part_limit} OFFSET {part_offset}"
+                    ),
+                    ms: t0.elapsed().as_secs_f64() * 1_000.0,
+                    start_unix_ns: crate::otel::unix_ns_at(t0),
+                    profile: Some(profile),
+                    rows: rs.len(),
+                    plan: Some("FacetRows (idx_products_facets ∩ idx_products_specs)".to_owned()),
+                    rows_fetched: Some(rs.len()),
+                    ..Default::default()
+                });
+                for row in rs.iter() {
+                    items.push(product_row_to_json(row)?);
+                }
+            } else {
+                let where_part = build_product_where(&part_filter);
+                let list_sql = format!(
+                    "SELECT id, sku, name, category_id, brand, color, warranty_months, \
+                            price_cents, stock, in_stock, rating_tenths, specs \
+                     FROM products{where_part} ORDER BY {order_by_sql} LIMIT {part_limit} OFFSET {part_offset}"
+                );
+                let t0 = Instant::now();
+                let (res, profile) =
+                    rizzdb::profile::capture(|| self.db.query_with_stats(&list_sql));
+                let (rs, stats) = res?;
+                traces.push(QueryTrace {
+                    sql: list_sql,
+                    ms: t0.elapsed().as_secs_f64() * 1_000.0,
+                    start_unix_ns: crate::otel::unix_ns_at(t0),
+                    profile: Some(profile),
+                    rows: rs.len(),
+                    plan: Some(stats.plan),
+                    rows_fetched: Some(stats.rows_fetched),
+                    ordered_entries_asked: Some(stats.ordered_entries_asked),
+                });
+                for row in rs.iter() {
+                    items.push(product_row_to_json(row)?);
+                }
             }
         }
 
@@ -731,9 +764,8 @@ impl ShopApp {
         traces: &mut Vec<QueryTrace>,
     ) -> Result<(usize, &'static str, serde_json::Value)> {
         let mut fq = product_facet_query(f, text);
-        let has_cat = f.category_id.is_some();
 
-        // Counted columns: 6 shared + (when category selected) 9 category-specific = 15 facets!
+        // Counted columns: 6 shared scalar columns + (when category selected) 9 JSON spec paths.
         fq = fq
             .count("category_id")
             .count("brand")
@@ -741,17 +773,17 @@ impl ShopApp {
             .count("warranty_months")
             .count("in_stock")
             .count("rating_tenths");
-        if has_cat {
-            for col_name in ATTR_S_COLS {
-                fq = fq.count(col_name);
+        if let Some(schema) = f.category_id.and_then(category_by_id) {
+            for tf in &schema.text_facets {
+                fq = fq.count_json("specs", tf.path);
             }
-            for col_name in ATTR_B_COLS {
-                fq = fq.count(col_name);
+            for bf in &schema.bool_facets {
+                fq = fq.count_json("specs", bf.path);
             }
         }
 
-        let num_counted = fq.counts.len();
-        let num_sel = fq.selections.len();
+        let num_counted = fq.counts.len() + fq.json_counts.len();
+        let num_sel = fq.selections.len() + fq.json_selections.len() + fq.json_ranges.len();
         let t0 = Instant::now();
         let (res, profile) = rizzdb::profile::capture(|| self.db.facets(&fq));
         let (fc, path) = res?;
@@ -779,7 +811,7 @@ impl ShopApp {
             ..Default::default()
         });
 
-        let facets_json = format_facet_counts(&fc.columns, f.category_id);
+        let facets_json = format_facet_counts(&fc.columns, &fc.json_columns, f.category_id);
         Ok((fc.matched, path_label, facets_json))
     }
 
@@ -857,9 +889,7 @@ impl ShopApp {
         let mut traces = Vec::new();
         let sql = format!(
             "SELECT id, sku, name, category_id, brand, color, warranty_months, \
-                    price_cents, stock, in_stock, rating_tenths, \
-                    attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, \
-                    attr_n1, attr_n2, attr_b1, attr_b2, attr_b3 \
+                    price_cents, stock, in_stock, rating_tenths, specs \
              FROM products WHERE id = {product_id}"
         );
         let t0 = Instant::now();
@@ -1376,8 +1406,17 @@ impl ShopApp {
     }
 }
 
+fn has_spec_filters(f: &ProductFilter) -> bool {
+    f.category_id.is_some()
+        && (f.attr_s.iter().any(|v| !v.is_empty())
+            || f.attr_n_min.iter().any(Option::is_some)
+            || f.attr_n_max.iter().any(Option::is_some)
+            || f.attr_b.iter().any(Option::is_some))
+}
+
 fn format_facet_counts(
     columns: &[Vec<(Value, usize)>],
+    json_columns: &[Vec<(Value, usize)>],
     category_id: Option<i64>,
 ) -> serde_json::Value {
     // 0: category_id
@@ -1483,18 +1522,19 @@ fn format_facet_counts(
         {"min": 30, "label": "3.0", "count": rating_buckets[3]},
     ]);
 
-    // 6..15: category-specific facets (when category_id is selected).
+    // json_columns[0..6]: category-specific text facets; json_columns[6..9]: bool facets.
     let mut cat_text = serde_json::Map::new();
     let mut cat_bool = serde_json::Map::new();
     if let Some(schema) = category_id.and_then(category_by_id) {
         for (i, tf) in schema.text_facets.iter().enumerate() {
-            let vals = text_counts_json(columns.get(6 + i), tf.values);
+            let vals = text_counts_json(json_columns.get(i), tf.values);
             cat_text.insert(tf.key.to_owned(), json!(vals));
         }
+        let bool_offset = schema.text_facets.len();
         for (i, bf) in schema.bool_facets.iter().enumerate() {
             let mut t_cnt = 0usize;
             let mut f_cnt = 0usize;
-            if let Some(col_b) = columns.get(12 + i) {
+            if let Some(col_b) = json_columns.get(bool_offset + i) {
                 for (v, c) in col_b {
                     match v {
                         Value::Bool(true) => t_cnt = *c,
@@ -1546,49 +1586,46 @@ fn product_row_to_json(row: rizzdb::NamedRow<'_>) -> Result<serde_json::Value> {
     let cat_icon = schema.map_or("laptop", |c| c.icon);
     let color = row.get_str("color")?.unwrap_or("Obsidian Black");
     let warranty = row.get_i64("warranty_months")?.unwrap_or(24);
-
-    let s_vals = [
-        row.get_str("attr_s1")?.unwrap_or(""),
-        row.get_str("attr_s2")?.unwrap_or(""),
-        row.get_str("attr_s3")?.unwrap_or(""),
-        row.get_str("attr_s4")?.unwrap_or(""),
-        row.get_str("attr_s5")?.unwrap_or(""),
-        row.get_str("attr_s6")?.unwrap_or(""),
-    ];
-    let n_vals = [
-        row.get_i64("attr_n1")?.unwrap_or(0),
-        row.get_i64("attr_n2")?.unwrap_or(0),
-    ];
-    let b_vals = [
-        row.get_bool("attr_b1")?.unwrap_or(false),
-        row.get_bool("attr_b2")?.unwrap_or(false),
-        row.get_bool("attr_b3")?.unwrap_or(false),
-    ];
+    let specs_raw = row.get_json("specs")?.unwrap_or("{}");
+    let specs_val: serde_json::Value = serde_json::from_str(specs_raw)
+        .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
     let mut specs = Vec::new();
     let mut highlights = Vec::new();
     if let Some(sc) = schema {
         for (i, tf) in sc.text_facets.iter().enumerate() {
-            specs.push(json!({"label": tf.label, "value": s_vals[i]}));
+            let val = specs_val
+                .get(tf.path)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            specs.push(json!({"label": tf.label, "value": val}));
             if i < 3 {
-                highlights.push(s_vals[i].to_owned());
+                highlights.push(val.to_owned());
             }
         }
         for (i, nf) in sc.num_facets.iter().enumerate() {
+            let n = specs_val
+                .get(nf.path)
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
             let formatted = if nf.unit == "\"" {
-                format!("{}{}", n_vals[i], nf.unit)
+                format!("{n}{}", nf.unit)
             } else {
-                format!("{} {}", n_vals[i], nf.unit)
+                format!("{n} {}", nf.unit)
             };
             specs.push(json!({"label": nf.label, "value": formatted}));
             if i == 0 {
                 highlights.push(formatted);
             }
         }
-        for (i, bf) in sc.bool_facets.iter().enumerate() {
+        for bf in &sc.bool_facets {
+            let b = specs_val
+                .get(bf.path)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             specs.push(json!({
                 "label": bf.label,
-                "value": if b_vals[i] { "Yes" } else { "No" },
+                "value": if b { "Yes" } else { "No" },
             }));
         }
     }
@@ -1656,26 +1693,6 @@ fn build_product_where(f: &ProductFilter) -> String {
     if let Some(max_p) = f.max_price_cents {
         conds.push(format!("price_cents <= {max_p}"));
     }
-    if f.category_id.is_some() {
-        for (i, col_name) in ATTR_S_COLS.iter().enumerate() {
-            if !f.attr_s[i].is_empty() {
-                conds.push(sql_in_text(col_name, &f.attr_s[i]));
-            }
-        }
-        for (i, col_name) in ATTR_N_COLS.iter().enumerate() {
-            if let Some(v) = f.attr_n_min[i] {
-                conds.push(format!("{col_name} >= {v}"));
-            }
-            if let Some(v) = f.attr_n_max[i] {
-                conds.push(format!("{col_name} <= {v}"));
-            }
-        }
-        for (i, col_name) in ATTR_B_COLS.iter().enumerate() {
-            if let Some(bv) = f.attr_b[i] {
-                conds.push(format!("{col_name} = {bv}"));
-            }
-        }
-    }
     if conds.is_empty() {
         String::new()
     } else {
@@ -1696,21 +1713,11 @@ const PRODUCT_COLUMNS: &[&str] = &[
     "stock",
     "in_stock",
     "rating_tenths",
-    "attr_s1",
-    "attr_s2",
-    "attr_s3",
-    "attr_s4",
-    "attr_s5",
-    "attr_s6",
-    "attr_n1",
-    "attr_n2",
-    "attr_b1",
-    "attr_b2",
-    "attr_b3",
+    "specs",
 ];
 
 /// The catalog's facet query for `f` (filters and disjunctive selections, no counts), with a
-/// full-text match of `text` (Phase 63: the engine restricts the bitmap request to it).
+/// full-text match of `text` (ADR-0049: category specs are filtered over `products.specs` JSON).
 fn product_facet_query(f: &ProductFilter, text: Option<&str>) -> FacetQuery {
     let mut fq = FacetQuery::table("products");
     if let Some(t) = text {
@@ -1723,14 +1730,6 @@ fn product_facet_query(f: &ProductFilter, text: Option<&str>) -> FacetQuery {
     }
     if let Some(max_p) = f.max_price_cents {
         fq = fq.filter(col("price_cents").le(lit(Value::Int64(max_p))));
-    }
-    for (i, col_name) in ATTR_N_COLS.iter().enumerate() {
-        if let Some(v) = f.attr_n_min[i] {
-            fq = fq.filter(col(col_name).ge(lit(Value::Int64(v))));
-        }
-        if let Some(v) = f.attr_n_max[i] {
-            fq = fq.filter(col(col_name).le(lit(Value::Int64(v))));
-        }
     }
 
     // Disjunctive selections (OR within each column, AND across columns; each counted
@@ -1758,19 +1757,26 @@ fn product_facet_query(f: &ProductFilter, text: Option<&str>) -> FacetQuery {
         fq = fq.select("rating_tenths", vals);
     }
 
-    let has_cat = f.category_id.is_some();
-    if has_cat {
-        for (i, col_name) in ATTR_S_COLS.iter().enumerate() {
+    if let Some(schema) = f.category_id.and_then(category_by_id) {
+        for (i, nf) in schema.num_facets.iter().enumerate() {
+            let lo = f.attr_n_min[i].map_or(Bound::Unbounded, |v| Bound::Included(Value::Int64(v)));
+            let hi = f.attr_n_max[i].map_or(Bound::Unbounded, |v| Bound::Included(Value::Int64(v)));
+            if !matches!((&lo, &hi), (Bound::Unbounded, Bound::Unbounded)) {
+                fq = fq.filter_json_range("specs", nf.path, DataType::Int64, lo, hi);
+            }
+        }
+        for (i, tf) in schema.text_facets.iter().enumerate() {
             if !f.attr_s[i].is_empty() {
-                fq = fq.select(
-                    col_name,
+                fq = fq.select_json(
+                    "specs",
+                    tf.path,
                     f.attr_s[i].iter().map(|s| Value::text(s)).collect(),
                 );
             }
         }
-        for (i, col_name) in ATTR_B_COLS.iter().enumerate() {
+        for (i, bf) in schema.bool_facets.iter().enumerate() {
             if let Some(bv) = f.attr_b[i] {
-                fq = fq.select(col_name, vec![Value::Bool(bv)]);
+                fq = fq.select_json("specs", bf.path, vec![Value::Bool(bv)]);
             }
         }
     }
@@ -1784,6 +1790,7 @@ fn value_to_json(v: &Value) -> serde_json::Value {
         Value::Int64(n) => json!(n),
         Value::Float64(f) => json!(f.get()),
         Value::Text(s) => json!(s.as_ref()),
+        Value::Json(j) => json!(j.as_str()),
         other => json!(other.pg_text().unwrap_or_default()),
     }
 }

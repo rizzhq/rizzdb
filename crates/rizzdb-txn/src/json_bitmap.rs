@@ -209,9 +209,9 @@ impl JsonBitmapStore {
                     by_t.remove(&live.table);
                 }
             }
+            let name = jbm_filename(id);
+            let _ = vfs.remove(&name);
         }
-        let name = jbm_filename(id);
-        let _ = vfs.remove(&name);
     }
 
     /// Applies committed row mutations to any JSON bitmap indexes on the touched tables.

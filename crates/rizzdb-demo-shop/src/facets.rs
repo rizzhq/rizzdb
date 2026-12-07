@@ -2,8 +2,10 @@
 //!
 //! Every one of the 8 e-shop categories exposes **17 facets** (6 shared + 11 category-specific:
 //! 6 categorical, 2 numeric ranges, 3 boolean toggles) across **6 widget types** (`range`,
-//! `checkbox`, `chips`, `swatch`, `toggle`, `rating`), all backed by real `BITMAP` and `ORDERED`
-//! columns on the `products` table in RizzDB.
+//! `checkbox`, `chips`, `swatch`, `toggle`, `rating`). Shared facets live in scalar `BITMAP` /
+//! `ORDERED` columns on `products`, while all category-specific attributes live in `products.specs`
+//! (`JSON NOT NULL`) with real semantic per-category keys backed by dynamic `JsonShredded`
+//! subcolumns and a `USING BITMAP (specs)` dynamic JSON path roaring-bitmap index (`ADR-0049`).
 
 use serde_json::json;
 
@@ -55,13 +57,13 @@ pub const COLORS: &[ColorDef] = &[
 /// Warranty options in months (`products.warranty_months`).
 pub const WARRANTIES: &[i64] = &[12, 24, 36, 60];
 
-/// Categorical text facet definition (`attr_s1`..`attr_s6`).
+/// Categorical text facet definition stored in `products.specs` JSON.
 #[derive(Clone, Copy, Debug)]
 pub struct TextFacetDef {
     /// API query parameter key (e.g. `"s1"`).
     pub key: &'static str,
-    /// Backing SQL column on `products` (e.g. `"attr_s1"`).
-    pub column: &'static str,
+    /// Semantic JSON key inside `products.specs` (e.g. `"processor"`, `"audio_codec"`).
+    pub path: &'static str,
     /// Human-readable label shown in the sidebar and product spec sheet.
     pub label: &'static str,
     /// UI widget style: `"checkbox"` or `"chips"`.
@@ -72,13 +74,13 @@ pub struct TextFacetDef {
     pub values: &'static [&'static str],
 }
 
-/// Numeric range facet definition (`attr_n1`..`attr_n2`).
+/// Numeric range facet definition stored in `products.specs` JSON.
 #[derive(Clone, Copy, Debug)]
 pub struct NumFacetDef {
     /// API query parameter key (`"n1"` or `"n2"`).
     pub key: &'static str,
-    /// Backing SQL column on `products` (`"attr_n1"` or `"attr_n2"`).
-    pub column: &'static str,
+    /// Semantic JSON key inside `products.specs` (e.g. `"screen_size_in"`, `"weight_g"`).
+    pub path: &'static str,
     /// Human-readable label.
     pub label: &'static str,
     /// Display unit (e.g. `"in"`, `"g"`, `"hrs"`, `"Hz"`).
@@ -91,13 +93,13 @@ pub struct NumFacetDef {
     pub values: &'static [i64],
 }
 
-/// Boolean toggle facet definition (`attr_b1`..`attr_b3`).
+/// Boolean toggle facet definition stored in `products.specs` JSON.
 #[derive(Clone, Copy, Debug)]
 pub struct BoolFacetDef {
     /// API query parameter key (`"b1"`, `"b2"`, or `"b3"`).
     pub key: &'static str,
-    /// Backing SQL column on `products`.
-    pub column: &'static str,
+    /// Semantic JSON key inside `products.specs` (e.g. `"touchscreen"`, `"anc"`).
+    pub path: &'static str,
     /// Human-readable label.
     pub label: &'static str,
     /// Probability (0..=100) that a seeded product has this feature enabled.
@@ -125,11 +127,11 @@ pub struct CategorySchema {
     /// category name and full-text indexed (product names do not contain them: "Kinetix Apex
     /// Book 17" is a laptop). Singular forms: the index stems plurals.
     pub tags: &'static [&'static str],
-    /// 6 categorical text facets (`attr_s1`..`attr_s6`).
+    /// 6 categorical text facets in `products.specs`.
     pub text_facets: [TextFacetDef; 6],
-    /// 2 numeric range facets (`attr_n1`..`attr_n2`).
+    /// 2 numeric range facets in `products.specs`.
     pub num_facets: [NumFacetDef; 2],
-    /// 3 boolean feature facets (`attr_b1`..`attr_b3`).
+    /// 3 boolean feature facets in `products.specs`.
     pub bool_facets: [BoolFacetDef; 3],
 }
 
@@ -142,7 +144,7 @@ impl CategorySchema {
             .map(|f| {
                 json!({
                     "key": f.key,
-                    "column": f.column,
+                    "path": f.path,
                     "label": f.label,
                     "widget": f.widget,
                     "default_open": f.default_open,
@@ -158,7 +160,7 @@ impl CategorySchema {
                 let max = f.values.iter().copied().max().unwrap_or(0);
                 json!({
                     "key": f.key,
-                    "column": f.column,
+                    "path": f.path,
                     "label": f.label,
                     "widget": "range",
                     "unit": f.unit,
@@ -175,7 +177,7 @@ impl CategorySchema {
             .map(|f| {
                 json!({
                     "key": f.key,
-                    "column": f.column,
+                    "path": f.path,
                     "label": f.label,
                     "widget": "toggle",
                 })
@@ -232,7 +234,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         text_facets: [
             TextFacetDef {
                 key: "s1",
-                column: "attr_s1",
+                path: "processor",
                 label: "Processor",
                 widget: "checkbox",
                 default_open: true,
@@ -247,7 +249,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s2",
-                column: "attr_s2",
+                path: "ram",
                 label: "Memory (RAM)",
                 widget: "chips",
                 default_open: true,
@@ -255,7 +257,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s3",
-                column: "attr_s3",
+                path: "storage",
                 label: "SSD Storage",
                 widget: "chips",
                 default_open: true,
@@ -263,7 +265,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s4",
-                column: "attr_s4",
+                path: "display_panel",
                 label: "Display Panel",
                 widget: "checkbox",
                 default_open: false,
@@ -271,7 +273,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s5",
-                column: "attr_s5",
+                path: "gpu",
                 label: "Graphics (GPU)",
                 widget: "checkbox",
                 default_open: false,
@@ -285,7 +287,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s6",
-                column: "attr_s6",
+                path: "os",
                 label: "Operating System",
                 widget: "checkbox",
                 default_open: false,
@@ -295,7 +297,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         num_facets: [
             NumFacetDef {
                 key: "n1",
-                column: "attr_n1",
+                path: "screen_size_in",
                 label: "Screen Size",
                 unit: "\"",
                 step: 1,
@@ -304,7 +306,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             NumFacetDef {
                 key: "n2",
-                column: "attr_n2",
+                path: "weight_g",
                 label: "Weight",
                 unit: "g",
                 step: 100,
@@ -315,19 +317,19 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         bool_facets: [
             BoolFacetDef {
                 key: "b1",
-                column: "attr_b1",
+                path: "backlit_keyboard",
                 label: "Backlit Keyboard",
                 true_prob_pct: 82,
             },
             BoolFacetDef {
                 key: "b2",
-                column: "attr_b2",
+                path: "touchscreen",
                 label: "Touchscreen",
                 true_prob_pct: 36,
             },
             BoolFacetDef {
                 key: "b3",
-                column: "attr_b3",
+                path: "thunderbolt4",
                 label: "Thunderbolt 4 / USB4",
                 true_prob_pct: 74,
             },
@@ -353,7 +355,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         text_facets: [
             TextFacetDef {
                 key: "s1",
-                column: "attr_s1",
+                path: "form_factor",
                 label: "Form Factor",
                 widget: "checkbox",
                 default_open: true,
@@ -368,7 +370,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s2",
-                column: "attr_s2",
+                path: "connectivity",
                 label: "Connectivity",
                 widget: "checkbox",
                 default_open: true,
@@ -382,7 +384,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s3",
-                column: "attr_s3",
+                path: "audio_codec",
                 label: "Audio Codec",
                 widget: "chips",
                 default_open: true,
@@ -390,7 +392,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s4",
-                column: "attr_s4",
+                path: "water_resistance",
                 label: "Water Resistance",
                 widget: "chips",
                 default_open: false,
@@ -398,7 +400,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s5",
-                column: "attr_s5",
+                path: "driver_type",
                 label: "Driver Type",
                 widget: "checkbox",
                 default_open: false,
@@ -406,7 +408,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s6",
-                column: "attr_s6",
+                path: "acoustic_design",
                 label: "Acoustic Design",
                 widget: "checkbox",
                 default_open: false,
@@ -416,7 +418,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         num_facets: [
             NumFacetDef {
                 key: "n1",
-                column: "attr_n1",
+                path: "battery_life_hrs",
                 label: "Battery Life",
                 unit: "hrs",
                 step: 4,
@@ -425,7 +427,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             NumFacetDef {
                 key: "n2",
-                column: "attr_n2",
+                path: "driver_size_mm",
                 label: "Driver Size",
                 unit: "mm",
                 step: 2,
@@ -436,19 +438,19 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         bool_facets: [
             BoolFacetDef {
                 key: "b1",
-                column: "attr_b1",
+                path: "anc",
                 label: "Active Noise Cancelling",
                 true_prob_pct: 64,
             },
             BoolFacetDef {
                 key: "b2",
-                column: "attr_b2",
+                path: "microphone",
                 label: "Built-in Microphone",
                 true_prob_pct: 78,
             },
             BoolFacetDef {
                 key: "b3",
-                column: "attr_b3",
+                path: "multipoint",
                 label: "Multipoint Pairing",
                 true_prob_pct: 58,
             },
@@ -474,7 +476,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         text_facets: [
             TextFacetDef {
                 key: "s1",
-                column: "attr_s1",
+                path: "resolution",
                 label: "Resolution",
                 widget: "checkbox",
                 default_open: true,
@@ -488,7 +490,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s2",
-                column: "attr_s2",
+                path: "panel_type",
                 label: "Panel Type",
                 widget: "checkbox",
                 default_open: true,
@@ -496,7 +498,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s3",
-                column: "attr_s3",
+                path: "refresh_rate",
                 label: "Refresh Rate",
                 widget: "chips",
                 default_open: true,
@@ -504,7 +506,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s4",
-                column: "attr_s4",
+                path: "aspect_ratio",
                 label: "Aspect Ratio",
                 widget: "chips",
                 default_open: false,
@@ -512,7 +514,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s5",
-                column: "attr_s5",
+                path: "hdr_tier",
                 label: "HDR Tier",
                 widget: "checkbox",
                 default_open: false,
@@ -520,7 +522,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s6",
-                column: "attr_s6",
+                path: "primary_input",
                 label: "Primary Input",
                 widget: "checkbox",
                 default_open: false,
@@ -535,7 +537,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         num_facets: [
             NumFacetDef {
                 key: "n1",
-                column: "attr_n1",
+                path: "screen_size_in",
                 label: "Screen Size",
                 unit: "\"",
                 step: 1,
@@ -544,7 +546,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             NumFacetDef {
                 key: "n2",
-                column: "attr_n2",
+                path: "brightness_nits",
                 label: "Peak Brightness",
                 unit: "nits",
                 step: 50,
@@ -555,19 +557,19 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         bool_facets: [
             BoolFacetDef {
                 key: "b1",
-                column: "attr_b1",
+                path: "curved",
                 label: "Curved Display",
                 true_prob_pct: 38,
             },
             BoolFacetDef {
                 key: "b2",
-                column: "attr_b2",
+                path: "kvm_switch",
                 label: "Built-in KVM Switch",
                 true_prob_pct: 52,
             },
             BoolFacetDef {
                 key: "b3",
-                column: "attr_b3",
+                path: "height_adjustable",
                 label: "Height-Adjustable Stand",
                 true_prob_pct: 84,
             },
@@ -593,7 +595,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         text_facets: [
             TextFacetDef {
                 key: "s1",
-                column: "attr_s1",
+                path: "layout",
                 label: "Layout",
                 widget: "chips",
                 default_open: true,
@@ -601,7 +603,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s2",
-                column: "attr_s2",
+                path: "switch_type",
                 label: "Switch Type",
                 widget: "checkbox",
                 default_open: true,
@@ -616,7 +618,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s3",
-                column: "attr_s3",
+                path: "case_material",
                 label: "Case Material",
                 widget: "checkbox",
                 default_open: true,
@@ -629,7 +631,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s4",
-                column: "attr_s4",
+                path: "keycaps",
                 label: "Keycaps",
                 widget: "checkbox",
                 default_open: false,
@@ -637,7 +639,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s5",
-                column: "attr_s5",
+                path: "mounting_style",
                 label: "Mounting Style",
                 widget: "checkbox",
                 default_open: false,
@@ -645,7 +647,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s6",
-                column: "attr_s6",
+                path: "firmware",
                 label: "Firmware",
                 widget: "chips",
                 default_open: false,
@@ -655,7 +657,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         num_facets: [
             NumFacetDef {
                 key: "n1",
-                column: "attr_n1",
+                path: "polling_rate_hz",
                 label: "Polling Rate",
                 unit: "Hz",
                 step: 125,
@@ -664,7 +666,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             NumFacetDef {
                 key: "n2",
-                column: "attr_n2",
+                path: "actuation_force_gf",
                 label: "Actuation Force",
                 unit: "gf",
                 step: 5,
@@ -675,19 +677,19 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         bool_facets: [
             BoolFacetDef {
                 key: "b1",
-                column: "attr_b1",
+                path: "hot_swap",
                 label: "Hot-Swappable PCB",
                 true_prob_pct: 86,
             },
             BoolFacetDef {
                 key: "b2",
-                column: "attr_b2",
+                path: "tri_mode_wireless",
                 label: "Tri-Mode Wireless",
                 true_prob_pct: 68,
             },
             BoolFacetDef {
                 key: "b3",
-                column: "attr_b3",
+                path: "per_key_rgb",
                 label: "Per-Key RGB",
                 true_prob_pct: 72,
             },
@@ -713,7 +715,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         text_facets: [
             TextFacetDef {
                 key: "s1",
-                column: "attr_s1",
+                path: "form_factor",
                 label: "Form Factor",
                 widget: "checkbox",
                 default_open: true,
@@ -727,7 +729,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s2",
-                column: "attr_s2",
+                path: "interface",
                 label: "Interface",
                 widget: "checkbox",
                 default_open: true,
@@ -741,7 +743,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s3",
-                column: "attr_s3",
+                path: "capacity",
                 label: "Capacity",
                 widget: "chips",
                 default_open: true,
@@ -749,7 +751,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s4",
-                column: "attr_s4",
+                path: "nand_type",
                 label: "NAND Type",
                 widget: "chips",
                 default_open: false,
@@ -757,7 +759,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s5",
-                column: "attr_s5",
+                path: "endurance_class",
                 label: "Endurance Class",
                 widget: "checkbox",
                 default_open: false,
@@ -765,7 +767,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s6",
-                column: "attr_s6",
+                path: "encryption",
                 label: "Encryption",
                 widget: "checkbox",
                 default_open: false,
@@ -775,7 +777,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         num_facets: [
             NumFacetDef {
                 key: "n1",
-                column: "attr_n1",
+                path: "read_speed_mbps",
                 label: "Seq. Read Speed",
                 unit: "MB/s",
                 step: 500,
@@ -784,7 +786,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             NumFacetDef {
                 key: "n2",
-                column: "attr_n2",
+                path: "endurance_tbw",
                 label: "Endurance",
                 unit: "TBW",
                 step: 100,
@@ -795,19 +797,19 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         bool_facets: [
             BoolFacetDef {
                 key: "b1",
-                column: "attr_b1",
+                path: "heatsink",
                 label: "Integrated Heatsink",
                 true_prob_pct: 48,
             },
             BoolFacetDef {
                 key: "b2",
-                column: "attr_b2",
+                path: "dram_cache",
                 label: "DRAM Cache",
                 true_prob_pct: 74,
             },
             BoolFacetDef {
                 key: "b3",
-                column: "attr_b3",
+                path: "ip67_rugged",
                 label: "IP67 Ruggedized",
                 true_prob_pct: 28,
             },
@@ -833,7 +835,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         text_facets: [
             TextFacetDef {
                 key: "s1",
-                column: "attr_s1",
+                path: "wifi_standard",
                 label: "Wi-Fi Standard",
                 widget: "chips",
                 default_open: true,
@@ -841,7 +843,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s2",
-                column: "attr_s2",
+                path: "device_type",
                 label: "Device Type",
                 widget: "checkbox",
                 default_open: true,
@@ -855,7 +857,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s3",
-                column: "attr_s3",
+                path: "wan_uplink",
                 label: "WAN / Uplink",
                 widget: "chips",
                 default_open: true,
@@ -863,7 +865,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s4",
-                column: "attr_s4",
+                path: "frequency_bands",
                 label: "Frequency Bands",
                 widget: "checkbox",
                 default_open: false,
@@ -871,7 +873,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s5",
-                column: "attr_s5",
+                path: "management",
                 label: "Management",
                 widget: "checkbox",
                 default_open: false,
@@ -884,7 +886,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s6",
-                column: "attr_s6",
+                path: "form_factor",
                 label: "Form Factor",
                 widget: "checkbox",
                 default_open: false,
@@ -894,7 +896,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         num_facets: [
             NumFacetDef {
                 key: "n1",
-                column: "attr_n1",
+                path: "lan_ports",
                 label: "LAN Ports",
                 unit: "ports",
                 step: 1,
@@ -903,7 +905,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             NumFacetDef {
                 key: "n2",
-                column: "attr_n2",
+                path: "max_throughput_mbps",
                 label: "Max Throughput",
                 unit: "Mbps",
                 step: 1000,
@@ -914,19 +916,19 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         bool_facets: [
             BoolFacetDef {
                 key: "b1",
-                column: "attr_b1",
+                path: "poe_support",
                 label: "PoE / PoE+ Support",
                 true_prob_pct: 54,
             },
             BoolFacetDef {
                 key: "b2",
-                column: "attr_b2",
+                path: "wireguard_vpn",
                 label: "WireGuard VPN",
                 true_prob_pct: 72,
             },
             BoolFacetDef {
                 key: "b3",
-                column: "attr_b3",
+                path: "multi_gig_ports",
                 label: "Multi-Gig 2.5G+ Ports",
                 true_prob_pct: 68,
             },
@@ -952,7 +954,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         text_facets: [
             TextFacetDef {
                 key: "s1",
-                column: "attr_s1",
+                path: "sensor_format",
                 label: "Sensor Format",
                 widget: "checkbox",
                 default_open: true,
@@ -966,7 +968,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s2",
-                column: "attr_s2",
+                path: "lens_mount",
                 label: "Lens Mount",
                 widget: "chips",
                 default_open: true,
@@ -981,7 +983,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s3",
-                column: "attr_s3",
+                path: "product_type",
                 label: "Product Type",
                 widget: "checkbox",
                 default_open: true,
@@ -995,7 +997,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s4",
-                column: "attr_s4",
+                path: "max_video",
                 label: "Max Video",
                 widget: "chips",
                 default_open: false,
@@ -1003,7 +1005,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s5",
-                column: "attr_s5",
+                path: "card_slot",
                 label: "Card Slot",
                 widget: "checkbox",
                 default_open: false,
@@ -1016,7 +1018,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s6",
-                column: "attr_s6",
+                path: "autofocus",
                 label: "Autofocus",
                 widget: "checkbox",
                 default_open: false,
@@ -1031,7 +1033,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         num_facets: [
             NumFacetDef {
                 key: "n1",
-                column: "attr_n1",
+                path: "resolution_mp",
                 label: "Resolution",
                 unit: "MP",
                 step: 2,
@@ -1040,7 +1042,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             NumFacetDef {
                 key: "n2",
-                column: "attr_n2",
+                path: "weight_g",
                 label: "Weight",
                 unit: "g",
                 step: 50,
@@ -1051,19 +1053,19 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         bool_facets: [
             BoolFacetDef {
                 key: "b1",
-                column: "attr_b1",
+                path: "ibis",
                 label: "In-Body Stabilization",
                 true_prob_pct: 66,
             },
             BoolFacetDef {
                 key: "b2",
-                column: "attr_b2",
+                path: "weather_sealed",
                 label: "Weather Sealed",
                 true_prob_pct: 74,
             },
             BoolFacetDef {
                 key: "b3",
-                column: "attr_b3",
+                path: "articulating_screen",
                 label: "Articulating Screen",
                 true_prob_pct: 62,
             },
@@ -1089,7 +1091,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         text_facets: [
             TextFacetDef {
                 key: "s1",
-                column: "attr_s1",
+                path: "protocol",
                 label: "Protocol",
                 widget: "checkbox",
                 default_open: true,
@@ -1103,7 +1105,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s2",
-                column: "attr_s2",
+                path: "ecosystem",
                 label: "Ecosystem",
                 widget: "checkbox",
                 default_open: true,
@@ -1117,7 +1119,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s3",
-                column: "attr_s3",
+                path: "device_class",
                 label: "Device Class",
                 widget: "checkbox",
                 default_open: true,
@@ -1132,7 +1134,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s4",
-                column: "attr_s4",
+                path: "power_source",
                 label: "Power Source",
                 widget: "chips",
                 default_open: false,
@@ -1146,7 +1148,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s5",
-                column: "attr_s5",
+                path: "mounting",
                 label: "Mounting",
                 widget: "checkbox",
                 default_open: false,
@@ -1160,7 +1162,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             TextFacetDef {
                 key: "s6",
-                column: "attr_s6",
+                path: "local_control",
                 label: "Local Control",
                 widget: "chips",
                 default_open: false,
@@ -1170,7 +1172,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         num_facets: [
             NumFacetDef {
                 key: "n1",
-                column: "attr_n1",
+                path: "battery_life_mo",
                 label: "Battery Life",
                 unit: "mo",
                 step: 1,
@@ -1179,7 +1181,7 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
             },
             NumFacetDef {
                 key: "n2",
-                column: "attr_n2",
+                path: "operating_range_m",
                 label: "Operating Range",
                 unit: "m",
                 step: 10,
@@ -1190,19 +1192,19 @@ pub const CATEGORY_SCHEMAS: &[CategorySchema] = &[
         bool_facets: [
             BoolFacetDef {
                 key: "b1",
-                column: "attr_b1",
+                path: "matter_certified",
                 label: "Matter Certified",
                 true_prob_pct: 68,
             },
             BoolFacetDef {
                 key: "b2",
-                column: "attr_b2",
+                path: "works_offline",
                 label: "Works Offline / Local",
                 true_prob_pct: 78,
             },
             BoolFacetDef {
                 key: "b3",
-                column: "attr_b3",
+                path: "outdoor_ip65",
                 label: "Outdoor Rated (IP65)",
                 true_prob_pct: 34,
             },

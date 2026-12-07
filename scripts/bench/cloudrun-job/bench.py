@@ -53,9 +53,9 @@ STATS = (
     "p.category_id\nGROUP BY c.name\nORDER BY products DESC"
 )
 LAPTOPS = (
-    "SELECT attr_s1 AS processor, attr_s2 AS ram, COUNT(*) AS models, AVG(price_cents) / "
-    "100.0 AS avg_usd\nFROM products\nWHERE category_id = 1 AND in_stock = true\nGROUP BY "
-    "attr_s1, attr_s2\nORDER BY models DESC\nLIMIT 20"
+    "SELECT specs->>'processor' AS processor, specs->>'ram' AS ram, COUNT(*) AS models, "
+    "AVG(price_cents) / 100.0 AS avg_usd\nFROM products\nWHERE category_id = 1 AND in_stock = true"
+    "\nGROUP BY specs->>'processor', specs->>'ram'\nORDER BY models DESC\nLIMIT 20"
 )
 POINT = "SELECT * FROM products WHERE id = 123457"
 SQL = {"stats": STATS, "laptops": LAPTOPS, "point": POINT}
@@ -287,10 +287,7 @@ def run_probe(kind):
 COLUMNS = ("id INT PRIMARY KEY, sku TEXT NOT NULL, name TEXT NOT NULL, category_id INT NOT NULL, "
            "brand TEXT NOT NULL, color TEXT NOT NULL, warranty_months INT NOT NULL, "
            "price_cents INT NOT NULL, stock INT NOT NULL, in_stock BOOL NOT NULL, "
-           "rating_tenths INT NOT NULL, attr_s1 TEXT NOT NULL, attr_s2 TEXT NOT NULL, "
-           "attr_s3 TEXT NOT NULL, attr_s4 TEXT NOT NULL, attr_s5 TEXT NOT NULL, "
-           "attr_s6 TEXT NOT NULL, attr_n1 INT NOT NULL, attr_n2 INT NOT NULL, "
-           "attr_b1 BOOL NOT NULL, attr_b2 BOOL NOT NULL, attr_b3 BOOL NOT NULL, tags TEXT NOT NULL")
+           "rating_tenths INT NOT NULL, specs JSON NOT NULL, tags TEXT NOT NULL")
 PAGE = 200  # the playground shows at most 200 rows of a result
 
 

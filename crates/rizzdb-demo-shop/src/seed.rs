@@ -238,17 +238,7 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             stock INT NOT NULL,
             in_stock BOOL NOT NULL,
             rating_tenths INT NOT NULL,
-            attr_s1 TEXT NOT NULL,
-            attr_s2 TEXT NOT NULL,
-            attr_s3 TEXT NOT NULL,
-            attr_s4 TEXT NOT NULL,
-            attr_s5 TEXT NOT NULL,
-            attr_s6 TEXT NOT NULL,
-            attr_n1 INT NOT NULL,
-            attr_n2 INT NOT NULL,
-            attr_b1 BOOL NOT NULL,
-            attr_b2 BOOL NOT NULL,
-            attr_b3 BOOL NOT NULL,
+            specs JSON NOT NULL,
             tags TEXT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS users (
@@ -366,24 +356,23 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
     // answered by the bands it covers, and only its edge bands' rows are read (ADR-0044).
     let price_bands: Vec<String> = (1..=250).map(|k| (k * 2_000).to_string()).collect();
     let facets = format!(
-        "CREATE INDEX IF NOT EXISTS idx_products_facets ON products USING BITMAP (category_id, brand, color, warranty_months, in_stock, rating_tenths, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6, attr_b1, attr_b2, attr_b3, price_cents BANDS ({}))",
+        "CREATE INDEX IF NOT EXISTS idx_products_facets ON products USING BITMAP (category_id, brand, color, warranty_months, in_stock, rating_tenths, price_cents BANDS ({}))",
         price_bands.join(", ")
     );
     let indexes = [
-        // Single 16-position bitmap index covers every shared + category-specific facet and the
-        // price bands in one table scan at build time (MAX_BITMAP_COLUMNS = 16).
+        // Shared scalar facets + price bands in one bitmap index scan at build time.
         facets.as_str(),
+        // Dynamic JSON path bitmap index covers every category-specific text, bool, and numeric
+        // spec path in `products.specs` without fixed attribute slots (ADR-0049).
+        "CREATE INDEX IF NOT EXISTS idx_products_specs ON products USING BITMAP (specs)",
         // Trailing PK `id` makes ordered-index keys unique so `ORDER BY ..., id` LIMIT pushdown
         // never expands thousands of ties.
         "CREATE INDEX IF NOT EXISTS idx_products_price ON products USING ORDERED (price_cents, id)",
         "CREATE INDEX IF NOT EXISTS idx_products_cat_price ON products USING ORDERED (category_id, price_cents, id)",
         "CREATE INDEX IF NOT EXISTS idx_products_rating_ord ON products USING ORDERED (rating_tenths, id)",
         "CREATE INDEX IF NOT EXISTS idx_products_cat_rating ON products USING ORDERED (category_id, rating_tenths, id)",
-        // Ordered indexes on numeric attributes answer range filters as row sets (no fetch).
-        "CREATE INDEX IF NOT EXISTS idx_products_n1 ON products USING ORDERED (attr_n1, id)",
-        "CREATE INDEX IF NOT EXISTS idx_products_n2 ON products USING ORDERED (attr_n2, id)",
         "CREATE INDEX IF NOT EXISTS idx_products_stock ON products USING ORDERED (stock, id)",
-        "CREATE FULLTEXT INDEX IF NOT EXISTS idx_products_fts ON products (sku, name, brand, color, tags, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6)",
+        "CREATE FULLTEXT INDEX IF NOT EXISTS idx_products_fts ON products (sku, name, brand, color, tags, specs)",
         "CREATE INDEX IF NOT EXISTS idx_orders_user ON orders USING ORDERED (user_id)",
         "CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders USING ORDERED (created_at_ms, id)",
         "CREATE INDEX IF NOT EXISTS idx_orders_status ON orders USING BITMAP (status)",
@@ -478,12 +467,9 @@ pub fn seed_database(
     }
     conn.commit()?;
 
-    // 2. Products with 17 realistic category-specific attributes each
+    // 2. Products with 11 semantic category-specific attributes in `specs` JSON
     let ins_prod = db.prepare(
-        "INSERT INTO products VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
-        )",
+        "INSERT INTO products VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )?;
     // Phase 63: the words that name a category ("laptop"), full-text indexed with each product,
     // since product names do not contain them.
@@ -569,6 +555,21 @@ pub fn seed_database(
             let in_stock = stock > 0;
             let rating_tenths = (30 + rng.range(21)) as i64; // 3.0 .. 5.0
 
+            let mut specs_map = serde_json::Map::with_capacity(11);
+            for (tf, val) in schema.text_facets.iter().zip([s1, s2, s3, s4, s5, s6]) {
+                specs_map.insert(
+                    tf.path.to_owned(),
+                    serde_json::Value::String(val.to_owned()),
+                );
+            }
+            for (nf, val) in schema.num_facets.iter().zip([n1, n2]) {
+                specs_map.insert(nf.path.to_owned(), serde_json::Value::from(val));
+            }
+            for (bf, val) in schema.bool_facets.iter().zip([b1, b2, b3]) {
+                specs_map.insert(bf.path.to_owned(), serde_json::Value::Bool(val));
+            }
+            let specs_json = rizzdb::Json::from_value(&serde_json::Value::Object(specs_map));
+
             prod_meta.push((cat_id, price_cents));
             conn.execute_prepared(
                 &ins_prod,
@@ -584,17 +585,7 @@ pub fn seed_database(
                     Value::Int64(stock),
                     Value::Bool(in_stock),
                     Value::Int64(rating_tenths),
-                    Value::text(s1),
-                    Value::text(s2),
-                    Value::text(s3),
-                    Value::text(s4),
-                    Value::text(s5),
-                    Value::text(s6),
-                    Value::Int64(n1),
-                    Value::Int64(n2),
-                    Value::Bool(b1),
-                    Value::Bool(b2),
-                    Value::Bool(b3),
+                    Value::Json(specs_json),
                     Value::text(&category_tags[cat_idx]),
                 ],
             )?;

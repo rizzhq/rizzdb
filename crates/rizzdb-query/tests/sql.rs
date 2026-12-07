@@ -6220,6 +6220,21 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
         );
         drop(snap1);
 
+        // Wait for the async scalar bitmap index (`idx_items_cat`) to catch up before forcing
+        // `FacetPath::Bitmap` (otherwise tiny-LSM or slow CI runners can observe `NotCovered`).
+        {
+            let ro = engine.begin_read_only();
+            let tid = ro.table("items").unwrap();
+            let idxs = ro.indexes_of(tid);
+            let ts = ro.snapshot().read_ts;
+            drop(ro);
+            for idx in idxs {
+                if !idx.is_fulltext() && !idx.is_json_bitmap() && !idx.is_ordered() {
+                    assert!(engine.wait_for_index(idx.id, ts, std::time::Duration::from_secs(30)));
+                }
+            }
+        }
+
         let fq = FacetQuery::table("items")
             .select("cat", vec![Value::Int64(1)])
             .count_json("specs", "cpu")
@@ -6391,6 +6406,22 @@ fn json_facets_differential_bitmap_vs_fetch_vs_scan_and_facet_rows() {
             &format!("INSERT INTO products VALUES {}", vals.join(", ")),
         )
         .unwrap();
+        {
+            let ro = engine.begin_read_only();
+            let tid = ro.table("products").unwrap();
+            let idxs = ro.indexes_of(tid);
+            let ts = ro.snapshot().read_ts;
+            drop(ro);
+            for idx in idxs {
+                if idx.is_ordered() {
+                    engine
+                        .wait_index_ready(idx.id, std::time::Duration::from_secs(30))
+                        .unwrap();
+                } else if !idx.is_fulltext() && !idx.is_json_bitmap() {
+                    assert!(engine.wait_for_index(idx.id, ts, std::time::Duration::from_secs(30)));
+                }
+            }
+        }
 
         let queries = [
             // Pure JSON facets (no scalar conditions).
