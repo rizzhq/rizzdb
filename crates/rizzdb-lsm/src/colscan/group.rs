@@ -722,8 +722,10 @@ impl LsmColumnScan {
                         #[cfg(feature = "testing")]
                         SELECT_SLICES.with(|c| c.set(c.get() + 1));
                         // The values are the kept rows' unless a later filter drops some.
-                        let rows = (at + 1 < filters.len() || !self.text_filters.is_empty())
-                            .then(|| passed.clone());
+                        let rows = (at + 1 < filters.len()
+                            || !self.text_filters.is_empty()
+                            || !self.json_filters.is_empty())
+                        .then(|| passed.clone());
                         filtered.push((fk, Decoded::Rows(col, rows)));
                         kept = Some(passed);
                     } else if 8 * m >= r.len() {
@@ -837,7 +839,9 @@ impl LsmColumnScan {
                         self.stats.values_decoded += r.len() as u64;
                         self.stats.scan.filter_evaluations += evaluated;
                         if let Some(col) = col {
-                            let rows = (at + 1 < text_filters.len()).then(|| passed.clone());
+                            let rows = (at + 1 < text_filters.len()
+                                || !self.json_filters.is_empty())
+                            .then(|| passed.clone());
                             filtered.push((fk, Decoded::Rows(col, rows)));
                         }
                         kept = Some(passed);
@@ -867,9 +871,82 @@ impl LsmColumnScan {
                             Some(prev) => passed_idx.iter().map(|&idx| prev[idx]).collect(),
                         };
                         if let Some(col) = col {
-                            let rows = (at + 1 < text_filters.len()).then(|| next_kept.clone());
+                            let rows = (at + 1 < text_filters.len()
+                                || !self.json_filters.is_empty())
+                            .then(|| next_kept.clone());
                             filtered.push((fk, Decoded::Rows(col, rows)));
                         }
+                        kept = Some(next_kept);
+                    }
+                }
+            }
+        }
+        let json_filters = self.json_filters.clone();
+        for (fk, jf) in json_filters.iter() {
+            let fk = *fk;
+            let m = kept.as_ref().map_or(n, Vec::len);
+            if m == 0 {
+                break;
+            }
+            match self.slot(i, fk)? {
+                SlotRead::Constant(v) => {
+                    self.stats.scan.filter_evaluations += m as u64;
+                    if !jf.matches(&v) {
+                        kept = Some(Vec::new());
+                    }
+                }
+                SlotRead::Chunk(chunk) => {
+                    let vc = chunk.slot();
+                    if !vc.json_subcolumn_may_match(&jf.path, jf.target_type, &jf.range) {
+                        kept = Some(Vec::new());
+                        break;
+                    }
+                    if kept.is_none() && n == r.len() {
+                        let mut passed = Vec::new();
+                        let evaluated = vc
+                            .select_json_subcolumn(
+                                &jf.path,
+                                jf.target_type,
+                                &jf.range,
+                                r.clone(),
+                                &mut passed,
+                                None,
+                            )
+                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        self.stats.values_decoded += r.len() as u64;
+                        self.stats.scan.filter_evaluations += evaluated;
+                        kept = Some(passed);
+                    } else {
+                        let narrowed: Option<Vec<u32>> = kept
+                            .as_ref()
+                            .map(|kept| kept.iter().map(|x| cands.put(*x)).collect());
+                        let all;
+                        let at_puts = match (&narrowed, cands) {
+                            (Some(narrowed), _) => narrowed.as_slice(),
+                            (None, Candidates::Listed { puts, .. }) => puts,
+                            (None, Candidates::Run { .. }) => {
+                                all = (0..n).map(|x| cands.put(x)).collect::<Vec<u32>>();
+                                all.as_slice()
+                            }
+                        };
+                        let mut passed_idx = Vec::new();
+                        let evaluated = vc
+                            .select_json_subcolumn_candidates(
+                                &jf.path,
+                                jf.target_type,
+                                &jf.range,
+                                at_puts,
+                                &mut passed_idx,
+                                None,
+                            )
+                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        self.stats.values_decoded += m as u64;
+                        self.stats.scan.filter_evaluations += evaluated;
+                        let prev = kept.take();
+                        let next_kept: Vec<usize> = match &prev {
+                            None => passed_idx,
+                            Some(prev) => passed_idx.iter().map(|&idx| prev[idx]).collect(),
+                        };
                         kept = Some(next_kept);
                     }
                 }
@@ -995,6 +1072,51 @@ impl LsmColumnScan {
                 }
             }
         }
+        if !self.json_projs.is_empty() && k > 0 {
+            let json_projs = self.json_projs.clone();
+            let kept_puts: Option<Vec<u32>> =
+                (!whole && 8 * k < r.len()).then(|| kept.iter().map(|x| cands.put(*x)).collect());
+            for (p_idx, (sk, jp)) in json_projs.iter().enumerate() {
+                let out_c = self.columns + p_idx;
+                match self.slot(i, *sk)? {
+                    SlotRead::Constant(v) => {
+                        let val = jp.eval(&v)?;
+                        for _ in 0..k {
+                            out.columns[out_c].push(&val);
+                        }
+                    }
+                    SlotRead::Chunk(chunk) => {
+                        let vc = chunk.slot();
+                        if whole {
+                            vc.decode_json_subcolumn(
+                                &jp.path,
+                                jp.target_type,
+                                r.clone(),
+                                &mut out.columns[out_c],
+                            )
+                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                            self.stats.values_decoded += r.len() as u64;
+                        } else if let Some(puts) = kept_puts.as_deref() {
+                            vc.gather_json_subcolumn(
+                                &jp.path,
+                                jp.target_type,
+                                puts,
+                                &mut out.columns[out_c],
+                            )
+                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                            self.stats.values_decoded += k as u64;
+                        } else {
+                            let mut tmp = Column::with_capacity(jp.target_type, r.len());
+                            vc.decode_json_subcolumn(&jp.path, jp.target_type, r.clone(), &mut tmp)
+                                .map_err(|reason| self.corrupt_in(i, &reason))?;
+                            let picked = tmp.gather(&at_range);
+                            out.columns[out_c].append(&picked, 0..picked.len());
+                            self.stats.values_decoded += r.len() as u64;
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1103,6 +1225,20 @@ impl LsmColumnScan {
                 self.stats.values_decoded += puts.len() as u64;
                 for (x, (row, _)) in pending.iter().enumerate() {
                     out.columns[k].set_from(*row as usize, &col, x);
+                }
+            }
+        }
+        let json_projs = self.json_projs.clone();
+        for (p_idx, (sk, jp)) in json_projs.iter().enumerate() {
+            let out_c = self.columns + p_idx;
+            if let SlotRead::Chunk(chunk) = self.slot(i, *sk)? {
+                let vc = chunk.slot();
+                let mut col = Column::with_capacity(jp.target_type, puts.len());
+                vc.gather_json_subcolumn(&jp.path, jp.target_type, &puts, &mut col)
+                    .map_err(|r| self.corrupt_in(i, &r))?;
+                self.stats.values_decoded += puts.len() as u64;
+                for (x, (row, _)) in pending.iter().enumerate() {
+                    out.columns[out_c].set_from(*row as usize, &col, x);
                 }
             }
         }

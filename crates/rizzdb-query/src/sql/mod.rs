@@ -5,6 +5,7 @@
 pub(crate) mod binder;
 mod describe;
 mod expr_eval;
+mod json_pushdown;
 mod lexer;
 mod parser;
 mod subquery;
@@ -228,6 +229,15 @@ thread_local! {
     /// (`None`: no `EXPLAIN ANALYZE` is running).
     static ANALYZE_PLANS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn record_analyze_plan(plan: String) {
+    LAST_SQL_PLAN.with(|p| *p.borrow_mut() = plan.clone());
+    ANALYZE_PLANS.with(|p| {
+        if let Some(plans) = p.borrow_mut().as_mut() {
+            plans.push(plan);
+        }
+    });
 }
 
 /// Parses, binds, optimizes, and executes a read-only SQL `SELECT` against `reader`.

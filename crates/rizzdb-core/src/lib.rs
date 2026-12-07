@@ -23,9 +23,11 @@ pub use ids::{
     CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,
 };
 pub use json::{
-    MAX_JSON_FLATTEN_DEPTH, json_extract_bool, json_extract_f64, json_extract_i64,
-    json_extract_path, json_extract_raw, json_extract_text, json_flatten_scalars,
-    json_scalar_value,
+    JsonPathFilter, JsonPathProj, MAX_JSON_FLATTEN_DEPTH, MAX_SHREDDED_PATH_LEN,
+    MAX_SHREDDED_PATHS, ShreddedJson, ShreddedSubcolumn, coerce_shredded_scalar, json_extract_bool,
+    json_extract_f64, json_extract_i64, json_extract_path, json_extract_raw, json_extract_text,
+    json_extract_typed, json_flatten_scalars, json_scalar_value, reconstruct_json_row,
+    shred_json_batch,
 };
 pub use key::{IndexColumn, Key};
 pub use like::{LikePattern, LikeToken, TextFilter};

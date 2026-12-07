@@ -5751,7 +5751,16 @@ fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
         .unwrap() else {
             panic!("expected explain");
         };
-        assert!(plan.contains("OrderedIndex idx_cat"), "{storage}: {plan}");
+        if storage == "row" {
+            assert!(plan.contains("OrderedIndex idx_cat"), "{storage}: {plan}");
+        } else {
+            assert!(
+                plan.contains("OrderedIndex idx_cat")
+                    || plan
+                        .contains("TableColumnsScan products json_filters=[specs.processor:Text]"),
+                "{storage}: {plan}"
+            );
+        }
         assert!(plan.contains("Rows: 2"), "{storage}: {plan}");
 
         // 5. GROUP BY JSON expression + HAVING + ORDER BY expression & alias + aggregates over JSON_INT.
@@ -5855,5 +5864,200 @@ fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
             ]],
             "{storage}"
         );
+    }
+}
+
+#[test]
+fn json_shredded_subcolumn_pushdown_zone_pruning_and_overlay() {
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(4602));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE gadgets (
+                    id INT PRIMARY KEY,
+                    price INT NOT NULL,
+                    specs JSON
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+
+        // Populate 400 rows across two flushed runs with distinct `ram` ranges (16..32 vs 64..128)
+        // plus residual-only keys (`note`, `tags`) and outer NULLs.
+        let mut model: std::collections::BTreeMap<i64, (i64, Option<rizzdb_core::Json>)> =
+            std::collections::BTreeMap::new();
+        let cpus = ["M3", "M4", "Ryzen 9", "Core Ultra 7"];
+        for batch in 0..2 {
+            let mut vals = Vec::new();
+            for offset in 0..200i64 {
+                let id = batch * 200 + offset + 1;
+                let price = 1000 + (id % 50) * 25;
+                let ram = if batch == 0 {
+                    16 + (id % 2) * 16
+                } else {
+                    64 + (id % 2) * 64
+                };
+                let cpu = cpus[(id as usize) % cpus.len()];
+                let specs = if id % 47 == 0 {
+                    None
+                } else if id % 29 == 0 {
+                    Some(
+                        rizzdb_core::Json::parse(&format!(
+                            r#"{{"processor":"{cpu}","ram":{ram},"touch":{},"tags":["flagship"],"note":"special-{id}"}}"#,
+                            id % 3 == 0
+                        ))
+                        .unwrap(),
+                    )
+                } else {
+                    Some(
+                        rizzdb_core::Json::parse(&format!(
+                            r#"{{"processor":"{cpu}","ram":{ram},"touch":{}}}"#,
+                            id % 3 == 0
+                        ))
+                        .unwrap(),
+                    )
+                };
+                let s_sql = specs
+                    .as_ref()
+                    .map_or("NULL".to_owned(), |j| format!("JSON '{}'", j.as_str()));
+                vals.push(format!("({id}, {price}, {s_sql})"));
+                model.insert(id, (price, specs));
+            }
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO gadgets VALUES {}", vals.join(", ")),
+            )
+            .unwrap();
+            engine.checkpoint_flushing().unwrap();
+        }
+
+        // Reopen to verify on-disk Encoding::JsonShredded persistence & reload.
+        drop(engine);
+        let engine = Engine::open(vfs, EngineConfig::default()).unwrap();
+
+        // Verify EXPLAIN ANALYZE uses JSON subcolumn pushdown (filters + projs) without full JSON.
+        let SqlResult::Explain(plan) = execute_sql(
+            &engine,
+            "EXPLAIN ANALYZE SELECT specs->>'processor' AS cpu, COUNT(*) AS n, SUM(price) AS total
+             FROM gadgets
+             WHERE JSON_INT(specs, 'ram') >= 64
+             GROUP BY specs->>'processor'
+             ORDER BY cpu ASC",
+        )
+        .unwrap() else {
+            panic!("expected explain");
+        };
+        assert!(
+            plan.contains("TableColumnsScan gadgets")
+                && plan.contains("json_filters=[specs.ram:Int64]")
+                && plan.contains("json_projs=[specs.processor:Text]"),
+            "{storage}: {plan}"
+        );
+
+        // Uncommitted transaction overlay (insert + update + delete) on top of flushed JsonShredded runs.
+        let mut tx = engine.begin();
+        execute_sql_in_txn(
+            &mut tx,
+            r#"INSERT INTO gadgets VALUES (901, 4000, JSON '{"processor":"M4","ram":128,"touch":true}')"#,
+        )
+        .unwrap();
+        model.insert(
+            901,
+            (
+                4000,
+                Some(
+                    rizzdb_core::Json::parse(r#"{"processor":"M4","ram":128,"touch":true}"#)
+                        .unwrap(),
+                ),
+            ),
+        );
+        execute_sql_in_txn(
+            &mut tx,
+            r#"UPDATE gadgets SET specs = JSON '{"processor":"M4","ram":96,"touch":false}' WHERE id = 1"#,
+        )
+        .unwrap();
+        model.get_mut(&1).unwrap().1 =
+            Some(rizzdb_core::Json::parse(r#"{"processor":"M4","ram":96,"touch":false}"#).unwrap());
+        execute_sql_in_txn(&mut tx, "DELETE FROM gadgets WHERE id = 205").unwrap();
+        model.remove(&205);
+
+        // 1. Grouped aggregate with JSON subcolumn filter + projection.
+        let SqlResult::Query(agg_rs) = execute_sql_in_txn(
+            &mut tx,
+            "SELECT specs->>'processor' AS cpu, COUNT(*) AS n, SUM(price) AS total
+             FROM gadgets
+             WHERE JSON_INT(specs, 'ram') >= 64
+             GROUP BY specs->>'processor'
+             ORDER BY cpu ASC",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        let mut want_groups: std::collections::BTreeMap<String, (i64, i64)> =
+            std::collections::BTreeMap::new();
+        for &(price, ref specs) in model.values() {
+            if let Some(j) = specs
+                && let Value::Int64(ram) = rizzdb_core::json_extract_i64(j, "ram").unwrap()
+                && ram >= 64
+                && let Value::Text(cpu) = rizzdb_core::json_extract_text(j, "processor").unwrap()
+            {
+                let e = want_groups.entry(cpu.to_string()).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += price;
+            }
+        }
+        let want_agg: Vec<Vec<Value>> = want_groups
+            .into_iter()
+            .map(|(cpu, (cnt, sum))| vec![Value::text(&cpu), Value::Int64(cnt), Value::Int64(sum)])
+            .collect();
+        assert_eq!(agg_rs.to_rows(), want_agg, "{storage}");
+
+        // 2. Non-aggregate scan with JSON subcolumn filter + residual-only key projection.
+        let SqlResult::Query(scan_rs) = execute_sql_in_txn(
+            &mut tx,
+            "SELECT id, specs->>'processor', JSON_INT(specs, 'ram'), specs->>'note'
+             FROM gadgets
+             WHERE JSON_INT(specs, 'ram') >= 96 AND JSON_BOOL(specs, 'touch') = true
+             ORDER BY id ASC",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        let want_scan: Vec<Vec<Value>> = model
+            .iter()
+            .filter_map(|(&id, (_, specs))| {
+                let j = specs.as_ref()?;
+                let Value::Int64(ram) = rizzdb_core::json_extract_i64(j, "ram").unwrap() else {
+                    return None;
+                };
+                let Value::Bool(true) = rizzdb_core::json_extract_bool(j, "touch").unwrap() else {
+                    return None;
+                };
+                if ram < 96 {
+                    return None;
+                }
+                Some(vec![
+                    Value::Int64(id),
+                    rizzdb_core::json_extract_text(j, "processor").unwrap(),
+                    Value::Int64(ram),
+                    rizzdb_core::json_extract_text(j, "note").unwrap(),
+                ])
+            })
+            .collect();
+        assert_eq!(scan_rs.to_rows(), want_scan, "{storage}");
+
+        // 3. Filter on completely out-of-range JSON int returns empty cleanly (zone-pruned).
+        let SqlResult::Query(empty_rs) = execute_sql_in_txn(
+            &mut tx,
+            "SELECT id FROM gadgets WHERE JSON_INT(specs, 'ram') >= 512",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        assert!(empty_rs.to_rows().is_empty(), "{storage}");
+
+        tx.commit().unwrap();
     }
 }

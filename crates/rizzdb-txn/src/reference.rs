@@ -790,6 +790,28 @@ impl TableReader for RefAuthority {
         chunked::scan_filtered(self, ts, range, projection, filter, text_filters)
     }
 
+    fn scan_with_json<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: &'a [ValueRange],
+        text_filters: &'a [rizzdb_core::TextFilter],
+        json_filters: &'a [rizzdb_core::JsonPathFilter],
+        json_projs: &'a [rizzdb_core::JsonPathProj],
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        chunked::scan_with_json(
+            self,
+            ts,
+            range,
+            projection,
+            filter,
+            text_filters,
+            json_filters,
+            json_projs,
+        )
+    }
+
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
