@@ -1647,7 +1647,7 @@ body.insp-collapsed .inspector-bar:hover {
 }
 .insp-row {
   display: grid;
-  grid-template-columns: 74px 68px 124px 1fr auto;
+  grid-template-columns: 74px 48px minmax(0, 1fr) auto auto;
   gap: 12px;
   padding: 5px 6px;
   border-bottom: 1px solid #f1f3f5;
@@ -1676,7 +1676,7 @@ body.insp-collapsed .inspector-bar:hover {
 }
 .insp-log-row {
   display: grid;
-  grid-template-columns: 64px 58px 130px 1fr auto;
+  grid-template-columns: 68px 54px minmax(0, 1fr) auto;
   gap: 10px;
   padding: 5px 6px;
   border-bottom: 1px solid #f1f3f5;
@@ -1694,9 +1694,12 @@ body.insp-collapsed .inspector-bar:hover {
   border-radius: 5px;
   text-align: center;
 }
-.insp-sev.info { background: var(--primary-soft); color: var(--primary); }
-.insp-sev.warn { background: var(--amber-soft); color: #b45309; }
-.insp-sev.error { background: var(--red-soft); color: var(--red); }
+.insp-sev.info,
+.insp-sev.sev-info { background: var(--primary-soft); color: var(--primary); }
+.insp-sev.warn,
+.insp-sev.sev-warn { background: var(--amber-soft); color: #b45309; }
+.insp-sev.error,
+.insp-sev.sev-err { background: var(--red-soft); color: var(--red); }
 .insp-sev.debug { background: var(--surface-subtle); color: var(--text-muted); }
 
 /* Query profile (Phase 67): phases as bars of exclusive time, then counters. */

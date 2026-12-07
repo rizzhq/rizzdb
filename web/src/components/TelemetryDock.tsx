@@ -259,9 +259,10 @@ export function TelemetryDock() {
             const sev = String(l.severity || l.severity_text || "INFO").toUpperCase();
             const sevCls =
               sev === "ERROR" ? "sev-err" : sev === "WARN" ? "sev-warn" : "sev-info";
-            const href = l.trace_id
-              ? `/monitoring?tab=traces&trace=${encodeURIComponent(l.trace_id)}`
-              : "/monitoring?tab=logs";
+            const href =
+              l.id != null
+                ? `/monitoring?tab=logs&log=${encodeURIComponent(String(l.id))}`
+                : "/monitoring?tab=logs";
             return (
               <a key={l.id} class="insp-row insp-log-row insp-row-link" href={href}>
                 <span class="insp-time">{fmtShortTime(l.timestamp_ms)}</span>
@@ -269,7 +270,7 @@ export function TelemetryDock() {
                 <span class="insp-sql" title={l.body}>
                   {l.body}
                 </span>
-                <span class="insp-link">{l.trace_id ? "Trace →" : "Logs →"}</span>
+                <span class="insp-link">Log →</span>
               </a>
             );
           })

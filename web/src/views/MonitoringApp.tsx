@@ -3,7 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { AppHeader } from "../components/AppHeader";
 import { SqlWorkbench } from "../components/SqlWorkbench";
 import { apiJson } from "../lib/api";
-import { fmtBytes, fmtMs, fmtTimeFull } from "../lib/format";
+import { fmtBytes, fmtHourMin, fmtMs, fmtTimeFull } from "../lib/format";
 import type {
   OtelLogEntry,
   OtelOverview,
@@ -20,15 +20,34 @@ interface TraceDetailResp {
   logs: OtelLogEntry[];
 }
 
+interface TreeSpanNode {
+  span: OtelSpanDetail;
+  depth: number;
+  hasNext: boolean;
+  ancestorHasNext: boolean[];
+}
+
 function isRunnableSql(stmt: string | undefined): boolean {
   if (!stmt) return false;
   const first = stmt.trim().split(/\s+/)[0]?.toUpperCase() || "";
   return first === "SELECT" || first === "WITH" || first === "EXPLAIN";
 }
 
+function extractLogSql(log: OtelLogEntry): string | null {
+  const attrs = log.attributes || {};
+  for (const k of ["db.statement", "sql", "query", "rizzdb.sql"]) {
+    const val = attrs[k];
+    if (typeof val === "string" && isRunnableSql(val)) return val.trim();
+  }
+  if (typeof log.body === "string" && isRunnableSql(log.body)) {
+    return log.body.trim();
+  }
+  return null;
+}
+
 function summarizeSpanName(sp: OtelSpanDetail): string {
   const stmt = (sp.db_statement || "").trim().replace(/\s+/g, " ");
-  if (stmt && sp.name.startsWith("rizzdb.")) {
+  if (stmt && sp.name.startsWith("rizzdb.") && !sp.name.startsWith("rizzdb.phase.")) {
     if (stmt.length <= 44) return stmt;
     const fromMatch = stmt.match(/FROM\s+([a-zA-Z0-9_]+)/i);
     const verb = stmt.split(/\s+/)[0]?.toUpperCase() || "SQL";
@@ -37,7 +56,59 @@ function summarizeSpanName(sp: OtelSpanDetail): string {
     }
     return `${stmt.slice(0, 42)}…`;
   }
+  if (sp.name.startsWith("rizzdb.phase.")) {
+    return sp.name.slice("rizzdb.phase.".length);
+  }
   return sp.name;
+}
+
+function buildSpanTree(spans: OtelSpanDetail[]): TreeSpanNode[] {
+  const byId = new Map<string, OtelSpanDetail>();
+  for (const sp of spans) {
+    byId.set(sp.span_id, sp);
+  }
+  const childrenMap = new Map<string, OtelSpanDetail[]>();
+  const roots: OtelSpanDetail[] = [];
+
+  for (const sp of spans) {
+    const pid = sp.parent_span_id || "";
+    if (pid && pid !== sp.span_id && byId.has(pid)) {
+      const list = childrenMap.get(pid) || [];
+      list.push(sp);
+      childrenMap.set(pid, list);
+    } else {
+      roots.push(sp);
+    }
+  }
+
+  const byTime = (a: OtelSpanDetail, b: OtelSpanDetail) =>
+    (a.offset_ms || 0) - (b.offset_ms || 0) || (a.start_ms || 0) - (b.start_ms || 0);
+  roots.sort(byTime);
+  for (const kids of childrenMap.values()) {
+    kids.sort(byTime);
+  }
+
+  const out: TreeSpanNode[] = [];
+  const visited = new Set<string>();
+  const walk = (node: OtelSpanDetail, depth: number, hasNext: boolean, ancestorHasNext: boolean[]) => {
+    if (visited.has(node.span_id)) return;
+    visited.add(node.span_id);
+    out.push({ span: node, depth, hasNext, ancestorHasNext });
+    const kids = childrenMap.get(node.span_id) || [];
+    const nextAnc = depth > 0 ? [...ancestorHasNext, hasNext] : ancestorHasNext;
+    kids.forEach((child, idx) => {
+      walk(child, depth + 1, idx < kids.length - 1, nextAnc);
+    });
+  };
+
+  roots.forEach((r, idx) => walk(r, 0, idx < roots.length - 1, []));
+  // Include any cyclic/orphaned spans safely if present.
+  for (const sp of spans) {
+    if (!visited.has(sp.span_id)) {
+      out.push({ span: sp, depth: 0, hasNext: false, ancestorHasNext: [] });
+    }
+  }
+  return out;
 }
 
 const NOISE_LOG_PATHS = ["/api/health", "/api/categories", "/api/session/customer", "/api/memory"];
@@ -143,26 +214,32 @@ function LatencyChart({ buckets }: { buckets: OtelOverview["buckets"] }) {
 
       {activeVis.map(({ b, i }) => {
         const x = xOf(i);
+        const hm = fmtHourMin(b.ts_ms);
         return (
           <g key={i}>
             <circle cx={x} cy={yOf(b.p99_ms)} r={single ? 5 : 3.5} fill="#7c3aed">
-              <title>{`p99 ${b.p99_ms.toFixed(1)} ms (${b.requests} req)`}</title>
+              <title>{`${hm} · p99 ${b.p99_ms.toFixed(1)} ms (${b.requests} req)`}</title>
             </circle>
             <circle cx={x} cy={yOf(b.p95_ms)} r={single ? 5.5 : 4} fill="#d97706">
-              <title>{`p95 ${b.p95_ms.toFixed(1)} ms (${b.requests} req)`}</title>
+              <title>{`${hm} · p95 ${b.p95_ms.toFixed(1)} ms (${b.requests} req)`}</title>
             </circle>
             <circle cx={x} cy={yOf(b.p50_ms)} r={single ? 6 : 4} fill="#1a73e8">
-              <title>{`p50 ${b.p50_ms.toFixed(1)} ms (${b.requests} req)`}</title>
+              <title>{`${hm} · p50 ${b.p50_ms.toFixed(1)} ms (${b.requests} req)`}</title>
             </circle>
           </g>
         );
       })}
 
       <text x={padL} y={h - 6} fill="#64748b" font-size="10">
-        {fmtTimeFull(visible[0].ts_ms).slice(0, 8)}
+        {fmtHourMin(visible[0].ts_ms)}
       </text>
+      {visible.length >= 3 && (
+        <text x={(padL + w - padR) / 2} y={h - 6} text-anchor="middle" fill="#64748b" font-size="10">
+          {fmtHourMin(visible[Math.floor(visible.length / 2)].ts_ms)}
+        </text>
+      )}
       <text x={w - padR} y={h - 6} text-anchor="end" fill="#64748b" font-size="10">
-        now
+        {fmtHourMin(visible[visible.length - 1].ts_ms)}
       </text>
     </svg>
   );
@@ -219,10 +296,11 @@ function ThroughputChart({ buckets }: { buckets: OtelOverview["buckets"] }) {
         const bh = Math.max(6, (b.requests / maxR) * (h - padT - padB));
         const y = h - padB - bh;
         const eh = b.errors > 0 ? Math.max(4, (b.errors / maxR) * (h - padT - padB)) : 0;
+        const hm = fmtHourMin(b.ts_ms);
         return (
           <g key={i}>
             <rect x={x} y={y} width={bw} height={bh} rx="3" fill="#1a73e8" opacity="0.88">
-              <title>{`${b.requests} req, ${b.errors} err`}</title>
+              <title>{`${hm} · ${b.requests} req, ${b.errors} err`}</title>
             </rect>
             {eh > 0 && (
               <rect x={x} y={h - padB - eh} width={bw} height={eh} rx="3" fill="#dc2626" />
@@ -243,10 +321,15 @@ function ThroughputChart({ buckets }: { buckets: OtelOverview["buckets"] }) {
         );
       })}
       <text x={padL} y={h - 6} fill="#64748b" font-size="10">
-        {fmtTimeFull(visible[0].ts_ms).slice(0, 8)}
+        {fmtHourMin(visible[0].ts_ms)}
       </text>
+      {visible.length >= 3 && (
+        <text x={(padL + w - padR) / 2} y={h - 6} text-anchor="middle" fill="#64748b" font-size="10">
+          {fmtHourMin(visible[Math.floor(visible.length / 2)].ts_ms)}
+        </text>
+      )}
       <text x={w - padR} y={h - 6} text-anchor="end" fill="#64748b" font-size="10">
-        now
+        {fmtHourMin(visible[visible.length - 1].ts_ms)}
       </text>
     </svg>
   );
@@ -276,11 +359,15 @@ export function MonitoringApp() {
   const [traceDetail, setTraceDetail] = useState<TraceDetailResp | null>(null);
   const [selectedSpan, setSelectedSpan] = useState<OtelSpanDetail | null>(null);
 
+  const initLogParam = initQs.get("log");
   const [logs, setLogs] = useState<OtelLogEntry[]>([]);
   const [logSev, setLogSev] = useState("");
   const [logQ, setLogQ] = useState("");
-  const [hideNoise, setHideNoise] = useState(true);
-  const [expandedLogKey, setExpandedLogKey] = useState<string | null>(null);
+  const [hideNoise, setHideNoise] = useState(!initLogParam);
+  const [expandedLogKey, setExpandedLogKey] = useState<string | null>(initLogParam);
+  const [targetLogId, setTargetLogId] = useState<string | null>(initLogParam);
+  const [expandedTraceLogKey, setExpandedTraceLogKey] = useState<string | null>(null);
+  const [copiedLogKey, setCopiedLogKey] = useState<string | null>(null);
 
   const [sqlOpen, setSqlOpen] = useState(embeddedInShop && initQs.get("sql") === "1");
   const [sqlInitial, setSqlInitial] = useState<string>("");
@@ -325,6 +412,7 @@ export function MonitoringApp() {
 
   const loadTraceDetail = async (tid: string) => {
     setSelectedTraceId(tid);
+    setExpandedTraceLogKey(null);
     const data = await apiJson<TraceDetailResp>(`/api/otel/traces/${encodeURIComponent(tid)}`);
     setTraceDetail(data);
     setSelectedSpan(data.spans?.[0] || null);
@@ -333,7 +421,7 @@ export function MonitoringApp() {
   const loadLogs = async (overrides?: { sev?: string; q?: string }) => {
     const sev = overrides?.sev !== undefined ? overrides.sev : logSev;
     const q = overrides?.q !== undefined ? overrides.q : logQ;
-    const qs = new URLSearchParams({ window_secs: String(windowSecs), limit: "150" });
+    const qs = new URLSearchParams({ window_secs: String(windowSecs), limit: "200" });
     if (service) qs.set("service", service);
     if (sev) qs.set("severity", sev);
     if (q.trim()) qs.set("q", q.trim());
@@ -362,6 +450,14 @@ export function MonitoringApp() {
   }, [selectedTraceId, tab]);
 
   useEffect(() => {
+    if (tab !== "logs" || !targetLogId) return;
+    const row = document.querySelector<HTMLElement>(`tr[data-log-key="${CSS.escape(targetLogId)}"]`);
+    if (row) {
+      row.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [tab, targetLogId, logs.length]);
+
+  useEffect(() => {
     if (!live) return;
     const iv = window.setInterval(() => {
       if (!document.hidden) void refreshActive();
@@ -374,6 +470,7 @@ export function MonitoringApp() {
     const url = new URL(window.location.href);
     url.searchParams.set("tab", next);
     if (next !== "traces") url.searchParams.delete("trace");
+    if (next !== "logs") url.searchParams.delete("log");
     window.history.replaceState(null, "", url.pathname + url.search);
   };
 
@@ -383,8 +480,47 @@ export function MonitoringApp() {
     const url = new URL(window.location.href);
     url.searchParams.set("tab", "traces");
     url.searchParams.set("trace", tid);
+    url.searchParams.delete("log");
     window.history.replaceState(null, "", url.pathname + url.search);
     void loadTraceDetail(tid);
+  };
+
+  const openLogFromAnywhere = (logKey: string, fallbackQuery = "") => {
+    setTab("logs");
+    setHideNoise(false);
+    setLogSev("");
+    setLogQ(fallbackQuery);
+    setTargetLogId(logKey);
+    setExpandedLogKey(logKey);
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", "logs");
+    url.searchParams.set("log", logKey);
+    url.searchParams.delete("trace");
+    window.history.replaceState(null, "", url.pathname + url.search);
+    void loadLogs({ sev: "", q: fallbackQuery });
+  };
+
+  const toggleExpandLogRow = (rowKey: string, nextOpen: boolean) => {
+    setExpandedLogKey(nextOpen ? rowKey : null);
+    setTargetLogId(nextOpen ? rowKey : null);
+    const url = new URL(window.location.href);
+    if (nextOpen) url.searchParams.set("log", rowKey);
+    else url.searchParams.delete("log");
+    window.history.replaceState(null, "", url.pathname + url.search);
+  };
+
+  const copyLogPermalink = (rowKey: string) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", "logs");
+    url.searchParams.set("log", rowKey);
+    url.searchParams.delete("trace");
+    try {
+      void navigator.clipboard.writeText(url.toString());
+    } catch {
+      /* ignore */
+    }
+    setCopiedLogKey(rowKey);
+    window.setTimeout(() => setCopiedLogKey((cur) => (cur === rowKey ? null : cur)), 1800);
   };
 
   const jumpToRouteTraces = (route: string) => {
@@ -395,6 +531,7 @@ export function MonitoringApp() {
     const url = new URL(window.location.href);
     url.searchParams.set("tab", "traces");
     url.searchParams.delete("trace");
+    url.searchParams.delete("log");
     window.history.replaceState(null, "", url.pathname + url.search);
     void loadTraces({ q: route, status: "", minMs: "" });
   };
@@ -481,18 +618,6 @@ export function MonitoringApp() {
             <span class="live-dot" />
             <span>Live</span>
           </label>
-          {embeddedInShop && (
-            <button
-              type="button"
-              class="btn-sql-trigger"
-              onClick={() => openSqlWorkbench("", null)}
-            >
-              SQL / Explain
-            </button>
-          )}
-          <button type="button" class="btn-primary" onClick={() => void refreshActive()}>
-            Refresh
-          </button>
         </div>
       </div>
     </div>
@@ -505,11 +630,14 @@ export function MonitoringApp() {
     routeSort === "p95" ? b.p95_ms - a.p95_ms : b.requests - a.requests,
   );
 
-  const visibleLogs = hideNoise ? logs.filter((l) => !isNoiseLog(l.body || "")) : logs;
+  const visibleLogs = hideNoise
+    ? logs.filter((l) => !isNoiseLog(l.body || "") || String(l.id ?? "") === targetLogId)
+    : logs;
   const hiddenNoiseCount = logs.length - visibleLogs.length;
 
-  // Waterfall math when traceDetail is loaded (server provides total_ms and per-span offset_ms).
+  // Hierarchical span tree + waterfall timing math.
   const wfSpans = traceDetail?.spans || [];
+  const wfTree = buildSpanTree(wfSpans);
   const wfTotalMs = Math.max(
     0.1,
     traceDetail?.total_ms ||
@@ -658,7 +786,6 @@ export function MonitoringApp() {
               <div class="card">
                 <div class="card-head">
                   <h3>RizzDB Storage Engine Health</h3>
-                  <a href="/metrics" target="_blank" class="link-small">Prometheus /metrics ↗</a>
                 </div>
                 <div class="engine-grid">
                   <div class="eng-stat">
@@ -811,12 +938,14 @@ export function MonitoringApp() {
                   </p>
                 ) : (
                   <div class="waterfall-body">
-                    {wfSpans.map((sp) => {
+                    {wfTree.map(({ span: sp, depth, hasNext, ancestorHasNext }) => {
                       const offset = sp.offset_ms || 0;
                       const leftPct = Math.max(0, Math.min(98, (offset / wfTotalMs) * 100));
                       const widthPct = Math.max(2, (sp.duration_ms / wfTotalMs) * 100);
-                      const isDb = sp.name.startsWith("rizzdb.");
+                      const isPhase = sp.name.startsWith("rizzdb.phase.");
+                      const isDb = sp.name.startsWith("rizzdb.") && !isPhase;
                       const isErr = sp.status === "error" || sp.status_code === 2 || sp.http_status >= 500;
+                      const kindCls = isErr ? "err" : isPhase ? "phase" : isDb ? "db" : "http";
                       const label = summarizeSpanName(sp);
                       return (
                         <div
@@ -825,12 +954,23 @@ export function MonitoringApp() {
                           onClick={() => setSelectedSpan(sp)}
                         >
                           <div class="wf-name" title={sp.db_statement || sp.name}>
-                            <span class={`wf-dot ${isErr ? "err" : isDb ? "db" : "http"}`} />
-                            <span>{label}</span>
+                            {depth > 0 && (
+                              <span class="wf-tree-guides" aria-hidden="true">
+                                {ancestorHasNext.map((line, gIdx) => (
+                                  <span
+                                    key={gIdx}
+                                    class={`wf-guide-pipe${line ? " is-line" : ""}`}
+                                  />
+                                ))}
+                                <span class={`wf-tree-elbow${hasNext ? " has-next" : ""}`} />
+                              </span>
+                            )}
+                            <span class={`wf-dot ${kindCls}`} />
+                            <span class="wf-label-text">{label}</span>
                           </div>
                           <div class="wf-track">
                             <div
-                              class={`wf-bar ${isErr ? "err" : isDb ? "db" : "http"}`}
+                              class={`wf-bar ${kindCls}`}
                               style={{ left: `${leftPct}%`, width: `${Math.min(100 - leftPct, widthPct)}%` }}
                             />
                           </div>
@@ -906,13 +1046,67 @@ export function MonitoringApp() {
                         <h4>Correlated Logs ({traceDetail.logs.length})</h4>
                         {traceDetail.logs.map((l, idx) => {
                           const sev = String(l.severity || l.severity_text || "INFO").toUpperCase();
+                          const logKey = String(l.id ?? `${l.timestamp_ms}-${idx}`);
+                          const hasAttrs = l.attributes && Object.keys(l.attributes).length > 0;
+                          const isOpen = expandedTraceLogKey === logKey;
+                          const logSql = extractLogSql(l);
                           return (
-                            <div key={l.id ?? idx} class="corr-log-row">
-                              <span class="muted mono">{fmtTimeFull(l.timestamp_ms)}</span>
-                              <span class={`pill ${sev === "ERROR" ? "pill-err" : sev === "WARN" ? "pill-warn" : "pill-info"}`}>
-                                {sev}
-                              </span>
-                              <span class="mono">{l.body}</span>
+                            <div key={logKey} class="corr-log-item">
+                              <div
+                                class="corr-log-head"
+                                onClick={() => setExpandedTraceLogKey(isOpen ? null : logKey)}
+                              >
+                                <div class="corr-log-main">
+                                  <span class="muted">{isOpen ? "▾" : "▸"}</span>
+                                  <span class="muted mono">{fmtTimeFull(l.timestamp_ms)}</span>
+                                  <span class={`pill ${sev === "ERROR" ? "pill-err" : sev === "WARN" ? "pill-warn" : "pill-info"}`}>
+                                    {sev}
+                                  </span>
+                                  <span class="mono">{l.body}</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  class="link-btn"
+                                  style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openLogFromAnywhere(logKey);
+                                  }}
+                                >
+                                  Open in Logs →
+                                </button>
+                              </div>
+                              {isOpen && (
+                                <div class="corr-log-attrs">
+                                  {hasAttrs ? (
+                                    <pre class="log-attrs-pre">
+                                      {JSON.stringify(l.attributes, null, 2)}
+                                    </pre>
+                                  ) : (
+                                    <div class="muted" style={{ fontSize: "12px" }}>
+                                      Service: {l.service} · Span: <code>{l.span_id || "—"}</code>
+                                    </div>
+                                  )}
+                                  {embeddedInShop && logSql && (
+                                    <div class="span-sql-actions">
+                                      <button
+                                        type="button"
+                                        class="btn-primary"
+                                        onClick={() => openSqlWorkbench(logSql, "run")}
+                                      >
+                                        ▶ Run in SQL Workbench
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="btn-explain"
+                                        onClick={() => openSqlWorkbench(logSql, "explain")}
+                                      >
+                                        EXPLAIN ANALYZE →
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -1007,13 +1201,14 @@ export function MonitoringApp() {
                         const sev = String(l.severity || l.severity_text || "INFO").toUpperCase();
                         const hasAttrs = l.attributes && Object.keys(l.attributes).length > 0;
                         const expanded = expandedLogKey === rowKey;
+                        const isTarget = targetLogId === rowKey;
+                        const logSql = extractLogSql(l);
                         return (
                           <Fragment key={rowKey}>
                             <tr
-                              class={hasAttrs ? "row-click" : ""}
-                              onClick={() => {
-                                if (hasAttrs) setExpandedLogKey(expanded ? null : rowKey);
-                              }}
+                              data-log-key={rowKey}
+                              class={`row-click${isTarget ? " log-row-target" : ""}`}
+                              onClick={() => toggleExpandLogRow(rowKey, !expanded)}
                             >
                               <td class="mono muted">{fmtTimeFull(l.timestamp_ms)}</td>
                               <td>
@@ -1031,11 +1226,9 @@ export function MonitoringApp() {
                               </td>
                               <td>{l.service}</td>
                               <td class="mono">
-                                {hasAttrs && (
-                                  <span class="muted" style={{ marginRight: "6px" }}>
-                                    {expanded ? "▾" : "▸"}
-                                  </span>
-                                )}
+                                <span class="muted" style={{ marginRight: "6px" }}>
+                                  {expanded ? "▾" : "▸"}
+                                </span>
                                 {l.body}
                               </td>
                               <td>
@@ -1060,12 +1253,51 @@ export function MonitoringApp() {
                                 )}
                               </td>
                             </tr>
-                            {expanded && hasAttrs && (
+                            {expanded && (
                               <tr class="log-attrs-row">
                                 <td colSpan={5}>
-                                  <pre class="log-attrs-pre">
-                                    {JSON.stringify(l.attributes, null, 2)}
-                                  </pre>
+                                  <div class="log-attrs-toolbar">
+                                    <span class="muted mono" style={{ fontSize: "11.5px" }}>
+                                      Log #{rowKey} · Service: {l.service}
+                                      {l.span_id ? ` · Span: ${l.span_id}` : ""}
+                                    </span>
+                                    <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                                      <button
+                                        type="button"
+                                        class="btn-outline"
+                                        onClick={() => copyLogPermalink(rowKey)}
+                                      >
+                                        {copiedLogKey === rowKey ? "Link Copied ✓" : "Copy Log Link"}
+                                      </button>
+                                      {embeddedInShop && logSql && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            class="btn-primary"
+                                            onClick={() => openSqlWorkbench(logSql, "run")}
+                                          >
+                                            ▶ Run Query
+                                          </button>
+                                          <button
+                                            type="button"
+                                            class="btn-explain"
+                                            onClick={() => openSqlWorkbench(logSql, "explain")}
+                                          >
+                                            EXPLAIN ANALYZE →
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {hasAttrs ? (
+                                    <pre class="log-attrs-pre">
+                                      {JSON.stringify(l.attributes, null, 2)}
+                                    </pre>
+                                  ) : (
+                                    <div class="muted" style={{ fontSize: "12px" }}>
+                                      No extra structured attributes attached to this log entry.
+                                    </div>
+                                  )}
                                 </td>
                               </tr>
                             )}
