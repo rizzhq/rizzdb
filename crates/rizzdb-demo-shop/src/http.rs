@@ -825,6 +825,11 @@ fn dispatch(
             let role = query.get("role").map(String::as_str);
             let status = query.get("status").map(String::as_str);
             let q = query.get("q").map(String::as_str);
+            let online = query
+                .get("online")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let event = query.get("event").map(String::as_str);
+            let from_ms = query.get("from_ms").and_then(|s| s.parse::<i64>().ok());
             let page = query
                 .get("page")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -833,7 +838,7 @@ fn dispatch(
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(25);
-            json_result(app.admin_list_users(role, status, q, page, limit))
+            json_result(app.admin_list_users(role, status, q, online, event, from_ms, page, limit))
         }
         ("POST", p) if p.starts_with("/api/admin/users/") && p.ends_with("/update") => {
             let id_str = &p["/api/admin/users/".len()..p.len() - "/update".len()];
@@ -856,6 +861,8 @@ fn dispatch(
             let status = query.get("status").map(String::as_str);
             let user_id = query.get("user_id").and_then(|s| s.parse::<i64>().ok());
             let q = query.get("q").map(String::as_str);
+            let from_ms = query.get("from_ms").and_then(|s| s.parse::<i64>().ok());
+            let to_ms = query.get("to_ms").and_then(|s| s.parse::<i64>().ok());
             let page = query
                 .get("page")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -864,7 +871,7 @@ fn dispatch(
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(25);
-            json_result(app.admin_list_orders(status, user_id, q, page, limit))
+            json_result(app.admin_list_orders(status, user_id, q, from_ms, to_ms, page, limit))
         }
         ("POST", p) if p.starts_with("/api/admin/orders/") && p.ends_with("/transition") => {
             let id_str = &p["/api/admin/orders/".len()..p.len() - "/transition".len()];

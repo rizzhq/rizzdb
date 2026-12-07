@@ -81,11 +81,100 @@ export function buildStoreUrl(f: StoreFilter, categories: CategorySchema[]): str
   return qs ? `${basePath}?${qs}` : basePath;
 }
 
+export interface AdminQueryState {
+  window: "24h" | "7d" | "30d";
+  q: string;
+  category: number | null;
+  stock: "all" | "low" | "out";
+  status: string;
+  role: string;
+  online: boolean;
+  event: string;
+  from_ms: number | null;
+  to_ms: number | null;
+  page: number;
+}
+
+export function makeEmptyAdminQuery(): AdminQueryState {
+  return {
+    window: "7d",
+    q: "",
+    category: null,
+    stock: "all",
+    status: "",
+    role: "",
+    online: false,
+    event: "",
+    from_ms: null,
+    to_ms: null,
+    page: 1,
+  };
+}
+
+export function parseAdminQuery(search: string): AdminQueryState {
+  const qs = new URLSearchParams(search);
+  const out = makeEmptyAdminQuery();
+  const win = qs.get("window");
+  if (win === "24h" || win === "7d" || win === "30d") out.window = win;
+  out.q = qs.get("q") || "";
+  if (qs.get("category")) {
+    const cid = parseInt(qs.get("category")!, 10);
+    if (!Number.isNaN(cid) && cid > 0) out.category = cid;
+  }
+  const st = qs.get("stock");
+  if (st === "low" || st === "out") out.stock = st;
+  out.status = qs.get("status") || "";
+  out.role = qs.get("role") || "";
+  out.online = qs.get("online") === "1" || qs.get("online") === "true";
+  out.event = qs.get("event") || "";
+  if (qs.get("from_ms")) {
+    const v = parseInt(qs.get("from_ms")!, 10);
+    if (!Number.isNaN(v)) out.from_ms = v;
+  }
+  if (qs.get("to_ms")) {
+    const v = parseInt(qs.get("to_ms")!, 10);
+    if (!Number.isNaN(v)) out.to_ms = v;
+  }
+  if (qs.get("page")) {
+    const p = parseInt(qs.get("page")!, 10);
+    if (!Number.isNaN(p) && p >= 1) out.page = p;
+  }
+  return out;
+}
+
+export function buildAdminUrl(tab: AdminTab, q: Partial<AdminQueryState> = {}): string {
+  const base = tab === "dashboard" ? "/admin" : `/admin/${tab}`;
+  const p = new URLSearchParams();
+  if (tab === "dashboard") {
+    if (q.window && q.window !== "7d") p.set("window", q.window);
+  } else if (tab === "products") {
+    if (q.q?.trim()) p.set("q", q.q.trim());
+    if (q.category != null) p.set("category", String(q.category));
+    if (q.stock && q.stock !== "all") p.set("stock", q.stock);
+    if (q.page && q.page > 1) p.set("page", String(q.page));
+  } else if (tab === "orders") {
+    if (q.q?.trim()) p.set("q", q.q.trim());
+    if (q.status) p.set("status", q.status);
+    if (q.from_ms != null) p.set("from_ms", String(q.from_ms));
+    if (q.to_ms != null) p.set("to_ms", String(q.to_ms));
+    if (q.page && q.page > 1) p.set("page", String(q.page));
+  } else if (tab === "customers") {
+    if (q.q?.trim()) p.set("q", q.q.trim());
+    if (q.role) p.set("role", q.role);
+    if (q.online) p.set("online", "1");
+    if (q.event) p.set("event", q.event);
+    if (q.from_ms != null) p.set("from_ms", String(q.from_ms));
+    if (q.page && q.page > 1) p.set("page", String(q.page));
+  }
+  const s = p.toString();
+  return s ? `${base}?${s}` : base;
+}
+
 export type ParsedRoute =
   | { view: "store"; filter: StoreFilter }
   | { view: "product"; productId: number }
   | { view: "orders" }
-  | { view: "admin"; adminTab: AdminTab };
+  | { view: "admin"; adminTab: AdminTab; adminQuery: AdminQueryState };
 
 function resolveAdminTab(slug: string): AdminTab {
   switch (slug) {
@@ -113,11 +202,17 @@ export function parseRoute(categories: CategorySchema[]): ParsedRoute {
   const path = window.location.pathname;
   const qs = new URLSearchParams(window.location.search);
 
-  if (path === "/analytics") return { view: "admin", adminTab: "dashboard" };
+  if (path === "/analytics") {
+    return { view: "admin", adminTab: "dashboard", adminQuery: parseAdminQuery(window.location.search) };
+  }
   if (path === "/orders") return { view: "orders" };
   if (path === "/admin" || path.startsWith("/admin/")) {
     const raw = path.slice("/admin".length).replace(/^\/+/, "");
-    return { view: "admin", adminTab: resolveAdminTab(raw) };
+    return {
+      view: "admin",
+      adminTab: resolveAdminTab(raw),
+      adminQuery: parseAdminQuery(window.location.search),
+    };
   }
   if (path.startsWith("/p/")) {
     const id = parseInt(path.slice(3), 10);

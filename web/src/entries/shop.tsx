@@ -21,8 +21,11 @@ import type {
 } from "../lib/types";
 import {
   ADMIN_TABS,
+  type AdminQueryState,
+  buildAdminUrl,
   buildStoreApiParams,
   buildStoreUrl,
+  makeEmptyAdminQuery,
   makeEmptyFilter,
   parseRoute,
 } from "../lib/url";
@@ -55,6 +58,7 @@ function ShopAppRoot() {
   const [view, setView] = useState<ActiveView>("store");
   const [productId, setProductId] = useState<number>(1);
   const [adminTab, setAdminTab] = useState<AdminTab>("dashboard");
+  const [adminQuery, setAdminQuery] = useState<AdminQueryState>(() => makeEmptyAdminQuery());
   const [adminRefreshNonce, setAdminRefreshNonce] = useState(0);
   const [ordersRefreshNonce, setOrdersRefreshNonce] = useState(0);
 
@@ -173,6 +177,7 @@ function ShopAppRoot() {
         } else {
           setView("admin");
           setAdminTab(route.adminTab);
+          setAdminQuery(route.adminQuery);
         }
 
         setReady(true);
@@ -203,6 +208,7 @@ function ShopAppRoot() {
       } else {
         setView("admin");
         setAdminTab(route.adminTab);
+        setAdminQuery(route.adminQuery);
       }
     };
     window.addEventListener("popstate", onPop);
@@ -287,10 +293,25 @@ function ShopAppRoot() {
     setOrdersRefreshNonce((n) => n + 1);
   };
 
-  const handleOpenAdmin = (tab: AdminTab = adminTab) => {
+  const handleOpenAdmin = (tab: AdminTab = adminTab, nextQuery?: Partial<AdminQueryState>) => {
+    const merged: AdminQueryState = { ...makeEmptyAdminQuery(), ...(nextQuery || {}) };
     setView("admin");
     setAdminTab(tab);
-    window.history.pushState(null, "", tab === "dashboard" ? "/admin" : `/admin/${tab}`);
+    setAdminQuery(merged);
+    window.history.pushState(null, "", buildAdminUrl(tab, merged));
+  };
+
+  const handleUpdateAdminQuery = (
+    updater: (cur: AdminQueryState) => AdminQueryState,
+    push = false,
+  ) => {
+    setAdminQuery((prev) => {
+      const next = updater(prev);
+      const url = buildAdminUrl(adminTab, next);
+      if (push) window.history.pushState(null, "", url);
+      else window.history.replaceState(null, "", url);
+      return next;
+    });
   };
 
   const handleNavigateSection = (target: AppSection, e: MouseEvent) => {
@@ -541,9 +562,11 @@ function ShopAppRoot() {
         {ready && view === "admin" && (
           <AdminView
             tab={adminTab}
+            query={adminQuery}
             categories={categories}
             refreshNonce={adminRefreshNonce}
             onSwitchTab={handleOpenAdmin}
+            onUpdateQuery={handleUpdateAdminQuery}
             onOpenOrderDetail={(id) => setDetailOrderId(id)}
             onToast={showToast}
           />

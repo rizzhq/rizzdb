@@ -66,6 +66,33 @@ export function fmtStatus(raw: string | null | undefined): string {
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+export function fmtDate(ms: number | null | undefined): string {
+  if (!ms) return "—";
+  try {
+    return new Date(ms).toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+  } catch {
+    return "—";
+  }
+}
+
+export function fmtDateTimeShort(ms: number | null | undefined): string {
+  if (!ms) return "—";
+  try {
+    const d = new Date(ms);
+    return `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${d.toLocaleTimeString([], {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+    })}`;
+  } catch {
+    return "—";
+  }
+}
+
 export function fmtTimeFull(ms: number | null | undefined): string {
   if (!ms) return "—";
   const d = new Date(ms);

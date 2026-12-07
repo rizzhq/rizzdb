@@ -1111,7 +1111,7 @@ impl ShopApp {
         let mut traces = Vec::new();
         let lim = limit.clamp(1, 50);
         let sql = format!(
-            "SELECT id, user_id, status, total_cents, week FROM orders \
+            "SELECT id, user_id, status, total_cents, week, created_at_ms FROM orders \
              WHERE user_id = {user_id} ORDER BY id DESC LIMIT {lim}"
         );
         let t0 = Instant::now();
@@ -1135,6 +1135,7 @@ impl ShopApp {
                 "status": row.get_str("status")?,
                 "total_cents": row.get_i64("total_cents")?,
                 "week": row.get_i64("week")?,
+                "created_at_ms": row.get_i64("created_at_ms")?,
             }));
         }
         Ok(json!({

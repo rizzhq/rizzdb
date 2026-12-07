@@ -1,13 +1,14 @@
 import { useEffect, useState } from "preact/hooks";
 import { apiJson } from "../lib/api";
-import { fmtMoney } from "../lib/format";
+import { fmtDate, fmtMoney } from "../lib/format";
 import type { CustomerSession } from "../lib/types";
 import { StatusBadge } from "../components/StatusBadge";
 
-interface OrderRow {
+interface UserOrder {
   id: number;
   status: string;
   week: number;
+  created_at_ms?: number;
   total_cents: number;
 }
 
@@ -24,18 +25,19 @@ export function OrdersView({
   onOpenOrderDetail,
   onToast,
 }: OrdersViewProps) {
-  const [orders, setOrders] = useState<OrderRow[]>([]);
+  const [orders, setOrders] = useState<UserOrder[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [confirmCancelId, setConfirmCancelId] = useState<number | null>(null);
 
   const load = async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiJson<{ orders: OrderRow[] }>(
-        `/api/orders?user_id=${customer.id}&limit=30`,
+      const data = await apiJson<{ orders: UserOrder[] }>(
+        `/api/orders?user_id=${customer.id}&limit=40`,
       );
-      setOrders(res.orders || []);
+      setOrders(data.orders || []);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load orders");
     } finally {
@@ -57,6 +59,7 @@ export function OrdersView({
           body: JSON.stringify({ user_id: customer.id }),
         },
       );
+      setConfirmCancelId(null);
       onToast(
         `Order #${orderId} cancelled (${res.stock_restored_units} units returned to inventory).`,
       );
@@ -66,8 +69,6 @@ export function OrdersView({
     }
   };
 
-  const customerLabel = customer.name;
-
   return (
     <section id="view-orders" class="panel-view">
       <div class="panel-head">
@@ -75,7 +76,7 @@ export function OrdersView({
           <h1>My Orders</h1>
           <p class="muted">
             Order history, tracking, and self-service cancellation for{" "}
-            <strong id="orders-user-label">{customerLabel}</strong>.
+            <strong id="orders-user-label">{customer.name}</strong>.
           </p>
         </div>
       </div>
@@ -95,7 +96,7 @@ export function OrdersView({
           </p>
         ) : orders.length === 0 ? (
           <p class="muted" style={{ padding: "14px" }}>
-            No orders yet for {customer.name} (#{customer.id}). Add an item to Cart to place one.
+            No orders yet for {customer.name}. Add an item to Cart to place one.
           </p>
         ) : (
           <div class="table-scroll">
@@ -103,40 +104,72 @@ export function OrdersView({
               <thead>
                 <tr>
                   <th>Order</th>
+                  <th>Date</th>
                   <th>Status</th>
-                  <th>Week</th>
-                  <th>Total</th>
+                  <th style={{ textAlign: "right" }}>Total</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {orders.map((o) => {
                   const canCancel = o.status === "paid" || o.status === "pending";
+                  const confirming = confirmCancelId === o.id;
                   return (
-                    <tr key={o.id}>
-                      <td><strong>#{o.id}</strong></td>
-                      <td><StatusBadge status={o.status} /></td>
-                      <td>W{o.week}</td>
-                      <td><strong>{fmtMoney(o.total_cents)}</strong></td>
+                    <tr
+                      key={o.id}
+                      class="row-clickable"
+                      onClick={() => onOpenOrderDetail(o.id)}
+                    >
                       <td>
-                        <div class="action-group">
-                          <button
-                            type="button"
-                            class="btn-xs"
-                            onClick={() => onOpenOrderDetail(o.id)}
-                          >
-                            Details
-                          </button>
-                          {canCancel && (
+                        <button
+                          type="button"
+                          class="link-btn"
+                          style={{ fontWeight: 700 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenOrderDetail(o.id);
+                          }}
+                        >
+                          #{o.id}
+                        </button>
+                      </td>
+                      <td class="muted">{fmtDate(o.created_at_ms)}</td>
+                      <td><StatusBadge status={o.status} /></td>
+                      <td style={{ textAlign: "right" }}><strong>{fmtMoney(o.total_cents)}</strong></td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        {confirming ? (
+                          <div class="order-confirm-bar">
+                            <span class="order-confirm-text">Cancel order?</span>
                             <button
                               type="button"
-                              class="btn-xs danger"
-                              onClick={() => cancelOrder(o.id)}
+                              class="order-act-btn is-danger-solid"
+                              onClick={() => void cancelOrder(o.id)}
                             >
-                              Cancel
+                              Confirm
                             </button>
-                          )}
-                        </div>
+                            <button
+                              type="button"
+                              class="order-act-btn is-neutral"
+                              onClick={() => setConfirmCancelId(null)}
+                            >
+                              Back
+                            </button>
+                          </div>
+                        ) : (
+                          <div class="action-btn-group">
+                            {canCancel ? (
+                              <button
+                                type="button"
+                                class="order-act-btn is-danger"
+                                onClick={() => setConfirmCancelId(o.id)}
+                              >
+                                Cancel Order
+                              </button>
+                            ) : (
+                              <span class="muted" style={{ fontSize: "12px" }}>View details →</span>
+                            )}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

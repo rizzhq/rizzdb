@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { apiJson } from "../lib/api";
-import { fmtMoney, fmtStatus } from "../lib/format";
+import { fmtDateTimeShort, fmtMoney, fmtStatus } from "../lib/format";
 import { OrderActionButtons } from "./OrderActions";
 import { StatusBadge } from "./StatusBadge";
 
@@ -13,6 +13,7 @@ interface OrderDetailData {
     status: string;
     total_cents: number;
     week: number;
+    created_at_ms?: number;
   };
   allowed_transitions?: string[];
   items: {
@@ -146,6 +147,7 @@ export function OrderDetailModal({
             {data && (
               <div class="muted" style={{ fontSize: "12px", marginTop: "3px" }}>
                 <strong>{data.order.user_name}</strong> ({data.order.user_email}) · {data.order.user_city}
+                {data.order.created_at_ms ? ` · ${fmtDateTimeShort(data.order.created_at_ms)}` : ""}
               </div>
             )}
           </div>
@@ -177,10 +179,8 @@ export function OrderDetailModal({
                   <strong>{data.items.reduce((acc, it) => acc + it.qty, 0)} units</strong>
                 </div>
                 <div class="drawer-stat">
-                  <span class="muted">Status</span>
-                  <div style={{ marginTop: "4px" }}>
-                    <StatusBadge status={data.order.status} />
-                  </div>
+                  <span class="muted">Placed</span>
+                  <strong>{fmtDateTimeShort(data.order.created_at_ms)}</strong>
                 </div>
               </div>
 

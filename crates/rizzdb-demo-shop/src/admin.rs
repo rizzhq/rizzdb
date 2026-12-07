@@ -267,7 +267,7 @@ impl ShopApp {
     pub fn get_order_detail(&self, order_id: i64) -> Result<Option<serde_json::Value>> {
         let mut traces = Vec::new();
         let ord_sql = format!(
-            "SELECT o.id, o.user_id, o.status, o.total_cents, o.week, \
+            "SELECT o.id, o.user_id, o.status, o.total_cents, o.week, o.created_at_ms, \
                     u.name AS user_name, u.email AS user_email, u.city AS user_city \
              FROM orders o \
              JOIN users u ON u.id = o.user_id \
@@ -360,6 +360,7 @@ impl ShopApp {
                 "status": status,
                 "total_cents": r.get_i64("total_cents")?,
                 "week": r.get_i64("week")?,
+                "created_at_ms": r.get_i64("created_at_ms")?,
                 "allowed_transitions": allowed_next_statuses(&status),
             },
             "items": items,
@@ -758,11 +759,15 @@ impl ShopApp {
     // ==================== ADMIN USERS & ROLES ====================
 
     /// Lists users joined with `user_profiles` and lifetime order totals.
+    #[allow(clippy::too_many_arguments)]
     pub fn admin_list_users(
         &self,
         role: Option<&str>,
         status: Option<&str>,
         q: Option<&str>,
+        online: bool,
+        event: Option<&str>,
+        from_ms: Option<i64>,
         page: usize,
         limit: usize,
     ) -> Result<serde_json::Value> {
@@ -786,6 +791,71 @@ impl ShopApp {
                     "(u.name LIKE '%{pat}%' OR u.email LIKE '%{pat}%' OR u.city LIKE '%{pat}%')"
                 ));
             }
+        }
+        let mut empty_match = false;
+        let event_key = event.map(str::trim).filter(|s| !s.is_empty());
+        if online || event_key.is_some() {
+            let cutoff = if online {
+                now_ms() - 300_000
+            } else {
+                from_ms.unwrap_or_else(|| now_ms() - 7 * 86_400_000)
+            };
+            let ev_sql = format!(
+                "SELECT user_id, event_type, created_at_ms \
+                 FROM product_events \
+                 WHERE created_at_ms >= {cutoff} \
+                 ORDER BY created_at_ms DESC LIMIT 20000"
+            );
+            let ev_rs = self.timed_query(&ev_sql, &mut traces)?;
+            let mut matched_uids: BTreeSet<i64> = BTreeSet::new();
+            for row in ev_rs.iter() {
+                let uid = row.get_i64("user_id")?.unwrap_or(0);
+                if uid <= 0 {
+                    continue;
+                }
+                let et = row.get_str("event_type")?.unwrap_or("");
+                let ok = match event_key {
+                    None => true,
+                    Some("page_view") => true,
+                    Some("explore") => matches!(
+                        et,
+                        "category_select"
+                            | "filter_apply"
+                            | "search"
+                            | "sort_change"
+                            | "product_view"
+                            | "add_to_cart"
+                            | "purchase"
+                    ),
+                    Some("product_view") => {
+                        matches!(et, "product_view" | "add_to_cart" | "purchase")
+                    }
+                    Some("add_to_cart") => matches!(et, "add_to_cart" | "purchase"),
+                    Some(exact) => et == exact,
+                };
+                if ok {
+                    matched_uids.insert(uid);
+                    if matched_uids.len() >= 500 {
+                        break;
+                    }
+                }
+            }
+            if matched_uids.is_empty() {
+                empty_match = true;
+            } else {
+                let in_list: Vec<String> = matched_uids.iter().map(ToString::to_string).collect();
+                conds.push(format!("u.id IN ({})", in_list.join(", ")));
+            }
+        }
+        if empty_match {
+            return Ok(json!({
+                "page": page,
+                "limit": lim,
+                "total": 0,
+                "total_pages": 1,
+                "users": [],
+                "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
+            }));
         }
         let where_clause = if conds.is_empty() {
             String::new()
@@ -940,11 +1010,14 @@ impl ShopApp {
     // ==================== ADMIN ORDERS & FULL LIFECYCLE ====================
 
     /// Lists orders for the admin console with customer name, shipment summary, timestamp, and next actions.
+    #[allow(clippy::too_many_arguments)]
     pub fn admin_list_orders(
         &self,
         status: Option<&str>,
         user_id: Option<i64>,
         q: Option<&str>,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
         page: usize,
         limit: usize,
     ) -> Result<serde_json::Value> {
@@ -953,11 +1026,27 @@ impl ShopApp {
         let page = page.max(1);
         let offset = (page - 1) * lim;
         let mut conds = Vec::new();
-        if let Some(st) = status.filter(|s| !s.is_empty()) {
-            conds.push(format!("o.status = '{}'", sql_escape(st)));
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            let parts: Vec<String> = st
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("'{}'", sql_escape(s)))
+                .collect();
+            if parts.len() == 1 {
+                conds.push(format!("o.status = {}", parts[0]));
+            } else if parts.len() > 1 {
+                conds.push(format!("o.status IN ({})", parts.join(", ")));
+            }
         }
         if let Some(uid) = user_id {
             conds.push(format!("o.user_id = {uid}"));
+        }
+        if let Some(from) = from_ms {
+            conds.push(format!("o.created_at_ms >= {from}"));
+        }
+        if let Some(to) = to_ms {
+            conds.push(format!("o.created_at_ms < {to}"));
         }
         let mut empty_search = false;
         if let Some(raw_q) = q.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2490,6 +2579,8 @@ impl ShopApp {
 
         Ok(json!({
             "window": win_key,
+            "window_start_ms": cur_start,
+            "bucket_ms": bucket_ms,
             "kpis": {
                 "revenue_cents": cur_rev_cents,
                 "prev_revenue_cents": prev_rev_cents,

@@ -465,6 +465,88 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
         }
     }
 
+    // 12. Dashboard drill-down filters & order timestamps.
+    let (st, dash) = http_json(addr, "GET", "/api/admin/dashboard?window=7d", None);
+    assert_eq!(st, 200, "{dash}");
+    let win_start = dash["window_start_ms"].as_i64().unwrap_or(0);
+    let bucket_ms = dash["bucket_ms"].as_i64().unwrap_or(0);
+    assert!(
+        win_start > 0 && bucket_ms > 0,
+        "dashboard missing window metadata: {dash}"
+    );
+
+    let (st, ord_aw) = http_json(
+        addr,
+        "GET",
+        "/api/admin/orders?status=paid,packed&limit=10",
+        None,
+    );
+    assert_eq!(st, 200, "{ord_aw}");
+    for o in ord_aw["orders"].as_array().unwrap() {
+        let s = o["status"].as_str().unwrap();
+        assert!(
+            matches!(s, "paid" | "packed"),
+            "unexpected status in paid,packed filter: {s}"
+        );
+    }
+
+    let (st, ord_win) = http_json(
+        addr,
+        "GET",
+        &format!(
+            "/api/admin/orders?from_ms={win_start}&to_ms={}",
+            win_start + 30 * 86_400_000
+        ),
+        None,
+    );
+    assert_eq!(st, 200, "{ord_win}");
+    assert!(ord_win["orders"].is_array());
+
+    let (st, usr_online) = http_json(addr, "GET", "/api/admin/users?online=1", None);
+    assert_eq!(st, 200, "{usr_online}");
+    assert!(
+        usr_online["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["id"] == 42),
+        "recently active user 42 should appear in ?online=1: {usr_online}"
+    );
+
+    let (st, usr_ev) = http_json(
+        addr,
+        "GET",
+        &format!("/api/admin/users?event=explore&from_ms={win_start}"),
+        None,
+    );
+    assert_eq!(st, 200, "{usr_ev}");
+    assert!(
+        usr_ev["total"].as_u64().unwrap_or(0) >= 1,
+        "expected matching customers in ?event=explore: {usr_ev}"
+    );
+    let (st, usr_ev_42) = http_json(
+        addr,
+        "GET",
+        &format!("/api/admin/users?q=42&event=explore&from_ms={win_start}"),
+        None,
+    );
+    assert_eq!(st, 200, "{usr_ev_42}");
+    assert!(
+        usr_ev_42["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["id"] == 42),
+        "user 42 with filter_apply event should appear in ?q=42&event=explore: {usr_ev_42}"
+    );
+
+    let (st, my_ords) = http_json(addr, "GET", "/api/orders?user_id=42", None);
+    assert_eq!(st, 200, "{my_ords}");
+    assert!(
+        my_ords["orders"][0]["created_at_ms"].as_i64().unwrap_or(0) > 0,
+        "customer orders must include created_at_ms: {my_ords}"
+    );
+
     srv.shutdown();
     Arc::try_unwrap(app).ok().unwrap().close().unwrap();
 }
