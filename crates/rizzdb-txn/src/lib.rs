@@ -753,6 +753,11 @@ impl EngineInner {
         self.catalog.load(&self.locks)
     }
 
+    /// The latest committed catalog version (one root-cell load, no I/O).
+    pub fn catalog_version(&self) -> rizzdb_core::CatalogVersion {
+        self.catalog_snapshot().catalog.latest_catalog_version()
+    }
+
     /// Locks the commit section, timed, without draining; `None` if the mutex is poisoned.
     /// While the guard lives, this thread is inside the commit section: its holds report no
     /// work and authority reads are engine bugs (ADR-0019 amendment 2).

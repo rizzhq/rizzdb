@@ -42,8 +42,9 @@ pub struct PreparedSql {
 
 #[derive(Clone, Debug)]
 enum SelectFastPath {
-    PkPoint(PkSelectFastPath),
-    PkRange(PkRangeFastPath),
+    Point(PkSelectFastPath),
+    InList(PkInListFastPath),
+    Range(PkRangeFastPath),
 }
 
 /// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> = $N | <lit>` (single-table,
@@ -53,6 +54,19 @@ struct PkSelectFastPath {
     table: String,
     key_col: String,
     key_arg: SqlArg,
+    /// `None` for `*`, or `Some(vec![(col_name, output_name)])`.
+    projection: Option<Vec<(String, String)>>,
+    limit_zero: bool,
+}
+
+/// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> IN (<lit|$N>, ...)` (or an
+/// equivalent `OR` tree of equalities on one column, single-table, no joins/grouping/ordering)
+/// so batched PK lookups skip AST substitution, binder, optimizer, and planner.
+#[derive(Clone, Debug)]
+struct PkInListFastPath {
+    table: String,
+    key_col: String,
+    key_args: Vec<SqlArg>,
     /// `None` for `*`, or `Some(vec![(col_name, output_name)])`.
     projection: Option<Vec<(String, String)>>,
     limit_zero: bool,
@@ -86,8 +100,9 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
     let param_count = max_param_in_stmt(&stmt);
     let fast_path = match &stmt {
         Statement::Select(s) => analyze_pk_select(s)
-            .map(SelectFastPath::PkPoint)
-            .or_else(|| analyze_pk_range(s).map(SelectFastPath::PkRange)),
+            .map(SelectFastPath::Point)
+            .or_else(|| analyze_pk_in_list(s).map(SelectFastPath::InList))
+            .or_else(|| analyze_pk_range(s).map(SelectFastPath::Range)),
         _ => None,
     };
     Ok(PreparedSql {
@@ -1226,14 +1241,152 @@ fn try_exec_pk_select(
     )))
 }
 
+fn collect_eq_or_args(
+    expr: &SqlExpr,
+    from: &TableRef,
+    key_col: &mut Option<String>,
+    out: &mut Vec<SqlArg>,
+) -> bool {
+    match expr {
+        SqlExpr::Or(lhs, rhs) => {
+            collect_eq_or_args(lhs, from, key_col, out)
+                && collect_eq_or_args(rhs, from, key_col, out)
+        }
+        SqlExpr::Cmp(crate::CmpOp::Eq, lhs, rhs) => {
+            let (col_ref, arg) = match (lhs.as_ref(), rhs.as_ref()) {
+                (SqlExpr::Column(c), SqlExpr::Param(idx))
+                | (SqlExpr::Param(idx), SqlExpr::Column(c)) => (c, SqlArg::Param(*idx)),
+                (SqlExpr::Column(c), SqlExpr::Literal(v))
+                | (SqlExpr::Literal(v), SqlExpr::Column(c)) => (c, SqlArg::Literal(v.clone())),
+                _ => return false,
+            };
+            if !col_matches_table(col_ref, from) {
+                return false;
+            }
+            match key_col {
+                None => *key_col = Some(col_ref.column.clone()),
+                Some(existing) if existing == &col_ref.column => {}
+                Some(_) => return false,
+            }
+            out.push(arg);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn analyze_pk_in_list(select: &SelectStmt) -> Option<PkInListFastPath> {
+    if select.distinct
+        || select.offset.is_some()
+        || select.having.is_some()
+        || !select.joins.is_empty()
+        || !select.group_by.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some_and(|n| n > 0)
+        || subquery::select_has_subqueries(select)
+        || expr_eval::select_needs_expr_eval(select)
+    {
+        return None;
+    }
+    let from = select.from.as_ref()?;
+    let filter = select.filter.as_ref()?;
+    if !matches!(filter, SqlExpr::Or(_, _)) {
+        return None;
+    }
+    let mut key_col = None;
+    let mut key_args = Vec::new();
+    if !collect_eq_or_args(filter, from, &mut key_col, &mut key_args) {
+        return None;
+    }
+    let key_col = key_col?;
+    if key_args.len() < 2 {
+        return None;
+    }
+    let projection = if select.items.len() == 1 && matches!(select.items[0], SelectItem::Wildcard) {
+        None
+    } else {
+        let mut cols = Vec::with_capacity(select.items.len());
+        for item in &select.items {
+            match item {
+                SelectItem::Column { col, alias } => {
+                    if !col_matches_table(col, from) {
+                        return None;
+                    }
+                    let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
+                    cols.push((col.column.clone(), out_name));
+                }
+                _ => return None,
+            }
+        }
+        Some(cols)
+    };
+    Some(PkInListFastPath {
+        table: from.name.clone(),
+        key_col,
+        key_args,
+        projection,
+        limit_zero: select.limit == Some(0),
+    })
+}
+
+fn try_exec_pk_in_list(
+    reader: &impl Reader,
+    fp: &PkInListFastPath,
+    params: &[Value],
+) -> Result<Option<ResultSet>> {
+    let table_id = reader.table_id(&fp.table)?;
+    let def = reader.table_def(table_id)?;
+    if def.primary_key.len() != 1 {
+        return Ok(None);
+    }
+    let pk_col = &def.columns[def.primary_key[0].index()];
+    if pk_col.name != fp.key_col {
+        return Ok(None);
+    }
+    let mut keys = Vec::with_capacity(fp.key_args.len());
+    for arg in &fp.key_args {
+        let val = resolve_arg(arg, params)?;
+        if matches!(val, Value::Null) {
+            continue;
+        }
+        if !pk_col.data_type.admits(&val) {
+            return Ok(None);
+        }
+        keys.push(val);
+    }
+    // For very large lists, defer to the cost-based planner so it can prefer a full scan when
+    // scanning the table is cheaper than per-key point reads.
+    if keys.len() > crate::plan::MAX_POINT_KEYS {
+        return Ok(None);
+    }
+    let out_cols = resolve_fast_path_columns(&def, fp.projection.as_deref())?;
+    let meta: Vec<(String, rizzdb_core::DataType)> = out_cols
+        .iter()
+        .map(|(_, name, dt)| (name.clone(), *dt))
+        .collect();
+    if fp.limit_zero || keys.is_empty() {
+        return Ok(Some(ResultSet::new(meta, Vec::new())));
+    }
+    let col_ids: Vec<ColumnId> = out_cols.iter().map(|(id, _, _)| *id).collect();
+    let batch = reader.get_many_by_pk_batch(table_id, &keys, &col_ids)?;
+    if batch.is_empty() {
+        return Ok(Some(ResultSet::new(meta, Vec::new())));
+    }
+    Ok(Some(ResultSet::new(
+        meta,
+        vec![rizzdb_core::ResultBatch::new(batch.columns)],
+    )))
+}
+
 fn try_exec_fast_path(
     reader: &impl Reader,
     fp: &SelectFastPath,
     params: &[Value],
 ) -> Result<Option<ResultSet>> {
     match fp {
-        SelectFastPath::PkPoint(p) => try_exec_pk_select(reader, p, params),
-        SelectFastPath::PkRange(r) => try_exec_pk_range(reader, r, params),
+        SelectFastPath::Point(p) => try_exec_pk_select(reader, p, params),
+        SelectFastPath::InList(l) => try_exec_pk_in_list(reader, l, params),
+        SelectFastPath::Range(r) => try_exec_pk_range(reader, r, params),
     }
 }
 

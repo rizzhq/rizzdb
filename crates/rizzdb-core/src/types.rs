@@ -975,6 +975,72 @@ impl Value {
         }
     }
 
+    /// Appends `self` in PostgreSQL v3 text wire format to `out`, returning `false` for SQL `NULL`.
+    pub fn write_pg_text(&self, out: &mut Vec<u8>) -> bool {
+        use std::io::Write as _;
+        match self {
+            Value::Null => return false,
+            Value::Bool(true) => out.push(b't'),
+            Value::Bool(false) => out.push(b'f'),
+            Value::Int64(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Float64(f) => {
+                let _ = write!(out, "{}", f.get());
+            }
+            Value::Text(s) => out.extend_from_slice(s.as_bytes()),
+            Value::Json(j) => out.extend_from_slice(j.as_str().as_bytes()),
+            Value::Decimal(d) => {
+                let _ = write!(out, "{d}");
+            }
+            Value::Date(d) => {
+                let _ = write!(out, "{d}");
+            }
+            Value::Timestamp(t) => {
+                let _ = write!(out, "{t}");
+            }
+            Value::Bytes(b) => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(b"\\x");
+                out.reserve(b.len() * 2);
+                for &byte in b.iter() {
+                    out.push(HEX[(byte >> 4) as usize]);
+                    out.push(HEX[(byte & 0x0F) as usize]);
+                }
+            }
+        }
+        true
+    }
+
+    /// Appends `self` in PostgreSQL v3 binary wire format to `out`, returning `false` for SQL `NULL`.
+    pub fn write_pg_binary(&self, out: &mut Vec<u8>) -> bool {
+        use std::io::Write as _;
+        const PG_EPOCH_DAYS_OFFSET: i32 = 10_957;
+        const PG_EPOCH_MICROS_OFFSET: i64 = 946_684_800_000_000;
+
+        match self {
+            Value::Null => return false,
+            Value::Bool(b) => out.push(u8::from(*b)),
+            Value::Int64(n) => out.extend_from_slice(&n.to_be_bytes()),
+            Value::Float64(f) => out.extend_from_slice(&f.get().to_be_bytes()),
+            Value::Text(s) => out.extend_from_slice(s.as_bytes()),
+            Value::Json(j) => out.extend_from_slice(j.as_str().as_bytes()),
+            Value::Bytes(b) => out.extend_from_slice(b.as_ref()),
+            Value::Date(d) => {
+                out.extend_from_slice(&d.days().saturating_sub(PG_EPOCH_DAYS_OFFSET).to_be_bytes())
+            }
+            Value::Timestamp(t) => out.extend_from_slice(
+                &t.micros()
+                    .saturating_sub(PG_EPOCH_MICROS_OFFSET)
+                    .to_be_bytes(),
+            ),
+            Value::Decimal(d) => {
+                let _ = write!(out, "{d}");
+            }
+        }
+        true
+    }
+
     /// The borrowed physical value (ADR-0026 decision 2).
     #[inline]
     pub fn physical(&self) -> Physical<'_> {

@@ -4162,3 +4162,90 @@ fn mixed_direction_ordered_index_pushdown_ranges_nulls_and_reopen() {
         verify_all(&reopened, "after-reopen");
     }
 }
+
+#[test]
+fn pk_in_list_fast_path_matches_full_planner() {
+    for storage in ["row", "column"] {
+        let e = Engine::create(Arc::new(SimVfs::new(1)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL, val INT NOT NULL) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        let mut ins = String::from("INSERT INTO t VALUES ");
+        for i in 1..=60 {
+            if i > 1 {
+                ins.push_str(", ");
+            }
+            ins.push_str(&format!("({i}, 'n{i}', {})", i * 100));
+        }
+        execute_sql(&e, &ins).unwrap();
+
+        // Literal IN list with duplicates, missing keys, and NULLs.
+        let got = query_rows(
+            &e,
+            "SELECT id, name, val FROM t WHERE id IN (5, 1, 5, 999, NULL, 42, 12)",
+        );
+        let mut expected = query_rows(
+            &e,
+            "SELECT id, name, val FROM t WHERE id IN (5, 1, 5, 999, NULL, 42, 12) ORDER BY id ASC",
+        );
+        let mut got_sorted = got;
+        got_sorted.sort_by_key(|r| match r[0] {
+            Value::Int64(n) => n,
+            _ => unreachable!(),
+        });
+        expected.sort_by_key(|r| match r[0] {
+            Value::Int64(n) => n,
+            _ => unreachable!(),
+        });
+        assert_eq!(got_sorted, expected, "storage={storage} literal IN");
+        assert_eq!(got_sorted.len(), 4);
+
+        // Parameterized IN list prepared once and executed with different values and NULLs.
+        let prep = rizzdb_query::prepare_sql("SELECT id, name FROM t WHERE id IN ($1, $2, $3, $4)")
+            .unwrap();
+        let SqlResult::Query(rs) = prep
+            .execute(
+                &e,
+                &[
+                    Value::Int64(3),
+                    Value::Null,
+                    Value::Int64(3),
+                    Value::Int64(50),
+                ],
+            )
+            .unwrap()
+        else {
+            panic!("expected query");
+        };
+        let mut rows = rs.to_rows();
+        rows.sort_by_key(|r| match r[0] {
+            Value::Int64(n) => n,
+            _ => unreachable!(),
+        });
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int64(3), Value::text("n3")],
+                vec![Value::Int64(50), Value::text("n50")],
+            ]
+        );
+
+        // LIMIT 0 returns empty result.
+        let empty = query_rows(&e, "SELECT id, name FROM t WHERE id IN (1, 2, 3) LIMIT 0");
+        assert!(empty.is_empty());
+
+        // All-NULL IN list returns empty result.
+        let all_null = query_rows(&e, "SELECT id FROM t WHERE id IN (NULL, NULL)");
+        assert!(all_null.is_empty());
+
+        // Type mismatch falls back cleanly to binder diagnostic.
+        assert!(
+            execute_sql(&e, "SELECT id FROM t WHERE id IN (1, 'not-an-int')").is_err(),
+            "storage={storage} type mismatch must error"
+        );
+    }
+}

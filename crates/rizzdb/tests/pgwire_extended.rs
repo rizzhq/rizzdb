@@ -858,3 +858,101 @@ fn http_get(addr: SocketAddr, path: &str) -> String {
     s.read_to_string(&mut resp).expect("ok");
     resp
 }
+
+#[test]
+fn prepared_in_list_and_statement_cache_invalidation_on_ddl() {
+    let db = Database::in_memory().expect("ok");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("ok");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "app", None).expect("ok");
+    c.simple_query(
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, price INT NOT NULL)",
+    );
+    let mut inserts = String::from("INSERT INTO items VALUES ");
+    for i in 1..=80 {
+        if i > 1 {
+            inserts.push_str(", ");
+        }
+        inserts.push_str(&format!("({i}, 'item-{i:03}', {})", i * 10));
+    }
+    let (_, status) = c.simple_query(&inserts);
+    assert_eq!(status, b'I');
+
+    // 1. Literal IN(50) over Simple Query (buffered multi-row response + PkInList fast path).
+    let ids_50 = (1..=50)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let (msgs, status) = c.simple_query(&format!(
+        "SELECT id, name, price FROM items WHERE id IN ({ids_50})"
+    ));
+    assert_eq!(status, b'I');
+    let data_rows: Vec<_> = msgs.iter().filter(|m| m.tag == b'D').collect();
+    assert_eq!(data_rows.len(), 50);
+
+    // 2. Parameterized IN($1..$20) prepared once and executed twice (hits cached statement desc)
+    // in both text and binary result formats.
+    let placeholders = (1..=20)
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    c.send_parse(
+        "get_many",
+        &format!("SELECT id, name, price FROM items WHERE id IN ({placeholders})"),
+        &[],
+    );
+    c.send_describe(b'S', "get_many");
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert_eq!(msgs[0].tag, b'1'); // ParseComplete
+
+    for (base, fmt) in [(1i64, 0i16), (41i64, 1i16)] {
+        let param_strings: Vec<String> = (base..base + 20).map(|i| i.to_string()).collect();
+        let param_refs: Vec<Option<&[u8]>> =
+            param_strings.iter().map(|s| Some(s.as_bytes())).collect();
+        c.send_bind("", "get_many", &[0], &param_refs, &[fmt]);
+        c.send_execute("", 0);
+        c.send_sync();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        assert_eq!(msgs[0].tag, b'2'); // BindComplete
+        let rows: Vec<_> = msgs.iter().filter(|m| m.tag == b'D').collect();
+        assert_eq!(rows.len(), 20);
+        if fmt == 1 {
+            let first = parse_data_row(&rows[0].body);
+            let id = i64::from_be_bytes(first[0].as_deref().unwrap().try_into().unwrap());
+            assert!((base..base + 20).contains(&id));
+        }
+    }
+
+    // 3. Cached statement description must invalidate after ALTER TABLE ADD COLUMN.
+    c.send_parse("star_one", "SELECT * FROM items WHERE id = $1", &[]);
+    c.send_describe(b'S', "star_one");
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let desc_before = msgs.iter().find(|m| m.tag == b'T').expect("RowDescription");
+    assert_eq!(parse_row_desc(&desc_before.body).len(), 3);
+
+    let (_, status) = c.simple_query("ALTER TABLE items ADD COLUMN note TEXT");
+    assert_eq!(status, b'I');
+
+    c.send_describe(b'S', "star_one");
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let desc_after = msgs.iter().find(|m| m.tag == b'T').expect("RowDescription");
+    let cols_after = parse_row_desc(&desc_after.body);
+    assert_eq!(cols_after.len(), 4);
+    assert_eq!(cols_after[3].0, "note");
+
+    c.terminate();
+    handle.shutdown().expect("ok");
+}
