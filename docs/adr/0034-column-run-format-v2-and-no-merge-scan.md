@@ -317,4 +317,13 @@ The body above is unchanged. What it says that is no longer true:
   - Tie-break order in `encode_slot` (smallest byte length always wins first): `For | Float | Bool < Rle < Dict < DictFsst < Fsst < Plain`.
 - **Why:** High- and medium-cardinality string/JSON chunks fell back to uncompressed `PLAIN` or large uncompressed `DICT` payloads, leaving ~5× raw compression headroom on disk (`docs/experiments/perf-audit-2026-12.md`), and sorted/low-run integer and boolean columns had no run-length encoding.
 
+### 2026-12-07, ISS-0168
+
+- **Changed (decision 4, typed encodings):**
+  - Adds **`Encoding::JsonShredded` (byte 9)** for `PhysicalType::Json` (`q > 0`; `ADR-0049`): `subcol_count u16 (1..=128) | [path_len u16 | path_bytes | type_tag u8 | Zone | chunk_len u32 | ValueChunk(q)]* | residual_len u32 | [ValueChunk(q)]`, with subcolumn paths strictly ascending and prefix-free. Each shredded subcolumn is a standard nullable `ValueChunk` (`Int64`, `Float64`, `Bool`, or `Text`, inheriting `FOR`, `RLE`, `DICT`, `DICT_FSST`, `FSST`, `BOOL`, `FLOAT`, and per-subcolumn `Zone` maps checked under G13); unshreddable values (explicit JSON `null`, mixed-type keys, arrays, non-object roots, empty nested objects, `-0.0`, non-roundtripping numbers, overflow paths) stay in the optional `residual` `DataType::Json` `ValueChunk` (omitted when empty, never recursively shredded).
+  - Tie-break order in `encode_slot` (smallest byte length always wins first): `For | Float | Bool < Rle | JsonShredded < Dict < DictFsst < Fsst < Plain`.
+  - `ValueChunk::extra_heap_bytes` accounts for all nested subcolumn and residual chunks; `ValueChunk::decode_json_subcolumn`, `gather_json_subcolumn`, `select_json_subcolumn`, and `json_subcolumn_may_match` allow `colscan` to prune groups on subcolumn zones and decode/filter single shredded subcolumns without reconstructing or parsing full JSON documents.
+- **Why:** Semi-structured `DataType::Json` columns previously stored opaque JSON blobs, forcing analytical queries over JSON paths to decode and parse entire documents for every row without zone pruning.
+
+
 

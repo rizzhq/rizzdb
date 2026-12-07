@@ -34,7 +34,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use rizzdb_core::{
-    Column, ColumnVec, DataType, F64, Json, Physical, PhysicalType, TextFilter, Value, ValueRange,
+    Column, ColumnVec, DataType, F64, Json, MAX_SHREDDED_PATH_LEN, MAX_SHREDDED_PATHS, Physical,
+    PhysicalType, TextFilter, Value, ValueRange, coerce_shredded_scalar, json_extract_typed,
+    reconstruct_json_row, shred_json_batch,
 };
 
 use crate::colblock::{ColumnSpec, Zone, pack, packed_len, unpack_one, width_of};
@@ -67,6 +69,8 @@ pub enum Encoding {
     Fsst = 7,
     /// Sorted dictionary whose entries are FSST-compressed, plus packed codes.
     DictFsst = 8,
+    /// Dynamically shredded JSON subcolumns (ADR-0049) plus optional lossless residual.
+    JsonShredded = 9,
 }
 
 impl Encoding {
@@ -80,6 +84,7 @@ impl Encoding {
             6 => Encoding::Rle,
             7 => Encoding::Fsst,
             8 => Encoding::DictFsst,
+            9 => Encoding::JsonShredded,
             _ => return None,
         })
     }
@@ -102,6 +107,7 @@ impl Encoding {
                 | (Encoding::Float, PhysicalType::F64)
                 | (Encoding::Bool, PhysicalType::Bool)
                 | (Encoding::Rle, PhysicalType::I64 | PhysicalType::Bool)
+                | (Encoding::JsonShredded, PhysicalType::Json)
                 | (
                     Encoding::Dict,
                     PhysicalType::I64
@@ -462,6 +468,15 @@ impl PackedU64 {
 // ---------------------------------------------------------------------------------------------
 // Value chunks
 
+/// One typed shredded subcolumn inside an [`Encoding::JsonShredded`] chunk (ADR-0049).
+#[derive(Clone, Debug)]
+struct ShreddedSubcol {
+    path: Arc<str>,
+    data_type: DataType,
+    zone: Zone,
+    chunk: ValueChunk,
+}
+
 /// The parsed data part of a value chunk.
 #[derive(Clone, Debug)]
 enum Data {
@@ -503,6 +518,10 @@ enum Data {
         table: Arc<FsstTable>,
         offsets: ForHdr,
         bytes: Range<usize>,
+    },
+    JsonShredded {
+        subcols: Arc<[ShreddedSubcol]>,
+        residual: Option<Arc<ValueChunk>>,
     },
 }
 
@@ -718,6 +737,10 @@ impl FusedCheck {
                 let any_false = !*first || *runs >= 2;
                 let any_true = *first || *runs >= 2;
                 (Some(Value::Bool(!any_false)), Some(Value::Bool(any_true)))
+            }
+            Data::JsonShredded { .. } => {
+                chunk.check_all(None, false)?;
+                return Ok(()); // JSON slots are not zoned at the outer chunk level
             }
         };
         if let Some(z) = zone {
@@ -983,6 +1006,115 @@ impl ValueChunk {
                     bytes,
                     width,
                     codes,
+                }
+            }
+            Encoding::JsonShredded => {
+                let subcol_count = body
+                    .get(at..at + 2)
+                    .map(|b| u16::from_le_bytes(b.try_into().expect("2")) as usize)
+                    .ok_or_else(|| "G6: JsonShredded subcol_count truncated".to_owned())?;
+                at += 2;
+                if subcol_count == 0 || subcol_count > MAX_SHREDDED_PATHS {
+                    return Err(format!("G6: JsonShredded subcol_count {subcol_count}"));
+                }
+                let q_u32 = u32::try_from(q).map_err(|_| "G14: q exceeds u32".to_owned())?;
+                let mut subcols: Vec<ShreddedSubcol> = Vec::with_capacity(subcol_count);
+                for _ in 0..subcol_count {
+                    let path_len = body
+                        .get(at..at + 2)
+                        .map(|b| u16::from_le_bytes(b.try_into().expect("2")) as usize)
+                        .ok_or_else(|| "G14: JsonShredded path_len truncated".to_owned())?;
+                    at += 2;
+                    if path_len == 0 || path_len > MAX_SHREDDED_PATH_LEN {
+                        return Err(format!("G6: JsonShredded path_len {path_len}"));
+                    }
+                    let path_bytes = body
+                        .get(at..at + path_len)
+                        .ok_or_else(|| "G14: JsonShredded path truncated".to_owned())?;
+                    at += path_len;
+                    let path_str = std::str::from_utf8(path_bytes)
+                        .map_err(|_| "G12: JsonShredded path invalid UTF-8".to_owned())?;
+                    if path_str.contains('\0') || path_str.split('.').any(str::is_empty) {
+                        return Err(format!("G6: JsonShredded invalid path {path_str:?}"));
+                    }
+                    if let Some(prev) = subcols.last()
+                        && prev.path.as_bytes() >= path_str.as_bytes()
+                    {
+                        return Err("G6: JsonShredded paths not strictly ascending".to_owned());
+                    }
+                    if subcols.iter().any(|prev| {
+                        path_str
+                            .strip_prefix(prev.path.as_ref())
+                            .is_some_and(|rest| rest.starts_with('.'))
+                    }) {
+                        return Err(format!(
+                            "G6: JsonShredded path {path_str:?} conflicts with parent path"
+                        ));
+                    }
+                    let type_tag = *body
+                        .get(at)
+                        .ok_or_else(|| "G14: JsonShredded type_tag truncated".to_owned())?;
+                    at += 1;
+                    let data_type = match type_tag {
+                        1 => DataType::Int64,
+                        2 => DataType::Float64,
+                        3 => DataType::Bool,
+                        4 => DataType::Text,
+                        other => return Err(format!("G6: JsonShredded type_tag {other}")),
+                    };
+                    let zone = Zone::decode(body, &mut at, data_type)?;
+                    let chunk_len = body
+                        .get(at..at + 4)
+                        .map(|b| u32::from_le_bytes(b.try_into().expect("4")) as usize)
+                        .ok_or_else(|| "G14: JsonShredded chunk_len truncated".to_owned())?;
+                    at += 4;
+                    let chunk_bytes = body
+                        .get(at..at + chunk_len)
+                        .ok_or_else(|| "G14: JsonShredded subcolumn truncated".to_owned())?;
+                    at += chunk_len;
+                    let chunk = ValueChunk::structural(
+                        Arc::from(chunk_bytes),
+                        ColumnSpec {
+                            data_type,
+                            nullable: true,
+                        },
+                        q_u32,
+                    )?;
+                    subcols.push(ShreddedSubcol {
+                        path: Arc::from(path_str),
+                        data_type,
+                        zone,
+                        chunk,
+                    });
+                }
+                let residual_len = body
+                    .get(at..at + 4)
+                    .map(|b| u32::from_le_bytes(b.try_into().expect("4")) as usize)
+                    .ok_or_else(|| "G14: JsonShredded residual_len truncated".to_owned())?;
+                at += 4;
+                let residual = if residual_len == 0 {
+                    None
+                } else {
+                    let res_bytes = body
+                        .get(at..at + residual_len)
+                        .ok_or_else(|| "G14: JsonShredded residual truncated".to_owned())?;
+                    at += residual_len;
+                    let res_chunk = ValueChunk::structural(
+                        Arc::from(res_bytes),
+                        ColumnSpec {
+                            data_type: DataType::Json,
+                            nullable: true,
+                        },
+                        q_u32,
+                    )?;
+                    if res_chunk.encoding == Encoding::JsonShredded {
+                        return Err("G6: JsonShredded residual cannot be JsonShredded".to_owned());
+                    }
+                    Some(Arc::new(res_chunk))
+                };
+                Data::JsonShredded {
+                    subcols: subcols.into(),
+                    residual,
                 }
             }
         };
@@ -1430,6 +1562,28 @@ impl ValueChunk {
             Data::RleI64 { .. } | Data::RleBool { .. } => {
                 fused.finish(self, fold_zone)?;
             }
+            Data::JsonShredded { subcols, residual } => {
+                for sc in subcols.iter() {
+                    sc.chunk.check_all(Some(&sc.zone), true)?;
+                }
+                if let Some(res) = residual {
+                    res.check_all(None, false)?;
+                    // Verify no row has a non-object residual alongside shredded values or
+                    // overlapping keys between residual and shredded subcolumns (G12).
+                    let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
+                    for j in 0..self.q {
+                        let res_v = res.get(j)?;
+                        if let Value::Json(rj) = res_v {
+                            sub_vals.clear();
+                            for sc in subcols.iter() {
+                                sub_vals.push((sc.path.as_ref(), sc.chunk.get(j)?));
+                            }
+                            reconstruct_json_row(&sub_vals, Some(&rj))
+                                .map_err(|e| format!("G12: JsonShredded row {j}: {e}"))?;
+                        }
+                    }
+                }
+            }
         }
         // The zone's presence, after the chunk's own rules (as `check_zone` after `full`).
         if check_zone && zoned != zone.is_some() {
@@ -1547,12 +1701,31 @@ impl ValueChunk {
     }
 
     /// Extra heap bytes held by parsed chunk metadata beyond `bytes` and `rank`
-    /// (specifically an `Arc<FsstTable>` for FSST / DictFsst chunks).
+    /// (FSST tables, shredded JSON subcolumn chunks and zones).
     #[must_use]
     pub fn extra_heap_bytes(&self) -> usize {
         match &self.data {
             Data::Fsst { .. } | Data::DictText { fsst: Some(_), .. } => {
                 std::mem::size_of::<FsstTable>() + 2 * std::mem::size_of::<usize>()
+            }
+            Data::JsonShredded { subcols, residual } => {
+                let mut total = subcols.len() * std::mem::size_of::<ShreddedSubcol>()
+                    + 2 * std::mem::size_of::<usize>();
+                for sc in subcols.iter() {
+                    total += sc.path.len()
+                        + 2 * std::mem::size_of::<usize>()
+                        + sc.chunk.encoded_len()
+                        + 4 * sc.chunk.len().div_ceil(RANK_SLOTS)
+                        + sc.chunk.extra_heap_bytes();
+                }
+                if let Some(res) = residual {
+                    total += std::mem::size_of::<ValueChunk>()
+                        + 2 * std::mem::size_of::<usize>()
+                        + res.encoded_len()
+                        + 4 * res.len().div_ceil(RANK_SLOTS)
+                        + res.extra_heap_bytes();
+                }
+                total
             }
             _ => 0,
         }
@@ -1684,7 +1857,30 @@ impl ValueChunk {
                 table.decompress_into(raw, &mut buf)?;
                 text_value(t, &buf)
             }
+            Data::JsonShredded { subcols, residual } => {
+                Self::reconstruct_shredded_at(subcols, residual.as_deref(), j).map(Value::Json)
+            }
         }
+    }
+
+    fn reconstruct_shredded_at(
+        subcols: &[ShreddedSubcol],
+        residual: Option<&ValueChunk>,
+        j: usize,
+    ) -> Result<Json, String> {
+        let mut sub_vals = Vec::with_capacity(subcols.len());
+        for sc in subcols {
+            sub_vals.push((sc.path.as_ref(), sc.chunk.get(j)?));
+        }
+        let res_val = match residual {
+            Some(r) => Some(r.get(j)?),
+            None => None,
+        };
+        let res_ref = match &res_val {
+            Some(Value::Json(rj)) => Some(rj),
+            _ => None,
+        };
+        reconstruct_json_row(&sub_vals, res_ref).map_err(|e| format!("G12: JsonShredded: {e}"))
     }
 
     /// Appends data value `j` (a non-NULL slot) to a column's parts (`Column::raw_parts_mut`;
@@ -1815,6 +2011,11 @@ impl ValueChunk {
                 table.decompress_into(raw, &mut buf)?;
                 let value = text_value(t, &buf)?;
                 validity.push(data.push_value(&value));
+                return Ok(());
+            }
+            (Data::JsonShredded { subcols, residual }, _) => {
+                let json = Self::reconstruct_shredded_at(subcols, residual.as_deref(), j)?;
+                validity.push(data.push_value(&Value::Json(json)));
                 return Ok(());
             }
             (d, c) => unreachable!("chunk data {d:?} into column {c:?}"),
@@ -2286,6 +2487,87 @@ impl ValueChunk {
                     Err(e) => {
                         result = Err(e);
                         break;
+                    }
+                }
+            }
+            if folding && let Some(f) = fused {
+                f.folded(end, result.is_ok());
+            }
+            out.debug_assert_parts();
+            return result;
+        }
+        if let Data::JsonShredded { subcols, residual } = &self.data {
+            let j_start = if r.start < self.puts {
+                self.data_index(r.start)
+            } else {
+                self.q
+            };
+            let j_end = if r.end < self.puts {
+                self.data_index(r.end)
+            } else {
+                self.q
+            };
+            let dense_len = j_end - j_start;
+            let mut decoded_subs: Vec<Column> = Vec::with_capacity(subcols.len());
+            let mut result = Ok(());
+            if dense_len > 0 {
+                for sc in subcols.iter() {
+                    let mut c = Column::with_capacity(sc.data_type, dense_len);
+                    if let Err(e) = sc.chunk.decode_range(j_start..j_end, &mut c, None) {
+                        result = Err(e);
+                        break;
+                    }
+                    decoded_subs.push(c);
+                }
+            }
+            let decoded_res = if result.is_ok() && dense_len > 0 {
+                match residual {
+                    Some(res_chunk) => {
+                        let mut c = Column::with_capacity(DataType::Json, dense_len);
+                        match res_chunk.decode_range(j_start..j_end, &mut c, None) {
+                            Ok(()) => Some(c),
+                            Err(e) => {
+                                result = Err(e);
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if result.is_ok() {
+                let mut sub_vals: Vec<(&str, Value)> = Vec::with_capacity(subcols.len());
+                let mut local_j = 0usize;
+                for i in r {
+                    if !self.is_valid(i) {
+                        if folding && let Some(f) = fused.as_deref_mut() {
+                            f.nulls += 1;
+                        }
+                        validity.push(data.push_value(&Value::Null));
+                        continue;
+                    }
+                    sub_vals.clear();
+                    for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
+                        sub_vals.push((sc.path.as_ref(), col.get(local_j)));
+                    }
+                    let res_v = decoded_res.as_ref().map(|c| c.get(local_j));
+                    let res_ref = match &res_v {
+                        Some(Value::Json(rj)) => Some(rj),
+                        _ => None,
+                    };
+                    match reconstruct_json_row(&sub_vals, res_ref)
+                        .map_err(|e| format!("G12: JsonShredded: {e}"))
+                    {
+                        Ok(json) => {
+                            validity.push(data.push_value(&Value::Json(json)));
+                            local_j += 1;
+                        }
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
                     }
                 }
             }
@@ -3284,6 +3566,322 @@ impl ValueChunk {
         Ok(evaluated)
     }
 
+    /// Whether a JSON path predicate (`path`, `target`, `range`) may match at least one put in
+    /// this JSON chunk using shredded subcolumn zone maps (ADR-0049).
+    ///
+    /// Returns `false` when `self` is [`Encoding::JsonShredded`] and either:
+    /// - `path` is a shredded subcolumn whose [`Zone`] excludes `range` (or whose scalar type
+    ///   cannot produce a non-NULL value of `target`), or
+    /// - `path` is absent from `subcols` and `residual` is empty (guaranteed `NULL` in all rows).
+    #[must_use]
+    pub fn json_subcolumn_may_match(
+        &self,
+        path: &str,
+        target: DataType,
+        range: &ValueRange,
+    ) -> bool {
+        let Data::JsonShredded { subcols, residual } = &self.data else {
+            return true;
+        };
+        let norm = path.strip_prefix("$.").unwrap_or(path);
+        match subcols.binary_search_by(|sc| sc.path.as_ref().as_bytes().cmp(norm.as_bytes())) {
+            Ok(idx) => {
+                let sc = &subcols[idx];
+                if sc.data_type == target {
+                    sc.zone.may_match(range)
+                } else if (sc.data_type == DataType::Int64 && target == DataType::Float64)
+                    || target == DataType::Text
+                {
+                    sc.zone.min.is_some() || range.matches(&Value::Null)
+                } else {
+                    range.matches(&Value::Null)
+                }
+            }
+            Err(_) => {
+                if residual.is_none() {
+                    range.matches(&Value::Null)
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    /// Appends the typed scalar extracted from `path` for slots `r` into `out` (`out.data_type()
+    /// == target`), reading only the matching shredded subcolumn when `self` is
+    /// [`Encoding::JsonShredded`] (ADR-0049).
+    ///
+    /// # Errors
+    ///
+    /// A chunk value rule (G7–G12).
+    pub fn decode_json_subcolumn(
+        &self,
+        path: &str,
+        target: DataType,
+        r: Range<usize>,
+        out: &mut Column,
+    ) -> Result<(), String> {
+        assert_eq!(self.spec.data_type, DataType::Json);
+        assert_eq!(out.data_type(), target);
+        if r.is_empty() {
+            return Ok(());
+        }
+        let norm = path.strip_prefix("$.").unwrap_or(path);
+        if let Data::JsonShredded { subcols, residual } = &self.data {
+            let j_start = if r.start < self.puts {
+                self.data_index(r.start)
+            } else {
+                self.q
+            };
+            let j_end = if r.end < self.puts {
+                self.data_index(r.end)
+            } else {
+                self.q
+            };
+            match subcols.binary_search_by(|sc| sc.path.as_ref().as_bytes().cmp(norm.as_bytes())) {
+                Ok(idx) => {
+                    let sc = &subcols[idx];
+                    if self.validity.is_none() && sc.data_type == target {
+                        return sc.chunk.decode_range(r, out, None);
+                    }
+                    let mut tmp = Column::with_capacity(sc.data_type, j_end - j_start);
+                    sc.chunk.decode_range(j_start..j_end, &mut tmp, None)?;
+                    let mut lj = 0usize;
+                    for i in r {
+                        if !self.is_valid(i) {
+                            out.push(&Value::Null);
+                        } else {
+                            let v = tmp.get(lj);
+                            lj += 1;
+                            if sc.data_type == target {
+                                out.push(&v);
+                            } else {
+                                out.push(&coerce_shredded_scalar(&v, target));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(_) => {
+                    let Some(res_chunk) = residual else {
+                        for _ in r {
+                            out.push(&Value::Null);
+                        }
+                        return Ok(());
+                    };
+                    let mut tmp = Column::with_capacity(DataType::Json, j_end - j_start);
+                    res_chunk.decode_range(j_start..j_end, &mut tmp, None)?;
+                    let mut lj = 0usize;
+                    for i in r {
+                        if !self.is_valid(i) {
+                            out.push(&Value::Null);
+                        } else {
+                            let v = tmp.get(lj);
+                            lj += 1;
+                            match v {
+                                Value::Json(j) => {
+                                    let ext = json_extract_typed(&j, norm, target)
+                                        .map_err(|e| format!("G12: {e}"))?;
+                                    out.push(&ext);
+                                }
+                                _ => out.push(&Value::Null),
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let mut raw = Column::with_capacity(DataType::Json, r.len());
+        self.decode_range(r, &mut raw, None)?;
+        for idx in 0..raw.len() {
+            match raw.get(idx) {
+                Value::Json(j) => {
+                    let ext =
+                        json_extract_typed(&j, norm, target).map_err(|e| format!("G12: {e}"))?;
+                    out.push(&ext);
+                }
+                _ => out.push(&Value::Null),
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends the typed scalar extracted from `path` for candidate slots `sel` into `out`
+    /// (`out.data_type() == target`), reading only the matching shredded subcolumn when `self` is
+    /// [`Encoding::JsonShredded`] (ADR-0049).
+    ///
+    /// # Errors
+    ///
+    /// A chunk value rule (G7–G12).
+    pub fn gather_json_subcolumn(
+        &self,
+        path: &str,
+        target: DataType,
+        sel: &[u32],
+        out: &mut Column,
+    ) -> Result<(), String> {
+        assert_eq!(self.spec.data_type, DataType::Json);
+        assert_eq!(out.data_type(), target);
+        if sel.is_empty() {
+            return Ok(());
+        }
+        let norm = path.strip_prefix("$.").unwrap_or(path);
+        if let Data::JsonShredded { subcols, residual } = &self.data {
+            match subcols.binary_search_by(|sc| sc.path.as_ref().as_bytes().cmp(norm.as_bytes())) {
+                Ok(idx) => {
+                    let sc = &subcols[idx];
+                    if self.validity.is_none() && sc.data_type == target {
+                        return sc.chunk.gather(sel, out);
+                    }
+                    for &slot in sel {
+                        let i = slot as usize;
+                        if !self.is_valid(i) {
+                            out.push(&Value::Null);
+                        } else {
+                            let v = sc.chunk.get(self.data_index(i))?;
+                            if sc.data_type == target {
+                                out.push(&v);
+                            } else {
+                                out.push(&coerce_shredded_scalar(&v, target));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(_) => {
+                    let Some(res_chunk) = residual else {
+                        for _ in sel {
+                            out.push(&Value::Null);
+                        }
+                        return Ok(());
+                    };
+                    for &slot in sel {
+                        let i = slot as usize;
+                        if !self.is_valid(i) {
+                            out.push(&Value::Null);
+                        } else {
+                            match res_chunk.get(self.data_index(i))? {
+                                Value::Json(j) => {
+                                    let ext = json_extract_typed(&j, norm, target)
+                                        .map_err(|e| format!("G12: {e}"))?;
+                                    out.push(&ext);
+                                }
+                                _ => out.push(&Value::Null),
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        for &slot in sel {
+            match self.get(slot as usize)? {
+                Value::Json(j) => {
+                    let ext =
+                        json_extract_typed(&j, norm, target).map_err(|e| format!("G12: {e}"))?;
+                    out.push(&ext);
+                }
+                _ => out.push(&Value::Null),
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates a typed JSON path range predicate over slots `r`, appending passing relative
+    /// offsets (`i - r.start`) to `kept` and (when `out` is `Some`) appending the passing typed
+    /// values to `out`. Returns the number of rows evaluated.
+    ///
+    /// # Errors
+    ///
+    /// A chunk value rule (G7–G12).
+    pub fn select_json_subcolumn(
+        &self,
+        path: &str,
+        target: DataType,
+        range: &ValueRange,
+        r: Range<usize>,
+        kept: &mut Vec<usize>,
+        out: Option<&mut Column>,
+    ) -> Result<u64, String> {
+        if r.is_empty() {
+            return Ok(0);
+        }
+        if !self.json_subcolumn_may_match(path, target, range) {
+            return Ok(0);
+        }
+        let norm = path.strip_prefix("$.").unwrap_or(path);
+        if let Data::JsonShredded { subcols, .. } = &self.data
+            && self.validity.is_none()
+            && let Ok(idx) =
+                subcols.binary_search_by(|sc| sc.path.as_ref().as_bytes().cmp(norm.as_bytes()))
+        {
+            let sc = &subcols[idx];
+            if sc.data_type == target
+                && let Some(lo_hi) = range.i64_bounds(target)
+                && sc.chunk.selects_i64()
+            {
+                let mut sink = Column::empty(target);
+                let out_col = out.unwrap_or(&mut sink);
+                sc.chunk.select_i64(r.clone(), lo_hi, None, kept, out_col)?;
+                return Ok(r.len() as u64);
+            }
+        }
+        let mut col = Column::with_capacity(target, r.len());
+        self.decode_json_subcolumn(norm, target, r.clone(), &mut col)?;
+        let mut evaluated = 0u64;
+        let mut out_opt = out;
+        for idx in 0..col.len() {
+            let v = col.get(idx);
+            if v != Value::Null {
+                evaluated += 1;
+            }
+            if range.matches(&v) {
+                kept.push(idx);
+                if let Some(o) = out_opt.as_deref_mut() {
+                    o.push(&v);
+                }
+            }
+        }
+        Ok(evaluated)
+    }
+
+    /// Evaluates a typed JSON path range predicate on candidate slot positions `sel`, appending
+    /// indices into `sel` (`0..sel.len()`) of passing candidates to `kept`.
+    ///
+    /// # Errors
+    ///
+    /// A chunk value rule (G7–G12).
+    pub fn select_json_subcolumn_candidates(
+        &self,
+        path: &str,
+        target: DataType,
+        range: &ValueRange,
+        sel: &[u32],
+        kept: &mut Vec<usize>,
+        mut out: Option<&mut Column>,
+    ) -> Result<u64, String> {
+        if sel.is_empty() || !self.json_subcolumn_may_match(path, target, range) {
+            return Ok(0);
+        }
+        let mut col = Column::with_capacity(target, sel.len());
+        self.gather_json_subcolumn(path, target, sel, &mut col)?;
+        let mut evaluated = 0u64;
+        for idx in 0..col.len() {
+            let v = col.get(idx);
+            if v != Value::Null {
+                evaluated += 1;
+            }
+            if range.matches(&v) {
+                kept.push(idx);
+                if let Some(o) = out.as_deref_mut() {
+                    o.push(&v);
+                }
+            }
+        }
+        Ok(evaluated)
+    }
+
     /// Appends the slots `sel` (strictly ascending) to `out`; each gathered value is checked.
     ///
     /// # Errors
@@ -3867,7 +4465,11 @@ fn fsst_encode_slice(values: &[&[u8]]) -> Option<Vec<u8>> {
 // The writer
 
 /// The candidates of one slot: `(encoding, data bytes)`.
-fn candidates(t: PhysicalType, values: &Column) -> Vec<(Encoding, Vec<u8>)> {
+fn candidates(
+    t: PhysicalType,
+    values: &Column,
+    allow_json_shred: bool,
+) -> Vec<(Encoding, Vec<u8>)> {
     let present: Vec<usize> = (0..values.len())
         .filter(|i| values.validity()[*i])
         .collect();
@@ -3986,11 +4588,92 @@ fn candidates(t: PhysicalType, values: &Column) -> Vec<(Encoding, Vec<u8>)> {
                     df.extend_from_slice(&packed_codes);
                     out.push((Encoding::DictFsst, df));
                 }
+
+                if t == PhysicalType::Json
+                    && allow_json_shred
+                    && let Some(shredded_data) = json_shredded_candidate(&strings)
+                {
+                    out.push((Encoding::JsonShredded, shredded_data));
+                }
             }
         }
         (data, t) => panic!("a {t:?} slot from column data {data:?}"),
     }
     out
+}
+
+fn json_shredded_candidate(strings: &[Value]) -> Option<Vec<u8>> {
+    let docs: Vec<&Json> = strings
+        .iter()
+        .map(|v| match v {
+            Value::Json(j) => j,
+            other => unreachable!("Json slot value {other:?}"),
+        })
+        .collect();
+    let shredded = shred_json_batch(&docs, MAX_SHREDDED_PATHS).ok().flatten()?;
+    let mut data = Vec::new();
+    data.extend_from_slice(
+        &u16::try_from(shredded.subcolumns.len())
+            .expect("capped by MAX_SHREDDED_PATHS")
+            .to_le_bytes(),
+    );
+    let mut chunk_buf = Vec::new();
+    for sc in &shredded.subcolumns {
+        let path_bytes = sc.path.as_bytes();
+        data.extend_from_slice(
+            &u16::try_from(path_bytes.len())
+                .expect("capped by MAX_SHREDDED_PATH_LEN")
+                .to_le_bytes(),
+        );
+        data.extend_from_slice(path_bytes);
+        let type_tag: u8 = match sc.data_type {
+            DataType::Int64 => 1,
+            DataType::Float64 => 2,
+            DataType::Bool => 3,
+            DataType::Text => 4,
+            other => unreachable!("shredded subcolumn type {other:?}"),
+        };
+        data.push(type_tag);
+        let non_nulls: Vec<Value> = (0..sc.column.len())
+            .filter_map(|i| {
+                let v = sc.column.get(i);
+                (v != Value::Null).then_some(v)
+            })
+            .collect();
+        let refs: Vec<&Value> = non_nulls.iter().collect();
+        let nulls = u32::try_from(sc.column.len() - non_nulls.len()).expect("fits");
+        let zone = Zone::of(&refs, nulls);
+        zone.encode(&mut data);
+        chunk_buf.clear();
+        encode_slot_inner(
+            ColumnSpec {
+                data_type: sc.data_type,
+                nullable: true,
+            },
+            &sc.column,
+            false,
+            &mut chunk_buf,
+        );
+        data.extend_from_slice(&u32::try_from(chunk_buf.len()).expect("fits").to_le_bytes());
+        data.extend_from_slice(&chunk_buf);
+    }
+    if let Some(res) = &shredded.residual {
+        chunk_buf.clear();
+        encode_slot_inner(
+            ColumnSpec {
+                data_type: DataType::Json,
+                nullable: true,
+            },
+            res,
+            false,
+            &mut chunk_buf,
+        );
+        data.extend_from_slice(&u32::try_from(chunk_buf.len()).expect("fits").to_le_bytes());
+        data.extend_from_slice(&chunk_buf);
+    } else {
+        data.extend_from_slice(&0u32.to_le_bytes());
+    }
+    Some(data)
 }
 
 fn text_bytes(v: &Value) -> &[u8] {
@@ -4019,15 +4702,12 @@ fn offsets_and_bytes(values: &[&[u8]]) -> Vec<u8> {
     data
 }
 
-/// Encodes one slot of a group (`values` holds its puts in entry order, NULLs by validity),
-/// choosing the smallest admissible encoding with ties FOR, FLOAT, BOOL < RLE < DICT < DICT_FSST
-/// < FSST < PLAIN. Writes `encoding u8 | nulls u8 | [validity] | data | crc u32`. Dispatch by
-/// `PhysicalType`.
-///
-/// # Panics
-///
-/// If `values` is not of `spec`'s type, or holds a NULL for a NOT NULL column.
-pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Encoding {
+fn encode_slot_inner(
+    spec: ColumnSpec,
+    values: &Column,
+    allow_json_shred: bool,
+    out: &mut Vec<u8>,
+) -> Encoding {
     let t = spec.data_type.physical();
     assert_eq!(
         values.data_type().physical(),
@@ -4039,13 +4719,13 @@ pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Enco
     assert!(!nulls || spec.nullable, "NULL in a NOT NULL slot");
     let rank = |e: Encoding| match e {
         Encoding::For | Encoding::Float | Encoding::Bool => 0,
-        Encoding::Rle => 1,
+        Encoding::Rle | Encoding::JsonShredded => 1,
         Encoding::Dict => 2,
         Encoding::DictFsst => 3,
         Encoding::Fsst => 4,
         Encoding::Plain => 5,
     };
-    let (encoding, data) = candidates(t, values)
+    let (encoding, data) = candidates(t, values, allow_json_shred)
         .into_iter()
         .min_by_key(|(e, d)| (d.len(), rank(*e)))
         .expect("every type has a base encoding");
@@ -4060,10 +4740,22 @@ pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Enco
     encoding
 }
 
+/// Encodes one slot of a group (`values` holds its puts in entry order, NULLs by validity),
+/// choosing the smallest admissible encoding with ties FOR, FLOAT, BOOL < RLE, JSON_SHREDDED <
+/// DICT < DICT_FSST < FSST < PLAIN. Writes `encoding u8 | nulls u8 | [validity] | data | crc u32`.
+/// Dispatch by `PhysicalType`.
+///
+/// # Panics
+///
+/// If `values` is not of `spec`'s type, or holds a NULL for a NOT NULL column.
+pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Encoding {
+    encode_slot_inner(spec, values, true, out)
+}
+
 /// The encoded length of every admissible encoding of `values` (the writer's choice; test
 /// support for `writer_chooses_the_smallest_encoding`), data bytes only.
 pub fn candidate_lengths(spec: ColumnSpec, values: &Column) -> Vec<(Encoding, usize)> {
-    candidates(spec.data_type.physical(), values)
+    candidates(spec.data_type.physical(), values, true)
         .into_iter()
         .map(|(e, d)| (e, d.len()))
         .collect()

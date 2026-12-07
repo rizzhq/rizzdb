@@ -370,6 +370,31 @@ pub trait TableReader: Send + Sync {
         })
     }
 
+    /// Like [`TableReader::scan_filtered`], additionally evaluating typed JSON path filters and
+    /// projecting typed JSON subcolumns directly from storage (ADR-0049).
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::scan`].
+    #[allow(clippy::too_many_arguments)]
+    fn scan_with_json<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: &'a [ValueRange],
+        text_filters: &'a [rizzdb_core::TextFilter],
+        json_filters: &'a [rizzdb_core::JsonPathFilter],
+        json_projs: &'a [rizzdb_core::JsonPathProj],
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        if json_filters.is_empty() && json_projs.is_empty() {
+            return self.scan_filtered(ts, range, projection, filter, text_filters);
+        }
+        Err(rizzdb_core::Error::Unsupported {
+            message: "JSON subcolumn pushdown on this storage".to_owned(),
+        })
+    }
+
     /// Scans committed rows visible at `ts` in `RowId` order as [`Fetched::Rows`], optionally
     /// evaluating `filter` ranges on projected slots before decoding non-matching rows.
     ///

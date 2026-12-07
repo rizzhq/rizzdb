@@ -1080,6 +1080,35 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// Like [`Txn::table_columns_filtered`], additionally pushing typed JSON path filters and
+    /// subcolumn projections directly into storage scans (ADR-0049).
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::table_columns`].
+    pub fn table_columns_json<'t>(
+        &'t self,
+        t: TableId,
+        columns: &'t [ColumnId],
+        filter: &'t [ValueRange],
+        text_filters: &'t [rizzdb_core::TextFilter],
+        json_filters: &'t [rizzdb_core::JsonPathFilter],
+        json_projs: &'t [rizzdb_core::JsonPathProj],
+    ) -> Result<crate::BatchStream<'t>> {
+        self.guarded(Some(t), || {
+            crate::BatchStream::open_with_json(
+                self,
+                t,
+                Some(columns),
+                false,
+                filter,
+                text_filters,
+                json_filters,
+                json_projs,
+            )
+        })
+    }
+
     /// [`Txn::table_columns`] over whole rows: every column of the snapshot's definition, no
     /// filter.
     ///

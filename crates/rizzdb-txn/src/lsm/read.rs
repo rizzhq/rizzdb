@@ -984,9 +984,24 @@ impl TableReader for LsmAuthority {
         filter: &'a [ValueRange],
         text_filters: &'a [rizzdb_core::TextFilter],
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        self.scan_with_json(ts, range, projection, filter, text_filters, &[], &[])
+    }
+
+    fn scan_with_json<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: &'a [ValueRange],
+        text_filters: &'a [rizzdb_core::TextFilter],
+        json_filters: &'a [rizzdb_core::JsonPathFilter],
+        json_projs: &'a [rizzdb_core::JsonPathProj],
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
         assert_outside_commit_section();
+        let has_extra =
+            !text_filters.is_empty() || !json_filters.is_empty() || !json_projs.is_empty();
         let Projection::Columns { def, columns } = projection else {
-            if !text_filters.is_empty() {
+            if has_extra {
                 return Err(Error::Unsupported {
                     message: "a filtered read of whole rows (the filter needs a projection's \
                               definition)"
@@ -996,15 +1011,16 @@ impl TableReader for LsmAuthority {
             return LsmRowScan::open(self, ts, range, projection, filter);
         };
         if range != RowIdRange::all() {
-            if !text_filters.is_empty() {
+            if has_extra {
                 return Err(Error::Unsupported {
-                    message: "text filter pushdown on a row-id range scan".to_owned(),
+                    message: "text/JSON filter pushdown on a row-id range scan".to_owned(),
                 });
             }
             return LsmRowScan::open(self, ts, range, projection, filter);
         }
         let positions = crate::chunked::column_positions(def, columns, filter)?;
         crate::chunked::validate_text_filters(def, text_filters)?;
+        crate::chunked::validate_json_pushdown(def, json_filters, json_projs)?;
         let counters = self.env.counters.clone();
         let sink = Box::new(move |s: colscan::ColumnScanStats| {
             use std::sync::atomic::Ordering::Relaxed;
@@ -1028,8 +1044,20 @@ impl TableReader for LsmAuthority {
             .iter()
             .map(|f| (f.column.index(), f.clone()))
             .collect();
+        let json_filters_vec: Vec<(usize, rizzdb_core::JsonPathFilter)> = json_filters
+            .iter()
+            .map(|f| (f.column.index(), f.clone()))
+            .collect();
+        let json_projs_vec: Vec<(usize, rizzdb_core::JsonPathProj)> = json_projs
+            .iter()
+            .map(|p| (p.column.index(), p.clone()))
+            .collect();
         #[cfg(feature = "testing")]
-        if merge_all_forced() && text_filters_vec.is_empty() {
+        if merge_all_forced()
+            && text_filters_vec.is_empty()
+            && json_filters_vec.is_empty()
+            && json_projs_vec.is_empty()
+        {
             // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
             return Ok(Box::new(ColumnRead(colscan::LsmColumnScan::merge_all(
                 LsmRoot::column_scan_input(self.load()),
@@ -1041,7 +1069,7 @@ impl TableReader for LsmAuthority {
                 sink,
             )?)));
         }
-        Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new_filtered(
+        Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new_with_json(
             LsmRoot::column_scan_input(self.load()),
             ts,
             &self.schema().format,
@@ -1049,6 +1077,8 @@ impl TableReader for LsmAuthority {
             &positions,
             filter,
             text_filters_vec,
+            json_filters_vec,
+            json_projs_vec,
             sink,
         )?)))
     }

@@ -50,7 +50,8 @@ use crate::colblock::{BlockFormat, ColumnSpec};
 use crate::memtable::{DeltaCursor, DeltaRoot};
 use crate::{RunHandle, Version};
 use rizzdb_core::{
-    Batch, Column, ColumnVec, DataType, Result, RowId, TextFilter, Timestamp, Value, ValueRange,
+    Batch, Column, ColumnVec, DataType, JsonPathFilter, JsonPathProj, Result, RowId, TextFilter,
+    Timestamp, Value, ValueRange,
 };
 
 #[cfg(feature = "testing")]
@@ -257,6 +258,10 @@ pub struct LsmColumnScan {
     filters: Arc<[(usize, ValueRange)]>,
     /// Text predicates (`LIKE` / `NOT LIKE`), tested after `filters` directly on stored text.
     text_filters: Arc<[(usize, TextFilter)]>,
+    /// Typed JSON path range predicates, evaluated on shredded subcolumns when available.
+    json_filters: Arc<[(usize, JsonPathFilter)]>,
+    /// Extra projected JSON subcolumns appended after `0..columns` in each output `Batch`.
+    json_projs: Arc<[(usize, JsonPathProj)]>,
     /// Phase 16, per entry of `slots`: whether the reader drops it (reads `Null`), and its
     /// default (what a group without the slot reads).
     reads: Vec<(bool, Value)>,
@@ -338,6 +343,39 @@ impl LsmColumnScan {
         text_filters: Vec<(usize, TextFilter)>,
         sink: Box<dyn Fn(ColumnScanStats) + Send>,
     ) -> Result<Self> {
+        Self::new_with_json(
+            input,
+            ts,
+            format,
+            def,
+            columns,
+            filters,
+            text_filters,
+            Vec::new(),
+            Vec::new(),
+            sink,
+        )
+    }
+
+    /// Like [`LsmColumnScan::new_filtered`], additionally evaluating typed JSON path filters and
+    /// projecting typed JSON subcolumns directly from `Encoding::JsonShredded` chunks (ADR-0049).
+    ///
+    /// # Errors
+    ///
+    /// A read error of a first entries block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_json(
+        input: ColumnScanInput,
+        ts: Timestamp,
+        format: &BlockFormat,
+        def: &rizzdb_core::TableDef,
+        columns: &[usize],
+        filters: Vec<(usize, ValueRange)>,
+        text_filters: Vec<(usize, TextFilter)>,
+        json_filters: Vec<(usize, JsonPathFilter)>,
+        json_projs: Vec<(usize, JsonPathProj)>,
+        sink: Box<dyn Fn(ColumnScanStats) + Send>,
+    ) -> Result<Self> {
         let types: Vec<DataType> = def.columns.iter().map(|c| c.data_type).collect();
         let mut slots = columns.to_vec();
         let filters: Arc<[(usize, ValueRange)]> = filters
@@ -358,6 +396,26 @@ impl LsmColumnScan {
                     slots.len() - 1
                 });
                 (k, f)
+            })
+            .collect();
+        let json_filters: Arc<[(usize, JsonPathFilter)]> = json_filters
+            .into_iter()
+            .map(|(c, f)| {
+                let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
+                    slots.push(c);
+                    slots.len() - 1
+                });
+                (k, f)
+            })
+            .collect();
+        let json_projs: Arc<[(usize, JsonPathProj)]> = json_projs
+            .into_iter()
+            .map(|(c, p)| {
+                let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
+                    slots.push(c);
+                    slots.len() - 1
+                });
+                (k, p)
             })
             .collect();
         let reads: Vec<(bool, Value)> = slots
@@ -464,6 +522,8 @@ impl LsmColumnScan {
             slots,
             filters,
             text_filters,
+            json_filters,
+            json_projs,
             reads,
             entries_wanted,
             entries_dropped_out,
@@ -835,10 +895,20 @@ impl LsmColumnScan {
                         return Ok(());
                     }
                 }
+                for (k, jf) in self.json_filters.iter() {
+                    self.stats.scan.filter_evaluations += 1;
+                    if !jf.matches(&values[*k]) {
+                        return Ok(());
+                    }
+                }
                 out.row_ids.push(row_id(s));
                 self.stats.scan.rows_emitted += 1;
-                for (col, v) in out.columns.iter_mut().zip(&values) {
-                    col.push(v);
+                for (out_col, val) in out.columns.iter_mut().zip(&values[..self.columns]) {
+                    out_col.push(val);
+                }
+                for (p_idx, (sk, jp)) in self.json_projs.iter().enumerate() {
+                    let v = jp.eval(&values[*sk])?;
+                    out.columns[self.columns + p_idx].push(&v);
                 }
                 Ok(())
             }
@@ -855,10 +925,20 @@ impl LsmColumnScan {
                         return Ok(());
                     }
                 }
+                for (k, jf) in self.json_filters.iter() {
+                    self.stats.scan.filter_evaluations += 1;
+                    if !jf.matches(&cols[*k].get(0)) {
+                        return Ok(());
+                    }
+                }
                 out.row_ids.push(row_id(s));
                 self.stats.scan.rows_emitted += 1;
-                for (o, col) in out.columns.iter_mut().zip(&cols) {
-                    o.push_from(col, 0);
+                for (out_col, src_col) in out.columns.iter_mut().zip(&cols[..self.columns]) {
+                    out_col.push_from(src_col, 0);
+                }
+                for (p_idx, (sk, jp)) in self.json_projs.iter().enumerate() {
+                    let v = jp.eval(&cols[*sk].get(0))?;
+                    out.columns[self.columns + p_idx].push(&v);
                 }
                 Ok(())
             }
@@ -903,6 +983,34 @@ impl LsmColumnScan {
                         return Ok(());
                     }
                 }
+                for (k, jf) in self.json_filters.clone().iter() {
+                    let k = *k;
+                    let pass = match self.slot(src, k)? {
+                        SlotRead::Constant(v) => {
+                            self.stats.scan.filter_evaluations += 1;
+                            jf.matches(&v)
+                        }
+                        SlotRead::Chunk(chunk) => {
+                            let vc = chunk.slot();
+                            let mut sel = Vec::new();
+                            self.stats.values_decoded += 1;
+                            self.stats.scan.filter_evaluations += vc
+                                .select_json_subcolumn_candidates(
+                                    &jf.path,
+                                    jf.target_type,
+                                    &jf.range,
+                                    &[put],
+                                    &mut sel,
+                                    None,
+                                )
+                                .map_err(|r| self.corrupt_in(src, &r))?;
+                            !sel.is_empty()
+                        }
+                    };
+                    if !pass {
+                        return Ok(());
+                    }
+                }
                 let row = u32::try_from(out.row_ids.len()).expect("a chunk's rows fit u32");
                 out.row_ids.push(row_id(s));
                 self.stats.scan.rows_emitted += 1;
@@ -911,6 +1019,17 @@ impl LsmColumnScan {
                     match self.slot(src, k)? {
                         SlotRead::Constant(v) => out.columns[k].push(&v),
                         SlotRead::Chunk(_) => out.columns[k].push(&Value::Null),
+                    }
+                }
+                let json_projs = self.json_projs.clone();
+                for (p_idx, (sk, jp)) in json_projs.iter().enumerate() {
+                    let out_c = self.columns + p_idx;
+                    match self.slot(src, *sk)? {
+                        SlotRead::Constant(v) => {
+                            let val = jp.eval(&v)?;
+                            out.columns[out_c].push(&val);
+                        }
+                        SlotRead::Chunk(_) => out.columns[out_c].push(&Value::Null),
                     }
                 }
                 let Source::Groups(g) = &mut self.sources[src] else {
@@ -932,31 +1051,35 @@ impl ColumnChunks for LsmColumnScan {
         // A chunk of no sequences would never end the scan.
         check_chunk_max(max)?;
         let cap = max.min(8_192);
+        let mut columns: Vec<Column> = self.slots[..self.columns]
+            .iter()
+            .enumerate()
+            .map(|(k, c)| match &self.entries_dicts[k] {
+                EntriesTextDict::Active(dict, lookup) => Column::typed(
+                    DataType::Text,
+                    ColumnVec::Dict(rizzdb_core::Dict::with_lookup(
+                        dict.clone(),
+                        lookup.clone(),
+                        cap,
+                    )),
+                    Vec::with_capacity(cap),
+                ),
+                EntriesTextDict::Off => Column::with_capacity(self.types[*c], cap),
+            })
+            .collect();
+        for (_, jp) in self.json_projs.iter() {
+            columns.push(Column::with_capacity(jp.target_type, cap));
+        }
         let mut out = Out {
             row_ids: Vec::with_capacity(cap),
-            // Item A10b: sized for the chunk once (at most `max` rows are emitted), not grown.
-            columns: self.slots[..self.columns]
-                .iter()
-                .enumerate()
-                .map(|(k, c)| match &self.entries_dicts[k] {
-                    EntriesTextDict::Active(dict, lookup) => Column::typed(
-                        DataType::Text,
-                        ColumnVec::Dict(rizzdb_core::Dict::with_lookup(
-                            dict.clone(),
-                            lookup.clone(),
-                            cap,
-                        )),
-                        Vec::with_capacity(cap),
-                    ),
-                    EntriesTextDict::Off => Column::with_capacity(self.types[*c], cap),
-                })
-                .collect(),
+            columns,
         };
         let mut examined = 0;
         let mut more = true;
         let mut last = None;
+        let has_json = !self.json_filters.is_empty() || !self.json_projs.is_empty();
         let single_entries =
-            self.sources.len() == 1 && matches!(self.sources[0], Source::Entries(_));
+            !has_json && self.sources.len() == 1 && matches!(self.sources[0], Source::Entries(_));
         while examined < max {
             if single_entries {
                 let Some(s) = self.head(0)? else {
@@ -988,7 +1111,7 @@ impl ColumnChunks for LsmColumnScan {
             let i = holders[0];
             let format2 = matches!(self.sources[i], Source::Groups(_));
             // A block of entries alone below the other heads: its rows in one run.
-            if holders.len() == 1 && matches!(self.sources[i], Source::Entries(_)) {
+            if !has_json && holders.len() == 1 && matches!(self.sources[i], Source::Entries(_)) {
                 let below = (0..heads.len())
                     .filter(|j| *j != i)
                     .filter_map(|j| heads[j])

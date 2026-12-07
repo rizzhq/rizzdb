@@ -187,6 +187,38 @@ pub(crate) fn validate_text_filters(
     Ok(())
 }
 
+pub(crate) fn validate_json_pushdown(
+    def: &TableDef,
+    json_filters: &[rizzdb_core::JsonPathFilter],
+    json_projs: &[rizzdb_core::JsonPathProj],
+) -> Result<()> {
+    for f in json_filters {
+        let t = def
+            .columns
+            .get(f.column.index())
+            .ok_or_else(|| Error::UnknownColumnName {
+                name: format!("column {}", f.column.index()),
+            })?
+            .data_type;
+        if t != rizzdb_core::DataType::Json {
+            return Err(Error::TypeMismatch { column: f.column });
+        }
+    }
+    for p in json_projs {
+        let t = def
+            .columns
+            .get(p.column.index())
+            .ok_or_else(|| Error::UnknownColumnName {
+                name: format!("column {}", p.column.index()),
+            })?
+            .data_type;
+        if t != rizzdb_core::DataType::Json {
+            return Err(Error::TypeMismatch { column: p.column });
+        }
+    }
+    Ok(())
+}
+
 /// Puts rows into the shape of `projection`, keeping those that pass `filter` (only with
 /// `Projection::Columns`, checked by [`check_read`]; NULL never matches).
 pub(crate) fn shape(
@@ -194,14 +226,16 @@ pub(crate) fn shape(
     projection: Projection<'_>,
     filter: &[ValueRange],
 ) -> Fetched {
-    shape_filtered(rows, projection, filter, &[])
+    shape_with_json(rows, projection, filter, &[], &[], &[])
 }
 
-fn shape_filtered(
+fn shape_with_json(
     rows: Vec<(RowId, Timestamp, Row)>,
     projection: Projection<'_>,
     filter: &[ValueRange],
     text_filters: &[rizzdb_core::TextFilter],
+    json_filters: &[rizzdb_core::JsonPathFilter],
+    json_projs: &[rizzdb_core::JsonPathProj],
 ) -> Fetched {
     match projection {
         Projection::Rows => Fetched::Rows(rows),
@@ -210,10 +244,16 @@ fn shape_filtered(
                 .iter()
                 .map(|c| Column::empty(def.columns[c.index()].data_type))
                 .collect();
+            for p in json_projs {
+                out.push(Column::empty(p.target_type));
+            }
             let mut row_ids = Vec::with_capacity(rows.len());
             for (id, _, row) in &rows {
                 if filter.iter().any(|f| !f.matches(row.slot(def, f.column)))
                     || text_filters
+                        .iter()
+                        .any(|f| !f.matches(row.slot(def, f.column)))
+                    || json_filters
                         .iter()
                         .any(|f| !f.matches(row.slot(def, f.column)))
                 {
@@ -222,6 +262,12 @@ fn shape_filtered(
                 row_ids.push(*id);
                 for (col, c) in out.iter_mut().zip(columns) {
                     col.push(row.slot(def, *c));
+                }
+                for (p_idx, p) in json_projs.iter().enumerate() {
+                    let v = p
+                        .eval(row.slot(def, p.column))
+                        .unwrap_or(rizzdb_core::Value::Null);
+                    out[columns.len() + p_idx].push(&v);
                 }
             }
             Fetched::Columns(Batch {
@@ -244,7 +290,7 @@ pub(crate) fn scan<'a, S: ChunkSource + ?Sized>(
     projection: Projection<'a>,
     filter: &'a [ValueRange],
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
-    scan_filtered(src, ts, range, projection, filter, &[])
+    scan_with_json(src, ts, range, projection, filter, &[], &[], &[])
 }
 
 /// [`crate::table::TableReader::scan_filtered`] over `src`'s row chunks.
@@ -260,8 +306,27 @@ pub(crate) fn scan_filtered<'a, S: ChunkSource + ?Sized>(
     filter: &'a [ValueRange],
     text_filters: &'a [rizzdb_core::TextFilter],
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
+    scan_with_json(src, ts, range, projection, filter, text_filters, &[], &[])
+}
+
+/// [`crate::table::TableReader::scan_with_json`] over `src`'s row chunks.
+///
+/// # Errors
+///
+/// As [`check_read`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_with_json<'a, S: ChunkSource + ?Sized>(
+    src: &'a S,
+    ts: Timestamp,
+    range: RowIdRange,
+    projection: Projection<'a>,
+    filter: &'a [ValueRange],
+    text_filters: &'a [rizzdb_core::TextFilter],
+    json_filters: &'a [rizzdb_core::JsonPathFilter],
+    json_projs: &'a [rizzdb_core::JsonPathProj],
+) -> Result<Box<dyn ChunkedRead + 'a>> {
     check_read(projection, filter)?;
-    if !text_filters.is_empty() {
+    if !text_filters.is_empty() || !json_filters.is_empty() || !json_projs.is_empty() {
         let Projection::Columns { def, .. } = projection else {
             return Err(Error::Unsupported {
                 message: "a filtered read of whole rows (the filter needs a projection's \
@@ -270,6 +335,7 @@ pub(crate) fn scan_filtered<'a, S: ChunkSource + ?Sized>(
             });
         };
         validate_text_filters(def, text_filters)?;
+        validate_json_pushdown(def, json_filters, json_projs)?;
     }
     Ok(Box::new(ScanCursor {
         src,
@@ -278,6 +344,8 @@ pub(crate) fn scan_filtered<'a, S: ChunkSource + ?Sized>(
         projection,
         filter,
         text_filters,
+        json_filters,
+        json_projs,
         done: false,
     }))
 }
@@ -290,6 +358,8 @@ struct ScanCursor<'a, S: ?Sized> {
     projection: Projection<'a>,
     filter: &'a [ValueRange],
     text_filters: &'a [rizzdb_core::TextFilter],
+    json_filters: &'a [rizzdb_core::JsonPathFilter],
+    json_projs: &'a [rizzdb_core::JsonPathProj],
     done: bool,
 }
 
@@ -298,7 +368,14 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
         check_chunk_max(max)?;
         if self.done {
             return Ok(ReadChunk {
-                fetched: shape(Vec::new(), self.projection, &[]),
+                fetched: shape_with_json(
+                    Vec::new(),
+                    self.projection,
+                    &[],
+                    &[],
+                    &[],
+                    self.json_projs,
+                ),
                 examined_through: None,
                 more: false,
             });
@@ -309,7 +386,14 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
         }
         self.done = !chunk.more;
         Ok(ReadChunk {
-            fetched: shape_filtered(chunk.rows, self.projection, self.filter, self.text_filters),
+            fetched: shape_with_json(
+                chunk.rows,
+                self.projection,
+                self.filter,
+                self.text_filters,
+                self.json_filters,
+                self.json_projs,
+            ),
             examined_through: chunk.last,
             more: chunk.more,
         })

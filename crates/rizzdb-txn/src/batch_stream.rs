@@ -62,6 +62,10 @@ pub struct BatchStream<'t> {
     filter: &'t [ValueRange],
     /// Text predicates (`LIKE` / `NOT LIKE`) of own rows.
     text_filters: &'t [rizzdb_core::TextFilter],
+    /// Typed JSON path predicates of own rows.
+    json_filters: &'t [rizzdb_core::JsonPathFilter],
+    /// Projected JSON subcolumns appended after `columns`.
+    json_projs: &'t [rizzdb_core::JsonPathProj],
     cursor: Box<dyn ChunkedRead + 't>,
     /// The table's entries of the write set, ascending.
     own: Vec<(RowId, &'t WriteOp)>,
@@ -123,24 +127,45 @@ impl<'t> BatchStream<'t> {
         filter: &'t [ValueRange],
         text_filters: &'t [rizzdb_core::TextFilter],
     ) -> Result<Self> {
+        Self::open_with_json(txn, t, columns, row_path, filter, text_filters, &[], &[])
+    }
+
+    /// Like [`BatchStream::open_filtered`], additionally pushing typed JSON path filters and
+    /// subcolumn projections into the storage cursor and own-writes overlay (ADR-0049).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_json(
+        txn: &'t Txn<'t>,
+        t: TableId,
+        columns: Option<&'t [ColumnId]>,
+        row_path: bool,
+        filter: &'t [ValueRange],
+        text_filters: &'t [rizzdb_core::TextFilter],
+        json_filters: &'t [rizzdb_core::JsonPathFilter],
+        json_projs: &'t [rizzdb_core::JsonPathProj],
+    ) -> Result<Self> {
         let store = &*txn.catalog;
         let def = store.catalog.table_def(txn.snapshot.catalog_version, t)?;
         let reader = &*store.table(t).reader;
         let ts = txn.snapshot.read_ts;
         let (cursor, columns) = match (columns, row_path) {
             (Some(columns), false) => (
-                reader.scan_filtered(
+                reader.scan_with_json(
                     ts,
                     RowIdRange::all(),
                     Projection::Columns { def, columns },
                     filter,
                     text_filters,
+                    json_filters,
+                    json_projs,
                 )?,
                 columns.to_vec(),
             ),
             (columns, _) => {
                 debug_assert!(
-                    filter.is_empty() && text_filters.is_empty(),
+                    filter.is_empty()
+                        && text_filters.is_empty()
+                        && json_filters.is_empty()
+                        && json_projs.is_empty(),
                     "a row-path stream has no filter"
                 );
                 let columns = match columns {
@@ -165,11 +190,14 @@ impl<'t> BatchStream<'t> {
             columns,
             filter,
             text_filters,
+            json_filters,
+            json_projs,
             cursor,
         ))
     }
 
     /// A stream of `columns` of `t` over `cursor`, with `txn`'s own writes of `t` overlaid.
+    #[allow(clippy::too_many_arguments)]
     fn over(
         txn: &'t Txn<'t>,
         t: TableId,
@@ -177,6 +205,8 @@ impl<'t> BatchStream<'t> {
         columns: Vec<ColumnId>,
         filter: &'t [ValueRange],
         text_filters: &'t [rizzdb_core::TextFilter],
+        json_filters: &'t [rizzdb_core::JsonPathFilter],
+        json_projs: &'t [rizzdb_core::JsonPathProj],
         cursor: Box<dyn ChunkedRead + 't>,
     ) -> Self {
         let own = txn
@@ -185,7 +215,7 @@ impl<'t> BatchStream<'t> {
             .take_while(|((wt, _), _)| *wt == t)
             .map(|((_, id), op)| (*id, op))
             .collect();
-        let current = empty_batch(def, &columns);
+        let current = empty_batch(def, &columns, json_projs);
         Self {
             txn,
             table: t,
@@ -193,6 +223,8 @@ impl<'t> BatchStream<'t> {
             columns,
             filter,
             text_filters,
+            json_filters,
+            json_projs,
             cursor,
             own,
             next_own: 0,
@@ -263,6 +295,8 @@ impl<'t> BatchStream<'t> {
             columns.to_vec(),
             &[],
             &[],
+            &[],
+            &[],
             Box::new(Replay(chunks.into())),
         ))
     }
@@ -275,7 +309,7 @@ impl<'t> BatchStream<'t> {
     /// Moves `current` to `ready` once it is full.
     fn full_check(&mut self) {
         if self.current.row_ids.len() >= self.target {
-            let next = empty_batch(self.def, &self.columns);
+            let next = empty_batch(self.def, &self.columns, self.json_projs);
             self.ready
                 .push_back(std::mem::replace(&mut self.current, next));
             self.target = self.target.saturating_mul(4).min(self.batch_rows);
@@ -307,6 +341,10 @@ impl<'t> BatchStream<'t> {
                     .text_filters
                     .iter()
                     .any(|f| !f.matches(row.slot(self.def, f.column)))
+                || self
+                    .json_filters
+                    .iter()
+                    .any(|f| !f.matches(row.slot(self.def, f.column)))
             {
                 continue;
             }
@@ -322,6 +360,13 @@ impl<'t> BatchStream<'t> {
         self.current.row_ids.push(id);
         for (col, c) in self.current.columns.iter_mut().zip(&self.columns) {
             col.push(row.slot(self.def, *c));
+        }
+        let base = self.columns.len();
+        for (p_idx, jp) in self.json_projs.iter().enumerate() {
+            let v = jp
+                .eval(row.slot(self.def, jp.column))
+                .unwrap_or(rizzdb_core::Value::Null);
+            self.current.columns[base + p_idx].push(&v);
         }
         self.full_check();
     }
@@ -350,7 +395,7 @@ impl<'t> BatchStream<'t> {
         }
         for from in (0..n).step_by(self.batch_rows) {
             let to = (from + self.batch_rows).min(n);
-            let mut part = empty_batch(self.def, &self.columns);
+            let mut part = empty_batch(self.def, &self.columns, self.json_projs);
             part.row_ids.extend_from_slice(&batch.row_ids[from..to]);
             for (col, src) in part.columns.iter_mut().zip(&batch.columns) {
                 col.append(src, from..to);
@@ -383,7 +428,8 @@ impl<'t> BatchStream<'t> {
         match chunk.fetched {
             Fetched::Columns(batch) if self.no_own_write_through(chunk.examined_through) => {
                 debug_assert!(
-                    batch.row_ids.is_empty() || batch.columns.len() == self.columns.len(),
+                    batch.row_ids.is_empty()
+                        || batch.columns.len() == self.columns.len() + self.json_projs.len(),
                     "the stream's columns"
                 );
                 debug_assert!(
@@ -397,7 +443,7 @@ impl<'t> BatchStream<'t> {
                 {
                     // The rows before it are a batch of their own, however few.
                     if !self.current.row_ids.is_empty() {
-                        let next = empty_batch(self.def, &self.columns);
+                        let next = empty_batch(self.def, &self.columns, self.json_projs);
                         self.ready
                             .push_back(std::mem::replace(&mut self.current, next));
                     }
@@ -469,13 +515,21 @@ impl ChunkedRead for Replay {
     }
 }
 
-fn empty_batch(def: &TableDef, columns: &[ColumnId]) -> Batch {
+fn empty_batch(
+    def: &TableDef,
+    columns: &[ColumnId],
+    json_projs: &[rizzdb_core::JsonPathProj],
+) -> Batch {
+    let mut cols: Vec<Column> = columns
+        .iter()
+        .map(|c| Column::empty(def.columns[c.index()].data_type))
+        .collect();
+    for jp in json_projs {
+        cols.push(Column::empty(jp.target_type));
+    }
     Batch {
         row_ids: Vec::new(),
-        columns: columns
-            .iter()
-            .map(|c| Column::empty(def.columns[c.index()].data_type))
-            .collect(),
+        columns: cols,
     }
 }
 
@@ -509,7 +563,10 @@ impl Iterator for BatchStream<'_> {
                 if self.current.row_ids.is_empty() && self.yielded {
                     return None;
                 }
-                std::mem::replace(&mut self.current, empty_batch(self.def, &self.columns))
+                std::mem::replace(
+                    &mut self.current,
+                    empty_batch(self.def, &self.columns, self.json_projs),
+                )
             }
         };
         if self.exhausted && self.ready.is_empty() && self.current.row_ids.is_empty() {
@@ -527,7 +584,7 @@ impl Iterator for BatchStream<'_> {
 ///
 /// The first batch's error.
 pub(crate) fn collect(mut stream: BatchStream<'_>) -> Result<Batch> {
-    let mut out = empty_batch(stream.def, &stream.columns);
+    let mut out = empty_batch(stream.def, &stream.columns, stream.json_projs);
     for batch in stream.by_ref() {
         let batch = batch?;
         let n = batch.row_ids.len();

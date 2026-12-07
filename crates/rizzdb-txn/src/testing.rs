@@ -594,6 +594,31 @@ mod faulty {
                 faults: &self.faults,
             }))
         }
+        fn scan_with_json<'a>(
+            &'a self,
+            ts: Timestamp,
+            range: RowIdRange,
+            projection: Projection<'a>,
+            filter: &'a [rizzdb_core::ValueRange],
+            text_filters: &'a [rizzdb_core::TextFilter],
+            json_filters: &'a [rizzdb_core::JsonPathFilter],
+            json_projs: &'a [rizzdb_core::JsonPathProj],
+        ) -> Result<Box<dyn ChunkedRead + 'a>> {
+            self.faults.check_read()?;
+            let inner = self.reader.scan_with_json(
+                ts,
+                range,
+                projection,
+                filter,
+                text_filters,
+                json_filters,
+                json_projs,
+            )?;
+            Ok(Box::new(FaultyCursor {
+                inner,
+                faults: &self.faults,
+            }))
+        }
         fn scan_columns_owned(
             &self,
             ts: Timestamp,

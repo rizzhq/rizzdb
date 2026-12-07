@@ -214,7 +214,7 @@ proptest! {
         let lengths = candidate_lengths(s, &col);
         let rank = |e: Encoding| match e {
             Encoding::For | Encoding::Float | Encoding::Bool => 0,
-            Encoding::Rle => 1,
+            Encoding::Rle | Encoding::JsonShredded => 1,
             Encoding::Dict => 2,
             Encoding::DictFsst => 3,
             Encoding::Fsst => 4,
@@ -1068,6 +1068,38 @@ fn fused_check_folds_contiguous_slices() {
                 })
                 .collect(),
         ),
+        (
+            spec(DataType::Json, true),
+            (0..500)
+                .map(|j| {
+                    if j % 37 == 0 {
+                        Value::Null
+                    } else if j % 53 == 0 {
+                        Value::Json(
+                            Json::parse(&format!(
+                                r#"{{"cpu":"M{}","ram":{},"touch":{},"wt":{:.2},"tags":["pro","oled"]}}"#,
+                                j % 4,
+                                8 * (1 + (j % 4)),
+                                j % 2 == 0,
+                                1.1 + (j % 5) as f64 * 0.15
+                            ))
+                            .unwrap(),
+                        )
+                    } else {
+                        Value::Json(
+                            Json::parse(&format!(
+                                r#"{{"cpu":"M{}","ram":{},"touch":{},"wt":{:.2},"sku":"SKU-{j:04}"}}"#,
+                                j % 4,
+                                8 * (1 + (j % 4)),
+                                j % 2 == 0,
+                                1.1 + (j % 5) as f64 * 0.15
+                            ))
+                            .unwrap(),
+                        )
+                    }
+                })
+                .collect(),
+        ),
     ];
     for (s, values) in extra_cases {
         let (e, bytes) = encode(s, &values);
@@ -1085,7 +1117,15 @@ fn fused_check_folds_contiguous_slices() {
         }
     }
     for e in [
-        "For", "Float", "Bool", "Dict", "Plain", "Rle", "Fsst", "DictFsst",
+        "For",
+        "Float",
+        "Bool",
+        "Dict",
+        "Plain",
+        "Rle",
+        "Fsst",
+        "DictFsst",
+        "JsonShredded",
     ] {
         assert!(encodings.contains(e), "{e} folded: {encodings:?}");
     }
@@ -2416,4 +2456,154 @@ fn rle_fsst_and_dict_fsst_rules_ratios_and_dict_reuse() {
         .decode_codes(0..2_000, &d1, &mut code_col, None)
         .unwrap();
     assert_eq!(decoded_of(&code_col), df_vals);
+}
+
+#[test]
+fn json_shredded_subcolumns_zone_pruning_and_corruption() {
+    use std::ops::Bound;
+
+    let s = spec(DataType::Json, true);
+    let cpus = ["Apple M3", "Apple M4", "Intel Core Ultra 7", "AMD Ryzen 9"];
+    // 1. Pure uniform JSON documents (residual_len == 0) + some outer NULLs.
+    let vals: Vec<Value> = (0..600usize)
+        .map(|i| {
+            if i % 41 == 0 {
+                Value::Null
+            } else {
+                Value::Json(
+                    Json::parse(&format!(
+                        r#"{{"cpu":"{}","model_id":{i},"ram":{},"screen":{},"weight":{:.2},"touch":{},"gpu":{{"vram":{}}}}}"#,
+                        cpus[i % cpus.len()],
+                        16 + ((i % 4) as i64) * 16,
+                        13 + (i % 4),
+                        1.15 + (i % 6) as f64 * 0.12,
+                        i % 3 == 0,
+                        8 + (i % 3) * 8,
+                    ))
+                    .unwrap(),
+                )
+            }
+        })
+        .collect();
+    let (enc, bytes) = encode(s, &vals);
+    assert_eq!(enc, Encoding::JsonShredded, "structured JSON should shred");
+    let c = ValueChunk::full(bytes.clone(), s, 600).unwrap();
+    assert!(c.extra_heap_bytes() > 0);
+
+    // Exact round-trip via get and decode_range.
+    for idx in [0, 1, 41, 250, 599] {
+        assert_eq!(c.get(idx).unwrap(), vals[idx]);
+    }
+    let mut full_col = Column::empty(DataType::Json);
+    c.decode_range(0..600, &mut full_col, None).unwrap();
+    assert_eq!(decoded_of(&full_col), vals);
+
+    // Zone pruning on shredded subcolumns: ram is in [16, 64].
+    let ram_ge_128 = ValueRange {
+        column: rizzdb_core::ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(128)),
+        upper: Bound::Unbounded,
+    };
+    let ram_ge_48 = ValueRange {
+        column: rizzdb_core::ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(48)),
+        upper: Bound::Unbounded,
+    };
+    assert!(!c.json_subcolumn_may_match("ram", DataType::Int64, &ram_ge_128));
+    assert!(c.json_subcolumn_may_match("ram", DataType::Int64, &ram_ge_48));
+    // Incompatible scalar type (cpu is Text, queried as Int64) is pruned.
+    assert!(!c.json_subcolumn_may_match("cpu", DataType::Int64, &ram_ge_48));
+    // Absent path on zero-residual chunk is pruned immediately.
+    let missing_eq = ValueRange {
+        column: rizzdb_core::ColumnId::ZERO,
+        lower: Bound::Included(Value::text("yes")),
+        upper: Bound::Included(Value::text("yes")),
+    };
+    assert!(!c.json_subcolumn_may_match("nonexistent", DataType::Text, &missing_eq));
+
+    // Direct decode_json_subcolumn, gather_json_subcolumn, and select_json_subcolumn match oracle.
+    for (path, target) in [
+        ("cpu", DataType::Text),
+        ("ram", DataType::Int64),
+        ("ram", DataType::Text),
+        ("ram", DataType::Float64),
+        ("gpu.vram", DataType::Int64),
+        ("touch", DataType::Bool),
+        ("nonexistent", DataType::Text),
+    ] {
+        let mut got = Column::empty(target);
+        c.decode_json_subcolumn(path, target, 0..600, &mut got)
+            .unwrap();
+        let want: Vec<Value> = vals
+            .iter()
+            .map(|v| match v {
+                Value::Json(j) => json_extract_typed(j, path, target).unwrap(),
+                _ => Value::Null,
+            })
+            .collect();
+        assert_eq!(decoded_of(&got), want, "decode {path} as {target:?}");
+
+        let sel: Vec<u32> = (0..600u32).step_by(7).collect();
+        let mut gathered = Column::empty(target);
+        c.gather_json_subcolumn(path, target, &sel, &mut gathered)
+            .unwrap();
+        let want_g: Vec<Value> = sel.iter().map(|&idx| want[idx as usize].clone()).collect();
+        assert_eq!(decoded_of(&gathered), want_g, "gather {path} as {target:?}");
+    }
+
+    let mut kept = Vec::new();
+    let mut out_ram = Column::empty(DataType::Int64);
+    c.select_json_subcolumn(
+        "ram",
+        DataType::Int64,
+        &ram_ge_48,
+        0..600,
+        &mut kept,
+        Some(&mut out_ram),
+    )
+    .unwrap();
+    let want_kept: Vec<usize> = vals
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| match v {
+            Value::Json(j) => matches!(
+                json_extract_typed(j, "ram", DataType::Int64).unwrap(),
+                Value::Int64(n) if n >= 48
+            )
+            .then_some(idx),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, want_kept);
+    assert_eq!(out_ram.len(), want_kept.len());
+
+    // 2. Planted corruption checks on JsonShredded bytes (CRC re-sealed).
+    let raw = bytes.as_ref();
+    let body_end = raw.len() - 4;
+    let validity_len = 600usize.div_ceil(8);
+    let data_start = 2 + validity_len;
+
+    // 2a. subcol_count = 0 -> G6.
+    let mut bad_zero = raw[..body_end].to_vec();
+    bad_zero[data_start..data_start + 2].copy_from_slice(&0u16.to_le_bytes());
+    seal(&mut bad_zero, 0);
+    let err = ValueChunk::structural(bad_zero.into(), s, 600).unwrap_err();
+    assert!(err.starts_with("G6"), "{err}");
+
+    // 2b. Truncated chunk -> G14.
+    let mut bad_trunc = raw[..body_end - 3].to_vec();
+    seal(&mut bad_trunc, 0);
+    let err = ValueChunk::structural(bad_trunc.into(), s, 600).unwrap_err();
+    assert!(err.starts_with("G14") || err.starts_with("G1"), "{err}");
+
+    // 2c. Corrupted subcolumn zone (increment first subcol's zone nulls byte) -> G13 in full().
+    let first_path_len =
+        u16::from_le_bytes(raw[data_start + 2..data_start + 4].try_into().unwrap()) as usize;
+    let zone_off = data_start + 4 + first_path_len + 1;
+    let mut bad_zone = raw[..body_end].to_vec();
+    let orig_nulls = u32::from_le_bytes(bad_zone[zone_off..zone_off + 4].try_into().unwrap());
+    bad_zone[zone_off..zone_off + 4].copy_from_slice(&(orig_nulls + 1).to_le_bytes());
+    seal(&mut bad_zone, 0);
+    let err = ValueChunk::full(bad_zone.into(), s, 600).unwrap_err();
+    assert!(err.starts_with("G13"), "{err}");
 }

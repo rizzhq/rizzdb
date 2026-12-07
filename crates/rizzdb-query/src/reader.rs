@@ -500,6 +500,49 @@ pub trait Reader {
             &def, &rows, columns,
         )))))
     }
+    /// Like [`Reader::table_columns_filtered`], additionally pushing typed JSON path filters and
+    /// subcolumn projections directly into column-primary storage scans (ADR-0049).
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::table_columns`].
+    fn table_columns_json<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: &'r [ValueRange],
+        text_filters: &'r [rizzdb_core::TextFilter],
+        json_filters: &'r [rizzdb_core::JsonPathFilter],
+        json_projs: &'r [rizzdb_core::JsonPathProj],
+    ) -> Result<Batches<'r>> {
+        if json_filters.is_empty() && json_projs.is_empty() {
+            return self.table_columns_filtered(t, columns, filter, text_filters);
+        }
+        let def = self.table_def(t)?;
+        let rows: Vec<(RowId, Row)> = self
+            .scan(t)?
+            .into_iter()
+            .filter(|(_, row)| {
+                filter.iter().all(|f| f.matches(row.slot(&def, f.column)))
+                    && text_filters
+                        .iter()
+                        .all(|f| f.matches(row.slot(&def, f.column)))
+                    && json_filters
+                        .iter()
+                        .all(|f| f.matches(row.slot(&def, f.column)))
+            })
+            .collect();
+        let mut batch = rows_batch(&def, &rows, columns);
+        for jp in json_projs {
+            let mut col = rizzdb_core::Column::with_capacity(jp.target_type, rows.len());
+            for (_, row) in &rows {
+                let v = jp.eval(row.slot(&def, jp.column))?;
+                col.push(&v);
+            }
+            batch.columns.push(col);
+        }
+        Ok(Box::new(std::iter::once(Ok(batch))))
+    }
     /// Phase 21: the row path's rows (`Reader::scan`) as a stream of batches of `columns`
     /// (table columns, in this order), `RowId` order (`Txn::rows_columns`). Default:
     /// [`Reader::scan`] as one batch.
@@ -749,6 +792,28 @@ impl Reader for Txn<'_> {
     ) -> Result<Batches<'r>> {
         let scan = profile::timed(Phase::Scan, || {
             Txn::table_columns_filtered(self, t, columns, filter, text_filters)
+        })?;
+        Ok(Box::new(ProfiledScan(scan)))
+    }
+    fn table_columns_json<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: &'r [ValueRange],
+        text_filters: &'r [rizzdb_core::TextFilter],
+        json_filters: &'r [rizzdb_core::JsonPathFilter],
+        json_projs: &'r [rizzdb_core::JsonPathProj],
+    ) -> Result<Batches<'r>> {
+        let scan = profile::timed(Phase::Scan, || {
+            Txn::table_columns_json(
+                self,
+                t,
+                columns,
+                filter,
+                text_filters,
+                json_filters,
+                json_projs,
+            )
         })?;
         Ok(Box::new(ProfiledScan(scan)))
     }
