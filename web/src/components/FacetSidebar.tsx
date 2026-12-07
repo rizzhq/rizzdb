@@ -528,24 +528,27 @@ export function FacetSidebar({
           {!isCollapsed("rating", false) && (
             <div class="facet-body">
               {ratingRows.map((r) => {
-                const active = filter.min_rating === r.min_tenths;
+                const minVal = r.min ?? r.min_tenths ?? 0;
+                const active = filter.min_rating === minVal;
                 return (
-                  <label key={r.min_tenths} class="facet-row">
+                  <label key={minVal} class="facet-row">
                     <input
                       type="radio"
+                      name="min_rating"
                       checked={active}
-                      onChange={() =>
+                      onClick={(e) => {
+                        e.preventDefault();
                         onUpdateFilter(
                           (f) => ({
                             ...f,
-                            min_rating: active ? null : r.min_tenths,
+                            min_rating: active ? null : minVal,
                             page: 1,
                           }),
                           { filter: "rating", value: r.label },
-                        )
-                      }
+                        );
+                      }}
                     />
-                    <span class="facet-val">{r.label}</span>
+                    <span class="facet-val">★ {r.label}+</span>
                     <span class="facet-cnt">{fmtInt(r.count)}</span>
                   </label>
                 );

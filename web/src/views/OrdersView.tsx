@@ -23,12 +23,10 @@ export function OrdersView({
   customer,
   refreshNonce,
   onOpenOrderDetail,
-  onToast,
 }: OrdersViewProps) {
   const [orders, setOrders] = useState<UserOrder[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [confirmCancelId, setConfirmCancelId] = useState<number | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -49,34 +47,14 @@ export function OrdersView({
     void load();
   }, [customer.id, refreshNonce]);
 
-  const cancelOrder = async (orderId: number) => {
-    try {
-      const res = await apiJson<{ stock_restored_units: number }>(
-        `/api/orders/${orderId}/cancel`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user_id: customer.id }),
-        },
-      );
-      setConfirmCancelId(null);
-      onToast(
-        `Order #${orderId} cancelled (${res.stock_restored_units} units returned to inventory).`,
-      );
-      await load();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Cancellation failed");
-    }
-  };
-
   return (
     <section id="view-orders" class="panel-view">
       <div class="panel-head">
         <div>
           <h1>My Orders</h1>
           <p class="muted">
-            Order history, tracking, and self-service cancellation for{" "}
-            <strong id="orders-user-label">{customer.name}</strong>.
+            Order history, tracking, and details for{" "}
+            <strong id="orders-user-label">{customer.name}</strong>. Click any order to inspect items or cancel.
           </p>
         </div>
       </div>
@@ -107,73 +85,33 @@ export function OrdersView({
                   <th>Date</th>
                   <th>Status</th>
                   <th style={{ textAlign: "right" }}>Total</th>
-                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {orders.map((o) => {
-                  const canCancel = o.status === "paid" || o.status === "pending";
-                  const confirming = confirmCancelId === o.id;
-                  return (
-                    <tr
-                      key={o.id}
-                      class="row-clickable"
-                      onClick={() => onOpenOrderDetail(o.id)}
-                    >
-                      <td>
-                        <button
-                          type="button"
-                          class="link-btn"
-                          style={{ fontWeight: 700 }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenOrderDetail(o.id);
-                          }}
-                        >
-                          #{o.id}
-                        </button>
-                      </td>
-                      <td class="muted">{fmtDate(o.created_at_ms)}</td>
-                      <td><StatusBadge status={o.status} /></td>
-                      <td style={{ textAlign: "right" }}><strong>{fmtMoney(o.total_cents)}</strong></td>
-                      <td onClick={(e) => e.stopPropagation()}>
-                        {confirming ? (
-                          <div class="order-confirm-bar">
-                            <span class="order-confirm-text">Cancel order?</span>
-                            <button
-                              type="button"
-                              class="order-act-btn is-danger-solid"
-                              onClick={() => void cancelOrder(o.id)}
-                            >
-                              Confirm
-                            </button>
-                            <button
-                              type="button"
-                              class="order-act-btn is-neutral"
-                              onClick={() => setConfirmCancelId(null)}
-                            >
-                              Back
-                            </button>
-                          </div>
-                        ) : (
-                          <div class="action-btn-group">
-                            {canCancel ? (
-                              <button
-                                type="button"
-                                class="order-act-btn is-danger"
-                                onClick={() => setConfirmCancelId(o.id)}
-                              >
-                                Cancel Order
-                              </button>
-                            ) : (
-                              <span class="muted" style={{ fontSize: "12px" }}>View details →</span>
-                            )}
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
+                {orders.map((o) => (
+                  <tr
+                    key={o.id}
+                    class="row-clickable"
+                    onClick={() => onOpenOrderDetail(o.id)}
+                  >
+                    <td>
+                      <button
+                        type="button"
+                        class="link-btn"
+                        style={{ fontWeight: 700 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenOrderDetail(o.id);
+                        }}
+                      >
+                        #{o.id}
+                      </button>
+                    </td>
+                    <td class="muted">{fmtDate(o.created_at_ms)}</td>
+                    <td><StatusBadge status={o.status} /></td>
+                    <td style={{ textAlign: "right" }}><strong>{fmtMoney(o.total_cents)}</strong></td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

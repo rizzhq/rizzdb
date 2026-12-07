@@ -73,7 +73,7 @@ export interface FacetCounts {
   colors?: FacetValueCount[];
   warranties?: FacetValueCount[];
   in_stock?: { true: number; false: number };
-  ratings?: { min_tenths: number; label: string; count: number }[];
+  ratings?: { min?: number; min_tenths?: number; label: string; count: number }[];
   price?: { min_cents: number; max_cents: number };
   price_buckets?: { label: string; min: number; max: number; count: number }[];
   text?: Record<string, FacetValueCount[]>;
