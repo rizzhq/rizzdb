@@ -490,10 +490,18 @@ pub(super) fn try_plan_json_subcol_scan(
         };
         if let Ok(logical) = binder::bind_select(reader, &probe) {
             let opt = optimize(logical);
-            if let Ok(physical) = plan_logical(reader, &opt)
-                && !matches!(physical.scan, Scan::TableColumns { .. })
-            {
-                return None;
+            if let Ok(physical) = plan_logical(reader, &opt) {
+                let defer_to_index = if aggs.is_empty() && effective_group_by.is_empty() {
+                    !matches!(physical.scan, Scan::TableColumns { .. })
+                } else {
+                    matches!(
+                        physical.scan,
+                        Scan::RowPoint { .. } | Scan::RowPoints { .. }
+                    )
+                };
+                if defer_to_index {
+                    return None;
+                }
             }
         }
     }
