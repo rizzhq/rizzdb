@@ -450,8 +450,9 @@ fn planned(tx: &Txn<'_>, q: &Query) -> String {
 /// Phase 31 (amending ADR-0032; P2 decision log row 59): the cost model replaces the fixed
 /// fractions. On a column-primary table, a 2-column lookup (`SELECT id, a`) beats
 /// `TableColumnsScan` through 50 % (510/1 000 chooses `BitmapScan`) and switches to
-/// `TableColumnsScan` at 60 % (600/1 000). On a row-primary table, the crossover stays around
-/// 70 % (695 takes `BitmapScan`, 705 takes the full scan).
+/// `TableColumnsScan` at 60 % (600/1 000). On a row-primary table, the projected full scan
+/// (`TableColumnsScan`) moves the 2-column lookup crossover to ~21 % (200 takes `BitmapScan`,
+/// 220 takes `TableColumnsScan`).
 #[test]
 fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
     let e = rule_engine();
@@ -471,19 +472,25 @@ fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
     assert!(planned(&tx, &q("tc", &[0, 1, 5])).contains("BitmapScan tc_a in (0, 1, 5) est=350"));
     assert!(planned(&tx, &q("tc", &[0, 1, 3])).contains("BitmapScan tc_a in (0, 1, 3) est=510"));
     assert!(planned(&tx, &q("tc", &[2, 3])).contains("TableColumnsScan tc"));
-    // Row-primary: crosses over at 70 % (700 rows): 695 chooses BitmapScan, 705 the
-    // full scan (the table-columns scan over its stored rows).
-    assert!(planned(&tx, &q("tr", &[0, 2, 3])).contains("BitmapScan tr_a in (0, 2, 3) est=695"));
-    assert!(planned(&tx, &q("tr", &[1, 2, 3])).contains("TableColumnsScan tr"));
-    // Pruning the filter column (`SELECT id` only, 440 rows = 44 %): both row and column-primary
-    // prefer BitmapScan because the filter column is neither scanned nor evaluated.
-    let or = |t: &str| {
-        Query::table(t)
-            .filter(col("a").eq(lit(2)).or(col("a").eq(lit(5))))
-            .select(["id"])
+    // Row-primary: 2-column projected scan crosses over near ~21 % (210 rows):
+    // 200 rows (`a in (0, 1)`) chooses BitmapScan, 220 (`a in (0, 1, 8)`) chooses
+    // TableColumnsScan.
+    assert!(planned(&tx, &q("tr", &[0, 1])).contains("BitmapScan tr_a in (0, 1) est=200"));
+    assert!(planned(&tx, &q("tr", &[0, 1, 8])).contains("TableColumnsScan tr"));
+    // Pruning the filter column (`SELECT id` only): `a in (2, 5)` (440 rows = 44 %) stays on
+    // BitmapScan for column-primary (crossover ~74 %) but takes TableColumnsScan on row-primary
+    // (crossover ~22 %), while 200 rows (`a in (0, 1)`) chooses BitmapScan on row-primary.
+    let or = |t: &str, a: &[i64]| {
+        let filter = a
+            .iter()
+            .map(|v| col("a").eq(lit(*v)))
+            .reduce(Expr::or)
+            .unwrap();
+        Query::table(t).filter(filter).select(["id"])
     };
-    assert!(planned(&tx, &or("tr")).contains("BitmapScan tr_a in (2, 5) est=440"));
-    assert!(planned(&tx, &or("tc")).contains("BitmapScan tc_a in (2, 5) est=440"));
+    assert!(planned(&tx, &or("tr", &[0, 1])).contains("BitmapScan tr_a in (0, 1) est=200"));
+    assert!(planned(&tx, &or("tr", &[2, 5])).contains("TableColumnsScan tr"));
+    assert!(planned(&tx, &or("tc", &[2, 5])).contains("BitmapScan tc_a in (2, 5) est=440"));
     // A forced index path takes the bitmap scan whatever the estimate (and estimates nothing).
     let forced = q("tc", &[3]).force_access_path(AccessPath::Index);
     assert!(planned(&tx, &forced).contains("BitmapScan tc_a in (3) (forced)"));
@@ -563,15 +570,16 @@ fn the_selectivity_rules_known_limits() {
             .filter(filter)
             .select(["id"])
     };
-    // 800 candidates, above the row-primary 2-conjunct cost crossover (~72.1 %).
-    let text = planned(&tx, &ranged(&[0, 1, 2, 3]));
-    assert!(
-        text.contains("RowRangeScan tr") && text.contains("(a IN (0, 1, 2, 3))"),
-        "{text}"
-    );
+    // 290 candidates (`a = 2`), above the row-primary 2-conjunct cost crossover (~27.2 %).
     let text = planned(&tx, &ranged(&[2]));
     assert!(
-        text.contains("BitmapScan tr_a in (2) est=290") && text.contains("(id < 900)"),
+        text.contains("RowRangeScan tr") && text.contains("(a = 2)"),
+        "{text}"
+    );
+    // 150 candidates (`a = 5`), below the ~27.2 % crossover: takes BitmapScan with range residual.
+    let text = planned(&tx, &ranged(&[5]));
+    assert!(
+        text.contains("BitmapScan tr_a in (5) est=150") && text.contains("(id < 900)"),
         "{text}"
     );
     // The ordered-index rule keeps precedence over a more selective bitmap condition.

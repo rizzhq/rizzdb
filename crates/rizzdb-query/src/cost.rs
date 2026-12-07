@@ -2,13 +2,15 @@
 //!
 //! Replaces the fixed selectivity fractions (`BITMAP_MAX_FRACTION_ROW`,
 //! `BITMAP_MAX_FRACTION_COLUMN`) with an explicit per-row / per-column cost model comparing a
-//! bitmap-driven fetch against its full-scan alternative (`RowScan` on a row-primary table,
-//! `TableColumnsScan` on a column-primary table).
+//! bitmap-driven fetch against its full-scan alternative (`TableColumnsScan` on row-primary LSM
+//! and column-primary tables, `RowScan` on reference tables).
 //!
-//! Calibrated against the Phase 24–25 GCE sweeps (`p24-pre`, `p25-post` A10c; P2 decision log
-//! rows 33(c) and 59):
-//! - **Row-primary:** sequential row scan vs. random row fetch crosses over near ~70 % for
-//!   single-conjunct lookups.
+//! Calibrated against selectivity sweeps across narrow (4-col), medium (6-col `facet-sel`), and
+//! wide (16-col, 2/8/12 projected) tables:
+//! - **Row-primary (projected scan):** `TableColumnsScan` decodes only the needed columns of each
+//!   row, while random bitmap fetch pays per-candidate LSM lookup overhead plus per-column slot
+//!   decode. Crosses over near ~21–24 % for 2-column lookups and `FacetPath::Fetch`, rising to
+//!   ~32–36 % when 8–12 columns are projected.
 //! - **Column-primary query lookup:** batched dense-group column fetch (`LsmAuthority::multi_get`
 //!   with `Projection::Columns`) skips evaluating answered filter conjuncts (and skips reading
 //!   unprojected filter columns), beating `TableColumnsScan` through 50 % (closing P2's 50 %
@@ -21,10 +23,12 @@
 
 use rizzdb_core::TableStorage;
 
-/// Cost model weights (arbitrary relative cost units, normalized to 1.0 = one row scanned
-/// sequentially from the row store).
-const ROW_SCAN_PER_ROW: f64 = 1.00;
+/// Cost model weights (relative cost units, calibrated against release sweeps on row-primary
+/// and column-primary LSM tables).
+const ROW_SCAN_PER_ROW: f64 = 0.15;
+const ROW_SCAN_PER_COL: f64 = 0.05;
 const ROW_FETCH_PER_ROW: f64 = 1.60;
+const ROW_FETCH_PER_COL: f64 = 0.08;
 const ROW_FACET_FETCH_OVERHEAD: f64 = 0.15;
 
 const COL_SCAN_PER_ROW: f64 = 0.15;
@@ -85,13 +89,13 @@ pub fn estimate_bitmap_vs_scan(input: BitmapCostInput) -> ScanCost {
 
     let (scan_per_row, fetch_per_row) = match input.storage {
         TableStorage::Reference | TableStorage::Lsm => {
-            let scan = ROW_SCAN_PER_ROW + filter_cost;
+            let scan = ROW_SCAN_PER_ROW + ROW_SCAN_PER_COL * scan_cols + filter_cost;
             let facet = if input.is_facet_fetch {
                 ROW_FACET_FETCH_OVERHEAD
             } else {
                 0.0
             };
-            let fetch = ROW_FETCH_PER_ROW + residual_cost + facet;
+            let fetch = ROW_FETCH_PER_ROW + ROW_FETCH_PER_COL * fetch_cols + residual_cost + facet;
             (scan, fetch)
         }
         TableStorage::Column => {
@@ -180,20 +184,55 @@ mod tests {
 
     #[test]
     fn row_primary_crossover_matches_measured_sweep() {
-        let base = BitmapCostInput {
+        // 2-column lookup (scan_cols = 2, fetch_cols = 2, 1 conjunct): crossover near ~21 %.
+        let narrow = BitmapCostInput {
             storage: TableStorage::Lsm,
             rows: 1_000,
-            candidates: 695,
+            candidates: 205,
             scan_cols: 2,
             fetch_cols: 2,
             filter_conjuncts: 1,
             residual_conjuncts: 0,
             is_facet_fetch: false,
         };
-        assert!(choose_bitmap_vs_scan(base));
+        assert!(choose_bitmap_vs_scan(narrow));
         assert!(!choose_bitmap_vs_scan(BitmapCostInput {
-            candidates: 710,
-            ..base
+            candidates: 220,
+            ..narrow
+        }));
+
+        // Wide 12-column projection (scan_cols = 13, fetch_cols = 12, 1 conjunct): crossover near ~36 %.
+        let wide = BitmapCostInput {
+            storage: TableStorage::Lsm,
+            rows: 1_000,
+            candidates: 350,
+            scan_cols: 13,
+            fetch_cols: 12,
+            filter_conjuncts: 1,
+            residual_conjuncts: 0,
+            is_facet_fetch: false,
+        };
+        assert!(choose_bitmap_vs_scan(wide));
+        assert!(!choose_bitmap_vs_scan(BitmapCostInput {
+            candidates: 370,
+            ..wide
+        }));
+
+        // Facet Fetch with residual (3 cols, 2 conjuncts): crossover near ~24 %.
+        let facet = BitmapCostInput {
+            storage: TableStorage::Lsm,
+            rows: 1_000,
+            candidates: 235,
+            scan_cols: 3,
+            fetch_cols: 3,
+            filter_conjuncts: 2,
+            residual_conjuncts: 2,
+            is_facet_fetch: true,
+        };
+        assert!(choose_bitmap_vs_scan(facet));
+        assert!(!choose_bitmap_vs_scan(BitmapCostInput {
+            candidates: 250,
+            ..facet
         }));
     }
 

@@ -595,12 +595,12 @@ fn not_covered_on_an_automatic_bitmap_path_falls_back_to_scan() {
         .select("c", vec![value(3, 1), value(3, 2)])
         .count("a")
         .count("c");
-    // 3 candidates of 10 rows (`a = 1`), within the row fraction.
+    // 2 candidates of 10 rows (`c = day 2`, 20 %), within the row-primary Fetch crossover (~25 %).
     let fetch = FacetQuery::table("t")
-        .filter(col("a").eq(lit(1_i64)))
+        .filter(col("c").eq(lit(value(3, 2))))
         .filter(col("e").lt(lit(4_i64)))
-        .count("b")
-        .count("c");
+        .count("a")
+        .count("b");
     for (q, planned) in [(bitmap, FacetPath::Bitmap), (fetch, FacetPath::Fetch)] {
         let tx = e.begin_read_only();
         assert_eq!(facets(&tx, &q).unwrap().1, planned, "{q:?}");
@@ -638,15 +638,15 @@ fn explain_facets_names_the_path() {
         explain_facets(&tx, &base).unwrap(),
         "Facets Bitmap t counts=[b, c]\n  Conditions t_a in (1, 2)\n  Selections b in ('x0')\n"
     );
-    // `a = 1` holds 3 of the 10 rows, `E_b` and `E_all` both (no selection on `b` or `c`).
+    // `c = day 2` holds 2 of the 10 rows (20 %), within the row-primary Fetch crossover (~25 %).
     let fetch = FacetQuery::table("t")
-        .filter(col("a").eq(lit(1_i64)))
+        .filter(col("c").eq(lit(value(3, 2))))
         .filter(col("e").lt(lit(3_i64)))
-        .count("b")
-        .count("c");
+        .count("a")
+        .count("b");
     assert_eq!(
         explain_facets(&tx, &fetch).unwrap(),
-        "Facets Fetch t counts=[b, c] est=3\n  Conditions t_a in (1)\n  Filter (e < 3)\n"
+        "Facets Fetch t counts=[a, b] est=2\n  Conditions t_c in (date'1970-01-03')\n  Filter (e < 3)\n"
     );
     // With the selection on `b`, `E_b` (6 rows) and `E_all` (at most 5) are two terms, 11
     // capped at the table's 10 rows: beyond the row fraction, so `Scan`.
