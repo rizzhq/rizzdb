@@ -5164,3 +5164,257 @@ fn pk_order_by_limit_pushdown_and_early_stop() {
         );
     }
 }
+
+/// Scalar-expression queries prune `base_stmt` columns instead of running `SELECT *`, split
+/// top-level `AND` conjuncts so plain predicates reach indexes/column pushdowns, and push
+/// `ORDER BY`/`LIMIT`/`OFFSET` down into `base_stmt` whenever every sort key resolves to a
+/// plain base column (with no `post_filter` and no `DISTINCT`).
+#[test]
+fn expr_eval_pushes_down_pruning_order_limit_and_plain_conjuncts() {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(9781)),
+        EngineConfig {
+            row_storage: rizzdb_txn::RowStorage::Lsm,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE products (\
+            id INT PRIMARY KEY, \
+            cat_id INT NOT NULL, \
+            sku TEXT NOT NULL, \
+            name TEXT NOT NULL, \
+            brand TEXT NOT NULL, \
+            price_cents INT NOT NULL, \
+            stock INT NOT NULL, \
+            description TEXT NOT NULL, \
+            tags TEXT NOT NULL\
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE cats (id INT PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE INDEX idx_products_stock ON products USING ORDERED (stock, id)",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "INSERT INTO cats VALUES (1, 'Audio'), (2, 'Video'), (3, 'Office')",
+    )
+    .unwrap();
+
+    // Insert 2,000 products with wide description/tags (~1.5 KiB per row -> ~3 MiB full scan)
+    // and ~1,000 low-stock rows (`stock <= 10`).
+    let wide_desc = "D".repeat(1_024);
+    let wide_tags = "T".repeat(512);
+    for base in (1..=2_000_i64).step_by(200) {
+        let vals: Vec<String> = (base..base + 200)
+            .map(|i| {
+                let stock = if i % 2 == 0 { i % 11 } else { 20 + (i % 50) };
+                let brand = match i % 3 {
+                    0 => "Acme",
+                    1 => "Beta",
+                    _ => "Core",
+                };
+                let price_cents = 1_000 + (i % 200) * 100;
+                format!(
+                    "({i}, {}, 'SKU-{i:04}', 'Prod {i}', '{brand}', {price_cents}, {stock}, '{wide_desc}', '{wide_tags}')",
+                    (i % 3) + 1
+                )
+            })
+            .collect();
+        execute_sql(
+            &e,
+            &format!("INSERT INTO products VALUES {}", vals.join(", ")),
+        )
+        .unwrap();
+    }
+    e.checkpoint_flushing().unwrap();
+
+    // 1. Ordered-index + computed projection under tight 128 KiB budget:
+    //    without pushdown this materialized ~1,000 rows x all columns (> 1.5 MiB) and OOMed.
+    let low_stock_sql = "SELECT id, sku, name, brand, price_cents / 100 AS price_usd, stock \
+                         FROM products \
+                         WHERE stock <= 10 \
+                         ORDER BY stock ASC, id ASC \
+                         LIMIT 25";
+    let pool = rizzdb_query::QueryMemoryPool::new(128 * 1024);
+    let (low_rows, prof) = rizzdb_core::profile::capture(|| {
+        pool.run(|| {
+            let SqlResult::Query(rs) = execute_sql(&e, low_stock_sql)? else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap()
+    });
+    assert_eq!(low_rows.len(), 25);
+    assert_eq!(
+        prof.counter(rizzdb_core::profile::Counter::RowsFetched),
+        25,
+        "computed projection must push ORDER BY + LIMIT into idx_products_stock"
+    );
+    // Verify EXPLAIN ANALYZE shows pruned projection (no description/tags) and keep=first(25).
+    let SqlResult::Explain(analyze) =
+        execute_sql(&e, &format!("EXPLAIN ANALYZE {low_stock_sql}")).unwrap()
+    else {
+        panic!("expected EXPLAIN ANALYZE");
+    };
+    assert!(
+        analyze.contains("OrderedIndex idx_products_stock")
+            && analyze.contains("keep=first(25)")
+            && !analyze.contains("description")
+            && !analyze.contains("tags"),
+        "expected pruned OrderedIndex keep=first(25):\n{analyze}"
+    );
+    // Cross-check first row (`stock = 0`, smallest even multiple of 11 is id = 22).
+    assert_eq!(low_rows[0][0], Value::Int64(22));
+    assert_eq!(low_rows[0][4], Value::Int64((1_000 + 22 * 100) / 100));
+    assert_eq!(low_rows[0][5], Value::Int64(0));
+
+    // 2. PK ORDER BY DESC LIMIT 10 composed with computed projection.
+    let pk_expr_sql =
+        "SELECT id, price_cents / 100 AS price_usd FROM products ORDER BY id DESC LIMIT 10";
+    let (pk_rows, prof) = rizzdb_core::profile::capture(|| {
+        pool.run(|| {
+            let SqlResult::Query(rs) = execute_sql(&e, pk_expr_sql)? else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap()
+    });
+    assert_eq!(pk_rows.len(), 10);
+    assert_eq!(pk_rows[0][0], Value::Int64(2_000));
+    assert_eq!(pk_rows[9][0], Value::Int64(1_991));
+    assert_eq!(prof.counter(rizzdb_core::profile::Counter::RowsFetched), 10);
+
+    // 3. Aliased base column in ORDER BY, ordinal ORDER BY, OFFSET, and unprojected ORDER BY.
+    let aliased_rows = query_rows(
+        &e,
+        "SELECT id, stock AS s, price_cents / 100 AS price_usd \
+         FROM products WHERE stock <= 10 ORDER BY s ASC, 1 ASC LIMIT 5 OFFSET 3",
+    );
+    assert_eq!(
+        aliased_rows,
+        low_rows[3..8]
+            .iter()
+            .map(|r| vec![r[0].clone(), r[5].clone(), r[4].clone()])
+            .collect::<Vec<_>>()
+    );
+    let unprojected_order_rows = query_rows(
+        &e,
+        "SELECT id, price_cents / 100 AS price_usd \
+         FROM products WHERE stock <= 10 ORDER BY stock ASC, id ASC LIMIT 5",
+    );
+    assert_eq!(
+        unprojected_order_rows,
+        low_rows[..5]
+            .iter()
+            .map(|r| vec![r[0].clone(), r[4].clone()])
+            .collect::<Vec<_>>()
+    );
+
+    // 4. Non-pushdown cases must remain exact:
+    //    (a) ORDER BY computed expression alias
+    let by_expr = query_rows(
+        &e,
+        "SELECT id, price_cents / 100 AS price_usd FROM products WHERE id <= 20 ORDER BY price_usd DESC, id ASC LIMIT 3",
+    );
+    assert_eq!(
+        by_expr,
+        vec![
+            vec![Value::Int64(20), Value::Int64(30)],
+            vec![Value::Int64(19), Value::Int64(29)],
+            vec![Value::Int64(18), Value::Int64(28)],
+        ]
+    );
+    //    (b) Computed alias shadowing a base column name (`-stock AS stock`)
+    let shadowed = query_rows(
+        &e,
+        "SELECT id, -stock AS stock FROM products WHERE id <= 6 ORDER BY stock ASC, id ASC LIMIT 2",
+    );
+    assert_eq!(shadowed[0][0], Value::Int64(5)); // id=5 has stock=25 -> -25
+    assert_eq!(shadowed[0][1], Value::Int64(-25));
+    assert_eq!(shadowed[1][0], Value::Int64(3)); // id=3 has stock=23 -> -23
+    assert_eq!(shadowed[1][1], Value::Int64(-23));
+    //    (c) DISTINCT + LIMIT
+    let distinct_rows = query_rows(
+        &e,
+        "SELECT DISTINCT stock, price_cents / 10000 AS tier FROM products WHERE stock <= 2 ORDER BY stock ASC, tier ASC LIMIT 3",
+    );
+    assert_eq!(
+        distinct_rows,
+        vec![
+            vec![Value::Int64(0), Value::Int64(0)],
+            vec![Value::Int64(0), Value::Int64(1)],
+            vec![Value::Int64(0), Value::Int64(2)],
+        ]
+    );
+
+    // 5. Mixed AND conjuncts in WHERE: plain conjunct (`stock <= 10`) pushes down to index/scan,
+    //    while expression conjunct (`price_cents / 100 >= 200`) filters in post_filter.
+    let mixed_sql = "SELECT id, price_cents / 100 AS price_usd, stock \
+                     FROM products \
+                     WHERE stock <= 10 AND price_cents / 100 >= 200 \
+                     ORDER BY stock ASC, id ASC LIMIT 5";
+    let SqlResult::Explain(mixed_analyze) =
+        execute_sql(&e, &format!("EXPLAIN ANALYZE {mixed_sql}")).unwrap()
+    else {
+        panic!("expected EXPLAIN ANALYZE");
+    };
+    assert!(
+        mixed_analyze.contains("OrderedIndex idx_products_stock")
+            && !mixed_analyze.contains("description")
+            && !mixed_analyze.contains("tags"),
+        "expected stock <= 10 pushed into idx_products_stock with pruned columns:\n{mixed_analyze}"
+    );
+    let mixed_rows = query_rows(&e, mixed_sql);
+    assert_eq!(mixed_rows.len(), 5);
+    assert!(mixed_rows.iter().all(
+        |r| matches!((&r[1], &r[2]), (Value::Int64(p), Value::Int64(s)) if *p >= 200 && *s <= 10)
+    ));
+
+    // 6. Aggregate over scalar expression (`exec_agg_from_rows`): prunes wide columns and pushes
+    //    down plain WHERE conjunct (`stock <= 10`).
+    let agg_sql = "SELECT brand, SUM(price_cents * stock) AS inv_val \
+                   FROM products \
+                   WHERE stock <= 10 AND price_cents / 100 >= 100 \
+                   GROUP BY brand ORDER BY brand ASC";
+    let SqlResult::Explain(agg_analyze) =
+        execute_sql(&e, &format!("EXPLAIN ANALYZE {agg_sql}")).unwrap()
+    else {
+        panic!("expected EXPLAIN ANALYZE");
+    };
+    assert!(
+        agg_analyze.contains("OrderedIndex idx_products_stock")
+            && !agg_analyze.contains("description")
+            && !agg_analyze.contains("tags"),
+        "expected pruned columns and stock <= 10 pushdown in exec_agg_from_rows:\n{agg_analyze}"
+    );
+    let agg_rows = query_rows(&e, agg_sql);
+    assert_eq!(agg_rows.len(), 3);
+
+    // 7. JOIN with computed projection + ORDER BY + LIMIT pushdown under tight budget.
+    let join_sql = "SELECT p.id, p.price_cents / 100 AS price_usd, c.label \
+                    FROM products p JOIN cats c ON p.cat_id = c.id \
+                    ORDER BY p.id DESC LIMIT 5";
+    let join_rows = pool
+        .run(|| {
+            let SqlResult::Query(rs) = execute_sql(&e, join_sql)? else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
+    assert_eq!(join_rows.len(), 5);
+    assert_eq!(join_rows[0][0], Value::Int64(2_000));
+    assert_eq!(join_rows[0][2], Value::text("Office"));
+}
