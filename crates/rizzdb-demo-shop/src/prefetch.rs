@@ -22,8 +22,9 @@ const RANGE: u64 = 4 << 20;
 /// Threads reading ahead.
 const THREADS: usize = 4;
 
-/// The ranges of the files in `dir` that the open reads whole: bitmap index files (`.idx`)
-/// and full-text index files (`.fts`), largest files first.
+/// The ranges of the files in `dir` that the open reads whole: bitmap index files (`.idx`),
+/// largest files first. Full-text index files (`.fts`, format v3) are opened lazily on demand
+/// and are intentionally not read whole into the page cache.
 pub fn ranges(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -33,7 +34,7 @@ pub fn ranges(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
             let e = e.ok()?;
             let path = e.path();
             let ext = path.extension()?.to_str()?;
-            if ext != "idx" && ext != "fts" {
+            if ext != "idx" {
                 return None;
             }
             Some((path, e.metadata().ok()?.len()))
@@ -96,14 +97,15 @@ fn read_range(path: &Path, at: u64, n: u64, buf: &mut [u8]) -> std::io::Result<u
 mod tests {
     use super::*;
 
-    /// The index files are covered whole, in ranges, largest first; other files and a missing
-    /// directory are not read.
+    /// The bitmap index files are covered whole, in ranges, largest first; lazy `.fts` files,
+    /// run files, and a missing directory are not read.
     #[test]
     fn ranges_cover_the_index_files_and_start_reads_them() {
         let dir = tempfile::tempdir().expect("tempdir");
         let big = RANGE as usize * 2 + 5;
         std::fs::write(dir.path().join("a.idx"), vec![1u8; 100]).expect("write");
-        std::fs::write(dir.path().join("fts-1.fts"), vec![2u8; big]).expect("write");
+        std::fs::write(dir.path().join("b.idx"), vec![2u8; big]).expect("write");
+        std::fs::write(dir.path().join("fts-1.fts"), vec![4u8; 500]).expect("write");
         std::fs::write(dir.path().join("x.run"), vec![3u8; 50]).expect("write");
         let r = ranges(dir.path());
         let names: Vec<String> = r
@@ -113,9 +115,9 @@ mod tests {
         assert_eq!(
             names,
             [
-                format!("fts-1.fts 0 {RANGE}"),
-                format!("fts-1.fts {RANGE} {RANGE}"),
-                format!("fts-1.fts {} 5", 2 * RANGE),
+                format!("b.idx 0 {RANGE}"),
+                format!("b.idx {RANGE} {RANGE}"),
+                format!("b.idx {} 5", 2 * RANGE),
                 "a.idx 0 100".to_owned(),
             ]
         );
