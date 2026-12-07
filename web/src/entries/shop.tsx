@@ -54,7 +54,7 @@ function ShopAppRoot() {
 
   const [view, setView] = useState<ActiveView>("store");
   const [productId, setProductId] = useState<number>(1);
-  const [adminTab, setAdminTab] = useState<AdminTab>("overview");
+  const [adminTab, setAdminTab] = useState<AdminTab>("dashboard");
   const [adminRefreshNonce, setAdminRefreshNonce] = useState(0);
   const [ordersRefreshNonce, setOrdersRefreshNonce] = useState(0);
 
@@ -290,7 +290,7 @@ function ShopAppRoot() {
   const handleOpenAdmin = (tab: AdminTab = adminTab) => {
     setView("admin");
     setAdminTab(tab);
-    window.history.pushState(null, "", tab === "overview" ? "/admin" : `/admin/${tab}`);
+    window.history.pushState(null, "", tab === "dashboard" ? "/admin" : `/admin/${tab}`);
   };
 
   const handleNavigateSection = (target: AppSection, e: MouseEvent) => {
@@ -547,7 +547,9 @@ function ShopAppRoot() {
         {ready && view === "admin" && (
           <AdminView
             tab={adminTab}
+            categories={categories}
             refreshNonce={adminRefreshNonce}
+            onSwitchTab={handleOpenAdmin}
             onOpenOrderDetail={(id) => setDetailOrderId(id)}
             onToast={showToast}
           />

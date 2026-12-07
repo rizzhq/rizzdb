@@ -975,7 +975,7 @@ impl ShopApp {
             .prepare("UPDATE products SET stock = $1, in_stock = $2 WHERE id = $3")?;
         let ins_order = self
             .db
-            .prepare("INSERT INTO orders VALUES ($1, $2, $3, $4, $5)")?;
+            .prepare("INSERT INTO orders VALUES ($1, $2, $3, $4, $5, $6)")?;
         let ins_item = self
             .db
             .prepare("INSERT INTO order_items VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
@@ -1032,6 +1032,7 @@ impl ShopApp {
                 Value::text("paid"),
                 Value::Int64(total_cents),
                 Value::Int64(self.current_week),
+                Value::Int64(now_ms),
             ],
         )?;
         let ev_id = self.next_event_id.fetch_add(1, Ordering::Relaxed);

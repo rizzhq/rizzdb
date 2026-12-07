@@ -213,7 +213,8 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             user_id INT NOT NULL,
             status TEXT NOT NULL,
             total_cents INT NOT NULL,
-            week INT NOT NULL
+            week INT NOT NULL,
+            created_at_ms INT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS order_items (
             id INT PRIMARY KEY,
@@ -334,8 +335,10 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_products_stock ON products USING ORDERED (stock, id)",
         "CREATE FULLTEXT INDEX IF NOT EXISTS idx_products_fts ON products (sku, name, brand, color, tags, attr_s1, attr_s2, attr_s3, attr_s4, attr_s5, attr_s6)",
         "CREATE INDEX IF NOT EXISTS idx_orders_user ON orders USING ORDERED (user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders USING ORDERED (created_at_ms, id)",
         "CREATE INDEX IF NOT EXISTS idx_orders_status ON orders USING BITMAP (status)",
         "CREATE INDEX IF NOT EXISTS idx_items_order ON order_items USING ORDERED (order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_items_product ON order_items USING ORDERED (product_id, id)",
         "CREATE INDEX IF NOT EXISTS idx_items_cat ON order_items USING BITMAP (category_id)",
         "CREATE INDEX IF NOT EXISTS idx_user_profiles_role ON user_profiles USING BITMAP (role, status, loyalty_tier)",
         "CREATE INDEX IF NOT EXISTS idx_inv_mov_product ON inventory_movements USING ORDERED (product_id, id)",
@@ -347,6 +350,7 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_reviews_status ON reviews USING BITMAP (status, rating)",
         "CREATE INDEX IF NOT EXISTS idx_cart_items_user ON cart_items USING ORDERED (user_id, id)",
         "CREATE INDEX IF NOT EXISTS idx_prod_events_time ON product_events USING ORDERED (created_at_ms, id)",
+        "CREATE INDEX IF NOT EXISTS idx_prod_events_user ON product_events USING ORDERED (user_id, id)",
         "CREATE INDEX IF NOT EXISTS idx_prod_events_type ON product_events USING BITMAP (event_type, category_id)",
         "CREATE INDEX IF NOT EXISTS idx_prod_events_session ON product_events USING ORDERED (session_id, id)",
     ];
@@ -575,8 +579,10 @@ pub fn seed_database(
         conn.commit()?;
     }
 
-    // 4. Orders + Order Items
-    let ins_order = db.prepare("INSERT INTO orders VALUES ($1, $2, $3, $4, $5)")?;
+    // 4. Orders + Order Items (distributed across the last 90 days with realistic recency growth)
+    let now_ms = (crate::otel::now_unix_ns() / 1_000_000) as i64;
+    const DAY_MS: i64 = 86_400_000;
+    let ins_order = db.prepare("INSERT INTO orders VALUES ($1, $2, $3, $4, $5, $6)")?;
     let ins_item = db.prepare("INSERT INTO order_items VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
     let mut next_item_id = 1i64;
     let mut order_items_total = 0usize;
@@ -593,7 +599,27 @@ pub fn seed_database(
             let signup_w = user_signup_week[user_idx];
             let offset_w = (rng.range(8)) as i64;
             let week = signup_w + offset_w;
-            let status = ORDER_STATUSES[rng.range(ORDER_STATUSES.len())];
+            // Distribute orders across the last 90 days with mild growth in the last 30 days
+            // (~42% in last 30d, ~33% in days 30..60, ~25% in days 60..90) so 24h / 7d / 30d
+            // period-over-period analytics have realistic, non-trivial comparisons.
+            let bucket = rng.range(100);
+            let age_days = if bucket < 42 {
+                rng.range(30) as i64
+            } else if bucket < 75 {
+                30 + rng.range(30) as i64
+            } else {
+                60 + rng.range(30) as i64
+            };
+            let intra_day_ms = (rng.range(86_400) as i64) * 1_000;
+            let created_at_ms = now_ms - age_days * DAY_MS - intra_day_ms;
+
+            let status = if age_days == 0 && rng.range(100) < 55 {
+                "paid"
+            } else if age_days <= 2 && rng.range(100) < 40 {
+                "shipped"
+            } else {
+                ORDER_STATUSES[rng.range(ORDER_STATUSES.len())]
+            };
             let n_items = 1 + rng.range(4); // 1..=4 items
             let mut total_cents = 0i64;
 
@@ -628,6 +654,7 @@ pub fn seed_database(
                     Value::text(status),
                     Value::Int64(total_cents),
                     Value::Int64(week),
+                    Value::Int64(created_at_ms),
                 ],
             )?;
             if status != "cancelled" {
@@ -999,7 +1026,6 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
     let mut rng = Rng::new(0x5249_5A5A_5052_4F44);
     let mut conn = db.connect();
     let now_ms = (crate::otel::now_unix_ns() / 1_000_000) as i64;
-    let start_ms = now_ms - 3_600_000;
     let ins =
         db.prepare("INSERT INTO product_events VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")?;
     const SAMPLE_FILTERS: &[(&str, &str)] = &[
@@ -1015,12 +1041,20 @@ pub fn ensure_product_events_seed(db: &Database) -> Result<()> {
 
     let mut next_id = 1i64;
     conn.begin()?;
-    for s_idx in 0..80usize {
+    for s_idx in 0..140usize {
         let sess = format!("sess_seed_{:03}", s_idx + 1);
-        let uid = ((s_idx % 200) + 1) as i64;
+        let uid = ((s_idx % 60) + 1) as i64;
         let cat = &CATEGORIES[rng.range(CATEGORIES.len())];
         let pid = (rng.range(200) + 1) as i64;
-        let mut ts = start_ms + (s_idx as i64) * 40_000;
+        // Spread most sessions over the last 7 days, with the last 10 sessions inside the past
+        // 3 minutes so "Online right now" and 24h / 7d / 30d funnels all reflect live activity.
+        let mut ts = if s_idx >= 130 {
+            now_ms - ((140 - s_idx) as i64) * 15_000
+        } else if s_idx >= 95 {
+            now_ms - 600_000 - ((130 - s_idx) as i64) * 2_200_000
+        } else {
+            now_ms - 86_400_000 - ((95 - s_idx) as i64) * 5_400_000
+        };
 
         let mut emit = |ev_type: &str,
                         path: &str,
