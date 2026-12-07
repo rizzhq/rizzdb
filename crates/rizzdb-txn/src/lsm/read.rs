@@ -165,6 +165,14 @@ fn bound_key(b: Bound<&Key>) -> Bound<&[u8]> {
     }
 }
 
+fn in_upper_bound(upper: &Bound<Key>, key: &[u8]) -> bool {
+    match upper {
+        Bound::Unbounded => true,
+        Bound::Included(u) => key <= u.as_bytes(),
+        Bound::Excluded(u) => key < u.as_bytes(),
+    }
+}
+
 impl LsmAuthority {
     /// Keys walked per root load in `scan_key_range` (tests lower it).
     pub(crate) fn with_batch(mut self, batch: usize) -> Self {
@@ -712,8 +720,8 @@ impl TableReader for LsmAuthority {
         Ok(None)
     }
 
-    /// Phase 23: one root; at most `max` keys of the merged index tree walked from `after`
-    /// (or the range's start), the visible ones kept.
+    /// One root; at most `max` keys of the merged index tree walked from `after` (or the range's
+    /// start), the visible ones kept.
     fn index_entries(
         &self,
         ts: Timestamp,
@@ -737,27 +745,70 @@ impl TableReader for LsmAuthority {
             Some(key) => Bound::Excluded(key.as_bytes()),
             None => bound_key(range.lower.as_ref()),
         };
-        let mut cursor = MergeCursor::new(&root.log_mems(tree), levels, from)?;
+        let upper = bound_key(range.upper.as_ref());
+        let mut cursor = MergeCursor::with_bounds(&root.log_mems(tree), levels, from, upper)?;
+        let mut key_buf = Vec::new();
+        let mut last_key_buf = Vec::new();
         let mut walked = 0;
-        while let Some(kv) = cursor.next_key(ts)? {
-            let key = Key::from_bytes(&kv.key);
-            if !range.contains(&key) {
+        let limit = max.max(1);
+        while let Some(version) = cursor.next_key_into(ts, &mut key_buf)? {
+            if !in_upper_bound(&range.upper, &key_buf) {
                 break; // past the upper bound (the walk starts inside the range)
             }
             walked += 1;
-            if let Some(RunValue::Owner(seq)) = kv.visible() {
-                chunk.entries.push((key.clone(), row_id(*seq)));
+            if let Some((_, Some(RunValue::Owner(seq)))) = version {
+                chunk.entries.push((Key::from_bytes(&key_buf), row_id(seq)));
             }
-            chunk.last = Some(key);
-            if walked == max.max(1) {
+            std::mem::swap(&mut last_key_buf, &mut key_buf);
+            if walked == limit {
                 chunk.more = true;
                 break;
             }
         }
+        if walked > 0 {
+            chunk.last = Some(Key::from_bytes(&last_key_buf));
+        }
         Ok(chunk)
     }
 
-    /// Phase 55: reverse mirror of [`Self::index_entries`], walking backwards from `before`
+    /// Counts visible entries of ordered index `index` in `range` at `ts` in a single merged
+    /// cursor pass without allocating `Key` or `RowId` vectors.
+    fn index_entries_count(
+        &self,
+        ts: Timestamp,
+        index: rizzdb_core::IndexId,
+        range: &rizzdb_core::KeyRange,
+        shadowed: Option<&std::collections::HashSet<RowId>>,
+    ) -> Result<u64> {
+        assert_outside_commit_section();
+        let root = self.load();
+        let tree = Tree::Index(index);
+        let levels = root
+            .version
+            .get(tree)
+            .ok_or(Error::UnknownIndex { index })?;
+        if range.is_empty() {
+            return Ok(0);
+        }
+        let from = bound_key(range.lower.as_ref());
+        let upper = bound_key(range.upper.as_ref());
+        let mut cursor = MergeCursor::with_bounds(&root.log_mems(tree), levels, from, upper)?;
+        let mut key_buf = Vec::new();
+        let mut count = 0u64;
+        while let Some(version) = cursor.next_key_into(ts, &mut key_buf)? {
+            if !in_upper_bound(&range.upper, &key_buf) {
+                break;
+            }
+            if let Some((_, Some(RunValue::Owner(seq)))) = version
+                && shadowed.is_none_or(|s| !s.contains(&row_id(seq)))
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Reverse mirror of [`Self::index_entries`], walking backwards from `before`
     /// (or `range.upper`) using [`RevMergeCursor`].
     fn index_entries_rev(
         &self,
@@ -785,6 +836,7 @@ impl TableReader for LsmAuthority {
         };
         let mut cursor = RevMergeCursor::new(&root.log_mems(tree), levels, lower, upper)?;
         let mut walked = 0;
+        let limit = max.max(1);
         while let Some(kv) = cursor.prev_key(ts)? {
             let key = Key::from_bytes(&kv.key);
             if !range.contains(&key) {
@@ -795,7 +847,7 @@ impl TableReader for LsmAuthority {
                 chunk.entries.push((key.clone(), row_id(*seq)));
             }
             chunk.last = Some(key);
-            if walked == max.max(1) {
+            if walked == limit {
                 chunk.more = true;
                 break;
             }
@@ -823,22 +875,26 @@ impl TableReader for LsmAuthority {
         let upper = bound_key(range.upper.as_ref());
         let mut cursor =
             MergeCursor::with_bounds(&root.key_mems(), root.version.keys(), from, upper)?;
+        let mut key_buf = Vec::new();
+        let mut last_key_buf = Vec::new();
         let mut walked = 0;
         let limit = max.max(1);
-        while let Some(kv) = cursor.next_key(ts)? {
-            let key = Key::from_bytes(&kv.key);
-            if !range.contains(&key) {
+        while let Some(version) = cursor.next_key_into(ts, &mut key_buf)? {
+            if !in_upper_bound(&range.upper, &key_buf) {
                 break;
             }
             walked += 1;
-            if let Some(RunValue::Owner(seq)) = kv.visible() {
-                chunk.entries.push((key.clone(), row_id(*seq)));
+            if let Some((_, Some(RunValue::Owner(seq)))) = version {
+                chunk.entries.push((Key::from_bytes(&key_buf), row_id(seq)));
             }
-            chunk.last = Some(key);
+            std::mem::swap(&mut last_key_buf, &mut key_buf);
             if walked == limit {
                 chunk.more = true;
                 break;
             }
+        }
+        if walked > 0 {
+            chunk.last = Some(Key::from_bytes(&last_key_buf));
         }
         Ok(chunk)
     }

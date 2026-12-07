@@ -121,6 +121,82 @@ pub fn choose_bitmap_vs_scan(input: BitmapCostInput) -> bool {
     estimate_bitmap_vs_scan(input).prefer_bitmap()
 }
 
+/// Per-entry ordered-index walk weights (relative to the `ROW_SCAN_*` and `COL_SCAN_*` scales
+/// above; calibrated against 200k-row release sweeps of `OrderedIndex` vs `TableColumnsScan`):
+/// - Column-primary: `COUNT(*)` via single-cursor `index_range_count` (~110 ns/entry vs ~6.0 ns/row
+///   columnar scan -> crossover ~5.5 %); row-fetching ordered reads (~300 ns/entry index walk +
+///   `RowId` sort + dense-group lookup -> crossover ~2.5 % at 1 col, ~5 % at 6 cols).
+/// - Row-primary: `COUNT(*)` (~110 ns/entry vs ~69 ns/row projected row scan -> crossover ~61 %);
+///   row-fetching ordered reads (~680 ns/entry -> crossover ~11 % at 1 col).
+const COL_ORDERED_COUNT_PER_ENTRY: f64 = 7.70;
+const COL_ORDERED_ENTRY_PER_ROW: f64 = 21.0;
+const ROW_ORDERED_COUNT_PER_ENTRY: f64 = 0.52;
+const ROW_ORDERED_ENTRY_PER_ROW: f64 = 3.20;
+
+/// Inputs to the unbounded ordered-index-vs-scan cost model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderedCostInput {
+    /// Physical storage of the table (`Row` or `Column`).
+    pub storage: TableStorage,
+    /// Estimated total rows in the table.
+    pub rows: u64,
+    /// Estimated ordered-index entries visited in the range.
+    pub candidates: u64,
+    /// Number of columns the alternative full scan must read.
+    pub scan_cols: usize,
+    /// Number of columns the ordered-index path must fetch from storage (`0` for count-only).
+    pub fetch_cols: usize,
+    /// Number of filter conjuncts evaluated by the full scan.
+    pub filter_conjuncts: usize,
+    /// Number of residual filter conjuncts still evaluated after the ordered read.
+    pub residual_conjuncts: usize,
+    /// `true` when the query is answered directly by single-cursor `index_range_count` without
+    /// fetching rows or materializing `RowId`s.
+    pub count_only: bool,
+}
+
+/// Estimates the relative cost of an unbounded ordered-index scan vs. its full-scan alternative.
+#[allow(clippy::cast_precision_loss)]
+pub fn estimate_ordered_vs_scan(input: OrderedCostInput) -> ScanCost {
+    let rows = input.rows as f64;
+    let candidates = input.candidates as f64;
+    let scan_cols = input.scan_cols.max(1) as f64;
+    let fetch_cols = input.fetch_cols as f64;
+    let filter_cost = FILTER_EVAL_PER_CONJUNCT * input.filter_conjuncts as f64;
+    let residual_cost = FILTER_EVAL_PER_CONJUNCT * input.residual_conjuncts as f64;
+
+    let (scan_per_row, ordered_per_row) = match input.storage {
+        TableStorage::Reference | TableStorage::Lsm => {
+            let scan = ROW_SCAN_PER_ROW + ROW_SCAN_PER_COL * scan_cols + filter_cost;
+            let ordered = if input.count_only {
+                ROW_ORDERED_COUNT_PER_ENTRY
+            } else {
+                ROW_ORDERED_ENTRY_PER_ROW + ROW_FETCH_PER_COL * fetch_cols + residual_cost
+            };
+            (scan, ordered)
+        }
+        TableStorage::Column => {
+            let scan = COL_SCAN_PER_ROW + COL_SCAN_PER_COL * scan_cols + filter_cost;
+            let ordered = if input.count_only {
+                COL_ORDERED_COUNT_PER_ENTRY
+            } else {
+                COL_ORDERED_ENTRY_PER_ROW + COL_FETCH_PER_COL * fetch_cols + residual_cost
+            };
+            (scan, ordered)
+        }
+    };
+
+    ScanCost {
+        bitmap: candidates * ordered_per_row,
+        scan: rows * scan_per_row,
+    }
+}
+
+/// Returns `true` when the cost model prefers the unbounded ordered-index path over the full scan.
+pub fn choose_ordered_vs_scan(input: OrderedCostInput) -> bool {
+    estimate_ordered_vs_scan(input).prefer_bitmap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +332,76 @@ mod tests {
             estimate_bitmap_vs_scan(pruned_filter_col).bitmap
                 < estimate_bitmap_vs_scan(with_filter_col).bitmap
         );
+    }
+
+    #[test]
+    fn ordered_index_crossover_matches_measured_sweep() {
+        // Column-primary COUNT(*) via index_range_count: crossover near ~5.5%.
+        let col_count = OrderedCostInput {
+            storage: TableStorage::Column,
+            rows: 1_000_000,
+            candidates: 50_000, // 5%
+            scan_cols: 1,
+            fetch_cols: 0,
+            filter_conjuncts: 1,
+            residual_conjuncts: 0,
+            count_only: true,
+        };
+        assert!(choose_ordered_vs_scan(col_count));
+        assert!(!choose_ordered_vs_scan(OrderedCostInput {
+            candidates: 175_000, // 17.5% -> TableColumnsScan wins
+            ..col_count
+        }));
+
+        // Column-primary 1-column row-fetching aggregate: crossover near ~2.7%.
+        let col_sum = OrderedCostInput {
+            storage: TableStorage::Column,
+            rows: 1_000_000,
+            candidates: 20_000, // 2%
+            scan_cols: 2,
+            fetch_cols: 1,
+            filter_conjuncts: 1,
+            residual_conjuncts: 0,
+            count_only: false,
+        };
+        assert!(choose_ordered_vs_scan(col_sum));
+        assert!(!choose_ordered_vs_scan(OrderedCostInput {
+            candidates: 50_000, // 5% -> TableColumnsScan wins
+            ..col_sum
+        }));
+
+        // Row-primary COUNT(*): crossover near ~61%.
+        let row_count = OrderedCostInput {
+            storage: TableStorage::Lsm,
+            rows: 1_000_000,
+            candidates: 500_000, // 50%
+            scan_cols: 1,
+            fetch_cols: 0,
+            filter_conjuncts: 1,
+            residual_conjuncts: 0,
+            count_only: true,
+        };
+        assert!(choose_ordered_vs_scan(row_count));
+        assert!(!choose_ordered_vs_scan(OrderedCostInput {
+            candidates: 700_000, // 70% -> TableColumnsScan wins
+            ..row_count
+        }));
+
+        // Row-primary 1-column row-fetching aggregate: crossover near ~11%.
+        let row_sum = OrderedCostInput {
+            storage: TableStorage::Lsm,
+            rows: 1_000_000,
+            candidates: 100_000, // 10%
+            scan_cols: 2,
+            fetch_cols: 1,
+            filter_conjuncts: 1,
+            residual_conjuncts: 0,
+            count_only: false,
+        };
+        assert!(choose_ordered_vs_scan(row_sum));
+        assert!(!choose_ordered_vs_scan(OrderedCostInput {
+            candidates: 175_000, // 17.5% -> TableColumnsScan wins
+            ..row_sum
+        }));
     }
 }

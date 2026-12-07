@@ -1302,41 +1302,27 @@ fn unbounded_ordered_or_cheaper(
     {
         return *bitmap;
     }
-    // The table's storage, not the alternative's scan: a row-primary table's full scan
-    // reads stored rows whichever scan walks them.
     let storage = def.storage;
-    let answered = match &ordered {
-        Scan::OrderedIndex {
-            eq, lower, upper, ..
-        } => {
-            eq.len()
-                + usize::from(!matches!(lower, Bound::Unbounded))
-                + usize::from(!matches!(upper, Bound::Unbounded))
-        }
-        Scan::OrderedIndexIn {
-            eq_tail,
-            lower,
-            upper,
-            ..
-        } => {
-            1 + eq_tail.len()
-                + usize::from(!matches!(lower, Bound::Unbounded))
-                + usize::from(!matches!(upper, Bound::Unbounded))
-        }
-        _ => 0,
-    };
+    let res = residual(def, bound.filter.as_ref(), &ordered);
     let filter_conjuncts = conjunct_count(bound.filter.as_ref());
-    let ordered_cheaper = choose_bitmap_vs_scan(BitmapCostInput {
+    let residual_conjuncts = conjunct_count(res.as_ref());
+    let count_only = res.is_none()
+        && bound.is_aggregate()
+        && bound.group_by.is_empty()
+        && !bound.aggs.is_empty()
+        && bound
+            .aggs
+            .iter()
+            .all(|a| matches!(a.func, crate::AggFunc::Count) && a.column.is_none());
+    let ordered_cheaper = crate::cost::choose_ordered_vs_scan(crate::cost::OrderedCostInput {
         storage,
         rows: visited.rows,
         candidates: visited.candidates,
         scan_cols: bound.needed_columns().len(),
-        fetch_cols: bound
-            .needed_columns_with_filter(bound.filter.as_ref())
-            .len(),
+        fetch_cols: bound.needed_columns_with_filter(res.as_ref()).len(),
         filter_conjuncts,
-        residual_conjuncts: filter_conjuncts.saturating_sub(answered),
-        is_facet_fetch: false,
+        residual_conjuncts,
+        count_only,
     });
     if ordered_cheaper {
         ordered
