@@ -4753,3 +4753,147 @@ fn key_range_count_reads_only_keys_and_skips_in_block_bloom_probes() {
         vec![vec![Value::Int64(2)]]
     );
 }
+
+/// Outer `WHERE` over a grouped or ungrouped CTE/derived table pushes down into `HAVING` /
+/// `WHERE` when sound, and falls back to columnar `VirtualTable` batches (supporting joins,
+/// range/text pushdown, `DISTINCT`/`LIMIT` inner queries, and expression safety) otherwise.
+#[test]
+fn cte_and_derived_filter_pushdown_and_columnar_materialization() {
+    let e = Engine::create(Arc::new(SimVfs::new(9721)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE f (id INT PRIMARY KEY, k INT NOT NULL, amt INT NOT NULL, tag TEXT NOT NULL)",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE d (k INT PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .unwrap();
+    let mut vals = Vec::new();
+    for i in 1..=200_i64 {
+        let k = i % 25;
+        let amt = (i * 13) % 100;
+        let tag = if i % 3 == 0 { "alpha" } else { "beta" };
+        vals.push(format!("({i}, {k}, {amt}, '{tag}')"));
+    }
+    execute_sql(&e, &format!("INSERT INTO f VALUES {}", vals.join(", "))).unwrap();
+    let dvals: Vec<String> = (0..10_i64).map(|k| format!("({k}, 'lbl-{k}')")).collect();
+    execute_sql(&e, &format!("INSERT INTO d VALUES {}", dvals.join(", "))).unwrap();
+
+    // 1. Grouped CTE + derived table with outer WHERE -> inner HAVING, renames, inner HAVING,
+    // wildcard, and ORDER BY column outside outer SELECT list.
+    let direct = query_rows(
+        &e,
+        "SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k \
+         HAVING COUNT(*) >= 8 AND k > 5 ORDER BY s DESC, k ASC LIMIT 5",
+    );
+    assert_eq!(direct.len(), 5);
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+             SELECT k, n, s FROM t WHERE n >= 8 AND k > 5 ORDER BY s DESC, k ASC LIMIT 5",
+        ),
+        direct
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t(gk, cnt, total) AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+             SELECT gk, cnt, total FROM t WHERE cnt >= 8 AND gk > 5 ORDER BY total DESC, gk ASC LIMIT 5",
+        ),
+        direct
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "SELECT sub.k, sub.n, sub.s \
+             FROM (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k HAVING SUM(amt) > 0) sub \
+             WHERE sub.n >= 8 AND sub.k > 5 ORDER BY sub.s DESC, sub.k ASC LIMIT 5",
+        ),
+        direct
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+             SELECT * FROM t WHERE n >= 8 AND k > 5 ORDER BY s DESC, k ASC LIMIT 5",
+        ),
+        direct
+    );
+    // ORDER BY on an inner column omitted from outer SELECT.
+    let expected_kn: Vec<Vec<Value>> = direct
+        .iter()
+        .map(|r| vec![r[0].clone(), r[1].clone()])
+        .collect();
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+             SELECT k, n FROM t WHERE n >= 8 AND k > 5 ORDER BY s DESC, k ASC LIMIT 5",
+        ),
+        expected_kn
+    );
+
+    // 2. Ungrouped CTE with outer WHERE over plain columns + safety fallback for computed
+    // expression (division guarded by inner WHERE).
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT id, amt FROM f WHERE id <= 100) \
+             SELECT id, amt FROM t WHERE amt >= 90 ORDER BY amt DESC, id ASC LIMIT 5",
+        ),
+        query_rows(
+            &e,
+            "SELECT id, amt FROM f WHERE id <= 100 AND amt >= 90 ORDER BY amt DESC, id ASC LIMIT 5",
+        )
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "WITH t AS (SELECT k, 100 / k AS q FROM f WHERE k <> 0) \
+             SELECT COUNT(*) FROM t WHERE q >= 50",
+        ),
+        query_rows(&e, "SELECT COUNT(*) FROM f WHERE k = 1 OR k = 2")
+    );
+
+    // 3. Columnar VirtualTable materialization: JOIN over grouped CTE, DISTINCT inner CTE with
+    // outer range + LIKE filter, and LIMIT inner CTE with outer filter.
+    let join_got = query_rows(
+        &e,
+        "WITH t AS (SELECT k, COUNT(*) AS n, SUM(amt) AS s FROM f GROUP BY k) \
+         SELECT t.k, d.label, t.n, t.s FROM t JOIN d ON t.k = d.k \
+         WHERE t.n >= 8 ORDER BY t.s DESC, t.k ASC",
+    );
+    assert!(!join_got.is_empty());
+    let join_direct = query_rows(
+        &e,
+        "SELECT f.k, d.label, COUNT(*) AS n, SUM(f.amt) AS s \
+         FROM f JOIN d ON f.k = d.k GROUP BY f.k, d.label \
+         HAVING COUNT(*) >= 8 ORDER BY s DESC, f.k ASC",
+    );
+    assert_eq!(join_got, join_direct);
+
+    let distinct_filtered = query_rows(
+        &e,
+        "WITH t AS (SELECT DISTINCT k, tag FROM f) \
+         SELECT k, tag FROM t WHERE k < 5 AND tag LIKE 'al%' ORDER BY k ASC",
+    );
+    assert_eq!(
+        distinct_filtered,
+        (0..5_i64)
+            .map(|k| vec![Value::Int64(k), Value::text("alpha")])
+            .collect::<Vec<_>>()
+    );
+
+    let limited_filtered = query_rows(
+        &e,
+        "WITH t AS (SELECT id, amt FROM f ORDER BY id ASC LIMIT 20) \
+         SELECT COUNT(*) FROM t WHERE amt >= 50",
+    );
+    assert_eq!(
+        limited_filtered,
+        query_rows(&e, "SELECT COUNT(*) FROM f WHERE id <= 20 AND amt >= 50")
+    );
+}
