@@ -73,7 +73,20 @@ pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
 
 struct VirtualTable {
     def: TableDef,
-    rows: Vec<(RowId, Row)>,
+    batches: Vec<Batch>,
+    row_count: usize,
+}
+
+impl VirtualTable {
+    fn to_rows(&self) -> Vec<(RowId, Row)> {
+        let mut out = Vec::with_capacity(self.row_count);
+        for b in &self.batches {
+            for (row_id, vals) in b.rows() {
+                out.push((row_id, Row::new(vals)));
+            }
+        }
+        out
+    }
 }
 
 /// Overlay [`Reader`] that exposes materialized CTEs and derived tables as virtual tables while
@@ -133,20 +146,46 @@ impl<'a, R: Reader> VirtualReader<'a, R> {
             name: name.to_owned(),
             columns,
             primary_key: Vec::new(),
-            storage: TableStorage::Reference,
+            storage: TableStorage::Column,
             evolution: Default::default(),
         };
         if crate::budget::metered() {
-            crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
+            let bytes: usize = rs
+                .batches()
+                .iter()
+                .map(|b| {
+                    b.len() * std::mem::size_of::<RowId>()
+                        + crate::budget::columns_bytes(b.columns(), b.len())
+                })
+                .sum();
+            crate::budget::charge_checked(bytes)?;
         }
-        let rows: Vec<(RowId, Row)> = rs
-            .to_rows()
-            .into_iter()
-            .enumerate()
-            .map(|(i, vals)| (RowId::new(i as u64), Row::new(vals)))
-            .collect();
+        let mut batches = Vec::with_capacity(rs.batches().len());
+        let mut next_row_id = 0u64;
+        for rb in rs.into_batches() {
+            let n = rb.len();
+            if n == 0 {
+                continue;
+            }
+            let row_ids = (next_row_id..next_row_id + n as u64)
+                .map(RowId::new)
+                .collect();
+            next_row_id += n as u64;
+            batches.push(Batch {
+                row_ids,
+                columns: rb.into_columns(),
+            });
+        }
+        let row_count = usize::try_from(next_row_id).unwrap_or(usize::MAX);
         self.by_name.insert(name.to_ascii_lowercase(), id);
-        self.by_id.insert(id, VirtualTable { def, rows });
+        self.by_id.insert(
+            id,
+            VirtualTable {
+                def,
+                batches,
+                row_count,
+            },
+        );
         Ok(())
     }
 }
@@ -175,7 +214,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
 
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         if let Some(vt) = self.by_id.get(&t) {
-            return Ok(vt.rows.clone());
+            return Ok(vt.to_rows());
         }
         self.inner.scan(t)
     }
@@ -276,7 +315,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
     fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
         // A virtual table's rows are known exactly (Phase 62: a join's probe-side choice).
         if let Some(vt) = self.by_id.get(&t) {
-            return u64::try_from(vt.rows.len()).ok();
+            return u64::try_from(vt.row_count).ok();
         }
         self.inner.table_rows_estimate(t)
     }
@@ -377,13 +416,34 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
     fn fetch_rows_columns(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
         if let Some(vt) = self.by_id.get(&t) {
             let set: std::collections::BTreeSet<RowId> = ids.iter().copied().collect();
-            let filtered: Vec<(RowId, Row)> = vt
-                .rows
-                .iter()
-                .filter(|(id, _)| set.contains(id))
-                .cloned()
-                .collect();
-            return Ok(crate::reader::rows_batch(&vt.def, &filtered, columns));
+            let mut out = Batch {
+                row_ids: Vec::new(),
+                columns: columns
+                    .iter()
+                    .map(|c| rizzdb_core::Column::empty(vt.def.columns[c.index()].data_type))
+                    .collect(),
+            };
+            if set.is_empty() {
+                return Ok(out);
+            }
+            for b in &vt.batches {
+                let keep: Vec<usize> = b
+                    .row_ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, id)| set.contains(id).then_some(i))
+                    .collect();
+                if keep.is_empty() {
+                    continue;
+                }
+                let n = keep.len();
+                out.row_ids.extend(keep.iter().map(|&i| b.row_ids[i]));
+                for (dst, c) in out.columns.iter_mut().zip(columns) {
+                    let gathered = b.columns[c.index()].gather(&keep);
+                    dst.append(&gathered, 0..n);
+                }
+            }
+            return Ok(out);
         }
         self.inner.fetch_rows_columns(t, ids, columns)
     }
@@ -403,6 +463,21 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.facet_candidates_estimate(r)
     }
 
+    fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
+        if let Some(vt) = self.by_id.get(&t) {
+            return Ok(Box::new(vt.batches.iter().map(|b| {
+                Ok(Batch {
+                    row_ids: b.row_ids.clone(),
+                    columns: columns
+                        .iter()
+                        .map(|c| b.columns[c.index()].clone())
+                        .collect(),
+                })
+            })));
+        }
+        self.inner.rows(t, columns)
+    }
+
     fn table_columns<'r>(
         &'r self,
         t: TableId,
@@ -410,7 +485,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         filter: &'r [ValueRange],
     ) -> Result<Batches<'r>> {
         if self.by_id.contains_key(&t) {
-            return self.rows(t, columns);
+            return self.table_columns_filtered(t, columns, filter, &[]);
         }
         self.inner.table_columns(t, columns, filter)
     }
@@ -422,21 +497,44 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         filter: &'r [ValueRange],
         text_filters: &'r [rizzdb_core::TextFilter],
     ) -> Result<Batches<'r>> {
-        if self.by_id.contains_key(&t) {
-            let def = self.table_def(t)?;
-            let rows: Vec<(rizzdb_core::RowId, rizzdb_core::Row)> = self
-                .scan(t)?
-                .into_iter()
-                .filter(|(_, row)| {
-                    filter.iter().all(|f| f.matches(row.slot(&def, f.column)))
+        if let Some(vt) = self.by_id.get(&t) {
+            if filter.is_empty() && text_filters.is_empty() {
+                return self.rows(t, columns);
+            }
+            return Ok(Box::new(vt.batches.iter().filter_map(move |b| {
+                let n = b.row_ids.len();
+                let mut keep = Vec::new();
+                for row in 0..n {
+                    let ok = filter
+                        .iter()
+                        .all(|f| f.matches(&b.columns[f.column.index()].get(row)))
                         && text_filters
                             .iter()
-                            .all(|f| f.matches(row.slot(&def, f.column)))
-                })
-                .collect();
-            return Ok(Box::new(std::iter::once(Ok(crate::reader::rows_batch(
-                &def, &rows, columns,
-            )))));
+                            .all(|f| f.matches(&b.columns[f.column.index()].get(row)));
+                    if ok {
+                        keep.push(row);
+                    }
+                }
+                if keep.is_empty() {
+                    return None;
+                }
+                if keep.len() == n {
+                    return Some(Ok(Batch {
+                        row_ids: b.row_ids.clone(),
+                        columns: columns
+                            .iter()
+                            .map(|c| b.columns[c.index()].clone())
+                            .collect(),
+                    }));
+                }
+                Some(Ok(Batch {
+                    row_ids: keep.iter().map(|&i| b.row_ids[i]).collect(),
+                    columns: columns
+                        .iter()
+                        .map(|c| b.columns[c.index()].gather(&keep))
+                        .collect(),
+                }))
+            })));
         }
         self.inner
             .table_columns_filtered(t, columns, filter, text_filters)
@@ -558,15 +656,125 @@ struct PassThrough {
     columns: Option<Vec<(usize, String)>>,
 }
 
-/// `select` as a [`PassThrough`], when it is one: the inner query then orders and limits its
-/// own rows (a grouped aggregate keeps the first rows of its groups) and no table of its
-/// whole result is built. `None` leaves the statement to the materialization: whenever the
-/// outer select does more than pass rows through, the inner one has an order, limit or
-/// offset of its own, or a name cannot be traced to one inner item.
+/// Returns `true` if `expr` contains any aggregate call (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`).
+fn expr_has_agg(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Agg { .. } => true,
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => expr_has_agg(a) || expr_has_agg(b),
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => expr_has_agg(a),
+        SqlExpr::Like { expr, pattern, .. } => expr_has_agg(expr) || expr_has_agg(pattern),
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_agg)
+                || branches
+                    .iter()
+                    .any(|(w, t)| expr_has_agg(w) || expr_has_agg(t))
+                || else_expr.as_deref().is_some_and(expr_has_agg)
+        }
+        SqlExpr::Func { args, .. } => args.iter().any(expr_has_agg),
+        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => false,
+    }
+}
+
+fn item_has_agg(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Agg { .. } => true,
+        SelectItem::Expr { expr, .. } => expr_has_agg(expr),
+        SelectItem::Wildcard | SelectItem::Column { .. } => false,
+    }
+}
+
+/// Rewrites every [`SqlExpr::Column`] inside `expr` via `resolve`, returning `None` if any
+/// column cannot be resolved or if `expr` contains subqueries or aggregates.
+fn rewrite_filter_expr(
+    expr: &SqlExpr,
+    resolve: &impl Fn(&ColRef) -> Option<SqlExpr>,
+) -> Option<SqlExpr> {
+    Some(match expr {
+        SqlExpr::Column(c) => resolve(c)?,
+        SqlExpr::Literal(_) | SqlExpr::Param(_) => expr.clone(),
+        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
+            *op,
+            Box::new(rewrite_filter_expr(a, resolve)?),
+            Box::new(rewrite_filter_expr(b, resolve)?),
+        ),
+        SqlExpr::And(a, b) => SqlExpr::And(
+            Box::new(rewrite_filter_expr(a, resolve)?),
+            Box::new(rewrite_filter_expr(b, resolve)?),
+        ),
+        SqlExpr::Or(a, b) => SqlExpr::Or(
+            Box::new(rewrite_filter_expr(a, resolve)?),
+            Box::new(rewrite_filter_expr(b, resolve)?),
+        ),
+        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
+            *op,
+            Box::new(rewrite_filter_expr(a, resolve)?),
+            Box::new(rewrite_filter_expr(b, resolve)?),
+        ),
+        SqlExpr::Not(a) => SqlExpr::Not(Box::new(rewrite_filter_expr(a, resolve)?)),
+        SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(rewrite_filter_expr(a, resolve)?)),
+        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(rewrite_filter_expr(a, resolve)?)),
+        SqlExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => SqlExpr::Like {
+            expr: Box::new(rewrite_filter_expr(expr, resolve)?),
+            pattern: Box::new(rewrite_filter_expr(pattern, resolve)?),
+            negated: *negated,
+        },
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => SqlExpr::Case {
+            operand: match operand {
+                Some(e) => Some(Box::new(rewrite_filter_expr(e, resolve)?)),
+                None => None,
+            },
+            branches: branches
+                .iter()
+                .map(|(w, t)| {
+                    Some((
+                        rewrite_filter_expr(w, resolve)?,
+                        rewrite_filter_expr(t, resolve)?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?,
+            else_expr: match else_expr {
+                Some(e) => Some(Box::new(rewrite_filter_expr(e, resolve)?)),
+                None => None,
+            },
+        },
+        SqlExpr::Func { name, args } => SqlExpr::Func {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| rewrite_filter_expr(a, resolve))
+                .collect::<Option<Vec<_>>>()?,
+        },
+        SqlExpr::Agg { .. }
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_) => return None,
+    })
+}
+
+/// `select` as a [`PassThrough`], when it is one: the inner query filters, orders and limits
+/// its own rows (a grouped aggregate pushes an outer `WHERE` into its `HAVING` and keeps the
+/// first rows of its groups; an ungrouped inner select pushes an outer `WHERE` over plain
+/// columns into its `WHERE`) and no materialized table is built. `None` leaves the statement
+/// to columnar materialization.
 fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
     let from = select.from.as_ref()?;
     if !select.joins.is_empty()
-        || select.filter.is_some()
         || !select.group_by.is_empty()
         || select.having.is_some()
         || select.distinct
@@ -581,6 +789,9 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         _ => return None,
     };
     if !inner.order_by.is_empty() || inner.limit.is_some() || inner.offset.is_some() {
+        return None;
+    }
+    if select.filter.is_some() && (inner.distinct || inner.from.is_none()) {
         return None;
     }
     // A reference of the outer select to the table: unqualified, or by its name or alias.
@@ -602,7 +813,10 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
     let mut query = inner.clone();
     query.limit = select.limit;
     query.offset = select.offset;
-    if matches!(select.items.as_slice(), [SelectItem::Wildcard]) && renames.is_none() {
+    if select.filter.is_none()
+        && matches!(select.items.as_slice(), [SelectItem::Wildcard])
+        && renames.is_none()
+    {
         // Every column under its own name: the order's names are the inner output's.
         query.order_by = select
             .order_by
@@ -649,10 +863,68 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
         None => own.clone(),
     };
     let one = |names: &[Option<&str>], name: &str| -> Option<usize> {
-        let mut at = names.iter().enumerate().filter(|(_, n)| **n == Some(name));
+        let mut at = names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.is_some_and(|s| s.eq_ignore_ascii_case(name)));
         let (i, _) = at.next()?;
         at.next().is_none().then_some(i)
     };
+    if let Some(outer_filter) = &select.filter {
+        let inner_grouped = !inner.group_by.is_empty()
+            || inner.having.is_some()
+            || inner.items.iter().any(item_has_agg);
+        let rewritten = rewrite_filter_expr(outer_filter, &|col| {
+            if !of_table(col) {
+                return None;
+            }
+            let i = one(&named, &col.column)?;
+            match &inner.items[i] {
+                SelectItem::Column { col: inner_col, .. } => {
+                    Some(SqlExpr::Column(inner_col.clone()))
+                }
+                SelectItem::Agg { func, col: arg, .. } if inner_grouped => Some(SqlExpr::Agg {
+                    func: *func,
+                    arg: arg.clone().map(|c| Box::new(SqlExpr::Column(c))),
+                }),
+                SelectItem::Expr { expr, .. } if inner_grouped && !expr_has_subquery(expr) => {
+                    Some(expr.clone())
+                }
+                _ => None,
+            }
+        })?;
+        let target = if inner_grouped {
+            &mut query.having
+        } else {
+            &mut query.filter
+        };
+        *target = Some(match target.take() {
+            None => rewritten,
+            Some(prev) => SqlExpr::And(Box::new(prev), Box::new(rewritten)),
+        });
+    }
+    if matches!(select.items.as_slice(), [SelectItem::Wildcard]) && renames.is_none() {
+        query.order_by = select
+            .order_by
+            .iter()
+            .map(|o| {
+                let OrderTarget::Col(ref col) = o.target else {
+                    unreachable!("checked Col above");
+                };
+                OrderItem {
+                    target: OrderTarget::Col(ColRef {
+                        table: None,
+                        column: col.column.clone(),
+                    }),
+                    order: o.order,
+                }
+            })
+            .collect();
+        return Some(PassThrough {
+            query,
+            columns: None,
+        });
+    }
     let columns: Vec<(usize, String)> = match select.items.as_slice() {
         [SelectItem::Wildcard] => named
             .iter()
@@ -673,7 +945,8 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
             })
             .collect::<Option<_>>()?,
     };
-    // An order key names one output column of the outer select: the inner item's own name.
+    // An order key names one output column of the outer select (or an inner column): rewrite to
+    // the inner item's own name.
     let outputs: Vec<Option<&str>> = columns.iter().map(|(_, n)| Some(n.as_str())).collect();
     query.order_by = select
         .order_by
@@ -682,7 +955,10 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
             let OrderTarget::Col(ref col) = o.target else {
                 unreachable!("checked Col above");
             };
-            let (i, _) = columns[one(&outputs, &col.column)?];
+            let i = match one(&outputs, &col.column) {
+                Some(out_i) => columns[out_i].0,
+                None => one(&named, &col.column)?,
+            };
             let name = own[i]?;
             one(&own, name)?;
             Some(OrderItem {
