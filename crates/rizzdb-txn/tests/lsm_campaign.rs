@@ -784,7 +784,10 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
     insert(&e, u, 0..5, "u");
     assert!(e.lsm_freeze(t).unwrap());
     assert!(e.lsm_flush(t).unwrap());
-    change(&e, t, 0..20, Some("QQQQ"));
+    // Give key 0 a unique marker ("ZZZZ") distinct from keys 1..20 ("QQQQ") so LZ4 compression
+    // stores key 0's literal independently of the neighboring rows in the same block.
+    change(&e, t, 0..1, Some("ZZZZ"));
+    change(&e, t, 1..20, Some("QQQQ"));
     assert!(e.lsm_freeze(t).unwrap());
     assert!(e.lsm_flush(t).unwrap());
     let ids: Vec<rizzdb_core::RowId> = e
@@ -798,9 +801,9 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
     drop(e);
     let name = rizzdb_log::files::file_name(newest.file.id, rizzdb_log::files::FileKind::Run);
     let mut bytes = vfs.open(&name).unwrap().read_all().unwrap();
-    // The first "QQQQ" is key 0's value (row-tree order is RowId order): make it invalid
-    // UTF-8 of the same length, then recompute the CRC of its block.
-    let at = bytes.windows(4).position(|w| w == b"QQQQ").unwrap();
+    // "ZZZZ" is key 0's value (row-tree order is RowId order): make it invalid UTF-8 of the same
+    // length, then recompute the CRC of its block.
+    let at = bytes.windows(4).position(|w| w == b"ZZZZ").unwrap();
     bytes[at] = 0xFF;
     let h = rizzdb_lsm::RunHandle::open(&vfs, &newest, rizzdb_lsm::Tree::Rows, t).unwrap();
     let (mut start, mut found) = (rizzdb_lsm::run::RUN_HEADER_LEN, None);
@@ -857,7 +860,7 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
     for f in vfs.list().unwrap() {
         if f != name && f.ends_with(".run") {
             let data = vfs.open(&f).unwrap().read_all().unwrap();
-            assert!(!data.windows(4).any(|w| w == b"\xFFQQQ"), "{f}");
+            assert!(!data.windows(4).any(|w| w == b"\xFFZZZ"), "{f}");
         }
     }
 }
