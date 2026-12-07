@@ -106,6 +106,22 @@ fn ordered_filter_limit_match(
     Some((reverse, m..m + j))
 }
 
+/// Checks whether a `RowRange` scan with leading-key bounds `(lower, upper)` matches
+/// `plan.query`'s `ORDER BY` direction so chunked early-stopping filter+limit pushdown can run.
+fn pk_filter_limit_match(
+    plan: &Plan,
+    lower: &std::ops::Bound<Value>,
+    upper: &std::ops::Bound<Value>,
+) -> Option<(bool, std::ops::Range<usize>)> {
+    let order: Vec<(rizzdb_core::ColumnId, Order)> = plan
+        .query
+        .order_by
+        .iter()
+        .map(|(p, o)| (plan.query.select[*p], *o))
+        .collect();
+    crate::plan::match_pk_order(&plan.def, lower, upper, &order)
+}
+
 /// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied.
 fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
     let t = plan.table;
@@ -129,10 +145,52 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
         }
         Scan::RowPoints { keys } => reader.get_many_by_pk_batch(t, keys, &plan.needed)?,
         Scan::RowRange { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
-        Scan::RowRange { range, .. } => match reader.scan_range_columns(t, range, &plan.needed)? {
-            Some(batch) => by_row_id(batch),
-            None => rows_to_batch(plan, reader.scan_range(t, range)?),
-        },
+        Scan::RowRange {
+            range,
+            lower,
+            upper,
+            keep,
+        } => {
+            if !matches!(keep, rizzdb_txn::IndexKeep::All) {
+                let batch = reader.scan_range_keep_columns(t, range, keep, &plan.needed)?;
+                FETCHED.with(|f| f.set(batch.row_ids.len()));
+                return Ok(Input::One(Some(batch)));
+            }
+            if !plan.query.is_aggregate()
+                && !plan.query.order_by.is_empty()
+                && let Some(limit) = plan.query.limit
+                && let Some(res) = plan.residual.as_ref()
+                && let Some((desc, tie)) = pk_filter_limit_match(plan, lower, upper)
+            {
+                let indexes = reader.indexes_of(t);
+                let prefilter = crate::plan::bitmap_prefilter_scan(t, &plan.def, &indexes, res);
+                let mut pred = |row: &rizzdb_core::Row| {
+                    matches!(
+                        crate::sql::binder::eval_table_row_expr(res, &plan.def, row),
+                        rizzdb_core::Value::Bool(true)
+                    )
+                };
+                let mut pred_columns = Vec::new();
+                res.columns(&mut pred_columns);
+                let rows = reader.scan_range_filter_limit(
+                    t,
+                    range,
+                    desc,
+                    limit,
+                    &tie,
+                    prefilter.as_ref(),
+                    &pred_columns,
+                    &mut pred,
+                )?;
+                FETCHED.with(|f| f.set(rows.len()));
+                rows_to_batch(plan, rows)
+            } else {
+                match reader.scan_range_columns(t, range, &plan.needed)? {
+                    Some(batch) => by_row_id(batch),
+                    None => rows_to_batch(plan, reader.scan_range(t, range)?),
+                }
+            }
+        }
         Scan::RowFull => return Ok(Input::Stream(reader.rows(t, &plan.needed)?)),
         Scan::Bitmap { .. } if plan.forced => {
             let scan = plan.scan.bitmap_scan(t).expect("a bitmap scan");

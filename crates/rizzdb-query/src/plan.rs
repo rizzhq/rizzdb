@@ -33,7 +33,7 @@ pub enum Scan {
         keys: Vec<Value>,
     },
     /// Primary-key range scan: the bounds on the leading key column, as a range of encoded
-    /// keys (one-component prefixes).
+    /// keys (one-component prefixes), with an optional `ORDER BY … LIMIT` pushdown `keep`.
     RowRange {
         /// The encoded range; may be empty.
         range: KeyRange,
@@ -41,6 +41,8 @@ pub enum Scan {
         lower: Bound<Value>,
         /// The leading key column's intersected upper bound (for `explain`).
         upper: Bound<Value>,
+        /// Which entries the read keeps.
+        keep: rizzdb_txn::IndexKeep,
     },
     /// Full row-store scan.
     RowFull,
@@ -318,15 +320,122 @@ pub(crate) fn tighter(a: Bound<Value>, b: Bound<Value>, lower: bool) -> Bound<Va
     }
 }
 
-/// The row-range scan of the conjuncts on the leading key column, if there are any: their
-/// intersected value bounds and, from them, a range of encoded keys (each bound a
-/// one-component prefix, ADR-0025 decision 4; Phase 22 decision 12).
+/// Checks whether `order` can be satisfied by scanning `def`'s primary key in ascending
+/// (`Some((false, tie))`) or descending (`Some((true, tie))`) order within a range whose leading
+/// key column has bounds `(lower, upper)`.
+///
+/// Returns the reverse flag and the `tie` column slice in `def.primary_key` that ties at the
+/// `LIMIT` cut must compare. Because the primary key is unique, once all columns of the remaining
+/// key suffix are matched in one direction, trailing `ORDER BY` items cannot reorder rows.
+pub(crate) fn match_pk_order(
+    def: &TableDef,
+    lower: &Bound<Value>,
+    upper: &Bound<Value>,
+    order: &[(ColumnId, Order)],
+) -> Option<(bool, std::ops::Range<usize>)> {
+    let pk = &def.primary_key;
+    if pk.is_empty() || order.is_empty() {
+        return None;
+    }
+    let check_tail =
+        |start: usize, ord: &[(ColumnId, Order)]| -> Option<(bool, std::ops::Range<usize>)> {
+            let tail = pk.get(start..)?;
+            if tail.is_empty() || ord.is_empty() {
+                return None;
+            }
+            let matched = ord.len().min(tail.len());
+            if !tail[..matched].iter().zip(ord).all(|(c, (o, _))| c == o) {
+                return None;
+            }
+            let first_dir = ord[0].1;
+            if !ord[..matched].iter().all(|(_, d)| *d == first_dir) {
+                return None;
+            }
+            if tail[..matched]
+                .iter()
+                .any(|c| def.columns[c.index()].data_type == DataType::Float64)
+            {
+                return None;
+            }
+            Some((first_dir == Order::Desc, start..start + matched))
+        };
+
+    if let Some(m) = check_tail(0, order) {
+        return Some(m);
+    }
+    // When the leading key column is fixed to a single non-Float64 value (e.g. `WHERE a = 5` on
+    // composite PK `(a, b)`), every row in the range shares `pk[0]`, so ordering by `pk[1..]`
+    // (after any leading `pk[0]` order items) matches the key tree's order.
+    let lead_fixed = matches!((lower, upper), (Bound::Included(l), Bound::Included(u)) if l == u)
+        && def.columns[pk[0].index()].data_type != DataType::Float64;
+    if lead_fixed && pk.len() > 1 {
+        let rest_start = order.iter().take_while(|(c, _)| *c == pk[0]).count();
+        if let Some(rest) = order.get(rest_start..) {
+            return check_tail(1, rest);
+        }
+    }
+    None
+}
+
+/// The `ORDER BY … LIMIT` pushdown of a primary-key range read over `def` with leading-column
+/// bounds `(lower, upper)`.
+fn pk_keep_of(
+    def: &TableDef,
+    bound: &BoundQuery,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+    lower: &Bound<Value>,
+    upper: &Bound<Value>,
+) -> rizzdb_txn::IndexKeep {
+    use rizzdb_txn::IndexKeep;
+    let Some(n) = bound.limit else {
+        return IndexKeep::All;
+    };
+    if bound.is_aggregate() || bound.order_by.is_empty() || def.primary_key.is_empty() {
+        return IndexKeep::All;
+    }
+    let all = bound.filter.as_ref().map_or(0, |f| f.conjuncts().len());
+    if all != conjuncts.len() {
+        return IndexKeep::All;
+    }
+    if !conjuncts.is_empty() {
+        let lead = def.primary_key[0];
+        let dt = def.columns[lead.index()].data_type;
+        if !dt.is_key_type()
+            || dt == DataType::Float64
+            || !conjuncts
+                .iter()
+                .all(|(c, op, v)| *c == lead && *op != CmpOp::Ne && dt.admits(v))
+        {
+            return IndexKeep::All;
+        }
+    }
+    let order: Vec<(ColumnId, Order)> = bound
+        .order_by
+        .iter()
+        .map(|(p, o)| (bound.select[*p], *o))
+        .collect();
+    let Some((reverse, tie)) = match_pk_order(def, lower, upper, &order) else {
+        return IndexKeep::All;
+    };
+    if reverse {
+        IndexKeep::Last { n, tie }
+    } else {
+        IndexKeep::First { n, tie }
+    }
+}
+
+/// The row-range scan of the conjuncts on the leading key column, or an unfiltered key-tree scan
+/// when `ORDER BY <pk> … LIMIT` can be pushed down (`keep != IndexKeep::All`).
 ///
 /// # Errors
 ///
 /// As [`KeyRange::from_values`]; unreachable in practice (binding and [`usable_conjuncts`]
 /// keep only literals the column's type admits), so propagated, not unwrapped.
-fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Option<Scan>> {
+fn pk_range(
+    def: &TableDef,
+    bound: &BoundQuery,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> Result<Option<Scan>> {
     let Some(&leading) = def.primary_key.first() else {
         return Ok(None);
     };
@@ -345,30 +454,36 @@ fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Op
         lower_bound = tighter(lower_bound, lower, true);
         upper_bound = tighter(upper_bound, upper, false);
     }
-    if !any {
+    let keep = pk_keep_of(def, bound, conjuncts, &lower_bound, &upper_bound);
+    if !any && matches!(keep, rizzdb_txn::IndexKeep::All) {
         return Ok(None);
     }
-    let range = KeyRange::from_values(
-        def,
-        lower_bound.as_ref().map(std::slice::from_ref),
-        upper_bound.as_ref().map(std::slice::from_ref),
-    )?;
+    let range = if any {
+        KeyRange::from_values(
+            def,
+            lower_bound.as_ref().map(std::slice::from_ref),
+            upper_bound.as_ref().map(std::slice::from_ref),
+        )?
+    } else {
+        KeyRange::all()
+    };
     Ok(Some(Scan::RowRange {
         range,
         lower: lower_bound,
         upper: upper_bound,
+        keep,
     }))
 }
 
 /// The row-store scan: a point read for equality on a one-column key, else the leading key
-/// column's range, else the full scan.
+/// column's range (or unfiltered key-order top-N), else the full scan.
 ///
 /// # Errors
 ///
 /// As [`pk_range`].
 fn row_scan(
     def: &TableDef,
-    filter: Option<&BoundExpr>,
+    bound: &BoundQuery,
     conjuncts: &[(ColumnId, CmpOp, Value)],
     rows: &dyn Fn() -> Option<u64>,
 ) -> Result<Scan> {
@@ -379,13 +494,13 @@ fn row_scan(
         {
             return Ok(Scan::RowPoint { key: key.clone() });
         }
-        if let Some(keys) = key_list(def, key_column, filter)
+        if let Some(keys) = key_list(def, key_column, bound.filter.as_ref())
             && (keys.len() <= MAX_POINT_KEYS || point_reads_pay(def.storage, keys.len(), rows()))
         {
             return Ok(Scan::RowPoints { keys });
         }
     }
-    Ok(pk_range(def, conjuncts)?.unwrap_or(Scan::RowFull))
+    Ok(pk_range(def, bound, conjuncts)?.unwrap_or(Scan::RowFull))
 }
 
 /// The most keys a [`Scan::RowPoints`] reads whatever the table's size: some microseconds
@@ -1927,7 +2042,7 @@ pub(crate) fn plan_bound(
     let unavailable = |path| Error::AccessPathUnavailable { path };
     let rows = || reader.table_rows_estimate(table);
     let scan = match force {
-        Some(AccessPath::Row) => row_scan(&def, bound.filter.as_ref(), &conjuncts, &rows)?,
+        Some(AccessPath::Row) => row_scan(&def, &bound, &conjuncts, &rows)?,
         Some(AccessPath::Index) => {
             let indexes = reader.indexes_of(table);
             match bitmap_scan(&def, &indexes, bound.filter.as_ref()) {
@@ -1942,11 +2057,26 @@ pub(crate) fn plan_bound(
             if let Some(extremes) = index_extremes_scan(reader, table, &def, &bound)? {
                 extremes
             } else {
-                match row_scan(&def, bound.filter.as_ref(), &conjuncts, &rows)? {
+                match row_scan(&def, &bound, &conjuncts, &rows)? {
                     point @ (Scan::RowPoint { .. } | Scan::RowPoints { .. }) => point,
-                    // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
-                    // seek; then the index, the table-columns scan.
-                    range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
+                    // A bounded primary-key ORDER BY … LIMIT pushdown (`keep != All`) wins on
+                    // both row-primary and column-primary tables; on column-primary tables, any
+                    // key range also stays a key-tree seek.
+                    Scan::RowRange {
+                        range,
+                        lower,
+                        upper,
+                        keep,
+                    } if !matches!(keep, rizzdb_txn::IndexKeep::All)
+                        || def.storage == TableStorage::Column =>
+                    {
+                        Scan::RowRange {
+                            range,
+                            lower,
+                            upper,
+                            keep,
+                        }
+                    }
                     // Ordered-index rule keeps priority when the index bounds the work, and captures no
                     // bitmap root; then the bitmap scan if the cost model prefers it to the full-scan
                     // alternative. An equality prefix alone (no range, no ORDER BY ... LIMIT pushdown)
@@ -2081,7 +2211,7 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
             combine_conjuncts(kept)
         }
         Scan::RowRange { .. } => {
-            let [pk] = def.primary_key[..] else {
+            let Some(&pk) = def.primary_key.first() else {
                 return Some(filter.clone());
             };
             let dt = def.columns[pk.index()].data_type;
@@ -2223,7 +2353,7 @@ impl Plan {
         let conjuncts = usable_conjuncts(&self.def, self.query.filter.as_ref());
         // Phase 15: a column-primary table falls back to its table-columns scan unless the key
         // answers (a point or a range).
-        let scan = match row_scan(&self.def, self.query.filter.as_ref(), &conjuncts, &|| None)? {
+        let scan = match row_scan(&self.def, &self.query, &conjuncts, &|| None)? {
             Scan::RowFull => {
                 full_scan(&self.def, self.query.filter.as_ref()).unwrap_or(Scan::RowFull)
             }
@@ -2346,11 +2476,20 @@ impl fmt::Display for Plan {
                 };
                 format!("RowPointLookup {table} keys=[{}{more}]", shown.join(", "))
             }
-            Scan::RowRange { lower, upper, .. } => format!(
-                "RowRangeScan {table} range={}, {}",
-                Self::bound(lower, true),
-                Self::bound(upper, false)
-            ),
+            Scan::RowRange {
+                lower, upper, keep, ..
+            } => {
+                let keep_part = match keep {
+                    rizzdb_txn::IndexKeep::All => String::new(),
+                    rizzdb_txn::IndexKeep::First { n, .. } => format!(", keep=first({n})"),
+                    rizzdb_txn::IndexKeep::Last { n, .. } => format!(", keep=last({n})"),
+                };
+                format!(
+                    "RowRangeScan {table} range={}, {}{keep_part}",
+                    Self::bound(lower, true),
+                    Self::bound(upper, false),
+                )
+            }
             Scan::RowFull => format!("RowScan {table}"),
             Scan::Bitmap { conds, estimate } => {
                 let conds: Vec<String> = conds

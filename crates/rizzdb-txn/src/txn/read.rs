@@ -552,6 +552,381 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// Reads up to `limit` visible primary-key entries of table `t` in `range` in ascending
+    /// (`!rev`) or descending (`rev`) key order, with the transaction's write set overlaid.
+    #[allow(clippy::type_complexity)]
+    fn key_read_unguarded(
+        &self,
+        t: TableId,
+        def: &rizzdb_core::TableDef,
+        authority: &dyn TableReader,
+        range: &KeyRange,
+        rev: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Key, RowId, Option<Row>)>> {
+        if range.is_empty() || limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let batch = self.engine.work_batch();
+        let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
+        let mut cursor: Option<Key> = None;
+        let mut ask = 0usize;
+        loop {
+            let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
+            let max = need.max(ask).min(batch);
+            let chunk = if rev {
+                authority.key_entries_rev(self.snapshot.read_ts, range, cursor.as_ref(), max)?
+            } else {
+                authority.key_entries(self.snapshot.read_ts, range, cursor.as_ref(), max)?
+            };
+            ask = if chunk.entries.len() < max {
+                max.saturating_mul(2)
+            } else {
+                0
+            };
+            committed.extend(
+                chunk
+                    .entries
+                    .into_iter()
+                    .filter(|(_, id)| !self.writes.contains_key(&(t, *id)))
+                    .map(|(key, id)| (key, id, None)),
+            );
+            // Own writes only add live entries (shadowed committed rows are filtered above), so
+            // the first `limit` unshadowed committed entries suffice.
+            if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
+                break;
+            }
+            cursor = chunk.last;
+        }
+        let own = self
+            .writes
+            .range((t, RowId::new(0))..)
+            .take_while(|((wt, _), _)| *wt == t)
+            .filter_map(|((_, id), op)| match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    let key = def.key_of(row);
+                    range.contains(&key).then(|| (key, *id, Some(row.clone())))
+                }
+                WriteOp::Delete(..) => None,
+            });
+        let mut all: Vec<(Key, RowId, Option<Row>)> = committed.into_iter().chain(own).collect();
+        if rev {
+            all.sort_by(|a, b| b.0.cmp(&a.0));
+        } else {
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        if let Some(n) = limit {
+            all.truncate(n);
+        }
+        Ok(all)
+    }
+
+    /// Reads the primary-key entries in `range` selected by `keep`, with write-set overlay.
+    #[allow(clippy::type_complexity)]
+    fn key_keep_read_unguarded(
+        &self,
+        t: TableId,
+        def: &rizzdb_core::TableDef,
+        authority: &dyn TableReader,
+        range: &KeyRange,
+        keep: &crate::IndexKeep,
+    ) -> Result<Vec<(Key, RowId, Option<Row>)>> {
+        use crate::IndexKeep;
+        let ties = |key: &Key, tie: &std::ops::Range<usize>| {
+            key.decode(def)
+                .map(|tuple| tuple[tie.clone()].to_vec())
+                .unwrap_or_default()
+        };
+        match keep {
+            IndexKeep::All => self.key_read_unguarded(t, def, authority, range, false, None),
+            IndexKeep::First { n: 0, .. } | IndexKeep::Last { n: 0, .. } => Ok(Vec::new()),
+            IndexKeep::First { n, tie } => {
+                if tie.start == 0 && tie.end == def.primary_key.len() {
+                    return self.key_read_unguarded(t, def, authority, range, false, Some(*n));
+                }
+                let mut limit = n.saturating_add(1);
+                loop {
+                    let mut read =
+                        self.key_read_unguarded(t, def, authority, range, false, Some(limit))?;
+                    if read.len() <= *n {
+                        return Ok(read);
+                    }
+                    let at = ties(&read[*n - 1].0, tie);
+                    let mut to = *n;
+                    while to < read.len() && ties(&read[to].0, tie) == at {
+                        to += 1;
+                    }
+                    if to < read.len() || read.len() < limit {
+                        read.truncate(to);
+                        return Ok(read);
+                    }
+                    limit = limit.saturating_mul(2);
+                }
+            }
+            IndexKeep::Last { n, tie } => {
+                if tie.start == 0 && tie.end == def.primary_key.len() {
+                    let mut read =
+                        self.key_read_unguarded(t, def, authority, range, true, Some(*n))?;
+                    read.reverse();
+                    return Ok(read);
+                }
+                let mut limit = n.saturating_add(1);
+                loop {
+                    let mut read =
+                        self.key_read_unguarded(t, def, authority, range, true, Some(limit))?;
+                    if read.len() <= *n {
+                        read.reverse();
+                        return Ok(read);
+                    }
+                    let at = ties(&read[*n - 1].0, tie);
+                    let mut to = *n;
+                    while to < read.len() && ties(&read[to].0, tie) == at {
+                        to += 1;
+                    }
+                    if to < read.len() || read.len() < limit {
+                        read.truncate(to);
+                        read.reverse();
+                        return Ok(read);
+                    }
+                    limit = limit.saturating_mul(2);
+                }
+            }
+        }
+    }
+
+    /// Reads the primary-key range entries selected by `keep` from the key tree and fetches only
+    /// those rows' `columns`, returned as a batch in ascending `RowId` order with write-set
+    /// overlay.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`, `SnapshotTooOld`, or a storage read error.
+    pub fn scan_range_keep_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        keep: &crate::IndexKeep,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        self.guarded(Some(t), || {
+            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            crate::chunked::column_positions(&def, columns, &[])?;
+            let read = self.key_keep_read_unguarded(t, &def, &*authority.reader, range, keep)?;
+            if columns.is_empty() {
+                let mut row_ids: Vec<RowId> = read.into_iter().map(|(_, id, _)| id).collect();
+                row_ids.sort_unstable();
+                return Ok(Batch {
+                    row_ids,
+                    columns: Vec::new(),
+                });
+            }
+            let mut own: Vec<(RowId, &Row)> = read
+                .iter()
+                .filter_map(|(_, id, row)| row.as_ref().map(|r| (*id, r)))
+                .collect();
+            own.sort_unstable_by_key(|(id, _)| *id);
+            let mut ids: Vec<RowId> = read
+                .iter()
+                .filter(|(_, _, row)| row.is_none())
+                .map(|(_, id, _)| *id)
+                .collect();
+            ids.sort_unstable();
+            let committed = if ids.is_empty() {
+                Batch {
+                    row_ids: Vec::new(),
+                    columns: columns
+                        .iter()
+                        .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                        .collect(),
+                }
+            } else {
+                self.fetch_from_store(&*authority.reader, &def, &ids, columns)?
+            };
+            Ok(crate::index::merge_batch(committed, &own, &def, columns))
+        })
+    }
+
+    /// Chunked early-stopping primary-key range scan with a row predicate and `ORDER BY … LIMIT`
+    /// pushdown.
+    ///
+    /// Walks the key tree in ascending (`!desc`) or descending (`desc`) order in bounded chunks,
+    /// applies an optional bitmap `prefilter`, evaluates `predicate` on `predicate_columns` first
+    /// when named, fetches whole rows only for passing entries, and stops once `limit` matching
+    /// rows and any trailing entries sharing the `tie` prefix at the cut have been collected.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `SnapshotTooOld`, or a storage read error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_range_filter_limit(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        prefilter: Option<&crate::BitmapScan>,
+        predicate_columns: &[ColumnId],
+        mut predicate: impl FnMut(&Row) -> bool,
+    ) -> Result<Vec<(RowId, Row)>> {
+        if limit == 0 || range.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.guarded(Some(t), || {
+            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            let allowed = prefilter.and_then(|s| self.bitmap_prefilter(s));
+            if let Some(ref c) = allowed
+                && c.is_empty()
+                && !self.writes.keys().any(|(wt, _)| *wt == t)
+            {
+                return Ok(Vec::new());
+            }
+            let full_pk = tie.start == 0 && tie.end == def.primary_key.len();
+            let ties = |key: &Key| {
+                key.decode(&def)
+                    .map(|tuple| tuple[tie.clone()].to_vec())
+                    .unwrap_or_default()
+            };
+            let mut cur_range = range.clone();
+            let max_chunk = if allowed.is_some() { 8192 } else { 2048 };
+            let mut chunk_size = if allowed.is_some() {
+                limit.saturating_mul(16).clamp(256, 2048)
+            } else {
+                limit.saturating_mul(4).clamp(64, 1024)
+            };
+            let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
+            let mut cutoff_tie: Option<Vec<Value>> = None;
+            let conform = Conformer::of(&def);
+            loop {
+                let mut entries = self.key_read_unguarded(
+                    t,
+                    &def,
+                    &*authority.reader,
+                    &cur_range,
+                    desc,
+                    Some(chunk_size),
+                )?;
+                let fetched_count = entries.len();
+                if fetched_count == 0 {
+                    break;
+                }
+                let last_key = entries[fetched_count - 1].0.clone();
+                let mut done_after_chunk = false;
+                if let Some(ref at) = cutoff_tie
+                    && let Some(pos) = entries.iter().position(|(k, _, _)| ties(k) != *at)
+                {
+                    entries.truncate(pos);
+                    done_after_chunk = true;
+                }
+                if let Some(ref c) = allowed {
+                    entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
+                }
+                if !predicate_columns.is_empty() && !entries.is_empty() {
+                    let mut ids: Vec<RowId> = entries
+                        .iter()
+                        .filter(|(_, _, own)| own.is_none())
+                        .map(|(_, id, _)| *id)
+                        .collect();
+                    ids.sort_unstable();
+                    let mut pass: std::collections::HashSet<RowId> =
+                        std::collections::HashSet::with_capacity(ids.len());
+                    if !ids.is_empty() {
+                        let batch = self.fetch_from_store(
+                            &*authority.reader,
+                            &def,
+                            &ids,
+                            predicate_columns,
+                        )?;
+                        let mut values = vec![Value::Null; def.columns.len()];
+                        for r in 0..batch.row_ids.len() {
+                            for (column, c) in batch.columns.iter().zip(predicate_columns) {
+                                values[c.index()] = column.get(r);
+                            }
+                            if predicate(&Row::new(values.clone())) {
+                                pass.insert(batch.row_ids[r]);
+                            }
+                        }
+                    }
+                    entries.retain(|(_, id, own)| match own {
+                        Some(row) => predicate(row),
+                        None => pass.contains(id),
+                    });
+                    let need = limit.saturating_sub(out.len());
+                    if cutoff_tie.is_none() && need > 0 && entries.len() > need {
+                        if full_pk {
+                            entries.truncate(need);
+                            done_after_chunk = true;
+                        } else {
+                            let at = ties(&entries[need - 1].0);
+                            if let Some(end) =
+                                entries[need..].iter().position(|(k, _, _)| ties(k) != at)
+                            {
+                                entries.truncate(need + end);
+                                done_after_chunk = true;
+                            }
+                        }
+                    }
+                }
+                if !entries.is_empty() {
+                    let mut ids: Vec<RowId> = entries
+                        .iter()
+                        .filter(|(_, _, own)| own.is_none())
+                        .map(|(_, id, _)| *id)
+                        .collect();
+                    ids.sort_unstable();
+                    let fetched: std::collections::HashMap<RowId, Row> = if ids.is_empty() {
+                        std::collections::HashMap::new()
+                    } else {
+                        authority
+                            .reader
+                            .multi_get(self.snapshot.read_ts, &ids, Projection::Rows)?
+                            .into_rows()
+                            .into_iter()
+                            .map(|(id, _, row)| (id, conform.row(row)))
+                            .collect()
+                    };
+                    for (key, id, own) in entries {
+                        let row = match own {
+                            Some(row) => row,
+                            None => match fetched.get(&id) {
+                                Some(row) => row.clone(),
+                                None => self.missing_index_row(id)?,
+                            },
+                        };
+                        if let Some(ref at) = cutoff_tie {
+                            if ties(&key) != *at {
+                                return Ok(out);
+                            }
+                            if predicate(&row) {
+                                out.push((id, row));
+                            }
+                        } else if predicate(&row) {
+                            out.push((id, row));
+                            if out.len() == limit {
+                                if full_pk {
+                                    return Ok(out);
+                                }
+                                cutoff_tie = Some(ties(&key));
+                            }
+                        }
+                    }
+                }
+                if done_after_chunk || fetched_count < chunk_size {
+                    break;
+                }
+                if desc {
+                    cur_range.upper = std::ops::Bound::Excluded(last_key);
+                } else {
+                    cur_range.lower = std::ops::Bound::Excluded(last_key);
+                }
+                chunk_size = chunk_size.saturating_mul(2).min(max_chunk);
+            }
+            Ok(out)
+        })
+    }
+
     /// [`Txn::scan_range`] as one batch of `columns`, in the storage's key order: `None` when
     /// the transaction has writes to `t` (their overlay is on rows) or `t` is not
     /// column-primary: read [`Txn::scan_range`].
