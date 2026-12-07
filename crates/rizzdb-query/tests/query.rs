@@ -194,10 +194,19 @@ fn selection_rules_and_explain() {
         ),
         "Project [id, category, value, payload]\n  Filter (category = 'books')\n    RowPointLookup items key=3\n"
     );
-    // Rule 2: index equality. Phase 24 (item 8b): automatically only within the selectivity
-    // rule's fraction; 'books' holds 3 of the 6 rows, within the row fraction 0.7 against the
-    // row scan (item 9: the bitmap scan fetches from the row store), so the exact bitmap scan
-    // answers the conjunct, as it does forced.
+    // Rule 2: index equality. Automatically only within the cost model's crossover: 'café'
+    // holds 1 of the 6 rows (16.7 %, below the ~22 % row-primary crossover), so the automatic
+    // plan is the exact bitmap scan; 'books' holds 3 of 6 (50 %) and uses TableColumnsScan
+    // unless forced.
+    assert_eq!(
+        plan_text(
+            &e,
+            &q.clone()
+                .filter(col("category").eq(lit("café")))
+                .select(["id"])
+        ),
+        "Project [id]\n  BitmapScan items_category in ('café') est=1\n"
+    );
     assert_eq!(
         plan_text(
             &e,
@@ -205,7 +214,7 @@ fn selection_rules_and_explain() {
                 .filter(col("category").eq(lit("books")))
                 .select(["id"])
         ),
-        "Project [id]\n  BitmapScan items_category in ('books') est=3\n"
+        "Project [id]\n  TableColumnsScan items pushdown=category in ['books', 'books']\n"
     );
     assert_eq!(
         plan_text(
@@ -315,7 +324,7 @@ fn forced_paths_fail_instead_of_falling_back() {
     e.rebuild_index(rizzdb_core::IndexId::ZERO);
     let tx = e.begin();
     let q = Query::table("items")
-        .filter(col("category").eq(lit("books")))
+        .filter(col("category").eq(lit("café")))
         .agg(count_star());
     assert!(matches!(
         execute(&tx, &q.clone().force_access_path(AccessPath::Index)),
@@ -326,12 +335,12 @@ fn forced_paths_fail_instead_of_falling_back() {
         (trace.path, trace.fallback),
         (AccessPath::TableColumns, false)
     );
-    assert_eq!(result.to_rows(), vec![vec![Value::Int64(4)]]);
+    assert_eq!(result.to_rows(), vec![vec![Value::Int64(1)]]);
     drop(tx);
     catch_up(&e);
     let (_, trace) = execute_traced(&e.begin(), &q).unwrap();
-    // Phase 24: 'books' holds 4 of the 7 rows, within the row fraction 0.7 against the row
-    // scan, so the caught-up automatic plan is the bitmap scan again, without a fallback.
+    // 'café' holds 1 of the 7 rows (14.3 %, below the ~20 % row-primary COUNT(*) crossover),
+    // so the caught-up automatic plan is the bitmap scan again, without a fallback.
     assert_eq!((trace.path, trace.fallback), (AccessPath::Index, false));
     // Review of items 7–8b (L3): a selective value (1 'café' row of 507, within both
     // fractions: the column fraction 0.02 of Phase 25a item A10b admits 10.14 rows) is a caught-up automatic

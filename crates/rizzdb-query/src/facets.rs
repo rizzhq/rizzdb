@@ -962,7 +962,7 @@ impl<'p> Counter<'p> {
 
 fn scan_counts(reader: &impl Reader, plan: &FacetPlan) -> Result<FacetCounts> {
     let mut counter = Counter::new(plan);
-    let stream = if plan.def.storage == TableStorage::Column {
+    let stream = if plan.def.storage != TableStorage::Reference {
         reader.table_columns(plan.table, &plan.needed, &[])?
     } else {
         reader.rows(plan.table, &plan.needed)?
@@ -1674,7 +1674,7 @@ fn candidate_batches<'r>(
             Err(e) => return Err(e),
         }
     }
-    if plan.def.storage == TableStorage::Column {
+    if plan.def.storage != TableStorage::Reference {
         reader.table_columns(plan.table, columns, &[])
     } else {
         reader.rows(plan.table, columns)

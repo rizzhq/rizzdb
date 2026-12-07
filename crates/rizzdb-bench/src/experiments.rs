@@ -3472,10 +3472,7 @@ pub fn facet_sel(
         if *kind == SEL_PROJ_KIND {
             continue; // Phase 25b (decision 15(b)): not swept
         }
-        let scan_path = match *kind {
-            "row" => AccessPath::Row,
-            _ => AccessPath::TableColumns,
-        };
+        let scan_path = AccessPath::TableColumns;
         // Phase 24b item 10: by position (the one-index `facet_counts` reads position 0).
         let cardinality = |i: IndexColumn, v: i64| {
             tx.facet_counts_filtered(&rizzdb_txn::FacetRequest {
