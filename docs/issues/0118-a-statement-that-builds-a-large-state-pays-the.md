@@ -8,6 +8,7 @@ depends: []
 split-from: ISS-0114
 created: 2026-12-05
 closed: 2026-12-06
+adrs: [ADR-0045]
 ---
 
 # ISS-0118 — A statement that builds a large state pays the system for its memory again every time: the binaries' allocator

@@ -7,6 +7,7 @@ milestone: MS-0017
 depends: [ISS-0148, ISS-0149]
 created: 2026-12-07
 closed: 2026-12-07
+adrs: [ADR-0048]
 ---
 
 # ISS-0150 — Migrate Store, Admin, and Monitoring frontend to shared Preact + TypeScript + Vite

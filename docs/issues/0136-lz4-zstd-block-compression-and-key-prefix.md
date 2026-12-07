@@ -7,6 +7,7 @@ milestone: MS-0014
 depends: []
 created: 2026-12-07
 closed: 2026-12-07
+adrs: [ADR-0014, ADR-0029]
 ---
 
 # ISS-0136 — LZ4/Zstd block compression and key prefix compression for row and index runs

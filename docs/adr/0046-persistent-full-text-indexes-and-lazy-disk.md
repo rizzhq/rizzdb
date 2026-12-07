@@ -1,0 +1,65 @@
+---
+id: ADR-0046
+title: "Persistent full-text indexes and lazy disk format v3"
+status: accepted
+created: 2026-12-07
+issues: [ISS-0027, ISS-0030, ISS-0140]
+---
+
+# ADR-0046 — Persistent full-text indexes and lazy disk format v3
+
+- **Related:** ADR-0011 (I/O only through `Vfs`), ADR-0022 (persisted secondary representations),
+  ADR-0032 (filtered facet counts)
+
+## Context
+
+Catalog search and log exploration need native full-text search (tokenization, prefix matching,
+typo fallback, BM25 ranking, and roaring-bitmap intersection with facet filters) inside RizzDB's
+single-MVCC-core engine and tight memory budgets (e.g., 1M products with 2M unique SKU terms in
+512 MiB RAM, with sub-5 ms database open). The initial eager `.fts` formats (v1/v2) deserialized
+every term and roaring bitmap into an in-memory `BTreeMap` on `Engine::open()`, taking ~102 ms at
+200k docs and >380 MiB of heap at 1M docs.
+
+## Decision
+
+1. **Engine-managed persistent index (`crates/rizzdb-txn/src/fts.rs`).** Each `IndexKind::Fulltext`
+   index (`CREATE FULLTEXT INDEX`) is maintained automatically on commits by `FtsStore` and
+   persisted as a CRC32C-checked `fts-{id:08}.fts` file through `Vfs` on creation, `checkpoint()`,
+   and `close()` (serialized per index via `LiveFts::persist_lock`). `Engine::open()` loads the
+   file when `persisted_ts >= visible_ts` and falls back to rebuilding from the recovered table
+   when missing, stale, older-version, or corrupted.
+2. **Lazy disk-backed `.fts` format v3 (`RZFTS003`, `crates/rizzdb-index/src/fts.rs`).**
+   `FtsIndex::write_with_ts` streams a single sequential file: a 12-byte header (`RZFTS003` +
+   version `3`), CRC32C-checked dense `doc_lengths`, interleaved CRC32C-checked multi-doc roaring
+   postings and 128-term front-coded dictionary blocks (with singleton `df == 1` postings inlined
+   as a 4-byte `doc_id` inside the dictionary entry — zero posting-section bytes and zero extra
+   I/O), a CRC32C-checked sparse block index (`O(vocab / 128)`), and a 76-byte CRC32C-checked
+   footer.
+3. **Bounded on-demand caches + live delta.** `FtsIndex::open_reader` reads only the header,
+   footer, `doc_lengths`, and sparse index at open. Dictionary blocks (`MAX_CACHED_DICT_BLOCKS =
+   64`) and posting bitmaps (`MAX_CACHED_POSTINGS = 256` / `MAX_CACHED_POSTING_BYTES = 8 MiB`)
+   load lazily on query. Live commits write into an in-memory delta plus tombstone bitmap overlaid
+   on the immutable disk base and stream-merged on checkpoint.
+4. **Normalization, typo fallback, and ranking.** Text is ASCII-lowercased, Latin-diacritic
+   folded, hyphen-compound folded, and light-English-plural stemmed (`tokenize`, `stem`). Queries
+   combine multi-token AND, bounded prefix expansion (`MAX_PREFIX_EXPANSIONS = 64`), edit-distance-1
+   typo fallback (probing exact distance-1 candidates against the sparse index above
+   `TYPO_SCAN_VOCAB_LIMIT = 4_096`), and BM25 (`k1 = 1.2`, `b = 0.75`, 2× title boost, capped at
+   `MAX_BM25_CANDIDATES = 40_000` while returning exact `total_hits` and `matched_bitmap`).
+
+## Alternatives considered
+
+- **External search engine (Tantivy / Meilisearch):** violates the single-MVCC-core thesis and
+  adds cross-system synchronization and deployment overhead.
+- **Eager in-memory `BTreeMap` (`.fts` v1/v2):** blows cold-start latency and heap limits on
+  high-cardinality vocabularies (unique SKUs, log payloads).
+- **OS `mmap` or full-file startup prefetch:** bypasses `Vfs` (`ADR-0011`) and leaves page-cache
+  memory unbounded in 512 MiB containers.
+
+## Consequences
+
+- FTS open footprint at 1M products / 2M terms drops to ~3.7 MiB heap (`ISS-0140`), keeping total
+  container RSS well below 512 MiB while preserving roaring-bitmap integration with facet queries.
+- `.fts` v1/v2 files are automatically rebuilt to v3 on open; no manual migration is required.
+- Future `MS-0015` work (incremental `O(terms)` deletes/updates, Block-Max WAND exact top-K BM25,
+  FST Levenshtein automaton) will amend this ADR if the on-disk format or ranking contract changes.

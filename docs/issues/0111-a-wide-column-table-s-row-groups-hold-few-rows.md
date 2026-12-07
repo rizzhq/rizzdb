@@ -8,6 +8,7 @@ milestone: MS-0008
 depends: []
 split-from: ISS-0099
 created: 2026-12-05
+adrs: [ADR-0034]
 ---
 
 # ISS-0111 — A wide column table's row groups hold few rows, so a scan pays each dictionary many times

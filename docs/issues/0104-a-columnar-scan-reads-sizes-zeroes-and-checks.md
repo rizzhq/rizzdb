@@ -8,6 +8,7 @@ milestone: MS-0008
 depends: []
 split-from: ISS-0094
 created: 2026-12-05
+adrs: [ADR-0034]
 ---
 
 # ISS-0104 — A columnar scan reads, sizes, zeroes and checks every chunk again on each scan

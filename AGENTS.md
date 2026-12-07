@@ -12,13 +12,30 @@
   subjects end with `(ISS-NNNN)`. History (milestones P0–P4, Phases 0–71, old reviews and
   results): `docs/archive/`.
 - How work is done: [docs/development-process.md](docs/development-process.md)
-- Decisions: `ADR-NNNN` in [docs/adr/](docs/adr/README.md), records like issues. An accepted ADR's
-  body is not rewritten; cuts and changes are dated amendments in the same commit.
+- Decisions: `ADR-NNNN` in [docs/adr/](docs/adr/README.md), records like issues. Write a concise
+  ADR (`scripts/records.py adr new "Title" --issue ISS-NNNN`, ~30–60 lines like `ADR-0045`) or a
+  dated amendment (`### YYYY-MM-DD, ISS-NNNN`) in the same commit whenever a change makes or alters
+  a significant architectural, design, contract, or stack decision — anything that shapes future
+  work, crosses subsystem boundaries, commits to a persisted/wire/public contract, or deliberately
+  rejects a major alternative (for example: on-disk or wire formats, crate/subsystem boundaries,
+  public API or SQL/DDL semantics, concurrency/recovery/memory-budget mechanisms, toolchain/stack
+  choices, or deliberate non-choices like `ADR-0045`). Skip ADRs for local optimizations within an
+  existing design, bug fixes, and UI polish. An accepted ADR's body is never rewritten.
 - Identifiers: milestone `MS-NNNN`, issue `ISS-NNNN`, decision `ADR-NNNN`, rule `G7`, everywhere in that form; code
   comments cite decisions and rules, not issues or phases
   ([identifiers](docs/development-process.md#identifiers))
-- Noticed friction in the process or tooling? Add a dated entry to [docs/suggestions.md](docs/suggestions.md)
-  (its form is at the top); an engine defect or idea is an issue (`scripts/records.py issue new`).
+- Suggestion box ([docs/suggestions.md](docs/suggestions.md)): noticed friction in the process,
+  tooling, tests, or docs, or a small out-of-scope nit? Log it right away with
+  `scripts/records.py suggest ISS-NNNN "What happened, what it cost, what would avoid it"` (do not
+  fix out-of-scope nits inside the current issue). Engine defects and features are issues
+  (`scripts/records.py issue new`). Triage happens at **milestone close or once ≥ 5 open entries
+  accumulate** (whichever comes first).
+- Issue close checklist (do not rely on `.claude/skills/` alone): write `## Outcome`, run
+  `scripts/records.py issue close ISS-NNNN` (check its closeout reminders), add or amend an ADR if
+  a significant decision was made or changed, update `README.md` if crates/architecture/public
+  capabilities changed, run the full closeout checks, and include a 1-line
+  `Friction / suggestions:` line in the close report (listing entries added to `docs/suggestions.md`,
+  or `none`).
 - Engine changes help every user, not a benchmark or the demo: no special case for one query,
   schema or dataset, no default tuned to one deployment
   ([process, "Measurements"](docs/development-process.md#measurements)).
@@ -47,7 +64,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --lib --bins -- -D warnings   # no dev-dependency, so no `testing` feature
 cargo xtask check-disallowed
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-scripts/records.py check   # issues and ADRs: front matter, ids, references
+scripts/records.py check   # issues, ADRs, and suggestion box (prints open suggestion count)
 cargo nextest run --workspace --profile ci   # fast tier: skips bench/stress/slow_ tests, fails tests > 15 s (.config/nextest.toml)
 ```
 
@@ -74,9 +91,11 @@ RIZZDB_STORAGE=column cargo nextest run --workspace   # new tables column-primar
 When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.py` (`bash -n`, `shellcheck`,
 `ruff`, `py_compile`).
 
-When `crates/rizzdb-demo-shop/assets/` changes: run `node --check crates/rizzdb-demo-shop/assets/app.js`
-and an interactive headless-browser walkthrough (Playwright + Chrome) capturing and visually
-inspecting screenshots of the key views/interactions with zero console/page errors before pushing.
+When `web/` or frontend assets change (CI: `frontend` job in `ci.yml`): run
+`(cd web && npm run check)` (`tsc --noEmit` + Vite build into `crates/rizzdb-demo-shop/assets/`
+and `crates/rizzdb-otel/assets/`), commit the rebuilt assets, and run an interactive
+headless-browser walkthrough (Playwright + Chrome) capturing and visually inspecting screenshots
+of the key views/interactions with zero console/page errors before pushing.
 
 Source lints and the line count are Rust (`tools/xtask`, tested with the workspace):
 `cargo xtask check-disallowed`, `cargo xtask count-lines`. Scripts are Python; the only shell

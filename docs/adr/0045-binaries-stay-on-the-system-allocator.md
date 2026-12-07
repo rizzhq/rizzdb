@@ -3,6 +3,7 @@ id: ADR-0045
 title: "Binaries stay on the system allocator"
 status: accepted
 created: 2026-12-06
+issues: [ISS-0118]
 ---
 
 # ADR-0045 — Binaries stay on the system allocator

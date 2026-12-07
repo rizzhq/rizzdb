@@ -7,6 +7,7 @@ milestone: MS-0014
 depends: []
 created: 2026-12-07
 closed: 2026-12-07
+adrs: [ADR-0025, ADR-0029]
 ---
 
 # ISS-0134 — Per-column DESC ordering in ordered indexes for mixed-direction ORDER BY LIMIT pushdown

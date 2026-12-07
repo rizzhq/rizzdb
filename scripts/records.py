@@ -16,22 +16,30 @@ Usage:
   scripts/records.py {issue|milestone|adr} next-id
   scripts/records.py issue new TITLE --priority P1 [--milestone MS-NNNN] [--depends ISS-0044,...]
                      [--split-from ISS-0044]
-  scripts/records.py {milestone|adr} new TITLE
-      Write the record with the next free id and print its path.
+  scripts/records.py adr new TITLE [--issue ISS-NNNN[,...]]
+      Write the record with the next free id and print its path. For an ADR, `--issue` sets
+      `issues: [...]` and appends the new ADR id to each named issue's `adrs:` front matter.
+  scripts/records.py milestone new TITLE
+      Write the milestone record with the next free id and print its path.
   scripts/records.py issue start ISS-NNNN
       Set a planned issue `in-progress` (commit it with the first work); names any other issue
       already in progress, which another session may be working on.
   scripts/records.py issue close ISS-NNNN
-      Set an open issue `done` with today's `closed: YYYY-MM-DD` (requires `## Outcome`).
+      Set an open issue `done` with today's `closed: YYYY-MM-DD` (requires `## Outcome`), and
+      print closeout reminders (ADR link check, open suggestion count) on stderr.
+  scripts/records.py suggest CONTEXT TEXT
+      Append `- YYYY-MM-DD (CONTEXT): TEXT` under `## Open` in docs/suggestions.md after
+      checking that every referenced record id exists.
   scripts/records.py check
       Every record parses and has allowed values, its heading and sections; ids are unique and
       match the file names; every reference in a front matter names a record of its kind that
       exists; every ADR that amends another is listed in that ADR's `amended-by`; at most one
       milestone is active; every entry of docs/suggestions.md's `## Open` has its form
-      (`- YYYY-MM-DD (context): text`) and names only records that exist. Exit status 1 with
-      the errors otherwise. Also: no open issue's `## Goal` is still the text `issue new`
-      writes, and no commit of `origin/main..HEAD` (or HEAD alone) works on an issue (its
-      subject ends `(ISS-NNNN)`) that is still `planned` (`issue start` it).
+      (`- YYYY-MM-DD (context): text`) and names only records that exist. Prints the open
+      suggestion count alongside `ok`. Exit status 1 with the errors otherwise. Also: no open
+      issue's `## Goal` is still the text `issue new` writes, and no commit of `origin/main..HEAD`
+      (or HEAD alone) works on an issue (its subject ends `(ISS-NNNN)`) that is still `planned`
+      (`issue start` it).
 """
 
 from __future__ import annotations
@@ -329,16 +337,41 @@ def close(records: list[Record], rid: str, today: str | None = None) -> Path:
 
 
 SUGGESTION = re.compile(r"- \d{4}-\d\d-\d\d \([^)]+\): \S")
+SUGGESTION_TRIAGE_THRESHOLD = 5
+STRUCTURAL_HINTS = (
+    "Cargo.toml",
+    "web/package.json",
+    "/codec.rs",
+    "/format.rs",
+    "/fts.rs",
+    "/schema.rs",
+    "/wire.rs",
+)
+
+
+def _open_suggestion_lines(text: str) -> tuple[bool, list[str]]:
+    _, found, rest = text.partition("\n## Open\n")
+    if not found:
+        return False, []
+    return True, rest.split("\n## ")[0].splitlines()
+
+
+def count_suggestions(text: str) -> int:
+    """Number of open `- ` entries under `## Open` in docs/suggestions.md."""
+    found, lines = _open_suggestion_lines(text)
+    if not found:
+        return 0
+    return sum(1 for line in lines if line.startswith("- "))
 
 
 def check_suggestions(text: str, ids: set[str]) -> list[str]:
     """The entries under `## Open` of the suggestion box: each starts `- YYYY-MM-DD (context): `,
     continues on lines indented by two spaces, and names only records that exist."""
     errors = []
-    _, found, rest = text.partition("\n## Open\n")
+    found, lines = _open_suggestion_lines(text)
     if not found:
         return ["suggestions.md: no '## Open' section"]
-    for n, line in enumerate(rest.split("\n## ")[0].splitlines(), 1):
+    for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
         if line.startswith("- ") and not SUGGESTION.match(line):
@@ -349,6 +382,100 @@ def check_suggestions(text: str, ids: set[str]) -> list[str]:
             if ref.group(0) not in ids:
                 errors.append(f"suggestions.md: {ref.group(0)} does not exist")
     return errors
+
+
+def add_suggestion(path: Path, context: str, text: str, ids: set[str],
+                   today: str | None = None) -> str:
+    """Append a dated entry under `## Open` in docs/suggestions.md and return the line written."""
+    ctx = " ".join(context.split())
+    body = " ".join(text.split())
+    if not ctx or ")" in ctx:
+        raise ValueError("context must be non-empty and contain no ')'")
+    if not body:
+        raise ValueError("suggestion text must be non-empty")
+    date = today or datetime.datetime.now(datetime.UTC).date().isoformat()
+    entry = f"- {date} ({ctx}): {body}"
+    for ref in REF.finditer(entry):
+        if ref.group(0) not in ids:
+            raise ValueError(f"{ref.group(0)} does not exist")
+    content = path.read_text(encoding="utf-8")
+    before, found, after = content.partition("\n## Open\n")
+    if not found:
+        raise ValueError(f"{path.name}: no '## Open' section")
+    open_block, sep, tail = after.partition("\n## ")
+    stripped = open_block.rstrip("\n")
+    if stripped:
+        new_open = stripped + "\n" + entry + "\n"
+    else:
+        new_open = "\n" + entry + "\n"
+    updated = before + "\n## Open\n" + new_open + (("\n## " + tail) if sep else "")
+    path.write_text(updated, encoding="utf-8")
+    return entry
+
+
+def link_issue_adr(issue_path: Path, adr_id: str) -> bool:
+    """Add `adr_id` to an issue's `adrs: [...]` front matter; returns True if modified."""
+    text = issue_path.read_text(encoding="utf-8")
+    m = re.match(r"(---\n)(.*?)(\n---\n.*)", text, re.DOTALL)
+    if not m:
+        raise ValueError(f"{issue_path.name}: no front matter")
+    fm_lines = m.group(2).split("\n")
+    for idx, line in enumerate(fm_lines):
+        if line.startswith("adrs:"):
+            existing = [f"{p}-{n}" for p, n in REF.findall(line)]
+            if adr_id in existing:
+                return False
+            existing.append(adr_id)
+            fm_lines[idx] = "adrs: " + ref_list(existing)
+            issue_path.write_text(m.group(1) + "\n".join(fm_lines) + m.group(3), encoding="utf-8")
+            return True
+    fm_lines.append(f"adrs: [{adr_id}]")
+    issue_path.write_text(m.group(1) + "\n".join(fm_lines) + m.group(3), encoding="utf-8")
+    return True
+
+
+def working_paths() -> list[str]:
+    """Paths touched in unpushed commits or the current working tree (best effort)."""
+    paths: set[str] = {p for _, ps in unpushed_commits() for p in ps}
+    p = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"],
+                       capture_output=True, text=True, check=False)
+    if p.returncode == 0:
+        for line in p.stdout.splitlines():
+            if len(line) > 3:
+                paths.add(line[3:].split(" -> ")[-1].strip())
+    return sorted(paths)
+
+
+def close_reminders(record: Record, open_suggestions: int,
+                    paths: list[str] | None = None) -> list[str]:
+    """Non-blocking closeout reminders for ADR coverage and the suggestion box."""
+    notes: list[str] = []
+    if not record.refs("adrs"):
+        touched = [
+            p for p in (paths or [])
+            if any(p == h or p.endswith(h) for h in STRUCTURAL_HINTS)
+        ]
+        if touched:
+            sample = ", ".join(touched[:4]) + ("…" if len(touched) > 4 else "")
+            notes.append(
+                f"no 'adrs:' linked and changes touch {sample} — check whether an ADR or "
+                f"amendment is needed (scripts/records.py adr new TITLE --issue {record.id})"
+            )
+        else:
+            notes.append(
+                f"no 'adrs:' linked — if {record.id} made or changed a lasting design, "
+                f"contract, or stack decision, add or amend an ADR"
+            )
+    triage = (
+        f"triage due (>= {SUGGESTION_TRIAGE_THRESHOLD})"
+        if open_suggestions >= SUGGESTION_TRIAGE_THRESHOLD
+        else f"triage at milestone close or >= {SUGGESTION_TRIAGE_THRESHOLD}"
+    )
+    notes.append(
+        f"suggestions box has {open_suggestions} open ({triage}); include "
+        "'Friction / suggestions:' in the close report"
+    )
+    return notes
 
 
 def next_id(records: list[Record]) -> int:
@@ -409,12 +536,14 @@ def ref_list(items: list[str]) -> str:
 
 
 def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
-        directory: Path | None = None, today: str | None = None) -> Path:
+        directory: Path | None = None, today: str | None = None,
+        issues_records: list[Record] | None = None) -> Path:
     n = next_id(records)
     rid = f"{kind.prefix}-{n:04d}"
     title = title.replace('"', "'")
     date = today or datetime.datetime.now(datetime.UTC).date().isoformat()
     lines = ["---", f"id: {rid}", f'title: "{title}"']
+    linked_issues: list[Record] = []
     if kind is ISSUE:
         priority = options.get("priority", "")
         if priority not in PRIORITIES:
@@ -434,7 +563,21 @@ def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
                   "## Goal", "", "Why this milestone, and what will be true at its end. Exit criteria",
                   "and a protocol are set with the user before it becomes active.", ""]
     else:
-        lines += ["status: proposed", f"created: {date}", "---", "", f"# {rid} — {title}", ""]
+        lines += ["status: proposed", f"created: {date}"]
+        if options.get("issue"):
+            raw = options["issue"]
+            issue_ids = [f"{p}-{x}" for p, x in REF.findall(raw)]
+            leftover = REF.sub("", raw).replace(",", "").strip()
+            if not issue_ids or leftover or any(not i.startswith("ISS-") for i in issue_ids):
+                raise ValueError(f"--issue {raw!r} is not one or more ISS-NNNN")
+            if issues_records is not None:
+                by_id = {r.id: r for r in issues_records if r.kind is ISSUE}
+                for iid in issue_ids:
+                    if iid not in by_id:
+                        raise ValueError(f"issue {iid!r} does not exist")
+                    linked_issues.append(by_id[iid])
+            lines.append("issues: " + ref_list(issue_ids))
+        lines += ["---", "", f"# {rid} — {title}", ""]
         for section, text in [
             ("Context", "What problem forces a decision now? Which constraints apply?"),
             ("Decision", "The decision, stated so that an implementer can follow it."),
@@ -444,6 +587,8 @@ def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
             lines += [f"## {section}", "", text, ""]
     path = (directory or kind.directory) / f"{n:04d}-{slug(title)}.md"
     path.write_text("\n".join(lines), encoding="utf-8")
+    for issue_rec in linked_issues:
+        link_issue_adr(issue_rec.path, rid)
     return path
 
 
@@ -465,14 +610,24 @@ def main(argv: list[str]) -> int:
             errors = check(records) + check_open_goals(records)
             errors += check_commits(records, unpushed_commits())
             suggestions = ROOT / "docs/suggestions.md"
+            open_suggestions = 0
             if suggestions.exists():
-                errors += check_suggestions(suggestions.read_text(encoding="utf-8"),
-                                            {r.id for r in records})
+                sug_text = suggestions.read_text(encoding="utf-8")
+                errors += check_suggestions(sug_text, {r.id for r in records})
+                open_suggestions = count_suggestions(sug_text)
             for e in errors:
                 print(e, file=sys.stderr)
             if errors:
                 return 1
-            print(f"records: {len(records)} ok")
+            suffix = " — triage due" if open_suggestions >= SUGGESTION_TRIAGE_THRESHOLD else ""
+            print(f"records: {len(records)} ok (suggestions: {open_suggestions} open{suffix})")
+            return 0
+        if argv[:1] == ["suggest"]:
+            if len(argv) != 3:
+                raise ValueError("suggest takes CONTEXT TEXT")
+            suggestions = ROOT / "docs/suggestions.md"
+            ids = {r.id for r in load_all()}
+            print(add_suggestion(suggestions, argv[1], argv[2], ids))
             return 0
         if len(argv) < 2 or argv[0] not in KINDS:
             print(__doc__, file=sys.stderr)
@@ -507,12 +662,22 @@ def main(argv: list[str]) -> int:
         elif cmd == "close" and kind is ISSUE:
             if len(args) != 1:
                 raise ValueError("close takes one ISS-NNNN")
-            print(close(records, args[0]).relative_to(ROOT))
+            path = close(records, args[0])
+            print(path.relative_to(ROOT))
+            closed_rec = parse(ISSUE, path)
+            suggestions = ROOT / "docs/suggestions.md"
+            open_suggestions = (
+                count_suggestions(suggestions.read_text(encoding="utf-8"))
+                if suggestions.exists()
+                else 0
+            )
+            for note in close_reminders(closed_rec, open_suggestions, working_paths()):
+                print(f"closeout: {note}", file=sys.stderr)
         elif cmd == "next-id":
             print(f"{kind.prefix}-{next_id(records):04d}")
         elif cmd == "new":
             options = {}
-            for name in ("priority", "milestone", "depends", "split-from"):
+            for name in ("priority", "milestone", "depends", "split-from", "issue"):
                 value = option(args, f"--{name}")
                 if value is not None:
                     options[name] = value
@@ -520,7 +685,8 @@ def main(argv: list[str]) -> int:
                 raise ValueError(f"milestone {options['milestone']!r} does not exist")
             if len(args) != 1:
                 raise ValueError("new takes one TITLE")
-            print(new(kind, records, args[0], options).relative_to(ROOT))
+            issues_records = load(ISSUE) if kind is ADR and options.get("issue") else None
+            print(new(kind, records, args[0], options, issues_records=issues_records).relative_to(ROOT))
         else:
             raise ValueError(f"unknown command {cmd!r}")
     except ValueError as e:
@@ -531,3 +697,4 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+

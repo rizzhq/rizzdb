@@ -21,8 +21,10 @@ scripts/records.py milestone list --all            # every milestone
 scripts/records.py issue list --all --status done  # what was done
 scripts/records.py adr list                        # current decisions (`--all` adds superseded)
 scripts/records.py issue new "Title" --priority P1 --milestone MS-0006 --split-from ISS-0044
-scripts/records.py adr new "Title"
-scripts/records.py check                           # before every push
+scripts/records.py issue close ISS-0045            # sets done/closed + prints closeout reminders
+scripts/records.py adr new "Title" --issue ISS-0045
+scripts/records.py suggest ISS-0045 "What happened, what it cost, what would avoid it"
+scripts/records.py check                           # before every push (prints open suggestions)
 ```
 
 Read a record's file for its text; grep the front matter for anything the list does not show
@@ -58,13 +60,16 @@ default tuned to one deployment (`docs/development-process.md#measurements`).
 
 ## Close an issue
 
-In the closing commit: `status: done`, `closed: <date>`, a `## Outcome` (delivered as
-specified or what differed; measurements before and after with their protocol; the gate the
-claim rests on), each follow-up filed with `issue new` (`--split-from` this issue), and
-`README.md` updated if architecture, crates or public capabilities changed. Then the full
-checks of `AGENTS.md` and a short report to the user. The report lists the entries added to
-`docs/suggestions.md` since the last close, each with a proposed disposition. Apply the user's
-decisions in one commit that deletes the decided entries and names where each one went.
+In the closing commit: write `## Outcome` (delivered as specified or what differed; measurements
+before and after with their protocol; the gate the claim rests on), run
+`scripts/records.py issue close ISS-NNNN` (sets `status: done`, `closed: <date>`, and prints
+closeout reminders), add or amend an ADR if a significant decision was made or changed, file each
+follow-up with `issue new` (`--split-from` this issue), and update `README.md` if architecture,
+crates or public capabilities changed. Then run the full checks of `AGENTS.md` and send a short
+report to the user including a 1-line `Friction / suggestions:` line (entries added to
+`docs/suggestions.md`, or `none`). Full suggestion-box triage happens at milestone close or once
+≥ 5 open entries accumulate (whichever comes first), with the user's decisions applied in one
+commit that deletes the decided entries and names where each one went.
 
 An issue is one deliverable with a checkable goal: split a list of loosely related items into
 several issues.
@@ -78,12 +83,15 @@ the choice of the next active one wait for the user (then update `docs/roadmap.m
 
 ## Decisions
 
-Write an ADR (`adr new`, then fill Context, Decision, Alternatives, Consequences) for a decision
-that would be painful to reverse; set `issues: [ISS-NNNN]` and `status: accepted` when accepted.
-An accepted ADR's body is never rewritten: a change is a dated entry under `## Amendments`
-(`### YYYY-MM-DD, ISS-NNNN`) plus `amended-by`/`superseded-in-part-by` in its front matter when
-another ADR makes it; a reversal is a new ADR and `status: superseded`, `superseded-by` in the
-old one.
+Write a concise ADR (`scripts/records.py adr new "Title" --issue ISS-NNNN`, ~30–60 lines like
+`ADR-0045`, then fill Context, Decision, Alternatives, Consequences and set `status: accepted`) or
+a dated amendment whenever a change makes or alters a significant architectural, design, contract,
+or stack decision — anything that shapes future work, crosses subsystem boundaries, commits to a
+persisted/wire/public contract, or deliberately rejects a major alternative. Skip ADRs for local
+optimizations within an existing design, bug fixes, and UI polish. An accepted ADR's body is never
+rewritten: a change is a dated entry under `## Amendments` (`### YYYY-MM-DD, ISS-NNNN`) plus
+`amended-by`/`superseded-in-part-by` in its front matter when another ADR makes it; a reversal is
+a new ADR and `status: superseded`, `superseded-by` in the old one.
 
 ## Code comments
 

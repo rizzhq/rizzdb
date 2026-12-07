@@ -7,6 +7,7 @@ milestone: MS-0012
 depends: []
 created: 2026-12-06
 closed: 2026-12-06
+adrs: [ADR-0047]
 ---
 
 # ISS-0130 — OTel observability backend, Monitoring UI, and demo-shop dogfooding

@@ -17,13 +17,14 @@ the user.
 - changing a measurement protocol after its data has been seen.
 
 **At each issue close** the coordinator sends the user a short report: the criteria with
-verdicts, what was cut or missed, anything the user should know, and the
-[suggestion box](suggestions.md)'s entries added since the last close, each with a proposed
-disposition (an issue, a process or tooling change, a merge, or a drop with its reason). The
-user decides the dispositions, and one commit applies them. The next issue may start
-meanwhile. **A milestone close waits for the user:** the coordinator measures its exit
-criteria by its protocol, writes its outcome and asks; the user closes it and makes the next
-one active.
+verdicts, what was cut or missed, anything the user should know, and a 1-line
+`Friction / suggestions:` line naming any entries added to the [suggestion box](suggestions.md)
+(or `none`). **Suggestion-box triage** runs at each milestone close or as soon as 5 or more open
+entries accumulate (whichever comes first): the coordinator proposes a disposition for each open
+entry (an issue, a process or tooling change, a merge, or a drop with its reason), the user
+decides, and one commit applies them. The next issue may start meanwhile. **A milestone close waits
+for the user:** the coordinator measures its exit criteria by its protocol, writes its outcome and
+asks; the user closes it and makes the next one active.
 
 ## Documents
 
@@ -32,14 +33,14 @@ one active.
 | Roadmap | `docs/roadmap.md` | The direction: the milestone now, the next ones, later ones. Changed when the user moves the work to another milestone |
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/NNNN-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
-| ADR | `docs/adr/NNNN-<slug>.md` | A decision that would be painful to reverse ([rules](adr/README.md)) |
-| Suggestion box | `docs/suggestions.md` | Friction in the process, the tooling or the instructions, and small code nits: one dated entry each, triaged at each issue close. An engine defect or idea is an issue instead |
+| ADR | `docs/adr/NNNN-<slug>.md` | Any significant architectural, design, contract, or stack decision ([rules](adr/README.md)) |
+| Suggestion box | `docs/suggestions.md` | Friction in the process, tooling, tests or instructions, and small code nits: one dated entry each (`scripts/records.py suggest`), triaged at milestone close or ≥ 5 open entries. An engine defect or idea is an issue instead |
 | Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
 
 Milestones, issues and ADRs are records of the same shape: one file each, named `NNNN-<slug>.md`, its state
 in a front matter, its heading `# <ID> — <title>`. `scripts/records.py` lists, filters, creates
 and checks them (`scripts/records.py check` runs before every push); the `records` skill
-(`.claude/skills/records/`) says how to work with them.
+(`.claude/skills/records/`) and `AGENTS.md` say how to work with them.
 
 ### Identifiers
 
@@ -72,17 +73,28 @@ data-safety, liveness or resource-bound defect, a public API defect, a blocker o
    is how another session sees the issue is taken, and `records.py check` refuses a commit
    whose subject names a planned issue. If it changes behaviour or public
    API, add `## Behavior` and `## Tests` to its file (that is its spec, written before the code).
-2. **When closing an issue** (in the closing commit): set `status: done` and `closed: <date>`,
-   add `## Outcome` (delivered as specified or what differed, measurements with their protocol,
-   the gate the claim rests on), file each follow-up as a new issue
-   (`scripts/records.py issue new`), and update `README.md` if architecture, crates or public
-   capabilities changed.
+2. **When closing an issue** (in the closing commit): write `## Outcome` (delivered as specified
+   or what differed, measurements with their protocol, the gate the claim rests on), run
+   `scripts/records.py issue close ISS-NNNN` (sets `status: done` and `closed: <date>` and prints
+   closeout reminders), write or amend an ADR if a significant decision was made or changed, file
+   each follow-up as a new issue (`scripts/records.py issue new`), update `README.md` if
+   architecture, crates or public capabilities changed, and include `Friction / suggestions:` in
+   the close report.
 
 An issue is one deliverable with a checkable goal; a list of loosely related items is several
 issues. Commits of an issue end their subject with its ID:
 `A bulk fetch reads a group's chunks in one file read (ISS-0044)`.
 
 ### ADR lifecycle
+
+Write a concise ADR (~30–60 lines, as in `ADR-0045`; `scripts/records.py adr new "Title" --issue
+ISS-NNNN`) or a dated amendment whenever a change makes or alters a significant architectural,
+design, contract, or stack decision — anything that shapes future work, crosses subsystem
+boundaries, commits to a persisted/wire/public contract, or deliberately rejects a major
+alternative (for example: on-disk or wire formats, crate/subsystem boundaries, public API or
+SQL/DDL semantics, concurrency/recovery/memory-budget mechanisms, toolchain/stack choices, or
+deliberate non-choices). Skip ADRs for local optimizations within an existing design, bug fixes,
+and UI polish.
 
 The body of an accepted ADR is not rewritten. A reversed decision gets a new ADR
 (`superseded-by` in the old one's front matter); anything smaller is a dated amendment in the

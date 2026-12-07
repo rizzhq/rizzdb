@@ -7,6 +7,7 @@ milestone: MS-0014
 depends: []
 created: 2026-12-07
 closed: 2026-12-07
+adrs: [ADR-0034]
 ---
 
 # ISS-0135 — FSST string compression and RLE encoding for column-primary chunks

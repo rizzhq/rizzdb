@@ -229,7 +229,61 @@ class RecordsTest(unittest.TestCase):
         self.write(self.adrs, "0001-a.md", adr(1, extra="amended-by: [ADR-0002]\n"))
         self.assertEqual(self.errors(), [])
 
+    def test_add_suggestion_appends_and_counts_entries(self) -> None:
+        box_path = Path(self.tmp.name) / "suggestions.md"
+        box_path.write_text("# Suggestion box\n\n## Open\n\n", encoding="utf-8")
+        self.assertEqual(records.count_suggestions(box_path.read_text(encoding="utf-8")), 0)
+        line1 = records.add_suggestion(box_path, "ISS-0001", "Slow test.\nNeeds a cap.",
+                                       {"ISS-0001"}, today="2026-12-07")
+        self.assertEqual(line1, "- 2026-12-07 (ISS-0001): Slow test. Needs a cap.")
+        records.add_suggestion(box_path, "user", "Second item.", {"ISS-0001"}, today="2026-12-07")
+        text = box_path.read_text(encoding="utf-8")
+        self.assertEqual(records.count_suggestions(text), 2)
+        self.assertEqual(records.check_suggestions(text, {"ISS-0001"}), [])
+        with self.assertRaises(ValueError):
+            records.add_suggestion(box_path, "ISS-9999", "Missing id.", {"ISS-0001"}, today="2026-12-07")
+        with self.assertRaises(ValueError):
+            records.add_suggestion(box_path, "bad)ctx", "Oops.", set(), today="2026-12-07")
+
+    def test_adr_new_with_issue_links_both_front_matters(self) -> None:
+        self.write(self.issues, "0001-a.md", issue(1))
+        self.write(self.issues, "0002-b.md", issue(2, extra="adrs: [ADR-0001]\n"))
+        self.write(self.adrs, "0001-first.md", adr(1))
+        path = records.new(
+            records.ADR,
+            records.load(records.ADR, self.adrs),
+            "Second decision",
+            {"issue": "ISS-0001,ISS-0002"},
+            self.adrs,
+            "2026-12-07",
+            issues_records=records.load(records.ISSUE, self.issues),
+        )
+        self.assertIn("issues: [ISS-0001, ISS-0002]\n", path.read_text(encoding="utf-8"))
+        self.assertIn("adrs: [ADR-0002]\n", (self.issues / "0001-a.md").read_text(encoding="utf-8"))
+        self.assertIn("adrs: [ADR-0001, ADR-0002]\n", (self.issues / "0002-b.md").read_text(encoding="utf-8"))
+        # Linking again is a no-op.
+        self.assertFalse(records.link_issue_adr(self.issues / "0001-a.md", "ADR-0002"))
+        self.assertEqual(self.errors(), [])
+        with self.assertRaises(ValueError):
+            records.new(records.ADR, records.load(records.ADR, self.adrs), "Bad",
+                        {"issue": "ISS-9999"}, self.adrs, "2026-12-07",
+                        issues_records=records.load(records.ISSUE, self.issues))
+
+    def test_close_reminders_report_missing_adr_and_triage_threshold(self) -> None:
+        self.write(self.issues, "0001-a.md", issue(1, "done", priority=""))
+        rec = records.load(records.ISSUE, self.issues)[0]
+        notes = records.close_reminders(rec, 2, ["crates/rizzdb-index/src/fts.rs"])
+        self.assertEqual(len(notes), 2)
+        self.assertIn("fts.rs", notes[0])
+        self.assertIn("2 open", notes[1])
+        self.write(self.issues, "0002-b.md", issue(2, "done", priority="", extra="adrs: [ADR-0001]\n"))
+        rec2 = next(r for r in records.load(records.ISSUE, self.issues) if r.id == "ISS-0002")
+        notes2 = records.close_reminders(rec2, 5, ["Cargo.toml"])
+        self.assertEqual(len(notes2), 1)
+        self.assertIn("triage due", notes2[0])
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

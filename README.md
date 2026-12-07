@@ -38,8 +38,10 @@ synchronized systems.
     [ADR-0032](docs/adr/0032-filtered-facet-counts-and-bitmap-selection.md),
     [ADR-0033](docs/adr/0033-multi-column-bitmap-indexes-and-bands.md),
     [ADR-0044](docs/adr/0044-a-facet-request-s-range-answered-by-a-banded.md)).
-  - **Persistent full-text indexes** (`CREATE FULLTEXT INDEX`) backed by roaring bitmaps, BM25
-    ranking, plural stemming, hyphen folding, typo fallback, and facet-query integration.
+  - **Persistent full-text indexes** (`CREATE FULLTEXT INDEX`) backed by lazy disk-backed blocked
+    term dictionaries, roaring bitmaps, BM25 ranking, plural stemming, hyphen folding, typo
+    fallback, and facet-query integration
+    ([ADR-0046](docs/adr/0046-persistent-full-text-indexes-and-lazy-disk.md)).
 
 ```sql
 CREATE TABLE products (
@@ -86,7 +88,8 @@ CREATE FULLTEXT INDEX idx_products_fts ON products (name, brand);
 | `rizzdb-txn` | MVCC engine (`Engine`, `Session`, `Txn`), group-commit pipeline, background maintenance, DDL, index lifecycle, FTS store, checkpoints, and online backup |
 | `rizzdb-query` | Logical plan IR, optimizer, cost-based planner, streaming operators, hash/key-lookup joins, facet/FTS execution, shared `QueryMemoryPool`, and zero-dependency SQL frontend |
 | `rizzdb-events` | `bitmapist`-style roaring event & cohort analytics crate and HTTP JSON server |
-| `rizzdb-demo-shop` | Self-contained Demo E-shop over embedded `rizzdb` + `rizzdb-events` |
+| `rizzdb-otel` | Self-contained OpenTelemetry observability backend (OTLP/HTTP JSON ingest on column-primary tables, TTL retention) and Monitoring UI |
+| `rizzdb-demo-shop` | Self-contained Demo E-shop over embedded `rizzdb`, `rizzdb-events`, and `rizzdb-otel` |
 | `rizzdb-bench` | Experiment, crash-loop, and benchmark harness (`rizzdb-experiment`, `rizzdb-memory`) |
 | `tests/model`, `tests/seed` | Normative single-threaded MVCC reference model and deterministic test seeds (`RIZZDB_SEED`) |
 | `tools/xtask` | Rust source lints (`check-disallowed`) and line counting (`count-lines`) |

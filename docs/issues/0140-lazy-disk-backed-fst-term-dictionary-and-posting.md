@@ -7,6 +7,7 @@ milestone: MS-0015
 depends: []
 created: 2026-12-07
 closed: 2026-12-07
+adrs: [ADR-0046]
 ---
 
 # ISS-0140 — Lazy disk-backed FST term dictionary and posting blocks for sub-5ms FTS open
