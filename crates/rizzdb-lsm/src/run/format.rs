@@ -14,14 +14,30 @@ pub const RUN_HEADER_LEN: usize = HEADER_LEN + 16;
 pub const FOOTER_LEN: usize = 64;
 /// Magic of the run footer.
 pub const FOOTER_MAGIC: [u8; 4] = *b"NXRF";
+/// Format byte of a key-prefix + LZ4 compressed entries run (ADR-0014 amendment).
+pub const ENTRIES_COMPRESSED_FORMAT: u8 = 3;
+/// Entries between full-key restart points inside a compressed entries block.
+pub const RESTART_INTERVAL: usize = 16;
+/// High bit of the Format-3 block count word marking an LZ4-compressed payload.
+pub(super) const BLOCK_LZ4_FLAG: u32 = 1 << 31;
 /// Length of a block trailer (`entry_count`, `crc`).
 pub const TRAILER_LEN: usize = 8;
 /// Most entries in one block (a step bound of flushes and compactions).
 pub const MAX_BLOCK_ENTRIES: usize = 1_024;
-/// The default target size of a data block.
-pub const DEFAULT_BLOCK_BYTES: usize = 4_096;
+/// The default target uncompressed size of a data block (16 KiB; compresses to ~3–4 KiB on disk).
+pub const DEFAULT_BLOCK_BYTES: usize = 16_384;
 /// The default Bloom filter density.
 pub const DEFAULT_BLOOM_BITS_PER_KEY: u32 = 10;
+
+/// Compression policy for entries-format (row, key, and ordered-index) run blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockCompression {
+    /// Legacy uncompressed Format-0 blocks.
+    None,
+    /// Key-prefix compressed + LZ4 block compressed Format-3 blocks (default).
+    #[default]
+    Lz4,
+}
 
 /// Which tree of a table a run belongs to. Ordered as a table lists its trees: the row tree
 /// first, then the key tree, then the ordered indexes by id (Phase 23: the table's trees are a
@@ -375,4 +391,66 @@ pub(super) fn u32_at(b: &[u8], at: usize) -> u32 {
 
 pub(super) fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+}
+
+#[inline]
+pub(super) fn put_varint_u64(mut v: u64, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+#[inline]
+pub(super) fn put_varint_u32(v: u32, out: &mut Vec<u8>) {
+    put_varint_u64(u64::from(v), out);
+}
+
+#[inline]
+pub(super) fn get_varint_u64(src: &[u8], pos: &mut usize) -> std::result::Result<u64, String> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let Some(&b) = src.get(*pos) else {
+            return Err("varint truncated".to_owned());
+        };
+        *pos += 1;
+        if shift == 63 && b > 1 {
+            return Err("varint overflow".to_owned());
+        }
+        out |= u64::from(b & 0x7F) << shift;
+        if b < 0x80 {
+            return Ok(out);
+        }
+        shift += 7;
+        if shift > 63 {
+            return Err("varint overflow".to_owned());
+        }
+    }
+}
+
+#[inline]
+pub(super) fn get_varint_u32(src: &[u8], pos: &mut usize) -> std::result::Result<u32, String> {
+    let v = get_varint_u64(src, pos)?;
+    u32::try_from(v).map_err(|_| "varint u32 overflow".to_owned())
+}
+
+#[inline]
+pub(super) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let aw = u64::from_le_bytes(a[i..i + 8].try_into().expect("8"));
+        let bw = u64::from_le_bytes(b[i..i + 8].try_into().expect("8"));
+        let diff = aw ^ bw;
+        if diff != 0 {
+            return i + (diff.trailing_zeros() as usize / 8);
+        }
+        i += 8;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
 }

@@ -727,7 +727,11 @@ impl RunHandle {
     ) -> Result<()> {
         debug_assert!(self.tree == Tree::Rows && !self.grouped());
         let corrupt = |reason: String| self.corrupt_block(i, reason);
-        out.decode_into(bytes).map_err(corrupt)?;
+        if self.compressed_entries {
+            out.decode_into_v3(bytes).map_err(corrupt)?;
+        } else {
+            out.decode_into(bytes).map_err(corrupt)?;
+        }
         let last = out.len() - 1;
         let first_key = crate::key::row_key(out.seqs[0]);
         let last_key = crate::key::row_key(out.seqs[last]);
@@ -787,12 +791,17 @@ impl RunHandle {
                 Block::decode_group(bytes.into(), specs, meta).map_err(corrupt)?
             }
             _ => {
-                let decode = if eager {
-                    Block::decode_eager
+                let mut block = if self.compressed_entries {
+                    if eager {
+                        Block::decode_v3_eager(bytes, self.tree).map_err(corrupt)?
+                    } else {
+                        Block::decode_v3_owned(bytes, self.tree).map_err(corrupt)?
+                    }
+                } else if eager {
+                    Block::decode_eager(bytes, self.tree).map_err(corrupt)?
                 } else {
-                    Block::decode_owned
+                    Block::decode_owned(bytes, self.tree).map_err(corrupt)?
                 };
-                let mut block = decode(bytes, self.tree).map_err(corrupt)?;
                 if let Some(cache) = &self.cache {
                     if eager && self.tree == Tree::Rows {
                         // An eager decode decodes every put value now (counted as decodes).

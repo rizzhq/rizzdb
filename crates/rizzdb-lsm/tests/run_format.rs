@@ -569,7 +569,7 @@ fn layout_and_retire_hook() {
     let (_, data, run) = fixture();
     assert_eq!(&data[..8], b"NXRUN\0\0\x01");
     assert_eq!(u64_at(&data, 8), 5);
-    assert_eq!(&data[16..24], &[2, 0, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(&data[16..24], &[2, 3, 0, 0, 7, 0, 0, 0]);
     assert_eq!(&data[24..32], &[0; 8], "index id 0 and padding");
     let n = data.len();
     assert_eq!(&data[n - 8..n - 4], b"NXRF");
@@ -673,9 +673,14 @@ fn index_tree_runs() {
         k.extend_from_slice(&seq.to_be_bytes());
         k
     };
-    let write = |owner_of: &dyn Fn(u64) -> u64| {
+    let write_with = |compression: rizzdb_lsm::run::BlockCompression,
+                      owner_of: &dyn Fn(u64) -> u64| {
         let vfs = SimVfs::new(3);
-        let mut w = RunWriter::new(&vfs, FileId(5), tree, TABLE, 1, RunOptions::default()).unwrap();
+        let opts = RunOptions {
+            compression,
+            ..RunOptions::default()
+        };
+        let mut w = RunWriter::new(&vfs, FileId(5), tree, TABLE, 1, opts).unwrap();
         for (p, seq) in [(&b"aa"[..], 1u64), (b"aa", 2), (b"ab", 3), (b"b", 4)] {
             w.push(
                 &entry(p, seq),
@@ -686,13 +691,14 @@ fn index_tree_runs() {
         }
         (vfs, w.finish().unwrap())
     };
-    let (vfs, run) = write(&|seq| seq);
+    let (vfs, run) = write_with(rizzdb_lsm::run::BlockCompression::Lz4, &|seq| seq);
     let data = vfs
         .open(&file_name(FileId(5), FileKind::Run))
         .unwrap()
         .read_all()
         .unwrap();
     assert_eq!(data[16], 3, "tree tag 3");
+    assert_eq!(data[17], 3, "format 3 compressed entries");
     assert_eq!(&data[24..32], &[3, 0, 0, 0, 0, 0, 0, 0]);
     let h = RunHandle::open(&vfs, &run, tree, TABLE).unwrap();
     for prefix in [&b"aa"[..], b"ab", b"b"] {
@@ -712,7 +718,8 @@ fn index_tree_runs() {
         let e = RunHandle::open(&vfs, &run, other, table).unwrap_err();
         assert!(!reason(&e).is_empty(), "{other:?} {table:?}");
     }
-    let (vfs, run) = write(&|seq| seq + 100);
+    // Format 0 (legacy uncompressed) stores the owner on disk and rejects a mismatch at decode.
+    let (vfs, run) = write_with(rizzdb_lsm::run::BlockCompression::None, &|seq| seq + 100);
     let h = Arc::new(RunHandle::open(&vfs, &run, tree, TABLE).unwrap());
     let e = scan(&h).unwrap_err();
     assert!(reason(&e).contains("owner"), "{e:?}");
@@ -760,4 +767,150 @@ fn a_scan_fills_the_cache_only_with_runs_small_against_it() {
     // Without a cache nothing is kept.
     let h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap();
     assert!(!h.scan_keeps(0));
+}
+
+/// Format 3 (key prefix compression + varints + LZ4) compresses row runs and ordered index runs
+/// by at least 3x compared to legacy format 0, while both formats decode to identical entries.
+#[test]
+fn format_3_compresses_rows_and_ordered_indexes_and_reads_format_0() {
+    use rizzdb_lsm::run::BlockCompression;
+
+    // 1. Row tree with realistic repeated-structure JSON/text values.
+    let rows: Vec<Entry> = (0u64..1000)
+        .map(|i| {
+            let payload = format!(
+                "{{\"region\":\"us-east-{}\",\"service\":\"checkout-api\",\"status\":\"ok\",\"seq\":{i}}}",
+                i % 8
+            );
+            (
+                row_key(i).to_vec(),
+                100 + (i / 100),
+                Some(RunValue::Row(row(i as i64, &payload))),
+            )
+        })
+        .collect();
+    let vfs = SimVfs::new(42);
+    let write_with_comp = |id: u64, tree: Tree, entries: &[Entry], compression| {
+        let mut w = RunWriter::new(
+            &vfs,
+            FileId(id),
+            tree,
+            TABLE,
+            1,
+            RunOptions {
+                compression,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+        for (k, t, v) in entries {
+            w.push(k, Timestamp::new(*t), v.as_ref().map(encode).as_deref())
+                .unwrap();
+        }
+        w.finish().unwrap()
+    };
+
+    let row_v0 = write_with_comp(1, Tree::Rows, &rows, BlockCompression::None);
+    let row_v3 = write_with_comp(2, Tree::Rows, &rows, BlockCompression::Lz4);
+    assert!(
+        row_v3.file.len * 3 <= row_v0.file.len,
+        "expected >=3x compression on rows: v0={} v3={}",
+        row_v0.file.len,
+        row_v3.file.len
+    );
+    let h_v0 = Arc::new(RunHandle::open(&vfs, &row_v0, Tree::Rows, TABLE).unwrap());
+    let h_v3 = Arc::new(RunHandle::open(&vfs, &row_v3, Tree::Rows, TABLE).unwrap());
+    assert_eq!(
+        collect(RunCursor::seek(h_v0.clone(), Seek::First).unwrap()),
+        rows
+    );
+    assert_eq!(
+        collect(RunCursor::seek(h_v3.clone(), Seek::First).unwrap()),
+        rows
+    );
+    // Point reads and RowBlockScratch work identically on both format 0 and format 3.
+    for sample in [0usize, 17, 500, 999] {
+        let (ref k, t, ref v) = rows[sample];
+        assert_eq!(
+            h_v0.get(k, key_hash(k), Timestamp::new(t)).unwrap(),
+            Some((Timestamp::new(t), v.clone()))
+        );
+        assert_eq!(
+            h_v3.get(k, key_hash(k), Timestamp::new(t)).unwrap(),
+            Some((Timestamp::new(t), v.clone()))
+        );
+    }
+    let mut span = Vec::new();
+    let mut scratch = rizzdb_lsm::run::RowBlockScratch::default();
+    for h in [&h_v0, &h_v3] {
+        let ranges = h.read_block_span(0, 1 << 20, &mut span).unwrap();
+        let mut total = 0;
+        for (b, r) in ranges.iter().enumerate() {
+            h.decode_row_block_into(b, &span[r.clone()], &mut scratch)
+                .unwrap();
+            total += scratch.len();
+        }
+        assert_eq!(total, rows.len());
+    }
+
+    // 2. Ordered index tree with shared key prefixes (e.g. URL/path + category + RowId).
+    let idx_tree = Tree::Index(rizzdb_core::IndexId::new(1));
+    let idx_entries: Vec<Entry> = (0u64..2000)
+        .map(|i| {
+            let mut k = format!(
+                "https://cdn.example.com/assets/v2/region-{:02}/item-{:05}",
+                i / 200,
+                i
+            )
+            .into_bytes();
+            k.extend_from_slice(&i.to_be_bytes());
+            (k, 50, Some(RunValue::Owner(i)))
+        })
+        .collect();
+    let idx_v0 = write_with_comp(3, idx_tree, &idx_entries, BlockCompression::None);
+    let idx_v3 = write_with_comp(4, idx_tree, &idx_entries, BlockCompression::Lz4);
+    assert!(
+        idx_v3.file.len * 3 <= idx_v0.file.len,
+        "expected >=3x compression on ordered index: v0={} v3={}",
+        idx_v0.file.len,
+        idx_v3.file.len
+    );
+    let hi_v0 = Arc::new(RunHandle::open(&vfs, &idx_v0, idx_tree, TABLE).unwrap());
+    let hi_v3 = Arc::new(RunHandle::open(&vfs, &idx_v3, idx_tree, TABLE).unwrap());
+    assert_eq!(
+        collect(RunCursor::seek(hi_v0, Seek::First).unwrap()),
+        idx_entries
+    );
+    assert_eq!(
+        collect(RunCursor::seek(hi_v3, Seek::First).unwrap()),
+        idx_entries
+    );
+}
+
+/// Format 3 block decoders are total on arbitrary byte inputs and reject corrupt LZ4/varint/prefix
+/// payloads cleanly without panicking.
+#[test]
+fn format_3_decoders_are_total_on_corrupt_blocks() {
+    let mut seed = 0x51a7_2026_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut scratch = rizzdb_lsm::run::RowBlockScratch::default();
+    for _ in 0..200 {
+        let len = (next() % 128) as usize;
+        let mut buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        // Also craft valid-CRC buffers with LZ4 flag toggled.
+        if buf.len() >= 8 && next() & 1 == 0 {
+            let n = buf.len();
+            let crc = crc32c::crc32c(&buf[..n - 4]);
+            buf[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        }
+        let _ = Block::decode_v3_owned(buf.clone(), Tree::Rows);
+        let _ = Block::decode_v3_eager(buf.clone(), Tree::Keys);
+        let _ = Block::decode_v3_owned(buf.clone(), Tree::Index(rizzdb_core::IndexId::new(1)));
+        let _ = scratch.decode_into_v3(&buf);
+    }
 }

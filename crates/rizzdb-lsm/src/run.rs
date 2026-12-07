@@ -5,8 +5,8 @@
 //!
 //! | Region | Layout |
 //! | --- | --- |
-//! | Header (32 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (0 entries; Phase 25a: 2 row groups, `crate::group`; 1, Phase 15's column blocks, is refused: G0) \| 2 bytes 0 \| `table: u32` \| `index: u32` (Phase 23: 0 unless `tree = 3`) \| 4 bytes 0 |
-//! | Data blocks | consecutive; each `entries ‖ entry_count: u32 ‖ crc: u32` with `crc = crc32c(entries ‖ entry_count)` |
+//! | Header (32 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (0 raw entries; 3 prefix+LZ4 entries, ADR-0014; 2 row groups, `crate::group`; 1 is refused: G0) \| 2 bytes 0 \| `table: u32` \| `index: u32` (0 unless `tree = 3`) \| 4 bytes 0 |
+//! | Data blocks | consecutive; each `payload ‖ count_and_flags: u32 ‖ crc: u32` with `crc = crc32c(payload ‖ count_and_flags)` |
 //! | Index block | `count: u32` \| `count × u32` entry offsets \| per block `last_key: u32 len + bytes \| last_ts: u64 \| offset: u64 \| len: u32` |
 //! | Filter block | [`BloomFilter`] |
 //! | Properties block | [`RunProps`] |
@@ -17,10 +17,12 @@
 //! | value` (no `value_len` and value for a tombstone); entries are sorted by key ascending,
 //! then `ts` descending, with at most one entry per `(key, ts)`. The row tree's keys are
 //! [`crate::key::row_key`]s and its values `put_row` encodings; the key tree's values are an
-//! owner `RowId.sequence` as `u64`. An ordered index tree (Phase 23, ADR-0029) has entry keys
+//! owner `RowId.sequence` as `u64`. An ordered index tree (ADR-0029) has entry keys
 //! `tuple ‖ seq` (`seq` big-endian), the owner `u64` as value (equal to the key's last 8
 //! bytes, checked at decode), and its Bloom filter over the keys without their last 8 bytes
-//! (the tuple prefixes).
+//! (the tuple prefixes). Format 3 (ADR-0014) prefix-compresses keys with restart points every
+//! [`RESTART_INTERVAL`] entries, varint-encodes lengths/timestamps/owners (omitting the
+//! redundant owner on ordered-index puts), and LZ4-compresses blocks when smaller.
 //!
 //! The index, filter and properties stay in a [`RunHandle`] (pinned run metadata; the index as
 //! its bytes on disk, searched in place through its offset array). Every check failure is
@@ -68,8 +70,10 @@ pub struct RunHandle {
     props: RunProps,
     retire: Option<Retire>,
     cache: Option<Arc<BlockCache>>,
-    /// Phase 15: the data block format; Phase 25a: a column run's group directory.
+    /// The data block format; for column runs, paired with the group directory.
     format: BlockFormat,
+    /// Whether entries-format data blocks use format 3 (key-prefix + varint + optional LZ4).
+    compressed_entries: bool,
     groups: Vec<GroupMeta>,
     dir_bytes: usize,
     /// Where the clusters of several groups lie (`None`: every group is one range).
