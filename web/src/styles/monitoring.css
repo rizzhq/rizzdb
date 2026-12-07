@@ -1142,3 +1142,155 @@ details.log-attrs pre {
   overflow-x: auto;
   white-space: pre;
 }
+
+/* ================= MONITORING POLISH: TREE WATERFALL, SELECTS, LOG DEEP-LINKS & DRAWER MOTION ================= */
+.ctrl-select {
+  -webkit-appearance: none;
+  appearance: none;
+  background-color: #ffffff;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px 14px;
+  padding-left: 11px;
+  padding-right: 32px;
+}
+
+@keyframes monBackdropFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes monDrawerSlideIn {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+
+.sql-drawer-backdrop {
+  animation: monBackdropFadeIn 0.18s ease-out both;
+}
+.sql-drawer {
+  animation: monDrawerSlideIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.wf-row {
+  grid-template-columns: 255px minmax(0, 1fr) 72px;
+}
+.wf-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.wf-tree-guides {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 22px;
+}
+.wf-guide-pipe {
+  display: inline-block;
+  width: 15px;
+  height: 22px;
+  position: relative;
+}
+.wf-guide-pipe.is-line::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #cbd5e1;
+}
+.wf-tree-elbow {
+  display: inline-block;
+  width: 15px;
+  height: 22px;
+  position: relative;
+  flex-shrink: 0;
+}
+.wf-tree-elbow::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 0;
+  height: 11px;
+  width: 1px;
+  background: #cbd5e1;
+}
+.wf-tree-elbow.has-next::before {
+  height: 22px;
+}
+.wf-tree-elbow::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 11px;
+  width: 8px;
+  height: 1px;
+  background: #cbd5e1;
+}
+.wf-label-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wf-dot.phase { background: #0891b2; }
+.wf-bar.phase { background: #0891b2; opacity: 0.78; }
+
+.corr-log-item {
+  border-top: 1px solid var(--border);
+  padding: 6px 0;
+}
+.corr-log-item:first-of-type {
+  border-top: 0;
+}
+.corr-log-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  padding: 3px 4px;
+  border-radius: 6px;
+}
+.corr-log-head:hover {
+  background: #ffffff;
+}
+.corr-log-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.corr-log-attrs {
+  margin: 6px 0 2px 18px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+}
+.log-row-target td {
+  background: #eff6ff !important;
+}
+.log-row-target td:first-child {
+  box-shadow: inset 3px 0 0 var(--blue);
+}
+.log-attrs-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .wf-row {
+    grid-template-columns: 165px minmax(0, 1fr) 62px;
+  }
+}
+

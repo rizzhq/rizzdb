@@ -476,7 +476,24 @@ impl OtelStore {
     pub fn overview(&self, window_secs: i64, service: Option<&str>) -> Result<serde_json::Value> {
         let now_ns = now_unix_ns();
         let effective_window = window_secs.clamp(60, 7 * 86_400);
-        let since_ns = now_ns.saturating_sub(effective_window.saturating_mul(1_000_000_000));
+        let bucket_span_secs: i64 = if effective_window <= 900 {
+            60
+        } else if effective_window <= 3_600 {
+            120
+        } else if effective_window <= 21_600 {
+            900
+        } else {
+            3_600
+        };
+        let bucket_span_ns = i128::from(bucket_span_secs) * 1_000_000_000;
+        let bucket_count = usize::try_from(
+            ((effective_window + bucket_span_secs - 1) / bucket_span_secs).clamp(5, 36),
+        )
+        .unwrap_or(15);
+        let aligned_end_ns = ((i128::from(now_ns) / bucket_span_ns) + 1) * bucket_span_ns;
+        let since_ns = i64::try_from(aligned_end_ns - (bucket_count as i128) * bucket_span_ns)
+            .unwrap_or(0)
+            .max(0);
         let limit = self.config.max_scan_rows;
 
         let mut conn = self.db.connect();
@@ -546,9 +563,6 @@ impl OtelStore {
         let mut error_requests = 0u64;
         let total_spans = parsed_spans.len() as u64;
 
-        let bucket_count = 30usize;
-        let bucket_span_ns =
-            ((effective_window as i128 * 1_000_000_000) / bucket_count as i128).max(1);
         let mut bucket_lats: Vec<Vec<f64>> = vec![Vec::new(); bucket_count];
         let mut bucket_errors: Vec<u64> = vec![0; bucket_count];
         let mut bucket_db_ms: Vec<(f64, u64)> = vec![(0.0, 0); bucket_count];
@@ -1009,9 +1023,11 @@ impl OtelStore {
             let attrs: serde_json::Value =
                 serde_json::from_str(attrs_raw).unwrap_or_else(|_| json!({}));
             logs.push(json!({
+                "id": row.get_i64("id")?.unwrap_or(0),
                 "timestamp_ms": ts_ns / 1_000_000,
                 "service": row.get_str("service")?.unwrap_or(""),
                 "severity": row.get_str("severity_text")?.unwrap_or("INFO"),
+                "trace_id": trace_id,
                 "span_id": row.get_str("span_id")?.unwrap_or(""),
                 "body": row.get_str("body")?.unwrap_or(""),
                 "attributes": attrs,
