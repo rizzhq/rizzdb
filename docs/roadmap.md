@@ -18,14 +18,15 @@ scripts/records.py issue next                       # what to work on
   root-span detection under external `traceparent` + small-data Overview + Telemetry Dock UX
   (`ISS-0148`), DB-backed global FTS suggest / auto demo customer / clean category reset / Admin
   pagination (`ISS-0149`), and shared Preact + TypeScript + Vite UI migration (`ISS-0150`).
+- [MS-0014 — Performance quick wins, storage compression and footprint](milestones/0014-performance-quick-wins-storage-compression-and.md)
+  *(in execution, planned pending MS-0017 close)*: per-column `DESC` ordered indexes (`ISS-0134`),
+  FSST + RLE column compression (`ISS-0135`), LZ4/Zstd + prefix compression for row/index runs
+  (`ISS-0136`), `MIN`/`MAX` from index ends (`ISS-0074`), `IN` on ordered indexes (`ISS-0097`),
+  `ORDER BY` aggregates (`ISS-0137`), pgwire `IN` optimization (`ISS-0138`), CTE filter pushdown
+  (`ISS-0121`), and scan quick wins (`ISS-0083`, `ISS-0103`, `ISS-0113`).
 
 ## Next
 
-- [MS-0014 — Performance quick wins, storage compression and footprint](milestones/0014-performance-quick-wins-storage-compression-and.md):
-  FSST + RLE column compression (`ISS-0135`), LZ4/Zstd + prefix compression for row/index runs
-  (`ISS-0136`), per-column `DESC` ordered indexes (`ISS-0134`), `MIN`/`MAX` from index ends
-  (`ISS-0074`), `IN` on ordered indexes (`ISS-0097`), `ORDER BY` aggregates (`ISS-0137`), CTE
-  filter pushdown (`ISS-0121`), and pgwire `IN` optimization (`ISS-0138`).
 - [MS-0015 — Full-text search and facets at Tantivy scale](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md):
   $O(\text{terms})$ incremental FTS updates (`ISS-0139`), lazy disk-backed FST & posting blocks
   for sub-5 ms open (`ISS-0140`), Block-Max WAND exact top-K BM25 (`ISS-0141`), FST Levenshtein
