@@ -70,6 +70,28 @@ pub enum Scan {
         /// Which entries the read keeps.
         keep: rizzdb_txn::IndexKeep,
     },
+    /// Ordered-index read for a list of values on the leading column (`c0 IN (v1, ...)` or
+    /// `OR` of equalities on `c0`), with an optional equality tail `eq_tail` on `c1..cm` and
+    /// range bounds on `cm`: one index range seek per distinct leading value.
+    OrderedIndexIn {
+        /// The index.
+        index: IndexDef,
+        /// Distinct leading-column values in range-execution order.
+        lead_values: Vec<Value>,
+        /// Equality prefix values on `cols[1..m]` after the leading column.
+        eq_tail: Vec<Value>,
+        /// The next column's lower bound (for `explain`).
+        lower: Bound<Value>,
+        /// The next column's upper bound (for `explain`).
+        upper: Bound<Value>,
+        /// One encoded index-entry range per value in `lead_values`.
+        ranges: Vec<KeyRange>,
+        /// Per-range `ORDER BY … LIMIT` pushdown.
+        keep: rizzdb_txn::IndexKeep,
+        /// When `true`, `lead_values` follow the leading `ORDER BY` direction on `cols[0]` so
+        /// execution stops once `keep`'s limit rows have been collected across ranges.
+        stop_across_ranges: bool,
+    },
     /// Phase 15: the table authority's columnar scan of the needed columns, with an optional
     /// pushdown: a conjunction of ranges, one per column, that the scan decides (the residual
     /// filter holds the rest).
@@ -198,7 +220,9 @@ impl Scan {
             | Self::RowRange { .. }
             | Self::RowFull
             | Self::Empty => AccessPath::Row,
-            Self::Bitmap { .. } | Self::OrderedIndex { .. } => AccessPath::Index,
+            Self::Bitmap { .. } | Self::OrderedIndex { .. } | Self::OrderedIndexIn { .. } => {
+                AccessPath::Index
+            }
             Self::TableColumns { .. } => AccessPath::TableColumns,
             Self::IndexExtremes { sources } => {
                 if sources
@@ -639,6 +663,148 @@ fn bitmap_scan(def: &TableDef, indexes: &[IndexDef], filter: Option<&BoundExpr>)
 /// # Errors
 ///
 /// As [`KeyRange::index`]; unreachable in practice (literals are admitted by their columns).
+/// Distinct, ascending non-NULL values of the first top-level `IN` or `OR`-of-equalities
+/// conjunct on `col` with at least two distinct values (single-value equalities are handled by
+/// `usable_conjuncts`), for non-`Float64` key types.
+fn leading_in_values(
+    def: &TableDef,
+    filter: Option<&BoundExpr>,
+    col: ColumnId,
+) -> Option<Vec<Value>> {
+    let dt = def.columns.get(col.index())?.data_type;
+    if !dt.is_key_type() || dt == DataType::Float64 {
+        return None;
+    }
+    let filter = filter?;
+    let mut found = None;
+    filter.for_each_conjunct(&mut |e| {
+        if found.is_none()
+            && let Some((c, mut values)) = equality_condition(def, e)
+            && c == col
+        {
+            values.sort();
+            values.dedup();
+            if values.len() >= 2 {
+                found = Some(values);
+            }
+        }
+    });
+    found
+}
+
+/// Maximum number of leading `IN` values treated as bounded work for per-range `LIMIT` or
+/// unique-key seeks without competing against the full-scan cost model.
+const MAX_BOUNDED_IN_VALUES: usize = 64;
+
+/// `ORDER BY … LIMIT` pushdown for [`Scan::OrderedIndexIn`].
+///
+/// Returns `(keep, stop_across_ranges, reverse_lead)`:
+/// - When `ORDER BY` starts with `cols[0]` (the `IN` column) and any trailing order keys match
+///   `cols[m..]` in one index direction, `stop_across_ranges` is `true` and `reverse_lead`
+///   indicates whether `lead_values` should be iterated descending.
+/// - When `ORDER BY` matches `cols[m..]` after the equality prefix, `keep` bounds each range
+///   to the top `limit` (+ ties) rows and `SortOp` merges across ranges.
+fn keep_of_in(
+    def: &TableDef,
+    bound: &BoundQuery,
+    index: &IndexDef,
+    lead_values_asc: &[Value],
+    eq_tail: &[Value],
+    ranged: bool,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> (rizzdb_txn::IndexKeep, bool, bool) {
+    use rizzdb_txn::IndexKeep;
+    let cols = index.ordered_columns();
+    let m = 1 + eq_tail.len();
+    let Some(n) = bound.limit else {
+        return (IndexKeep::All, false, false);
+    };
+    if bound.is_aggregate() || bound.order_by.is_empty() {
+        return (IndexKeep::All, false, false);
+    }
+    // Every top-level conjunct must be answered exactly by `lead_values`, `eq_tail`, or `ranged`.
+    let Some(filter) = bound.filter.as_ref() else {
+        return (IndexKeep::All, false, false);
+    };
+    let mut all_consumed = true;
+    filter.for_each_conjunct(&mut |e| {
+        if !all_consumed {
+            return;
+        }
+        if let Some((c, mut values)) = equality_condition(def, e)
+            && c == cols[0]
+        {
+            values.sort();
+            values.dedup();
+            if values == lead_values_asc {
+                return;
+            }
+        }
+        let cmp_ok = e.as_column_cmp().is_some_and(|(c, op, v)| {
+            let dt = def.columns[c.index()].data_type;
+            if !dt.is_key_type() || dt == DataType::Float64 || !dt.admits(v) {
+                return false;
+            }
+            match cols.iter().position(|x| *x == c) {
+                Some(p) if p >= 1 && p < m => op == CmpOp::Eq && v == &eq_tail[p - 1],
+                Some(p) if p == m && ranged => {
+                    matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le)
+                }
+                _ => false,
+            }
+        });
+        if !cmp_ok {
+            all_consumed = false;
+        }
+    });
+    if !all_consumed {
+        return (IndexKeep::All, false, false);
+    }
+    let _ = conjuncts;
+    let order: Vec<(ColumnId, Order)> = bound
+        .order_by
+        .iter()
+        .map(|(p, o)| (bound.select[*p], *o))
+        .collect();
+    if order[0].0 == cols[0] {
+        let reverse_lead = order[0].1 == Order::Desc;
+        if order.len() == 1 {
+            return (IndexKeep::First { n, tie: 0..1 }, true, reverse_lead);
+        }
+        let tail_order = &order[1..];
+        let j = tail_order.len();
+        if let Some(reverse) = match_ordered_direction(index, m, tail_order)
+            && cols[m..m + j]
+                .iter()
+                .all(|c| def.columns[c.index()].data_type != DataType::Float64)
+        {
+            let keep = if reverse {
+                IndexKeep::Last { n, tie: m..m + j }
+            } else {
+                IndexKeep::First { n, tie: m..m + j }
+            };
+            return (keep, true, reverse_lead);
+        }
+        return (IndexKeep::All, false, false);
+    }
+    let j = order.len();
+    let Some(reverse) = match_ordered_direction(index, m, &order) else {
+        return (IndexKeep::All, false, false);
+    };
+    if cols[m..m + j]
+        .iter()
+        .any(|c| def.columns[c.index()].data_type == DataType::Float64)
+    {
+        return (IndexKeep::All, false, false);
+    }
+    let keep = if reverse {
+        IndexKeep::Last { n, tie: m..m + j }
+    } else {
+        IndexKeep::First { n, tie: m..m + j }
+    };
+    (keep, false, false)
+}
+
 fn ordered_scan(
     reader: &impl Reader,
     def: &TableDef,
@@ -646,9 +812,9 @@ fn ordered_scan(
     bound: &BoundQuery,
     conjuncts: &[(ColumnId, CmpOp, Value)],
 ) -> Result<Option<OrderedChoice>> {
-    // (unique point read, equality prefix, a range, ORDER BY LIMIT pushdown, ORDER BY LIMIT
-    // tail match with residual filter, the lowest id): higher wins.
-    type Score = (bool, usize, bool, bool, bool, std::cmp::Reverse<u32>);
+    // (unique single-point read, equality prefix, ORDER BY LIMIT pushdown, ORDER BY LIMIT
+    // tail match with residual filter, single-value over IN list, a range, lowest id): higher wins.
+    type Score = (bool, usize, bool, bool, bool, bool, std::cmp::Reverse<u32>);
     let mut best: Option<((Score, bool), Scan)> = None;
     for index in indexes
         .iter()
@@ -698,44 +864,146 @@ fn ordered_scan(
                         .iter()
                         .all(|c| def.columns[c.index()].data_type != DataType::Float64)
             };
-        if m == 0 && !ranged && !has_keep && !matches_order_limit {
-            continue;
-        }
         let index_cols = index.ordered_index_columns(def);
-        // Review of 8, 7b, 9 (H2): an equality prefix alone is the prefix range, NULLs of the
-        // next columns included (`KeyRange::index_prefix`; `KeyRange::index` starts an
-        // unbounded lower side above a nullable column's NULLs, which only a range conjunct
-        // may exclude). Phase 55: unfiltered `ORDER BY ... LIMIT` scans the full index range.
-        let range = if ranged {
-            KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?
-        } else if m > 0 {
-            KeyRange::index_prefix(&index_cols, &eq)?
-        } else {
-            KeyRange::all()
-        };
-        let score = (
-            index.is_unique() && m == cols.len(),
-            m,
-            has_keep,
-            matches_order_limit,
-            ranged,
-            std::cmp::Reverse(index.id.get()),
-        );
-        if best.as_ref().is_none_or(|((b, _), _)| score > *b) {
-            // Phase 61 (ISS-0036): a range alone no longer bounds the work (a range over 1M entries
-            // read them all); with an estimate it competes on cost like an equality prefix.
-            let bounded = score.0 || has_keep || matches_order_limit;
-            best = Some((
-                (score, bounded),
-                Scan::OrderedIndex {
-                    index: index.clone(),
-                    range,
-                    eq,
-                    lower,
-                    upper,
-                    keep,
-                },
-            ));
+        if m > 0 || ranged || has_keep || matches_order_limit {
+            // Review of 8, 7b, 9 (H2): an equality prefix alone is the prefix range, NULLs of the
+            // next columns included (`KeyRange::index_prefix`; `KeyRange::index` starts an
+            // unbounded lower side above a nullable column's NULLs, which only a range conjunct
+            // may exclude). Phase 55: unfiltered `ORDER BY ... LIMIT` scans the full index range.
+            let range = if ranged {
+                KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?
+            } else if m > 0 {
+                KeyRange::index_prefix(&index_cols, &eq)?
+            } else {
+                KeyRange::all()
+            };
+            let score = (
+                index.is_unique() && m == cols.len(),
+                m,
+                has_keep,
+                matches_order_limit,
+                true,
+                ranged,
+                std::cmp::Reverse(index.id.get()),
+            );
+            if best.as_ref().is_none_or(|((b, _), _)| score > *b) {
+                // Phase 61 (ISS-0036): a range alone no longer bounds the work (a range over 1M entries
+                // read them all); with an estimate it competes on cost like an equality prefix.
+                let bounded = score.0 || has_keep || matches_order_limit;
+                best = Some((
+                    (score, bounded),
+                    Scan::OrderedIndex {
+                        index: index.clone(),
+                        range,
+                        eq,
+                        lower,
+                        upper,
+                        keep,
+                    },
+                ));
+            }
+        }
+        // Leading-column `IN` / `OR`-of-equalities list -> one index range seek per distinct value.
+        if m == 0
+            && let Some(&lead_col) = cols.first()
+            && let Some(mut lead_values) = leading_in_values(def, bound.filter.as_ref(), lead_col)
+        {
+            let mut eq_tail = Vec::new();
+            for c in &cols[1..] {
+                match conjuncts
+                    .iter()
+                    .find(|(x, op, _)| x == c && *op == CmpOp::Eq)
+                {
+                    Some((_, _, v)) => eq_tail.push(v.clone()),
+                    None => break,
+                }
+            }
+            let m_in = 1 + eq_tail.len();
+            let (mut in_lower, mut in_upper) = (Bound::Unbounded, Bound::Unbounded);
+            let mut in_ranged = false;
+            if let Some(next) = cols.get(m_in) {
+                for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| c == next) {
+                    let (l, u) = match op {
+                        CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
+                        CmpOp::Ge => (Bound::Included(v.clone()), Bound::Unbounded),
+                        CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v.clone())),
+                        CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
+                        CmpOp::Eq | CmpOp::Ne => continue,
+                    };
+                    in_ranged = true;
+                    in_lower = tighter(in_lower, l, true);
+                    in_upper = tighter(in_upper, u, false);
+                }
+            }
+            let (in_keep, stop_across_ranges, reverse_lead) = keep_of_in(
+                def,
+                bound,
+                index,
+                &lead_values,
+                &eq_tail,
+                in_ranged,
+                conjuncts,
+            );
+            if reverse_lead {
+                lead_values.reverse();
+            }
+            let in_has_keep = !matches!(in_keep, rizzdb_txn::IndexKeep::All);
+            let in_matches_order_limit = !bound.is_aggregate()
+                && bound.limit.is_some_and(|n| n <= 1024)
+                && !bound.order_by.is_empty()
+                && {
+                    let order: Vec<(ColumnId, Order)> = bound
+                        .order_by
+                        .iter()
+                        .map(|(p, o)| (bound.select[*p], *o))
+                        .collect();
+                    match_ordered_direction(index, m_in, &order).is_some()
+                        && cols[m_in..m_in + order.len()]
+                            .iter()
+                            .all(|c| def.columns[c.index()].data_type != DataType::Float64)
+                };
+            let mut ranges = Vec::with_capacity(lead_values.len());
+            let mut eq_buf = Vec::with_capacity(m_in);
+            for v in &lead_values {
+                eq_buf.clear();
+                eq_buf.push(v.clone());
+                eq_buf.extend_from_slice(&eq_tail);
+                let r = if in_ranged {
+                    KeyRange::index(&index_cols, &eq_buf, in_lower.as_ref(), in_upper.as_ref())?
+                } else {
+                    KeyRange::index_prefix(&index_cols, &eq_buf)?
+                };
+                ranges.push(r);
+            }
+            let score = (
+                false,
+                m_in,
+                in_has_keep,
+                in_matches_order_limit,
+                false,
+                in_ranged,
+                std::cmp::Reverse(index.id.get()),
+            );
+            if best.as_ref().is_none_or(|((b, _), _)| score > *b) {
+                let bounded = stop_across_ranges
+                    || (lead_values.len() <= MAX_BOUNDED_IN_VALUES
+                        && ((index.is_unique() && m_in == cols.len())
+                            || in_has_keep
+                            || in_matches_order_limit));
+                best = Some((
+                    (score, bounded),
+                    Scan::OrderedIndexIn {
+                        index: index.clone(),
+                        lead_values,
+                        eq_tail,
+                        lower: in_lower,
+                        upper: in_upper,
+                        ranges,
+                        keep: in_keep,
+                        stop_across_ranges,
+                    },
+                ));
+            }
         }
     }
     Ok(best.map(|((_, bounded), scan)| OrderedChoice { scan, bounded }))
@@ -759,30 +1027,102 @@ fn ordered_estimate(
     indexes: &[IndexDef],
     scan: &Scan,
 ) -> Option<rizzdb_txn::Estimate> {
-    let Scan::OrderedIndex {
-        index,
-        eq,
-        range,
-        lower,
-        upper,
-        ..
-    } = scan
-    else {
-        return None;
-    };
-    let from_range = || {
-        let entries = reader.ordered_range_estimate(index.id, range)?;
-        let rows = reader.table_rows_estimate(table)?;
-        (entries >= RANGE_ESTIMATE_MIN_ENTRIES && rows > 0).then(|| rizzdb_txn::Estimate {
-            candidates: entries.min(rows),
-            rows,
-        })
-    };
-    let ranged = !matches!(lower, Bound::Unbounded) || !matches!(upper, Bound::Unbounded);
-    if ranged {
-        return from_range();
+    match scan {
+        Scan::OrderedIndex {
+            index,
+            eq,
+            range,
+            lower,
+            upper,
+            ..
+        } => {
+            let from_range = || {
+                let entries = reader.ordered_range_estimate(index.id, range)?;
+                let rows = reader.table_rows_estimate(table)?;
+                (entries >= RANGE_ESTIMATE_MIN_ENTRIES && rows > 0).then(|| rizzdb_txn::Estimate {
+                    candidates: entries.min(rows),
+                    rows,
+                })
+            };
+            let ranged = !matches!(lower, Bound::Unbounded) || !matches!(upper, Bound::Unbounded);
+            if ranged {
+                return from_range();
+            }
+            prefix_bitmap_estimate(reader, table, def, indexes, index, eq).or_else(from_range)
+        }
+        Scan::OrderedIndexIn {
+            index,
+            lead_values,
+            eq_tail,
+            ranges,
+            lower,
+            upper,
+            ..
+        } => {
+            let from_ranges = || {
+                let mut total = 0u64;
+                for r in ranges {
+                    total = total.saturating_add(reader.ordered_range_estimate(index.id, r)?);
+                }
+                let rows = reader.table_rows_estimate(table)?;
+                (total >= RANGE_ESTIMATE_MIN_ENTRIES && rows > 0).then(|| rizzdb_txn::Estimate {
+                    candidates: total.min(rows),
+                    rows,
+                })
+            };
+            let ranged = !matches!(lower, Bound::Unbounded) || !matches!(upper, Bound::Unbounded);
+            if ranged {
+                return from_ranges();
+            }
+            prefix_bitmap_estimate_in(reader, table, def, indexes, index, lead_values, eq_tail)
+                .or_else(from_ranges)
+        }
+        _ => None,
     }
-    prefix_bitmap_estimate(reader, table, def, indexes, index, eq).or_else(from_range)
+}
+
+/// Bitmap estimate for an `OrderedIndexIn` prefix (`cols[0] IN lead_values` and `cols[1..] = eq_tail`).
+fn prefix_bitmap_estimate_in(
+    reader: &impl Reader,
+    table: TableId,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    index: &IndexDef,
+    lead_values: &[Value],
+    eq_tail: &[Value],
+) -> Option<rizzdb_txn::Estimate> {
+    let cols = index.ordered_columns();
+    let mut best: Option<rizzdb_txn::Estimate> = None;
+    let mut consider = |c: ColumnId, values: Vec<Value>| {
+        let Some((bitmap, position)) = bitmap_index_on(def, indexes, c) else {
+            return;
+        };
+        let cond = BitmapCond {
+            index: bitmap.clone(),
+            position,
+            values,
+        };
+        let one = rizzdb_txn::BitmapScan {
+            table,
+            conds: vec![cond.select()],
+        };
+        if let Some(e) = reader.bitmap_estimate(&one) {
+            best = Some(match best {
+                None => e,
+                Some(b) => rizzdb_txn::Estimate {
+                    candidates: b.candidates.min(e.candidates),
+                    rows: b.rows.min(e.rows),
+                },
+            });
+        }
+    };
+    if let Some(&c0) = cols.first() {
+        consider(c0, lead_values.to_vec());
+    }
+    for (&c, v) in cols[1..].iter().zip(eq_tail) {
+        consider(c, vec![v.clone()]);
+    }
+    best
 }
 
 /// Phase 59 (ISS-0032): the smallest bitmap estimate of an ordered read's equality columns that
@@ -855,6 +1195,16 @@ fn unbounded_ordered_or_cheaper(
             eq, lower, upper, ..
         } => {
             eq.len()
+                + usize::from(!matches!(lower, Bound::Unbounded))
+                + usize::from(!matches!(upper, Bound::Unbounded))
+        }
+        Scan::OrderedIndexIn {
+            eq_tail,
+            lower,
+            upper,
+            ..
+        } => {
+            1 + eq_tail.len()
                 + usize::from(!matches!(lower, Bound::Unbounded))
                 + usize::from(!matches!(upper, Bound::Unbounded))
         }
@@ -1764,6 +2114,52 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
             });
             combine_conjuncts(kept)
         }
+        Scan::OrderedIndexIn {
+            index,
+            lead_values,
+            eq_tail,
+            lower,
+            upper,
+            ..
+        } => {
+            let cols = index.ordered_columns();
+            let m = 1 + eq_tail.len();
+            let ranged = !matches!(lower, Bound::Unbounded) || !matches!(upper, Bound::Unbounded);
+            let mut sorted_lead = lead_values.clone();
+            sorted_lead.sort();
+            let exact = |c: ColumnId| {
+                let dt = def.columns[c.index()].data_type;
+                dt.is_key_type() && dt != DataType::Float64
+            };
+            let mut kept = Vec::new();
+            filter.for_each_conjunct(&mut |e| {
+                let lead_answered = equality_condition(def, e).is_some_and(|(c, mut values)| {
+                    if !exact(c) || c != cols[0] {
+                        return false;
+                    }
+                    values.sort();
+                    values.dedup();
+                    values == sorted_lead
+                });
+                let tail_answered = !lead_answered
+                    && e.as_column_cmp().is_some_and(|(c, op, v)| {
+                        if !exact(c) || !def.columns[c.index()].data_type.admits(v) {
+                            return false;
+                        }
+                        match cols.iter().position(|x| *x == c) {
+                            Some(p) if p >= 1 && p < m => op == CmpOp::Eq && v == &eq_tail[p - 1],
+                            Some(p) if p == m && ranged => {
+                                matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le)
+                            }
+                            _ => false,
+                        }
+                    });
+                if !lead_answered && !tail_answered {
+                    kept.push(e.clone());
+                }
+            });
+            combine_conjuncts(kept)
+        }
         Scan::TableColumns {
             pushdown,
             text_pushdown,
@@ -1970,6 +2366,35 @@ impl fmt::Display for Plan {
                     "OrderedIndex {} eq=({}) range={}, {} keep={keep}",
                     index.name,
                     eq.join(", "),
+                    Self::bound(lower, true),
+                    Self::bound(upper, false)
+                )
+            }
+            Scan::OrderedIndexIn {
+                index,
+                lead_values,
+                eq_tail,
+                lower,
+                upper,
+                keep,
+                ..
+            } => {
+                let shown: Vec<String> = lead_values.iter().take(8).map(literal).collect();
+                let more = match lead_values.len().saturating_sub(8) {
+                    0 => String::new(),
+                    n => format!(", ... {n} more"),
+                };
+                let eq_tail: Vec<String> = eq_tail.iter().map(literal).collect();
+                let keep = match keep {
+                    rizzdb_txn::IndexKeep::All => "all".to_owned(),
+                    rizzdb_txn::IndexKeep::First { n, .. } => format!("first({n})"),
+                    rizzdb_txn::IndexKeep::Last { n, .. } => format!("last({n})"),
+                };
+                format!(
+                    "OrderedIndexIn {} lead=({}{more}) eq=({}) range={}, {} keep={keep}",
+                    index.name,
+                    shown.join(", "),
+                    eq_tail.join(", "),
                     Self::bound(lower, true),
                     Self::bound(upper, false)
                 )

@@ -237,3 +237,104 @@ fn a_dropped_index_is_not_chosen() {
         Err(rizzdb_core::Error::AccessPathUnavailable { .. })
     ));
 }
+
+#[test]
+fn leading_in_list_equals_the_row_store_on_every_storage() {
+    for storage in [RowStorage::Lsm, RowStorage::Column, RowStorage::Reference] {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(97);
+        let rows: Vec<_> = (0..400)
+            .map(|i| {
+                let created = (!rng.random_bool(0.25)).then(|| rng.random_range(0..8));
+                let amount = (!rng.random_bool(0.25)).then(|| rng.random_range(0..5));
+                (i, rng.random_range(0..8), created, amount)
+            })
+            .collect();
+        let (e, _, _, _) = engine(storage, &rows);
+        let mut pushed_tail = 0;
+        let mut pushed_lead = 0;
+        let mut residual_pushed = 0;
+        for _ in 0..240 {
+            let k = rng.random_range(2..=6usize);
+            let vals: Vec<Value> = (0..k)
+                .map(|_| Value::Int64(rng.random_range(0..10)))
+                .collect();
+            let mut filter = vals
+                .iter()
+                .map(|v| col("customer").eq(lit(v.clone())))
+                .reduce(rizzdb_query::Expr::or)
+                .unwrap();
+            if rng.random_bool(0.35) {
+                let v: i64 = rng.random_range(0..8);
+                filter = match rng.random_range(0..4) {
+                    0 => filter.and(col("created").gt(lit(v))),
+                    1 => filter.and(col("created").ge(lit(v))),
+                    2 => filter.and(col("created").lt(lit(v))),
+                    _ => filter.and(col("created").le(lit(v))),
+                };
+            }
+            let has_residual = rng.random_bool(0.3);
+            if has_residual {
+                let v: i64 = rng.random_range(0..5);
+                filter = filter.and(col("amount").ge(lit(v)));
+            }
+            let dir = if rng.random_bool(0.5) {
+                Order::Asc
+            } else {
+                Order::Desc
+            };
+            let order_mode = rng.random_range(0..4);
+            let mut q = Query::table("o")
+                .filter(filter)
+                .select(["id", "customer", "created", "amount"]);
+            match order_mode {
+                0 => {
+                    q = q.order_by("created", dir);
+                    if rng.random_bool(0.3) {
+                        q = q.order_by("amount", dir);
+                    }
+                }
+                1 => {
+                    q = q.order_by("customer", dir).order_by("created", dir);
+                }
+                2 => {
+                    q = q.order_by("customer", dir);
+                }
+                _ => {
+                    q = q.order_by("id", Order::Asc);
+                }
+            }
+            let limit = rng.random_range(0..12);
+            if rng.random_bool(0.8) {
+                q = q.limit(limit);
+            }
+            let tx = e.begin_read_only();
+            let (auto, trace) = execute_traced(&tx, &q).unwrap();
+            let rows_path = execute(&tx, &q.clone().force_access_path(AccessPath::Row)).unwrap();
+            assert_eq!(auto.to_rows(), rows_path.to_rows(), "{storage:?} {q:?}");
+            let plan = explain(&tx, &q).unwrap();
+            let text = plan.to_string();
+            if matches!(plan.scan, rizzdb_query::Scan::OrderedIndexIn { .. }) {
+                assert!(
+                    !text.contains("customer IN") && !text.contains("(customer = "),
+                    "leading IN conjunct must leave residual:\n{text}"
+                );
+                if text.contains("keep=first(") || text.contains("keep=last(") {
+                    if order_mode == 0 {
+                        pushed_tail += 1;
+                    } else if order_mode == 1 || order_mode == 2 {
+                        pushed_lead += 1;
+                    }
+                } else if has_residual && order_mode == 0 && limit > 0 {
+                    residual_pushed += 1;
+                }
+                assert!(trace.rows_fetched >= auto.row_count(), "{q:?} {trace:?}");
+            }
+        }
+        assert!(pushed_tail > 10, "{storage:?}: pushed_tail={pushed_tail}");
+        assert!(pushed_lead > 10, "{storage:?}: pushed_lead={pushed_lead}");
+        assert!(
+            residual_pushed > 5,
+            "{storage:?}: residual_pushed={residual_pushed}"
+        );
+    }
+}
