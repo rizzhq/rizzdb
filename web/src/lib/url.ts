@@ -1,14 +1,10 @@
 import type { AdminTab, CategorySchema, StoreFilter } from "./types";
 
 export const ADMIN_TABS: { id: AdminTab; label: string }[] = [
-  { id: "overview", label: "Overview" },
-  { id: "analytics", label: "Product Analytics" },
+  { id: "dashboard", label: "Dashboard" },
+  { id: "products", label: "Products" },
   { id: "orders", label: "Orders" },
-  { id: "inventory", label: "Inventory" },
-  { id: "logistics", label: "Logistics" },
-  { id: "users", label: "Users" },
-  { id: "reviews", label: "Reviews" },
-  { id: "sql", label: "SQL" },
+  { id: "customers", label: "Customers" },
 ];
 
 export function makeEmptyFilter(category: number | null = null): StoreFilter {
@@ -91,17 +87,37 @@ export type ParsedRoute =
   | { view: "orders" }
   | { view: "admin"; adminTab: AdminTab };
 
+function resolveAdminTab(slug: string): AdminTab {
+  switch (slug) {
+    case "dashboard":
+    case "overview":
+    case "analytics":
+    case "":
+      return "dashboard";
+    case "products":
+    case "inventory":
+    case "reviews":
+      return "products";
+    case "orders":
+    case "logistics":
+      return "orders";
+    case "customers":
+    case "users":
+      return "customers";
+    default:
+      return "dashboard";
+  }
+}
+
 export function parseRoute(categories: CategorySchema[]): ParsedRoute {
   const path = window.location.pathname;
   const qs = new URLSearchParams(window.location.search);
 
-  if (path === "/analytics") return { view: "admin", adminTab: "analytics" };
-  if (path === "/sql") return { view: "admin", adminTab: "sql" };
+  if (path === "/analytics") return { view: "admin", adminTab: "dashboard" };
   if (path === "/orders") return { view: "orders" };
   if (path === "/admin" || path.startsWith("/admin/")) {
-    const raw = (path.slice("/admin".length).replace(/^\/+/, "") || "overview") as AdminTab;
-    const valid = ADMIN_TABS.some((t) => t.id === raw) ? raw : "overview";
-    return { view: "admin", adminTab: valid };
+    const raw = path.slice("/admin".length).replace(/^\/+/, "");
+    return { view: "admin", adminTab: resolveAdminTab(raw) };
   }
   if (path.startsWith("/p/")) {
     const id = parseInt(path.slice(3), 10);

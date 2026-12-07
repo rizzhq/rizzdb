@@ -1,1325 +1,1785 @@
 import { useEffect, useState } from "preact/hooks";
-import { apiJson } from "../lib/api";
-import { fmtInt, fmtMoney, fmtShortTime } from "../lib/format";
-import type { AdminTab } from "../lib/types";
 import { Pagination } from "../components/Pagination";
 import { StatusBadge } from "../components/StatusBadge";
-
-const SQL_PRESETS = [
-  {
-    label: "Top 10 Brands by Revenue",
-    sql: "SELECT p.brand, COUNT(oi.id) AS items, SUM(oi.line_total_cents) / 100 AS revenue_usd FROM order_items oi JOIN products p ON p.id = oi.product_id GROUP BY p.brand ORDER BY revenue_usd DESC LIMIT 10",
-  },
-  {
-    label: "Orders by Status",
-    sql: "SELECT status, COUNT(*) AS orders, SUM(total_cents) / 100 AS total_usd FROM orders GROUP BY status ORDER BY orders DESC",
-  },
-  {
-    label: "Low Stock SKUs",
-    sql: "SELECT id, sku, name, brand, stock, price_cents / 100 AS price_usd FROM products WHERE stock <= 10 ORDER BY stock ASC, id ASC LIMIT 20",
-  },
-  {
-    label: "Recent Product Events",
-    sql: "SELECT id, event_type, page_path, session_id, detail_json FROM product_events ORDER BY id DESC LIMIT 20",
-  },
-];
+import { apiJson } from "../lib/api";
+import { fmtInt, fmtMoney, fmtShortTime } from "../lib/format";
+import type { AdminTab, CategorySchema } from "../lib/types";
 
 export interface AdminViewProps {
   tab: AdminTab;
+  categories: CategorySchema[];
   refreshNonce: number;
+  onSwitchTab: (tab: AdminTab) => void;
   onOpenOrderDetail: (orderId: number) => void;
   onToast: (msg: string) => void;
 }
 
+type DashboardWindow = "24h" | "7d" | "30d";
+
+interface DashboardResp {
+  window: DashboardWindow;
+  kpis: {
+    revenue_cents: number;
+    prev_revenue_cents: number;
+    revenue_delta_pct: number | null;
+    orders: number;
+    prev_orders: number;
+    orders_delta_pct: number | null;
+    cancelled_orders: number;
+    aov_cents: number;
+    prev_aov_cents: number;
+    aov_delta_pct: number | null;
+    online_sessions: number;
+    online_users: number;
+    events_5m: number;
+    conversion_pct: number;
+    tracked_sessions: number;
+    pending_fulfillment: number;
+    low_stock_count: number;
+  };
+  series: {
+    ts_ms: number;
+    revenue_cents: number;
+    prev_revenue_cents: number;
+    orders: number;
+  }[];
+  top_categories: {
+    category_id: number;
+    name: string;
+    units: number;
+    revenue_cents: number;
+    lines: number;
+    share_pct: number;
+  }[];
+  top_products: {
+    id: number;
+    sku: string;
+    name: string;
+    category_id: number;
+    category_name: string;
+    brand: string;
+    price_cents: number;
+    stock: number;
+    units_sold: number;
+    revenue_cents: number;
+  }[];
+  funnel: {
+    key: string;
+    stage: string;
+    sessions: number;
+    events: number;
+    pct: number;
+  }[];
+  active_pages: { path: string; sessions: number }[];
+}
+
+interface AdminProductRow {
+  id: number;
+  sku: string;
+  name: string;
+  category_id: number;
+  category_name: string;
+  brand: string;
+  color: string;
+  color_hex: string;
+  warranty_months: number;
+  price_cents: number;
+  stock: number;
+  in_stock: boolean;
+  rating_tenths: number;
+}
+
+interface AdminProductsResp {
+  page: number;
+  limit: number;
+  total: number;
+  total_pages: number;
+  products: AdminProductRow[];
+}
+
+interface AdminProductDetailResp {
+  product: AdminProductRow & { tags?: string };
+  sales: {
+    units_7d: number;
+    revenue_7d_cents: number;
+    units_30d: number;
+    revenue_30d_cents: number;
+    units_all: number;
+    revenue_all_cents: number;
+  };
+  movements: {
+    id: number;
+    warehouse_code: string;
+    delta_qty: number;
+    reason: string;
+    ref_order_id: number;
+    created_at_ms: number;
+  }[];
+  reviews: {
+    id: number;
+    user_id: number;
+    user_name: string;
+    rating: number;
+    title: string;
+    body: string;
+    verified_purchase: boolean;
+    status: string;
+    created_at_ms: number;
+  }[];
+  warehouses: { id: number; code: string; name: string; city: string }[];
+  colors: { name: string; hex: string }[];
+}
+
+interface AdminOrdersResp {
+  page: number;
+  limit: number;
+  total: number;
+  total_pages: number;
+  orders: {
+    id: number;
+    user_id: number;
+    user_name: string;
+    user_city: string;
+    status: string;
+    total_cents: number;
+    created_at_ms: number;
+    shipment: {
+      id: number;
+      carrier: string;
+      tracking_no: string;
+      status: string;
+      warehouse_code?: string;
+    } | null;
+    allowed_transitions: string[];
+  }[];
+}
+
+interface AdminUsersResp {
+  page: number;
+  limit: number;
+  total: number;
+  total_pages: number;
+  users: {
+    id: number;
+    name: string;
+    email: string;
+    city: string;
+    country: string;
+    role: string;
+    status: string;
+    loyalty_tier: string;
+    order_count: number;
+    total_spend_cents: number;
+  }[];
+}
+
+interface AdminCustomerDetailResp {
+  customer: {
+    id: number;
+    name: string;
+    email: string;
+    city: string;
+    country: string;
+    address: string;
+    role: string;
+    status: string;
+    loyalty_tier: string;
+  };
+  stats: {
+    active_orders: number;
+    cancelled_orders: number;
+    total_orders: number;
+    total_spend_cents: number;
+    aov_cents: number;
+    last_order_ms: number;
+    events_count: number;
+  };
+  orders: {
+    id: number;
+    status: string;
+    total_cents: number;
+    created_at_ms: number;
+    items: {
+      product_id: number;
+      sku: string;
+      name: string;
+      qty: number;
+      unit_price_cents: number;
+      line_total_cents: number;
+    }[];
+  }[];
+  events: {
+    id: number;
+    session_id: string;
+    event_type: string;
+    page_path: string;
+    category_id: number;
+    product_id: number;
+    order_id: number;
+    detail: Record<string, unknown>;
+    created_at_ms: number;
+  }[];
+}
+
+function fmtDateShort(ms: number | null | undefined): string {
+  if (!ms) return "—";
+  try {
+    return new Date(ms).toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+    });
+  } catch {
+    return "—";
+  }
+}
+
+function fmtDateTime(ms: number | null | undefined): string {
+  if (!ms) return "—";
+  try {
+    const d = new Date(ms);
+    return `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${fmtShortTime(ms)}`;
+  } catch {
+    return "—";
+  }
+}
+
+function DeltaBadge({ pct, label }: { pct: number | null | undefined; label: string }) {
+  if (pct == null || Number.isNaN(pct)) {
+    return <span class="muted">vs {label}</span>;
+  }
+  const pos = pct >= 0;
+  return (
+    <span class={`delta-pill ${pos ? "delta-up" : "delta-down"}`}>
+      {pos ? "↑" : "↓"} {Math.abs(pct).toFixed(1)}% vs {label}
+    </span>
+  );
+}
+
+function RevenueChart({
+  series,
+  windowKey,
+}: {
+  series: DashboardResp["series"];
+  windowKey: DashboardWindow;
+}) {
+  if (!series.length) {
+    return <div class="muted" style={{ padding: "36px 0", textAlign: "center" }}>No orders in this window yet.</div>;
+  }
+  const W = 720;
+  const H = 190;
+  const padL = 56;
+  const padR = 14;
+  const padT = 14;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const maxRev = Math.max(
+    10_000,
+    ...series.map((s) => Math.max(s.revenue_cents, s.prev_revenue_cents)),
+  );
+  const step = plotW / series.length;
+  const barW = Math.max(5, Math.min(28, step * 0.56));
+  const yOf = (cents: number) => padT + plotH - (cents / maxRev) * plotH;
+  const xCenter = (i: number) => padL + step * i + step / 2;
+
+  const prevPts = series
+    .map((s, i) => `${xCenter(i).toFixed(1)},${yOf(s.prev_revenue_cents).toFixed(1)}`)
+    .join(" ");
+
+  const firstTs = series[0].ts_ms;
+  const midTs = series[Math.floor(series.length / 2)].ts_ms;
+  const lastTs = series[series.length - 1].ts_ms;
+  const fmtAxisTs = (ms: number) =>
+    windowKey === "24h"
+      ? new Date(ms).toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit" })
+      : fmtDateShort(ms);
+
+  const fmtAxisMoney = (cents: number) => {
+    const d = cents / 100;
+    if (d >= 1_000_000) return `$${(d / 1_000_000).toFixed(1)}M`;
+    if (d >= 1_000) return `$${(d / 1_000).toFixed(0)}k`;
+    return `$${Math.round(d)}`;
+  };
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} class="admin-svg-chart" role="img" aria-label="Revenue over time">
+      {[0, 0.5, 1].map((frac) => {
+        const y = padT + plotH * (1 - frac);
+        return (
+          <g key={frac}>
+            <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="#eef1f5" stroke-width="1" />
+            <text x={padL - 8} y={y + 4} text-anchor="end" fill="#64748b" font-size="10.5">
+              {fmtAxisMoney(maxRev * frac)}
+            </text>
+          </g>
+        );
+      })}
+
+      {series.map((s, i) => {
+        const y = yOf(s.revenue_cents);
+        const h = Math.max(s.revenue_cents > 0 ? 2 : 0, padT + plotH - y);
+        return (
+          <rect
+            key={i}
+            x={xCenter(i) - barW / 2}
+            y={y}
+            width={barW}
+            height={h}
+            rx={3}
+            fill="#2563eb"
+            opacity="0.86"
+          >
+            <title>{`${fmtAxisTs(s.ts_ms)}: ${fmtMoney(s.revenue_cents)} (${s.orders} orders) · prev ${fmtMoney(s.prev_revenue_cents)}`}</title>
+          </rect>
+        );
+      })}
+
+      <polyline
+        fill="none"
+        stroke="#94a3b8"
+        stroke-width="2"
+        stroke-dasharray="4 3"
+        points={prevPts}
+      />
+
+      <text x={padL} y={H - 6} fill="#64748b" font-size="10.5">
+        {fmtAxisTs(firstTs)}
+      </text>
+      <text x={padL + plotW / 2} y={H - 6} text-anchor="middle" fill="#64748b" font-size="10.5">
+        {fmtAxisTs(midTs)}
+      </text>
+      <text x={W - padR} y={H - 6} text-anchor="end" fill="#64748b" font-size="10.5">
+        {fmtAxisTs(lastTs)}
+      </text>
+    </svg>
+  );
+}
+
+function describeEvent(ev: AdminCustomerDetailResp["events"][number]): {
+  badge: string;
+  cls: string;
+  summary: string;
+} {
+  const d = ev.detail || {};
+  switch (ev.event_type) {
+    case "page_view":
+      return { badge: "Page View", cls: "ev-neutral", summary: `Visited ${ev.page_path}` };
+    case "category_select":
+      return {
+        badge: "Category",
+        cls: "ev-blue",
+        summary: `Browsed ${String(d.category || ev.page_path)}`,
+      };
+    case "filter_apply":
+      return {
+        badge: "Filter",
+        cls: "ev-blue",
+        summary: `Filtered ${String(d.filter || "spec")}${d.value ? `: ${String(d.value)}` : ""}`,
+      };
+    case "search":
+      return {
+        badge: "Search",
+        cls: "ev-purple",
+        summary: `Searched "${String(d.query || "")}"`,
+      };
+    case "sort_change":
+      return {
+        badge: "Sort",
+        cls: "ev-neutral",
+        summary: `Sorted by ${String(d.sort || "featured")}`,
+      };
+    case "product_view":
+      return {
+        badge: "Product",
+        cls: "ev-blue",
+        summary: `Viewed product #${ev.product_id || ""} (${ev.page_path})`,
+      };
+    case "add_to_cart":
+      return {
+        badge: "Add to Cart",
+        cls: "ev-amber",
+        summary: `Added product #${ev.product_id || ""} to cart${d.qty ? ` (×${String(d.qty)})` : ""}`,
+      };
+    case "purchase":
+      return {
+        badge: "Purchase",
+        cls: "ev-green",
+        summary: `Completed order #${ev.order_id || ""}`,
+      };
+    case "order_shipped":
+      return {
+        badge: "Shipped",
+        cls: "ev-purple",
+        summary: `Order #${ev.order_id || ""} shipped${d.carrier ? ` via ${String(d.carrier)}` : ""}`,
+      };
+    case "order_delivered":
+      return {
+        badge: "Delivered",
+        cls: "ev-green",
+        summary: `Order #${ev.order_id || ""} delivered`,
+      };
+    default:
+      return { badge: ev.event_type, cls: "ev-neutral", summary: ev.page_path };
+  }
+}
+
 export function AdminView({
   tab,
+  categories,
   refreshNonce,
+  onSwitchTab,
   onOpenOrderDetail,
   onToast,
 }: AdminViewProps) {
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [localNonce, setLocalNonce] = useState(0);
+
+  // Dashboard state
+  const [dashWin, setDashWin] = useState<DashboardWindow>("7d");
+  const [dashboard, setDashboard] = useState<DashboardResp | null>(null);
+
+  // Products state
+  const [prodQuery, setProdQuery] = useState("");
+  const [prodAppliedQ, setProdAppliedQ] = useState("");
+  const [prodCat, setProdCat] = useState<number | null>(null);
+  const [prodStock, setProdStock] = useState<"all" | "low" | "out">("all");
+  const [prodPage, setProdPage] = useState(1);
+  const [productsData, setProductsData] = useState<AdminProductsResp | null>(null);
+
+  // Orders state
+  const [ordStatus, setOrdStatus] = useState("");
+  const [ordQuery, setOrdQuery] = useState("");
+  const [ordAppliedQ, setOrdAppliedQ] = useState("");
+  const [ordPage, setOrdPage] = useState(1);
+  const [ordersData, setOrdersData] = useState<AdminOrdersResp | null>(null);
+
+  // Customers state
+  const [custRole, setCustRole] = useState("");
+  const [custQuery, setCustQuery] = useState("");
+  const [custAppliedQ, setCustAppliedQ] = useState("");
+  const [custPage, setCustPage] = useState(1);
+  const [customersData, setCustomersData] = useState<AdminUsersResp | null>(null);
+
+  // Product Editor Drawer state (accessible from Dashboard Top Products OR Products tab!)
+  const [editProductId, setEditProductId] = useState<number | null>(null);
+  const [prodDetail, setProdDetail] = useState<AdminProductDetailResp | null>(null);
+  const [loadingProdDetail, setLoadingProdDetail] = useState(false);
+  const [editName, setEditName] = useState("");
+  const [editPriceDollars, setEditPriceDollars] = useState("");
+  const [editWarranty, setEditWarranty] = useState("24");
+  const [editColor, setEditColor] = useState("");
+  const [editStockDelta, setEditStockDelta] = useState("0");
+  const [editWarehouse, setEditWarehouse] = useState(1);
+  const [editReason, setEditReason] = useState("supplier_delivery");
+  const [savingProduct, setSavingProduct] = useState(false);
+
+  // Customer 360° Drawer state (accessible from Customers tab OR Orders tab!)
+  const [inspectCustomerId, setInspectCustomerId] = useState<number | null>(null);
+  const [custDetail, setCustDetail] = useState<AdminCustomerDetailResp | null>(null);
+  const [loadingCustDetail, setLoadingCustDetail] = useState(false);
+  const [custDrawerTab, setCustDrawerTab] = useState<"orders" | "events">("orders");
+
+  // Load main active tab data
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        if (tab === "dashboard") {
+          const d = await apiJson<DashboardResp>(`/api/admin/dashboard?window=${dashWin}`);
+          if (!cancelled) setDashboard(d);
+        } else if (tab === "products") {
+          const qs = new URLSearchParams({ page: String(prodPage), limit: "25" });
+          if (prodAppliedQ.trim()) qs.set("q", prodAppliedQ.trim());
+          if (prodCat !== null) qs.set("category_id", String(prodCat));
+          if (prodStock !== "all") qs.set("stock", prodStock);
+          const d = await apiJson<AdminProductsResp>(`/api/admin/products?${qs.toString()}`);
+          if (!cancelled) setProductsData(d);
+        } else if (tab === "orders") {
+          const qs = new URLSearchParams({ page: String(ordPage), limit: "25" });
+          if (ordStatus) qs.set("status", ordStatus);
+          if (ordAppliedQ.trim()) qs.set("q", ordAppliedQ.trim());
+          const d = await apiJson<AdminOrdersResp>(`/api/admin/orders?${qs.toString()}`);
+          if (!cancelled) setOrdersData(d);
+        } else if (tab === "customers") {
+          const qs = new URLSearchParams({ page: String(custPage), limit: "25" });
+          if (custRole) qs.set("role", custRole);
+          if (custAppliedQ.trim()) qs.set("q", custAppliedQ.trim());
+          const d = await apiJson<AdminUsersResp>(`/api/admin/users?${qs.toString()}`);
+          if (!cancelled) setCustomersData(d);
+        }
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load admin view");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    tab,
+    refreshNonce,
+    localNonce,
+    dashWin,
+    prodPage,
+    prodAppliedQ,
+    prodCat,
+    prodStock,
+    ordPage,
+    ordStatus,
+    ordAppliedQ,
+    custPage,
+    custRole,
+    custAppliedQ,
+  ]);
+
+  // Load Product Editor Drawer
+  const loadProductDetail = async (id: number) => {
+    setLoadingProdDetail(true);
+    try {
+      const d = await apiJson<AdminProductDetailResp>(`/api/admin/products/${id}`);
+      setProdDetail(d);
+      setEditName(d.product.name);
+      setEditPriceDollars((d.product.price_cents / 100).toFixed(2));
+      setEditWarranty(String(d.product.warranty_months ?? 24));
+      setEditColor(d.product.color);
+      setEditStockDelta("0");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Could not load product");
+      setEditProductId(null);
+    } finally {
+      setLoadingProdDetail(false);
+    }
+  };
+
+  useEffect(() => {
+    if (editProductId === null) {
+      setProdDetail(null);
+      return;
+    }
+    void loadProductDetail(editProductId);
+  }, [editProductId]);
+
+  // Load Customer 360° Drawer
+  useEffect(() => {
+    if (inspectCustomerId === null) {
+      setCustDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingCustDetail(true);
+    apiJson<AdminCustomerDetailResp>(`/api/admin/customers/${inspectCustomerId}`)
+      .then((d) => {
+        if (!cancelled) setCustDetail(d);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          onToast(err instanceof Error ? err.message : "Could not load customer");
+          setInspectCustomerId(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCustDetail(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectCustomerId]);
+
+  // Escape key closes open drawer
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (editProductId !== null) setEditProductId(null);
+        else if (inspectCustomerId !== null) setInspectCustomerId(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [editProductId, inspectCustomerId]);
+
+  const handleSaveProduct = async (e: Event) => {
+    e.preventDefault();
+    if (editProductId === null || savingProduct) return;
+    const priceCents = Math.round(parseFloat(editPriceDollars) * 100);
+    if (Number.isNaN(priceCents) || priceCents <= 0) {
+      onToast("Enter a valid positive price.");
+      return;
+    }
+    const stockDelta = parseInt(editStockDelta, 10) || 0;
+    const warranty = parseInt(editWarranty, 10) || 24;
+    setSavingProduct(true);
+    try {
+      await apiJson(`/api/admin/products/${editProductId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: editName.trim(),
+          price_cents: priceCents,
+          warranty_months: warranty,
+          color: editColor,
+          stock_delta: stockDelta,
+          warehouse_id: editWarehouse,
+          reason: editReason.trim() || "catalog_edit",
+        }),
+      });
+      onToast(
+        stockDelta !== 0
+          ? `Saved product #${editProductId} (${stockDelta > 0 ? "+" : ""}${stockDelta} stock).`
+          : `Saved changes to product #${editProductId}.`,
+      );
+      await loadProductDetail(editProductId);
+      setLocalNonce((n) => n + 1);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save product");
+    } finally {
+      setSavingProduct(false);
+    }
+  };
+
+  const handleModerateReview = async (reviewId: number, status: string) => {
+    try {
+      await apiJson(`/api/admin/reviews/${reviewId}/moderate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      onToast(`Review #${reviewId} marked ${status}.`);
+      if (editProductId !== null) await loadProductDetail(editProductId);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Moderation failed");
+    }
+  };
+
+  const handleTransitionOrder = async (orderId: number, toStatus: string) => {
+    try {
+      await apiJson(`/api/admin/orders/${orderId}/transition`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          to_status: toStatus,
+          actor: "admin",
+          note: `Transitioned to ${toStatus}`,
+        }),
+      });
+      onToast(`Order #${orderId} → ${toStatus}.`);
+      setLocalNonce((n) => n + 1);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Transition failed");
+    }
+  };
+
+  const periodLabel = dashWin === "24h" ? "prev 24h" : dashWin === "7d" ? "prev 7d" : "prev 30d";
+
   return (
     <section id="view-admin" class="panel-view">
-      <div id="admin-content">
-        {tab === "overview" && <AdminOverviewTab nonce={refreshNonce} onToast={onToast} />}
-        {tab === "analytics" && <AdminAnalyticsTab nonce={refreshNonce} />}
-        {tab === "orders" && (
-          <AdminOrdersTab
-            nonce={refreshNonce}
-            onOpenOrderDetail={onOpenOrderDetail}
-            onToast={onToast}
-          />
-        )}
-        {tab === "inventory" && <AdminInventoryTab nonce={refreshNonce} onToast={onToast} />}
-        {tab === "logistics" && (
-          <AdminLogisticsTab
-            nonce={refreshNonce}
-            onOpenOrderDetail={onOpenOrderDetail}
-            onToast={onToast}
-          />
-        )}
-        {tab === "users" && <AdminUsersTab nonce={refreshNonce} onToast={onToast} />}
-        {tab === "reviews" && <AdminReviewsTab nonce={refreshNonce} onToast={onToast} />}
-        {tab === "sql" && <AdminSqlTab />}
-      </div>
-    </section>
-  );
-}
-
-function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <div class="empty-state">
-      <h3>Could not load this view</h3>
-      <p class="muted">{message}</p>
-      <button type="button" class="btn-primary" onClick={onRetry}>
-        Retry
-      </button>
-    </div>
-  );
-}
-
-/* ==================== OVERVIEW ==================== */
-function AdminOverviewTab({ nonce, onToast }: { nonce: number; onToast: (m: string) => void }) {
-  const [data, setData] = useState<any>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  const load = async () => {
-    setErr(null);
-    try {
-      setData(await apiJson("/api/admin/overview"));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Load failed");
-    }
-  };
-  useEffect(() => {
-    void load();
-  }, [nonce]);
-
-  if (err) return <LoadError message={err} onRetry={load} />;
-  if (!data) return <p class="muted">Loading live executive overview...</p>;
-
-  const k = data.kpis;
-  return (
-    <>
-      <div class="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-label">Active Revenue</div>
-          <div class="kpi-val">{fmtMoney(k.active_revenue_cents)}</div>
-          <div class="kpi-sub">{fmtInt(k.total_orders)} total orders</div>
+      {error && (
+        <div class="card" style={{ marginBottom: "16px", borderColor: "#fecaca", background: "#fef2f2" }}>
+          <strong style={{ color: "#b91c1c" }}>Could not load this view: </strong>
+          <span class="muted">{error}</span>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Pending Fulfillment</div>
-          <div class="kpi-val">{fmtInt(k.pending_fulfillment)}</div>
-          <div class="kpi-sub">{fmtInt(k.in_transit_shipments)} in transit</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Low Stock SKUs (&le;10)</div>
-          <div class="kpi-val">{fmtInt(k.low_stock_skus)}</div>
-          <div class="kpi-sub">{data.warehouses.length} fulfillment hubs</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Customers &amp; Reviews</div>
-          <div class="kpi-val">{fmtInt(k.total_users)}</div>
-          <div class="kpi-sub">
-            {Number(k.avg_review_rating ?? 0).toFixed(2)}★ avg · {fmtInt(k.pending_reviews ?? 0)} pending
-          </div>
-        </div>
-      </div>
+      )}
 
-      <div class="admin-grid-2">
-        <div class="card">
-          <div class="card-head">
-            <h3>Order Pipeline</h3>
-            <span class="pill-blue">Live SQL GROUP BY</span>
-          </div>
-          <div class="table-scroll">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Status</th>
-                  <th>Orders</th>
-                  <th>Revenue</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(data.orders_by_status || []).map((r: any) => (
-                  <tr key={r.status}>
-                    <td><StatusBadge status={r.status} /></td>
-                    <td><strong>{fmtInt(r.orders)}</strong></td>
-                    <td>{fmtMoney(r.revenue_cents)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3>Carrier &amp; Warehouse Fulfillment</h3>
-          </div>
-          <div class="table-scroll">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Carrier</th>
-                  <th>Total</th>
-                  <th>In Transit</th>
-                  <th>Delivered</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(data.carriers || []).map((c: any) => (
-                  <tr key={c.carrier}>
-                    <td><strong>{c.carrier}</strong></td>
-                    <td>{fmtInt(c.total)}</td>
-                    <td>{fmtInt(c.in_transit)}</td>
-                    <td>{fmtInt(c.delivered)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-
-      <div class="card" style={{ marginTop: "16px" }}>
-        <div class="card-head">
-          <h3>Low Stock Alerts</h3>
-          <span class="pill-blue">stock &le; 10</span>
-        </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>SKU</th>
-                <th>Product</th>
-                <th>Brand</th>
-                <th>Stock</th>
-                <th>Quick Restock</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(data.low_stock_items || []).map((p: any) => (
-                <tr key={p.id}>
-                  <td><code>{p.sku}</code></td>
-                  <td><strong>{p.name}</strong></td>
-                  <td>{p.brand}</td>
-                  <td><strong style={{ color: "var(--red)" }}>{fmtInt(p.stock)}</strong></td>
-                  <td>
-                    <button
-                      type="button"
-                      class="btn-xs ok"
-                      onClick={async () => {
-                        try {
-                          const res = await apiJson<any>("/api/admin/inventory/adjust", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                              product_id: p.id,
-                              warehouse_id: 1,
-                              delta_qty: 25,
-                              reason: "low_stock_restock",
-                            }),
-                          });
-                          onToast(`Product #${p.id} restocked to ${res.new_stock} units.`);
-                          await load();
-                        } catch (e) {
-                          onToast(e instanceof Error ? e.message : "Restock failed");
-                        }
-                      }}
-                    >
-                      +25 units
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </>
-  );
-}
-
-/* ==================== PRODUCT ANALYTICS ==================== */
-function AdminAnalyticsTab({ nonce }: { nonce: number }) {
-  const [pa, setPa] = useState<any>(null);
-  const [bi, setBi] = useState<any>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  const load = async () => {
-    setErr(null);
-    try {
-      const [pRes, bRes] = await Promise.all([
-        apiJson("/api/admin/product-analytics"),
-        apiJson("/api/analytics"),
-      ]);
-      setPa(pRes);
-      setBi(bRes);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Load failed");
-    }
-  };
-  useEffect(() => {
-    void load();
-  }, [nonce]);
-
-  if (err) return <LoadError message={err} onRetry={load} />;
-  if (!pa || !bi) return <p class="muted">Computing live product journey analytics...</p>;
-
-  const k = pa.kpis;
-  return (
-    <>
-      <div class="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-label">Product Events</div>
-          <div class="kpi-val">{fmtInt(k.total_events)}</div>
-          <div class="kpi-sub">Column-primary `product_events`</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Tracked Sessions</div>
-          <div class="kpi-val">{fmtInt(k.unique_sessions)}</div>
-          <div class="kpi-sub">Zero-ETL real-time funnel</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Purchases</div>
-          <div class="kpi-val">{fmtInt(k.purchases)}</div>
-          <div class="kpi-sub">{fmtInt(k.shipped)} shipped · {fmtInt(k.delivered)} delivered</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Catalog Revenue (HTAP)</div>
-          <div class="kpi-val">{fmtMoney(bi.kpis?.revenue_cents || 0)}</div>
-          <div class="kpi-sub">{fmtInt(bi.kpis?.orders || 0)} orders</div>
-        </div>
-      </div>
-
-      <div class="card" style={{ marginBottom: "16px" }}>
-        <div class="card-head">
-          <h3>Storefront &amp; Fulfillment Journey Funnel</h3>
-          <span class="pill-blue">Live from RizzDB</span>
-        </div>
-        <div class="pa-funnel">
-          {(pa.journey_funnel || []).map((st: any) => (
-            <div key={st.key} class="pa-funnel-row">
-              <div class="pa-funnel-meta">
-                <strong>{st.stage}</strong>
-                <span class="muted">
-                  {fmtInt(st.sessions)} sessions · {fmtInt(st.events)} events ({st.pct_of_visits}%)
+      {/* ==================== TAB 1: DASHBOARD ==================== */}
+      {tab === "dashboard" && (
+        <div class="admin-stack">
+          <div class="admin-header-bar">
+            <div>
+              <h1 class="admin-page-title">Business Dashboard</h1>
+              <p class="muted" style={{ margin: "2px 0 0" }}>
+                Live revenue, top sellers, storefront funnel, and active shoppers directly from RizzDB.
+              </p>
+            </div>
+            <div class="admin-header-controls">
+              {dashboard && (
+                <span class="online-badge" title="Unique active storefront sessions in the last 5 minutes">
+                  <span class="online-dot" />
+                  <strong>{fmtInt(dashboard.kpis.online_sessions)}</strong> online now
                 </span>
-              </div>
-              <div class="pa-bar-track">
-                <div
-                  class="pa-bar-fill"
-                  style={{ width: `${Math.max(2, Math.min(100, st.pct_of_visits || 0))}%` }}
-                />
+              )}
+              <div class="segmented-ctrl" role="group" aria-label="Time window">
+                {(["24h", "7d", "30d"] as const).map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    class={`seg-btn${dashWin === w ? " active" : ""}`}
+                    onClick={() => setDashWin(w)}
+                  >
+                    {w === "24h" ? "24h" : w === "7d" ? "7 days" : "30 days"}
+                  </button>
+                ))}
               </div>
             </div>
-          ))}
-        </div>
-      </div>
-
-      <div class="admin-grid-3" style={{ marginBottom: "16px" }}>
-        <div class="card">
-          <div class="card-head"><h3>Top Filters</h3></div>
-          <div class="pa-list">
-            {(pa.top_filters || []).map((x: any) => (
-              <div key={x.label} class="pa-list-row">
-                <span>{x.label}</span>
-                <strong>{fmtInt(x.count)}</strong>
-              </div>
-            ))}
           </div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h3>Top Searches</h3></div>
-          <div class="pa-list">
-            {(pa.top_searches || []).map((x: any) => (
-              <div key={x.label} class="pa-list-row">
-                <span>{x.label}</span>
-                <strong>{fmtInt(x.count)}</strong>
+
+          {!dashboard ? (
+            <div class="card muted" style={{ padding: "32px", textAlign: "center" }}>
+              Loading live dashboard...
+            </div>
+          ) : (
+            <>
+              {/* Operational Quick Alerts */}
+              {(dashboard.kpis.pending_fulfillment > 0 || dashboard.kpis.low_stock_count > 0) && (
+                <div class="ops-alert-strip">
+                  <button
+                    type="button"
+                    class="ops-alert-pill"
+                    onClick={() => {
+                      setOrdStatus("paid");
+                      setOrdPage(1);
+                      onSwitchTab("orders");
+                    }}
+                  >
+                    <strong>{fmtInt(dashboard.kpis.pending_fulfillment)}</strong> orders waiting fulfillment →
+                  </button>
+                  <button
+                    type="button"
+                    class="ops-alert-pill ops-alert-warn"
+                    onClick={() => {
+                      setProdStock("low");
+                      setProdPage(1);
+                      onSwitchTab("products");
+                    }}
+                  >
+                    <strong>{fmtInt(dashboard.kpis.low_stock_count)}</strong> low-stock SKUs (≤10) →
+                  </button>
+                </div>
+              )}
+
+              {/* 4 KPI Cards */}
+              <div class="kpi-row">
+                <div class="kpi-card">
+                  <div class="kpi-label">Revenue ({dashWin})</div>
+                  <div class="kpi-val">{fmtMoney(dashboard.kpis.revenue_cents)}</div>
+                  <div class="kpi-sub">
+                    <DeltaBadge pct={dashboard.kpis.revenue_delta_pct} label={periodLabel} />
+                  </div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Orders ({dashWin})</div>
+                  <div class="kpi-val">{fmtInt(dashboard.kpis.orders)}</div>
+                  <div class="kpi-sub">
+                    <DeltaBadge pct={dashboard.kpis.orders_delta_pct} label={periodLabel} />
+                  </div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Avg Order Value</div>
+                  <div class="kpi-val">{fmtMoney(dashboard.kpis.aov_cents)}</div>
+                  <div class="kpi-sub">
+                    <DeltaBadge pct={dashboard.kpis.aov_delta_pct} label={periodLabel} />
+                  </div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Online &amp; Conversion</div>
+                  <div class="kpi-val">{fmtInt(dashboard.kpis.online_sessions)} online</div>
+                  <div class="kpi-sub">
+                    {Number(dashboard.kpis.conversion_pct || 0).toFixed(1)}% funnel conv ·{" "}
+                    {fmtInt(dashboard.kpis.events_5m)} events / 5m
+                  </div>
+                </div>
               </div>
-            ))}
-          </div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h3>Top Sorts</h3></div>
-          <div class="pa-list">
-            {(pa.top_sorts || []).map((x: any) => (
-              <div key={x.label} class="pa-list-row">
-                <span>{x.label}</span>
-                <strong>{fmtInt(x.count)}</strong>
+
+              {/* Revenue Trend Chart */}
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <h3>Revenue Trend ({dashWin} vs {periodLabel})</h3>
+                    <span class="muted">
+                      Current: {fmtMoney(dashboard.kpis.revenue_cents)} · Previous:{" "}
+                      {fmtMoney(dashboard.kpis.prev_revenue_cents)}
+                    </span>
+                  </div>
+                  <div class="chart-legend">
+                    <span><i style={{ background: "#2563eb" }} />Current {dashWin}</span>
+                    <span><i style={{ background: "#94a3b8" }} />Previous {dashWin}</span>
+                  </div>
+                </div>
+                <RevenueChart series={dashboard.series} windowKey={dashWin} />
               </div>
-            ))}
+
+              {/* Top Categories + Top Products */}
+              <div class="admin-grid-2">
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Top Categories ({dashWin})</h3>
+                    <span class="muted">by revenue</span>
+                  </div>
+                  <div class="cat-bars-list">
+                    {dashboard.top_categories.map((c) => (
+                      <div key={c.category_id} class="cat-bar-row">
+                        <div class="cat-bar-meta">
+                          <strong>{c.name}</strong>
+                          <span>
+                            <strong>{fmtMoney(c.revenue_cents)}</strong>{" "}
+                            <span class="muted">· {fmtInt(c.units)} units ({c.share_pct}%)</span>
+                          </span>
+                        </div>
+                        <div class="pa-bar-track">
+                          <div class="pa-bar-fill" style={{ width: `${Math.max(2, c.share_pct)}%` }} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Top Selling Products ({dashWin})</h3>
+                    <span class="muted">click to edit</span>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>Product</th>
+                          <th style={{ textAlign: "right" }}>Units</th>
+                          <th style={{ textAlign: "right" }}>Revenue</th>
+                          <th style={{ textAlign: "right" }}>Stock</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {dashboard.top_products.map((p) => (
+                          <tr
+                            key={p.id}
+                            class="row-clickable"
+                            onClick={() => setEditProductId(p.id)}
+                          >
+                            <td>
+                              <strong>{p.name}</strong>
+                              <div class="muted" style={{ fontSize: "11.5px" }}>
+                                <code>{p.sku}</code> · {p.category_name.split(" & ")[0]}
+                              </div>
+                            </td>
+                            <td style={{ textAlign: "right" }}><strong>{fmtInt(p.units_sold)}</strong></td>
+                            <td style={{ textAlign: "right" }}><strong>{fmtMoney(p.revenue_cents)}</strong></td>
+                            <td style={{ textAlign: "right" }}>
+                              <span style={{ color: p.stock <= 10 ? "#dc2626" : "#15803d", fontWeight: 600 }}>
+                                {fmtInt(p.stock)}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              {/* Funnel + Active Pages */}
+              <div class="admin-grid-2">
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Storefront Conversion Funnel ({dashWin})</h3>
+                    <span class="muted">{fmtInt(dashboard.kpis.tracked_sessions)} sessions</span>
+                  </div>
+                  <div class="pa-funnel">
+                    {dashboard.funnel.map((st) => (
+                      <div key={st.key} class="pa-funnel-row">
+                        <div class="pa-funnel-meta">
+                          <strong>{st.stage}</strong>
+                          <span class="muted">
+                            {fmtInt(st.sessions)} sessions · {fmtInt(st.events)} events ({st.pct}%)
+                          </span>
+                        </div>
+                        <div class="pa-bar-track">
+                          <div class="pa-bar-fill" style={{ width: `${Math.max(2, st.pct)}%` }} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Live Active Pages (Last 5m)</h3>
+                    <span class="online-badge-sm">
+                      <span class="online-dot" />
+                      {fmtInt(dashboard.kpis.online_sessions)} sessions
+                    </span>
+                  </div>
+                  {dashboard.active_pages.length === 0 ? (
+                    <p class="muted">No active page views in the last 5 minutes.</p>
+                  ) : (
+                    <div class="pa-list">
+                      {dashboard.active_pages.map((ap) => (
+                        <div key={ap.path} class="pa-list-row">
+                          <code>{ap.path}</code>
+                          <strong>{fmtInt(ap.sessions)} active</strong>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB 2: PRODUCTS (SEARCH & EDIT) ==================== */}
+      {tab === "products" && (
+        <div class="admin-stack">
+          <div class="admin-header-bar">
+            <div>
+              <h1 class="admin-page-title">Catalog &amp; Inventory</h1>
+              <p class="muted" style={{ margin: "2px 0 0" }}>
+                Search any product by name, brand, or SKU and click to edit price, stock, or moderate reviews.
+              </p>
+            </div>
           </div>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h3>Recent Live Event Stream</h3>
-          <span class="muted">Newest 40 storefront &amp; fulfillment events</span>
-        </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Event</th>
-                <th>Path</th>
-                <th>Session</th>
-                <th>Detail</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(pa.recent_events || []).map((ev: any) => (
-                <tr key={ev.id}>
-                  <td class="muted">{fmtShortTime(ev.created_at_ms)}</td>
-                  <td><StatusBadge status={ev.event_type} /></td>
-                  <td><code>{ev.page_path}</code></td>
-                  <td class="muted">{ev.session_id}</td>
-                  <td><code>{JSON.stringify(ev.detail || {})}</code></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </>
-  );
-}
-
-/* ==================== ORDERS ==================== */
-function AdminOrdersTab({
-  nonce,
-  onOpenOrderDetail,
-  onToast,
-}: {
-  nonce: number;
-  onOpenOrderDetail: (id: number) => void;
-  onToast: (m: string) => void;
-}) {
-  const [status, setStatus] = useState("");
-  const [page, setPage] = useState(1);
-  const [data, setData] = useState<any>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  const load = async () => {
-    setErr(null);
-    const qs = new URLSearchParams({ page: String(page), limit: "25" });
-    if (status) qs.set("status", status);
-    try {
-      setData(await apiJson(`/api/admin/orders?${qs.toString()}`));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Load failed");
-    }
-  };
-  useEffect(() => {
-    void load();
-  }, [status, page, nonce]);
-
-  if (err) return <LoadError message={err} onRetry={load} />;
-  const statuses = ["", "paid", "packed", "shipped", "delivered", "cancelled", "returned"];
-
-  return (
-    <>
-      <div class="admin-toolbar">
-        <div class="admin-pills">
-          {statuses.map((st) => (
-            <button
-              key={st || "all"}
-              type="button"
-              class={`admin-pill${status === st ? " active" : ""}`}
-              onClick={() => {
-                setStatus(st);
-                setPage(1);
+          <div class="admin-toolbar">
+            <form
+              class="admin-search-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setProdPage(1);
+                setProdAppliedQ(prodQuery);
               }}
             >
-              {st || "All"}
-            </button>
-          ))}
-        </div>
-        {data && <span class="muted" style={{ fontSize: "12.5px" }}>{fmtInt(data.total)} orders</span>}
-      </div>
+              <input
+                type="search"
+                class="admin-search-input"
+                placeholder="Search product name, SKU (RZ-01-000042), brand, or #id..."
+                value={prodQuery}
+                onInput={(e) => setProdQuery((e.currentTarget as HTMLInputElement).value)}
+              />
+              <select
+                class="admin-select"
+                value={prodCat === null ? "" : String(prodCat)}
+                onChange={(e) => {
+                  const v = (e.currentTarget as HTMLSelectElement).value;
+                  setProdCat(v ? parseInt(v, 10) : null);
+                  setProdPage(1);
+                }}
+              >
+                <option value="">All Categories</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={String(c.id)}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <button type="submit" class="btn-primary btn-sm">Search</button>
+              {(prodAppliedQ || prodCat !== null || prodStock !== "all") && (
+                <button
+                  type="button"
+                  class="btn-outline btn-sm"
+                  onClick={() => {
+                    setProdQuery("");
+                    setProdAppliedQ("");
+                    setProdCat(null);
+                    setProdStock("all");
+                    setProdPage(1);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </form>
 
-      <div class="card">
-        {!data ? (
-          <p class="muted" style={{ padding: "14px" }}>Loading orders...</p>
-        ) : (
-          <>
-            <div class="table-scroll">
+            <div class="admin-pills">
+              {(
+                [
+                  ["all", "All Stock"],
+                  ["low", "Low Stock (≤10)"],
+                  ["out", "Out of Stock"],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  class={`admin-pill${prodStock === k ? " active" : ""}`}
+                  onClick={() => {
+                    setProdStock(k);
+                    setProdPage(1);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Products</h3>
+              <span class="muted">
+                {productsData ? `${fmtInt(productsData.total)} matching` : loading ? "Loading..." : ""}
+              </span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>SKU</th>
+                    <th>Product</th>
+                    <th>Category</th>
+                    <th style={{ textAlign: "right" }}>Price</th>
+                    <th style={{ textAlign: "right" }}>Stock</th>
+                    <th style={{ textAlign: "right" }}>Rating</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {!productsData || productsData.products.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} class="muted" style={{ textAlign: "center", padding: "24px" }}>
+                        {loading ? "Searching catalog..." : "No matching products found."}
+                      </td>
+                    </tr>
+                  ) : (
+                    productsData.products.map((p) => (
+                      <tr
+                        key={p.id}
+                        class="row-clickable"
+                        onClick={() => setEditProductId(p.id)}
+                      >
+                        <td><code>{p.sku}</code></td>
+                        <td>
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                            <span
+                              class="swatch-dot"
+                              style={{ background: p.color_hex }}
+                              title={p.color}
+                            />
+                            <div>
+                              <strong>{p.name}</strong>
+                              <div class="muted" style={{ fontSize: "11.5px" }}>{p.brand} · #{p.id}</div>
+                            </div>
+                          </div>
+                        </td>
+                        <td class="muted">{p.category_name.split(" & ")[0]}</td>
+                        <td style={{ textAlign: "right" }}><strong>{fmtMoney(p.price_cents)}</strong></td>
+                        <td style={{ textAlign: "right" }}>
+                          <span
+                            class={`st-badge ${
+                              p.stock === 0
+                                ? "st-cancelled"
+                                : p.stock <= 10
+                                  ? "st-pending"
+                                  : "st-delivered"
+                            }`}
+                          >
+                            {fmtInt(p.stock)}
+                          </span>
+                        </td>
+                        <td style={{ textAlign: "right" }} class="stars">
+                          ★ {(p.rating_tenths / 10).toFixed(1)}
+                        </td>
+                        <td style={{ textAlign: "right" }}>
+                          <button
+                            type="button"
+                            class="btn-outline btn-sm"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditProductId(p.id);
+                            }}
+                          >
+                            Edit
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+            {productsData && (
+              <Pagination
+                page={productsData.page}
+                totalPages={productsData.total_pages}
+                total={productsData.total}
+                showingCount={productsData.products.length}
+                onPageChange={setProdPage}
+              />
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 3: ORDERS & FULFILLMENT ==================== */}
+      {tab === "orders" && (
+        <div class="admin-stack">
+          <div class="admin-header-bar">
+            <div>
+              <h1 class="admin-page-title">Orders &amp; Fulfillment</h1>
+              <p class="muted" style={{ margin: "2px 0 0" }}>
+                Track order pipeline, shipments, and carrier transitions in one place.
+              </p>
+            </div>
+          </div>
+
+          <div class="admin-toolbar">
+            <form
+              class="admin-search-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setOrdPage(1);
+                setOrdAppliedQ(ordQuery);
+              }}
+            >
+              <input
+                type="search"
+                class="admin-search-input"
+                placeholder="Search #order ID, customer name, or tracking RZ-..."
+                value={ordQuery}
+                onInput={(e) => setOrdQuery((e.currentTarget as HTMLInputElement).value)}
+              />
+              <button type="submit" class="btn-primary btn-sm">Search</button>
+              {ordAppliedQ && (
+                <button
+                  type="button"
+                  class="btn-outline btn-sm"
+                  onClick={() => {
+                    setOrdQuery("");
+                    setOrdAppliedQ("");
+                    setOrdPage(1);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </form>
+
+            <div class="admin-pills">
+              {["", "paid", "packed", "shipped", "delivered", "cancelled", "returned"].map((st) => (
+                <button
+                  key={st || "all"}
+                  type="button"
+                  class={`admin-pill${ordStatus === st ? " active" : ""}`}
+                  onClick={() => {
+                    setOrdStatus(st);
+                    setOrdPage(1);
+                  }}
+                >
+                  {st || "All"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Orders</h3>
+              <span class="muted">
+                {ordersData ? `${fmtInt(ordersData.total)} orders` : loading ? "Loading..." : ""}
+              </span>
+            </div>
+            <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
                     <th>Order</th>
                     <th>Customer</th>
                     <th>Status</th>
-                    <th>Total</th>
-                    <th>Shipment</th>
-                    <th>Lifecycle Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(data.orders || []).map((o: any) => (
-                    <tr key={o.id}>
-                      <td><strong>#{o.id}</strong></td>
-                      <td>
-                        {o.user_name}{" "}
-                        <span class="muted">(#{o.user_id}, {o.user_city})</span>
-                      </td>
-                      <td><StatusBadge status={o.status} /></td>
-                      <td><strong>{fmtMoney(o.total_cents)}</strong></td>
-                      <td>
-                        {o.shipment ? (
-                          <>
-                            <code>{o.shipment.tracking_no}</code> ({o.shipment.carrier})
-                          </>
-                        ) : (
-                          <span class="muted">—</span>
-                        )}
-                      </td>
-                      <td>
-                        <div class="action-group">
-                          <button
-                            type="button"
-                            class="btn-xs"
-                            onClick={() => onOpenOrderDetail(o.id)}
-                          >
-                            Details
-                          </button>
-                          {(o.allowed_transitions || []).map((nxt: string) => (
-                            <button
-                              key={nxt}
-                              type="button"
-                              class={nxt === "cancelled" || nxt === "returned" ? "btn-xs danger" : "btn-xs ok"}
-                              onClick={async () => {
-                                try {
-                                  const res = await apiJson<any>(
-                                    `/api/admin/orders/${o.id}/transition`,
-                                    {
-                                      method: "POST",
-                                      headers: { "Content-Type": "application/json" },
-                                      body: JSON.stringify({
-                                        to_status: nxt,
-                                        actor: "admin:1",
-                                        warehouse_id: 1,
-                                        carrier: "DHL Express",
-                                      }),
-                                    },
-                                  );
-                                  const extra =
-                                    res.stock_restored_units > 0
-                                      ? ` (${res.stock_restored_units} units restored)`
-                                      : "";
-                                  onToast(`Order #${o.id} transitioned to ${nxt}${extra}.`);
-                                  await load();
-                                } catch (e) {
-                                  onToast(e instanceof Error ? e.message : "Transition failed");
-                                }
-                              }}
-                            >
-                              {nxt.charAt(0).toUpperCase() + nxt.slice(1)}
-                            </button>
-                          ))}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <Pagination
-              page={data.page}
-              totalPages={data.total_pages}
-              total={data.total}
-              showingCount={(data.orders || []).length}
-              onPageChange={setPage}
-            />
-          </>
-        )}
-      </div>
-    </>
-  );
-}
-
-/* ==================== INVENTORY ==================== */
-function AdminInventoryTab({ nonce, onToast }: { nonce: number; onToast: (m: string) => void }) {
-  const [lowStock, setLowStock] = useState(false);
-  const [page, setPage] = useState(1);
-  const [movPage, setMovPage] = useState(1);
-  const [data, setData] = useState<any>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [pid, setPid] = useState("1");
-  const [whId, setWhId] = useState("1");
-  const [delta, setDelta] = useState("10");
-  const [reason, setReason] = useState("supplier_delivery");
-
-  const load = async () => {
-    setErr(null);
-    const qs = new URLSearchParams({
-      page: String(page),
-      limit: "25",
-      mov_page: String(movPage),
-      mov_limit: "25",
-    });
-    if (lowStock) qs.set("low_stock", "true");
-    try {
-      setData(await apiJson(`/api/admin/inventory?${qs.toString()}`));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Load failed");
-    }
-  };
-  useEffect(() => {
-    void load();
-  }, [lowStock, page, movPage, nonce]);
-
-  if (err) return <LoadError message={err} onRetry={load} />;
-  if (!data) return <p class="muted">Loading inventory ledger...</p>;
-
-  const quickAdjust = async (productId: number, deltaQty: number) => {
-    try {
-      const res = await apiJson<any>("/api/admin/inventory/adjust", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          product_id: productId,
-          warehouse_id: 1,
-          delta_qty: deltaQty,
-          reason: "quick_adjustment",
-        }),
-      });
-      onToast(`Product #${res.product_id} stock: ${res.new_stock}.`);
-      await load();
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : "Adjustment failed");
-    }
-  };
-
-  return (
-    <>
-      <div class="admin-grid-3">
-        {(data.warehouses || []).map((w: any) => (
-          <div key={w.id} class="admin-mini-card">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span class="admin-mini-code">{w.code}</span>
-              <span class="muted" style={{ fontSize: "12px" }}>{w.city}</span>
-            </div>
-            <div style={{ fontWeight: 600, marginTop: "6px" }}>{w.name}</div>
-            <div class="muted" style={{ fontSize: "12px", marginTop: "4px" }}>
-              {fmtInt(w.movements)} ledger entries · net <strong>{fmtInt(w.net_units)}</strong> units
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div class="card" style={{ marginBottom: "16px" }}>
-        <div class="card-head">
-          <h3>Manual Stock Adjustment (ACID Ledger)</h3>
-          <span class="pill-blue">products + inventory_movements</span>
-        </div>
-        <form
-          class="admin-form-grid"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            try {
-              const res = await apiJson<any>("/api/admin/inventory/adjust", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  product_id: parseInt(pid, 10),
-                  warehouse_id: parseInt(whId, 10),
-                  delta_qty: parseInt(delta, 10),
-                  reason: reason.trim(),
-                }),
-              });
-              onToast(
-                `Product #${res.product_id} stock updated: ${res.previous_stock} -> ${res.new_stock}.`,
-              );
-              await load();
-            } catch (ex) {
-              onToast(ex instanceof Error ? ex.message : "Adjustment failed");
-            }
-          }}
-        >
-          <label class="admin-field">
-            <span>Product ID</span>
-            <input type="number" min="1" value={pid} onInput={(e) => setPid((e.currentTarget as HTMLInputElement).value)} required />
-          </label>
-          <label class="admin-field">
-            <span>Warehouse</span>
-            <select value={whId} onChange={(e) => setWhId((e.currentTarget as HTMLSelectElement).value)}>
-              {(data.warehouses || []).map((w: any) => (
-                <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
-              ))}
-            </select>
-          </label>
-          <label class="admin-field">
-            <span>Delta Qty (+/-)</span>
-            <input type="number" value={delta} onInput={(e) => setDelta((e.currentTarget as HTMLInputElement).value)} required />
-          </label>
-          <label class="admin-field">
-            <span>Reason</span>
-            <input type="text" value={reason} onInput={(e) => setReason((e.currentTarget as HTMLInputElement).value)} required />
-          </label>
-          <button type="submit" class="btn-primary">Apply Adjustment</button>
-        </form>
-      </div>
-
-      <div class="admin-toolbar">
-        <div class="admin-pills">
-          <button
-            type="button"
-            class={`admin-pill${!lowStock ? " active" : ""}`}
-            onClick={() => {
-              setLowStock(false);
-              setPage(1);
-            }}
-          >
-            All Stock (Lowest First)
-          </button>
-          <button
-            type="button"
-            class={`admin-pill${lowStock ? " active" : ""}`}
-            onClick={() => {
-              setLowStock(true);
-              setPage(1);
-            }}
-          >
-            Low Stock (&le;10)
-          </button>
-        </div>
-      </div>
-
-      <div class="card" style={{ marginBottom: "16px" }}>
-        <div class="card-head"><h3>SKU Stock Levels</h3></div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>SKU</th>
-                <th>Product</th>
-                <th>Price</th>
-                <th>Stock</th>
-                <th>Adjust</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(data.products || []).map((p: any) => (
-                <tr key={p.id}>
-                  <td>#{p.id}</td>
-                  <td><code>{p.sku}</code></td>
-                  <td><strong>{p.name}</strong></td>
-                  <td>{fmtMoney(p.price_cents)}</td>
-                  <td>
-                    <strong style={{ color: p.stock <= 10 ? "var(--red)" : "var(--green)" }}>
-                      {fmtInt(p.stock)}
-                    </strong>
-                  </td>
-                  <td>
-                    <div class="action-group">
-                      <button type="button" class="btn-xs ok" onClick={() => quickAdjust(p.id, 20)}>+20</button>
-                      <button type="button" class="btn-xs" onClick={() => quickAdjust(p.id, -5)}>-5</button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <Pagination
-          page={data.page}
-          totalPages={data.total_pages}
-          total={data.total}
-          showingCount={(data.products || []).length}
-          onPageChange={setPage}
-        />
-      </div>
-
-      <div class="card">
-        <div class="card-head"><h3>Recent Inventory Movement Ledger</h3></div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Hub</th>
-                <th>Product</th>
-                <th>Delta</th>
-                <th>Reason</th>
-                <th>Order</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(data.movements || []).map((m: any) => (
-                <tr key={m.id}>
-                  <td>#{m.id}</td>
-                  <td><span class="admin-mini-code">{m.warehouse_code}</span></td>
-                  <td><code>{m.sku}</code> {m.product_name}</td>
-                  <td>
-                    <strong style={{ color: m.delta_qty >= 0 ? "var(--green)" : "var(--red)" }}>
-                      {m.delta_qty >= 0 ? `+${m.delta_qty}` : m.delta_qty}
-                    </strong>
-                  </td>
-                  <td>{m.reason}</td>
-                  <td>{m.ref_order_id ? `#${m.ref_order_id}` : "—"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <Pagination
-          page={data.mov_page}
-          totalPages={data.mov_total_pages}
-          total={data.mov_total}
-          showingCount={(data.movements || []).length}
-          onPageChange={setMovPage}
-        />
-      </div>
-    </>
-  );
-}
-
-/* ==================== LOGISTICS ==================== */
-function AdminLogisticsTab({
-  nonce,
-  onOpenOrderDetail,
-  onToast,
-}: {
-  nonce: number;
-  onOpenOrderDetail: (id: number) => void;
-  onToast: (m: string) => void;
-}) {
-  const [status, setStatus] = useState("");
-  const [page, setPage] = useState(1);
-  const [data, setData] = useState<any>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  const load = async () => {
-    setErr(null);
-    const qs = new URLSearchParams({ page: String(page), limit: "25" });
-    if (status) qs.set("status", status);
-    try {
-      setData(await apiJson(`/api/admin/shipments?${qs.toString()}`));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Load failed");
-    }
-  };
-  useEffect(() => {
-    void load();
-  }, [status, page, nonce]);
-
-  if (err) return <LoadError message={err} onRetry={load} />;
-  const statuses = ["", "label_created", "in_transit", "out_for_delivery", "delivered", "exception"];
-
-  const updateShipment = async (sid: number, st: string) => {
-    try {
-      const res = await apiJson<any>(`/api/admin/shipments/${sid}/status`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: st, actor: "logistics-hub" }),
-      });
-      onToast(`Shipment #${sid} -> ${st} (Order #${res.order_id}: ${res.order_status}).`);
-      await load();
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : "Update failed");
-    }
-  };
-
-  return (
-    <>
-      <div class="admin-toolbar">
-        <div class="admin-pills">
-          {statuses.map((st) => (
-            <button
-              key={st || "all"}
-              type="button"
-              class={`admin-pill${status === st ? " active" : ""}`}
-              onClick={() => {
-                setStatus(st);
-                setPage(1);
-              }}
-            >
-              {st ? st.replace(/_/g, " ") : "All"}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div class="card">
-        {!data ? (
-          <p class="muted" style={{ padding: "14px" }}>Loading shipments...</p>
-        ) : (
-          <>
-            <div class="table-scroll">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Shipment</th>
-                    <th>Order</th>
-                    <th>Hub</th>
-                    <th>Carrier</th>
-                    <th>Tracking</th>
-                    <th>Shipment Status</th>
-                    <th>Order Status</th>
+                    <th style={{ textAlign: "right" }}>Total</th>
+                    <th>Shipment &amp; Hub</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {(data.shipments || []).map((s: any) => (
-                    <tr key={s.id}>
-                      <td><strong>#{s.id}</strong></td>
-                      <td>
-                        <button type="button" class="btn-xs" onClick={() => onOpenOrderDetail(s.order_id)}>
-                          Order #{s.order_id}
-                        </button>
-                      </td>
-                      <td><span class="admin-mini-code">{s.warehouse_code}</span></td>
-                      <td>{s.carrier}</td>
-                      <td><code>{s.tracking_no}</code></td>
-                      <td><StatusBadge status={s.status} /></td>
-                      <td><StatusBadge status={s.order_status} /></td>
-                      <td>
-                        <div class="action-group">
-                          {s.status === "label_created" && (
-                            <button type="button" class="btn-xs ok" onClick={() => updateShipment(s.id, "in_transit")}>
-                              Dispatch
-                            </button>
-                          )}
-                          {s.status === "in_transit" && (
-                            <button type="button" class="btn-xs" onClick={() => updateShipment(s.id, "out_for_delivery")}>
-                              Out for Delivery
-                            </button>
-                          )}
-                          {s.status !== "delivered" ? (
-                            <button type="button" class="btn-xs ok" onClick={() => updateShipment(s.id, "delivered")}>
-                              Mark Delivered
-                            </button>
-                          ) : (
-                            <span class="muted">Complete</span>
-                          )}
-                        </div>
+                  {!ordersData || ordersData.orders.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} class="muted" style={{ textAlign: "center", padding: "24px" }}>
+                        {loading ? "Loading orders..." : "No matching orders."}
                       </td>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <Pagination
-              page={data.page}
-              totalPages={data.total_pages}
-              total={data.total}
-              showingCount={(data.shipments || []).length}
-              onPageChange={setPage}
-            />
-          </>
-        )}
-      </div>
-    </>
-  );
-}
-
-/* ==================== USERS ==================== */
-function AdminUsersTab({ nonce, onToast }: { nonce: number; onToast: (m: string) => void }) {
-  const [roleFilter, setRoleFilter] = useState("");
-  const [searchInput, setSearchInput] = useState("");
-  const [searchApplied, setSearchApplied] = useState("");
-  const [page, setPage] = useState(1);
-  const [data, setData] = useState<any>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [drafts, setDrafts] = useState<Record<number, { role: string; status: string }>>({});
-
-  const load = async () => {
-    setErr(null);
-    const qs = new URLSearchParams({ page: String(page), limit: "25" });
-    if (roleFilter) qs.set("role", roleFilter);
-    if (searchApplied) qs.set("q", searchApplied);
-    try {
-      const res = await apiJson<any>(`/api/admin/users?${qs.toString()}`);
-      setData(res);
-      setDrafts({});
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Load failed");
-    }
-  };
-  useEffect(() => {
-    void load();
-  }, [roleFilter, searchApplied, page, nonce]);
-
-  if (err) return <LoadError message={err} onRetry={load} />;
-
-  return (
-    <>
-      <div class="admin-toolbar">
-        <div class="admin-pills">
-          {["", "admin", "staff", "customer"].map((r) => (
-            <button
-              key={r || "all"}
-              type="button"
-              class={`admin-pill${roleFilter === r ? " active" : ""}`}
-              onClick={() => {
-                setRoleFilter(r);
-                setPage(1);
-              }}
-            >
-              {r || "All roles"}
-            </button>
-          ))}
-        </div>
-        <form
-          style={{ display: "flex", gap: "6px" }}
-          onSubmit={(e) => {
-            e.preventDefault();
-            setSearchApplied(searchInput.trim());
-            setPage(1);
-          }}
-        >
-          <input
-            class="admin-inline-select"
-            style={{ width: "200px", padding: "6px 10px" }}
-            placeholder="Search ID, name, city..."
-            value={searchInput}
-            onInput={(e) => setSearchInput((e.currentTarget as HTMLInputElement).value)}
-          />
-          <button type="submit" class="btn-xs">Filter</button>
-        </form>
-      </div>
-
-      <div class="card">
-        {!data ? (
-          <p class="muted" style={{ padding: "14px" }}>Loading accounts...</p>
-        ) : (
-          <>
-            <div class="table-scroll">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Account</th>
-                    <th>Location</th>
-                    <th>Tier</th>
-                    <th>Lifetime Orders</th>
-                    <th>Role</th>
-                    <th>Status</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {(data.users || []).map((u: any) => {
-                    const cur = drafts[u.id] || { role: u.role, status: u.status };
-                    return (
-                      <tr key={u.id}>
-                        <td><strong>#{u.id}</strong></td>
+                  ) : (
+                    ordersData.orders.map((o) => (
+                      <tr key={o.id}>
                         <td>
-                          <div><strong>{u.name}</strong></div>
-                          <div class="muted" style={{ fontSize: "12px" }}>{u.email}</div>
-                        </td>
-                        <td>{u.city}, {u.country}</td>
-                        <td><StatusBadge status={u.loyalty_tier} /></td>
-                        <td>
-                          {fmtInt(u.order_count)} · <strong>{fmtMoney(u.lifetime_spend_cents)}</strong>
-                        </td>
-                        <td>
-                          <select
-                            class="admin-inline-select"
-                            value={cur.role}
-                            onChange={(e) =>
-                              setDrafts((d) => ({
-                                ...d,
-                                [u.id]: { ...cur, role: (e.currentTarget as HTMLSelectElement).value },
-                              }))
-                            }
+                          <button
+                            type="button"
+                            class="link-btn"
+                            style={{ fontWeight: 700 }}
+                            onClick={() => onOpenOrderDetail(o.id)}
                           >
-                            {["customer", "staff", "admin"].map((r) => (
-                              <option key={r} value={r}>{r}</option>
-                            ))}
-                          </select>
-                        </td>
-                        <td>
-                          <select
-                            class="admin-inline-select"
-                            value={cur.status}
-                            onChange={(e) =>
-                              setDrafts((d) => ({
-                                ...d,
-                                [u.id]: { ...cur, status: (e.currentTarget as HTMLSelectElement).value },
-                              }))
-                            }
-                          >
-                            {["active", "suspended"].map((s) => (
-                              <option key={s} value={s}>{s}</option>
-                            ))}
-                          </select>
+                            #{o.id}
+                          </button>
+                          <div class="muted" style={{ fontSize: "11.5px" }}>
+                            {fmtDateShort(o.created_at_ms)}
+                          </div>
                         </td>
                         <td>
                           <button
                             type="button"
-                            class="btn-xs ok"
-                            onClick={async () => {
-                              try {
-                                await apiJson(`/api/admin/users/${u.id}/update`, {
-                                  method: "POST",
-                                  headers: { "Content-Type": "application/json" },
-                                  body: JSON.stringify(cur),
-                                });
-                                onToast(`Account #${u.id} updated (${cur.role}, ${cur.status}).`);
-                                await load();
-                              } catch (e) {
-                                onToast(e instanceof Error ? e.message : "Update failed");
-                              }
+                            class="link-btn"
+                            onClick={() => {
+                              setCustDrawerTab("orders");
+                              setInspectCustomerId(o.user_id);
                             }}
                           >
-                            Save
+                            {o.user_name}
                           </button>
+                          <div class="muted" style={{ fontSize: "11.5px" }}>{o.user_city}</div>
+                        </td>
+                        <td><StatusBadge status={o.status} /></td>
+                        <td style={{ textAlign: "right" }}><strong>{fmtMoney(o.total_cents)}</strong></td>
+                        <td>
+                          {o.shipment ? (
+                            <div style={{ fontSize: "12px" }}>
+                              <code>{o.shipment.tracking_no}</code>
+                              <div class="muted">
+                                {o.shipment.warehouse_code ? `${o.shipment.warehouse_code} · ` : ""}
+                                {o.shipment.carrier} ({o.shipment.status.replace(/_/g, " ")})
+                              </div>
+                            </div>
+                          ) : (
+                            <span class="muted">Not dispatched</span>
+                          )}
+                        </td>
+                        <td>
+                          <div class="action-btn-group">
+                            <button
+                              type="button"
+                              class="btn-outline btn-sm"
+                              onClick={() => onOpenOrderDetail(o.id)}
+                            >
+                              Details
+                            </button>
+                            {o.allowed_transitions.map((nextSt) => (
+                              <button
+                                key={nextSt}
+                                type="button"
+                                class={`btn-sm ${
+                                  nextSt === "cancelled" || nextSt === "returned"
+                                    ? "btn-danger-soft"
+                                    : "btn-success-soft"
+                                }`}
+                                onClick={() => void handleTransitionOrder(o.id, nextSt)}
+                              >
+                                {nextSt[0].toUpperCase() + nextSt.slice(1)}
+                              </button>
+                            ))}
+                          </div>
                         </td>
                       </tr>
-                    );
-                  })}
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
-            <Pagination
-              page={data.page}
-              totalPages={data.total_pages}
-              total={data.total}
-              showingCount={(data.users || []).length}
-              onPageChange={setPage}
-            />
-          </>
-        )}
-      </div>
-    </>
-  );
-}
+            {ordersData && (
+              <Pagination
+                page={ordersData.page}
+                totalPages={ordersData.total_pages}
+                total={ordersData.total}
+                showingCount={ordersData.orders.length}
+                onPageChange={setOrdPage}
+              />
+            )}
+          </div>
+        </div>
+      )}
 
-/* ==================== REVIEWS ==================== */
-function AdminReviewsTab({ nonce, onToast }: { nonce: number; onToast: (m: string) => void }) {
-  const [status, setStatus] = useState("");
-  const [page, setPage] = useState(1);
-  const [data, setData] = useState<any>(null);
-  const [err, setErr] = useState<string | null>(null);
+      {/* ==================== TAB 4: CUSTOMERS (360° VIEW) ==================== */}
+      {tab === "customers" && (
+        <div class="admin-stack">
+          <div class="admin-header-bar">
+            <div>
+              <h1 class="admin-page-title">Customers</h1>
+              <p class="muted" style={{ margin: "2px 0 0" }}>
+                Find any customer to inspect their complete purchase history and live behavioral event timeline.
+              </p>
+            </div>
+          </div>
 
-  const load = async () => {
-    setErr(null);
-    const qs = new URLSearchParams({ page: String(page), limit: "25" });
-    if (status) qs.set("status", status);
-    try {
-      setData(await apiJson(`/api/admin/reviews?${qs.toString()}`));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Load failed");
-    }
-  };
-  useEffect(() => {
-    void load();
-  }, [status, page, nonce]);
-
-  if (err) return <LoadError message={err} onRetry={load} />;
-
-  const moderate = async (rid: number, newStatus: string) => {
-    try {
-      const res = await apiJson<any>(`/api/admin/reviews/${rid}/moderate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus }),
-      });
-      onToast(
-        `Review #${rid} set to ${newStatus} (product rating ${(res.new_rating_tenths / 10).toFixed(1)}★).`,
-      );
-      await load();
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : "Moderation failed");
-    }
-  };
-
-  return (
-    <>
-      <div class="admin-toolbar">
-        <div class="admin-pills">
-          {["", "pending", "published", "hidden"].map((st) => (
-            <button
-              key={st || "all"}
-              type="button"
-              class={`admin-pill${status === st ? " active" : ""}`}
-              onClick={() => {
-                setStatus(st);
-                setPage(1);
+          <div class="admin-toolbar">
+            <form
+              class="admin-search-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setCustPage(1);
+                setCustAppliedQ(custQuery);
               }}
             >
-              {st || "All"}
-            </button>
-          ))}
-        </div>
-      </div>
+              <input
+                type="search"
+                class="admin-search-input"
+                placeholder="Search customer ID, name, email, or city..."
+                value={custQuery}
+                onInput={(e) => setCustQuery((e.currentTarget as HTMLInputElement).value)}
+              />
+              <button type="submit" class="btn-primary btn-sm">Search</button>
+              {custAppliedQ && (
+                <button
+                  type="button"
+                  class="btn-outline btn-sm"
+                  onClick={() => {
+                    setCustQuery("");
+                    setCustAppliedQ("");
+                    setCustPage(1);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </form>
 
-      <div class="card">
-        {!data ? (
-          <p class="muted" style={{ padding: "14px" }}>Loading reviews...</p>
-        ) : (
-          <>
-            <div class="table-scroll">
+            <div class="admin-pills">
+              {["", "customer", "staff", "admin"].map((r) => (
+                <button
+                  key={r || "all"}
+                  type="button"
+                  class={`admin-pill${custRole === r ? " active" : ""}`}
+                  onClick={() => {
+                    setCustRole(r);
+                    setCustPage(1);
+                  }}
+                >
+                  {r || "All roles"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Customer Directory</h3>
+              <span class="muted">
+                {customersData ? `${fmtInt(customersData.total)} customers` : loading ? "Loading..." : ""}
+              </span>
+            </div>
+            <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>ID</th>
-                    <th>Product</th>
-                    <th>Rating</th>
-                    <th>Review</th>
-                    <th>Author</th>
-                    <th>Status</th>
-                    <th>Moderation</th>
+                    <th>Customer</th>
+                    <th>Location</th>
+                    <th>Tier</th>
+                    <th style={{ textAlign: "right" }}>Orders</th>
+                    <th style={{ textAlign: "right" }}>Lifetime Spend</th>
+                    <th />
                   </tr>
                 </thead>
                 <tbody>
-                  {(data.reviews || []).map((r: any) => (
-                    <tr key={r.id}>
-                      <td>#{r.id}</td>
-                      <td>
-                        <code>{r.sku}</code>
-                        <div style={{ fontSize: "12px" }} class="muted">{r.product_name}</div>
-                      </td>
-                      <td><span class="stars">{"★".repeat(r.rating)}</span></td>
-                      <td>
-                        <strong>{r.title}</strong>
-                        <div class="muted" style={{ fontSize: "12px" }}>{r.body}</div>
-                      </td>
-                      <td>
-                        {r.user_name}
-                        {r.verified_purchase && (
-                          <> <span class="verified-pill">Verified</span></>
-                        )}
-                      </td>
-                      <td><StatusBadge status={r.status} /></td>
-                      <td>
-                        <div class="action-group">
-                          {r.status !== "published" && (
-                            <button type="button" class="btn-xs ok" onClick={() => moderate(r.id, "published")}>
-                              Approve
-                            </button>
-                          )}
-                          {r.status !== "hidden" && (
-                            <button type="button" class="btn-xs danger" onClick={() => moderate(r.id, "hidden")}>
-                              Hide
-                            </button>
-                          )}
-                        </div>
+                  {!customersData || customersData.users.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} class="muted" style={{ textAlign: "center", padding: "24px" }}>
+                        {loading ? "Loading customers..." : "No matching customers."}
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    customersData.users.map((u) => (
+                      <tr
+                        key={u.id}
+                        class="row-clickable"
+                        onClick={() => {
+                          setCustDrawerTab("orders");
+                          setInspectCustomerId(u.id);
+                        }}
+                      >
+                        <td>
+                          <strong>{u.name}</strong>{" "}
+                          <span class="muted" style={{ fontSize: "11.5px" }}>#{u.id}</span>
+                          <div class="muted" style={{ fontSize: "12px" }}>{u.email}</div>
+                        </td>
+                        <td>{u.city}, {u.country}</td>
+                        <td><span class="tier-pill">{u.loyalty_tier}</span></td>
+                        <td style={{ textAlign: "right" }}>{fmtInt(u.order_count)}</td>
+                        <td style={{ textAlign: "right" }}><strong>{fmtMoney(u.total_spend_cents)}</strong></td>
+                        <td style={{ textAlign: "right" }}>
+                          <button
+                            type="button"
+                            class="btn-outline btn-sm"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setCustDrawerTab("orders");
+                              setInspectCustomerId(u.id);
+                            }}
+                          >
+                            View 360° →
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
-            <Pagination
-              page={data.page}
-              totalPages={data.total_pages}
-              total={data.total}
-              showingCount={(data.reviews || []).length}
-              onPageChange={setPage}
-            />
-          </>
-        )}
-      </div>
-    </>
-  );
-}
-
-/* ==================== SQL PLAYGROUND ==================== */
-function AdminSqlTab() {
-  const [sql, setSql] = useState(SQL_PRESETS[0].sql);
-  const [result, setResult] = useState<any>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const run = async (queryText = sql) => {
-    setBusy(true);
-    setErr(null);
-    try {
-      setResult(
-        await apiJson("/api/sql", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sql: queryText }),
-        }),
-      );
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Query failed");
-      setResult(null);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  useEffect(() => {
-    void run(SQL_PRESETS[0].sql);
-  }, []);
-
-  return (
-    <div class="card">
-      <div class="card-head">
-        <h3>Read-Only SQL Playground</h3>
-        <span class="pill-blue">Live RizzDB Execution</span>
-      </div>
-      <div class="sql-presets">
-        {SQL_PRESETS.map((p) => (
-          <button
-            key={p.label}
-            type="button"
-            class="admin-pill"
-            onClick={() => {
-              setSql(p.sql);
-              void run(p.sql);
-            }}
-          >
-            {p.label}
-          </button>
-        ))}
-      </div>
-      <textarea
-        class="sql-editor"
-        rows={4}
-        value={sql}
-        onInput={(e) => setSql((e.currentTarget as HTMLTextAreaElement).value)}
-        onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-            e.preventDefault();
-            void run();
-          }
-        }}
-      />
-      <div style={{ display: "flex", alignItems: "center", gap: "12px", margin: "10px 0 14px" }}>
-        <button type="button" class="btn-primary" disabled={busy} onClick={() => run()}>
-          {busy ? "Running..." : "Run Query (Ctrl+Enter)"}
-        </button>
-        {result && (
-          <span class="muted" style={{ fontSize: "12.5px" }}>
-            {result.rows?.length || 0} rows · {Number(result.elapsed_ms || 0).toFixed(2)} ms
-            {result.plan ? ` · ${result.plan}` : ""}
-          </span>
-        )}
-      </div>
-      {err && <div class="checkout-msg err">{err}</div>}
-      {result && result.columns && (
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                {result.columns.map((c: string) => (
-                  <th key={c}>{c}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {(result.rows || []).map((row: unknown[], idx: number) => (
-                <tr key={idx}>
-                  {row.map((cell, ci) => (
-                    <td key={ci}>
-                      {cell === null ? <span class="muted">NULL</span> : String(cell)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
+            {customersData && (
+              <Pagination
+                page={customersData.page}
+                totalPages={customersData.total_pages}
+                total={customersData.total}
+                showingCount={customersData.users.length}
+                onPageChange={setCustPage}
+              />
+            )}
+          </div>
         </div>
       )}
-    </div>
+
+      {/* ==================== PRODUCT EDITOR DRAWER ==================== */}
+      {editProductId !== null && (
+        <div
+          class="admin-drawer-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setEditProductId(null);
+          }}
+        >
+          <aside class="admin-drawer" role="dialog" aria-label="Edit Product">
+            <div class="admin-drawer-head">
+              <div>
+                <h2 style={{ margin: 0, fontSize: "17px" }}>
+                  {prodDetail ? prodDetail.product.name : `Product #${editProductId}`}
+                </h2>
+                {prodDetail && (
+                  <div class="muted" style={{ fontSize: "12px", marginTop: "2px" }}>
+                    <code>{prodDetail.product.sku}</code> · {prodDetail.product.brand} ·{" "}
+                    {prodDetail.product.category_name}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                class="icon-close-btn"
+                aria-label="Close product editor"
+                onClick={() => setEditProductId(null)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div class="admin-drawer-body">
+              {loadingProdDetail || !prodDetail ? (
+                <p class="muted">Loading product details...</p>
+              ) : (
+                <>
+                  {/* Product Sales Summary */}
+                  <div class="drawer-stat-grid">
+                    <div class="drawer-stat">
+                      <span class="muted">7d Sales</span>
+                      <strong>{fmtMoney(prodDetail.sales.revenue_7d_cents)}</strong>
+                      <span class="muted">{fmtInt(prodDetail.sales.units_7d)} units</span>
+                    </div>
+                    <div class="drawer-stat">
+                      <span class="muted">30d Sales</span>
+                      <strong>{fmtMoney(prodDetail.sales.revenue_30d_cents)}</strong>
+                      <span class="muted">{fmtInt(prodDetail.sales.units_30d)} units</span>
+                    </div>
+                    <div class="drawer-stat">
+                      <span class="muted">In Stock</span>
+                      <strong style={{ color: prodDetail.product.stock <= 10 ? "#dc2626" : "#15803d" }}>
+                        {fmtInt(prodDetail.product.stock)} units
+                      </strong>
+                      <span class="muted">★ {(prodDetail.product.rating_tenths / 10).toFixed(1)}</span>
+                    </div>
+                  </div>
+
+                  {/* Edit Form */}
+                  <form class="drawer-form" onSubmit={handleSaveProduct}>
+                    <h4 class="drawer-section-title">Edit Product &amp; Stock (ACID Transaction)</h4>
+                    <label class="admin-field">
+                      <span>Product Name</span>
+                      <input
+                        type="text"
+                        value={editName}
+                        onInput={(e) => setEditName((e.currentTarget as HTMLInputElement).value)}
+                        required
+                      />
+                    </label>
+                    <div class="drawer-form-row">
+                      <label class="admin-field">
+                        <span>Price (USD)</span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          value={editPriceDollars}
+                          onInput={(e) => setEditPriceDollars((e.currentTarget as HTMLInputElement).value)}
+                          required
+                        />
+                      </label>
+                      <label class="admin-field">
+                        <span>Warranty (months)</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="120"
+                          value={editWarranty}
+                          onInput={(e) => setEditWarranty((e.currentTarget as HTMLInputElement).value)}
+                        />
+                      </label>
+                      <label class="admin-field">
+                        <span>Color</span>
+                        <select
+                          value={editColor}
+                          onChange={(e) => setEditColor((e.currentTarget as HTMLSelectElement).value)}
+                        >
+                          {prodDetail.colors.map((c) => (
+                            <option key={c.name} value={c.name}>{c.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+
+                    <div class="drawer-form-row">
+                      <label class="admin-field">
+                        <span>Stock Adjustment (+/-)</span>
+                        <input
+                          type="number"
+                          value={editStockDelta}
+                          onInput={(e) => setEditStockDelta((e.currentTarget as HTMLInputElement).value)}
+                        />
+                      </label>
+                      <label class="admin-field">
+                        <span>Warehouse</span>
+                        <select
+                          value={editWarehouse}
+                          onChange={(e) => setEditWarehouse(parseInt((e.currentTarget as HTMLSelectElement).value, 10))}
+                        >
+                          {prodDetail.warehouses.map((w) => (
+                            <option key={w.id} value={w.id}>{w.code} ({w.city})</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label class="admin-field">
+                        <span>Ledger Reason</span>
+                        <input
+                          type="text"
+                          value={editReason}
+                          onInput={(e) => setEditReason((e.currentTarget as HTMLInputElement).value)}
+                        />
+                      </label>
+                    </div>
+
+                    <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                      <button type="submit" class="btn-primary" disabled={savingProduct}>
+                        {savingProduct ? "Saving..." : "Save Changes"}
+                      </button>
+                      <a
+                        href={`/p/${prodDetail.product.id}`}
+                        class="btn-outline btn-sm"
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        View in Storefront ↗
+                      </a>
+                    </div>
+                  </form>
+
+                  {/* Recent Stock Ledger */}
+                  <div class="drawer-section">
+                    <h4 class="drawer-section-title">Recent Stock Movements ({prodDetail.movements.length})</h4>
+                    {prodDetail.movements.length === 0 ? (
+                      <p class="muted">No inventory movements recorded yet.</p>
+                    ) : (
+                      <div class="mini-ledger">
+                        {prodDetail.movements.map((m) => (
+                          <div key={m.id} class="mini-ledger-row">
+                            <span style={{ color: m.delta_qty >= 0 ? "#15803d" : "#dc2626", fontWeight: 700, minWidth: "46px" }}>
+                              {m.delta_qty > 0 ? `+${m.delta_qty}` : m.delta_qty}
+                            </span>
+                            <span class="tier-pill">{m.warehouse_code}</span>
+                            <span style={{ flex: 1 }}>{m.reason.replace(/_/g, " ")}</span>
+                            <span class="muted">{fmtDateShort(m.created_at_ms)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Product Reviews with inline Moderation */}
+                  <div class="drawer-section">
+                    <h4 class="drawer-section-title">Product Reviews ({prodDetail.reviews.length})</h4>
+                    {prodDetail.reviews.length === 0 ? (
+                      <p class="muted">No customer reviews for this product.</p>
+                    ) : (
+                      <div class="drawer-reviews">
+                        {prodDetail.reviews.map((rv) => (
+                          <div key={rv.id} class="drawer-review-card">
+                            <div class="review-head">
+                              <div class="review-head-main">
+                                <span class="stars">{"★".repeat(rv.rating)}</span>
+                                <strong>{rv.title}</strong>
+                                <StatusBadge status={rv.status} />
+                              </div>
+                              <div class="action-btn-group">
+                                {rv.status !== "published" && (
+                                  <button
+                                    type="button"
+                                    class="btn-success-soft btn-sm"
+                                    onClick={() => void handleModerateReview(rv.id, "published")}
+                                  >
+                                    Approve
+                                  </button>
+                                )}
+                                {rv.status !== "hidden" && (
+                                  <button
+                                    type="button"
+                                    class="btn-danger-soft btn-sm"
+                                    onClick={() => void handleModerateReview(rv.id, "hidden")}
+                                  >
+                                    Hide
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <p class="muted" style={{ margin: "4px 0" }}>{rv.body}</p>
+                            <div class="muted" style={{ fontSize: "11.5px" }}>{rv.user_name}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* ==================== CUSTOMER 360° DRAWER ==================== */}
+      {inspectCustomerId !== null && (
+        <div
+          class="admin-drawer-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setInspectCustomerId(null);
+          }}
+        >
+          <aside class="admin-drawer" role="dialog" aria-label="Customer 360 Profile">
+            <div class="admin-drawer-head">
+              <div>
+                <h2 style={{ margin: 0, fontSize: "17px" }}>
+                  {custDetail ? custDetail.customer.name : `Customer #${inspectCustomerId}`}
+                </h2>
+                {custDetail && (
+                  <div class="muted" style={{ fontSize: "12px", marginTop: "2px" }}>
+                    {custDetail.customer.email} · {custDetail.customer.city},{" "}
+                    {custDetail.customer.country} ·{" "}
+                    <span class="tier-pill">{custDetail.customer.loyalty_tier}</span>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                class="icon-close-btn"
+                aria-label="Close customer profile"
+                onClick={() => setInspectCustomerId(null)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div class="admin-drawer-body">
+              {loadingCustDetail || !custDetail ? (
+                <p class="muted">Loading customer history &amp; events...</p>
+              ) : (
+                <>
+                  <div class="drawer-stat-grid drawer-stat-4">
+                    <div class="drawer-stat">
+                      <span class="muted">Lifetime Spend</span>
+                      <strong>{fmtMoney(custDetail.stats.total_spend_cents)}</strong>
+                    </div>
+                    <div class="drawer-stat">
+                      <span class="muted">Orders</span>
+                      <strong>{fmtInt(custDetail.stats.active_orders)}</strong>
+                      {custDetail.stats.cancelled_orders > 0 && (
+                        <span class="muted">{custDetail.stats.cancelled_orders} cancelled</span>
+                      )}
+                    </div>
+                    <div class="drawer-stat">
+                      <span class="muted">Avg Order</span>
+                      <strong>{fmtMoney(custDetail.stats.aov_cents)}</strong>
+                    </div>
+                    <div class="drawer-stat">
+                      <span class="muted">Tracked Events</span>
+                      <strong>{fmtInt(custDetail.stats.events_count)}</strong>
+                    </div>
+                  </div>
+
+                  <div class="drawer-tabs">
+                    <button
+                      type="button"
+                      class={`drawer-tab${custDrawerTab === "orders" ? " active" : ""}`}
+                      onClick={() => setCustDrawerTab("orders")}
+                    >
+                      Order History ({custDetail.orders.length})
+                    </button>
+                    <button
+                      type="button"
+                      class={`drawer-tab${custDrawerTab === "events" ? " active" : ""}`}
+                      onClick={() => setCustDrawerTab("events")}
+                    >
+                      Event Timeline ({custDetail.events.length})
+                    </button>
+                  </div>
+
+                  {custDrawerTab === "orders" ? (
+                    custDetail.orders.length === 0 ? (
+                      <p class="muted">This customer has not placed any orders yet.</p>
+                    ) : (
+                      <div class="cust-orders-list">
+                        {custDetail.orders.map((ord) => (
+                          <div key={ord.id} class="cust-order-card">
+                            <div class="cust-order-head">
+                              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                                <button
+                                  type="button"
+                                  class="link-btn"
+                                  style={{ fontWeight: 700 }}
+                                  onClick={() => onOpenOrderDetail(ord.id)}
+                                >
+                                  Order #{ord.id}
+                                </button>
+                                <StatusBadge status={ord.status} />
+                                <span class="muted">{fmtDateShort(ord.created_at_ms)}</span>
+                              </div>
+                              <strong>{fmtMoney(ord.total_cents)}</strong>
+                            </div>
+                            <div class="cust-order-items">
+                              {ord.items.map((it, idx) => (
+                                <div key={idx} class="cust-order-item">
+                                  <button
+                                    type="button"
+                                    class="link-btn"
+                                    style={{ textAlign: "left" }}
+                                    onClick={() => {
+                                      setInspectCustomerId(null);
+                                      setEditProductId(it.product_id);
+                                    }}
+                                  >
+                                    {it.name}
+                                  </button>
+                                  <span class="muted">
+                                    ×{it.qty} · {fmtMoney(it.line_total_cents)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  ) : custDetail.events.length === 0 ? (
+                    <p class="muted">No tracked storefront events for this customer yet.</p>
+                  ) : (
+                    <div class="event-timeline">
+                      {custDetail.events.map((ev) => {
+                        const info = describeEvent(ev);
+                        return (
+                          <div key={ev.id} class="event-tl-row">
+                            <span class="event-tl-time">{fmtDateTime(ev.created_at_ms)}</span>
+                            <span class={`ev-pill ${info.cls}`}>{info.badge}</span>
+                            <span class="event-tl-desc">{info.summary}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+    </section>
   );
 }

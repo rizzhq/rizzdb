@@ -735,6 +735,92 @@ fn dispatch(
             json_result(app.session_customer(requested))
         }
         ("GET", "/api/admin/overview") => json_result(app.admin_overview()),
+        ("GET", "/api/admin/dashboard") => {
+            let window = query.get("window").map_or("7d", String::as_str);
+            json_result(app.admin_dashboard(window))
+        }
+        ("GET", "/api/admin/products") => {
+            let q = query.get("q").map(String::as_str);
+            let category_id = query.get("category_id").and_then(|s| s.parse::<i64>().ok());
+            let stock = query.get("stock").map(String::as_str);
+            let page = query
+                .get("page")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(25);
+            json_result(app.admin_list_products(q, category_id, stock, page, limit))
+        }
+        ("GET", p) if p.starts_with("/api/admin/products/") => {
+            let id_str = &p["/api/admin/products/".len()..];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid product id");
+            };
+            match app.admin_get_product(id) {
+                Ok(Some(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(None) => (
+                    404,
+                    "Not Found",
+                    ResponseBody::Json(json!({"error": "product not found"})),
+                ),
+                Err(e) => server_err(e),
+            }
+        }
+        ("POST", p) if p.starts_with("/api/admin/products/") => {
+            let id_str = &p["/api/admin/products/".len()..];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid product id");
+            };
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return bad_req("invalid JSON");
+            };
+            let name = val.get("name").and_then(serde_json::Value::as_str);
+            let price_cents = val.get("price_cents").and_then(serde_json::Value::as_i64);
+            let warranty_months = val
+                .get("warranty_months")
+                .and_then(serde_json::Value::as_i64);
+            let color = val.get("color").and_then(serde_json::Value::as_str);
+            let stock_delta = val.get("stock_delta").and_then(serde_json::Value::as_i64);
+            let warehouse_id = val
+                .get("warehouse_id")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1);
+            let reason = val
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("catalog_edit");
+            match app.admin_update_product(
+                id,
+                name,
+                price_cents,
+                warranty_months,
+                color,
+                stock_delta,
+                warehouse_id,
+                reason,
+            ) {
+                Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(Err(msg)) => bad_req(&msg),
+                Err(e) => server_err(e),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/admin/customers/") => {
+            let id_str = &p["/api/admin/customers/".len()..];
+            let Ok(id) = id_str.parse::<i64>() else {
+                return bad_req("invalid customer id");
+            };
+            match app.admin_customer_detail(id) {
+                Ok(Some(v)) => (200, "OK", ResponseBody::Json(v)),
+                Ok(None) => (
+                    404,
+                    "Not Found",
+                    ResponseBody::Json(json!({"error": "customer not found"})),
+                ),
+                Err(e) => server_err(e),
+            }
+        }
         ("GET", "/api/admin/users") => {
             let role = query.get("role").map(String::as_str);
             let status = query.get("status").map(String::as_str);
@@ -769,6 +855,7 @@ fn dispatch(
         ("GET", "/api/admin/orders") => {
             let status = query.get("status").map(String::as_str);
             let user_id = query.get("user_id").and_then(|s| s.parse::<i64>().ok());
+            let q = query.get("q").map(String::as_str);
             let page = query
                 .get("page")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -777,7 +864,7 @@ fn dispatch(
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(25);
-            json_result(app.admin_list_orders(status, user_id, page, limit))
+            json_result(app.admin_list_orders(status, user_id, q, page, limit))
         }
         ("POST", p) if p.starts_with("/api/admin/orders/") && p.ends_with("/transition") => {
             let id_str = &p["/api/admin/orders/".len()..p.len() - "/transition".len()];

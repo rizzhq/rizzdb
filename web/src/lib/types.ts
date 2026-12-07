@@ -222,12 +222,4 @@ export interface OtelLogEntry {
 }
 
 export type AppSection = "store" | "admin" | "monitoring";
-export type AdminTab =
-  | "overview"
-  | "analytics"
-  | "orders"
-  | "inventory"
-  | "logistics"
-  | "users"
-  | "reviews"
-  | "sql";
+export type AdminTab = "dashboard" | "products" | "orders" | "customers";
