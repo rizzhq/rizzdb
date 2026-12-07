@@ -4529,3 +4529,126 @@ fn min_and_max_from_pk_and_ordered_index_ends() {
         assert_eq!(trace.rows_fetched, 0, "storage={storage} zero row fetches");
     }
 }
+
+#[test]
+fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
+    for storage in ["row", "column"] {
+        let e = Engine::create(Arc::new(SimVfs::new(9701)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE ev (id INT PRIMARY KEY, dim INT NOT NULL, region TEXT NOT NULL, ts INT NOT NULL, amt INT NOT NULL) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&e, "CREATE INDEX idx_dim_ts ON ev (dim, ts DESC)").unwrap();
+        execute_sql(
+            &e,
+            "CREATE INDEX idx_dim_reg_ts ON ev (dim, region, ts DESC)",
+        )
+        .unwrap();
+        let ro = e.begin_read_only();
+        let wait_ids: Vec<_> = ["idx_dim_ts", "idx_dim_reg_ts"]
+            .into_iter()
+            .map(|n| ro.index(n).expect("index"))
+            .collect();
+        drop(ro);
+        for id in wait_ids {
+            e.wait_index_ready(id, std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+        // Insert 10,000 rows across 10 dim values (1,000 rows per dim) and checkpoint so run metadata exists.
+        for chunk_start in (1..=10_000i64).step_by(500) {
+            let vals: Vec<String> = (chunk_start..(chunk_start + 500).min(10_001))
+                .map(|i| {
+                    let dim = (i % 10) + 1;
+                    let reg = if i % 2 == 0 { "eu" } else { "us" };
+                    let ts = (i * 7919) % 100_000;
+                    let amt = (i * 31) % 1000;
+                    format!("({i},{dim},'{reg}',{ts},{amt})")
+                })
+                .collect();
+            execute_sql(&e, &format!("INSERT INTO ev VALUES {}", vals.join(","))).unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+
+        // 1. Leading IN + ORDER BY ts DESC LIMIT 5 picks OrderedIndexIn with keep=first(5) (DESC column!).
+        let q1 = "SELECT id, dim, ts FROM ev WHERE dim IN (2, 5, 8) ORDER BY ts DESC LIMIT 5";
+        let SqlResult::Explain(p1) = execute_sql(&e, &format!("EXPLAIN {q1}")).unwrap() else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            p1.contains("OrderedIndexIn idx_dim_ts")
+                && p1.contains("keep=first(5)")
+                && !p1.contains("Filter"),
+            "storage={storage}: unexpected plan for q1:\n{p1}"
+        );
+        // Check against forced Row scan via builder API.
+        let ro = e.begin_read_only();
+        let dim_filter = col("dim")
+            .eq(lit(2i64))
+            .or(col("dim").eq(lit(5i64)))
+            .or(col("dim").eq(lit(8i64)));
+        let bq1 = Query::table("ev")
+            .filter(dim_filter.clone())
+            .select(["id", "dim", "ts"])
+            .order_by("ts", rizzdb_query::Order::Desc)
+            .limit(5);
+        let (auto1, trace1) = rizzdb_query::execute_traced(&ro, &bq1).unwrap();
+        let row1 = rizzdb_query::execute(
+            &ro,
+            &bq1.clone().force_access_path(rizzdb_query::AccessPath::Row),
+        )
+        .unwrap();
+        assert_eq!(auto1.to_rows(), row1.to_rows(), "storage={storage} q1");
+        assert!(
+            trace1.rows_fetched <= 30,
+            "storage={storage}: expected bounded per-range fetch, fetched {}",
+            trace1.rows_fetched
+        );
+
+        // 2. Leading IN + ORDER BY dim DESC, ts DESC LIMIT 5 stops on the first value (dim=8)!
+        let bq2 = Query::table("ev")
+            .filter(dim_filter)
+            .select(["id", "dim", "ts"])
+            .order_by("dim", rizzdb_query::Order::Desc)
+            .order_by("ts", rizzdb_query::Order::Desc)
+            .limit(5);
+        let (auto2, trace2) = rizzdb_query::execute_traced(&ro, &bq2).unwrap();
+        let row2 = rizzdb_query::execute(
+            &ro,
+            &bq2.clone().force_access_path(rizzdb_query::AccessPath::Row),
+        )
+        .unwrap();
+        assert_eq!(auto2.to_rows(), row2.to_rows(), "storage={storage} q2");
+        assert!(
+            trace2.rows_fetched <= 10,
+            "storage={storage}: expected stop_across_ranges after first dim, fetched {}",
+            trace2.rows_fetched
+        );
+
+        // 3. Composite prefix (dim IN + region = 'eu' + ts range) picks idx_dim_reg_ts with zero residual.
+        let q3 = "SELECT id, ts FROM ev WHERE dim IN (1, 4) AND region = 'eu' AND ts >= 50000 ORDER BY ts DESC LIMIT 5";
+        let SqlResult::Explain(p3) = execute_sql(&e, &format!("EXPLAIN {q3}")).unwrap() else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            p3.contains("OrderedIndexIn idx_dim_reg_ts")
+                && p3.contains("keep=first(5)")
+                && !p3.contains("Filter"),
+            "storage={storage}: unexpected plan for q3:\n{p3}"
+        );
+
+        // 4. Cost rule over the sum of ranges: an unbounded IN list matching 90% of rows
+        // (9 of 10 dim values = 9,000 of 10,000 rows) falls back to full scan instead of OrderedIndexIn.
+        let q_wide = "SELECT COUNT(*), SUM(amt) FROM ev WHERE dim IN (1, 2, 3, 4, 5, 6, 7, 8, 9)";
+        let SqlResult::Explain(p_wide) = execute_sql(&e, &format!("EXPLAIN {q_wide}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            !p_wide.contains("OrderedIndexIn"),
+            "storage={storage}: wide 90% unbounded IN should prefer full scan, got:\n{p_wide}"
+        );
+    }
+}

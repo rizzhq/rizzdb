@@ -883,7 +883,9 @@ fn a_retained_plan_of_every_scan_kind_is_refused_after_a_drop_column() {
             rizzdb_query::Scan::RowRange { .. } => "range",
             rizzdb_query::Scan::RowFull => "full",
             rizzdb_query::Scan::Bitmap { .. } => "bitmap",
-            rizzdb_query::Scan::OrderedIndex { .. } => "ordered",
+            rizzdb_query::Scan::OrderedIndex { .. } | rizzdb_query::Scan::OrderedIndexIn { .. } => {
+                "ordered"
+            }
             rizzdb_query::Scan::TableColumns { .. } => "table columns",
             rizzdb_query::Scan::Empty => "empty",
             rizzdb_query::Scan::IndexExtremes { .. } => "extremes",
