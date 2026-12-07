@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Pagination } from "../components/Pagination";
 import { SlideDrawer } from "../components/SlideDrawer";
 import { StatusBadge } from "../components/StatusBadge";
@@ -468,8 +468,10 @@ export function AdminView({
 }: AdminViewProps) {
   const setInspectCustomerId = onInspectCustomer;
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localNonce, setLocalNonce] = useState(0);
+  const reqSeqRef = useRef(0);
 
   // Dashboard data
   const dashWin = query.window;
@@ -508,51 +510,62 @@ export function AdminView({
   const [loadingCustDetail, setLoadingCustDetail] = useState(false);
   const [custDrawerTab, setCustDrawerTab] = useState<"orders" | "events">("orders");
 
+  const buildListUrl = (targetTab: AdminTab, afterCursor?: string) => {
+    if (targetTab === "products") {
+      const qs = new URLSearchParams({ view: "table", limit: "25" });
+      if (afterCursor) qs.set("after", afterCursor);
+      if (query.q.trim()) qs.set("q", query.q.trim());
+      if (query.category !== null) qs.set("category_id", String(query.category));
+      if (query.stock !== "all") qs.set("stock", query.stock);
+      return `/api/products?${qs.toString()}`;
+    }
+    if (targetTab === "orders") {
+      const qs = new URLSearchParams({ limit: "25" });
+      if (afterCursor) qs.set("after", afterCursor);
+      if (query.status) qs.set("status", query.status);
+      if (query.q.trim()) qs.set("q", query.q.trim());
+      if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
+      if (query.to_ms !== null) qs.set("to_ms", String(query.to_ms));
+      return `/api/orders?${qs.toString()}`;
+    }
+    const qs = new URLSearchParams({ limit: "25" });
+    if (afterCursor) qs.set("after", afterCursor);
+    if (query.role) qs.set("role", query.role);
+    if (query.q.trim()) qs.set("q", query.q.trim());
+    if (query.online) qs.set("online", "1");
+    if (query.event) qs.set("event", query.event);
+    if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
+    return `/api/customers?${qs.toString()}`;
+  };
+
   // Load main active tab data driven by unified URL query state
   useEffect(() => {
+    const seq = ++reqSeqRef.current;
     let cancelled = false;
     const run = async () => {
       setLoading(true);
+      setLoadingMore(false);
       setError(null);
       try {
         if (tab === "dashboard") {
           const d = await apiJson<DashboardResp>(`/api/dashboard?window=${query.window}`);
-          if (!cancelled) setDashboard(d);
+          if (!cancelled && seq === reqSeqRef.current) setDashboard(d);
         } else if (tab === "products") {
-          const qs = new URLSearchParams({ view: "table", limit: "25" });
-          if (query.after) qs.set("after", query.after);
-          else if (query.before) qs.set("before", query.before);
-          if (query.q.trim()) qs.set("q", query.q.trim());
-          if (query.category !== null) qs.set("category_id", String(query.category));
-          if (query.stock !== "all") qs.set("stock", query.stock);
-          const d = await apiJson<AdminProductsResp>(`/api/products?${qs.toString()}`);
-          if (!cancelled) setProductsData(d);
+          const d = await apiJson<AdminProductsResp>(buildListUrl("products"));
+          if (!cancelled && seq === reqSeqRef.current) setProductsData(d);
         } else if (tab === "orders") {
-          const qs = new URLSearchParams({ limit: "25" });
-          if (query.after) qs.set("after", query.after);
-          else if (query.before) qs.set("before", query.before);
-          if (query.status) qs.set("status", query.status);
-          if (query.q.trim()) qs.set("q", query.q.trim());
-          if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
-          if (query.to_ms !== null) qs.set("to_ms", String(query.to_ms));
-          const d = await apiJson<AdminOrdersResp>(`/api/orders?${qs.toString()}`);
-          if (!cancelled) setOrdersData(d);
+          const d = await apiJson<AdminOrdersResp>(buildListUrl("orders"));
+          if (!cancelled && seq === reqSeqRef.current) setOrdersData(d);
         } else if (tab === "customers") {
-          const qs = new URLSearchParams({ limit: "25" });
-          if (query.after) qs.set("after", query.after);
-          else if (query.before) qs.set("before", query.before);
-          if (query.role) qs.set("role", query.role);
-          if (query.q.trim()) qs.set("q", query.q.trim());
-          if (query.online) qs.set("online", "1");
-          if (query.event) qs.set("event", query.event);
-          if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
-          const d = await apiJson<AdminUsersResp>(`/api/customers?${qs.toString()}`);
-          if (!cancelled) setCustomersData(d);
+          const d = await apiJson<AdminUsersResp>(buildListUrl("customers"));
+          if (!cancelled && seq === reqSeqRef.current) setCustomersData(d);
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load admin view");
+        if (!cancelled && seq === reqSeqRef.current) {
+          setError(err instanceof Error ? err.message : "Failed to load admin view");
+        }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && seq === reqSeqRef.current) setLoading(false);
       }
     };
     void run();
@@ -573,9 +586,82 @@ export function AdminView({
     query.event,
     query.from_ms,
     query.to_ms,
-    query.after,
-    query.before,
   ]);
+
+  const handleLoadMore = async () => {
+    if (loading || loadingMore) return;
+    const seq = reqSeqRef.current;
+    if (tab === "products") {
+      if (!productsData?.has_more || !productsData.next_cursor) return;
+      setLoadingMore(true);
+      try {
+        const next = await apiJson<AdminProductsResp>(
+          buildListUrl("products", productsData.next_cursor),
+        );
+        if (seq !== reqSeqRef.current) return;
+        setProductsData((prev) => {
+          if (!prev) return next;
+          const seen = new Set(prev.products.map((p) => p.id));
+          return {
+            ...next,
+            products: [...prev.products, ...next.products.filter((p) => !seen.has(p.id))],
+          };
+        });
+      } catch (err) {
+        if (seq === reqSeqRef.current) {
+          onToast(err instanceof Error ? err.message : "Could not load more products");
+        }
+      } finally {
+        if (seq === reqSeqRef.current) setLoadingMore(false);
+      }
+    } else if (tab === "orders") {
+      if (!ordersData?.has_more || !ordersData.next_cursor) return;
+      setLoadingMore(true);
+      try {
+        const next = await apiJson<AdminOrdersResp>(
+          buildListUrl("orders", ordersData.next_cursor),
+        );
+        if (seq !== reqSeqRef.current) return;
+        setOrdersData((prev) => {
+          if (!prev) return next;
+          const seen = new Set(prev.orders.map((o) => o.id));
+          return {
+            ...next,
+            orders: [...prev.orders, ...next.orders.filter((o) => !seen.has(o.id))],
+          };
+        });
+      } catch (err) {
+        if (seq === reqSeqRef.current) {
+          onToast(err instanceof Error ? err.message : "Could not load more orders");
+        }
+      } finally {
+        if (seq === reqSeqRef.current) setLoadingMore(false);
+      }
+    } else if (tab === "customers") {
+      if (!customersData?.has_more || !customersData.next_cursor) return;
+      setLoadingMore(true);
+      try {
+        const next = await apiJson<AdminUsersResp>(
+          buildListUrl("customers", customersData.next_cursor),
+        );
+        if (seq !== reqSeqRef.current) return;
+        setCustomersData((prev) => {
+          if (!prev) return next;
+          const seen = new Set(prev.customers.map((u) => u.id));
+          return {
+            ...next,
+            customers: [...prev.customers, ...next.customers.filter((u) => !seen.has(u.id))],
+          };
+        });
+      } catch (err) {
+        if (seq === reqSeqRef.current) {
+          onToast(err instanceof Error ? err.message : "Could not load more customers");
+        }
+      } finally {
+        if (seq === reqSeqRef.current) setLoadingMore(false);
+      }
+    }
+  };
 
   // Load Product Editor Drawer
   const loadProductDetail = async (id: number) => {
@@ -999,7 +1085,7 @@ export function AdminView({
               class="admin-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                onUpdateQuery((cur) => ({ ...cur, q: prodInputQ.trim(), after: "", before: "" }), false);
+                onUpdateQuery((cur) => ({ ...cur, q: prodInputQ.trim() }), false);
               }}
             >
               <input
@@ -1015,7 +1101,7 @@ export function AdminView({
                 onChange={(e) => {
                   const v = (e.currentTarget as HTMLSelectElement).value;
                   onUpdateQuery(
-                    (cur) => ({ ...cur, category: v ? parseInt(v, 10) : null, after: "", before: "" }),
+                    (cur) => ({ ...cur, category: v ? parseInt(v, 10) : null }),
                     false,
                   );
                 }}
@@ -1035,7 +1121,7 @@ export function AdminView({
                   onClick={() => {
                     setProdInputQ("");
                     onUpdateQuery(
-                      (cur) => ({ ...cur, q: "", category: null, stock: "all", after: "", before: "" }),
+                      (cur) => ({ ...cur, q: "", category: null, stock: "all" }),
                       false,
                     );
                   }}
@@ -1057,7 +1143,7 @@ export function AdminView({
                   key={k}
                   type="button"
                   class={`admin-pill${query.stock === k ? " active" : ""}`}
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, stock: k, after: "", before: "" }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, stock: k }), false)}
                 >
                   {label}
                 </button>
@@ -1153,13 +1239,9 @@ export function AdminView({
               <Pagination
                 total={productsData.total}
                 showingCount={productsData.products.length}
-                hasPrev={productsData.has_prev}
                 hasMore={productsData.has_more}
-                prevCursor={productsData.prev_cursor}
-                nextCursor={productsData.next_cursor}
-                onFirst={() => onUpdateQuery((cur) => ({ ...cur, after: "", before: "" }), true)}
-                onPrev={(c) => onUpdateQuery((cur) => ({ ...cur, after: "", before: c }), true)}
-                onNext={(c) => onUpdateQuery((cur) => ({ ...cur, after: c, before: "" }), true)}
+                loadingMore={loadingMore}
+                onLoadMore={() => void handleLoadMore()}
               />
             )}
           </div>
@@ -1183,7 +1265,7 @@ export function AdminView({
               class="admin-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                onUpdateQuery((cur) => ({ ...cur, q: ordInputQ.trim(), after: "", before: "" }), false);
+                onUpdateQuery((cur) => ({ ...cur, q: ordInputQ.trim() }), false);
               }}
             >
               <input
@@ -1207,8 +1289,6 @@ export function AdminView({
                         status: "",
                         from_ms: null,
                         to_ms: null,
-                        after: "",
-                        before: "",
                       }),
                       false,
                     );
@@ -1236,7 +1316,7 @@ export function AdminView({
                   key={st || "all"}
                   type="button"
                   class={`admin-pill${query.status === st ? " active" : ""}`}
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, status: st, after: "", before: "" }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, status: st }), false)}
                 >
                   {label}
                 </button>
@@ -1250,7 +1330,7 @@ export function AdminView({
                 type="button"
                 class="drill-chip"
                 onClick={() =>
-                  onUpdateQuery((cur) => ({ ...cur, from_ms: null, to_ms: null, after: "", before: "" }), false)
+                  onUpdateQuery((cur) => ({ ...cur, from_ms: null, to_ms: null }), false)
                 }
               >
                 <span>
@@ -1353,13 +1433,9 @@ export function AdminView({
               <Pagination
                 total={ordersData.total}
                 showingCount={ordersData.orders.length}
-                hasPrev={ordersData.has_prev}
                 hasMore={ordersData.has_more}
-                prevCursor={ordersData.prev_cursor}
-                nextCursor={ordersData.next_cursor}
-                onFirst={() => onUpdateQuery((cur) => ({ ...cur, after: "", before: "" }), true)}
-                onPrev={(c) => onUpdateQuery((cur) => ({ ...cur, after: "", before: c }), true)}
-                onNext={(c) => onUpdateQuery((cur) => ({ ...cur, after: c, before: "" }), true)}
+                loadingMore={loadingMore}
+                onLoadMore={() => void handleLoadMore()}
               />
             )}
           </div>
@@ -1383,7 +1459,7 @@ export function AdminView({
               class="admin-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                onUpdateQuery((cur) => ({ ...cur, q: custInputQ.trim(), after: "", before: "" }), false);
+                onUpdateQuery((cur) => ({ ...cur, q: custInputQ.trim() }), false);
               }}
             >
               <input
@@ -1408,8 +1484,6 @@ export function AdminView({
                         online: false,
                         event: "",
                         from_ms: null,
-                        after: "",
-                        before: "",
                       }),
                       false,
                     );
@@ -1426,7 +1500,7 @@ export function AdminView({
                   key={r || "all"}
                   type="button"
                   class={`admin-pill${query.role === r ? " active" : ""}`}
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, role: r, after: "", before: "" }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, role: r }), false)}
                 >
                   {r ? fmtStatus(r) : "All Roles"}
                 </button>
@@ -1440,7 +1514,7 @@ export function AdminView({
                 <button
                   type="button"
                   class="drill-chip drill-chip-green"
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, online: false, after: "", before: "" }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, online: false }), false)}
                 >
                   <span class="online-dot" style={{ width: "6px", height: "6px" }} />
                   <span>Online Now (last 5m)</span>
@@ -1452,7 +1526,7 @@ export function AdminView({
                   type="button"
                   class="drill-chip"
                   onClick={() =>
-                    onUpdateQuery((cur) => ({ ...cur, event: "", from_ms: null, after: "", before: "" }), false)
+                    onUpdateQuery((cur) => ({ ...cur, event: "", from_ms: null }), false)
                   }
                 >
                   <span>Funnel: {FUNNEL_STAGE_LABELS[query.event] || query.event}</span>
@@ -1463,7 +1537,7 @@ export function AdminView({
                 <button
                   type="button"
                   class="drill-chip"
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, from_ms: null, after: "", before: "" }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, from_ms: null }), false)}
                 >
                   <span>Since {fmtDateTimeShort(query.from_ms)}</span>
                   <span class="drill-chip-x" aria-label="Remove date filter">×</span>
@@ -1542,13 +1616,9 @@ export function AdminView({
               <Pagination
                 total={customersData.total}
                 showingCount={customersData.customers.length}
-                hasPrev={customersData.has_prev}
                 hasMore={customersData.has_more}
-                prevCursor={customersData.prev_cursor}
-                nextCursor={customersData.next_cursor}
-                onFirst={() => onUpdateQuery((cur) => ({ ...cur, after: "", before: "" }), true)}
-                onPrev={(c) => onUpdateQuery((cur) => ({ ...cur, after: "", before: c }), true)}
-                onNext={(c) => onUpdateQuery((cur) => ({ ...cur, after: c, before: "" }), true)}
+                loadingMore={loadingMore}
+                onLoadMore={() => void handleLoadMore()}
               />
             )}
           </div>

@@ -3,56 +3,40 @@ import { fmtInt } from "../lib/format";
 export interface PaginationProps {
   total: number;
   showingCount: number;
-  hasPrev: boolean;
   hasMore: boolean;
-  prevCursor: string | null;
-  nextCursor: string | null;
-  onFirst: () => void;
-  onPrev: (cursor: string) => void;
-  onNext: (cursor: string) => void;
+  loadingMore?: boolean;
+  pageSize?: number;
+  onLoadMore: () => void;
 }
 
 export function Pagination({
   total,
   showingCount,
-  hasPrev,
   hasMore,
-  prevCursor,
-  nextCursor,
-  onFirst,
-  onPrev,
-  onNext,
+  loadingMore = false,
+  pageSize = 25,
+  onLoadMore,
 }: PaginationProps) {
+  const remaining = Math.max(0, total - showingCount);
+  const nextBatch = remaining > 0 ? Math.min(pageSize, remaining) : pageSize;
   return (
     <div class="admin-pager">
       <span class="muted">
         Showing <strong>{fmtInt(showingCount)}</strong> of <strong>{fmtInt(total)}</strong>
       </span>
       <div class="pager-btns">
-        <button
-          type="button"
-          class="btn-xs"
-          disabled={!hasPrev}
-          onClick={onFirst}
-        >
-          ⇤ First
-        </button>
-        <button
-          type="button"
-          class="btn-xs"
-          disabled={!hasPrev || !prevCursor}
-          onClick={() => prevCursor && onPrev(prevCursor)}
-        >
-          ← Prev
-        </button>
-        <button
-          type="button"
-          class="btn-xs"
-          disabled={!hasMore || !nextCursor}
-          onClick={() => nextCursor && onNext(nextCursor)}
-        >
-          Next →
-        </button>
+        {hasMore ? (
+          <button
+            type="button"
+            class="btn-outline btn-sm"
+            disabled={loadingMore}
+            onClick={onLoadMore}
+          >
+            {loadingMore ? "Loading..." : `Load ${fmtInt(nextBatch)} more`}
+          </button>
+        ) : (
+          total > 0 && <span class="muted">All {fmtInt(total)} loaded</span>
+        )}
       </div>
     </div>
   );
