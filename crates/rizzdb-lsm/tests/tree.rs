@@ -1808,7 +1808,7 @@ fn l0_score_zero_without_group() {
         &[(k(5), 3, owner(3)), (k(5), 2, owner(2))],
     );
     // Level 0: two runs more than 4 × apart, under the wide run's hull.
-    let big: Vec<Entry> = (31..64).map(|n| (k(n), 5, owner(n))).collect();
+    let big: Vec<Entry> = (31..120).map(|n| (k(n), 5, owner(n))).collect();
     put_run(&mut h, Tree::Keys, 0, &big);
     put_run(&mut h, Tree::Keys, 0, &[(k(32), 6, owner(1))]);
     h.horizon = 6;
