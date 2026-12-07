@@ -1035,7 +1035,10 @@ fn check_ordered_indexes(engine: &Engine, tables: &[rizzdb_core::TableId]) -> (u
     for &t in tables {
         let rows = tx.scan(t).expect("scan");
         for def in tx.indexes_of(t) {
-            let rizzdb_core::IndexKind::Ordered { columns, unique } = &def.kind else {
+            let rizzdb_core::IndexKind::Ordered {
+                columns, unique, ..
+            } = &def.kind
+            else {
                 continue;
             };
             if !tx.index_readable(def.id) {

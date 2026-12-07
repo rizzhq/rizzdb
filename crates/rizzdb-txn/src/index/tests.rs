@@ -2872,6 +2872,7 @@ fn bitmap_only_constructors_refuse_an_ordered_definition() {
         table: TableId::ZERO,
         kind: IndexKind::Ordered {
             columns: vec![ColumnId::ZERO],
+            desc: vec![false],
             unique: false,
         },
     };

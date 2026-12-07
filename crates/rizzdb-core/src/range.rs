@@ -178,28 +178,58 @@ impl KeyRange {
             tuple.push(v.clone());
             Key::encode_index_prefix(&cols[..=m], &tuple)
         };
-        let upper_bound = match upper {
-            Bound::Unbounded => after_prefix(),
-            Bound::Excluded(v) => Bound::Excluded(with(v)?),
-            Bound::Included(v) => with(v)?.succ().map_or(Bound::Unbounded, Bound::Excluded),
-        };
-        let lower_bound = match lower {
-            Bound::Unbounded if cols[m].nullable => {
-                // Above the NULLs: `prefix ‖ 0x01` (the present marker).
-                let mut bytes = prefix.as_bytes().to_vec();
-                bytes.push(0x01);
-                Bound::Included(Key::from_bytes(&bytes))
-            }
-            Bound::Unbounded if m == 0 => Bound::Unbounded,
-            Bound::Unbounded => Bound::Included(prefix.clone()),
-            Bound::Included(v) => Bound::Included(with(v)?),
-            Bound::Excluded(v) => {
-                let k = with(v)?;
-                match k.succ() {
-                    Some(s) => Bound::Included(s),
-                    None => return Ok(Self::empty(k)),
+        let (lower_bound, upper_bound) = if cols[m].desc {
+            // Descending column: larger logical values encode to smaller keys, and nullable NULLs
+            // encode to `0xFF` (above all present values starting with `0xFE`).
+            let enc_lower = match upper {
+                Bound::Unbounded if m == 0 => Bound::Unbounded,
+                Bound::Unbounded => Bound::Included(prefix.clone()),
+                Bound::Included(v) => Bound::Included(with(v)?),
+                Bound::Excluded(v) => {
+                    let k = with(v)?;
+                    match k.succ() {
+                        Some(s) => Bound::Included(s),
+                        None => return Ok(Self::empty(k)),
+                    }
                 }
-            }
+            };
+            let enc_upper = match lower {
+                Bound::Unbounded if cols[m].nullable => {
+                    // Below the DESC NULLs: `prefix ‖ 0xFF` excluded.
+                    let mut bytes = prefix.as_bytes().to_vec();
+                    bytes.push(0xFF);
+                    Bound::Excluded(Key::from_bytes(&bytes))
+                }
+                Bound::Unbounded => after_prefix(),
+                Bound::Excluded(v) => Bound::Excluded(with(v)?),
+                Bound::Included(v) => with(v)?.succ().map_or(Bound::Unbounded, Bound::Excluded),
+            };
+            (enc_lower, enc_upper)
+        } else {
+            let enc_upper = match upper {
+                Bound::Unbounded => after_prefix(),
+                Bound::Excluded(v) => Bound::Excluded(with(v)?),
+                Bound::Included(v) => with(v)?.succ().map_or(Bound::Unbounded, Bound::Excluded),
+            };
+            let enc_lower = match lower {
+                Bound::Unbounded if cols[m].nullable => {
+                    // Above the NULLs: `prefix ‖ 0x01` (the present marker).
+                    let mut bytes = prefix.as_bytes().to_vec();
+                    bytes.push(0x01);
+                    Bound::Included(Key::from_bytes(&bytes))
+                }
+                Bound::Unbounded if m == 0 => Bound::Unbounded,
+                Bound::Unbounded => Bound::Included(prefix.clone()),
+                Bound::Included(v) => Bound::Included(with(v)?),
+                Bound::Excluded(v) => {
+                    let k = with(v)?;
+                    match k.succ() {
+                        Some(s) => Bound::Included(s),
+                        None => return Ok(Self::empty(k)),
+                    }
+                }
+            };
+            (enc_lower, enc_upper)
         };
         Ok(Self {
             lower: lower_bound,
@@ -548,6 +578,7 @@ mod tests {
             let c = IndexColumn {
                 data_type: DataType::Int64,
                 nullable: true,
+                desc: false,
             };
             let one = Value::Int64(1);
             assert!(matches!(
@@ -571,46 +602,61 @@ mod tests {
             let n = IndexColumn {
                 data_type: DataType::Int64,
                 nullable: false,
+                desc: false,
             };
             let max = Value::Int64(i64::MAX);
             let r = KeyRange::index(&[n], &[], Bound::Excluded(&max), Bound::Unbounded).unwrap();
             assert!(r.is_empty());
+            // For a DESC non-nullable Int64 column, i64::MIN encodes to all-0xFF, so `< i64::MIN` is empty.
+            let nd = IndexColumn {
+                data_type: DataType::Int64,
+                nullable: false,
+                desc: true,
+            };
+            let min = Value::Int64(i64::MIN);
+            let rd = KeyRange::index(&[nd], &[], Bound::Unbounded, Bound::Excluded(&min)).unwrap();
+            assert!(rd.is_empty());
         }
 
         /// Review of items 10–11 (L-d): `index_prefix` holds the NULLs of a nullable next
-        /// column, `index(eq, Unbounded, Unbounded)` starts above them; both hold the present
-        /// values and nothing outside the prefix.
+        /// column, `index(eq, Unbounded, Unbounded)` excludes them (both ASC and DESC).
         #[test]
         fn index_prefix_keeps_the_next_columns_nulls() {
-            let c = |nullable| IndexColumn {
-                data_type: DataType::Int64,
-                nullable,
-            };
-            let cols = [c(false), c(true)];
-            let entry = |a: i64, b: Option<i64>| {
-                Key::encode_index_prefix(
-                    &cols,
-                    &[Value::Int64(a), b.map_or(Value::Null, Value::Int64)],
-                )
-                .unwrap()
-            };
-            let eq = [Value::Int64(5)];
-            let prefix = KeyRange::index_prefix(&cols, &eq).unwrap();
-            let ranged = KeyRange::index(&cols, &eq, Bound::Unbounded, Bound::Unbounded).unwrap();
-            assert!(prefix.contains(&entry(5, None)) && !ranged.contains(&entry(5, None)));
-            for r in [&prefix, &ranged] {
-                assert!(r.contains(&entry(5, Some(i64::MIN))) && r.contains(&entry(5, Some(3))));
-                assert!(!r.contains(&entry(4, Some(3))) && !r.contains(&entry(6, None)));
+            for desc in [false, true] {
+                let c = |nullable| IndexColumn {
+                    data_type: DataType::Int64,
+                    nullable,
+                    desc,
+                };
+                let cols = [c(false), c(true)];
+                let entry = |a: i64, b: Option<i64>| {
+                    Key::encode_index_prefix(
+                        &cols,
+                        &[Value::Int64(a), b.map_or(Value::Null, Value::Int64)],
+                    )
+                    .unwrap()
+                };
+                let eq = [Value::Int64(5)];
+                let prefix = KeyRange::index_prefix(&cols, &eq).unwrap();
+                let ranged =
+                    KeyRange::index(&cols, &eq, Bound::Unbounded, Bound::Unbounded).unwrap();
+                assert!(prefix.contains(&entry(5, None)) && !ranged.contains(&entry(5, None)));
+                for r in [&prefix, &ranged] {
+                    assert!(
+                        r.contains(&entry(5, Some(i64::MIN))) && r.contains(&entry(5, Some(3)))
+                    );
+                    assert!(!r.contains(&entry(4, Some(3))) && !r.contains(&entry(6, None)));
+                }
+                assert_eq!(KeyRange::index_prefix(&cols, &[]).unwrap(), KeyRange::all());
+                assert!(matches!(
+                    KeyRange::index_prefix(&cols, &[Value::Null]),
+                    Err(Error::NullViolation { .. })
+                ));
+                assert!(matches!(
+                    KeyRange::index_prefix(&[c(false)], &[Value::Int64(1), Value::Int64(2)]),
+                    Err(Error::ArityMismatch { .. })
+                ));
             }
-            assert_eq!(KeyRange::index_prefix(&cols, &[]).unwrap(), KeyRange::all());
-            assert!(matches!(
-                KeyRange::index_prefix(&cols, &[Value::Null]),
-                Err(Error::NullViolation { .. })
-            ));
-            assert!(matches!(
-                KeyRange::index_prefix(&[c(false)], &[Value::Int64(1), Value::Int64(2)]),
-                Err(Error::ArityMismatch { .. })
-            ));
         }
     }
 }

@@ -384,6 +384,8 @@ pub enum IndexKind {
     Ordered {
         /// The indexed columns, in index order.
         columns: Vec<ColumnId>,
+        /// Per-column descending flags (`desc.len() == columns.len()`, `true` = `DESC`).
+        desc: Vec<bool>,
         /// Whether the index enforces uniqueness of its non-NULL tuples.
         unique: bool,
     },
@@ -470,6 +472,29 @@ impl IndexDef {
         match &self.kind {
             IndexKind::Ordered { columns, .. } => columns,
             IndexKind::Bitmap { .. } | IndexKind::Fulltext { .. } => &[],
+        }
+    }
+
+    /// An ordered index's per-column `DESC` flags, borrowed (empty for a bitmap or fulltext index).
+    pub fn ordered_desc(&self) -> &[bool] {
+        match &self.kind {
+            IndexKind::Ordered { desc, .. } => desc,
+            IndexKind::Bitmap { .. } | IndexKind::Fulltext { .. } => &[],
+        }
+    }
+
+    /// An ordered index's [`crate::IndexColumn`] descriptors for `table` (including per-column
+    /// `DESC` ordering); empty for a bitmap or fulltext index.
+    pub fn ordered_index_columns(&self, table: &TableDef) -> Vec<crate::IndexColumn> {
+        match &self.kind {
+            IndexKind::Ordered { columns, desc, .. } => columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    crate::IndexColumn::of_ordered(table, *c, desc.get(i).copied().unwrap_or(false))
+                })
+                .collect(),
+            IndexKind::Bitmap { .. } | IndexKind::Fulltext { .. } => Vec::new(),
         }
     }
 
@@ -574,9 +599,16 @@ impl IndexDef {
                     }
                 }
             }
-            IndexKind::Ordered { columns, unique } => {
+            IndexKind::Ordered {
+                columns,
+                desc,
+                unique,
+            } => {
                 if columns.is_empty() || columns.len() > MAX_INDEX_COLUMNS {
                     return invalid("an ordered index has 1 to 16 columns");
+                }
+                if desc.len() != columns.len() {
+                    return invalid("an ordered index desc length must match its columns");
                 }
                 let mut seen = std::collections::BTreeSet::new();
                 for c in columns {
@@ -587,7 +619,7 @@ impl IndexDef {
                         return invalid("an ordered index column must be of a key type or Float64");
                     }
                 }
-                if *columns == table.primary_key {
+                if *columns == table.primary_key && desc.iter().all(|&d| !d) {
                     return invalid("an ordered index on exactly the primary key");
                 }
                 if *unique && table.primary_key.iter().all(|k| columns.contains(k)) {
@@ -1085,6 +1117,7 @@ mod tests {
         let o = IndexDef {
             kind: IndexKind::Ordered {
                 columns: vec![ColumnId::new(1)],
+                desc: vec![false],
                 unique: false,
             },
             ..i
@@ -1117,6 +1150,7 @@ mod tests {
             table: TableId::ZERO,
             kind: IndexKind::Ordered {
                 columns: columns.iter().copied().map(ColumnId::new).collect(),
+                desc: vec![false; columns.len()],
                 unique,
             },
         };
@@ -1130,6 +1164,35 @@ mod tests {
         assert!(message(ordered(&[2], false)).contains("key type or Float64"));
         assert!(message(ordered(&[9], false)).contains("out of range"));
         assert!(message(ordered(&[0, 3], false)).contains("exactly the primary key"));
+        // Mixed-direction DESC on composite PK columns has a distinct sort order and is allowed.
+        assert!(
+            IndexDef {
+                id: IndexId::ZERO,
+                name: "pk_desc".to_owned(),
+                table: TableId::ZERO,
+                kind: IndexKind::Ordered {
+                    columns: vec![ColumnId::ZERO, ColumnId::new(3)],
+                    desc: vec![true, false],
+                    unique: false,
+                },
+            }
+            .validate(&table)
+            .is_ok()
+        );
+        // Mismatched desc length is rejected.
+        assert!(
+            message(IndexDef {
+                id: IndexId::ZERO,
+                name: "bad_desc".to_owned(),
+                table: TableId::ZERO,
+                kind: IndexKind::Ordered {
+                    columns: vec![ColumnId::new(1)],
+                    desc: vec![],
+                    unique: false,
+                },
+            })
+            .contains("desc length")
+        );
         // A unique list that includes every key column, in any order or position.
         assert!(message(ordered(&[3, 1, 0], true)).contains("by construction"));
         assert!(ordered(&[3, 1, 0], false).validate(&table).is_ok());

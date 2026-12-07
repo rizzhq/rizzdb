@@ -320,6 +320,7 @@ impl Model {
             name: format!("ordered_{id}"),
             table,
             kind: IndexKind::Ordered {
+                desc: vec![false; columns.len()],
                 columns: columns.clone(),
                 unique,
             },

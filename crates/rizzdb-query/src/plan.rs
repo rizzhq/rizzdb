@@ -638,7 +638,7 @@ fn ordered_scan(
                 upper = tighter(upper, u, false);
             }
         }
-        let keep = keep_of(def, bound, cols, m, ranged, conjuncts);
+        let keep = keep_of(def, bound, index, m, ranged, conjuncts);
         let has_keep = !matches!(keep, rizzdb_txn::IndexKeep::All);
         let matches_order_limit = !bound.is_aggregate()
             && bound.limit.is_some_and(|n| n <= 1024)
@@ -649,23 +649,15 @@ fn ordered_scan(
                     .iter()
                     .map(|(p, o)| (bound.select[*p], *o))
                     .collect();
-                let first = order[0].1;
-                let j = order.len();
-                cols.get(m..m + j).is_some_and(|tail| {
-                    tail.iter().zip(&order).all(|(c, (o, _))| c == o)
-                        && order.iter().all(|(_, o)| *o == first)
-                        && tail
-                            .iter()
-                            .all(|c| def.columns[c.index()].data_type != DataType::Float64)
-                })
+                match_ordered_direction(index, m, &order).is_some()
+                    && cols[m..m + order.len()]
+                        .iter()
+                        .all(|c| def.columns[c.index()].data_type != DataType::Float64)
             };
         if m == 0 && !ranged && !has_keep && !matches_order_limit {
             continue;
         }
-        let index_cols: Vec<rizzdb_core::IndexColumn> = cols
-            .iter()
-            .map(|c| rizzdb_core::IndexColumn::of(def, *c))
-            .collect();
+        let index_cols = index.ordered_index_columns(def);
         // Review of 8, 7b, 9 (H2): an equality prefix alone is the prefix range, NULLs of the
         // next columns included (`KeyRange::index_prefix`; `KeyRange::index` starts an
         // unbounded lower side above a nullable column's NULLs, which only a range conjunct
@@ -853,17 +845,56 @@ struct OrderedChoice {
     bounded: bool,
 }
 
-/// The `ORDER BY … LIMIT` pushdown of an ordered read over `cols` with `m` equal columns and
+/// Checks whether `order` matches the columns of `index` starting at position `m`, either in
+/// forward index order (`Some(false)`) or in exact reverse index order (`Some(true)`).
+///
+/// Each column `m + k` of `index` has its own stored direction (`ordered_desc()[m + k]`):
+/// - Forward scan yields column `m + k` as `Desc` iff `idx_desc` is `true`.
+/// - Reverse scan yields column `m + k` as `Desc` iff `idx_desc` is `false`.
+pub(crate) fn match_ordered_direction(
+    index: &IndexDef,
+    m: usize,
+    order: &[(ColumnId, Order)],
+) -> Option<bool> {
+    if order.is_empty() {
+        return None;
+    }
+    let cols = index.ordered_columns();
+    let descs = index.ordered_desc();
+    let tail = cols.get(m..m + order.len())?;
+    if !tail.iter().zip(order).all(|(c, (o, _))| c == o) {
+        return None;
+    }
+    let idx_desc = |k: usize| descs.get(m + k).copied().unwrap_or(false);
+    let forward = order
+        .iter()
+        .enumerate()
+        .all(|(k, (_, o))| (*o == Order::Desc) == idx_desc(k));
+    if forward {
+        return Some(false);
+    }
+    let reverse = order
+        .iter()
+        .enumerate()
+        .all(|(k, (_, o))| (*o == Order::Desc) != idx_desc(k));
+    if reverse {
+        return Some(true);
+    }
+    None
+}
+
+/// The `ORDER BY … LIMIT` pushdown of an ordered read over `index` with `m` equal columns and
 /// `ranged` (a range on column `m`): see [`ordered_scan`].
 fn keep_of(
     def: &TableDef,
     bound: &BoundQuery,
-    cols: &[ColumnId],
+    index: &IndexDef,
     m: usize,
     ranged: bool,
     conjuncts: &[(ColumnId, CmpOp, Value)],
 ) -> rizzdb_txn::IndexKeep {
     use rizzdb_txn::IndexKeep;
+    let cols = index.ordered_columns();
     let Some(n) = bound.limit else {
         return IndexKeep::All;
     };
@@ -898,18 +929,20 @@ fn keep_of(
         .iter()
         .map(|(p, o)| (bound.select[*p], *o))
         .collect();
-    let first = order[0].1;
     let j = order.len();
-    let prefix = cols
-        .get(m..m + j)
-        .is_some_and(|tail| tail.iter().zip(&order).all(|(c, (o, _))| c == o));
-    if !prefix || order.iter().any(|(_, o)| *o != first) {
+    let Some(reverse) = match_ordered_direction(index, m, &order) else {
+        return IndexKeep::All;
+    };
+    if cols[m..m + j]
+        .iter()
+        .any(|c| def.columns[c.index()].data_type == DataType::Float64)
+    {
         return IndexKeep::All;
     }
-    if first == Order::Asc {
-        IndexKeep::First { n, tie: m..m + j }
-    } else {
+    if reverse {
         IndexKeep::Last { n, tie: m..m + j }
+    } else {
+        IndexKeep::First { n, tie: m..m + j }
     }
 }
 

@@ -267,6 +267,7 @@ mod tests {
                 table: TableId::ZERO,
                 kind: rizzdb_core::IndexKind::Ordered {
                     columns: vec![ColumnId::new(1)],
+                    desc: vec![false],
                     unique: false,
                 },
             }),

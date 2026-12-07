@@ -88,6 +88,8 @@ pub enum Statement {
         table: String,
         /// Indexed column names.
         columns: Vec<String>,
+        /// Per column, `true` if declared `DESC` (ordered indexes only).
+        desc: Vec<bool>,
         /// Per column, its band bounds (`BANDS (...)`, bitmap indexes only).
         bands: Vec<Option<Vec<Value>>>,
         /// `UNIQUE` ordered index.
@@ -1013,9 +1015,21 @@ impl Parser {
             }
             self.expect(&Token::LParen)?;
             let mut columns = Vec::new();
+            let mut desc = Vec::new();
+            let mut has_explicit_dir = false;
             let mut bands = Vec::new();
             loop {
                 columns.push(self.parse_ident()?);
+                let is_desc = if self.eat_kw("DESC") {
+                    has_explicit_dir = true;
+                    true
+                } else if self.eat_kw("ASC") {
+                    has_explicit_dir = true;
+                    false
+                } else {
+                    false
+                };
+                desc.push(is_desc);
                 bands.push(if self.eat_kw("BANDS") {
                     self.expect(&Token::LParen)?;
                     let mut bounds = vec![self.parse_literal()?];
@@ -1035,6 +1049,9 @@ impl Parser {
             if !bitmap && bands.iter().any(Option::is_some) {
                 return Err(self.err("BANDS only on a BITMAP index's column"));
             }
+            if (bitmap || fulltext) && has_explicit_dir {
+                return Err(self.err("ASC/DESC only on an ORDERED index's column"));
+            }
             if bitmap && unique {
                 return Err(self.err("BITMAP index cannot be UNIQUE"));
             }
@@ -1046,6 +1063,7 @@ impl Parser {
                 if_not_exists,
                 table,
                 columns,
+                desc,
                 bands,
                 unique,
                 bitmap,

@@ -1182,6 +1182,7 @@ mod tests {
             &[rizzdb_core::IndexColumn {
                 data_type: DataType::Int64,
                 nullable: false,
+                desc: false,
             }],
             &[Value::Int64(7)],
         )

@@ -455,8 +455,26 @@ impl EngineInner {
         columns: Vec<ColumnId>,
         unique: bool,
     ) -> Result<(IndexId, Timestamp)> {
+        let desc = vec![false; columns.len()];
+        self.create_ordered_index_with_desc(name, table, columns, desc, unique)
+    }
+
+    /// Creates an ordered secondary index with explicit per-column `DESC` flags
+    /// (`desc.len() == columns.len()`, `true` = descending).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_ordered_index`].
+    pub fn create_ordered_index_with_desc(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        desc: Vec<bool>,
+        unique: bool,
+    ) -> Result<(IndexId, Timestamp)> {
         let (def, table_def, commit_ts) =
-            self.ordered_index_section(name, table, columns, unique, false)?;
+            self.ordered_index_section(name, table, columns, desc, unique, false)?;
         self.register_build(&def, &table_def, commit_ts);
         Ok((def.id, commit_ts))
     }
@@ -481,7 +499,9 @@ impl EngineInner {
         columns: Vec<ColumnId>,
         unique: bool,
     ) -> Result<(IndexId, Timestamp)> {
-        let (def, _, commit_ts) = self.ordered_index_section(name, table, columns, unique, true)?;
+        let desc = vec![false; columns.len()];
+        let (def, _, commit_ts) =
+            self.ordered_index_section(name, table, columns, desc, unique, true)?;
         self.index_ready(def.id)?;
         Ok((def.id, commit_ts))
     }
@@ -495,6 +515,7 @@ impl EngineInner {
         name: &str,
         table: TableId,
         columns: Vec<ColumnId>,
+        desc: Vec<bool>,
         unique: bool,
         empty: bool,
     ) -> Result<(IndexDef, TableDef, Timestamp)> {
@@ -523,7 +544,11 @@ impl EngineInner {
                     id,
                     name: name.to_owned(),
                     table,
-                    kind: rizzdb_core::IndexKind::Ordered { columns, unique },
+                    kind: rizzdb_core::IndexKind::Ordered {
+                        columns,
+                        desc,
+                        unique,
+                    },
                 };
                 def.validate(&table_def)?;
                 if store.catalog.indexes.iter().any(|e| {

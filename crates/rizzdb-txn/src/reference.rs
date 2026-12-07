@@ -827,7 +827,7 @@ impl ApplySink for RefAuthority {
         let mut idx = RefIndex {
             def: table.clone(),
             columns: columns.clone(),
-            cols: columns.iter().map(|c| IndexColumn::of(table, *c)).collect(),
+            cols: def.ordered_index_columns(table),
             entries: BTreeSet::new(),
             created: ts,
         };

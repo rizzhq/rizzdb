@@ -682,6 +682,7 @@ fn ordered_columns() -> [rizzdb_core::IndexColumn; 2] {
     let col = |data_type| rizzdb_core::IndexColumn {
         data_type,
         nullable: false,
+        desc: false,
     };
     [col(DataType::Int64), col(DataType::Int64)]
 }
