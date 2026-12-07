@@ -661,11 +661,7 @@ fn banded_ranges(
                 // The edge rows in the range are an ordered index's entries in each edge band's
                 // part of the range (contiguous entries, no row read); the rest are outside.
                 Some(ordered) => {
-                    let index_cols: Vec<rizzdb_core::IndexColumn> = ordered
-                        .ordered_columns()
-                        .iter()
-                        .map(|x| rizzdb_core::IndexColumn::of(def, *x))
-                        .collect();
+                    let index_cols = ordered.ordered_index_columns(def);
                     let bounds = bands.bounds();
                     let mut inside = Candidates::new();
                     for &b in &edge_bands {
@@ -800,11 +796,7 @@ fn ordered_ranges(
             continue;
         };
         let (lower, upper) = take_range(rest, c);
-        let index_cols: Vec<rizzdb_core::IndexColumn> = index
-            .ordered_columns()
-            .iter()
-            .map(|x| rizzdb_core::IndexColumn::of(def, *x))
-            .collect();
+        let index_cols = index.ordered_index_columns(def);
         let range = rizzdb_core::KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?;
         let prefix = if eq.is_empty() {
             rizzdb_core::KeyRange::all()
@@ -1524,8 +1516,7 @@ fn walk_sorted(
     set: &Candidates,
     take_n: usize,
 ) -> Result<Option<rizzdb_txn::IndexEntries>> {
-    let (_, first) = keys[0];
-    if take_n > WALK_PAGE_MAX || keys.iter().any(|(_, o)| *o != first) {
+    if take_n > WALK_PAGE_MAX || keys.is_empty() {
         return Ok(None);
     }
     let plain = keys.iter().all(|(c, _)| {
@@ -1540,13 +1531,12 @@ fn walk_sorted(
     if !plain || expected.saturating_mul(16) > kept {
         return Ok(None);
     }
-    let Some(index) = reader.indexes_of(plan.table).into_iter().find(|i| {
-        i.ordered_columns()
-            .iter()
-            .take(keys.len())
-            .eq(keys.iter().map(|(c, _)| c))
-            && i.ordered_columns().len() >= keys.len()
-            && reader.index_readable(i.id)
+    let Some((index, reverse)) = reader.indexes_of(plan.table).into_iter().find_map(|i| {
+        if !reader.index_readable(i.id) {
+            return None;
+        }
+        let reverse = crate::plan::match_ordered_direction(&i, 0, keys)?;
+        Some((i, reverse))
     }) else {
         return Ok(None);
     };
@@ -1562,14 +1552,7 @@ fn walk_sorted(
             .min((kept / 8).max(4_096)),
     )
     .unwrap_or(usize::MAX);
-    let walk = reader.index_entries_within(
-        index.id,
-        first == crate::Order::Desc,
-        take_n,
-        keys.len(),
-        set,
-        bound,
-    );
+    let walk = reader.index_entries_within(index.id, reverse, take_n, keys.len(), set, bound);
     match walk {
         Ok(Some(entries)) => Ok(Some(
             entries

@@ -1658,6 +1658,7 @@ fn a_backfill_install_after_the_drop_installs_nothing() {
         table: f.def.id,
         kind: rizzdb_core::IndexKind::Ordered {
             columns: vec![rizzdb_core::ColumnId::new(1)],
+            desc: vec![false],
             unique: false,
         },
     };

@@ -40,14 +40,17 @@ impl OrderedIx {
     ///
     /// Panics for a bitmap index.
     pub fn new(def: &IndexDef, table: &TableDef) -> Self {
-        let IndexKind::Ordered { columns, unique } = &def.kind else {
+        let IndexKind::Ordered {
+            columns, unique, ..
+        } = &def.kind
+        else {
             panic!("engine bug: index {} is not ordered", def.id)
         };
         Self {
             id: def.id,
             unique: *unique,
             columns: columns.clone(),
-            cols: columns.iter().map(|c| IndexColumn::of(table, *c)).collect(),
+            cols: def.ordered_index_columns(table),
         }
     }
 

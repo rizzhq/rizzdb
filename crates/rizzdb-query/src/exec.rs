@@ -93,22 +93,15 @@ fn ordered_filter_limit_match(
         .iter()
         .map(|(p, o)| (plan.query.select[*p], *o))
         .collect();
-    let first = order.first()?.1;
+    let reverse = crate::plan::match_ordered_direction(index, m, &order)?;
     let j = order.len();
-    let tail = cols.get(m..m + j)?;
-    if !tail.iter().zip(&order).all(|(c, (o, _))| c == o) {
-        return None;
-    }
-    if order.iter().any(|(_, o)| *o != first) {
-        return None;
-    }
-    if tail
+    if cols[m..m + j]
         .iter()
         .any(|c| plan.def.columns[c.index()].data_type == rizzdb_core::DataType::Float64)
     {
         return None;
     }
-    Some((first == Order::Desc, m..m + j))
+    Some((reverse, m..m + j))
 }
 
 /// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied.

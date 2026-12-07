@@ -500,6 +500,7 @@ fn email_range(e: &Engine, i: IndexId, lo: &str, hi: &str) -> rizzdb_core::KeyRa
     let col = rizzdb_core::IndexColumn {
         data_type: DataType::Text,
         nullable: true,
+        desc: false,
     };
     rizzdb_core::KeyRange::index(
         &[col],
@@ -945,6 +946,7 @@ fn a_limited_read_asks_for_its_need_after_a_full_chunk() {
     let team = rizzdb_core::IndexColumn {
         data_type: DataType::Int64,
         nullable: false,
+        desc: false,
     };
     let range = rizzdb_core::KeyRange::index(
         &[team],
@@ -971,6 +973,7 @@ fn all_teams() -> rizzdb_core::KeyRange {
     let col = rizzdb_core::IndexColumn {
         data_type: DataType::Int64,
         nullable: false,
+        desc: false,
     };
     rizzdb_core::KeyRange::index(
         &[col],
@@ -1015,6 +1018,7 @@ fn an_ordered_read_rechecks_the_entry_of_each_row() {
     let col = rizzdb_core::IndexColumn {
         data_type: DataType::Int64,
         nullable: false,
+        desc: false,
     };
     let range = rizzdb_core::KeyRange::index(
         &[col],

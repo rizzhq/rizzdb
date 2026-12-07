@@ -744,6 +744,7 @@ mod tests {
                 name: format!("o{id}"),
                 table: TableId::ZERO,
                 kind: rizzdb_core::IndexKind::Ordered {
+                    desc: vec![false; columns.len()],
                     columns: columns.into_iter().map(ColumnId::new).collect(),
                     unique,
                 },

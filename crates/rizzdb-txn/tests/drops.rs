@@ -55,6 +55,7 @@ fn all() -> KeyRange {
         &[IndexColumn {
             data_type: DataType::Int64,
             nullable: false,
+            desc: false,
         }],
         &[],
         std::ops::Bound::Unbounded,

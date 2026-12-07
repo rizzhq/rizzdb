@@ -712,6 +712,7 @@ fn ordered_index_reads_surface_the_read_error() {
     let col = rizzdb_core::IndexColumn {
         data_type: DataType::Int64,
         nullable: false,
+        desc: false,
     };
     let all = rizzdb_core::KeyRange::index(
         &[col],
@@ -785,6 +786,7 @@ fn an_ordered_index_is_built_and_dropped_through_the_faulted_table() {
     let col = rizzdb_core::IndexColumn {
         data_type: DataType::Int64,
         nullable: false,
+        desc: false,
     };
     let all = rizzdb_core::KeyRange::index(
         &[col],

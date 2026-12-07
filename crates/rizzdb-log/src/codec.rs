@@ -1012,10 +1012,27 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
                 }
             }
         }
-        IndexKind::Ordered { columns, unique } => {
-            w.u8(2);
-            w.u8(u8::from(*unique));
-            w.u8(u8::try_from(columns.len()).expect("a validated index has at most 16 columns"));
+        IndexKind::Ordered {
+            columns,
+            desc,
+            unique,
+        } => {
+            let mut desc_mask = 0u16;
+            for (i, &d) in desc.iter().enumerate() {
+                if d && i < 16 {
+                    desc_mask |= 1u16 << i;
+                }
+            }
+            if desc_mask == 0 {
+                w.u8(2);
+                w.u8(u8::from(*unique));
+                w.u8(u8::try_from(columns.len()).expect("a validated index has at most 16 columns"));
+            } else {
+                w.u8(4);
+                w.u8(u8::from(*unique));
+                w.u16(desc_mask);
+                w.u8(u8::try_from(columns.len()).expect("a validated index has at most 16 columns"));
+            }
             for c in columns {
                 w.u16(c.get());
             }
@@ -1046,7 +1063,12 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
                 let columns = (0..n)
                     .map(|_| r.u16().map(ColumnId::new))
                     .collect::<DecodeResult<Vec<_>>>()?;
-                IndexKind::Ordered { columns, unique }
+                let desc = vec![false; columns.len()];
+                IndexKind::Ordered {
+                    columns,
+                    desc,
+                    unique,
+                }
             }
             3 => {
                 let n = r.u8()?;
@@ -1054,6 +1076,33 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
                     .map(|_| r.u16().map(ColumnId::new))
                     .collect::<DecodeResult<Vec<_>>>()?;
                 IndexKind::Fulltext { columns }
+            }
+            4 => {
+                let unique = r.bool()?;
+                let desc_mask = r.u16()?;
+                let n = r.u8()?;
+                if usize::from(n) > rizzdb_core::MAX_INDEX_COLUMNS {
+                    return Err(format!("an ordered index of {n} columns"));
+                }
+                let allowed = if n == 16 {
+                    u16::MAX
+                } else {
+                    (1u16 << n).saturating_sub(1)
+                };
+                if desc_mask == 0 || (desc_mask & !allowed) != 0 {
+                    return Err(format!("invalid ordered index desc mask {desc_mask:#x}"));
+                }
+                let columns = (0..n)
+                    .map(|_| r.u16().map(ColumnId::new))
+                    .collect::<DecodeResult<Vec<_>>>()?;
+                let desc = (0..usize::from(n))
+                    .map(|i| (desc_mask & (1u16 << i)) != 0)
+                    .collect();
+                IndexKind::Ordered {
+                    columns,
+                    desc,
+                    unique,
+                }
             }
             t => return Err(format!("invalid index kind {t}")),
         },
@@ -1511,12 +1560,19 @@ pub(crate) mod strategies {
                     })
                     .collect(),
             }),
-            (prop::collection::vec(any::<u16>(), 0..=16), any::<bool>()).prop_map(
-                |(cols, unique)| IndexKind::Ordered {
-                    columns: cols.into_iter().map(ColumnId::new).collect(),
-                    unique,
-                }
-            ),
+            (
+                prop::collection::vec((any::<u16>(), any::<bool>()), 0..=16),
+                any::<bool>(),
+            )
+                .prop_map(|(cols, unique)| {
+                    let (columns, desc): (Vec<_>, Vec<_>) =
+                        cols.into_iter().map(|(c, d)| (ColumnId::new(c), d)).unzip();
+                    IndexKind::Ordered {
+                        columns,
+                        desc,
+                        unique,
+                    }
+                }),
         ]
     }
 
@@ -2296,12 +2352,22 @@ mod tests {
         assert_eq!(decode_record(&expected), Ok(bitmap));
         let ordered = rec(CatalogChange::CreateIndex(index(IndexKind::Ordered {
             columns: vec![ColumnId::new(2), ColumnId::new(0x0103)],
+            desc: vec![false, false],
             unique: true,
         })));
         let mut expected = def_head();
         expected.extend_from_slice(&[2, 1, 2, 2, 0, 3, 1]);
         assert_eq!(encode_record(&ordered), expected);
         assert_eq!(decode_record(&expected), Ok(ordered));
+        let ordered_desc = rec(CatalogChange::CreateIndex(index(IndexKind::Ordered {
+            columns: vec![ColumnId::new(2), ColumnId::new(0x0103)],
+            desc: vec![true, false],
+            unique: false,
+        })));
+        let mut expected = def_head();
+        expected.extend_from_slice(&[4, 0, 1, 0, 2, 2, 0, 3, 1]);
+        assert_eq!(encode_record(&ordered_desc), expected);
+        assert_eq!(decode_record(&expected), Ok(ordered_desc));
         let fulltext = rec(CatalogChange::CreateIndex(index(IndexKind::Fulltext {
             columns: vec![ColumnId::new(2), ColumnId::new(0x0103)],
         })));
@@ -2310,11 +2376,11 @@ mod tests {
         assert_eq!(encode_record(&fulltext), expected);
         assert_eq!(decode_record(&expected), Ok(fulltext));
         let mut bad_kind = def_head();
-        bad_kind.extend_from_slice(&[4, 0]);
+        bad_kind.extend_from_slice(&[5, 0]);
         assert!(
             decode_record(&bad_kind)
                 .unwrap_err()
-                .contains("invalid index kind 4")
+                .contains("invalid index kind 5")
         );
         for (tag, change) in [
             (

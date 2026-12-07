@@ -49,19 +49,31 @@ pub struct IndexColumn {
     pub data_type: DataType,
     /// Whether the column admits NULL (its components carry a NULL marker).
     pub nullable: bool,
+    /// Whether this column is stored in descending key order (bitwise-inverted component bytes).
+    pub desc: bool,
 }
 
 impl IndexColumn {
-    /// Column `c` of `def`.
+    /// Column `c` of `def` in ascending order.
     ///
     /// # Panics
     ///
     /// Panics if `c` is out of range.
     pub fn of(def: &TableDef, c: ColumnId) -> Self {
+        Self::of_ordered(def, c, false)
+    }
+
+    /// Column `c` of `def` with explicit `desc` ordering (`true` for descending).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `c` is out of range.
+    pub fn of_ordered(def: &TableDef, c: ColumnId, desc: bool) -> Self {
         let col = &def.columns[c.index()];
         Self {
             data_type: col.data_type,
             nullable: col.nullable,
+            desc,
         }
     }
 }
@@ -411,6 +423,23 @@ impl KeyBuf {
         }
     }
 
+    fn len(&self) -> usize {
+        match &self.heap {
+            Some(heap) => heap.len(),
+            None => self.len,
+        }
+    }
+
+    fn invert_from(&mut self, start: usize) {
+        let slice = match &mut self.heap {
+            Some(heap) => &mut heap[start..],
+            None => &mut self.stack[start..self.len],
+        };
+        for b in slice {
+            *b = !*b;
+        }
+    }
+
     fn push(&mut self, b: u8) {
         self.extend_from_slice(&[b]);
     }
@@ -455,11 +484,15 @@ fn push_component(out: &mut KeyBuf, v: &Value) {
 fn push_index_tuple(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) -> Result<()> {
     for (i, (c, v)) in cols.iter().zip(tuple).enumerate() {
         let column = ColumnId::new(u16::try_from(i).unwrap_or(u16::MAX));
+        let start = out.len();
         if matches!(v, Value::Null) {
             if !c.nullable {
                 return Err(Error::NullViolation { column });
             }
             out.push(NULL_MARK);
+            if c.desc {
+                out.invert_from(start);
+            }
             continue;
         }
         if !c.data_type.is_ordered_index_type() || !c.data_type.admits(v) {
@@ -471,6 +504,9 @@ fn push_index_tuple(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) -> 
         match v.physical() {
             Physical::F64(f) => out.extend_from_slice(&float_bits(f.get()).to_be_bytes()),
             _ => push_component(out, v),
+        }
+        if c.desc {
+            out.invert_from(start);
         }
     }
     Ok(())
@@ -485,10 +521,12 @@ fn float_bits(f: f64) -> u64 {
 
 /// Decodes one component of ordered-index column `c` from the front of `bytes`.
 fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])> {
+    let flip = if c.desc { 0xFF } else { 0x00 };
     let bytes = if c.nullable {
-        match bytes.split_first()? {
-            (&NULL_MARK, rest) => return Some((Value::Null, rest)),
-            (&PRESENT, rest) => rest,
+        let (&first, rest) = bytes.split_first()?;
+        match first ^ flip {
+            NULL_MARK => return Some((Value::Null, rest)),
+            PRESENT => rest,
             _ => return None,
         }
     } else {
@@ -496,7 +534,8 @@ fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])
     };
     if c.data_type.physical() == PhysicalType::F64 {
         let (head, rest) = bytes.split_first_chunk::<8>()?;
-        let enc = u64::from_be_bytes(*head);
+        let raw_enc = u64::from_be_bytes(*head);
+        let enc = if c.desc { !raw_enc } else { raw_enc };
         let bits = if enc & SIGN == 0 { !enc } else { enc ^ SIGN };
         let f = crate::value::F64::new(f64::from_bits(bits));
         // Canonical only (one NaN, no -0.0): a round trip must give the same bytes.
@@ -508,30 +547,37 @@ fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])
     if !c.data_type.is_key_type() {
         return None;
     }
-    decode_component(bytes, c.data_type)
+    decode_component_xor(bytes, c.data_type, flip)
 }
 
 /// Decodes one component of type `t` from the front of `bytes`: the value and the rest.
 fn decode_component(bytes: &[u8], t: DataType) -> Option<(Value, &[u8])> {
+    decode_component_xor(bytes, t, 0)
+}
+
+/// Decodes one component of type `t` with each encoded byte XORed by `flip` (`0x00` for ASC,
+/// `0xFF` for DESC).
+fn decode_component_xor(bytes: &[u8], t: DataType, flip: u8) -> Option<(Value, &[u8])> {
     match t.physical() {
         PhysicalType::I64 => {
             let (head, rest) = bytes.split_first_chunk::<8>()?;
-            let raw = u64::from_be_bytes(*head) ^ SIGN;
+            let mask = if flip != 0 { u64::MAX } else { 0 };
+            let raw = (u64::from_be_bytes(*head) ^ mask) ^ SIGN;
             let v =
                 Value::try_from_physical(t, Physical::I64(i64::from_ne_bytes(raw.to_ne_bytes())))?;
             Some((v, rest))
         }
-        PhysicalType::Bool => match bytes.split_first()? {
-            (0, rest) => Some((Value::Bool(false), rest)),
-            (1, rest) => Some((Value::Bool(true), rest)),
+        PhysicalType::Bool => match *bytes.first()? ^ flip {
+            0 => Some((Value::Bool(false), &bytes[1..])),
+            1 => Some((Value::Bool(true), &bytes[1..])),
             _ => None,
         },
         PhysicalType::Text => {
             let mut text = Vec::new();
             let mut i = 0;
             loop {
-                match *bytes.get(i)? {
-                    0 => match *bytes.get(i + 1)? {
+                match *bytes.get(i)? ^ flip {
+                    0 => match *bytes.get(i + 1)? ^ flip {
                         TERMINATOR => break,
                         ESCAPE => text.push(0),
                         _ => return None,
@@ -847,15 +893,17 @@ pub(crate) mod tests {
         );
     }
 
-    /// An ordered-index column: a key type or `Float64`, nullable or not.
+    /// An ordered-index column: a key type or `Float64`, nullable or not, ASC or DESC.
     pub(crate) fn index_column() -> impl Strategy<Value = IndexColumn> {
         (
             prop_oneof![key_type(), Just(DataType::Float64)],
             any::<bool>(),
+            any::<bool>(),
         )
-            .prop_map(|(data_type, nullable)| IndexColumn {
+            .prop_map(|(data_type, nullable, desc)| IndexColumn {
                 data_type,
                 nullable,
+                desc,
             })
     }
 
@@ -900,17 +948,26 @@ pub(crate) mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 1024, ..rizzdb_seed::proptest_config() })]
 
-        /// Phase 23 exit 2: entry byte order equals the order of `(tuple, RowId)` under
-        /// `Value`'s order; a tuple prefix's encoding is a byte prefix of the entry; the entry
-        /// round-trips; the entry's prefix is the tuple's encoding.
+        /// Phase 23 exit 2: entry byte order equals the per-column ASC/DESC order of
+        /// `(tuple, RowId)` under `Value`'s order; a tuple prefix's encoding is a byte prefix of
+        /// the entry; the entry round-trips; the entry's prefix is the tuple's encoding.
         #[test]
         fn index_entry_order_prefix_and_round_trip((cols, a, b, sa, sb) in index_pair()) {
             let ea = Key::encode_index(&cols, &a, RowId::new(sa)).unwrap();
             let eb = Key::encode_index(&cols, &b, RowId::new(sb)).unwrap();
+            let mut expected = Ordering::Equal;
+            for ((c, va), vb) in cols.iter().zip(&a).zip(&b) {
+                let o = if c.desc { va.cmp(vb).reverse() } else { va.cmp(vb) };
+                if o != Ordering::Equal {
+                    expected = o;
+                    break;
+                }
+            }
+            let expected = expected.then_with(|| sa.cmp(&sb));
             prop_assert_eq!(
                 ea.cmp(&eb),
-                (&a, sa).cmp(&(&b, sb)),
-                "{:?} {} vs {:?} {}", a, sa, b, sb
+                expected,
+                "cols={:?}: {:?} {} vs {:?} {}", cols, a, sa, b, sb
             );
             prop_assert_eq!(ea.decode_index(&cols), Some((a.clone(), RowId::new(sa))));
             let whole = Key::encode_index_prefix(&cols, &a).unwrap();
@@ -922,12 +979,12 @@ pub(crate) mod tests {
         }
 
         /// Decoding arbitrary bytes as an entry never panics, and whatever decodes re-encodes
-        /// to the same bytes (canonical: one NaN, no `-0.0`, markers 0 or 1).
+        /// to the same bytes (canonical: one NaN, no `-0.0`, markers 0 or 1 / 0xFF or 0xFE).
         #[test]
         fn decoding_arbitrary_index_bytes(
             cols in prop::collection::vec(index_column(), 1..=3),
             bytes in prop::collection::vec(
-                prop_oneof![Just(0u8), Just(0xFF), Just(1), Just(0x80), Just(0x7F), any::<u8>()],
+                prop_oneof![Just(0u8), Just(0xFF), Just(0xFE), Just(1), Just(0x80), Just(0x7F), any::<u8>()],
                 0..48,
             ),
         ) {
@@ -945,14 +1002,17 @@ pub(crate) mod tests {
         let int = IndexColumn {
             data_type: DataType::Int64,
             nullable: false,
+            desc: false,
         };
         let opt = IndexColumn {
             data_type: DataType::Float64,
             nullable: true,
+            desc: false,
         };
         let json = IndexColumn {
             data_type: DataType::Json,
             nullable: false,
+            desc: false,
         };
         let row = RowId::new(0x0102);
         assert!(matches!(

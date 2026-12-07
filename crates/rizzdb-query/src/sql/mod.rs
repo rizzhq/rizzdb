@@ -391,6 +391,7 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
             if_not_exists,
             table,
             columns,
+            desc,
             bands,
             unique,
             bitmap,
@@ -432,7 +433,13 @@ fn exec_stmt_on_engine(engine: &Engine, stmt: &Statement, params: &[Value]) -> R
                     engine.create_bitmap_index(name, table_id, &cols)
                 }
             } else {
-                engine.create_ordered_index(name, table_id, col_ids, *unique)
+                engine.create_ordered_index_with_desc(
+                    name,
+                    table_id,
+                    col_ids,
+                    desc.clone(),
+                    *unique,
+                )
             };
             match res {
                 Ok(_) => Ok(SqlResult::Ddl),

@@ -92,6 +92,7 @@ fn a_backfill_stays_within_its_buffer_plus_8_mib() {
         &[rizzdb_core::IndexColumn {
             data_type: DataType::Int64,
             nullable: false,
+            desc: false,
         }],
         &[],
         std::ops::Bound::Unbounded,

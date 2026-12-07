@@ -3887,3 +3887,278 @@ fn limit_pk_lookup_join_handles_chained_joins_order_by_offset_and_tight_budget()
         .collect();
     assert_eq!(filtered_rows, expected_filtered);
 }
+
+#[test]
+fn mixed_direction_ordered_index_pushdown_ranges_nulls_and_reopen() {
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(134));
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+
+        // Indexed table and unindexed oracle table hold identical data.
+        for tbl in ["items", "oracle"] {
+            execute_sql(
+                &engine,
+                &format!(
+                    "CREATE TABLE {tbl} (
+                        id INT PRIMARY KEY,
+                        cat INT NOT NULL,
+                        brand TEXT NOT NULL,
+                        in_stock INT NOT NULL,
+                        rating INT,
+                        tag TEXT,
+                        sku TEXT NOT NULL
+                    ) WITH (storage = '{storage}')"
+                ),
+            )
+            .unwrap();
+        }
+        // Populate first 300 rows BEFORE creating indexes so online backfill is exercised on DESC keys.
+        let mut txn = engine.begin();
+        for id in 1..=300_i64 {
+            let cat = id % 3;
+            let brand = if id % 2 == 0 { "alpha" } else { "beta" };
+            let in_stock = i64::from(id % 5 != 0);
+            let rating_sql = if id % 17 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("{}", 30 + (id % 11))
+            };
+            let tag_sql = if id % 13 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("'t{:02}'", id % 20)
+            };
+            for tbl in ["items", "oracle"] {
+                execute_sql_in_txn(
+                    &mut txn,
+                    &format!(
+                        "INSERT INTO {tbl} VALUES ({id}, {cat}, '{brand}', {in_stock}, {rating_sql}, {tag_sql}, 'sku-{id:04}')"
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        // Mixed ASC/DESC ordered index (both explicit USING ORDERED and default form).
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_cat_mixed ON items USING ORDERED (cat ASC, brand, in_stock, rating DESC, id ASC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_tag_mixed ON items (tag DESC, id ASC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE UNIQUE INDEX idx_uniq_desc ON items (sku DESC)",
+        )
+        .unwrap();
+        for idx_name in ["idx_cat_mixed", "idx_tag_mixed", "idx_uniq_desc"] {
+            let idx_id = engine.begin_read_only().index(idx_name).unwrap();
+            engine
+                .wait_index_ready(idx_id, std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+
+        // Parser rejects ASC/DESC on BITMAP and FULLTEXT indexes.
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE INDEX bad_bm ON items USING BITMAP (cat DESC)"
+            )
+            .is_err()
+        );
+        assert!(
+            execute_sql(
+                &engine,
+                "CREATE INDEX bad_ft ON items USING FULLTEXT (brand DESC)"
+            )
+            .is_err()
+        );
+
+        // Populate remaining 300 rows after indexes are ready (live maintenance).
+        let mut txn = engine.begin();
+        for id in 301..=600_i64 {
+            let cat = id % 3;
+            let brand = if id % 2 == 0 { "alpha" } else { "beta" };
+            let in_stock = i64::from(id % 5 != 0);
+            let rating_sql = if id % 17 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("{}", 30 + (id % 11))
+            };
+            let tag_sql = if id % 13 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("'t{:02}'", id % 20)
+            };
+            for tbl in ["items", "oracle"] {
+                execute_sql_in_txn(
+                    &mut txn,
+                    &format!(
+                        "INSERT INTO {tbl} VALUES ({id}, {cat}, '{brand}', {in_stock}, {rating_sql}, {tag_sql}, 'sku-{id:04}')"
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        // Unique constraint works on a DESC ordered index.
+        assert!(
+            execute_sql(
+                &engine,
+                "INSERT INTO items VALUES (9001, 0, 'alpha', 1, 40, 't01', 'sku-0001')"
+            )
+            .is_err()
+        );
+
+        // Apply committed updates and deletes (including NULL <-> non-NULL transitions).
+        let mut txn = engine.begin();
+        for tbl in ["items", "oracle"] {
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("DELETE FROM {tbl} WHERE id IN (2, 17, 34)"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("UPDATE {tbl} SET rating = 50 WHERE id = 8"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("UPDATE {tbl} SET rating = NULL WHERE id = 14"),
+            )
+            .unwrap();
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("UPDATE {tbl} SET tag = 't99' WHERE id = 13"),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+
+        let explain =
+            |e: &Engine, sql: &str| match execute_sql(e, &format!("EXPLAIN {sql}")).unwrap() {
+                SqlResult::Explain(s) => s,
+                other => panic!("expected Explain, got {other:?}"),
+            };
+
+        // 1. Forward mixed-direction pushdown: rating DESC, id ASC -> keep=first(5).
+        let q_fwd = "SELECT id, rating FROM items \
+                     WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 \
+                     ORDER BY rating DESC, id ASC LIMIT 5";
+        let plan_fwd = explain(&engine, q_fwd);
+        assert!(
+            plan_fwd.contains("OrderedIndex idx_cat_mixed") && plan_fwd.contains("keep=first(5)"),
+            "storage={storage}: expected idx_cat_mixed keep=first(5), got:\n{plan_fwd}"
+        );
+
+        // 2. Exact reverse mixed-direction pushdown: rating ASC, id DESC -> keep=last(5).
+        let q_rev = "SELECT id, rating FROM items \
+                     WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 \
+                     ORDER BY rating ASC, id DESC LIMIT 5";
+        let plan_rev = explain(&engine, q_rev);
+        assert!(
+            plan_rev.contains("OrderedIndex idx_cat_mixed") && plan_rev.contains("keep=last(5)"),
+            "storage={storage}: expected idx_cat_mixed keep=last(5), got:\n{plan_rev}"
+        );
+
+        // 3. Mismatched direction: rating DESC, id DESC -> keep=all (must NOT falsely push down).
+        let q_mis = "SELECT id, rating FROM items \
+                     WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 \
+                     ORDER BY rating DESC, id DESC LIMIT 5";
+        let plan_mis = explain(&engine, q_mis);
+        assert!(
+            plan_mis.contains("keep=all"),
+            "storage={storage}: mismatched order must use keep=all, got:\n{plan_mis}"
+        );
+
+        // 4. O(LIMIT) work check on forward and reverse mixed-direction queries.
+        for q in [q_fwd, q_rev] {
+            let before = engine
+                .index_stats()
+                .ordered_entries_asked
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let _ = query_rows(&engine, q);
+            let asked = engine
+                .index_stats()
+                .ordered_entries_asked
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before;
+            assert!(
+                asked < 32,
+                "storage={storage}: expected O(LIMIT) entries (< 32) for {q}, got {asked}"
+            );
+        }
+
+        // 5. Differential checks against unindexed oracle across ranges, NULLs, ties, and text DESC.
+        let queries = [
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 ORDER BY rating DESC, id ASC LIMIT 5",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 ORDER BY rating ASC, id DESC LIMIT 5",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 ORDER BY rating DESC, id DESC LIMIT 5",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 ORDER BY rating ASC, id ASC LIMIT 5",
+            // Range predicates on nullable DESC column (NULLs must be excluded by SQL semantics).
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND rating >= 35 AND rating <= 39 ORDER BY rating DESC, id ASC LIMIT 7",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND rating > 35 AND rating < 39 ORDER BY rating ASC, id DESC LIMIT 7",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND rating <= 33 ORDER BY rating DESC, id ASC",
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND rating >= 39 ORDER BY rating ASC, id DESC",
+            // Unfiltered text DESC + id ASC (including NULLs: NULLS LAST in DESC, NULLS FIRST in ASC).
+            "SELECT id, tag FROM TBL ORDER BY tag DESC, id ASC LIMIT 12",
+            "SELECT id, tag FROM TBL ORDER BY tag ASC, id DESC LIMIT 12",
+            "SELECT id, tag FROM TBL WHERE tag >= 't05' AND tag < 't12' ORDER BY tag DESC, id ASC LIMIT 10",
+            "SELECT id, tag FROM TBL WHERE tag > 't05' AND tag <= 't12' ORDER BY tag ASC, id DESC LIMIT 10",
+            // Residual filter with mixed-direction early-stop.
+            "SELECT id, rating FROM TBL WHERE cat = 2 AND brand = 'alpha' AND in_stock = 1 AND id > 100 ORDER BY rating DESC, id ASC LIMIT 6",
+        ];
+        let verify_all = |e: &Engine, phase: &str| {
+            for q in queries {
+                let got = query_rows(e, &q.replace("TBL", "items"));
+                let expected = query_rows(e, &q.replace("TBL", "oracle"));
+                assert_eq!(
+                    got, expected,
+                    "storage={storage} phase={phase}: mismatch on query:\n{q}"
+                );
+            }
+        };
+        verify_all(&engine, "before-reopen");
+
+        // 6. Uncommitted write-set overlay (insert new top, delete existing top).
+        let mut txn = engine.begin();
+        for tbl in ["items", "oracle"] {
+            execute_sql_in_txn(
+                &mut txn,
+                &format!("INSERT INTO {tbl} VALUES (999, 2, 'alpha', 1, 99, 't99', 'sku-0999')"),
+            )
+            .unwrap();
+            execute_sql_in_txn(&mut txn, &format!("DELETE FROM {tbl} WHERE id = 8")).unwrap();
+        }
+        for q in [q_fwd, q_rev] {
+            let SqlResult::Query(got) = execute_sql_in_txn(&mut txn, q).unwrap() else {
+                panic!("expected query");
+            };
+            let SqlResult::Query(exp) =
+                execute_sql_in_txn(&mut txn, &q.replace("items", "oracle")).unwrap()
+            else {
+                panic!("expected query");
+            };
+            assert_eq!(got.to_rows(), exp.to_rows(), "storage={storage} overlay");
+        }
+        txn.abort();
+
+        // 7. Reopen from WAL / checkpoint: tag-4 DESC metadata must round-trip cleanly.
+        drop(engine);
+        let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
+        let plan_after = explain(&reopened, q_fwd);
+        assert!(
+            plan_after.contains("OrderedIndex idx_cat_mixed")
+                && plan_after.contains("keep=first(5)"),
+            "storage={storage}: after reopen expected idx_cat_mixed keep=first(5), got:\n{plan_after}"
+        );
+        verify_all(&reopened, "after-reopen");
+    }
+}

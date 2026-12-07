@@ -65,6 +65,7 @@ fn all_teams() -> KeyRange {
     let col = IndexColumn {
         data_type: DataType::Int64,
         nullable: true,
+        desc: false,
     };
     KeyRange::index(
         &[col],
