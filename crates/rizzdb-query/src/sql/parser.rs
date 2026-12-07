@@ -175,8 +175,8 @@ pub struct SelectStmt {
     pub joins: Vec<JoinClause>,
     /// Optional `WHERE` expression.
     pub filter: Option<SqlExpr>,
-    /// `GROUP BY` column references.
-    pub group_by: Vec<ColRef>,
+    /// `GROUP BY` expressions (plain columns or scalar expressions, ADR-0049).
+    pub group_by: Vec<SqlExpr>,
     /// Optional `HAVING` expression (Phase 45).
     pub having: Option<SqlExpr>,
     /// `ORDER BY` items.
@@ -364,6 +364,13 @@ pub enum SqlExpr {
         name: String,
         /// Argument expressions.
         args: Vec<SqlExpr>,
+    },
+    /// Explicit type cast `CAST(expr AS TYPE)` or `expr::TYPE` (ADR-0049).
+    Cast {
+        /// Inner expression.
+        expr: Box<SqlExpr>,
+        /// Target SQL type.
+        data_type: DataType,
     },
     /// `expr [NOT] IN (SELECT ...)` (Phase 47).
     InSubquery {
@@ -631,7 +638,7 @@ impl Parser {
         if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
             loop {
-                group_by.push(self.parse_col_ref()?);
+                group_by.push(self.parse_expr()?);
                 if !self.consume_if(&Token::Comma) {
                     break;
                 }
@@ -1458,7 +1465,36 @@ impl Parser {
             self.depth -= 1;
             return Ok(SqlExpr::Neg(Box::new(inner?)));
         }
-        self.parse_primary()
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<SqlExpr> {
+        let mut lhs = self.parse_primary()?;
+        let mut chain = 0usize;
+        loop {
+            if self.consume_if(&Token::Arrow) {
+                chain += 1;
+                self.check_chain(chain)?;
+                let key = self.parse_primary()?;
+                lhs = fuse_json_step(lhs, key, "JSON_EXTRACT");
+            } else if self.consume_if(&Token::ArrowText) {
+                chain += 1;
+                self.check_chain(chain)?;
+                let key = self.parse_primary()?;
+                lhs = fuse_json_step(lhs, key, "JSON_TEXT");
+            } else if self.consume_if(&Token::DoubleColon) {
+                chain += 1;
+                self.check_chain(chain)?;
+                let data_type = self.parse_data_type()?;
+                lhs = SqlExpr::Cast {
+                    expr: Box::new(lhs),
+                    data_type,
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
     }
 
     fn parse_case(&mut self) -> Result<SqlExpr> {
@@ -1518,6 +1554,17 @@ impl Parser {
         if self.eat_kw("CASE") {
             return self.parse_case();
         }
+        if self.is_kw("CAST") && self.peek_next() == Some(&Token::LParen) {
+            self.pos += 2;
+            let expr = self.parse_expr()?;
+            self.expect_kw("AS")?;
+            let data_type = self.parse_data_type()?;
+            self.expect(&Token::RParen)?;
+            return Ok(SqlExpr::Cast {
+                expr: Box::new(expr),
+                data_type,
+            });
+        }
         if let Some(&Token::Param(idx)) = self.peek() {
             self.pos += 1;
             return Ok(SqlExpr::Param(idx));
@@ -1560,7 +1607,23 @@ impl Parser {
                 args,
             });
         }
-        Ok(SqlExpr::Column(self.parse_col_ref()?))
+        let col_ref = self.parse_col_ref()?;
+        if self.consume_if(&Token::Dot) {
+            // 3+ part dot path: `alias.json_col.key1[.key2...]` (ADR-0049).
+            let mut segs = vec![self.parse_ident()?];
+            while self.consume_if(&Token::Dot) {
+                segs.push(self.parse_ident()?);
+            }
+            let path = segs.join(".");
+            return Ok(SqlExpr::Func {
+                name: "JSON_TEXT".to_owned(),
+                args: vec![
+                    SqlExpr::Column(col_ref),
+                    SqlExpr::Literal(Value::text(&path)),
+                ],
+            });
+        }
+        Ok(SqlExpr::Column(col_ref))
     }
 
     fn parse_arg(&mut self) -> Result<SqlArg> {
@@ -1658,6 +1721,33 @@ fn parse_agg_func_name(name: &str) -> Option<AggFunc> {
         Some(AggFunc::Max)
     } else {
         None
+    }
+}
+
+fn fuse_json_step(lhs: SqlExpr, key: SqlExpr, func_name: &str) -> SqlExpr {
+    if let SqlExpr::Func { name, mut args } = lhs {
+        if name == "JSON_EXTRACT"
+            && args.len() == 2
+            && let (SqlExpr::Literal(Value::Text(p1)), SqlExpr::Literal(Value::Text(p2))) =
+                (&args[1], &key)
+            && !p1.contains('.')
+            && !p2.contains('.')
+        {
+            let combined = format!("{p1}.{p2}");
+            let target = args.remove(0);
+            return SqlExpr::Func {
+                name: func_name.to_owned(),
+                args: vec![target, SqlExpr::Literal(Value::text(&combined))],
+            };
+        }
+        return SqlExpr::Func {
+            name: func_name.to_owned(),
+            args: vec![SqlExpr::Func { name, args }, key],
+        };
+    }
+    SqlExpr::Func {
+        name: func_name.to_owned(),
+        args: vec![lhs, key],
     }
 }
 

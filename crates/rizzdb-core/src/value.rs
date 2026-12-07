@@ -88,6 +88,11 @@ impl Json {
         Ok(Self(Arc::from(value.to_string())))
     }
 
+    /// Wraps an already-parsed `serde_json::Value` as canonical normalized JSON text.
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        Self(Arc::from(value.to_string()))
+    }
+
     /// Returns the normalized text.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -200,6 +205,22 @@ impl Value {
             "SQL comparison of different types: {self:?}, {other:?}"
         );
         Some(self.cmp(other))
+    }
+
+    /// Formats a non-NULL, non-Bytes value as its canonical SQL text representation (`CAST(v AS TEXT)`).
+    /// Returns `None` for `Null` and `Bytes`.
+    pub fn format_text(&self) -> Option<String> {
+        Some(match self {
+            Self::Null | Self::Bytes(_) => return None,
+            Self::Int64(n) => n.to_string(),
+            Self::Float64(f) => f.get().to_string(),
+            Self::Bool(b) => (if *b { "true" } else { "false" }).to_owned(),
+            Self::Text(s) => s.to_string(),
+            Self::Json(j) => j.as_str().to_owned(),
+            Self::Decimal(d) => d.to_string(),
+            Self::Date(d) => d.to_string(),
+            Self::Timestamp(t) => t.to_string(),
+        })
     }
 }
 

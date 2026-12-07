@@ -5,7 +5,10 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, Value};
+use rizzdb_core::{
+    Column, DataType, Error, Json, Result, ResultBatch, Value, json_extract_bool, json_extract_f64,
+    json_extract_i64, json_extract_raw, json_extract_text,
+};
 
 use crate::reader::Reader;
 use crate::{AggFunc, Order, ResultSet};
@@ -22,11 +25,48 @@ fn value_data_type(v: &Value) -> Option<DataType> {
     crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
+/// Splits top-level `AND` conjuncts of `filter` into `(pushable, post_filter)` so plain
+/// predicates still push down to indexes when combined with computed expressions (ADR-0049).
+fn split_pushable_filter(filter: Option<&SqlExpr>) -> (Option<SqlExpr>, Option<SqlExpr>) {
+    fn collect_and<'a>(e: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
+        if let SqlExpr::And(a, b) = e {
+            collect_and(a, out);
+            collect_and(b, out);
+        } else {
+            out.push(e);
+        }
+    }
+    fn combine(mut list: Vec<SqlExpr>) -> Option<SqlExpr> {
+        let mut iter = list.drain(..);
+        let first = iter.next()?;
+        Some(iter.fold(first, |acc, c| SqlExpr::And(Box::new(acc), Box::new(c))))
+    }
+    let Some(f) = filter else {
+        return (None, None);
+    };
+    let mut parts = Vec::new();
+    collect_and(f, &mut parts);
+    let mut pushable = Vec::new();
+    let mut post = Vec::new();
+    for p in parts {
+        if expr_needs_row_eval(p) {
+            post.push(p.clone());
+        } else {
+            pushable.push(p.clone());
+        }
+    }
+    (combine(pushable), combine(post))
+}
+
 /// Returns `true` if `expr` uses Phase 46 computed constructs (`BinOp`, `Neg`, `Case`, `Func`,
-/// or an aggregate over a non-column expression).
+/// `Cast`, or an aggregate over a non-column expression).
 pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
     match expr {
-        SqlExpr::BinOp(..) | SqlExpr::Neg(_) | SqlExpr::Case { .. } | SqlExpr::Func { .. } => true,
+        SqlExpr::BinOp(..)
+        | SqlExpr::Neg(_)
+        | SqlExpr::Case { .. }
+        | SqlExpr::Func { .. }
+        | SqlExpr::Cast { .. } => true,
         SqlExpr::Agg { arg, .. } => arg
             .as_deref()
             .is_some_and(|a| !matches!(a, SqlExpr::Column(_))),
@@ -59,7 +99,9 @@ fn expr_contains_agg(expr: &SqlExpr) -> bool {
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
         | SqlExpr::BinOp(_, a, b) => expr_contains_agg(a) || expr_contains_agg(b),
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => expr_contains_agg(a),
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
+            expr_contains_agg(a)
+        }
         SqlExpr::Like { expr, pattern, .. } => {
             expr_contains_agg(expr) || expr_contains_agg(pattern)
         }
@@ -86,6 +128,10 @@ pub(crate) fn select_needs_expr_eval(select: &SelectStmt) -> bool {
             .items
             .iter()
             .any(|it| matches!(it, SelectItem::Expr { .. }))
+        || select
+            .group_by
+            .iter()
+            .any(|g| !matches!(g, SqlExpr::Column(_)))
         || select.filter.as_ref().is_some_and(expr_needs_row_eval)
         || select.having.as_ref().is_some_and(expr_needs_row_eval)
         || select
@@ -118,7 +164,9 @@ fn collect_aggs(expr: &SqlExpr, out: &mut Vec<(AggFunc, Option<SqlExpr>)>) -> Re
             collect_aggs(a, out)?;
             collect_aggs(b, out)?;
         }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => collect_aggs(a, out)?,
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
+            collect_aggs(a, out)?;
+        }
         SqlExpr::Like { expr, pattern, .. } => {
             collect_aggs(expr, out)?;
             collect_aggs(pattern, out)?;
@@ -199,6 +247,18 @@ pub(crate) fn eval_sql_expr(
     resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
     resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
 ) -> Result<Value> {
+    eval_sql_expr_with(expr, resolve_col, resolve_agg, &|_| None)
+}
+
+fn eval_sql_expr_with(
+    expr: &SqlExpr,
+    resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
+    resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
+    resolve_group: &dyn Fn(&SqlExpr) -> Option<Value>,
+) -> Result<Value> {
+    if let Some(gv) = resolve_group(expr) {
+        return Ok(gv);
+    }
     match expr {
         SqlExpr::Column(c) => resolve_col(c),
         SqlExpr::Agg { func, arg } => resolve_agg(*func, arg.as_deref()),
@@ -207,11 +267,11 @@ pub(crate) fn eval_sql_expr(
             "unbound parameter ${idx}; execute via PreparedSql with params"
         ))),
         SqlExpr::BinOp(op, a, b) => {
-            let lv = eval_sql_expr(a, resolve_col, resolve_agg)?;
-            let rv = eval_sql_expr(b, resolve_col, resolve_agg)?;
+            let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
+            let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
             eval_arith(*op, lv, rv)
         }
-        SqlExpr::Neg(a) => match eval_sql_expr(a, resolve_col, resolve_agg)? {
+        SqlExpr::Neg(a) => match eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)? {
             Value::Null => Ok(Value::Null),
             Value::Int64(x) => x
                 .checked_neg()
@@ -224,8 +284,8 @@ pub(crate) fn eval_sql_expr(
             ))),
         },
         SqlExpr::Cmp(op, a, b) => {
-            let lv = eval_sql_expr(a, resolve_col, resolve_agg)?;
-            let rv = eval_sql_expr(b, resolve_col, resolve_agg)?;
+            let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
+            let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
             if let (Some(lt), Some(rt)) = (value_data_type(&lv), value_data_type(&rv))
                 && !DataType::comparable(lt, rt)
             {
@@ -237,8 +297,8 @@ pub(crate) fn eval_sql_expr(
             })
         }
         SqlExpr::And(a, b) => {
-            let lv = eval_sql_expr(a, resolve_col, resolve_agg)?;
-            let rv = eval_sql_expr(b, resolve_col, resolve_agg)?;
+            let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
+            let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
             Ok(match (lv, rv) {
                 (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
                 (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
@@ -247,8 +307,8 @@ pub(crate) fn eval_sql_expr(
             })
         }
         SqlExpr::Or(a, b) => {
-            let lv = eval_sql_expr(a, resolve_col, resolve_agg)?;
-            let rv = eval_sql_expr(b, resolve_col, resolve_agg)?;
+            let lv = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
+            let rv = eval_sql_expr_with(b, resolve_col, resolve_agg, resolve_group)?;
             Ok(match (lv, rv) {
                 (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
                 (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
@@ -256,13 +316,13 @@ pub(crate) fn eval_sql_expr(
                 _ => return Err(invalid("OR needs boolean operands")),
             })
         }
-        SqlExpr::Not(a) => match eval_sql_expr(a, resolve_col, resolve_agg)? {
+        SqlExpr::Not(a) => match eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)? {
             Value::Bool(b) => Ok(Value::Bool(!b)),
             Value::Null => Ok(Value::Null),
             _ => Err(invalid("NOT needs a boolean operand")),
         },
         SqlExpr::IsNull(a) => {
-            let v = eval_sql_expr(a, resolve_col, resolve_agg)?;
+            let v = eval_sql_expr_with(a, resolve_col, resolve_agg, resolve_group)?;
             Ok(Value::Bool(v == Value::Null))
         }
         SqlExpr::Like {
@@ -270,8 +330,8 @@ pub(crate) fn eval_sql_expr(
             pattern,
             negated,
         } => {
-            let s = eval_sql_expr(expr, resolve_col, resolve_agg)?;
-            let p = eval_sql_expr(pattern, resolve_col, resolve_agg)?;
+            let s = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
+            let p = eval_sql_expr_with(pattern, resolve_col, resolve_agg, resolve_group)?;
             for (side, val) in [("LIKE subject", &s), ("LIKE pattern", &p)] {
                 if let Some(dt) = value_data_type(val)
                     && dt != DataType::Text
@@ -287,32 +347,178 @@ pub(crate) fn eval_sql_expr(
             else_expr,
         } => {
             if let Some(op_expr) = operand {
-                let ov = eval_sql_expr(op_expr, resolve_col, resolve_agg)?;
+                let ov = eval_sql_expr_with(op_expr, resolve_col, resolve_agg, resolve_group)?;
                 if ov != Value::Null {
                     for (when_expr, then_expr) in branches {
-                        let wv = eval_sql_expr(when_expr, resolve_col, resolve_agg)?;
+                        let wv =
+                            eval_sql_expr_with(when_expr, resolve_col, resolve_agg, resolve_group)?;
                         if ov.sql_cmp(&wv) == Some(Ordering::Equal) {
-                            return eval_sql_expr(then_expr, resolve_col, resolve_agg);
+                            return eval_sql_expr_with(
+                                then_expr,
+                                resolve_col,
+                                resolve_agg,
+                                resolve_group,
+                            );
                         }
                     }
                 }
             } else {
                 for (when_expr, then_expr) in branches {
-                    let cond = eval_sql_expr(when_expr, resolve_col, resolve_agg)?;
+                    let cond =
+                        eval_sql_expr_with(when_expr, resolve_col, resolve_agg, resolve_group)?;
                     if cond == Value::Bool(true) {
-                        return eval_sql_expr(then_expr, resolve_col, resolve_agg);
+                        return eval_sql_expr_with(
+                            then_expr,
+                            resolve_col,
+                            resolve_agg,
+                            resolve_group,
+                        );
                     }
                 }
             }
             match else_expr {
-                Some(el) => eval_sql_expr(el, resolve_col, resolve_agg),
+                Some(el) => eval_sql_expr_with(el, resolve_col, resolve_agg, resolve_group),
                 None => Ok(Value::Null),
             }
         }
-        SqlExpr::Func { name, args } => eval_scalar_func(name, args, resolve_col, resolve_agg),
+        SqlExpr::Func { name, args } => {
+            eval_scalar_func(name, args, resolve_col, resolve_agg, resolve_group)
+        }
+        SqlExpr::Cast { expr, data_type } => {
+            let v = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
+            eval_cast(v, *data_type)
+        }
         SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
             Err(invalid("unmaterialized subquery in expression evaluation"))
         }
+    }
+}
+
+fn eval_cast(v: Value, target: DataType) -> Result<Value> {
+    if v == Value::Null {
+        return Ok(Value::Null);
+    }
+    match target {
+        DataType::Text => match v {
+            Value::Text(s) => Ok(Value::Text(s)),
+            other => match other.format_text() {
+                Some(s) => Ok(Value::text(&s)),
+                None => Err(invalid(format!(
+                    "cannot CAST {:?} to Text",
+                    value_data_type(&other)
+                ))),
+            },
+        },
+        DataType::Int64 => match v {
+            Value::Int64(n) => Ok(Value::Int64(n)),
+            Value::Bool(b) => Ok(Value::Int64(i64::from(b))),
+            Value::Float64(f) => {
+                let x = f.get();
+                if !x.is_finite() || x < (i64::MIN as f64) || x >= (i64::MAX as f64) {
+                    return Err(invalid(format!("CAST({x} AS INT) out of range")));
+                }
+                Ok(Value::Int64(x as i64))
+            }
+            Value::Text(s) => s
+                .trim()
+                .parse::<i64>()
+                .map(Value::Int64)
+                .map_err(|_| invalid(format!("invalid integer in CAST: {:?}", s.as_ref()))),
+            Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(Value::Int64(n)) => Ok(Value::Int64(n)),
+                Some(Value::Text(s)) => s
+                    .trim()
+                    .parse::<i64>()
+                    .map(Value::Int64)
+                    .map_err(|_| invalid(format!("invalid integer in CAST: {:?}", s.as_ref()))),
+                _ => Err(invalid(format!("cannot CAST JSON {} to INT", j.as_str()))),
+            },
+            other => Err(invalid(format!(
+                "cannot CAST {:?} to INT",
+                value_data_type(&other)
+            ))),
+        },
+        DataType::Float64 => match v {
+            Value::Float64(f) => Ok(Value::Float64(f)),
+            Value::Int64(n) => Ok(Value::float(n as f64)),
+            Value::Text(s) => {
+                let f = s
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| invalid(format!("invalid float in CAST: {:?}", s.as_ref())))?;
+                if !f.is_finite() {
+                    return Err(invalid("CAST to FLOAT produced non-finite value"));
+                }
+                Ok(Value::float(f))
+            }
+            Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(Value::Int64(n)) => Ok(Value::float(n as f64)),
+                Some(Value::Float64(f)) => Ok(Value::Float64(f)),
+                Some(Value::Text(s)) => s
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(Value::float)
+                    .ok_or_else(|| invalid(format!("invalid float in CAST: {:?}", s.as_ref()))),
+                _ => Err(invalid(format!("cannot CAST JSON {} to FLOAT", j.as_str()))),
+            },
+            other => Err(invalid(format!(
+                "cannot CAST {:?} to FLOAT",
+                value_data_type(&other)
+            ))),
+        },
+        DataType::Bool => match v {
+            Value::Bool(b) => Ok(Value::Bool(b)),
+            Value::Int64(0) => Ok(Value::Bool(false)),
+            Value::Int64(1) => Ok(Value::Bool(true)),
+            Value::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" => Ok(Value::Bool(true)),
+                "false" | "f" | "0" => Ok(Value::Bool(false)),
+                _ => Err(invalid(format!(
+                    "invalid boolean in CAST: {:?}",
+                    s.as_ref()
+                ))),
+            },
+            Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(Value::Bool(b)) => Ok(Value::Bool(b)),
+                _ => Err(invalid(format!("cannot CAST JSON {} to BOOL", j.as_str()))),
+            },
+            other => Err(invalid(format!(
+                "cannot CAST {:?} to BOOL",
+                value_data_type(&other)
+            ))),
+        },
+        DataType::Json => match v {
+            Value::Json(j) => Ok(Value::Json(j)),
+            Value::Text(s) => Ok(Value::Json(Json::parse(&s)?)),
+            Value::Int64(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
+            Value::Float64(f) => Ok(Value::Json(Json::parse(&f.get().to_string())?)),
+            Value::Bool(b) => Ok(Value::Json(Json::parse(if b { "true" } else { "false" })?)),
+            other => Err(invalid(format!(
+                "cannot CAST {:?} to JSON",
+                value_data_type(&other)
+            ))),
+        },
+        DataType::Bytes => match v {
+            Value::Bytes(b) => Ok(Value::Bytes(b)),
+            Value::Text(s) => Ok(Value::bytes(s.as_bytes())),
+            other => Err(invalid(format!(
+                "cannot CAST {:?} to BLOB",
+                value_data_type(&other)
+            ))),
+        },
+        other_ty => match v {
+            Value::Text(s) => other_ty.parse_value(s.trim()),
+            other if other_ty.admits(&other) => Ok(other),
+            other => Err(invalid(format!(
+                "cannot CAST {:?} to {other_ty:?}",
+                value_data_type(&other)
+            ))),
+        },
     }
 }
 
@@ -321,14 +527,16 @@ fn eval_scalar_func(
     args: &[SqlExpr],
     resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
     resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
+    resolve_group: &dyn Fn(&SqlExpr) -> Option<Value>,
 ) -> Result<Value> {
+    let eval = |e: &SqlExpr| eval_sql_expr_with(e, resolve_col, resolve_agg, resolve_group);
     match name {
         "COALESCE" => {
             if args.is_empty() {
                 return Err(invalid("COALESCE requires at least 1 argument"));
             }
             for a in args {
-                let v = eval_sql_expr(a, resolve_col, resolve_agg)?;
+                let v = eval(a)?;
                 if v != Value::Null {
                     return Ok(v);
                 }
@@ -339,8 +547,8 @@ fn eval_scalar_func(
             if args.len() != 2 {
                 return Err(invalid("NULLIF requires exactly 2 arguments"));
             }
-            let a = eval_sql_expr(&args[0], resolve_col, resolve_agg)?;
-            let b = eval_sql_expr(&args[1], resolve_col, resolve_agg)?;
+            let a = eval(&args[0])?;
+            let b = eval(&args[1])?;
             if a != Value::Null && b != Value::Null && a.sql_cmp(&b) == Some(Ordering::Equal) {
                 Ok(Value::Null)
             } else {
@@ -351,7 +559,7 @@ fn eval_scalar_func(
             if args.len() != 1 {
                 return Err(invalid("ABS requires exactly 1 argument"));
             }
-            match eval_sql_expr(&args[0], resolve_col, resolve_agg)? {
+            match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
                 Value::Int64(x) => x
                     .checked_abs()
@@ -368,7 +576,7 @@ fn eval_scalar_func(
             if args.len() != 1 {
                 return Err(invalid(format!("{name} requires exactly 1 argument")));
             }
-            match eval_sql_expr(&args[0], resolve_col, resolve_agg)? {
+            match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => {
                     let out = match name {
@@ -388,7 +596,7 @@ fn eval_scalar_func(
             if args.len() != 1 {
                 return Err(invalid("LENGTH requires exactly 1 argument"));
             }
-            match eval_sql_expr(&args[0], resolve_col, resolve_agg)? {
+            match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => Ok(Value::Int64(s.chars().count() as i64)),
                 other => Err(invalid(format!(
@@ -401,10 +609,10 @@ fn eval_scalar_func(
             if args.len() != 2 && args.len() != 3 {
                 return Err(invalid(format!("{name} requires 2 or 3 arguments")));
             }
-            let s = eval_sql_expr(&args[0], resolve_col, resolve_agg)?;
-            let start = eval_sql_expr(&args[1], resolve_col, resolve_agg)?;
+            let s = eval(&args[0])?;
+            let start = eval(&args[1])?;
             let len = if args.len() == 3 {
-                Some(eval_sql_expr(&args[2], resolve_col, resolve_agg)?)
+                Some(eval(&args[2])?)
             } else {
                 None
             };
@@ -441,6 +649,36 @@ fn eval_scalar_func(
             };
             let out: String = slice.iter().collect();
             Ok(Value::text(&out))
+        }
+        "JSON_EXTRACT" | "JSON_TEXT" | "JSON_INT" | "JSON_FLOAT" | "JSON_BOOL" => {
+            if args.len() != 2 {
+                return Err(invalid(format!("{name} requires exactly 2 arguments")));
+            }
+            let doc = eval(&args[0])?;
+            let path = eval(&args[1])?;
+            if doc == Value::Null || path == Value::Null {
+                return Ok(Value::Null);
+            }
+            let Value::Json(j) = doc else {
+                return Err(invalid(format!(
+                    "{name} first argument must be Json, found {:?}",
+                    value_data_type(&doc)
+                )));
+            };
+            let Value::Text(p) = path else {
+                return Err(invalid(format!(
+                    "{name} path argument must be Text, found {:?}",
+                    value_data_type(&path)
+                )));
+            };
+            match name {
+                "JSON_EXTRACT" => json_extract_raw(&j, &p),
+                "JSON_TEXT" => json_extract_text(&j, &p),
+                "JSON_INT" => json_extract_i64(&j, &p),
+                "JSON_FLOAT" => json_extract_f64(&j, &p),
+                "JSON_BOOL" => json_extract_bool(&j, &p),
+                _ => unreachable!(),
+            }
         }
         _ => Err(invalid(format!("unknown scalar function {name:?}"))),
     }
@@ -517,6 +755,7 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
         meta.push((select_item_name(item, i), dt));
         row.push(val);
     }
+    let no_group = |_: &SqlExpr| -> Option<Value> { None };
     let eval_order_keys = select
         .order_by
         .iter()
@@ -528,6 +767,7 @@ fn exec_select_no_from(select: &SelectStmt) -> Result<ResultSet> {
             &meta,
             &no_col,
             &no_agg,
+            &no_group,
         )?])
     } else {
         None
@@ -591,13 +831,10 @@ fn exec_scan_with_exprs(
     let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
         Err(invalid("aggregate functions are not allowed here"))
     };
+    let no_group = |_: &SqlExpr| -> Option<Value> { None };
 
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
-    let eval_order_keys = !pushed_order_limit
-        && select
-            .order_by
-            .iter()
-            .any(|o| matches!(o.target, OrderTarget::Expr(_) | OrderTarget::Agg { .. }));
+    let eval_order_keys = !pushed_order_limit && !select.order_by.is_empty();
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
     let mut out_meta: Option<Vec<(String, DataType)>> = None;
     let metered = crate::budget::metered();
@@ -661,6 +898,7 @@ fn exec_scan_with_exprs(
                 cur_meta,
                 &resolve_col,
                 &no_agg,
+                &no_group,
             )?);
         }
         if metered {
@@ -969,14 +1207,26 @@ fn exec_agg_with_exprs(
     let all_plain_aggs = aggs
         .iter()
         .all(|(_, arg)| arg.is_none() || matches!(arg.as_ref(), Some(SqlExpr::Column(_))));
-    if !all_plain_aggs || select.filter.as_ref().is_some_and(expr_needs_row_eval) {
+    let all_plain_group_by = select.group_by.iter().all(|g| {
+        matches!(g, SqlExpr::Column(c) if !(c.table.is_none() && select.items.iter().any(|it| matches!(
+            it,
+            SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(&c.column)
+        ))))
+    });
+    if !all_plain_aggs
+        || !all_plain_group_by
+        || select.filter.as_ref().is_some_and(expr_needs_row_eval)
+    {
         return exec_agg_from_rows(reader, select, &aggs, exec_plain);
     }
 
     let mut base_items: Vec<SelectItem> = Vec::new();
     for g in &select.group_by {
+        let SqlExpr::Column(col) = g else {
+            unreachable!("checked all_plain_group_by");
+        };
         base_items.push(SelectItem::Column {
-            col: g.clone(),
+            col: col.clone(),
             alias: None,
         });
     }
@@ -1016,9 +1266,47 @@ fn exec_agg_with_exprs(
     let base_rs = exec_plain(&base_stmt)?;
     let base_cols = base_rs.columns().to_vec();
     let base_rows = base_rs.to_rows();
-    let gb_len = select.group_by.len();
 
-    finish_agg_rows(select, &aggs, &base_cols, &base_rows, gb_len)
+    finish_agg_rows(select, &aggs, &base_cols, &base_rows, &select.group_by)
+}
+
+fn expand_group_by_aliases(
+    select: &SelectStmt,
+    scan_cols: &[(String, DataType)],
+    col_qualifiers: &[String],
+) -> Vec<SqlExpr> {
+    select
+        .group_by
+        .iter()
+        .map(|g| {
+            if let SqlExpr::Column(col) = g
+                && col.table.is_none()
+                && resolve_col_in_meta(col, scan_cols, col_qualifiers).is_err()
+            {
+                let matches: Vec<&SelectItem> = select
+                    .items
+                    .iter()
+                    .filter(|it| match it {
+                        SelectItem::Column { alias: Some(a), .. }
+                        | SelectItem::Expr { alias: Some(a), .. } => {
+                            a.eq_ignore_ascii_case(&col.column)
+                        }
+                        _ => false,
+                    })
+                    .collect();
+                if let [item] = matches.as_slice() {
+                    match item {
+                        SelectItem::Column { col: c, .. } => return SqlExpr::Column(c.clone()),
+                        SelectItem::Expr { expr, .. } if !expr_contains_agg(expr) => {
+                            return expr.clone();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            g.clone()
+        })
+        .collect()
 }
 
 fn exec_agg_from_rows(
@@ -1029,7 +1317,10 @@ fn exec_agg_from_rows(
 ) -> Result<ResultSet> {
     let (pushable_filter, post_filter) = split_pushable_filter(select.filter.as_ref());
 
-    let mut extra_cols: Vec<ColRef> = select.group_by.clone();
+    let mut extra_cols: Vec<ColRef> = Vec::new();
+    for expr in &select.group_by {
+        collect_expr_cols(expr, &mut extra_cols);
+    }
     for (_, arg) in aggs {
         if let Some(expr) = arg {
             collect_expr_cols(expr, &mut extra_cols);
@@ -1058,11 +1349,7 @@ fn exec_agg_from_rows(
     }
     let scan_rows = base_rs.to_rows();
 
-    let gb_indices: Vec<usize> = select
-        .group_by
-        .iter()
-        .map(|g| resolve_col_in_meta(g, &scan_cols, &col_qualifiers))
-        .collect::<Result<_>>()?;
+    let effective_group_by = expand_group_by_aliases(select, &scan_cols, &col_qualifiers);
 
     let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
         Err(invalid("nested aggregate functions are not allowed"))
@@ -1081,7 +1368,14 @@ fn exec_agg_from_rows(
         {
             continue;
         }
-        let key: Vec<Value> = gb_indices.iter().map(|&idx| row[idx].clone()).collect();
+        let mut key = Vec::with_capacity(effective_group_by.len());
+        for g in &effective_group_by {
+            let v = eval_sql_expr(g, &resolve_col, &no_agg)?;
+            if matches!(v, Value::Json(_)) {
+                return Err(invalid("GROUP BY on Json"));
+            }
+            key.push(v);
+        }
         let gid = match group_map.get(&key) {
             Some(&id) => id,
             None => {
@@ -1104,15 +1398,21 @@ fn exec_agg_from_rows(
         }
     }
 
-    if groups.is_empty() && select.group_by.is_empty() {
+    if groups.is_empty() && effective_group_by.is_empty() {
         let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
         groups.push((Vec::new(), states));
     }
 
-    let gb_len = select.group_by.len();
+    let gb_len = effective_group_by.len();
     let mut agg_cols: Vec<(String, DataType)> = Vec::with_capacity(gb_len + aggs.len());
-    for &idx in &gb_indices {
-        agg_cols.push(scan_cols[idx].clone());
+    for (gi, g) in effective_group_by.iter().enumerate() {
+        if let SqlExpr::Column(c) = g
+            && let Ok(idx) = resolve_col_in_meta(c, &scan_cols, &col_qualifiers)
+        {
+            agg_cols.push(scan_cols[idx].clone());
+        } else {
+            agg_cols.push((format!("group_{gi}"), DataType::Int64));
+        }
     }
     for (i, (func, _)) in aggs.iter().enumerate() {
         agg_cols.push((format!("agg_{i}"), default_agg_type(*func)));
@@ -1126,14 +1426,21 @@ fn exec_agg_from_rows(
         agg_rows.push(key);
     }
 
-    // Refine aggregate column metadata from observed non-null values.
-    for (ci, (_, dt)) in agg_cols.iter_mut().enumerate().skip(gb_len) {
+    // Refine group and aggregate column metadata from observed non-null values.
+    for (ci, (_, dt)) in agg_cols.iter_mut().enumerate() {
         if let Some(found) = agg_rows.iter().find_map(|r| value_data_type(&r[ci])) {
             *dt = found;
         }
     }
 
-    finish_agg_rows(select, aggs, &agg_cols, &agg_rows, gb_len)
+    finish_agg_rows(select, aggs, &agg_cols, &agg_rows, &effective_group_by)
+}
+
+fn group_expr_matches(a: &SqlExpr, b: &SqlExpr) -> bool {
+    match (a, b) {
+        (SqlExpr::Column(ca), SqlExpr::Column(cb)) => col_ref_matches(ca, cb),
+        _ => a == b,
+    }
 }
 
 fn finish_agg_rows(
@@ -1141,8 +1448,9 @@ fn finish_agg_rows(
     aggs: &[(AggFunc, Option<SqlExpr>)],
     base_cols: &[(String, DataType)],
     base_rows: &[Vec<Value>],
-    gb_len: usize,
+    effective_group_by: &[SqlExpr],
 ) -> Result<ResultSet> {
+    let gb_len = effective_group_by.len();
     let eval_order_keys = select
         .order_by
         .iter()
@@ -1152,10 +1460,38 @@ fn finish_agg_rows(
     let mut out_meta: Option<Vec<(String, DataType)>> = None;
 
     for row in base_rows {
+        let resolve_group = |expr: &SqlExpr| -> Option<Value> {
+            for (i, g) in effective_group_by.iter().enumerate() {
+                if group_expr_matches(expr, g) {
+                    return Some(row[i].clone());
+                }
+            }
+            None
+        };
         let resolve_col = |c: &ColRef| -> Result<Value> {
-            for (i, g) in select.group_by.iter().enumerate() {
-                if col_ref_matches(c, g) {
+            for (i, g) in effective_group_by.iter().enumerate() {
+                if let SqlExpr::Column(gc) = g
+                    && col_ref_matches(c, gc)
+                {
                     return Ok(row[i].clone());
+                }
+            }
+            if c.table.is_none() {
+                let matches: Vec<&SelectItem> = select
+                    .items
+                    .iter()
+                    .filter(|it| match it {
+                        SelectItem::Column { alias: Some(a), .. }
+                        | SelectItem::Expr { alias: Some(a), .. } => {
+                            a.eq_ignore_ascii_case(&c.column)
+                        }
+                        _ => false,
+                    })
+                    .collect();
+                if let [SelectItem::Expr { expr, .. }] = matches.as_slice()
+                    && let Some(v) = resolve_group(expr)
+                {
+                    return Ok(v);
                 }
             }
             Err(invalid(format!(
@@ -1197,7 +1533,7 @@ fn finish_agg_rows(
                                 resolve_agg(*func, arg.as_ref())
                             }
                             SelectItem::Expr { expr, .. } => {
-                                eval_sql_expr(expr, &resolve_col, &resolve_agg)
+                                eval_sql_expr_with(expr, &resolve_col, &resolve_agg, &resolve_group)
                             }
                             SelectItem::Wildcard => unreachable!(),
                         };
@@ -1208,7 +1544,9 @@ fn finish_agg_rows(
                     c.column
                 )))
             };
-            if eval_sql_expr(h, &resolve_having_col, &resolve_agg)? != Value::Bool(true) {
+            if eval_sql_expr_with(h, &resolve_having_col, &resolve_agg, &resolve_group)?
+                != Value::Bool(true)
+            {
                 continue;
             }
         }
@@ -1227,7 +1565,9 @@ fn finish_agg_rows(
                     let arg = col.clone().map(SqlExpr::Column);
                     resolve_agg(*func, arg.as_ref())?
                 }
-                SelectItem::Expr { expr, .. } => eval_sql_expr(expr, &resolve_col, &resolve_agg)?,
+                SelectItem::Expr { expr, .. } => {
+                    eval_sql_expr_with(expr, &resolve_col, &resolve_agg, &resolve_group)?
+                }
             };
             if let Some(mb) = meta_builder.as_mut() {
                 let dt = value_data_type(&val).unwrap_or_else(|| match item {
@@ -1253,6 +1593,7 @@ fn finish_agg_rows(
                 cur_meta,
                 &resolve_col,
                 &resolve_agg,
+                &resolve_group,
             )?);
         }
         out_rows.push(out_row);
@@ -1273,10 +1614,9 @@ fn finish_agg_rows(
             .enumerate()
             .map(|(i, it)| {
                 let dt = match it {
-                    SelectItem::Column { col, .. } => select
-                        .group_by
+                    SelectItem::Column { col, .. } => effective_group_by
                         .iter()
-                        .position(|g| col_ref_matches(col, g))
+                        .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)))
                         .map_or(DataType::Int64, |p| base_cols[p].1),
                     SelectItem::Agg { func, col, .. } => {
                         let arg = col.clone().map(SqlExpr::Column);
@@ -1288,6 +1628,10 @@ fn finish_agg_rows(
                         expr: SqlExpr::Agg { func, .. },
                         ..
                     } => default_agg_type(*func),
+                    SelectItem::Expr { expr, .. } => effective_group_by
+                        .iter()
+                        .position(|g| group_expr_matches(expr, g))
+                        .map_or(DataType::Int64, |p| base_cols[p].1),
                     _ => DataType::Int64,
                 };
                 (select_item_name(it, i), dt)
@@ -1384,6 +1728,7 @@ fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
                 collect_expr_cols(a, out);
             }
         }
+        SqlExpr::Cast { expr, .. } => collect_expr_cols(expr, out),
         SqlExpr::Agg { arg, .. } => {
             if let Some(a) = arg {
                 collect_expr_cols(a, out);
@@ -1693,25 +2038,32 @@ fn eval_row_order_keys(
     meta: &[(String, DataType)],
     resolve_col: &dyn Fn(&ColRef) -> Result<Value>,
     resolve_agg: &dyn Fn(AggFunc, Option<&SqlExpr>) -> Result<Value>,
+    resolve_group: &dyn Fn(&SqlExpr) -> Option<Value>,
 ) -> Result<Vec<Value>> {
     let mut keys = Vec::with_capacity(order_by.len());
     for item in order_by {
         let v = match &item.target {
             OrderTarget::Col(col) => {
-                let matches: Vec<usize> = meta
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (name, _))| name.eq_ignore_ascii_case(&col.column))
-                    .map(|(i, _)| i)
-                    .collect();
-                match matches.as_slice() {
-                    [one] => out_row[*one].clone(),
-                    [] => resolve_col(col)?,
-                    _ => {
-                        return Err(invalid(format!(
-                            "ambiguous ORDER BY column {:?}",
-                            col.column
-                        )));
+                if col.table.is_some()
+                    && let Ok(v) = resolve_col(col)
+                {
+                    v
+                } else {
+                    let matches: Vec<usize> = meta
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (name, _))| name.eq_ignore_ascii_case(&col.column))
+                        .map(|(i, _)| i)
+                        .collect();
+                    match matches.as_slice() {
+                        [one] => out_row[*one].clone(),
+                        [] => resolve_col(col)?,
+                        _ => {
+                            return Err(invalid(format!(
+                                "ambiguous ORDER BY column {:?}",
+                                col.column
+                            )));
+                        }
                     }
                 }
             }
@@ -1727,7 +2079,9 @@ fn eval_row_order_keys(
                 let arg = col.clone().map(SqlExpr::Column);
                 resolve_agg(*func, arg.as_ref())?
             }
-            OrderTarget::Expr(expr) => eval_sql_expr(expr, resolve_col, resolve_agg)?,
+            OrderTarget::Expr(expr) => {
+                eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?
+            }
         };
         if matches!(v, Value::Json(_)) {
             return Err(invalid("ORDER BY on Json"));

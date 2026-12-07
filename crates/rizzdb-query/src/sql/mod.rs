@@ -542,6 +542,8 @@ fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
 }
 
 pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
+    let rewritten = rewrite_json_dot_paths(reader, select);
+    let select = rewritten.as_ref().unwrap_or(select);
     if expr_eval::select_needs_expr_eval(select) {
         return expr_eval::exec_select_with_exprs(reader, select, &|plain| {
             exec_select_plain(reader, plain)
@@ -1663,7 +1665,9 @@ fn max_param_in_expr(expr: &SqlExpr) -> usize {
         SqlExpr::Like { expr, pattern, .. } => {
             max_param_in_expr(expr).max(max_param_in_expr(pattern))
         }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) => max_param_in_expr(a),
+        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
+            max_param_in_expr(a)
+        }
         SqlExpr::Case {
             operand,
             branches,
@@ -1703,6 +1707,9 @@ fn max_param_in_select(select: &SelectStmt) -> usize {
         if let SelectItem::Expr { expr, .. } = item {
             m = m.max(max_param_in_expr(expr));
         }
+    }
+    for g in &select.group_by {
+        m = m.max(max_param_in_expr(g));
     }
     for o in &select.order_by {
         if let OrderTarget::Expr(expr) = &o.target {
@@ -1824,6 +1831,10 @@ fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
                 .map(|a| subst_expr(a, params))
                 .collect::<Result<Vec<_>>>()?,
         },
+        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+            expr: Box::new(subst_expr(expr, params)?),
+            data_type: *data_type,
+        },
         SqlExpr::InSubquery {
             expr,
             subquery,
@@ -1890,6 +1901,10 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
             on: j.on.as_ref().map(|e| subst_expr(e, params)).transpose()?,
         });
     }
+    let mut group_by = Vec::with_capacity(select.group_by.len());
+    for g in &select.group_by {
+        group_by.push(subst_expr(g, params)?);
+    }
     let mut order_by = Vec::with_capacity(select.order_by.len());
     for o in &select.order_by {
         let target = match &o.target {
@@ -1912,12 +1927,276 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
             .as_ref()
             .map(|e| subst_expr(e, params))
             .transpose()?,
-        group_by: select.group_by.clone(),
+        group_by,
         having: select
             .having
             .as_ref()
             .map(|e| subst_expr(e, params))
             .transpose()?,
+        order_by,
+        limit: select.limit,
+        offset: select.offset,
+    })
+}
+
+/// Rewrites 2-part JSON dot-path references `json_col.key` to `JSON_TEXT(json_col, 'key')` when
+/// `json_col` does not match any table or alias in scope and uniquely names a live `DataType::Json`
+/// column (ADR-0049). Returns `None` if no rewrite is needed.
+pub(super) fn rewrite_json_dot_paths(
+    reader: &impl Reader,
+    select: &SelectStmt,
+) -> Option<SelectStmt> {
+    let from = select.from.as_ref()?;
+    let mut qualifiers: Vec<String> = Vec::new();
+    let mut json_cols: Vec<String> = Vec::new();
+    let mut inspect_tref = |tr: &TableRef| {
+        qualifiers.push(tr.alias.clone().unwrap_or_else(|| tr.name.clone()));
+        if tr.subquery.is_none()
+            && let Ok(tid) = reader.table_id(&tr.name)
+            && let Ok(def) = reader.table_def(tid)
+        {
+            for (_, col) in def.live_columns() {
+                if col.data_type == rizzdb_core::DataType::Json {
+                    json_cols.push(col.name.clone());
+                }
+            }
+        }
+    };
+    inspect_tref(from);
+    for j in &select.joins {
+        inspect_tref(&j.table);
+    }
+    if json_cols.is_empty() {
+        return None;
+    }
+
+    let is_json_dot = |c: &ColRef| -> bool {
+        let Some(prefix) = &c.table else {
+            return false;
+        };
+        if qualifiers.iter().any(|q| q.eq_ignore_ascii_case(prefix)) {
+            return false;
+        }
+        json_cols
+            .iter()
+            .filter(|jc| jc.eq_ignore_ascii_case(prefix))
+            .count()
+            == 1
+    };
+
+    let mut changed = false;
+    let rewrite_col = |c: &ColRef, changed: &mut bool| -> SqlExpr {
+        if is_json_dot(c) {
+            *changed = true;
+            SqlExpr::Func {
+                name: "JSON_TEXT".to_owned(),
+                args: vec![
+                    SqlExpr::Column(ColRef {
+                        table: None,
+                        column: c.table.clone().expect("checked"),
+                    }),
+                    SqlExpr::Literal(Value::text(&c.column)),
+                ],
+            }
+        } else {
+            SqlExpr::Column(c.clone())
+        }
+    };
+
+    fn rewrite_expr(
+        expr: &SqlExpr,
+        is_json_dot: &dyn Fn(&ColRef) -> bool,
+        rc: &dyn Fn(&ColRef, &mut bool) -> SqlExpr,
+        changed: &mut bool,
+    ) -> SqlExpr {
+        match expr {
+            SqlExpr::Column(c) => rc(c, changed),
+            SqlExpr::Agg { func, arg } => SqlExpr::Agg {
+                func: *func,
+                arg: arg
+                    .as_deref()
+                    .map(|a| Box::new(rewrite_expr(a, is_json_dot, rc, changed))),
+            },
+            SqlExpr::Literal(_) | SqlExpr::Param(_) => expr.clone(),
+            SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
+                *op,
+                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
+                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
+            ),
+            SqlExpr::And(a, b) => SqlExpr::And(
+                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
+                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
+            ),
+            SqlExpr::Or(a, b) => SqlExpr::Or(
+                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
+                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
+            ),
+            SqlExpr::Not(a) => SqlExpr::Not(Box::new(rewrite_expr(a, is_json_dot, rc, changed))),
+            SqlExpr::IsNull(a) => {
+                SqlExpr::IsNull(Box::new(rewrite_expr(a, is_json_dot, rc, changed)))
+            }
+            SqlExpr::Like {
+                expr,
+                pattern,
+                negated,
+            } => SqlExpr::Like {
+                expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
+                pattern: Box::new(rewrite_expr(pattern, is_json_dot, rc, changed)),
+                negated: *negated,
+            },
+            SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
+                *op,
+                Box::new(rewrite_expr(a, is_json_dot, rc, changed)),
+                Box::new(rewrite_expr(b, is_json_dot, rc, changed)),
+            ),
+            SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(rewrite_expr(a, is_json_dot, rc, changed))),
+            SqlExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => SqlExpr::Case {
+                operand: operand
+                    .as_deref()
+                    .map(|e| Box::new(rewrite_expr(e, is_json_dot, rc, changed))),
+                branches: branches
+                    .iter()
+                    .map(|(w, t)| {
+                        (
+                            rewrite_expr(w, is_json_dot, rc, changed),
+                            rewrite_expr(t, is_json_dot, rc, changed),
+                        )
+                    })
+                    .collect(),
+                else_expr: else_expr
+                    .as_deref()
+                    .map(|e| Box::new(rewrite_expr(e, is_json_dot, rc, changed))),
+            },
+            SqlExpr::Func { name, args } => {
+                if name == "JSON_TEXT"
+                    && args.len() == 2
+                    && let SqlExpr::Column(c) = &args[0]
+                    && let SqlExpr::Literal(Value::Text(rest)) = &args[1]
+                    && is_json_dot(c)
+                {
+                    *changed = true;
+                    return SqlExpr::Func {
+                        name: name.clone(),
+                        args: vec![
+                            SqlExpr::Column(ColRef {
+                                table: None,
+                                column: c.table.clone().expect("checked"),
+                            }),
+                            SqlExpr::Literal(Value::text(&format!("{}.{}", c.column, rest))),
+                        ],
+                    };
+                }
+                SqlExpr::Func {
+                    name: name.clone(),
+                    args: args
+                        .iter()
+                        .map(|a| rewrite_expr(a, is_json_dot, rc, changed))
+                        .collect(),
+                }
+            }
+            SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+                expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
+                data_type: *data_type,
+            },
+            SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
+                expr.clone()
+            }
+        }
+    }
+
+    let items: Vec<SelectItem> = select
+        .items
+        .iter()
+        .map(|it| match it {
+            SelectItem::Column { col, alias } if is_json_dot(col) => {
+                let expr = rewrite_col(col, &mut changed);
+                SelectItem::Expr {
+                    expr,
+                    alias: alias.clone().or_else(|| Some(col.column.clone())),
+                }
+            }
+            SelectItem::Agg {
+                func,
+                col: Some(c),
+                alias,
+            } if is_json_dot(c) => {
+                let inner = rewrite_col(c, &mut changed);
+                SelectItem::Expr {
+                    expr: SqlExpr::Agg {
+                        func: *func,
+                        arg: Some(Box::new(inner)),
+                    },
+                    alias: alias.clone(),
+                }
+            }
+            SelectItem::Expr { expr, alias } => SelectItem::Expr {
+                expr: rewrite_expr(expr, &is_json_dot, &rewrite_col, &mut changed),
+                alias: alias.clone(),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    let filter = select
+        .filter
+        .as_ref()
+        .map(|f| rewrite_expr(f, &is_json_dot, &rewrite_col, &mut changed));
+    let group_by: Vec<SqlExpr> = select
+        .group_by
+        .iter()
+        .map(|g| rewrite_expr(g, &is_json_dot, &rewrite_col, &mut changed))
+        .collect();
+    let having = select
+        .having
+        .as_ref()
+        .map(|h| rewrite_expr(h, &is_json_dot, &rewrite_col, &mut changed));
+    let order_by: Vec<OrderItem> = select
+        .order_by
+        .iter()
+        .map(|o| {
+            let target = match &o.target {
+                OrderTarget::Col(c) if is_json_dot(c) => {
+                    OrderTarget::Expr(rewrite_col(c, &mut changed))
+                }
+                OrderTarget::Expr(e) => {
+                    OrderTarget::Expr(rewrite_expr(e, &is_json_dot, &rewrite_col, &mut changed))
+                }
+                other => other.clone(),
+            };
+            OrderItem {
+                target,
+                order: o.order,
+            }
+        })
+        .collect();
+    let joins: Vec<JoinClause> = select
+        .joins
+        .iter()
+        .map(|j| JoinClause {
+            kind: j.kind,
+            table: j.table.clone(),
+            on: j
+                .on
+                .as_ref()
+                .map(|e| rewrite_expr(e, &is_json_dot, &rewrite_col, &mut changed)),
+        })
+        .collect();
+
+    if !changed {
+        return None;
+    }
+    Some(SelectStmt {
+        ctes: select.ctes.clone(),
+        distinct: select.distinct,
+        items,
+        from: select.from.clone(),
+        joins,
+        filter,
+        group_by,
+        having,
         order_by,
         limit: select.limit,
         offset: select.offset,
