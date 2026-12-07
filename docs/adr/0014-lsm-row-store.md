@@ -185,3 +185,16 @@ The body above is unchanged. What it says that is no longer true:
 - The L0 run-count trigger and the 60 s age flush are replaced by a byte rule with `l0_overlap_ratio` and tiered intra-L0 merges, with no clock (ADR-0037).
 - A compaction installs by an appended manifest edit, not a manifest switch (ADR-0036 decision 2).
 - Column block format 1 is refused; format 2 uses row groups (ADR-0034 decision 1).
+
+### 2026-12-07, ISS-0136
+
+Amends decision 3 (4 KiB uncompressed entries blocks): entries-format runs (`Tree::Rows`,
+`Tree::Keys`, `Tree::Index`) now write **format 3** (`header[17] = 3`) by default with a
+16 KiB target uncompressed block size (`DEFAULT_BLOCK_BYTES = 16_384`), key prefix compression
+with restart points every 16 entries, LEB128 varints for lengths, timestamps, and key-tree
+owners (omitting the redundant 8-byte owner value on ordered-index puts, which equals the key's
+last 8 big-endian bytes per ADR-0029 decision 2), and optional LZ4 block compression (flagged
+by bit 31 of the block trailer's `count` field; stored uncompressed when LZ4 does not save at
+least 4 bytes). `RunHandle` continues to open legacy format 0 runs (`header[17] = 0`) without
+migration, and decoded blocks stay in the existing `Block` layout inside `BlockCache` so warm
+point reads incur no decompression cost.

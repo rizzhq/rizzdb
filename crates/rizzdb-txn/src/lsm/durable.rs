@@ -764,6 +764,7 @@ impl LsmAuthority {
             bloom_bits_per_key: self.config.bloom_bits_per_key,
             origin: rizzdb_lsm::Origin::Compaction,
             format: schema.format.clone(),
+            compression: rizzdb_lsm::run::BlockCompression::Lz4,
             group_entries: deep.group_entries,
             group_bytes: deep.group_bytes,
             max_group_entries: deep.max_group_entries,

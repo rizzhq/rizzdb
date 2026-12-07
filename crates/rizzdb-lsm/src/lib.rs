@@ -23,6 +23,7 @@ pub mod hash;
 pub mod iter;
 pub mod key;
 pub mod keylog;
+pub mod lz4;
 pub mod memtable;
 pub mod run;
 pub mod scan_stats;

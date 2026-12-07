@@ -9,9 +9,10 @@ use rizzdb_log::manifest::RunRef;
 use rizzdb_log::{Vfs, VfsFile};
 
 use super::{
-    DEFAULT_BLOCK_BYTES, DEFAULT_BLOOM_BITS_PER_KEY, Footer, MAX_BLOCK_ENTRIES, Origin,
-    RUN_HEADER_LEN, RunProps, RunValue, Tree, encode_owner_value, encode_row_value, put_bytes,
-    u32_at,
+    BLOCK_LZ4_FLAG, BlockCompression, DEFAULT_BLOCK_BYTES, DEFAULT_BLOOM_BITS_PER_KEY,
+    ENTRIES_COMPRESSED_FORMAT, Footer, MAX_BLOCK_ENTRIES, Origin, RESTART_INTERVAL, RUN_HEADER_LEN,
+    RunProps, RunValue, Tree, common_prefix_len, encode_owner_value, encode_row_value, put_bytes,
+    put_varint_u32, put_varint_u64, u32_at, u64_at,
 };
 use crate::bloom::{BloomFilter, key_hash};
 use crate::colblock::BlockFormat;
@@ -37,6 +38,8 @@ pub struct RunOptions {
     pub origin: Origin,
     /// How the data blocks are encoded (Phase 15; the key tree is always `Entries`).
     pub format: BlockFormat,
+    /// Compression policy for entries-format runs (`Lz4` writes Format 3; `None` writes Format 0).
+    pub compression: BlockCompression,
     /// Format 2: a group closes at this many entries, at the next sequence boundary
     /// (`LsmConfig::group_entries`, shallow or deep by the output level).
     pub group_entries: usize,
@@ -80,6 +83,7 @@ impl Default for RunOptions {
             bloom_bits_per_key: DEFAULT_BLOOM_BITS_PER_KEY,
             origin: Origin::Flush,
             format: BlockFormat::Entries,
+            compression: BlockCompression::Lz4,
             group_entries: DEFAULT_GROUP_ENTRIES[0],
             group_bytes: DEFAULT_GROUP_BYTES[0],
             max_group_entries: MAX_GROUP_ENTRIES,
@@ -105,6 +109,12 @@ pub struct RunWriter {
     written: u64,
     block: Vec<u8>,
     block_entries: u32,
+    /// Uncompressed logical entry bytes accumulated in `block` (for block-size targeting).
+    block_raw_bytes: usize,
+    /// Previous key in the current Format-3 block (empty at block start).
+    block_prev_key: Vec<u8>,
+    /// Reusable scratch buffer for LZ4 block compression.
+    comp_scratch: Vec<u8>,
     index_offsets: Vec<u32>,
     index_entries: Vec<u8>,
     hashes: Vec<u64>,
@@ -173,7 +183,12 @@ impl RunWriter {
         let mut file = vfs.create(&name)?;
         let mut header = encode_header(FileKind::Run, id).to_vec();
         header.push(tree.tag());
-        header.push(options.format.tag());
+        let format_tag = if columns.is_none() && options.compression == BlockCompression::Lz4 {
+            ENTRIES_COMPRESSED_FORMAT
+        } else {
+            options.format.tag()
+        };
+        header.push(format_tag);
         header.extend_from_slice(&[0; 2]);
         header.extend_from_slice(&table.get().to_le_bytes());
         header.extend_from_slice(&tree.index_id().to_le_bytes());
@@ -188,6 +203,9 @@ impl RunWriter {
             written: RUN_HEADER_LEN as u64,
             block: Vec::new(),
             block_entries: 0,
+            block_raw_bytes: 0,
+            block_prev_key: Vec::new(),
+            comp_scratch: Vec::new(),
             index_offsets: Vec::new(),
             index_entries: Vec::new(),
             hashes: Vec::new(),
@@ -450,7 +468,7 @@ impl RunWriter {
         }
     }
 
-    /// 13b: adds an entry to the entries block.
+    /// Adds an entry to the entries block (Format 0 raw or Format 3 prefix + varint).
     fn push_entry(
         &mut self,
         key: &[u8],
@@ -458,26 +476,86 @@ impl RunWriter {
         ts: Timestamp,
         value: Option<&[u8]>,
     ) -> Result<()> {
-        let mut entry = Vec::with_capacity(17 + key.len() + value.map_or(0, <[u8]>::len));
-        entry.extend_from_slice(&key_len.to_le_bytes());
-        entry.extend_from_slice(key);
-        entry.extend_from_slice(&ts.get().to_le_bytes());
-        match value {
-            None => entry.push(0),
-            Some(v) => {
-                entry.push(1);
-                let len = u32::try_from(v.len()).expect("value fits a u32 length");
-                entry.extend_from_slice(&len.to_le_bytes());
-                entry.extend_from_slice(v);
+        if self.options.compression == BlockCompression::None {
+            let mut entry = Vec::with_capacity(17 + key.len() + value.map_or(0, <[u8]>::len));
+            entry.extend_from_slice(&key_len.to_le_bytes());
+            entry.extend_from_slice(key);
+            entry.extend_from_slice(&ts.get().to_le_bytes());
+            match value {
+                None => entry.push(0),
+                Some(v) => {
+                    entry.push(1);
+                    let len = u32::try_from(v.len()).expect("value fits a u32 length");
+                    entry.extend_from_slice(&len.to_le_bytes());
+                    entry.extend_from_slice(v);
+                }
             }
+            if self.block_entries > 0
+                && (self.block.len() + entry.len() > self.options.block_bytes
+                    || self.block_entries as usize >= MAX_BLOCK_ENTRIES)
+            {
+                self.write_block()?;
+            }
+            self.block.extend_from_slice(&entry);
+            self.block_entries += 1;
+            return Ok(());
         }
+
+        let raw_est = 13 + key.len() + value.map_or(0, |v| 4 + v.len());
         if self.block_entries > 0
-            && (self.block.len() + entry.len() > self.options.block_bytes
+            && (self.block_raw_bytes + raw_est > self.options.block_bytes
                 || self.block_entries as usize >= MAX_BLOCK_ENTRIES)
         {
             self.write_block()?;
         }
-        self.block.extend_from_slice(&entry);
+        let shared = if (self.block_entries as usize).is_multiple_of(RESTART_INTERVAL) {
+            0
+        } else {
+            common_prefix_len(&self.block_prev_key, key)
+        };
+        let unshared = key.len() - shared;
+        put_varint_u32(
+            u32::try_from(shared).expect("shared prefix fits u32"),
+            &mut self.block,
+        );
+        put_varint_u32(
+            u32::try_from(unshared).expect("unshared suffix fits u32"),
+            &mut self.block,
+        );
+        self.block.extend_from_slice(&key[shared..]);
+        put_varint_u64(ts.get(), &mut self.block);
+        match value {
+            None => self.block.push(0),
+            Some(v) => {
+                self.block.push(1);
+                match self.tree {
+                    Tree::Index(_) => {
+                        // ADR-0029 decision 2: ordered-index owner equals the key's last 8 bytes
+                        // (big-endian), so storing it again is redundant.
+                        let key_owner = u64::from_be_bytes(
+                            key[key.len() - 8..].try_into().expect("index key >= 8"),
+                        );
+                        assert_eq!(
+                            u64_at(v, 0),
+                            key_owner,
+                            "ordered-index owner must match key RowId suffix"
+                        );
+                    }
+                    Tree::Keys => {
+                        debug_assert_eq!(v.len(), 8);
+                        put_varint_u64(u64_at(v, 0), &mut self.block);
+                    }
+                    Tree::Rows => {
+                        let len = u32::try_from(v.len()).expect("value fits a u32 length");
+                        put_varint_u32(len, &mut self.block);
+                        self.block.extend_from_slice(v);
+                    }
+                }
+            }
+        }
+        self.block_prev_key.clear();
+        self.block_prev_key.extend_from_slice(key);
+        self.block_raw_bytes += raw_est;
         self.block_entries += 1;
         Ok(())
     }
@@ -495,6 +573,19 @@ impl RunWriter {
             meta.encode(&mut self.dir);
             chunk_lens = Some(meta.chunk_lens);
             block = bytes;
+        } else if self.options.compression == BlockCompression::Lz4 {
+            crate::lz4::compress_block(&block, &mut self.comp_scratch);
+            if self.comp_scratch.len() + 4 < block.len() {
+                let raw_len = u32::try_from(block.len()).expect("block raw length fits u32");
+                block.clear();
+                block.extend_from_slice(&self.comp_scratch);
+                block.extend_from_slice(&raw_len.to_le_bytes());
+                block.extend_from_slice(&(self.block_entries | BLOCK_LZ4_FLAG).to_le_bytes());
+            } else {
+                block.extend_from_slice(&self.block_entries.to_le_bytes());
+            }
+            let crc = crate::sum::crc32c(&block);
+            block.extend_from_slice(&crc.to_le_bytes());
         } else {
             block.extend_from_slice(&self.block_entries.to_le_bytes());
             let crc = crate::sum::crc32c(&block);
@@ -522,6 +613,8 @@ impl RunWriter {
         w.u32(len);
         self.index_entries.extend_from_slice(&w.into_bytes());
         self.block_entries = 0;
+        self.block_raw_bytes = 0;
+        self.block_prev_key.clear();
         block.clear();
         self.block = block;
         Ok(())
