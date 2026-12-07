@@ -6,7 +6,7 @@
 //! paths or values exceed those caps are recorded in overflow bitmaps so callers can recheck
 //! them against row storage with zero false negatives (`ADR-0008` superset discipline).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use rizzdb_core::{
@@ -58,15 +58,23 @@ impl PathBitmap {
         self.values.entry(val).or_default().insert(doc_id);
     }
 
-    fn remove(&mut self, val: &Value, doc_id: u32) {
-        let remove_key = if let Some(bm) = self.values.get_mut(val) {
-            bm.remove(doc_id);
-            bm.is_empty()
-        } else {
-            false
-        };
-        if remove_key {
-            self.values.remove(val);
+    fn remove_doc(&mut self, doc_id: u32) {
+        self.overflow_docs.remove(doc_id);
+        let mut emptied: Option<Value> = None;
+        for (val, bm) in &mut self.values {
+            if bm.remove(doc_id) {
+                if bm.is_empty() {
+                    emptied = Some(val.clone());
+                }
+                break;
+            }
+        }
+        if let Some(val) = emptied {
+            self.values.remove(&val);
+            self.type_mask = self
+                .values
+                .keys()
+                .fold(0u8, |mask, v| mask | scalar_type_bit(v));
         }
     }
 
@@ -110,8 +118,6 @@ fn value_in_range(val: &Value, lower: &Bound<Value>, upper: &Bound<Value>) -> bo
 pub struct JsonBitmapIndex {
     paths: BTreeMap<String, PathBitmap>,
     overflow_path_docs: RoaringBitmap,
-    doc_entries: HashMap<u32, Vec<(String, Value)>>,
-    overflow_paths_by_doc: HashMap<u32, Vec<String>>,
     live_docs: RoaringBitmap,
 }
 
@@ -134,24 +140,14 @@ impl JsonBitmapIndex {
     /// Summary statistics for diagnostics and memory reporting.
     pub fn stats(&self) -> JsonBitmapStats {
         let mut value_count = 0usize;
-        let mut memory_bytes = self.live_docs.serialized_size()
-            + self.overflow_path_docs.serialized_size()
-            + self.doc_entries.capacity() * std::mem::size_of::<(u32, Vec<(String, Value)>)>();
+        let mut memory_bytes =
+            self.live_docs.serialized_size() + self.overflow_path_docs.serialized_size();
         for (path, pb) in &self.paths {
             memory_bytes += path.capacity() + pb.overflow_docs.serialized_size();
             value_count += pb.values.len();
             for (val, bm) in &pb.values {
                 memory_bytes += std::mem::size_of::<Value>() + bm.serialized_size();
                 if let Value::Text(s) = val {
-                    memory_bytes += s.len();
-                }
-            }
-        }
-        for entries in self.doc_entries.values() {
-            memory_bytes += entries.capacity() * std::mem::size_of::<(String, Value)>();
-            for (p, v) in entries {
-                memory_bytes += p.capacity();
-                if let Value::Text(s) = v {
                     memory_bytes += s.len();
                 }
             }
@@ -170,32 +166,10 @@ impl JsonBitmapIndex {
             return;
         }
         self.overflow_path_docs.remove(doc_id);
-        if let Some(entries) = self.doc_entries.remove(&doc_id) {
-            for (path, val) in entries {
-                let empty = if let Some(pb) = self.paths.get_mut(&path) {
-                    pb.remove(&val, doc_id);
-                    pb.is_empty()
-                } else {
-                    false
-                };
-                if empty {
-                    self.paths.remove(&path);
-                }
-            }
-        }
-        if let Some(ov_paths) = self.overflow_paths_by_doc.remove(&doc_id) {
-            for path in ov_paths {
-                let empty = if let Some(pb) = self.paths.get_mut(&path) {
-                    pb.overflow_docs.remove(doc_id);
-                    pb.is_empty()
-                } else {
-                    false
-                };
-                if empty {
-                    self.paths.remove(&path);
-                }
-            }
-        }
+        self.paths.retain(|_, pb| {
+            pb.remove_doc(doc_id);
+            !pb.is_empty()
+        });
     }
 
     /// Indexes a document from its optional `Json` column value (`None` for SQL `NULL`).
@@ -229,8 +203,6 @@ impl JsonBitmapIndex {
             self.remove_doc(doc_id);
         }
         self.live_docs.insert(doc_id);
-        let mut kept: Vec<(String, Value)> = Vec::new();
-        let mut ov_paths: Vec<String> = Vec::new();
         for (path, val) in pairs {
             if scalar_type_bit(&val) == 0 {
                 continue;
@@ -242,20 +214,18 @@ impl JsonBitmapIndex {
                 self.overflow_path_docs.insert(doc_id);
                 continue;
             }
-            let pb = self.paths.entry(path.clone()).or_default();
-            if pb.values.contains_key(&val) || pb.values.len() < max_values_per_path {
-                pb.insert(val.clone(), doc_id);
-                kept.push((path, val));
+            let pb = if let Some(pb) = self.paths.get_mut(&path) {
+                pb
+            } else {
+                self.paths.entry(path).or_default()
+            };
+            if let Some(bm) = pb.values.get_mut(&val) {
+                bm.insert(doc_id);
+            } else if pb.values.len() < max_values_per_path {
+                pb.insert(val, doc_id);
             } else {
                 pb.overflow_docs.insert(doc_id);
-                ov_paths.push(path);
             }
-        }
-        if !kept.is_empty() {
-            self.doc_entries.insert(doc_id, kept);
-        }
-        if !ov_paths.is_empty() {
-            self.overflow_paths_by_doc.insert(doc_id, ov_paths);
         }
     }
 
@@ -500,13 +470,6 @@ impl JsonBitmapIndex {
                 .map_err(|_| corrupt("invalid utf-8 path"))?
                 .to_owned();
             let overflow_docs = read_bitmap(&mut r)?;
-            for doc_id in &overflow_docs {
-                index
-                    .overflow_paths_by_doc
-                    .entry(doc_id)
-                    .or_default()
-                    .push(path.clone());
-            }
             let vcount = r.u32()? as usize;
             if vcount > MAX_JSON_BITMAP_VALUES_PER_PATH {
                 return Err(corrupt("value count exceeds limit"));
@@ -520,13 +483,6 @@ impl JsonBitmapIndex {
                 let val = read_scalar(&mut r)?;
                 let bm = read_bitmap(&mut r)?;
                 pb.type_mask |= scalar_type_bit(&val);
-                for doc_id in &bm {
-                    index
-                        .doc_entries
-                        .entry(doc_id)
-                        .or_default()
-                        .push((path.clone(), val.clone()));
-                }
                 pb.values.insert(val, bm);
             }
             index.paths.insert(path, pb);
