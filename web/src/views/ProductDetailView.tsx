@@ -1,0 +1,311 @@
+import { useEffect, useState } from "preact/hooks";
+import { apiJson } from "../lib/api";
+import { fmtInt, fmtMoney } from "../lib/format";
+import type { CustomerSession, Product } from "../lib/types";
+
+interface ProductReview {
+  id: number;
+  user_name: string;
+  user_city: string;
+  rating: number;
+  title: string;
+  body: string;
+  verified_purchase: boolean;
+}
+
+interface ProductDetailResp {
+  product: Product;
+  related: Product[];
+}
+
+interface ReviewsResp {
+  count: number;
+  avg_rating: number;
+  reviews: ProductReview[];
+}
+
+export interface ProductDetailViewProps {
+  productId: number;
+  customer: CustomerSession;
+  onBackToStore: (categoryId?: number | null) => void;
+  onOpenProduct: (id: number) => void;
+  onAddToCart: (p: Product) => void;
+  onToast: (msg: string) => void;
+}
+
+export function ProductDetailView({
+  productId,
+  customer,
+  onBackToStore,
+  onOpenProduct,
+  onAddToCart,
+  onToast,
+}: ProductDetailViewProps) {
+  const [detail, setDetail] = useState<ProductDetailResp | null>(null);
+  const [reviews, setReviews] = useState<ReviewsResp | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [rating, setRating] = useState(5);
+  const [title, setTitle] = useState("");
+  const [body, setBody] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  const load = async () => {
+    setError(null);
+    try {
+      const [d, r] = await Promise.all([
+        apiJson<ProductDetailResp>(`/api/products/${productId}?user_id=${customer.id}`),
+        apiJson<ReviewsResp>(`/api/products/${productId}/reviews?limit=20`).catch(() => ({
+          count: 0,
+          avg_rating: 0,
+          reviews: [],
+        })),
+      ]);
+      setDetail(d);
+      setReviews(r);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load product");
+    }
+  };
+
+  useEffect(() => {
+    setDetail(null);
+    void load();
+  }, [productId, customer.id]);
+
+  const handleSubmitReview = async (e: Event) => {
+    e.preventDefault();
+    if (!title.trim() || !body.trim() || submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await apiJson<{ new_rating_tenths: number }>(
+        `/api/products/${productId}/reviews`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            user_id: customer.id,
+            rating,
+            title: title.trim(),
+            body: body.trim(),
+          }),
+        },
+      );
+      setTitle("");
+      setBody("");
+      onToast(
+        `Review published — product rating updated to ${(res.new_rating_tenths / 10).toFixed(1)}★.`,
+      );
+      await load();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Could not submit review");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (error) {
+    return (
+      <section class="panel-view">
+        <div class="empty-state">
+          <h3>Could not load product</h3>
+          <p class="muted">{error}</p>
+          <button type="button" class="btn-primary" onClick={() => onBackToStore(null)}>
+            Back to Store
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <section class="panel-view">
+        <p class="muted">Loading product details...</p>
+      </section>
+    );
+  }
+
+  const p = detail.product;
+
+  return (
+    <section id="view-product" class="pdp-view">
+      <div class="pdp-breadcrumb">
+        <button type="button" class="link-btn" onClick={() => onBackToStore(null)}>
+          All Products
+        </button>
+        <span>/</span>
+        <button type="button" class="link-btn" onClick={() => onBackToStore(p.category_id)}>
+          {p.category_name}
+        </button>
+        <span>/</span>
+        <span class="muted">{p.sku}</span>
+      </div>
+
+      <div class="pdp-hero card">
+        <div class="pdp-visual">
+          <span class="pdp-swatch-lg" style={{ background: p.color_hex }} />
+          <div class="muted" style={{ marginTop: "12px", fontSize: "12.5px" }}>
+            {p.color} · <code>{p.sku}</code>
+          </div>
+        </div>
+
+        <div class="pdp-info">
+          <div class="pdp-brand-row">
+            <span class="pill-blue">{p.brand}</span>
+            <span class="stars">★ {(p.rating_tenths / 10).toFixed(1)}</span>
+            <span class="muted">{reviews?.count || 0} reviews</span>
+          </div>
+          <h1 style={{ margin: "10px 0 8px", fontSize: "24px" }}>{p.name}</h1>
+          <div class="pdp-price-row">
+            <strong style={{ fontSize: "26px" }}>{fmtMoney(p.price_cents)}</strong>
+            <span class={`st-badge ${p.in_stock ? "st-delivered" : "st-cancelled"}`}>
+              {p.in_stock ? `${fmtInt(p.stock)} in stock` : "Out of stock"}
+            </span>
+          </div>
+          {p.warranty_months != null && (
+            <p class="muted" style={{ margin: "8px 0 16px" }}>
+              Includes {p.warranty_months}-month manufacturer warranty · Instant ACID stock
+              reservation at checkout.
+            </p>
+          )}
+          <div style={{ display: "flex", gap: "10px" }}>
+            <button
+              type="button"
+              class="btn-primary"
+              disabled={!p.in_stock}
+              onClick={() => onAddToCart(p)}
+            >
+              {p.in_stock ? "Add to Cart" : "Sold Out"}
+            </button>
+            <button
+              type="button"
+              class="btn-outline"
+              onClick={() => onBackToStore(p.category_id)}
+            >
+              More in {p.category_name.split(" & ")[0]}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {p.specs && p.specs.length > 0 && (
+        <div class="card" style={{ marginTop: "18px" }}>
+          <div class="card-head">
+            <h3>Technical Specifications</h3>
+          </div>
+          <div class="pdp-specs-grid">
+            {p.specs.map((s, idx) => (
+              <div key={idx} class="pdp-spec-item">
+                <span class="muted">{s.label}</span>
+                <strong>{s.value}</strong>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Customer Reviews */}
+      <div class="card" style={{ marginTop: "18px" }}>
+        <div class="card-head">
+          <h3>Customer Reviews ({reviews?.count || 0})</h3>
+          {reviews && reviews.count > 0 && (
+            <span class="stars">Average {reviews.avg_rating.toFixed(1)}★</span>
+          )}
+        </div>
+
+        <form class="review-form" onSubmit={handleSubmitReview}>
+          <strong style={{ fontSize: "13px" }}>
+            Write a Review ({customer.name})
+          </strong>
+          <div class="review-form-row">
+            <select
+              value={rating}
+              onChange={(e) => setRating(parseInt((e.currentTarget as HTMLSelectElement).value, 10))}
+            >
+              {[5, 4, 3, 2, 1].map((r) => (
+                <option key={r} value={r}>
+                  {"★".repeat(r)} ({r})
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              placeholder="Summary headline..."
+              value={title}
+              onInput={(e) => setTitle((e.currentTarget as HTMLInputElement).value)}
+              required
+            />
+          </div>
+          <textarea
+            rows={2}
+            placeholder="Share your experience with this product..."
+            value={body}
+            onInput={(e) => setBody((e.currentTarget as HTMLTextAreaElement).value)}
+            required
+          />
+          <div>
+            <button type="submit" class="btn-primary" disabled={submitting}>
+              {submitting ? "Submitting..." : "Submit Review"}
+            </button>
+          </div>
+        </form>
+
+        <div class="review-list">
+          {!reviews || reviews.reviews.length === 0 ? (
+            <p class="muted" style={{ padding: "12px 0" }}>
+              No published reviews yet — be the first to review this item.
+            </p>
+          ) : (
+            reviews.reviews.map((rv) => (
+              <div key={rv.id} class="review-item">
+                <div class="review-head">
+                  <span class="stars">{"★".repeat(rv.rating)}</span>
+                  <strong>{rv.title}</strong>
+                  {rv.verified_purchase && <span class="verified-pill">Verified Purchase</span>}
+                </div>
+                <p style={{ margin: "6px 0" }}>{rv.body}</p>
+                <div class="muted" style={{ fontSize: "12px" }}>
+                  {rv.user_name} · {rv.user_city}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      {/* Related products */}
+      {detail.related && detail.related.length > 0 && (
+        <div style={{ marginTop: "22px" }}>
+          <h3 style={{ margin: "0 0 12px" }}>Related Products</h3>
+          <div class="product-grid">
+            {detail.related.slice(0, 4).map((rp) => (
+              <article key={rp.id} class="p-card">
+                <a
+                  href={`/p/${rp.id}`}
+                  class="p-card-link"
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey) return;
+                    e.preventDefault();
+                    onOpenProduct(rp.id);
+                  }}
+                >
+                  <div class="p-visual">
+                    <span class="p-swatch" style={{ background: rp.color_hex }} />
+                    <span class="p-brand-pill">{rp.brand}</span>
+                  </div>
+                  <div class="p-body">
+                    <h3 class="p-title">{rp.name}</h3>
+                    <div class="p-meta">
+                      <span class="p-rating">★ {(rp.rating_tenths / 10).toFixed(1)}</span>
+                      <strong>{fmtMoney(rp.price_cents)}</strong>
+                    </div>
+                  </div>
+                </a>
+              </article>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

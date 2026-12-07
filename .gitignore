@@ -5,3 +5,6 @@ tests/fixtures/disallowed/Cargo.lock
 .claude/worktrees/
 __pycache__/
 docs/experiments/raw/
+web/node_modules/
+web/dist/
+

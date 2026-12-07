@@ -1,0 +1,233 @@
+export interface TextFacetDef {
+  key: "s1" | "s2" | "s3" | "s4" | "s5" | "s6";
+  label: string;
+  widget: "checkbox" | "chips" | "radio";
+  default_open: boolean;
+  values: string[];
+}
+
+export interface NumFacetDef {
+  key: "n1" | "n2";
+  label: string;
+  unit: string;
+  min: number;
+  max: number;
+  step: number;
+  default_open: boolean;
+}
+
+export interface BoolFacetDef {
+  key: "b1" | "b2" | "b3";
+  label: string;
+}
+
+export interface CategorySchema {
+  id: number;
+  slug: string;
+  name: string;
+  tagline: string;
+  icon: string;
+  product_count: number;
+  text_facets: TextFacetDef[];
+  num_facets: NumFacetDef[];
+  bool_facets: BoolFacetDef[];
+}
+
+export interface ColorOption {
+  name: string;
+  hex: string;
+}
+
+export interface ProductSpec {
+  label: string;
+  value: string;
+}
+
+export interface Product {
+  id: number;
+  sku: string;
+  name: string;
+  category_id: number;
+  category_slug?: string;
+  category_name: string;
+  brand: string;
+  color: string;
+  color_hex: string;
+  warranty_months?: number;
+  price_cents: number;
+  stock: number;
+  in_stock: boolean;
+  rating_tenths: number;
+  specs?: ProductSpec[];
+}
+
+export interface FacetValueCount {
+  value: string | number;
+  count: number;
+  hex?: string;
+}
+
+export interface FacetCounts {
+  categories?: { id: number; name?: string; slug?: string; count: number }[];
+  brands?: FacetValueCount[];
+  colors?: FacetValueCount[];
+  warranties?: FacetValueCount[];
+  in_stock?: { true: number; false: number };
+  ratings?: { min_tenths: number; label: string; count: number }[];
+  price?: { min_cents: number; max_cents: number };
+  price_buckets?: { label: string; min: number; max: number; count: number }[];
+  text?: Record<string, FacetValueCount[]>;
+  num?: Record<string, { min: number; max: number }>;
+  bool?: Record<string, { true: number; false: number }>;
+}
+
+export interface StoreFilter {
+  category: number | null;
+  brands: string[];
+  colors: string[];
+  warranties: number[];
+  in_stock: boolean | null;
+  min_rating: number | null;
+  min_price: number | null;
+  max_price: number | null;
+  s: Record<"s1" | "s2" | "s3" | "s4" | "s5" | "s6", string[]>;
+  n: Record<"n1" | "n2", { min: number | null; max: number | null }>;
+  b: Record<"b1" | "b2" | "b3", boolean | null>;
+  q: string;
+  sort: string;
+  page: number;
+  limit: number;
+}
+
+export interface SuggestResponse {
+  query: string;
+  zero_state?: boolean;
+  popular_searches?: { query: string; count: number }[];
+  categories: { id: number; slug: string; name: string; tagline: string; product_count?: number }[];
+  brands: { brand: string }[];
+  specs: { category_id: number; category_name: string; facet_key: "s1" | "s2" | "s3" | "s4" | "s5" | "s6"; facet_label: string; value: string }[];
+  products: Product[];
+}
+
+export interface CustomerSession {
+  id: number;
+  name: string;
+  email: string;
+  city: string;
+}
+
+export interface CartItem {
+  id: number;
+  sku: string;
+  name: string;
+  brand: string;
+  price_cents: number;
+  qty: number;
+  stock: number;
+}
+
+export interface OtelOverview {
+  window_secs: number;
+  services: string[];
+  kpis: {
+    total_requests: number;
+    error_requests: number;
+    error_rate_pct: number;
+    throughput_rps: number;
+    p50_ms: number;
+    p95_ms: number;
+    p99_ms: number;
+    avg_ms: number;
+    total_spans: number;
+    db_spans: number;
+    avg_db_ms: number;
+    total_logs: number;
+    error_logs: number;
+    total_metrics: number;
+  };
+  buckets: {
+    ts_ms: number;
+    requests: number;
+    errors: number;
+    p50_ms: number;
+    p95_ms: number;
+    p99_ms: number;
+    avg_db_ms: number;
+  }[];
+  routes: {
+    route: string;
+    requests: number;
+    errors: number;
+    error_rate_pct: number;
+    p50_ms: number;
+    p95_ms: number;
+    p99_ms: number;
+  }[];
+  engine: {
+    wal_appended_bytes: number;
+    wal_retained_bytes: number;
+    lsm_flushes: number;
+    lsm_compactions: number;
+    cache_hit_pct: number;
+    cache_bytes: number;
+    active_pins: number;
+    gc_passes: number;
+  };
+}
+
+export interface OtelTraceSummary {
+  trace_id: string;
+  service: string;
+  name: string;
+  route: string;
+  http_status: number;
+  status: "ok" | "error";
+  start_ms: number;
+  duration_ms: number;
+  span_count: number;
+  db_span_count: number;
+}
+
+export interface OtelSpanDetail {
+  span_id: string;
+  parent_span_id: string;
+  service: string;
+  name: string;
+  kind: number;
+  start_ms?: number;
+  offset_ms?: number;
+  duration_ms: number;
+  status?: string;
+  status_code?: number;
+  http_method: string;
+  http_route: string;
+  http_status: number;
+  db_system?: string;
+  db_statement: string;
+  db_plan: string;
+  attributes: Record<string, unknown>;
+}
+
+export interface OtelLogEntry {
+  id?: number;
+  timestamp_ms: number;
+  service: string;
+  severity_num?: number;
+  severity_text?: string;
+  severity?: string;
+  trace_id?: string;
+  span_id: string;
+  body: string;
+  attributes: Record<string, unknown>;
+}
+
+export type AppSection = "store" | "admin" | "monitoring";
+export type AdminTab =
+  | "overview"
+  | "analytics"
+  | "orders"
+  | "inventory"
+  | "logistics"
+  | "users"
+  | "reviews"
+  | "sql";
