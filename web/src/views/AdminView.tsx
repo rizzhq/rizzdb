@@ -3,14 +3,17 @@ import { OrderActionButtons } from "../components/OrderActions";
 import { Pagination } from "../components/Pagination";
 import { StatusBadge } from "../components/StatusBadge";
 import { apiJson } from "../lib/api";
-import { fmtInt, fmtMoney, fmtShortTime, fmtStatus } from "../lib/format";
+import { fmtDateTimeShort, fmtInt, fmtMoney, fmtShortTime, fmtStatus } from "../lib/format";
 import type { AdminTab, CategorySchema } from "../lib/types";
+import type { AdminQueryState } from "../lib/url";
 
 export interface AdminViewProps {
   tab: AdminTab;
+  query: AdminQueryState;
   categories: CategorySchema[];
   refreshNonce: number;
-  onSwitchTab: (tab: AdminTab) => void;
+  onSwitchTab: (tab: AdminTab, nextQuery?: Partial<AdminQueryState>) => void;
+  onUpdateQuery: (updater: (cur: AdminQueryState) => AdminQueryState, push?: boolean) => void;
   onOpenOrderDetail: (orderId: number) => void;
   onToast: (msg: string) => void;
 }
@@ -19,6 +22,8 @@ type DashboardWindow = "24h" | "7d" | "30d";
 
 interface DashboardResp {
   window: DashboardWindow;
+  window_start_ms?: number;
+  bucket_ms?: number;
   kpis: {
     revenue_cents: number;
     prev_revenue_cents: number;
@@ -170,7 +175,8 @@ interface AdminUsersResp {
     status: string;
     loyalty_tier: string;
     order_count: number;
-    total_spend_cents: number;
+    lifetime_spend_cents?: number;
+    total_spend_cents?: number;
   }[];
 }
 
@@ -222,6 +228,14 @@ interface AdminCustomerDetailResp {
   }[];
 }
 
+const FUNNEL_STAGE_LABELS: Record<string, string> = {
+  page_view: "Page View",
+  explore: "Explore (Search / Filter)",
+  product_view: "Product View",
+  add_to_cart: "Add to Cart",
+  purchase: "Purchase",
+};
+
 function fmtDateShort(ms: number | null | undefined): string {
   if (!ms) return "—";
   try {
@@ -259,9 +273,11 @@ function DeltaBadge({ pct, label }: { pct: number | null | undefined; label: str
 function RevenueChart({
   series,
   windowKey,
+  onSelectBucket,
 }: {
   series: DashboardResp["series"];
   windowKey: DashboardWindow;
+  onSelectBucket?: (tsMs: number) => void;
 }) {
   if (!series.length) {
     return <div class="muted" style={{ padding: "36px 0", textAlign: "center" }}>No orders in this window yet.</div>;
@@ -321,18 +337,31 @@ function RevenueChart({
         const y = yOf(s.revenue_cents);
         const h = Math.max(s.revenue_cents > 0 ? 2 : 0, padT + plotH - y);
         return (
-          <rect
+          <g
             key={i}
-            x={xCenter(i) - barW / 2}
-            y={y}
-            width={barW}
-            height={h}
-            rx={3}
-            fill="#2563eb"
-            opacity="0.86"
+            class={onSelectBucket ? "chart-bar-hit" : undefined}
+            onClick={() => onSelectBucket?.(s.ts_ms)}
           >
-            <title>{`${fmtAxisTs(s.ts_ms)}: ${fmtMoney(s.revenue_cents)} (${s.orders} orders) · prev ${fmtMoney(s.prev_revenue_cents)}`}</title>
-          </rect>
+            <title>{`${fmtAxisTs(s.ts_ms)}: ${fmtMoney(s.revenue_cents)} (${s.orders} orders) · prev ${fmtMoney(s.prev_revenue_cents)} — click to view orders`}</title>
+            <rect
+              class="chart-bar-bg"
+              x={padL + step * i}
+              y={padT}
+              width={step}
+              height={plotH}
+              fill="transparent"
+            />
+            <rect
+              class="chart-bar-rect"
+              x={xCenter(i) - barW / 2}
+              y={y}
+              width={barW}
+              height={h}
+              rx={3}
+              fill="#2563eb"
+              opacity="0.86"
+            />
+          </g>
         );
       })}
 
@@ -342,6 +371,7 @@ function RevenueChart({
         stroke-width="2"
         stroke-dasharray="4 3"
         points={prevPts}
+        style={{ pointerEvents: "none" }}
       />
 
       <text x={padL} y={H - 6} fill="#64748b" font-size="10.5">
@@ -427,9 +457,11 @@ function describeEvent(ev: AdminCustomerDetailResp["events"][number]): {
 
 export function AdminView({
   tab,
+  query,
   categories,
   refreshNonce,
   onSwitchTab,
+  onUpdateQuery,
   onOpenOrderDetail,
   onToast,
 }: AdminViewProps) {
@@ -437,30 +469,23 @@ export function AdminView({
   const [error, setError] = useState<string | null>(null);
   const [localNonce, setLocalNonce] = useState(0);
 
-  // Dashboard state
-  const [dashWin, setDashWin] = useState<DashboardWindow>("7d");
+  // Dashboard data
+  const dashWin = query.window;
   const [dashboard, setDashboard] = useState<DashboardResp | null>(null);
 
-  // Products state
-  const [prodQuery, setProdQuery] = useState("");
-  const [prodAppliedQ, setProdAppliedQ] = useState("");
-  const [prodCat, setProdCat] = useState<number | null>(null);
-  const [prodStock, setProdStock] = useState<"all" | "low" | "out">("all");
-  const [prodPage, setProdPage] = useState(1);
+  // Controlled search input drafts (synced with URL query.q on navigation / popstate)
+  const [prodInputQ, setProdInputQ] = useState(query.q);
+  const [ordInputQ, setOrdInputQ] = useState(query.q);
+  const [custInputQ, setCustInputQ] = useState(query.q);
+
+  useEffect(() => {
+    if (tab === "products") setProdInputQ(query.q);
+    else if (tab === "orders") setOrdInputQ(query.q);
+    else if (tab === "customers") setCustInputQ(query.q);
+  }, [tab, query.q]);
+
   const [productsData, setProductsData] = useState<AdminProductsResp | null>(null);
-
-  // Orders state
-  const [ordStatus, setOrdStatus] = useState("");
-  const [ordQuery, setOrdQuery] = useState("");
-  const [ordAppliedQ, setOrdAppliedQ] = useState("");
-  const [ordPage, setOrdPage] = useState(1);
   const [ordersData, setOrdersData] = useState<AdminOrdersResp | null>(null);
-
-  // Customers state
-  const [custRole, setCustRole] = useState("");
-  const [custQuery, setCustQuery] = useState("");
-  const [custAppliedQ, setCustAppliedQ] = useState("");
-  const [custPage, setCustPage] = useState(1);
   const [customersData, setCustomersData] = useState<AdminUsersResp | null>(null);
 
   // Product Editor Drawer state (accessible from Dashboard Top Products OR Products tab!)
@@ -482,7 +507,7 @@ export function AdminView({
   const [loadingCustDetail, setLoadingCustDetail] = useState(false);
   const [custDrawerTab, setCustDrawerTab] = useState<"orders" | "events">("orders");
 
-  // Load main active tab data
+  // Load main active tab data driven by unified URL query state
   useEffect(() => {
     let cancelled = false;
     const run = async () => {
@@ -490,25 +515,30 @@ export function AdminView({
       setError(null);
       try {
         if (tab === "dashboard") {
-          const d = await apiJson<DashboardResp>(`/api/admin/dashboard?window=${dashWin}`);
+          const d = await apiJson<DashboardResp>(`/api/admin/dashboard?window=${query.window}`);
           if (!cancelled) setDashboard(d);
         } else if (tab === "products") {
-          const qs = new URLSearchParams({ page: String(prodPage), limit: "25" });
-          if (prodAppliedQ.trim()) qs.set("q", prodAppliedQ.trim());
-          if (prodCat !== null) qs.set("category_id", String(prodCat));
-          if (prodStock !== "all") qs.set("stock", prodStock);
+          const qs = new URLSearchParams({ page: String(query.page), limit: "25" });
+          if (query.q.trim()) qs.set("q", query.q.trim());
+          if (query.category !== null) qs.set("category_id", String(query.category));
+          if (query.stock !== "all") qs.set("stock", query.stock);
           const d = await apiJson<AdminProductsResp>(`/api/admin/products?${qs.toString()}`);
           if (!cancelled) setProductsData(d);
         } else if (tab === "orders") {
-          const qs = new URLSearchParams({ page: String(ordPage), limit: "25" });
-          if (ordStatus) qs.set("status", ordStatus);
-          if (ordAppliedQ.trim()) qs.set("q", ordAppliedQ.trim());
+          const qs = new URLSearchParams({ page: String(query.page), limit: "25" });
+          if (query.status) qs.set("status", query.status);
+          if (query.q.trim()) qs.set("q", query.q.trim());
+          if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
+          if (query.to_ms !== null) qs.set("to_ms", String(query.to_ms));
           const d = await apiJson<AdminOrdersResp>(`/api/admin/orders?${qs.toString()}`);
           if (!cancelled) setOrdersData(d);
         } else if (tab === "customers") {
-          const qs = new URLSearchParams({ page: String(custPage), limit: "25" });
-          if (custRole) qs.set("role", custRole);
-          if (custAppliedQ.trim()) qs.set("q", custAppliedQ.trim());
+          const qs = new URLSearchParams({ page: String(query.page), limit: "25" });
+          if (query.role) qs.set("role", query.role);
+          if (query.q.trim()) qs.set("q", query.q.trim());
+          if (query.online) qs.set("online", "1");
+          if (query.event) qs.set("event", query.event);
+          if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
           const d = await apiJson<AdminUsersResp>(`/api/admin/users?${qs.toString()}`);
           if (!cancelled) setCustomersData(d);
         }
@@ -526,17 +556,17 @@ export function AdminView({
     tab,
     refreshNonce,
     localNonce,
-    dashWin,
-    prodPage,
-    prodAppliedQ,
-    prodCat,
-    prodStock,
-    ordPage,
-    ordStatus,
-    ordAppliedQ,
-    custPage,
-    custRole,
-    custAppliedQ,
+    query.window,
+    query.q,
+    query.category,
+    query.stock,
+    query.status,
+    query.role,
+    query.online,
+    query.event,
+    query.from_ms,
+    query.to_ms,
+    query.page,
   ]);
 
   // Load Product Editor Drawer
@@ -698,10 +728,15 @@ export function AdminView({
             </div>
             <div class="admin-header-controls">
               {dashboard && (
-                <span class="online-badge" title="Unique active storefront sessions in the last 5 minutes">
+                <button
+                  type="button"
+                  class="online-badge online-badge-btn"
+                  title="View active customers in the last 5 minutes"
+                  onClick={() => onSwitchTab("customers", { online: true })}
+                >
                   <span class="online-dot" />
-                  <strong>{fmtInt(dashboard.kpis.online_sessions)}</strong> online now
-                </span>
+                  <strong>{fmtInt(dashboard.kpis.online_sessions)}</strong> online now →
+                </button>
               )}
               <div class="segmented-ctrl" role="group" aria-label="Time window">
                 {(["24h", "7d", "30d"] as const).map((w) => (
@@ -709,7 +744,7 @@ export function AdminView({
                     key={w}
                     type="button"
                     class={`seg-btn${dashWin === w ? " active" : ""}`}
-                    onClick={() => setDashWin(w)}
+                    onClick={() => onUpdateQuery((cur) => ({ ...cur, window: w }), false)}
                   >
                     {w === "24h" ? "24h" : w === "7d" ? "7 days" : "30 days"}
                   </button>
@@ -727,47 +762,53 @@ export function AdminView({
               {/* Operational Quick Alerts */}
               {(dashboard.kpis.pending_fulfillment > 0 || dashboard.kpis.low_stock_count > 0) && (
                 <div class="ops-alert-strip">
-                  <button
-                    type="button"
-                    class="ops-alert-pill"
-                    onClick={() => {
-                      setOrdStatus("paid");
-                      setOrdPage(1);
-                      onSwitchTab("orders");
-                    }}
-                  >
-                    <strong>{fmtInt(dashboard.kpis.pending_fulfillment)}</strong> orders waiting fulfillment →
-                  </button>
-                  <button
-                    type="button"
-                    class="ops-alert-pill ops-alert-warn"
-                    onClick={() => {
-                      setProdStock("low");
-                      setProdPage(1);
-                      onSwitchTab("products");
-                    }}
-                  >
-                    <strong>{fmtInt(dashboard.kpis.low_stock_count)}</strong> low-stock SKUs (≤10) →
-                  </button>
+                  {dashboard.kpis.pending_fulfillment > 0 && (
+                    <button
+                      type="button"
+                      class="ops-alert-pill"
+                      onClick={() => onSwitchTab("orders", { status: "paid,packed" })}
+                    >
+                      <strong>{fmtInt(dashboard.kpis.pending_fulfillment)}</strong> orders waiting fulfillment →
+                    </button>
+                  )}
+                  {dashboard.kpis.low_stock_count > 0 && (
+                    <button
+                      type="button"
+                      class="ops-alert-pill ops-alert-warn"
+                      onClick={() => onSwitchTab("products", { stock: "low" })}
+                    >
+                      <strong>{fmtInt(dashboard.kpis.low_stock_count)}</strong> low-stock SKUs (≤10) →
+                    </button>
+                  )}
                 </div>
               )}
 
               {/* 4 KPI Cards */}
               <div class="kpi-row">
-                <div class="kpi-card">
-                  <div class="kpi-label">Revenue ({dashWin})</div>
+                <button
+                  type="button"
+                  class="kpi-card kpi-clickable"
+                  title={`View orders in the last ${dashWin}`}
+                  onClick={() => onSwitchTab("orders", { from_ms: dashboard.window_start_ms ?? null })}
+                >
+                  <div class="kpi-label">Revenue ({dashWin}) <span class="kpi-drill-hint">→</span></div>
                   <div class="kpi-val">{fmtMoney(dashboard.kpis.revenue_cents)}</div>
                   <div class="kpi-sub">
                     <DeltaBadge pct={dashboard.kpis.revenue_delta_pct} label={periodLabel} />
                   </div>
-                </div>
-                <div class="kpi-card">
-                  <div class="kpi-label">Orders ({dashWin})</div>
+                </button>
+                <button
+                  type="button"
+                  class="kpi-card kpi-clickable"
+                  title={`View orders in the last ${dashWin}`}
+                  onClick={() => onSwitchTab("orders", { from_ms: dashboard.window_start_ms ?? null })}
+                >
+                  <div class="kpi-label">Orders ({dashWin}) <span class="kpi-drill-hint">→</span></div>
                   <div class="kpi-val">{fmtInt(dashboard.kpis.orders)}</div>
                   <div class="kpi-sub">
                     <DeltaBadge pct={dashboard.kpis.orders_delta_pct} label={periodLabel} />
                   </div>
-                </div>
+                </button>
                 <div class="kpi-card">
                   <div class="kpi-label">Avg Order Value</div>
                   <div class="kpi-val">{fmtMoney(dashboard.kpis.aov_cents)}</div>
@@ -775,14 +816,19 @@ export function AdminView({
                     <DeltaBadge pct={dashboard.kpis.aov_delta_pct} label={periodLabel} />
                   </div>
                 </div>
-                <div class="kpi-card">
-                  <div class="kpi-label">Online &amp; Conversion</div>
+                <button
+                  type="button"
+                  class="kpi-card kpi-clickable"
+                  title="View active online customers"
+                  onClick={() => onSwitchTab("customers", { online: true })}
+                >
+                  <div class="kpi-label">Online &amp; Conversion <span class="kpi-drill-hint">→</span></div>
                   <div class="kpi-val">{fmtInt(dashboard.kpis.online_sessions)} online</div>
                   <div class="kpi-sub">
                     {Number(dashboard.kpis.conversion_pct || 0).toFixed(1)}% funnel conv ·{" "}
                     {fmtInt(dashboard.kpis.events_5m)} events / 5m
                   </div>
-                </div>
+                </button>
               </div>
 
               {/* Revenue Trend Chart */}
@@ -792,7 +838,7 @@ export function AdminView({
                     <h3>Revenue Trend ({dashWin} vs {periodLabel})</h3>
                     <span class="muted">
                       Current: {fmtMoney(dashboard.kpis.revenue_cents)} · Previous:{" "}
-                      {fmtMoney(dashboard.kpis.prev_revenue_cents)}
+                      {fmtMoney(dashboard.kpis.prev_revenue_cents)} · Click any bar to filter orders
                     </span>
                   </div>
                   <div class="chart-legend">
@@ -800,7 +846,14 @@ export function AdminView({
                     <span><i style={{ background: "#94a3b8" }} />Previous {dashWin}</span>
                   </div>
                 </div>
-                <RevenueChart series={dashboard.series} windowKey={dashWin} />
+                <RevenueChart
+                  series={dashboard.series}
+                  windowKey={dashWin}
+                  onSelectBucket={(tsMs) => {
+                    const spanMs = dashboard.bucket_ms || (dashWin === "24h" ? 3_600_000 : 86_400_000);
+                    onSwitchTab("orders", { from_ms: tsMs, to_ms: tsMs + spanMs });
+                  }}
+                />
               </div>
 
               {/* Top Categories + Top Products */}
@@ -808,11 +861,16 @@ export function AdminView({
                 <div class="card">
                   <div class="card-head">
                     <h3>Top Categories ({dashWin})</h3>
-                    <span class="muted">by revenue</span>
+                    <span class="muted">click to filter products</span>
                   </div>
                   <div class="cat-bars-list">
                     {dashboard.top_categories.map((c) => (
-                      <div key={c.category_id} class="cat-bar-row">
+                      <button
+                        key={c.category_id}
+                        type="button"
+                        class="cat-bar-row is-clickable"
+                        onClick={() => onSwitchTab("products", { category: c.category_id })}
+                      >
                         <div class="cat-bar-meta">
                           <strong>{c.name}</strong>
                           <span>
@@ -823,7 +881,7 @@ export function AdminView({
                         <div class="pa-bar-track">
                           <div class="pa-bar-fill" style={{ width: `${Math.max(2, c.share_pct)}%` }} />
                         </div>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 </div>
@@ -876,11 +934,27 @@ export function AdminView({
                 <div class="card">
                   <div class="card-head">
                     <h3>Storefront Conversion Funnel ({dashWin})</h3>
-                    <span class="muted">{fmtInt(dashboard.kpis.tracked_sessions)} sessions</span>
+                    <span class="muted">
+                      {fmtInt(dashboard.kpis.tracked_sessions)} sessions · click stage to drill down
+                    </span>
                   </div>
                   <div class="pa-funnel">
                     {dashboard.funnel.map((st) => (
-                      <div key={st.key} class="pa-funnel-row">
+                      <button
+                        key={st.key}
+                        type="button"
+                        class="pa-funnel-row is-clickable"
+                        onClick={() => {
+                          if (st.key === "purchase") {
+                            onSwitchTab("orders", { from_ms: dashboard.window_start_ms ?? null });
+                          } else {
+                            onSwitchTab("customers", {
+                              event: st.key,
+                              from_ms: dashboard.window_start_ms ?? null,
+                            });
+                          }
+                        }}
+                      >
                         <div class="pa-funnel-meta">
                           <strong>{st.stage}</strong>
                           <span class="muted">
@@ -890,7 +964,7 @@ export function AdminView({
                         <div class="pa-bar-track">
                           <div class="pa-bar-fill" style={{ width: `${Math.max(2, st.pct)}%` }} />
                         </div>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 </div>
@@ -898,20 +972,30 @@ export function AdminView({
                 <div class="card">
                   <div class="card-head">
                     <h3>Live Active Pages (Last 5m)</h3>
-                    <span class="online-badge-sm">
+                    <button
+                      type="button"
+                      class="online-badge-sm online-badge-btn"
+                      onClick={() => onSwitchTab("customers", { online: true })}
+                    >
                       <span class="online-dot" />
                       {fmtInt(dashboard.kpis.online_sessions)} sessions
-                    </span>
+                    </button>
                   </div>
                   {dashboard.active_pages.length === 0 ? (
                     <p class="muted">No active page views in the last 5 minutes.</p>
                   ) : (
                     <div class="pa-list">
                       {dashboard.active_pages.map((ap) => (
-                        <div key={ap.path} class="pa-list-row">
+                        <a
+                          key={ap.path}
+                          href={ap.path}
+                          target="_blank"
+                          rel="noreferrer"
+                          class="pa-list-row pa-list-link"
+                        >
                           <code>{ap.path}</code>
-                          <strong>{fmtInt(ap.sessions)} active</strong>
-                        </div>
+                          <strong>{fmtInt(ap.sessions)} active ↗</strong>
+                        </a>
                       ))}
                     </div>
                   )}
@@ -939,24 +1023,25 @@ export function AdminView({
               class="admin-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                setProdPage(1);
-                setProdAppliedQ(prodQuery);
+                onUpdateQuery((cur) => ({ ...cur, q: prodInputQ.trim(), page: 1 }), false);
               }}
             >
               <input
                 type="search"
                 class="admin-search-input"
                 placeholder="Search product name, SKU (RZ-01-000042), brand, or #id..."
-                value={prodQuery}
-                onInput={(e) => setProdQuery((e.currentTarget as HTMLInputElement).value)}
+                value={prodInputQ}
+                onInput={(e) => setProdInputQ((e.currentTarget as HTMLInputElement).value)}
               />
               <select
                 class="admin-select"
-                value={prodCat === null ? "" : String(prodCat)}
+                value={query.category === null ? "" : String(query.category)}
                 onChange={(e) => {
                   const v = (e.currentTarget as HTMLSelectElement).value;
-                  setProdCat(v ? parseInt(v, 10) : null);
-                  setProdPage(1);
+                  onUpdateQuery(
+                    (cur) => ({ ...cur, category: v ? parseInt(v, 10) : null, page: 1 }),
+                    false,
+                  );
                 }}
               >
                 <option value="">All Categories</option>
@@ -967,16 +1052,16 @@ export function AdminView({
                 ))}
               </select>
               <button type="submit" class="btn-primary btn-sm">Search</button>
-              {(prodAppliedQ || prodCat !== null || prodStock !== "all") && (
+              {(query.q || query.category !== null || query.stock !== "all") && (
                 <button
                   type="button"
                   class="btn-outline btn-sm"
                   onClick={() => {
-                    setProdQuery("");
-                    setProdAppliedQ("");
-                    setProdCat(null);
-                    setProdStock("all");
-                    setProdPage(1);
+                    setProdInputQ("");
+                    onUpdateQuery(
+                      (cur) => ({ ...cur, q: "", category: null, stock: "all", page: 1 }),
+                      false,
+                    );
                   }}
                 >
                   Clear
@@ -995,11 +1080,8 @@ export function AdminView({
                 <button
                   key={k}
                   type="button"
-                  class={`admin-pill${prodStock === k ? " active" : ""}`}
-                  onClick={() => {
-                    setProdStock(k);
-                    setProdPage(1);
-                  }}
+                  class={`admin-pill${query.stock === k ? " active" : ""}`}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, stock: k, page: 1 }), false)}
                 >
                   {label}
                 </button>
@@ -1097,7 +1179,9 @@ export function AdminView({
                 totalPages={productsData.total_pages}
                 total={productsData.total}
                 showingCount={productsData.products.length}
-                onPageChange={setProdPage}
+                onPageChange={(nextPage) =>
+                  onUpdateQuery((cur) => ({ ...cur, page: nextPage }), false)
+                }
               />
             )}
           </div>
@@ -1121,26 +1205,34 @@ export function AdminView({
               class="admin-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                setOrdPage(1);
-                setOrdAppliedQ(ordQuery);
+                onUpdateQuery((cur) => ({ ...cur, q: ordInputQ.trim(), page: 1 }), false);
               }}
             >
               <input
                 type="search"
                 class="admin-search-input"
                 placeholder="Search #order ID, customer name, or tracking RZ-..."
-                value={ordQuery}
-                onInput={(e) => setOrdQuery((e.currentTarget as HTMLInputElement).value)}
+                value={ordInputQ}
+                onInput={(e) => setOrdInputQ((e.currentTarget as HTMLInputElement).value)}
               />
               <button type="submit" class="btn-primary btn-sm">Search</button>
-              {ordAppliedQ && (
+              {(query.q || query.status || query.from_ms !== null || query.to_ms !== null) && (
                 <button
                   type="button"
                   class="btn-outline btn-sm"
                   onClick={() => {
-                    setOrdQuery("");
-                    setOrdAppliedQ("");
-                    setOrdPage(1);
+                    setOrdInputQ("");
+                    onUpdateQuery(
+                      (cur) => ({
+                        ...cur,
+                        q: "",
+                        status: "",
+                        from_ms: null,
+                        to_ms: null,
+                        page: 1,
+                      }),
+                      false,
+                    );
                   }}
                 >
                   Clear
@@ -1149,21 +1241,51 @@ export function AdminView({
             </form>
 
             <div class="admin-pills">
-              {["", "paid", "packed", "shipped", "delivered", "cancelled", "returned"].map((st) => (
+              {(
+                [
+                  ["", "All"],
+                  ["paid,packed", "Awaiting Fulfillment"],
+                  ["paid", "Paid"],
+                  ["packed", "Packed"],
+                  ["shipped", "Shipped"],
+                  ["delivered", "Delivered"],
+                  ["cancelled", "Cancelled"],
+                  ["returned", "Returned"],
+                ] as const
+              ).map(([st, label]) => (
                 <button
                   key={st || "all"}
                   type="button"
-                  class={`admin-pill${ordStatus === st ? " active" : ""}`}
-                  onClick={() => {
-                    setOrdStatus(st);
-                    setOrdPage(1);
-                  }}
+                  class={`admin-pill${query.status === st ? " active" : ""}`}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, status: st, page: 1 }), false)}
                 >
-                  {st ? fmtStatus(st) : "All"}
+                  {label}
                 </button>
               ))}
             </div>
           </div>
+
+          {(query.from_ms !== null || query.to_ms !== null) && (
+            <div class="drill-chips-bar">
+              <button
+                type="button"
+                class="drill-chip"
+                onClick={() =>
+                  onUpdateQuery((cur) => ({ ...cur, from_ms: null, to_ms: null, page: 1 }), false)
+                }
+              >
+                <span>
+                  Period:{" "}
+                  {query.from_ms !== null && query.to_ms !== null
+                    ? `${fmtDateTimeShort(query.from_ms)} – ${fmtDateTimeShort(query.to_ms)}`
+                    : query.from_ms !== null
+                      ? `Since ${fmtDateTimeShort(query.from_ms)}`
+                      : `Until ${fmtDateTimeShort(query.to_ms)}`}
+                </span>
+                <span class="drill-chip-x" aria-label="Remove period filter">×</span>
+              </button>
+            </div>
+          )}
 
           <div class="card">
             <div class="card-head">
@@ -1267,7 +1389,9 @@ export function AdminView({
                 totalPages={ordersData.total_pages}
                 total={ordersData.total}
                 showingCount={ordersData.orders.length}
-                onPageChange={setOrdPage}
+                onPageChange={(nextPage) =>
+                  onUpdateQuery((cur) => ({ ...cur, page: nextPage }), false)
+                }
               />
             )}
           </div>
@@ -1291,26 +1415,35 @@ export function AdminView({
               class="admin-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                setCustPage(1);
-                setCustAppliedQ(custQuery);
+                onUpdateQuery((cur) => ({ ...cur, q: custInputQ.trim(), page: 1 }), false);
               }}
             >
               <input
                 type="search"
                 class="admin-search-input"
                 placeholder="Search customer ID, name, email, or city..."
-                value={custQuery}
-                onInput={(e) => setCustQuery((e.currentTarget as HTMLInputElement).value)}
+                value={custInputQ}
+                onInput={(e) => setCustInputQ((e.currentTarget as HTMLInputElement).value)}
               />
               <button type="submit" class="btn-primary btn-sm">Search</button>
-              {custAppliedQ && (
+              {(query.q || query.role || query.online || query.event || query.from_ms !== null) && (
                 <button
                   type="button"
                   class="btn-outline btn-sm"
                   onClick={() => {
-                    setCustQuery("");
-                    setCustAppliedQ("");
-                    setCustPage(1);
+                    setCustInputQ("");
+                    onUpdateQuery(
+                      (cur) => ({
+                        ...cur,
+                        q: "",
+                        role: "",
+                        online: false,
+                        event: "",
+                        from_ms: null,
+                        page: 1,
+                      }),
+                      false,
+                    );
                   }}
                 >
                   Clear
@@ -1323,17 +1456,52 @@ export function AdminView({
                 <button
                   key={r || "all"}
                   type="button"
-                  class={`admin-pill${custRole === r ? " active" : ""}`}
-                  onClick={() => {
-                    setCustRole(r);
-                    setCustPage(1);
-                  }}
+                  class={`admin-pill${query.role === r ? " active" : ""}`}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, role: r, page: 1 }), false)}
                 >
                   {r ? fmtStatus(r) : "All Roles"}
                 </button>
               ))}
             </div>
           </div>
+
+          {(query.online || query.event || query.from_ms !== null) && (
+            <div class="drill-chips-bar">
+              {query.online && (
+                <button
+                  type="button"
+                  class="drill-chip drill-chip-green"
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, online: false, page: 1 }), false)}
+                >
+                  <span class="online-dot" style={{ width: "6px", height: "6px" }} />
+                  <span>Online Now (last 5m)</span>
+                  <span class="drill-chip-x" aria-label="Remove online filter">×</span>
+                </button>
+              )}
+              {query.event && (
+                <button
+                  type="button"
+                  class="drill-chip"
+                  onClick={() =>
+                    onUpdateQuery((cur) => ({ ...cur, event: "", from_ms: null, page: 1 }), false)
+                  }
+                >
+                  <span>Funnel: {FUNNEL_STAGE_LABELS[query.event] || query.event}</span>
+                  <span class="drill-chip-x" aria-label="Remove funnel filter">×</span>
+                </button>
+              )}
+              {!query.online && query.from_ms !== null && (
+                <button
+                  type="button"
+                  class="drill-chip"
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, from_ms: null, page: 1 }), false)}
+                >
+                  <span>Since {fmtDateTimeShort(query.from_ms)}</span>
+                  <span class="drill-chip-x" aria-label="Remove date filter">×</span>
+                </button>
+              )}
+            </div>
+          )}
 
           <div class="card">
             <div class="card-head">
@@ -1379,7 +1547,9 @@ export function AdminView({
                         <td>{u.city}, {u.country}</td>
                         <td><span class="tier-pill">{fmtStatus(u.loyalty_tier)}</span></td>
                         <td style={{ textAlign: "right" }}>{fmtInt(u.order_count)}</td>
-                        <td style={{ textAlign: "right" }}><strong>{fmtMoney(u.total_spend_cents)}</strong></td>
+                        <td style={{ textAlign: "right" }}>
+                          <strong>{fmtMoney(u.lifetime_spend_cents ?? u.total_spend_cents ?? 0)}</strong>
+                        </td>
                         <td style={{ textAlign: "right" }}>
                           <button
                             type="button"
@@ -1405,7 +1575,9 @@ export function AdminView({
                 totalPages={customersData.total_pages}
                 total={customersData.total}
                 showingCount={customersData.users.length}
-                onPageChange={setCustPage}
+                onPageChange={(nextPage) =>
+                  onUpdateQuery((cur) => ({ ...cur, page: nextPage }), false)
+                }
               />
             )}
           </div>
