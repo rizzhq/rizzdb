@@ -1456,15 +1456,18 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         def: &TableDef,
         columns: &[ColumnId],
     ) -> Result<Option<(rizzdb_core::Batch, Option<Key>)>> {
-        // Entry runs hold whole rows: their key ranges read rows (projected, cached).
-        if def.storage != rizzdb_core::TableStorage::Column {
-            return Ok(None);
-        }
         assert_outside_commit_section();
         crate::chunked::check_chunk_max(max)?;
         let root = self.load();
         let mut seqs: Vec<u64> = Vec::new();
         let last_key = Self::walk_owners(&root, ts, range, after, max, |_, seq| seqs.push(seq))?;
+        if columns.is_empty() {
+            let batch = rizzdb_core::Batch {
+                row_ids: seqs.into_iter().map(row_id).collect(),
+                columns: Vec::new(),
+            };
+            return Ok(Some((batch, self.resume_key(last_key)?)));
+        }
         // The fetch is by ascending row id; the keys' owners need not ascend.
         let ascending = seqs.windows(2).all(|w| w[0] < w[1]);
         let ids: Vec<RowId> = if ascending {

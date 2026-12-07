@@ -574,13 +574,11 @@ impl<'e> Txn<'e> {
         {
             return Ok(None);
         }
-        // A row-primary table's key range reads whole rows, which its caches hold: faster
-        // than the same rows decoded column by column.
         let def = self
             .catalog
             .catalog
             .table_def(self.snapshot.catalog_version, t)?;
-        if def.storage != rizzdb_core::TableStorage::Column {
+        if def.storage == rizzdb_core::TableStorage::Reference {
             return Ok(None);
         }
         self.scan_range_columns(t, range, columns).map(Some)
