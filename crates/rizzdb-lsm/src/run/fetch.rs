@@ -1,6 +1,7 @@
 //! Reads of a run through the cache: blocks, chunks, point reads and fetches.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rizzdb_core::{Column, Error, Result, Row, Timestamp, Value};
@@ -28,8 +29,56 @@ enum ChunkMode {
 }
 
 /// The widest span of a group's file [`RunHandle::chunks`] reads at once for the chunks the
-/// cache misses (Phase 71).
+/// cache misses.
 pub const COALESCE_SPAN: usize = 64 * 1024;
+
+/// Maximum distinct entries-run blocks loaded in one parallel `read_many` wave so memory stays
+/// bounded even on wide batched lookups.
+const PARALLEL_BLOCK_WINDOW: usize = 32;
+
+/// Maximum touched row groups prefetched in one parallel `read_many` wave in
+/// `multi_point_read_columns`, keeping peak chunk memory bounded.
+pub(crate) const PARALLEL_PREFETCH_GROUPS: usize = 16;
+
+/// One coalesced file read span covering one or more non-empty chunk ranges.
+struct CoalescedSpan<T> {
+    start: u64,
+    end: u64,
+    needed: usize,
+    items: Vec<(T, std::ops::Range<u64>)>,
+}
+
+/// Groups non-empty chunk file ranges into coalesced spans: sorts by file offset and greedily
+/// merges consecutive ranges while the combined span stays within [`COALESCE_SPAN`] and
+/// `span <= 4 * needed + 4096`.
+fn coalesce_chunk_ranges<T>(mut items: Vec<(T, std::ops::Range<u64>)>) -> Vec<CoalescedSpan<T>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    items.sort_unstable_by_key(|(_, r)| (r.start, r.end));
+    let mut spans: Vec<CoalescedSpan<T>> = Vec::new();
+    for (tag, r) in items {
+        let r_len = usize::try_from(r.end - r.start).unwrap_or(usize::MAX);
+        if let Some(last) = spans.last_mut() {
+            let new_end = last.end.max(r.end);
+            let new_span = usize::try_from(new_end - last.start).unwrap_or(usize::MAX);
+            let new_needed = last.needed.saturating_add(r_len);
+            if new_span <= COALESCE_SPAN && new_span <= 4 * new_needed + 4096 {
+                last.end = new_end;
+                last.needed = new_needed;
+                last.items.push((tag, r));
+                continue;
+            }
+        }
+        spans.push(CoalescedSpan {
+            start: r.start,
+            end: r.end,
+            needed: r_len,
+            items: vec![(tag, r)],
+        });
+    }
+    spans
+}
 
 /// The cache part of chunk `c` (`1 +` its index; part 0 is an entries block).
 fn part_of(c: ChunkId) -> u16 {
@@ -507,11 +556,10 @@ impl RunHandle {
     }
 
     /// Chunks `cs` of group `g` (distinct), cached or read, fully checked and inserted, in the
-    /// order asked: [`RunHandle::chunk`] for each, but the chunks the cache misses are read
-    /// from the file in one read of the span from the first to the last of them, when that
-    /// span is at most [`COALESCE_SPAN`] bytes (Phase 71: on Cloud Run a file read costs
-    /// ~37 µs whatever its size below a few KiB; a group's chunks lie next to each other).
-    /// Each counted in `CacheStats::chunks_read`.
+    /// order asked: [`RunHandle::chunk`] for each, probing the cache once per chunk and reading
+    /// missed chunks through greedily coalesced spans (up to [`COALESCE_SPAN`] bytes and
+    /// `4 * needed + 4096`) via [`rizzdb_log::VfsReadFile::read_many`]. Each chunk is counted
+    /// once in `CacheStats::chunks_read`.
     ///
     /// # Errors
     ///
@@ -527,47 +575,164 @@ impl RunHandle {
             out.push(hit);
         }
         let missed: Vec<usize> = (0..cs.len()).filter(|&i| out[i].is_none()).collect();
-        // The missed chunks' ranges in the file (apart in a cluster: then each is read alone).
-        let place = |i: usize| {
-            let at = self.chunk_at(g, cs[i]);
-            at..at + self.groups[g].chunk_range(cs[i]).len() as u64
-        };
-        let span = match (self.groups.get(g), missed.len()) {
-            (Some(m), 2..) => {
-                let ranges = missed.iter().map(|&i| place(i));
-                let start = ranges.clone().map(|r| r.start).min().unwrap_or(0);
-                let end = ranges.map(|r| r.end).max().unwrap_or(0);
-                (end - start <= COALESCE_SPAN as u64
-                    && missed.iter().all(|&i| !m.chunk_range(cs[i]).is_empty()))
-                .then_some(start..end)
-            }
-            _ => None,
-        };
-        if let Some(span) = span {
-            let len = (span.end - span.start) as usize;
-            let bytes = self.file_read_at(span.start, len)?;
-            if bytes.len() != len {
-                return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
-            }
+        if missed.is_empty() {
+            return Ok(out
+                .into_iter()
+                .map(|c| c.expect("every chunk hit"))
+                .collect());
+        }
+        let Some(m) = self.groups.get(g) else {
             for &i in &missed {
-                let r = place(i);
-                let own: Arc<[u8]> =
-                    bytes[(r.start - span.start) as usize..(r.end - span.start) as usize].into();
-                let chunk = Arc::new(self.check_chunk(g, cs[i], ChunkMode::Cached, own)?);
+                let chunk = Arc::new(self.read_chunk(g, cs[i], ChunkMode::Cached)?);
                 if let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
                 }
                 out[i] = Some(chunk);
             }
-        } else {
-            for &i in &missed {
-                out[i] = Some(self.chunk_as(g, cs[i], false)?);
+            return Ok(out
+                .into_iter()
+                .map(|c| c.expect("every chunk read"))
+                .collect());
+        };
+        let mut to_read: Vec<(usize, std::ops::Range<u64>)> = Vec::with_capacity(missed.len());
+        for &i in &missed {
+            let r = m.chunk_range(cs[i]);
+            if r.is_empty() {
+                let chunk = Arc::new(self.read_chunk(g, cs[i], ChunkMode::Cached)?);
+                if let Some(cache) = &self.cache {
+                    cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
+                }
+                out[i] = Some(chunk);
+            } else {
+                let at = self.chunk_at(g, cs[i]);
+                to_read.push((i, at..at + r.len() as u64));
+            }
+        }
+        if !to_read.is_empty() {
+            let spans = coalesce_chunk_ranges(to_read);
+            let reqs: Vec<(u64, usize)> = spans
+                .iter()
+                .map(|s| (s.start, (s.end - s.start) as usize))
+                .collect();
+            let buffers = self.file_read_many(&reqs)?;
+            for (span, bytes) in spans.into_iter().zip(buffers) {
+                let want = (span.end - span.start) as usize;
+                if bytes.len() != want {
+                    return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
+                }
+                if span.items.len() == 1 {
+                    let (i, _) = span.items[0];
+                    let chunk =
+                        Arc::new(self.check_chunk(g, cs[i], ChunkMode::Cached, bytes.into())?);
+                    if let Some(cache) = &self.cache {
+                        cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
+                    }
+                    out[i] = Some(chunk);
+                } else {
+                    for (i, r) in span.items {
+                        let own: Arc<[u8]> = bytes
+                            [(r.start - span.start) as usize..(r.end - span.start) as usize]
+                            .into();
+                        let chunk = Arc::new(self.check_chunk(g, cs[i], ChunkMode::Cached, own)?);
+                        if let Some(cache) = &self.cache {
+                            cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
+                        }
+                        out[i] = Some(chunk);
+                    }
+                }
             }
         }
         Ok(out
             .into_iter()
             .map(|c| c.expect("every chunk read"))
             .collect())
+    }
+
+    /// Prefetches distinct `(group, chunk)` pairs of this column run in one greedily coalesced
+    /// [`RunHandle::file_read_many`] batch. Each distinct `(g, c)` is probed in the cache once
+    /// (counted in `CacheStats::chunks_read`), validated with [`RunHandle::check_chunk`], inserted
+    /// on a miss, and returned in a map for immediate use without a second cache lookup.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::chunk`].
+    pub(crate) fn prefetch_group_chunks(
+        &self,
+        items: &[(usize, ChunkId)],
+    ) -> Result<HashMap<(usize, ChunkId), Arc<CheckedChunk>>> {
+        let mut seen = HashSet::with_capacity(items.len());
+        let mut out = HashMap::with_capacity(items.len());
+        let mut to_read: Vec<((usize, ChunkId), std::ops::Range<u64>)> = Vec::new();
+        for &(g, c) in items {
+            if !seen.insert((g, c)) {
+                continue;
+            }
+            let offset = self.index.entry(g).offset;
+            if let Some(cache) = &self.cache {
+                cache.count_chunk_read();
+                if let Some(chunk) = cache.get_chunk(self.id(), offset, part_of(c)) {
+                    out.insert((g, c), chunk);
+                    continue;
+                }
+            }
+            let Some(m) = self.groups.get(g) else {
+                let chunk = Arc::new(self.read_chunk(g, c, ChunkMode::Cached)?);
+                if let Some(cache) = &self.cache {
+                    cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+                }
+                out.insert((g, c), chunk);
+                continue;
+            };
+            let r = m.chunk_range(c);
+            if r.is_empty() {
+                let chunk = Arc::new(self.read_chunk(g, c, ChunkMode::Cached)?);
+                if let Some(cache) = &self.cache {
+                    cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+                }
+                out.insert((g, c), chunk);
+                continue;
+            }
+            let at = self.chunk_at(g, c);
+            to_read.push(((g, c), at..at + r.len() as u64));
+        }
+        if !to_read.is_empty() {
+            let spans = coalesce_chunk_ranges(to_read);
+            let reqs: Vec<(u64, usize)> = spans
+                .iter()
+                .map(|s| (s.start, (s.end - s.start) as usize))
+                .collect();
+            let buffers = self.file_read_many(&reqs)?;
+            for (span, bytes) in spans.into_iter().zip(buffers) {
+                let want = (span.end - span.start) as usize;
+                if bytes.len() != want {
+                    let g = span.items[0].0.0;
+                    return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
+                }
+                if span.items.len() == 1 {
+                    let ((g, c), _) = span.items[0];
+                    let chunk =
+                        Arc::new(self.check_chunk(g, c, ChunkMode::Cached, bytes.into())?);
+                    if let Some(cache) = &self.cache {
+                        let offset = self.index.entry(g).offset;
+                        cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+                    }
+                    out.insert((g, c), chunk);
+                } else {
+                    for ((g, c), r) in span.items {
+                        let own: Arc<[u8]> = bytes
+                            [(r.start - span.start) as usize..(r.end - span.start) as usize]
+                            .into();
+                        let chunk = Arc::new(self.check_chunk(g, c, ChunkMode::Cached, own)?);
+                        if let Some(cache) = &self.cache {
+                            let offset = self.index.entry(g).offset;
+                            cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+                        }
+                        out.insert((g, c), chunk);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Checks chunk `c` of group `g` from its `bytes` (rules G1, G3–G14 by chunk; the full
@@ -1182,14 +1347,87 @@ impl RunHandle {
         (hit_keys, blocks)
     }
 
+    /// Loads distinct entries-run `block_ids` in order: hits come straight from the cache, and
+    /// misses are read in one [`RunHandle::file_read_many`] call (decoded and inserted without
+    /// double-probing the cache).
+    fn prefetch_entry_blocks(&self, block_ids: &[usize]) -> Result<Vec<Arc<Block>>> {
+        debug_assert!(!self.grouped(), "entries runs only");
+        let mut out: Vec<Option<Arc<Block>>> = Vec::with_capacity(block_ids.len());
+        let mut missed: Vec<(usize, usize, u64, usize)> = Vec::new();
+        for (pos, &b) in block_ids.iter().enumerate() {
+            if let Some(block) = self.block_if_cached(b) {
+                out.push(Some(block));
+            } else {
+                let e = self.index.entry(b);
+                missed.push((pos, b, e.offset, e.len as usize));
+                out.push(None);
+            }
+        }
+        if !missed.is_empty() {
+            let reqs: Vec<(u64, usize)> =
+                missed.iter().map(|&(_, _, off, len)| (off, len)).collect();
+            let buffers = self.file_read_many(&reqs)?;
+            for ((pos, b, offset, want), bytes) in missed.into_iter().zip(buffers) {
+                if bytes.len() != want {
+                    return Err(self.corrupt_block(b, "block truncated".into()));
+                }
+                let block = Arc::new(self.decode_block(b, bytes, false)?);
+                if let Some(cache) = &self.cache {
+                    cache.insert(self.id(), offset, block.clone());
+                }
+                out[pos] = Some(block);
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|b| b.expect("every block loaded"))
+            .collect())
+    }
+
+    /// Visits each planned `(block_id, start, end)` with its loaded [`Block`]: when the VFS
+    /// supports parallel reads and at least two blocks are needed, loads uncached blocks in
+    /// bounded waves of [`PARALLEL_BLOCK_WINDOW`] via [`RunHandle::prefetch_entry_blocks`];
+    /// otherwise issues [`RunHandle::will_need_block`] hints and reads block by block.
+    fn for_each_entry_block(
+        &self,
+        blocks: &[(usize, usize, usize)],
+        mut visit: impl FnMut(usize, usize, usize, &Block) -> Result<()>,
+    ) -> Result<()> {
+        if self.supports_parallel_reads() && blocks.len() >= 2 {
+            for window in blocks.chunks(PARALLEL_BLOCK_WINDOW) {
+                let ids: Vec<usize> = window.iter().map(|&(b, ..)| b).collect();
+                let loaded = self.prefetch_entry_blocks(&ids)?;
+                for (&(b, start, end), block) in window.iter().zip(&loaded) {
+                    visit(b, start, end, block)?;
+                }
+            }
+            return Ok(());
+        }
+        if blocks.len() > 1 {
+            for &(b, ..) in blocks.iter().take(super::FETCH_HINT_AHEAD) {
+                self.will_need_block(b);
+            }
+        }
+        for (bi, &(b, start, end)) in blocks.iter().enumerate() {
+            if blocks.len() > 1
+                && let Some(&(next_b, ..)) = blocks.get(bi + super::FETCH_HINT_AHEAD)
+            {
+                self.will_need_block(next_b);
+            }
+            let block = self.block(b)?;
+            visit(b, start, end, &block)?;
+        }
+        Ok(())
+    }
+
     /// The batched point read of a run (Phase 21 item 7): for each `pending` index `k` (keys
     /// ascending), the newest entry of `keys[k]` at or below `at`, stored in `out[k]`; keys
     /// without one are left `None`. Each key is checked against the key range and the Bloom
     /// filter (counted as in [`RunHandle::get`], skipped when the key falls inside the block
     /// already held); the index search gallops forward from the previous key's block and each
-    /// needed block is touched once (hinted ahead when more than one block is needed). With
-    /// `slots`, a put of the row tree is decoded projected ([`Block::value_columns`], packed by
-    /// [`sparse_row`]).
+    /// needed block is touched once (prefetched in parallel via `read_many` when supported, or
+    /// hinted ahead otherwise). With `slots`, a put of the row tree is decoded projected
+    /// ([`Block::value_columns`], packed by [`sparse_row`]).
     ///
     /// # Errors
     ///
@@ -1208,18 +1446,7 @@ impl RunHandle {
             return self.get_sorted_groups(keys, hashes, pending, at, slots, out);
         }
         let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
-        if blocks.len() > 1 {
-            for &(b, ..) in blocks.iter().take(super::FETCH_HINT_AHEAD) {
-                self.will_need_block(b);
-            }
-        }
-        for (bi, &(b, start, end)) in blocks.iter().enumerate() {
-            if blocks.len() > 1
-                && let Some(&(next_b, ..)) = blocks.get(bi + super::FETCH_HINT_AHEAD)
-            {
-                self.will_need_block(next_b);
-            }
-            let block = self.block(b)?;
+        self.for_each_entry_block(&blocks, |b, start, end, block| {
             let mut start_i = 0;
             for &(k, probed) in &hit_keys[start..end] {
                 let key = keys[k];
@@ -1240,8 +1467,8 @@ impl RunHandle {
                     cache.count_filter_false_positive();
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Batched columnar point read over an entries run: appends projected columns directly
@@ -1269,19 +1496,8 @@ impl RunHandle {
     ) -> Result<()> {
         debug_assert!(!self.grouped(), "entries runs only");
         let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
-        if blocks.len() > 1 {
-            for &(b, ..) in blocks.iter().take(super::FETCH_HINT_AHEAD) {
-                self.will_need_block(b);
-            }
-        }
         let mut missing = Vec::new();
-        for (bi, &(b, start, end)) in blocks.iter().enumerate() {
-            if blocks.len() > 1
-                && let Some(&(next_b, ..)) = blocks.get(bi + super::FETCH_HINT_AHEAD)
-            {
-                self.will_need_block(next_b);
-            }
-            let block = self.block(b)?;
+        self.for_each_entry_block(&blocks, |b, start, end, block| {
             let mut start_i = 0;
             for &(k, probed) in &hit_keys[start..end] {
                 let key = keys[k];
@@ -1327,8 +1543,8 @@ impl RunHandle {
                     cache.count_filter_false_positive();
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

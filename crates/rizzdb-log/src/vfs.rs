@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 
 #[cfg(unix)]
+use std::collections::VecDeque;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -11,6 +13,10 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use rizzdb_core::{Error, Result};
 
@@ -223,6 +229,22 @@ pub trait VfsReadFile: Send + Sync {
     /// latency-bound. Changes nothing a read returns. Default: nothing.
     fn will_need(&self, offset: u64, len: u64) {
         let _ = (offset, len);
+    }
+    /// Whether [`VfsReadFile::read_many`] executes multiple ranges concurrently across OS I/O
+    /// threads (`ADR-0011`). Default: `false` (deterministic/simulated file systems); `true` on
+    /// [`StdVfs`] read handles and wrappers that forward `read_many`.
+    fn supports_parallel_reads(&self) -> bool {
+        false
+    }
+    /// Reads every `(offset, len)` range in `ranges`, returning their bytes in the same order,
+    /// each with [`VfsReadFile::read_at`]'s rules (short at EOF, empty past EOF). Default: calls
+    /// [`VfsReadFile::read_at`] in order.
+    fn read_many(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(offset, len) in ranges {
+            out.push(self.read_at(offset, len)?);
+        }
+        Ok(out)
     }
 }
 
@@ -458,7 +480,7 @@ impl Vfs for StdVfs {
             .map_err(|e| io_error("create", name, e))?;
         Ok(Box::new(StdFile {
             name: name.to_owned(),
-            file,
+            file: Arc::new(file),
             at: None,
         }))
     }
@@ -471,7 +493,7 @@ impl Vfs for StdVfs {
             .map_err(|e| io_error("open", name, e))?;
         Ok(Box::new(StdFile {
             name: name.to_owned(),
-            file,
+            file: Arc::new(file),
             at: None,
         }))
     }
@@ -495,7 +517,7 @@ impl Vfs for StdVfs {
         }
         Ok(Box::new(StdFile {
             name: name.to_owned(),
-            file,
+            file: Arc::new(file),
             at: Some(0),
         }))
     }
@@ -504,7 +526,7 @@ impl Vfs for StdVfs {
         let file = File::open(self.path(name)).map_err(|e| io_error("open_read", name, e))?;
         Ok(Box::new(StdFile {
             name: name.to_owned(),
-            file,
+            file: Arc::new(file),
             at: None,
         }))
     }
@@ -604,10 +626,188 @@ impl Vfs for StdVfs {
     }
 }
 
+/// Worker threads backing [`StdFile::read_many`] (`ADR-0011` OS VFS boundary).
+#[cfg(unix)]
+const READ_POOL_WORKERS: usize = 16;
+
+/// Reads `len` bytes at `offset` from `file` (clamped by `file_len`, short on EOF).
+#[cfg(unix)]
+fn pread_range(file: &File, name: &str, file_len: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let available = file_len.saturating_sub(offset);
+    let mut buf = vec![0; len.min(usize::try_from(available).unwrap_or(usize::MAX))];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read_at(&mut buf[filled..], offset + filled as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_error("read_at", name, e)),
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+#[cfg(unix)]
+struct ReadBatch {
+    file: Arc<File>,
+    name: String,
+    file_len: u64,
+    ranges: Vec<(u64, usize)>,
+    next: AtomicUsize,
+    done: AtomicUsize,
+    results: Vec<Mutex<Option<Result<Vec<u8>>>>>,
+    finished: (Mutex<bool>, Condvar),
+}
+
+#[cfg(unix)]
+impl ReadBatch {
+    fn work(&self) {
+        let total = self.ranges.len();
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= total {
+                break;
+            }
+            let (offset, len) = self.ranges[i];
+            let res = pread_range(&self.file, &self.name, self.file_len, offset, len);
+            {
+                let mut slot = self.results[i]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *slot = Some(res);
+            }
+            if self.done.fetch_add(1, Ordering::AcqRel) + 1 == total {
+                let (lock, cvar) = &self.finished;
+                let mut ready = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *ready = true;
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+/// Process-wide bounded `pread` pool initialized lazily on the first multi-range
+/// [`StdFile::read_many`] call. The calling thread participates in [`ReadBatch::work`], so a
+/// batch can never deadlock even when every worker is busy serving other batches.
+#[cfg(unix)]
+struct ReadPool {
+    queue: Arc<(Mutex<VecDeque<Arc<ReadBatch>>>, Condvar)>,
+}
+
+#[cfg(unix)]
+impl ReadPool {
+    fn new() -> Self {
+        let queue: Arc<(Mutex<VecDeque<Arc<ReadBatch>>>, Condvar)> =
+            Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        for i in 0..READ_POOL_WORKERS {
+            let queue = Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name(format!("rizzdb-pread-{i}"))
+                .spawn(move || {
+                    let (lock, cvar) = &*queue;
+                    loop {
+                        let batch = {
+                            let mut q = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            loop {
+                                while q.front().is_some_and(|b| {
+                                    b.next.load(Ordering::Relaxed) >= b.ranges.len()
+                                }) {
+                                    q.pop_front();
+                                }
+                                if let Some(b) = q.front() {
+                                    break Arc::clone(b);
+                                }
+                                q = cvar
+                                    .wait(q)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                        };
+                        batch.work();
+                    }
+                });
+        }
+        Self { queue }
+    }
+
+    fn execute(
+        &self,
+        file: Arc<File>,
+        name: String,
+        file_len: u64,
+        ranges: &[(u64, usize)],
+    ) -> Result<Vec<Vec<u8>>> {
+        let total = ranges.len();
+        let results = (0..total).map(|_| Mutex::new(None)).collect();
+        let batch = Arc::new(ReadBatch {
+            file,
+            name,
+            file_len,
+            ranges: ranges.to_vec(),
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            results,
+            finished: (Mutex::new(false), Condvar::new()),
+        });
+        {
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push_back(Arc::clone(&batch));
+            for _ in 1..total.min(READ_POOL_WORKERS + 1) {
+                cvar.notify_one();
+            }
+        }
+        batch.work();
+        {
+            let (lock, cvar) = &batch.finished;
+            let mut ready = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*ready {
+                ready = cvar
+                    .wait(ready)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        // Release the queue's reference to `batch` (and its `Arc<File>`) promptly.
+        {
+            let (lock, _) = &*self.queue;
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = q.iter().position(|b| Arc::ptr_eq(b, &batch)) {
+                q.remove(pos);
+            }
+        }
+        let mut out = Vec::with_capacity(total);
+        for slot in &batch.results {
+            let res = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("every read range completed");
+            out.push(res?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(unix)]
+fn read_pool() -> &'static ReadPool {
+    static POOL: OnceLock<ReadPool> = OnceLock::new();
+    POOL.get_or_init(ReadPool::new)
+}
+
 #[cfg(unix)]
 struct StdFile {
     name: String,
-    file: File,
+    file: Arc<File>,
     /// A preallocated file's write position (`pwrite`); `None`: appends (`O_APPEND`).
     at: Option<u64>,
 }
@@ -623,7 +823,7 @@ impl VfsFile for StdFile {
     }
 
     fn read_all(&self) -> Result<Vec<u8>> {
-        let mut file = &self.file;
+        let mut file = &*self.file;
         let mut data = Vec::new();
         file.seek(SeekFrom::Start(0))
             .and_then(|_| file.read_to_end(&mut data))
@@ -632,22 +832,8 @@ impl VfsFile for StdFile {
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let available = VfsFile::len(self)?.saturating_sub(offset);
-        let mut buf = vec![0; len.min(usize::try_from(available).unwrap_or(usize::MAX))];
-        let mut filled = 0;
-        while filled < buf.len() {
-            match self
-                .file
-                .read_at(&mut buf[filled..], offset + filled as u64)
-            {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(io_error("read_at", &self.name, e)),
-            }
-        }
-        buf.truncate(filled);
-        Ok(buf)
+        let file_len = VfsFile::len(self)?;
+        pread_range(&self.file, &self.name, file_len, offset, len)
     }
 
     fn append(&mut self, data: &[u8]) -> Result<()> {
@@ -658,7 +844,7 @@ impl VfsFile for StdFile {
             *at += data.len() as u64;
             return Ok(());
         }
-        self.file
+        (&*self.file)
             .write_all(data)
             .map_err(|e| io_error("append", &self.name, e))
     }
@@ -717,7 +903,22 @@ impl VfsReadFile for StdFile {
     fn will_need(&self, offset: u64, len: u64) {
         if let Some(len) = std::num::NonZeroU64::new(len) {
             let _ =
-                rustix::fs::fadvise(&self.file, offset, Some(len), rustix::fs::Advice::WillNeed);
+                rustix::fs::fadvise(&*self.file, offset, Some(len), rustix::fs::Advice::WillNeed);
+        }
+    }
+
+    fn supports_parallel_reads(&self) -> bool {
+        true
+    }
+
+    fn read_many(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        match ranges {
+            [] => Ok(Vec::new()),
+            &[(offset, len)] => Ok(vec![VfsFile::read_at(self, offset, len)?]),
+            _ => {
+                let file_len = VfsFile::len(self)?;
+                read_pool().execute(Arc::clone(&self.file), self.name.clone(), file_len, ranges)
+            }
         }
     }
 
@@ -1040,6 +1241,64 @@ mod tests {
         assert!(vfs.create_preallocated("p", 10).is_err(), "exists");
         vfs.remove("p").unwrap();
         assert!(matches!(vfs.open("b"), Err(Error::Io { op: "open", .. })));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn std_file_read_many_reads_ranges_truncates_eof_and_handles_concurrency() {
+        let dir = std::env::temp_dir().join(format!("rizzdb-read-many-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vfs = StdVfs::new(&dir).unwrap();
+        let data: Vec<u8> = (0..262_144u32)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        {
+            let mut f = vfs.create("data").unwrap();
+            f.append(&data).unwrap();
+            f.sync().unwrap();
+        }
+        let f: Arc<dyn VfsReadFile> = Arc::from(vfs.open_read("data").unwrap());
+        assert!(f.supports_parallel_reads());
+        assert!(f.read_many(&[]).unwrap().is_empty());
+        assert_eq!(
+            f.read_many(&[(1234, 567)]).unwrap(),
+            vec![data[1234..1801].to_vec()]
+        );
+
+        let mut ranges: Vec<(u64, usize)> = (0..36)
+            .map(|i| {
+                let off = ((i * 7919) % 250_000) as u64;
+                let len = 17 + (i * 193) % 4096;
+                (off, len)
+            })
+            .collect();
+        // Edge cases: zero-length, exact EOF, straddling EOF, past EOF.
+        ranges.push((4096, 0));
+        ranges.push((data.len() as u64 - 16, 16));
+        ranges.push((data.len() as u64 - 10, 64));
+        ranges.push((data.len() as u64 + 100, 32));
+
+        let expected: Vec<Vec<u8>> = ranges
+            .iter()
+            .map(|&(off, len)| f.read_at(off, len).unwrap())
+            .collect();
+        assert_eq!(f.read_many(&ranges).unwrap(), expected);
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let f = Arc::clone(&f);
+                let ranges = ranges.clone();
+                let expected = expected.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        assert_eq!(f.read_many(&ranges).unwrap(), expected);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

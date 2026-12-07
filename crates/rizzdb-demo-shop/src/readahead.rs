@@ -116,6 +116,14 @@ impl VfsReadFile for ReadAheadFile {
         self.inner.read_into(offset, buf)
     }
 
+    fn supports_parallel_reads(&self) -> bool {
+        self.inner.supports_parallel_reads()
+    }
+
+    fn read_many(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        self.inner.read_many(ranges)
+    }
+
     fn will_need(&self, offset: u64, len: u64) {
         match self.tx.try_send((Arc::clone(&self.inner), offset, len)) {
             Ok(()) => {

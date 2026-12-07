@@ -1372,36 +1372,101 @@ pub fn multi_point_read_columns(
         .iter()
         .map(|&c| ChunkId::Slot(u16::try_from(c).expect("slots fit")))
         .collect();
-    // The touched groups' chunks hinted a few groups ahead of the gather (reads in flight
-    // together on a latency-bound disk: `RunHandle::will_need`).
-    let hint = |b: Option<&(&Arc<RunHandle>, usize, Vec<u32>)>| {
-        if let Some((run, g, _)) = b {
-            run.will_need(*g, &ids);
+    let use_parallel = batches.len() >= 2
+        && !ids.is_empty()
+        && batches
+            .iter()
+            .any(|(run, ..)| run.supports_parallel_reads());
+    if use_parallel {
+        type RunChunks<'a> = (&'a Arc<RunHandle>, Vec<(usize, ChunkId)>);
+        for window in batches.chunks(crate::run::PARALLEL_PREFETCH_GROUPS) {
+            let mut per_run: Vec<RunChunks<'_>> = Vec::new();
+            for (run, g, _) in window {
+                if !run.supports_parallel_reads() {
+                    run.will_need(*g, &ids);
+                    continue;
+                }
+                let entry = match per_run.iter_mut().find(|(r, _)| r.id() == run.id()) {
+                    Some((_, items)) => items,
+                    None => {
+                        per_run.push((run, Vec::with_capacity(ids.len())));
+                        &mut per_run.last_mut().expect("pushed above").1
+                    }
+                };
+                for &c in &ids {
+                    entry.push((*g, c));
+                }
+            }
+            let mut prefetched = Vec::with_capacity(per_run.len());
+            for (run, items) in per_run {
+                prefetched.push((run.id(), run.prefetch_group_chunks(&items)?));
+            }
+            for (run, g, positions) in window {
+                #[cfg(debug_assertions)]
+                run.read_chunk_unaccounted(*g, ChunkId::Sequences)?;
+                let mut part = if in_order {
+                    Vec::new()
+                } else {
+                    new_columns(positions.len())
+                };
+                let outs = if in_order { &mut columns } else { &mut part };
+                if let Some((_, map)) = prefetched.iter().find(|(id, _)| *id == run.id()) {
+                    for ((out, &c), &cid) in outs.iter_mut().zip(slots).zip(&ids) {
+                        map[&(*g, cid)]
+                            .slot()
+                            .gather(positions, out)
+                            .map_err(|r| run.corrupt_block(*g, format!("{r} (chunk Slot({c}))")))?;
+                    }
+                } else {
+                    let chunks = run.chunks(*g, &ids)?;
+                    for ((out, &c), chunk) in outs.iter_mut().zip(slots).zip(chunks) {
+                        chunk
+                            .slot()
+                            .gather(positions, out)
+                            .map_err(|r| run.corrupt_block(*g, format!("{r} (chunk Slot({c}))")))?;
+                    }
+                }
+                run.count_column_values((positions.len() * slots.len()) as u64);
+                if !in_order {
+                    parts.push(part);
+                }
+            }
         }
-    };
-    for b in batches.iter().take(crate::run::FETCH_HINT_AHEAD) {
-        hint(Some(b));
-    }
-    for (i, (run, g, positions)) in batches.iter().enumerate() {
-        hint(batches.get(i + crate::run::FETCH_HINT_AHEAD));
-        #[cfg(debug_assertions)]
-        run.read_chunk_unaccounted(*g, ChunkId::Sequences)?;
-        let mut part = if in_order {
-            Vec::new()
-        } else {
-            new_columns(positions.len())
+    } else {
+        // The touched groups' chunks hinted a few groups ahead of the gather (reads in flight
+        // together on a latency-bound disk: `RunHandle::will_need`). Skip hints on handles
+        // whose `read_many` already parallelizes the chunks directly.
+        let hint = |b: Option<&(&Arc<RunHandle>, usize, Vec<u32>)>| {
+            if let Some((run, g, _)) = b
+                && !run.supports_parallel_reads()
+            {
+                run.will_need(*g, &ids);
+            }
         };
-        let outs = if in_order { &mut columns } else { &mut part };
-        let chunks = run.chunks(*g, &ids)?;
-        for ((out, &c), chunk) in outs.iter_mut().zip(slots).zip(chunks) {
-            chunk
-                .slot()
-                .gather(positions, out)
-                .map_err(|r| run.corrupt_block(*g, format!("{r} (chunk Slot({c}))")))?;
+        for b in batches.iter().take(crate::run::FETCH_HINT_AHEAD) {
+            hint(Some(b));
         }
-        run.count_column_values((positions.len() * slots.len()) as u64);
-        if !in_order {
-            parts.push(part);
+        for (i, (run, g, positions)) in batches.iter().enumerate() {
+            hint(batches.get(i + crate::run::FETCH_HINT_AHEAD));
+            #[cfg(debug_assertions)]
+            run.read_chunk_unaccounted(*g, ChunkId::Sequences)?;
+            let mut part = if in_order {
+                Vec::new()
+            } else {
+                new_columns(positions.len())
+            };
+            let outs = if in_order { &mut columns } else { &mut part };
+            let chunks = run.chunks(*g, &ids)?;
+            for ((out, &c), chunk) in outs.iter_mut().zip(slots).zip(chunks) {
+                chunk
+                    .slot()
+                    .gather(positions, out)
+                    .map_err(|r| run.corrupt_block(*g, format!("{r} (chunk Slot({c}))")))?;
+            }
+            run.count_column_values((positions.len() * slots.len()) as u64);
+            if !in_order {
+                parts.push(part);
+            }
         }
     }
     if !in_order {
