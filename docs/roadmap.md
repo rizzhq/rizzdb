@@ -13,8 +13,11 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- No active milestone — ready to select the next milestone with the user (`MS-0014`, `MS-0015`,
-  `MS-0016`, `MS-0009`, `MS-0010`, or `MS-0011`).
+- [MS-0017 — Demo polish, engine Top-N lookup join, and Preact UI](milestones/0017-demo-polish-engine-top-n-lookup-join-and-preact.md):
+  engine streaming PK lookup join with `ORDER BY ... LIMIT` pushdown (`ISS-0147`), OTel
+  root-span detection under external `traceparent` + small-data Overview + Telemetry Dock UX
+  (`ISS-0148`), DB-backed global FTS suggest / auto demo customer / clean category reset / Admin
+  pagination (`ISS-0149`), and shared Preact + TypeScript + Vite UI migration (`ISS-0150`).
 
 ## Next
 

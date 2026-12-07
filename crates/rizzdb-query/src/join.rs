@@ -23,6 +23,7 @@ use crate::reader::Reader;
 use crate::rewrite::{combine_conjuncts, optimize};
 use crate::{BoundExpr, BoundQuery, Order, ResultSet};
 
+mod lookup;
 mod stream;
 
 /// Default hash-join build-side memory budget (64 MiB).
@@ -242,8 +243,16 @@ fn eval_node(reader: &impl Reader, node: &LogicalPlan, config: ExecConfig) -> Re
                     let _t = profile::timer(Phase::Aggregate);
                     return eval_aggregate(reader, sort_input, config, keys, Some(*count));
                 }
+                if let Some(rs) =
+                    lookup::try_eval_limit_pk_lookup_join(reader, *count, keys, sort_input)?
+                {
+                    return Ok(rs);
+                }
                 let child = eval_node(reader, sort_input, config)?;
                 return sort_result_set(child, keys, Some(*count));
+            }
+            if let Some(rs) = lookup::try_eval_limit_pk_lookup_join(reader, *count, &[], input)? {
+                return Ok(rs);
             }
             let child = eval_node(reader, input, config)?;
             let schema = child.columns().to_vec();

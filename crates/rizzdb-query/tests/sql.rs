@@ -3711,3 +3711,179 @@ fn aggregates_over_scalar_expressions() {
         "{nested:?}"
     );
 }
+
+#[test]
+fn limit_pk_lookup_join_handles_chained_joins_order_by_offset_and_tight_budget() {
+    let vfs = Arc::new(SimVfs::new(6042));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    for ddl in [
+        "CREATE TABLE products (id INT PRIMARY KEY, sku TEXT NOT NULL, pad TEXT NOT NULL) WITH (storage = 'column')",
+        "CREATE TABLE warehouses (id INT PRIMARY KEY, code TEXT NOT NULL)",
+        "CREATE TABLE movements (id INT PRIMARY KEY, product_id INT, warehouse_id INT, qty INT NOT NULL) WITH (storage = 'column')",
+    ] {
+        assert_eq!(execute_sql(&engine, ddl).unwrap(), SqlResult::Ddl);
+    }
+
+    // 10,000 products with 200-byte payload (~2.5 MiB raw) so materializing `products` in a
+    // hash join would easily exceed the 512 KiB budget tested below.
+    let pad = "x".repeat(200);
+    for chunk in 0..10 {
+        let vals: Vec<String> = (0..1_000)
+            .map(|i| {
+                let id = chunk * 1_000 + i + 1;
+                format!("({id}, 'SKU-{id:05}', '{pad}')")
+            })
+            .collect();
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO products VALUES {}", vals.join(", ")),
+        )
+        .unwrap();
+    }
+    execute_sql(
+        &engine,
+        "INSERT INTO warehouses VALUES (1, 'PRG-1'), (2, 'FRA-2'), (3, 'AMS-3')",
+    )
+    .unwrap();
+
+    // 2,500 movements plus 20 trailing rows with orphan/NULL product_ids to test window widening.
+    let mut movs: Vec<String> = (1..=2_500)
+        .map(|m| format!("({m}, {}, {}, {})", (m * 13) % 10_000 + 1, m % 3 + 1, m))
+        .collect();
+    for m in 2_501..=2_510 {
+        movs.push(format!("({m}, NULL, 1, {m})"));
+    }
+    for m in 2_511..=2_520 {
+        movs.push(format!("({m}, 999999, 2, {m})"));
+    }
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO movements VALUES {}", movs.join(", ")),
+    )
+    .unwrap();
+
+    // 1. 3-way INNER JOIN + ORDER BY m.id DESC + LIMIT 15 OFFSET 5 inside a tight 512 KiB pool.
+    //    Rows 2501..=2520 are dropped by INNER JOIN, widening the driving window automatically
+    //    and returning exact rows 2495 down to 2481 without scanning `products`.
+    let pool = rizzdb_query::QueryMemoryPool::new(512 * 1024);
+    let inner_rows = pool
+        .run(|| {
+            let SqlResult::Query(rs) = execute_sql(
+                &engine,
+                "SELECT m.id, p.sku, w.code \
+                 FROM movements m \
+                 JOIN products p ON p.id = m.product_id \
+                 JOIN warehouses w ON w.id = m.warehouse_id \
+                 ORDER BY m.id DESC LIMIT 15 OFFSET 5",
+            )?
+            else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
+    let expected_inner: Vec<Vec<Value>> = (2_481..=2_495_i64)
+        .rev()
+        .map(|m| {
+            let pid = (m * 13) % 10_000 + 1;
+            let code = match m % 3 + 1 {
+                1 => "PRG-1",
+                2 => "FRA-2",
+                _ => "AMS-3",
+            };
+            vec![
+                Value::Int64(m),
+                Value::text(&format!("SKU-{pid:05}")),
+                Value::text(code),
+            ]
+        })
+        .collect();
+    assert_eq!(inner_rows, expected_inner);
+
+    // 2. LEFT JOIN preserves orphan/NULL trailing rows at the top of ORDER BY m.id DESC.
+    let left_rows = pool
+        .run(|| {
+            let SqlResult::Query(rs) = execute_sql(
+                &engine,
+                "SELECT m.id, p.sku, w.code \
+                 FROM movements m \
+                 LEFT JOIN products p ON p.id = m.product_id \
+                 LEFT JOIN warehouses w ON w.id = m.warehouse_id \
+                 ORDER BY m.id DESC LIMIT 5",
+            )?
+            else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
+    assert_eq!(
+        left_rows,
+        vec![
+            vec![Value::Int64(2520), Value::Null, Value::text("FRA-2")],
+            vec![Value::Int64(2519), Value::Null, Value::text("FRA-2")],
+            vec![Value::Int64(2518), Value::Null, Value::text("FRA-2")],
+            vec![Value::Int64(2517), Value::Null, Value::text("FRA-2")],
+            vec![Value::Int64(2516), Value::Null, Value::text("FRA-2")],
+        ]
+    );
+
+    // 3. Flipped INNER JOIN (`FROM products p JOIN movements m ... ORDER BY m.id DESC LIMIT 5`)
+    //    also stays within the 512 KiB pool and returns exact results.
+    let flipped_rows = pool
+        .run(|| {
+            let SqlResult::Query(rs) = execute_sql(
+                &engine,
+                "SELECT m.id, p.sku \
+                 FROM products p \
+                 JOIN movements m ON p.id = m.product_id \
+                 ORDER BY m.id DESC LIMIT 5",
+            )?
+            else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
+    let expected_flipped: Vec<Vec<Value>> = (2_496..=2_500_i64)
+        .rev()
+        .map(|m| {
+            let pid = (m * 13) % 10_000 + 1;
+            vec![Value::Int64(m), Value::text(&format!("SKU-{pid:05}"))]
+        })
+        .collect();
+    assert_eq!(flipped_rows, expected_flipped);
+
+    // 4. Driving table with WHERE filter + 3-way JOIN + LIMIT under tight budget.
+    let filtered_rows = pool
+        .run(|| {
+            let SqlResult::Query(rs) = execute_sql(
+                &engine,
+                "SELECT m.id, p.sku, w.code \
+                 FROM movements m \
+                 JOIN products p ON p.id = m.product_id \
+                 JOIN warehouses w ON w.id = m.warehouse_id \
+                 WHERE m.warehouse_id = 3 \
+                 ORDER BY m.id DESC LIMIT 4",
+            )?
+            else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
+    let expected_filtered: Vec<Vec<Value>> = (1..=2_500_i64)
+        .rev()
+        .filter(|m| m % 3 + 1 == 3)
+        .take(4)
+        .map(|m| {
+            let pid = (m * 13) % 10_000 + 1;
+            vec![
+                Value::Int64(m),
+                Value::text(&format!("SKU-{pid:05}")),
+                Value::text("AMS-3"),
+            ]
+        })
+        .collect();
+    assert_eq!(filtered_rows, expected_filtered);
+}
