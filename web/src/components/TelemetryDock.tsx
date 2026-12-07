@@ -70,7 +70,7 @@ export function TelemetryDock() {
 
   const k = overview?.kpis;
   const eng = overview?.engine;
-  const monitoringHref = tab === "logs" ? "/monitoring?tab=logs" : "/monitoring?tab=traces";
+  const monitoringHref = tab === "logs" ? "/monitoring/logs" : "/monitoring/traces";
   const monitoringTitle = tab === "logs" ? "Open Log Explorer" : "Open Trace Explorer";
 
   const onResizeStart = (e: MouseEvent) => {
@@ -103,7 +103,7 @@ export function TelemetryDock() {
         role="button"
         tabIndex={0}
         aria-expanded={!collapsed}
-        aria-label="Toggle Live Telemetry"
+        aria-label="Toggle Telemetry"
         onClick={(e) => {
           if ((e.target as HTMLElement).closest("a, button")) return;
           setCollapsed((c) => !c);
@@ -117,7 +117,7 @@ export function TelemetryDock() {
       >
         <div class="inspector-left">
           <span class="live-dot" />
-          <span class="insp-title">Live Telemetry</span>
+          <span class="insp-title">Telemetry</span>
           <span class="insp-metrics-strip" id="insp-metrics-strip">
             <span class="insp-metric">
               p50 <strong>{k ? `${Number(k.p50_ms ?? 0).toFixed(1)} ms` : "—"}</strong>
@@ -134,7 +134,13 @@ export function TelemetryDock() {
           </span>
         </div>
 
-        <div class="inspector-actions">
+        <span class="insp-collapsed-chev" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="18 15 12 9 6 15" />
+          </svg>
+        </span>
+
+        <div class="inspector-actions insp-expanded-only">
           <div class="insp-tabs" id="insp-tabs" role="tablist">
             <button
               type="button"
@@ -233,7 +239,7 @@ export function TelemetryDock() {
                 <a
                   key={t.trace_id}
                   class="insp-row insp-row-link"
-                  href={`/monitoring?tab=traces&trace=${encodeURIComponent(t.trace_id)}`}
+                  href={`/monitoring/traces/${encodeURIComponent(t.trace_id)}`}
                 >
                   <span class={`insp-ms ${speed}`}>{ms.toFixed(1)} ms</span>
                   <span class={`insp-plan${isErr ? " insp-err" : ""}`}>
@@ -261,8 +267,8 @@ export function TelemetryDock() {
               sev === "ERROR" ? "sev-err" : sev === "WARN" ? "sev-warn" : "sev-info";
             const href =
               l.id != null
-                ? `/monitoring?tab=logs&log=${encodeURIComponent(String(l.id))}`
-                : "/monitoring?tab=logs";
+                ? `/monitoring/logs/${encodeURIComponent(String(l.id))}`
+                : "/monitoring/logs";
             return (
               <a key={l.id} class="insp-row insp-log-row insp-row-link" href={href}>
                 <span class="insp-time">{fmtShortTime(l.timestamp_ms)}</span>
