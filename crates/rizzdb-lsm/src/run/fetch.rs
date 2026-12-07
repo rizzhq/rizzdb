@@ -298,6 +298,140 @@ impl RunHandle {
             .collect()
     }
 
+    /// Maximum bytes read in one coalesced cluster-column file read
+    /// ([`RunHandle::read_cluster_column_bytes`]).
+    pub const CLUSTER_READ_MAX_BYTES: usize = 1024 * 1024;
+
+    /// Returns chunk `c` of group `g` if already present in the block cache (updating LRU when
+    /// `keep` is true), without performing any file I/O.
+    pub fn peek_scan_chunk(&self, g: usize, c: ChunkId, keep: bool) -> Option<Arc<CheckedChunk>> {
+        let cache = self.cache.as_ref()?;
+        let offset = self.index.entry(g).offset;
+        if keep {
+            cache.get_chunk(self.id(), offset, part_of(c))
+        } else {
+            cache.peek_chunk(self.id(), offset, part_of(c))
+        }
+    }
+
+    /// Coalesced file read of one column's (`c`) uncached chunks across a prefix of `groups`
+    /// (strictly ascending group indices belonging to the same multi-group cluster), bounded by
+    /// `max_bytes.min(Self::CLUSTER_READ_MAX_BYTES)` and stopping before large gaps from skipped
+    /// groups.
+    ///
+    /// Returns owned `(group_index, chunk_bytes)` entries only when at least two uncached chunks
+    /// coalesce into one read (including `groups[0]`); the contiguous read buffer is dropped
+    /// before returning so each group's bytes are freed as soon as that group is consumed.
+    /// Validation and optional cache insertion happen lazily via
+    /// [`RunHandle::check_prefetched_chunk`].
+    ///
+    /// # Errors
+    ///
+    /// A file read `Io` error, or `StorageCorrupted` on a short read.
+    pub fn read_cluster_column_bytes(
+        &self,
+        groups: &[usize],
+        c: ChunkId,
+        max_bytes: usize,
+    ) -> Result<Vec<(usize, Arc<[u8]>)>> {
+        let cap = max_bytes.min(Self::CLUSTER_READ_MAX_BYTES);
+        if groups.len() < 2 || cap == 0 {
+            return Ok(Vec::new());
+        }
+        let first_g = groups[0];
+        let mut missed: Vec<(usize, std::ops::Range<u64>)> = Vec::with_capacity(groups.len());
+        for &g in groups {
+            let Some(m) = self.groups.get(g) else {
+                continue;
+            };
+            let r = m.chunk_range(c);
+            if r.is_empty() {
+                continue;
+            }
+            let offset = self.index.entry(g).offset;
+            let cached = self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.peek_chunk(self.id(), offset, part_of(c)).is_some());
+            if cached {
+                continue;
+            }
+            let at = self.chunk_at(g, c);
+            missed.push((g, at..at + r.len() as u64));
+        }
+        if missed.len() < 2 || missed[0].0 != first_g {
+            return Ok(Vec::new());
+        }
+        let start = missed[0].1.start;
+        let mut end = missed[0].1.end;
+        let mut needed = (end - start) as usize;
+        if needed > cap {
+            return Ok(Vec::new());
+        }
+        let mut take_len = 1usize;
+        for (_, r) in &missed[1..] {
+            if r.start < end {
+                break;
+            }
+            let next_end = r.end;
+            let next_span = usize::try_from(next_end - start).unwrap_or(usize::MAX);
+            let next_needed = needed.saturating_add((r.end - r.start) as usize);
+            // Bound total bytes and never bridge large gaps left by zone-skipped groups.
+            if next_span > cap || next_span > 2 * next_needed + 4096 {
+                break;
+            }
+            end = next_end;
+            needed = next_needed;
+            take_len += 1;
+        }
+        if take_len < 2 {
+            return Ok(Vec::new());
+        }
+        let span = usize::try_from(end - start).unwrap_or(usize::MAX);
+        let bytes = self.file_read_at(start, span)?;
+        if bytes.len() != span {
+            return Err(self.corrupt_block(first_g, "G1: cluster chunks truncated".into()));
+        }
+        Ok(missed[..take_len]
+            .iter()
+            .map(|(g, r)| {
+                let own: Arc<[u8]> =
+                    bytes[(r.start - start) as usize..(r.end - start) as usize].into();
+                (*g, own)
+            })
+            .collect())
+    }
+
+    /// Validates and (when `keep` is set) caches a chunk whose raw bytes were read earlier by
+    /// [`RunHandle::read_cluster_column_bytes`], matching [`RunHandle::chunk_for_scan_read`]'s
+    /// exact checks, cache entries, and `(chunk, read_from_file)` return value.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::chunk_for_scan_read`].
+    pub fn check_prefetched_chunk(
+        &self,
+        g: usize,
+        c: ChunkId,
+        own: Arc<[u8]>,
+        keep: bool,
+    ) -> Result<(Arc<CheckedChunk>, bool)> {
+        if let Some(chunk) = self.peek_scan_chunk(g, c, keep) {
+            return Ok((chunk, false));
+        }
+        let mode = if keep {
+            ChunkMode::Cached
+        } else {
+            ChunkMode::Scan
+        };
+        let chunk = Arc::new(self.check_chunk(g, c, mode, own)?);
+        if let (true, Some(cache)) = (keep, &self.cache) {
+            let offset = self.index.entry(g).offset;
+            cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+        }
+        Ok((chunk, true))
+    }
+
     /// A read-ahead hint for chunks `cs` of group `g` (those not cached, not empty): the file
     /// system may read them in the background ([`rizzdb_log::VfsReadFile::will_need`]), so a
     /// scan's next groups are in flight while it decodes this one (`file_hints` counts the
