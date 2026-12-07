@@ -38,11 +38,14 @@ use rizzdb_core::{
 };
 
 use crate::colblock::{ColumnSpec, Zone, pack, packed_len, unpack_one, width_of};
+use crate::fsst::{FsstEncoder, FsstTable};
 
 /// The bias that maps `i64` order onto `u64` order (`v XOR 2^63`).
 const BIAS: u64 = 1 << 63;
 /// Slots per validity rank entry.
 const RANK_SLOTS: usize = 512;
+/// Minimum raw byte payload before training an FSST symbol table on a chunk.
+const FSST_MIN_BYTES: usize = 512;
 
 /// The encoding byte of a value chunk (ADR-0034 decision 4; rule G6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,8 +61,12 @@ pub enum Encoding {
     Dict = 4,
     /// Offsets and bytes.
     Plain = 5,
-    /// Runs (item A8).
+    /// Run-length encoding (bit-packed run ends plus run values).
     Rle = 6,
+    /// FSST symbol-table compressed strings/bytes with random-access offsets.
+    Fsst = 7,
+    /// Sorted dictionary whose entries are FSST-compressed, plus packed codes.
+    DictFsst = 8,
 }
 
 impl Encoding {
@@ -71,6 +78,8 @@ impl Encoding {
             4 => Encoding::Dict,
             5 => Encoding::Plain,
             6 => Encoding::Rle,
+            7 => Encoding::Fsst,
+            8 => Encoding::DictFsst,
             _ => return None,
         })
     }
@@ -85,13 +94,14 @@ impl Encoding {
         }
     }
 
-    /// Whether a slot of `t` may use this encoding (G6; RLE not before item A8).
+    /// Whether a slot of `t` may use this encoding (G6).
     pub fn admits(self, t: PhysicalType) -> bool {
         matches!(
             (self, t),
             (Encoding::For, PhysicalType::I64)
                 | (Encoding::Float, PhysicalType::F64)
                 | (Encoding::Bool, PhysicalType::Bool)
+                | (Encoding::Rle, PhysicalType::I64 | PhysicalType::Bool)
                 | (
                     Encoding::Dict,
                     PhysicalType::I64
@@ -100,7 +110,7 @@ impl Encoding {
                         | PhysicalType::Bytes
                 )
                 | (
-                    Encoding::Plain,
+                    Encoding::Plain | Encoding::Fsst | Encoding::DictFsst,
                     PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes
                 )
         )
@@ -468,12 +478,29 @@ enum Data {
     },
     DictText {
         k: usize,
+        fsst: Option<Arc<FsstTable>>,
+        dict_region_start: usize,
         offsets: ForHdr,
         bytes: Range<usize>,
         width: u8,
         codes: usize,
     },
     Plain {
+        offsets: ForHdr,
+        bytes: Range<usize>,
+    },
+    RleI64 {
+        runs: usize,
+        ends: ForHdr,
+        values: ForHdr,
+    },
+    RleBool {
+        runs: usize,
+        ends: ForHdr,
+        first: bool,
+    },
+    Fsst {
+        table: Arc<FsstTable>,
         offsets: ForHdr,
         bytes: Range<usize>,
     },
@@ -678,9 +705,19 @@ impl FusedCheck {
                 let hi = chunk.dict_entry(b, self.max as usize)?;
                 (Some(lo), Some(hi))
             }
-            Data::Plain { offsets, bytes } => {
+            Data::Plain { offsets, bytes } | Data::Fsst { offsets, bytes, .. } => {
                 chunk.check_plain_offsets_canonical(offsets, bytes)?;
                 return Ok(()); // G13 exempt (R4-M4)
+            }
+            Data::RleI64 { runs, ends, values } => {
+                let (lo, hi) = chunk.check_rle_i64_full(b, *runs, ends, values)?;
+                (Some(lo), Some(hi))
+            }
+            Data::RleBool { runs, ends, first } => {
+                chunk.check_rle_ends_full(b, *runs, ends)?;
+                let any_false = !*first || *runs >= 2;
+                let any_true = *first || *runs >= 2;
+                (Some(Value::Bool(!any_false)), Some(Value::Bool(any_true)))
             }
         };
         if let Some(z) = zone {
@@ -854,6 +891,8 @@ impl ValueChunk {
                     },
                     (offsets, Some(bytes)) => Data::DictText {
                         k,
+                        fsst: None,
+                        dict_region_start: offsets.at - 9,
                         offsets,
                         bytes,
                         width,
@@ -868,7 +907,84 @@ impl ValueChunk {
                 at += len;
                 Data::Plain { offsets, bytes }
             }
-            Encoding::Rle => return Err("G6: RLE is not readable before item A8".to_owned()),
+            Encoding::Rle => {
+                let runs = body
+                    .get(at..at + 4)
+                    .map(|b| u32::from_le_bytes(b.try_into().expect("4")) as usize)
+                    .ok_or_else(|| "G7: RLE runs truncated".to_owned())?;
+                at += 4;
+                if runs == 0 || runs > q {
+                    return Err(format!("G7: RLE runs = {runs} with {q} values"));
+                }
+                let ends = ForHdr::parse(body, &mut at, runs, "RLE ends")?;
+                let last_end = ends.get(body, runs - 1, "RLE ends")?;
+                if last_end != q as u64 {
+                    return Err(format!("G7: RLE last end {last_end} != {q}"));
+                }
+                if t == PhysicalType::I64 {
+                    let values = ForHdr::parse(body, &mut at, runs, "RLE values")?;
+                    Data::RleI64 { runs, ends, values }
+                } else {
+                    let first_byte = *body
+                        .get(at)
+                        .ok_or_else(|| "G7: RLE bool first value truncated".to_owned())?;
+                    at += 1;
+                    let first = match first_byte {
+                        0 => false,
+                        1 => true,
+                        other => {
+                            return Err(format!("G7: RLE bool first value {other}"));
+                        }
+                    };
+                    Data::RleBool { runs, ends, first }
+                }
+            }
+            Encoding::Fsst => {
+                let table = Arc::new(FsstTable::parse(body, &mut at, "FSST")?);
+                let offsets = ForHdr::parse(body, &mut at, q + 1, "FSST offsets")?;
+                let len = plain_ends(body, &offsets, "FSST offsets")?;
+                let bytes = at..at + len;
+                at += len;
+                Data::Fsst {
+                    table,
+                    offsets,
+                    bytes,
+                }
+            }
+            Encoding::DictFsst => {
+                let k = body
+                    .get(at..at + 4)
+                    .map(|b| u32::from_le_bytes(b.try_into().expect("4")) as usize)
+                    .ok_or_else(|| "G8: k truncated".to_owned())?;
+                at += 4;
+                if k == 0 || k > q {
+                    return Err(format!("G8: k = {k} with {q} values"));
+                }
+                let dict_region_start = at;
+                let table = Arc::new(FsstTable::parse(body, &mut at, "DICT_FSST")?);
+                let offsets = ForHdr::parse(body, &mut at, k + 1, "DICT offsets")?;
+                let len = plain_ends(body, &offsets, "DICT offsets")?;
+                let bytes = at..at + len;
+                at += len;
+                let width = *body
+                    .get(at)
+                    .ok_or_else(|| "G8: code width truncated".to_owned())?;
+                if width > 32 {
+                    return Err(format!("G8: code width {width}"));
+                }
+                at += 1;
+                let codes = at;
+                at += packed_len(q, width);
+                Data::DictText {
+                    k,
+                    fsst: Some(table),
+                    dict_region_start,
+                    offsets,
+                    bytes,
+                    width,
+                    codes,
+                }
+            }
         };
         if at > body.len() {
             return Err("G14: data truncated".to_owned());
@@ -1072,10 +1188,12 @@ impl ValueChunk {
             }
             Data::DictText {
                 k,
+                fsst,
                 offsets,
                 bytes,
                 width,
                 codes,
+                ..
             } => {
                 self.fold_codes(b, *codes, *width, *k, &mut fused)?;
                 self.check_dict_codes_canonical(b, *k, *width, *codes, &fused.used)?;
@@ -1091,40 +1209,83 @@ impl ValueChunk {
                 let is_text = t.physical() == PhysicalType::Text;
                 let is_json = t.physical() == PhysicalType::Json;
                 let mut lo = 0usize;
-                let mut first: Option<&[u8]> = None;
-                let mut prev: Option<&[u8]> = None;
-                for_each_offset(b, offsets, |hi_u64| {
-                    if hi_u64 < lo as u64 || hi_u64 > total {
-                        return Err(format!(
-                            "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
-                        ));
-                    }
-                    let hi = hi_u64 as usize;
-                    if is_text && hi < data_bytes.len() && (data_bytes[hi] & 0xC0) == 0x80 {
-                        return Err("G12: invalid UTF-8".to_owned());
-                    }
-                    let cur = &data_bytes[lo..hi];
-                    if is_json {
-                        check_text_bytes(t, cur)?;
-                    }
-                    if let Some(p) = prev {
-                        if !slice_lt(p, cur) {
-                            return Err("G8: dictionary entries not strictly ascending".to_owned());
+                if let Some(table) = fsst {
+                    let mut first_buf: Option<Vec<u8>> = None;
+                    let mut prev_buf: Vec<u8> = Vec::new();
+                    let mut cur_buf: Vec<u8> = Vec::new();
+                    let mut have_prev = false;
+                    for_each_offset(b, offsets, |hi_u64| {
+                        if hi_u64 < lo as u64 || hi_u64 > total {
+                            return Err(format!(
+                                "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                            ));
                         }
-                    } else {
-                        first = Some(cur);
+                        let hi = hi_u64 as usize;
+                        table.decompress_into(&data_bytes[lo..hi], &mut cur_buf)?;
+                        check_text_bytes(t, &cur_buf)?;
+                        if have_prev {
+                            if !slice_lt(&prev_buf, &cur_buf) {
+                                return Err(
+                                    "G8: dictionary entries not strictly ascending".to_owned()
+                                );
+                            }
+                        } else {
+                            first_buf = Some(cur_buf.clone());
+                            have_prev = true;
+                        }
+                        std::mem::swap(&mut prev_buf, &mut cur_buf);
+                        lo = hi;
+                        Ok(())
+                    })?;
+                    if let Some(z) = fold_zone {
+                        let want = Zone::of_text_bytes(
+                            first_buf.as_deref(),
+                            have_prev.then_some(prev_buf.as_slice()),
+                            fused.nulls,
+                        );
+                        if &want != z {
+                            return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
+                        }
                     }
-                    prev = Some(cur);
-                    lo = hi;
-                    Ok(())
-                })?;
-                if is_text {
-                    std::str::from_utf8(data_bytes).map_err(|_| "G12: invalid UTF-8".to_owned())?;
-                }
-                if let Some(z) = fold_zone {
-                    let want = Zone::of_text_bytes(first, prev, fused.nulls);
-                    if &want != z {
-                        return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
+                } else {
+                    let mut first: Option<&[u8]> = None;
+                    let mut prev: Option<&[u8]> = None;
+                    for_each_offset(b, offsets, |hi_u64| {
+                        if hi_u64 < lo as u64 || hi_u64 > total {
+                            return Err(format!(
+                                "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let hi = hi_u64 as usize;
+                        if is_text && hi < data_bytes.len() && (data_bytes[hi] & 0xC0) == 0x80 {
+                            return Err("G12: invalid UTF-8".to_owned());
+                        }
+                        let cur = &data_bytes[lo..hi];
+                        if is_json {
+                            check_text_bytes(t, cur)?;
+                        }
+                        if let Some(p) = prev {
+                            if !slice_lt(p, cur) {
+                                return Err(
+                                    "G8: dictionary entries not strictly ascending".to_owned()
+                                );
+                            }
+                        } else {
+                            first = Some(cur);
+                        }
+                        prev = Some(cur);
+                        lo = hi;
+                        Ok(())
+                    })?;
+                    if is_text {
+                        std::str::from_utf8(data_bytes)
+                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    }
+                    if let Some(z) = fold_zone {
+                        let want = Zone::of_text_bytes(first, prev, fused.nulls);
+                        if &want != z {
+                            return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
+                        }
                     }
                 }
             }
@@ -1215,6 +1376,59 @@ impl ValueChunk {
                         return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
                     }
                 }
+            }
+            Data::Fsst {
+                table,
+                offsets,
+                bytes,
+            } => {
+                let data_bytes = &b[bytes.clone()];
+                let total = data_bytes.len() as u64;
+                let need_zone = fold_zone.is_some() && t.physical() == PhysicalType::Text;
+                let mut min_buf: Option<Vec<u8>> = None;
+                let mut max_buf: Option<Vec<u8>> = None;
+                let mut cur_buf: Vec<u8> = Vec::new();
+                if self.q > 0 {
+                    let mut lo = 0usize;
+                    for_each_offset(b, offsets, |hi_u64| {
+                        if hi_u64 < lo as u64 || hi_u64 > total {
+                            return Err(format!(
+                                "G9: FSST offsets: offsets {lo}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let hi = hi_u64 as usize;
+                        table.decompress_into(&data_bytes[lo..hi], &mut cur_buf)?;
+                        check_text_bytes(t, &cur_buf)?;
+                        if need_zone {
+                            match (&min_buf, &max_buf) {
+                                (Some(m), Some(mx)) => {
+                                    if slice_lt(&cur_buf, m) {
+                                        min_buf = Some(cur_buf.clone());
+                                    } else if slice_lt(mx, &cur_buf) {
+                                        max_buf = Some(cur_buf.clone());
+                                    }
+                                }
+                                _ => {
+                                    min_buf = Some(cur_buf.clone());
+                                    max_buf = Some(cur_buf.clone());
+                                }
+                            }
+                        }
+                        lo = hi;
+                        Ok(())
+                    })?;
+                }
+                self.check_plain_offsets_canonical(offsets, bytes)?;
+                if let Some(z) = fold_zone {
+                    let want =
+                        Zone::of_text_bytes(min_buf.as_deref(), max_buf.as_deref(), fused.nulls);
+                    if &want != z {
+                        return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
+                    }
+                }
+            }
+            Data::RleI64 { .. } | Data::RleBool { .. } => {
+                fused.finish(self, fold_zone)?;
             }
         }
         // The zone's presence, after the chunk's own rules (as `check_zone` after `full`).
@@ -1332,6 +1546,18 @@ impl ValueChunk {
         self.bytes.len()
     }
 
+    /// Extra heap bytes held by parsed chunk metadata beyond `bytes` and `rank`
+    /// (specifically an `Arc<FsstTable>` for FSST / DictFsst chunks).
+    #[must_use]
+    pub fn extra_heap_bytes(&self) -> usize {
+        match &self.data {
+            Data::Fsst { .. } | Data::DictText { fsst: Some(_), .. } => {
+                std::mem::size_of::<FsstTable>() + 2 * std::mem::size_of::<usize>()
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether slot `i` holds a value.
     ///
     /// # Panics
@@ -1416,16 +1642,47 @@ impl ValueChunk {
             }
             Data::DictText {
                 k,
+                fsst,
                 offsets,
                 bytes,
                 width,
                 codes,
+                ..
             } => {
                 let code = self.code(b, *codes, *width, j, *k)?;
-                text_value(t, slice_at(b, offsets, bytes, code, "DICT offsets")?)
+                let raw = slice_at(b, offsets, bytes, code, "DICT offsets")?;
+                if let Some(table) = fsst {
+                    let mut buf = Vec::new();
+                    table.decompress_into(raw, &mut buf)?;
+                    text_value(t, &buf)
+                } else {
+                    text_value(t, raw)
+                }
             }
             Data::Plain { offsets, bytes } => {
                 text_value(t, slice_at(b, offsets, bytes, j, "PLAIN offsets")?)
+            }
+            Data::RleI64 { runs, ends, values } => {
+                let run = rle_run_of(b, ends, *runs, j)?;
+                let x = unbias(values.get(b, run, "RLE values")?);
+                if !i64_ok(t, x) {
+                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                }
+                Ok(Value::from_physical(t, Physical::I64(x)))
+            }
+            Data::RleBool { runs, ends, first } => {
+                let run = rle_run_of(b, ends, *runs, j)?;
+                Ok(Value::Bool(*first ^ (run & 1 == 1)))
+            }
+            Data::Fsst {
+                table,
+                offsets,
+                bytes,
+            } => {
+                let raw = slice_at(b, offsets, bytes, j, "FSST offsets")?;
+                let mut buf = Vec::new();
+                table.decompress_into(raw, &mut buf)?;
+                text_value(t, &buf)
             }
         }
     }
@@ -1501,16 +1758,24 @@ impl ValueChunk {
             (
                 Data::DictText {
                     k,
+                    fsst,
                     offsets,
                     bytes,
                     width,
                     codes,
+                    ..
                 },
                 _,
             ) => {
                 let code = self.code(b, *codes, *width, j, *k)?;
                 let raw = slice_at(b, offsets, bytes, code, "DICT offsets")?;
-                let value = text_value(t, raw)?;
+                let value = if let Some(table) = fsst {
+                    let mut buf = Vec::new();
+                    table.decompress_into(raw, &mut buf)?;
+                    text_value(t, &buf)?
+                } else {
+                    text_value(t, raw)?
+                };
                 if let Some(f) = fused {
                     f.fold_code(code);
                 }
@@ -1522,6 +1787,33 @@ impl ValueChunk {
                 // completed fused check) covers every pair.
                 let raw = slice_at(b, offsets, bytes, j, "PLAIN offsets")?;
                 let value = text_value(t, raw)?;
+                validity.push(data.push_value(&value));
+                return Ok(());
+            }
+            (Data::RleI64 { runs, ends, values }, ColumnVec::Int64(v)) => {
+                let run = rle_run_of(b, ends, *runs, j)?;
+                let x = unbias(values.get(b, run, "RLE values")?);
+                if !i64_ok(t, x) {
+                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                }
+                v.push(x);
+            }
+            (Data::RleBool { runs, ends, first }, ColumnVec::Bool(v)) => {
+                let run = rle_run_of(b, ends, *runs, j)?;
+                v.push(*first ^ (run & 1 == 1));
+            }
+            (
+                Data::Fsst {
+                    table,
+                    offsets,
+                    bytes,
+                },
+                _,
+            ) => {
+                let raw = slice_at(b, offsets, bytes, j, "FSST offsets")?;
+                let mut buf = Vec::new();
+                table.decompress_into(raw, &mut buf)?;
+                let value = text_value(t, &buf)?;
                 validity.push(data.push_value(&value));
                 return Ok(());
             }
@@ -1546,11 +1838,72 @@ impl ValueChunk {
             Data::DictI64 { entries, .. } => {
                 i64_value(t, unbias(entries.get(b, code, "DICT entries")?))
             }
-            Data::DictText { offsets, bytes, .. } => {
-                text_value(t, slice_at(b, offsets, bytes, code, "DICT offsets")?)
+            Data::DictText {
+                fsst,
+                offsets,
+                bytes,
+                ..
+            } => {
+                let raw = slice_at(b, offsets, bytes, code, "DICT offsets")?;
+                if let Some(table) = fsst {
+                    let mut buf = Vec::new();
+                    table.decompress_into(raw, &mut buf)?;
+                    text_value(t, &buf)
+                } else {
+                    text_value(t, raw)
+                }
             }
             _ => unreachable!("a dictionary entry of a {:?} chunk", self.encoding),
         }
+    }
+
+    /// Full canonical check of RLE run ends: FOR canonical, strictly ascending, `0 < ends[0]`,
+    /// `ends[runs - 1] == q`.
+    fn check_rle_ends_full(&self, b: &[u8], runs: usize, ends: &ForHdr) -> Result<(), String> {
+        ends.check_full(b, "RLE ends")?;
+        let mut prev = 0u64;
+        for r in 0..runs {
+            let e = ends.get(b, r, "RLE ends")?;
+            if e <= prev || e > self.q as u64 {
+                return Err(format!("G7: RLE ends not strictly ascending at run {r}"));
+            }
+            prev = e;
+        }
+        if prev != self.q as u64 {
+            return Err(format!("G7: RLE last end {prev} != {}", self.q));
+        }
+        Ok(())
+    }
+
+    /// Full canonical check of an `I64` RLE chunk: canonical ends + values, merged adjacent runs,
+    /// G12 type range. Returns `(min_value, max_value)` for G13 zone verification.
+    fn check_rle_i64_full(
+        &self,
+        b: &[u8],
+        runs: usize,
+        ends: &ForHdr,
+        values: &ForHdr,
+    ) -> Result<(Value, Value), String> {
+        self.check_rle_ends_full(b, runs, ends)?;
+        values.check_full(b, "RLE values")?;
+        let t = self.spec.data_type;
+        let mut prev_raw: Option<u64> = None;
+        let mut max_raw = 0u64;
+        for r in 0..runs {
+            let raw = values.get(b, r, "RLE values")?;
+            if prev_raw == Some(raw) {
+                return Err("G7: RLE adjacent runs have equal values".to_owned());
+            }
+            let x = unbias(raw);
+            if !i64_ok(t, x) {
+                return Err(format!("G12: {x} is not a value of {t:?}"));
+            }
+            prev_raw = Some(raw);
+            max_raw = max_raw.max(raw);
+        }
+        let lo = i64_value(t, unbias(values.base))?;
+        let hi = i64_value(t, unbias(max_raw))?;
+        Ok((lo, hi))
     }
 
     /// Checks G8 code width, G7 code padding bits, and that every dictionary entry `0..k` is used.
@@ -1620,7 +1973,12 @@ impl ValueChunk {
                     }
                 }
             }
-            Data::DictText { offsets, bytes, .. } => {
+            Data::DictText {
+                fsst,
+                offsets,
+                bytes,
+                ..
+            } => {
                 offsets.check_full_padding(b, "DICT offsets")?;
                 if offsets.width != width_of(bytes.len() as u64) {
                     return Err(format!(
@@ -1631,24 +1989,46 @@ impl ValueChunk {
                 let data_bytes = &b[bytes.clone()];
                 let total = data_bytes.len() as u64;
                 let mut lo = 0usize;
-                let mut prev: Option<&[u8]> = None;
-                for_each_offset(b, offsets, |hi_u64| {
-                    if hi_u64 < lo as u64 || hi_u64 > total {
-                        return Err(format!(
-                            "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
-                        ));
-                    }
-                    let hi = hi_u64 as usize;
-                    let cur = &data_bytes[lo..hi];
-                    if let Some(p) = prev
-                        && !slice_lt(p, cur)
-                    {
-                        return Err("G8: dictionary entries not strictly ascending".to_owned());
-                    }
-                    prev = Some(cur);
-                    lo = hi;
-                    Ok(())
-                })?;
+                if let Some(table) = fsst {
+                    let mut prev_buf = Vec::new();
+                    let mut cur_buf = Vec::new();
+                    let mut have_prev = false;
+                    for_each_offset(b, offsets, |hi_u64| {
+                        if hi_u64 < lo as u64 || hi_u64 > total {
+                            return Err(format!(
+                                "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let hi = hi_u64 as usize;
+                        table.decompress_into(&data_bytes[lo..hi], &mut cur_buf)?;
+                        if have_prev && !slice_lt(&prev_buf, &cur_buf) {
+                            return Err("G8: dictionary entries not strictly ascending".to_owned());
+                        }
+                        have_prev = true;
+                        std::mem::swap(&mut prev_buf, &mut cur_buf);
+                        lo = hi;
+                        Ok(())
+                    })?;
+                } else {
+                    let mut prev: Option<&[u8]> = None;
+                    for_each_offset(b, offsets, |hi_u64| {
+                        if hi_u64 < lo as u64 || hi_u64 > total {
+                            return Err(format!(
+                                "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let hi = hi_u64 as usize;
+                        let cur = &data_bytes[lo..hi];
+                        if let Some(p) = prev
+                            && !slice_lt(p, cur)
+                        {
+                            return Err("G8: dictionary entries not strictly ascending".to_owned());
+                        }
+                        prev = Some(cur);
+                        lo = hi;
+                        Ok(())
+                    })?;
+                }
             }
             _ => unreachable!("not a dictionary"),
         }
@@ -1772,14 +2152,239 @@ impl ValueChunk {
                     out.debug_assert_parts();
                     return result;
                 }
+                (Data::RleI64 { runs, ends, values }, ColumnVec::Int64(v)) => {
+                    let before = v.len();
+                    v.reserve(r.len());
+                    let t = self.spec.data_type;
+                    let mut result = Ok(());
+                    let mut pos = r.start;
+                    if pos < r.end {
+                        match rle_run_of(b, ends, *runs, pos) {
+                            Ok(mut run) => {
+                                while pos < r.end {
+                                    if run >= *runs {
+                                        result = Err("G7: RLE run out of bounds".to_owned());
+                                        break;
+                                    }
+                                    let run_end = match ends.get(b, run, "RLE ends") {
+                                        Ok(e) => e as usize,
+                                        Err(e) => {
+                                            result = Err(e);
+                                            break;
+                                        }
+                                    };
+                                    if run_end <= pos || run_end > self.q {
+                                        result =
+                                            Err("G7: RLE ends not strictly ascending".to_owned());
+                                        break;
+                                    }
+                                    let raw = match values.get(b, run, "RLE values") {
+                                        Ok(w) => w,
+                                        Err(e) => {
+                                            result = Err(e);
+                                            break;
+                                        }
+                                    };
+                                    let x = unbias(raw);
+                                    if !i64_ok(t, x) {
+                                        result = Err(format!("G12: {x} is not a value of {t:?}"));
+                                        break;
+                                    }
+                                    let take = run_end.min(r.end) - pos;
+                                    v.extend(std::iter::repeat_n(x, take));
+                                    pos += take;
+                                    run += 1;
+                                }
+                            }
+                            Err(e) => result = Err(e),
+                        }
+                    }
+                    validity.extend(std::iter::repeat_n(true, v.len() - before));
+                    if folding && let Some(f) = fused {
+                        f.folded(end, result.is_ok());
+                    }
+                    out.debug_assert_parts();
+                    return result;
+                }
+                (Data::RleBool { runs, ends, first }, ColumnVec::Bool(v)) => {
+                    let before = v.len();
+                    v.reserve(r.len());
+                    let mut result = Ok(());
+                    let mut pos = r.start;
+                    if pos < r.end {
+                        match rle_run_of(b, ends, *runs, pos) {
+                            Ok(mut run) => {
+                                while pos < r.end {
+                                    if run >= *runs {
+                                        result = Err("G7: RLE run out of bounds".to_owned());
+                                        break;
+                                    }
+                                    let run_end = match ends.get(b, run, "RLE ends") {
+                                        Ok(e) => e as usize,
+                                        Err(e) => {
+                                            result = Err(e);
+                                            break;
+                                        }
+                                    };
+                                    if run_end <= pos || run_end > self.q {
+                                        result =
+                                            Err("G7: RLE ends not strictly ascending".to_owned());
+                                        break;
+                                    }
+                                    let val = *first ^ (run & 1 == 1);
+                                    let take = run_end.min(r.end) - pos;
+                                    v.extend(std::iter::repeat_n(val, take));
+                                    pos += take;
+                                    run += 1;
+                                }
+                            }
+                            Err(e) => result = Err(e),
+                        }
+                    }
+                    validity.extend(std::iter::repeat_n(true, v.len() - before));
+                    if folding && let Some(f) = fused {
+                        f.folded(end, result.is_ok());
+                    }
+                    out.debug_assert_parts();
+                    return result;
+                }
                 _ => {}
             }
+        }
+        if let Data::Fsst {
+            table,
+            offsets,
+            bytes,
+        } = &self.data
+        {
+            let b = self.body();
+            let t = self.spec.data_type;
+            let mut j = if r.start < self.puts {
+                self.data_index(r.start)
+            } else {
+                self.q
+            };
+            let mut scratch = Vec::new();
+            let mut result = Ok(());
+            for i in r {
+                if !self.is_valid(i) {
+                    if folding && let Some(f) = fused.as_deref_mut() {
+                        f.nulls += 1;
+                    }
+                    validity.push(data.push_value(&Value::Null));
+                    continue;
+                }
+                let step = slice_at(b, offsets, bytes, j, "FSST offsets").and_then(|raw| {
+                    let dec = table.decompress_slice(raw, &mut scratch)?;
+                    text_value(t, dec)
+                });
+                match step {
+                    Ok(val) => {
+                        validity.push(data.push_value(&val));
+                        j += 1;
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            if folding && let Some(f) = fused {
+                f.folded(end, result.is_ok());
+            }
+            out.debug_assert_parts();
+            return result;
         }
         let mut j = if r.start < self.puts {
             self.data_index(r.start)
         } else {
             self.q
         };
+        // A DICT Text/Json/Bytes slot (plain or FSST): reuse one scratch buffer and memoize
+        // entries when `k <= r.len()` so each dictionary entry is decompressed and checked once.
+        if let Data::DictText {
+            k,
+            fsst,
+            offsets,
+            bytes,
+            width,
+            codes,
+            ..
+        } = &self.data
+            && (fsst.is_some() || *k <= r.len())
+        {
+            let b = self.body();
+            let t = self.spec.data_type;
+            let use_memo = *k <= r.len();
+            let mut memo: Vec<Option<Value>> = if use_memo { vec![None; *k] } else { Vec::new() };
+            let mut scratch = Vec::new();
+            validity.reserve(r.len());
+            let mut result = Ok(());
+            for i in r {
+                if !self.is_valid(i) {
+                    if folding && let Some(f) = fused.as_deref_mut() {
+                        f.nulls += 1;
+                    }
+                    validity.push(data.push_value(&Value::Null));
+                    continue;
+                }
+                let code = match self.code(b, *codes, *width, j, *k) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                };
+                if folding && let Some(f) = fused.as_deref_mut() {
+                    f.fold_code(code);
+                }
+                if use_memo {
+                    if memo[code].is_none() {
+                        let decoded =
+                            slice_at(b, offsets, bytes, code, "DICT offsets").and_then(|raw| {
+                                if let Some(table) = fsst {
+                                    let dec = table.decompress_slice(raw, &mut scratch)?;
+                                    text_value(t, dec)
+                                } else {
+                                    text_value(t, raw)
+                                }
+                            });
+                        match decoded {
+                            Ok(val) => memo[code] = Some(val),
+                            Err(e) => {
+                                result = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    let val = memo[code].as_ref().expect("populated");
+                    validity.push(data.push_value(val));
+                } else {
+                    let decoded =
+                        slice_at(b, offsets, bytes, code, "DICT offsets").and_then(|raw| {
+                            if let Some(table) = fsst {
+                                let dec = table.decompress_slice(raw, &mut scratch)?;
+                                text_value(t, dec)
+                            } else {
+                                text_value(t, raw)
+                            }
+                        });
+                    match decoded {
+                        Ok(val) => validity.push(data.push_value(&val)),
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if folding && let Some(f) = fused {
+                f.folded(end, result.is_ok());
+            }
+            out.debug_assert_parts();
+            return result;
+        }
         // A DICT Int64 slot over at least as many slots as entries: each entry used is decoded
         // and checked (G12) once, its value shared by the slots holding it.
         if let (
@@ -2058,32 +2663,53 @@ impl ValueChunk {
     /// A chunk value rule (G9, G12).
     pub fn dict_text_matches(&self, filter: &TextFilter) -> Result<Option<Arc<[bool]>>, String> {
         let Data::DictText {
-            k, offsets, bytes, ..
+            k,
+            fsst,
+            offsets,
+            bytes,
+            ..
         } = &self.data
         else {
             return Ok(None);
         };
         let b = self.body();
         let data_bytes = &b[bytes.clone()];
-        let dict_str =
-            std::str::from_utf8(data_bytes).map_err(|_| "G12: invalid UTF-8".to_owned())?;
         let total = data_bytes.len() as u64;
         let mut entry_pass = Vec::with_capacity(*k);
         let mut lo = 0usize;
-        for_each_offset(b, offsets, |hi_u64| {
-            if hi_u64 < lo as u64 || hi_u64 > total {
-                return Err(format!(
-                    "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
-                ));
-            }
-            let hi = hi_u64 as usize;
-            if !dict_str.is_char_boundary(hi) {
-                return Err("G12: invalid UTF-8".to_owned());
-            }
-            entry_pass.push(filter.matches_str(&dict_str[lo..hi]));
-            lo = hi;
-            Ok(())
-        })?;
+        if let Some(table) = fsst {
+            let mut scratch = Vec::new();
+            for_each_offset(b, offsets, |hi_u64| {
+                if hi_u64 < lo as u64 || hi_u64 > total {
+                    return Err(format!(
+                        "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                    ));
+                }
+                let hi = hi_u64 as usize;
+                let dec = table.decompress_slice(&data_bytes[lo..hi], &mut scratch)?;
+                let s = std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                entry_pass.push(filter.matches_str(s));
+                lo = hi;
+                Ok(())
+            })?;
+        } else {
+            let dict_str =
+                std::str::from_utf8(data_bytes).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+            for_each_offset(b, offsets, |hi_u64| {
+                if hi_u64 < lo as u64 || hi_u64 > total {
+                    return Err(format!(
+                        "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
+                    ));
+                }
+                let hi = hi_u64 as usize;
+                if !dict_str.is_char_boundary(hi) {
+                    return Err("G12: invalid UTF-8".to_owned());
+                }
+                entry_pass.push(filter.matches_str(&dict_str[lo..hi]));
+                lo = hi;
+                Ok(())
+            })?;
+        }
         Ok(Some(entry_pass.into()))
     }
 
@@ -2144,10 +2770,12 @@ impl ValueChunk {
         let res: Result<(), String> = match &self.data {
             Data::DictText {
                 k,
+                fsst,
                 offsets,
                 bytes,
                 width,
                 codes,
+                ..
             } => (|| {
                 let owned_pass;
                 let entry_pass: &[bool] = match dict_pass {
@@ -2171,6 +2799,7 @@ impl ValueChunk {
                 } else {
                     Vec::new()
                 };
+                let mut scratch = Vec::new();
                 let f = if folding { fused.as_deref_mut() } else { None };
                 if self.validity.is_none() {
                     let w = usize::from(*width);
@@ -2193,9 +2822,16 @@ impl ValueChunk {
                                     Some(s) => Arc::clone(s),
                                     None => {
                                         let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
-                                        let st = std::str::from_utf8(raw)
-                                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
-                                        let arc: Arc<str> = Arc::from(st);
+                                        let arc: Arc<str> = if let Some(table) = fsst {
+                                            table.decompress_into(raw, &mut scratch)?;
+                                            let st = std::str::from_utf8(&scratch)
+                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                            Arc::from(st)
+                                        } else {
+                                            let st = std::str::from_utf8(raw)
+                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                            Arc::from(st)
+                                        };
                                         entry_arcs[c] = Some(Arc::clone(&arc));
                                         arc
                                     }
@@ -2247,9 +2883,16 @@ impl ValueChunk {
                                     Some(s) => Arc::clone(s),
                                     None => {
                                         let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
-                                        let st = std::str::from_utf8(raw)
-                                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
-                                        let arc: Arc<str> = Arc::from(st);
+                                        let arc: Arc<str> = if let Some(table) = fsst {
+                                            table.decompress_into(raw, &mut scratch)?;
+                                            let st = std::str::from_utf8(&scratch)
+                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                            Arc::from(st)
+                                        } else {
+                                            let st = std::str::from_utf8(raw)
+                                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                            Arc::from(st)
+                                        };
                                         entry_arcs[c] = Some(Arc::clone(&arc));
                                         arc
                                     }
@@ -2444,7 +3087,76 @@ impl ValueChunk {
                 }
                 Ok(())
             })(),
-            _ => unreachable!("Text slot has DictText or Plain encoding"),
+            Data::Fsst {
+                table,
+                offsets,
+                bytes,
+            } => (|| {
+                let data_bytes = &b[bytes.clone()];
+                let total = data_bytes.len() as u64;
+                let mut prev_off = offsets.get(b, p_start, "FSST offsets")?;
+                let end_byte = offsets.get(b, p_end, "FSST offsets")?;
+                if prev_off > end_byte || end_byte > total {
+                    return Err(format!(
+                        "G9: FSST offsets: offsets {prev_off}..{end_byte} of {total}"
+                    ));
+                }
+                let mut scratch = Vec::new();
+                if self.validity.is_none() {
+                    let mut p = p_start;
+                    for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
+                        if hi_u64 < prev_off || hi_u64 > end_byte {
+                            return Err(format!(
+                                "G9: FSST offsets: offsets {prev_off}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let dec = table.decompress_slice(
+                            &data_bytes[prev_off as usize..hi_u64 as usize],
+                            &mut scratch,
+                        )?;
+                        let s = std::str::from_utf8(dec)
+                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                        if filter.matches_str(s) {
+                            kept.push(p - r.start);
+                            if let Some(col) = out.as_deref_mut() {
+                                col.push(&Value::text(s));
+                            }
+                        }
+                        prev_off = hi_u64;
+                        p += 1;
+                        Ok(())
+                    })?;
+                } else {
+                    let mut slot = r.start;
+                    for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
+                        while !self.is_valid(slot) {
+                            slot += 1;
+                        }
+                        if hi_u64 < prev_off || hi_u64 > end_byte {
+                            return Err(format!(
+                                "G9: FSST offsets: offsets {prev_off}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let dec = table.decompress_slice(
+                            &data_bytes[prev_off as usize..hi_u64 as usize],
+                            &mut scratch,
+                        )?;
+                        let s = std::str::from_utf8(dec)
+                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                        if filter.matches_str(s) {
+                            kept.push(slot - r.start);
+                            if let Some(col) = out.as_deref_mut() {
+                                col.push(&Value::text(s));
+                            }
+                        }
+                        prev_off = hi_u64;
+                        slot += 1;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })(),
+            _ => unreachable!("Text slot has DictText, Plain, or Fsst encoding"),
         };
 
         if folding && let Some(f) = fused {
@@ -2478,13 +3190,16 @@ impl ValueChunk {
         match &self.data {
             Data::DictText {
                 k,
+                fsst,
                 offsets,
                 bytes,
                 width,
                 codes,
+                ..
             } => {
                 // Lazy per-entry cache: `None` = untested, `Some((pass, opt_arc))`.
                 let mut cache: Vec<Option<(bool, Option<Arc<str>>)>> = vec![None; *k];
+                let mut scratch = Vec::new();
                 for (x, &slot) in sel.iter().enumerate() {
                     let i = slot as usize;
                     if !self.is_valid(i) {
@@ -2497,8 +3212,14 @@ impl ValueChunk {
                         Some(e) => e,
                         slot_ref @ None => {
                             let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
-                            let s = std::str::from_utf8(raw)
-                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                            let s = if let Some(table) = fsst {
+                                let dec = table.decompress_slice(raw, &mut scratch)?;
+                                std::str::from_utf8(dec)
+                                    .map_err(|_| "G12: invalid UTF-8".to_owned())?
+                            } else {
+                                std::str::from_utf8(raw)
+                                    .map_err(|_| "G12: invalid UTF-8".to_owned())?
+                            };
                             let pass = filter.matches_str(s);
                             let arc = (pass && out.is_some()).then(|| Arc::from(s));
                             slot_ref.insert((pass, arc))
@@ -2533,7 +3254,32 @@ impl ValueChunk {
                     }
                 }
             }
-            _ => unreachable!("Text slot has DictText or Plain encoding"),
+            Data::Fsst {
+                table,
+                offsets,
+                bytes,
+            } => {
+                let mut scratch = Vec::new();
+                for (x, &slot) in sel.iter().enumerate() {
+                    let i = slot as usize;
+                    if !self.is_valid(i) {
+                        continue;
+                    }
+                    evaluated += 1;
+                    let p = self.data_index(i);
+                    let raw = slice_at(b, offsets, bytes, p, "FSST offsets")?;
+                    let dec = table.decompress_slice(raw, &mut scratch)?;
+                    let s =
+                        std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    if filter.matches_str(s) {
+                        kept.push(x);
+                        if let Some(col) = out.as_deref_mut() {
+                            col.push(&Value::text(s));
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("Text slot has DictText, Plain, or Fsst encoding"),
         }
         Ok(evaluated)
     }
@@ -2656,7 +3402,12 @@ impl ValueChunk {
     /// As [`ValueChunk::text_dict`].
     pub fn text_dict_after(&self, last: Option<&DictEntries>) -> Result<Option<ChunkDict>, String> {
         let Data::DictText {
-            k, offsets, bytes, ..
+            k,
+            fsst,
+            dict_region_start,
+            offsets,
+            bytes,
+            ..
         } = &self.data
         else {
             return Ok(None);
@@ -2665,8 +3416,8 @@ impl ValueChunk {
             return Ok(None);
         }
         let b = self.body();
-        // The offsets' FOR header (base and width, 9 bytes), their packed values and the text.
-        let region = &b[offsets.at - 9..bytes.end];
+        // The dictionary bytes (optional FSST table, offsets FOR header + packed values, and payload).
+        let region = &b[*dict_region_start..bytes.end];
         if let Some(last) = last
             && last.entries.len() == *k
             && *last.region == *region
@@ -2678,9 +3429,15 @@ impl ValueChunk {
             }));
         }
         let mut entries: Vec<Arc<str>> = Vec::with_capacity(*k);
+        let mut scratch = Vec::new();
         for c in 0..*k {
             let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
-            let s = std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+            let s = if let Some(table) = fsst {
+                let dec = table.decompress_slice(raw, &mut scratch)?;
+                std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?
+            } else {
+                std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?
+            };
             if entries.last().is_some_and(|last| last.as_ref() >= s) {
                 return Ok(None);
             }
@@ -3064,6 +3821,48 @@ fn slice_lt(a: &[u8], b: &[u8]) -> bool {
     a.len() < b.len()
 }
 
+/// Binary-searches sorted RLE run ends (`0 < ends[0] < ... < ends[runs - 1] == q`) for the
+/// run containing non-NULL index `j`. Total even on unverified structural chunks.
+fn rle_run_of(b: &[u8], ends: &ForHdr, runs: usize, j: usize) -> Result<usize, String> {
+    let target = j as u64;
+    let mut lo = 0usize;
+    let mut hi = runs;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let e = ends.get(b, mid, "RLE ends")?;
+        if e <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= runs {
+        return Err(format!("G7: RLE index {j} past all {runs} runs"));
+    }
+    Ok(lo)
+}
+
+/// Encodes FSST-compressed values: `FsstTable | FOR_u64(n + 1) offsets | compressed bytes`.
+fn fsst_encode_slice(values: &[&[u8]]) -> Option<Vec<u8>> {
+    let total: usize = values.iter().map(|v| v.len()).sum();
+    if total < FSST_MIN_BYTES {
+        return None;
+    }
+    let encoder = FsstEncoder::train(values)?;
+    let mut offsets = Vec::with_capacity(values.len() + 1);
+    let mut payload = Vec::with_capacity(total / 2);
+    offsets.push(0u64);
+    for v in values {
+        encoder.compress_one(v, &mut payload);
+        offsets.push(payload.len() as u64);
+    }
+    let mut data = Vec::with_capacity(1024 + payload.len() + values.len() * 2);
+    encoder.table().encode(&mut data);
+    put_for_u64(&offsets, &mut data);
+    data.extend_from_slice(&payload);
+    Some(data)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The writer
 
@@ -3081,6 +3880,28 @@ fn candidates(t: PhysicalType, values: &Column) -> Vec<(Encoding, Vec<u8>)> {
             put_for_u64(&biased, &mut data);
             out.push((Encoding::For, data));
             if q > 0 {
+                // RLE candidate when at least one adjacent pair repeats (otherwise RLE is strictly
+                // larger than FOR by the run-count + run-ends header).
+                let mut ends = Vec::new();
+                let mut run_vals = Vec::new();
+                let mut cur = biased[0];
+                for (idx, &x) in biased.iter().enumerate().skip(1) {
+                    if x != cur {
+                        ends.push(idx as u64);
+                        run_vals.push(cur);
+                        cur = x;
+                    }
+                }
+                ends.push(q as u64);
+                run_vals.push(cur);
+                if ends.len() < q {
+                    let mut data = Vec::new();
+                    data.extend_from_slice(&u32::try_from(ends.len()).expect("fits").to_le_bytes());
+                    put_for_u64(&ends, &mut data);
+                    put_for_u64(&run_vals, &mut data);
+                    out.push((Encoding::Rle, data));
+                }
+
                 let mut entries = biased.clone();
                 entries.sort_unstable();
                 entries.dedup();
@@ -3107,25 +3928,64 @@ fn candidates(t: PhysicalType, values: &Column) -> Vec<(Encoding, Vec<u8>)> {
             let mut data = Vec::new();
             put_bitmap(present.iter().map(|i| v[*i]), &mut data);
             out.push((Encoding::Bool, data));
+            if q > 0 {
+                let first = v[present[0]];
+                let mut ends = Vec::new();
+                let mut cur = first;
+                for (idx, &p) in present.iter().enumerate().skip(1) {
+                    let val = v[p];
+                    if val != cur {
+                        ends.push(idx as u64);
+                        cur = val;
+                    }
+                }
+                ends.push(q as u64);
+                if ends.len() < q {
+                    let mut data = Vec::new();
+                    data.extend_from_slice(&u32::try_from(ends.len()).expect("fits").to_le_bytes());
+                    put_for_u64(&ends, &mut data);
+                    data.push(u8::from(first));
+                    out.push((Encoding::Rle, data));
+                }
+            }
         }
         (_, PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes) => {
             let strings: Vec<Value> = present.iter().map(|i| values.get(*i)).collect();
             let raw: Vec<&[u8]> = strings.iter().map(text_bytes).collect();
             out.push((Encoding::Plain, offsets_and_bytes(&raw)));
             if q > 0 {
+                if let Some(fsst_data) = fsst_encode_slice(&raw) {
+                    out.push((Encoding::Fsst, fsst_data));
+                }
                 let mut entries = raw.clone();
                 entries.sort_unstable();
                 entries.dedup();
                 let width = width_of((entries.len() - 1) as u64);
+                let mut packed_codes = Vec::with_capacity(packed_len(q, width));
+                let codes = raw
+                    .iter()
+                    .map(|x| entries.binary_search(x).expect("an entry") as u64);
+                pack(codes, width, &mut packed_codes);
+
                 let mut data = Vec::new();
                 data.extend_from_slice(&u32::try_from(entries.len()).expect("fits").to_le_bytes());
                 data.extend_from_slice(&offsets_and_bytes(&entries));
                 data.push(width);
-                let codes = raw
-                    .iter()
-                    .map(|x| entries.binary_search(x).expect("an entry") as u64);
-                pack(codes, width, &mut data);
+                data.extend_from_slice(&packed_codes);
                 out.push((Encoding::Dict, data));
+
+                if entries.len() < q
+                    && let Some(fsst_entries) = fsst_encode_slice(&entries)
+                {
+                    let mut df = Vec::with_capacity(5 + fsst_entries.len() + packed_codes.len());
+                    df.extend_from_slice(
+                        &u32::try_from(entries.len()).expect("fits").to_le_bytes(),
+                    );
+                    df.extend_from_slice(&fsst_entries);
+                    df.push(width);
+                    df.extend_from_slice(&packed_codes);
+                    out.push((Encoding::DictFsst, df));
+                }
             }
         }
         (data, t) => panic!("a {t:?} slot from column data {data:?}"),
@@ -3160,8 +4020,8 @@ fn offsets_and_bytes(values: &[&[u8]]) -> Vec<u8> {
 }
 
 /// Encodes one slot of a group (`values` holds its puts in entry order, NULLs by validity),
-/// choosing the smallest admissible encoding with ties FOR, FLOAT, BOOL < RLE < DICT < PLAIN.
-/// Writes `encoding u8 | nulls u8 | [validity] | data | crc u32`. Dispatch by
+/// choosing the smallest admissible encoding with ties FOR, FLOAT, BOOL < RLE < DICT < DICT_FSST
+/// < FSST < PLAIN. Writes `encoding u8 | nulls u8 | [validity] | data | crc u32`. Dispatch by
 /// `PhysicalType`.
 ///
 /// # Panics
@@ -3181,7 +4041,9 @@ pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Enco
         Encoding::For | Encoding::Float | Encoding::Bool => 0,
         Encoding::Rle => 1,
         Encoding::Dict => 2,
-        Encoding::Plain => 3,
+        Encoding::DictFsst => 3,
+        Encoding::Fsst => 4,
+        Encoding::Plain => 5,
     };
     let (encoding, data) = candidates(t, values)
         .into_iter()

@@ -481,7 +481,9 @@ impl CheckedChunk {
         (match self {
             CheckedChunk::Keys(k) => base + k.encoded_len(),
             CheckedChunk::Kinds(k) => base + k.encoded_len() + 4 * k.rank_len(),
-            CheckedChunk::Slot(v) => base + v.encoded_len() + 4 * v.len().div_ceil(512),
+            CheckedChunk::Slot(v) => {
+                base + v.encoded_len() + 4 * v.len().div_ceil(512) + v.extra_heap_bytes()
+            }
         }) as u64
     }
 
@@ -1283,9 +1285,12 @@ impl RawGroup {
                 spec.data_type.physical(),
                 PhysicalType::Text | PhysicalType::Json
             )
-            && chunk.encoding() == crate::encoding::Encoding::Plain
+            && matches!(
+                chunk.encoding(),
+                crate::encoding::Encoding::Plain | crate::encoding::Encoding::Fsst
+            )
         {
-            // PLAIN Text and Json are exempt from the fused G13 (R4-M4): checked here.
+            // PLAIN and FSST Text/Json are exempt from the fused G13 (R4-M4): checked here.
             chunk
                 .check_zone(zone)
                 .map_err(|e| format!("slot {c}: {e}"))?;

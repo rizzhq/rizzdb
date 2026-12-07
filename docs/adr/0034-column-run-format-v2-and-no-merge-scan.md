@@ -308,3 +308,13 @@ The body above is unchanged. What it says that is no longer true:
   (once per chunk while it stays cached). Several scans of different columns can together
   turn the cache over; each alone cannot take more than a quarter.
 
+### 2026-12-07, ISS-0135
+
+- **Changed (decision 4, typed encodings):**
+  - Restores **`Encoding::Rle` (byte 6)** for `I64` and `Bool` (`q > 0`): `runs u32 | FOR_u64(runs) ends | FOR_i64(runs) values` (for `I64`) or `first u8` (for `Bool`, since canonical merged runs alternate). Random access is O(log runs) by binary search on `ends`; `decode_range` walks runs linearly; full and fused checks verify canonical `ends` (`0 < ends[0] < ... < ends[runs - 1] == q`), merged adjacent runs, G12 type range, and G13 zone.
+  - Adds **`Encoding::Fsst` (byte 7)** for `Text`, `Json`, and `Bytes` (`q > 0`): `FsstTable | FOR_u64(q + 1) offsets | compressed bytes`, where `FsstTable` stores `n_syms u8 (1..=255) | lens[n_syms] (1..=8) | sym_bytes` and `0xFF` escapes a literal byte. Each value decompresses independently in O(output len); `ValueChunk::extra_heap_bytes` charges `size_of::<FsstTable>()` to the block cache.
+  - Adds **`Encoding::DictFsst` (byte 8)** for `Text`, `Json`, and `Bytes` (`q > 0`): `k u32 | FsstTable | FOR_u64(k + 1) offsets | compressed dict bytes | width u8 | packed(q codes)`. Preserves every `DictText` optimization (dictionary-code batches, `text_dict_after` deduplication across groups, per-entry `LIKE` evaluation, and G13 zone derivation from min/max codes).
+  - Tie-break order in `encode_slot` (smallest byte length always wins first): `For | Float | Bool < Rle < Dict < DictFsst < Fsst < Plain`.
+- **Why:** High- and medium-cardinality string/JSON chunks fell back to uncompressed `PLAIN` or large uncompressed `DICT` payloads, leaving ~5× raw compression headroom on disk (`docs/experiments/perf-audit-2026-12.md`), and sorted/low-run integer and boolean columns had no run-length encoding.
+
+

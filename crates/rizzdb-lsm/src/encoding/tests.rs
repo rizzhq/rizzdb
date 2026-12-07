@@ -216,7 +216,9 @@ proptest! {
             Encoding::For | Encoding::Float | Encoding::Bool => 0,
             Encoding::Rle => 1,
             Encoding::Dict => 2,
-            Encoding::Plain => 3,
+            Encoding::DictFsst => 3,
+            Encoding::Fsst => 4,
+            Encoding::Plain => 5,
         };
         let best = lengths.iter().min_by_key(|(e, l)| (*l, rank(*e))).unwrap().0;
         let mut out = Vec::new();
@@ -519,7 +521,8 @@ fn check_modes() {
     let mut flipped = good.to_vec();
     flipped[3] ^= 1;
     structural(flipped.into(), ints, 2, "G1");
-    // G6: an unknown byte; FOR for Text; DICT where q = 0 needs the base encoding; RLE.
+    // G6: an unknown byte; FOR for Text; DICT/RLE where q = 0 needs the base encoding;
+    // RLE on Text; FSST/DictFsst on Int64.
     structural(resealed(&good, |b| b[0] = 9), ints, 2, "G6");
     structural(resealed(&good, |b| b[0] = 1), text, 2, "G6");
     let nulls = spec(DataType::Int64, true);
@@ -529,7 +532,15 @@ fn check_modes() {
         1,
         "G6",
     );
-    structural(resealed(&good, |b| b[0] = 6), ints, 2, "G6");
+    structural(
+        resealed(&encode(nulls, &[Value::Null]).1, |b| b[0] = 6),
+        nulls,
+        1,
+        "G6",
+    );
+    structural(resealed(&good, |b| b[0] = 6), text, 2, "G6");
+    structural(resealed(&good, |b| b[0] = 7), ints, 2, "G6");
+    structural(resealed(&good, |b| b[0] = 8), ints, 2, "G6");
     // G7 S: width 65; F: a non-minimal width.
     structural(resealed(&good, |b| b[10] = 65), ints, 2, "G7");
     let wide = resealed(&good, |b| {
@@ -1015,7 +1026,67 @@ fn fused_check_folds_contiguous_slices() {
             );
         }
     }
-    for e in ["For", "Float", "Bool", "Dict", "Plain"] {
+    // Extra targeted cases so Plain (short unique text), Rle (runny I64 + Bool), and DictFsst
+    // (repeated structured payloads) are all folded and verified through FusedCheck.
+    let extra_cases: Vec<(ColumnSpec, Vec<Value>)> = vec![
+        (
+            spec(DataType::Text, true),
+            (0..12)
+                .map(|j| {
+                    if j % 5 == 0 {
+                        Value::Null
+                    } else {
+                        Value::text(&format!("p{j}"))
+                    }
+                })
+                .collect(),
+        ),
+        (
+            spec(DataType::Int64, true),
+            (0..2_000)
+                .map(|j| {
+                    if j % 97 == 0 {
+                        Value::Null
+                    } else {
+                        i((j / 250) as i64 * 1_000_000)
+                    }
+                })
+                .collect(),
+        ),
+        (
+            spec(DataType::Bool, false),
+            (0..2_000).map(|j| Value::Bool((j / 200) % 2 == 0)).collect(),
+        ),
+        (
+            spec(DataType::Text, false),
+            (0..2_000)
+                .map(|j| {
+                    Value::text(&format!(
+                        r#"{{"event":"checkout","region":"eu-central","sku":"SKU-{:04}","note":"fulfillment"}}"#,
+                        j % 200
+                    ))
+                })
+                .collect(),
+        ),
+    ];
+    for (s, values) in extra_cases {
+        let (e, bytes) = encode(s, &values);
+        encodings.insert(format!("{e:?}"));
+        let puts = u32::try_from(values.len()).unwrap();
+        ValueChunk::full(bytes.clone(), s, puts).expect("a full check");
+        let c = ValueChunk::structural(bytes, s, puts).unwrap();
+        let zone = zone_of(s.data_type, &values);
+        for step in [1, 7, 1_024] {
+            for mode in [SliceMode::Decode, SliceMode::Select, SliceMode::Mixed] {
+                let got = fold(&c, step, mode, zone.as_ref())
+                    .unwrap_or_else(|err| panic!("{e:?} {step} {mode:?}: {err}"));
+                assert_eq!(got, values, "{e:?} {step} {mode:?}");
+            }
+        }
+    }
+    for e in [
+        "For", "Float", "Bool", "Dict", "Plain", "Rle", "Fsst", "DictFsst",
+    ] {
         assert!(encodings.contains(e), "{e} folded: {encodings:?}");
     }
 
@@ -2068,11 +2139,65 @@ fn select_text_equals_decode_then_filter() {
         ("%%", true),
     ];
 
+    // Short unique strings (< FSST_MIN_BYTES) exercise Plain; longer unique strings exercise Fsst;
+    // structured repeated strings exercise DictFsst; short repeated strings exercise Dict.
+    let short_plain_vals: Vec<Value> = (0..70)
+        .map(|k| match k {
+            0 | 18 | 66 => Value::Null,
+            1 => Value::text("kiba"),
+            2 => Value::text("čř1"),
+            3 => Value::text("pref-1"),
+            4 => Value::text("1-end"),
+            5 => Value::text("abcd"),
+            _ => Value::text(&format!("x{k}")),
+        })
+        .collect();
+    let short_plain_nn: Vec<Value> = short_plain_vals
+        .iter()
+        .map(|v| match v {
+            Value::Null => Value::text("p0"),
+            other => other.clone(),
+        })
+        .collect();
+    let dict_fsst_vals: Vec<Value> = (0..800)
+        .map(|k| {
+            if k % 17 == 0 {
+                Value::Null
+            } else {
+                let b = k % 40;
+                let tag = match b % 5 {
+                    0 => "kiba",
+                    1 => "abcd",
+                    2 => "čř",
+                    3 => "row-end",
+                    _ => "plain",
+                };
+                Value::text(&format!(
+                    r#"{{"prefix":"pref-val","bucket":"b{:02}","marker":"{}","payload":"standard fulfillment text-end"}}"#,
+                    b, tag
+                ))
+            }
+        })
+        .collect();
+    let dict_fsst_nn: Vec<Value> = dict_fsst_vals
+        .iter()
+        .map(|v| match v {
+            Value::Null => Value::text(
+                r#"{"prefix":"pref-val","bucket":"b99","marker":"kiba","payload":"standard fulfillment text-end"}"#,
+            ),
+            other => other.clone(),
+        })
+        .collect();
+
     for (name, nullable, vals, want_enc) in [
-        ("plain-null", true, &plain_vals, Encoding::Plain),
-        ("plain-nn", false, &plain_non_null, Encoding::Plain),
+        ("plain-null", true, &short_plain_vals, Encoding::Plain),
+        ("plain-nn", false, &short_plain_nn, Encoding::Plain),
+        ("fsst-null", true, &plain_vals, Encoding::Fsst),
+        ("fsst-nn", false, &plain_non_null, Encoding::Fsst),
         ("dict-null", true, &dict_vals, Encoding::Dict),
         ("dict-nn", false, &dict_non_null, Encoding::Dict),
+        ("dict-fsst-null", true, &dict_fsst_vals, Encoding::DictFsst),
+        ("dict-fsst-nn", false, &dict_fsst_nn, Encoding::DictFsst),
     ] {
         let s = spec(DataType::Text, nullable);
         let (enc, bytes) = encode(s, vals);
@@ -2168,4 +2293,127 @@ fn select_text_equals_decode_then_filter() {
             }
         }
     }
+}
+
+#[test]
+fn rle_fsst_and_dict_fsst_rules_ratios_and_dict_reuse() {
+    // 1. RLE Int64: 10 runs of 400 values each across a wide range -> RLE beats FOR and DICT.
+    let i64_vals: Vec<Value> = (0..4_000)
+        .map(|k| i((k / 400) as i64 * 100_000_000))
+        .collect();
+    let s_i64 = spec(DataType::Int64, false);
+    let (e_i64, b_i64) = encode(s_i64, &i64_vals);
+    assert_eq!(e_i64, Encoding::Rle);
+    assert!(
+        b_i64.len() < 150,
+        "RLE i64 should be tiny, got {}",
+        b_i64.len()
+    );
+    let z_i64 = zone_of(DataType::Int64, &i64_vals);
+    let c_i64 = ValueChunk::full_zoned(b_i64, s_i64, 4_000, z_i64.as_ref()).unwrap();
+    for idx in [0, 399, 400, 1999, 3999] {
+        assert_eq!(c_i64.get(idx).unwrap(), i64_vals[idx]);
+    }
+
+    // 2. RLE Bool: alternating blocks of 500 -> RLE beats raw 500-byte bitmap by > 10x.
+    let bool_vals: Vec<Value> = (0..4_000)
+        .map(|k| Value::Bool((k / 500) % 2 == 1))
+        .collect();
+    let s_bool = spec(DataType::Bool, false);
+    let (e_bool, b_bool) = encode(s_bool, &bool_vals);
+    assert_eq!(e_bool, Encoding::Rle);
+    assert!(
+        b_bool.len() < 50,
+        "RLE bool should be tiny, got {}",
+        b_bool.len()
+    );
+    let z_bool = zone_of(DataType::Bool, &bool_vals);
+    let c_bool = ValueChunk::full_zoned(b_bool, s_bool, 4_000, z_bool.as_ref()).unwrap();
+    for idx in [0, 499, 500, 3999] {
+        assert_eq!(c_bool.get(idx).unwrap(), bool_vals[idx]);
+    }
+
+    // 3. RLE canonical rejections: adjacent equal runs, non-ascending ends, invalid bool first.
+    let mut bad_adj = vec![Encoding::Rle as u8, 0];
+    bad_adj.extend_from_slice(&2u32.to_le_bytes());
+    put_for_u64(&[2, 4], &mut bad_adj);
+    put_for_u64(&[bias(7), bias(7)], &mut bad_adj);
+    let len0 = bad_adj.len();
+    seal(&mut bad_adj, 0);
+    assert!(len0 > 0);
+    let err = ValueChunk::full(bad_adj.into(), s_i64, 4).unwrap_err();
+    assert!(err.starts_with("G7"), "adjacent equal RLE: {err}");
+
+    let mut bad_ends = vec![Encoding::Rle as u8, 0];
+    bad_ends.extend_from_slice(&2u32.to_le_bytes());
+    put_for_u64(&[4, 4], &mut bad_ends);
+    put_for_u64(&[bias(1), bias(2)], &mut bad_ends);
+    seal(&mut bad_ends, 0);
+    let err = ValueChunk::full(bad_ends.into(), s_i64, 4).unwrap_err();
+    assert!(err.starts_with("G7"), "non-ascending RLE ends: {err}");
+
+    let mut bad_bool = vec![Encoding::Rle as u8, 0];
+    bad_bool.extend_from_slice(&1u32.to_le_bytes());
+    put_for_u64(&[4], &mut bad_bool);
+    bad_bool.push(2); // invalid bool first byte
+    seal(&mut bad_bool, 0);
+    let err = ValueChunk::structural(bad_bool.into(), s_bool, 4).unwrap_err();
+    assert!(err.starts_with("G7"), "invalid RLE bool first: {err}");
+
+    // 4. FSST on unique structured JSON payloads: > 3x smaller than PLAIN.
+    let fsst_vals: Vec<Value> = (0..1_000)
+        .map(|k| {
+            Value::text(&format!(
+                r#"{{"event":"checkout","region":"eu-central","order_id":{k:08},"detail":"standard fulfillment payload"}}"#
+            ))
+        })
+        .collect();
+    let s_txt = spec(DataType::Text, false);
+    let (e_fsst, b_fsst) = encode(s_txt, &fsst_vals);
+    assert_eq!(e_fsst, Encoding::Fsst);
+    let raw_bytes: usize = fsst_vals
+        .iter()
+        .map(|v| match v {
+            Value::Text(s) => s.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        raw_bytes > b_fsst.len() * 3,
+        "expected >3x FSST compression: raw={raw_bytes}, enc={}",
+        b_fsst.len()
+    );
+    let z_fsst = zone_of(DataType::Text, &fsst_vals);
+    let c_fsst = ValueChunk::full_zoned(b_fsst, s_txt, 1_000, z_fsst.as_ref()).unwrap();
+    for idx in [0, 17, 500, 999] {
+        assert_eq!(c_fsst.get(idx).unwrap(), fsst_vals[idx]);
+    }
+
+    // 5. DictFsst on repeated structured payloads + text_dict_after reuse across two chunks.
+    let df_vals: Vec<Value> = (0..2_000)
+        .map(|k| {
+            Value::text(&format!(
+                r#"{{"event":"checkout","region":"eu-central","sku":"SKU-{:04}","note":"standard fulfillment payload"}}"#,
+                k % 150
+            ))
+        })
+        .collect();
+    let (e_df, b_df) = encode(s_txt, &df_vals);
+    assert_eq!(e_df, Encoding::DictFsst);
+    let z_df = zone_of(DataType::Text, &df_vals);
+    let c_df1 = ValueChunk::full_zoned(b_df.clone(), s_txt, 2_000, z_df.as_ref()).unwrap();
+    let c_df2 = ValueChunk::full_zoned(b_df, s_txt, 2_000, z_df.as_ref()).unwrap();
+    assert_eq!(c_df1.text_dict_entries(), Some(150));
+    let d1 = c_df1.text_dict().unwrap().expect("DictFsst text_dict");
+    let kept = d1.kept();
+    let d2 = c_df2
+        .text_dict_after(Some(&kept))
+        .unwrap()
+        .expect("DictFsst text_dict_after");
+    assert!(Arc::ptr_eq(d1.entries(), d2.entries()));
+    let mut code_col = d1.column(2_000);
+    c_df1
+        .decode_codes(0..2_000, &d1, &mut code_col, None)
+        .unwrap();
+    assert_eq!(decoded_of(&code_col), df_vals);
 }
