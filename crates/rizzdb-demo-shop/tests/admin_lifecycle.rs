@@ -442,23 +442,39 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     assert_eq!(st, 200, "{sc2}");
     assert_eq!(sc2["customer"]["id"], cid);
 
-    // 11. Admin SQL pagination across all unified management tables.
+    // 11. Keyset cursor pagination (?after= / ?before=, zero OFFSET) across all unified tables,
+    //     including composite (stock, id) ordering and FTS relevance rank cursors.
     for (endpoint, list_key) in [
         ("/api/products?view=table&", "products"),
+        ("/api/products?view=table&stock=low&", "products"),
+        ("/api/products?view=table&q=NordTech&", "products"),
         ("/api/orders?", "orders"),
         ("/api/inventory?", "products"),
         ("/api/shipments?", "shipments"),
         ("/api/customers?", "customers"),
         ("/api/reviews?", "reviews"),
     ] {
-        let (st1, p1) = http_json(addr, "GET", &format!("{endpoint}page=1&limit=5"), None);
+        let (st1, p1) = http_json(addr, "GET", &format!("{endpoint}limit=5"), None);
         assert_eq!(st1, 200, "{endpoint} p1: {p1}");
-        let (st2, p2) = http_json(addr, "GET", &format!("{endpoint}page=2&limit=5"), None);
-        assert_eq!(st2, 200, "{endpoint} p2: {p2}");
-        assert_eq!(p1["page"], 1);
-        assert_eq!(p2["page"], 2);
+        assert_eq!(p1["has_prev"], false, "{endpoint} p1 has_prev: {p1}");
+        assert!(
+            p1["prev_cursor"].is_null(),
+            "{endpoint} p1 prev_cursor: {p1}"
+        );
+        assert_eq!(p1["has_more"], true, "{endpoint} p1 has_more: {p1}");
         assert!(p1["total"].as_u64().unwrap() > 5, "{endpoint}: {p1}");
-        assert!(p1["total_pages"].as_u64().unwrap() > 1, "{endpoint}: {p1}");
+        let next1 = p1["next_cursor"].as_str().unwrap();
+
+        let (st2, p2) = http_json(
+            addr,
+            "GET",
+            &format!("{endpoint}limit=5&after={next1}"),
+            None,
+        );
+        assert_eq!(st2, 200, "{endpoint} p2: {p2}");
+        assert_eq!(p2["has_prev"], true, "{endpoint} p2 has_prev: {p2}");
+        let prev2 = p2["prev_cursor"].as_str().unwrap();
+
         let ids1: Vec<i64> = p1[list_key]
             .as_array()
             .unwrap()
@@ -479,6 +495,27 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
                 "{endpoint} page 2 overlapped with page 1: p1={ids1:?} p2={ids2:?}"
             );
         }
+
+        // Backward seek (?before=prev2) must round-trip to the exact page 1 rows with has_prev=false.
+        let (st_back, pb) = http_json(
+            addr,
+            "GET",
+            &format!("{endpoint}limit=5&before={prev2}"),
+            None,
+        );
+        assert_eq!(st_back, 200, "{endpoint} back: {pb}");
+        assert_eq!(pb["has_prev"], false, "{endpoint} back has_prev: {pb}");
+        assert_eq!(pb["has_more"], true, "{endpoint} back has_more: {pb}");
+        let ids_back: Vec<i64> = pb[list_key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            ids_back, ids1,
+            "{endpoint} ?before round-trip mismatch: expected {ids1:?}, got {ids_back:?}"
+        );
     }
 
     // PATCH /api/products/1 & GET /api/customers/42

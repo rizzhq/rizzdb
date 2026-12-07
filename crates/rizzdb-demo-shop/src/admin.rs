@@ -39,6 +39,93 @@ fn carrier_prefix(carrier: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorMode<T> {
+    First,
+    After(T),
+    Before(T),
+}
+
+impl<T> CursorMode<T> {
+    fn is_after(&self) -> bool {
+        matches!(self, Self::After(_))
+    }
+
+    fn is_before(&self) -> bool {
+        matches!(self, Self::Before(_))
+    }
+}
+
+fn parse_i64_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<i64> {
+    if let Some(v) = after.and_then(|s| s.trim().parse::<i64>().ok()) {
+        CursorMode::After(v)
+    } else if let Some(v) = before.and_then(|s| s.trim().parse::<i64>().ok()) {
+        CursorMode::Before(v)
+    } else {
+        CursorMode::First
+    }
+}
+
+fn parse_stock_id_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<(i64, i64)> {
+    let parse_pair = |s: &str| -> Option<(i64, i64)> {
+        let (a, b) = s.trim().split_once('_')?;
+        Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?))
+    };
+    if let Some(v) = after.and_then(parse_pair) {
+        CursorMode::After(v)
+    } else if let Some(v) = before.and_then(parse_pair) {
+        CursorMode::Before(v)
+    } else {
+        CursorMode::First
+    }
+}
+
+fn parse_rank_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<usize> {
+    let parse_rank = |s: &str| -> Option<usize> { s.trim().strip_prefix("r_")?.parse().ok() };
+    if let Some(v) = after.and_then(parse_rank) {
+        CursorMode::After(v)
+    } else if let Some(v) = before.and_then(parse_rank) {
+        CursorMode::Before(v)
+    } else {
+        CursorMode::First
+    }
+}
+
+/// Computes row display order and `(has_more, has_prev)` from a `LIMIT (lim + 1)` keyset query.
+fn cursor_row_order(
+    row_count: usize,
+    lim: usize,
+    total: usize,
+    is_after: bool,
+    is_before: bool,
+) -> (Vec<usize>, bool, bool) {
+    let had_extra = row_count > lim;
+    let take = row_count.min(lim);
+    let indices: Vec<usize> = if is_before {
+        (0..take).rev().collect()
+    } else {
+        (0..take).collect()
+    };
+    let (has_more, has_prev) = if is_before {
+        let hp = had_extra;
+        let hm = !indices.is_empty() && (hp || total > indices.len());
+        (hm, hp)
+    } else if is_after {
+        (had_extra, !indices.is_empty())
+    } else {
+        (had_extra, false)
+    };
+    (indices, has_more, has_prev)
+}
+
+fn join_where(conds: &[String]) -> String {
+    if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    }
+}
+
 impl ShopApp {
     fn timed_query(&self, sql: &str, traces: &mut Vec<QueryTrace>) -> Result<rizzdb::QueryRows> {
         let t0 = Instant::now();
@@ -758,7 +845,7 @@ impl ShopApp {
 
     // ==================== ADMIN USERS & ROLES ====================
 
-    /// Lists users joined with `user_profiles` and lifetime order totals.
+    /// Lists users joined with `user_profiles` and lifetime order totals using keyset pagination.
     #[allow(clippy::too_many_arguments)]
     pub fn admin_list_users(
         &self,
@@ -768,13 +855,13 @@ impl ShopApp {
         online: bool,
         event: Option<&str>,
         from_ms: Option<i64>,
-        page: usize,
+        after: Option<&str>,
+        before: Option<&str>,
         limit: usize,
     ) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
         let lim = limit.clamp(1, 100);
-        let page = page.max(1);
-        let offset = (page - 1) * lim;
+        let cursor = parse_i64_cursor(after, before);
         let mut conds = Vec::new();
         if let Some(r) = role.filter(|s| !s.is_empty()) {
             conds.push(format!("up.role = '{}'", sql_escape(r)));
@@ -849,19 +936,17 @@ impl ShopApp {
         }
         if empty_match {
             return Ok(json!({
-                "page": page,
                 "limit": lim,
                 "total": 0,
-                "total_pages": 1,
+                "has_more": false,
+                "has_prev": false,
+                "next_cursor": serde_json::Value::Null,
+                "prev_cursor": serde_json::Value::Null,
                 "customers": [],
                 "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
             }));
         }
-        let where_clause = if conds.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conds.join(" AND "))
-        };
+        let where_clause = join_where(&conds);
         let cnt_sql = format!(
             "SELECT COUNT(*) AS cnt FROM users u \
              JOIN user_profiles up ON up.user_id = u.id{where_clause}"
@@ -873,19 +958,34 @@ impl ShopApp {
             .and_then(|r| r.get_i64("cnt").ok().flatten())
             .unwrap_or(0)
             .max(0) as usize;
-        let total_pages = total.div_ceil(lim).max(1);
 
+        let mut page_conds = conds;
+        let order_dir = match cursor {
+            CursorMode::First => "ASC",
+            CursorMode::After(id) => {
+                page_conds.push(format!("u.id > {id}"));
+                "ASC"
+            }
+            CursorMode::Before(id) => {
+                page_conds.push(format!("u.id < {id}"));
+                "DESC"
+            }
+        };
+        let page_where = join_where(&page_conds);
+        let fetch_lim = lim + 1;
         let sql = format!(
             "SELECT u.id, u.email, u.name, u.city, u.signup_week, \
                     up.role, up.status, up.loyalty_tier, up.country, up.address \
              FROM users u \
-             JOIN user_profiles up ON up.user_id = u.id{where_clause} \
-             ORDER BY u.id ASC LIMIT {lim} OFFSET {offset}"
+             JOIN user_profiles up ON up.user_id = u.id{page_where} \
+             ORDER BY u.id {order_dir} LIMIT {fetch_lim}"
         );
         let rs = self.timed_query(&sql, &mut traces)?;
-        let mut ids = Vec::with_capacity(rs.len());
-        for row in rs.iter() {
-            if let Some(id) = row.get_i64("id")? {
+        let (row_indices, has_more, has_prev) =
+            cursor_row_order(rs.len(), lim, total, cursor.is_after(), cursor.is_before());
+        let mut ids = Vec::with_capacity(row_indices.len());
+        for &idx in &row_indices {
+            if let Some(id) = rs.row(idx).get_i64("id")? {
                 ids.push(id);
             }
         }
@@ -908,9 +1008,16 @@ impl ShopApp {
             }
         }
 
-        let mut users = Vec::with_capacity(rs.len());
-        for row in rs.iter() {
+        let mut users = Vec::with_capacity(row_indices.len());
+        let mut first_id: Option<i64> = None;
+        let mut last_id: Option<i64> = None;
+        for &idx in &row_indices {
+            let row = rs.row(idx);
             let id = row.get_i64("id")?.unwrap_or(0);
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+            last_id = Some(id);
             let (order_count, lifetime_cents) = spend.get(&id).copied().unwrap_or((0, 0));
             users.push(json!({
                 "id": id,
@@ -927,11 +1034,23 @@ impl ShopApp {
                 "lifetime_spend_cents": lifetime_cents,
             }));
         }
+        let next_cursor = if has_more {
+            last_id.map(|id| id.to_string())
+        } else {
+            None
+        };
+        let prev_cursor = if has_prev {
+            first_id.map(|id| id.to_string())
+        } else {
+            None
+        };
         Ok(json!({
-            "page": page,
             "limit": lim,
             "total": total,
-            "total_pages": total_pages,
+            "has_more": has_more,
+            "has_prev": has_prev,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
             "customers": users,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
         }))
@@ -1018,13 +1137,13 @@ impl ShopApp {
         q: Option<&str>,
         from_ms: Option<i64>,
         to_ms: Option<i64>,
-        page: usize,
+        after: Option<&str>,
+        before: Option<&str>,
         limit: usize,
     ) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
         let lim = limit.clamp(1, 100);
-        let page = page.max(1);
-        let offset = (page - 1) * lim;
+        let cursor = parse_i64_cursor(after, before);
         let mut conds = Vec::new();
         if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
             let parts: Vec<String> = st
@@ -1096,10 +1215,12 @@ impl ShopApp {
 
         if empty_search {
             return Ok(json!({
-                "page": page,
                 "limit": lim,
                 "total": 0,
-                "total_pages": 1,
+                "has_more": false,
+                "has_prev": false,
+                "next_cursor": serde_json::Value::Null,
+                "prev_cursor": serde_json::Value::Null,
                 "orders": [],
                 "warehouses": WAREHOUSES.iter().map(|&(id, code, name, city, country)| json!({
                     "id": id, "code": code, "name": name, "city": city, "country": country
@@ -1109,11 +1230,7 @@ impl ShopApp {
             }));
         }
 
-        let where_clause = if conds.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conds.join(" AND "))
-        };
+        let where_clause = join_where(&conds);
         let cnt_sql = format!("SELECT COUNT(*) AS cnt FROM orders o{where_clause}");
         let cnt_rs = self.timed_query(&cnt_sql, &mut traces)?;
         let total = cnt_rs
@@ -1122,19 +1239,34 @@ impl ShopApp {
             .and_then(|r| r.get_i64("cnt").ok().flatten())
             .unwrap_or(0)
             .max(0) as usize;
-        let total_pages = total.div_ceil(lim).max(1);
 
+        let mut page_conds = conds;
+        let order_dir = match cursor {
+            CursorMode::First => "DESC",
+            CursorMode::After(id) => {
+                page_conds.push(format!("o.id < {id}"));
+                "DESC"
+            }
+            CursorMode::Before(id) => {
+                page_conds.push(format!("o.id > {id}"));
+                "ASC"
+            }
+        };
+        let page_where = join_where(&page_conds);
+        let fetch_lim = lim + 1;
         let sql = format!(
             "SELECT o.id, o.user_id, o.status, o.total_cents, o.week, o.created_at_ms, \
                     u.name AS user_name, u.city AS user_city \
              FROM orders o \
-             JOIN users u ON u.id = o.user_id{where_clause} \
-             ORDER BY o.id DESC LIMIT {lim} OFFSET {offset}"
+             JOIN users u ON u.id = o.user_id{page_where} \
+             ORDER BY o.id {order_dir} LIMIT {fetch_lim}"
         );
         let rs = self.timed_query(&sql, &mut traces)?;
-        let mut order_ids = Vec::with_capacity(rs.len());
-        for row in rs.iter() {
-            if let Some(id) = row.get_i64("id")? {
+        let (row_indices, has_more, has_prev) =
+            cursor_row_order(rs.len(), lim, total, cursor.is_after(), cursor.is_before());
+        let mut order_ids = Vec::with_capacity(row_indices.len());
+        for &idx in &row_indices {
+            if let Some(id) = rs.row(idx).get_i64("id")? {
                 order_ids.push(id);
             }
         }
@@ -1167,9 +1299,16 @@ impl ShopApp {
                 );
             }
         }
-        let mut orders = Vec::with_capacity(rs.len());
-        for row in rs.iter() {
+        let mut orders = Vec::with_capacity(row_indices.len());
+        let mut first_id: Option<i64> = None;
+        let mut last_id: Option<i64> = None;
+        for &idx in &row_indices {
+            let row = rs.row(idx);
             let oid = row.get_i64("id")?.unwrap_or(0);
+            if first_id.is_none() {
+                first_id = Some(oid);
+            }
+            last_id = Some(oid);
             let st = row.get_str("status")?.unwrap_or("paid");
             orders.push(json!({
                 "id": oid,
@@ -1184,11 +1323,23 @@ impl ShopApp {
                 "allowed_transitions": allowed_next_statuses(st),
             }));
         }
+        let next_cursor = if has_more {
+            last_id.map(|id| id.to_string())
+        } else {
+            None
+        };
+        let prev_cursor = if has_prev {
+            first_id.map(|id| id.to_string())
+        } else {
+            None
+        };
         Ok(json!({
-            "page": page,
             "limit": lim,
             "total": total,
-            "total_pages": total_pages,
+            "has_more": has_more,
+            "has_prev": has_prev,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
             "orders": orders,
             "warehouses": WAREHOUSES.iter().map(|&(id, code, name, city, country)| json!({
                 "id": id, "code": code, "name": name, "city": city, "country": country
@@ -1440,18 +1591,18 @@ impl ShopApp {
         warehouse_id: Option<i64>,
         low_stock_only: bool,
         q: Option<&str>,
-        page: usize,
+        after: Option<&str>,
+        before: Option<&str>,
         limit: usize,
-        mov_page: usize,
+        mov_after: Option<&str>,
+        mov_before: Option<&str>,
         mov_limit: usize,
     ) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
         let lim = limit.clamp(1, 100);
-        let page = page.max(1);
-        let offset = (page - 1) * lim;
+        let p_cursor = parse_stock_id_cursor(after, before);
         let m_lim = mov_limit.clamp(1, 100);
-        let m_page = mov_page.max(1);
-        let m_offset = (m_page - 1) * m_lim;
+        let m_cursor = parse_i64_cursor(mov_after, mov_before);
 
         let wh_rs = self.timed_query(
             "SELECT w.id, w.code, w.name, w.city, w.country, \
@@ -1487,11 +1638,7 @@ impl ShopApp {
                 p_conds.push(format!("(sku LIKE '%{pat}%' OR name LIKE '%{pat}%')"));
             }
         }
-        let p_where = if p_conds.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", p_conds.join(" AND "))
-        };
+        let p_where = join_where(&p_conds);
         let p_cnt_sql = format!("SELECT COUNT(*) AS cnt FROM products{p_where}");
         let p_cnt_rs = self.timed_query(&p_cnt_sql, &mut traces)?;
         let total = p_cnt_rs
@@ -1500,30 +1647,71 @@ impl ShopApp {
             .and_then(|r| r.get_i64("cnt").ok().flatten())
             .unwrap_or(0)
             .max(0) as usize;
-        let total_pages = total.div_ceil(lim).max(1);
 
+        let mut p_page_conds = p_conds;
+        let p_order = match p_cursor {
+            CursorMode::First => "ORDER BY stock ASC, id ASC",
+            CursorMode::After((st, id)) => {
+                p_page_conds.push(format!("(stock > {st} OR (stock = {st} AND id > {id}))"));
+                "ORDER BY stock ASC, id ASC"
+            }
+            CursorMode::Before((st, id)) => {
+                p_page_conds.push(format!("(stock < {st} OR (stock = {st} AND id < {id}))"));
+                "ORDER BY stock DESC, id DESC"
+            }
+        };
+        let p_page_where = join_where(&p_page_conds);
+        let p_fetch_lim = lim + 1;
         let p_sql = format!(
             "SELECT id, sku, name, brand, price_cents, stock, in_stock \
-             FROM products{p_where} \
-             ORDER BY stock ASC, id ASC LIMIT {lim} OFFSET {offset}"
+             FROM products{p_page_where} \
+             {p_order} LIMIT {p_fetch_lim}"
         );
         let p_rs = self.timed_query(&p_sql, &mut traces)?;
-        let mut products = Vec::with_capacity(p_rs.len());
-        for row in p_rs.iter() {
+        let (p_indices, has_more, has_prev) = cursor_row_order(
+            p_rs.len(),
+            lim,
+            total,
+            p_cursor.is_after(),
+            p_cursor.is_before(),
+        );
+        let mut products = Vec::with_capacity(p_indices.len());
+        let mut p_first: Option<(i64, i64)> = None;
+        let mut p_last: Option<(i64, i64)> = None;
+        for &idx in &p_indices {
+            let row = p_rs.row(idx);
+            let id = row.get_i64("id")?.unwrap_or(0);
+            let stock = row.get_i64("stock")?.unwrap_or(0);
+            if p_first.is_none() {
+                p_first = Some((stock, id));
+            }
+            p_last = Some((stock, id));
             products.push(json!({
-                "id": row.get_i64("id")?,
+                "id": id,
                 "sku": row.get_str("sku")?,
                 "name": row.get_str("name")?,
                 "brand": row.get_str("brand")?,
                 "price_cents": row.get_i64("price_cents")?,
-                "stock": row.get_i64("stock")?,
+                "stock": stock,
                 "in_stock": row.get_bool("in_stock")?,
             }));
         }
+        let next_cursor = if has_more {
+            p_last.map(|(st, id)| format!("{st}_{id}"))
+        } else {
+            None
+        };
+        let prev_cursor = if has_prev {
+            p_first.map(|(st, id)| format!("{st}_{id}"))
+        } else {
+            None
+        };
 
-        let mov_where = warehouse_id
-            .map(|w| format!(" WHERE m.warehouse_id = {w}"))
-            .unwrap_or_default();
+        let mut m_conds = Vec::new();
+        if let Some(w) = warehouse_id {
+            m_conds.push(format!("m.warehouse_id = {w}"));
+        }
+        let mov_where = join_where(&m_conds);
         let mov_cnt_sql = format!("SELECT COUNT(*) AS cnt FROM inventory_movements m{mov_where}");
         let mov_cnt_rs = self.timed_query(&mov_cnt_sql, &mut traces)?;
         let mov_total = mov_cnt_rs
@@ -1532,22 +1720,50 @@ impl ShopApp {
             .and_then(|r| r.get_i64("cnt").ok().flatten())
             .unwrap_or(0)
             .max(0) as usize;
-        let mov_total_pages = mov_total.div_ceil(m_lim).max(1);
 
+        let mut m_page_conds = m_conds;
+        let m_order_dir = match m_cursor {
+            CursorMode::First => "DESC",
+            CursorMode::After(id) => {
+                m_page_conds.push(format!("m.id < {id}"));
+                "DESC"
+            }
+            CursorMode::Before(id) => {
+                m_page_conds.push(format!("m.id > {id}"));
+                "ASC"
+            }
+        };
+        let mov_page_where = join_where(&m_page_conds);
+        let m_fetch_lim = m_lim + 1;
         let mov_sql = format!(
             "SELECT m.id, m.product_id, m.warehouse_id, m.delta_qty, m.reason, \
                     m.ref_order_id, m.created_at_ms, p.sku, p.name AS product_name, \
                     w.code AS warehouse_code \
              FROM inventory_movements m \
              JOIN products p ON p.id = m.product_id \
-             JOIN warehouses w ON w.id = m.warehouse_id{mov_where} \
-             ORDER BY m.id DESC LIMIT {m_lim} OFFSET {m_offset}"
+             JOIN warehouses w ON w.id = m.warehouse_id{mov_page_where} \
+             ORDER BY m.id {m_order_dir} LIMIT {m_fetch_lim}"
         );
         let mov_rs = self.timed_query(&mov_sql, &mut traces)?;
-        let mut movements = Vec::with_capacity(mov_rs.len());
-        for row in mov_rs.iter() {
+        let (m_indices, mov_has_more, mov_has_prev) = cursor_row_order(
+            mov_rs.len(),
+            m_lim,
+            mov_total,
+            m_cursor.is_after(),
+            m_cursor.is_before(),
+        );
+        let mut movements = Vec::with_capacity(m_indices.len());
+        let mut m_first: Option<i64> = None;
+        let mut m_last: Option<i64> = None;
+        for &idx in &m_indices {
+            let row = mov_rs.row(idx);
+            let id = row.get_i64("id")?.unwrap_or(0);
+            if m_first.is_none() {
+                m_first = Some(id);
+            }
+            m_last = Some(id);
             movements.push(json!({
-                "id": row.get_i64("id")?,
+                "id": id,
                 "product_id": row.get_i64("product_id")?,
                 "sku": row.get_str("sku")?,
                 "product_name": row.get_str("product_name")?,
@@ -1559,16 +1775,30 @@ impl ShopApp {
                 "created_at_ms": row.get_i64("created_at_ms")?,
             }));
         }
+        let mov_next_cursor = if mov_has_more {
+            m_last.map(|id| id.to_string())
+        } else {
+            None
+        };
+        let mov_prev_cursor = if mov_has_prev {
+            m_first.map(|id| id.to_string())
+        } else {
+            None
+        };
 
         Ok(json!({
-            "page": page,
             "limit": lim,
             "total": total,
-            "total_pages": total_pages,
-            "mov_page": m_page,
+            "has_more": has_more,
+            "has_prev": has_prev,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
             "mov_limit": m_lim,
             "mov_total": mov_total,
-            "mov_total_pages": mov_total_pages,
+            "mov_has_more": mov_has_more,
+            "mov_has_prev": mov_has_prev,
+            "mov_next_cursor": mov_next_cursor,
+            "mov_prev_cursor": mov_prev_cursor,
             "warehouses": warehouses,
             "products": products,
             "movements": movements,
@@ -1671,13 +1901,13 @@ impl ShopApp {
         status: Option<&str>,
         carrier: Option<&str>,
         warehouse_id: Option<i64>,
-        page: usize,
+        after: Option<&str>,
+        before: Option<&str>,
         limit: usize,
     ) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
         let lim = limit.clamp(1, 100);
-        let page = page.max(1);
-        let offset = (page - 1) * lim;
+        let cursor = parse_i64_cursor(after, before);
         let mut conds = Vec::new();
         if let Some(st) = status.filter(|s| !s.is_empty()) {
             conds.push(format!("s.status = '{}'", sql_escape(st)));
@@ -1688,11 +1918,7 @@ impl ShopApp {
         if let Some(wh) = warehouse_id {
             conds.push(format!("s.warehouse_id = {wh}"));
         }
-        let where_clause = if conds.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conds.join(" AND "))
-        };
+        let where_clause = join_where(&conds);
         let cnt_sql = format!("SELECT COUNT(*) AS cnt FROM shipments s{where_clause}");
         let cnt_rs = self.timed_query(&cnt_sql, &mut traces)?;
         let total = cnt_rs
@@ -1701,22 +1927,45 @@ impl ShopApp {
             .and_then(|r| r.get_i64("cnt").ok().flatten())
             .unwrap_or(0)
             .max(0) as usize;
-        let total_pages = total.div_ceil(lim).max(1);
 
+        let mut page_conds = conds;
+        let order_dir = match cursor {
+            CursorMode::First => "DESC",
+            CursorMode::After(id) => {
+                page_conds.push(format!("s.id < {id}"));
+                "DESC"
+            }
+            CursorMode::Before(id) => {
+                page_conds.push(format!("s.id > {id}"));
+                "ASC"
+            }
+        };
+        let page_where = join_where(&page_conds);
+        let fetch_lim = lim + 1;
         let sql = format!(
             "SELECT s.id, s.order_id, s.warehouse_id, s.carrier, s.tracking_no, \
                     s.status, s.shipped_at_ms, s.delivered_at_ms, s.updated_at_ms, \
                     w.code AS warehouse_code, o.status AS order_status, o.total_cents \
              FROM shipments s \
              JOIN warehouses w ON w.id = s.warehouse_id \
-             JOIN orders o ON o.id = s.order_id{where_clause} \
-             ORDER BY s.id DESC LIMIT {lim} OFFSET {offset}"
+             JOIN orders o ON o.id = s.order_id{page_where} \
+             ORDER BY s.id {order_dir} LIMIT {fetch_lim}"
         );
         let rs = self.timed_query(&sql, &mut traces)?;
-        let mut shipments = Vec::with_capacity(rs.len());
-        for row in rs.iter() {
+        let (row_indices, has_more, has_prev) =
+            cursor_row_order(rs.len(), lim, total, cursor.is_after(), cursor.is_before());
+        let mut shipments = Vec::with_capacity(row_indices.len());
+        let mut first_id: Option<i64> = None;
+        let mut last_id: Option<i64> = None;
+        for &idx in &row_indices {
+            let row = rs.row(idx);
+            let id = row.get_i64("id")?.unwrap_or(0);
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+            last_id = Some(id);
             shipments.push(json!({
-                "id": row.get_i64("id")?,
+                "id": id,
                 "order_id": row.get_i64("order_id")?,
                 "warehouse_id": row.get_i64("warehouse_id")?,
                 "warehouse_code": row.get_str("warehouse_code")?,
@@ -1730,11 +1979,23 @@ impl ShopApp {
                 "updated_at_ms": row.get_i64("updated_at_ms")?,
             }));
         }
+        let next_cursor = if has_more {
+            last_id.map(|id| id.to_string())
+        } else {
+            None
+        };
+        let prev_cursor = if has_prev {
+            first_id.map(|id| id.to_string())
+        } else {
+            None
+        };
         Ok(json!({
-            "page": page,
             "limit": lim,
             "total": total,
-            "total_pages": total_pages,
+            "has_more": has_more,
+            "has_prev": has_prev,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
             "shipments": shipments,
             "carriers": CARRIERS,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
@@ -1897,13 +2158,13 @@ impl ShopApp {
         &self,
         status: Option<&str>,
         min_rating: Option<i64>,
-        page: usize,
+        after: Option<&str>,
+        before: Option<&str>,
         limit: usize,
     ) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
         let lim = limit.clamp(1, 100);
-        let page = page.max(1);
-        let offset = (page - 1) * lim;
+        let cursor = parse_i64_cursor(after, before);
         let mut conds = Vec::new();
         if let Some(st) = status.filter(|s| !s.is_empty()) {
             conds.push(format!("r.status = '{}'", sql_escape(st)));
@@ -1911,11 +2172,7 @@ impl ShopApp {
         if let Some(mr) = min_rating {
             conds.push(format!("r.rating >= {mr}"));
         }
-        let where_clause = if conds.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conds.join(" AND "))
-        };
+        let where_clause = join_where(&conds);
         let cnt_sql = format!("SELECT COUNT(*) AS cnt FROM reviews r{where_clause}");
         let cnt_rs = self.timed_query(&cnt_sql, &mut traces)?;
         let total = cnt_rs
@@ -1924,22 +2181,45 @@ impl ShopApp {
             .and_then(|r| r.get_i64("cnt").ok().flatten())
             .unwrap_or(0)
             .max(0) as usize;
-        let total_pages = total.div_ceil(lim).max(1);
 
+        let mut page_conds = conds;
+        let order_dir = match cursor {
+            CursorMode::First => "DESC",
+            CursorMode::After(id) => {
+                page_conds.push(format!("r.id < {id}"));
+                "DESC"
+            }
+            CursorMode::Before(id) => {
+                page_conds.push(format!("r.id > {id}"));
+                "ASC"
+            }
+        };
+        let page_where = join_where(&page_conds);
+        let fetch_lim = lim + 1;
         let sql = format!(
             "SELECT r.id, r.product_id, r.user_id, r.rating, r.title, r.body, \
                     r.verified_purchase, r.status, r.created_at_ms, \
                     p.sku, p.name AS product_name, u.name AS user_name \
              FROM reviews r \
              JOIN products p ON p.id = r.product_id \
-             JOIN users u ON u.id = r.user_id{where_clause} \
-             ORDER BY r.id DESC LIMIT {lim} OFFSET {offset}"
+             JOIN users u ON u.id = r.user_id{page_where} \
+             ORDER BY r.id {order_dir} LIMIT {fetch_lim}"
         );
         let rs = self.timed_query(&sql, &mut traces)?;
-        let mut reviews = Vec::with_capacity(rs.len());
-        for row in rs.iter() {
+        let (row_indices, has_more, has_prev) =
+            cursor_row_order(rs.len(), lim, total, cursor.is_after(), cursor.is_before());
+        let mut reviews = Vec::with_capacity(row_indices.len());
+        let mut first_id: Option<i64> = None;
+        let mut last_id: Option<i64> = None;
+        for &idx in &row_indices {
+            let row = rs.row(idx);
+            let id = row.get_i64("id")?.unwrap_or(0);
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+            last_id = Some(id);
             reviews.push(json!({
-                "id": row.get_i64("id")?,
+                "id": id,
                 "product_id": row.get_i64("product_id")?,
                 "sku": row.get_str("sku")?,
                 "product_name": row.get_str("product_name")?,
@@ -1953,11 +2233,23 @@ impl ShopApp {
                 "created_at_ms": row.get_i64("created_at_ms")?,
             }));
         }
+        let next_cursor = if has_more {
+            last_id.map(|id| id.to_string())
+        } else {
+            None
+        };
+        let prev_cursor = if has_prev {
+            first_id.map(|id| id.to_string())
+        } else {
+            None
+        };
         Ok(json!({
-            "page": page,
             "limit": lim,
             "total": total,
-            "total_pages": total_pages,
+            "has_more": has_more,
+            "has_prev": has_prev,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
             "reviews": reviews,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
         }))
@@ -2609,20 +2901,20 @@ impl ShopApp {
         }))
     }
 
-    /// Searches and paginates catalog products for Admin Catalog & Inventory management.
+    /// Searches and paginates catalog products for Admin Catalog & Inventory management
+    /// using keyset cursor pagination (no `OFFSET`).
     /// Uses the lazy disk-backed FTS index (`idx_products_fts`) when a query string is provided.
     pub fn admin_list_products(
         &self,
         q: Option<&str>,
         category_id: Option<i64>,
         stock_filter: Option<&str>,
-        page: usize,
+        after: Option<&str>,
+        before: Option<&str>,
         limit: usize,
     ) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
         let lim = limit.clamp(1, 100);
-        let page = page.max(1);
-        let offset = (page - 1) * lim;
 
         let cat_name_of = |cid: i64| -> &'static str {
             crate::seed::CATEGORIES
@@ -2663,7 +2955,12 @@ impl ShopApp {
 
             if matched_ids.is_empty() {
                 return Ok(json!({
-                    "page": page, "limit": lim, "total": 0, "total_pages": 1,
+                    "limit": lim,
+                    "total": 0,
+                    "has_more": false,
+                    "has_prev": false,
+                    "next_cursor": serde_json::Value::Null,
+                    "prev_cursor": serde_json::Value::Null,
                     "products": [],
                     "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
                 }));
@@ -2709,40 +3006,64 @@ impl ShopApp {
                     }),
                 );
             }
-            // Preserve FTS relevance order.
+            // Preserve FTS relevance order with bounded rank cursor (`r_{idx}`).
             let ordered: Vec<serde_json::Value> = matched_ids
                 .into_iter()
                 .filter_map(|id| by_id.remove(&id))
                 .collect();
             let total = ordered.len();
-            let total_pages = total.div_ceil(lim).max(1);
-            let slice: Vec<serde_json::Value> =
-                ordered.into_iter().skip(offset).take(lim).collect();
+            let (start, end) = match parse_rank_cursor(after, before) {
+                CursorMode::First => (0, lim.min(total)),
+                CursorMode::After(idx) => {
+                    let s = idx.saturating_add(1).min(total);
+                    (s, (s + lim).min(total))
+                }
+                CursorMode::Before(idx) => {
+                    let e = idx.min(total);
+                    (e.saturating_sub(lim), e)
+                }
+            };
+            let has_prev = start > 0 && start < end;
+            let has_more = end < total && start < end;
+            let next_cursor = if has_more {
+                Some(format!("r_{}", end - 1))
+            } else {
+                None
+            };
+            let prev_cursor = if has_prev {
+                Some(format!("r_{start}"))
+            } else {
+                None
+            };
+            let slice: Vec<serde_json::Value> = ordered
+                .into_iter()
+                .skip(start)
+                .take(end.saturating_sub(start))
+                .collect();
             return Ok(json!({
-                "page": page,
                 "limit": lim,
                 "total": total,
-                "total_pages": total_pages,
+                "has_more": has_more,
+                "has_prev": has_prev,
+                "next_cursor": next_cursor,
+                "prev_cursor": prev_cursor,
                 "products": slice,
                 "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
             }));
         }
 
-        // Unfiltered / category / stock filter SQL path (index-accelerated).
+        // Unfiltered / category / stock filter SQL path (keyset-paginated).
         let mut conds = Vec::new();
         if let Some(cid) = category_id {
             conds.push(format!("category_id = {cid}"));
         }
+        let sort_by_stock = matches!(stock_filter, Some("low" | "out"));
         match stock_filter {
             Some("low") => conds.push("stock <= 10".to_owned()),
             Some("out") => conds.push("stock = 0".to_owned()),
             _ => {}
         }
-        let where_clause = if conds.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conds.join(" AND "))
-        };
+        let where_clause = join_where(&conds);
         let cnt_rs = self.timed_query(
             &format!("SELECT COUNT(*) AS cnt FROM products{where_clause}"),
             &mut traces,
@@ -2753,23 +3074,61 @@ impl ShopApp {
             .and_then(|r| r.get_i64("cnt").ok().flatten())
             .unwrap_or(0)
             .max(0) as usize;
-        let total_pages = total.div_ceil(lim).max(1);
 
-        let order_clause = match stock_filter {
-            Some("low" | "out") => "ORDER BY stock ASC, id ASC",
-            _ => "ORDER BY id ASC",
+        let mut page_conds = conds;
+        let (order_clause, is_after, is_before) = if sort_by_stock {
+            let c = parse_stock_id_cursor(after, before);
+            let ord = match c {
+                CursorMode::First => "ORDER BY stock ASC, id ASC",
+                CursorMode::After((st, id)) => {
+                    page_conds.push(format!("(stock > {st} OR (stock = {st} AND id > {id}))"));
+                    "ORDER BY stock ASC, id ASC"
+                }
+                CursorMode::Before((st, id)) => {
+                    page_conds.push(format!("(stock < {st} OR (stock = {st} AND id < {id}))"));
+                    "ORDER BY stock DESC, id DESC"
+                }
+            };
+            (ord, c.is_after(), c.is_before())
+        } else {
+            let c = parse_i64_cursor(after, before);
+            let ord = match c {
+                CursorMode::First => "ORDER BY id ASC",
+                CursorMode::After(id) => {
+                    page_conds.push(format!("id > {id}"));
+                    "ORDER BY id ASC"
+                }
+                CursorMode::Before(id) => {
+                    page_conds.push(format!("id < {id}"));
+                    "ORDER BY id DESC"
+                }
+            };
+            (ord, c.is_after(), c.is_before())
         };
+        let page_where = join_where(&page_conds);
+        let fetch_lim = lim + 1;
         let sql = format!(
             "SELECT id, sku, name, category_id, brand, color, warranty_months, price_cents, stock, in_stock, rating_tenths \
-             FROM products{where_clause} {order_clause} LIMIT {lim} OFFSET {offset}"
+             FROM products{page_where} {order_clause} LIMIT {fetch_lim}"
         );
         let rs = self.timed_query(&sql, &mut traces)?;
-        let mut products = Vec::with_capacity(rs.len());
-        for row in rs.iter() {
+        let (row_indices, has_more, has_prev) =
+            cursor_row_order(rs.len(), lim, total, is_after, is_before);
+        let mut products = Vec::with_capacity(row_indices.len());
+        let mut first_key: Option<(i64, i64)> = None;
+        let mut last_key: Option<(i64, i64)> = None;
+        for &idx in &row_indices {
+            let row = rs.row(idx);
+            let id = row.get_i64("id")?.unwrap_or(0);
+            let stock = row.get_i64("stock")?.unwrap_or(0);
+            if first_key.is_none() {
+                first_key = Some((stock, id));
+            }
+            last_key = Some((stock, id));
             let cid = row.get_i64("category_id")?.unwrap_or(0);
             let col = row.get_str("color")?.unwrap_or("Obsidian Black");
             products.push(json!({
-                "id": row.get_i64("id")?,
+                "id": id,
                 "sku": row.get_str("sku")?,
                 "name": row.get_str("name")?,
                 "category_id": cid,
@@ -2779,17 +3138,36 @@ impl ShopApp {
                 "color_hex": color_hex_of(col),
                 "warranty_months": row.get_i64("warranty_months")?,
                 "price_cents": row.get_i64("price_cents")?,
-                "stock": row.get_i64("stock")?,
+                "stock": stock,
                 "in_stock": row.get_bool("in_stock")?.unwrap_or(false),
                 "rating_tenths": row.get_i64("rating_tenths")?,
             }));
         }
+        let fmt_key = |(st, id): (i64, i64)| {
+            if sort_by_stock {
+                format!("{st}_{id}")
+            } else {
+                id.to_string()
+            }
+        };
+        let next_cursor = if has_more {
+            last_key.map(fmt_key)
+        } else {
+            None
+        };
+        let prev_cursor = if has_prev {
+            first_key.map(fmt_key)
+        } else {
+            None
+        };
 
         Ok(json!({
-            "page": page,
             "limit": lim,
             "total": total,
-            "total_pages": total_pages,
+            "has_more": has_more,
+            "has_prev": has_prev,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
             "products": products,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
         }))

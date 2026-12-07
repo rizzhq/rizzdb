@@ -1,42 +1,55 @@
 import { fmtInt } from "../lib/format";
 
 export interface PaginationProps {
-  page: number;
-  totalPages: number;
   total: number;
   showingCount: number;
-  onPageChange: (page: number) => void;
+  hasPrev: boolean;
+  hasMore: boolean;
+  prevCursor: string | null;
+  nextCursor: string | null;
+  onFirst: () => void;
+  onPrev: (cursor: string) => void;
+  onNext: (cursor: string) => void;
 }
 
 export function Pagination({
-  page,
-  totalPages,
   total,
   showingCount,
-  onPageChange,
+  hasPrev,
+  hasMore,
+  prevCursor,
+  nextCursor,
+  onFirst,
+  onPrev,
+  onNext,
 }: PaginationProps) {
-  const p = Math.max(1, page || 1);
-  const tp = Math.max(1, totalPages || 1);
   return (
     <div class="admin-pager">
       <span class="muted">
-        Showing {fmtInt(showingCount)} of {fmtInt(total)} · Page <strong>{fmtInt(p)}</strong> of{" "}
-        <strong>{fmtInt(tp)}</strong>
+        Showing <strong>{fmtInt(showingCount)}</strong> of <strong>{fmtInt(total)}</strong>
       </span>
       <div class="pager-btns">
         <button
           type="button"
           class="btn-xs"
-          disabled={p <= 1}
-          onClick={() => onPageChange(p - 1)}
+          disabled={!hasPrev}
+          onClick={onFirst}
+        >
+          ⇤ First
+        </button>
+        <button
+          type="button"
+          class="btn-xs"
+          disabled={!hasPrev || !prevCursor}
+          onClick={() => prevCursor && onPrev(prevCursor)}
         >
           ← Prev
         </button>
         <button
           type="button"
           class="btn-xs"
-          disabled={p >= tp}
-          onClick={() => onPageChange(p + 1)}
+          disabled={!hasMore || !nextCursor}
+          onClick={() => nextCursor && onNext(nextCursor)}
         >
           Next →
         </button>
