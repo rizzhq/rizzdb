@@ -140,6 +140,7 @@ pub struct ShopApp {
     pub(crate) next_movement_id: AtomicI64,
     pub(crate) next_review_id: AtomicI64,
     pub(crate) next_cart_item_id: AtomicI64,
+    pub(crate) next_prod_event_id: AtomicI64,
     pub(crate) current_week: i64,
 }
 
@@ -169,6 +170,7 @@ impl ShopApp {
         let max_movement = max_id("inventory_movements")?;
         let max_review = max_id("reviews")?;
         let max_cart = max_id("cart_items")?;
+        let max_prod_event = max_id("product_events")?;
 
         Ok(Self {
             db,
@@ -181,6 +183,7 @@ impl ShopApp {
             next_movement_id: AtomicI64::new(max_movement + 1),
             next_review_id: AtomicI64::new(max_review + 1),
             next_cart_item_id: AtomicI64::new(max_cart + 1),
+            next_prod_event_id: AtomicI64::new(max_prod_event + 1),
             current_week: 11,
         })
     }
@@ -933,6 +936,22 @@ impl ShopApp {
         let uid = u64::try_from(user_id.max(1)).unwrap_or(1);
         let _ = self.events.mark("purchase", self.current_week, uid)?;
         let _ = self.events.flush();
+        let first_pid = line_details.first().map_or(0, |x| x.0);
+        let first_cat = line_details.first().map_or(0, |x| x.1);
+        let _ = self.track_product_event(
+            &format!("user_{user_id}"),
+            user_id,
+            "purchase",
+            "/api/checkout",
+            first_cat,
+            first_pid,
+            order_id,
+            &json!({
+                "total_cents": total_cents,
+                "item_count": line_details.len(),
+            })
+            .to_string(),
+        );
         traces.push(QueryTrace {
             sql: format!(
                 "EventStore::mark('purchase', week={}, user_id={uid}) + flush()",

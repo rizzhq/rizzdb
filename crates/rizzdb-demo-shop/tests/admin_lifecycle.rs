@@ -303,6 +303,68 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
         "exact inventory conservation under concurrent contention (committed={committed}, final_stock={final_stock})"
     );
 
+    // 8. Product Journey Analytics: ingest live storefront funnel events and verify zero-ETL
+    //    analytics over column-primary `product_events` includes both frontend and backend events.
+    for (et, path, detail) in [
+        ("page_view", "/c/laptops", json!({"page": "store"})),
+        (
+            "filter_apply",
+            "/c/laptops",
+            json!({"filter": "brand", "value": "NordTech"}),
+        ),
+        ("sort_change", "/c/laptops", json!({"sort": "-rating"})),
+        ("search", "/", json!({"query": "OLED 64 GB"})),
+        ("product_view", "/p/1", json!({"name": "NordTech Pro"})),
+        ("add_to_cart", "/p/1", json!({"price_cents": 199900})),
+    ] {
+        let (st, ev) = http_json(
+            addr,
+            "POST",
+            "/api/events/track",
+            Some(&json!({
+                "session_id": "test_sess_e2e",
+                "user_id": 42,
+                "event_type": et,
+                "page_path": path,
+                "category_id": 1,
+                "product_id": 1,
+                "detail": detail,
+            })),
+        );
+        assert_eq!(st, 200, "track {et}: {ev}");
+        assert_eq!(ev["ok"], true);
+    }
+
+    let (st, pa) = http_json(addr, "GET", "/api/admin/product-analytics", None);
+    assert_eq!(st, 200, "{pa}");
+    assert!(
+        pa["kpis"]["total_events"].as_i64().unwrap() > 100,
+        "expected seeded + live product_events: {pa}"
+    );
+    assert_eq!(pa["journey_funnel"].as_array().unwrap().len(), 7);
+    assert!(
+        pa["top_searches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["label"] == "OLED 64 GB"),
+        "expected live tracked search query in top_searches: {pa}"
+    );
+    let recent = pa["recent_events"].as_array().unwrap();
+    assert!(
+        recent
+            .iter()
+            .any(|e| e["session_id"] == "test_sess_e2e" && e["event_type"] == "add_to_cart"),
+        "expected live add_to_cart in recent_events: {pa}"
+    );
+    let breakdown = pa["event_breakdown"].as_array().unwrap();
+    for expected in ["purchase", "order_delivered", "review_submit", "search"] {
+        assert!(
+            breakdown.iter().any(|b| b["event_type"] == expected),
+            "missing '{expected}' in event_breakdown: {breakdown:?}"
+        );
+    }
+
     srv.shutdown();
     Arc::try_unwrap(app).ok().unwrap().close().unwrap();
 }
