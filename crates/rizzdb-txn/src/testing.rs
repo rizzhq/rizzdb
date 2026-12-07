@@ -522,6 +522,26 @@ mod faulty {
             self.faults.check_read()?;
             self.reader.index_entries_rev(ts, index, range, before, max)
         }
+        fn key_entries(
+            &self,
+            ts: Timestamp,
+            range: &rizzdb_core::KeyRange,
+            after: Option<&rizzdb_core::Key>,
+            max: usize,
+        ) -> Result<IndexChunk> {
+            self.faults.check_read()?;
+            self.reader.key_entries(ts, range, after, max)
+        }
+        fn key_entries_rev(
+            &self,
+            ts: Timestamp,
+            range: &rizzdb_core::KeyRange,
+            before: Option<&rizzdb_core::Key>,
+            max: usize,
+        ) -> Result<IndexChunk> {
+            self.faults.check_read()?;
+            self.reader.key_entries_rev(ts, range, before, max)
+        }
         fn multi_get(
             &self,
             ts: Timestamp,

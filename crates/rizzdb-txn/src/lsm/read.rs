@@ -803,6 +803,85 @@ impl TableReader for LsmAuthority {
         Ok(chunk)
     }
 
+    fn key_entries(
+        &self,
+        ts: Timestamp,
+        range: &rizzdb_core::KeyRange,
+        after: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        if range.is_empty() {
+            return Ok(chunk);
+        }
+        let root = self.load();
+        let from = match after {
+            Some(key) => Bound::Excluded(key.as_bytes()),
+            None => bound_key(range.lower.as_ref()),
+        };
+        let upper = bound_key(range.upper.as_ref());
+        let mut cursor =
+            MergeCursor::with_bounds(&root.key_mems(), root.version.keys(), from, upper)?;
+        let mut walked = 0;
+        let limit = max.max(1);
+        while let Some(kv) = cursor.next_key(ts)? {
+            let key = Key::from_bytes(&kv.key);
+            if !range.contains(&key) {
+                break;
+            }
+            walked += 1;
+            if let Some(RunValue::Owner(seq)) = kv.visible() {
+                chunk.entries.push((key.clone(), row_id(*seq)));
+            }
+            chunk.last = Some(key);
+            if walked == limit {
+                chunk.more = true;
+                break;
+            }
+        }
+        Ok(chunk)
+    }
+
+    fn key_entries_rev(
+        &self,
+        ts: Timestamp,
+        range: &rizzdb_core::KeyRange,
+        before: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        if range.is_empty() {
+            return Ok(chunk);
+        }
+        let root = self.load();
+        let lower = bound_key(range.lower.as_ref());
+        let upper = match before {
+            Some(key) => Bound::Excluded(key.as_bytes()),
+            None => bound_key(range.upper.as_ref()),
+        };
+        let mut cursor = RevMergeCursor::new(&root.key_mems(), root.version.keys(), lower, upper)?;
+        let mut walked = 0;
+        let limit = max.max(1);
+        while let Some(kv) = cursor.prev_key(ts)? {
+            let key = Key::from_bytes(&kv.key);
+            if !range.contains(&key) {
+                break;
+            }
+            walked += 1;
+            if let Some(RunValue::Owner(seq)) = kv.visible() {
+                chunk.entries.push((key.clone(), row_id(*seq)));
+            }
+            chunk.last = Some(key);
+            if walked == limit {
+                chunk.more = true;
+                break;
+            }
+        }
+        Ok(chunk)
+    }
+
     /// Phase 21 item 7: one root for the call and one batched point read of the row tree
     /// (`multi_point_read`; the table holds no lock, so no work bound splits it), projected
     /// for `Projection::Columns`.

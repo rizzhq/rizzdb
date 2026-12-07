@@ -4329,3 +4329,203 @@ fn order_by_aggregates_ordinals_and_expressions() {
         assert!(execute_sql(&e, "SELECT grp FROM sales ORDER BY SUM(amount) DESC").is_err());
     }
 }
+
+#[test]
+fn min_and_max_from_pk_and_ordered_index_ends() {
+    let int = Value::Int64;
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(74));
+        let e = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE items (id INT PRIMARY KEY, cat TEXT NOT NULL, a INT, b INT) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(&e, "CREATE INDEX idx_a ON items (a)").unwrap();
+        execute_sql(&e, "CREATE INDEX idx_b_desc ON items (b DESC)").unwrap();
+        execute_sql(&e, "CREATE INDEX idx_cat_b ON items (cat, b DESC)").unwrap();
+        let ro = e.begin_read_only();
+        let wait_ids: Vec<_> = ["idx_a", "idx_b_desc", "idx_cat_b"]
+            .into_iter()
+            .map(|n| ro.index(n).expect("index"))
+            .collect();
+        drop(ro);
+        for idx_id in wait_ids {
+            e.wait_index_ready(idx_id, std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+
+        // Empty table returns NULL for MIN/MAX while still using IndexExtremes.
+        let q_all = "SELECT MIN(id), MAX(id), MIN(a), MAX(a), MIN(b), MAX(b) FROM items";
+        let SqlResult::Explain(plan) = execute_sql(&e, &format!("EXPLAIN {q_all}")).unwrap() else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            plan.contains("IndexExtremes items")
+                && plan.contains("min(id) <- pk")
+                && plan.contains("max(id) <- pk")
+                && plan.contains("min(a) <- idx_a")
+                && plan.contains("max(b) <- idx_b_desc"),
+            "storage={storage}: unexpected EXPLAIN:\n{plan}"
+        );
+        assert_eq!(
+            query_rows(&e, q_all),
+            vec![vec![Value::Null; 6]],
+            "storage={storage} empty table"
+        );
+
+        // Insert rows with NULLs on both ASC and DESC indexed columns, flush to runs, then add memtable rows.
+        execute_sql(
+            &e,
+            "INSERT INTO items VALUES \
+             (10, 'x', NULL, 50), \
+             (20, 'x', 100, NULL), \
+             (30, 'y', 5, 200), \
+             (40, 'y', NULL, NULL), \
+             (50, 'z', 40, -10)",
+        )
+        .unwrap();
+        e.checkpoint().unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO items VALUES (5, 'x', 200, 15), (60, 'y', NULL, 300)",
+        )
+        .unwrap();
+
+        assert_eq!(
+            query_rows(&e, q_all),
+            vec![vec![int(5), int(60), int(5), int(200), int(-10), int(300)]],
+            "storage={storage} flushed + memtable"
+        );
+
+        // Prefix equality + range on composite ordered index, and all-NULL category.
+        execute_sql(&e, "INSERT INTO items VALUES (70, 'nulls', NULL, NULL)").unwrap();
+        let q_cat_y = "SELECT MIN(b), MAX(b) FROM items WHERE cat = 'y'";
+        let SqlResult::Explain(cat_plan) = execute_sql(&e, &format!("EXPLAIN {q_cat_y}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            cat_plan.contains("IndexExtremes items") && cat_plan.contains("idx_cat_b"),
+            "storage={storage}: expected IndexExtremes on idx_cat_b, got:\n{cat_plan}"
+        );
+        assert_eq!(
+            query_rows(&e, q_cat_y),
+            vec![vec![int(200), int(300)]],
+            "storage={storage} composite index prefix"
+        );
+        assert_eq!(
+            query_rows(
+                &e,
+                "SELECT MIN(b), MAX(b) FROM items WHERE cat = 'y' AND b < 300"
+            ),
+            vec![vec![int(200), int(200)]],
+            "storage={storage} composite index prefix + range"
+        );
+        assert_eq!(
+            query_rows(&e, "SELECT MIN(b), MAX(b) FROM items WHERE cat = 'nulls'"),
+            vec![vec![Value::Null, Value::Null]],
+            "storage={storage} all-NULL partition"
+        );
+
+        // Snapshot isolation: capture snapshot before deleting both extremes.
+        let old_snap = e.begin_read_only();
+        execute_sql(&e, "DELETE FROM items WHERE id IN (5, 60)").unwrap();
+        // Old snapshot still sees (5, 70) and b max 300.
+        let old_rs = rizzdb_query::execute_sql_query(&old_snap, q_all).unwrap();
+        assert_eq!(
+            old_rs.to_rows(),
+            vec![vec![int(5), int(70), int(5), int(200), int(-10), int(300)]],
+            "storage={storage} old snapshot"
+        );
+        drop(old_snap);
+        // Current snapshot skips tombstones at both ends.
+        assert_eq!(
+            query_rows(&e, q_all),
+            vec![vec![int(10), int(70), int(5), int(100), int(-10), int(200)]],
+            "storage={storage} after deleting committed extremes"
+        );
+
+        // Uncommitted own write-set overlay: insert new extremes, update & delete committed extremes.
+        let mut txn = e.begin();
+        rizzdb_query::execute_sql_in_txn(&mut txn, "INSERT INTO items VALUES (1, 'x', -50, 999)")
+            .unwrap();
+        rizzdb_query::execute_sql_in_txn(&mut txn, "DELETE FROM items WHERE id = 70").unwrap();
+        rizzdb_query::execute_sql_in_txn(&mut txn, "UPDATE items SET b = 25 WHERE id = 50")
+            .unwrap();
+        let SqlResult::Query(ov_rs) = rizzdb_query::execute_sql_in_txn(&mut txn, q_all).unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            ov_rs.to_rows(),
+            vec![vec![int(1), int(50), int(-50), int(100), int(25), int(999)]],
+            "storage={storage} own write-set overlay"
+        );
+        // Deleting all rows in the same txn yields NULLs.
+        rizzdb_query::execute_sql_in_txn(&mut txn, "DELETE FROM items WHERE id >= 0").unwrap();
+        let SqlResult::Query(empty_ov) = rizzdb_query::execute_sql_in_txn(&mut txn, q_all).unwrap()
+        else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            empty_ov.to_rows(),
+            vec![vec![Value::Null; 6]],
+            "storage={storage} all deleted in own txn"
+        );
+        drop(txn);
+
+        // Composite primary key MIN/MAX (both leading col and trailing col after prefix equality).
+        execute_sql(
+            &e,
+            &format!(
+                "CREATE TABLE comp (k1 TEXT NOT NULL, k2 INT NOT NULL, v INT, PRIMARY KEY (k1, k2)) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO comp VALUES ('a', 10, 1), ('a', 30, 2), ('b', 5, 3), ('b', 20, 4), ('b', 40, 5)",
+        )
+        .unwrap();
+        let q_comp = "SELECT MIN(k2), MAX(k2) FROM comp WHERE k1 = 'b' AND k2 > 5";
+        let SqlResult::Explain(comp_plan) = execute_sql(&e, &format!("EXPLAIN {q_comp}")).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        assert!(
+            comp_plan.contains("IndexExtremes comp") && comp_plan.contains("pk"),
+            "storage={storage}: expected IndexExtremes on composite pk, got:\n{comp_plan}"
+        );
+        assert_eq!(
+            query_rows(&e, q_comp),
+            vec![vec![int(20), int(40)]],
+            "storage={storage} composite pk"
+        );
+        assert_eq!(
+            query_rows(&e, "SELECT MIN(k1), MAX(k1) FROM comp"),
+            vec![vec![Value::text("a"), Value::text("b")]],
+            "storage={storage} composite pk leading col"
+        );
+
+        // Reopen and re-verify persisted runs.
+        e.checkpoint().unwrap();
+        drop(e);
+        let e = Engine::open(vfs, EngineConfig::default()).unwrap();
+        assert_eq!(
+            query_rows(&e, q_all),
+            vec![vec![int(10), int(70), int(5), int(100), int(-10), int(200)]],
+            "storage={storage} after reopen"
+        );
+        // Verify zero rows fetched on the builder API too.
+        let ro = e.begin_read_only();
+        let bq = Query::table("items")
+            .agg(rizzdb_query::min("id"))
+            .agg(rizzdb_query::max("b"));
+        let (res, trace) = rizzdb_query::execute_traced(&ro, &bq).unwrap();
+        assert_eq!(res.to_rows(), vec![vec![int(10), int(200)]]);
+        assert_eq!(trace.rows_fetched, 0, "storage={storage} zero row fetches");
+    }
+}

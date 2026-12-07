@@ -119,6 +119,42 @@ impl crate::Txn<'_> {
         })
     }
 
+    /// The first (`!reverse`) or last (`reverse`) visible entry tuple of ordered index `i` in
+    /// `range`, decoded directly from the index without reading the row store.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range_keep`], plus `StorageCorrupted` if the entry cannot be
+    /// decoded.
+    pub fn index_extreme(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        reverse: bool,
+    ) -> rizzdb_core::Result<Option<Vec<Value>>> {
+        let table = self.ordered_index_table(i)?;
+        self.guarded(Some(table), || {
+            let (ix, entries) = if reverse {
+                self.index_read_rev(i, range, Some(1))?
+            } else {
+                self.index_read(i, range, Some(1))?
+            };
+            if cfg!(debug_assertions) && !entries.is_empty() {
+                drop(self.index_rows(i, table, entries.clone())?);
+            }
+            let Some((key, _, _)) = entries.into_iter().next() else {
+                return Ok(None);
+            };
+            ix.decode(&key)
+                .map(|(tuple, _)| Some(tuple))
+                .ok_or_else(|| rizzdb_core::Error::StorageCorrupted {
+                    file: format!("index {i}"),
+                    offset: 0,
+                    reason: "an undecodable ordered-index entry".to_owned(),
+                })
+        })
+    }
+
     /// Phase 61 (ISS-0036): about how many entries of ordered index `i` lie in `range` (committed
     /// runs' metadata, no I/O; the write set and memtables not counted), for the planner's cost
     /// model; `None` when the index is not readable or its storage cannot tell.

@@ -203,6 +203,78 @@ impl TableReader for AppendOnlyColumnar {
         Ok((c.commit_ts[c.slots[&id]] <= ts).then_some(id))
     }
 
+    fn key_entries(
+        &self,
+        ts: Timestamp,
+        range: &KeyRange,
+        after: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        let sub = KeyRange {
+            lower: after
+                .cloned()
+                .map_or_else(|| range.lower.clone(), Bound::Excluded),
+            upper: range.upper.clone(),
+        };
+        if sub.is_empty() {
+            return Ok(chunk);
+        }
+        let mut c = self.locks.read(&self.chunks, LockClass::Authority);
+        let limit = max.max(1);
+        let mut walked = 0;
+        for (key, &id) in c.keys.range::<Key, _>(sub.bounds()) {
+            if walked == limit {
+                chunk.more = true;
+                break;
+            }
+            walked += 1;
+            chunk.last = Some(key.clone());
+            if c.commit_ts[c.slots[&id]] <= ts {
+                chunk.entries.push((key.clone(), id));
+            }
+        }
+        c.work(walked);
+        Ok(chunk)
+    }
+
+    fn key_entries_rev(
+        &self,
+        ts: Timestamp,
+        range: &KeyRange,
+        before: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        let sub = KeyRange {
+            lower: range.lower.clone(),
+            upper: before
+                .cloned()
+                .map_or_else(|| range.upper.clone(), Bound::Excluded),
+        };
+        if sub.is_empty() {
+            return Ok(chunk);
+        }
+        let mut c = self.locks.read(&self.chunks, LockClass::Authority);
+        let limit = max.max(1);
+        let mut walked = 0;
+        for (key, &id) in c.keys.range::<Key, _>(sub.bounds()).rev() {
+            if walked == limit {
+                chunk.more = true;
+                break;
+            }
+            walked += 1;
+            chunk.last = Some(key.clone());
+            if c.commit_ts[c.slots[&id]] <= ts {
+                chunk.entries.push((key.clone(), id));
+            }
+        }
+        c.work(walked);
+        Ok(chunk)
+    }
+
     fn multi_get(
         &self,
         ts: Timestamp,
@@ -602,6 +674,28 @@ mod tests {
                 MutationOp::Patch { .. } => unreachable!("test records hold no patches"),
                 MutationOp::Delete => None,
             }
+        );
+        assert_eq!(
+            a.key_entries(Timestamp::new(4), &range, None, 1)
+                .unwrap()
+                .entries,
+            vec![(k2.clone(), RowId::new(0))]
+        );
+        let k3 = Key::encode(&def(), &[Value::Int64(3)]).unwrap();
+        assert_eq!(
+            a.key_entries_rev(Timestamp::new(4), &range, None, 1)
+                .unwrap()
+                .entries,
+            vec![(k3, RowId::new(2))]
+        );
+        assert_eq!(
+            a.key_entries(Timestamp::new(2), &KeyRange::all(), None, 1)
+                .unwrap()
+                .entries,
+            vec![(
+                Key::encode(&def(), &[Value::Int64(1)]).unwrap(),
+                RowId::new(1)
+            )]
         );
         assert_eq!(crate::table::coverage_of(&a).upper, Timestamp::new(4));
         assert_eq!(a.prune(Timestamp::new(3), 1).stats.versions_removed, 0);

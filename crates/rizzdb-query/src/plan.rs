@@ -82,6 +82,40 @@ pub enum Scan {
     /// Phase 31: a constant-folded empty scan (contradictory filter or `LIMIT 0`) that reads
     /// no rows from storage.
     Empty,
+    /// Ungrouped `MIN`/`MAX` aggregates answered directly from the ends of the primary key or
+    /// readable ordered indexes, without scanning or fetching rows.
+    IndexExtremes {
+        /// One source per aggregate in `query.aggs`, in output order.
+        sources: Vec<ExtremeSource>,
+    },
+}
+
+/// One `MIN` or `MAX` answered from the first or last live entry of the primary key or an
+/// ordered index.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExtremeSource {
+    /// First (`!max`) or last (`max`) live primary-key entry in `range`; `slot` is the
+    /// column's position in `def.primary_key`.
+    Pk {
+        /// Encoded primary-key range.
+        range: KeyRange,
+        /// `false` for `MIN`, `true` for `MAX`.
+        max: bool,
+        /// Position of the target column inside the decoded primary-key tuple.
+        slot: usize,
+    },
+    /// First (`!reverse`) or last (`reverse`) live entry of ordered `index` in `range`;
+    /// `slot` is the column's position in `index.ordered_columns()`.
+    OrderedIndex {
+        /// The ordered index.
+        index: IndexDef,
+        /// Encoded index-entry range (excluding NULLs on the target column).
+        range: KeyRange,
+        /// `false` reads from the lower end, `true` from the upper end.
+        reverse: bool,
+        /// Position of the target column inside the decoded index tuple.
+        slot: usize,
+    },
 }
 
 /// Phase 24b: one condition of a [`Scan::Bitmap`]: rows whose value at an unbanded position
@@ -166,6 +200,16 @@ impl Scan {
             | Self::Empty => AccessPath::Row,
             Self::Bitmap { .. } | Self::OrderedIndex { .. } => AccessPath::Index,
             Self::TableColumns { .. } => AccessPath::TableColumns,
+            Self::IndexExtremes { sources } => {
+                if sources
+                    .iter()
+                    .any(|s| matches!(s, ExtremeSource::OrderedIndex { .. }))
+                {
+                    AccessPath::Index
+                } else {
+                    AccessPath::Row
+                }
+            }
         }
     }
 }
@@ -1284,6 +1328,242 @@ fn collect_logical_filters(plan: &LogicalPlan, out: &mut Vec<BoundExpr>) {
     }
 }
 
+/// Result of matching every filter conjunct against an ordered column sequence `cols[..=slot]`.
+enum PrefixMatch {
+    /// Every conjunct matched; `eq` holds the equality values for `cols[..slot]` and
+    /// `(lower, upper)` hold the intersected bounds on `cols[slot]`.
+    Matched {
+        eq: Vec<Value>,
+        lower: Bound<Value>,
+        upper: Bound<Value>,
+    },
+    /// Two equality conjuncts on the same prefix column disagree: the filter is contradictory.
+    Contradictory,
+}
+
+/// Checks whether every conjunct in `conjuncts` is answered exactly by an equality prefix on
+/// `cols[..slot]` and optional bounds on `cols[slot]`.
+fn match_extreme_prefix(
+    cols: &[ColumnId],
+    slot: usize,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> Option<PrefixMatch> {
+    let target = cols[slot];
+    let mut eq_slots: Vec<Option<Value>> = vec![None; slot];
+    let mut lower = Bound::Unbounded;
+    let mut upper = Bound::Unbounded;
+    for (c, op, v) in conjuncts {
+        if *c == target {
+            match op {
+                CmpOp::Eq => {
+                    lower = tighter(lower, Bound::Included(v.clone()), true);
+                    upper = tighter(upper, Bound::Included(v.clone()), false);
+                }
+                CmpOp::Gt => lower = tighter(lower, Bound::Excluded(v.clone()), true),
+                CmpOp::Ge => lower = tighter(lower, Bound::Included(v.clone()), true),
+                CmpOp::Lt => upper = tighter(upper, Bound::Excluded(v.clone()), false),
+                CmpOp::Le => upper = tighter(upper, Bound::Included(v.clone()), false),
+                CmpOp::Ne => return None,
+            }
+        } else {
+            let pos = cols[..slot].iter().position(|x| x == c)?;
+            if *op != CmpOp::Eq {
+                return None;
+            }
+            match &eq_slots[pos] {
+                None => eq_slots[pos] = Some(v.clone()),
+                Some(prev) if prev == v => {}
+                Some(_) => return Some(PrefixMatch::Contradictory),
+            }
+        }
+    }
+    let eq: Option<Vec<Value>> = eq_slots.into_iter().collect();
+    Some(PrefixMatch::Matched {
+        eq: eq?,
+        lower,
+        upper,
+    })
+}
+
+fn empty_key_range() -> KeyRange {
+    let k = rizzdb_core::Key::from_bytes(&[]);
+    KeyRange {
+        lower: Bound::Excluded(k.clone()),
+        upper: Bound::Excluded(k),
+    }
+}
+
+/// Builds a primary-key [`ExtremeSource`] for `col` if the primary key orders `col` after an
+/// equality prefix that absorbs every filter conjunct.
+fn pk_extreme_source(
+    def: &TableDef,
+    col: ColumnId,
+    is_max: bool,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> Result<Option<ExtremeSource>> {
+    let Some(slot) = def.primary_key.iter().position(|&c| c == col) else {
+        return Ok(None);
+    };
+    let Some(matched) = match_extreme_prefix(&def.primary_key, slot, conjuncts) else {
+        return Ok(None);
+    };
+    let range = match matched {
+        PrefixMatch::Contradictory => empty_key_range(),
+        PrefixMatch::Matched { eq, lower, upper } => {
+            if slot == 0 && matches!(lower, Bound::Unbounded) && matches!(upper, Bound::Unbounded) {
+                KeyRange::all()
+            } else {
+                let mut lo_buf = Vec::new();
+                let lo = match &lower {
+                    Bound::Unbounded if slot == 0 => Bound::Unbounded,
+                    Bound::Unbounded => Bound::Included(eq.as_slice()),
+                    Bound::Included(v) => {
+                        lo_buf.extend_from_slice(&eq);
+                        lo_buf.push(v.clone());
+                        Bound::Included(lo_buf.as_slice())
+                    }
+                    Bound::Excluded(v) => {
+                        lo_buf.extend_from_slice(&eq);
+                        lo_buf.push(v.clone());
+                        Bound::Excluded(lo_buf.as_slice())
+                    }
+                };
+                let mut hi_buf = Vec::new();
+                let hi = match &upper {
+                    Bound::Unbounded if slot == 0 => Bound::Unbounded,
+                    Bound::Unbounded => Bound::Included(eq.as_slice()),
+                    Bound::Included(v) => {
+                        hi_buf.extend_from_slice(&eq);
+                        hi_buf.push(v.clone());
+                        Bound::Included(hi_buf.as_slice())
+                    }
+                    Bound::Excluded(v) => {
+                        hi_buf.extend_from_slice(&eq);
+                        hi_buf.push(v.clone());
+                        Bound::Excluded(hi_buf.as_slice())
+                    }
+                };
+                KeyRange::from_values(def, lo, hi)?
+            }
+        }
+    };
+    Ok(Some(ExtremeSource::Pk {
+        range,
+        max: is_max,
+        slot,
+    }))
+}
+
+/// Builds an ordered-index [`ExtremeSource`] for `col` from the lowest-id readable ordered
+/// index that orders `col` after an equality prefix absorbing every filter conjunct.
+fn ordered_extreme_source(
+    reader: &impl Reader,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    col: ColumnId,
+    is_max: bool,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> Result<Option<ExtremeSource>> {
+    let mut best: Option<(u32, ExtremeSource)> = None;
+    for index in indexes
+        .iter()
+        .filter(|i| i.is_ordered() && reader.index_readable(i.id))
+    {
+        let cols = index.ordered_columns();
+        let Some(slot) = cols.iter().position(|&c| c == col) else {
+            continue;
+        };
+        let Some(matched) = match_extreme_prefix(cols, slot, conjuncts) else {
+            continue;
+        };
+        let index_cols = index.ordered_index_columns(def);
+        let range = match matched {
+            PrefixMatch::Contradictory => empty_key_range(),
+            PrefixMatch::Matched { eq, lower, upper } => {
+                KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?
+            }
+        };
+        let reverse = is_max ^ index_cols[slot].desc;
+        let id = index.id.get();
+        if best.as_ref().is_none_or(|(b, _)| id < *b) {
+            best = Some((
+                id,
+                ExtremeSource::OrderedIndex {
+                    index: index.clone(),
+                    range,
+                    reverse,
+                    slot,
+                },
+            ));
+        }
+    }
+    Ok(best.map(|(_, src)| src))
+}
+
+/// Matches ungrouped `MIN`/`MAX` queries whose every aggregate can be answered from the first
+/// or last live entry of the primary key or a readable ordered index, with zero residual filter.
+fn index_extremes_scan(
+    reader: &impl Reader,
+    table: TableId,
+    def: &TableDef,
+    bound: &BoundQuery,
+) -> Result<Option<Scan>> {
+    if !reader.supports_index_extremes(table)
+        || !bound.group_by.is_empty()
+        || bound.aggs.is_empty()
+        || bound.limit == Some(0)
+    {
+        return Ok(None);
+    }
+    let mut raw_conjuncts: Vec<(ColumnId, CmpOp, Value)> = Vec::new();
+    let mut all_exact = true;
+    if let Some(filter) = bound.filter.as_ref() {
+        filter.for_each_conjunct(&mut |e| {
+            if let Some((c, op, v)) = e.as_column_cmp()
+                && op != CmpOp::Ne
+                && let Some(cd) = def.columns.get(c.index())
+                && cd.data_type.is_key_type()
+                && cd.data_type != DataType::Float64
+                && cd.data_type.admits(v)
+            {
+                raw_conjuncts.push((c, op, v.clone()));
+            } else {
+                all_exact = false;
+            }
+        });
+    }
+    if !all_exact {
+        return Ok(None);
+    }
+    let mut indexes: Option<Vec<IndexDef>> = None;
+    let mut sources = Vec::with_capacity(bound.aggs.len());
+    for agg in &bound.aggs {
+        let is_max = match agg.func {
+            crate::AggFunc::Min => false,
+            crate::AggFunc::Max => true,
+            _ => return Ok(None),
+        };
+        let Some(col) = agg.column else {
+            return Ok(None);
+        };
+        let dt = def.columns[col.index()].data_type;
+        if !dt.is_key_type() || dt == DataType::Float64 {
+            return Ok(None);
+        }
+        if let Some(src) = pk_extreme_source(def, col, is_max, &raw_conjuncts)? {
+            sources.push(src);
+            continue;
+        }
+        let idxs = indexes.get_or_insert_with(|| reader.indexes_of(table));
+        if let Some(src) = ordered_extreme_source(reader, def, idxs, col, is_max, &raw_conjuncts)? {
+            sources.push(src);
+            continue;
+        }
+        return Ok(None);
+    }
+    Ok(Some(Scan::IndexExtremes { sources }))
+}
+
 /// Physical access-path selection over a bound single-table query. Fetches `Reader::indexes_of`
 /// lazily only when primary-key rules do not already decide the scan.
 pub(crate) fn plan_bound(
@@ -1308,53 +1588,61 @@ pub(crate) fn plan_bound(
             }
         }
         Some(AccessPath::TableColumns) => table_columns_scan(&def, bound.filter.as_ref()),
-        None => match row_scan(&def, bound.filter.as_ref(), &conjuncts, &rows)? {
-            point @ (Scan::RowPoint { .. } | Scan::RowPoints { .. }) => point,
-            // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
-            // seek; then the index, the table-columns scan.
-            range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
-            // Ordered-index rule keeps priority when the index bounds the work, and captures no
-            // bitmap root; then the bitmap scan if the cost model prefers it to the full-scan
-            // alternative. An equality prefix alone (no range, no ORDER BY ... LIMIT pushdown)
-            // reads every matching row one index entry at a time: when the cost model can
-            // estimate the conditions, it competes like any other path (2026-12-02:
-            // `COUNT(*) WHERE category_id = 1` over 190k of 1M rows took 3.7 s through the
-            // ordered index, 4 ms through the bitmap).
-            row => {
-                let indexes = reader.indexes_of(table);
-                // A key range (of a row-primary table here) reads less than the full scan.
-                let alternative = || match &row {
-                    Scan::RowRange { .. } => row.clone(),
-                    _ => full_scan(&def, bound.filter.as_ref()).unwrap_or(row.clone()),
-                };
-                match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
-                    Some(ordered) if ordered.bounded => ordered.scan,
-                    Some(ordered) => {
-                        match ordered_estimate(reader, table, &def, &indexes, &ordered.scan) {
-                            // The index's own rows cannot be estimated: today's rule.
-                            None => ordered.scan,
-                            Some(visited) => {
+        None => {
+            if let Some(extremes) = index_extremes_scan(reader, table, &def, &bound)? {
+                extremes
+            } else {
+                match row_scan(&def, bound.filter.as_ref(), &conjuncts, &rows)? {
+                    point @ (Scan::RowPoint { .. } | Scan::RowPoints { .. }) => point,
+                    // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
+                    // seek; then the index, the table-columns scan.
+                    range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
+                    // Ordered-index rule keeps priority when the index bounds the work, and captures no
+                    // bitmap root; then the bitmap scan if the cost model prefers it to the full-scan
+                    // alternative. An equality prefix alone (no range, no ORDER BY ... LIMIT pushdown)
+                    // reads every matching row one index entry at a time: when the cost model can
+                    // estimate the conditions, it competes like any other path (2026-12-02:
+                    // `COUNT(*) WHERE category_id = 1` over 190k of 1M rows took 3.7 s through the
+                    // ordered index, 4 ms through the bitmap).
+                    row => {
+                        let indexes = reader.indexes_of(table);
+                        // A key range (of a row-primary table here) reads less than the full scan.
+                        let alternative = || match &row {
+                            Scan::RowRange { .. } => row.clone(),
+                            _ => full_scan(&def, bound.filter.as_ref()).unwrap_or(row.clone()),
+                        };
+                        match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
+                            Some(ordered) if ordered.bounded => ordered.scan,
+                            Some(ordered) => {
+                                match ordered_estimate(reader, table, &def, &indexes, &ordered.scan)
+                                {
+                                    // The index's own rows cannot be estimated: today's rule.
+                                    None => ordered.scan,
+                                    Some(visited) => {
+                                        let alternative = alternative();
+                                        unbounded_ordered_or_cheaper(
+                                            reader,
+                                            table,
+                                            &def,
+                                            &indexes,
+                                            &bound,
+                                            ordered.scan,
+                                            visited,
+                                            alternative,
+                                        )
+                                    }
+                                }
+                            }
+                            None => {
                                 let alternative = alternative();
-                                unbounded_ordered_or_cheaper(
-                                    reader,
-                                    table,
-                                    &def,
-                                    &indexes,
-                                    &bound,
-                                    ordered.scan,
-                                    visited,
-                                    alternative,
-                                )
+                                select_bitmap(reader, table, &def, &indexes, &bound)
+                                    .unwrap_or(alternative)
                             }
                         }
                     }
-                    None => {
-                        let alternative = alternative();
-                        select_bitmap(reader, table, &def, &indexes, &bound).unwrap_or(alternative)
-                    }
                 }
             }
-        },
+        }
     };
     let residual = residual(&def, bound.filter.as_ref(), &scan);
     let needed = bound.needed_columns_with_filter(residual.as_ref());
@@ -1407,6 +1695,7 @@ fn residual_for_bitmap(
 fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<BoundExpr> {
     let filter = filter?;
     match scan {
+        Scan::IndexExtremes { .. } => None,
         Scan::Bitmap { conds, .. } => residual_for_bitmap(def, Some(filter), conds),
         Scan::RowPoint { key } => {
             let [pk] = def.primary_key[..] else {
@@ -1717,6 +2006,27 @@ impl fmt::Display for Plan {
                 format!("TableColumnsScan {table} pushdown={}", preds.join(" AND "))
             }
             Scan::Empty => format!("Empty {table}"),
+            Scan::IndexExtremes { sources } => {
+                let items: Vec<String> = sources
+                    .iter()
+                    .zip(&q.aggs)
+                    .map(|(src, agg)| {
+                        let fn_name = if agg.func == crate::AggFunc::Max {
+                            "max"
+                        } else {
+                            "min"
+                        };
+                        let col_name = agg.column.map_or("*", |c| self.column_name(c));
+                        match src {
+                            ExtremeSource::Pk { .. } => format!("{fn_name}({col_name}) <- pk"),
+                            ExtremeSource::OrderedIndex { index, .. } => {
+                                format!("{fn_name}({col_name}) <- {}", index.name)
+                            }
+                        }
+                    })
+                    .collect();
+                format!("IndexExtremes {table} [{}]", items.join(", "))
+            }
         });
         if self.forced {
             let last = lines.len() - 1;

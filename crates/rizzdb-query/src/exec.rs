@@ -7,11 +7,13 @@ use std::cmp::Ordering;
 pub(crate) use crate::aggregate::Aggregator;
 use crate::{AccessPath, BoundQuery, Order, Query, ResultSet};
 use rizzdb_core::profile::{self, Counter, Phase};
-use rizzdb_core::{Batch, Column, ColumnVec, DataType, Error, Result, ResultBatch, Row, RowId};
+use rizzdb_core::{
+    Batch, Column, ColumnVec, DataType, Error, Result, ResultBatch, Row, RowId, Value,
+};
 
 use crate::kernels::{Layout, cmp_slots, select};
 use crate::operators::{FilterProjectOp, Operator, SortOp, TOP_K_MAX_LIMIT, TopKOp};
-use crate::plan::{Plan, Scan, plan};
+use crate::plan::{ExtremeSource, Plan, Scan, plan};
 use crate::reader::{Batches, Reader};
 
 /// How a query was executed.
@@ -188,6 +190,11 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             rows_to_batch(plan, rows)
         }
         Scan::Empty => rows_to_batch(plan, Vec::new()),
+        Scan::IndexExtremes { .. } => {
+            return Err(Error::Unsupported {
+                message: "IndexExtremes scan is executed directly in run_counted".to_owned(),
+            });
+        }
         Scan::TableColumns {
             pushdown,
             text_pushdown,
@@ -395,6 +402,43 @@ pub(crate) fn last_rows_fetched() -> usize {
 /// [`execute_traced`] plans under the same snapshot).
 fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, usize)> {
     FETCHED.with(|f| f.set(0));
+    if let Scan::IndexExtremes { sources } = &plan.scan {
+        let _t = profile::timer(Phase::Aggregate);
+        let q = &plan.query;
+        if q.limit == Some(0) {
+            return Ok((
+                ResultSet::new(q.output.clone(), Vec::new()),
+                Moves::default(),
+                0,
+            ));
+        }
+        let mut columns = Vec::with_capacity(sources.len());
+        for (source, (_, ty)) in sources.iter().zip(&q.output) {
+            let val = match source {
+                ExtremeSource::Pk { range, max, slot } => reader
+                    .pk_extreme(plan.table, range, *max)?
+                    .map_or(Value::Null, |mut vals| vals.swap_remove(*slot)),
+                ExtremeSource::OrderedIndex {
+                    index,
+                    range,
+                    reverse,
+                    slot,
+                } => reader
+                    .index_extreme(index.id, range, *reverse)?
+                    .map_or(Value::Null, |mut vals| vals.swap_remove(*slot)),
+            };
+            let mut col = Column::with_capacity(*ty, 1);
+            col.push(&val);
+            columns.push(col);
+        }
+        let batch = ResultBatch::new(columns);
+        let moved = u32::try_from(q.output.len()).unwrap_or(u32::MAX);
+        return Ok((
+            ResultSet::new(q.output.clone(), vec![batch]),
+            Moves { moved, gathered: 0 },
+            1,
+        ));
+    }
     let layout = Layout(&plan.needed);
     let q = &plan.query;
     let input = scan(reader, plan)?;

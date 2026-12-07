@@ -225,6 +225,29 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         self.inner.scan_range(t, range)
     }
 
+    fn supports_index_extremes(&self, t: TableId) -> bool {
+        if self.by_id.contains_key(&t) {
+            return false;
+        }
+        self.inner.supports_index_extremes(t)
+    }
+
+    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
+        if self.by_id.contains_key(&t) {
+            return Ok(None);
+        }
+        self.inner.pk_extreme(t, range, max)
+    }
+
+    fn index_extreme(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        reverse: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        self.inner.index_extreme(i, range, reverse)
+    }
+
     fn scan_range_columns(
         &self,
         t: TableId,
