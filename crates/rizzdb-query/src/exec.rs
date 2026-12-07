@@ -88,22 +88,13 @@ fn ordered_filter_limit_match(
     index: &rizzdb_core::IndexDef,
     m: usize,
 ) -> Option<(bool, std::ops::Range<usize>)> {
-    let cols = index.ordered_columns();
     let order: Vec<(rizzdb_core::ColumnId, Order)> = plan
         .query
         .order_by
         .iter()
         .map(|(p, o)| (plan.query.select[*p], *o))
         .collect();
-    let reverse = crate::plan::match_ordered_direction(index, m, &order)?;
-    let j = order.len();
-    if cols[m..m + j]
-        .iter()
-        .any(|c| plan.def.columns[c.index()].data_type == rizzdb_core::DataType::Float64)
-    {
-        return None;
-    }
-    Some((reverse, m..m + j))
+    crate::plan::match_ordered_order(&plan.def, index, m, &order)
 }
 
 /// Checks whether a `RowRange` scan with leading-key bounds `(lower, upper)` matches

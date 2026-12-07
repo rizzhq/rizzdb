@@ -6640,3 +6640,236 @@ fn sql_json_bitmap_scan_vs_table_columns_scan() {
         .sum();
     assert_eq!(total, 300);
 }
+
+#[test]
+fn filtered_pk_equality_prefix_and_deep_limit_order_pushdown() {
+    for storage in ["column", "row"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(9710 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE widgets (
+                    id INT PRIMARY KEY,
+                    cat INT NOT NULL,
+                    stock INT NOT NULL,
+                    score INT NOT NULL,
+                    active BOOL NOT NULL,
+                    tag TEXT NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_widgets_bm ON widgets USING BITMAP (cat, active)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_widgets_stock ON widgets USING ORDERED (stock, id)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_widgets_cat_score ON widgets USING ORDERED (cat, score, id)",
+        )
+        .unwrap();
+
+        let mut rows = Vec::new();
+        for i in 1..=3_000_i64 {
+            // cat=1 is dense (50%), cat=99 is sparse (5 rows out of 3000).
+            let cat = if i <= 5 {
+                99
+            } else if i % 2 == 0 {
+                1
+            } else {
+                2
+            };
+            // stock=0 for 10% of rows (300 rows).
+            let stock = if i % 10 == 0 { 0 } else { (i % 50) + 1 };
+            let score = (i * 37) % 100;
+            let active = i % 5 != 0;
+            rows.push(format!("({i}, {cat}, {stock}, {score}, {active}, 'w{i}')"));
+        }
+        for chunk in rows.chunks(500) {
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO widgets VALUES {}", chunk.join(", ")),
+            )
+            .unwrap();
+        }
+        engine.checkpoint().unwrap();
+
+        // Wait for async bitmap index before asserting planner choices.
+        {
+            let ro = engine.begin_read_only();
+            let tid = ro.table("widgets").unwrap();
+            let idxs = ro.indexes_of(tid);
+            let ts = ro.snapshot().read_ts;
+            drop(ro);
+            for idx in idxs {
+                if !idx.is_ordered() && !idx.is_fulltext() && !idx.is_json_bitmap() {
+                    assert!(engine.wait_for_index(idx.id, ts, std::time::Duration::from_secs(30)));
+                }
+            }
+        }
+
+        let ro = engine.begin_read_only();
+
+        // 1. Equality-prefixed ORDER BY on ordered index `(stock, id)`:
+        //    `WHERE stock = 0 ORDER BY stock ASC, id ASC LIMIT 5` (and DESC on pinned col)
+        //    must hit `OrderedIndex idx_widgets_stock ... keep=first(5)` / `keep=last(5)`
+        //    with exact `rows_fetched = 5`.
+        for (sql, expected_keep) in [
+            (
+                "SELECT id, stock, tag FROM widgets WHERE stock = 0 ORDER BY stock ASC, id ASC LIMIT 5",
+                "keep=first(5)",
+            ),
+            (
+                "SELECT id, stock, tag FROM widgets WHERE stock = 0 ORDER BY stock DESC, id ASC LIMIT 5",
+                "keep=first(5)",
+            ),
+            (
+                "SELECT id, stock, tag FROM widgets WHERE stock = 0 ORDER BY stock ASC, id DESC LIMIT 5",
+                "keep=last(5)",
+            ),
+        ] {
+            let (rs, stats) = rizzdb_query::execute_sql_query_with_stats(&ro, sql).unwrap();
+            assert!(
+                stats.plan.contains("OrderedIndex idx_widgets_stock")
+                    && stats.plan.contains(expected_keep),
+                "[{storage}] expected OrderedIndex {expected_keep} for `{sql}`, got: {}",
+                stats.plan
+            );
+            assert_eq!(stats.rows_fetched, 5, "[{storage}] `{sql}`");
+            assert_eq!(rs.row_count(), 5);
+            let ids: Vec<i64> = rs
+                .to_rows()
+                .into_iter()
+                .map(|r| match r[0] {
+                    Value::Int64(v) => v,
+                    _ => panic!("expected i64"),
+                })
+                .collect();
+            if expected_keep == "keep=first(5)" {
+                assert_eq!(ids, vec![10, 20, 30, 40, 50]);
+            } else {
+                assert_eq!(ids, vec![3000, 2990, 2980, 2970, 2960]);
+            }
+        }
+
+        // With residual filter: `WHERE stock = 0 AND active = true ORDER BY stock ASC, id ASC LIMIT 5`
+        // uses chunked `OrderedIndex` early-stop.
+        let (rs, stats) = rizzdb_query::execute_sql_query_with_stats(
+            &ro,
+            "SELECT id, stock FROM widgets WHERE stock = 0 AND active = true ORDER BY stock ASC, id ASC LIMIT 5",
+        )
+        .unwrap();
+        assert!(
+            stats.plan.contains("OrderedIndex idx_widgets_stock"),
+            "[{storage}] expected OrderedIndex early-stop, got: {}",
+            stats.plan
+        );
+        // stock = 0 means i % 10 == 0, which implies i % 5 == 0 -> active is false -> 0 rows.
+        assert_eq!(rs.row_count(), 0);
+
+        // 2. Dense filtered PK `ORDER BY id ASC/DESC LIMIT 10` chooses `RowRangeScan`
+        //    (bounded early-stop with bitmap prefilter) instead of materializing all 1,497 rows.
+        for (sql, expected_ids) in [
+            (
+                "SELECT id, cat, tag FROM widgets WHERE cat = 1 ORDER BY id ASC LIMIT 5",
+                vec![6, 8, 10, 12, 14],
+            ),
+            (
+                "SELECT id, cat, tag FROM widgets WHERE cat = 1 ORDER BY id DESC LIMIT 5",
+                vec![3000, 2998, 2996, 2994, 2992],
+            ),
+        ] {
+            let (rs, stats) = rizzdb_query::execute_sql_query_with_stats(&ro, sql).unwrap();
+            assert!(
+                stats.plan.contains("RowRangeScan widgets"),
+                "[{storage}] expected RowRangeScan for dense filtered PK top-N `{sql}`, got: {}",
+                stats.plan
+            );
+            assert_eq!(stats.rows_fetched, 5, "[{storage}] `{sql}`");
+            let ids: Vec<i64> = rs
+                .to_rows()
+                .into_iter()
+                .map(|r| match r[0] {
+                    Value::Int64(v) => v,
+                    _ => panic!("expected i64"),
+                })
+                .collect();
+            assert_eq!(ids, expected_ids);
+        }
+
+        // 3. Sparse filter (`cat = 99` has only 5 rows < LIMIT 10) stays on `BitmapScan`.
+        let (sparse_rs, sparse_stats) = rizzdb_query::execute_sql_query_with_stats(
+            &ro,
+            "SELECT id, cat FROM widgets WHERE cat = 99 ORDER BY id ASC LIMIT 10",
+        )
+        .unwrap();
+        assert!(
+            sparse_stats.plan.contains("BitmapScan idx_widgets_bm"),
+            "[{storage}] expected BitmapScan for sparse filter, got: {}",
+            sparse_stats.plan
+        );
+        assert_eq!(sparse_rs.row_count(), 5);
+
+        // 4. Deep pagination past `LIMIT + OFFSET > 1024` (`LIMIT 10 OFFSET 1050` -> limit 1060)
+        //    stays on `OrderedIndex` early-stop instead of falling off a cliff to `BitmapScan`.
+        let (deep_rs, deep_stats) = rizzdb_query::execute_sql_query_with_stats(
+            &ro,
+            "SELECT id, score FROM widgets WHERE cat = 1 AND active = true ORDER BY score DESC, id DESC LIMIT 10 OFFSET 1050",
+        )
+        .unwrap();
+        assert!(
+            deep_stats
+                .plan
+                .contains("OrderedIndex idx_widgets_cat_score"),
+            "[{storage}] expected OrderedIndex for deep pagination (>1024), got: {}",
+            deep_stats.plan
+        );
+        assert_eq!(deep_rs.row_count(), 10);
+
+        // 5. Verify uncommitted write overlay matches exact expected order for equality-prefixed
+        //    ordered pushdown and filtered PK pushdown.
+        let mut wtx = engine.begin();
+        execute_sql_in_txn(
+            &mut wtx,
+            "INSERT INTO widgets VALUES (0, 1, 0, 99, true, 'new-low')",
+        )
+        .unwrap();
+        execute_sql_in_txn(&mut wtx, "DELETE FROM widgets WHERE id = 10").unwrap();
+        let (ov_ord, _) = rizzdb_query::execute_sql_query_with_stats(
+            &wtx,
+            "SELECT id, stock FROM widgets WHERE stock = 0 ORDER BY stock ASC, id ASC LIMIT 3",
+        )
+        .unwrap();
+        assert_eq!(
+            ov_ord.to_rows(),
+            vec![
+                vec![Value::Int64(0), Value::Int64(0)],
+                vec![Value::Int64(20), Value::Int64(0)],
+                vec![Value::Int64(30), Value::Int64(0)],
+            ]
+        );
+        let (ov_pk, _) = rizzdb_query::execute_sql_query_with_stats(
+            &wtx,
+            "SELECT id FROM widgets WHERE cat = 1 ORDER BY id ASC LIMIT 3",
+        )
+        .unwrap();
+        assert_eq!(
+            ov_pk.to_rows(),
+            vec![
+                vec![Value::Int64(0)],
+                vec![Value::Int64(6)],
+                vec![Value::Int64(8)],
+            ]
+        );
+    }
+}
