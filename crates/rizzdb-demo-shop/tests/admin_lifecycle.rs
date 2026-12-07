@@ -70,22 +70,37 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
     let addr = srv.local_addr();
 
-    // 1. Admin overview (zero-ETL live HTAP dashboard).
-    let (st, ov) = http_json(addr, "GET", "/api/admin/overview", None);
+    // 0. Legacy /api/admin/* namespace is completely removed (404).
+    let (st_legacy, _) = http_json(addr, "GET", "/api/admin/dashboard", None);
+    assert_eq!(
+        st_legacy, 404,
+        "legacy /api/admin/dashboard must return 404"
+    );
+    let (st_legacy2, _) = http_json(addr, "GET", "/api/admin/products", None);
+    assert_eq!(
+        st_legacy2, 404,
+        "legacy /api/admin/products must return 404"
+    );
+
+    // 1. Analytics overview (zero-ETL live HTAP dashboard).
+    let (st, ov) = http_json(addr, "GET", "/api/analytics/overview", None);
     assert_eq!(st, 200, "{ov}");
     assert_eq!(ov["kpis"]["total_orders"], 3000);
     assert_eq!(ov["kpis"]["total_users"], 1000);
     assert_eq!(ov["warehouses"].as_array().unwrap().len(), 3);
     assert!(!ov["carriers"].as_array().unwrap().is_empty());
 
-    // 2. Inventory adjustment & negative-stock guard.
+    // 2. Inventory adjustment, product management view, & negative-stock guard.
     let (st, prod1) = http_json(addr, "GET", "/api/products/1?user_id=42", None);
     assert_eq!(st, 200);
     let init_stock = prod1["product"]["stock"].as_i64().unwrap();
+    let (st, prod1_mgmt) = http_json(addr, "GET", "/api/products/1?view=manage", None);
+    assert_eq!(st, 200, "{prod1_mgmt}");
+    assert_eq!(prod1_mgmt["product"]["id"], 1);
     let (st, adj) = http_json(
         addr,
         "POST",
-        "/api/admin/inventory/adjust",
+        "/api/inventory/adjust",
         Some(&json!({
             "product_id": 1,
             "warehouse_id": 1,
@@ -99,7 +114,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     let (st, neg_err) = http_json(
         addr,
         "POST",
-        "/api/admin/inventory/adjust",
+        "/api/inventory/adjust",
         Some(&json!({
             "product_id": 1,
             "warehouse_id": 1,
@@ -142,7 +157,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     let (st, tr1) = http_json(
         addr,
         "POST",
-        &format!("/api/admin/orders/{order_id}/transition"),
+        &format!("/api/orders/{order_id}/transition"),
         Some(&json!({
             "to_status": "packed",
             "actor": "staff:4",
@@ -157,7 +172,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     let (st, sh_upd) = http_json(
         addr,
         "POST",
-        &format!("/api/admin/shipments/{shipment_id}/status"),
+        &format!("/api/shipments/{shipment_id}/status"),
         Some(
             &json!({"status": "delivered", "actor": "dhl-webhook", "note": "Signed at front desk"}),
         ),
@@ -176,7 +191,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     let (st, ret) = http_json(
         addr,
         "POST",
-        &format!("/api/admin/orders/{order_id}/transition"),
+        &format!("/api/orders/{order_id}/transition"),
         Some(&json!({"to_status": "returned", "actor": "admin:1", "note": "Customer RMA"})),
     );
     assert_eq!(st, 200, "{ret}");
@@ -235,24 +250,24 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     let (st, mod_res) = http_json(
         addr,
         "POST",
-        &format!("/api/admin/reviews/{rev_id}/moderate"),
+        &format!("/api/reviews/{rev_id}/moderate"),
         Some(&json!({"status": "hidden"})),
     );
     assert_eq!(st, 200, "{mod_res}");
     assert_eq!(mod_res["status"], "hidden");
 
-    // 6. User management: list + update role/status/loyalty_tier.
+    // 6. Customer management: list + PATCH role/status/loyalty_tier.
     let (st, usr_upd) = http_json(
         addr,
-        "POST",
-        "/api/admin/users/42/update",
+        "PATCH",
+        "/api/customers/42",
         Some(&json!({"role": "staff", "status": "active", "loyalty_tier": "platinum"})),
     );
     assert_eq!(st, 200, "{usr_upd}");
-    let (st, users_res) = http_json(addr, "GET", "/api/admin/users?q=42", None);
+    let (st, users_res) = http_json(addr, "GET", "/api/customers?q=42", None);
     assert_eq!(st, 200, "{users_res}");
-    assert_eq!(users_res["users"][0]["role"], "staff");
-    assert_eq!(users_res["users"][0]["loyalty_tier"], "platinum");
+    assert_eq!(users_res["customers"][0]["role"], "staff");
+    assert_eq!(users_res["customers"][0]["loyalty_tier"], "platinum");
 
     // 7. Concurrent hot-SKU checkout contention: set product 2 to stock = 5, race 10 threads
     //    buying qty=1 each -> total committed must never oversell (stock stays >= 0 and
@@ -265,7 +280,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
         let (st, _) = http_json(
             addr,
             "POST",
-            "/api/admin/inventory/adjust",
+            "/api/inventory/adjust",
             Some(&json!({
                 "product_id": 2,
                 "warehouse_id": 1,
@@ -335,7 +350,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
         assert_eq!(ev["ok"], true);
     }
 
-    let (st, pa) = http_json(addr, "GET", "/api/admin/product-analytics", None);
+    let (st, pa) = http_json(addr, "GET", "/api/analytics/products", None);
     assert_eq!(st, 200, "{pa}");
     assert!(
         pa["kpis"]["total_events"].as_i64().unwrap() > 100,
@@ -427,17 +442,18 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     assert_eq!(st, 200, "{sc2}");
     assert_eq!(sc2["customer"]["id"], cid);
 
-    // 11. Admin SQL LIMIT/OFFSET pagination across all 5 admin tables.
+    // 11. Admin SQL pagination across all unified management tables.
     for (endpoint, list_key) in [
-        ("/api/admin/orders", "orders"),
-        ("/api/admin/inventory", "products"),
-        ("/api/admin/shipments", "shipments"),
-        ("/api/admin/users", "users"),
-        ("/api/admin/reviews", "reviews"),
+        ("/api/products?view=table&", "products"),
+        ("/api/orders?", "orders"),
+        ("/api/inventory?", "products"),
+        ("/api/shipments?", "shipments"),
+        ("/api/customers?", "customers"),
+        ("/api/reviews?", "reviews"),
     ] {
-        let (st1, p1) = http_json(addr, "GET", &format!("{endpoint}?page=1&limit=5"), None);
+        let (st1, p1) = http_json(addr, "GET", &format!("{endpoint}page=1&limit=5"), None);
         assert_eq!(st1, 200, "{endpoint} p1: {p1}");
-        let (st2, p2) = http_json(addr, "GET", &format!("{endpoint}?page=2&limit=5"), None);
+        let (st2, p2) = http_json(addr, "GET", &format!("{endpoint}page=2&limit=5"), None);
         assert_eq!(st2, 200, "{endpoint} p2: {p2}");
         assert_eq!(p1["page"], 1);
         assert_eq!(p2["page"], 2);
@@ -465,8 +481,20 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
         }
     }
 
+    // PATCH /api/products/1 & GET /api/customers/42
+    let (st, p_upd) = http_json(
+        addr,
+        "PATCH",
+        "/api/products/1",
+        Some(&json!({"warranty_months": 36, "reason": "warranty_upgrade"})),
+    );
+    assert_eq!(st, 200, "{p_upd}");
+    let (st, cust42) = http_json(addr, "GET", "/api/customers/42", None);
+    assert_eq!(st, 200, "{cust42}");
+    assert_eq!(cust42["customer"]["id"], 42);
+
     // 12. Dashboard drill-down filters & order timestamps.
-    let (st, dash) = http_json(addr, "GET", "/api/admin/dashboard?window=7d", None);
+    let (st, dash) = http_json(addr, "GET", "/api/dashboard?window=7d", None);
     assert_eq!(st, 200, "{dash}");
     let win_start = dash["window_start_ms"].as_i64().unwrap_or(0);
     let bucket_ms = dash["bucket_ms"].as_i64().unwrap_or(0);
@@ -475,12 +503,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
         "dashboard missing window metadata: {dash}"
     );
 
-    let (st, ord_aw) = http_json(
-        addr,
-        "GET",
-        "/api/admin/orders?status=paid,packed&limit=10",
-        None,
-    );
+    let (st, ord_aw) = http_json(addr, "GET", "/api/orders?status=paid,packed&limit=10", None);
     assert_eq!(st, 200, "{ord_aw}");
     for o in ord_aw["orders"].as_array().unwrap() {
         let s = o["status"].as_str().unwrap();
@@ -494,7 +517,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
         addr,
         "GET",
         &format!(
-            "/api/admin/orders?from_ms={win_start}&to_ms={}",
+            "/api/orders?from_ms={win_start}&to_ms={}",
             win_start + 30 * 86_400_000
         ),
         None,
@@ -502,21 +525,21 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     assert_eq!(st, 200, "{ord_win}");
     assert!(ord_win["orders"].is_array());
 
-    let (st, usr_online) = http_json(addr, "GET", "/api/admin/users?online=1", None);
+    let (st, usr_online) = http_json(addr, "GET", "/api/customers?online=1", None);
     assert_eq!(st, 200, "{usr_online}");
     assert!(
-        usr_online["users"]
+        usr_online["customers"]
             .as_array()
             .unwrap()
             .iter()
             .any(|u| u["id"] == 42),
-        "recently active user 42 should appear in ?online=1: {usr_online}"
+        "recently active customer 42 should appear in ?online=1: {usr_online}"
     );
 
     let (st, usr_ev) = http_json(
         addr,
         "GET",
-        &format!("/api/admin/users?event=explore&from_ms={win_start}"),
+        &format!("/api/customers?event=explore&from_ms={win_start}"),
         None,
     );
     assert_eq!(st, 200, "{usr_ev}");
@@ -527,17 +550,17 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     let (st, usr_ev_42) = http_json(
         addr,
         "GET",
-        &format!("/api/admin/users?q=42&event=explore&from_ms={win_start}"),
+        &format!("/api/customers?q=42&event=explore&from_ms={win_start}"),
         None,
     );
     assert_eq!(st, 200, "{usr_ev_42}");
     assert!(
-        usr_ev_42["users"]
+        usr_ev_42["customers"]
             .as_array()
             .unwrap()
             .iter()
             .any(|u| u["id"] == 42),
-        "user 42 with filter_apply event should appear in ?q=42&event=explore: {usr_ev_42}"
+        "customer 42 with filter_apply event should appear in ?q=42&event=explore: {usr_ev_42}"
     );
 
     let (st, my_ords) = http_json(addr, "GET", "/api/orders?user_id=42", None);

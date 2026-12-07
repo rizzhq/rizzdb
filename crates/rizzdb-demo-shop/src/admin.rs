@@ -853,7 +853,7 @@ impl ShopApp {
                 "limit": lim,
                 "total": 0,
                 "total_pages": 1,
-                "users": [],
+                "customers": [],
                 "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
             }));
         }
@@ -932,7 +932,7 @@ impl ShopApp {
             "limit": lim,
             "total": total,
             "total_pages": total_pages,
-            "users": users,
+            "customers": users,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
         }))
     }
