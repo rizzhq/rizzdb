@@ -1,8 +1,9 @@
 import { useEffect, useState } from "preact/hooks";
+import { OrderActionButtons } from "../components/OrderActions";
 import { Pagination } from "../components/Pagination";
 import { StatusBadge } from "../components/StatusBadge";
 import { apiJson } from "../lib/api";
-import { fmtInt, fmtMoney, fmtShortTime } from "../lib/format";
+import { fmtInt, fmtMoney, fmtShortTime, fmtStatus } from "../lib/format";
 import type { AdminTab, CategorySchema } from "../lib/types";
 
 export interface AdminViewProps {
@@ -1158,7 +1159,7 @@ export function AdminView({
                     setOrdPage(1);
                   }}
                 >
-                  {st || "All"}
+                  {st ? fmtStatus(st) : "All"}
                 </button>
               ))}
             </div>
@@ -1192,13 +1193,20 @@ export function AdminView({
                     </tr>
                   ) : (
                     ordersData.orders.map((o) => (
-                      <tr key={o.id}>
+                      <tr
+                        key={o.id}
+                        class="row-clickable"
+                        onClick={() => onOpenOrderDetail(o.id)}
+                      >
                         <td>
                           <button
                             type="button"
                             class="link-btn"
                             style={{ fontWeight: 700 }}
-                            onClick={() => onOpenOrderDetail(o.id)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenOrderDetail(o.id);
+                            }}
                           >
                             #{o.id}
                           </button>
@@ -1210,7 +1218,8 @@ export function AdminView({
                           <button
                             type="button"
                             class="link-btn"
-                            onClick={() => {
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setCustDrawerTab("orders");
                               setInspectCustomerId(o.user_id);
                             }}
@@ -1227,7 +1236,7 @@ export function AdminView({
                               <code>{o.shipment.tracking_no}</code>
                               <div class="muted">
                                 {o.shipment.warehouse_code ? `${o.shipment.warehouse_code} · ` : ""}
-                                {o.shipment.carrier} ({o.shipment.status.replace(/_/g, " ")})
+                                {o.shipment.carrier} ({fmtStatus(o.shipment.status)})
                               </div>
                             </div>
                           ) : (
@@ -1235,29 +1244,16 @@ export function AdminView({
                           )}
                         </td>
                         <td>
-                          <div class="action-btn-group">
-                            <button
-                              type="button"
-                              class="btn-outline btn-sm"
-                              onClick={() => onOpenOrderDetail(o.id)}
-                            >
-                              Details
-                            </button>
-                            {o.allowed_transitions.map((nextSt) => (
-                              <button
-                                key={nextSt}
-                                type="button"
-                                class={`btn-sm ${
-                                  nextSt === "cancelled" || nextSt === "returned"
-                                    ? "btn-danger-soft"
-                                    : "btn-success-soft"
-                                }`}
-                                onClick={() => void handleTransitionOrder(o.id, nextSt)}
-                              >
-                                {nextSt[0].toUpperCase() + nextSt.slice(1)}
-                              </button>
-                            ))}
-                          </div>
+                          {o.allowed_transitions.length > 0 ? (
+                            <OrderActionButtons
+                              orderId={o.id}
+                              transitions={o.allowed_transitions}
+                              onConfirm={handleTransitionOrder}
+                              compact
+                            />
+                          ) : (
+                            <span class="muted" style={{ fontSize: "12px" }}>Completed</span>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -1333,7 +1329,7 @@ export function AdminView({
                     setCustPage(1);
                   }}
                 >
-                  {r || "All roles"}
+                  {r ? fmtStatus(r) : "All Roles"}
                 </button>
               ))}
             </div>
@@ -1381,7 +1377,7 @@ export function AdminView({
                           <div class="muted" style={{ fontSize: "12px" }}>{u.email}</div>
                         </td>
                         <td>{u.city}, {u.country}</td>
-                        <td><span class="tier-pill">{u.loyalty_tier}</span></td>
+                        <td><span class="tier-pill">{fmtStatus(u.loyalty_tier)}</span></td>
                         <td style={{ textAlign: "right" }}>{fmtInt(u.order_count)}</td>
                         <td style={{ textAlign: "right" }}><strong>{fmtMoney(u.total_spend_cents)}</strong></td>
                         <td style={{ textAlign: "right" }}>
@@ -1475,7 +1471,7 @@ export function AdminView({
 
                   {/* Edit Form */}
                   <form class="drawer-form" onSubmit={handleSaveProduct}>
-                    <h4 class="drawer-section-title">Edit Product &amp; Stock (ACID Transaction)</h4>
+                    <h4 class="drawer-section-title">Edit Product &amp; Stock</h4>
                     <label class="admin-field">
                       <span>Product Name</span>
                       <input
@@ -1654,7 +1650,7 @@ export function AdminView({
                   <div class="muted" style={{ fontSize: "12px", marginTop: "2px" }}>
                     {custDetail.customer.email} · {custDetail.customer.city},{" "}
                     {custDetail.customer.country} ·{" "}
-                    <span class="tier-pill">{custDetail.customer.loyalty_tier}</span>
+                    <span class="tier-pill">{fmtStatus(custDetail.customer.loyalty_tier)}</span>
                   </div>
                 )}
               </div>

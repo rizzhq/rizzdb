@@ -44,7 +44,7 @@ export function CartDrawer({
       });
       setMsg({
         kind: "ok",
-        text: `Order #${res.order_id} committed (${fmtMoney(res.total_cents)}) via ACID transaction.`,
+        text: `Order #${res.order_id} placed (${fmtMoney(res.total_cents)}).`,
       });
       onCheckoutSuccess(res.order_id);
     } catch (err) {
@@ -81,7 +81,7 @@ export function CartDrawer({
 
         <div class="cart-items" id="cart-items">
           {items.length === 0 ? (
-            <div class="cart-empty">Your cart is empty. Add any in-stock product to test ACID checkout.</div>
+            <div class="cart-empty">Your cart is empty. Browse the store to add products.</div>
           ) : (
             items.map((it) => (
               <div key={it.id} class="cart-item">
@@ -126,11 +126,7 @@ export function CartDrawer({
         <div class="cart-foot">
           <div class="cart-user-row">
             <span class="muted">Signed in as</span>
-            <strong id="cart-customer-name">
-              {customer.name.includes(`#${customer.id}`)
-                ? customer.name
-                : `${customer.name} (#${customer.id})`}
-            </strong>
+            <strong id="cart-customer-name">{customer.name}</strong>
           </div>
           <div class="cart-total-row">
             <span>Total</span>
@@ -148,7 +144,7 @@ export function CartDrawer({
             disabled={busy || items.length === 0}
             onClick={handleCheckout}
           >
-            {busy ? "Committing..." : "Checkout (ACID Transaction)"}
+            {busy ? "Placing order..." : "Place Order"}
           </button>
         </div>
       </div>

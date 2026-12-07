@@ -45,6 +45,27 @@ export function fmtShortTime(ms: number | null | undefined): string {
   }
 }
 
+export function fmtHourMin(ms: number | null | undefined): string {
+  if (!ms) return "--:--";
+  try {
+    return new Date(ms).toLocaleTimeString([], {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "--:--";
+  }
+}
+
+export function fmtStatus(raw: string | null | undefined): string {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  return s
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
 export function fmtTimeFull(ms: number | null | undefined): string {
   if (!ms) return "—";
   const d = new Date(ms);

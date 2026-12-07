@@ -436,14 +436,6 @@ function ShopAppRoot() {
             </button>
           ))}
         </div>
-        <button
-          type="button"
-          class="btn-outline btn-sm"
-          id="btn-refresh-admin"
-          onClick={() => setAdminRefreshNonce((n) => n + 1)}
-        >
-          Refresh
-        </button>
       </div>
     </div>
   );
@@ -494,7 +486,9 @@ function ShopAppRoot() {
                   <path d="M6 6 5 3H2" />
                 </svg>
                 <span>Cart</span>
-                <span class="cart-badge" id="cart-count">{cartCount}</span>
+                {cartCount > 0 && (
+                  <span class="cart-badge" id="cart-count">{cartCount}</span>
+                )}
               </button>
             </div>
           ) : undefined
@@ -579,6 +573,12 @@ function ShopAppRoot() {
 
       <OrderDetailModal
         orderId={detailOrderId}
+        allowAdminActions={view === "admin"}
+        onOrderUpdated={() => {
+          setAdminRefreshNonce((n) => n + 1);
+          setOrdersRefreshNonce((n) => n + 1);
+        }}
+        onToast={showToast}
         onClose={() => setDetailOrderId(null)}
       />
 
