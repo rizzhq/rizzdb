@@ -390,3 +390,89 @@ fn external_parent_span_id_is_detected_as_entry_point_root() {
         "expected HTTP span full duration (~12ms), got {dur_ms}"
     );
 }
+
+#[test]
+fn filtered_trace_search_matches_overview_route_across_full_scan_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db =
+        Arc::new(Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"));
+    let store = OtelStore::new(
+        db,
+        OtelConfig {
+            retention_secs: 0,
+            max_scan_rows: 2000,
+        },
+    )
+    .expect("init OtelStore");
+    let now = now_unix_ns();
+
+    // Older target trace whose span name omits the HTTP method ("/api/admin/dashboard"),
+    // so Overview formats its route as "GET /api/admin/dashboard".
+    let mut spans = vec![json!({
+        "traceId": "deadbeef000000000000000000000001",
+        "spanId": "1111111111111111",
+        "name": "/api/admin/dashboard",
+        "kind": 2,
+        "startTimeUnixNano": (now - 1_000_000_000).to_string(),
+        "endTimeUnixNano": (now - 990_000_000).to_string(),
+        "status": {"code": 1},
+        "attributes": [
+            {"key": "http.request.method", "value": {"stringValue": "GET"}},
+            {"key": "http.route", "value": {"stringValue": "/api/admin/dashboard"}},
+            {"key": "http.response.status_code", "value": {"intValue": "200"}}
+        ]
+    })];
+    // Add 600 newer noise spans so limit=20 * 20 = 400 (clamped to 500) would miss the target
+    // if filtered queries did not use max_scan_rows.
+    for i in 0..600u64 {
+        let t = now - ((600 - i) as i64) * 1_000_000;
+        spans.push(json!({
+            "traceId": format!("{:032x}", i + 10),
+            "spanId": format!("{:016x}", i + 10),
+            "name": "GET /api/health",
+            "kind": 2,
+            "startTimeUnixNano": t.to_string(),
+            "endTimeUnixNano": (t + 500_000).to_string(),
+            "status": {"code": 1},
+            "attributes": [
+                {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                {"key": "http.route", "value": {"stringValue": "/api/health"}},
+                {"key": "http.response.status_code", "value": {"intValue": "200"}}
+            ]
+        }));
+    }
+    let payload = json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [{"key": "service.name", "value": {"stringValue": "rizzdb-demo-shop"}}]
+            },
+            "scopeSpans": [{"spans": spans}]
+        }]
+    });
+    assert_eq!(store.ingest_traces_json(&payload).expect("ingest"), 601);
+
+    let ov = store.overview(3600, None).expect("overview");
+    let routes = ov["routes"].as_array().expect("routes");
+    assert!(
+        routes
+            .iter()
+            .any(|r| r["route"] == "GET /api/admin/dashboard"),
+        "expected Overview route 'GET /api/admin/dashboard': {routes:?}"
+    );
+
+    let list = store
+        .list_traces(&rizzdb_otel::TraceFilter {
+            query: Some("GET /api/admin/dashboard".to_owned()),
+            window_secs: 3600,
+            limit: 20,
+            ..Default::default()
+        })
+        .expect("list_traces");
+    let traces = list["traces"].as_array().expect("traces");
+    assert_eq!(
+        traces.len(),
+        1,
+        "expected filtered query to find target trace: {list}"
+    );
+    assert_eq!(traces[0]["trace_id"], "deadbeef000000000000000000000001");
+}

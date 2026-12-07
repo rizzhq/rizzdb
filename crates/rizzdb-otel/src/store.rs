@@ -748,7 +748,20 @@ impl OtelStore {
         } else {
             0
         };
-        let scan_limit = (limit * 20).clamp(500, self.config.max_scan_rows);
+        let has_filter = filter
+            .query
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || filter
+                .status
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || filter.min_ms.is_some();
+        let scan_limit = if has_filter {
+            self.config.max_scan_rows
+        } else {
+            (limit * 20).clamp(500, self.config.max_scan_rows)
+        };
 
         let mut conn = self.db.connect();
         let rows = if let Some(svc) = filter.service.as_deref().filter(|s| !s.is_empty()) {
@@ -847,10 +860,12 @@ impl OtelStore {
 
         let mut map: BTreeMap<String, TraceAgg> = BTreeMap::new();
         for sp in parsed {
+            let route_str = format_route(&sp.name, &sp.http_method, &sp.http_route);
             let matches_text = needle.as_ref().is_none_or(|q| {
                 sp.trace_id.to_ascii_lowercase().contains(q)
                     || sp.name.to_ascii_lowercase().contains(q)
                     || sp.http_route.to_ascii_lowercase().contains(q)
+                    || route_str.to_ascii_lowercase().contains(q)
                     || sp.db_stmt.to_ascii_lowercase().contains(q)
                     || sp.service.to_ascii_lowercase().contains(q)
             });
@@ -869,7 +884,6 @@ impl OtelStore {
                 0
             };
 
-            let route_str = format_route(&sp.name, &sp.http_method, &sp.http_route);
             let entry = map.entry(sp.trace_id.clone()).or_insert_with(|| TraceAgg {
                 trace_id: sp.trace_id.clone(),
                 service: sp.service.clone(),
