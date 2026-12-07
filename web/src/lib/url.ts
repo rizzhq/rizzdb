@@ -92,7 +92,8 @@ export interface AdminQueryState {
   event: string;
   from_ms: number | null;
   to_ms: number | null;
-  page: number;
+  after: string;
+  before: string;
 }
 
 export function makeEmptyAdminQuery(): AdminQueryState {
@@ -107,7 +108,8 @@ export function makeEmptyAdminQuery(): AdminQueryState {
     event: "",
     from_ms: null,
     to_ms: null,
-    page: 1,
+    after: "",
+    before: "",
   };
 }
 
@@ -135,9 +137,12 @@ export function parseAdminQuery(search: string): AdminQueryState {
     const v = parseInt(qs.get("to_ms")!, 10);
     if (!Number.isNaN(v)) out.to_ms = v;
   }
-  if (qs.get("page")) {
-    const p = parseInt(qs.get("page")!, 10);
-    if (!Number.isNaN(p) && p >= 1) out.page = p;
+  const after = qs.get("after")?.trim() || "";
+  const before = qs.get("before")?.trim() || "";
+  if (after) {
+    out.after = after;
+  } else if (before) {
+    out.before = before;
   }
   return out;
 }
@@ -151,20 +156,23 @@ export function buildAdminUrl(tab: AdminTab, q: Partial<AdminQueryState> = {}): 
     if (q.q?.trim()) p.set("q", q.q.trim());
     if (q.category != null) p.set("category", String(q.category));
     if (q.stock && q.stock !== "all") p.set("stock", q.stock);
-    if (q.page && q.page > 1) p.set("page", String(q.page));
+    if (q.after) p.set("after", q.after);
+    else if (q.before) p.set("before", q.before);
   } else if (tab === "orders") {
     if (q.q?.trim()) p.set("q", q.q.trim());
     if (q.status) p.set("status", q.status);
     if (q.from_ms != null) p.set("from_ms", String(q.from_ms));
     if (q.to_ms != null) p.set("to_ms", String(q.to_ms));
-    if (q.page && q.page > 1) p.set("page", String(q.page));
+    if (q.after) p.set("after", q.after);
+    else if (q.before) p.set("before", q.before);
   } else if (tab === "customers") {
     if (q.q?.trim()) p.set("q", q.q.trim());
     if (q.role) p.set("role", q.role);
     if (q.online) p.set("online", "1");
     if (q.event) p.set("event", q.event);
     if (q.from_ms != null) p.set("from_ms", String(q.from_ms));
-    if (q.page && q.page > 1) p.set("page", String(q.page));
+    if (q.after) p.set("after", q.after);
+    else if (q.before) p.set("before", q.before);
   }
   const s = p.toString();
   return s ? `${base}?${s}` : base;

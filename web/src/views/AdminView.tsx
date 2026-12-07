@@ -97,11 +97,16 @@ interface AdminProductRow {
   rating_tenths: number;
 }
 
-interface AdminProductsResp {
-  page: number;
+interface CursorPageMeta {
   limit: number;
   total: number;
-  total_pages: number;
+  has_more: boolean;
+  has_prev: boolean;
+  next_cursor: string | null;
+  prev_cursor: string | null;
+}
+
+interface AdminProductsResp extends CursorPageMeta {
   products: AdminProductRow[];
 }
 
@@ -138,11 +143,7 @@ interface AdminProductDetailResp {
   colors: { name: string; hex: string }[];
 }
 
-interface AdminOrdersResp {
-  page: number;
-  limit: number;
-  total: number;
-  total_pages: number;
+interface AdminOrdersResp extends CursorPageMeta {
   orders: {
     id: number;
     user_id: number;
@@ -162,11 +163,7 @@ interface AdminOrdersResp {
   }[];
 }
 
-interface AdminUsersResp {
-  page: number;
-  limit: number;
-  total: number;
-  total_pages: number;
+interface AdminUsersResp extends CursorPageMeta {
   customers: {
     id: number;
     name: string;
@@ -522,14 +519,18 @@ export function AdminView({
           const d = await apiJson<DashboardResp>(`/api/dashboard?window=${query.window}`);
           if (!cancelled) setDashboard(d);
         } else if (tab === "products") {
-          const qs = new URLSearchParams({ view: "table", page: String(query.page), limit: "25" });
+          const qs = new URLSearchParams({ view: "table", limit: "25" });
+          if (query.after) qs.set("after", query.after);
+          else if (query.before) qs.set("before", query.before);
           if (query.q.trim()) qs.set("q", query.q.trim());
           if (query.category !== null) qs.set("category_id", String(query.category));
           if (query.stock !== "all") qs.set("stock", query.stock);
           const d = await apiJson<AdminProductsResp>(`/api/products?${qs.toString()}`);
           if (!cancelled) setProductsData(d);
         } else if (tab === "orders") {
-          const qs = new URLSearchParams({ page: String(query.page), limit: "25" });
+          const qs = new URLSearchParams({ limit: "25" });
+          if (query.after) qs.set("after", query.after);
+          else if (query.before) qs.set("before", query.before);
           if (query.status) qs.set("status", query.status);
           if (query.q.trim()) qs.set("q", query.q.trim());
           if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
@@ -537,7 +538,9 @@ export function AdminView({
           const d = await apiJson<AdminOrdersResp>(`/api/orders?${qs.toString()}`);
           if (!cancelled) setOrdersData(d);
         } else if (tab === "customers") {
-          const qs = new URLSearchParams({ page: String(query.page), limit: "25" });
+          const qs = new URLSearchParams({ limit: "25" });
+          if (query.after) qs.set("after", query.after);
+          else if (query.before) qs.set("before", query.before);
           if (query.role) qs.set("role", query.role);
           if (query.q.trim()) qs.set("q", query.q.trim());
           if (query.online) qs.set("online", "1");
@@ -570,7 +573,8 @@ export function AdminView({
     query.event,
     query.from_ms,
     query.to_ms,
-    query.page,
+    query.after,
+    query.before,
   ]);
 
   // Load Product Editor Drawer
@@ -995,7 +999,7 @@ export function AdminView({
               class="admin-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                onUpdateQuery((cur) => ({ ...cur, q: prodInputQ.trim(), page: 1 }), false);
+                onUpdateQuery((cur) => ({ ...cur, q: prodInputQ.trim(), after: "", before: "" }), false);
               }}
             >
               <input
@@ -1011,7 +1015,7 @@ export function AdminView({
                 onChange={(e) => {
                   const v = (e.currentTarget as HTMLSelectElement).value;
                   onUpdateQuery(
-                    (cur) => ({ ...cur, category: v ? parseInt(v, 10) : null, page: 1 }),
+                    (cur) => ({ ...cur, category: v ? parseInt(v, 10) : null, after: "", before: "" }),
                     false,
                   );
                 }}
@@ -1031,7 +1035,7 @@ export function AdminView({
                   onClick={() => {
                     setProdInputQ("");
                     onUpdateQuery(
-                      (cur) => ({ ...cur, q: "", category: null, stock: "all", page: 1 }),
+                      (cur) => ({ ...cur, q: "", category: null, stock: "all", after: "", before: "" }),
                       false,
                     );
                   }}
@@ -1053,7 +1057,7 @@ export function AdminView({
                   key={k}
                   type="button"
                   class={`admin-pill${query.stock === k ? " active" : ""}`}
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, stock: k, page: 1 }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, stock: k, after: "", before: "" }), false)}
                 >
                   {label}
                 </button>
@@ -1147,13 +1151,15 @@ export function AdminView({
             </div>
             {productsData && (
               <Pagination
-                page={productsData.page}
-                totalPages={productsData.total_pages}
                 total={productsData.total}
                 showingCount={productsData.products.length}
-                onPageChange={(nextPage) =>
-                  onUpdateQuery((cur) => ({ ...cur, page: nextPage }), false)
-                }
+                hasPrev={productsData.has_prev}
+                hasMore={productsData.has_more}
+                prevCursor={productsData.prev_cursor}
+                nextCursor={productsData.next_cursor}
+                onFirst={() => onUpdateQuery((cur) => ({ ...cur, after: "", before: "" }), true)}
+                onPrev={(c) => onUpdateQuery((cur) => ({ ...cur, after: "", before: c }), true)}
+                onNext={(c) => onUpdateQuery((cur) => ({ ...cur, after: c, before: "" }), true)}
               />
             )}
           </div>
@@ -1177,7 +1183,7 @@ export function AdminView({
               class="admin-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                onUpdateQuery((cur) => ({ ...cur, q: ordInputQ.trim(), page: 1 }), false);
+                onUpdateQuery((cur) => ({ ...cur, q: ordInputQ.trim(), after: "", before: "" }), false);
               }}
             >
               <input
@@ -1201,7 +1207,8 @@ export function AdminView({
                         status: "",
                         from_ms: null,
                         to_ms: null,
-                        page: 1,
+                        after: "",
+                        before: "",
                       }),
                       false,
                     );
@@ -1229,7 +1236,7 @@ export function AdminView({
                   key={st || "all"}
                   type="button"
                   class={`admin-pill${query.status === st ? " active" : ""}`}
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, status: st, page: 1 }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, status: st, after: "", before: "" }), false)}
                 >
                   {label}
                 </button>
@@ -1243,7 +1250,7 @@ export function AdminView({
                 type="button"
                 class="drill-chip"
                 onClick={() =>
-                  onUpdateQuery((cur) => ({ ...cur, from_ms: null, to_ms: null, page: 1 }), false)
+                  onUpdateQuery((cur) => ({ ...cur, from_ms: null, to_ms: null, after: "", before: "" }), false)
                 }
               >
                 <span>
@@ -1344,13 +1351,15 @@ export function AdminView({
             </div>
             {ordersData && (
               <Pagination
-                page={ordersData.page}
-                totalPages={ordersData.total_pages}
                 total={ordersData.total}
                 showingCount={ordersData.orders.length}
-                onPageChange={(nextPage) =>
-                  onUpdateQuery((cur) => ({ ...cur, page: nextPage }), false)
-                }
+                hasPrev={ordersData.has_prev}
+                hasMore={ordersData.has_more}
+                prevCursor={ordersData.prev_cursor}
+                nextCursor={ordersData.next_cursor}
+                onFirst={() => onUpdateQuery((cur) => ({ ...cur, after: "", before: "" }), true)}
+                onPrev={(c) => onUpdateQuery((cur) => ({ ...cur, after: "", before: c }), true)}
+                onNext={(c) => onUpdateQuery((cur) => ({ ...cur, after: c, before: "" }), true)}
               />
             )}
           </div>
@@ -1374,7 +1383,7 @@ export function AdminView({
               class="admin-search-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                onUpdateQuery((cur) => ({ ...cur, q: custInputQ.trim(), page: 1 }), false);
+                onUpdateQuery((cur) => ({ ...cur, q: custInputQ.trim(), after: "", before: "" }), false);
               }}
             >
               <input
@@ -1399,7 +1408,8 @@ export function AdminView({
                         online: false,
                         event: "",
                         from_ms: null,
-                        page: 1,
+                        after: "",
+                        before: "",
                       }),
                       false,
                     );
@@ -1416,7 +1426,7 @@ export function AdminView({
                   key={r || "all"}
                   type="button"
                   class={`admin-pill${query.role === r ? " active" : ""}`}
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, role: r, page: 1 }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, role: r, after: "", before: "" }), false)}
                 >
                   {r ? fmtStatus(r) : "All Roles"}
                 </button>
@@ -1430,7 +1440,7 @@ export function AdminView({
                 <button
                   type="button"
                   class="drill-chip drill-chip-green"
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, online: false, page: 1 }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, online: false, after: "", before: "" }), false)}
                 >
                   <span class="online-dot" style={{ width: "6px", height: "6px" }} />
                   <span>Online Now (last 5m)</span>
@@ -1442,7 +1452,7 @@ export function AdminView({
                   type="button"
                   class="drill-chip"
                   onClick={() =>
-                    onUpdateQuery((cur) => ({ ...cur, event: "", from_ms: null, page: 1 }), false)
+                    onUpdateQuery((cur) => ({ ...cur, event: "", from_ms: null, after: "", before: "" }), false)
                   }
                 >
                   <span>Funnel: {FUNNEL_STAGE_LABELS[query.event] || query.event}</span>
@@ -1453,7 +1463,7 @@ export function AdminView({
                 <button
                   type="button"
                   class="drill-chip"
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, from_ms: null, page: 1 }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, from_ms: null, after: "", before: "" }), false)}
                 >
                   <span>Since {fmtDateTimeShort(query.from_ms)}</span>
                   <span class="drill-chip-x" aria-label="Remove date filter">×</span>
@@ -1530,13 +1540,15 @@ export function AdminView({
             </div>
             {customersData && (
               <Pagination
-                page={customersData.page}
-                totalPages={customersData.total_pages}
                 total={customersData.total}
                 showingCount={customersData.customers.length}
-                onPageChange={(nextPage) =>
-                  onUpdateQuery((cur) => ({ ...cur, page: nextPage }), false)
-                }
+                hasPrev={customersData.has_prev}
+                hasMore={customersData.has_more}
+                prevCursor={customersData.prev_cursor}
+                nextCursor={customersData.next_cursor}
+                onFirst={() => onUpdateQuery((cur) => ({ ...cur, after: "", before: "" }), true)}
+                onPrev={(c) => onUpdateQuery((cur) => ({ ...cur, after: "", before: c }), true)}
+                onNext={(c) => onUpdateQuery((cur) => ({ ...cur, after: c, before: "" }), true)}
               />
             )}
           </div>
