@@ -205,11 +205,11 @@ export function ProductDetailView({
       )}
 
       {/* Customer Reviews */}
-      <div class="card" style={{ marginTop: "18px" }}>
+      <div class="card pdp-section">
         <div class="card-head">
           <h3>Customer Reviews ({reviews?.count || 0})</h3>
           {reviews && reviews.count > 0 && (
-            <span class="stars">Average {reviews.avg_rating.toFixed(1)}★</span>
+            <span class="stars">Average {Number(reviews.avg_rating || 0).toFixed(1)}★</span>
           )}
         </div>
 
@@ -259,11 +259,13 @@ export function ProductDetailView({
             reviews.reviews.map((rv) => (
               <div key={rv.id} class="review-item">
                 <div class="review-head">
-                  <span class="stars">{"★".repeat(rv.rating)}</span>
-                  <strong>{rv.title}</strong>
+                  <div class="review-head-main">
+                    <span class="stars">{"★".repeat(rv.rating)}</span>
+                    <strong>{rv.title}</strong>
+                  </div>
                   {rv.verified_purchase && <span class="verified-pill">Verified Purchase</span>}
                 </div>
-                <p style={{ margin: "6px 0" }}>{rv.body}</p>
+                <p class="review-body">{rv.body}</p>
                 <div class="muted" style={{ fontSize: "12px" }}>
                   {rv.user_name} · {rv.user_city}
                 </div>

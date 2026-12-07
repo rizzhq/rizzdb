@@ -502,7 +502,7 @@ function ShopAppRoot() {
         subbar={view === "admin" ? adminSubbar : view === "store" ? storeSubbar : undefined}
       />
 
-      <main class="shell">
+      <main class="main-shell">
         {ready && view === "store" && (
           <StoreView
             filter={filter}

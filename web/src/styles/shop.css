@@ -3015,3 +3015,339 @@ body.insp-collapsed .inspector-bar:hover {
   font-weight: 500;
   box-shadow: var(--shadow-lg);
 }
+
+/* ================= UNIFIED RESPONSIVE LAYOUT SYSTEM (ISS-0151) ================= */
+:root {
+  --container-max: 1380px;
+  --pdp-max: 1120px;
+  --page-pad-x: 24px;
+}
+
+.topbar-inner,
+.cat-strip,
+.subbar-inner,
+.admin-subbar-inner,
+.main-shell {
+  max-width: var(--container-max);
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: var(--page-pad-x);
+  padding-right: var(--page-pad-x);
+}
+
+.main-shell {
+  padding-top: 24px;
+  padding-bottom: 68px;
+}
+
+.panel-view {
+  max-width: 100%;
+  margin: 0 auto;
+}
+
+.store-layout {
+  display: grid;
+  grid-template-columns: 268px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.catalog-main {
+  min-width: 0;
+}
+
+.product-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: 16px;
+}
+
+/* Centered readable Product Detail */
+.pdp-view {
+  max-width: var(--pdp-max);
+  margin: 0 auto;
+}
+.pdp-section {
+  margin-top: 20px;
+}
+.pdp-view .card,
+.panel-view .card {
+  padding: 20px 22px;
+}
+.pdp-breadcrumb {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 14px;
+  font-size: 13px;
+}
+.pdp-hero {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 28px;
+  align-items: center;
+}
+.pdp-specs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 10px;
+}
+.review-form {
+  max-width: 720px;
+  padding: 16px;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.review-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.review-head-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.review-body {
+  margin: 0 0 6px;
+  color: var(--text-2);
+  max-width: 76ch;
+  line-height: 1.5;
+}
+
+/* Telemetry Dock clean spacing (no icon collisions) */
+.inspector-bar {
+  padding: 0 20px;
+  gap: 12px;
+}
+.inspector-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+}
+.insp-title {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.insp-metrics-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inspector-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.insp-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: #eef1f5;
+  padding: 2px;
+  border-radius: 8px;
+  margin-left: 0;
+}
+.insp-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  color: var(--text-2);
+  cursor: pointer;
+  text-decoration: none;
+  flex-shrink: 0;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.insp-icon-btn:hover {
+  background: var(--surface-subtle);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+/* Safe scrollable tables */
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Admin subbar clean horizontal scroll without colliding with Refresh */
+.subbar-inner {
+  flex-wrap: nowrap;
+}
+.admin-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.admin-subtabs::-webkit-scrollbar { display: none; }
+.admin-subtab {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 960px) {
+  :root {
+    --page-pad-x: 16px;
+  }
+  .topbar-inner {
+    height: auto;
+    padding: 10px var(--page-pad-x);
+    gap: 8px 12px;
+    flex-wrap: wrap;
+  }
+  .topbar-left {
+    flex: 0 1 auto;
+  }
+  .top-nav {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .search-wrap {
+    order: 3;
+    flex: 1 0 100%;
+    max-width: 100%;
+  }
+  .store-layout {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+  .catalog-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .catalog-head-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .catalog-head-right {
+    display: flex;
+    justify-content: flex-start;
+  }
+  .pdp-hero {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+}
+
+@media (max-width: 640px) {
+  :root {
+    --page-pad-x: 14px;
+  }
+  .topbar-inner {
+    padding: 8px var(--page-pad-x);
+    gap: 8px;
+  }
+  .context-badge {
+    display: none;
+  }
+  .brand {
+    font-size: 14.5px;
+    gap: 7px;
+  }
+  .brand-mark {
+    width: 25px;
+    height: 25px;
+    font-size: 12.5px;
+  }
+  .top-nav {
+    display: contents;
+  }
+  .section-switcher {
+    order: 1;
+    margin-left: auto;
+    padding: 2px;
+  }
+  .nav-tab {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .search-wrap {
+    order: 2;
+    flex: 1 1 170px;
+    min-width: 0;
+  }
+  .store-utils {
+    order: 3;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .util-link {
+    padding: 5px 7px;
+    font-size: 12px;
+  }
+  .cart-btn {
+    padding: 5px 8px;
+    font-size: 12px;
+    gap: 4px;
+  }
+  .main-shell {
+    padding-top: 16px;
+    padding-bottom: 60px;
+  }
+  .pdp-view .card,
+  .panel-view .card {
+    padding: 15px 14px;
+  }
+  .product-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .p-card {
+    padding: 10px;
+    gap: 8px;
+  }
+  .p-visual {
+    height: 88px;
+  }
+  .p-foot {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .btn-add {
+    width: 100%;
+  }
+  .insp-metrics-strip {
+    display: none;
+  }
+  .inspector-bar {
+    padding: 0 12px;
+    gap: 8px;
+  }
+  #btn-insp-size {
+    display: none;
+  }
+}
