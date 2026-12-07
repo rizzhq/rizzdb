@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rizzdb_core::{DataType, Error, Result, Value};
+use rizzdb_core::result::ResultSet;
+use rizzdb_core::{CatalogVersion, DataType, Error, Result, Value};
 use rizzdb_log::{StdVfs, Vfs};
 use rizzdb_query::{PreparedDescription, PreparedSql, SqlResult};
 use rizzdb_txn::{BackupOptions, Engine};
@@ -20,9 +21,9 @@ use super::wire::{
     ClientStream, StartupPacket, decode_param, effective_result_format, read_cstr, read_i16,
     read_i32, read_startup_packet, sqlstate, try_read_message, write_auth_cleartext, write_auth_ok,
     write_backend_key, write_bind_complete, write_close_complete, write_command_complete,
-    write_data_row, write_empty_query, write_error, write_fatal, write_no_data,
-    write_param_description, write_param_status, write_parse_complete, write_portal_suspended,
-    write_ready, write_row_description, write_text_row,
+    write_empty_query, write_error, write_fatal, write_no_data, write_param_description,
+    write_param_status, write_parse_complete, write_portal_suspended, write_ready,
+    write_row_description, write_row_view,
 };
 use super::{AuthConfig, ServerRuntime};
 
@@ -45,8 +46,10 @@ enum StatementKind {
     Empty,
     Control(ControlCommand),
     Sql {
-        prepared: Box<PreparedSql>,
+        prepared: Arc<PreparedSql>,
         declared_param_oids: Vec<i32>,
+        /// Cached `(catalog_version, param_types, desc)` to avoid re-binding on every Bind/Describe.
+        cached_desc: Option<(CatalogVersion, Vec<Option<DataType>>, StatementDesc)>,
     },
 }
 
@@ -58,9 +61,8 @@ type StatementDesc = (Vec<i32>, Option<Vec<(String, DataType)>>);
 
 enum PortalResult {
     Rows {
-        columns: Vec<(String, DataType)>,
+        rs: ResultSet,
         formats: Vec<i16>,
-        rows: Vec<Vec<Value>>,
         cursor: usize,
         tag: String,
     },
@@ -80,6 +82,8 @@ struct SessionState {
     conn: Connection,
     statements: HashMap<String, StoredStatement>,
     portals: HashMap<String, StoredPortal>,
+    /// Reusable per-row wire encoding buffer.
+    row_scratch: Vec<u8>,
     /// Inside an Extended Query pipeline: ignore messages until `Sync` after an error.
     skip_until_sync: bool,
     /// Inside a `BEGIN` block where a statement failed: reject everything until `ROLLBACK`/`COMMIT`.
@@ -87,6 +91,14 @@ struct SessionState {
 }
 
 impl SessionState {
+    fn current_catalog_version(&self) -> CatalogVersion {
+        if let Some(tx) = self.conn.txn.as_ref() {
+            tx.snapshot().catalog_version
+        } else {
+            self.conn.engine.catalog_version()
+        }
+    }
+
     fn ready_status(&self) -> u8 {
         if self.txn_aborted {
             b'E'
@@ -117,7 +129,7 @@ pub(super) fn handle_client(
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
 
-    let mut stream = ClientStream::Plain(tcp);
+    let mut stream = ClientStream::plain(tcp);
     let startup_deadline = runtime.connection_timeout.map(|t| Instant::now() + t);
 
     // 1. Startup & optional TLS upgrade.
@@ -196,6 +208,7 @@ pub(super) fn handle_client(
         },
         statements: HashMap::new(),
         portals: HashMap::new(),
+        row_scratch: Vec::with_capacity(256),
         skip_until_sync: false,
         txn_aborted: false,
     };
@@ -296,7 +309,7 @@ pub(super) fn handle_client(
                 }
             }
             b'D' => {
-                if let Err(err) = handle_describe(&mut stream, &state, &body) {
+                if let Err(err) = handle_describe(&mut stream, &mut state, &body) {
                     state.mark_error();
                     state.skip_until_sync = true;
                     write_error(&mut stream, sqlstate(&err), &err.to_string())?;
@@ -587,10 +600,10 @@ fn execute_control(
             let val = show_value(what);
             let cols = vec![(what.clone(), DataType::Text)];
             let fmts = resolve_result_formats(&cols, result_formats);
+            let rs = ResultSet::from_rows(cols, vec![vec![Value::text(val)]]);
             Ok(PortalResult::Rows {
-                columns: cols,
+                rs,
                 formats: fmts,
-                rows: vec![vec![Value::text(val)]],
                 cursor: 0,
                 tag: "SHOW".to_owned(),
             })
@@ -624,15 +637,18 @@ fn execute_control(
                 ("copied_bytes".to_owned(), DataType::Int64),
             ];
             let fmts = resolve_result_formats(&cols, result_formats);
-            Ok(PortalResult::Rows {
-                columns: cols,
-                formats: fmts,
-                rows: vec![vec![
+            let rs = ResultSet::from_rows(
+                cols,
+                vec![vec![
                     Value::Int64(i64::try_from(report.backup_ts.get()).unwrap_or(i64::MAX)),
                     Value::Int64(i64::try_from(report.files).unwrap_or(i64::MAX)),
                     Value::Int64(i64::try_from(report.wal_segments).unwrap_or(i64::MAX)),
                     Value::Int64(i64::try_from(report.copied_bytes).unwrap_or(i64::MAX)),
                 ]],
+            );
+            Ok(PortalResult::Rows {
+                rs,
+                formats: fmts,
                 cursor: 0,
                 tag: "BACKUP".to_owned(),
             })
@@ -667,12 +683,14 @@ fn execute_simple_statement(
     let trimmed = stmt.trim();
     if let Some(cmd) = parse_control_command(trimmed)? {
         let res = execute_control(state, engine, &cmd, &[])?;
-        return emit_portal_result_all(stream, res).map_err(|e| super::io_err("pgwire_write", e));
+        return emit_portal_result_all(stream, &mut state.row_scratch, res)
+            .map_err(|e| super::io_err("pgwire_write", e));
     }
     check_not_aborted(state, false)?;
     let prepared = rizzdb_query::prepare_sql(trimmed)?;
     let res = execute_prepared_sql(state, &prepared, &[], &[])?;
-    emit_portal_result_all(stream, res).map_err(|e| super::io_err("pgwire_write", e))
+    emit_portal_result_all(stream, &mut state.row_scratch, res)
+        .map_err(|e| super::io_err("pgwire_write", e))
 }
 
 fn execute_prepared_sql(
@@ -696,14 +714,11 @@ fn execute_prepared_sql(
     };
     Ok(match sql_res {
         SqlResult::Query(rs) => {
-            let cols = rs.columns().to_vec();
-            let fmts = resolve_result_formats(&cols, result_formats);
-            let rows = rs.to_rows();
-            let tag = prepared.command_tag(Some(rows.len()));
+            let fmts = resolve_result_formats(rs.columns(), result_formats);
+            let tag = prepared.command_tag(Some(rs.row_count()));
             PortalResult::Rows {
-                columns: cols,
+                rs,
                 formats: fmts,
-                rows,
                 cursor: 0,
                 tag,
             }
@@ -712,10 +727,10 @@ fn execute_prepared_sql(
             let cols = vec![("QUERY PLAN".to_owned(), DataType::Text)];
             let fmts = resolve_result_formats(&cols, result_formats);
             let rows = text.lines().map(|l| vec![Value::text(l)]).collect();
+            let rs = ResultSet::from_rows(cols, rows);
             PortalResult::Rows {
-                columns: cols,
+                rs,
                 formats: fmts,
-                rows,
                 cursor: 0,
                 tag: "EXPLAIN".to_owned(),
             }
@@ -725,26 +740,20 @@ fn execute_prepared_sql(
     })
 }
 
-fn emit_portal_result_all(stream: &mut ClientStream, res: PortalResult) -> io::Result<()> {
+fn emit_portal_result_all(
+    stream: &mut ClientStream,
+    row_scratch: &mut Vec<u8>,
+    res: PortalResult,
+) -> io::Result<()> {
     match res {
         PortalResult::Empty => write_empty_query(stream),
         PortalResult::Command(tag) => write_command_complete(stream, &tag),
         PortalResult::Rows {
-            columns,
-            formats,
-            rows,
-            tag,
-            ..
+            rs, formats, tag, ..
         } => {
-            write_row_description(stream, &columns, &formats)?;
-            for row in &rows {
-                if formats.iter().all(|&f| f == 0) {
-                    let cells: Vec<Option<String>> = row.iter().map(Value::pg_text).collect();
-                    let refs: Vec<Option<&str>> = cells.iter().map(|c| c.as_deref()).collect();
-                    write_text_row(stream, &refs)?;
-                } else {
-                    write_data_row(stream, row, &formats)?;
-                }
+            write_row_description(stream, rs.columns(), &formats)?;
+            for row in rs.rows() {
+                write_row_view(stream, row, &formats, row_scratch)?;
             }
             write_command_complete(stream, &tag)
         }
@@ -794,8 +803,9 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
     } else {
         let prepared = rizzdb_query::prepare_sql(trimmed)?;
         StatementKind::Sql {
-            prepared: Box::new(prepared),
+            prepared: Arc::new(prepared),
             declared_param_oids,
+            cached_desc: None,
         }
     };
 
@@ -803,53 +813,78 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn describe_stored_statement(
-    state: &SessionState,
-    stmt: &StoredStatement,
-) -> Result<StatementDesc> {
-    match &stmt.kind {
-        StatementKind::Empty => Ok((Vec::new(), None)),
-        StatementKind::Control(ControlCommand::Show(what)) => {
-            Ok((Vec::new(), Some(vec![(what.clone(), DataType::Text)])))
+fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Result<StatementDesc> {
+    let cat_ver = state.current_catalog_version();
+    if let Some(stmt) = state.statements.get(stmt_name) {
+        match &stmt.kind {
+            StatementKind::Empty => return Ok((Vec::new(), None)),
+            StatementKind::Control(ControlCommand::Show(what)) => {
+                return Ok((Vec::new(), Some(vec![(what.clone(), DataType::Text)])));
+            }
+            StatementKind::Control(ControlCommand::Backup(_)) => {
+                return Ok((
+                    Vec::new(),
+                    Some(vec![
+                        ("backup_ts".to_owned(), DataType::Int64),
+                        ("files".to_owned(), DataType::Int64),
+                        ("wal_segments".to_owned(), DataType::Int64),
+                        ("copied_bytes".to_owned(), DataType::Int64),
+                    ]),
+                ));
+            }
+            StatementKind::Control(_) => return Ok((Vec::new(), None)),
+            StatementKind::Sql {
+                cached_desc: Some((v, _, desc)),
+                ..
+            } if *v == cat_ver => {
+                return Ok(desc.clone());
+            }
+            StatementKind::Sql { .. } => {}
         }
-        StatementKind::Control(ControlCommand::Backup(_)) => Ok((
-            Vec::new(),
-            Some(vec![
-                ("backup_ts".to_owned(), DataType::Int64),
-                ("files".to_owned(), DataType::Int64),
-                ("wal_segments".to_owned(), DataType::Int64),
-                ("copied_bytes".to_owned(), DataType::Int64),
-            ]),
-        )),
-        StatementKind::Control(_) => Ok((Vec::new(), None)),
+    } else {
+        return Err(Error::InvalidQuery {
+            message: format!("prepared statement {stmt_name:?} does not exist"),
+        });
+    }
+
+    let (prepared, declared_param_oids) = match &state.statements[stmt_name].kind {
         StatementKind::Sql {
             prepared,
             declared_param_oids,
-        } => {
-            let desc: PreparedDescription = if let Some(tx) = state.conn.txn.as_ref() {
-                prepared.describe(tx)?
-            } else {
-                let ro = state.conn.engine.begin_read_only();
-                prepared.describe(&ro)?
-            };
-            let n = desc.param_types.len().max(declared_param_oids.len());
-            let mut oids = Vec::with_capacity(n);
-            for idx in 0..n {
-                let decl = declared_param_oids.get(idx).copied().unwrap_or(0);
-                let oid = if decl != 0 {
-                    decl
-                } else {
-                    desc.param_types
-                        .get(idx)
-                        .copied()
-                        .flatten()
-                        .map_or(25, DataType::pg_oid)
-                };
-                oids.push(oid);
-            }
-            Ok((oids, desc.columns))
-        }
+            ..
+        } => (Arc::clone(prepared), declared_param_oids.clone()),
+        _ => unreachable!("handled above"),
+    };
+
+    let desc: PreparedDescription = if let Some(tx) = state.conn.txn.as_ref() {
+        prepared.describe(tx)?
+    } else {
+        let ro = state.conn.engine.begin_read_only();
+        prepared.describe(&ro)?
+    };
+    let n = desc.param_types.len().max(declared_param_oids.len());
+    let mut oids = Vec::with_capacity(n);
+    for idx in 0..n {
+        let decl = declared_param_oids.get(idx).copied().unwrap_or(0);
+        let oid = if decl != 0 {
+            decl
+        } else {
+            desc.param_types
+                .get(idx)
+                .copied()
+                .flatten()
+                .map_or(25, DataType::pg_oid)
+        };
+        oids.push(oid);
     }
+    let result: StatementDesc = (oids, desc.columns);
+    if let Some(StoredStatement {
+        kind: StatementKind::Sql { cached_desc, .. },
+    }) = state.statements.get_mut(stmt_name)
+    {
+        *cached_desc = Some((cat_ver, desc.param_types, result.clone()));
+    }
+    Ok(result)
 }
 
 fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
@@ -870,7 +905,7 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
             message: "negative param count in Bind".to_owned(),
         })?;
-    let mut raw_params: Vec<Option<Vec<u8>>> = Vec::with_capacity(num_params);
+    let mut raw_params: Vec<Option<&[u8]>> = Vec::with_capacity(num_params);
     for _ in 0..num_params {
         let len = read_i32(body, &mut off)?;
         if len < 0 {
@@ -882,7 +917,7 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
                 message: "truncated parameter bytes in Bind".to_owned(),
             })?;
             off = end;
-            raw_params.push(Some(slice.to_vec()));
+            raw_params.push(Some(slice));
         }
     }
 
@@ -904,39 +939,47 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         });
     }
 
-    let stmt = state
-        .statements
-        .get(&stmt_name)
-        .ok_or_else(|| Error::InvalidQuery {
+    if !state.statements.contains_key(&stmt_name) {
+        return Err(Error::InvalidQuery {
             message: format!("prepared statement {stmt_name:?} does not exist"),
-        })?;
-
-    let (declared_oids, inferred_types) = match &stmt.kind {
-        StatementKind::Sql {
-            prepared,
-            declared_param_oids,
-        } => {
-            let inferred = if let Some(tx) = state.conn.txn.as_ref() {
-                prepared.describe(tx).ok().map(|d| d.param_types)
-            } else {
-                let ro = state.conn.engine.begin_read_only();
-                prepared.describe(&ro).ok().map(|d| d.param_types)
-            };
-            (declared_param_oids.as_slice(), inferred.unwrap_or_default())
-        }
-        _ => (&[][..], Vec::new()),
-    };
+        });
+    }
 
     let mut params = Vec::with_capacity(raw_params.len());
-    for (idx, raw) in raw_params.iter().enumerate() {
-        let fmt = match param_fmts.as_slice() {
-            [] => 0,
-            [single] => *single,
-            many => many.get(idx).copied().unwrap_or(0),
-        };
-        let oid = declared_oids.get(idx).copied().unwrap_or(0);
-        let inferred = inferred_types.get(idx).copied().flatten();
-        params.push(decode_param(raw.as_deref(), fmt, oid, inferred)?);
+    if !raw_params.is_empty() {
+        let cat_ver = state.current_catalog_version();
+        let need_describe = matches!(
+            state.statements.get(&stmt_name),
+            Some(StoredStatement {
+                kind: StatementKind::Sql { cached_desc, .. },
+            }) if !matches!(cached_desc, Some((v, _, _)) if *v == cat_ver)
+        );
+        if need_describe {
+            let _ = describe_statement_cached(state, &stmt_name);
+        }
+        let (declared_oids, inferred_types): (&[i32], &[Option<DataType>]) =
+            match &state.statements[&stmt_name].kind {
+                StatementKind::Sql {
+                    declared_param_oids,
+                    cached_desc: Some((v, param_types, _)),
+                    ..
+                } if *v == cat_ver => (declared_param_oids.as_slice(), param_types.as_slice()),
+                StatementKind::Sql {
+                    declared_param_oids,
+                    ..
+                } => (declared_param_oids.as_slice(), &[]),
+                _ => (&[], &[]),
+            };
+        for (idx, raw) in raw_params.iter().enumerate() {
+            let fmt = match param_fmts.as_slice() {
+                [] => 0,
+                [single] => *single,
+                many => many.get(idx).copied().unwrap_or(0),
+            };
+            let oid = declared_oids.get(idx).copied().unwrap_or(0);
+            let inferred = inferred_types.get(idx).copied().flatten();
+            params.push(decode_param(*raw, fmt, oid, inferred)?);
+        }
     }
 
     state.portals.insert(
@@ -951,7 +994,7 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn handle_describe(stream: &mut ClientStream, state: &SessionState, body: &[u8]) -> Result<()> {
+fn handle_describe(stream: &mut ClientStream, state: &mut SessionState, body: &[u8]) -> Result<()> {
     let kind = *body.first().ok_or_else(|| Error::InvalidQuery {
         message: "empty Describe message".to_owned(),
     })?;
@@ -959,13 +1002,7 @@ fn handle_describe(stream: &mut ClientStream, state: &SessionState, body: &[u8])
     let name = read_cstr(body, &mut off)?;
     match kind {
         b'S' => {
-            let stmt = state
-                .statements
-                .get(&name)
-                .ok_or_else(|| Error::InvalidQuery {
-                    message: format!("prepared statement {name:?} does not exist"),
-                })?;
-            let (param_oids, columns) = describe_stored_statement(state, stmt)?;
+            let (param_oids, columns) = describe_statement_cached(state, &name)?;
             write_param_description(stream, &param_oids)
                 .map_err(|e| super::io_err("pgwire_write", e))?;
             match columns {
@@ -979,26 +1016,17 @@ fn handle_describe(stream: &mut ClientStream, state: &SessionState, body: &[u8])
             Ok(())
         }
         b'P' => {
-            let portal = state
+            let (stmt_name, result_formats) = state
                 .portals
                 .get(&name)
+                .map(|p| (p.stmt_name.clone(), p.result_formats.clone()))
                 .ok_or_else(|| Error::InvalidQuery {
                     message: format!("portal {name:?} does not exist"),
                 })?;
-            let stmt =
-                state
-                    .statements
-                    .get(&portal.stmt_name)
-                    .ok_or_else(|| Error::InvalidQuery {
-                        message: format!(
-                            "prepared statement {:?} does not exist",
-                            portal.stmt_name
-                        ),
-                    })?;
-            let (_, columns) = describe_stored_statement(state, stmt)?;
+            let (_, columns) = describe_statement_cached(state, &stmt_name)?;
             match columns {
                 Some(cols) => {
-                    let fmts = resolve_result_formats(&cols, &portal.result_formats);
+                    let fmts = resolve_result_formats(&cols, &result_formats);
                     write_row_description(stream, &cols, &fmts)
                         .map_err(|e| super::io_err("pgwire_write", e))?;
                 }
@@ -1057,7 +1085,7 @@ fn handle_execute(
             Some(StoredStatement {
                 kind: StatementKind::Sql { prepared, .. },
             }) => {
-                let prepared = prepared.clone();
+                let prepared = Arc::clone(prepared);
                 execute_prepared_sql(state, &prepared, &portal.params, &portal.result_formats)
             }
         };
@@ -1079,20 +1107,20 @@ fn handle_execute(
             write_command_complete(stream, tag).map_err(|e| super::io_err("pgwire_write", e))?;
         }
         PortalResult::Rows {
+            rs,
             formats,
-            rows,
             cursor,
             tag,
-            ..
         } => {
-            let remaining = rows.len().saturating_sub(*cursor);
+            let total = rs.row_count();
+            let remaining = total.saturating_sub(*cursor);
             let take = remaining.min(max_rows);
-            for row in &rows[*cursor..*cursor + take] {
-                write_data_row(stream, row, formats)
+            for row in rs.rows().skip(*cursor).take(take) {
+                write_row_view(stream, row, formats, &mut state.row_scratch)
                     .map_err(|e| super::io_err("pgwire_write", e))?;
             }
             *cursor += take;
-            if *cursor < rows.len() {
+            if *cursor < total {
                 write_portal_suspended(stream).map_err(|e| super::io_err("pgwire_write", e))?;
                 done = false;
             } else {

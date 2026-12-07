@@ -14,41 +14,15 @@ pub(super) const PG_SSL_REQUEST: i32 = 80_877_103; // (1234 << 16) | 5679
 pub(super) const PG_CANCEL_REQUEST: i32 = 80_877_102; // (1234 << 16) | 5678
 pub(super) const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024; // 16 MiB cap per wire message
 
-/// Client transport: plain TCP or `rustls`-encrypted TCP.
-pub(super) enum ClientStream {
+const READ_BUF_CAP: usize = 8 * 1024;
+const WRITE_BUF_CAP: usize = 16 * 1024;
+
+enum Transport {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
 }
 
-impl ClientStream {
-    pub(super) fn is_tls(&self) -> bool {
-        matches!(self, Self::Tls(_))
-    }
-
-    pub(super) fn upgrade_tls(self, tls_cfg: Arc<RustlsServerConfig>) -> io::Result<Self> {
-        match self {
-            Self::Plain(tcp) => {
-                let conn = ServerConnection::new(tls_cfg)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                // Complete the TLS handshake with a reasonable read timeout so a stalled peer
-                // cannot block forever.
-                let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
-                let mut tls = StreamOwned::new(conn, tcp);
-                while tls.conn.is_handshaking() {
-                    tls.conn.complete_io(&mut tls.sock)?;
-                }
-                let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
-                Ok(Self::Tls(Box::new(tls)))
-            }
-            Self::Tls(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "connection is already using TLS",
-            )),
-        }
-    }
-}
-
-impl Read for ClientStream {
+impl Read for Transport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.read(buf),
@@ -57,7 +31,7 @@ impl Read for ClientStream {
     }
 }
 
-impl Write for ClientStream {
+impl Write for Transport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.write(buf),
@@ -70,6 +44,112 @@ impl Write for ClientStream {
             Self::Plain(s) => s.flush(),
             Self::Tls(s) => s.flush(),
         }
+    }
+}
+
+/// Buffered client transport: plain TCP or `rustls`-encrypted TCP.
+///
+/// Pipelined Extended Query requests (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`) are read from
+/// an internal read buffer without per-header syscalls, and backend messages (`RowDescription`,
+/// `DataRow`s, `CommandComplete`, `ReadyForQuery`) are coalesced in an internal write buffer
+/// flushed explicitly at protocol sync points.
+pub(super) struct ClientStream {
+    inner: Transport,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_end: usize,
+    write_buf: Vec<u8>,
+}
+
+impl ClientStream {
+    pub(super) fn plain(tcp: TcpStream) -> Self {
+        Self {
+            inner: Transport::Plain(tcp),
+            read_buf: vec![0u8; READ_BUF_CAP],
+            read_pos: 0,
+            read_end: 0,
+            write_buf: Vec::with_capacity(WRITE_BUF_CAP),
+        }
+    }
+
+    pub(super) fn is_tls(&self) -> bool {
+        matches!(self.inner, Transport::Tls(_))
+    }
+
+    pub(super) fn upgrade_tls(mut self, tls_cfg: Arc<RustlsServerConfig>) -> io::Result<Self> {
+        self.flush()?;
+        match self.inner {
+            Transport::Plain(tcp) => {
+                let conn = ServerConnection::new(tls_cfg)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                // Complete the TLS handshake with a reasonable read timeout so a stalled peer
+                // cannot block forever.
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut tls = StreamOwned::new(conn, tcp);
+                while tls.conn.is_handshaking() {
+                    tls.conn.complete_io(&mut tls.sock)?;
+                }
+                let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
+                Ok(Self {
+                    inner: Transport::Tls(Box::new(tls)),
+                    read_buf: self.read_buf,
+                    read_pos: 0,
+                    read_end: 0,
+                    write_buf: self.write_buf,
+                })
+            }
+            Transport::Tls(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "connection is already using TLS",
+            )),
+        }
+    }
+}
+
+impl Read for ClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.read_pos < self.read_end {
+            let avail = self.read_end - self.read_pos;
+            let take = avail.min(buf.len());
+            buf[..take].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
+            self.read_pos += take;
+            return Ok(take);
+        }
+        if buf.len() >= self.read_buf.len() {
+            return self.inner.read(buf);
+        }
+        let n = self.inner.read(&mut self.read_buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let take = n.min(buf.len());
+        buf[..take].copy_from_slice(&self.read_buf[..take]);
+        self.read_pos = take;
+        self.read_end = n;
+        Ok(take)
+    }
+}
+
+impl Write for ClientStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.write_buf.len() + buf.len() > WRITE_BUF_CAP && !self.write_buf.is_empty() {
+            self.inner.write_all(&self.write_buf)?;
+            self.write_buf.clear();
+        }
+        if buf.len() >= WRITE_BUF_CAP {
+            self.inner.write_all(buf)?;
+            return Ok(buf.len());
+        }
+        self.write_buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.write_buf.is_empty() {
+            self.inner.write_all(&self.write_buf)?;
+            self.write_buf.clear();
+        }
+        self.inner.flush()
     }
 }
 
@@ -320,16 +400,6 @@ fn decode_text_param(
     }
 }
 
-/// Encodes a RizzDB [`Value`] into a PostgreSQL wire cell (`None` = SQL NULL) using either text
-/// (`format == 0`) or binary (`format == 1`) representation.
-pub(super) fn encode_value(val: &Value, format: i16) -> Option<Vec<u8>> {
-    if format == 0 {
-        val.pg_text().map(String::into_bytes)
-    } else {
-        val.pg_binary()
-    }
-}
-
 /// Effective wire format code sent in `RowDescription` for column type `dt` given requested
 /// format `req`.
 pub(super) fn effective_result_format(dt: DataType, req: i16) -> i16 {
@@ -474,43 +544,33 @@ pub(super) fn write_row_description(
     write_msg(stream, b'T', &buf)
 }
 
-pub(super) fn write_data_row(
+pub(super) fn write_row_view(
     stream: &mut impl Write,
-    values: &[Value],
+    row: rizzdb_core::result::RowView<'_>,
     formats: &[i16],
+    scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let mut buf = Vec::new();
-    let count = i16::try_from(values.len()).expect("column count fits in i16");
-    buf.extend_from_slice(&count.to_be_bytes());
-    for (idx, val) in values.iter().enumerate() {
+    scratch.clear();
+    let count = i16::try_from(row.len()).expect("column count fits in i16");
+    scratch.extend_from_slice(&count.to_be_bytes());
+    for idx in 0..row.len() {
         let fmt = formats.get(idx).copied().unwrap_or(0);
-        match encode_value(val, fmt) {
-            None => buf.extend_from_slice(&(-1_i32).to_be_bytes()),
-            Some(bytes) => {
-                let len = i32::try_from(bytes.len()).expect("cell fits in i32");
-                buf.extend_from_slice(&len.to_be_bytes());
-                buf.extend_from_slice(&bytes);
-            }
+        let val = row.get(idx);
+        let len_at = scratch.len();
+        scratch.extend_from_slice(&0_i32.to_be_bytes());
+        let present = if fmt == 0 {
+            val.write_pg_text(scratch)
+        } else {
+            val.write_pg_binary(scratch)
+        };
+        if present {
+            let cell_len = i32::try_from(scratch.len() - (len_at + 4)).expect("cell fits in i32");
+            scratch[len_at..len_at + 4].copy_from_slice(&cell_len.to_be_bytes());
+        } else {
+            scratch[len_at..len_at + 4].copy_from_slice(&(-1_i32).to_be_bytes());
         }
     }
-    write_msg(stream, b'D', &buf)
-}
-
-pub(super) fn write_text_row(stream: &mut impl Write, cells: &[Option<&str>]) -> io::Result<()> {
-    let mut buf = Vec::new();
-    let count = i16::try_from(cells.len()).expect("column count fits in i16");
-    buf.extend_from_slice(&count.to_be_bytes());
-    for cell in cells {
-        match cell {
-            None => buf.extend_from_slice(&(-1_i32).to_be_bytes()),
-            Some(text) => {
-                let len = i32::try_from(text.len()).expect("cell fits in i32");
-                buf.extend_from_slice(&len.to_be_bytes());
-                buf.extend_from_slice(text.as_bytes());
-            }
-        }
-    }
-    write_msg(stream, b'D', &buf)
+    write_msg(stream, b'D', scratch)
 }
 
 pub(super) fn sqlstate(err: &Error) -> &'static str {
