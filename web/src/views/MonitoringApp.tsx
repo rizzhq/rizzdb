@@ -1,5 +1,5 @@
 import { Fragment } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { AppHeader } from "../components/AppHeader";
 import { SqlWorkbench } from "../components/SqlWorkbench";
 import { apiJson } from "../lib/api";
@@ -345,9 +345,12 @@ interface ParsedMonRoute {
   status: string;
   minMs: string;
   sev: string;
+  windowSecs: number;
   sql: boolean;
   wasLegacyQuery: boolean;
 }
+
+const VALID_WINDOWS = new Set([300, 900, 3600, 21600, 86400]);
 
 function parseMonitoringLocation(pathname: string, search: string): ParsedMonRoute {
   const qs = new URLSearchParams(search);
@@ -390,6 +393,9 @@ function parseMonitoringLocation(pathname: string, search: string): ParsedMonRou
     wasLegacyQuery = true;
   }
 
+  const rawWin = parseInt(qs.get("window_secs") || "", 10);
+  const windowSecs = VALID_WINDOWS.has(rawWin) ? rawWin : 3600;
+
   return {
     basePath,
     tab,
@@ -400,6 +406,7 @@ function parseMonitoringLocation(pathname: string, search: string): ParsedMonRou
     status: qs.get("status") || "",
     minMs: qs.get("min_ms") || "",
     sev: qs.get("sev") || "",
+    windowSecs,
     sql: embedded && qs.get("sql") === "1",
     wasLegacyQuery,
   };
@@ -416,6 +423,7 @@ function buildMonitoringUrl(
     status?: string;
     minMs?: string;
     sev?: string;
+    windowSecs?: number;
     sql?: boolean;
   },
 ): string {
@@ -438,6 +446,9 @@ function buildMonitoringUrl(
   } else if (opts.tab === "logs") {
     if (opts.q?.trim()) qs.set("q", opts.q.trim());
     if (opts.sev) qs.set("sev", opts.sev);
+  }
+  if (opts.windowSecs && opts.windowSecs !== 3600) {
+    qs.set("window_secs", String(opts.windowSecs));
   }
   if (opts.sql) qs.set("sql", "1");
   const s = qs.toString();
@@ -483,10 +494,11 @@ export function MonitoringApp() {
   const basePath = initRoute.basePath;
 
   const [tab, setTab] = useState<MonTab>(initRoute.tab);
-  const [windowSecs, setWindowSecs] = useState(3600);
+  const [windowSecs, setWindowSecs] = useState(initRoute.windowSecs);
   const [service, setService] = useState("");
   const [services, setServices] = useState<string[]>([]);
   const [live, setLive] = useState(true);
+  const tracesSeqRef = useRef(0);
 
   const [overview, setOverview] = useState<OtelOverview | null>(null);
   const [routeSort, setRouteSort] = useState<"requests" | "p95">("requests");
@@ -536,6 +548,7 @@ export function MonitoringApp() {
     const onPop = () => {
       const r = parseMonitoringLocation(window.location.pathname, window.location.search);
       setTab(r.tab);
+      setWindowSecs(r.windowSecs);
       setSelectedTraceId(r.traceId);
       setTargetSpanId(r.spanId);
       if (r.tab === "traces") {
@@ -546,12 +559,14 @@ export function MonitoringApp() {
           setTraceDetail(null);
           setSelectedSpan(null);
         }
+        void loadTraces({ q: r.q, status: r.status, minMs: r.minMs, windowSecs: r.windowSecs });
       } else if (r.tab === "logs") {
         setLogQ(r.q);
         setLogSev(r.sev);
         setTargetLogId(r.logId);
         setExpandedLogKey(r.logId);
         if (r.logId) setHideNoise(false);
+        void loadLogs({ sev: r.sev, q: r.q });
       }
       setSqlOpen(r.sql);
     };
@@ -583,16 +598,24 @@ export function MonitoringApp() {
     if (data.services) setServices(data.services);
   };
 
-  const loadTraces = async (overrides?: { q?: string; status?: string; minMs?: string }) => {
+  const loadTraces = async (overrides?: {
+    q?: string;
+    status?: string;
+    minMs?: string;
+    windowSecs?: number;
+  }) => {
+    const seq = ++tracesSeqRef.current;
     const q = overrides?.q !== undefined ? overrides.q : traceFilterQ;
     const status = overrides?.status !== undefined ? overrides.status : traceFilterStatus;
     const minMs = overrides?.minMs !== undefined ? overrides.minMs : traceFilterMinMs;
-    const qs = new URLSearchParams({ window_secs: String(windowSecs), limit: "60" });
+    const win = overrides?.windowSecs !== undefined ? overrides.windowSecs : windowSecs;
+    const qs = new URLSearchParams({ window_secs: String(win), limit: "60" });
     if (service) qs.set("service", service);
     if (q.trim()) qs.set("q", q.trim());
     if (status) qs.set("status", status);
     if (minMs.trim()) qs.set("min_ms", minMs.trim());
     const data = await apiJson<{ traces: OtelTraceSummary[] }>(`/api/otel/traces?${qs.toString()}`);
+    if (seq !== tracesSeqRef.current) return;
     setTraces(data.traces || []);
   };
 
@@ -746,10 +769,15 @@ export function MonitoringApp() {
     setTraceFilterMinMs("");
     setSelectedTraceId(null);
     setTargetSpanId(null);
+    setTraceDetail(null);
+    setSelectedSpan(null);
+    const wasTraces = tab === "traces";
     setTab("traces");
-    const nextUrl = buildMonitoringUrl(basePath, { tab: "traces", q: route });
+    const nextUrl = buildMonitoringUrl(basePath, { tab: "traces", q: route, windowSecs });
     window.history.pushState(null, "", nextUrl);
-    void loadTraces({ q: route, status: "", minMs: "" });
+    if (wasTraces) {
+      void loadTraces({ q: route, status: "", minMs: "", windowSecs });
+    }
   };
 
   const applyTraceQuickChip = (preset: "all" | "slow" | "errors" | "store" | "admin") => {
