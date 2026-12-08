@@ -34,6 +34,8 @@ pub(super) struct JsonSubcolPlan {
     pub(super) post_filter: Option<SqlExpr>,
     /// When selective, the `(index_name, exact_candidates)` chosen from a live `JsonBitmap` index.
     pub(super) json_bitmap: Option<(String, Vec<RowId>)>,
+    /// JSON columns whose `json_filters` were answered exactly by `json_bitmap_eval`.
+    pub(super) json_bitmap_covered_cols: BTreeSet<ColumnId>,
 }
 
 impl JsonSubcolPlan {
@@ -87,14 +89,15 @@ impl JsonSubcolPlan {
         parts.join(" ")
     }
 
-    /// Opens the batch stream for this plan: either fetching exact `JsonBitmapScan` candidates
-    /// or streaming shredded subcolumns via `Reader::table_columns_json`.
+    /// Opens the batch stream for this plan: either lazily streaming `JsonBitmapScan` candidates
+    /// in bounded chunks or streaming shredded subcolumns via `Reader::table_columns_json`.
     pub(super) fn open_batches<'r>(
         &'r self,
         reader: &'r impl Reader,
+        limit_hint: Option<usize>,
     ) -> Result<Box<dyn Iterator<Item = Result<Batch>> + 'r>> {
         if let Some((_, cands)) = &self.json_bitmap {
-            if cands.is_empty() {
+            if cands.is_empty() || limit_hint == Some(0) {
                 return Ok(Box::new(std::iter::empty()));
             }
             let mut fetch_set: BTreeSet<ColumnId> = self.needed_cols.iter().copied().collect();
@@ -105,36 +108,117 @@ impl JsonSubcolPlan {
                 fetch_set.insert(tf.column);
             }
             for jf in &self.json_filters {
-                fetch_set.insert(jf.column);
+                if !self.json_bitmap_covered_cols.contains(&jf.column) {
+                    fetch_set.insert(jf.column);
+                }
             }
             for jp in &self.json_projs {
                 fetch_set.insert(jp.column);
             }
             let fetch_cols: Vec<ColumnId> = fetch_set.into_iter().collect();
-            let fetched = reader.fetch_rows_columns(self.table_id, cands, &fetch_cols)?;
+            let initial_chunk = match limit_hint {
+                Some(n) => n.saturating_mul(2).clamp(32, 4096),
+                None => 4096,
+            };
+            return Ok(Box::new(JsonBitmapBatchIter {
+                plan: self,
+                reader,
+                cands,
+                fetch_cols,
+                pos: 0,
+                chunk_size: initial_chunk,
+            }));
+        }
+
+        reader.table_columns_json(
+            self.table_id,
+            &self.needed_cols,
+            &self.range_filters,
+            &self.text_filters,
+            &self.json_filters,
+            &self.json_projs,
+        )
+    }
+}
+
+/// Lazy chunked batch iterator over `JsonBitmapScan` candidate `RowId`s.
+struct JsonBitmapBatchIter<'r, R: Reader> {
+    plan: &'r JsonSubcolPlan,
+    reader: &'r R,
+    cands: &'r [RowId],
+    fetch_cols: Vec<ColumnId>,
+    pos: usize,
+    chunk_size: usize,
+}
+
+impl<R: Reader> Iterator for JsonBitmapBatchIter<'_, R> {
+    type Item = Result<Batch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.pos < self.cands.len() {
+            let end = self
+                .pos
+                .saturating_add(self.chunk_size)
+                .min(self.cands.len());
+            let slice = &self.cands[self.pos..end];
+            self.pos = end;
+            self.chunk_size = self.chunk_size.saturating_mul(2).min(4096);
+
+            // Fast path when no columns need to be read at all (e.g. `COUNT(*)` over exact
+            // bitmap candidates with no residual scalar filters).
+            if self.fetch_cols.is_empty()
+                && self.plan.needed_cols.is_empty()
+                && self.plan.json_projs.is_empty()
+                && self.plan.range_filters.is_empty()
+                && self.plan.text_filters.is_empty()
+                && self
+                    .plan
+                    .json_filters
+                    .iter()
+                    .all(|jf| self.plan.json_bitmap_covered_cols.contains(&jf.column))
+            {
+                return Some(Ok(Batch {
+                    row_ids: slice.to_vec(),
+                    columns: Vec::new(),
+                }));
+            }
+
+            let fetched =
+                match self
+                    .reader
+                    .fetch_rows_columns(self.plan.table_id, slice, &self.fetch_cols)
+                {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
             crate::budget::charge_batch(&fetched);
-            crate::budget::check()?;
+            if let Err(e) = crate::budget::check() {
+                return Some(Err(e));
+            }
 
             let pos_of = |c: ColumnId| {
-                fetch_cols
+                self.fetch_cols
                     .binary_search(&c)
                     .expect("column included in fetch_cols")
             };
             let mut keep: Vec<usize> = Vec::with_capacity(fetched.len());
             'row: for r in 0..fetched.len() {
-                for rf in &self.range_filters {
+                for rf in &self.plan.range_filters {
                     let v = fetched.columns[pos_of(rf.column)].get(r);
                     if !value_matches_range(&v, &rf.lower, &rf.upper) {
                         continue 'row;
                     }
                 }
-                for tf in &self.text_filters {
+                for tf in &self.plan.text_filters {
                     let v = fetched.columns[pos_of(tf.column)].get(r);
                     if !tf.matches(&v) {
                         continue 'row;
                     }
                 }
-                for jf in &self.json_filters {
+                for jf in &self.plan.json_filters {
+                    if self.plan.json_bitmap_covered_cols.contains(&jf.column) {
+                        continue;
+                    }
                     let v = fetched.columns[pos_of(jf.column)].get(r);
                     let Value::Json(j) = v else {
                         continue 'row;
@@ -151,15 +235,15 @@ impl JsonSubcolPlan {
                 keep.push(r);
             }
             if keep.is_empty() {
-                return Ok(Box::new(std::iter::empty()));
+                continue;
             }
             let out_ids: Vec<RowId> = keep.iter().map(|&r| fetched.row_ids[r]).collect();
             let mut out_cols: Vec<Column> =
-                Vec::with_capacity(self.needed_cols.len() + self.json_projs.len());
-            for &c in &self.needed_cols {
+                Vec::with_capacity(self.plan.needed_cols.len() + self.plan.json_projs.len());
+            for &c in &self.plan.needed_cols {
                 out_cols.push(fetched.columns[pos_of(c)].gather(&keep));
             }
-            for jp in &self.json_projs {
+            for jp in &self.plan.json_projs {
                 let src = &fetched.columns[pos_of(jp.column)];
                 let mut col = Column::with_capacity(jp.target_type, keep.len());
                 for &r in &keep {
@@ -173,20 +257,12 @@ impl JsonSubcolPlan {
                 }
                 out_cols.push(col);
             }
-            return Ok(Box::new(std::iter::once(Ok(Batch {
+            return Some(Ok(Batch {
                 row_ids: out_ids,
                 columns: out_cols,
-            }))));
+            }));
         }
-
-        reader.table_columns_json(
-            self.table_id,
-            &self.needed_cols,
-            &self.range_filters,
-            &self.text_filters,
-            &self.json_filters,
-            &self.json_projs,
-        )
+        None
     }
 }
 
@@ -472,8 +548,14 @@ pub(super) fn try_plan_json_subcol_scan(
     }
     let qualifier = from.alias.as_deref().unwrap_or(&from.name).to_owned();
 
-    // Respect index plans when plain pushable WHERE conjuncts can use an index.
+    let is_non_agg = aggs.is_empty() && effective_group_by.is_empty();
+
+    // Respect index plans when plain pushable WHERE conjuncts can use an index. When the plain
+    // filter selects a scalar `BitmapScan`, retain it so we can intersect it with any live
+    // `JsonBitmap` index rather than discarding the JSON index.
     let (pushable_filter, _) = split_pushable_filter(select.filter.as_ref());
+    let mut scalar_bitmap_scan: Option<rizzdb_txn::BitmapScan> = None;
+    let mut scalar_bitmap_est: Option<u64> = None;
     if pushable_filter.is_some() {
         let probe = SelectStmt {
             ctes: Vec::new(),
@@ -491,16 +573,15 @@ pub(super) fn try_plan_json_subcol_scan(
         if let Ok(logical) = binder::bind_select(reader, &probe) {
             let opt = optimize(logical);
             if let Ok(physical) = plan_logical(reader, &opt) {
-                let defer_to_index = if aggs.is_empty() && effective_group_by.is_empty() {
-                    !matches!(physical.scan, Scan::TableColumns { .. })
-                } else {
-                    matches!(
-                        physical.scan,
-                        Scan::RowPoint { .. } | Scan::RowPoints { .. }
-                    )
-                };
-                if defer_to_index {
-                    return None;
+                match &physical.scan {
+                    Scan::TableColumns { .. } => {}
+                    Scan::Bitmap { estimate, .. } => {
+                        scalar_bitmap_scan = physical.scan.bitmap_scan(tid);
+                        scalar_bitmap_est = *estimate;
+                    }
+                    _ if is_non_agg => return None,
+                    Scan::RowPoint { .. } | Scan::RowPoints { .. } => return None,
+                    _ => {}
                 }
             }
         }
@@ -541,7 +622,7 @@ pub(super) fn try_plan_json_subcol_scan(
             needed_cols.push(id);
         }
     }
-    if aggs.is_empty() && effective_group_by.is_empty() {
+    if is_non_agg {
         for item in &select.items {
             match item {
                 SelectItem::Wildcard => {}
@@ -598,7 +679,9 @@ pub(super) fn try_plan_json_subcol_scan(
         return None;
     }
 
-    // Check whether a live `IndexKind::JsonBitmap` index can answer `json_filters` selectively.
+    // Check whether a live `IndexKind::JsonBitmap` index can answer `json_filters` selectively,
+    // intersecting with any scalar `BitmapScan` matched rows when available.
+    let mut json_bitmap_covered_cols = BTreeSet::new();
     let json_bitmap = if !json_filters.is_empty() {
         let indexes = reader.indexes_of(tid);
         let mut by_col: BTreeMap<ColumnId, Vec<&JsonPathFilter>> = BTreeMap::new();
@@ -627,23 +710,65 @@ pub(super) fn try_plan_json_subcol_scan(
                 if chosen_name.is_none() {
                     chosen_name = Some(idx.name.clone());
                 }
+                json_bitmap_covered_cols.insert(*col);
                 combined = Some(match combined {
                     Some(prev) => prev.and(&set),
                     None => set,
                 });
             }
         }
-        if let (Some(idx_name), Some(cands)) = (chosen_name, combined) {
+        if let (Some(idx_name), Some(mut cands)) = (chosen_name, combined) {
+            let mut scalar_intersected = false;
+            if let Some(sbs) = scalar_bitmap_scan.as_ref() {
+                let req = rizzdb_txn::FacetRequest {
+                    rows: None,
+                    rows_not: None,
+                    table: sbs.table,
+                    filters: sbs.conds.clone(),
+                    selections: Vec::new(),
+                    counts: Vec::new(),
+                };
+                if let Ok(Some(scalar_cands)) = reader.try_facet_matched_rows(&req) {
+                    cands = cands.and(&scalar_cands);
+                    scalar_intersected = true;
+                }
+            }
+            if is_non_agg
+                && scalar_bitmap_scan.is_some()
+                && !scalar_intersected
+                && scalar_bitmap_est.is_some_and(|est| est < cands.len())
+            {
+                return None;
+            }
             let total_rows = reader
                 .table_rows_estimate(tid)
                 .unwrap_or_else(|| cands.len().saturating_mul(4));
             let cand_len = cands.len();
-            let fetch_cols = needed_cols.len().max(1) + 1;
+            let unordered_limit = if is_non_agg && select.order_by.is_empty() && !select.distinct {
+                select
+                    .limit
+                    .map(|l| select.offset.unwrap_or(0).saturating_add(l))
+            } else {
+                None
+            };
+            let fetch_cols = needed_cols.len().max(1) + usize::from(!json_projs.is_empty());
+            let effective_cands = match unordered_limit {
+                Some(stop)
+                    if stop <= 4096
+                        && post_filter.is_none()
+                        && (scalar_intersected
+                            || (range_filters.is_empty() && text_filters.is_empty())) =>
+                {
+                    cand_len.min((stop as u64).saturating_mul(2))
+                }
+                _ => cand_len,
+            };
             let selective = cand_len == 0
+                || scalar_intersected
                 || choose_bitmap_vs_scan(BitmapCostInput {
                     storage: def.storage,
                     rows: total_rows,
-                    candidates: cand_len,
+                    candidates: effective_cands,
                     scan_cols: fetch_cols,
                     fetch_cols,
                     filter_conjuncts: range_filters.len() + text_filters.len() + json_filters.len(),
@@ -654,14 +779,22 @@ pub(super) fn try_plan_json_subcol_scan(
                 let ids: Vec<RowId> = cands.iter().map(RowId::new).collect();
                 Some((idx_name, ids))
             } else {
+                json_bitmap_covered_cols.clear();
                 None
             }
         } else {
+            json_bitmap_covered_cols.clear();
             None
         }
     } else {
         None
     };
+
+    // For non-aggregate queries whose plain filter selected a scalar `BitmapScan`, defer to that
+    // scalar bitmap scan if no `JsonBitmap` plan was chosen.
+    if is_non_agg && scalar_bitmap_scan.is_some() && json_bitmap.is_none() {
+        return None;
+    }
 
     let needed_meta: Vec<(String, DataType)> = needed_cols
         .iter()
@@ -685,5 +818,6 @@ pub(super) fn try_plan_json_subcol_scan(
         json_projs,
         post_filter,
         json_bitmap,
+        json_bitmap_covered_cols,
     })
 }

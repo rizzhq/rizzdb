@@ -1286,102 +1286,116 @@ fn exec_scan_with_json_pushdown(
     plan: &super::json_pushdown::JsonSubcolPlan,
 ) -> Result<ResultSet> {
     super::record_analyze_plan(plan.plan_line());
-    let stream = plan.open_batches(reader)?;
+    let eval_order_keys = !select.order_by.is_empty();
+    let early_stop_at = if !eval_order_keys && !select.distinct {
+        select
+            .limit
+            .map(|l| select.offset.unwrap_or(0).saturating_add(l))
+    } else {
+        None
+    };
 
     let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
         Err(invalid("aggregate functions are not allowed here"))
     };
 
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
-    let eval_order_keys = !select.order_by.is_empty();
     let mut sort_keys: Vec<Vec<Value>> = Vec::new();
     let mut out_meta: Option<Vec<(String, DataType)>> = None;
     let metered = crate::budget::metered();
     let mut pending_bytes = 0usize;
 
-    for batch_res in stream {
-        let batch = batch_res?;
-        let n = batch.len();
-        for ri in 0..n {
-            let resolve_col = |c: &ColRef| -> Result<Value> {
-                let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
-                Ok(batch.columns[idx].get(ri))
-            };
-            let resolve_json = |e: &SqlExpr| -> Option<Value> {
-                plan.match_json_proj_col(e)
-                    .map(|col_idx| batch.columns[col_idx].get(ri))
-            };
-            if let Some(pf) = plan.post_filter.as_ref()
-                && eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_json)?
-                    != Value::Bool(true)
-            {
-                continue;
-            }
-            let mut out_row = Vec::new();
-            let mut meta_builder = if out_meta.is_none() {
-                Some(Vec::new())
-            } else {
-                None
-            };
-            for (i, item) in select.items.iter().enumerate() {
-                match item {
-                    SelectItem::Wildcard => {
-                        for (ci, col_meta) in plan.needed_meta.iter().enumerate() {
-                            out_row.push(batch.columns[ci].get(ri));
-                            if let Some(mb) = meta_builder.as_mut() {
-                                mb.push(col_meta.clone());
+    if early_stop_at != Some(0) {
+        let stream = plan.open_batches(reader, early_stop_at)?;
+        'batches: for batch_res in stream {
+            let batch = batch_res?;
+            let n = batch.len();
+            for ri in 0..n {
+                let resolve_col = |c: &ColRef| -> Result<Value> {
+                    let idx = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)?;
+                    Ok(batch.columns[idx].get(ri))
+                };
+                let resolve_json = |e: &SqlExpr| -> Option<Value> {
+                    plan.match_json_proj_col(e)
+                        .map(|col_idx| batch.columns[col_idx].get(ri))
+                };
+                if let Some(pf) = plan.post_filter.as_ref()
+                    && eval_sql_expr_with(pf, &resolve_col, &no_agg, &resolve_json)?
+                        != Value::Bool(true)
+                {
+                    continue;
+                }
+                let mut out_row = Vec::new();
+                let mut meta_builder = if out_meta.is_none() {
+                    Some(Vec::new())
+                } else {
+                    None
+                };
+                for (i, item) in select.items.iter().enumerate() {
+                    match item {
+                        SelectItem::Wildcard => {
+                            for (ci, col_meta) in plan.needed_meta.iter().enumerate() {
+                                out_row.push(batch.columns[ci].get(ri));
+                                if let Some(mb) = meta_builder.as_mut() {
+                                    mb.push(col_meta.clone());
+                                }
                             }
                         }
-                    }
-                    SelectItem::Column { col, alias } => {
-                        let idx = resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
-                        out_row.push(batch.columns[idx].get(ri));
-                        if let Some(mb) = meta_builder.as_mut() {
-                            let name = alias
-                                .clone()
-                                .unwrap_or_else(|| plan.needed_meta[idx].0.clone());
-                            mb.push((name, plan.needed_meta[idx].1));
+                        SelectItem::Column { col, alias } => {
+                            let idx =
+                                resolve_col_in_meta(col, &plan.needed_meta, &plan.needed_quals)?;
+                            out_row.push(batch.columns[idx].get(ri));
+                            if let Some(mb) = meta_builder.as_mut() {
+                                let name = alias
+                                    .clone()
+                                    .unwrap_or_else(|| plan.needed_meta[idx].0.clone());
+                                mb.push((name, plan.needed_meta[idx].1));
+                            }
+                        }
+                        SelectItem::Agg { .. } => {
+                            return Err(invalid("unexpected aggregate in non-aggregate query"));
+                        }
+                        SelectItem::Expr { expr, alias } => {
+                            let val =
+                                eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_json)?;
+                            if let Some(mb) = meta_builder.as_mut() {
+                                let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
+                                mb.push((name, value_data_type(&val).unwrap_or(DataType::Int64)));
+                            }
+                            out_row.push(val);
                         }
                     }
-                    SelectItem::Agg { .. } => {
-                        return Err(invalid("unexpected aggregate in non-aggregate query"));
-                    }
-                    SelectItem::Expr { expr, alias } => {
-                        let val = eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_json)?;
-                        if let Some(mb) = meta_builder.as_mut() {
-                            let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
-                            mb.push((name, value_data_type(&val).unwrap_or(DataType::Int64)));
-                        }
-                        out_row.push(val);
+                }
+                if let Some(mb) = meta_builder {
+                    out_meta = Some(mb);
+                }
+                if eval_order_keys {
+                    let cur_meta = out_meta.as_deref().unwrap_or(&[]);
+                    sort_keys.push(eval_row_order_keys(
+                        &select.order_by,
+                        &out_row,
+                        cur_meta,
+                        &resolve_col,
+                        &no_agg,
+                        &resolve_json,
+                    )?);
+                }
+                if metered {
+                    pending_bytes += std::mem::size_of::<Vec<Value>>()
+                        + out_row
+                            .iter()
+                            .map(crate::budget::value_bytes)
+                            .sum::<usize>();
+                    if pending_bytes >= 64 * 1024 {
+                        crate::budget::charge_checked(pending_bytes)?;
+                        pending_bytes = 0;
                     }
                 }
-            }
-            if let Some(mb) = meta_builder {
-                out_meta = Some(mb);
-            }
-            if eval_order_keys {
-                let cur_meta = out_meta.as_deref().unwrap_or(&[]);
-                sort_keys.push(eval_row_order_keys(
-                    &select.order_by,
-                    &out_row,
-                    cur_meta,
-                    &resolve_col,
-                    &no_agg,
-                    &resolve_json,
-                )?);
-            }
-            if metered {
-                pending_bytes += std::mem::size_of::<Vec<Value>>()
-                    + out_row
-                        .iter()
-                        .map(crate::budget::value_bytes)
-                        .sum::<usize>();
-                if pending_bytes >= 64 * 1024 {
-                    crate::budget::charge_checked(pending_bytes)?;
-                    pending_bytes = 0;
+                out_rows.push(out_row);
+                if early_stop_at.is_some_and(|stop| out_rows.len() >= stop) {
+                    break 'batches;
                 }
             }
-            out_rows.push(out_row);
         }
     }
     if metered && pending_bytes > 0 {
@@ -1572,14 +1586,42 @@ fn exec_agg_with_json_pushdown(
     plan: &super::json_pushdown::JsonSubcolPlan,
 ) -> Result<ResultSet> {
     super::record_analyze_plan(plan.plan_line());
-    let stream = plan.open_batches(reader)?;
+    let stream = plan.open_batches(reader, None)?;
 
     let no_agg = |_: AggFunc, _: Option<&SqlExpr>| -> Result<Value> {
         Err(invalid("nested aggregate functions are not allowed"))
     };
 
+    enum DirectSlot<'a> {
+        BatchCol(usize),
+        Expr(&'a SqlExpr),
+    }
+    fn resolve_direct<'a>(
+        plan: &super::json_pushdown::JsonSubcolPlan,
+        e: &'a SqlExpr,
+    ) -> DirectSlot<'a> {
+        if let Some(col_idx) = plan.match_json_proj_col(e) {
+            return DirectSlot::BatchCol(col_idx);
+        }
+        if let SqlExpr::Column(c) = e
+            && let Ok(col_idx) = resolve_col_in_meta(c, &plan.needed_meta, &plan.needed_quals)
+        {
+            return DirectSlot::BatchCol(col_idx);
+        }
+        DirectSlot::Expr(e)
+    }
+    let group_slots: Vec<DirectSlot<'_>> = effective_group_by
+        .iter()
+        .map(|e| resolve_direct(plan, e))
+        .collect();
+    let agg_slots: Vec<Option<DirectSlot<'_>>> = aggs
+        .iter()
+        .map(|(_, arg)| arg.as_ref().map(|e| resolve_direct(plan, e)))
+        .collect();
+
     let mut group_map: HashMap<Vec<Value>, usize> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<ExprAggState>)> = Vec::new();
+    let mut key_buf: Vec<Value> = Vec::with_capacity(effective_group_by.len());
 
     for batch_res in stream {
         let batch = batch_res?;
@@ -1599,29 +1641,36 @@ fn exec_agg_with_json_pushdown(
             {
                 continue;
             }
-            let mut key = Vec::with_capacity(effective_group_by.len());
-            for g in effective_group_by {
-                let v = eval_sql_expr_with(g, &resolve_col, &no_agg, &resolve_json)?;
+            key_buf.clear();
+            for slot in &group_slots {
+                let v = match slot {
+                    DirectSlot::BatchCol(idx) => batch.columns[*idx].get(ri),
+                    DirectSlot::Expr(g) => {
+                        eval_sql_expr_with(g, &resolve_col, &no_agg, &resolve_json)?
+                    }
+                };
                 if matches!(v, Value::Json(_)) {
                     return Err(invalid("GROUP BY on Json"));
                 }
-                key.push(v);
+                key_buf.push(v);
             }
-            let gid = match group_map.get(&key) {
+            let gid = match group_map.get(&key_buf) {
                 Some(&id) => id,
                 None => {
                     let id = groups.len();
                     let states = aggs.iter().map(|(f, _)| ExprAggState::new(*f)).collect();
-                    group_map.insert(key.clone(), id);
-                    groups.push((key, states));
+                    let owned = key_buf.clone();
+                    group_map.insert(owned.clone(), id);
+                    groups.push((owned, states));
                     id
                 }
             };
             let states = &mut groups[gid].1;
-            for (state, (_, arg)) in states.iter_mut().zip(aggs.iter()) {
-                match arg {
+            for (state, arg_slot) in states.iter_mut().zip(agg_slots.iter()) {
+                match arg_slot {
                     None => state.push_star(),
-                    Some(expr) => {
+                    Some(DirectSlot::BatchCol(idx)) => state.push(batch.columns[*idx].get(ri))?,
+                    Some(DirectSlot::Expr(expr)) => {
                         let v = eval_sql_expr_with(expr, &resolve_col, &no_agg, &resolve_json)?;
                         state.push(v)?;
                     }
