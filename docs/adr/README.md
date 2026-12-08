@@ -1,8 +1,9 @@
 # Architecture Decision Records
 
 One file per decision: `NNNN-<slug>.md`, referred to as `ADR-NNNN` everywhere, created with
-`scripts/records.py adr new "Title" --issue ISS-NNNN` from the [template](template.md) (keep new
-ADRs concise, ~30–60 lines like [ADR-0045](0045-binaries-stay-on-the-system-allocator.md)). See
+`scripts/records.py adr new "Title" --issue ISS-XXXX` from the [template](template.md) (checks
+`origin/main` before allocating the next sequential number; keep new ADRs concise, ~30–60 lines
+like [ADR-0045](0045-binaries-stay-on-the-system-allocator.md)). See
 [the development process](../development-process.md#adr-lifecycle) for when to write one.
 
 An ADR's state is its front matter: `status` (`proposed` → `accepted` → `superseded` or

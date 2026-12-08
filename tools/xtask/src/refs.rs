@@ -4,13 +4,14 @@
 //!
 //! - `MS-NNNN` names a file `docs/milestones/NNNN-*.md`;
 //! - `ADR-NNNN` names a file `docs/adr/NNNN-*.md`;
-//! - `ISS-NNNN` names a file `docs/issues/NNNN-*.md`;
+//! - `ISS-XXXX` names a file `docs/issues/XXXX-*.md` (4 lowercase Crockford Base32 chars for new
+//!   issues, or 4 digits for historical sequential issues);
 //! - `Phase N` names a phase spec `docs/archive/phases/phase-N-*.md` (a letter suffix may be
 //!   added or dropped: Phase 25b is in the spec of Phase 25, Phase 13 in those of 13a and 13b);
 //! - the old forms `ADR 0034` and `` `#45` `` are refused.
 //!
 //! A code comment cites a decision or a rule, not the issue or phase that wrote it: the count
-//! of `Phase N` and `ISS-NNNN` references under `crates/` and `tests/` may only fall
+//! of `Phase N` and `ISS-XXXX` references under `crates/` and `tests/` may only fall
 //! ([`HISTORY_REFS`]).
 //!
 //! [identifiers]: ../../../docs/development-process.md#identifiers
@@ -20,7 +21,7 @@ use std::path::Path;
 
 type Res<T> = Result<T, String>;
 
-/// The `Phase N` and `ISS-NNNN` references in Rust under `crates/` and `tests/` (fixtures
+/// The `Phase N` and `ISS-XXXX` references in Rust under `crates/` and `tests/` (fixtures
 /// excluded). Lower it when references are removed; never raise it.
 pub(crate) const HISTORY_REFS: usize = 3355;
 
@@ -35,6 +36,10 @@ pub(crate) enum Ref {
     OldAdr(String),
     /// `` `#45` ``: the old form of `ISS-0045`.
     OldIssue(String),
+}
+
+fn is_crockford_base32_lower(b: u8) -> bool {
+    b.is_ascii_digit() || (b.is_ascii_lowercase() && !matches!(b, b'i' | b'l' | b'o' | b'u'))
 }
 
 /// What a reference may name.
@@ -57,12 +62,13 @@ impl Known {
             }
             Ok(out)
         };
-        let numbered = |dir: &str| -> Res<BTreeSet<String>> {
+        let prefixed = |dir: &str, valid: fn(&u8) -> bool| -> Res<BTreeSet<String>> {
             Ok(names(dir)?
                 .into_iter()
                 .filter(|n| {
                     n.len() > 5
-                        && n.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+                        && n.ends_with(".md")
+                        && n.as_bytes()[..4].iter().all(valid)
                         && n.as_bytes()[4] == b'-'
                 })
                 .map(|n| n[..4].to_owned())
@@ -76,9 +82,9 @@ impl Known {
             })
             .collect();
         Ok(Self::new(
-            numbered("docs/milestones")?,
-            numbered("docs/adr")?,
-            numbered("docs/issues")?,
+            prefixed("docs/milestones", u8::is_ascii_digit)?,
+            prefixed("docs/adr", u8::is_ascii_digit)?,
+            prefixed("docs/issues", |b| is_crockford_base32_lower(*b))?,
             phases,
         ))
     }
@@ -153,6 +159,19 @@ fn number(s: &str, letter: bool) -> Option<&str> {
     Some(&s[..end])
 }
 
+/// Four lowercase Crockford Base32 characters at the start of `s`, ending at a word boundary
+/// (covers both legacy 4-digit and collision-free random issue IDs).
+fn issue_id(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 || !bytes[..4].iter().all(|&b| is_crockford_base32_lower(b)) {
+        return None;
+    }
+    if s[4..].chars().next().is_some_and(word_char) {
+        return None;
+    }
+    Some(&s[..4])
+}
+
 /// The references on `line`, in the order of their kinds.
 pub(crate) fn refs(line: &str) -> Vec<Ref> {
     let mut out = Vec::new();
@@ -161,14 +180,20 @@ pub(crate) fn refs(line: &str) -> Vec<Ref> {
             if !boundary_before(line, at) {
                 continue;
             }
-            let Some(n) = number(&line[at + word.len()..], word.starts_with("Phase")) else {
+            let rest = &line[at + word.len()..];
+            if word == "ISS-" {
+                if let Some(id) = issue_id(rest) {
+                    out.push(Ref::Issue(id.to_owned()));
+                }
+                continue;
+            }
+            let Some(n) = number(rest, word.starts_with("Phase")) else {
                 continue;
             };
             let n = n.to_owned();
             out.push(match word {
                 "MS-" if n.len() == 4 => Ref::Milestone(n),
                 "ADR-" if n.len() == 4 => Ref::Adr(n),
-                "ISS-" if n.len() == 4 => Ref::Issue(n),
                 "ADRs " | "ADR " if n.len() == 4 => Ref::OldAdr(n),
                 "Phases " | "Phase " => Ref::Phase(n),
                 _ => continue,
@@ -200,13 +225,16 @@ mod tests {
     #[test]
     fn references_are_read_at_word_boundaries() {
         assert_eq!(
-            refs("see ADR-0034 decision 5, Phase 25b and ISS-0044 (MS-0006); ADR-0013–ADR-0021"),
+            refs(
+                "see ADR-0034 decision 5, Phase 25b, ISS-0044 and ISS-4k9m (MS-0006); ADR-0013–ADR-0021"
+            ),
             [
                 Ref::Milestone("0006".into()),
                 Ref::Adr("0034".into()),
                 Ref::Adr("0013".into()),
                 Ref::Adr("0021".into()),
                 Ref::Issue("0044".into()),
+                Ref::Issue("4k9m".into()),
                 Ref::Phase("25b".into()),
             ]
         );
@@ -219,15 +247,18 @@ mod tests {
                 Ref::OldIssue("39".into())
             ]
         );
-        // Not references: a longer word, a number glued to letters, other digit counts, a
-        // colour, a closure index, a placeholder.
+        // Not references: a longer word, a number glued to letters, other digit counts,
+        // non-Crockford letters (i/l/o/u), uppercase placeholders, a colour, a closure index.
         assert!(
             refs(
-                "XPhase 3, Phase 3x1, ADR-12, ISS-00451, XADR-0001, RMS-0001, MS-1, hex: \"#047857\", {closure#0}, `#a`, ADR-NNNN"
+                "XPhase 3, Phase 3x1, ADR-12, ISS-00451, ISS-4k9m1, ISS-ilou, ISS-4K9M, ISS-XXXX, XADR-0001, XISS-4k9m, RMS-0001, MS-1, hex: \"#047857\", {closure#0}, `#a`, ADR-NNNN"
             )
             .is_empty()
         );
-        assert_eq!(history_refs("Phase 61 (ISS-0036) per ADR-0029"), 2);
+        assert_eq!(
+            history_refs("Phase 61 (ISS-0036, ISS-4k9m) per ADR-0029"),
+            3
+        );
     }
 
     #[test]
@@ -235,7 +266,7 @@ mod tests {
         let known = Known::new(
             ["0006".into()].into(),
             ["0034".into()].into(),
-            ["0044".into()].into(),
+            ["0044".into(), "4k9m".into()].into(),
             ["25".into(), "13a".into(), "13b".into(), "7".into()].into(),
         );
         for (r, ok) in [
@@ -249,7 +280,9 @@ mod tests {
             (Ref::Adr("0034".into()), true),
             (Ref::Adr("0099".into()), false),
             (Ref::Issue("0044".into()), true),
+            (Ref::Issue("4k9m".into()), true),
             (Ref::Issue("0004".into()), false),
+            (Ref::Issue("zzzz".into()), false),
             (Ref::OldAdr("0034".into()), false),
             (Ref::OldIssue("44".into()), false),
         ] {
