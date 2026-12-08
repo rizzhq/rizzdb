@@ -879,8 +879,12 @@ impl EngineInner {
         if self.stall_of(lsm).is_none() {
             return Ok(());
         }
+        let clock = self.config.clock.clone();
+        let started = clock.now();
         let counters = &self.lsm_env.counters;
-        counters.stalls.fetch_add(1, RELAXED);
+        counters
+            .stalls
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         // A committer that waits for the tasks wakes the one that clears its stall (the budget
         // rule's freeze has no other wake point); before the commit mutex, with no lock held.
         if let Some(stall) = self.stall_of(lsm)
@@ -888,8 +892,6 @@ impl EngineInner {
         {
             self.wake_task(crate::StorageTask::Table(stall.table()));
         }
-        let clock = self.config.clock.clone();
-        let started = clock.now();
         let deadline = started.saturating_add(lsm.config().stall_timeout);
         let record = || {
             let d = clock.now().saturating_since(started);

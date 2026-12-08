@@ -16,14 +16,16 @@ RUN npm run build
 
 FROM rust:slim-bookworm AS builder
 # Use the pinned toolchain from rust-toolchain.toml via rustup.
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY rust-toolchain.toml ./
 RUN rustup show active-toolchain
 COPY . .
-# Stripped binary (~2.8 MB smaller); only the image's build sets this, local builds keep symbols.
-RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p rizzdb-demo-shop --bin rizzdb-demo-shop \
-    && CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p rizzdb-bench --bin rizzdb-sqlbench \
+# Stripped binaries (~2.8 MB smaller); only the image's build sets this, local builds keep symbols.
+# Both binaries disable `rizzdb`'s default `tls` feature (ADR-0050) and share one unified build.
+RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked \
+        -p rizzdb-demo-shop --bin rizzdb-demo-shop \
+        -p rizzdb-bench --bin rizzdb-sqlbench \
     && mkdir -p /data \
     && target/release/rizzdb-demo-shop --dir /data --scale 1m --seed-only
 

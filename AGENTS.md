@@ -76,12 +76,13 @@ Full checks, once at issue close (run all at once via `scripts/check-closeout.py
 scripts/check-closeout.py                            # runs the full closeout matrix below (`--fast` skips lsm-tiny/storage-column)
 cargo nextest run --workspace
 cargo test --doc --workspace
-cargo nextest run --workspace --release --profile differentials   # the differentials in release (debug cross-checks off)
+scripts/check-closeout.py --differentials            # the differentials in release, scoped to the exact targets in .config/nextest.toml
 cargo clippy --workspace --all-targets --release -- -D warnings
 RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --release --lib loom_   # 45 loom tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 scripts/check-bench-plain.py                         # the measurement build (no `verify`) runs
+cargo check -p rizzdb --no-default-features --all-targets   # embedded no-TLS build (ADR-0050)
 cargo check -p rizzdb-base --all-targets && cargo check -p rizzdb-index --all-targets && cargo check -p rizzdb-log --all-targets \
   && cargo check -p rizzdb-lsm --all-targets && cargo check -p rizzdb-txn --all-targets \
   && cargo check -p rizzdb-model --all-targets   # each crate alone (warnings accepted)

@@ -3,11 +3,6 @@ name: Nightly
 # The full matrix (P2 decision log row 67): every night, and by hand at least at every issue
 # close (Actions → Nightly → Run workflow, or `gh workflow run nightly.yml`). The fast tier on
 # every push is `ci.yml`.
-#
-# Its own workflow, not a `schedule` in `ci.yml`: that schedule (added 2026-12-01, moved to 03:17
-# UTC) never started a run while hand-started runs worked; GitHub registers a schedule per
-# workflow file, and the community reports of this symptom (2026-09 to 2026-11) have no answer
-# from GitHub. If this one does not start either, the next step is a GitHub Support ticket.
 on:
   schedule:
     # Off the hour: scheduled runs are delayed or dropped at busy times, the hour marks busiest.
@@ -58,6 +53,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       # Phase 29a (criterion 5): the bench's measurement build (no `verify`) runs.
       - run: scripts/check-bench-plain.py
+      # ADR-0050: embedded consumers disable `rizzdb`'s default `tls` feature.
+      - run: cargo check -p rizzdb --no-default-features --all-targets
       # Phase 29b (M4): single-crate test builds mix feature settings no workspace build has
       # (`rizzdb-log` with `testing`, the engine above it without); a compile check, warnings
       # accepted.
@@ -87,7 +84,8 @@ jobs:
 
   # Phase 30a item 14 (P3 criterion 4): the differentials in release, where the column scan's and
   # the commit's debug-only cross-checks are compiled out and only the oracles compare
-  # (`.config/nextest.toml`, profile `differentials`).
+  # (`.config/nextest.toml`, profile `differentials`). Scoped to the exact packages and test
+  # targets named by `[profile.differentials]` via `scripts/check-closeout.py --differentials`.
   differentials:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -99,7 +97,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest, mold
-      - run: cargo nextest run --workspace --release --profile differentials
+      - run: scripts/check-closeout.py --differentials
 
   # Phase 15 exit criterion 9: the workspace suite with new tables of `EngineConfig::default()`
   # column-primary (`RIZZDB_STORAGE=column`, read by builds with the `testing` feature).

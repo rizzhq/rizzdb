@@ -110,7 +110,10 @@ fn stalled_commit(e: &Arc<Engine>, clock: &SimClock, t: TableId) -> Error {
     while e.lsm_stats().stalls == stalls {
         std::thread::sleep(Duration::from_millis(1));
     }
-    clock.advance(STALL * 2);
+    while !committer.is_finished() {
+        clock.advance(STALL * 2);
+        std::thread::sleep(Duration::from_millis(1));
+    }
     committer.join().unwrap().unwrap_err()
 }
 

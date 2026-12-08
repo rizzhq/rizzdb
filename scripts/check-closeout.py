@@ -2,10 +2,12 @@
 """Run the full issue-close verification matrix from AGENTS.md in one command.
 
 Usage:
-    scripts/check-closeout.py [--fast] [--dry-run]
+    scripts/check-closeout.py [--fast] [--differentials] [--dry-run]
 
 `--fast` skips the two alternate-mode workspace test runs (`RIZZDB_LSM_TINY=1` and
 `RIZZDB_STORAGE=column`), which are the slowest steps and also run in CI's nightly workflow.
+`--differentials` runs only the release differentials command, dynamically scoped to the exact
+crates and test binaries selected by `[profile.differentials]` in `.config/nextest.toml`.
 `--dry-run` prints the commands without executing them.
 """
 
@@ -13,12 +15,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+NEXTEST_CONFIG = ROOT / ".config" / "nextest.toml"
 
 PER_CRATE = (
     "rizzdb-base",
@@ -30,13 +34,79 @@ PER_CRATE = (
 )
 
 
-def steps(fast: bool) -> list[tuple[str, list[str], dict[str, str]]]:
+def differentials_targets(config_path: Path = NEXTEST_CONFIG) -> tuple[list[str], bool, list[str]]:
+    """Parse `[profile.differentials]` from `.config/nextest.toml`.
+
+    Returns `(packages, include_lib, test_targets)`, sorted and deduplicated, so `cargo nextest`
+    compiles only the exact test binaries selected by the `differentials` profile.
+    """
+    text = config_path.read_text(encoding="utf-8")
+    marker = "[profile.differentials]"
+    if marker not in text:
+        raise ValueError(f"{marker} not found in {config_path}")
+    section = text.split(marker, 1)[1]
+    # Stop at the next TOML table header if another profile is added after `differentials`.
+    next_header = re.search(r"^\[", section, re.MULTILINE)
+    if next_header is not None:
+        section = section[: next_header.start()]
+
+    packages: set[str] = set()
+    include_lib = False
+    tests: set[str] = set()
+    for match in re.finditer(r"binary_id\(([^)]+)\)", section):
+        bid = match.group(1).strip()
+        if "::" in bid:
+            pkg, test_name = bid.split("::", 1)
+            packages.add(pkg)
+            tests.add(test_name)
+        else:
+            packages.add(bid)
+            include_lib = True
+    if not packages:
+        raise ValueError(f"no binary_id(...) entries found under {marker} in {config_path}")
+    return sorted(packages), include_lib, sorted(tests)
+
+
+def differentials_cmd(config_path: Path = NEXTEST_CONFIG) -> list[str]:
+    """Build the scoped `cargo nextest run --release --profile differentials` command."""
+    packages, include_lib, tests = differentials_targets(config_path)
+    cmd = ["cargo", "nextest", "run"]
+    for pkg in packages:
+        cmd.extend(["-p", pkg])
+    if include_lib:
+        cmd.append("--lib")
+    for test_name in tests:
+        cmd.extend(["--test", test_name])
+    cmd.extend(["--release", "--profile", "differentials"])
+    return cmd
+
+
+def steps(
+    fast: bool,
+    differentials_only: bool = False,
+) -> list[tuple[str, list[str], dict[str, str]]]:
     """Return `(label, argv, extra_env)` tuples for the closeout verification matrix."""
+    diff_step = ("nextest (release differentials)", differentials_cmd(), {})
+    if differentials_only:
+        return [diff_step]
+
     plan: list[tuple[str, list[str], dict[str, str]]] = [
         ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
-        ("clippy (all targets)", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], {}),
-        ("clippy (lib/bins)", ["cargo", "clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"], {}),
-        ("clippy (release)", ["cargo", "clippy", "--workspace", "--all-targets", "--release", "--", "-D", "warnings"], {}),
+        (
+            "clippy (all targets)",
+            ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+            {},
+        ),
+        (
+            "clippy (lib/bins)",
+            ["cargo", "clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"],
+            {},
+        ),
+        (
+            "clippy (release)",
+            ["cargo", "clippy", "--workspace", "--all-targets", "--release", "--", "-D", "warnings"],
+            {},
+        ),
         ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], {}),
         ("records check", [sys.executable, "scripts/records.py", "check"], {}),
         ("rustdoc (default)", ["cargo", "doc", "--workspace", "--no-deps"], {"RUSTDOCFLAGS": "-D warnings"}),
@@ -47,11 +117,7 @@ def steps(fast: bool) -> list[tuple[str, list[str], dict[str, str]]]:
         ),
         ("doctests", ["cargo", "test", "--doc", "--workspace"], {}),
         ("nextest (workspace)", ["cargo", "nextest", "run", "--workspace"], {}),
-        (
-            "nextest (release differentials)",
-            ["cargo", "nextest", "run", "--workspace", "--release", "--profile", "differentials"],
-            {},
-        ),
+        diff_step,
         (
             "loom tests",
             [
@@ -70,6 +136,11 @@ def steps(fast: bool) -> list[tuple[str, list[str], dict[str, str]]]:
             {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
         ),
         ("check-bench-plain", [sys.executable, "scripts/check-bench-plain.py"], {}),
+        (
+            "cargo check -p rizzdb --no-default-features",
+            ["cargo", "check", "-p", "rizzdb", "--no-default-features", "--all-targets"],
+            {},
+        ),
     ]
     for crate in PER_CRATE:
         plan.append((f"cargo check -p {crate}", ["cargo", "check", "-p", crate, "--all-targets"], {}))
@@ -84,11 +155,16 @@ def steps(fast: bool) -> list[tuple[str, list[str], dict[str, str]]]:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--fast", action="store_true", help="skip RIZZDB_LSM_TINY and RIZZDB_STORAGE=column runs")
+    parser.add_argument(
+        "--differentials",
+        action="store_true",
+        help="run only the scoped release differentials step",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print commands without executing them")
     args = parser.parse_args(argv)
 
     total_start = time.monotonic()
-    for label, cmd, extra_env in steps(args.fast):
+    for label, cmd, extra_env in steps(args.fast, differentials_only=args.differentials):
         prefix = " ".join(f"{k}={v!r}" for k, v in extra_env.items())
         shown = f"{prefix} {' '.join(cmd)}".strip()
         print(f"==> {label}: {shown}", flush=True)

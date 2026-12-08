@@ -74,8 +74,9 @@ not (
 # Phase 30a item 14 (P3 criterion 4): the differentials in `release`. The column scan's
 # cross-checks (`check_skipped`, `check_excluded`, the shape assertions) and the commit's conflict
 # cross-check are debug-only, so a release build is compared only by the oracles of these tests:
-# `cargo nextest run --workspace --release --profile differentials` (`AGENTS.md`, full checks; the
-# CI matrix's `differentials` job). The selection: the colscan unit differentials and the LSM
+# `scripts/check-closeout.py --differentials` (`AGENTS.md`, full checks; the Nightly
+# `differentials` job), which scopes compilation to the exact packages and test binaries below.
+# The selection: the colscan unit differentials and the LSM
 # authorities against the reference, `column_scan`, `column_tables`, `columnar`, `differential`,
 # `index_differential`, `facet_cross_check`, the query differential, and the model differentials
 # of the other binaries (Phase 30a log, item 14). Batch D review, finding 7: also the model
