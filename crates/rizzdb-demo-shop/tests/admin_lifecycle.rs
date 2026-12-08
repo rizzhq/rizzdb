@@ -789,6 +789,61 @@ fn admin_dashboard_parity_full_editing_and_category_facets() {
                 c_res["total"]
             );
         }
+
+        // Dashboard query-plan & row-bound guarantees:
+        // - Orders KPI/series pushed into SQL (<= 2 * bucket_count rows, no unused `id` column).
+        // - Funnel session & customer aggregation pushed into SQL (<= 5 rows each).
+        // - Low-stock count answered directly by `idx_products_stock_bands` (`FacetPath::Bitmap`, 0 row fetches).
+        let queries = dash["queries"].as_array().unwrap();
+        assert!(
+            queries.len() >= 8,
+            "{win}: expected >= 8 recorded dashboard queries, got {}",
+            queries.len()
+        );
+        let ord_trace = &queries[0];
+        let ord_sql = ord_trace["sql"].as_str().unwrap();
+        assert!(
+            ord_sql.contains("GROUP BY bkt"),
+            "{win}: orders query should aggregate buckets in SQL: {ord_sql}"
+        );
+        assert!(
+            ord_trace["rows"].as_u64().unwrap() <= (series.len() * 2) as u64,
+            "{win}: orders query returned too many rows: {ord_trace}"
+        );
+        let funnel_traces: Vec<_> = queries
+            .iter()
+            .filter(|q| {
+                q["sql"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("GROUP BY max_stage")
+            })
+            .collect();
+        assert_eq!(
+            funnel_traces.len(),
+            2,
+            "{win}: expected 2 SQL-aggregated funnel queries, got {funnel_traces:?}"
+        );
+        for ft in funnel_traces {
+            assert!(
+                ft["rows"].as_u64().unwrap() <= 5,
+                "{win}: funnel query must return <= 5 stage rows: {ft}"
+            );
+        }
+        let low_stock_trace = queries
+            .iter()
+            .find(|q| q["sql"].as_str().unwrap_or("").contains("(low_stock)"))
+            .expect("low_stock facet trace missing");
+        assert_eq!(
+            low_stock_trace["plan"].as_str(),
+            Some("FacetPath::Bitmap"),
+            "{win}: low_stock_count must use banded bitmap index: {low_stock_trace}"
+        );
+        assert_eq!(
+            low_stock_trace["rows_fetched"].as_u64(),
+            Some(0),
+            "{win}: low_stock_count must fetch 0 table rows on exact band boundary stock < 11: {low_stock_trace}"
+        );
     }
 
     // 2. Full Product editing (including brand/manufacturer, SKU, category, color, warranty, tags, JSON specs, stock).
