@@ -365,6 +365,59 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         )
     }
 
+    fn scan_range_filter_limit_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        prefilter: Option<&rizzdb_txn::BitmapScan>,
+        prefilter_exact: bool,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&Row) -> bool,
+    ) -> Result<Batch> {
+        if self.by_id.contains_key(&t) {
+            let def = self.table_def(t)?;
+            let mut rows = self
+                .scan_range(t, range)?
+                .into_iter()
+                .filter(|(_, row)| predicate(row))
+                .collect::<Vec<_>>();
+            rows.sort_by_key(|(id, _)| *id);
+            let mut out: Vec<rizzdb_core::Column> = columns
+                .iter()
+                .map(|c| {
+                    rizzdb_core::Column::with_capacity(def.columns[c.index()].data_type, rows.len())
+                })
+                .collect();
+            let mut row_ids = Vec::with_capacity(rows.len());
+            for (id, row) in rows {
+                row_ids.push(id);
+                for (dst, c) in out.iter_mut().zip(columns) {
+                    dst.push(row.slot(&def, *c));
+                }
+            }
+            return Ok(Batch {
+                row_ids,
+                columns: out,
+            });
+        }
+        self.inner.scan_range_filter_limit_columns(
+            t,
+            range,
+            desc,
+            limit,
+            tie,
+            prefilter,
+            prefilter_exact,
+            predicate_columns,
+            columns,
+            predicate,
+        )
+    }
+
     fn index_range_keep(
         &self,
         i: IndexId,
@@ -417,6 +470,35 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
             tie,
             prefilter,
             predicate_columns,
+            predicate,
+        )
+    }
+
+    fn index_range_filter_limit_columns(
+        &self,
+        t: TableId,
+        i: IndexId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        prefilter: Option<&rizzdb_txn::BitmapScan>,
+        prefilter_exact: bool,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&Row) -> bool,
+    ) -> Result<Batch> {
+        self.inner.index_range_filter_limit_columns(
+            t,
+            i,
+            range,
+            desc,
+            limit,
+            tie,
+            prefilter,
+            prefilter_exact,
+            predicate_columns,
+            columns,
             predicate,
         )
     }

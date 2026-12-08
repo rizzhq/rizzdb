@@ -160,6 +160,10 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             {
                 let indexes = reader.indexes_of(t);
                 let prefilter = crate::plan::bitmap_prefilter_scan(t, &plan.def, &indexes, res);
+                let (prefilter_scan, prefilter_exact) = match &prefilter {
+                    Some((s, exact)) => (Some(s), *exact),
+                    None => (None, false),
+                };
                 let mut pred = |row: &rizzdb_core::Row| {
                     matches!(
                         crate::sql::binder::eval_table_row_expr(res, &plan.def, row),
@@ -168,18 +172,20 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 };
                 let mut pred_columns = Vec::new();
                 res.columns(&mut pred_columns);
-                let rows = reader.scan_range_filter_limit(
+                let batch = reader.scan_range_filter_limit_columns(
                     t,
                     range,
                     desc,
                     limit,
                     &tie,
-                    prefilter.as_ref(),
+                    prefilter_scan,
+                    prefilter_exact,
                     &pred_columns,
+                    &plan.needed,
                     &mut pred,
                 )?;
-                FETCHED.with(|f| f.set(rows.len()));
-                rows_to_batch(plan, rows)
+                FETCHED.with(|f| f.set(batch.row_ids.len()));
+                batch
             } else {
                 match reader.scan_range_columns(t, range, &plan.needed)? {
                     Some(batch) => by_row_id(batch),
@@ -206,7 +212,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             keep,
             ..
         } => {
-            let rows = if matches!(keep, rizzdb_txn::IndexKeep::All)
+            let batch = if matches!(keep, rizzdb_txn::IndexKeep::All)
                 && !plan.query.is_aggregate()
                 && !plan.query.order_by.is_empty()
                 && let Some(limit) = plan.query.limit
@@ -215,6 +221,10 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             {
                 let indexes = reader.indexes_of(t);
                 let prefilter = crate::plan::bitmap_prefilter_scan(t, &plan.def, &indexes, res);
+                let (prefilter_scan, prefilter_exact) = match &prefilter {
+                    Some((s, exact)) => (Some(s), *exact),
+                    None => (None, false),
+                };
                 let mut pred = |row: &rizzdb_core::Row| {
                     matches!(
                         crate::sql::binder::eval_table_row_expr(res, &plan.def, row),
@@ -223,25 +233,25 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 };
                 let mut pred_columns = Vec::new();
                 res.columns(&mut pred_columns);
-                reader.index_range_filter_limit(
+                reader.index_range_filter_limit_columns(
+                    t,
                     index.id,
                     range,
                     desc,
                     limit,
                     &tie,
-                    prefilter.as_ref(),
+                    prefilter_scan,
+                    prefilter_exact,
                     &pred_columns,
+                    &plan.needed,
                     &mut pred,
                 )?
             } else {
                 // Phase 61 (ISS-0036): only the needed columns, from the storage's projected read.
-                let batch =
-                    reader.index_range_keep_columns(t, index.id, range, keep, &plan.needed)?;
-                FETCHED.with(|f| f.set(batch.row_ids.len()));
-                return Ok(Input::One(Some(batch)));
+                reader.index_range_keep_columns(t, index.id, range, keep, &plan.needed)?
             };
-            FETCHED.with(|f| f.set(rows.len()));
-            rows_to_batch(plan, rows)
+            FETCHED.with(|f| f.set(batch.row_ids.len()));
+            return Ok(Input::One(Some(batch)));
         }
         Scan::OrderedIndexIn { ranges, .. } if ranges.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::OrderedIndexIn {
@@ -262,6 +272,10 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             {
                 let indexes = reader.indexes_of(t);
                 let prefilter = crate::plan::bitmap_prefilter_scan(t, &plan.def, &indexes, res);
+                let (prefilter_scan, prefilter_exact) = match &prefilter {
+                    Some((s, exact)) => (Some(s), *exact),
+                    None => (None, false),
+                };
                 let mut pred = |row: &rizzdb_core::Row| {
                     matches!(
                         crate::sql::binder::eval_table_row_expr(res, &plan.def, row),
@@ -270,25 +284,48 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 };
                 let mut pred_columns = Vec::new();
                 res.columns(&mut pred_columns);
-                let mut rows = Vec::new();
+                let mut combined: Option<Batch> = None;
+                let mut total_fetched = 0usize;
                 for range in ranges {
                     if range.is_empty() {
                         continue;
                     }
-                    let part = reader.index_range_filter_limit(
+                    let batch = reader.index_range_filter_limit_columns(
+                        t,
                         index.id,
                         range,
                         desc,
                         limit,
                         &tie,
-                        prefilter.as_ref(),
+                        prefilter_scan,
+                        prefilter_exact,
                         &pred_columns,
+                        &plan.needed,
                         &mut pred,
                     )?;
-                    rows.extend(part);
+                    total_fetched += batch.row_ids.len();
+                    if batch.row_ids.is_empty() {
+                        continue;
+                    }
+                    match &mut combined {
+                        None => combined = Some(batch),
+                        Some(dst) => {
+                            let n = batch.row_ids.len();
+                            dst.row_ids.extend_from_slice(&batch.row_ids);
+                            for (dc, sc) in dst.columns.iter_mut().zip(&batch.columns) {
+                                for r in 0..n {
+                                    dc.push_from(sc, r);
+                                }
+                            }
+                        }
+                    }
                 }
-                FETCHED.with(|f| f.set(rows.len()));
-                rows_to_batch(plan, rows)
+                FETCHED.with(|f| f.set(total_fetched));
+                let out = match combined {
+                    Some(b) => by_row_id(b),
+                    None => rows_to_batch(plan, Vec::new()),
+                };
+                return Ok(Input::One(Some(out)));
             } else {
                 let limit_total = match keep {
                     rizzdb_txn::IndexKeep::First { n, .. }

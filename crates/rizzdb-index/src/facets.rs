@@ -341,6 +341,15 @@ impl<'p> FacetSets<'p> {
         self.f
     }
 
+    /// Consumes the precomputed sets and returns `(candidates, dirty)`: `candidates` is the
+    /// conservative filter superset (`F`) and `dirty` is `⋃ D` across every involved position.
+    /// Every committed row in `candidates \ dirty` is guaranteed to satisfy every filter
+    /// condition at the snapshot without reading the row store (`ADR-0008`).
+    pub fn into_filter_candidates_and_dirty(self) -> Option<(Candidates, Candidates)> {
+        let dirty = self.dirty(Candidates::new());
+        self.f.map(|f| (f, dirty))
+    }
+
     /// `F` and the selections' sets of `plan`'s request `r` from `roots`, one captured root per
     /// involved index (Phase 29c, B13: the transaction captures, the sets are built here).
     pub fn new(plan: &'p FacetPlan, r: &FacetRequest, roots: FacetRoots) -> Self {
