@@ -21,10 +21,28 @@ fn get_json(url: &str) -> Value {
 #[allow(clippy::disallowed_methods)]
 fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let assets_dir = tempfile::tempdir().expect("assets tempdir");
+    std::fs::create_dir_all(assets_dir.path().join("otel")).expect("mkdir otel");
+    std::fs::write(
+        assets_dir.path().join("otel/styles.css"),
+        ".otel-shell { display: block; }\n",
+    )
+    .expect("write otel css");
+    std::fs::write(
+        assets_dir.path().join("otel/app.js"),
+        "window.__RIZZ_OTEL__ = true;\n",
+    )
+    .expect("write otel js");
+
     let (db, events) = open_or_create(dir.path()).expect("open_or_create");
     seed_database(&db, &events, Scale::Small).expect("seed small");
     let app = Arc::new(ShopApp::new(db, events).expect("ShopApp::new"));
-    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).expect("bind");
+    let srv = DemoHttpServer::bind_with_assets(
+        "127.0.0.1:0",
+        Arc::clone(&app),
+        assets_dir.path().to_path_buf(),
+    )
+    .expect("bind");
     let base = format!("http://{}", srv.local_addr());
 
     // 1. Exercise real demo-shop endpoints.
@@ -89,7 +107,7 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
         "metrics: {names:?}"
     );
 
-    // 5. Verify Monitoring UI HTML & assets are served directly at /monitoring.
+    // 5. Verify Monitoring UI HTML & runtime-served assets load directly under /monitoring.
     let ui_html = ureq::get(&format!("{base}/monitoring"))
         .call()
         .expect("GET /monitoring")
@@ -97,6 +115,20 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
         .read_to_string()
         .expect("read html");
     assert!(ui_html.contains("RizzDB Observability"));
+    let otel_css = ureq::get(&format!("{base}/otel.css"))
+        .call()
+        .expect("GET /otel.css")
+        .body_mut()
+        .read_to_string()
+        .expect("read css");
+    assert!(otel_css.contains(".otel-shell"));
+    let otel_js = ureq::get(&format!("{base}/otel.js"))
+        .call()
+        .expect("GET /otel.js")
+        .body_mut()
+        .read_to_string()
+        .expect("read js");
+    assert!(otel_js.contains("__RIZZ_OTEL__"));
 
     srv.shutdown();
 }

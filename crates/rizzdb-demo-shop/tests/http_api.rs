@@ -66,19 +66,39 @@ fn http_json(
 }
 
 #[test]
+// Test fixture files live outside deterministic simulation (ADR-0011).
+#[allow(clippy::disallowed_methods)]
 fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     let dir = tempfile::tempdir().unwrap();
+    let assets_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(assets_dir.path().join("shop")).unwrap();
+    std::fs::write(
+        assets_dir.path().join("shop/styles.css"),
+        ".inspector { color: #111; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        assets_dir.path().join("shop/app.js"),
+        "window.__RIZZ_SHOP__ = '/api/suggest';\n",
+    )
+    .unwrap();
+
     let (db, events) = open_or_create(dir.path()).unwrap();
     seed_database(&db, &events, Scale::Small).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
-    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    let srv = DemoHttpServer::bind_with_assets(
+        "127.0.0.1:0",
+        Arc::clone(&app),
+        assets_dir.path().to_path_buf(),
+    )
+    .unwrap();
 
     let stream = TcpStream::connect(srv.local_addr()).unwrap();
     stream.set_nodelay(true).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
 
-    // 1. Static storefront assets & SPA routes load cleanly.
+    // 1. Static storefront assets & SPA routes load cleanly from disk.
     for spa_path in ["/", "/analytics", "/sql", "/orders", "/c/laptops", "/p/1"] {
         let (st, html) = http_raw(&mut reader, &mut writer, "GET", spa_path, None);
         assert_eq!(st, 200, "SPA route {spa_path}");
@@ -90,6 +110,16 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     let (st, js) = http_raw(&mut reader, &mut writer, "GET", "/app.js", None);
     assert_eq!(st, 200);
     assert!(js.contains("/api/suggest"));
+
+    // Updating the bundle on disk is immediately reflected without restarting Rust.
+    std::fs::write(
+        assets_dir.path().join("shop/app.js"),
+        "window.__RIZZ_SHOP__ = '/api/suggest?v=2';\n",
+    )
+    .unwrap();
+    let (st, js_v2) = http_raw(&mut reader, &mut writer, "GET", "/app.js", None);
+    assert_eq!(st, 200);
+    assert!(js_v2.contains("v=2"));
 
     // 2. Health endpoint.
     let (st, v) = http_json(&mut reader, &mut writer, "GET", "/api/health", None);
@@ -554,4 +584,44 @@ fn memory_endpoint_reports_rss_the_open_time_and_a_stable_instance_id() {
         let peak = b["peak_rss_bytes"].as_u64().unwrap();
         assert!(rss > 0 && peak >= rss, "{b}");
     }
+}
+
+#[test]
+fn missing_assets_directory_returns_503_fallback_while_api_stays_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_assets = dir.path().join("nonexistent-assets");
+    let (db, events) = open_or_create(dir.path()).unwrap();
+    seed_database(&db, &events, Scale::Small).unwrap();
+    let app = Arc::new(ShopApp::new(db, events).unwrap());
+    let srv =
+        DemoHttpServer::bind_with_assets("127.0.0.1:0", Arc::clone(&app), missing_assets).unwrap();
+
+    let stream = TcpStream::connect(srv.local_addr()).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+
+    for ui_path in [
+        "/",
+        "/styles.css",
+        "/app.js",
+        "/monitoring",
+        "/otel.css",
+        "/otel.js",
+    ] {
+        let (st, body) = http_raw(&mut reader, &mut writer, "GET", ui_path, None);
+        assert_eq!(st, 503, "expected 503 for missing asset on {ui_path}");
+        assert!(
+            body.contains("npm run build") && body.contains("RIZZDB_ASSETS_DIR"),
+            "expected actionable fallback message on {ui_path}, got: {body}"
+        );
+    }
+
+    let (st, health) = http_json(&mut reader, &mut writer, "GET", "/api/health", None);
+    assert_eq!(st, 200);
+    assert_eq!(health["ok"], true);
+
+    drop(reader);
+    drop(writer);
+    srv.shutdown();
+    Arc::try_unwrap(app).ok().unwrap().close().unwrap();
 }

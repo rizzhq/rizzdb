@@ -19,7 +19,7 @@ async function buildBundle(name, entry, outDir) {
     },
     build: {
       outDir,
-      emptyOutDir: false,
+      emptyOutDir: true,
       sourcemap: false,
       cssCodeSplit: false,
       minify: "esbuild",
@@ -54,11 +54,11 @@ async function buildBundle(name, entry, outDir) {
 await buildBundle(
   "RizzShopApp",
   "src/entries/shop.tsx",
-  resolve(root, "../crates/rizzdb-demo-shop/assets"),
+  resolve(root, "dist/shop"),
 );
 
 await buildBundle(
   "RizzOtelApp",
   "src/entries/otel.tsx",
-  resolve(root, "../crates/rizzdb-otel/assets"),
+  resolve(root, "dist/otel"),
 );

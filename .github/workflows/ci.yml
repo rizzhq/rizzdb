@@ -44,7 +44,10 @@ jobs:
         run: npm ci
       - working-directory: web
         run: npm run check
-      - run: git diff --exit-code crates/rizzdb-demo-shop/assets crates/rizzdb-otel/assets
+      - run: |
+          for f in web/dist/shop/app.js web/dist/shop/styles.css web/dist/otel/app.js web/dist/otel/styles.css; do
+            test -s "$f" || { echo "missing or empty frontend artifact: $f"; exit 1; }
+          done
 
   fast:
     runs-on: ubuntu-latest

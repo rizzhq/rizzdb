@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -128,8 +129,69 @@ fn cgroup_memory() -> serde_json::Value {
 }
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
-const STYLES_CSS: &str = include_str!("../assets/styles.css");
-const APP_JS: &str = include_str!("../assets/app.js");
+
+/// Resolves the default frontend assets root (`RIZZDB_ASSETS_DIR`, or `web/dist`).
+#[must_use]
+pub fn default_assets_dir() -> PathBuf {
+    rizzdb_otel::http::default_assets_dir()
+}
+
+fn resolve_shop_asset_path(assets_dir: &Path, filename: &str) -> PathBuf {
+    let nested = assets_dir.join("shop").join(filename);
+    if nested.is_file() {
+        return nested;
+    }
+    let direct = assets_dir.join(filename);
+    if direct.is_file() || assets_dir.file_name().is_some_and(|n| n == "shop") {
+        return direct;
+    }
+    nested
+}
+
+fn shop_assets_ready(assets_dir: &Path) -> bool {
+    resolve_shop_asset_path(assets_dir, "app.js").is_file()
+        && resolve_shop_asset_path(assets_dir, "styles.css").is_file()
+}
+
+// Runtime UI asset reads live outside deterministic simulation (ADR-0011, ADR-0048).
+#[allow(clippy::disallowed_methods)]
+fn read_shop_asset(assets_dir: &Path, filename: &str) -> Result<String, PathBuf> {
+    let path = resolve_shop_asset_path(assets_dir, filename);
+    std::fs::read_to_string(&path).map_err(|_| path)
+}
+
+fn missing_shop_assets_html(assets_dir: &Path) -> (u16, &'static str, ResponseBody) {
+    let dir_display = assets_dir.display();
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\" />\
+         <title>RizzShop — Assets Not Built</title></head>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:42rem;margin:3rem auto;padding:0 1rem;line-height:1.5\">\
+         <h1>RizzShop UI assets not found</h1>\
+         <p>Expected compiled frontend bundles under <code>{dir_display}</code> \
+         (<code>shop/app.js</code> and <code>shop/styles.css</code>).</p>\
+         <p>Build them with <code>(cd web &amp;&amp; npm ci &amp;&amp; npm run build)</code> \
+         or point <code>--assets-dir</code> / <code>RIZZDB_ASSETS_DIR</code> to the built assets directory.</p>\
+         <p>JSON API endpoints (<code>/api/*</code>) remain available.</p>\
+         </body></html>"
+    );
+    (
+        503,
+        "Service Unavailable",
+        ResponseBody::Text("text/html; charset=utf-8", html),
+    )
+}
+
+fn missing_asset_text(path: &Path) -> (u16, &'static str, ResponseBody) {
+    let msg = format!(
+        "Frontend asset not found at {}. Build with `(cd web && npm ci && npm run build)` or set --assets-dir / RIZZDB_ASSETS_DIR.\n",
+        path.display()
+    );
+    (
+        503,
+        "Service Unavailable",
+        ResponseBody::Text("text/plain; charset=utf-8", msg),
+    )
+}
 
 /// Embedded HTTP/1.1 keep-alive server serving the Demo E-shop UI and `/api/*` endpoints.
 pub struct DemoHttpServer {
@@ -140,13 +202,28 @@ pub struct DemoHttpServer {
 }
 
 impl DemoHttpServer {
-    /// Binds to `addr` (e.g. `"0.0.0.0:8080"` or `"127.0.0.1:0"`) and starts serving `app`.
+    /// Binds to `addr` (e.g. `"0.0.0.0:8080"` or `"127.0.0.1:0"`) and starts serving `app`
+    /// using [`default_assets_dir`] for compiled frontend bundles.
+    ///
+    /// # Errors
+    ///
+    /// Propagates TCP bind errors.
+    pub fn bind(addr: &str, app: Arc<ShopApp>) -> io::Result<Self> {
+        Self::bind_with_assets(addr, app, default_assets_dir())
+    }
+
+    /// Binds to `addr` and starts serving `app`, loading compiled frontend bundles from
+    /// `assets_dir` (`<assets_dir>/shop/` and `<assets_dir>/otel/`).
     ///
     /// # Errors
     ///
     /// Propagates TCP bind errors.
     #[allow(clippy::disallowed_methods)] // OS TCP server threads live outside deterministic simulation
-    pub fn bind(addr: &str, app: Arc<ShopApp>) -> io::Result<Self> {
+    pub fn bind_with_assets(
+        addr: &str,
+        app: Arc<ShopApp>,
+        assets_dir: PathBuf,
+    ) -> io::Result<Self> {
         STARTED_UNIX_NS.get_or_init(crate::otel::now_unix_ns);
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
@@ -157,6 +234,7 @@ impl DemoHttpServer {
             app.otel_store(),
         )));
         let sink_for_accept = Arc::clone(&telemetry_sink);
+        let srv_assets = Arc::new(assets_dir);
 
         let handle = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -169,8 +247,9 @@ impl DemoHttpServer {
                         let a = Arc::clone(&app);
                         let st_stop = Arc::clone(&stop);
                         let sink = Arc::clone(&sink_for_accept);
+                        let assets = Arc::clone(&srv_assets);
                         workers.push(thread::spawn(move || {
-                            handle_connection(stream, a, sink, st_stop);
+                            handle_connection(stream, a, sink, assets, st_stop);
                         }));
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -226,6 +305,7 @@ fn handle_connection(
     stream: TcpStream,
     app: Arc<ShopApp>,
     telemetry_sink: Arc<crate::otel::LocalTelemetrySink>,
+    assets_dir: Arc<PathBuf>,
     stop: Arc<AtomicBool>,
 ) {
     let Ok(mut writer) = stream.try_clone() else {
@@ -342,7 +422,7 @@ fn handle_connection(
         if is_api {
             crate::otel::clear_request_traces();
         }
-        let (status, reason, resp_body) = dispatch(&app, &method, path, &query, &body);
+        let (status, reason, resp_body) = dispatch(&app, &assets_dir, &method, path, &query, &body);
         if let Some(ctx) = trace_ctx.as_ref() {
             let end_ns = crate::otel::now_unix_ns();
             let fallback_traces = crate::otel::take_request_traces();
@@ -457,6 +537,7 @@ fn parse_csv_i64(s: Option<&String>) -> Vec<i64> {
 
 fn dispatch(
     app: &ShopApp,
+    assets_dir: &Path,
     method: &str,
     path: &str,
     query: &HashMap<String, String>,
@@ -470,16 +551,23 @@ fn dispatch(
         || path.starts_with("/api/otel/")
         || path.starts_with("/v1/")
         || path == "/metrics";
-    if is_otel_route
-        && let Some((status, reason, otel_body)) =
-            rizzdb_otel::dispatch_otel_request(app.otel_store(), method, path, query, body)
-    {
-        let mapped = match otel_body {
-            rizzdb_otel::http::OtelResponseBody::Static(ct, s) => ResponseBody::Static(ct, s),
-            rizzdb_otel::http::OtelResponseBody::Text(ct, s) => ResponseBody::Text(ct, s),
-            rizzdb_otel::http::OtelResponseBody::Json(v) => ResponseBody::Json(v),
-        };
-        return (status, reason, mapped);
+    if is_otel_route {
+        let otel_assets_dir = assets_dir.join("otel");
+        if let Some((status, reason, otel_body)) = rizzdb_otel::dispatch_otel_request(
+            app.otel_store(),
+            &otel_assets_dir,
+            method,
+            path,
+            query,
+            body,
+        ) {
+            let mapped = match otel_body {
+                rizzdb_otel::http::OtelResponseBody::Static(ct, s) => ResponseBody::Static(ct, s),
+                rizzdb_otel::http::OtelResponseBody::Text(ct, s) => ResponseBody::Text(ct, s),
+                rizzdb_otel::http::OtelResponseBody::Json(v) => ResponseBody::Json(v),
+            };
+            return (status, reason, mapped);
+        }
     }
 
     match (method, path) {
@@ -488,26 +576,44 @@ fn dispatch(
         | ("GET", "/analytics")
         | ("GET", "/sql")
         | ("GET", "/orders")
-        | ("GET", "/admin") => (
-            200,
-            "OK",
-            ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
-        ),
-        ("GET", p) if p.starts_with("/c/") || p.starts_with("/p/") || p.starts_with("/admin/") => (
-            200,
-            "OK",
-            ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
-        ),
-        ("GET", "/styles.css") => (
-            200,
-            "OK",
-            ResponseBody::Static("text/css; charset=utf-8", STYLES_CSS),
-        ),
-        ("GET", "/app.js") => (
-            200,
-            "OK",
-            ResponseBody::Static("application/javascript; charset=utf-8", APP_JS),
-        ),
+        | ("GET", "/admin") => {
+            if shop_assets_ready(assets_dir) {
+                (
+                    200,
+                    "OK",
+                    ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
+                )
+            } else {
+                missing_shop_assets_html(assets_dir)
+            }
+        }
+        ("GET", p) if p.starts_with("/c/") || p.starts_with("/p/") || p.starts_with("/admin/") => {
+            if shop_assets_ready(assets_dir) {
+                (
+                    200,
+                    "OK",
+                    ResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
+                )
+            } else {
+                missing_shop_assets_html(assets_dir)
+            }
+        }
+        ("GET", "/styles.css") => match read_shop_asset(assets_dir, "styles.css") {
+            Ok(css) => (
+                200,
+                "OK",
+                ResponseBody::Text("text/css; charset=utf-8", css),
+            ),
+            Err(path) => missing_asset_text(&path),
+        },
+        ("GET", "/app.js") => match read_shop_asset(assets_dir, "app.js") {
+            Ok(js) => (
+                200,
+                "OK",
+                ResponseBody::Text("application/javascript; charset=utf-8", js),
+            ),
+            Err(path) => missing_asset_text(&path),
+        },
         ("GET", "/api/health") => json_result(app.health()),
         ("GET", "/api/memory") => (200, "OK", ResponseBody::Json(memory_json())),
         ("GET", "/api/categories") => json_result(app.categories()),

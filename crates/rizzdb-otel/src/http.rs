@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -20,15 +21,78 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 64;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
-const STYLES_CSS: &str = include_str!("../assets/styles.css");
-const APP_JS: &str = include_str!("../assets/app.js");
+
+/// Resolves the default frontend assets root (`RIZZDB_ASSETS_DIR`, or `web/dist`).
+#[must_use]
+pub fn default_assets_dir() -> PathBuf {
+    std::env::var_os("RIZZDB_ASSETS_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("web/dist"), PathBuf::from)
+}
+
+fn resolve_otel_asset_path(assets_dir: &Path, filename: &str) -> PathBuf {
+    let nested = assets_dir.join("otel").join(filename);
+    if nested.is_file() {
+        return nested;
+    }
+    let direct = assets_dir.join(filename);
+    if direct.is_file() || assets_dir.file_name().is_some_and(|n| n == "otel") {
+        return direct;
+    }
+    nested
+}
+
+fn otel_assets_ready(assets_dir: &Path) -> bool {
+    resolve_otel_asset_path(assets_dir, "app.js").is_file()
+        && resolve_otel_asset_path(assets_dir, "styles.css").is_file()
+}
+
+// Runtime UI asset reads live outside deterministic simulation (ADR-0011, ADR-0048).
+#[allow(clippy::disallowed_methods)]
+fn read_otel_asset(assets_dir: &Path, filename: &str) -> Result<String, PathBuf> {
+    let path = resolve_otel_asset_path(assets_dir, filename);
+    std::fs::read_to_string(&path).map_err(|_| path)
+}
+
+fn missing_assets_html(assets_dir: &Path) -> (u16, &'static str, OtelResponseBody) {
+    let dir_display = assets_dir.display();
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\" />\
+         <title>RizzDB Observability — Assets Not Built</title></head>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:42rem;margin:3rem auto;padding:0 1rem;line-height:1.5\">\
+         <h1>RizzDB Observability UI assets not found</h1>\
+         <p>Expected compiled frontend bundles under <code>{dir_display}</code> \
+         (<code>otel/app.js</code> and <code>otel/styles.css</code>).</p>\
+         <p>Build them with <code>(cd web &amp;&amp; npm ci &amp;&amp; npm run build)</code> \
+         or point <code>--assets-dir</code> / <code>RIZZDB_ASSETS_DIR</code> to the built assets directory.</p>\
+         <p>OTLP ingest (<code>/v1/*</code>), <code>/api/otel/*</code>, and <code>/metrics</code> remain available.</p>\
+         </body></html>"
+    );
+    (
+        503,
+        "Service Unavailable",
+        OtelResponseBody::Text("text/html; charset=utf-8", html),
+    )
+}
+
+fn missing_asset_text(path: &Path) -> (u16, &'static str, OtelResponseBody) {
+    let msg = format!(
+        "Frontend asset not found at {}. Build with `(cd web && npm ci && npm run build)` or set --assets-dir / RIZZDB_ASSETS_DIR.\n",
+        path.display()
+    );
+    (
+        503,
+        "Service Unavailable",
+        OtelResponseBody::Text("text/plain; charset=utf-8", msg),
+    )
+}
 
 /// Rendered HTTP response body returned by [`dispatch_otel_request`].
 #[derive(Clone, Debug)]
 pub enum OtelResponseBody {
     /// Static UTF-8 asset `(content_type, body)`.
     Static(&'static str, &'static str),
-    /// Plain-text response (e.g. Prometheus `/metrics`).
+    /// Plain-text or runtime-loaded UTF-8 response (e.g. Prometheus `/metrics`, JS/CSS bundles).
     Text(&'static str, String),
     /// JSON API response.
     Json(serde_json::Value),
@@ -43,7 +107,8 @@ pub struct OtelHttpServer {
 }
 
 impl OtelHttpServer {
-    /// Binds to `addr` (e.g. `"127.0.0.1:4318"` or `"127.0.0.1:0"`) and starts serving `store`.
+    /// Binds to `addr` (e.g. `"127.0.0.1:4318"` or `"127.0.0.1:0"`) and starts serving `store`
+    /// using [`default_assets_dir`] for compiled frontend bundles.
     ///
     /// If `store.config().retention_secs > 0`, also spawns a low-frequency background retention
     /// sweeper that prunes rows older than the configured TTL.
@@ -51,15 +116,30 @@ impl OtelHttpServer {
     /// # Errors
     ///
     /// Propagates TCP bind errors.
+    pub fn bind(addr: &str, store: Arc<OtelStore>) -> io::Result<Self> {
+        Self::bind_with_assets(addr, store, default_assets_dir())
+    }
+
+    /// Binds to `addr` and starts serving `store`, loading compiled Monitoring UI bundles from
+    /// `assets_dir` (checking `<assets_dir>/otel/` first, then `<assets_dir>/`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates TCP bind errors.
     // Network server threads and background TTL sweeper live outside deterministic simulation (ADR-0011).
     #[allow(clippy::disallowed_methods)]
-    pub fn bind(addr: &str, store: Arc<OtelStore>) -> io::Result<Self> {
+    pub fn bind_with_assets(
+        addr: &str,
+        store: Arc<OtelStore>,
+        assets_dir: PathBuf,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
         let srv_store = Arc::clone(&store);
+        let srv_assets = Arc::new(assets_dir);
 
         let accept_thread = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -71,8 +151,9 @@ impl OtelHttpServer {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                         let st = Arc::clone(&srv_store);
                         let st_stop = Arc::clone(&stop);
+                        let assets = Arc::clone(&srv_assets);
                         workers.push(thread::spawn(move || {
-                            handle_connection(stream, st, st_stop);
+                            handle_connection(stream, st, assets, st_stop);
                         }));
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -148,13 +229,15 @@ impl Drop for OtelHttpServer {
     }
 }
 
-/// Dispatches an OTLP ingest, `/api/otel/*`, `/metrics`, or Monitoring UI route against `store`.
+/// Dispatches an OTLP ingest, `/api/otel/*`, `/metrics`, or Monitoring UI route against `store`,
+/// loading compiled frontend bundles from `assets_dir`.
 ///
 /// Returns `Some((status, reason, body))` if the route belongs to the observability backend, or
 /// `None` if unhandled (allowing host apps like `rizzdb-demo-shop` to embed it directly).
 #[must_use]
 pub fn dispatch_otel_request(
     store: &OtelStore,
+    assets_dir: &Path,
     method: &str,
     path: &str,
     query: &HashMap<String, String>,
@@ -180,22 +263,36 @@ pub fn dispatch_otel_request(
                 || p.starts_with("/traces/")
                 || p.starts_with("/logs/") =>
         {
-            Some((
-                200,
-                "OK",
-                OtelResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
-            ))
+            if otel_assets_ready(assets_dir) {
+                Some((
+                    200,
+                    "OK",
+                    OtelResponseBody::Static("text/html; charset=utf-8", INDEX_HTML),
+                ))
+            } else {
+                Some(missing_assets_html(assets_dir))
+            }
         }
-        ("GET", "/otel.css") | ("GET", "/monitoring/otel.css") => Some((
-            200,
-            "OK",
-            OtelResponseBody::Static("text/css; charset=utf-8", STYLES_CSS),
-        )),
-        ("GET", "/otel.js") | ("GET", "/monitoring/otel.js") => Some((
-            200,
-            "OK",
-            OtelResponseBody::Static("application/javascript; charset=utf-8", APP_JS),
-        )),
+        ("GET", "/otel.css") | ("GET", "/monitoring/otel.css") => {
+            match read_otel_asset(assets_dir, "styles.css") {
+                Ok(css) => Some((
+                    200,
+                    "OK",
+                    OtelResponseBody::Text("text/css; charset=utf-8", css),
+                )),
+                Err(path) => Some(missing_asset_text(&path)),
+            }
+        }
+        ("GET", "/otel.js") | ("GET", "/monitoring/otel.js") => {
+            match read_otel_asset(assets_dir, "app.js") {
+                Ok(js) => Some((
+                    200,
+                    "OK",
+                    OtelResponseBody::Text("application/javascript; charset=utf-8", js),
+                )),
+                Err(path) => Some(missing_asset_text(&path)),
+            }
+        }
 
         // Standard OTLP/HTTP JSON ingest
         ("POST", "/v1/traces") => Some(handle_ingest(body, |v| store.ingest_traces_json(v))),
@@ -359,7 +456,12 @@ fn server_err(err: rizzdb::Error) -> (u16, &'static str, OtelResponseBody) {
     )
 }
 
-fn handle_connection(stream: TcpStream, store: Arc<OtelStore>, stop: Arc<AtomicBool>) {
+fn handle_connection(
+    stream: TcpStream,
+    store: Arc<OtelStore>,
+    assets_dir: Arc<PathBuf>,
+    stop: Arc<AtomicBool>,
+) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -451,15 +553,16 @@ fn handle_connection(stream: TcpStream, store: Arc<OtelStore>, stop: Arc<AtomicB
             .unwrap_or((raw_target.as_str(), ""));
         let query = parse_query(query_str);
         let (status, reason, resp_body) =
-            dispatch_otel_request(&store, &method, path, &query, &body).unwrap_or_else(|| {
-                (
-                    404,
-                    "Not Found",
-                    OtelResponseBody::Json(
-                        json!({ "error": format!("unknown route {method} {path}") }),
-                    ),
-                )
-            });
+            dispatch_otel_request(&store, &assets_dir, &method, path, &query, &body)
+                .unwrap_or_else(|| {
+                    (
+                        404,
+                        "Not Found",
+                        OtelResponseBody::Json(
+                            json!({ "error": format!("unknown route {method} {path}") }),
+                        ),
+                    )
+                });
         if write_resp(&mut writer, status, reason, resp_body, close_conn).is_err() {
             break;
         }

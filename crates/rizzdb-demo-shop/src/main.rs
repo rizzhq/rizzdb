@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rizzdb_demo_shop::http::{DemoHttpServer, record_open_ms};
+use rizzdb_demo_shop::http::{DemoHttpServer, default_assets_dir, record_open_ms};
 use rizzdb_demo_shop::seed::{Scale, open_or_create, seed_database};
 use rizzdb_demo_shop::shop::ShopApp;
 
@@ -15,6 +15,7 @@ fn main() {
     let mut dir = PathBuf::from(
         std::env::var("RIZZDB_DEMO_DIR").unwrap_or_else(|_| "rizzdb-demo-shop.db".to_owned()),
     );
+    let mut assets_dir = default_assets_dir();
     let mut scale = Scale::Medium;
     let mut seed_only = false;
 
@@ -23,6 +24,9 @@ fn main() {
         match arg.as_str() {
             "--addr" => addr = args.next().expect("missing --addr value"),
             "--dir" => dir = PathBuf::from(args.next().expect("missing --dir value")),
+            "--assets-dir" => {
+                assets_dir = PathBuf::from(args.next().expect("missing --assets-dir value"));
+            }
             "--scale" => {
                 let s = args.next().expect("missing --scale value");
                 scale =
@@ -31,7 +35,7 @@ fn main() {
             "--seed-only" => seed_only = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: rizzdb-demo-shop [--addr 0.0.0.0:8080] [--dir DIR] [--scale small|medium|large|xl|1m] [--seed-only]"
+                    "Usage: rizzdb-demo-shop [--addr 0.0.0.0:8080] [--dir DIR] [--assets-dir DIR] [--scale small|medium|large|xl|1m] [--seed-only]"
                 );
                 return;
             }
@@ -67,7 +71,8 @@ fn main() {
     }
 
     let app = Arc::new(ShopApp::new(db, events).expect("ShopApp::new"));
-    let srv = DemoHttpServer::bind(&addr, Arc::clone(&app)).expect("DemoHttpServer::bind");
+    let srv = DemoHttpServer::bind_with_assets(&addr, Arc::clone(&app), assets_dir)
+        .expect("DemoHttpServer::bind_with_assets");
     println!("rizzdb-demo-shop listening on http://{}", srv.local_addr());
 
     // Stay alive indefinitely (Cloud Run sends SIGTERM on scale-to-zero).
