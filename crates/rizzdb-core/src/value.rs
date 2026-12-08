@@ -93,6 +93,16 @@ impl Json {
         Self(Arc::from(value.to_string()))
     }
 
+    /// Builds a canonical flat JSON object directly from `(key, scalar)` pairs without allocating
+    /// a `serde_json::Map` or owned `String` keys/values.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidJson` if any `Float64` field is `NaN` or infinite.
+    pub fn from_flat_object(fields: &[(&str, crate::JsonScalarRef<'_>)]) -> Result<Self> {
+        crate::json::json_from_flat_object(fields)
+    }
+
     /// Wraps already-canonical normalized JSON text produced by internal encoders (ADR-0049).
     pub(crate) fn from_canonical_string(text: String) -> Self {
         Self(Arc::from(text))
