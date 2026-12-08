@@ -304,6 +304,149 @@ impl FtsStore {
     }
 }
 
+/// Lazy per-chunk cache of interned FTS `term_id`s for each code of a dictionary-encoded text
+/// column (`ColumnVec::Dict`), so repeated strings are tokenized and hashed once per dictionary
+/// entry instead of once per row.
+struct DictTerms {
+    /// `(start, len)` into `pool`, or `(u32::MAX, 0)` until first observed on a valid row.
+    ranges: Vec<(u32, u32)>,
+    pool: Vec<u32>,
+}
+
+impl DictTerms {
+    const UNINIT: u32 = u32::MAX;
+
+    fn new(n_codes: usize) -> Self {
+        Self {
+            ranges: vec![(Self::UNINIT, 0); n_codes],
+            pool: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn feed(&mut self, code: u32, text: &str, is_title: bool, builder: &mut FtsBulkBuilder) {
+        let idx = code as usize;
+        let (mut start, mut len) = self.ranges[idx];
+        if start == Self::UNINIT {
+            start = self.pool.len() as u32;
+            builder.intern_text_into(text, &mut self.pool);
+            len = (self.pool.len() as u32) - start;
+            self.ranges[idx] = (start, len);
+        }
+        if len > 0 {
+            let s = start as usize;
+            builder.add_interned_terms(&self.pool[s..s + len as usize], is_title);
+        }
+    }
+}
+
+enum DecodedTextCol {
+    Dict { col: Column, cache: DictTerms },
+    Other(Column),
+}
+
+impl DecodedTextCol {
+    fn from_column(col: Column) -> Self {
+        if let ColumnVec::Dict(d) = col.data() {
+            let n = d.code_count();
+            Self::Dict {
+                col,
+                cache: DictTerms::new(n),
+            }
+        } else {
+            Self::Other(col)
+        }
+    }
+
+    #[inline]
+    fn feed_row(&mut self, row: usize, is_title: bool, builder: &mut FtsBulkBuilder) {
+        match self {
+            Self::Dict { col, cache } => {
+                if !col.validity()[row] {
+                    return;
+                }
+                if let ColumnVec::Dict(d) = col.data() {
+                    let code = d.codes[row];
+                    cache.feed(code, d.string(code), is_title, builder);
+                }
+            }
+            Self::Other(col) => {
+                if !col.validity()[row] {
+                    return;
+                }
+                match col.data() {
+                    ColumnVec::Text(v) => builder.add_text_field(&v[row], is_title),
+                    ColumnVec::Json(v) => {
+                        let _ = rizzdb_core::json_for_each_scalar(
+                            &v[row],
+                            rizzdb_core::MAX_JSON_FLATTEN_DEPTH,
+                            |_path, sv| {
+                                if let rizzdb_core::JsonScalarRef::Text(s) = sv {
+                                    builder.add_text_field(s, is_title);
+                                }
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+enum DecodedFtsCol {
+    Regular(DecodedTextCol),
+    Shredded {
+        /// Maps row position `j` to non-NULL parent JSON position `0..q` (or `u32::MAX` for NULL).
+        /// `None` when the parent JSON column has no NULLs (`q_idx == j`).
+        parent_q_idx: Option<Vec<u32>>,
+        text_subcols: Vec<DecodedTextCol>,
+        residual: Option<Column>,
+    },
+}
+
+impl DecodedFtsCol {
+    #[inline]
+    fn feed_row(&mut self, row: usize, is_title: bool, builder: &mut FtsBulkBuilder) {
+        match self {
+            Self::Regular(col) => col.feed_row(row, is_title, builder),
+            Self::Shredded {
+                parent_q_idx,
+                text_subcols,
+                residual,
+            } => {
+                let q_idx = match parent_q_idx {
+                    None => row,
+                    Some(map) => {
+                        let q = map[row];
+                        if q == u32::MAX {
+                            return;
+                        }
+                        q as usize
+                    }
+                };
+                for sc in text_subcols.iter_mut() {
+                    sc.feed_row(q_idx, is_title, builder);
+                }
+                if let Some(res_col) = residual
+                    && res_col.validity()[q_idx]
+                    && let ColumnVec::Json(v) = res_col.data()
+                {
+                    let _ = rizzdb_core::json_for_each_scalar(
+                        &v[q_idx],
+                        rizzdb_core::MAX_JSON_FLATTEN_DEPTH,
+                        |_path, sv| {
+                            if let rizzdb_core::JsonScalarRef::Text(s) = sv {
+                                builder.add_text_field(s, is_title);
+                            }
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl EngineInner {
     /// Builds an [`FtsBulkBuilder`] by scanning only the indexed columns of `table` at `ts`.
     fn build_fts_builder_from_table(
@@ -315,7 +458,8 @@ impl EngineInner {
         let cat = self.catalog_snapshot();
         let version = cat.catalog.catalog_version_at(ts);
         let table_def = cat.catalog.table_def(version, table)?.clone();
-        let reader = cat.table(table).reader.clone();
+        let tbl = cat.table(table).clone();
+        let reader = tbl.reader.clone();
         drop(cat);
 
         let mut unique_cols: Vec<ColumnId> = Vec::with_capacity(columns.len());
@@ -330,6 +474,91 @@ impl EngineInner {
         }
 
         let mut builder = FtsBulkBuilder::new();
+        let unique_slots: Vec<usize> = unique_cols.iter().map(|c| c.index()).collect();
+        if let Some(lsm) = tbl.storage()
+            && let Some(runs) = lsm.clean_column_runs_at(ts, &unique_slots)
+            && unique_slots.iter().all(|&s| u16::try_from(s).is_ok())
+        {
+            let mut doc_ids: Vec<u32> = Vec::new();
+            for run in runs {
+                for (g_idx, g) in run.groups().iter().enumerate() {
+                    crate::lsm::clean_group_doc_ids(&run, g_idx, g, &mut doc_ids)?;
+                    if doc_ids.is_empty() {
+                        continue;
+                    }
+                    let mut decoded: Vec<DecodedFtsCol> = Vec::with_capacity(unique_slots.len());
+                    for &slot in &unique_slots {
+                        let chunk = run
+                            .chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
+                        let vc = chunk.slot();
+                        if let Some((subcols, residual)) = vc.shredded_parts() {
+                            let parent_q_idx = if vc.has_nulls() {
+                                let mut map = Vec::with_capacity(doc_ids.len());
+                                let mut q = 0u32;
+                                for i in 0..doc_ids.len() {
+                                    if vc.is_valid(i) {
+                                        map.push(q);
+                                        q += 1;
+                                    } else {
+                                        map.push(u32::MAX);
+                                    }
+                                }
+                                Some(map)
+                            } else {
+                                None
+                            };
+                            let mut text_subcols = Vec::new();
+                            for sc in subcols {
+                                if sc.data_type == rizzdb_core::DataType::Text {
+                                    let col = sc.chunk.decode_all_column().map_err(|reason| {
+                                        Error::StorageCorrupted {
+                                            file: run.name().to_owned(),
+                                            offset: 0,
+                                            reason,
+                                        }
+                                    })?;
+                                    text_subcols.push(DecodedTextCol::from_column(col));
+                                }
+                            }
+                            let res_col = match residual {
+                                Some(r) => Some(r.decode_all_column().map_err(|reason| {
+                                    Error::StorageCorrupted {
+                                        file: run.name().to_owned(),
+                                        offset: 0,
+                                        reason,
+                                    }
+                                })?),
+                                None => None,
+                            };
+                            decoded.push(DecodedFtsCol::Shredded {
+                                parent_q_idx,
+                                text_subcols,
+                                residual: res_col,
+                            });
+                        } else {
+                            let col = vc.decode_all_column().map_err(|reason| {
+                                Error::StorageCorrupted {
+                                    file: run.name().to_owned(),
+                                    offset: 0,
+                                    reason,
+                                }
+                            })?;
+                            decoded.push(DecodedFtsCol::Regular(DecodedTextCol::from_column(col)));
+                        }
+                    }
+
+                    for (j, &doc_id) in doc_ids.iter().enumerate() {
+                        builder.begin_doc();
+                        for (pos, &col_idx) in pos_to_col.iter().enumerate() {
+                            decoded[col_idx].feed_row(j, pos == 0, &mut builder);
+                        }
+                        builder.finish_doc(doc_id);
+                    }
+                }
+            }
+            return Ok(builder);
+        }
+
         let mut cursor = reader.scan(
             ts,
             RowIdRange::all(),
