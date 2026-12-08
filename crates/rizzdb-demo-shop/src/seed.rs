@@ -451,39 +451,34 @@ pub fn seed_database(
 
     let (num_products, num_users, num_orders) = scale.counts();
     let mut rng = Rng::new(0x5249_5A5A_4442_0053);
-    let mut conn = db.connect();
 
     // 1. Categories
-    let ins_cat = db.prepare("INSERT INTO categories VALUES ($1, $2, $3)")?;
-    conn.begin()?;
-    for schema in CATEGORY_SCHEMAS {
-        conn.execute_prepared(
-            &ins_cat,
-            &[
+    db.bulk_load(
+        "categories",
+        CATEGORY_SCHEMAS.iter().map(|schema| {
+            vec![
                 Value::Int64(schema.id),
                 Value::text(schema.slug),
                 Value::text(schema.name),
-            ],
-        )?;
-    }
-    conn.commit()?;
-
-    // 2. Products with 11 semantic category-specific attributes in `specs` JSON
-    let ins_prod = db.prepare(
-        "INSERT INTO products VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            ]
+        }),
     )?;
-    // Phase 63: the words that name a category ("laptop"), full-text indexed with each product,
-    // since product names do not contain them.
-    let category_tags: Vec<String> = CATEGORY_SCHEMAS
+
+    // 2. Products with 11 semantic category-specific attributes in `specs` JSON.
+    // Streamed directly into deep-level column runs via `Database::bulk_load` (no per-row WAL,
+    // memtable, L0 flush, or post-load compaction rewrite).
+    let brand_vals: Vec<Value> = BRANDS.iter().map(|b| Value::text(b)).collect();
+    let color_vals: Vec<Value> = COLORS.iter().map(|c| Value::text(c.name)).collect();
+    // Words that name a category ("laptop"), full-text indexed with each product since product
+    // names do not contain them.
+    let category_tag_vals: Vec<Value> = CATEGORY_SCHEMAS
         .iter()
-        .map(|c| format!("{} {}", c.name, c.tags.join(" ")))
+        .map(|c| Value::text(&format!("{} {}", c.name, c.tags.join(" "))))
         .collect();
     let mut prod_meta: Vec<(i64, i64)> = Vec::with_capacity(num_products);
-    const BATCH: usize = 2_000;
-    for chunk_start in (0..num_products).step_by(BATCH) {
-        let chunk_end = (chunk_start + BATCH).min(num_products);
-        conn.begin()?;
-        for i in chunk_start..chunk_end {
+    db.bulk_load(
+        "products",
+        (0..num_products).map(|i| {
             let id = (i + 1) as i64;
             // Realistic weighted category distribution (Laptops & Audio larger, Networking/Smart Home smaller).
             let cat_roll = rng.range(100);
@@ -515,7 +510,7 @@ pub fn seed_database(
             };
             let brand = BRANDS[brand_idx];
             let adj = ADJECTIVES[rng.range(ADJECTIVES.len())];
-            let color = COLORS[rng.range(COLORS.len())].name;
+            let color_idx = rng.range(COLORS.len());
             let warranty = WARRANTIES[rng.range(WARRANTIES.len())];
 
             let s1 = schema.text_facets[0].values[rng.range(schema.text_facets[0].values.len())];
@@ -556,51 +551,46 @@ pub fn seed_database(
             let in_stock = stock > 0;
             let rating_tenths = (30 + rng.range(21)) as i64; // 3.0 .. 5.0
 
-            let mut specs_map = serde_json::Map::with_capacity(11);
-            for (tf, val) in schema.text_facets.iter().zip([s1, s2, s3, s4, s5, s6]) {
-                specs_map.insert(
-                    tf.path.to_owned(),
-                    serde_json::Value::String(val.to_owned()),
-                );
-            }
-            for (nf, val) in schema.num_facets.iter().zip([n1, n2]) {
-                specs_map.insert(nf.path.to_owned(), serde_json::Value::from(val));
-            }
-            for (bf, val) in schema.bool_facets.iter().zip([b1, b2, b3]) {
-                specs_map.insert(bf.path.to_owned(), serde_json::Value::Bool(val));
-            }
-            let specs_json = rizzdb::Json::from_value(&serde_json::Value::Object(specs_map));
+            let fields = [
+                (schema.text_facets[0].path, rizzdb::JsonScalarRef::Text(s1)),
+                (schema.text_facets[1].path, rizzdb::JsonScalarRef::Text(s2)),
+                (schema.text_facets[2].path, rizzdb::JsonScalarRef::Text(s3)),
+                (schema.text_facets[3].path, rizzdb::JsonScalarRef::Text(s4)),
+                (schema.text_facets[4].path, rizzdb::JsonScalarRef::Text(s5)),
+                (schema.text_facets[5].path, rizzdb::JsonScalarRef::Text(s6)),
+                (schema.num_facets[0].path, rizzdb::JsonScalarRef::Int64(n1)),
+                (schema.num_facets[1].path, rizzdb::JsonScalarRef::Int64(n2)),
+                (schema.bool_facets[0].path, rizzdb::JsonScalarRef::Bool(b1)),
+                (schema.bool_facets[1].path, rizzdb::JsonScalarRef::Bool(b2)),
+                (schema.bool_facets[2].path, rizzdb::JsonScalarRef::Bool(b3)),
+            ];
+            let specs_json = rizzdb::Json::from_flat_object(&fields)
+                .expect("flat text/int/bool specs JSON is always valid");
 
             prod_meta.push((cat_id, price_cents));
-            conn.execute_prepared(
-                &ins_prod,
-                &[
-                    Value::Int64(id),
-                    Value::text(&sku),
-                    Value::text(&name),
-                    Value::Int64(cat_id),
-                    Value::text(brand),
-                    Value::text(color),
-                    Value::Int64(warranty),
-                    Value::Int64(price_cents),
-                    Value::Int64(stock),
-                    Value::Bool(in_stock),
-                    Value::Int64(rating_tenths),
-                    Value::Json(specs_json),
-                    Value::text(&category_tags[cat_idx]),
-                ],
-            )?;
-        }
-        conn.commit()?;
-    }
+            vec![
+                Value::Int64(id),
+                Value::text(&sku),
+                Value::text(&name),
+                Value::Int64(cat_id),
+                brand_vals[brand_idx].clone(),
+                color_vals[color_idx].clone(),
+                Value::Int64(warranty),
+                Value::Int64(price_cents),
+                Value::Int64(stock),
+                Value::Bool(in_stock),
+                Value::Int64(rating_tenths),
+                Value::Json(specs_json),
+                category_tag_vals[cat_idx].clone(),
+            ]
+        }),
+    )?;
 
     // 3. Users (distributed across 12 signup weeks: 0..12)
-    let ins_user = db.prepare("INSERT INTO users VALUES ($1, $2, $3, $4, $5)")?;
     let mut user_signup_week: Vec<i64> = Vec::with_capacity(num_users);
-    for chunk_start in (0..num_users).step_by(BATCH) {
-        let chunk_end = (chunk_start + BATCH).min(num_users);
-        conn.begin()?;
-        for i in chunk_start..chunk_end {
+    db.bulk_load(
+        "users",
+        (0..num_users).map(|i| {
             let id = (i + 1) as i64;
             let week = (i % 12) as i64;
             let city = CITIES[rng.range(CITIES.len())];
@@ -609,160 +599,144 @@ pub fn seed_database(
             let last = LAST_NAMES[(i / FIRST_NAMES.len() + i * 7) % LAST_NAMES.len()];
             let name = format!("{first} {last}");
             user_signup_week.push(week);
-            conn.execute_prepared(
-                &ins_user,
-                &[
-                    Value::Int64(id),
-                    Value::text(&email),
-                    Value::text(&name),
-                    Value::text(city),
-                    Value::Int64(week),
-                ],
-            )?;
-        }
-        conn.commit()?;
-    }
+            vec![
+                Value::Int64(id),
+                Value::text(&email),
+                Value::text(&name),
+                Value::text(city),
+                Value::Int64(week),
+            ]
+        }),
+    )?;
 
     // 4. Orders + Order Items + matching customer journey events in `product_events`
     //    (distributed across the last 90 days with realistic recency growth).
     let now_ms = (crate::otel::now_unix_ns() / 1_000_000) as i64;
     const DAY_MS: i64 = 86_400_000;
-    let ins_order = db.prepare("INSERT INTO orders VALUES ($1, $2, $3, $4, $5, $6)")?;
-    let ins_item = db.prepare("INSERT INTO order_items VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
-    let ins_prod_ev =
-        db.prepare("INSERT INTO product_events VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")?;
     let mut next_item_id = 1i64;
     let mut next_prod_ev_id = 1i64;
     let mut order_items_total = 0usize;
     let mut event_marks_buf: Vec<(&'static str, i64, u64)> =
         Vec::with_capacity(num_users * 5 + num_orders * 2);
+    let mut orders_rows: Vec<Vec<Value>> = Vec::with_capacity(num_orders);
+    let mut items_rows: Vec<Vec<Value>> = Vec::with_capacity(num_orders * 3);
+    let mut prod_ev_rows: Vec<Vec<Value>> = Vec::with_capacity(num_orders * 3);
 
-    for chunk_start in (0..num_orders).step_by(BATCH) {
-        let chunk_end = (chunk_start + BATCH).min(num_orders);
-        conn.begin()?;
-        for i in chunk_start..chunk_end {
-            let order_id = (i + 1) as i64;
-            let user_idx = rng.range(num_users);
-            let user_id = (user_idx + 1) as i64;
-            let signup_w = user_signup_week[user_idx];
-            let offset_w = (rng.range(8)) as i64;
-            let week = signup_w + offset_w;
-            // Distribute orders across the last 90 days with mild growth in the last 30 days
-            // (~42% in last 30d, ~33% in days 30..60, ~25% in days 60..90) so 24h / 7d / 30d
-            // period-over-period analytics have realistic, non-trivial comparisons.
-            let bucket = rng.range(100);
-            let age_days = if bucket < 42 {
-                rng.range(30) as i64
-            } else if bucket < 75 {
-                30 + rng.range(30) as i64
-            } else {
-                60 + rng.range(30) as i64
-            };
-            let intra_day_ms = (rng.range(86_400) as i64) * 1_000;
-            let created_at_ms = now_ms - age_days * DAY_MS - intra_day_ms;
+    for i in 0..num_orders {
+        let order_id = (i + 1) as i64;
+        let user_idx = rng.range(num_users);
+        let user_id = (user_idx + 1) as i64;
+        let signup_w = user_signup_week[user_idx];
+        let offset_w = (rng.range(8)) as i64;
+        let week = signup_w + offset_w;
+        // Distribute orders across the last 90 days with mild growth in the last 30 days
+        // (~42% in last 30d, ~33% in days 30..60, ~25% in days 60..90) so 24h / 7d / 30d
+        // period-over-period analytics have realistic, non-trivial comparisons.
+        let bucket = rng.range(100);
+        let age_days = if bucket < 42 {
+            rng.range(30) as i64
+        } else if bucket < 75 {
+            30 + rng.range(30) as i64
+        } else {
+            60 + rng.range(30) as i64
+        };
+        let intra_day_ms = (rng.range(86_400) as i64) * 1_000;
+        let created_at_ms = now_ms - age_days * DAY_MS - intra_day_ms;
 
-            let status = if age_days == 0 && rng.range(100) < 55 {
-                "paid"
-            } else if age_days <= 2 && rng.range(100) < 40 {
-                "shipped"
-            } else {
-                ORDER_STATUSES[rng.range(ORDER_STATUSES.len())]
-            };
-            let n_items = 1 + rng.range(4); // 1..=4 items
-            let mut total_cents = 0i64;
-            let mut first_prod_id = 0i64;
-            let mut first_cat_id = 0i64;
+        let status = if age_days == 0 && rng.range(100) < 55 {
+            "paid"
+        } else if age_days <= 2 && rng.range(100) < 40 {
+            "shipped"
+        } else {
+            ORDER_STATUSES[rng.range(ORDER_STATUSES.len())]
+        };
+        let n_items = 1 + rng.range(4); // 1..=4 items
+        let mut total_cents = 0i64;
+        let mut first_prod_id = 0i64;
+        let mut first_cat_id = 0i64;
 
-            for item_idx in 0..n_items {
-                let prod_idx = rng.range(num_products);
-                let prod_id = (prod_idx + 1) as i64;
-                let (cat_id, unit_price) = prod_meta[prod_idx];
-                if item_idx == 0 {
-                    first_prod_id = prod_id;
-                    first_cat_id = cat_id;
-                }
-                let qty = (1 + rng.range(3)) as i64;
-                let line_total = unit_price * qty;
-                total_cents += line_total;
-                conn.execute_prepared(
-                    &ins_item,
-                    &[
-                        Value::Int64(next_item_id),
-                        Value::Int64(order_id),
-                        Value::Int64(prod_id),
-                        Value::Int64(cat_id),
-                        Value::Int64(qty),
-                        Value::Int64(unit_price),
-                        Value::Int64(line_total),
-                    ],
-                )?;
-                next_item_id += 1;
-                order_items_total += 1;
+        for item_idx in 0..n_items {
+            let prod_idx = rng.range(num_products);
+            let prod_id = (prod_idx + 1) as i64;
+            let (cat_id, unit_price) = prod_meta[prod_idx];
+            if item_idx == 0 {
+                first_prod_id = prod_id;
+                first_cat_id = cat_id;
             }
-
-            conn.execute_prepared(
-                &ins_order,
-                &[
-                    Value::Int64(order_id),
-                    Value::Int64(user_id),
-                    Value::text(status),
-                    Value::Int64(total_cents),
-                    Value::Int64(week),
-                    Value::Int64(created_at_ms),
-                ],
-            )?;
-
-            // Emit matching behavioral journey events so every customer with orders also has
-            // a consistent storefront event timeline (product_view -> add_to_cart -> purchase).
-            let ord_sess = format!("sess_ord_{order_id}");
-            let pdp_path = format!("/p/{first_prod_id}");
-            for (ev_type, path, ord_ref, detail, ts_val) in [
-                (
-                    "product_view",
-                    pdp_path.as_str(),
-                    0i64,
-                    "{}".to_owned(),
-                    created_at_ms - 180_000,
-                ),
-                (
-                    "add_to_cart",
-                    pdp_path.as_str(),
-                    0i64,
-                    format!(r#"{{"items":{n_items}}}"#),
-                    created_at_ms - 60_000,
-                ),
-                (
-                    "purchase",
-                    "/api/checkout",
-                    order_id,
-                    format!(r#"{{"total_cents":{total_cents},"items":{n_items}}}"#),
-                    created_at_ms,
-                ),
-            ] {
-                conn.execute_prepared(
-                    &ins_prod_ev,
-                    &[
-                        Value::Int64(next_prod_ev_id),
-                        Value::text(&ord_sess),
-                        Value::Int64(user_id),
-                        Value::text(ev_type),
-                        Value::text(path),
-                        Value::Int64(first_cat_id),
-                        Value::Int64(first_prod_id),
-                        Value::Int64(ord_ref),
-                        Value::text(&detail),
-                        Value::Int64(ts_val),
-                    ],
-                )?;
-                next_prod_ev_id += 1;
-            }
-
-            if status != "cancelled" {
-                event_marks_buf.push(("purchase", week, user_id as u64));
-            }
+            let qty = (1 + rng.range(3)) as i64;
+            let line_total = unit_price * qty;
+            total_cents += line_total;
+            items_rows.push(vec![
+                Value::Int64(next_item_id),
+                Value::Int64(order_id),
+                Value::Int64(prod_id),
+                Value::Int64(cat_id),
+                Value::Int64(qty),
+                Value::Int64(unit_price),
+                Value::Int64(line_total),
+            ]);
+            next_item_id += 1;
+            order_items_total += 1;
         }
-        conn.commit()?;
+
+        orders_rows.push(vec![
+            Value::Int64(order_id),
+            Value::Int64(user_id),
+            Value::text(status),
+            Value::Int64(total_cents),
+            Value::Int64(week),
+            Value::Int64(created_at_ms),
+        ]);
+
+        // Emit matching behavioral journey events so every customer with orders also has
+        // a consistent storefront event timeline (product_view -> add_to_cart -> purchase).
+        let ord_sess = format!("sess_ord_{order_id}");
+        let pdp_path = format!("/p/{first_prod_id}");
+        for (ev_type, path, ord_ref, detail, ts_val) in [
+            (
+                "product_view",
+                pdp_path.as_str(),
+                0i64,
+                "{}".to_owned(),
+                created_at_ms - 180_000,
+            ),
+            (
+                "add_to_cart",
+                pdp_path.as_str(),
+                0i64,
+                format!(r#"{{"items":{n_items}}}"#),
+                created_at_ms - 60_000,
+            ),
+            (
+                "purchase",
+                "/api/checkout",
+                order_id,
+                format!(r#"{{"total_cents":{total_cents},"items":{n_items}}}"#),
+                created_at_ms,
+            ),
+        ] {
+            prod_ev_rows.push(vec![
+                Value::Int64(next_prod_ev_id),
+                Value::text(&ord_sess),
+                Value::Int64(user_id),
+                Value::text(ev_type),
+                Value::text(path),
+                Value::Int64(first_cat_id),
+                Value::Int64(first_prod_id),
+                Value::Int64(ord_ref),
+                Value::text(&detail),
+                Value::Int64(ts_val),
+            ]);
+            next_prod_ev_id += 1;
+        }
+
+        if status != "cancelled" {
+            event_marks_buf.push(("purchase", week, user_id as u64));
+        }
     }
+    db.bulk_load("orders", orders_rows)?;
+    db.bulk_load("order_items", items_rows)?;
+    db.bulk_load("product_events", prod_ev_rows)?;
 
     // 5. Behavioral funnel + cohort events in EventStore (signup, view, cart, purchase)
     for (idx, &sw) in user_signup_week.iter().enumerate() {
@@ -793,25 +767,13 @@ pub fn seed_database(
     //    inventory movements, and product reviews).
     ensure_extended_seed(db)?;
 
-    // A served, read-mostly image: compact the bulk load's small flushed row groups into deep
-    // 2 MiB row groups BEFORE building secondary indexes so every index build scans compact
-    // contiguous runs (and fresh instances get deep-level row groups on first scan).
-    for tbl in [
-        "products",
-        "orders",
-        "order_items",
-        "inventory_movements",
-        "shipments",
-        "order_events",
-        "reviews",
-        "product_events",
-    ] {
-        db.compact_table(tbl)?;
-    }
+    // All primary tables above were streamed straight into deep 2 MiB row groups via
+    // `Database::bulk_load`; compact `product_events` so the small session rows appended by
+    // `ensure_product_events_seed` are folded into deep runs before secondary index builds.
+    db.compact_table("product_events")?;
 
-    // Build all secondary indexes AFTER bulk load and compaction (far faster and lower
-    // WAL/memtable churn), wait for all background index builds to attach, then checkpoint to
-    // persist .idx + .jbm + .fts + .run files and reclaim WAL segments.
+    // Build all secondary indexes AFTER bulk load, wait for all background index builds to attach,
+    // then checkpoint to persist .idx + .jbm + .fts + .run files and reclaim WAL segments.
     ensure_indexes(db)?;
     let wait = std::time::Duration::from_secs(300);
     for tbl in [
@@ -859,26 +821,21 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
     }
 
     let mut rng = Rng::new(0x5249_5A5A_4144_4D4E);
-    let mut conn = db.connect();
     let base_ts_ms: i64 = 1_760_000_000_000;
-    const BATCH: usize = 2_000;
 
     // 1. Warehouses
-    let ins_wh = db.prepare("INSERT INTO warehouses VALUES ($1, $2, $3, $4, $5)")?;
-    conn.begin()?;
-    for &(id, code, name, city, country) in WAREHOUSES {
-        conn.execute_prepared(
-            &ins_wh,
-            &[
+    db.bulk_load(
+        "warehouses",
+        WAREHOUSES.iter().map(|&(id, code, name, city, country)| {
+            vec![
                 Value::Int64(id),
                 Value::text(code),
                 Value::text(name),
                 Value::text(city),
                 Value::text(country),
-            ],
-        )?;
-    }
-    conn.commit()?;
+            ]
+        }),
+    )?;
 
     // 2. User profiles (roles, status, loyalty tier, shipping address)
     let users_rs = db.query("SELECT id, city FROM users ORDER BY id ASC")?;
@@ -889,10 +846,9 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
             row.get_str("city")?.unwrap_or("Prague").to_owned(),
         ));
     }
-    let ins_prof = db.prepare("INSERT INTO user_profiles VALUES ($1, $2, $3, $4, $5, $6)")?;
-    for chunk in users_meta.chunks(BATCH) {
-        conn.begin()?;
-        for (uid, city) in chunk {
+    db.bulk_load(
+        "user_profiles",
+        users_meta.iter().map(|(uid, city)| {
             let role = match *uid {
                 1..=3 => "admin",
                 4..=10 => "staff",
@@ -914,20 +870,16 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
                 .find(|(c, _)| *c == city.as_str())
                 .map_or("CZ", |(_, co)| *co);
             let addr = format!("{} Tech Boulevard, {city}", 10 + (uid % 240));
-            conn.execute_prepared(
-                &ins_prof,
-                &[
-                    Value::Int64(*uid),
-                    Value::text(role),
-                    Value::text(status),
-                    Value::text(tier),
-                    Value::text(&addr),
-                    Value::text(country),
-                ],
-            )?;
-        }
-        conn.commit()?;
-    }
+            vec![
+                Value::Int64(*uid),
+                Value::text(role),
+                Value::text(status),
+                Value::text(tier),
+                Value::text(&addr),
+                Value::text(country),
+            ]
+        }),
+    )?;
 
     // 3. Initial warehouse stock movements (capped at 10,000 SKUs so XL startup stays fast)
     let prod_rs = db.query("SELECT id, stock FROM products ORDER BY id ASC LIMIT 10000")?;
@@ -938,31 +890,26 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
             row.get_i64("stock")?.unwrap_or(0),
         ));
     }
-    let ins_mov =
-        db.prepare("INSERT INTO inventory_movements VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
     let mut next_mov_id = 1i64;
-    for chunk in prod_stocks.chunks(BATCH) {
-        conn.begin()?;
-        for &(pid, stock) in chunk {
+    db.bulk_load(
+        "inventory_movements",
+        prod_stocks.iter().map(|&(pid, stock)| {
+            let mov_id = next_mov_id;
+            next_mov_id += 1;
             let wh_id = (pid % WAREHOUSES.len() as i64) + 1;
             let qty = stock.max(10);
             let ts = base_ts_ms + (pid * 1_000);
-            conn.execute_prepared(
-                &ins_mov,
-                &[
-                    Value::Int64(next_mov_id),
-                    Value::Int64(pid),
-                    Value::Int64(wh_id),
-                    Value::Int64(qty),
-                    Value::text("initial_restock"),
-                    Value::Int64(0),
-                    Value::Int64(ts),
-                ],
-            )?;
-            next_mov_id += 1;
-        }
-        conn.commit()?;
-    }
+            vec![
+                Value::Int64(mov_id),
+                Value::Int64(pid),
+                Value::Int64(wh_id),
+                Value::Int64(qty),
+                Value::text("initial_restock"),
+                Value::Int64(0),
+                Value::Int64(ts),
+            ]
+        }),
+    )?;
 
     // 4. Order lifecycle audit events + Shipments (for shipped/delivered orders)
     let orders_rs = db.query("SELECT id, status, week FROM orders ORDER BY id ASC")?;
@@ -974,99 +921,86 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
             row.get_i64("week")?.unwrap_or(0),
         ));
     }
-    let ins_ev = db.prepare("INSERT INTO order_events VALUES ($1, $2, $3, $4, $5, $6, $7)")?;
-    let ins_ship =
-        db.prepare("INSERT INTO shipments VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
-    let mut next_ev_id = 1i64;
     let mut next_ship_id = 1i64;
-    for chunk in orders_meta.chunks(BATCH) {
-        conn.begin()?;
-        for (oid, status, week) in chunk {
-            let ts = base_ts_ms + (*week * 604_800_000) + (*oid * 1_000);
-            let note = match status.as_str() {
-                "delivered" => "Delivered to recipient and signed",
-                "shipped" => "Dispatched from fulfillment hub",
-                "cancelled" => "Cancelled prior to dispatch; stock restored",
-                _ => "Payment authorized at checkout",
-            };
-            let from_st = match status.as_str() {
-                "delivered" => "shipped",
-                "shipped" => "packed",
-                "cancelled" => "paid",
-                _ => "pending",
-            };
-            conn.execute_prepared(
-                &ins_ev,
-                &[
-                    Value::Int64(next_ev_id),
-                    Value::Int64(*oid),
-                    Value::text(from_st),
-                    Value::text(status),
-                    Value::text("system"),
-                    Value::text(note),
-                    Value::Int64(ts),
-                ],
-            )?;
-            next_ev_id += 1;
+    let mut ev_rows: Vec<Vec<Value>> = Vec::with_capacity(orders_meta.len());
+    let mut ship_rows: Vec<Vec<Value>> = Vec::with_capacity(orders_meta.len());
+    for (next_ev_id, (oid, status, week)) in (1i64..).zip(orders_meta.iter()) {
+        let ts = base_ts_ms + (*week * 604_800_000) + (*oid * 1_000);
+        let note = match status.as_str() {
+            "delivered" => "Delivered to recipient and signed",
+            "shipped" => "Dispatched from fulfillment hub",
+            "cancelled" => "Cancelled prior to dispatch; stock restored",
+            _ => "Payment authorized at checkout",
+        };
+        let from_st = match status.as_str() {
+            "delivered" => "shipped",
+            "shipped" => "packed",
+            "cancelled" => "paid",
+            _ => "pending",
+        };
+        ev_rows.push(vec![
+            Value::Int64(next_ev_id),
+            Value::Int64(*oid),
+            Value::text(from_st),
+            Value::text(status),
+            Value::text("system"),
+            Value::text(note),
+            Value::Int64(ts),
+        ]);
 
-            if status == "shipped" || status == "delivered" {
-                let wh_id = (*oid % WAREHOUSES.len() as i64) + 1;
-                let carrier = CARRIERS[rng.range(CARRIERS.len())];
-                let prefix = match carrier {
-                    "DHL Express" => "DHL",
-                    "UPS Standard" => "UPS",
-                    "DPD Parcel" => "DPD",
-                    _ => "FDX",
-                };
-                let tracking = format!("RZ-{prefix}-{oid:07}");
-                let ship_st = if status == "delivered" {
-                    "delivered"
-                } else if rng.range(3) == 0 {
-                    "out_for_delivery"
-                } else {
-                    "in_transit"
-                };
-                let shipped_ms = ts;
-                let delivered_ms = if status == "delivered" {
-                    ts + 172_800_000
-                } else {
-                    0
-                };
-                let updated_ms = if delivered_ms > 0 {
-                    delivered_ms
-                } else {
-                    shipped_ms + 43_200_000
-                };
-                conn.execute_prepared(
-                    &ins_ship,
-                    &[
-                        Value::Int64(next_ship_id),
-                        Value::Int64(*oid),
-                        Value::Int64(wh_id),
-                        Value::text(carrier),
-                        Value::text(&tracking),
-                        Value::text(ship_st),
-                        Value::Int64(shipped_ms),
-                        Value::Int64(delivered_ms),
-                        Value::Int64(updated_ms),
-                    ],
-                )?;
-                next_ship_id += 1;
-            }
+        if status == "shipped" || status == "delivered" {
+            let wh_id = (*oid % WAREHOUSES.len() as i64) + 1;
+            let carrier = CARRIERS[rng.range(CARRIERS.len())];
+            let prefix = match carrier {
+                "DHL Express" => "DHL",
+                "UPS Standard" => "UPS",
+                "DPD Parcel" => "DPD",
+                _ => "FDX",
+            };
+            let tracking = format!("RZ-{prefix}-{oid:07}");
+            let ship_st = if status == "delivered" {
+                "delivered"
+            } else if rng.range(3) == 0 {
+                "out_for_delivery"
+            } else {
+                "in_transit"
+            };
+            let shipped_ms = ts;
+            let delivered_ms = if status == "delivered" {
+                ts + 172_800_000
+            } else {
+                0
+            };
+            let updated_ms = if delivered_ms > 0 {
+                delivered_ms
+            } else {
+                shipped_ms + 43_200_000
+            };
+            ship_rows.push(vec![
+                Value::Int64(next_ship_id),
+                Value::Int64(*oid),
+                Value::Int64(wh_id),
+                Value::text(carrier),
+                Value::text(&tracking),
+                Value::text(ship_st),
+                Value::Int64(shipped_ms),
+                Value::Int64(delivered_ms),
+                Value::Int64(updated_ms),
+            ]);
+            next_ship_id += 1;
         }
-        conn.commit()?;
     }
+    db.bulk_load("order_events", ev_rows)?;
+    db.bulk_load("shipments", ship_rows)?;
 
     // 5. Product reviews (realistic rating mix + moderation states)
     let num_products = prod_stocks.len().max(1);
     let num_users = users_meta.len().max(1);
     let num_reviews = (num_products * 2).min(10_000);
-    let ins_rev = db.prepare("INSERT INTO reviews VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
     let mut rev_id = 1i64;
-    for chunk_start in (0..num_reviews).step_by(BATCH) {
-        let chunk_end = (chunk_start + BATCH).min(num_reviews);
-        conn.begin()?;
-        for i in chunk_start..chunk_end {
+    db.bulk_load(
+        "reviews",
+        (0..num_reviews).map(|i| {
             // Ensure first 200 products always have multiple reviews for demo browsing.
             let pid = if i < 400 {
                 ((i % 200) % num_products + 1) as i64
@@ -1088,25 +1022,22 @@ pub fn ensure_extended_seed(db: &Database) -> Result<()> {
                 92..=96 => "pending",
                 _ => "hidden",
             };
-            let ts = base_ts_ms + (rev_id * 60_000);
-            conn.execute_prepared(
-                &ins_rev,
-                &[
-                    Value::Int64(rev_id),
-                    Value::Int64(pid),
-                    Value::Int64(uid),
-                    Value::Int64(rating),
-                    Value::text(title),
-                    Value::text(body),
-                    Value::Bool(verified),
-                    Value::text(status),
-                    Value::Int64(ts),
-                ],
-            )?;
+            let id = rev_id;
             rev_id += 1;
-        }
-        conn.commit()?;
-    }
+            let ts = base_ts_ms + (id * 60_000);
+            vec![
+                Value::Int64(id),
+                Value::Int64(pid),
+                Value::Int64(uid),
+                Value::Int64(rating),
+                Value::text(title),
+                Value::text(body),
+                Value::Bool(verified),
+                Value::text(status),
+                Value::Int64(ts),
+            ]
+        }),
+    )?;
 
     ensure_product_events_seed(db)?;
     Ok(())

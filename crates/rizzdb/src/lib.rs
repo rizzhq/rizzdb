@@ -44,7 +44,7 @@ pub mod vfs {
     };
 }
 pub use metrics::DatabaseMetrics;
-pub use rizzdb_core::{DataType, Error, Json, Result, Timestamp, Value};
+pub use rizzdb_core::{DataType, Error, Json, JsonScalarRef, Result, Timestamp, Value};
 pub use rizzdb_events as events;
 pub use rizzdb_query::{
     Expr, FacetBy, FacetPath, FacetQuery, JsonFacetRange, Order, QueryMemoryPool, ResultSet,

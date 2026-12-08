@@ -27,7 +27,7 @@ pub use json::{
     MAX_SHREDDED_PATHS, ShreddedJson, ShreddedSubcolumn, coerce_shredded_scalar, json_extract_bool,
     json_extract_f64, json_extract_i64, json_extract_path, json_extract_raw, json_extract_scalar,
     json_extract_text, json_extract_typed, json_flatten_scalars, json_for_each_scalar,
-    json_scalar_value, reconstruct_json_row, shred_json_batch,
+    json_from_flat_object, json_scalar_value, reconstruct_json_row, shred_json_batch,
 };
 pub use key::{IndexColumn, Key};
 pub use like::{LikePattern, LikeToken, TextFilter};

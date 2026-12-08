@@ -998,6 +998,87 @@ fn write_json_str(out: &mut String, s: &str) {
     }
 }
 
+/// Writes one [`JsonScalarRef`] in canonical `serde_json` format into `out`.
+fn write_json_scalar_ref(out: &mut String, val: JsonScalarRef<'_>) -> Result<()> {
+    use std::fmt::Write as _;
+    match val {
+        JsonScalarRef::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        JsonScalarRef::Int64(n) => {
+            let _ = write!(out, "{n}");
+        }
+        JsonScalarRef::Float64(f) => {
+            let num = serde_json::Number::from_f64(f).ok_or_else(|| Error::InvalidJson {
+                message: format!("non-finite float in JSON object: {f}"),
+            })?;
+            let _ = write!(out, "{num}");
+        }
+        JsonScalarRef::Text(s) => write_json_str(out, s),
+    }
+    Ok(())
+}
+
+/// Builds a canonical flat [`Json`] object directly from `(key, scalar)` pairs without
+/// constructing a `serde_json::Map` or owned `String` keys/values.
+///
+/// Keys are emitted in canonical UTF-8 byte order (identical to `Json::from_value` over a
+/// `serde_json::Map`). If duplicate keys are supplied, the last entry wins.
+///
+/// # Errors
+///
+/// Returns `Error::InvalidJson` if any `Float64` field is `NaN` or infinite.
+pub fn json_from_flat_object(fields: &[(&str, JsonScalarRef<'_>)]) -> Result<Json> {
+    if fields.is_empty() {
+        return Ok(Json::from_canonical_string("{}".to_owned()));
+    }
+    let already_sorted_unique = fields.windows(2).all(|w| w[0].0 < w[1].0);
+    let est_len = 2 + fields.iter().map(|(k, _)| k.len() + 14).sum::<usize>();
+    let mut out = String::with_capacity(est_len);
+    out.push('{');
+    if already_sorted_unique {
+        for (idx, &(k, v)) in fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            write_json_str(&mut out, k);
+            out.push(':');
+            write_json_scalar_ref(&mut out, v)?;
+        }
+    } else {
+        // Sort indices by `(key, position)` so duplicate keys keep the last value (matching
+        // `serde_json::Map::insert`), using a stack buffer for typical small objects.
+        let mut stack_idx = [0usize; 32];
+        let mut heap_idx;
+        let order: &mut [usize] = if fields.len() <= stack_idx.len() {
+            for (i, slot) in stack_idx[..fields.len()].iter_mut().enumerate() {
+                *slot = i;
+            }
+            &mut stack_idx[..fields.len()]
+        } else {
+            heap_idx = (0..fields.len()).collect::<Vec<_>>();
+            &mut heap_idx
+        };
+        order.sort_unstable_by(|&a, &b| fields[a].0.cmp(fields[b].0).then_with(|| a.cmp(&b)));
+        let mut first = true;
+        for pos in 0..order.len() {
+            let idx = order[pos];
+            // Skip earlier entries of a duplicate key so last-wins matches `serde_json::Map`.
+            if pos + 1 < order.len() && fields[idx].0 == fields[order[pos + 1]].0 {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let (k, v) = fields[idx];
+            write_json_str(&mut out, k);
+            out.push(':');
+            write_json_scalar_ref(&mut out, v)?;
+        }
+    }
+    out.push('}');
+    Ok(Json::from_canonical_string(out))
+}
+
 /// Fast path for [`reconstruct_json_row`] when `residual` is `None` and every non-null subcolumn
 /// path is a single flat key already in strictly ascending UTF-8 byte order (the standard layout
 /// emitted by [`shred_json_batch`]). Avoids allocating a `serde_json::Map` (`BTreeMap`) and owned
@@ -1415,5 +1496,45 @@ mod tests {
                 .collect();
             assert_eq!(reconstruct_json_row(&sub_vals, None).unwrap(), **orig);
         }
+    }
+
+    #[test]
+    fn json_from_flat_object_matches_serde_json() {
+        assert_eq!(Json::from_flat_object(&[]).unwrap().as_str(), "{}");
+        // Unsorted keys with escapes, numbers, bools, and duplicate key (last wins).
+        let fields = [
+            ("form_factor", JsonScalarRef::Text("2.5\" SATA")),
+            ("capacity_tb", JsonScalarRef::Int64(4)),
+            ("dram", JsonScalarRef::Bool(true)),
+            ("ratio", JsonScalarRef::Float64(1.5)),
+            ("note", JsonScalarRef::Text("a\\b\nc")),
+            ("dram", JsonScalarRef::Bool(false)),
+        ];
+        let mut map = serde_json::Map::new();
+        for &(k, v) in &fields {
+            let sv = match v {
+                JsonScalarRef::Bool(b) => serde_json::Value::Bool(b),
+                JsonScalarRef::Int64(n) => serde_json::Value::from(n),
+                JsonScalarRef::Float64(f) => serde_json::Value::from(f),
+                JsonScalarRef::Text(s) => serde_json::Value::String(s.to_owned()),
+            };
+            map.insert(k.to_owned(), sv);
+        }
+        let expected = Json::from_value(&serde_json::Value::Object(map));
+        let got = Json::from_flat_object(&fields).unwrap();
+        assert_eq!(got, expected);
+
+        // Already-sorted keys fast path.
+        let sorted = [
+            ("a", JsonScalarRef::Int64(-7)),
+            ("b", JsonScalarRef::Bool(true)),
+            ("c", JsonScalarRef::Text("hello")),
+        ];
+        let got_sorted = Json::from_flat_object(&sorted).unwrap();
+        assert_eq!(got_sorted.as_str(), r#"{"a":-7,"b":true,"c":"hello"}"#);
+
+        // Non-finite floats are rejected.
+        assert!(Json::from_flat_object(&[("x", JsonScalarRef::Float64(f64::NAN))]).is_err());
+        assert!(Json::from_flat_object(&[("x", JsonScalarRef::Float64(f64::INFINITY))]).is_err());
     }
 }
