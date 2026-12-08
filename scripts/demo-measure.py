@@ -75,7 +75,7 @@ REQUESTS = (
     _get("search", "/api/products?q=headphones&limit=24"),
     _get("search-price", "/api/products?q=headphones&sort=price&limit=24"),
     _get("search-price-desc", "/api/products?q=headphones&sort=-price&limit=24"),
-    _get("search-page-3", "/api/products?q=wireless&sort=id&page=3&limit=24"),
+    _get("search-page-3", "/api/products?q=wireless&sort=id&after=2000&limit=24"),
     _get("suggest", "/api/suggest?q=head"),
     _get("product", "/api/products/123457?user_id=7"),
     _get("orders", "/api/orders?user_id=7&limit=30"),
@@ -121,7 +121,7 @@ BURST = (
     _get("burst-list-1", "/api/products?limit=24"),
     _get("burst-list-2", "/api/products?category=3&sort=-rating&limit=24"),
     _get("burst-list-3", "/api/products?category=5&min_price=5000&max_price=50000&limit=24"),
-    _get("burst-list-4", "/api/products?category=2&sort=price&page=5&limit=24"),
+    _get("burst-list-4", "/api/products?category=2&sort=price&after=20000_0&limit=24"),
 )
 BURSTS = 4
 MIB = 1024 * 1024

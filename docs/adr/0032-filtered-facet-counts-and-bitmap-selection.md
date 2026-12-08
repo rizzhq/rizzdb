@@ -172,3 +172,19 @@ In Phase 68 ([spec](../archive/phases/phase-68-demo-latencies.md)):
   ordered index when the table is column-primary and the entries to read are more than an
   eighth of its rows: one filtered scan of the column (`Txn::table_columns` with the range),
   whose rows are the same set.
+
+### 2026-12-08, ISS-czj2: keyset cursor pagination for `facet_rows`
+
+`Database::facet_rows_after` (`rizzdb_query::facet_rows_after`) extends `facet_rows` with an
+exclusive sort-key cursor `after: &[Value]` (matching `order_by` in arity and column types) so
+callers can paginate sorted facet results in O(limit) without `OFFSET`:
+
+- Bitmap bucket pruning (`page_by_values`) skips buckets strictly before `after[0]` and applies
+  `after[1..]` only inside the boundary bucket.
+- Primary-key walks (`walk_pk_sorted`) use `Txn::key_entries_within_range` with an exclusive
+  `KeyRange::from_values` bound instead of scanning from the start of the key tree.
+- Ordered-index walks (`walk_sorted`) narrow the index scan via `KeyRange::index_tuple`
+  (`dir_above = !reverse`, `inclusive = false`) so the seek jumps directly past `after`.
+- Column-only and residual-filter fallbacks skip rows not strictly after `after` while still
+  reporting the query's full `total`.
+

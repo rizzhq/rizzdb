@@ -106,23 +106,23 @@ fn carrier_prefix(carrier: &str) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CursorMode<T> {
+pub(crate) enum CursorMode<T> {
     First,
     After(T),
     Before(T),
 }
 
 impl<T> CursorMode<T> {
-    fn is_after(&self) -> bool {
+    pub(crate) fn is_after(&self) -> bool {
         matches!(self, Self::After(_))
     }
 
-    fn is_before(&self) -> bool {
+    pub(crate) fn is_before(&self) -> bool {
         matches!(self, Self::Before(_))
     }
 }
 
-fn parse_i64_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<i64> {
+pub(crate) fn parse_i64_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<i64> {
     if let Some(v) = after.and_then(|s| s.trim().parse::<i64>().ok()) {
         CursorMode::After(v)
     } else if let Some(v) = before.and_then(|s| s.trim().parse::<i64>().ok()) {
@@ -132,7 +132,10 @@ fn parse_i64_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<i64
     }
 }
 
-fn parse_stock_id_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<(i64, i64)> {
+pub(crate) fn parse_i64_pair_cursor(
+    after: Option<&str>,
+    before: Option<&str>,
+) -> CursorMode<(i64, i64)> {
     let parse_pair = |s: &str| -> Option<(i64, i64)> {
         let (a, b) = s.trim().split_once('_')?;
         Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?))
@@ -146,7 +149,40 @@ fn parse_stock_id_cursor(after: Option<&str>, before: Option<&str>) -> CursorMod
     }
 }
 
-fn parse_rank_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<usize> {
+fn parse_stock_id_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<(i64, i64)> {
+    parse_i64_pair_cursor(after, before)
+}
+
+/// Parses a featured-sort cursor (`"{in_stock_bucket}_{rating_tenths}_{id}"`), where
+/// `in_stock_bucket` is `1` (in stock) or `0` (out of stock).
+pub(crate) fn parse_featured_cursor(
+    after: Option<&str>,
+    before: Option<&str>,
+) -> CursorMode<(bool, i64, i64)> {
+    let parse_triple = |s: &str| -> Option<(bool, i64, i64)> {
+        let mut parts = s.trim().split('_');
+        let bucket = match parts.next()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        let rating = parts.next()?.parse::<i64>().ok()?;
+        let id = parts.next()?.parse::<i64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((bucket, rating, id))
+    };
+    if let Some(v) = after.and_then(parse_triple) {
+        CursorMode::After(v)
+    } else if let Some(v) = before.and_then(parse_triple) {
+        CursorMode::Before(v)
+    } else {
+        CursorMode::First
+    }
+}
+
+pub(crate) fn parse_rank_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<usize> {
     let parse_rank = |s: &str| -> Option<usize> { s.trim().strip_prefix("r_")?.parse().ok() };
     if let Some(v) = after.and_then(parse_rank) {
         CursorMode::After(v)
@@ -158,7 +194,7 @@ fn parse_rank_cursor(after: Option<&str>, before: Option<&str>) -> CursorMode<us
 }
 
 /// Computes row display order and `(has_more, has_prev)` from a `LIMIT (lim + 1)` keyset query.
-fn cursor_row_order(
+pub(crate) fn cursor_row_order(
     row_count: usize,
     lim: usize,
     total: usize,
@@ -619,29 +655,80 @@ impl ShopApp {
 
     // ==================== PRODUCT REVIEWS ====================
 
-    /// Lists published reviews and rating histogram for `product_id`.
-    pub fn list_product_reviews(&self, product_id: i64, limit: usize) -> Result<serde_json::Value> {
+    /// Lists published reviews and rating histogram for `product_id` using keyset cursor
+    /// pagination (`r.id DESC`, no `OFFSET`).
+    pub fn list_product_reviews(
+        &self,
+        product_id: i64,
+        after: Option<&str>,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
         let lim = limit.clamp(1, 50);
+        let fetch_lim = lim + 1;
+
+        let summary_sql = format!(
+            "SELECT rating, COUNT(*) AS cnt \
+             FROM reviews \
+             WHERE product_id = {product_id} AND status = 'published' \
+             GROUP BY rating"
+        );
+        let sum_rs = self.timed_query(&summary_sql, &mut traces)?;
+        let mut hist = [0usize; 5];
+        let mut total = 0usize;
+        let mut sum_r = 0i64;
+        for row in sum_rs.iter() {
+            let rating = row.get_i64("rating")?.unwrap_or(5).clamp(1, 5);
+            let cnt = usize::try_from(row.get_i64("cnt")?.unwrap_or(0)).unwrap_or(0);
+            hist[(rating - 1) as usize] += cnt;
+            total += cnt;
+            sum_r += rating * (cnt as i64);
+        }
+        let avg = if total == 0 {
+            0.0
+        } else {
+            ((sum_r as f64 / total as f64) * 10.0).round() / 10.0
+        };
+
+        let cursor = parse_i64_cursor(after, before);
+        let mut conds = vec![
+            format!("r.product_id = {product_id}"),
+            "r.status = 'published'".to_owned(),
+        ];
+        let order_dir = match cursor {
+            CursorMode::First => "DESC",
+            CursorMode::After(id) => {
+                conds.push(format!("r.id < {id}"));
+                "DESC"
+            }
+            CursorMode::Before(id) => {
+                conds.push(format!("r.id > {id}"));
+                "ASC"
+            }
+        };
         let sql = format!(
             "SELECT r.id, r.product_id, r.user_id, r.rating, r.title, r.body, \
                     r.verified_purchase, r.status, r.created_at_ms, \
                     u.name AS user_name, u.city AS user_city \
              FROM reviews r \
              JOIN users u ON u.id = r.user_id \
-             WHERE r.product_id = {product_id} AND r.status = 'published' \
-             ORDER BY r.id DESC LIMIT {lim}"
+             WHERE {} \
+             ORDER BY r.id {order_dir} LIMIT {fetch_lim}",
+            conds.join(" AND ")
         );
         let rs = self.timed_query(&sql, &mut traces)?;
-        let mut reviews = Vec::with_capacity(rs.len());
-        let mut hist = [0usize; 5];
-        let mut sum_r = 0i64;
-        for row in rs.iter() {
+        let (row_indices, has_more, has_prev) =
+            cursor_row_order(rs.len(), lim, total, cursor.is_after(), cursor.is_before());
+        let mut reviews = Vec::with_capacity(row_indices.len());
+        let mut ids = Vec::with_capacity(row_indices.len());
+        for idx in row_indices {
+            let row = rs.row(idx);
+            let id = row.get_i64("id")?.unwrap_or(0);
             let rating = row.get_i64("rating")?.unwrap_or(5).clamp(1, 5);
-            hist[(rating - 1) as usize] += 1;
-            sum_r += rating;
+            ids.push(id);
             reviews.push(json!({
-                "id": row.get_i64("id")?,
+                "id": id,
                 "product_id": row.get_i64("product_id")?,
                 "user_id": row.get_i64("user_id")?,
                 "user_name": row.get_str("user_name")?,
@@ -653,14 +740,25 @@ impl ShopApp {
                 "created_at_ms": row.get_i64("created_at_ms")?,
             }));
         }
-        let avg = if reviews.is_empty() {
-            0.0
+        let next_cursor = if has_more {
+            ids.last().map(ToString::to_string)
         } else {
-            ((sum_r as f64 / reviews.len() as f64) * 10.0).round() / 10.0
+            None
+        };
+        let prev_cursor = if has_prev {
+            ids.first().map(ToString::to_string)
+        } else {
+            None
         };
         Ok(json!({
             "product_id": product_id,
-            "count": reviews.len(),
+            "total": total,
+            "count": total,
+            "limit": lim,
+            "has_more": has_more,
+            "has_prev": has_prev,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
             "avg_rating": avg,
             "histogram": {
                 "5": hist[4],

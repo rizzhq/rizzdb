@@ -386,8 +386,8 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
             .all(|p| p["category_id"] == 8 && p["brand"] == "NordTech")
     );
 
-    // "Featured" lists in-stock products first: the page that holds the boundary has in-stock
-    // products, then sold-out ones, each part by rating (descending).
+    // "Featured" lists in-stock products first, then sold-out ones, each part by rating DESC,
+    // id DESC, walked end-to-end with keyset cursors (zero OFFSET, no ?page=).
     let (st, first) = http_json(
         &mut reader,
         &mut writer,
@@ -396,43 +396,226 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         None,
     );
     assert_eq!(st, 200);
+    assert!(
+        first.get("page").is_none(),
+        "page field must be removed: {first}"
+    );
+    let total_all = first["total"].as_u64().unwrap();
     let in_stock_total = first["facets"]["in_stock"]["true"].as_u64().unwrap();
     let sold_out_total = first["facets"]["in_stock"]["false"].as_u64().unwrap();
     assert!(
         in_stock_total > 0 && sold_out_total > 0,
         "the seed has both"
     );
+    assert_eq!(first["has_prev"], false);
+    assert_eq!(first["has_more"], true);
+    assert!(first["next_cursor"].as_str().is_some());
+
+    // Walk every page via `after=next_cursor`, verifying the exact in-stock -> sold-out boundary
+    // and round-trip `before=prev_cursor` across the boundary page.
+    let mut all_featured: Vec<serde_json::Value> = Vec::new();
+    let mut cur_resp = first;
+    let mut boundary_prev_cursor: Option<String> = None;
+    let mut page_before_boundary_ids: Vec<i64> = Vec::new();
+    loop {
+        let items = cur_resp["items"].as_array().unwrap();
+        let prev_len = all_featured.len() as u64;
+        if prev_len < in_stock_total && prev_len + items.len() as u64 > in_stock_total {
+            boundary_prev_cursor = cur_resp["prev_cursor"].as_str().map(str::to_owned);
+        }
+        if prev_len + items.len() as u64 <= in_stock_total {
+            page_before_boundary_ids = items.iter().map(|p| p["id"].as_i64().unwrap()).collect();
+        }
+        all_featured.extend(items.iter().cloned());
+        if cur_resp["has_more"].as_bool() != Some(true) {
+            assert!(cur_resp["next_cursor"].is_null());
+            break;
+        }
+        let next = cur_resp["next_cursor"].as_str().unwrap().to_owned();
+        let (st, next_resp) = http_json(
+            &mut reader,
+            &mut writer,
+            "GET",
+            &format!("/api/products?limit=50&after={next}"),
+            None,
+        );
+        assert_eq!(st, 200);
+        cur_resp = next_resp;
+    }
+    assert_eq!(all_featured.len() as u64, total_all);
+    let in_stock_n = usize::try_from(in_stock_total).unwrap();
     assert!(
-        first["items"]
-            .as_array()
-            .unwrap()
+        all_featured[..in_stock_n]
             .iter()
             .all(|p| p["in_stock"] == true)
     );
-    let page = in_stock_total / 50 + 1;
-    let (st, edge) = http_json(
+    assert!(
+        all_featured[in_stock_n..]
+            .iter()
+            .all(|p| p["in_stock"] == false)
+    );
+    for part in [&all_featured[..in_stock_n], &all_featured[in_stock_n..]] {
+        let keys: Vec<(i64, i64)> = part
+            .iter()
+            .map(|p| {
+                (
+                    p["rating_tenths"].as_i64().unwrap(),
+                    p["id"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert!(
+            keys.windows(2).all(|w| w[0] > w[1]),
+            "featured order violated"
+        );
+    }
+    if let Some(prev_cur) = boundary_prev_cursor {
+        let (st, back) = http_json(
+            &mut reader,
+            &mut writer,
+            "GET",
+            &format!("/api/products?limit=50&before={prev_cur}"),
+            None,
+        );
+        assert_eq!(st, 200);
+        let back_ids: Vec<i64> = back["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(back_ids, page_before_boundary_ids);
+    }
+
+    // Forward + backward keyset round-trip across SQL sorts, JSON spec filters, FTS BM25, and
+    // FTS explicit sort.
+    for query in [
+        "/api/products?category=1&sort=price&limit=7",
+        "/api/products?category=1&sort=-price&limit=7",
+        "/api/products?category=1&sort=rating&limit=7",
+        "/api/products?category=1&sort=id&limit=7",
+        "/api/products?category=1&s2=32+GB,64+GB&sort=price&limit=4",
+        "/api/products?category=1&s2=32+GB,64+GB&sort=featured&limit=4",
+        "/api/products?q=wireless&limit=5",
+        "/api/products?q=wireless&sort=price&limit=5",
+        "/api/products?q=wireless&sort=id&limit=5",
+    ] {
+        let (st, p1) = http_json(&mut reader, &mut writer, "GET", query, None);
+        assert_eq!(st, 200, "query={query}");
+        let p1_ids: Vec<i64> = p1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_i64().unwrap())
+            .collect();
+        assert!(!p1_ids.is_empty(), "query={query}");
+        if p1["has_more"].as_bool() == Some(true) {
+            let next = p1["next_cursor"].as_str().unwrap();
+            let (st, p2) = http_json(
+                &mut reader,
+                &mut writer,
+                "GET",
+                &format!("{query}&after={next}"),
+                None,
+            );
+            assert_eq!(st, 200, "p2 query={query}");
+            let p2_ids: Vec<i64> = p2["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["id"].as_i64().unwrap())
+                .collect();
+            assert!(!p2_ids.is_empty(), "p2 empty for {query}");
+            assert!(
+                p1_ids.iter().all(|id| !p2_ids.contains(id)),
+                "pages must not overlap for {query}: {p1_ids:?} vs {p2_ids:?}"
+            );
+            assert_eq!(p2["has_prev"], true, "p2 has_prev for {query}");
+            let prev = p2["prev_cursor"].as_str().unwrap();
+            let (st, back) = http_json(
+                &mut reader,
+                &mut writer,
+                "GET",
+                &format!("{query}&before={prev}"),
+                None,
+            );
+            assert_eq!(st, 200, "back query={query}");
+            let back_ids: Vec<i64> = back["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(back_ids, p1_ids, "before round-trip for {query}");
+        }
+    }
+
+    // Product reviews cursor pagination (submit 3 reviews on product 1 and walk with limit=2).
+    for i in 0..3 {
+        let (st, _) = http_json(
+            &mut reader,
+            &mut writer,
+            "POST",
+            "/api/products/1/reviews",
+            Some(&serde_json::json!({
+                "user_id": 42,
+                "rating": 5 - (i % 2),
+                "title": format!("Cursor review {i}"),
+                "body": "Great product performance."
+            })),
+        );
+        assert_eq!(st, 201);
+    }
+    let (st, rv1) = http_json(
         &mut reader,
         &mut writer,
         "GET",
-        &format!("/api/products?limit=50&page={page}"),
+        "/api/products/1/reviews?limit=2",
         None,
     );
     assert_eq!(st, 200);
-    let items = edge["items"].as_array().unwrap();
-    let flags: Vec<bool> = items
+    assert!(rv1["total"].as_u64().unwrap() >= 3);
+    assert_eq!(rv1["count"], rv1["total"]);
+    assert_eq!(rv1["has_more"], true);
+    let rv_next = rv1["next_cursor"].as_str().unwrap();
+    let (st, rv2) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        &format!("/api/products/1/reviews?limit=2&after={rv_next}"),
+        None,
+    );
+    assert_eq!(st, 200);
+    let rv1_ids: Vec<i64> = rv1["reviews"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|p| p["in_stock"].as_bool().unwrap())
+        .map(|r| r["id"].as_i64().unwrap())
         .collect();
-    let in_stock_here = usize::try_from(in_stock_total % 50).unwrap();
-    assert!(flags[..in_stock_here].iter().all(|f| *f), "{flags:?}");
-    assert!(flags[in_stock_here..].iter().all(|f| !*f), "{flags:?}");
-    for part in [&items[..in_stock_here], &items[in_stock_here..]] {
-        let ratings: Vec<i64> = part
-            .iter()
-            .map(|p| p["rating_tenths"].as_i64().unwrap())
-            .collect();
-        assert!(ratings.windows(2).all(|w| w[0] >= w[1]), "{ratings:?}");
-    }
+    let rv2_ids: Vec<i64> = rv2["reviews"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert!(!rv2_ids.is_empty());
+    assert!(rv1_ids.iter().all(|id| !rv2_ids.contains(id)));
+    let rv_prev = rv2["prev_cursor"].as_str().unwrap();
+    let (st, rv_back) = http_json(
+        &mut reader,
+        &mut writer,
+        "GET",
+        &format!("/api/products/1/reviews?limit=2&before={rv_prev}"),
+        None,
+    );
+    assert_eq!(st, 200);
+    let rv_back_ids: Vec<i64> = rv_back["reviews"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(rv_back_ids, rv1_ids);
 
     // 7. Product detail (records view event) + transactional checkout decrements stock.
     let (st, stock_page) = http_json(

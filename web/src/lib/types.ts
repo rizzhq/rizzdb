@@ -98,7 +98,6 @@ export interface StoreFilter {
   b: Record<"b1" | "b2" | "b3", boolean | null>;
   q: string;
   sort: string;
-  page: number;
   limit: number;
 }
 

@@ -110,7 +110,7 @@ export function FacetSidebar({
                 onChange={(e) => {
                   const checked = (e.currentTarget as HTMLInputElement).checked;
                   onUpdateFilter(
-                    (f) => ({ ...f, in_stock: checked ? true : null, page: 1 }),
+                    (f) => ({ ...f, in_stock: checked ? true : null }),
                     { filter: "in_stock", value: checked ? "true" : "all" },
                   );
                 }}
@@ -140,7 +140,7 @@ export function FacetSidebar({
                     const raw = (e.currentTarget as HTMLInputElement).value;
                     const v = raw === "" ? null : parseFloat(raw);
                     onUpdateFilter(
-                      (f) => ({ ...f, min_price: Number.isNaN(v as number) ? null : v, page: 1 }),
+                      (f) => ({ ...f, min_price: Number.isNaN(v as number) ? null : v }),
                       { filter: "min_price", value: raw },
                     );
                   }}
@@ -154,7 +154,7 @@ export function FacetSidebar({
                     const raw = (e.currentTarget as HTMLInputElement).value;
                     const v = raw === "" ? null : parseFloat(raw);
                     onUpdateFilter(
-                      (f) => ({ ...f, max_price: Number.isNaN(v as number) ? null : v, page: 1 }),
+                      (f) => ({ ...f, max_price: Number.isNaN(v as number) ? null : v }),
                       { filter: "max_price", value: raw },
                     );
                   }}
@@ -176,8 +176,7 @@ export function FacetSidebar({
                               ...f,
                               min_price: active ? null : b.min,
                               max_price: active ? null : b.max,
-                              page: 1,
-                            }),
+                              }),
                             { filter: "price", value: b.label },
                           )
                         }
@@ -237,7 +236,7 @@ export function FacetSidebar({
                       checked={checked}
                       onChange={() =>
                         onUpdateFilter(
-                          (f) => ({ ...f, brands: toggleIn(f.brands, val), page: 1 }),
+                          (f) => ({ ...f, brands: toggleIn(f.brands, val) }),
                           { filter: "brand", value: val },
                         )
                       }
@@ -302,7 +301,6 @@ export function FacetSidebar({
                                   (f) => ({
                                     ...f,
                                     s: { ...f.s, [tf.key]: toggleIn(f.s[tf.key], v) },
-                                    page: 1,
                                   }),
                                   { filter: tf.label, value: v },
                                 )
@@ -339,7 +337,6 @@ export function FacetSidebar({
                                             : [v]
                                           : toggleIn(f.s[tf.key], v),
                                     },
-                                    page: 1,
                                   }),
                                   { filter: tf.label, value: v },
                                 )
@@ -395,8 +392,7 @@ export function FacetSidebar({
                                   min: Number.isNaN(v as number) ? null : v,
                                 },
                               },
-                              page: 1,
-                            }),
+                              }),
                             { filter: nf.label, value: `min:${raw}` },
                           );
                         }}
@@ -419,8 +415,7 @@ export function FacetSidebar({
                                   max: Number.isNaN(v as number) ? null : v,
                                 },
                               },
-                              page: 1,
-                            }),
+                              }),
                             { filter: nf.label, value: `max:${raw}` },
                           );
                         }}
@@ -455,7 +450,6 @@ export function FacetSidebar({
                           (f) => ({
                             ...f,
                             b: { ...f.b, [bf.key]: checked ? true : null },
-                            page: 1,
                           }),
                           { filter: bf.label, value: checked ? "true" : "any" },
                         );
@@ -499,7 +493,7 @@ export function FacetSidebar({
                       title={`${name} (${fmtInt(c.count)})`}
                       onClick={() =>
                         onUpdateFilter(
-                          (f) => ({ ...f, colors: toggleIn(f.colors, name), page: 1 }),
+                          (f) => ({ ...f, colors: toggleIn(f.colors, name) }),
                           { filter: "color", value: name },
                         )
                       }
@@ -542,7 +536,6 @@ export function FacetSidebar({
                           (f) => ({
                             ...f,
                             min_rating: active ? null : minVal,
-                            page: 1,
                           }),
                           { filter: "rating", value: r.label },
                         );
@@ -588,7 +581,6 @@ export function FacetSidebar({
                           (f) => ({
                             ...f,
                             warranties: toggleIn(f.warranties, months),
-                            page: 1,
                           }),
                           { filter: "warranty", value: `${months}m` },
                         )

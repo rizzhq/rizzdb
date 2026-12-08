@@ -73,7 +73,8 @@ pub use ast::*;
 pub use budget::QueryMemoryPool;
 pub use exec::{Trace, execute, execute_traced, run};
 pub use facets::{
-    FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets, facet_rows, facets,
+    FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets, facet_rows,
+    facet_rows_after, facets,
 };
 pub use join::{
     DEFAULT_JOIN_MEMORY_BUDGET, ExecConfig, execute_logical, execute_logical_with_config,

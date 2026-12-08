@@ -22,12 +22,11 @@ export function makeEmptyFilter(category: number | null = null): StoreFilter {
     b: { b1: null, b2: null, b3: null },
     q: "",
     sort: "featured",
-    page: 1,
     limit: 24,
   };
 }
 
-export function buildStoreApiParams(f: StoreFilter): URLSearchParams {
+export function buildStoreApiParams(f: StoreFilter, after?: string | null): URLSearchParams {
   const p = new URLSearchParams();
   if (f.category !== null) p.set("category", String(f.category));
   if (f.brands.length) p.set("brand", f.brands.join(","));
@@ -49,7 +48,7 @@ export function buildStoreApiParams(f: StoreFilter): URLSearchParams {
   }
   if (f.q.trim()) p.set("q", f.q.trim());
   if (f.sort && f.sort !== "featured") p.set("sort", f.sort);
-  p.set("page", String(f.page));
+  if (after) p.set("after", after);
   p.set("limit", String(f.limit));
   return p;
 }

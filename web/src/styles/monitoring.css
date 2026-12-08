@@ -1520,4 +1520,28 @@ details.log-attrs pre {
   gap: 6px;
 }
 
-
+.admin-pager {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 4px 2px;
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pager-btns {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.btn-sm {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+.btn-outline:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

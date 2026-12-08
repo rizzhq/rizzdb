@@ -14,6 +14,10 @@ use rizzdb::{
 };
 use serde_json::json;
 
+use crate::admin::{
+    CursorMode, cursor_row_order, parse_featured_cursor, parse_i64_cursor, parse_i64_pair_cursor,
+    parse_rank_cursor,
+};
 use crate::facets::{CATEGORY_SCHEMAS, COLORS, WARRANTIES, category_by_id, color_hex};
 use crate::seed::{BRANDS, CATEGORIES};
 
@@ -119,8 +123,10 @@ pub struct ProductFilter {
     pub q: Option<String>,
     /// Sort mode: `"featured"`, `"price"`, `"-price"`, `"rating"`, `"-rating"`, `"id"`, `"-id"`.
     pub sort: String,
-    /// 1-based page number.
-    pub page: usize,
+    /// Optional forward keyset cursor (`?after=`).
+    pub after: Option<String>,
+    /// Optional backward keyset cursor (`?before=`).
+    pub before: Option<String>,
     /// Page size (`1..=100`).
     pub limit: usize,
 }
@@ -606,20 +612,23 @@ impl ShopApp {
         }))
     }
 
-    /// Faceted catalog search, true disjunctive facet counts, sorting, and pagination.
+    /// Faceted catalog search, true disjunctive facet counts, sorting, and keyset cursor
+    /// pagination (no `OFFSET`).
+    #[allow(clippy::too_many_lines)]
     pub fn list_products(&self, f: &ProductFilter) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
         let limit = f.limit.clamp(1, 100);
-        let page = f.page.max(1);
-        let offset = (page - 1) * limit;
+        let fetch_lim = limit + 1;
+        let after = f.after.as_deref();
+        let before = f.before.as_deref();
 
         let raw_q = f.q.as_deref().unwrap_or("").trim();
         let tokens = fts_tokenize(raw_q, false);
 
-        // 0. If free-text query is present, resolve via native roaring-bitmap FtsIndex + prepared
-        //    PK point lookups (never a full-table LIKE or large IN scan!).
+        // 0. If free-text query is present, resolve via native roaring-bitmap FtsIndex +
+        //    `Database::facet_rows_after` (or bounded BM25 rank cursor for default relevance).
         if !tokens.is_empty() {
-            return self.list_products_fts(f, raw_q, page, limit, offset, &mut traces);
+            return self.list_products_fts(f, raw_q, limit, &mut traces);
         }
 
         // 1. Compute true disjunctive facet counts + total matched products via native [Bitmap].
@@ -628,8 +637,11 @@ impl ShopApp {
         if total == 0 {
             return Ok(json!({
                 "total": 0,
-                "page": page,
                 "limit": limit,
+                "has_more": false,
+                "has_prev": false,
+                "next_cursor": serde_json::Value::Null,
+                "prev_cursor": serde_json::Value::Null,
                 "facet_path": facet_path_label,
                 "items": [],
                 "facets": facets_json,
@@ -637,171 +649,431 @@ impl ShopApp {
             }));
         }
 
-        // 2. Paginated products:
-        //    - When no JSON spec filter is active, run SQL ORDER BY ... LIMIT/OFFSET (hits
-        //      OrderedIndex keep=first/last or chunked early-stopping filter-limit with zero tie
-        //      expansion thanks to trailing `id`).
-        //    - When category JSON spec filters are active, use `Database::facet_rows` so the
-        //      `idx_products_specs` JsonBitmap index intersects with `idx_products_facets`
-        //      directly without scanning the category.
-        let order_by_sql = match f.sort.as_str() {
-            "price" => "price_cents ASC, id ASC",
-            "-price" => "price_cents DESC, id DESC",
-            "rating" => "rating_tenths ASC, id ASC",
-            "-rating" => "rating_tenths DESC, id DESC",
-            "id" => "id ASC",
-            "-id" => "id DESC",
-            _ => "rating_tenths DESC, id DESC",
-        };
-        let order_by_slice: &[(&str, Order)] = match f.sort.as_str() {
-            "price" => &[("price_cents", Order::Asc), ("id", Order::Asc)],
-            "-price" => &[("price_cents", Order::Desc), ("id", Order::Desc)],
-            "rating" => &[("rating_tenths", Order::Asc), ("id", Order::Asc)],
-            "-rating" => &[("rating_tenths", Order::Desc), ("id", Order::Desc)],
-            "id" => &[("id", Order::Asc)],
-            "-id" => &[("id", Order::Desc)],
-            _ => &[("rating_tenths", Order::Desc), ("id", Order::Desc)],
-        };
-
-        // "Featured" (the default sort) lists in-stock products first, then the sold-out ones,
-        // each by rating: the page is cut at the in-stock count (the facet count of
-        // `in_stock = true`), and each part is an early-stopping ordered read with `in_stock` as
-        // its filter, so no extra index is needed.
-        let featured = !matches!(
-            f.sort.as_str(),
-            "price" | "-price" | "rating" | "-rating" | "id" | "-id"
-        );
-        let parts: Vec<(ProductFilter, usize, usize)> = if featured && f.in_stock.is_none() {
-            let in_stock_total = facets_json["in_stock"]["true"]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            let end = offset + limit;
-            let mut parts = Vec::new();
-            if offset < in_stock_total {
-                let mut g = f.clone();
-                g.in_stock = Some(true);
-                parts.push((g, end.min(in_stock_total) - offset, offset));
-            }
-            if end > in_stock_total {
-                let mut g = f.clone();
-                g.in_stock = Some(false);
-                let skip = offset.saturating_sub(in_stock_total);
-                parts.push((g, end - offset.max(in_stock_total), skip));
-            }
-            parts
-        } else {
-            vec![(f.clone(), limit, offset)]
-        };
-
+        // 2. Keyset-paginated products (no OFFSET):
+        //    - Without JSON spec filters: SQL `ORDER BY ... LIMIT (limit + 1)` with composite
+        //      keyset OR bounds pushed into ordered indexes / PK.
+        //    - With JSON spec filters: `Database::facet_rows_after` intersecting
+        //      `idx_products_facets ∩ idx_products_specs` with O(limit) ordered/PK/bucket seeks.
         let use_json_facet_rows = has_spec_filters(f);
-        let mut items = Vec::with_capacity(limit);
-        for (part_filter, part_limit, part_offset) in parts {
-            if use_json_facet_rows {
-                let part_fq = product_facet_query(&part_filter, None);
-                let t0 = Instant::now();
-                let (res, profile) = rizzdb::profile::capture(|| {
-                    self.db.facet_rows(
-                        &part_fq,
-                        PRODUCT_COLUMNS,
-                        order_by_slice,
-                        part_offset,
-                        part_limit,
+        let (raw_items, is_after, is_before) = match f.sort.as_str() {
+            "price" | "-price" => {
+                let base_asc = f.sort == "price";
+                let cursor = parse_i64_pair_cursor(after, before);
+                let (query_asc, extra_sql, after_vals) = match cursor {
+                    CursorMode::First => (base_asc, None, Vec::new()),
+                    CursorMode::After((p, id)) => {
+                        let op = if base_asc { ">" } else { "<" };
+                        (
+                            base_asc,
+                            Some(format!(
+                                "(price_cents {op} {p} OR (price_cents = {p} AND id {op} {id}))"
+                            )),
+                            vec![Value::Int64(p), Value::Int64(id)],
+                        )
+                    }
+                    CursorMode::Before((p, id)) => {
+                        let op = if base_asc { "<" } else { ">" };
+                        (
+                            !base_asc,
+                            Some(format!(
+                                "(price_cents {op} {p} OR (price_cents = {p} AND id {op} {id}))"
+                            )),
+                            vec![Value::Int64(p), Value::Int64(id)],
+                        )
+                    }
+                };
+                let (order_sql, order_slice): (&str, &[(&str, Order)]) = if query_asc {
+                    (
+                        "price_cents ASC, id ASC",
+                        &[("price_cents", Order::Asc), ("id", Order::Asc)],
                     )
-                });
-                let trace_sql = format!(
-                    "FACET ROWS products (specs JSON bitmap) ORDER BY {order_by_sql} LIMIT {part_limit} OFFSET {part_offset}"
-                );
-                let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-                let start_unix_ns = crate::otel::unix_ns_at(t0);
-                let (_, rs) = match res {
-                    Ok(ok) => ok,
-                    Err(e) => {
-                        crate::otel::push_request_trace(
-                            QueryTrace {
-                                sql: trace_sql,
-                                ms,
-                                start_unix_ns,
-                                profile: Some(profile),
-                                plan: Some(format!("ERROR: {e}")),
-                                ..Default::default()
-                            }
-                            .to_json(),
-                        );
-                        return Err(e);
-                    }
+                } else {
+                    (
+                        "price_cents DESC, id DESC",
+                        &[("price_cents", Order::Desc), ("id", Order::Desc)],
+                    )
                 };
-                let trace = QueryTrace {
-                    sql: trace_sql,
-                    ms,
-                    start_unix_ns,
-                    profile: Some(profile),
-                    rows: rs.len(),
-                    plan: Some("FacetRows (idx_products_facets ∩ idx_products_specs)".to_owned()),
-                    rows_fetched: Some(rs.len()),
-                    ..Default::default()
-                };
-                crate::otel::push_request_trace(trace.to_json());
-                traces.push(trace);
-                for row in rs.iter() {
-                    items.push(product_row_to_json(row)?);
-                }
-            } else {
-                let where_part = build_product_where(&part_filter);
-                let list_sql = format!(
-                    "SELECT id, sku, name, category_id, brand, color, warranty_months, \
-                            price_cents, stock, in_stock, rating_tenths, specs \
-                     FROM products{where_part} ORDER BY {order_by_sql} LIMIT {part_limit} OFFSET {part_offset}"
-                );
-                let t0 = Instant::now();
-                let (res, profile) =
-                    rizzdb::profile::capture(|| self.db.query_with_stats(&list_sql));
-                let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-                let start_unix_ns = crate::otel::unix_ns_at(t0);
-                let (rs, stats) = match res {
-                    Ok(ok) => ok,
-                    Err(e) => {
-                        crate::otel::push_request_trace(
-                            QueryTrace {
-                                sql: list_sql,
-                                ms,
-                                start_unix_ns,
-                                profile: Some(profile),
-                                plan: Some(format!("ERROR: {e}")),
-                                ..Default::default()
-                            }
-                            .to_json(),
-                        );
-                        return Err(e);
-                    }
-                };
-                let trace = QueryTrace {
-                    sql: list_sql,
-                    ms,
-                    start_unix_ns,
-                    profile: Some(profile),
-                    rows: rs.len(),
-                    plan: Some(stats.plan),
-                    rows_fetched: Some(stats.rows_fetched),
-                    ordered_entries_asked: Some(stats.ordered_entries_asked),
-                };
-                crate::otel::push_request_trace(trace.to_json());
-                traces.push(trace);
-                for row in rs.iter() {
-                    items.push(product_row_to_json(row)?);
-                }
+                let rows = self.fetch_product_slice(
+                    f,
+                    use_json_facet_rows,
+                    order_sql,
+                    order_slice,
+                    extra_sql.as_deref(),
+                    &after_vals,
+                    fetch_lim,
+                    &mut traces,
+                )?;
+                (rows, cursor.is_after(), cursor.is_before())
             }
-        }
+            "rating" | "-rating" => {
+                let base_asc = f.sort == "rating";
+                let cursor = parse_i64_pair_cursor(after, before);
+                let (query_asc, extra_sql, after_vals) = match cursor {
+                    CursorMode::First => (base_asc, None, Vec::new()),
+                    CursorMode::After((r, id)) => {
+                        let op = if base_asc { ">" } else { "<" };
+                        (
+                            base_asc,
+                            Some(format!(
+                                "(rating_tenths {op} {r} OR (rating_tenths = {r} AND id {op} {id}))"
+                            )),
+                            vec![Value::Int64(r), Value::Int64(id)],
+                        )
+                    }
+                    CursorMode::Before((r, id)) => {
+                        let op = if base_asc { "<" } else { ">" };
+                        (
+                            !base_asc,
+                            Some(format!(
+                                "(rating_tenths {op} {r} OR (rating_tenths = {r} AND id {op} {id}))"
+                            )),
+                            vec![Value::Int64(r), Value::Int64(id)],
+                        )
+                    }
+                };
+                let (order_sql, order_slice): (&str, &[(&str, Order)]) = if query_asc {
+                    (
+                        "rating_tenths ASC, id ASC",
+                        &[("rating_tenths", Order::Asc), ("id", Order::Asc)],
+                    )
+                } else {
+                    (
+                        "rating_tenths DESC, id DESC",
+                        &[("rating_tenths", Order::Desc), ("id", Order::Desc)],
+                    )
+                };
+                let rows = self.fetch_product_slice(
+                    f,
+                    use_json_facet_rows,
+                    order_sql,
+                    order_slice,
+                    extra_sql.as_deref(),
+                    &after_vals,
+                    fetch_lim,
+                    &mut traces,
+                )?;
+                (rows, cursor.is_after(), cursor.is_before())
+            }
+            "id" | "-id" => {
+                let base_asc = f.sort == "id";
+                let cursor = parse_i64_cursor(after, before);
+                let (query_asc, extra_sql, after_vals) = match cursor {
+                    CursorMode::First => (base_asc, None, Vec::new()),
+                    CursorMode::After(id) => {
+                        let op = if base_asc { ">" } else { "<" };
+                        (
+                            base_asc,
+                            Some(format!("id {op} {id}")),
+                            vec![Value::Int64(id)],
+                        )
+                    }
+                    CursorMode::Before(id) => {
+                        let op = if base_asc { "<" } else { ">" };
+                        (
+                            !base_asc,
+                            Some(format!("id {op} {id}")),
+                            vec![Value::Int64(id)],
+                        )
+                    }
+                };
+                let (order_sql, order_slice): (&str, &[(&str, Order)]) = if query_asc {
+                    ("id ASC", &[("id", Order::Asc)])
+                } else {
+                    ("id DESC", &[("id", Order::Desc)])
+                };
+                let rows = self.fetch_product_slice(
+                    f,
+                    use_json_facet_rows,
+                    order_sql,
+                    order_slice,
+                    extra_sql.as_deref(),
+                    &after_vals,
+                    fetch_lim,
+                    &mut traces,
+                )?;
+                (rows, cursor.is_after(), cursor.is_before())
+            }
+            _ => {
+                // "Featured" (default): in-stock first, then out-of-stock, each ordered by
+                // `rating_tenths DESC, id DESC` (reversed for `before`).
+                let cursor = parse_featured_cursor(after, before);
+                let mut rows = Vec::with_capacity(fetch_lim);
+                let run_part = |stock_val: bool,
+                                query_asc: bool,
+                                keyset: Option<(i64, i64)>,
+                                part_lim: usize,
+                                traces: &mut Vec<QueryTrace>|
+                 -> Result<Vec<serde_json::Value>> {
+                    let mut g = f.clone();
+                    g.in_stock = Some(stock_val);
+                    let (order_sql, order_slice): (&str, &[(&str, Order)]) = if query_asc {
+                        (
+                            "rating_tenths ASC, id ASC",
+                            &[("rating_tenths", Order::Asc), ("id", Order::Asc)],
+                        )
+                    } else {
+                        (
+                            "rating_tenths DESC, id DESC",
+                            &[("rating_tenths", Order::Desc), ("id", Order::Desc)],
+                        )
+                    };
+                    let (extra_sql, after_vals) = match keyset {
+                        Some((r, id)) => {
+                            let op = if query_asc { ">" } else { "<" };
+                            (
+                                Some(format!(
+                                    "(rating_tenths {op} {r} OR (rating_tenths = {r} AND id {op} {id}))"
+                                )),
+                                vec![Value::Int64(r), Value::Int64(id)],
+                            )
+                        }
+                        None => (None, Vec::new()),
+                    };
+                    self.fetch_product_slice(
+                        &g,
+                        use_json_facet_rows,
+                        order_sql,
+                        order_slice,
+                        extra_sql.as_deref(),
+                        &after_vals,
+                        part_lim,
+                        traces,
+                    )
+                };
+                match cursor {
+                    CursorMode::First => {
+                        if f.in_stock != Some(false) {
+                            rows.extend(run_part(true, false, None, fetch_lim, &mut traces)?);
+                        }
+                        if f.in_stock != Some(true) && rows.len() < fetch_lim {
+                            rows.extend(run_part(
+                                false,
+                                false,
+                                None,
+                                fetch_lim - rows.len(),
+                                &mut traces,
+                            )?);
+                        }
+                    }
+                    CursorMode::After((cur_stock, cur_r, cur_id)) => {
+                        if cur_stock {
+                            if f.in_stock != Some(false) {
+                                rows.extend(run_part(
+                                    true,
+                                    false,
+                                    Some((cur_r, cur_id)),
+                                    fetch_lim,
+                                    &mut traces,
+                                )?);
+                            }
+                            if f.in_stock != Some(true) && rows.len() < fetch_lim {
+                                rows.extend(run_part(
+                                    false,
+                                    false,
+                                    None,
+                                    fetch_lim - rows.len(),
+                                    &mut traces,
+                                )?);
+                            }
+                        } else if f.in_stock != Some(true) {
+                            rows.extend(run_part(
+                                false,
+                                false,
+                                Some((cur_r, cur_id)),
+                                fetch_lim,
+                                &mut traces,
+                            )?);
+                        }
+                    }
+                    CursorMode::Before((cur_stock, cur_r, cur_id)) => {
+                        if !cur_stock {
+                            if f.in_stock != Some(true) {
+                                rows.extend(run_part(
+                                    false,
+                                    true,
+                                    Some((cur_r, cur_id)),
+                                    fetch_lim,
+                                    &mut traces,
+                                )?);
+                            }
+                            if f.in_stock != Some(false) && rows.len() < fetch_lim {
+                                rows.extend(run_part(
+                                    true,
+                                    true,
+                                    None,
+                                    fetch_lim - rows.len(),
+                                    &mut traces,
+                                )?);
+                            }
+                        } else if f.in_stock != Some(false) {
+                            rows.extend(run_part(
+                                true,
+                                true,
+                                Some((cur_r, cur_id)),
+                                fetch_lim,
+                                &mut traces,
+                            )?);
+                        }
+                    }
+                }
+                (rows, cursor.is_after(), cursor.is_before())
+            }
+        };
+
+        let (row_indices, has_more, has_prev) =
+            cursor_row_order(raw_items.len(), limit, total, is_after, is_before);
+        let items: Vec<serde_json::Value> = row_indices
+            .into_iter()
+            .map(|i| raw_items[i].clone())
+            .collect();
+        let next_cursor = if has_more {
+            items.last().map(|it| format_product_cursor(&f.sort, it))
+        } else {
+            None
+        };
+        let prev_cursor = if has_prev {
+            items.first().map(|it| format_product_cursor(&f.sort, it))
+        } else {
+            None
+        };
 
         Ok(json!({
             "total": total,
-            "page": page,
             "limit": limit,
+            "has_more": has_more,
+            "has_prev": has_prev,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
             "facet_path": facet_path_label,
             "items": items,
             "facets": facets_json,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_product_slice(
+        &self,
+        part_filter: &ProductFilter,
+        use_json_facet_rows: bool,
+        order_by_sql: &str,
+        order_by_slice: &[(&str, Order)],
+        extra_sql_cond: Option<&str>,
+        after_vals: &[Value],
+        part_limit: usize,
+        traces: &mut Vec<QueryTrace>,
+    ) -> Result<Vec<serde_json::Value>> {
+        if part_limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut items = Vec::with_capacity(part_limit);
+        if use_json_facet_rows {
+            let part_fq = product_facet_query(part_filter, None);
+            let t0 = Instant::now();
+            let (res, profile) = rizzdb::profile::capture(|| {
+                self.db.facet_rows_after(
+                    &part_fq,
+                    PRODUCT_COLUMNS,
+                    order_by_slice,
+                    after_vals,
+                    part_limit,
+                )
+            });
+            let after_note = if after_vals.is_empty() {
+                ""
+            } else {
+                " AFTER cursor"
+            };
+            let trace_sql = format!(
+                "FACET ROWS products (specs JSON bitmap) ORDER BY {order_by_sql}{after_note} LIMIT {part_limit}"
+            );
+            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let start_unix_ns = crate::otel::unix_ns_at(t0);
+            let (_, rs) = match res {
+                Ok(ok) => ok,
+                Err(e) => {
+                    crate::otel::push_request_trace(
+                        QueryTrace {
+                            sql: trace_sql,
+                            ms,
+                            start_unix_ns,
+                            profile: Some(profile),
+                            plan: Some(format!("ERROR: {e}")),
+                            ..Default::default()
+                        }
+                        .to_json(),
+                    );
+                    return Err(e);
+                }
+            };
+            let trace = QueryTrace {
+                sql: trace_sql,
+                ms,
+                start_unix_ns,
+                profile: Some(profile),
+                rows: rs.len(),
+                plan: Some("FacetRows (idx_products_facets ∩ idx_products_specs)".to_owned()),
+                rows_fetched: Some(rs.len()),
+                ..Default::default()
+            };
+            crate::otel::push_request_trace(trace.to_json());
+            traces.push(trace);
+            for row in rs.iter() {
+                items.push(product_row_to_json(row)?);
+            }
+        } else {
+            let mut conds = build_product_where_conds(part_filter);
+            if let Some(extra) = extra_sql_cond {
+                conds.push(extra.to_owned());
+            }
+            let where_part = if conds.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", conds.join(" AND "))
+            };
+            let list_sql = format!(
+                "SELECT id, sku, name, category_id, brand, color, warranty_months, \
+                        price_cents, stock, in_stock, rating_tenths, specs \
+                 FROM products{where_part} ORDER BY {order_by_sql} LIMIT {part_limit}"
+            );
+            let t0 = Instant::now();
+            let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(&list_sql));
+            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let start_unix_ns = crate::otel::unix_ns_at(t0);
+            let (rs, stats) = match res {
+                Ok(ok) => ok,
+                Err(e) => {
+                    crate::otel::push_request_trace(
+                        QueryTrace {
+                            sql: list_sql,
+                            ms,
+                            start_unix_ns,
+                            profile: Some(profile),
+                            plan: Some(format!("ERROR: {e}")),
+                            ..Default::default()
+                        }
+                        .to_json(),
+                    );
+                    return Err(e);
+                }
+            };
+            let trace = QueryTrace {
+                sql: list_sql,
+                ms,
+                start_unix_ns,
+                profile: Some(profile),
+                rows: rs.len(),
+                plan: Some(stats.plan),
+                rows_fetched: Some(stats.rows_fetched),
+                ordered_entries_asked: Some(stats.ordered_entries_asked),
+            };
+            crate::otel::push_request_trace(trace.to_json());
+            traces.push(trace);
+            for row in rs.iter() {
+                items.push(product_row_to_json(row)?);
+            }
+        }
+        Ok(items)
     }
 
     /// Native RizzDB roaring-bitmap disjunctive faceting (`Database::facets`).
@@ -874,67 +1146,220 @@ impl ShopApp {
 
     /// Full-text search as a facet query (Phase 63): the engine restricts the bitmap facet
     /// request to the `FULLTEXT` match (`FacetQuery::matching`), so the counts and the total are
-    /// exact, and lists the page of every matching product (`Database::facet_rows`: by BM25
-    /// relevance by default, else by the chosen sort).
+    /// exact, and paginates matches with keyset cursors (`Database::facet_rows_after` for explicit
+    /// sorts; bounded BM25 rank cursor `r_{idx}` for default relevance).
+    #[allow(clippy::too_many_lines)]
     fn list_products_fts(
         &self,
         f: &ProductFilter,
         raw_q: &str,
-        page: usize,
         limit: usize,
-        offset: usize,
         traces: &mut Vec<QueryTrace>,
     ) -> Result<serde_json::Value> {
         let (total, facet_path_label, facets_json) =
             self.compute_facets_native(f, Some(raw_q), traces)?;
-        let mut items = Vec::new();
-        if total > 0 {
-            let order_by: &[(&str, Order)] = match f.sort.as_str() {
-                "price" => &[("price_cents", Order::Asc)],
-                "-price" => &[("price_cents", Order::Desc)],
-                "rating" => &[("rating_tenths", Order::Asc)],
-                "-rating" => &[("rating_tenths", Order::Desc)],
-                "id" => &[("id", Order::Asc)],
-                "-id" => &[("id", Order::Desc)],
-                _ => &[], // relevance (BM25)
-            };
-            let fq = product_facet_query(f, Some(raw_q));
-            let t0 = Instant::now();
-            let (res, profile) = rizzdb::profile::capture(|| {
-                self.db
-                    .facet_rows(&fq, PRODUCT_COLUMNS, order_by, offset, limit)
-            });
-            let (_, rows) = res?;
-            let sort = if order_by.is_empty() {
-                "BM25".to_owned()
-            } else {
-                order_by
-                    .iter()
-                    .map(|(c, o)| format!("{c} {}", if *o == Order::Desc { "DESC" } else { "ASC" }))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            traces.push(QueryTrace {
-                sql: format!(
-                    "FACET ROWS products MATCHING idx_products_fts \"{}\" ORDER BY {sort} LIMIT {limit} OFFSET {offset}",
-                    raw_q.trim()
-                ),
-                ms: t0.elapsed().as_secs_f64() * 1_000.0,
-                start_unix_ns: crate::otel::unix_ns_at(t0),
-                profile: Some(profile),
-                rows: rows.len(),
-                plan: Some("FacetRows (bitmap candidates ∩ FTS match)".to_owned()),
-                ..Default::default()
-            });
-            for row in rows.iter() {
-                items.push(product_row_to_json(row)?);
-            }
+        let facet_path = format!("FTS+{facet_path_label}");
+        if total == 0 {
+            return Ok(json!({
+                "total": 0,
+                "limit": limit,
+                "has_more": false,
+                "has_prev": false,
+                "next_cursor": serde_json::Value::Null,
+                "prev_cursor": serde_json::Value::Null,
+                "facet_path": facet_path,
+                "items": [],
+                "facets": facets_json,
+                "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
+            }));
         }
+
+        let after = f.after.as_deref();
+        let before = f.before.as_deref();
+        let fq = product_facet_query(f, Some(raw_q));
+        let explicit_sort = matches!(
+            f.sort.as_str(),
+            "price" | "-price" | "rating" | "-rating" | "id" | "-id"
+        );
+
+        if !explicit_sort {
+            // Default BM25 relevance order: bounded rank cursor (`r_{idx}`).
+            let (start, end) = match parse_rank_cursor(after, before) {
+                CursorMode::First => (0, limit.min(total)),
+                CursorMode::After(idx) => {
+                    let s = idx.saturating_add(1).min(total);
+                    (s, (s + limit).min(total))
+                }
+                CursorMode::Before(idx) => {
+                    let e = idx.min(total);
+                    (e.saturating_sub(limit), e)
+                }
+            };
+            let take = end.saturating_sub(start);
+            let mut items = Vec::with_capacity(take);
+            if take > 0 {
+                let t0 = Instant::now();
+                let (res, profile) = rizzdb::profile::capture(|| {
+                    self.db.facet_rows(&fq, PRODUCT_COLUMNS, &[], start, take)
+                });
+                let (_, rows) = res?;
+                let trace = QueryTrace {
+                    sql: format!(
+                        "FACET ROWS products MATCHING idx_products_fts \"{}\" ORDER BY BM25 LIMIT {take} FROM r_{start}",
+                        raw_q.trim()
+                    ),
+                    ms: t0.elapsed().as_secs_f64() * 1_000.0,
+                    start_unix_ns: crate::otel::unix_ns_at(t0),
+                    profile: Some(profile),
+                    rows: rows.len(),
+                    plan: Some("FacetRows (bitmap candidates ∩ FTS match)".to_owned()),
+                    ..Default::default()
+                };
+                crate::otel::push_request_trace(trace.to_json());
+                traces.push(trace);
+                for row in rows.iter() {
+                    items.push(product_row_to_json(row)?);
+                }
+            }
+            let actual_end = start + items.len();
+            let has_more = actual_end < total && !items.is_empty();
+            let has_prev = start > 0 && !items.is_empty();
+            let next_cursor = has_more.then(|| format!("r_{}", actual_end - 1));
+            let prev_cursor = has_prev.then(|| format!("r_{start}"));
+            return Ok(json!({
+                "total": total,
+                "limit": limit,
+                "has_more": has_more,
+                "has_prev": has_prev,
+                "next_cursor": next_cursor,
+                "prev_cursor": prev_cursor,
+                "facet_path": facet_path,
+                "items": items,
+                "facets": facets_json,
+                "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
+            }));
+        }
+
+        // Explicit sort over FTS matches: O(limit) keyset seek via `Database::facet_rows_after`.
+        let fetch_lim = limit + 1;
+        let (order_by, after_vals, is_after, is_before): (
+            &[(&str, Order)],
+            Vec<Value>,
+            bool,
+            bool,
+        ) = match f.sort.as_str() {
+            "price" | "-price" => {
+                let base_asc = f.sort == "price";
+                let cursor = parse_i64_pair_cursor(after, before);
+                let (query_asc, vals) = match cursor {
+                    CursorMode::First => (base_asc, Vec::new()),
+                    CursorMode::After((p, id)) => {
+                        (base_asc, vec![Value::Int64(p), Value::Int64(id)])
+                    }
+                    CursorMode::Before((p, id)) => {
+                        (!base_asc, vec![Value::Int64(p), Value::Int64(id)])
+                    }
+                };
+                let ord: &[(&str, Order)] = if query_asc {
+                    &[("price_cents", Order::Asc), ("id", Order::Asc)]
+                } else {
+                    &[("price_cents", Order::Desc), ("id", Order::Desc)]
+                };
+                (ord, vals, cursor.is_after(), cursor.is_before())
+            }
+            "rating" | "-rating" => {
+                let base_asc = f.sort == "rating";
+                let cursor = parse_i64_pair_cursor(after, before);
+                let (query_asc, vals) = match cursor {
+                    CursorMode::First => (base_asc, Vec::new()),
+                    CursorMode::After((r, id)) => {
+                        (base_asc, vec![Value::Int64(r), Value::Int64(id)])
+                    }
+                    CursorMode::Before((r, id)) => {
+                        (!base_asc, vec![Value::Int64(r), Value::Int64(id)])
+                    }
+                };
+                let ord: &[(&str, Order)] = if query_asc {
+                    &[("rating_tenths", Order::Asc), ("id", Order::Asc)]
+                } else {
+                    &[("rating_tenths", Order::Desc), ("id", Order::Desc)]
+                };
+                (ord, vals, cursor.is_after(), cursor.is_before())
+            }
+            _ => {
+                // "id" | "-id"
+                let base_asc = f.sort == "id";
+                let cursor = parse_i64_cursor(after, before);
+                let (query_asc, vals) = match cursor {
+                    CursorMode::First => (base_asc, Vec::new()),
+                    CursorMode::After(id) => (base_asc, vec![Value::Int64(id)]),
+                    CursorMode::Before(id) => (!base_asc, vec![Value::Int64(id)]),
+                };
+                let ord: &[(&str, Order)] = if query_asc {
+                    &[("id", Order::Asc)]
+                } else {
+                    &[("id", Order::Desc)]
+                };
+                (ord, vals, cursor.is_after(), cursor.is_before())
+            }
+        };
+
+        let t0 = Instant::now();
+        let (res, profile) = rizzdb::profile::capture(|| {
+            self.db
+                .facet_rows_after(&fq, PRODUCT_COLUMNS, order_by, &after_vals, fetch_lim)
+        });
+        let (_, rows) = res?;
+        let sort = order_by
+            .iter()
+            .map(|(c, o)| format!("{c} {}", if *o == Order::Desc { "DESC" } else { "ASC" }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let after_note = if after_vals.is_empty() {
+            ""
+        } else {
+            " AFTER cursor"
+        };
+        let trace = QueryTrace {
+            sql: format!(
+                "FACET ROWS products MATCHING idx_products_fts \"{}\" ORDER BY {sort}{after_note} LIMIT {fetch_lim}",
+                raw_q.trim()
+            ),
+            ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            start_unix_ns: crate::otel::unix_ns_at(t0),
+            profile: Some(profile),
+            rows: rows.len(),
+            plan: Some("FacetRows (bitmap candidates ∩ FTS match)".to_owned()),
+            ..Default::default()
+        };
+        crate::otel::push_request_trace(trace.to_json());
+        traces.push(trace);
+
+        let (row_indices, has_more, has_prev) =
+            cursor_row_order(rows.len(), limit, total, is_after, is_before);
+        let mut items = Vec::with_capacity(row_indices.len());
+        for idx in row_indices {
+            items.push(product_row_to_json(rows.row(idx))?);
+        }
+        let next_cursor = if has_more {
+            items.last().map(|it| format_product_cursor(&f.sort, it))
+        } else {
+            None
+        };
+        let prev_cursor = if has_prev {
+            items.first().map(|it| format_product_cursor(&f.sort, it))
+        } else {
+            None
+        };
+
         Ok(json!({
             "total": total,
-            "page": page,
             "limit": limit,
-            "facet_path": format!("FTS+{facet_path_label}"),
+            "has_more": has_more,
+            "has_prev": has_prev,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
+            "facet_path": facet_path,
             "items": items,
             "facets": facets_json,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
@@ -1772,7 +2197,7 @@ fn sql_in_text(col_name: &str, vals: &[String]) -> String {
     }
 }
 
-fn build_product_where(f: &ProductFilter) -> String {
+fn build_product_where_conds(f: &ProductFilter) -> Vec<String> {
     let mut conds: Vec<String> = Vec::new();
     if let Some(cid) = f.category_id {
         conds.push(format!("category_id = {cid}"));
@@ -1799,10 +2224,20 @@ fn build_product_where(f: &ProductFilter) -> String {
     if let Some(max_p) = f.max_price_cents {
         conds.push(format!("price_cents <= {max_p}"));
     }
-    if conds.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", conds.join(" AND "))
+    conds
+}
+
+fn format_product_cursor(sort: &str, item: &serde_json::Value) -> String {
+    let id = item["id"].as_i64().unwrap_or(0);
+    match sort {
+        "price" | "-price" => format!("{}_{id}", item["price_cents"].as_i64().unwrap_or(0)),
+        "rating" | "-rating" => format!("{}_{id}", item["rating_tenths"].as_i64().unwrap_or(0)),
+        "id" | "-id" => id.to_string(),
+        _ => {
+            let bucket = i64::from(item["in_stock"].as_bool().unwrap_or(false));
+            let rating = item["rating_tenths"].as_i64().unwrap_or(0);
+            format!("{bucket}_{rating}_{id}")
+        }
     }
 }
 

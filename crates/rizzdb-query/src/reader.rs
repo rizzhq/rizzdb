@@ -513,6 +513,24 @@ pub trait Reader {
         let _ = (t, desc, limit, allowed, max_entries);
         Ok(None)
     }
+    /// Like [`Self::key_entries_within`], bounded to encoded primary keys in `range`.
+    /// Default: `None`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::key_entries_within_range`.
+    fn key_entries_within_range(
+        &self,
+        t: TableId,
+        range: &rizzdb_core::KeyRange,
+        desc: bool,
+        limit: usize,
+        allowed: &rizzdb_txn::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<Vec<rizzdb_core::RowId>>> {
+        let _ = (t, range, desc, limit, allowed, max_entries);
+        Ok(None)
+    }
     /// Evaluates dynamic JSON path predicates against a live `IndexKind::JsonBitmap` index
     /// (`ADR-0049`). Default: `Unsupported`.
     ///
@@ -1163,6 +1181,19 @@ impl Reader for Txn<'_> {
     ) -> Result<Option<Vec<rizzdb_core::RowId>>> {
         profile::timed(Phase::OrderedRead, || {
             Txn::key_entries_within(self, t, desc, limit, allowed, max_entries)
+        })
+    }
+    fn key_entries_within_range(
+        &self,
+        t: TableId,
+        range: &rizzdb_core::KeyRange,
+        desc: bool,
+        limit: usize,
+        allowed: &rizzdb_txn::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<Vec<rizzdb_core::RowId>>> {
+        profile::timed(Phase::OrderedRead, || {
+            Txn::key_entries_within_range(self, t, range, desc, limit, allowed, max_entries)
         })
     }
     fn json_bitmap_eval(

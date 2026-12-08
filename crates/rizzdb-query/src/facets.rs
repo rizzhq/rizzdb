@@ -1636,6 +1636,51 @@ pub fn facet_rows(
     offset: usize,
     limit: usize,
 ) -> Result<FacetRows> {
+    facet_rows_inner(reader, q, columns, order_by, None, offset, limit)
+}
+
+/// Like [`facet_rows`], starting strictly after the sort-key tuple `after` (keyset pagination,
+/// no `OFFSET`).
+///
+/// `after` must be either empty (same as `offset = 0`) or have the same length and column types
+/// as `order_by`. The returned `total` is still the total row count matching `q` (independent of
+/// `after`), while `rows` and `row_ids` hold up to `limit` rows strictly after `after` in
+/// `order_by` order.
+///
+/// # Errors
+///
+/// As [`facet_rows`], plus `ArityMismatch` if `after` is non-empty with length different from
+/// `order_by`, or `TypeMismatch` if a cursor value does not match its sort column's type.
+pub fn facet_rows_after(
+    reader: &impl Reader,
+    q: &FacetQuery,
+    columns: &[&str],
+    order_by: &[(&str, crate::Order)],
+    after: &[Value],
+    limit: usize,
+) -> Result<FacetRows> {
+    if after.is_empty() {
+        return facet_rows_inner(reader, q, columns, order_by, None, 0, limit);
+    }
+    if after.len() != order_by.len() {
+        return Err(Error::ArityMismatch {
+            expected: order_by.len(),
+            actual: after.len(),
+        });
+    }
+    facet_rows_inner(reader, q, columns, order_by, Some(after), 0, limit)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn facet_rows_inner(
+    reader: &impl Reader,
+    q: &FacetQuery,
+    columns: &[&str],
+    order_by: &[(&str, crate::Order)],
+    after: Option<&[Value]>,
+    offset: usize,
+    limit: usize,
+) -> Result<FacetRows> {
     let mut query = q.clone();
     query.counts.clear();
     query.json_counts.clear();
@@ -1672,6 +1717,18 @@ pub fn facet_rows(
         .iter()
         .map(|(c, o)| Ok((column(c)?, *o)))
         .collect::<Result<Vec<_>>>()?;
+    if let Some(cursor) = after {
+        for (v, &(c, _)) in cursor.iter().zip(&keys) {
+            let col_def = &plan.def.columns[c.index()];
+            if matches!(v, Value::Null) {
+                if !col_def.nullable {
+                    return Err(Error::NullViolation { column: c });
+                }
+            } else if !col_def.data_type.admits(v) {
+                return Err(Error::TypeMismatch { column: c });
+            }
+        }
+    }
     let mut needed = plan.needed.clone();
     needed.extend(keys.iter().map(|(c, _)| *c));
     needed.sort_unstable();
@@ -1717,7 +1774,7 @@ pub fn facet_rows(
     let page: Vec<RowId> = if let Some(set) = &matched {
         total = usize::try_from(set.len()).unwrap_or(usize::MAX);
         let whole = whole.expect("the set's request");
-        page_of_set(reader, q, &plan, whole, &keys, set, (offset, limit))?
+        page_of_set(reader, q, &plan, whole, &keys, set, after, (offset, limit))?
     } else if let Some((index, text)) = &q.text
         && keys.is_empty()
     {
@@ -1761,6 +1818,11 @@ pub fn facet_rows(
                     .iter()
                     .map(|(c, _)| layout.column(&batch, *c).get(r))
                     .collect();
+                if let Some(cursor) = after
+                    && !is_strictly_after(&key, cursor, &keys)
+                {
+                    continue;
+                }
                 let cand = FacetSortItem {
                     key,
                     id: batch.row_ids[r],
@@ -1805,6 +1867,11 @@ pub fn facet_rows(
                     .iter()
                     .map(|(c, _)| layout.column(&batch, *c).get(r))
                     .collect();
+                if let Some(cursor) = after
+                    && !is_strictly_after(&key, cursor, &keys)
+                {
+                    continue;
+                }
                 if metered {
                     batch_bytes += std::mem::size_of::<(Vec<Value>, RowId)>()
                         + key.iter().map(crate::budget::value_bytes).sum::<usize>();
@@ -1876,12 +1943,29 @@ pub fn facet_rows(
     })
 }
 
+/// Returns `true` when `row` lies strictly after `cursor` under `keys`'s ordering.
+fn is_strictly_after(row: &[Value], cursor: &[Value], keys: &[(ColumnId, crate::Order)]) -> bool {
+    for ((v, c), (_, o)) in row.iter().zip(cursor).zip(keys) {
+        let ord = v.cmp(c);
+        let ord = if *o == crate::Order::Desc {
+            ord.reverse()
+        } else {
+            ord
+        };
+        if ord.is_ne() {
+            return ord.is_gt();
+        }
+    }
+    false
+}
+
 /// Phase 68: the most rows a sorted page may skip and keep for the ordered-index walk.
 const WALK_PAGE_MAX: usize = 4_096;
 
-/// Phase 68 (ISS-0040): the page `(offset, limit)` of the rows `set` (the query's rows, exact),
-/// ordered by `keys` then `RowId`; without keys, by BM25 relevance for a full-text query, else
-/// by `RowId`.
+/// Phase 68 (ISS-0040): the page `(offset, limit)` (or keyset slice strictly after `after`) of
+/// the rows `set` (the query's rows, exact), ordered by `keys` then `RowId`; without keys, by
+/// BM25 relevance for a full-text query, else by `RowId`.
+#[allow(clippy::too_many_arguments)]
 fn page_of_set(
     reader: &impl Reader,
     q: &FacetQuery,
@@ -1889,6 +1973,7 @@ fn page_of_set(
     whole: &FacetRequest,
     keys: &[(ColumnId, crate::Order)],
     set: &Candidates,
+    after: Option<&[Value]>,
     (offset, limit): (usize, usize),
 ) -> Result<Vec<RowId>> {
     let take_n = offset.saturating_add(limit);
@@ -1912,16 +1997,16 @@ fn page_of_set(
                 .collect(),
         });
     }
-    if let Some(page) = page_by_values(reader, plan, whole, keys, offset, limit)? {
+    if let Some(page) = page_by_values(reader, plan, whole, keys, after, offset, limit)? {
         return Ok(page);
     }
-    if let Some(ids) = walk_pk_sorted(reader, plan, keys, set, take_n)? {
+    if let Some(ids) = walk_pk_sorted(reader, plan, keys, set, after, take_n)? {
         return Ok(ids.into_iter().skip(offset).take(limit).collect());
     }
     let by_keys = |a: &(Vec<Value>, RowId), b: &(Vec<Value>, RowId)| {
         cmp_sort_keys(&a.0, a.1, &b.0, b.1, keys)
     };
-    if let Some(mut entries) = walk_sorted(reader, plan, whole, keys, set, take_n)? {
+    if let Some(mut entries) = walk_sorted(reader, plan, whole, keys, set, after, take_n)? {
         profile::count(profile::Counter::SortRows, entries.len() as u64);
         entries.sort_by(by_keys);
         return Ok(entries
@@ -1931,16 +2016,17 @@ fn page_of_set(
             .map(|(_, id)| id)
             .collect());
     }
-    page_of_candidates_by_columns(reader, plan, keys, set, offset, limit)
+    page_of_candidates_by_columns(reader, plan, keys, set, after, offset, limit)
 }
 
-/// Selects the page `(offset, limit)` of `set` ordered by `keys` then `RowId` by fetching only
-/// the `keys` columns for the rows in `set`.
+/// Selects the page `(offset, limit)` (or keyset slice strictly after `after`) of `set` ordered
+/// by `keys` then `RowId` by fetching only the `keys` columns for the rows in `set`.
 fn page_of_candidates_by_columns(
     reader: &impl Reader,
     plan: &FacetPlan,
     keys: &[(ColumnId, crate::Order)],
     set: &Candidates,
+    after: Option<&[Value]>,
     offset: usize,
     limit: usize,
 ) -> Result<Vec<RowId>> {
@@ -1992,6 +2078,23 @@ fn page_of_candidates_by_columns(
         }
         batch.row_ids[a].cmp(&batch.row_ids[b])
     };
+    let row_is_after = |r: usize, cursor: &[Value]| -> bool {
+        for (((c, o), ints), cur) in keys.iter().zip(&ints).zip(cursor) {
+            let ord = match (ints, cur) {
+                (Some(v), Value::Int64(cv)) => v[r].cmp(cv),
+                _ => layout.column(&batch, *c).get(r).cmp(cur),
+            };
+            let ord = if *o == crate::Order::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            if ord.is_ne() {
+                return ord.is_gt();
+            }
+        }
+        false
+    };
     // The first `take_n` rows in one pass: a buffer of at most `2 · take_n` rows, cut to the
     // best `take_n` when full; a row after the kept `take_n`-th is passed over with one
     // comparison.
@@ -2002,6 +2105,11 @@ fn page_of_candidates_by_columns(
     crate::budget::charge_checked(cap * std::mem::size_of::<u32>())?;
     let mut worst: Option<u32> = None;
     for r in 0..n {
+        if let Some(cursor) = after
+            && !row_is_after(r as usize, cursor)
+        {
+            continue;
+        }
         if let Some(w) = worst
             && by_position(&r, &w).is_gt()
         {
@@ -2032,11 +2140,13 @@ const PAGE_VALUES_MAX: usize = 64;
 /// `keys.len() == 1`) or ordered by `keys[1..]` via PK walk, ordered-index walk, or bucket-only
 /// column sort. `None` when `keys[0]` is not eligible, the page spans more than
 /// [`PAGE_VALUES_MAX`] values, or an index does not cover the snapshot.
+#[allow(clippy::too_many_arguments)]
 fn page_by_values(
     reader: &impl Reader,
     plan: &FacetPlan,
     whole: &FacetRequest,
     keys: &[(ColumnId, crate::Order)],
+    after: Option<&[Value]>,
     offset: usize,
     limit: usize,
 ) -> Result<Option<Vec<RowId>>> {
@@ -2070,6 +2180,72 @@ fn page_by_values(
     if order == crate::Order::Desc {
         values.reverse();
     }
+    if let Some(cursor) = after {
+        let lead_after = &cursor[0];
+        let tail_after = &cursor[1..];
+        let mut page = Vec::with_capacity(limit.min(1024));
+        let mut visited = 0usize;
+        for (value, _n) in values {
+            if page.len() >= limit {
+                break;
+            }
+            let ord = value.cmp(lead_after);
+            let ord = if order == crate::Order::Desc {
+                ord.reverse()
+            } else {
+                ord
+            };
+            let bucket_after = match ord {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal if tail.is_empty() => continue,
+                std::cmp::Ordering::Equal => Some(tail_after),
+                std::cmp::Ordering::Greater => None,
+            };
+            visited += 1;
+            if visited > PAGE_VALUES_MAX {
+                return Ok(None);
+            }
+            let left = limit - page.len();
+            let mut of_value = whole.clone();
+            of_value.counts.clear();
+            of_value
+                .filters
+                .push(FacetSelect::new(at.index, at.position, vec![value]));
+            let rows = match reader.try_facet_matched_rows(&of_value) {
+                Ok(Some(rows)) => rows,
+                Ok(None) => return Ok(None),
+                Err(e) => return not_covered(e),
+            };
+            if tail.is_empty() {
+                page.extend(rows.iter().take(left).map(RowId::new));
+            } else if let Some(ids) = walk_pk_sorted(reader, plan, tail, &rows, bucket_after, left)?
+            {
+                page.extend(ids.into_iter().take(left));
+            } else if let Some(mut entries) =
+                walk_sorted(reader, plan, &of_value, tail, &rows, bucket_after, left)?
+            {
+                let by_tail = |a: &(Vec<Value>, RowId), b: &(Vec<Value>, RowId)| {
+                    cmp_sort_keys(&a.0, a.1, &b.0, b.1, tail)
+                };
+                profile::count(profile::Counter::SortRows, entries.len() as u64);
+                entries.sort_by(by_tail);
+                page.extend(entries.into_iter().take(left).map(|(_, id)| id));
+            } else {
+                page.extend(page_of_candidates_by_columns(
+                    reader,
+                    plan,
+                    tail,
+                    &rows,
+                    bucket_after,
+                    0,
+                    left,
+                )?);
+            }
+            crate::budget::check()?;
+        }
+        return Ok(Some(page));
+    }
+
     // The values the page spans, each with the rows to skip and to keep of it.
     let mut spans: Vec<(Value, usize, usize)> = Vec::new();
     let (mut before, mut left) = (0usize, limit);
@@ -2104,10 +2280,10 @@ fn page_by_values(
             page.extend(rows.iter().skip(skip).take(keep).map(RowId::new));
         } else {
             let bucket_take = skip.saturating_add(keep);
-            if let Some(ids) = walk_pk_sorted(reader, plan, tail, &rows, bucket_take)? {
+            if let Some(ids) = walk_pk_sorted(reader, plan, tail, &rows, None, bucket_take)? {
                 page.extend(ids.into_iter().skip(skip).take(keep));
             } else if let Some(mut entries) =
-                walk_sorted(reader, plan, &of_value, tail, &rows, bucket_take)?
+                walk_sorted(reader, plan, &of_value, tail, &rows, None, bucket_take)?
             {
                 let by_tail = |a: &(Vec<Value>, RowId), b: &(Vec<Value>, RowId)| {
                     cmp_sort_keys(&a.0, a.1, &b.0, b.1, tail)
@@ -2117,7 +2293,7 @@ fn page_by_values(
                 page.extend(entries.into_iter().skip(skip).take(keep).map(|(_, id)| id));
             } else {
                 page.extend(page_of_candidates_by_columns(
-                    reader, plan, tail, &rows, skip, keep,
+                    reader, plan, tail, &rows, None, skip, keep,
                 )?);
             }
         }
@@ -2134,10 +2310,14 @@ fn walk_pk_sorted(
     plan: &FacetPlan,
     keys: &[(ColumnId, crate::Order)],
     set: &Candidates,
+    after: Option<&[Value]>,
     take_n: usize,
 ) -> Result<Option<Vec<RowId>>> {
     let pk = &plan.def.primary_key;
     if take_n > WALK_PAGE_MAX || pk.is_empty() || keys.len() < pk.len() {
+        return Ok(None);
+    }
+    if after.is_some() && keys.len() != pk.len() {
         return Ok(None);
     }
     let dir = keys[0].1;
@@ -2149,6 +2329,34 @@ fn walk_pk_sorted(
     if !matches_pk {
         return Ok(None);
     }
+    let desc = dir == crate::Order::Desc;
+    let range = if let Some(cursor) = after {
+        if cursor.iter().any(|v| matches!(v, Value::Null)) {
+            return Ok(None);
+        }
+        let built = if desc {
+            rizzdb_core::KeyRange::from_values(
+                &plan.def,
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Excluded(cursor),
+            )
+        } else {
+            rizzdb_core::KeyRange::from_values(
+                &plan.def,
+                std::ops::Bound::Excluded(cursor),
+                std::ops::Bound::Unbounded,
+            )
+        };
+        let Ok(r) = built else {
+            return Ok(None);
+        };
+        if r.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        Some(r)
+    } else {
+        None
+    };
     let Some(rows) = reader.table_rows_estimate(plan.table) else {
         return Ok(None);
     };
@@ -2164,8 +2372,11 @@ fn walk_pk_sorted(
             .min((kept / 8).max(4_096)),
     )
     .unwrap_or(usize::MAX);
-    let desc = dir == crate::Order::Desc;
-    match reader.key_entries_within(plan.table, desc, take_n, set, bound) {
+    let res = match &range {
+        Some(r) => reader.key_entries_within_range(plan.table, r, desc, take_n, set, bound),
+        None => reader.key_entries_within(plan.table, desc, take_n, set, bound),
+    };
+    match res {
         Ok(Some(ids)) => Ok(Some(ids)),
         Ok(None) | Err(Error::NotCovered { .. }) => Ok(None),
         Err(e) => Err(e),
@@ -2182,9 +2393,15 @@ fn walk_sorted(
     whole: &FacetRequest,
     keys: &[(ColumnId, crate::Order)],
     set: &Candidates,
+    after: Option<&[Value]>,
     take_n: usize,
 ) -> Result<Option<rizzdb_txn::IndexEntries>> {
     if take_n > WALK_PAGE_MAX || keys.is_empty() {
+        return Ok(None);
+    }
+    if let Some(cursor) = after
+        && cursor.iter().any(|v| matches!(v, Value::Null))
+    {
         return Ok(None);
     }
     let plain = keys.iter().all(|(c, _)| {
@@ -2258,7 +2475,14 @@ fn walk_sorted(
         let Some((m, reverse)) = chosen else {
             continue;
         };
-        let range = if m > 0 {
+        let range = if let Some(cursor) = after {
+            let index_cols = i.ordered_index_columns(&plan.def);
+            match rizzdb_core::KeyRange::index_tuple(&index_cols, &eq[..m], cursor, !reverse, false)
+            {
+                Ok(r) => r,
+                Err(_) => continue,
+            }
+        } else if m > 0 {
             let index_cols = i.ordered_index_columns(&plan.def);
             match rizzdb_core::KeyRange::index_prefix(&index_cols, &eq[..m]) {
                 Ok(r) => r,
@@ -2267,7 +2491,10 @@ fn walk_sorted(
         } else {
             rizzdb_core::KeyRange::all()
         };
-        let est_rows = if m > 0 {
+        if range.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let est_rows = if m > 0 || after.is_some() {
             reader
                 .ordered_range_estimate(i.id, &range)
                 .map_or(table_rows, |e| e.min(table_rows))

@@ -122,7 +122,8 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
             .is_empty()
     );
 
-    // 3. Verify Trace Explorer returns traces with RizzDB child spans + correlated logs.
+    // 3. Verify Trace Explorer returns traces with RizzDB child spans + correlated logs,
+    //    and supports keyset cursor pagination on both traces and logs.
     let traces = get_json(&format!("{base}/api/otel/traces?window_secs=3600"));
     let list = traces["traces"].as_array().expect("traces array");
     assert!(list.len() >= 3);
@@ -130,6 +131,78 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
     let wf = get_json(&format!("{base}/api/otel/traces/{tid}"));
     assert!(wf["spans"].as_array().expect("spans").len() >= 2);
     assert!(!wf["logs"].as_array().expect("logs").is_empty());
+
+    // Traces cursor forward + backward round-trip (`limit=2`).
+    let t_p1 = get_json(&format!("{base}/api/otel/traces?window_secs=3600&limit=2"));
+    assert_eq!(t_p1["has_more"], true);
+    assert_eq!(t_p1["has_prev"], false);
+    let t_p1_ids: Vec<&str> = t_p1["traces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["trace_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(t_p1_ids.len(), 2);
+    let t_next = t_p1["next_cursor"].as_str().expect("trace next_cursor");
+    let t_p2 = get_json(&format!(
+        "{base}/api/otel/traces?window_secs=3600&limit=2&after={t_next}"
+    ));
+    let t_p2_ids: Vec<&str> = t_p2["traces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["trace_id"].as_str().unwrap())
+        .collect();
+    assert!(!t_p2_ids.is_empty());
+    assert!(t_p1_ids.iter().all(|id| !t_p2_ids.contains(id)));
+    assert_eq!(t_p2["has_prev"], true);
+    let t_prev = t_p2["prev_cursor"].as_str().expect("trace prev_cursor");
+    let t_back = get_json(&format!(
+        "{base}/api/otel/traces?window_secs=3600&limit=2&before={t_prev}"
+    ));
+    let t_back_ids: Vec<&str> = t_back["traces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["trace_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(t_back_ids, t_p1_ids);
+
+    // Logs cursor forward + backward round-trip (`limit=2`).
+    let l_p1 = get_json(&format!("{base}/api/otel/logs?window_secs=3600&limit=2"));
+    assert_eq!(l_p1["has_more"], true);
+    assert_eq!(l_p1["has_prev"], false);
+    let l_p1_ids: Vec<i64> = l_p1["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(l_p1_ids.len(), 2);
+    let l_next = l_p1["next_cursor"].as_str().expect("log next_cursor");
+    let l_p2 = get_json(&format!(
+        "{base}/api/otel/logs?window_secs=3600&limit=2&after={l_next}"
+    ));
+    let l_p2_ids: Vec<i64> = l_p2["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_i64().unwrap())
+        .collect();
+    assert!(!l_p2_ids.is_empty());
+    assert!(l_p1_ids.iter().all(|id| !l_p2_ids.contains(id)));
+    assert_eq!(l_p2["has_prev"], true);
+    let l_prev = l_p2["prev_cursor"].as_str().expect("log prev_cursor");
+    let l_back = get_json(&format!(
+        "{base}/api/otel/logs?window_secs=3600&limit=2&before={l_prev}"
+    ));
+    let l_back_ids: Vec<i64> = l_back["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(l_back_ids, l_p1_ids);
 
     // 4. Verify Metrics Explorer exposes both HTTP and RizzDB engine metrics.
     let metrics = get_json(&format!("{base}/api/otel/metrics?window_secs=3600"));

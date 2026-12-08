@@ -66,8 +66,11 @@ function ShopAppRoot() {
   const [searchInput, setSearchInput] = useState("");
   const [products, setProducts] = useState<Product[]>([]);
   const [total, setTotal] = useState(0);
+  const [hasMoreProducts, setHasMoreProducts] = useState(false);
+  const [nextProductsCursor, setNextProductsCursor] = useState<string | null>(null);
   const [facetCounts, setFacetCounts] = useState<FacetCounts | null>(null);
   const [loadingProducts, setLoadingProducts] = useState(false);
+  const [loadingMoreProducts, setLoadingMoreProducts] = useState(false);
   const [productsError, setProductsError] = useState<string | null>(null);
 
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -118,31 +121,58 @@ function ShopAppRoot() {
 
   const fetchProducts = async (
     f: StoreFilter,
-    opts: { append?: boolean; syncUrl?: boolean; cats?: CategorySchema[] } = {},
+    opts: { append?: boolean; after?: string | null; syncUrl?: boolean; cats?: CategorySchema[] } = {},
   ) => {
     const seq = ++fetchSeqRef.current;
     const catList = opts.cats || categories;
     if (opts.syncUrl !== false) {
       window.history.replaceState(null, "", buildStoreUrl(f, catList));
     }
-    setLoadingProducts(true);
-    setProductsError(null);
+    if (opts.append) {
+      setLoadingMoreProducts(true);
+    } else {
+      setLoadingProducts(true);
+      setProductsError(null);
+    }
     try {
-      const qs = buildStoreApiParams(f);
+      const qs = buildStoreApiParams(f, opts.append ? opts.after : null);
       const data = await apiJson<{
         items: Product[];
         total: number;
+        has_more: boolean;
+        next_cursor: string | null;
         facets: FacetCounts;
       }>(`/api/products?${qs.toString()}`);
       if (seq !== fetchSeqRef.current) return;
-      setProducts((prev) => (opts.append ? prev.concat(data.items || []) : data.items || []));
+      const incoming = data.items || [];
+      setProducts((prev) => {
+        if (!opts.append) return incoming;
+        const seen = new Set(prev.map((p) => p.id));
+        const merged = prev.slice();
+        for (const item of incoming) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          }
+        }
+        return merged;
+      });
       setTotal(data.total || 0);
-      setFacetCounts(data.facets || null);
+      setHasMoreProducts(Boolean(data.has_more));
+      setNextProductsCursor(data.next_cursor || null);
+      if (!opts.append || data.facets) setFacetCounts(data.facets || null);
     } catch (err) {
       if (seq !== fetchSeqRef.current) return;
-      setProductsError(err instanceof Error ? err.message : "Could not load catalog");
+      if (opts.append) {
+        showToast(err instanceof Error ? err.message : "Could not load more products");
+      } else {
+        setProductsError(err instanceof Error ? err.message : "Could not load catalog");
+      }
     } finally {
-      if (seq === fetchSeqRef.current) setLoadingProducts(false);
+      if (seq === fetchSeqRef.current) {
+        setLoadingProducts(false);
+        setLoadingMoreProducts(false);
+      }
     }
   };
 
@@ -302,9 +332,8 @@ function ShopAppRoot() {
   };
 
   const handleLoadMore = () => {
-    const next = { ...filter, page: filter.page + 1 };
-    setFilter(next);
-    void fetchProducts(next, { append: true, syncUrl: false });
+    if (!hasMoreProducts || !nextProductsCursor || loadingProducts || loadingMoreProducts) return;
+    void fetchProducts(filter, { append: true, after: nextProductsCursor, syncUrl: false });
   };
 
   const handleOpenProduct = (id: number) => {
@@ -548,8 +577,10 @@ function ShopAppRoot() {
             warranties={warranties}
             products={products}
             total={total}
+            hasMore={hasMoreProducts}
             facetCounts={facetCounts}
             loading={loadingProducts}
+            loadingMore={loadingMoreProducts}
             error={productsError}
             onUpdateFilter={handleUpdateFilter}
             onResetFilters={handleResetFilters}

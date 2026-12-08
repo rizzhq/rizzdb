@@ -326,6 +326,8 @@ pub fn dispatch_otel_request(
                     .get("window_secs")
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(3600),
+                after: query.get("after").cloned(),
+                before: query.get("before").cloned(),
                 limit: query
                     .get("limit")
                     .and_then(|s| s.parse::<usize>().ok())
@@ -350,6 +352,8 @@ pub fn dispatch_otel_request(
                     .get("window_secs")
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(3600),
+                after: query.get("after").cloned(),
+                before: query.get("before").cloned(),
                 limit: query
                     .get("limit")
                     .and_then(|s| s.parse::<usize>().ok())

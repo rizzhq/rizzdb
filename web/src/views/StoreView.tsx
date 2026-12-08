@@ -2,6 +2,7 @@ import { useState } from "preact/hooks";
 import { fmtInt, fmtMoney } from "../lib/format";
 import type { CategorySchema, ColorOption, FacetCounts, Product, StoreFilter } from "../lib/types";
 import { FacetSidebar } from "../components/FacetSidebar";
+import { Pagination } from "../components/Pagination";
 import { ProductIllustration } from "../components/ProductIllustration";
 
 export interface StoreViewProps {
@@ -12,8 +13,10 @@ export interface StoreViewProps {
   warranties: number[];
   products: Product[];
   total: number;
+  hasMore: boolean;
   facetCounts: FacetCounts | null;
   loading: boolean;
+  loadingMore: boolean;
   error: string | null;
   onUpdateFilter: (
     updater: (f: StoreFilter) => StoreFilter,
@@ -34,8 +37,10 @@ export function StoreView({
   warranties,
   products,
   total,
+  hasMore,
   facetCounts,
   loading,
+  loadingMore,
   error,
   onUpdateFilter,
   onResetFilters,
@@ -56,46 +61,46 @@ export function StoreView({
   if (filter.q.trim()) {
     chips.push({
       label: `Search: "${filter.q.trim()}"`,
-      remove: () => onUpdateFilter((f) => ({ ...f, q: "", page: 1 })),
+      remove: () => onUpdateFilter((f) => ({ ...f, q: "" })),
     });
   }
   for (const b of filter.brands) {
     chips.push({
       label: `Brand: ${b}`,
       remove: () =>
-        onUpdateFilter((f) => ({ ...f, brands: f.brands.filter((x) => x !== b), page: 1 })),
+        onUpdateFilter((f) => ({ ...f, brands: f.brands.filter((x) => x !== b) })),
     });
   }
   for (const c of filter.colors) {
     chips.push({
       label: `Color: ${c}`,
       remove: () =>
-        onUpdateFilter((f) => ({ ...f, colors: f.colors.filter((x) => x !== c), page: 1 })),
+        onUpdateFilter((f) => ({ ...f, colors: f.colors.filter((x) => x !== c) })),
     });
   }
   for (const w of filter.warranties) {
     chips.push({
       label: `Warranty: ${w} mo`,
       remove: () =>
-        onUpdateFilter((f) => ({ ...f, warranties: f.warranties.filter((x) => x !== w), page: 1 })),
+        onUpdateFilter((f) => ({ ...f, warranties: f.warranties.filter((x) => x !== w) })),
     });
   }
   if (filter.in_stock === true) {
     chips.push({
       label: "In stock",
-      remove: () => onUpdateFilter((f) => ({ ...f, in_stock: null, page: 1 })),
+      remove: () => onUpdateFilter((f) => ({ ...f, in_stock: null })),
     });
   }
   if (filter.min_rating !== null) {
     chips.push({
       label: `${(filter.min_rating / 10).toFixed(1)}★ & up`,
-      remove: () => onUpdateFilter((f) => ({ ...f, min_rating: null, page: 1 })),
+      remove: () => onUpdateFilter((f) => ({ ...f, min_rating: null })),
     });
   }
   if (filter.min_price !== null || filter.max_price !== null) {
     chips.push({
       label: `Price: ${filter.min_price != null ? `$${filter.min_price}` : "$0"}–${filter.max_price != null ? `$${filter.max_price}` : "∞"}`,
-      remove: () => onUpdateFilter((f) => ({ ...f, min_price: null, max_price: null, page: 1 })),
+      remove: () => onUpdateFilter((f) => ({ ...f, min_price: null, max_price: null })),
     });
   }
   if (schema) {
@@ -107,7 +112,6 @@ export function StoreView({
             onUpdateFilter((f) => ({
               ...f,
               s: { ...f.s, [tf.key]: f.s[tf.key].filter((x) => x !== v) },
-              page: 1,
             })),
         });
       }
@@ -121,7 +125,6 @@ export function StoreView({
             onUpdateFilter((f) => ({
               ...f,
               n: { ...f.n, [nf.key]: { min: null, max: null } },
-              page: 1,
             })),
         });
       }
@@ -131,13 +134,11 @@ export function StoreView({
         chips.push({
           label: bf.label,
           remove: () =>
-            onUpdateFilter((f) => ({ ...f, b: { ...f.b, [bf.key]: null }, page: 1 })),
+            onUpdateFilter((f) => ({ ...f, b: { ...f.b, [bf.key]: null } })),
         });
       }
     }
   }
-
-  const remaining = Math.max(0, total - products.length);
 
   return (
     <section id="view-store" class="store-layout">
@@ -198,7 +199,7 @@ export function StoreView({
                 value={filter.sort}
                 onChange={(e) => {
                   const sort = (e.currentTarget as HTMLSelectElement).value;
-                  onUpdateFilter((f) => ({ ...f, sort, page: 1 }), { sort });
+                  onUpdateFilter((f) => ({ ...f, sort }), { sort });
                 }}
               >
                 <option value="featured">Recommended</option>
@@ -217,7 +218,7 @@ export function StoreView({
             class={`qf-pill${filter.in_stock === true ? " active" : ""}`}
             onClick={() =>
               onUpdateFilter(
-                (f) => ({ ...f, in_stock: f.in_stock === true ? null : true, page: 1 }),
+                (f) => ({ ...f, in_stock: f.in_stock === true ? null : true }),
                 { filter: "in_stock", value: filter.in_stock === true ? "all" : "true" },
               )
             }
@@ -229,7 +230,7 @@ export function StoreView({
             class={`qf-pill${filter.min_rating === 45 ? " active" : ""}`}
             onClick={() =>
               onUpdateFilter(
-                (f) => ({ ...f, min_rating: f.min_rating === 45 ? null : 45, page: 1 }),
+                (f) => ({ ...f, min_rating: f.min_rating === 45 ? null : 45 }),
                 { filter: "rating", value: "4.5+" },
               )
             }
@@ -245,7 +246,6 @@ export function StoreView({
                   ...f,
                   min_price: null,
                   max_price: f.max_price === 500 && f.min_price === null ? null : 500,
-                  page: 1,
                 }),
                 { filter: "price", value: "<=500" },
               )
@@ -264,7 +264,6 @@ export function StoreView({
                     (f) => ({
                       ...f,
                       b: { ...f.b, [bf.key]: f.b[bf.key] === true ? null : true },
-                      page: 1,
                     }),
                     { filter: bf.label, value: filter.b[bf.key] === true ? "any" : "true" },
                   )
@@ -381,21 +380,17 @@ export function StoreView({
         </div>
 
         {/* Load more */}
-        {remaining > 0 && !error && (
-          <div class="load-more-wrap" id="load-more-wrap">
-            <div class="load-more-meta">
-              Showing <strong>{fmtInt(products.length)}</strong> of{" "}
-              <strong>{fmtInt(total)}</strong> products
-            </div>
-            <button
-              type="button"
-              class="btn-outline"
-              disabled={loading}
-              onClick={onLoadMore}
-            >
-              {loading ? "Loading..." : `Load ${fmtInt(Math.min(24, remaining))} more`}
-            </button>
-          </div>
+        {!error && (
+          <Pagination
+            total={total}
+            showingCount={products.length}
+            hasMore={hasMore}
+            loadingMore={loadingMore}
+            pageSize={filter.limit}
+            itemLabel="products"
+            variant="centered"
+            onLoadMore={onLoadMore}
+          />
         )}
       </div>
     </section>
