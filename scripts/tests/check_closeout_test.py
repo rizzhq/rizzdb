@@ -25,12 +25,36 @@ class CloseoutPlanTest(unittest.TestCase):
         self.assertIn("loom tests", full_labels)
         self.assertIn("rustdoc (all features)", full_labels)
         self.assertIn("nextest (release differentials)", full_labels)
+        self.assertIn("cargo check -p rizzdb --no-default-features", full_labels)
         self.assertIn("nextest (RIZZDB_LSM_TINY=1)", full_labels)
         self.assertIn("nextest (RIZZDB_STORAGE=column)", full_labels)
         self.assertNotIn("nextest (RIZZDB_LSM_TINY=1)", fast_labels)
         self.assertNotIn("nextest (RIZZDB_STORAGE=column)", fast_labels)
         for crate in mod.PER_CRATE:
             self.assertIn(f"cargo check -p {crate}", fast_labels)
+
+    def test_differentials_only_scopes_exact_targets_from_nextest_toml(self) -> None:
+        only = mod.steps(fast=False, differentials_only=True)
+        self.assertEqual(len(only), 1)
+        label, cmd, extra_env = only[0]
+        self.assertEqual(label, "nextest (release differentials)")
+        self.assertEqual(extra_env, {})
+        self.assertNotIn("--workspace", cmd)
+        self.assertIn("--lib", cmd)
+        self.assertIn("--release", cmd)
+        self.assertIn("differentials", cmd)
+
+        packages, include_lib, tests = mod.differentials_targets()
+        self.assertEqual(packages, ["rizzdb-bench", "rizzdb-lsm", "rizzdb-query", "rizzdb-txn"])
+        self.assertTrue(include_lib)
+        self.assertIn("correctness", tests)
+        self.assertIn("differential", tests)
+        self.assertIn("column_scan", tests)
+
+    def test_nightly_workflow_uses_scoped_differentials_script(self) -> None:
+        nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/check-closeout.py --differentials", nightly)
+        self.assertNotIn("cargo nextest run --workspace --release --profile differentials", nightly)
 
 
 if __name__ == "__main__":

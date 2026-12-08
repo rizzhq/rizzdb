@@ -3,5 +3,8 @@ refs/
 .git/
 *.db/
 *.log
+docs/
+scripts/
+tests/fixtures/
 web/node_modules/
 web/dist/
