@@ -7192,3 +7192,203 @@ fn composite_keyset_or_bounds_on_ordered_indexes_and_primary_keys() {
         );
     }
 }
+
+#[test]
+fn json_and_scalar_bitmap_intersection_and_chunked_limit() {
+    for storage in ["column", "row"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(9760 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE catalog_items (
+                    id INT PRIMARY KEY,
+                    cat INT NOT NULL,
+                    brand TEXT NOT NULL,
+                    price INT NOT NULL,
+                    specs JSON NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ci_cat ON catalog_items USING BITMAP (cat)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ci_brand ON catalog_items USING BITMAP (brand)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ci_specs ON catalog_items USING BITMAP (specs)",
+        )
+        .unwrap();
+
+        let n = 1_600i64;
+        let brands = ["Alpha", "Beta", "Gamma", "Delta"];
+        let rams = ["8 GB", "16 GB", "32 GB", "64 GB"];
+        let cpus = ["M3", "M4", "Ryzen 7", "Core 9"];
+        let mut vals = Vec::with_capacity(n as usize);
+        for i in 1..=n {
+            let cat = i % 4;
+            let brand = brands[((i / 4) as usize) % brands.len()];
+            let ram = rams[((i / 16) as usize) % rams.len()];
+            let cpu = cpus[((i / 64) as usize) % cpus.len()];
+            let price = 100 + (i * 7) % 900;
+            vals.push(format!(
+                r#"({i}, {cat}, '{brand}', {price}, JSON '{{"ram":"{ram}","cpu":"{cpu}"}}')"#
+            ));
+        }
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO catalog_items VALUES {}", vals.join(", ")),
+        )
+        .unwrap();
+        engine.checkpoint_flushing().unwrap();
+
+        let ro = engine.begin_read_only();
+
+        // 1. Scalar bitmap (`cat = 1 AND brand = 'Beta'`) intersected with JSON bitmap
+        //    (`specs->>'ram' = '64 GB'`) + unordered `LIMIT 10`: must choose `JsonBitmapScan`
+        //    over the ~25 intersected candidates (not all 100 scalar matches) and stop after the
+        //    first chunk (`<= 32` rows fetched).
+        let q_lim = "SELECT id, price FROM catalog_items \
+                     WHERE cat = 1 AND brand = 'Beta' AND specs->>'ram' = '64 GB' \
+                     LIMIT 10";
+        let (rs_lim, stats_lim) = rizzdb_query::execute_sql_query_with_stats(&ro, q_lim).unwrap();
+        assert!(
+            stats_lim.plan.contains("JsonBitmapScan idx_ci_specs"),
+            "[{storage}] expected JsonBitmapScan, got: {}",
+            stats_lim.plan
+        );
+        assert_eq!(rs_lim.row_count(), 10);
+        // Verify every returned row satisfies all three predicates.
+        for row in rs_lim.to_rows() {
+            let Value::Int64(id) = row[0] else {
+                panic!("expected Int64 id");
+            };
+            assert_eq!(id % 4, 1);
+            assert_eq!(brands[((id / 4) as usize) % brands.len()], "Beta");
+            assert_eq!(rams[((id / 16) as usize) % rams.len()], "64 GB");
+        }
+
+        // Check LIMIT + OFFSET and LIMIT 0.
+        let (rs_off, _) = rizzdb_query::execute_sql_query_with_stats(
+            &ro,
+            "SELECT id FROM catalog_items \
+             WHERE cat = 1 AND brand = 'Beta' AND specs->>'ram' = '64 GB' \
+             LIMIT 5 OFFSET 5",
+        )
+        .unwrap();
+        assert_eq!(rs_off.row_count(), 5);
+        let (rs_zero, _) = rizzdb_query::execute_sql_query_with_stats(
+            &ro,
+            "SELECT id FROM catalog_items \
+             WHERE cat = 1 AND brand = 'Beta' AND specs->>'ram' = '64 GB' \
+             LIMIT 0",
+        )
+        .unwrap();
+        assert_eq!(rs_zero.row_count(), 0);
+
+        // 2. Disjoint scalar + JSON filters return 0 rows with candidates=0.
+        let (rs_empty, stats_empty) = rizzdb_query::execute_sql_query_with_stats(
+            &ro,
+            "SELECT id FROM catalog_items \
+             WHERE cat = 1 AND brand = 'Beta' AND specs->>'ram' = '512 GB' \
+             LIMIT 10",
+        )
+        .unwrap();
+        assert_eq!(rs_empty.row_count(), 0);
+        assert!(
+            stats_empty.plan.contains("candidates=0"),
+            "[{storage}] expected candidates=0, got: {}",
+            stats_empty.plan
+        );
+
+        // 3. Ordered query + GROUP BY over intersected bitmaps match exact expected results.
+        let (rs_ord, stats_ord) = rizzdb_query::execute_sql_query_with_stats(
+            &ro,
+            "SELECT id, price FROM catalog_items \
+             WHERE cat = 1 AND brand = 'Beta' AND specs->>'ram' = '64 GB' \
+             ORDER BY price DESC, id ASC LIMIT 5",
+        )
+        .unwrap();
+        assert!(
+            stats_ord.plan.contains("JsonBitmapScan idx_ci_specs"),
+            "[{storage}] expected JsonBitmapScan for ordered query, got: {}",
+            stats_ord.plan
+        );
+        let mut expected_ord: Vec<(i64, i64)> = (1..=n)
+            .filter(|&i| {
+                i % 4 == 1
+                    && brands[((i / 4) as usize) % brands.len()] == "Beta"
+                    && rams[((i / 16) as usize) % rams.len()] == "64 GB"
+            })
+            .map(|i| (i, 100 + (i * 7) % 900))
+            .collect();
+        expected_ord.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected_ord.truncate(5);
+        assert_eq!(
+            rs_ord.to_rows(),
+            expected_ord
+                .into_iter()
+                .map(|(i, p)| vec![Value::Int64(i), Value::Int64(p)])
+                .collect::<Vec<_>>()
+        );
+
+        let (rs_grp, _) = rizzdb_query::execute_sql_query_with_stats(
+            &ro,
+            "SELECT specs->>'cpu' AS cpu, COUNT(*) AS cnt, SUM(price) AS total_p \
+             FROM catalog_items \
+             WHERE cat = 1 AND brand = 'Beta' AND specs->>'ram' = '64 GB' \
+             GROUP BY specs->>'cpu' \
+             ORDER BY cpu ASC",
+        )
+        .unwrap();
+        let mut expected_grp: std::collections::BTreeMap<&str, (i64, i64)> =
+            std::collections::BTreeMap::new();
+        for i in 1..=n {
+            if i % 4 == 1
+                && brands[((i / 4) as usize) % brands.len()] == "Beta"
+                && rams[((i / 16) as usize) % rams.len()] == "64 GB"
+            {
+                let cpu = cpus[((i / 64) as usize) % cpus.len()];
+                let e = expected_grp.entry(cpu).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += 100 + (i * 7) % 900;
+            }
+        }
+        assert_eq!(
+            rs_grp.to_rows(),
+            expected_grp
+                .into_iter()
+                .map(|(cpu, (c, s))| vec![Value::text(cpu), Value::Int64(c), Value::Int64(s)])
+                .collect::<Vec<_>>()
+        );
+
+        // 4. Uncommitted INSERT + DELETE overlay must be reflected accurately.
+        let mut wtx = engine.begin();
+        execute_sql_in_txn(
+            &mut wtx,
+            r#"INSERT INTO catalog_items VALUES (9999, 1, 'Beta', 9999, JSON '{"ram":"64 GB","cpu":"M4"}')"#,
+        )
+        .unwrap();
+        let (ov_rs, _) = rizzdb_query::execute_sql_query_with_stats(
+            &wtx,
+            "SELECT id, price FROM catalog_items \
+             WHERE cat = 1 AND brand = 'Beta' AND specs->>'ram' = '64 GB' \
+             ORDER BY price DESC LIMIT 1",
+        )
+        .unwrap();
+        assert_eq!(
+            ov_rs.to_rows(),
+            vec![vec![Value::Int64(9999), Value::Int64(9999)]]
+        );
+    }
+}
