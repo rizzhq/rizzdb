@@ -317,21 +317,45 @@ export function OrderDetailModal({
                 {data.events.length === 0 ? (
                   <p class="muted">No events recorded.</p>
                 ) : (
-                  data.events.map((ev) => (
-                    <div key={ev.id} class="timeline-item">
-                      <span class="timeline-dot" />
-                      <div>
+                  data.events.map((ev) => {
+                    const actorMatch = /^(customer|user|staff|admin):(\d+)$/i.exec(ev.actor.trim());
+                    const actorId = actorMatch ? parseInt(actorMatch[2], 10) : null;
+                    const actorLabel = actorMatch
+                      ? actorId === data.order.user_id && data.order.user_name
+                        ? data.order.user_name
+                        : `${fmtStatus(actorMatch[1])} #${actorId}`
+                      : fmtStatus(ev.actor);
+                    return (
+                      <div key={ev.id} class="timeline-item">
+                        <span class="timeline-dot" />
                         <div>
-                          <strong>
-                            {ev.from_status ? `${fmtStatus(ev.from_status)} → ` : ""}
-                            {fmtStatus(ev.to_status)}
-                          </strong>{" "}
-                          <span class="muted">by {fmtStatus(ev.actor)}</span>
+                          <div>
+                            <strong>
+                              {ev.from_status ? `${fmtStatus(ev.from_status)} → ` : ""}
+                              {fmtStatus(ev.to_status)}
+                            </strong>{" "}
+                            <span class="muted">
+                              by{" "}
+                              {actorId !== null && onOpenCustomer ? (
+                                <button
+                                  type="button"
+                                  class="link-btn"
+                                  style={{ fontSize: "inherit", fontWeight: 600 }}
+                                  title={`Open customer #${actorId} 360° profile`}
+                                  onClick={() => onOpenCustomer(actorId)}
+                                >
+                                  {actorLabel} →
+                                </button>
+                              ) : (
+                                actorLabel
+                              )}
+                            </span>
+                          </div>
+                          <div class="muted" style={{ fontSize: "12px" }}>{ev.note}</div>
                         </div>
-                        <div class="muted" style={{ fontSize: "12px" }}>{ev.note}</div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
