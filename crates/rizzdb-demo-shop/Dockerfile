@@ -7,7 +7,7 @@
 # Build from repository root:
 #   docker build -f crates/rizzdb-demo-shop/Dockerfile -t rizzdb-demo-shop .
 
-FROM node:22-slim AS web-builder
+FROM node:26-slim AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
