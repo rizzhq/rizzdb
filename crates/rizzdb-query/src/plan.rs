@@ -424,9 +424,236 @@ fn pk_keep_of(
     }
 }
 
-/// The row-range scan of the conjuncts on the leading key column, or an unfiltered key-tree scan
-/// when `ORDER BY <pk> … LIMIT` can be pushed down (`keep != IndexKeep::All`).
+/// Flattens top-level `OR` branches of `expr`.
+fn push_disjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+    match expr {
+        BoundExpr::Or(a, b) => {
+            push_disjuncts(a, out);
+            push_disjuncts(b, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// Maps a strict/inclusive comparison on an index column with direction `desc` to
+/// `(dir_above_in_encoded_key_order, inclusive)`.
+fn keyset_cmp_dir(op: CmpOp, desc: bool) -> Option<(bool, bool)> {
+    match op {
+        CmpOp::Gt => Some((!desc, false)),
+        CmpOp::Ge => Some((!desc, true)),
+        CmpOp::Lt => Some((desc, false)),
+        CmpOp::Le => Some((desc, true)),
+        CmpOp::Eq | CmpOp::Ne => None,
+    }
+}
+
+/// Checks that `col` is a non-`Float64` key column whose type admits `val`.
+fn keyset_value_admitted(def: &TableDef, col: ColumnId, val: &Value) -> bool {
+    def.columns.get(col.index()).is_some_and(|c| {
+        c.data_type.is_key_type() && c.data_type != DataType::Float64 && c.data_type.admits(val)
+    })
+}
+
+/// Parses a slice of `OR` branches (each already flattened to its `AND` conjuncts) into a
+/// lexicographic tuple bound `(dir_above, inclusive, tail_values)` on `(cols[pos..], descs[pos..])`.
 ///
+/// Recognizes both flat multi-branch `OR`s (`c0 > v0 OR (c0 = v0 AND c1 > v1) OR ...`) and
+/// right-nested `OR`s (`c0 > v0 OR (c0 = v0 AND (c1 > v1 OR ...))`), in any branch order, across
+/// mixed `ASC`/`DESC` column directions that agree in encoded-key byte order.
+///
+/// If a branch has a strict inequality `c0 op v0` and every other branch pins `c0 = v0` with a
+/// remainder that cannot be refined on `cols[pos + 1..]`, falls back to the sound inclusive
+/// leading bound `(dir_above, true, [v0])`.
+fn parse_keyset_or_branches(
+    def: &TableDef,
+    cols: &[ColumnId],
+    descs: &[bool],
+    pos: usize,
+    expected_dir: Option<bool>,
+    branches: &[Vec<&BoundExpr>],
+) -> Option<(bool, bool, Vec<Value>)> {
+    if pos >= cols.len() || branches.is_empty() {
+        return None;
+    }
+    let col = cols[pos];
+    let desc = descs[pos];
+
+    // Base case: single branch reached after peeling `cols[pos - 1] = v`.
+    if branches.len() == 1 {
+        let conjs = &branches[0];
+        for &c in conjs {
+            if matches!(c, BoundExpr::Or(_, _)) {
+                let mut sub = Vec::new();
+                push_disjuncts(c, &mut sub);
+                let sub_branches: Vec<Vec<&BoundExpr>> =
+                    sub.into_iter().map(BoundExpr::conjuncts).collect();
+                if let Some(res) =
+                    parse_keyset_or_branches(def, cols, descs, pos, expected_dir, &sub_branches)
+                {
+                    return Some(res);
+                }
+            }
+        }
+        for &c in conjs {
+            if let Some((cc, op, v)) = c.as_column_cmp()
+                && cc == col
+                && keyset_value_admitted(def, col, v)
+                && let Some((dir_above, inclusive)) = keyset_cmp_dir(op, desc)
+                && expected_dir.is_none_or(|d| d == dir_above)
+            {
+                return Some((dir_above, inclusive, vec![v.clone()]));
+            }
+        }
+        return None;
+    }
+
+    for (lead_idx, lead_conjs) in branches.iter().enumerate() {
+        for &lead_e in lead_conjs {
+            let Some((cc, op, v0)) = lead_e.as_column_cmp() else {
+                continue;
+            };
+            if cc != col || !keyset_value_admitted(def, col, v0) {
+                continue;
+            }
+            let Some((dir_above, lead_inc)) = keyset_cmp_dir(op, desc) else {
+                continue;
+            };
+            if expected_dir.is_some_and(|d| d != dir_above) {
+                continue;
+            }
+            let mut rest_branches = Vec::with_capacity(branches.len() - 1);
+            let mut all_pinned = true;
+            for (i, b_conjs) in branches.iter().enumerate() {
+                if i == lead_idx {
+                    continue;
+                }
+                let eq_pos = b_conjs.iter().position(|e| {
+                    e.as_column_cmp()
+                        .is_some_and(|(c2, op2, v2)| c2 == col && op2 == CmpOp::Eq && v2 == v0)
+                });
+                let Some(eq_pos) = eq_pos else {
+                    all_pinned = false;
+                    break;
+                };
+                let mut rem = Vec::with_capacity(b_conjs.len().saturating_sub(1));
+                for (j, &e) in b_conjs.iter().enumerate() {
+                    if j != eq_pos {
+                        rem.push(e);
+                    }
+                }
+                rest_branches.push(rem);
+            }
+            if !all_pinned {
+                continue;
+            }
+            if lead_inc {
+                return Some((dir_above, true, vec![v0.clone()]));
+            }
+            if pos + 1 < cols.len()
+                && rest_branches.iter().all(|r| !r.is_empty())
+                && let Some((_, tail_inc, mut tail_vals)) = parse_keyset_or_branches(
+                    def,
+                    cols,
+                    descs,
+                    pos + 1,
+                    Some(dir_above),
+                    &rest_branches,
+                )
+            {
+                let mut out = Vec::with_capacity(1 + tail_vals.len());
+                out.push(v0.clone());
+                out.append(&mut tail_vals);
+                return Some((dir_above, tail_inc, out));
+            }
+            return Some((dir_above, true, vec![v0.clone()]));
+        }
+    }
+    None
+}
+
+/// Extracts all composite keyset `OR` tuple bounds `(dir_above, inclusive, tail)` on `(cols, descs)`
+/// from top-level `AND` conjuncts of `filter`.
+fn extract_keyset_tuples(
+    def: &TableDef,
+    cols: &[ColumnId],
+    descs: &[bool],
+    filter: Option<&BoundExpr>,
+) -> Vec<(bool, bool, Vec<Value>)> {
+    let mut out = Vec::new();
+    let Some(filter) = filter else {
+        return out;
+    };
+    if cols.is_empty() {
+        return out;
+    }
+    filter.for_each_conjunct(&mut |e| {
+        if matches!(e, BoundExpr::Or(_, _)) {
+            let mut disj = Vec::new();
+            push_disjuncts(e, &mut disj);
+            let branches: Vec<Vec<&BoundExpr>> =
+                disj.into_iter().map(BoundExpr::conjuncts).collect();
+            if let Some(bound) = parse_keyset_or_branches(def, cols, descs, 0, None, &branches) {
+                out.push(bound);
+            }
+        }
+    });
+    out
+}
+
+/// Builds the intersected `KeyRange` of composite keyset `OR` bounds on a primary key after any
+/// leading equality prefix `pk_eq`.
+fn pk_keyset_range(
+    def: &TableDef,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+    filter: Option<&BoundExpr>,
+) -> Result<Option<KeyRange>> {
+    if def.primary_key.len() < 2 {
+        return Ok(None);
+    }
+    let mut pk_eq = Vec::new();
+    for c in &def.primary_key {
+        match conjuncts
+            .iter()
+            .find(|(x, op, _)| x == c && *op == CmpOp::Eq)
+        {
+            Some((_, _, v)) if keyset_value_admitted(def, *c, v) => pk_eq.push(v.clone()),
+            _ => break,
+        }
+    }
+    let m = pk_eq.len();
+    if m >= def.primary_key.len() {
+        return Ok(None);
+    }
+    let descs = vec![false; def.primary_key.len() - m];
+    let tuples = extract_keyset_tuples(def, &def.primary_key[m..], &descs, filter);
+    if tuples.is_empty() {
+        return Ok(None);
+    }
+    let mut combined = KeyRange::all();
+    for (dir_above, inclusive, tail) in tuples {
+        let mut full = Vec::with_capacity(m + tail.len());
+        full.extend_from_slice(&pk_eq);
+        full.extend_from_slice(&tail);
+        let r = if dir_above {
+            let lower = if inclusive {
+                Bound::Included(full.as_slice())
+            } else {
+                Bound::Excluded(full.as_slice())
+            };
+            KeyRange::from_values(def, lower, Bound::Unbounded)?
+        } else {
+            let upper = if inclusive {
+                Bound::Included(full.as_slice())
+            } else {
+                Bound::Excluded(full.as_slice())
+            };
+            KeyRange::from_values(def, Bound::Unbounded, upper)?
+        };
+        combined = combined.intersect(&r);
+    }
+    Ok(Some(combined))
+}
+
 /// # Errors
 ///
 /// As [`KeyRange::from_values`]; unreachable in practice (binding and [`usable_conjuncts`]
@@ -454,11 +681,12 @@ fn pk_range(
         lower_bound = tighter(lower_bound, lower, true);
         upper_bound = tighter(upper_bound, upper, false);
     }
+    let keyset = pk_keyset_range(def, conjuncts, bound.filter.as_ref())?;
     let keep = pk_keep_of(def, bound, conjuncts, &lower_bound, &upper_bound);
-    if !any && matches!(keep, rizzdb_txn::IndexKeep::All) {
+    if !any && keyset.is_none() && matches!(keep, rizzdb_txn::IndexKeep::All) {
         return Ok(None);
     }
-    let range = if any {
+    let base = if any {
         KeyRange::from_values(
             def,
             lower_bound.as_ref().map(std::slice::from_ref),
@@ -466,6 +694,10 @@ fn pk_range(
         )?
     } else {
         KeyRange::all()
+    };
+    let range = match keyset {
+        Some(kr) => base.intersect(&kr),
+        None => base,
     };
     Ok(Some(Scan::RowRange {
         range,
@@ -975,25 +1207,40 @@ fn ordered_scan(
         let matches_order_limit =
             eligible_filter_limit && match_ordered_order(def, index, m, &order).is_some();
         let index_cols = index.ordered_index_columns(def);
-        if m > 0 || ranged || has_keep || matches_order_limit {
+        let keyset_tuples = if m < cols.len() {
+            extract_keyset_tuples(
+                def,
+                &cols[m..],
+                &index.ordered_desc()[m..],
+                bound.filter.as_ref(),
+            )
+        } else {
+            Vec::new()
+        };
+        let has_keyset = !keyset_tuples.is_empty();
+        if m > 0 || ranged || has_keyset || has_keep || matches_order_limit {
             // Review of 8, 7b, 9 (H2): an equality prefix alone is the prefix range, NULLs of the
             // next columns included (`KeyRange::index_prefix`; `KeyRange::index` starts an
             // unbounded lower side above a nullable column's NULLs, which only a range conjunct
             // may exclude). Unfiltered `ORDER BY ... LIMIT` scans the full index range.
-            let range = if ranged {
+            let mut range = if ranged {
                 KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?
             } else if m > 0 {
                 KeyRange::index_prefix(&index_cols, &eq)?
             } else {
                 KeyRange::all()
             };
+            for (dir_above, inclusive, tail) in &keyset_tuples {
+                let kr = KeyRange::index_tuple(&index_cols, &eq, tail, *dir_above, *inclusive)?;
+                range = range.intersect(&kr);
+            }
             let score = (
                 index.is_unique() && m == cols.len(),
                 m,
                 has_keep,
                 matches_order_limit,
                 true,
-                ranged,
+                ranged || has_keyset,
                 std::cmp::Reverse(index.id.get()),
             );
             if best.as_ref().is_none_or(|((b, _), _)| score > *b) {
@@ -1045,6 +1292,17 @@ fn ordered_scan(
                     in_upper = tighter(in_upper, u, false);
                 }
             }
+            let in_keyset_tuples = if m_in < cols.len() {
+                extract_keyset_tuples(
+                    def,
+                    &cols[m_in..],
+                    &index.ordered_desc()[m_in..],
+                    bound.filter.as_ref(),
+                )
+            } else {
+                Vec::new()
+            };
+            let in_has_keyset = !in_keyset_tuples.is_empty();
             let (in_keep, stop_across_ranges, reverse_lead) = keep_of_in(
                 def,
                 bound,
@@ -1066,11 +1324,16 @@ fn ordered_scan(
                 eq_buf.clear();
                 eq_buf.push(v.clone());
                 eq_buf.extend_from_slice(&eq_tail);
-                let r = if in_ranged {
+                let mut r = if in_ranged {
                     KeyRange::index(&index_cols, &eq_buf, in_lower.as_ref(), in_upper.as_ref())?
                 } else {
                     KeyRange::index_prefix(&index_cols, &eq_buf)?
                 };
+                for (dir_above, inclusive, tail) in &in_keyset_tuples {
+                    let kr =
+                        KeyRange::index_tuple(&index_cols, &eq_buf, tail, *dir_above, *inclusive)?;
+                    r = r.intersect(&kr);
+                }
                 ranges.push(r);
             }
             let score = (
@@ -1079,7 +1342,7 @@ fn ordered_scan(
                 in_has_keep,
                 in_matches_order_limit,
                 false,
-                in_ranged,
+                in_ranged || in_has_keyset,
                 std::cmp::Reverse(index.id.get()),
             );
             if best.as_ref().is_none_or(|((b, _), _)| score > *b) {
@@ -1142,7 +1405,15 @@ fn ordered_estimate(
                     rows,
                 })
             };
-            let ranged = !matches!(lower, Bound::Unbounded) || !matches!(upper, Bound::Unbounded);
+            let ranged = !matches!(lower, Bound::Unbounded)
+                || !matches!(upper, Bound::Unbounded)
+                || if eq.is_empty() {
+                    !matches!(range.lower, Bound::Unbounded)
+                        || !matches!(range.upper, Bound::Unbounded)
+                } else {
+                    KeyRange::index_prefix(&index.ordered_index_columns(def), eq)
+                        .is_ok_and(|pref| *range != pref)
+                };
             if ranged {
                 return from_range();
             }
@@ -1168,7 +1439,15 @@ fn ordered_estimate(
                     rows,
                 })
             };
-            let ranged = !matches!(lower, Bound::Unbounded) || !matches!(upper, Bound::Unbounded);
+            let index_cols = index.ordered_index_columns(def);
+            let ranged = !matches!(lower, Bound::Unbounded)
+                || !matches!(upper, Bound::Unbounded)
+                || lead_values.iter().zip(ranges).any(|(v, r)| {
+                    let mut eq_buf = Vec::with_capacity(1 + eq_tail.len());
+                    eq_buf.push(v.clone());
+                    eq_buf.extend_from_slice(eq_tail);
+                    KeyRange::index_prefix(&index_cols, &eq_buf).is_ok_and(|pref| *r != pref)
+                });
             if ranged {
                 return from_ranges();
             }

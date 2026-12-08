@@ -6873,3 +6873,322 @@ fn filtered_pk_equality_prefix_and_deep_limit_order_pushdown() {
         );
     }
 }
+
+#[test]
+fn composite_keyset_or_bounds_on_ordered_indexes_and_primary_keys() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(9740 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE ledger (
+                    id INT PRIMARY KEY,
+                    cat INT NOT NULL,
+                    stock INT NOT NULL,
+                    score INT NOT NULL,
+                    opt_a INT,
+                    opt_b INT
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ledger_stock ON ledger (stock, id)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ledger_score_mixed ON ledger (score DESC, id ASC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ledger_cat_score ON ledger (cat, score DESC, id ASC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_ledger_opt ON ledger (opt_a, opt_b)",
+        )
+        .unwrap();
+
+        let n = 2_000i64;
+        let mut tx = engine.begin();
+        for i in 1..=n {
+            let cat = i % 4;
+            let stock = (i - 1) / 20; // 0..99, 20 rows per stock level
+            let score = (i * 17) % 100;
+            let opt_a = if i % 11 == 0 {
+                "NULL".to_owned()
+            } else {
+                (i % 20).to_string()
+            };
+            let opt_b = if i % 7 == 0 {
+                "NULL".to_owned()
+            } else {
+                i.to_string()
+            };
+            execute_sql_in_txn(
+                &mut tx,
+                &format!(
+                    "INSERT INTO ledger VALUES ({i}, {cat}, {stock}, {score}, {opt_a}, {opt_b})"
+                ),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        engine.checkpoint_flushing().unwrap();
+
+        let rtx = engine.begin();
+        let ord_asked = || {
+            engine
+                .index_stats()
+                .ordered_entries_asked
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+
+        // 1. Backward keyset cursor near the start of `(stock, id)`: previously scanned all 2,000
+        //    entries; now seeks directly below `(0, 15)` and reads only the matching prefix.
+        let before_q = "SELECT id, stock FROM ledger \
+                        WHERE (stock < 0 OR (stock = 0 AND id < 15)) \
+                        ORDER BY stock DESC, id DESC LIMIT 5";
+        let ord0 = ord_asked();
+        let (before_rs, before_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, before_q).unwrap();
+        let ord_before = ord_asked() - ord0;
+        assert!(
+            before_stats.plan.contains("OrderedIndex idx_ledger_stock"),
+            "[{storage}] expected idx_ledger_stock, got: {}",
+            before_stats.plan
+        );
+        assert!(
+            ord_before <= 64,
+            "[{storage}] expected bounded ordered entries for before cursor, got {ord_before}"
+        );
+        assert!(
+            before_stats.rows_fetched <= 16,
+            "[{storage}] expected bounded fetch for before cursor, got {}",
+            before_stats.rows_fetched
+        );
+        assert_eq!(
+            before_rs.to_rows(),
+            vec![
+                vec![Value::Int64(14), Value::Int64(0)],
+                vec![Value::Int64(13), Value::Int64(0)],
+                vec![Value::Int64(12), Value::Int64(0)],
+                vec![Value::Int64(11), Value::Int64(0)],
+                vec![Value::Int64(10), Value::Int64(0)],
+            ]
+        );
+
+        // Empty backward cursor before the very first row `(0, 1)`.
+        let empty_q = "SELECT id, stock FROM ledger \
+                       WHERE (stock < 0 OR (stock = 0 AND id < 1)) \
+                       ORDER BY stock DESC, id DESC LIMIT 5";
+        let ord0 = ord_asked();
+        let (empty_rs, empty_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, empty_q).unwrap();
+        let ord_empty = ord_asked() - ord0;
+        assert_eq!(empty_rs.row_count(), 0);
+        assert_eq!(empty_stats.rows_fetched, 0);
+        assert!(
+            ord_empty <= 64,
+            "[{storage}] expected at most one chunk (<= 64) for empty keyset range, got {ord_empty}"
+        );
+
+        // 2. Forward keyset cursor deep into `(stock, id)` (stock = 80, id = 1610).
+        let after_q = "SELECT id, stock FROM ledger \
+                       WHERE (stock > 80 OR (stock = 80 AND id > 1610)) \
+                       ORDER BY stock ASC, id ASC LIMIT 5";
+        let ord0 = ord_asked();
+        let (after_rs, after_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, after_q).unwrap();
+        let ord_after = ord_asked() - ord0;
+        assert!(
+            after_stats.plan.contains("OrderedIndex idx_ledger_stock"),
+            "[{storage}] expected idx_ledger_stock, got: {}",
+            after_stats.plan
+        );
+        assert!(
+            ord_after <= 64,
+            "[{storage}] expected bounded ordered entries for after cursor, got {ord_after}"
+        );
+        assert!(
+            after_stats.rows_fetched <= 16,
+            "[{storage}] expected bounded fetch for after cursor, got {}",
+            after_stats.rows_fetched
+        );
+        assert_eq!(
+            after_rs.to_rows(),
+            vec![
+                vec![Value::Int64(1611), Value::Int64(80)],
+                vec![Value::Int64(1612), Value::Int64(80)],
+                vec![Value::Int64(1613), Value::Int64(80)],
+                vec![Value::Int64(1614), Value::Int64(80)],
+                vec![Value::Int64(1615), Value::Int64(80)],
+            ]
+        );
+
+        // 3. Mixed-direction index `(score DESC, id ASC)` forward & backward + equality-prefixed
+        //    `(cat, score DESC, id ASC)` — compare against reference (full scan without index).
+        let mixed_q = "SELECT id, score FROM ledger \
+                       WHERE (score < 50 OR (score = 50 AND id > 500)) \
+                       ORDER BY score DESC, id ASC LIMIT 6";
+        let (mixed_rs, mixed_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, mixed_q).unwrap();
+        assert!(
+            mixed_stats
+                .plan
+                .contains("OrderedIndex idx_ledger_score_mixed"),
+            "[{storage}] expected idx_ledger_score_mixed, got: {}",
+            mixed_stats.plan
+        );
+        assert!(mixed_stats.rows_fetched <= 16);
+        let mut expected_mixed: Vec<(i64, i64)> = (1..=n)
+            .map(|i| (i, (i * 17) % 100))
+            .filter(|&(i, s)| s < 50 || (s == 50 && i > 500))
+            .collect();
+        expected_mixed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected_mixed.truncate(6);
+        assert_eq!(
+            mixed_rs.to_rows(),
+            expected_mixed
+                .into_iter()
+                .map(|(i, s)| vec![Value::Int64(i), Value::Int64(s)])
+                .collect::<Vec<_>>()
+        );
+
+        let eq_mixed_q = "SELECT id, score FROM ledger \
+                          WHERE cat = 1 AND ((score = 50 AND id >= 500) OR score < 50) \
+                          ORDER BY score DESC, id ASC LIMIT 6";
+        let (eq_mixed_rs, eq_mixed_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, eq_mixed_q).unwrap();
+        assert!(
+            eq_mixed_stats
+                .plan
+                .contains("OrderedIndex idx_ledger_cat_score"),
+            "[{storage}] expected idx_ledger_cat_score, got: {}",
+            eq_mixed_stats.plan
+        );
+        assert!(eq_mixed_stats.rows_fetched <= 16);
+        let mut expected_eq_mixed: Vec<(i64, i64)> = (1..=n)
+            .filter(|&i| i % 4 == 1)
+            .map(|i| (i, (i * 17) % 100))
+            .filter(|&(i, s)| s < 50 || (s == 50 && i >= 500))
+            .collect();
+        expected_eq_mixed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected_eq_mixed.truncate(6);
+        assert_eq!(
+            eq_mixed_rs.to_rows(),
+            expected_eq_mixed
+                .into_iter()
+                .map(|(i, s)| vec![Value::Int64(i), Value::Int64(s)])
+                .collect::<Vec<_>>()
+        );
+
+        // 4. Nullable columns `(opt_a, opt_b)` in both directions: NULLs on `opt_a` must never
+        //    match; rows with `(opt_a < 2, opt_b IS NULL)` must match; rows with
+        //    `(opt_a = 2, opt_b IS NULL)` must NOT match.
+        let null_lt_q = "SELECT id, opt_a, opt_b FROM ledger \
+                         WHERE (opt_a < 2 OR (opt_a = 2 AND opt_b < 500)) \
+                         ORDER BY opt_a ASC, opt_b ASC, id ASC";
+        let (null_lt_rs, null_lt_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, null_lt_q).unwrap();
+        assert!(
+            null_lt_stats.plan.contains("OrderedIndex idx_ledger_opt")
+                || null_lt_stats.plan.contains("TableColumnsScan")
+                || null_lt_stats.plan.contains("RowScan"),
+            "[{storage}] unexpected plan: {}",
+            null_lt_stats.plan
+        );
+        let mut expected_null: Vec<(i64, Option<i64>, Option<i64>)> = (1..=n)
+            .map(|i| {
+                let oa = if i % 11 == 0 { None } else { Some(i % 20) };
+                let ob = if i % 7 == 0 { None } else { Some(i) };
+                (i, oa, ob)
+            })
+            .filter(|&(_, oa, ob)| {
+                oa.is_some_and(|a| a < 2 || (a == 2 && ob.is_some_and(|b| b < 500)))
+            })
+            .collect();
+        expected_null.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        assert_eq!(
+            null_lt_rs.to_rows(),
+            expected_null
+                .into_iter()
+                .map(|(i, oa, ob)| vec![
+                    Value::Int64(i),
+                    oa.map_or(Value::Null, Value::Int64),
+                    ob.map_or(Value::Null, Value::Int64),
+                ])
+                .collect::<Vec<_>>()
+        );
+
+        // 5. Composite primary key `(tenant, seq)` keyset pagination + uncommitted overlay.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE events_pk (
+                    tenant INT NOT NULL,
+                    seq INT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (tenant, seq)
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        let mut tx = engine.begin();
+        for t in 1..=20i64 {
+            for s in 1..=25i64 {
+                execute_sql_in_txn(
+                    &mut tx,
+                    &format!("INSERT INTO events_pk VALUES ({t}, {s}, 'p-{t}-{s}')"),
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        engine.checkpoint_flushing().unwrap();
+
+        let mut wtx = engine.begin();
+        execute_sql_in_txn(&mut wtx, "INSERT INTO events_pk VALUES (10, 26, 'p-10-26')").unwrap();
+        execute_sql_in_txn(
+            &mut wtx,
+            "DELETE FROM events_pk WHERE tenant = 10 AND seq = 24",
+        )
+        .unwrap();
+        let pk_q = "SELECT tenant, seq FROM events_pk \
+                    WHERE (tenant > 10 OR (tenant = 10 AND seq > 22)) \
+                    ORDER BY tenant ASC, seq ASC LIMIT 5";
+        let (pk_rs, pk_stats) = rizzdb_query::execute_sql_query_with_stats(&wtx, pk_q).unwrap();
+        assert!(
+            pk_stats.plan.contains("RowRangeScan events_pk"),
+            "[{storage}] expected RowRangeScan for composite PK keyset, got: {}",
+            pk_stats.plan
+        );
+        assert!(
+            pk_stats.rows_fetched <= 16,
+            "[{storage}] expected bounded fetch for composite PK keyset, got {}",
+            pk_stats.rows_fetched
+        );
+        assert_eq!(
+            pk_rs.to_rows(),
+            vec![
+                vec![Value::Int64(10), Value::Int64(23)],
+                vec![Value::Int64(10), Value::Int64(25)],
+                vec![Value::Int64(10), Value::Int64(26)],
+                vec![Value::Int64(11), Value::Int64(1)],
+                vec![Value::Int64(11), Value::Int64(2)],
+            ]
+        );
+    }
+}
