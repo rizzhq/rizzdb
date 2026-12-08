@@ -3008,38 +3008,94 @@ body.insp-collapsed .inspector-bar:hover {
   opacity: 0.45;
   cursor: not-allowed;
 }
-.toast {
+@keyframes toastSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.toast-viewport {
   position: fixed;
-  right: 22px;
-  bottom: 58px;
-  z-index: 200;
+  top: 68px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 260;
+  pointer-events: none;
+  max-width: calc(100vw - 32px);
+}
+.toast {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  gap: 12px;
-  max-width: min(480px, calc(100vw - 44px));
-  background: #111827;
-  color: #fff;
-  padding: 10px 14px 10px 16px;
-  border-radius: 10px;
+  gap: 10px;
+  max-width: min(520px, calc(100vw - 32px));
+  background: #ffffff;
+  color: var(--text);
+  border: 1px solid #e2e8f0;
+  padding: 10px 10px 10px 14px;
+  border-radius: 12px;
   font-size: 13px;
   font-weight: 500;
-  box-shadow: var(--shadow-lg);
+  box-shadow: 0 12px 32px -6px rgba(15, 23, 42, 0.14), 0 4px 12px -2px rgba(15, 23, 42, 0.06);
+  animation: toastSlideIn 0.18s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.toast.toast-error {
+  border-color: #fecaca;
+  background: #fffafb;
+}
+.toast-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #16a34a;
+  flex-shrink: 0;
+}
+.toast-icon.is-error {
+  color: #dc2626;
+}
+.toast-msg {
+  line-height: 1.35;
 }
 .toast-action {
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.14);
-  color: #fff;
+  border: 1px solid #0f172a;
+  background: #0f172a;
+  color: #ffffff;
   border-radius: 7px;
-  padding: 5px 10px;
+  padding: 5px 11px;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
+  flex-shrink: 0;
   transition: background 0.14s, border-color 0.14s;
 }
 .toast-action:hover {
-  background: rgba(255, 255, 255, 0.26);
-  border-color: rgba(255, 255, 255, 0.4);
+  background: #1e293b;
+  border-color: #1e293b;
+}
+.toast-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+.toast-close:hover {
+  background: #f1f5f9;
+  color: var(--text);
 }
 
 /* ================= UNIFIED RESPONSIVE LAYOUT SYSTEM ================= */
