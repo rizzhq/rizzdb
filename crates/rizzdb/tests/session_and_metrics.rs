@@ -127,7 +127,11 @@ fn unified_metrics_snapshot_prometheus_and_json() -> rizzdb::Result<()> {
         "# TYPE rizzdb_gc_passes_total counter",
         "# TYPE rizzdb_gc_versions_removed_total counter",
         "# TYPE rizzdb_lsm_flushes_total counter",
+        "# TYPE rizzdb_lsm_max_open_runs gauge",
+        "# TYPE rizzdb_lsm_memtable_bytes gauge",
+        "# TYPE rizzdb_lsm_write_buffer_bytes gauge",
         "# TYPE rizzdb_block_cache_hits_total counter",
+        "# TYPE rizzdb_block_cache_capacity_bytes gauge",
         "# TYPE rizzdb_index_representation_bytes gauge",
         "# TYPE rizzdb_query_memory_used_bytes gauge",
         "rizzdb_query_memory_limit_bytes 16777216",
@@ -137,6 +141,9 @@ fn unified_metrics_snapshot_prometheus_and_json() -> rizzdb::Result<()> {
             "prometheus output missing {expected:?}:\n{prom}"
         );
     }
+    assert!(after_rollback.engine.block_cache.capacity_bytes > 0);
+    assert!(after_rollback.engine.lsm.write_buffer_bytes > 0);
+    assert!(after_rollback.engine.lsm.max_open_runs > 0);
 
     // JSON output checks.
     let json = after_rollback.to_json();
@@ -147,7 +154,10 @@ fn unified_metrics_snapshot_prometheus_and_json() -> rizzdb::Result<()> {
         "\"retained_bytes\":",
         "\"gc_passes\":",
         "\"lsm\":",
+        "\"max_open_runs\":",
+        "\"write_buffer_bytes\":",
         "\"block_cache\":",
+        "\"capacity_bytes\":",
         "\"indexes\":",
         "\"query_memory\":{\"used_bytes\":0,\"limit_bytes\":16777216}",
     ] {

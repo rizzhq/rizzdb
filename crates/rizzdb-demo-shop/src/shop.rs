@@ -142,17 +142,24 @@ pub struct ShopApp {
 }
 
 impl ShopApp {
-    /// Wraps an opened & seeded [`Database`] + [`EventStore`].
+    /// Wraps an opened & seeded [`Database`] + [`EventStore`] using default [`rizzdb_otel::OtelConfig`].
     ///
     /// The `idx_products_fts` full-text index is managed and persisted by RizzDB itself
     /// (`CREATE FULLTEXT INDEX`), so startup requires zero table scans.
     pub fn new(db: Database, events: Arc<EventStore>) -> Result<Self> {
+        Self::new_with_otel_config(db, events, rizzdb_otel::OtelConfig::default())
+    }
+
+    /// Wraps an opened & seeded [`Database`] + [`EventStore`] with explicit [`rizzdb_otel::OtelConfig`]
+    /// (for example supplying `data_dir` and `open_ms` for disk and instance health reporting).
+    pub fn new_with_otel_config(
+        db: Database,
+        events: Arc<EventStore>,
+        otel_cfg: rizzdb_otel::OtelConfig,
+    ) -> Result<Self> {
         crate::seed::ensure_extended_seed(&db)?;
         let db = Arc::new(db);
-        let otel = Arc::new(rizzdb_otel::OtelStore::new(
-            Arc::clone(&db),
-            rizzdb_otel::OtelConfig::default(),
-        )?);
+        let otel = Arc::new(rizzdb_otel::OtelStore::new(Arc::clone(&db), otel_cfg)?);
         let max_id = |tbl: &str| -> Result<i64> {
             Ok(db
                 .query(&format!("SELECT MAX(id) AS m FROM {tbl}"))?

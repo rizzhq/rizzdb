@@ -270,7 +270,7 @@ impl Exporter {
                 }
                 if let Some(metrics_url) = &self.metrics_url {
                     let metrics_payload =
-                        build_otlp_metrics_payload(&batch, &self.service_name, None);
+                        build_otlp_metrics_payload(&batch, &self.service_name, None, None);
                     let mut p = ExportPhases::default();
                     let _ = post_otlp(
                         &self.agent,
@@ -663,6 +663,7 @@ fn build_otlp_metrics_payload(
     batch: &[CompletedRequest],
     service_name: &str,
     db_metrics: Option<&rizzdb::DatabaseMetrics>,
+    sys_metrics: Option<&rizzdb_otel::SystemSnapshot>,
 ) -> Value {
     let now_ns = batch
         .last()
@@ -769,6 +770,53 @@ fn build_otlp_metrics_payload(
                 }]
             }
         }));
+        metrics.push(json!({
+            "name": "rizzdb.query_memory.used_bytes",
+            "unit": "By",
+            "gauge": {
+                "dataPoints": [{
+                    "timeUnixNano": now_ns,
+                    "asInt": m.query_memory_used_bytes.to_string(),
+                }]
+            }
+        }));
+        metrics.push(json!({
+            "name": "rizzdb.lsm.stalls",
+            "unit": "1",
+            "sum": {
+                "dataPoints": [{
+                    "timeUnixNano": now_ns,
+                    "asInt": m.engine.lsm.stalls.to_string(),
+                }]
+            }
+        }));
+    }
+
+    if let Some(sys) = sys_metrics {
+        if let Some(cpu) = sys.cpu_utilization_pct {
+            metrics.push(json!({
+                "name": "system.cpu.utilization",
+                "unit": "%",
+                "gauge": {
+                    "dataPoints": [{
+                        "timeUnixNano": now_ns,
+                        "asDouble": (cpu * 100.0).round() / 100.0,
+                    }]
+                }
+            }));
+        }
+        if let Some(mem) = sys.memory_utilization_pct {
+            metrics.push(json!({
+                "name": "system.memory.utilization",
+                "unit": "%",
+                "gauge": {
+                    "dataPoints": [{
+                        "timeUnixNano": now_ns,
+                        "asDouble": (mem * 100.0).round() / 100.0,
+                    }]
+                }
+            }));
+        }
     }
 
     json!({
@@ -812,7 +860,13 @@ impl LocalTelemetrySink {
                     let traces = build_otlp_payload(&batch, &service_name, None);
                     let logs = build_otlp_logs_payload(&batch, &service_name);
                     let db_m = store.db().metrics();
-                    let metrics = build_otlp_metrics_payload(&batch, &service_name, Some(&db_m));
+                    let sys_m = store.system_snapshot();
+                    let metrics = build_otlp_metrics_payload(
+                        &batch,
+                        &service_name,
+                        Some(&db_m),
+                        Some(&sys_m),
+                    );
                     let _ = store.ingest_traces_json(&traces);
                     let _ = store.ingest_logs_json(&logs);
                     let _ = store.ingest_metrics_json(&metrics);

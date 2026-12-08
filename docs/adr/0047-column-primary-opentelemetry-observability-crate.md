@@ -3,7 +3,7 @@ id: ADR-0047
 title: "Column-primary OpenTelemetry observability crate"
 status: accepted
 created: 2026-12-07
-issues: [ISS-0130]
+issues: [ISS-0130, ISS-0p4g]
 ---
 
 # ADR-0047 — Column-primary OpenTelemetry observability crate
@@ -51,3 +51,26 @@ running a separate Jaeger/Loki/Prometheus stack.
 - Adding `rizzdb-otel` adds one crate above `rizzdb`; core crates remain unaffected.
 - Planned `MS-0016` work (SQL-pushed overview rollups, batched OTLP ingest, time-series encoding)
   evolves inside this crate and the public engine surface.
+
+## Amendments
+
+### 2026-12-08, ISS-0p4g
+
+`OtelStore` gains a lightweight, zero-extra-dependency host/container resource collector
+(`crates/rizzdb-otel/src/system.rs`) exposed under `system` in `/api/otel/overview`, alongside
+the full `DatabaseMetrics` snapshot and a deterministic `engine.status` (`healthy` / `warning` /
+`degraded`):
+
+- **Determinism boundary (`ADR-0011`).** Reading `/proc/self/*`, `/proc/meminfo`,
+  `/sys/fs/cgroup/*` (v2/v1), and `rustix::fs::statvfs` lives strictly inside `rizzdb-otel`,
+  never in `rizzdb-txn` or `rizzdb-lsm`. Core crates expose only deterministic engine capacities
+  and counters (`block_cache.capacity_bytes`, `lsm.memtable_bytes`, `lsm.write_buffer_bytes`,
+  `lsm.max_open_runs`).
+- **Container-aware and zero-new-deps.** On Linux containers (Cloud Run, Docker), memory and CPU
+  quotas use cgroup v2/v1 limits first and fall back to host `/proc/meminfo` /
+  `available_parallelism()`. Disk usage and DB directory breakdown require an explicit optional
+  `OtelConfig::data_dir` (cached with a 5 s TTL) so `SimVfs` and non-Linux hosts degrade cleanly
+  to `null` without pulling in `sysinfo` or `unsafe` FFI.
+- **No idle DB writes.** Live sparkline history (`system.history`) is kept in a bounded
+  in-memory ring buffer (120 samples) updated on poll, avoiding background DB writes when idle
+  or breaking deterministic `otel_metrics` row counts in tests.

@@ -302,10 +302,16 @@ pub struct LsmStats {
     pub scan: crate::ScanStats,
     /// Phase 65 (ADR-0043): run files open now (at most `LsmConfig::max_open_runs`).
     pub open_run_files: usize,
+    /// Configured bound on open LSM run file descriptors (`LsmConfig::max_open_runs`).
+    pub max_open_runs: usize,
     /// Phase 65: reopens of run files the bound had closed.
     pub run_file_reopens: u64,
     /// Phase 65: run files closed to stay within the bound.
     pub run_file_evictions: u64,
+    /// Heap bytes currently held across all LSM active and frozen memtables.
+    pub memtable_bytes: u64,
+    /// Configured LSM write-buffer budget across all memtables in bytes.
+    pub write_buffer_bytes: u64,
 }
 
 impl StorageCounters {
@@ -357,10 +363,13 @@ impl StorageCounters {
             entry_values_decoded: 0,
             point_values_decoded: 0,
             scan: self.scan.snapshot(),
-            // Filled from the open run files by `EngineInner::lsm_stats`.
+            // Filled from the open run files and config by `EngineInner::lsm_stats`.
             open_run_files: 0,
+            max_open_runs: 0,
             run_file_reopens: 0,
             run_file_evictions: 0,
+            memtable_bytes: self.memtable_total(),
+            write_buffer_bytes: 0,
         }
     }
 }
@@ -428,8 +437,10 @@ impl EngineInner {
             entry_values_decoded: cache.entry_values_decoded,
             point_values_decoded: cache.column_values_decoded,
             open_run_files: files.open,
+            max_open_runs: self.config.lsm.max_open_runs,
             run_file_reopens: files.reopens,
             run_file_evictions: files.evictions,
+            write_buffer_bytes: self.config.lsm.write_buffer_bytes(),
             ..self.lsm_env.counters.snapshot()
         }
     }

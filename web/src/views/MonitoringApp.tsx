@@ -3,11 +3,12 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { AppHeader } from "../components/AppHeader";
 import { SqlWorkbench } from "../components/SqlWorkbench";
 import { apiJson } from "../lib/api";
-import { fmtBytes, fmtHourMin, fmtMs, fmtTimeFull } from "../lib/format";
+import { fmtBytes, fmtCompact, fmtHourMin, fmtMs, fmtTimeFull, fmtUptime } from "../lib/format";
 import type {
   OtelLogEntry,
   OtelOverview,
   OtelSpanDetail,
+  OtelSystemResources,
   OtelTraceSummary,
 } from "../lib/types";
 
@@ -332,6 +333,424 @@ function ThroughputChart({ buckets }: { buckets: OtelOverview["buckets"] }) {
         {fmtHourMin(visible[visible.length - 1].ts_ms)}
       </text>
     </svg>
+  );
+}
+
+function pctTone(pct: number | null | undefined, warnAt = 75, errAt = 90): "ok" | "warn" | "err" {
+  if (pct == null || Number.isNaN(pct)) return "ok";
+  if (pct >= errAt) return "err";
+  if (pct >= warnAt) return "warn";
+  return "ok";
+}
+
+function MiniSparkline({
+  values,
+  color,
+  unit = "%",
+}: {
+  values: (number | null | undefined)[];
+  color: string;
+  unit?: string;
+}) {
+  const nums = values.filter((v): v is number => v != null && !Number.isNaN(v));
+  if (nums.length < 2) return null;
+  const w = 72;
+  const h = 20;
+  const hi = Math.max(...nums);
+  const lo = Math.min(...nums);
+  const top = Math.min(100, Math.max(hi * 1.25, 5));
+  const pts = nums.map((v, i) => {
+    const x = (i / (nums.length - 1)) * w;
+    const y = h - 2 - (Math.max(0, v) / top) * (h - 4);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const area = `0,${h - 1} ${pts.join(" ")} ${w},${h - 1}`;
+  return (
+    <svg class="sparkline" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
+      <title>{`${lo.toFixed(1)}${unit} – ${hi.toFixed(1)}${unit} (${nums.length} samples)`}</title>
+      <line x1="0" y1={h - 1} x2={w} y2={h - 1} stroke="#e2e8f0" stroke-width="1" />
+      <polygon points={area} fill={color} fill-opacity="0.14" />
+      <polyline fill="none" stroke={color} stroke-width="1.6" stroke-linejoin="round" points={pts.join(" ")} />
+    </svg>
+  );
+}
+
+function UtilBar({
+  pct,
+  tone,
+}: {
+  pct: number | null | undefined;
+  tone?: "ok" | "warn" | "err" | "blue" | "purple";
+}) {
+  const clamped = Math.max(0, Math.min(100, pct ?? 0));
+  const resolved = tone ?? pctTone(pct);
+  return (
+    <div class="util-bar" role="progressbar" aria-valuenow={Math.round(clamped)} aria-valuemin={0} aria-valuemax={100}>
+      <div class={`util-fill tone-${resolved}`} style={{ width: `${clamped}%` }} />
+    </div>
+  );
+}
+
+function SystemResourcesCard({
+  sys,
+  eng,
+}: {
+  sys?: OtelSystemResources;
+  eng?: OtelOverview["engine"];
+}) {
+  const status = eng?.status || "healthy";
+  const reasons = eng?.status_reasons || [];
+  const pillClass = status === "degraded" ? "pill-err" : status === "warning" ? "pill-warn" : "pill-ok";
+  const statusLabel = status === "degraded" ? "Degraded" : status === "warning" ? "Warning" : "Healthy";
+
+  const hist = sys?.history || [];
+  const cpuPct = sys?.cpu_utilization_pct;
+  const memPct = sys?.memory_utilization_pct;
+  const diskPct = sys?.disk_utilization_pct;
+
+  // Compute stacked memory segments against effective memory limit (or used bytes if unbounded).
+  const memLimit = sys?.memory_limit_bytes || sys?.memory_used_bytes || 0;
+  const memUsed = sys?.memory_used_bytes || 0;
+  const cacheB = eng?.cache_bytes || 0;
+  const idxB = eng?.index_representation_bytes || 0;
+  const memtB = eng?.lsm_memtable_bytes || 0;
+  const qpoolB = eng?.query_memory_used_bytes || 0;
+  const accounted = cacheB + idxB + memtB + qpoolB;
+  const otherB = Math.max(0, memUsed - accounted);
+  const segPct = (b: number) => (memLimit > 0 ? Math.min(100, (b / memLimit) * 100) : 0);
+
+  const fdPct =
+    sys?.open_fds != null && sys?.max_fds && sys.max_fds > 0
+      ? Math.min(100, (sys.open_fds / sys.max_fds) * 100)
+      : null;
+
+  return (
+    <div class="card sys-card" style={{ marginTop: "14px" }}>
+      <div class="card-head">
+        <div class="sys-head-left">
+          <h3>System &amp; Instance Resources</h3>
+          <span class={`pill ${pillClass}`}>{statusLabel}</span>
+          {sys && sys.memory_source !== "unknown" && (
+            <span class="sys-tag">
+              {sys.memory_source === "cgroup" ? "Container cgroup" : "Host OS"}
+            </span>
+          )}
+        </div>
+        <div class="sys-head-right muted">
+          {sys ? (
+            <>
+              <span>Up {fmtUptime(sys.uptime_secs)}</span>
+              {sys.open_ms != null && <span> · Cold open {fmtMs(sys.open_ms)}</span>}
+            </>
+          ) : (
+            <span>Collecting host metrics…</span>
+          )}
+        </div>
+      </div>
+
+      {reasons.length > 0 && (
+        <div class={`health-banner ${status === "degraded" ? "is-err" : "is-warn"}`}>
+          <strong>{statusLabel}:</strong> {reasons.join(" · ")}
+        </div>
+      )}
+
+      <div class="sys-grid">
+        {/* CPU */}
+        <div class="sys-tile">
+          <div class="sys-tile-head">
+            <span class="sys-tile-label">CPU Utilization</span>
+            <MiniSparkline values={hist.map((h) => h.cpu_pct)} color="#1a73e8" />
+          </div>
+          <div class="sys-tile-val-row">
+            <strong>{cpuPct != null ? `${cpuPct.toFixed(1)}%` : "—"}</strong>
+            <span class="muted">
+              {sys?.cpu_count != null
+                ? `${sys.cpu_count % 1 === 0 ? sys.cpu_count.toFixed(0) : sys.cpu_count.toFixed(1)} vCPU`
+                : ""}
+            </span>
+          </div>
+          <UtilBar pct={cpuPct} tone={cpuPct != null && cpuPct >= 75 ? pctTone(cpuPct) : "blue"} />
+          <div class="sys-tile-sub">
+            {sys?.cpu_user_pct != null && sys?.cpu_sys_pct != null
+              ? `User ${sys.cpu_user_pct.toFixed(1)}% · Sys ${sys.cpu_sys_pct.toFixed(1)}%`
+              : "Sampling process CPU delta…"}
+          </div>
+        </div>
+
+        {/* Memory + engine breakdown */}
+        <div class="sys-tile">
+          <div class="sys-tile-head">
+            <span class="sys-tile-label">Memory Usage</span>
+            <MiniSparkline values={hist.map((h) => h.mem_pct)} color="#7c3aed" />
+          </div>
+          <div class="sys-tile-val-row">
+            <strong>{sys?.memory_used_bytes != null ? fmtBytes(sys.memory_used_bytes) : "—"}</strong>
+            <span class="muted">
+              {sys?.memory_limit_bytes != null
+                ? `/ ${fmtBytes(sys.memory_limit_bytes)}${memPct != null ? ` (${memPct.toFixed(1)}%)` : ""}`
+                : ""}
+            </span>
+          </div>
+          {memLimit > 0 ? (
+            <div
+              class="util-bar util-stacked"
+              title={`Block Cache ${fmtBytes(cacheB)} · Indexes ${fmtBytes(idxB)} · Memtables ${fmtBytes(memtB)} · Query Pool ${fmtBytes(qpoolB)} · Process/OS ${fmtBytes(otherB)}`}
+            >
+              <div class="util-seg seg-cache" style={{ width: `${segPct(cacheB)}%` }} />
+              <div class="util-seg seg-idx" style={{ width: `${segPct(idxB)}%` }} />
+              <div class="util-seg seg-mem" style={{ width: `${segPct(memtB)}%` }} />
+              <div class="util-seg seg-qpool" style={{ width: `${segPct(qpoolB)}%` }} />
+              <div class="util-seg seg-other" style={{ width: `${segPct(otherB)}%` }} />
+            </div>
+          ) : (
+            <UtilBar pct={memPct} tone="purple" />
+          )}
+          <div class="sys-tile-sub">
+            {sys?.memory_available_bytes != null
+              ? `Free ${fmtBytes(sys.memory_available_bytes)}`
+              : "Free —"}
+            {sys?.memory_peak_bytes != null ? ` · Peak ${fmtBytes(sys.memory_peak_bytes)}` : ""}
+          </div>
+          <div class="mem-legend">
+            <span><i class="seg-cache" />Cache</span>
+            <span><i class="seg-idx" />Idx</span>
+            <span><i class="seg-mem" />Mem</span>
+            <span><i class="seg-other" />Proc</span>
+          </div>
+        </div>
+
+        {/* Disk & DB Footprint */}
+        <div class="sys-tile">
+          <div class="sys-tile-head">
+            <span class="sys-tile-label">Disk &amp; DB Footprint</span>
+            {sys?.db_file_count != null && (
+              <span class="muted mono">{sys.db_file_count} files</span>
+            )}
+          </div>
+          <div class="sys-tile-val-row">
+            <strong>
+              {sys?.db_total_bytes != null
+                ? fmtBytes(sys.db_total_bytes)
+                : diskPct != null
+                  ? `${diskPct.toFixed(1)}%`
+                  : "—"}
+            </strong>
+            <span class="muted">
+              {sys?.disk_available_bytes != null
+                ? `Free ${fmtBytes(sys.disk_available_bytes)}${sys.disk_total_bytes ? ` / ${fmtBytes(sys.disk_total_bytes)}` : ""}`
+                : "No data_dir"}
+            </span>
+          </div>
+          <UtilBar pct={diskPct} tone={diskPct != null && diskPct >= 75 ? pctTone(diskPct) : "ok"} />
+          <div class="sys-tile-sub">
+            {sys?.db_total_bytes != null
+              ? `Data ${fmtBytes(sys.db_data_bytes)} · Idx ${fmtBytes(sys.db_index_bytes)} · WAL ${fmtBytes(sys.db_wal_bytes)}`
+              : "Configure data_dir for volume & DB size"}
+          </div>
+        </div>
+
+        {/* Process & Limits */}
+        <div class="sys-tile">
+          <div class="sys-tile-head">
+            <span class="sys-tile-label">Process &amp; FDs</span>
+            {sys?.threads != null && <span class="muted">{sys.threads} threads</span>}
+          </div>
+          <div class="sys-tile-val-row">
+            <strong>{sys?.open_fds != null ? `${fmtCompact(sys.open_fds)} FDs` : sys ? fmtUptime(sys.uptime_secs) : "—"}</strong>
+            <span class="muted">
+              {sys?.max_fds != null ? `/ ${fmtCompact(sys.max_fds)} limit` : ""}
+            </span>
+          </div>
+          <UtilBar pct={fdPct} tone={fdPct != null && fdPct >= 75 ? pctTone(fdPct) : "blue"} />
+          <div class="sys-tile-sub">
+            {sys?.rss_bytes != null
+              ? `RSS ${fmtBytes(sys.rss_bytes)}${sys.peak_rss_bytes != null ? ` · HWM ${fmtBytes(sys.peak_rss_bytes)}` : ""}`
+              : "Process counters unavailable"}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EngineHealthCard({ eng }: { eng?: OtelOverview["engine"] }) {
+  const status = eng?.status || "healthy";
+  const pillClass = status === "degraded" ? "pill-err" : status === "warning" ? "pill-warn" : "pill-ok";
+  const statusLabel = status === "degraded" ? "Degraded" : status === "warning" ? "Warning" : "Healthy";
+
+  const cacheCap = eng?.cache_capacity_bytes || 0;
+  const cacheFillPct = cacheCap > 0 && eng ? Math.min(100, (eng.cache_bytes / cacheCap) * 100) : null;
+
+  const qUsed = eng?.query_memory_used_bytes || 0;
+  const qLimit = eng?.query_memory_limit_bytes || 0;
+  const qPct = qLimit > 0 ? Math.min(100, (qUsed / qLimit) * 100) : null;
+
+  const memtUsed = eng?.lsm_memtable_bytes || 0;
+  const memtCap = eng?.lsm_write_buffer_bytes || 0;
+  const memtPct = memtCap > 0 ? Math.min(100, (memtUsed / memtCap) * 100) : null;
+
+  const retUsed = eng?.retention_retained_bytes || 0;
+  const retCap = eng?.retention_budget_bytes || 0;
+  const retPct = retCap > 0 ? Math.min(100, (retUsed / retCap) * 100) : null;
+
+  const stalls = eng?.lsm_stalls || 0;
+  const stallTimeouts = eng?.lsm_stall_timeouts || 0;
+  const hasBackpressure =
+    stalls > 0 || stallTimeouts > 0 || (eng?.lsm_flush_failures || 0) > 0 || (eng?.lsm_corrupt_trees || 0) > 0;
+  const scanTotal = (eng?.scan_rows_examined || 0) + (eng?.scan_rows_skipped || 0);
+
+  return (
+    <div class="card">
+      <div class="card-head">
+        <h3>RizzDB Storage Engine Health</h3>
+        <span class={`pill ${pillClass}`}>{statusLabel}</span>
+      </div>
+      <div class="engine-grid">
+        {/* 1. Block Cache & Bloom Filter */}
+        <div class="eng-stat">
+          <div class="eng-stat-head">
+            <span class="muted">Block Cache</span>
+            <span class="mono muted">
+              {eng
+                ? cacheCap > 0
+                  ? `${fmtBytes(eng.cache_bytes)} / ${fmtBytes(cacheCap)}`
+                  : fmtBytes(eng.cache_bytes)
+                : "—"}
+            </span>
+          </div>
+          <div class="eng-stat-val">
+            <strong>{eng ? `${Number(eng.cache_hit_pct || 0).toFixed(1)}% hit` : "—"}</strong>
+            {eng?.bloom_skip_pct != null && eng.bloom_skip_pct > 0 && (
+              <span class="eng-chip">Bloom {eng.bloom_skip_pct.toFixed(0)}% skip</span>
+            )}
+          </div>
+          {cacheFillPct != null && <UtilBar pct={cacheFillPct} tone="blue" />}
+          <span class="eng-sub">
+            {eng
+              ? `${fmtCompact(eng.cache_blocks)} blocks · ${fmtCompact(eng.cache_evictions)} evictions`
+              : "—"}
+          </span>
+        </div>
+
+        {/* 2. Query Memory Pool & Indexes */}
+        <div class="eng-stat">
+          <div class="eng-stat-head">
+            <span class="muted">Query Pool &amp; Indexes</span>
+            <span class="mono muted">
+              {eng ? (qLimit > 0 ? `limit ${fmtBytes(qLimit)}` : "unlimited") : "—"}
+            </span>
+          </div>
+          <div class="eng-stat-val">
+            <strong>{eng ? fmtBytes(qUsed) : "—"}</strong>
+            {qPct != null && <span class="muted mono">{qPct.toFixed(1)}%</span>}
+          </div>
+          {qPct != null && <UtilBar pct={qPct} tone={pctTone(qPct, 75, 90)} />}
+          <span class="eng-sub">
+            {eng
+              ? `Index heap ${fmtBytes(eng.index_representation_bytes)} · ${fmtCompact(eng.index_scans)} scans`
+              : "—"}
+          </span>
+        </div>
+
+        {/* 3. LSM Write Buffer & Run Files */}
+        <div class="eng-stat">
+          <div class="eng-stat-head">
+            <span class="muted">LSM Buffer &amp; Runs</span>
+            <span class="mono muted">
+              {eng
+                ? `runs ${eng.lsm_open_run_files ?? 0}${eng.lsm_max_open_runs ? `/${eng.lsm_max_open_runs}` : ""}`
+                : "—"}
+            </span>
+          </div>
+          <div class="eng-stat-val">
+            <strong>
+              {eng
+                ? memtCap > 0
+                  ? `${fmtBytes(memtUsed)} / ${fmtBytes(memtCap)}`
+                  : `${eng.lsm_flushes} / ${eng.lsm_compactions}`
+                : "—"}
+            </strong>
+          </div>
+          {memtPct != null && <UtilBar pct={memtPct} tone={pctTone(memtPct, 70, 90)} />}
+          <span class="eng-sub">
+            {eng
+              ? `${eng.lsm_flushes} flushes · ${eng.lsm_compactions} compactions${eng.lsm_run_file_reopens ? ` · ${eng.lsm_run_file_reopens} reopens` : ""}`
+              : "—"}
+          </span>
+        </div>
+
+        {/* 4. WAL & Durability */}
+        <div class="eng-stat">
+          <div class="eng-stat-head">
+            <span class="muted">WAL &amp; Durability</span>
+            <span class={`mono ${(eng?.durability_lag || 0) > 0 ? "val-warn" : "muted"}`}>
+              {eng ? `sync lag ${eng.durability_lag ?? 0}` : "—"}
+            </span>
+          </div>
+          <div class="eng-stat-val">
+            <strong>{eng ? `${fmtBytes(eng.wal_retained_bytes)} retained` : "—"}</strong>
+          </div>
+          <span class="eng-sub">
+            {eng
+              ? `Appended ${fmtBytes(eng.wal_appended_bytes)} · Visible ts #${fmtCompact(eng.visible_ts)}`
+              : "—"}
+          </span>
+        </div>
+
+        {/* 5. MVCC Pins & Retention GC */}
+        <div class="eng-stat">
+          <div class="eng-stat-head">
+            <span class="muted">MVCC &amp; Retention GC</span>
+            <span class={`mono ${eng?.retention_over_budget ? "val-err" : "muted"}`}>
+              {eng ? `GC ${fmtCompact(eng.gc_passes)} passes` : "—"}
+            </span>
+          </div>
+          <div class="eng-stat-val">
+            <strong>
+              {eng
+                ? `${eng.pins_read_write ?? 0} RW / ${eng.pins_read_only ?? 0} RO pins`
+                : "—"}
+            </strong>
+            {eng && (eng.horizon_lag || 0) > 0 && (
+              <span class="muted mono">lag {fmtCompact(eng.horizon_lag)}</span>
+            )}
+          </div>
+          {retPct != null && (
+            <UtilBar pct={retPct} tone={eng?.retention_over_budget ? "err" : pctTone(retPct, 75, 95)} />
+          )}
+          <span class="eng-sub">
+            {eng
+              ? `Retained ${fmtBytes(retUsed)}${retCap > 0 ? ` / ${fmtBytes(retCap)}` : ""} · ${fmtCompact(eng.gc_versions_removed)} GC'd`
+              : "—"}
+          </span>
+        </div>
+
+        {/* 6. Backpressure & HTAP Scan Efficiency */}
+        <div class="eng-stat">
+          <div class="eng-stat-head">
+            <span class="muted">Backpressure &amp; Scan</span>
+            <span class="mono muted">
+              {eng?.lsm_write_amp != null ? `WA ${eng.lsm_write_amp.toFixed(1)}×` : "0 errors"}
+            </span>
+          </div>
+          <div class="eng-stat-val">
+            <strong class={hasBackpressure ? (stallTimeouts > 0 ? "val-err" : "val-warn") : ""}>
+              {eng ? `${stalls} stalls` : "—"}
+            </strong>
+            {eng?.zone_map_skip_pct != null && eng.zone_map_skip_pct > 0 && (
+              <span class="eng-chip">Zone-map {eng.zone_map_skip_pct.toFixed(0)}% skip</span>
+            )}
+          </div>
+          <span class="eng-sub">
+            {eng
+              ? scanTotal > 0
+                ? `Skipped ${fmtCompact(eng.scan_rows_skipped)} / ${fmtCompact(scanTotal)} col rows`
+                : `Flush err ${eng.lsm_flush_failures ?? 0} · Corrupt ${eng.lsm_corrupt_trees ?? 0}`
+              : "—"}
+          </span>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -879,6 +1298,7 @@ export function MonitoringApp() {
 
   const k = overview?.kpis;
   const eng = overview?.engine;
+  const sys = overview?.system;
 
   const sortedRoutes = [...(overview?.routes || [])].sort((a, b) =>
     routeSort === "p95" ? b.p95_ms - a.p95_ms : b.requests - a.requests,
@@ -975,6 +1395,8 @@ export function MonitoringApp() {
               </div>
             </div>
 
+            <SystemResourcesCard sys={sys} eng={eng} />
+
             <div class="grid-2" style={{ marginTop: "14px" }}>
               <div class="card">
                 <div class="card-head">
@@ -1037,37 +1459,7 @@ export function MonitoringApp() {
                 </div>
               </div>
 
-              <div class="card">
-                <div class="card-head">
-                  <h3>RizzDB Storage Engine Health</h3>
-                </div>
-                <div class="engine-grid">
-                  <div class="eng-stat">
-                    <span class="muted">Block Cache Hit</span>
-                    <strong>{eng ? `${Number(eng.cache_hit_pct || 0).toFixed(1)}%` : "—"}</strong>
-                  </div>
-                  <div class="eng-stat">
-                    <span class="muted">Cache Footprint</span>
-                    <strong>{eng ? fmtBytes(eng.cache_bytes) : "—"}</strong>
-                  </div>
-                  <div class="eng-stat">
-                    <span class="muted">WAL Appended</span>
-                    <strong>{eng ? fmtBytes(eng.wal_appended_bytes) : "—"}</strong>
-                  </div>
-                  <div class="eng-stat">
-                    <span class="muted">WAL Retained</span>
-                    <strong>{eng ? fmtBytes(eng.wal_retained_bytes) : "—"}</strong>
-                  </div>
-                  <div class="eng-stat">
-                    <span class="muted">LSM Flushes / Compactions</span>
-                    <strong>{eng ? `${eng.lsm_flushes} / ${eng.lsm_compactions}` : "—"}</strong>
-                  </div>
-                  <div class="eng-stat">
-                    <span class="muted">Active MVCC Pins / GC</span>
-                    <strong>{eng ? `${eng.active_pins} / ${eng.gc_passes}` : "—"}</strong>
-                  </div>
-                </div>
-              </div>
+              <EngineHealthCard eng={eng} />
             </div>
           </section>
         )}

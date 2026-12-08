@@ -3,6 +3,7 @@
 //! structured log explorer, and time-bucketed metrics explorer).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +12,7 @@ use rizzdb::{Database, PreparedStatement, Result, Value};
 use serde_json::{Map, json};
 
 use crate::schema::ensure_schema;
+use crate::system::{SystemCollector, SystemSnapshot};
 
 /// Configuration for [`OtelStore`].
 #[derive(Clone, Debug)]
@@ -19,6 +21,11 @@ pub struct OtelConfig {
     pub retention_secs: u64,
     /// Maximum rows scanned per overview/metrics rollup query to keep UI latency bounded.
     pub max_scan_rows: usize,
+    /// Optional database directory path used for disk free-space (`statvfs`) and DB file-footprint
+    /// reporting in `/api/otel/overview` (ADR-0047).
+    pub data_dir: Option<PathBuf>,
+    /// Optional database startup/open latency in milliseconds reported under `system.open_ms`.
+    pub open_ms: Option<f64>,
 }
 
 impl Default for OtelConfig {
@@ -26,6 +33,8 @@ impl Default for OtelConfig {
         Self {
             retention_secs: 24 * 3600,
             max_scan_rows: 50_000,
+            data_dir: None,
+            open_ms: None,
         }
     }
 }
@@ -103,6 +112,7 @@ pub fn now_unix_ns() -> i64 {
 pub struct OtelStore {
     db: Arc<Database>,
     config: OtelConfig,
+    system: SystemCollector,
     next_span_id: AtomicI64,
     next_log_id: AtomicI64,
     next_metric_id: AtomicI64,
@@ -134,9 +144,11 @@ impl OtelStore {
         let ins_metric =
             db.prepare("INSERT INTO otel_metrics VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")?;
 
+        let system = SystemCollector::new(config.data_dir.clone(), config.open_ms);
         Ok(Self {
             db,
             config,
+            system,
             next_span_id: AtomicI64::new(max_span + 1),
             next_log_id: AtomicI64::new(max_log + 1),
             next_metric_id: AtomicI64::new(max_metric + 1),
@@ -156,6 +168,21 @@ impl OtelStore {
     #[must_use]
     pub fn config(&self) -> &OtelConfig {
         &self.config
+    }
+
+    /// Captures a live host/container resource snapshot (CPU, memory, disk, process).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn system_snapshot(&self) -> SystemSnapshot {
+        let m = self.db.metrics();
+        let bc = &m.engine.block_cache;
+        let total = bc.hits + bc.misses;
+        let hit_pct = if total == 0 {
+            100.0
+        } else {
+            (bc.hits as f64 / total as f64) * 100.0
+        };
+        self.system.snapshot(hit_pct)
     }
 
     /// Ingests an OTLP/HTTP JSON `ExportTraceServiceRequest` (`{"resourceSpans": [...]}`).
@@ -695,6 +722,15 @@ impl OtelStore {
         } else {
             (bc.hits as f64 / cache_total as f64) * 100.0
         };
+        let sys_snap = self.system.snapshot(cache_hit_pct);
+        let (health_status, status_reasons) =
+            evaluate_health(&engine_metrics, cache_hit_pct, &sys_snap);
+        let engine_json = build_engine_json(
+            &engine_metrics,
+            cache_hit_pct,
+            health_status,
+            status_reasons,
+        );
 
         Ok(json!({
             "window_secs": effective_window,
@@ -715,17 +751,8 @@ impl OtelStore {
                 "error_logs": error_logs,
                 "total_metrics": total_metrics,
             },
-            "engine": {
-                "wal_appended_bytes": engine_metrics.engine.wal_appended_bytes,
-                "wal_retained_bytes": engine_metrics.engine.wal_retained_bytes,
-                "gc_passes": engine_metrics.engine.retention.gc_passes,
-                "active_pins": engine_metrics.engine.retention.ages.read_write.count
-                    + engine_metrics.engine.retention.ages.read_only.count,
-                "cache_hit_pct": round3(cache_hit_pct),
-                "cache_bytes": bc.bytes,
-                "lsm_flushes": engine_metrics.engine.lsm.flushes,
-                "lsm_compactions": engine_metrics.engine.lsm.compactions,
-            },
+            "system": sys_snap.to_json(),
+            "engine": engine_json,
             "buckets": buckets,
             "routes": routes,
         }))
@@ -1545,4 +1572,221 @@ fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
 
 fn round3(v: f64) -> f64 {
     (v * 1_000.0).round() / 1_000.0
+}
+
+fn evaluate_health(
+    metrics: &rizzdb::DatabaseMetrics,
+    cache_hit_pct: f64,
+    sys: &SystemSnapshot,
+) -> (&'static str, Vec<String>) {
+    let e = &metrics.engine;
+    let lsm = &e.lsm;
+    let ret = &e.retention;
+    let bc = &e.block_cache;
+
+    let mut degraded: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if lsm.corrupt_trees > 0 {
+        degraded.push(format!("Corrupt LSM trees: {}", lsm.corrupt_trees));
+    }
+    if lsm.checkpoint_task_dead {
+        degraded.push("Background checkpoint task stopped".to_owned());
+    }
+    if lsm.flush_failures > 0 {
+        degraded.push(format!("LSM flush failures: {}", lsm.flush_failures));
+    }
+    if lsm.stall_timeouts > 0 {
+        degraded.push(format!("LSM write stall timeouts: {}", lsm.stall_timeouts));
+    }
+    if let Some(mem_pct) = sys.memory_utilization_pct {
+        if mem_pct >= 90.0 {
+            degraded.push(format!("Memory usage critical ({mem_pct:.1}%)"));
+        } else if mem_pct >= 80.0 {
+            warnings.push(format!("Memory usage elevated ({mem_pct:.1}%)"));
+        }
+    }
+    if let Some(disk_pct) = sys.disk_utilization_pct {
+        if disk_pct >= 90.0 {
+            degraded.push(format!("Disk usage critical ({disk_pct:.1}%)"));
+        } else if disk_pct >= 80.0 {
+            warnings.push(format!("Disk usage elevated ({disk_pct:.1}%)"));
+        }
+    }
+    if lsm.stalls > 0 {
+        warnings.push(format!("LSM write stalls observed: {}", lsm.stalls));
+    }
+    if ret.over_budget {
+        warnings.push("MVCC version retention over budget".to_owned());
+    }
+    if ret.revocations > 0 || ret.expirations > 0 {
+        warnings.push(format!(
+            "MVCC snapshot revocations/expirations: {}/{}",
+            ret.revocations, ret.expirations
+        ));
+    }
+    if bc.evictions > 0 && bc.hits + bc.misses >= 200 && cache_hit_pct < 80.0 {
+        warnings.push(format!("Low block cache hit ratio ({cache_hit_pct:.1}%)"));
+    }
+    if let Some(limit) = metrics.query_memory_limit_bytes
+        && limit > 0
+    {
+        #[allow(clippy::cast_precision_loss)]
+        let q_pct = (metrics.query_memory_used_bytes as f64 / limit as f64) * 100.0;
+        if q_pct >= 85.0 {
+            warnings.push(format!("Query memory pool high ({q_pct:.1}%)"));
+        }
+    }
+
+    if !degraded.is_empty() {
+        degraded.extend(warnings);
+        ("degraded", degraded)
+    } else if !warnings.is_empty() {
+        ("warning", warnings)
+    } else {
+        ("healthy", Vec::new())
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn build_engine_json(
+    metrics: &rizzdb::DatabaseMetrics,
+    cache_hit_pct: f64,
+    health_status: &str,
+    status_reasons: Vec<String>,
+) -> serde_json::Value {
+    let e = &metrics.engine;
+    let bc = &e.block_cache;
+    let ret = &e.retention;
+    let lsm = &e.lsm;
+    let idx = &e.indexes;
+
+    let bloom_skip_pct = (bc.filter_probes > 0)
+        .then(|| round3((bc.filter_negatives as f64 / bc.filter_probes as f64) * 100.0));
+    let scan_total = lsm.scan.rows_examined + lsm.scan.rows_skipped;
+    let zone_map_skip_pct = (scan_total > 0)
+        .then(|| round3((lsm.scan.rows_skipped as f64 / scan_total as f64) * 100.0));
+    let write_amp = (e.wal_appended_bytes > 0).then(|| {
+        let written = lsm.flush_bytes.saturating_add(lsm.compaction_bytes);
+        round3(written as f64 / e.wal_appended_bytes as f64)
+    });
+    let durability_lag = e.assigned_ts.get().saturating_sub(e.durable_ts.get());
+    let horizon_lag = e
+        .visible_ts
+        .get()
+        .saturating_sub(ret.horizons.version.get());
+    let active_pins = ret.ages.read_write.count + ret.ages.read_only.count;
+
+    let mut m = Map::with_capacity(64);
+    m.insert("status".to_owned(), json!(health_status));
+    m.insert("status_reasons".to_owned(), json!(status_reasons));
+    m.insert("wal_appended_bytes".to_owned(), json!(e.wal_appended_bytes));
+    m.insert("wal_retained_bytes".to_owned(), json!(e.wal_retained_bytes));
+    m.insert(
+        "wal_segment_size_bytes".to_owned(),
+        json!(e.wal_segment_size),
+    );
+    m.insert("assigned_ts".to_owned(), json!(e.assigned_ts.get()));
+    m.insert("durable_ts".to_owned(), json!(e.durable_ts.get()));
+    m.insert("visible_ts".to_owned(), json!(e.visible_ts.get()));
+    m.insert("durability_lag".to_owned(), json!(durability_lag));
+    m.insert("gc_passes".to_owned(), json!(ret.gc_passes));
+    m.insert(
+        "gc_versions_removed".to_owned(),
+        json!(ret.gc_versions_removed),
+    );
+    m.insert("active_pins".to_owned(), json!(active_pins));
+    m.insert(
+        "pins_read_write".to_owned(),
+        json!(ret.ages.read_write.count),
+    );
+    m.insert("pins_read_only".to_owned(), json!(ret.ages.read_only.count));
+    m.insert(
+        "oldest_rw_pin_ms".to_owned(),
+        json!(round3(ret.ages.read_write.oldest.as_secs_f64() * 1000.0)),
+    );
+    m.insert(
+        "oldest_ro_pin_ms".to_owned(),
+        json!(round3(ret.ages.read_only.oldest.as_secs_f64() * 1000.0)),
+    );
+    m.insert("horizon_lag".to_owned(), json!(horizon_lag));
+    m.insert(
+        "retention_retained_bytes".to_owned(),
+        json!(ret.retained_bytes),
+    );
+    m.insert("retention_live_bytes".to_owned(), json!(ret.live_bytes));
+    m.insert("retention_budget_bytes".to_owned(), json!(ret.budget));
+    m.insert("retention_over_budget".to_owned(), json!(ret.over_budget));
+    m.insert("snapshot_revocations".to_owned(), json!(ret.revocations));
+    m.insert("txn_expirations".to_owned(), json!(ret.expirations));
+    m.insert("cache_hit_pct".to_owned(), json!(round3(cache_hit_pct)));
+    m.insert("cache_bytes".to_owned(), json!(bc.bytes));
+    m.insert("cache_capacity_bytes".to_owned(), json!(bc.capacity_bytes));
+    m.insert("cache_blocks".to_owned(), json!(bc.blocks));
+    m.insert("cache_hits".to_owned(), json!(bc.hits));
+    m.insert("cache_misses".to_owned(), json!(bc.misses));
+    m.insert("cache_evictions".to_owned(), json!(bc.evictions));
+    m.insert("bloom_probes".to_owned(), json!(bc.filter_probes));
+    m.insert("bloom_negatives".to_owned(), json!(bc.filter_negatives));
+    m.insert("bloom_skip_pct".to_owned(), json!(bloom_skip_pct));
+    m.insert(
+        "query_memory_used_bytes".to_owned(),
+        json!(metrics.query_memory_used_bytes),
+    );
+    m.insert(
+        "query_memory_limit_bytes".to_owned(),
+        json!(metrics.query_memory_limit_bytes),
+    );
+    m.insert(
+        "index_representation_bytes".to_owned(),
+        json!(idx.representation_bytes),
+    );
+    m.insert("index_scans".to_owned(), json!(idx.index_scans));
+    m.insert("index_candidates".to_owned(), json!(idx.candidates));
+    m.insert(
+        "index_false_positives".to_owned(),
+        json!(idx.false_positives),
+    );
+    m.insert("lsm_flushes".to_owned(), json!(lsm.flushes));
+    m.insert("lsm_flush_bytes".to_owned(), json!(lsm.flush_bytes));
+    m.insert("lsm_flush_failures".to_owned(), json!(lsm.flush_failures));
+    m.insert("lsm_compactions".to_owned(), json!(lsm.compactions));
+    m.insert(
+        "lsm_compaction_bytes".to_owned(),
+        json!(lsm.compaction_bytes),
+    );
+    m.insert("lsm_write_amp".to_owned(), json!(write_amp));
+    m.insert("lsm_memtable_bytes".to_owned(), json!(lsm.memtable_bytes));
+    m.insert(
+        "lsm_write_buffer_bytes".to_owned(),
+        json!(lsm.write_buffer_bytes),
+    );
+    m.insert("lsm_stalls".to_owned(), json!(lsm.stalls));
+    m.insert("lsm_stall_timeouts".to_owned(), json!(lsm.stall_timeouts));
+    m.insert(
+        "lsm_stall_ms".to_owned(),
+        json!(round3(lsm.stall_nanos as f64 / 1_000_000.0)),
+    );
+    m.insert("lsm_open_run_files".to_owned(), json!(lsm.open_run_files));
+    m.insert("lsm_max_open_runs".to_owned(), json!(lsm.max_open_runs));
+    m.insert(
+        "lsm_run_file_reopens".to_owned(),
+        json!(lsm.run_file_reopens),
+    );
+    m.insert(
+        "lsm_run_file_evictions".to_owned(),
+        json!(lsm.run_file_evictions),
+    );
+    m.insert("lsm_corrupt_trees".to_owned(), json!(lsm.corrupt_trees));
+    m.insert(
+        "lsm_checkpoint_task_dead".to_owned(),
+        json!(lsm.checkpoint_task_dead),
+    );
+    m.insert(
+        "scan_rows_examined".to_owned(),
+        json!(lsm.scan.rows_examined),
+    );
+    m.insert("scan_rows_skipped".to_owned(), json!(lsm.scan.rows_skipped));
+    m.insert("zone_map_skip_pct".to_owned(), json!(zone_map_skip_pct));
+    serde_json::Value::Object(m)
 }

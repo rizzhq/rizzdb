@@ -21,14 +21,34 @@ export function fmtMs(ms: number | null | undefined): string {
 
 export function fmtBytes(b: number | null | undefined): string {
   if (!b) return "0 B";
-  const units = ["B", "KiB", "MiB", "GiB"];
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let u = 0;
   let v = b;
   while (v >= 1024 && u < units.length - 1) {
     v /= 1024;
     u++;
   }
-  return `${v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[u]}`;
+  return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[u]}`;
+}
+
+export function fmtUptime(secs: number | null | undefined): string {
+  if (secs == null || Number.isNaN(secs)) return "—";
+  const s = Math.max(0, Math.floor(secs));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${rem}s`;
+  return `${rem}s`;
+}
+
+export function fmtCompact(n: number | null | undefined): string {
+  if (n == null || Number.isNaN(n)) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+  return n.toLocaleString("en-US");
 }
 
 export function fmtShortTime(ms: number | null | undefined): string {
