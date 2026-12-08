@@ -197,7 +197,8 @@ fn child(root: &Path, seed: u64, storage: RowStorage) -> ! {
             .open(root.join(name))
             .unwrap()
     };
-    let (mut started, mut acked) = (open("started"), open("acked"));
+    let (mut started, mut acked, mut checkpointed) =
+        (open("started"), open("acked"), open("checkpointed"));
     loop {
         let ts = engine.visible_ts().get() + 1;
         let key = Value::Int64(key_at(seed, ts));
@@ -217,6 +218,7 @@ fn child(root: &Path, seed: u64, storage: RowStorage) -> ! {
         validator.drain();
         if ts % CHECKPOINT_EVERY == 0 {
             engine.checkpoint().unwrap();
+            append_ts(&mut checkpointed, ts);
         }
     }
 }
@@ -284,7 +286,7 @@ fn process_kill(test_name: &str, storage: RowStorage) {
             start.elapsed() <= TIME_CAP,
             "time cap {TIME_CAP:?} reached after {iteration} of {ITERATIONS} iterations"
         );
-        for name in ["started", "acked"] {
+        for name in ["started", "acked", "checkpointed"] {
             let _ = fs::remove_file(root.0.join(name));
         }
         let stderr = File::create(root.0.join("child.stderr")).unwrap();
@@ -310,6 +312,31 @@ fn process_kill(test_name: &str, storage: RowStorage) {
                 child_log()
             );
             std::thread::sleep(Duration::from_millis(1));
+        }
+        // Under heavy parallel test CPU/IO load, short random delays can kill every child before
+        // its first checkpoint or LSM flush finishes. Once past the first half of iterations
+        // without observing persisted representations (or runs for LSM), wait for the child to
+        // complete checkpoint(s) before applying the random kill delay.
+        let min_checkpoints = if lsm && iteration >= ITERATIONS * 3 / 4 && runs_seen == 0 {
+            3
+        } else if iteration >= ITERATIONS / 2 && loaded_runs == 0 {
+            1
+        } else {
+            0
+        };
+        if min_checkpoints > 0 {
+            let cp_wait = Instant::now();
+            while timestamps(&root.0.join("checkpointed")).len() < min_checkpoints {
+                if let Some(status) = proc.0.try_wait().unwrap() {
+                    panic!("child exited early ({status}):\n{}", child_log());
+                }
+                assert!(
+                    cp_wait.elapsed() < Duration::from_secs(20),
+                    "child did not reach {min_checkpoints} checkpoints:\n{}",
+                    child_log()
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         let delay = Duration::from_micros(rng.random_range(0..150_000));
         std::thread::sleep(delay);

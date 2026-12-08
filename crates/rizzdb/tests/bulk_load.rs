@@ -10,6 +10,10 @@ use tempfile::tempdir;
 fn open_db(path: &std::path::Path, storage: StorageKind, create: bool) -> Database {
     let cfg = DatabaseConfig {
         storage,
+        // Use compact WAL segments (64 KiB instead of the 64 MiB default) so StdVfs
+        // preallocation and bulk-load rollovers stay fast on loaded CI runners while still
+        // exercising full durable preallocation, rollover, and WAL replay.
+        wal_segment_size: Some(64 * 1024),
         ..Default::default()
     };
     if create {
