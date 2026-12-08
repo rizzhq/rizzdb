@@ -8,6 +8,7 @@ and new records. Run by
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -334,6 +335,41 @@ class RecordsTest(unittest.TestCase):
         notes2 = records.close_reminders(rec2, 5, ["Cargo.toml"])
         self.assertEqual(len(notes2), 1)
         self.assertIn("triage due", notes2[0])
+
+    def test_unpushed_commits_handles_shallow_clones(self) -> None:
+        base = Path(self.tmp.name)
+        origin = base / "origin"
+        origin.mkdir()
+
+        def git(cwd: Path, *args: str) -> None:
+            subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+        git(origin, "init", "-b", "main")
+        git(origin, "config", "user.name", "Test")
+        git(origin, "config", "user.email", "test@example.com")
+        (origin / "README.md").write_text("hello\n", encoding="utf-8")
+        git(origin, "add", "README.md")
+        git(origin, "commit", "-m", "Initial commit")
+        issue_path = origin / "docs/issues/qdjz-bug.md"
+        issue_path.parent.mkdir(parents=True)
+        issue_path.write_text(issue("qdjz"), encoding="utf-8")
+        git(origin, "add", "docs/issues/qdjz-bug.md")
+        git(origin, "commit", "-m", "File bug (ISS-qdjz)")
+
+        shallow1 = base / "shallow1"
+        subprocess.run(["git", "clone", "--depth=1", f"file://{origin}", str(shallow1)],
+                       check=True, capture_output=True)
+        # Depth-1 HEAD is a shallow boundary whose parent is missing: skipped rather than
+        # diffing against the empty tree and falsely listing README.md as changed.
+        self.assertEqual(records.unpushed_commits(shallow1), [])
+
+        shallow2 = base / "shallow2"
+        subprocess.run(["git", "clone", "--depth=2", f"file://{origin}", str(shallow2)],
+                       check=True, capture_output=True)
+        commits = records.unpushed_commits(shallow2)
+        self.assertEqual(commits, [("File bug (ISS-qdjz)", ["docs/issues/qdjz-bug.md"])])
+        self.write(self.issues, "qdjz-bug.md", issue("qdjz"))
+        self.assertEqual(records.check_commits(self.loaded(), commits), [])
 
 
 if __name__ == "__main__":

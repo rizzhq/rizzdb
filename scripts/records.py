@@ -319,16 +319,24 @@ def check_commits(records: list[Record], commits: list[tuple[str, list[str]]]) -
     return errors
 
 
-def unpushed_commits() -> list[tuple[str, list[str]]]:
+def unpushed_commits(root: Path = ROOT) -> list[tuple[str, list[str]]]:
     """Subject and changed paths of each commit of `origin/main..HEAD`, or of HEAD alone where
-    that range is empty or unknown (a shallow CI checkout); none outside a git checkout."""
+    that range is empty or unknown (a shallow CI checkout); none outside a git checkout.
+    Shallow-boundary commits (parent truncated by e.g. `fetch-depth: 1`) are skipped because
+    `git show` diffs them against the empty tree and lists every file in the repository."""
     def git(*args: str) -> list[str] | None:
-        p = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True,
+        p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
                            check=False)
         return p.stdout.splitlines() if p.returncode == 0 else None
+    shallow_lines = git("rev-parse", "--git-path", "shallow") or []
+    shallow_file = (root / shallow_lines[0]) if shallow_lines else None
+    shallow = (set(shallow_file.read_text(encoding="utf-8").splitlines())
+               if shallow_file and shallow_file.is_file() else set())
     shas = git("rev-list", "origin/main..HEAD") or git("rev-parse", "HEAD") or []
     commits = []
     for sha in shas:
+        if sha in shallow:
+            continue
         subject = (git("log", "-1", "--format=%s", sha) or [""])[0]
         paths = git("show", "--format=", "--name-only", sha) or []
         commits.append((subject, [p for p in paths if p]))
