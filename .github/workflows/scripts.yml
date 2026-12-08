@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # pipx, not pip: the runner's system Python is externally managed (PEP 668). Pinned to the
       # ruff the lint was last run with locally (`ruff --version`); raise both together.
       - run: pipx install ruff==0.16.9

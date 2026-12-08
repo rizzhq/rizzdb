@@ -24,7 +24,7 @@ jobs:
     # seed, status "in progress") still names the runs that failed so far.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -33,7 +33,7 @@ jobs:
         env:
           FIRST_SEED: ${{ inputs.first_seed }}
           CRASH_CAMPAIGN_TIMEOUT: "600"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: crash-campaign-${{ inputs.first_seed }}

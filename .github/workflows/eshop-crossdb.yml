@@ -38,7 +38,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -70,7 +70,7 @@ jobs:
             --otlp-endpoint http://127.0.0.1:4318 \
             --out-json eshop-crossdb.json | tee "$GITHUB_STEP_SUMMARY"
           curl -sf http://127.0.0.1:4318/api/otel/overview | jq '{requests: .kpis.total_requests, spans: .kpis.total_spans, metrics: .kpis.total_metrics}'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: eshop-crossdb-results
           path: eshop-crossdb.json
