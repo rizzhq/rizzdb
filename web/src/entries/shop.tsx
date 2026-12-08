@@ -607,7 +607,14 @@ function ShopAppRoot() {
         onCheckoutSuccess={(orderId) => {
           setCart([]);
           setOrdersRefreshNonce((n) => n + 1);
-          showToast(`Order #${orderId} placed successfully.`);
+          showToast(`Order #${orderId} placed successfully.`, {
+            label: "View order",
+            onClick: () => {
+              setToast(null);
+              setCartOpen(false);
+              setDetailOrderId(orderId);
+            },
+          });
           if (view === "store") void fetchProducts(filter, { syncUrl: false });
         }}
       />
@@ -644,20 +651,47 @@ function ShopAppRoot() {
 
       <TelemetryDock />
 
-      {toast && (
-        <div class="toast" id="toast" role="status" aria-live="polite">
-          <span>{toast.message}</span>
-          {toast.action && (
-            <button
-              type="button"
-              class="toast-action"
-              onClick={toast.action.onClick}
-            >
-              {toast.action.label}
-            </button>
-          )}
-        </div>
-      )}
+      {toast && (() => {
+        const isError = /failed|error|could not|invalid|enter a valid/i.test(toast.message);
+        return (
+          <div class="toast-viewport" aria-live="polite" aria-atomic="true">
+            <div class={`toast${isError ? " toast-error" : ""}`} id="toast" role="status">
+              <span class={`toast-icon${isError ? " is-error" : ""}`} aria-hidden="true">
+                {isError ? (
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="12" y1="8" x2="12" y2="12" />
+                    <line x1="12" y1="16" x2="12.01" y2="16" />
+                  </svg>
+                ) : (
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="10" />
+                    <polyline points="9 12 11.2 14.2 15.5 9.8" />
+                  </svg>
+                )}
+              </span>
+              <span class="toast-msg">{toast.message}</span>
+              {toast.action && (
+                <button
+                  type="button"
+                  class="toast-action"
+                  onClick={toast.action.onClick}
+                >
+                  {toast.action.label}
+                </button>
+              )}
+              <button
+                type="button"
+                class="toast-close"
+                aria-label="Dismiss notification"
+                onClick={() => setToast(null)}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        );
+      })()}
     </>
   );
 }
