@@ -154,9 +154,18 @@ struct SparseSlot1 {
     sum: i128,
 }
 
+/// 48-byte single-cache-line group entry for 2-sum sparse integer `GROUP BY`
+/// (`rows == 0` marks an empty slot).
+#[derive(Clone, Copy, Default)]
+struct SparseSlot2 {
+    key: i64,
+    rows: u64,
+    sums: [i128; 2],
+}
+
 /// Typed groups for one `I64` key whose values span more than the kernel's dense window
-/// ([`MAX_SPAN`]). For 0 or 1 summed columns, key, row count, and exact `i128` sum live
-/// together in one 16- or 32-byte flat open-addressing slot (`rows == 0` empty sentinel) so
+/// ([`MAX_SPAN`]). For 0, 1, or 2 summed columns, key, row count, and exact `i128` sums live
+/// together in one 16-, 32-, or 48-byte flat open-addressing slot (`rows == 0` empty sentinel) so
 /// each input row touches a single cache line with 64-ahead prefetch.
 #[derive(Default)]
 enum SparseGroups {
@@ -168,6 +177,10 @@ enum SparseGroups {
     },
     One {
         slots: Vec<SparseSlot1>,
+        len: usize,
+    },
+    Two {
+        slots: Vec<SparseSlot2>,
         len: usize,
     },
     Many {
@@ -231,6 +244,23 @@ impl SparseGroups {
         *slots = next;
     }
 
+    fn grow_two(slots: &mut Vec<SparseSlot2>) {
+        let cap = (slots.len() * 2).max(1024);
+        let mask = cap - 1;
+        let mut next = vec![SparseSlot2::default(); cap];
+        for s in slots.iter() {
+            if s.rows == 0 {
+                continue;
+            }
+            let mut idx = sparse_hash(s.key) & mask;
+            while next[idx].rows != 0 {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = *s;
+        }
+        *slots = next;
+    }
+
     fn merge_zero(slots: &mut Vec<SparseSlot0>, len: &mut usize, key: i64, rows: u64) {
         if (*len + 1) * 2 >= slots.len() {
             Self::grow_zero(slots);
@@ -277,6 +307,38 @@ impl SparseGroups {
         }
     }
 
+    fn merge_two(
+        slots: &mut Vec<SparseSlot2>,
+        len: &mut usize,
+        key: i64,
+        rows: u64,
+        sum0: i128,
+        sum1: i128,
+    ) {
+        if (*len + 1) * 2 >= slots.len() {
+            Self::grow_two(slots);
+        }
+        let mask = slots.len() - 1;
+        let mut idx = sparse_hash(key) & mask;
+        loop {
+            let s = &mut slots[idx];
+            if s.rows == 0 {
+                s.key = key;
+                s.rows = rows;
+                s.sums = [sum0, sum1];
+                *len += 1;
+                return;
+            }
+            if s.key == key {
+                s.rows += rows;
+                s.sums[0] += sum0;
+                s.sums[1] += sum1;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
     /// Folds rows `from..` of `keys` and the summed columns `inputs`.
     fn fold(&mut self, keys: &[i64], inputs: &[&[i64]], from: usize) {
         let tail = &keys[from..];
@@ -291,6 +353,10 @@ impl SparseGroups {
                 },
                 1 => Self::One {
                     slots: vec![SparseSlot1::default(); 1024],
+                    len: 0,
+                },
+                2 => Self::Two {
+                    slots: vec![SparseSlot2::default(); 1024],
                     len: 0,
                 },
                 k => Self::Many {
@@ -379,6 +445,54 @@ impl SparseGroups {
                     }
                 }
             }
+            Self::Two { slots, len } => {
+                let vals0 = &inputs[0][from..];
+                let vals1 = &inputs[1][from..];
+                let mut hashes = [0usize; 64];
+                for ((kchunk, v0chunk), v1chunk) in
+                    tail.chunks(64).zip(vals0.chunks(64)).zip(vals1.chunks(64))
+                {
+                    if (*len + kchunk.len()) * 2 >= slots.len() {
+                        Self::grow_two(slots);
+                    }
+                    let mask = slots.len() - 1;
+                    for (h, &key) in hashes.iter_mut().zip(kchunk) {
+                        *h = sparse_hash(key) & mask;
+                    }
+                    if slots.len() >= 1 << 12 {
+                        let mut seen = 0u64;
+                        for &h in &hashes[..kchunk.len()] {
+                            seen ^= slots[h].rows;
+                        }
+                        std::hint::black_box(seen);
+                    }
+                    for (((&key, &v0), &v1), &h) in kchunk
+                        .iter()
+                        .zip(v0chunk)
+                        .zip(v1chunk)
+                        .zip(&hashes[..kchunk.len()])
+                    {
+                        let mut idx = h;
+                        loop {
+                            let s = &mut slots[idx];
+                            if s.rows == 0 {
+                                s.key = key;
+                                s.rows = 1;
+                                s.sums = [i128::from(v0), i128::from(v1)];
+                                *len += 1;
+                                break;
+                            }
+                            if s.key == key {
+                                s.rows += 1;
+                                s.sums[0] += i128::from(v0);
+                                s.sums[1] += i128::from(v1);
+                                break;
+                            }
+                            idx = (idx + 1) & mask;
+                        }
+                    }
+                }
+            }
             Self::Many {
                 slot_of,
                 keys: gkeys,
@@ -430,6 +544,19 @@ impl SparseGroups {
                             key: s.key,
                             rows: s.rows,
                             sums: vec![s.sum],
+                        });
+                    }
+                }
+                out
+            }
+            Self::Two { slots, len } => {
+                let mut out = Vec::with_capacity(len);
+                for s in slots {
+                    if s.rows > 0 {
+                        out.push(SlotTotals {
+                            key: s.key,
+                            rows: s.rows,
+                            sums: s.sums.to_vec(),
                         });
                     }
                 }
@@ -1341,7 +1468,9 @@ impl<'q> Aggregator<'q> {
         }
         let sparse_len = match &sparse {
             SparseGroups::Empty => 0,
-            SparseGroups::Zero { len, .. } | SparseGroups::One { len, .. } => *len,
+            SparseGroups::Zero { len, .. }
+            | SparseGroups::One { len, .. }
+            | SparseGroups::Two { len, .. } => *len,
             SparseGroups::Many { keys, .. } => keys.len(),
         };
         let n = kernel.len() + sparse_len;
@@ -1382,6 +1511,22 @@ impl<'q> Aggregator<'q> {
                         None => (0, 0),
                     };
                     self.push_group(s.key, s.rows + extra_rows, |_| s.sum + extra_sum);
+                }
+            }
+            SparseGroups::Two { mut slots, .. } => {
+                slots.retain(|s| s.rows > 0);
+                slots.sort_unstable_by_key(|s| s.key);
+                for s in slots {
+                    while let Some(t) = kernel.next_if(|t| t.key < s.key) {
+                        self.push_group(t.key, t.rows, |a| t.sums[a]);
+                    }
+                    let both = kernel.next_if(|t| t.key == s.key);
+                    let (extra_rows, extra0, extra1) = match &both {
+                        Some(t) => (t.rows, t.sums[0], t.sums[1]),
+                        None => (0, 0, 0),
+                    };
+                    let totals = [s.sums[0] + extra0, s.sums[1] + extra1];
+                    self.push_group(s.key, s.rows + extra_rows, |a| totals[a]);
                 }
             }
             SparseGroups::Many {
@@ -1463,7 +1608,7 @@ impl<'q> Aggregator<'q> {
         }
     }
 
-    /// Builds output columns directly from [`SparseGroups::Zero`] or [`SparseGroups::One`]
+    /// Builds output columns directly from any non-empty [`SparseGroups`] variant
     /// (folding any remaining kernel slots into it) without allocating intermediate `counts` /
     /// `sums` tables or sorting keys ahead of `top_rows_by` / `order_rows`.
     fn finish_sparse_columns(&mut self) -> Result<(Vec<Column>, usize)> {
@@ -1556,7 +1701,153 @@ impl<'q> Aggregator<'q> {
                 }
                 Ok((columns, n))
             }
-            _ => unreachable!("finish_sparse_columns called only for Zero/One"),
+            SparseGroups::Two { mut slots, mut len } => {
+                for t in kernel {
+                    SparseGroups::merge_two(
+                        &mut slots, &mut len, t.key, t.rows, t.sums[0], t.sums[1],
+                    );
+                }
+                slots.retain(|s| s.rows > 0);
+                let n = slots.len();
+                debug_assert_eq!(n, len);
+                crate::kernels::count_group_keys(n);
+                crate::budget::charge(n.saturating_mul(crate::budget::GROUP_BYTES));
+                let mut columns = Vec::with_capacity(q.output.len());
+                let mut key_col = Column::with_capacity(q.output[0].1, n);
+                for s in &slots {
+                    key_col.push_i64(s.key);
+                }
+                columns.push(key_col);
+                let mut summed = 0usize;
+                for (a, agg) in q.aggs.iter().enumerate() {
+                    let out_type = q.output[1 + a].1;
+                    let col = match agg.func {
+                        AggFunc::Count => int_column(
+                            slots
+                                .iter()
+                                .map(|s| i64::try_from(s.rows).expect("fits"))
+                                .collect(),
+                            vec![true; n],
+                        ),
+                        AggFunc::Sum if agg.input == DataType::Int64 => {
+                            let si = summed;
+                            summed += 1;
+                            let mut vals = Vec::with_capacity(n);
+                            for s in &slots {
+                                vals.push(
+                                    i64::try_from(s.sums[si])
+                                        .map_err(|_| rizzdb_core::Error::NumericOverflow)?,
+                                );
+                            }
+                            int_column(vals, vec![true; n])
+                        }
+                        AggFunc::Sum => {
+                            let si = summed;
+                            summed += 1;
+                            let mut col = Column::with_capacity(out_type, n);
+                            for s in &slots {
+                                col.push(&agg.input.sum_finish(s.sums[si])?);
+                            }
+                            col
+                        }
+                        AggFunc::Avg => {
+                            let si = summed;
+                            summed += 1;
+                            float_column(
+                                slots
+                                    .iter()
+                                    .map(|s| agg.input.avg_finish(s.sums[si], s.rows)),
+                                vec![true; n],
+                            )
+                        }
+                        _ => unreachable!("only COUNT/SUM/AVG run on the sparse path"),
+                    };
+                    debug_assert_eq!(col.data_type(), out_type);
+                    columns.push(col);
+                }
+                Ok((columns, n))
+            }
+            SparseGroups::Many {
+                mut slot_of,
+                mut keys,
+                mut rows,
+                mut sums,
+            } => {
+                for t in kernel {
+                    let next = u32::try_from(keys.len()).expect("groups fit in u32");
+                    let slot = *slot_of.entry(t.key).or_insert(next) as usize;
+                    if slot == keys.len() {
+                        keys.push(t.key);
+                        rows.push(0);
+                        for s in sums.iter_mut() {
+                            s.push(0);
+                        }
+                    }
+                    rows[slot] += t.rows;
+                    for (s, &v) in sums.iter_mut().zip(&t.sums) {
+                        s[slot] += v;
+                    }
+                }
+                drop(slot_of);
+                let n = keys.len();
+                crate::kernels::count_group_keys(n);
+                crate::budget::charge(n.saturating_mul(crate::budget::GROUP_BYTES));
+                let mut columns = Vec::with_capacity(q.output.len());
+                let mut key_col = Column::with_capacity(q.output[0].1, n);
+                for &k in &keys {
+                    key_col.push_i64(k);
+                }
+                columns.push(key_col);
+                let mut summed = 0usize;
+                for (a, agg) in q.aggs.iter().enumerate() {
+                    let out_type = q.output[1 + a].1;
+                    let col = match agg.func {
+                        AggFunc::Count => int_column(
+                            rows.iter()
+                                .map(|&r| i64::try_from(r).expect("fits"))
+                                .collect(),
+                            vec![true; n],
+                        ),
+                        AggFunc::Sum if agg.input == DataType::Int64 => {
+                            let si = summed;
+                            summed += 1;
+                            let mut vals = Vec::with_capacity(n);
+                            for &v in &sums[si] {
+                                vals.push(
+                                    i64::try_from(v)
+                                        .map_err(|_| rizzdb_core::Error::NumericOverflow)?,
+                                );
+                            }
+                            int_column(vals, vec![true; n])
+                        }
+                        AggFunc::Sum => {
+                            let si = summed;
+                            summed += 1;
+                            let mut col = Column::with_capacity(out_type, n);
+                            for &v in &sums[si] {
+                                col.push(&agg.input.sum_finish(v)?);
+                            }
+                            col
+                        }
+                        AggFunc::Avg => {
+                            let si = summed;
+                            summed += 1;
+                            float_column(
+                                sums[si]
+                                    .iter()
+                                    .zip(&rows)
+                                    .map(|(&v, &r)| agg.input.avg_finish(v, r)),
+                                vec![true; n],
+                            )
+                        }
+                        _ => unreachable!("only COUNT/SUM/AVG run on the sparse path"),
+                    };
+                    debug_assert_eq!(col.data_type(), out_type);
+                    columns.push(col);
+                }
+                Ok((columns, n))
+            }
+            SparseGroups::Empty => unreachable!("finish_sparse_columns called only when non-empty"),
         }
     }
 
@@ -1565,10 +1856,8 @@ impl<'q> Aggregator<'q> {
         let q = self.q;
         let (columns, n) = if self.counts.is_empty()
             && !q.group_by.is_empty()
-            && matches!(
-                self.sparse,
-                SparseGroups::Zero { .. } | SparseGroups::One { .. }
-            ) {
+            && !matches!(self.sparse, SparseGroups::Empty)
+        {
             self.finish_sparse_columns()?
         } else {
             self.merge_kernel();
