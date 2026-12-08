@@ -377,6 +377,43 @@ pub trait Reader {
         let _ = (i, desc, limit, tie, allowed, max_entries);
         Ok(None)
     }
+    /// The first `limit` entries of ordered index `i` inside `range` whose row is in `allowed`,
+    /// with their ties (`Txn::index_entries_within_range`). Default: `None`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::index_entries_within_range`.
+    #[allow(clippy::too_many_arguments)]
+    fn index_entries_within_range(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: usize,
+        allowed: &rizzdb_txn::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<rizzdb_txn::IndexEntries>> {
+        let _ = (i, range, desc, limit, tie, allowed, max_entries);
+        Ok(None)
+    }
+    /// The first `limit` rows of table `t` whose `RowId` is in `allowed`, in primary-key order
+    /// (`Txn::key_entries_within`). Default: `None`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::key_entries_within`.
+    fn key_entries_within(
+        &self,
+        t: TableId,
+        desc: bool,
+        limit: usize,
+        allowed: &rizzdb_txn::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<Vec<rizzdb_core::RowId>>> {
+        let _ = (t, desc, limit, allowed, max_entries);
+        Ok(None)
+    }
     /// Evaluates dynamic JSON path predicates against a live `IndexKind::JsonBitmap` index
     /// (`ADR-0049`). Default: `Unsupported`.
     ///
@@ -931,6 +968,32 @@ impl Reader for Txn<'_> {
     ) -> Result<Option<rizzdb_txn::IndexEntries>> {
         profile::timed(Phase::OrderedRead, || {
             Txn::index_entries_within(self, i, desc, limit, tie, allowed, max_entries)
+        })
+    }
+    fn index_entries_within_range(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: usize,
+        allowed: &rizzdb_txn::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<rizzdb_txn::IndexEntries>> {
+        profile::timed(Phase::OrderedRead, || {
+            Txn::index_entries_within_range(self, i, range, desc, limit, tie, allowed, max_entries)
+        })
+    }
+    fn key_entries_within(
+        &self,
+        t: TableId,
+        desc: bool,
+        limit: usize,
+        allowed: &rizzdb_txn::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<Vec<rizzdb_core::RowId>>> {
+        profile::timed(Phase::OrderedRead, || {
+            Txn::key_entries_within(self, t, desc, limit, allowed, max_entries)
         })
     }
     fn json_bitmap_eval(

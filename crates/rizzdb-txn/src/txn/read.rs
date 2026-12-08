@@ -552,6 +552,79 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// The first `limit` rows of table `t` whose `RowId` is in `allowed`, in primary-key order
+    /// (`desc`: reversed), without reading rows. Primary keys are unique, so no tie expansion is
+    /// required.
+    ///
+    /// Returns `Ok(None)` if this transaction has writes on `t` or after `max_entries` key-tree
+    /// entries are walked without reaching `limit`.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `SnapshotTooOld`, or storage read errors.
+    pub fn key_entries_within(
+        &self,
+        t: TableId,
+        desc: bool,
+        limit: usize,
+        allowed: &rizzdb_index::pbitmap::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<Vec<RowId>>> {
+        if self.writes.keys().any(|(wt, _)| *wt == t) {
+            return Ok(None);
+        }
+        if limit == 0 || allowed.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        self.guarded(Some(t), || {
+            let _ = self.def_of(t)?;
+            let authority = self.reader_of(t);
+            let range = KeyRange::all();
+            let mut cursor: Option<Key> = None;
+            let mut chunk_size = limit.saturating_mul(8).clamp(256, 8192);
+            let mut out: Vec<RowId> = Vec::with_capacity(limit.min(1024));
+            let mut walked = 0usize;
+            loop {
+                let chunk = if desc {
+                    authority.key_entries_rev(
+                        self.snapshot.read_ts,
+                        &range,
+                        cursor.as_ref(),
+                        chunk_size,
+                    )?
+                } else {
+                    authority.key_entries(
+                        self.snapshot.read_ts,
+                        &range,
+                        cursor.as_ref(),
+                        chunk_size,
+                    )?
+                };
+                let read = chunk.entries.len();
+                walked += read;
+                for (_, id) in &chunk.entries {
+                    if allowed.contains(id.sequence) {
+                        out.push(*id);
+                        if out.len() == limit {
+                            return Ok(Some(out));
+                        }
+                    }
+                }
+                if !chunk.more {
+                    return Ok(Some(out));
+                }
+                if walked >= max_entries {
+                    return Ok(None);
+                }
+                let Some(last) = chunk.last else {
+                    return Ok(Some(out));
+                };
+                cursor = Some(last);
+                chunk_size = chunk_size.saturating_mul(2).min(8192);
+            }
+        })
+    }
+
     /// Reads up to `limit` visible primary-key entries of table `t` in `range` in ascending
     /// (`!rev`) or descending (`rev`) key order, with the transaction's write set overlaid.
     #[allow(clippy::type_complexity)]

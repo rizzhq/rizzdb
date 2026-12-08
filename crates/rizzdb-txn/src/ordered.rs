@@ -485,15 +485,47 @@ impl crate::Txn<'_> {
         allowed: &rizzdb_index::pbitmap::Candidates,
         max_entries: usize,
     ) -> rizzdb_core::Result<Option<IndexEntries>> {
+        self.index_entries_within_range(
+            i,
+            &rizzdb_core::KeyRange::all(),
+            desc,
+            limit,
+            tie,
+            allowed,
+            max_entries,
+        )
+    }
+
+    /// The first `limit` entries of ordered index `i` inside `initial_range` whose row is in
+    /// `allowed`, in index order (`desc`: reversed), and every later one that shares their last
+    /// entry's first `tie` tuple values: each entry's tuple and row, no row read.
+    ///
+    /// Returns `Ok(None)` if this transaction has writes on the table or after `max_entries`
+    /// entries walked without finishing.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_entries_within_range(
+        &self,
+        i: IndexId,
+        initial_range: &rizzdb_core::KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: usize,
+        allowed: &rizzdb_index::pbitmap::Candidates,
+        max_entries: usize,
+    ) -> rizzdb_core::Result<Option<IndexEntries>> {
         let table = self.ordered_index_table(i)?;
         if self.writes.keys().any(|(t, _)| *t == table) {
             return Ok(None);
         }
-        if limit == 0 || allowed.is_empty() {
+        if limit == 0 || allowed.is_empty() || initial_range.is_empty() {
             return Ok(Some(Vec::new()));
         }
         self.guarded(Some(table), || {
-            let mut range = rizzdb_core::KeyRange::all();
+            let mut range = initial_range.clone();
             let mut chunk = limit.saturating_mul(8).clamp(256, 8192);
             let mut out: Vec<(Vec<Value>, RowId)> = Vec::with_capacity(limit.min(1024));
             let mut cut: Option<Vec<Value>> = None;
