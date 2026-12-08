@@ -85,7 +85,7 @@ pub struct RunHandle {
 /// Where a [`RunHandle`] reads its file from (Phase 65, ADR-0043).
 enum RunFile {
     /// Its own open file (a handle without [`RunHandle::with_files`]).
-    Own(Box<dyn VfsReadFile>),
+    Own(Arc<dyn VfsReadFile>),
     /// The environment's bounded cache of open run files.
     Shared(Arc<RunFiles>),
 }

@@ -1402,6 +1402,34 @@ fn parallel_read_many_speeds_up_batched_cold_lookups_and_propagates_errors() {
                     .collect()
             })
         }
+
+        fn read_many_files(
+            &self,
+            requests: &[(Arc<dyn VfsReadFile>, u64, usize)],
+        ) -> Result<Vec<Vec<u8>>> {
+            self.read_many_calls.fetch_add(1, Ordering::Relaxed);
+            if !self.parallel || requests.len() < 2 {
+                let mut out = Vec::with_capacity(requests.len());
+                for (file, off, len) in requests {
+                    out.push(file.read_at(*off, *len)?);
+                }
+                return Ok(out);
+            }
+            std::thread::scope(|s| {
+                let handles: Vec<_> = requests
+                    .iter()
+                    .map(|(file, off, len)| {
+                        let file = Arc::clone(file);
+                        let (off, len) = (*off, *len);
+                        s.spawn(move || file.read_at(off, len))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("reader thread"))
+                    .collect()
+            })
+        }
     }
 
     impl Vfs for LatencyVfs {
@@ -1457,121 +1485,129 @@ fn parallel_read_many_speeds_up_batched_cold_lookups_and_propagates_errors() {
         }
     }
 
-    for storage in [RowStorage::Column, RowStorage::Lsm] {
-        let base_vfs = SimVfs::new(42);
-        let lsm = LsmConfig {
-            block_bytes: 512,
-            group_entries: [16, 16],
-            group_bytes: [4096, 4096],
-            max_group_entries: 32,
-            cluster_bytes: 256 * 1024,
-            ..LsmConfig::default()
-        };
-        let e = Engine::create(shared(&base_vfs), config(storage, lsm)).unwrap();
-        let (t, _) = e.create_table(table(6)).unwrap();
-        {
-            let mut tx = e.begin();
-            for k in 0..320 {
-                let _ = tx.insert(t, row(k, 6)).unwrap();
+    for (label, run_target_bytes) in [("single-run", 8 << 20), ("multi-run", 4096)] {
+        for storage in [RowStorage::Column, RowStorage::Lsm] {
+            let base_vfs = SimVfs::new(42);
+            let lsm = LsmConfig {
+                block_bytes: 512,
+                run_target_bytes,
+                group_entries: [16, 16],
+                group_bytes: [4096, 4096],
+                max_group_entries: 32,
+                cluster_bytes: 256 * 1024,
+                ..LsmConfig::default()
+            };
+            let e = Engine::create(shared(&base_vfs), config(storage, lsm)).unwrap();
+            let (t, _) = e.create_table(table(6)).unwrap();
+            {
+                let mut tx = e.begin();
+                for k in 0..320 {
+                    let _ = tx.insert(t, row(k, 6)).unwrap();
+                }
+                tx.commit().unwrap();
             }
-            tx.commit().unwrap();
-        }
-        e.checkpoint_flushing().unwrap();
-        e.lsm_compact_all(t).unwrap();
-        drop(e);
+            e.checkpoint_flushing().unwrap();
+            e.lsm_compact_all(t).unwrap();
+            drop(e);
 
-        let cols = [
-            ColumnId::new(1),
-            ColumnId::new(2),
-            ColumnId::new(3),
-            ColumnId::new(4),
-            ColumnId::new(5),
-        ];
-        // 10 keys spread across distinct groups / blocks.
-        let keys: Vec<Value> = (0..10).map(|i| Value::Int64(i * 31 * 10)).collect();
+            let cols = [
+                ColumnId::new(1),
+                ColumnId::new(2),
+                ColumnId::new(3),
+                ColumnId::new(4),
+                ColumnId::new(5),
+            ];
+            // 10 keys spread across distinct runs / groups / blocks.
+            let keys: Vec<Value> = (0..10).map(|i| Value::Int64(i * 31 * 10)).collect();
 
-        let run_case = |parallel: bool| {
-            let fail_reads = Arc::new(AtomicBool::new(false));
-            let max_inflight = Arc::new(AtomicUsize::new(0));
-            let read_many_calls = Arc::new(AtomicU64::new(0));
-            let vfs: Arc<dyn Vfs> = Arc::new(LatencyVfs {
+            let run_case = |parallel: bool| {
+                let fail_reads = Arc::new(AtomicBool::new(false));
+                let max_inflight = Arc::new(AtomicUsize::new(0));
+                let read_many_calls = Arc::new(AtomicU64::new(0));
+                let vfs: Arc<dyn Vfs> = Arc::new(LatencyVfs {
+                    inner: shared(&base_vfs),
+                    parallel,
+                    fail_reads: Arc::clone(&fail_reads),
+                    max_inflight: Arc::clone(&max_inflight),
+                    inflight: Arc::new(AtomicUsize::new(0)),
+                    read_many_calls: Arc::clone(&read_many_calls),
+                });
+                let engine = Engine::open(vfs, config(storage, lsm)).unwrap();
+                let start = Instant::now();
+                let (rows, profile) = capture(|| {
+                    engine
+                        .begin_read_only()
+                        .get_many_by_pk_batch(t, &keys, &cols)
+                        .unwrap()
+                });
+                let elapsed = start.elapsed();
+                (
+                    engine,
+                    fail_reads,
+                    rows,
+                    profile,
+                    elapsed,
+                    max_inflight.load(Ordering::Acquire),
+                    read_many_calls.load(Ordering::Relaxed),
+                )
+            };
+
+            let (e_ser, _, rows_ser, prof_ser, dur_ser, max_ser, _) = run_case(false);
+            drop(e_ser);
+            let (e_par, fail_par, rows_par, prof_par, dur_par, max_par, many_calls) =
+                run_case(true);
+
+            assert_eq!(
+                rows_par.row_ids, rows_ser.row_ids,
+                "{label}/{storage:?}: parallel vs serial row_ids mismatch"
+            );
+            assert_eq!(
+                rows_par.columns, rows_ser.columns,
+                "{label}/{storage:?}: parallel vs serial columns mismatch"
+            );
+            assert_eq!(rows_par.row_ids.len(), 10);
+            assert!(
+                many_calls > 0,
+                "{label}/{storage:?}: expected read_many/read_many_files calls on parallel handle"
+            );
+            assert!(
+                max_ser <= 1 && max_par >= 4,
+                "{label}/{storage:?}: expected concurrent reads (serial max={max_ser}, parallel max={max_par})"
+            );
+            assert!(
+                prof_par.counter(Counter::FileReads) > 0
+                    && prof_par.counter(Counter::FileReadBytes) > 0,
+                "{label}/{storage:?}: expected FileReads and FileReadBytes to be recorded"
+            );
+            assert!(
+                dur_par * 2 < dur_ser,
+                "{label}/{storage:?}: expected >2x wall-clock speedup (parallel={dur_par:?}, serial={dur_ser:?}, ser_reads={}, par_reads={})",
+                prof_ser.counter(Counter::FileReads),
+                prof_par.counter(Counter::FileReads),
+            );
+
+            // Error propagation: open cleanly first (manifest/footer), then fail reads on query.
+            drop(e_par);
+            let _ = fail_par;
+            let fail_flag = Arc::new(AtomicBool::new(false));
+            let vfs_err: Arc<dyn Vfs> = Arc::new(LatencyVfs {
                 inner: shared(&base_vfs),
-                parallel,
-                fail_reads: Arc::clone(&fail_reads),
-                max_inflight: Arc::clone(&max_inflight),
+                parallel: true,
+                fail_reads: Arc::clone(&fail_flag),
+                max_inflight: Arc::new(AtomicUsize::new(0)),
                 inflight: Arc::new(AtomicUsize::new(0)),
-                read_many_calls: Arc::clone(&read_many_calls),
+                read_many_calls: Arc::new(AtomicU64::new(0)),
             });
-            let engine = Engine::open(vfs, config(storage, lsm)).unwrap();
-            let start = Instant::now();
-            let (rows, profile) = capture(|| {
-                engine
-                    .begin_read_only()
-                    .get_many_by_pk_projected(t, &keys, &cols)
-                    .unwrap()
-            });
-            let elapsed = start.elapsed();
-            (
-                engine,
-                fail_reads,
-                rows,
-                profile,
-                elapsed,
-                max_inflight.load(Ordering::Acquire),
-                read_many_calls.load(Ordering::Relaxed),
-            )
-        };
-
-        let (e_ser, _, rows_ser, prof_ser, dur_ser, max_ser, _) = run_case(false);
-        drop(e_ser);
-        let (e_par, fail_par, rows_par, prof_par, dur_par, max_par, many_calls) = run_case(true);
-
-        assert_eq!(
-            rows_par, rows_ser,
-            "{storage:?}: parallel vs serial mismatch"
-        );
-        assert_eq!(rows_par.iter().flatten().count(), 10);
-        assert!(
-            many_calls > 0,
-            "{storage:?}: expected read_many calls on parallel handle"
-        );
-        assert!(
-            max_ser <= 1 && max_par >= 4,
-            "{storage:?}: expected concurrent reads (serial max={max_ser}, parallel max={max_par})"
-        );
-        assert!(
-            prof_par.counter(Counter::FileReads) > 0
-                && prof_par.counter(Counter::FileReadBytes) > 0,
-            "{storage:?}: expected FileReads and FileReadBytes to be recorded"
-        );
-        assert!(
-            dur_par * 2 < dur_ser,
-            "{storage:?}: expected >2x wall-clock speedup (parallel={dur_par:?}, serial={dur_ser:?}, ser_reads={}, par_reads={})",
-            prof_ser.counter(Counter::FileReads),
-            prof_par.counter(Counter::FileReads),
-        );
-
-        // Error propagation: open cleanly first (manifest/footer), then fail reads on query.
-        drop(e_par);
-        let _ = fail_par;
-        let fail_flag = Arc::new(AtomicBool::new(false));
-        let vfs_err: Arc<dyn Vfs> = Arc::new(LatencyVfs {
-            inner: shared(&base_vfs),
-            parallel: true,
-            fail_reads: Arc::clone(&fail_flag),
-            max_inflight: Arc::new(AtomicUsize::new(0)),
-            inflight: Arc::new(AtomicUsize::new(0)),
-            read_many_calls: Arc::new(AtomicU64::new(0)),
-        });
-        let engine_err = Engine::open(vfs_err, config(storage, lsm)).unwrap();
-        fail_flag.store(true, Ordering::Release);
-        let err = engine_err
-            .begin_read_only()
-            .get_many_by_pk_projected(t, &keys, &cols)
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::Io { op: "read_at", .. }),
-            "{storage:?}: expected Error::Io, got {err:?}"
-        );
+            let engine_err = Engine::open(vfs_err, config(storage, lsm)).unwrap();
+            fail_flag.store(true, Ordering::Release);
+            let err = engine_err
+                .begin_read_only()
+                .get_many_by_pk_batch(t, &keys, &cols)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Io { op: "read_at", .. }),
+                "{label}/{storage:?}: expected Error::Io, got {err:?}"
+            );
+        }
     }
 }

@@ -440,7 +440,7 @@ impl RunHandle {
         let clusters = Clusters::of(&groups, |g| index.entry(g).offset);
         let parallel_reads = file.supports_parallel_reads();
         Ok(Self {
-            file: RunFile::Own(file),
+            file: RunFile::Own(Arc::from(file)),
             name,
             run: run.clone(),
             tree,
@@ -512,7 +512,7 @@ impl RunHandle {
         if let RunFile::Own(file) =
             std::mem::replace(&mut self.file, RunFile::Shared(files.clone()))
         {
-            files.insert(self.id(), Arc::from(file));
+            files.insert(self.id(), file);
         }
         self
     }
@@ -520,6 +520,14 @@ impl RunHandle {
     /// Whether this run's VFS handle executes [`rizzdb_log::VfsReadFile::read_many`] concurrently.
     pub(crate) fn supports_parallel_reads(&self) -> bool {
         self.parallel_reads
+    }
+
+    /// Returns a shared read handle for this run's file (reopening through [`RunFiles`] if needed).
+    pub(super) fn read_file(&self) -> Result<Arc<dyn rizzdb_log::VfsReadFile>> {
+        match &self.file {
+            RunFile::Own(f) => Ok(Arc::clone(f)),
+            RunFile::Shared(files) => files.get(self.id(), self.run.file.len),
+        }
     }
 
     /// Reads `len` bytes at `offset` of the run's file ([`rizzdb_log::VfsReadFile::read_at`]).
@@ -552,6 +560,23 @@ impl RunHandle {
             RunFile::Own(f) => f.read_many(ranges),
             RunFile::Shared(files) => files.get(self.id(), self.run.file.len)?.read_many(ranges),
         }
+    }
+
+    /// Reads every `(file, offset, len)` span across one or more run files
+    /// ([`rizzdb_log::VfsReadFile::read_many_files`]), recording wall-clock `Phase::FileRead` and
+    /// exact read/byte counters on the calling thread.
+    pub(super) fn file_read_many_files(
+        requests: &[(Arc<dyn rizzdb_log::VfsReadFile>, u64, usize)],
+    ) -> Result<Vec<Vec<u8>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        use rizzdb_core::profile::{self, Counter, Phase};
+        let _t = profile::timer(Phase::FileRead);
+        profile::count(Counter::FileReads, requests.len() as u64);
+        let bytes: u64 = requests.iter().map(|&(_, _, len)| len as u64).sum();
+        profile::count(Counter::FileReadBytes, bytes);
+        requests[0].0.read_many_files(requests)
     }
 
     /// A read-ahead hint for `len` bytes at `offset` of the run's file
@@ -706,7 +731,7 @@ impl RunHandle {
     }
 
     /// Whether the run is of row groups (format 2: a column-primary row tree).
-    pub(super) fn grouped(&self) -> bool {
+    pub(crate) fn grouped(&self) -> bool {
         !self.groups.is_empty()
     }
 }

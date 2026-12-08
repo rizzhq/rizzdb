@@ -7987,3 +7987,45 @@ fn limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
         );
     }
 }
+
+#[test]
+fn row_point_and_row_points_report_rows_fetched() {
+    let engine = Engine::create(Arc::new(SimVfs::new(1810)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, label TEXT NOT NULL) WITH (storage = 'column')",
+    )
+    .unwrap();
+    for i in 1..=20 {
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO items VALUES ({i}, 'item-{i}')"),
+        )
+        .unwrap();
+    }
+
+    let rtx = engine.begin_read_only();
+    let (rs1, st1) = rizzdb_query::execute_sql_query_with_stats(
+        &rtx,
+        "SELECT id, label FROM items WHERE id = 7",
+    )
+    .unwrap();
+    assert_eq!(rs1.row_count(), 1);
+    assert_eq!(st1.rows_fetched, 1);
+
+    let (rs_miss, st_miss) = rizzdb_query::execute_sql_query_with_stats(
+        &rtx,
+        "SELECT id, label FROM items WHERE id = 999",
+    )
+    .unwrap();
+    assert_eq!(rs_miss.row_count(), 0);
+    assert_eq!(st_miss.rows_fetched, 0);
+
+    let (rs_in, st_in) = rizzdb_query::execute_sql_query_with_stats(
+        &rtx,
+        "SELECT id, label FROM items WHERE id IN (2, 5, 11, 19, 999)",
+    )
+    .unwrap();
+    assert_eq!(rs_in.row_count(), 4);
+    assert_eq!(st_in.rows_fetched, 4);
+}

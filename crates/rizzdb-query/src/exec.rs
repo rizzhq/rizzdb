@@ -132,9 +132,14 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     col.push(v);
                 }
             }
+            FETCHED.with(|f| f.set(row_ids.len()));
             Batch { row_ids, columns }
         }
-        Scan::RowPoints { keys } => reader.get_many_by_pk_batch(t, keys, &plan.needed)?,
+        Scan::RowPoints { keys } => {
+            let batch = reader.get_many_by_pk_batch(t, keys, &plan.needed)?;
+            FETCHED.with(|f| f.set(batch.row_ids.len()));
+            batch
+        }
         Scan::RowRange { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::RowRange {
             range,

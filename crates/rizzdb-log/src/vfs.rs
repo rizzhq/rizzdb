@@ -13,10 +13,11 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(unix)]
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use rizzdb_core::{Error, Result};
 
@@ -243,6 +244,20 @@ pub trait VfsReadFile: Send + Sync {
         let mut out = Vec::with_capacity(ranges.len());
         for &(offset, len) in ranges {
             out.push(self.read_at(offset, len)?);
+        }
+        Ok(out)
+    }
+    /// Reads every `(file, offset, len)` span in `requests` across one or more handles, returning
+    /// their bytes in the same order, each with [`VfsReadFile::read_at`]'s rules. Default: calls
+    /// `file.read_at(offset, len)` in order; [`StdVfs`] executes multi-span batches concurrently
+    /// across its bounded OS `pread` pool (`ADR-0011`).
+    fn read_many_files(
+        &self,
+        requests: &[(Arc<dyn VfsReadFile>, u64, usize)],
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(requests.len());
+        for (file, offset, len) in requests {
+            out.push(file.read_at(*offset, *len)?);
         }
         Ok(out)
     }
@@ -649,11 +664,49 @@ fn pread_range(file: &File, name: &str, file_len: u64, offset: u64, len: usize) 
 }
 
 #[cfg(unix)]
+enum ReadWork {
+    SingleFile {
+        file: Arc<File>,
+        name: String,
+        file_len: u64,
+        ranges: Vec<(u64, usize)>,
+    },
+    MultiFile {
+        requests: Vec<(Arc<dyn VfsReadFile>, u64, usize)>,
+    },
+}
+
+#[cfg(unix)]
+impl ReadWork {
+    fn len(&self) -> usize {
+        match self {
+            Self::SingleFile { ranges, .. } => ranges.len(),
+            Self::MultiFile { requests } => requests.len(),
+        }
+    }
+
+    fn read_one(&self, i: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::SingleFile {
+                file,
+                name,
+                file_len,
+                ranges,
+            } => {
+                let (offset, len) = ranges[i];
+                pread_range(file, name, *file_len, offset, len)
+            }
+            Self::MultiFile { requests } => {
+                let (file, offset, len) = &requests[i];
+                file.read_at(*offset, *len)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 struct ReadBatch {
-    file: Arc<File>,
-    name: String,
-    file_len: u64,
-    ranges: Vec<(u64, usize)>,
+    work: ReadWork,
     next: AtomicUsize,
     done: AtomicUsize,
     results: Vec<Mutex<Option<Result<Vec<u8>>>>>,
@@ -663,14 +716,13 @@ struct ReadBatch {
 #[cfg(unix)]
 impl ReadBatch {
     fn work(&self) {
-        let total = self.ranges.len();
+        let total = self.work.len();
         loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
             if i >= total {
                 break;
             }
-            let (offset, len) = self.ranges[i];
-            let res = pread_range(&self.file, &self.name, self.file_len, offset, len);
+            let res = self.work.read_one(i);
             {
                 let mut slot = self.results[i]
                     .lock()
@@ -690,8 +742,9 @@ impl ReadBatch {
 }
 
 /// Process-wide bounded `pread` pool initialized lazily on the first multi-range
-/// [`StdFile::read_many`] call. The calling thread participates in [`ReadBatch::work`], so a
-/// batch can never deadlock even when every worker is busy serving other batches.
+/// [`StdFile::read_many`] or [`StdFile::read_many_files`] call. The calling thread participates in
+/// [`ReadBatch::work`], so a batch can never deadlock even when every worker is busy serving other
+/// batches.
 #[cfg(unix)]
 struct ReadPool {
     queue: Arc<(Mutex<VecDeque<Arc<ReadBatch>>>, Condvar)>,
@@ -714,9 +767,10 @@ impl ReadPool {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             loop {
-                                while q.front().is_some_and(|b| {
-                                    b.next.load(Ordering::Relaxed) >= b.ranges.len()
-                                }) {
+                                while q
+                                    .front()
+                                    .is_some_and(|b| b.next.load(Ordering::Relaxed) >= b.work.len())
+                                {
                                     q.pop_front();
                                 }
                                 if let Some(b) = q.front() {
@@ -734,20 +788,11 @@ impl ReadPool {
         Self { queue }
     }
 
-    fn execute(
-        &self,
-        file: Arc<File>,
-        name: String,
-        file_len: u64,
-        ranges: &[(u64, usize)],
-    ) -> Result<Vec<Vec<u8>>> {
-        let total = ranges.len();
+    fn execute_work(&self, work: ReadWork) -> Result<Vec<Vec<u8>>> {
+        let total = work.len();
         let results = (0..total).map(|_| Mutex::new(None)).collect();
         let batch = Arc::new(ReadBatch {
-            file,
-            name,
-            file_len,
-            ranges: ranges.to_vec(),
+            work,
             next: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             results,
@@ -775,7 +820,7 @@ impl ReadPool {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
-        // Release the queue's reference to `batch` (and its `Arc<File>`) promptly.
+        // Release the queue's reference to `batch` (and its file handles) promptly.
         {
             let (lock, _) = &*self.queue;
             let mut q = lock
@@ -795,6 +840,30 @@ impl ReadPool {
             out.push(res?);
         }
         Ok(out)
+    }
+
+    fn execute(
+        &self,
+        file: Arc<File>,
+        name: String,
+        file_len: u64,
+        ranges: &[(u64, usize)],
+    ) -> Result<Vec<Vec<u8>>> {
+        self.execute_work(ReadWork::SingleFile {
+            file,
+            name,
+            file_len,
+            ranges: ranges.to_vec(),
+        })
+    }
+
+    fn execute_files(
+        &self,
+        requests: &[(Arc<dyn VfsReadFile>, u64, usize)],
+    ) -> Result<Vec<Vec<u8>>> {
+        self.execute_work(ReadWork::MultiFile {
+            requests: requests.to_vec(),
+        })
     }
 }
 
@@ -919,6 +988,17 @@ impl VfsReadFile for StdFile {
                 let file_len = VfsFile::len(self)?;
                 read_pool().execute(Arc::clone(&self.file), self.name.clone(), file_len, ranges)
             }
+        }
+    }
+
+    fn read_many_files(
+        &self,
+        requests: &[(Arc<dyn VfsReadFile>, u64, usize)],
+    ) -> Result<Vec<Vec<u8>>> {
+        match requests {
+            [] => Ok(Vec::new()),
+            [(file, offset, len)] => Ok(vec![file.read_at(*offset, *len)?]),
+            _ => read_pool().execute_files(requests),
         }
     }
 
@@ -1292,6 +1372,71 @@ mod tests {
                 std::thread::spawn(move || {
                     for _ in 0..20 {
                         assert_eq!(f.read_many(&ranges).unwrap(), expected);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn std_file_read_many_files_reads_across_multiple_files_concurrently() {
+        let dir =
+            std::env::temp_dir().join(format!("rizzdb-read-many-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vfs = StdVfs::new(&dir).unwrap();
+        let mut files: Vec<Arc<dyn VfsReadFile>> = Vec::new();
+        let mut blobs: Vec<Vec<u8>> = Vec::new();
+        for fidx in 0..4u32 {
+            let name = format!("part-{fidx}");
+            let data: Vec<u8> = (0..65_536u32)
+                .map(|i| ((i.wrapping_mul(29 + fidx * 7) ^ (fidx << 4)) & 0xFF) as u8)
+                .collect();
+            let mut f = vfs.create(&name).unwrap();
+            f.append(&data).unwrap();
+            f.sync().unwrap();
+            files.push(Arc::from(vfs.open_read(&name).unwrap()));
+            blobs.push(data);
+        }
+
+        assert!(files[0].read_many_files(&[]).unwrap().is_empty());
+        assert_eq!(
+            files[0]
+                .read_many_files(&[(Arc::clone(&files[2]), 100, 250)])
+                .unwrap(),
+            vec![blobs[2][100..350].to_vec()]
+        );
+
+        let mut reqs: Vec<(Arc<dyn VfsReadFile>, u64, usize)> = (0..32)
+            .map(|i| {
+                let fidx = i % files.len();
+                let off = ((i * 1993) % 60_000) as u64;
+                let len = 33 + (i * 131) % 2048;
+                (Arc::clone(&files[fidx]), off, len)
+            })
+            .collect();
+        // Edge cases across distinct files: zero-len, straddling EOF, past EOF.
+        reqs.push((Arc::clone(&files[1]), 128, 0));
+        reqs.push((Arc::clone(&files[2]), blobs[2].len() as u64 - 8, 32));
+        reqs.push((Arc::clone(&files[3]), blobs[3].len() as u64 + 64, 16));
+
+        let expected: Vec<Vec<u8>> = reqs
+            .iter()
+            .map(|(f, off, len)| f.read_at(*off, *len).unwrap())
+            .collect();
+        assert_eq!(files[0].read_many_files(&reqs).unwrap(), expected);
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let driver = Arc::clone(&files[0]);
+                let reqs = reqs.clone();
+                let expected = expected.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        assert_eq!(driver.read_many_files(&reqs).unwrap(), expected);
                     }
                 })
             })
