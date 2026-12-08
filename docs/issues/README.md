@@ -1,10 +1,12 @@
 # Issues
 
-The work, one file per issue: `NNNN-<slug>.md`, referred to as `ISS-NNNN` everywhere. The file
-starts as the issue's goal, becomes its spec while it is worked on, and ends with its outcome.
-Which issues come next is decided by the active [milestone](../milestones/README.md) (`scripts/records.py issue next`). Use
-`scripts/records.py` (and the `records` skill) to list, create and check issues; never reuse a
-number.
+The work, one file per issue: `XXXX-<slug>.md`, referred to as `ISS-XXXX` everywhere. New issues
+receive a random 4-character lowercase Crockford Base32 ID (`0-9`, `a-z` without `i/l/o/u`,
+containing at least one letter) so parallel sessions do not collide; historical issues remain
+4-digit sequential. The file starts as the issue's goal, becomes its spec while it
+is worked on, and ends with its outcome. Which issues come next is decided by the active
+[milestone](../milestones/README.md) (`scripts/records.py issue next`). Use `scripts/records.py`
+(and the `records` skill) to list, create and check issues; never reuse an ID.
 
 ```markdown
 ---

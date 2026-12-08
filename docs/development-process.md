@@ -32,14 +32,14 @@ asks; the user closes it and makes the next one active.
 | --- | --- | --- |
 | Roadmap | `docs/roadmap.md` | The direction: the milestone now, the next ones, later ones. Changed when the user moves the work to another milestone |
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
-| Issue | `docs/issues/NNNN-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
+| Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
 | ADR | `docs/adr/NNNN-<slug>.md` | Any significant architectural, design, contract, or stack decision ([rules](adr/README.md)) |
 | Suggestion box | `docs/suggestions.md` | Friction in the process, tooling, tests or instructions, and small code nits: one dated entry each (`scripts/records.py suggest`), triaged at milestone close or ≥ 5 open entries. An engine defect or idea is an issue instead |
 | Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
 
-Milestones, issues and ADRs are records of the same shape: one file each, named `NNNN-<slug>.md`, its state
-in a front matter, its heading `# <ID> — <title>`. `scripts/records.py` lists, filters, creates
-and checks them (`scripts/records.py check` runs before every push); the `records` skill
+Milestones, issues and ADRs are records of the same shape: one file each, named `<id>-<slug>.md`,
+its state in a front matter, its heading `# <ID> — <title>`. `scripts/records.py` lists, filters,
+creates and checks them (`scripts/records.py check` runs before every push); the `records` skill
 (`.claude/skills/records/`) and `AGENTS.md` say how to work with them.
 
 ### Identifiers
@@ -48,34 +48,39 @@ Each kind of identifier has one form, used everywhere (prose, code comments, fro
 
 | Kind | Form | Example |
 | --- | --- | --- |
-| Milestone | `MS-NNNN` | `MS-0006` |
-| Issue | `ISS-NNNN` | `ISS-0045` |
-| Decision | `ADR-NNNN` | `ADR-0034 decision 5` |
+| Milestone | `MS-NNNN` (4-digit sequential) | `MS-0006` |
+| Issue | `ISS-XXXX` (4 lowercase Crockford Base32 chars with ≥ 1 letter; legacy issues use 4 digits) | `ISS-0045` |
+| Decision | `ADR-NNNN` (4-digit sequential) | `ADR-0034 decision 5` |
 | Format and check rules | letter and number | `G7` |
 | Phase (history, up to 2026-12-03) | `Phase N` | `Phase 40` |
 
+New issues use random 4-character lowercase Crockford Base32 IDs (`0-9`, `a-z` without `i/l/o/u`,
+with at least one letter) so parallel sessions never collide on issue IDs. Milestones and ADRs are
+created rarely and keep 4-digit sequential IDs, checking `origin/main` before allocating the next
+number.
+
 A code comment says why the code is so and cites a decision (`ADR-NNNN`) or a rule, not the
 issue or phase that wrote it: that history is in `git blame` and the commit's issue. Existing
-`Phase N` and `ISS-NNNN` references in code stay; `cargo xtask check-disallowed` fails on a
+`Phase N` and `ISS-XXXX` references in code stay; `cargo xtask check-disallowed` fails on a
 new one in `crates/` or `tests/`, on a reference to a record or phase that does not exist, and
 on the old forms (an ADR number after a space, an issue as a hash and its number).
 
 ### Issue workflow
 
 The next issue is the one in progress, else a P0 issue of any milestone or none, else the
-highest priority planned issue of the active milestone; only one whose dependencies are done
-(`scripts/records.py issue next`). P0 is for urgent work outside the milestone order: a
-data-safety, liveness or resource-bound defect, a public API defect, a blocker of the work
-([issues](issues/README.md)).
+highest priority (then oldest created, then lowest id) planned issue of the active milestone;
+only one whose dependencies are done (`scripts/records.py issue next`). P0 is for urgent work
+outside the milestone order: a data-safety, liveness or resource-bound defect, a public API defect,
+a blocker of the work ([issues](issues/README.md)).
 
-1. **When picking an issue:** `scripts/records.py issue start ISS-NNNN` (sets `status:
+1. **When picking an issue:** `scripts/records.py issue start ISS-XXXX` (sets `status:
    in-progress`), committed with the first work, measurements and probes included: the status
    is how another session sees the issue is taken, and `records.py check` refuses a commit
    whose subject names a planned issue. If it changes behaviour or public
    API, add `## Behavior` and `## Tests` to its file (that is its spec, written before the code).
 2. **When closing an issue** (in the closing commit): write `## Outcome` (delivered as specified
    or what differed, measurements with their protocol, the gate the claim rests on), run
-   `scripts/records.py issue close ISS-NNNN` (sets `status: done` and `closed: <date>` and prints
+   `scripts/records.py issue close ISS-XXXX` (sets `status: done` and `closed: <date>` and prints
    closeout reminders), write or amend an ADR if a significant decision was made or changed, file
    each follow-up as a new issue (`scripts/records.py issue new`), update `README.md` if
    architecture, crates or public capabilities changed, and include `Friction / suggestions:` in
@@ -88,7 +93,7 @@ issues. Commits of an issue end their subject with its ID:
 ### ADR lifecycle
 
 Write a concise ADR (~30–60 lines, as in `ADR-0045`; `scripts/records.py adr new "Title" --issue
-ISS-NNNN`) or a dated amendment whenever a change makes or alters a significant architectural,
+ISS-XXXX`) or a dated amendment whenever a change makes or alters a significant architectural,
 design, contract, or stack decision — anything that shapes future work, crosses subsystem
 boundaries, commits to a persisted/wire/public contract, or deliberately rejects a major
 alternative (for example: on-disk or wire formats, crate/subsystem boundaries, public API or
@@ -168,4 +173,4 @@ twice and one refused to run at a milestone close.
 ## Conventions
 
 Documents and commits are in English. A commit subject says what changed and ends with its
-issue (`(ISS-NNNN)`) when it belongs to one.
+issue (`(ISS-XXXX)`) when it belongs to one.

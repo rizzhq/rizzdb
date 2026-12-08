@@ -1245,12 +1245,12 @@ impl Lint<'_> {
         let limit = crate::refs::HISTORY_REFS;
         if history > limit {
             return Err(format!(
-                "{history} 'Phase N' and 'ISS-NNNN' references in Rust under crates/ and tests/, above {limit}: a comment cites the decision (ADR-NNNN) or rule, not the issue or phase that wrote it (docs/development-process.md#identifiers)"
+                "{history} 'Phase N' and 'ISS-XXXX' references in Rust under crates/ and tests/, above {limit}: a comment cites the decision (ADR-NNNN) or rule, not the issue or phase that wrote it (docs/development-process.md#identifiers)"
             ));
         }
         if history < limit {
             return Err(format!(
-                "{history} 'Phase N' and 'ISS-NNNN' references in Rust under crates/ and tests/, below {limit}: lower HISTORY_REFS in tools/xtask/src/refs.rs to {history}"
+                "{history} 'Phase N' and 'ISS-XXXX' references in Rust under crates/ and tests/, below {limit}: lower HISTORY_REFS in tools/xtask/src/refs.rs to {history}"
             ));
         }
         println!(

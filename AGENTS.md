@@ -5,33 +5,34 @@
 - Status, architecture as built, invariants, direction: [README.md](README.md)
 - Strategy: [docs/roadmap.md](docs/roadmap.md) (the active milestone, the next ones). A milestone
   `MS-NNNN` in [docs/milestones/](docs/milestones/README.md) holds its goal, exit criteria and
-  protocol. Work is tracked as issues `ISS-NNNN` in [docs/issues/](docs/issues/README.md) (no
-  GitHub Issues), one at a time; the issue file is its spec and its outcome. Use the `records`
-  skill and `scripts/records.py` (`issue next` says what to work on;
-  [issue workflow](docs/development-process.md#issue-workflow)). Commit
-  subjects end with `(ISS-NNNN)`. History (milestones P0–P4, Phases 0–71, old reviews and
+  protocol. Work is tracked as issues `ISS-XXXX` in [docs/issues/](docs/issues/README.md) (no
+  GitHub Issues), one at a time; the issue file is its spec and its outcome. New issues get a
+  collision-free 4-character lowercase Crockford Base32 ID (historical issues use 4-digit
+  sequential IDs). Use the `records` skill and `scripts/records.py` (`issue next` says what to
+  work on; [issue workflow](docs/development-process.md#issue-workflow)). Commit
+  subjects end with `(ISS-XXXX)`. History (milestones P0–P4, Phases 0–71, old reviews and
   results): `docs/archive/`.
 - How work is done: [docs/development-process.md](docs/development-process.md)
 - Decisions: `ADR-NNNN` in [docs/adr/](docs/adr/README.md), records like issues. Write a concise
-  ADR (`scripts/records.py adr new "Title" --issue ISS-NNNN`, ~30–60 lines like `ADR-0045`) or a
-  dated amendment (`### YYYY-MM-DD, ISS-NNNN`) in the same commit whenever a change makes or alters
+  ADR (`scripts/records.py adr new "Title" --issue ISS-XXXX`, ~30–60 lines like `ADR-0045`) or a
+  dated amendment (`### YYYY-MM-DD, ISS-XXXX`) in the same commit whenever a change makes or alters
   a significant architectural, design, contract, or stack decision — anything that shapes future
   work, crosses subsystem boundaries, commits to a persisted/wire/public contract, or deliberately
   rejects a major alternative (for example: on-disk or wire formats, crate/subsystem boundaries,
   public API or SQL/DDL semantics, concurrency/recovery/memory-budget mechanisms, toolchain/stack
   choices, or deliberate non-choices like `ADR-0045`). Skip ADRs for local optimizations within an
   existing design, bug fixes, and UI polish. An accepted ADR's body is never rewritten.
-- Identifiers: milestone `MS-NNNN`, issue `ISS-NNNN`, decision `ADR-NNNN`, rule `G7`, everywhere in that form; code
+- Identifiers: milestone `MS-NNNN`, issue `ISS-XXXX`, decision `ADR-NNNN`, rule `G7`, everywhere in that form; code
   comments cite decisions and rules, not issues or phases
   ([identifiers](docs/development-process.md#identifiers))
 - Suggestion box ([docs/suggestions.md](docs/suggestions.md)): noticed friction in the process,
   tooling, tests, or docs, or a small out-of-scope nit? Log it right away with
-  `scripts/records.py suggest ISS-NNNN "What happened, what it cost, what would avoid it"` (do not
+  `scripts/records.py suggest ISS-XXXX "What happened, what it cost, what would avoid it"` (do not
   fix out-of-scope nits inside the current issue). Engine defects and features are issues
   (`scripts/records.py issue new`). Triage happens at **milestone close or once ≥ 5 open entries
   accumulate** (whichever comes first).
 - Issue close checklist (do not rely on `.claude/skills/` alone): write `## Outcome`, run
-  `scripts/records.py issue close ISS-NNNN` (check its closeout reminders), add or amend an ADR if
+  `scripts/records.py issue close ISS-XXXX` (check its closeout reminders), add or amend an ADR if
   a significant decision was made or changed, update `README.md` if crates/architecture/public
   capabilities changed, run the full closeout checks, and include a 1-line
   `Friction / suggestions:` line in the close report (listing entries added to `docs/suggestions.md`,

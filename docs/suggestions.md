@@ -2,7 +2,7 @@
 
 Friction and improvement ideas noticed while working: in the process, the tooling, the tests, the
 instructions, or small things in the code (a name, a doc, a test seam). Add an entry as soon as
-you notice something (`scripts/records.py suggest ISS-NNNN "What happened, what it cost, what
+you notice something (`scripts/records.py suggest ISS-XXXX "What happened, what it cost, what
 would avoid it"`), and do not fix it outside your issue's scope.
 
 What does not belong here: a defect, a missing feature or a performance idea for the engine.

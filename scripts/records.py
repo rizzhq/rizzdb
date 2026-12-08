@@ -1,30 +1,33 @@
 #!/usr/bin/env python3
-"""The project's records: milestones (`MS-NNNN`, docs/milestones/), issues (`ISS-NNNN`,
-docs/issues/) and decisions (`ADR-NNNN`, docs/adr/). One file per record, `NNNN-<slug>.md`, with
-its state in a front matter; see the README of each directory.
+"""The project's records: milestones (`MS-NNNN`, docs/milestones/), issues (`ISS-XXXX`,
+docs/issues/) and decisions (`ADR-NNNN`, docs/adr/). One file per record, `<id>-<slug>.md`, with
+its state in a front matter; see the README of each directory. New issues get a random 4-character
+lowercase Crockford Base32 ID containing at least one letter so parallel sessions do not collide
+(historical issues remain 4-digit sequential). Milestones and ADRs remain
+4-digit sequential and check `origin/main` before allocating the next ID.
 
 Usage:
   scripts/records.py issue list [--milestone MS-NNNN|active] [--status S[,S]] [--priority P1]
                                 [--all]
-      Open issues (in progress, then planned) by priority and id; `--all` adds the done ones;
-      `--milestone active` is the active milestone's.
+      Open issues (in progress, then planned) by priority, creation date and id; `--all` adds the
+      done ones; `--milestone active` is the active milestone's.
   scripts/records.py issue next
       The issue to work on: the one in progress, else a planned P0 issue of any milestone or
-      none, else the highest priority (then lowest id) planned issue of the active milestone;
-      only an issue whose dependencies are done.
+      none, else the highest priority (then oldest created, then lowest id) planned issue of the
+      active milestone; only an issue whose dependencies are done.
   scripts/records.py {milestone|adr} list [--status S[,S]] [--all]
   scripts/records.py {issue|milestone|adr} next-id
   scripts/records.py issue new TITLE --priority P1 [--milestone MS-NNNN] [--depends ISS-0044,...]
                      [--split-from ISS-0044]
-  scripts/records.py adr new TITLE [--issue ISS-NNNN[,...]]
-      Write the record with the next free id and print its path. For an ADR, `--issue` sets
+  scripts/records.py adr new TITLE [--issue ISS-XXXX[,...]]
+      Write the record with a free id and print its path. For an ADR, `--issue` sets
       `issues: [...]` and appends the new ADR id to each named issue's `adrs:` front matter.
   scripts/records.py milestone new TITLE
       Write the milestone record with the next free id and print its path.
-  scripts/records.py issue start ISS-NNNN
+  scripts/records.py issue start ISS-XXXX
       Set a planned issue `in-progress` (commit it with the first work); names any other issue
       already in progress, which another session may be working on.
-  scripts/records.py issue close ISS-NNNN
+  scripts/records.py issue close ISS-XXXX
       Set an open issue `done` with today's `closed: YYYY-MM-DD` (requires `## Outcome`), and
       print closeout reminders (ADR link check, open suggestion count) on stderr.
   scripts/records.py suggest CONTEXT TEXT
@@ -38,7 +41,7 @@ Usage:
       (`- YYYY-MM-DD (context): text`) and names only records that exist. Prints the open
       suggestion count alongside `ok`. Exit status 1 with the errors otherwise. Also: no open
       issue's `## Goal` is still the text `issue new` writes, and no commit of `origin/main..HEAD`
-      (or HEAD alone) works on an issue (its subject ends `(ISS-NNNN)`) that is still `planned`
+      (or HEAD alone) works on an issue (its subject ends `(ISS-XXXX)`) that is still `planned`
       (`issue start` it).
 """
 
@@ -46,15 +49,20 @@ from __future__ import annotations
 
 import datetime
 import re
+import secrets
 import subprocess
 import sys
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = re.compile(r"(\d{4})-[a-z0-9-]+\.md")
-REF = re.compile(r"(ADR|ISS|MS)-(\d{4})")
+BASE32 = "0123456789abcdefghjkmnpqrstvwxyz"
+SEQ_NAME = re.compile(r"(\d{4})-[a-z0-9-]+\.md")
+ISSUE_NAME = re.compile(r"([0-9a-hjkmnp-tv-z]{4})-[a-z0-9-]+\.md")
+REF = re.compile(r"\b((?:ADR|MS)-\d{4}|ISS-[0-9a-hjkmnp-tv-z]{4})\b")
 PRIORITIES = ("P0", "P1", "P2", "P3")
+IGNORED_FILES = frozenset({"README.md", "template.md"})
 
 
 @dataclass(frozen=True)
@@ -67,6 +75,11 @@ class Kind:
     refs: dict[str, str]
     # The section a record must have, by status (default: the "*" entry).
     sections: dict[str, str]
+    id_re: re.Pattern[str]
+    name_re: re.Pattern[str]
+    id_form: str
+    file_form: str
+    sequential: bool = True
 
 
 ISSUE = Kind(
@@ -76,6 +89,11 @@ ISSUE = Kind(
     ("in-progress", "planned", "done"),
     {"milestone": "MS", "depends": "ISS", "split-from": "ISS", "adrs": "ADR"},
     {"done": "## Outcome", "*": "## Goal"},
+    re.compile(r"ISS-[0-9a-hjkmnp-tv-z]{4}"),
+    ISSUE_NAME,
+    "ISS-XXXX",
+    "XXXX-<slug>.md",
+    sequential=False,
 )
 ADR = Kind(
     "adr",
@@ -89,6 +107,10 @@ ADR = Kind(
         "issues": "ISS",
     },
     {"*": "## Decision"},
+    re.compile(r"ADR-\d{4}"),
+    SEQ_NAME,
+    "ADR-NNNN",
+    "NNNN-<slug>.md",
 )
 MILESTONE = Kind(
     "milestone",
@@ -97,6 +119,10 @@ MILESTONE = Kind(
     ("active", "planned", "done", "dropped"),
     {},
     {"done": "## Outcome", "dropped": "## Outcome", "*": "## Goal"},
+    re.compile(r"MS-\d{4}"),
+    SEQ_NAME,
+    "MS-NNNN",
+    "NNNN-<slug>.md",
 )
 KINDS = {"issue": ISSUE, "milestone": MILESTONE, "adr": ADR}
 CLOSED = {"done", "dropped", "superseded", "deprecated"}
@@ -127,7 +153,7 @@ class Record:
         return self.fields.get("title", "").strip('"')
 
     def refs(self, key: str) -> list[str]:
-        return [f"{p}-{n}" for p, n in REF.findall(self.fields.get(key, ""))]
+        return REF.findall(self.fields.get(key, ""))
 
 
 def parse(kind: Kind, path: Path) -> Record:
@@ -148,7 +174,7 @@ def parse(kind: Kind, path: Path) -> Record:
 
 def load(kind: Kind, directory: Path | None = None) -> list[Record]:
     d = directory or kind.directory
-    return [parse(kind, p) for p in sorted(d.glob("[0-9]*.md"))]
+    return [parse(kind, p) for p in sorted(d.glob("*.md")) if p.name not in IGNORED_FILES]
 
 
 def load_all() -> list[Record]:
@@ -160,9 +186,13 @@ def active_milestone(records: list[Record]) -> str | None:
     return active[0] if active else None
 
 
+def _issue_order_key(r: Record) -> tuple[str, str]:
+    return (r.fields.get("created", ""), r.id)
+
+
 def next_issue(records: list[Record]) -> Record | None:
     issues = [r for r in records if r.kind is ISSUE]
-    started = sorted((r for r in issues if r.status == "in-progress"), key=lambda r: r.id)
+    started = sorted((r for r in issues if r.status == "in-progress"), key=_issue_order_key)
     if started:
         return started[0]
     done = {r.id for r in issues if r.status == "done"}
@@ -172,7 +202,7 @@ def next_issue(records: list[Record]) -> Record | None:
         if r.status == "planned" and all(d in done for d in r.refs("depends"))
         and (r.priority == "P0" or (ms and r.fields.get("milestone") == ms))
     ]
-    return min(ready, key=lambda r: (r.priority, r.id), default=None)
+    return min(ready, key=lambda r: (r.priority, *_issue_order_key(r)), default=None)
 
 
 def check(records: list[Record]) -> list[str]:
@@ -181,11 +211,11 @@ def check(records: list[Record]) -> list[str]:
     for r in records:
         k = r.kind
         errs = list(r.errors)
-        m = NAME.fullmatch(r.path.name)
-        if not re.fullmatch(rf"{k.prefix}-\d{{4}}", r.id):
-            errs.append(f"id {r.id!r} is not {k.prefix}-NNNN")
+        m = k.name_re.fullmatch(r.path.name)
+        if not k.id_re.fullmatch(r.id):
+            errs.append(f"id {r.id!r} is not {k.id_form}")
         elif not m:
-            errs.append("the file name is not NNNN-<slug>.md")
+            errs.append(f"the file name is not {k.file_form}")
         elif f"{k.prefix}-{m.group(1)}" != r.id:
             errs.append(f"id {r.id} does not match the file name")
         if r.id in seen:
@@ -216,7 +246,8 @@ def check(records: list[Record]) -> list[str]:
                         or not r.refs(key)[0].startswith(prefix):
                     errs.append(f"milestone is not one {prefix}-NNNN")
             elif listed or any(not x.startswith(prefix) for x in r.refs(key)):
-                errs.append(f"{key} is not a list of {prefix}-NNNN ([] or [{prefix}-0001, ...])")
+                form = "ISS-XXXX" if prefix == "ISS" else f"{prefix}-NNNN"
+                errs.append(f"{key} is not a list of {form} ([] or [{prefix}-0001, ...])")
         if not r.body.lstrip().startswith(f"# {r.id} — "):
             errs.append(f"the heading is not '# {r.id} — <title>'")
         section = k.sections.get(r.status, k.sections["*"])
@@ -240,7 +271,7 @@ def check(records: list[Record]) -> list[str]:
             if "amends" not in line.lower():
                 continue
             for seg in re.findall(r"amends([^;.\n]+)", line, re.IGNORECASE):
-                for target_id in (f"{p}-{n}" for p, n in REF.findall(seg) if p == "ADR"):
+                for target_id in (x for x in REF.findall(seg) if x.startswith("ADR-")):
                     if target_id == r.id or target_id not in by_id:
                         continue
                     target = by_id[target_id]
@@ -257,7 +288,7 @@ def check(records: list[Record]) -> list[str]:
 
 
 GOAL_TEMPLATE = "What is wrong or missing now, with the figure or case that shows it, and what"
-SUBJECT_ISSUE = re.compile(r"\((ISS-\d{4})\)\s*$")
+SUBJECT_ISSUE = re.compile(r"\((ISS-[0-9a-hjkmnp-tv-z]{4})\)\s*$")
 
 
 def check_open_goals(records: list[Record]) -> list[str]:
@@ -270,7 +301,7 @@ def check_open_goals(records: list[Record]) -> list[str]:
 
 
 def check_commits(records: list[Record], commits: list[tuple[str, list[str]]]) -> list[str]:
-    """A commit that works on an issue (its subject ends `(ISS-NNNN)`) finds the issue started:
+    """A commit that works on an issue (its subject ends `(ISS-XXXX)`) finds the issue started:
     `in-progress` or `done`, not `planned` (`issue start`, committed with the first work).
     `commits` holds each commit's subject and the paths it changes. A commit that changes
     nothing but issue files, this issue's among them, files or plans it: not work on it."""
@@ -422,7 +453,7 @@ def link_issue_adr(issue_path: Path, adr_id: str) -> bool:
     fm_lines = m.group(2).split("\n")
     for idx, line in enumerate(fm_lines):
         if line.startswith("adrs:"):
-            existing = [f"{p}-{n}" for p, n in REF.findall(line)]
+            existing = REF.findall(line)
             if adr_id in existing:
                 return False
             existing.append(adr_id)
@@ -478,8 +509,70 @@ def close_reminders(record: Record, open_suggestions: int,
     return notes
 
 
-def next_id(records: list[Record]) -> int:
-    return max((int(r.id[4:]) for r in records if r.id[4:].isdigit()), default=0) + 1
+def remote_record_files(kind: Kind, fetch: bool = True) -> tuple[list[str], str | None]:
+    """Record filenames on `origin/main` for `kind`, fetching first when `fetch` is True.
+    Returns `(filenames, warning)` where `warning` is set only if `fetch` fails."""
+    rel_dir = kind.directory.relative_to(ROOT).as_posix()
+    warning: str | None = None
+    if fetch:
+        try:
+            p = subprocess.run(
+                ["git", "-C", str(ROOT), "fetch", "--quiet", "origin", "main"],
+                capture_output=True, text=True, check=False, timeout=10,
+            )
+            if p.returncode != 0:
+                detail = p.stderr.strip() or f"exit {p.returncode}"
+                warning = f"could not fetch origin/main ({detail}); using local refs"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            warning = f"could not fetch origin/main ({e}); using local refs"
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-tree", "--name-only", "origin/main", f"{rel_dir}/"],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [], warning
+    if p.returncode != 0:
+        return [], warning
+    names = [
+        Path(line).name for line in p.stdout.splitlines()
+        if line.endswith(".md") and Path(line).name not in IGNORED_FILES
+    ]
+    return names, warning
+
+
+def _seq_numbers(records: list[Record], extra_names: Iterable[str] = ()) -> list[int]:
+    nums = [int(r.id.split("-", 1)[1]) for r in records if "-" in r.id and r.id.split("-", 1)[1].isdigit()]
+    for name in extra_names:
+        m = SEQ_NAME.fullmatch(name)
+        if m:
+            nums.append(int(m.group(1)))
+    return nums
+
+
+def next_seq_id(records: list[Record], extra_names: Iterable[str] = ()) -> int:
+    return max(_seq_numbers(records, extra_names), default=0) + 1
+
+
+def new_issue_code(existing_ids: set[str], rng: Callable[[str], str] = secrets.choice) -> str:
+    """Return a free 4-char lowercase Crockford Base32 issue code with at least one letter."""
+    for _ in range(1000):
+        code = "".join(rng(BASE32) for _ in range(4))
+        if not code.isdigit() and f"ISS-{code}" not in existing_ids:
+            return code
+    raise RuntimeError("failed to generate a unique issue id")
+
+
+def next_id(kind: Kind, records: list[Record], extra_names: Iterable[str] = (),
+            rng: Callable[[str], str] = secrets.choice) -> str:
+    if kind.sequential:
+        return f"{kind.prefix}-{next_seq_id(records, extra_names):04d}"
+    existing = {r.id for r in records}
+    for name in extra_names:
+        m = kind.name_re.fullmatch(name)
+        if m:
+            existing.add(f"{kind.prefix}-{m.group(1)}")
+    return f"{kind.prefix}-{new_issue_code(existing, rng)}"
 
 
 def table(records: list[Record]) -> str:
@@ -487,7 +580,11 @@ def table(records: list[Record]) -> str:
         st = ISSUE.statuses
         records = sorted(
             records,
-            key=lambda r: (st.index(r.status) if r.status in st else 9, r.priority or "P9", r.id),
+            key=lambda r: (
+                st.index(r.status) if r.status in st else 9,
+                r.priority or "P9",
+                *_issue_order_key(r),
+            ),
         )
         head = ("id", "status", "pri", "milestone", "depends")
         cols = [
@@ -537,9 +634,11 @@ def ref_list(items: list[str]) -> str:
 
 def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
         directory: Path | None = None, today: str | None = None,
-        issues_records: list[Record] | None = None) -> Path:
-    n = next_id(records)
-    rid = f"{kind.prefix}-{n:04d}"
+        issues_records: list[Record] | None = None,
+        extra_names: Iterable[str] = (),
+        rng: Callable[[str], str] = secrets.choice) -> Path:
+    rid = next_id(kind, records, extra_names=extra_names, rng=rng)
+    code = rid.split("-", 1)[1]
     title = title.replace('"', "'")
     date = today or datetime.datetime.now(datetime.UTC).date().isoformat()
     lines = ["---", f"id: {rid}", f'title: "{title}"']
@@ -551,7 +650,7 @@ def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
         lines += ["status: planned", f"priority: {priority}"]
         if options.get("milestone"):
             lines.append(f"milestone: {options['milestone']}")
-        depends = [f"{p}-{x}" for p, x in REF.findall(options.get("depends", ""))]
+        depends = REF.findall(options.get("depends", ""))
         lines.append("depends: " + ref_list(depends))
         if options.get("split-from"):
             lines.append(f"split-from: {options['split-from']}")
@@ -566,10 +665,10 @@ def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
         lines += ["status: proposed", f"created: {date}"]
         if options.get("issue"):
             raw = options["issue"]
-            issue_ids = [f"{p}-{x}" for p, x in REF.findall(raw)]
+            issue_ids = REF.findall(raw)
             leftover = REF.sub("", raw).replace(",", "").strip()
             if not issue_ids or leftover or any(not i.startswith("ISS-") for i in issue_ids):
-                raise ValueError(f"--issue {raw!r} is not one or more ISS-NNNN")
+                raise ValueError(f"--issue {raw!r} is not one or more ISS-XXXX")
             if issues_records is not None:
                 by_id = {r.id: r for r in issues_records if r.kind is ISSUE}
                 for iid in issue_ids:
@@ -585,7 +684,7 @@ def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
             ("Consequences", "What becomes easier, what becomes harder, what to revisit and when."),
         ]:
             lines += [f"## {section}", "", text, ""]
-    path = (directory or kind.directory) / f"{n:04d}-{slug(title)}.md"
+    path = (directory or kind.directory) / f"{code}-{slug(title)}.md"
     path.write_text("\n".join(lines), encoding="utf-8")
     for issue_rec in linked_issues:
         link_issue_adr(issue_rec.path, rid)
@@ -601,6 +700,22 @@ def option(args: list[str], name: str) -> str | None:
         del args[k : k + 2]
         return value
     return None
+
+
+def _remote_names_for_alloc(kind: Kind, records: list[Record]) -> list[str]:
+    remote_names, warning = remote_record_files(kind, fetch=kind.sequential)
+    if warning:
+        print(f"records.py: warning: {warning}", file=sys.stderr)
+    if kind.sequential and remote_names:
+        local_max = max(_seq_numbers(records), default=0)
+        remote_max = max(_seq_numbers([], remote_names), default=0)
+        if remote_max > local_max:
+            print(
+                f"records.py: note: origin/main already has {kind.prefix}-{remote_max:04d}; "
+                f"using {kind.prefix}-{remote_max + 1:04d}",
+                file=sys.stderr,
+            )
+    return remote_names
 
 
 def main(argv: list[str]) -> int:
@@ -654,14 +769,14 @@ def main(argv: list[str]) -> int:
             print(f"{r.path.relative_to(ROOT)}  {r.id} — {r.title}" if r else "(none: ask the user)")
         elif cmd == "start" and kind is ISSUE:
             if len(args) != 1:
-                raise ValueError("start takes one ISS-NNNN")
+                raise ValueError("start takes one ISS-XXXX")
             path, others = start(records, args[0])
             print(path.relative_to(ROOT))
             if others:
                 print(f"also in progress: {', '.join(others)} (another session's?)", file=sys.stderr)
         elif cmd == "close" and kind is ISSUE:
             if len(args) != 1:
-                raise ValueError("close takes one ISS-NNNN")
+                raise ValueError("close takes one ISS-XXXX")
             path = close(records, args[0])
             print(path.relative_to(ROOT))
             closed_rec = parse(ISSUE, path)
@@ -674,7 +789,8 @@ def main(argv: list[str]) -> int:
             for note in close_reminders(closed_rec, open_suggestions, working_paths()):
                 print(f"closeout: {note}", file=sys.stderr)
         elif cmd == "next-id":
-            print(f"{kind.prefix}-{next_id(records):04d}")
+            remote_names = _remote_names_for_alloc(kind, records)
+            print(next_id(kind, records, extra_names=remote_names))
         elif cmd == "new":
             options = {}
             for name in ("priority", "milestone", "depends", "split-from", "issue"):
@@ -686,7 +802,10 @@ def main(argv: list[str]) -> int:
             if len(args) != 1:
                 raise ValueError("new takes one TITLE")
             issues_records = load(ISSUE) if kind is ADR and options.get("issue") else None
-            print(new(kind, records, args[0], options, issues_records=issues_records).relative_to(ROOT))
+            remote_names = _remote_names_for_alloc(kind, records)
+            path = new(kind, records, args[0], options, issues_records=issues_records,
+                       extra_names=remote_names)
+            print(path.relative_to(ROOT))
         else:
             raise ValueError(f"unknown command {cmd!r}")
     except ValueError as e:
