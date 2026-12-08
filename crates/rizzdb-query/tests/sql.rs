@@ -20,6 +20,26 @@ fn query_rows(engine: &Engine, sql: &str) -> Vec<Vec<Value>> {
     }
 }
 
+/// Waits until every ordered index on `table` has completed its async background build (`IndexReady`).
+fn wait_ordered_indexes_ready(engine: &Engine, table: &str) {
+    let ro = engine.begin_read_only();
+    let tid = ro
+        .table(table)
+        .unwrap_or_else(|e| panic!("unknown table {table:?}: {e}"));
+    let ids: Vec<_> = ro
+        .indexes_of(tid)
+        .into_iter()
+        .filter(|i| i.is_ordered())
+        .map(|i| i.id)
+        .collect();
+    drop(ro);
+    for id in ids {
+        engine
+            .wait_index_ready(id, std::time::Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("index {id:?} on {table:?} failed to become ready: {e}"));
+    }
+}
+
 #[test]
 fn ddl_dml_transactions_and_typed_literals() {
     let vfs = Arc::new(SimVfs::new(3401));
@@ -1689,6 +1709,7 @@ fn per_table_storage_ddl_htap_and_reopen() {
         .unwrap();
         execute_sql(&engine, "INSERT INTO orders VALUES (10, 1, 2), (11, 3, 4)").unwrap();
         execute_sql(&engine, "CREATE INDEX idx_brand ON products (brand)").unwrap();
+        wait_ordered_indexes_ready(&engine, "products");
 
         assert_eq!(
             query_rows(
@@ -1753,6 +1774,7 @@ fn descending_ordered_index_limit_and_unfiltered_pushdown() {
     .unwrap();
     execute_sql(&engine, "CREATE INDEX idx_price ON items (price)").unwrap();
     execute_sql(&engine, "CREATE INDEX idx_cat_price ON items (cat, price)").unwrap();
+    wait_ordered_indexes_ready(&engine, "items");
 
     // Insert 2,000 rows in batches so multiple LSM runs/memtables are exercised, including ties.
     for batch in 0..20 {
@@ -1897,6 +1919,7 @@ fn ordered_index_early_stop_filter_limit() {
         "CREATE INDEX idx_rating ON products USING ORDERED (rating, id)",
     )
     .unwrap();
+    wait_ordered_indexes_ready(&engine, "products");
 
     let mut txn = engine.begin();
     for id in 1..=1_500i64 {
@@ -3103,6 +3126,7 @@ fn update_and_delete_by_a_predicate_change_the_rows_a_select_returns() {
         )
         .unwrap();
         execute_sql(&engine, "CREATE INDEX w_g ON w (g, id)").unwrap();
+        wait_ordered_indexes_ready(&engine, "w");
         // id -> (g, a, s)
         let mut model: BTreeMap<i64, (i64, Option<i64>, String)> = BTreeMap::new();
         let a_of = |i: i64| (i % 9 != 0).then_some(i * 31 % 1000);
@@ -5204,6 +5228,7 @@ fn expr_eval_pushes_down_pruning_order_limit_and_plain_conjuncts() {
         "CREATE INDEX idx_products_stock ON products USING ORDERED (stock, id)",
     )
     .unwrap();
+    wait_ordered_indexes_ready(&e, "products");
     execute_sql(
         &e,
         "INSERT INTO cats VALUES (1, 'Audio'), (2, 'Video'), (3, 'Office')",
@@ -5446,6 +5471,7 @@ fn ordered_index_single_cursor_count_and_cost_crossover() {
             "CREATE INDEX idx_inv_stock ON inv USING ORDERED (stock, id)",
         )
         .unwrap();
+        wait_ordered_indexes_ready(&e, "inv");
         // 25,000 rows: stock in 0..1000 uniformly (25 rows per stock value).
         for base in (1..=25_000_i64).step_by(1_000) {
             let vals: Vec<String> = (base..base + 1_000)
@@ -5580,6 +5606,7 @@ fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
         )
         .unwrap();
         execute_sql(&e, "CREATE INDEX idx_cat ON products (category)").unwrap();
+        wait_ordered_indexes_ready(&e, "products");
         execute_sql(
             &e,
             "CREATE TABLE categories (slug TEXT PRIMARY KEY, label TEXT NOT NULL)",
@@ -6678,6 +6705,7 @@ fn filtered_pk_equality_prefix_and_deep_limit_order_pushdown() {
             "CREATE INDEX idx_widgets_cat_score ON widgets USING ORDERED (cat, score, id)",
         )
         .unwrap();
+        wait_ordered_indexes_ready(&engine, "widgets");
 
         let mut rows = Vec::new();
         for i in 1..=3_000_i64 {
@@ -6916,6 +6944,7 @@ fn composite_keyset_or_bounds_on_ordered_indexes_and_primary_keys() {
             "CREATE INDEX idx_ledger_opt ON ledger (opt_a, opt_b)",
         )
         .unwrap();
+        wait_ordered_indexes_ready(&engine, "ledger");
 
         let n = 2_000i64;
         let mut tx = engine.begin();
@@ -7424,6 +7453,7 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
             "CREATE INDEX idx_listings_cat_price ON listings USING ORDERED (cat, price, id)",
         )
         .unwrap();
+        wait_ordered_indexes_ready(&engine, "listings");
 
         let n = 3_000i64;
         let mut vals = Vec::with_capacity(n as usize);
