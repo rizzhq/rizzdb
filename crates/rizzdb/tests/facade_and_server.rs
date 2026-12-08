@@ -1818,3 +1818,122 @@ fn query_with_stats_ordered_entries_asked_is_isolated_per_thread() {
     let bg_asked = handle.join().unwrap();
     assert!(bg_asked > 0);
 }
+
+#[test]
+fn facet_rows_after_matches_full_sorted_order_across_all_paths() {
+    use rizzdb::{FacetQuery, Order, col, lit};
+
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.execute(
+        "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, rating INT NOT NULL, \
+         price INT NOT NULL, weight INT NOT NULL, name TEXT NOT NULL)",
+    )
+    .unwrap();
+    let mut vals = Vec::new();
+    for pos in 0..400_i64 {
+        let id = (pos * 397) % 400 + 1;
+        let cat = id % 4;
+        let rating = 30 + (id * 7) % 21;
+        let price = 100 + ((id * 29) % 50) * 10;
+        let weight = (id * 11) % 30;
+        let tag = if id % 2 == 0 { "wireless" } else { "wired" };
+        vals.push(format!(
+            "({id}, {cat}, {rating}, {price}, {weight}, '{tag} item {id}')"
+        ));
+    }
+    db.execute(&format!("INSERT INTO items VALUES {}", vals.join(", ")))
+        .unwrap();
+    db.execute("CREATE INDEX idx_items_bits ON items USING BITMAP (cat, rating)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_items_price ON items USING ORDERED (price, id)")
+        .unwrap();
+    db.execute("CREATE INDEX idx_items_cat_price ON items USING ORDERED (cat, price, id)")
+        .unwrap();
+    db.execute("CREATE FULLTEXT INDEX idx_items_fts ON items (name)")
+        .unwrap();
+
+    let verify_keyset = |fq: &FacetQuery, order_by: &[(&str, Order)], page_size: usize| {
+        let cols: Vec<&str> = order_by.iter().map(|(c, _)| *c).collect();
+        let (expected_total, full) = db.facet_rows(fq, &cols, order_by, 0, 10_000).unwrap();
+        let expected_tuples: Vec<Vec<Value>> = (0..full.len())
+            .map(|i| {
+                let row = full.row(i);
+                cols.iter()
+                    .map(|c| Value::Int64(row.get_i64(c).unwrap().unwrap()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(expected_tuples.len(), expected_total);
+
+        let mut collected: Vec<Vec<Value>> = Vec::new();
+        let mut after: Vec<Value> = Vec::new();
+        loop {
+            let (total, page) = db
+                .facet_rows_after(fq, &cols, order_by, &after, page_size)
+                .unwrap();
+            assert_eq!(total, expected_total);
+            if page.is_empty() {
+                break;
+            }
+            assert!(page.len() <= page_size);
+            for i in 0..page.len() {
+                let row = page.row(i);
+                collected.push(
+                    cols.iter()
+                        .map(|c| Value::Int64(row.get_i64(c).unwrap().unwrap()))
+                        .collect(),
+                );
+            }
+            after = collected.last().unwrap().clone();
+            if page.len() < page_size {
+                // One more call past the last row must return empty.
+                let (t2, tail) = db
+                    .facet_rows_after(fq, &cols, order_by, &after, page_size)
+                    .unwrap();
+                assert_eq!(t2, expected_total);
+                assert!(tail.is_empty());
+                break;
+            }
+        }
+        assert_eq!(collected, expected_tuples);
+    };
+
+    // 1. Bitmap bucket pruning (`page_by_values`) on `rating` + PK tiebreaker `id`.
+    let fq_cat = FacetQuery::table("items").select("cat", vec![Value::Int64(1)]);
+    verify_keyset(&fq_cat, &[("rating", Order::Desc), ("id", Order::Desc)], 7);
+    verify_keyset(&fq_cat, &[("rating", Order::Asc), ("id", Order::Asc)], 9);
+
+    // 2. PK walk (`walk_pk_sorted`) ASC and DESC.
+    verify_keyset(&fq_cat, &[("id", Order::Asc)], 11);
+    verify_keyset(&fq_cat, &[("id", Order::Desc)], 11);
+
+    // 3. Ordered index walk (`walk_sorted`) with equality prefix `(cat, price, id)` and without.
+    verify_keyset(&fq_cat, &[("price", Order::Asc), ("id", Order::Asc)], 8);
+    verify_keyset(&fq_cat, &[("price", Order::Desc), ("id", Order::Desc)], 8);
+    let fq_all = FacetQuery::table("items").matching("idx_items_fts", "wireless");
+    verify_keyset(&fq_all, &[("price", Order::Asc), ("id", Order::Asc)], 13);
+    verify_keyset(&fq_all, &[("price", Order::Desc), ("id", Order::Desc)], 13);
+    verify_keyset(&fq_all, &[("id", Order::Asc)], 13);
+
+    // 4. Column-only sort fallback (`weight` has no ordered/bitmap index).
+    verify_keyset(&fq_cat, &[("weight", Order::Asc), ("id", Order::Asc)], 10);
+    verify_keyset(&fq_cat, &[("weight", Order::Desc), ("id", Order::Desc)], 10);
+
+    // 5. Residual filter fallback (unindexed `weight >= 10` disables `matched` set).
+    let fq_res = FacetQuery::table("items")
+        .select("cat", vec![Value::Int64(2)])
+        .filter(col("weight").ge(lit(Value::Int64(10))));
+    verify_keyset(&fq_res, &[("price", Order::Asc), ("id", Order::Asc)], 6);
+    verify_keyset(&fq_res, &[("rating", Order::Desc), ("id", Order::Desc)], 6);
+
+    // 6. Arity mismatch error check.
+    let err = db.facet_rows_after(
+        &fq_cat,
+        &["id"],
+        &[("price", Order::Asc), ("id", Order::Asc)],
+        &[Value::Int64(100)],
+        5,
+    );
+    assert!(err.is_err());
+}

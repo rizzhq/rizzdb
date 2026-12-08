@@ -1,6 +1,7 @@
 import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { AppHeader } from "../components/AppHeader";
+import { Pagination } from "../components/Pagination";
 import { SqlWorkbench } from "../components/SqlWorkbench";
 import { apiJson } from "../lib/api";
 import { fmtBytes, fmtCompact, fmtHourMin, fmtMs, fmtTimeFull, fmtUptime } from "../lib/format";
@@ -11,6 +12,9 @@ import type {
   OtelSystemResources,
   OtelTraceSummary,
 } from "../lib/types";
+
+const TRACES_PAGE_SIZE = 60;
+const LOGS_PAGE_SIZE = 100;
 
 type MonTab = "overview" | "traces" | "logs";
 
@@ -918,11 +922,17 @@ export function MonitoringApp() {
   const [services, setServices] = useState<string[]>([]);
   const [live, setLive] = useState(true);
   const tracesSeqRef = useRef(0);
+  const logsSeqRef = useRef(0);
+  const tracesAppendedRef = useRef(false);
+  const logsAppendedRef = useRef(false);
 
   const [overview, setOverview] = useState<OtelOverview | null>(null);
   const [routeSort, setRouteSort] = useState<"requests" | "p95">("requests");
 
   const [traces, setTraces] = useState<OtelTraceSummary[]>([]);
+  const [tracesHasMore, setTracesHasMore] = useState(false);
+  const [tracesNextCursor, setTracesNextCursor] = useState<string | null>(null);
+  const [tracesLoadingMore, setTracesLoadingMore] = useState(false);
   const [traceFilterQ, setTraceFilterQ] = useState(initRoute.tab === "traces" ? initRoute.q : "");
   const [traceFilterStatus, setTraceFilterStatus] = useState(initRoute.status);
   const [traceFilterMinMs, setTraceFilterMinMs] = useState(initRoute.minMs);
@@ -932,6 +942,9 @@ export function MonitoringApp() {
   const [selectedSpan, setSelectedSpan] = useState<OtelSpanDetail | null>(null);
 
   const [logs, setLogs] = useState<OtelLogEntry[]>([]);
+  const [logsHasMore, setLogsHasMore] = useState(false);
+  const [logsNextCursor, setLogsNextCursor] = useState<string | null>(null);
+  const [logsLoadingMore, setLogsLoadingMore] = useState(false);
   const [logSev, setLogSev] = useState(initRoute.sev);
   const [logQ, setLogQ] = useState(initRoute.tab === "logs" ? initRoute.q : "");
   const [hideNoise, setHideNoise] = useState(!initRoute.logId);
@@ -1017,25 +1030,69 @@ export function MonitoringApp() {
     if (data.services) setServices(data.services);
   };
 
-  const loadTraces = async (overrides?: {
-    q?: string;
-    status?: string;
-    minMs?: string;
-    windowSecs?: number;
-  }) => {
-    const seq = ++tracesSeqRef.current;
+  const loadTraces = async (
+    overrides?: {
+      q?: string;
+      status?: string;
+      minMs?: string;
+      windowSecs?: number;
+    },
+    opts: { append?: boolean; after?: string | null; isPoll?: boolean } = {},
+  ) => {
+    const seq = opts.append ? tracesSeqRef.current : ++tracesSeqRef.current;
     const q = overrides?.q !== undefined ? overrides.q : traceFilterQ;
     const status = overrides?.status !== undefined ? overrides.status : traceFilterStatus;
     const minMs = overrides?.minMs !== undefined ? overrides.minMs : traceFilterMinMs;
     const win = overrides?.windowSecs !== undefined ? overrides.windowSecs : windowSecs;
-    const qs = new URLSearchParams({ window_secs: String(win), limit: "60" });
+    const qs = new URLSearchParams({ window_secs: String(win), limit: String(TRACES_PAGE_SIZE) });
     if (service) qs.set("service", service);
     if (q.trim()) qs.set("q", q.trim());
     if (status) qs.set("status", status);
     if (minMs.trim()) qs.set("min_ms", minMs.trim());
-    const data = await apiJson<{ traces: OtelTraceSummary[] }>(`/api/otel/traces?${qs.toString()}`);
-    if (seq !== tracesSeqRef.current) return;
-    setTraces(data.traces || []);
+    if (opts.append && opts.after) qs.set("after", opts.after);
+    if (opts.append) setTracesLoadingMore(true);
+    try {
+      const data = await apiJson<{
+        traces: OtelTraceSummary[];
+        has_more?: boolean;
+        next_cursor?: string | null;
+      }>(`/api/otel/traces?${qs.toString()}`);
+      if (seq !== tracesSeqRef.current) return;
+      const incoming = data.traces || [];
+      if (opts.append) {
+        tracesAppendedRef.current = true;
+        setTraces((prev) => {
+          const seen = new Set(prev.map((t) => t.trace_id));
+          const merged = prev.slice();
+          for (const t of incoming) {
+            if (!seen.has(t.trace_id)) {
+              seen.add(t.trace_id);
+              merged.push(t);
+            }
+          }
+          return merged;
+        });
+        setTracesHasMore(Boolean(data.has_more));
+        setTracesNextCursor(data.next_cursor || null);
+      } else if (opts.isPoll && tracesAppendedRef.current) {
+        setTraces((prev) => {
+          const incomingIds = new Set(incoming.map((t) => t.trace_id));
+          return [...incoming, ...prev.filter((t) => !incomingIds.has(t.trace_id))];
+        });
+      } else {
+        tracesAppendedRef.current = false;
+        setTraces(incoming);
+        setTracesHasMore(Boolean(data.has_more));
+        setTracesNextCursor(data.next_cursor || null);
+      }
+    } finally {
+      if (opts.append && seq === tracesSeqRef.current) setTracesLoadingMore(false);
+    }
+  };
+
+  const handleLoadMoreTraces = () => {
+    if (!tracesHasMore || !tracesNextCursor || tracesLoadingMore) return;
+    void loadTraces(undefined, { append: true, after: tracesNextCursor });
   };
 
   const loadTraceDetail = async (tid: string, focusSpanId: string | null = null) => {
@@ -1048,29 +1105,81 @@ export function MonitoringApp() {
     setSelectedSpan(matched || data.spans?.[0] || null);
   };
 
-  const loadLogs = async (overrides?: { sev?: string; q?: string }) => {
+  const loadLogs = async (
+    overrides?: { sev?: string; q?: string },
+    opts: { append?: boolean; after?: string | null; isPoll?: boolean } = {},
+  ) => {
+    const seq = opts.append ? logsSeqRef.current : ++logsSeqRef.current;
     const sev = overrides?.sev !== undefined ? overrides.sev : logSev;
     const q = overrides?.q !== undefined ? overrides.q : logQ;
-    const qs = new URLSearchParams({ window_secs: String(windowSecs), limit: "200" });
+    const qs = new URLSearchParams({
+      window_secs: String(windowSecs),
+      limit: String(LOGS_PAGE_SIZE),
+    });
     if (service) qs.set("service", service);
     if (sev) qs.set("severity", sev);
     if (q.trim()) qs.set("q", q.trim());
-    const data = await apiJson<{ logs: OtelLogEntry[] }>(`/api/otel/logs?${qs.toString()}`);
-    setLogs(data.logs || []);
+    if (opts.append && opts.after) qs.set("after", opts.after);
+    if (opts.append) setLogsLoadingMore(true);
+    try {
+      const data = await apiJson<{
+        logs: OtelLogEntry[];
+        has_more?: boolean;
+        next_cursor?: string | null;
+      }>(`/api/otel/logs?${qs.toString()}`);
+      if (seq !== logsSeqRef.current) return;
+      const incoming = data.logs || [];
+      const logIdOf = (l: OtelLogEntry) =>
+        String(l.id ?? `${l.timestamp_ms}:${l.span_id}:${l.body}`);
+      if (opts.append) {
+        logsAppendedRef.current = true;
+        setLogs((prev) => {
+          const seen = new Set(prev.map(logIdOf));
+          const merged = prev.slice();
+          for (const l of incoming) {
+            const k = logIdOf(l);
+            if (!seen.has(k)) {
+              seen.add(k);
+              merged.push(l);
+            }
+          }
+          return merged;
+        });
+        setLogsHasMore(Boolean(data.has_more));
+        setLogsNextCursor(data.next_cursor || null);
+      } else if (opts.isPoll && logsAppendedRef.current) {
+        setLogs((prev) => {
+          const incomingIds = new Set(incoming.map(logIdOf));
+          return [...incoming, ...prev.filter((l) => !incomingIds.has(logIdOf(l)))];
+        });
+      } else {
+        logsAppendedRef.current = false;
+        setLogs(incoming);
+        setLogsHasMore(Boolean(data.has_more));
+        setLogsNextCursor(data.next_cursor || null);
+      }
+    } finally {
+      if (opts.append && seq === logsSeqRef.current) setLogsLoadingMore(false);
+    }
   };
 
-  const refreshActive = async () => {
+  const handleLoadMoreLogs = () => {
+    if (!logsHasMore || !logsNextCursor || logsLoadingMore) return;
+    void loadLogs(undefined, { append: true, after: logsNextCursor });
+  };
+
+  const refreshActive = async (isPoll = false) => {
     try {
       if (tab === "overview") await loadOverview();
-      else if (tab === "traces") await loadTraces();
-      else if (tab === "logs") await loadLogs();
+      else if (tab === "traces") await loadTraces(undefined, { isPoll });
+      else if (tab === "logs") await loadLogs(undefined, { isPoll });
     } catch {
       /* keep last good data */
     }
   };
 
   useEffect(() => {
-    void refreshActive();
+    void refreshActive(false);
   }, [tab, windowSecs, service]);
 
   useEffect(() => {
@@ -1090,7 +1199,7 @@ export function MonitoringApp() {
   useEffect(() => {
     if (!live) return;
     const iv = window.setInterval(() => {
-      if (!document.hidden) void refreshActive();
+      if (!document.hidden) void refreshActive(true);
     }, 3000);
     return () => window.clearInterval(iv);
   }, [live, tab, windowSecs, service, traceFilterQ, traceFilterStatus, traceFilterMinMs, logSev, logQ]);
@@ -1570,6 +1679,16 @@ export function MonitoringApp() {
                     </tbody>
                   </table>
                 </div>
+                {traces.length > 0 && (
+                  <Pagination
+                    showingCount={traces.length}
+                    hasMore={tracesHasMore}
+                    loadingMore={tracesLoadingMore}
+                    pageSize={TRACES_PAGE_SIZE}
+                    itemLabel="traces"
+                    onLoadMore={handleLoadMoreTraces}
+                  />
+                )}
               </div>
 
               <div class="card">
@@ -2031,6 +2150,16 @@ export function MonitoringApp() {
                   </tbody>
                 </table>
               </div>
+              {logs.length > 0 && (
+                <Pagination
+                  showingCount={visibleLogs.length}
+                  hasMore={logsHasMore}
+                  loadingMore={logsLoadingMore}
+                  pageSize={LOGS_PAGE_SIZE}
+                  itemLabel="logs"
+                  onLoadMore={handleLoadMoreLogs}
+                />
+              )}
             </div>
           </section>
         )}

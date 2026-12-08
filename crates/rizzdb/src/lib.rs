@@ -302,6 +302,26 @@ impl Database {
         Ok((rows.total, QueryRows::from_result_set(rows.rows)))
     }
 
+    /// Like [`Self::facet_rows`], starting strictly after the sort-key tuple `after` (keyset
+    /// pagination, no `OFFSET`).
+    ///
+    /// `after` must be empty (start from the first row) or have the same length and types as
+    /// `order_by`. Returns `(total_matching_rows, page_rows)` at one snapshot.
+    pub fn facet_rows_after(
+        &self,
+        query: &FacetQuery,
+        columns: &[&str],
+        order_by: &[(&str, Order)],
+        after: &[Value],
+        limit: usize,
+    ) -> Result<(usize, QueryRows)> {
+        let ro = self.engine.begin_read_only();
+        let rows = self.metered(|| {
+            rizzdb_query::facet_rows_after(&ro, query, columns, order_by, after, limit)
+        })?;
+        Ok((rows.total, QueryRows::from_result_set(rows.rows)))
+    }
+
     /// Prepares a SQL statement with optional positional parameters (`$1`, `$2`, ...) for
     /// repeated execution without re-parsing.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {

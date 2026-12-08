@@ -1,8 +1,11 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { Pagination } from "../components/Pagination";
 import { ProductIllustration } from "../components/ProductIllustration";
 import { apiJson } from "../lib/api";
 import { fmtInt, fmtMoney } from "../lib/format";
 import type { CustomerSession, Product } from "../lib/types";
+
+const REVIEWS_PAGE_SIZE = 20;
 
 interface ProductReview {
   id: number;
@@ -20,8 +23,11 @@ interface ProductDetailResp {
 }
 
 interface ReviewsResp {
+  total?: number;
   count: number;
   avg_rating: number;
+  has_more?: boolean;
+  next_cursor?: string | null;
   reviews: ProductReview[];
 }
 
@@ -44,32 +50,74 @@ export function ProductDetailView({
 }: ProductDetailViewProps) {
   const [detail, setDetail] = useState<ProductDetailResp | null>(null);
   const [reviews, setReviews] = useState<ReviewsResp | null>(null);
+  const [loadingMoreReviews, setLoadingMoreReviews] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [rating, setRating] = useState(5);
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const reqSeqRef = useRef(0);
 
   const load = async () => {
+    const seq = ++reqSeqRef.current;
     setError(null);
+    setLoadingMoreReviews(false);
     try {
       const [d, r] = await Promise.all([
         apiJson<ProductDetailResp>(`/api/products/${productId}?user_id=${customer.id}`),
-        apiJson<ReviewsResp>(`/api/products/${productId}/reviews?limit=20`).catch(() => ({
+        apiJson<ReviewsResp>(`/api/products/${productId}/reviews?limit=${REVIEWS_PAGE_SIZE}`).catch(() => ({
+          total: 0,
           count: 0,
           avg_rating: 0,
+          has_more: false,
+          next_cursor: null,
           reviews: [],
         })),
       ]);
+      if (seq !== reqSeqRef.current) return;
       setDetail(d);
       setReviews(r);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Could not load product");
+    }
+  };
+
+  const handleLoadMoreReviews = async () => {
+    if (!reviews?.has_more || !reviews.next_cursor || loadingMoreReviews) return;
+    const seq = reqSeqRef.current;
+    setLoadingMoreReviews(true);
+    try {
+      const next = await apiJson<ReviewsResp>(
+        `/api/products/${productId}/reviews?limit=${REVIEWS_PAGE_SIZE}&after=${encodeURIComponent(reviews.next_cursor)}`,
+      );
+      if (seq !== reqSeqRef.current) return;
+      setReviews((prev) => {
+        if (!prev) return next;
+        const seen = new Set(prev.reviews.map((rv) => rv.id));
+        const merged = prev.reviews.slice();
+        for (const rv of next.reviews || []) {
+          if (!seen.has(rv.id)) {
+            seen.add(rv.id);
+            merged.push(rv);
+          }
+        }
+        return {
+          ...next,
+          reviews: merged,
+        };
+      });
+    } catch (err) {
+      if (seq !== reqSeqRef.current) return;
+      onToast(err instanceof Error ? err.message : "Could not load more reviews");
+    } finally {
+      if (seq === reqSeqRef.current) setLoadingMoreReviews(false);
     }
   };
 
   useEffect(() => {
     setDetail(null);
+    setReviews(null);
     void load();
   }, [productId, customer.id]);
 
@@ -278,6 +326,17 @@ export function ProductDetailView({
             ))
           )}
         </div>
+        {reviews && reviews.count > 0 && (
+          <Pagination
+            total={reviews.total ?? reviews.count}
+            showingCount={reviews.reviews.length}
+            hasMore={Boolean(reviews.has_more)}
+            loadingMore={loadingMoreReviews}
+            pageSize={REVIEWS_PAGE_SIZE}
+            itemLabel="reviews"
+            onLoadMore={() => void handleLoadMoreReviews()}
+          />
+        )}
       </div>
 
       {/* Related products */}

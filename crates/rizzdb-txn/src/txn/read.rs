@@ -570,16 +570,32 @@ impl<'e> Txn<'e> {
         allowed: &rizzdb_index::pbitmap::Candidates,
         max_entries: usize,
     ) -> Result<Option<Vec<RowId>>> {
+        self.key_entries_within_range(t, &KeyRange::all(), desc, limit, allowed, max_entries)
+    }
+
+    /// Like [`Self::key_entries_within`], bounded to encoded primary keys in `range`.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `SnapshotTooOld`, or storage read errors.
+    pub fn key_entries_within_range(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        allowed: &rizzdb_index::pbitmap::Candidates,
+        max_entries: usize,
+    ) -> Result<Option<Vec<RowId>>> {
         if self.writes.keys().any(|(wt, _)| *wt == t) {
             return Ok(None);
         }
-        if limit == 0 || allowed.is_empty() {
+        if limit == 0 || allowed.is_empty() || range.is_empty() {
             return Ok(Some(Vec::new()));
         }
         self.guarded(Some(t), || {
             let _ = self.def_of(t)?;
             let authority = self.reader_of(t);
-            let range = KeyRange::all();
             let mut cursor: Option<Key> = None;
             let mut chunk_size = limit.saturating_mul(8).clamp(256, 8192);
             let mut out: Vec<RowId> = Vec::with_capacity(limit.min(1024));
@@ -588,14 +604,14 @@ impl<'e> Txn<'e> {
                 let chunk = if desc {
                     authority.key_entries_rev(
                         self.snapshot.read_ts,
-                        &range,
+                        range,
                         cursor.as_ref(),
                         chunk_size,
                     )?
                 } else {
                     authority.key_entries(
                         self.snapshot.read_ts,
-                        &range,
+                        range,
                         cursor.as_ref(),
                         chunk_size,
                     )?

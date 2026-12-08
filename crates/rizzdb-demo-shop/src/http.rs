@@ -681,7 +681,8 @@ fn dispatch(
                     .get("sort")
                     .cloned()
                     .unwrap_or_else(|| "featured".to_owned()),
-                page: query.get("page").and_then(|s| s.parse().ok()).unwrap_or(1),
+                after: query.get("after").cloned(),
+                before: query.get("before").cloned(),
                 limit: query
                     .get("limit")
                     .and_then(|s| s.parse().ok())
@@ -694,11 +695,13 @@ fn dispatch(
             let Ok(id) = id_str.parse::<i64>() else {
                 return bad_req("invalid product id");
             };
+            let after = query.get("after").map(String::as_str);
+            let before = query.get("before").map(String::as_str);
             let limit = query
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(20);
-            json_result(app.list_product_reviews(id, limit))
+            json_result(app.list_product_reviews(id, after, before, limit))
         }
         ("POST", p) if p.starts_with("/api/products/") && p.ends_with("/reviews") => {
             let id_str = &p["/api/products/".len()..p.len() - "/reviews".len()];
