@@ -354,20 +354,39 @@ impl Database {
         let ro = self.engine.begin_read_only();
         let table_id = ro.table(table)?;
         let indexes = ro.indexes_of(table_id);
-        let ts = ro.snapshot().read_ts;
         drop(ro);
-        for idx in indexes {
-            if idx.is_fulltext() || idx.is_json_bitmap() {
+        // Wait for ordered indexes first because their `IndexReady` commits advance
+        // `visible_ts`, which can push a concurrently built bitmap index's lower coverage bound
+        // past a snapshot taken before the ordered builds completed.
+        for idx in &indexes {
+            if !idx.is_ordered() {
                 continue;
             }
-            if idx.is_ordered() {
-                match self.engine.wait_index_ready(idx.id, timeout) {
-                    Ok(_) => continue,
-                    Err(Error::NotCovered { .. }) => return Ok(false),
-                    Err(e) => return Err(e),
+            match self.engine.wait_index_ready(idx.id, timeout) {
+                Ok(_) => continue,
+                Err(Error::NotCovered { .. }) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        for idx in &indexes {
+            if idx.is_fulltext() || idx.is_json_bitmap() || idx.is_ordered() {
+                continue;
+            }
+            // Retry with a fresh visible timestamp if a concurrent commit (such as another
+            // table's `IndexReady`) advanced `visible_ts` before this bitmap index started
+            // building and moved its lower coverage bound past `ts`.
+            let mut ready = false;
+            for _ in 0..64 {
+                let ts = self.engine.visible_ts();
+                if self.engine.wait_for_index(idx.id, ts, timeout) {
+                    ready = true;
+                    break;
+                }
+                if self.engine.visible_ts() <= ts {
+                    break;
                 }
             }
-            if !self.engine.wait_for_index(idx.id, ts, timeout) {
+            if !ready {
                 return Ok(false);
             }
         }

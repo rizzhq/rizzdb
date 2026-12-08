@@ -78,9 +78,14 @@ pub(super) enum EntriesTextDict {
     /// Not a `Text` column, or spilled past [`MAX_ROW_SCAN_DICT`].
     Off,
     /// Active dictionary-encoded text column; starts empty and promotes sorted strings (with a
-    /// shared O(1) hash lookup table) across chunks so downstream `GROUP BY` / `DISTINCT` reuse
-    /// `Arc::ptr_eq`.
-    Active(Arc<[Arc<str>]>, Option<Arc<[u32]>>),
+    /// shared O(1) hash lookup table) lazily at the start of the next `next_chunk` (after the
+    /// caller drops the previous chunk's `Batch`) so downstream `GROUP BY` / `DISTINCT` reuse
+    /// `Arc::ptr_eq` without holding two dictionaries and lookup tables simultaneously.
+    Active {
+        dict: Arc<[Arc<str>]>,
+        lookup: Option<Arc<[u32]>>,
+        pending: Vec<Arc<str>>,
+    },
 }
 
 /// The bytes of blocks an entries source reads ahead at once at first, and at most: a scan
@@ -412,7 +417,7 @@ impl LsmColumnScan {
             run.count_entry_values_decoded(rows_decoded);
         }
         for (c, state) in self.entries_dicts.iter_mut().enumerate() {
-            if matches!(state, EntriesTextDict::Active(..))
+            if matches!(state, EntriesTextDict::Active { .. })
                 && out.columns[c].materialize_dict_if_over(MAX_ROW_SCAN_DICT)
             {
                 *state = EntriesTextDict::Off;

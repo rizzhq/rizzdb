@@ -500,7 +500,11 @@ impl LsmColumnScan {
         let entries_dicts: Vec<EntriesTextDict> = (0..columns.len())
             .map(|k| {
                 if specs.is_none() && types[slots[k]] == DataType::Text && !reads[k].0 {
-                    EntriesTextDict::Active(Arc::from([]), None)
+                    EntriesTextDict::Active {
+                        dict: Arc::from([]),
+                        lookup: None,
+                        pending: Vec::new(),
+                    }
                 } else {
                     EntriesTextDict::Off
                 }
@@ -1043,12 +1047,34 @@ impl ColumnChunks for LsmColumnScan {
     fn next_chunk(&mut self, max: usize) -> Result<ScanChunk> {
         // A chunk of no sequences would never end the scan.
         check_chunk_max(max)?;
+        // Promote any new strings observed in the previous chunk now that the caller has dropped
+        // the previous `Batch`, avoiding holding two dictionaries + lookup tables simultaneously.
+        for state in &mut self.entries_dicts {
+            if let EntriesTextDict::Active {
+                dict,
+                lookup,
+                pending,
+            } = state
+                && !pending.is_empty()
+            {
+                *lookup = None;
+                let mut new_dict: Arc<[Arc<str>]> =
+                    dict.iter().chain(pending.iter()).cloned().collect();
+                pending.clear();
+                pending.shrink_to_fit();
+                Arc::get_mut(&mut new_dict)
+                    .expect("fresh Arc<[Arc<str>]> is unique")
+                    .sort_unstable();
+                *dict = new_dict;
+                *lookup = (dict.len() > 16).then(|| rizzdb_core::Dict::build_lookup(dict));
+            }
+        }
         let cap = max.min(8_192);
         let mut columns: Vec<Column> = self.slots[..self.columns]
             .iter()
             .enumerate()
             .map(|(k, c)| match &self.entries_dicts[k] {
-                EntriesTextDict::Active(dict, lookup) => Column::typed(
+                EntriesTextDict::Active { dict, lookup, .. } => Column::typed(
                     DataType::Text,
                     ColumnVec::Dict(rizzdb_core::Dict::with_lookup(
                         dict.clone(),
@@ -1164,22 +1190,18 @@ impl ColumnChunks for LsmColumnScan {
             self.flush(i, &mut out)?;
         }
         for (k, state) in self.entries_dicts.iter_mut().enumerate() {
-            if !matches!(state, EntriesTextDict::Active(..)) {
+            let EntriesTextDict::Active { pending, .. } = state else {
                 continue;
-            }
+            };
             if out.columns[k].materialize_dict_if_over(MAX_ROW_SCAN_DICT) {
                 *state = EntriesTextDict::Off;
                 continue;
             }
-            if let ColumnVec::Dict(d) = out.columns[k].data()
+            if more
+                && let ColumnVec::Dict(d) = out.columns[k].data()
                 && !d.extra().is_empty()
             {
-                let mut merged: Vec<Arc<str>> = Vec::with_capacity(d.code_count());
-                merged.extend(d.dict.iter().cloned());
-                merged.extend(d.extra().iter().cloned());
-                merged.sort_unstable();
-                let lookup = (merged.len() > 16).then(|| rizzdb_core::Dict::build_lookup(&merged));
-                *state = EntriesTextDict::Active(Arc::from(merged), lookup);
+                pending.extend(d.extra().iter().cloned());
             }
         }
         Ok(ScanChunk {
