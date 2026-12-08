@@ -2330,6 +2330,58 @@ fn select_text_equals_decode_then_filter() {
                     want_cand_vals,
                     "cand vals {name} {mode} {pat} neg={negated}"
                 );
+
+                // Dictionary-preserving code paths on DictText / DictFsst chunks
+                if let Some(dict) = chunk.text_dict().unwrap() {
+                    let mut dict_kept = Vec::new();
+                    let mut dict_col = dict.column(n);
+                    let mut f_dict = FusedCheck::new(chunk);
+                    chunk
+                        .select_text_codes(
+                            0..n,
+                            &tf,
+                            &dict,
+                            mask.as_deref(),
+                            Some(&mut f_dict),
+                            &mut dict_kept,
+                            &mut dict_col,
+                        )
+                        .unwrap();
+                    f_dict.finish(chunk, Some(&zone)).unwrap();
+                    assert!(matches!(dict_col.data(), ColumnVec::Dict(_)));
+                    assert_eq!(
+                        dict_kept, want_idx,
+                        "dict_codes {name} {mode} {pat} neg={negated}"
+                    );
+                    assert_eq!(
+                        decoded_of(&dict_col),
+                        want_vals,
+                        "dict_codes vals {name} {mode} {pat} neg={negated}"
+                    );
+
+                    let mut dict_cand_kept = Vec::new();
+                    let mut dict_cand_col = dict.column(sel.len());
+                    chunk
+                        .select_text_candidates_codes(
+                            &sel,
+                            &tf,
+                            &dict,
+                            mask.as_deref(),
+                            &mut dict_cand_kept,
+                            &mut dict_cand_col,
+                        )
+                        .unwrap();
+                    assert!(matches!(dict_cand_col.data(), ColumnVec::Dict(_)));
+                    assert_eq!(
+                        dict_cand_kept, want_cand_idx,
+                        "dict_cand {name} {mode} {pat} neg={negated}"
+                    );
+                    assert_eq!(
+                        decoded_of(&dict_cand_col),
+                        want_cand_vals,
+                        "dict_cand vals {name} {mode} {pat} neg={negated}"
+                    );
+                }
             }
         }
     }

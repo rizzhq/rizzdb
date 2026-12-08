@@ -1193,6 +1193,30 @@ pub(crate) fn text_hash(s: &str) -> u64 {
     value_hash(Physical::Text(s))
 }
 
+/// [`key_hash`] of a single non-NULL `Text` key, without allocating a `Vec<Value>`.
+#[inline]
+pub(crate) fn single_text_key_hash(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_u64(value_hash(Physical::Text(s)));
+    h.folded()
+}
+
+/// [`key_hash`] of a single non-NULL `I64` key, without allocating a `Vec<Value>`.
+#[inline]
+pub(crate) fn single_i64_key_hash(x: i64) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_u64(x as u64);
+    h.folded()
+}
+
+/// [`key_hash`] of a single `NULL` key, without allocating a `Vec<Value>`.
+#[inline]
+pub(crate) fn single_null_key_hash() -> u64 {
+    let mut h = FxHasher::default();
+    h.write_u64(NULL_HASH);
+    h.folded()
+}
+
 /// [`slots_hash`] of each of `rows`, a key column at a time: integers from their slice, a
 /// column of dictionary codes from `of_code[k]` where the caller has its codes' hashes
 /// ([`text_hash`], for every code of a valid row).

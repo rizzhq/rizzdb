@@ -509,6 +509,21 @@ impl Column {
         self.validity.push(true);
     }
 
+    /// Appends a non-NULL owned `Arc<str>` directly into a `Text` or `Dict` column without
+    /// reallocating the string bytes.
+    #[inline]
+    pub fn push_arc_str(&mut self, s: Arc<str>) {
+        match &mut self.data {
+            ColumnVec::Text(v) => v.push(s),
+            ColumnVec::Dict(d) => {
+                let code = d.code_of(&s);
+                d.codes.push(code);
+            }
+            other => panic!("Text does not fit column {}", variant_name(other)),
+        }
+        self.validity.push(true);
+    }
+
     /// If this column is `ColumnVec::Dict` with more than `max_codes` distinct entries,
     /// materializes it in place into `ColumnVec::Text` and returns `true`.
     pub fn materialize_dict_if_over(&mut self, max_codes: usize) -> bool {
