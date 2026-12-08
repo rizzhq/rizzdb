@@ -68,6 +68,12 @@ pub trait Executor: Send + Sync {
     fn spawn(&self, name: TaskName, task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle;
     /// Stops all tasks and waits for them, except when called from one of its own threads.
     fn shutdown(&self);
+    /// Number of background worker threads that can run concurrently with the calling thread
+    /// (`0` for single-threaded / deterministic executors or calls from inside a worker thread).
+    /// Callers must never block waiting on a spawned task when this returns `0`.
+    fn concurrent_workers(&self) -> usize {
+        0
+    }
 }
 
 /// What a wake asks for: run the task now (`None`) or at a time of the executor's clock.
@@ -162,4 +168,81 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .cloned()
         .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
         .unwrap_or_else(|| "task panicked".to_owned())
+}
+
+/// Runs `tasks` concurrently across the calling thread and `executor`'s background workers
+/// (ADR-0011), returning results in the exact input order.
+///
+/// Falls back to sequential inline execution when `executor` is `None`, reports `0` concurrent
+/// workers (deterministic test executors, loom, or calls from inside a worker thread), or has
+/// at most one task. If a spawned task is dropped without executing (e.g. concurrent shutdown),
+/// its closure is executed inline on the calling thread.
+pub(crate) fn run_parallel<T, F>(
+    executor: Option<&dyn Executor>,
+    name: TaskName,
+    tasks: Vec<F>,
+) -> rizzdb_core::Result<Vec<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> rizzdb_core::Result<T> + Send + 'static,
+{
+    let workers = executor.map_or(0, Executor::concurrent_workers);
+    if workers == 0 || tasks.len() <= 1 {
+        return tasks.into_iter().map(|f| f()).collect();
+    }
+    let executor = executor.expect("workers > 0 implies an executor");
+    let mut iter = tasks.into_iter();
+    let first = iter.next().expect("tasks.len() > 1");
+    let mut pending = Vec::with_capacity(iter.len());
+    for f in iter {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
+        let worker_slot = std::sync::Arc::clone(&slot);
+        let _handle = executor.spawn(
+            name,
+            Box::new(move || {
+                let task = worker_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(work) = task {
+                    let _ = tx.send(work());
+                }
+                Step::Done
+            }),
+        );
+        pending.push((rx, slot));
+    }
+    let mut out = Vec::with_capacity(pending.len() + 1);
+    let mut first_err: Option<rizzdb_core::Error> = None;
+    match first() {
+        Ok(val) => out.push(val),
+        Err(e) => first_err = Some(e),
+    }
+    for (rx, slot) in pending {
+        // Work-stealing: if background workers are busy with other engine tasks and have not
+        // started this shard yet, claim and execute it immediately on the calling thread instead
+        // of blocking behind unrelated background work.
+        let stolen = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let res = match stolen {
+            Some(work) => work(),
+            None => match rx.recv() {
+                Ok(r) => r,
+                Err(_) => Err(rizzdb_core::Error::Poisoned),
+            },
+        };
+        match res {
+            Ok(val) if first_err.is_none() => out.push(val),
+            Ok(_) => {}
+            Err(e) if first_err.is_none() => first_err = Some(e),
+            Err(_) => {}
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(out)
 }

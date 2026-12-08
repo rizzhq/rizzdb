@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use rizzdb_core::{DataType, F64, Physical, PhysicalType, Timestamp, Value, ValueRange};
+use rizzdb_core::{
+    Column, ColumnVec, DataType, F64, Physical, PhysicalType, Timestamp, Value, ValueRange,
+};
 
 /// Longest Text zone bound kept.
 pub const ZONE_TEXT_LEN: usize = 16;
@@ -164,19 +166,7 @@ impl Zone {
             (Physical::Bool(a), Physical::Bool(b)) => {
                 (ZoneValue::Bool(a), Some(ZoneValue::Bool(b)), false)
             }
-            (Physical::Text(a), Physical::Text(b)) => {
-                let lo = a.as_bytes();
-                let lo = ZoneValue::Bytes(lo[..lo.len().min(ZONE_TEXT_LEN)].into());
-                let hi = b.as_bytes();
-                if hi.len() <= ZONE_TEXT_LEN {
-                    (lo, Some(ZoneValue::Bytes(hi.into())), false)
-                } else {
-                    match round_up(&hi[..ZONE_TEXT_LEN]) {
-                        Some(up) => (lo, Some(ZoneValue::Bytes(up.into())), true),
-                        None => (lo, None, false),
-                    }
-                }
-            }
+            (Physical::Text(a), Physical::Text(b)) => Self::text_bounds(a.as_bytes(), b.as_bytes()),
             (a, b) => unreachable!("zone of {a:?} and {b:?}"),
         };
         Zone {
@@ -184,6 +174,178 @@ impl Zone {
             min: Some(min),
             max,
             rounded,
+        }
+    }
+
+    fn text_bounds(lo: &[u8], hi: &[u8]) -> (ZoneValue, Option<ZoneValue>, bool) {
+        let lo = ZoneValue::Bytes(lo[..lo.len().min(ZONE_TEXT_LEN)].into());
+        if hi.len() <= ZONE_TEXT_LEN {
+            (lo, Some(ZoneValue::Bytes(hi.into())), false)
+        } else {
+            match round_up(&hi[..ZONE_TEXT_LEN]) {
+                Some(up) => (lo, Some(ZoneValue::Bytes(up.into())), true),
+                None => (lo, None, false),
+            }
+        }
+    }
+
+    /// Computes a zone map directly over `col`'s physical vector and validity mask with zero
+    /// `Value` clones or temporary `Vec` allocations.
+    pub fn of_column(col: &Column) -> Self {
+        let validity = col.validity();
+        let mut nulls = 0u32;
+        match col.data() {
+            ColumnVec::Int64(v) => {
+                let mut bounds: Option<(i64, i64)> = None;
+                for (&x, &ok) in v.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(x), hi.max(x)),
+                        None => (x, x),
+                    });
+                }
+                match bounds {
+                    Some((lo, hi)) => Zone {
+                        nulls,
+                        min: Some(ZoneValue::Int(lo)),
+                        max: Some(ZoneValue::Int(hi)),
+                        rounded: false,
+                    },
+                    None => Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    },
+                }
+            }
+            ColumnVec::Float64(v) => {
+                let mut bounds: Option<(F64, F64)> = None;
+                for (&x, &ok) in v.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(x), hi.max(x)),
+                        None => (x, x),
+                    });
+                }
+                match bounds {
+                    Some((lo, hi)) => Zone {
+                        nulls,
+                        min: Some(ZoneValue::Float(lo)),
+                        max: Some(ZoneValue::Float(hi)),
+                        rounded: false,
+                    },
+                    None => Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    },
+                }
+            }
+            ColumnVec::Bool(v) => {
+                let mut has_false = false;
+                let mut has_true = false;
+                for (&x, &ok) in v.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    if x {
+                        has_true = true;
+                    } else {
+                        has_false = true;
+                    }
+                }
+                if !has_false && !has_true {
+                    Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    }
+                } else {
+                    Zone {
+                        nulls,
+                        min: Some(ZoneValue::Bool(!has_false)),
+                        max: Some(ZoneValue::Bool(has_true)),
+                        rounded: false,
+                    }
+                }
+            }
+            ColumnVec::Text(v) => {
+                let mut bounds: Option<(&str, &str)> = None;
+                for (s, &ok) in v.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    let sr = s.as_ref();
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => {
+                            (if sr < lo { sr } else { lo }, if sr > hi { sr } else { hi })
+                        }
+                        None => (sr, sr),
+                    });
+                }
+                match bounds {
+                    Some((lo, hi)) => {
+                        let (min, max, rounded) = Self::text_bounds(lo.as_bytes(), hi.as_bytes());
+                        Zone {
+                            nulls,
+                            min: Some(min),
+                            max,
+                            rounded,
+                        }
+                    }
+                    None => Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    },
+                }
+            }
+            ColumnVec::Dict(d) => {
+                let mut bounds: Option<(&str, &str)> = None;
+                for (&code, &ok) in d.codes.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    let sr = d.string(code).as_ref();
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => {
+                            (if sr < lo { sr } else { lo }, if sr > hi { sr } else { hi })
+                        }
+                        None => (sr, sr),
+                    });
+                }
+                match bounds {
+                    Some((lo, hi)) => {
+                        let (min, max, rounded) = Self::text_bounds(lo.as_bytes(), hi.as_bytes());
+                        Zone {
+                            nulls,
+                            min: Some(min),
+                            max,
+                            rounded,
+                        }
+                    }
+                    None => Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    },
+                }
+            }
+            other => unreachable!("zone of {other:?}"),
         }
     }
 

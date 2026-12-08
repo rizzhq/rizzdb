@@ -1239,9 +1239,11 @@ impl LsmStorage {
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = Row>,
         manifest: &std::sync::Mutex<Checkpointer>,
+        executor: Option<&dyn crate::Executor>,
         files: &mut Vec<FileId>,
     ) -> Result<crate::lsm::BulkLoadRuns> {
-        self.0.bulk_load_write(def, load_ts, rows, manifest, files)
+        self.0
+            .bulk_load_write(def, load_ts, rows, manifest, executor, files)
     }
 
     /// Opens bulk-loaded runs into a `Version` and [`rizzdb_log::manifest::LsmEntry`].

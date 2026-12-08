@@ -530,6 +530,11 @@ impl std::fmt::Debug for WorkerPool {
     }
 }
 
+#[cfg(not(loom))]
+thread_local! {
+    static IN_WORKER_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl WorkerPool {
     /// A pool of `workers` threads (at least one) on the system clock, with the
     /// [`DEFAULT_TICK`].
@@ -566,7 +571,13 @@ impl WorkerPool {
                 let shared = shared.clone();
                 std::thread::Builder::new()
                     .name(format!("rizzdb-maintenance-{i}"))
-                    .spawn(move || shared.run_worker())
+                    .spawn(move || {
+                        #[cfg(not(loom))]
+                        IN_WORKER_POOL.with(|f| f.set(true));
+                        shared.run_worker();
+                        #[cfg(not(loom))]
+                        IN_WORKER_POOL.with(|f| f.set(false));
+                    })
                     .expect("the operating system starts a maintenance worker")
             })
             .collect();
@@ -644,6 +655,21 @@ impl Executor for WorkerPool {
         // Steps that were running at the shutdown have ended: their tasks leave too.
         let rest = self.shared.shutdown();
         drop(rest);
+    }
+
+    fn concurrent_workers(&self) -> usize {
+        #[cfg(loom)]
+        {
+            0
+        }
+        #[cfg(not(loom))]
+        {
+            if IN_WORKER_POOL.with(std::cell::Cell::get) {
+                0
+            } else {
+                self.workers
+            }
+        }
     }
 }
 

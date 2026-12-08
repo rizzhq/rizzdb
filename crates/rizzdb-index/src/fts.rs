@@ -1228,6 +1228,68 @@ impl BulkPostings {
             }
         }
     }
+
+    fn into_sets(self) -> Option<(PostingSet, Option<PostingSet>)> {
+        match self {
+            Self::Empty => None,
+            Self::BothOne(d) => Some((PostingSet::One(d), Some(PostingSet::One(d)))),
+            Self::BodyOne(d) => Some((PostingSet::One(d), None)),
+            Self::General(pair) => Some(*pair),
+        }
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        if matches!(other, Self::Empty) {
+            return;
+        }
+        if matches!(self, Self::Empty) {
+            *self = other;
+            return;
+        }
+        let Some((mut a_all, mut a_title)) = std::mem::replace(self, Self::Empty).into_sets()
+        else {
+            *self = other;
+            return;
+        };
+        let Some((b_all, b_title)) = other.into_sets() else {
+            *self = Self::General(Box::new((a_all, a_title)));
+            return;
+        };
+        merge_posting_sets(&mut a_all, b_all);
+        match (&mut a_title, b_title) {
+            (Some(at), Some(bt)) => merge_posting_sets(at, bt),
+            (None, Some(bt)) => a_title = Some(bt),
+            (_, None) => {}
+        }
+        *self = Self::General(Box::new((a_all, a_title)));
+    }
+}
+
+fn merge_posting_sets(dst: &mut PostingSet, src: PostingSet) {
+    match (dst, src) {
+        (dst @ PostingSet::One(_), PostingSet::One(b)) => {
+            if let PostingSet::One(a) = *dst
+                && a != b
+            {
+                let mut bm = RoaringBitmap::new();
+                bm.insert(a);
+                bm.insert(b);
+                *dst = PostingSet::Many(bm);
+            }
+        }
+        (dst @ PostingSet::One(_), PostingSet::Many(mut bm)) => {
+            if let PostingSet::One(a) = *dst {
+                bm.insert(a);
+                *dst = PostingSet::Many(bm);
+            }
+        }
+        (PostingSet::Many(bm), PostingSet::One(b)) => {
+            bm.insert(b);
+        }
+        (PostingSet::Many(a), PostingSet::Many(b)) => {
+            *a |= b;
+        }
+    }
 }
 
 const EMPTY_BUCKET: u32 = u32::MAX;
@@ -1303,6 +1365,54 @@ impl BulkTermTable {
     fn add(&mut self, h: u32, tok: &str, doc_id: u32, is_title: bool) {
         let id = self.intern(h, tok);
         self.entries[id as usize].postings.add(doc_id, is_title);
+    }
+}
+
+/// A finalized, lexicographically sorted FTS bulk shard produced by
+/// [`FtsBulkBuilder::into_sorted_shard`] for parallel sharded builds and K-way v3 streaming
+/// via [`FtsBulkBuilder::write_merged_with_ts`].
+pub struct SortedFtsShard {
+    arena: String,
+    entries: Vec<TermEntry>,
+    order: Vec<(u64, u32)>,
+    doc_lengths: Vec<u16>,
+    doc_count: u64,
+    total_doc_len: u64,
+}
+
+impl SortedFtsShard {
+    #[inline]
+    fn term_str(&self, id: u32) -> &str {
+        let e = &self.entries[id as usize];
+        &self.arena[e.off as usize..e.off as usize + e.len as usize]
+    }
+
+    #[inline]
+    fn term_bytes(&self, id: u32) -> &[u8] {
+        self.term_str(id).as_bytes()
+    }
+}
+
+fn write_bulk_postings<F: FnMut(&[u8]) -> Result<()>>(
+    w: &mut StreamWriter<'_, F>,
+    postings: &BulkPostings,
+    bm_buf: &mut Vec<u8>,
+) -> Result<(Option<DiskPostingRef>, Option<DiskPostingRef>)> {
+    match postings {
+        BulkPostings::Empty => Ok((None, None)),
+        BulkPostings::BothOne(doc) => Ok((
+            Some(DiskPostingRef::Singleton(*doc)),
+            Some(DiskPostingRef::Singleton(*doc)),
+        )),
+        BulkPostings::BodyOne(doc) => Ok((Some(DiskPostingRef::Singleton(*doc)), None)),
+        BulkPostings::General(pair) => {
+            let a = write_posting_set_buf(w, &pair.0, bm_buf)?;
+            let t = match pair.1 {
+                Some(ref tps) => write_posting_set_buf(w, tps, bm_buf)?,
+                None => None,
+            };
+            Ok((a, t))
+        }
     }
 }
 
@@ -1435,20 +1545,10 @@ impl FtsBulkBuilder {
         self.total_doc_len += u64::from(dl);
     }
 
-    /// Streams this bulk-built index and its `persisted_ts` directly into a format v3
-    /// (`RZFTS003`) byte sink, consuming the builder so staging memory is freed on return.
-    ///
-    /// # Errors
-    ///
-    /// Propagates sink I/O errors.
-    pub fn write_with_ts<F>(self, persisted_ts: u64, mut sink: F) -> Result<()>
-    where
-        F: FnMut(&[u8]) -> Result<()>,
-    {
-        let mut w = StreamWriter::new(&mut sink);
-        let doc_lengths_offset = write_v3_header_and_doc_lengths(&mut w, &self.doc_lengths)?;
-
-        // Free hash buckets and hashes before allocating the sort index to keep peak RSS low.
+    /// Finalizes this shard by dropping hash tables and sorting its term vocabulary
+    /// lexicographically (prefix-keyed), ready for single- or multi-shard v3 streaming via
+    /// [`FtsBulkBuilder::write_merged_with_ts`].
+    pub fn into_sorted_shard(self) -> SortedFtsShard {
         let BulkTermTable {
             arena,
             entries,
@@ -1477,66 +1577,212 @@ impl FtsBulkBuilder {
             })
         });
 
+        SortedFtsShard {
+            arena,
+            entries,
+            order,
+            doc_lengths: self.doc_lengths,
+            doc_count: self.doc_count,
+            total_doc_len: self.total_doc_len,
+        }
+    }
+
+    /// Streams one or more pre-sorted disjoint-document [`SortedFtsShard`]s directly into a
+    /// format v3 (`RZFTS003`) byte sink via K-way merge, producing byte-for-byte identical output
+    /// to building a single [`FtsBulkBuilder`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates sink I/O errors.
+    pub fn write_merged_with_ts<F>(
+        mut shards: Vec<SortedFtsShard>,
+        persisted_ts: u64,
+        mut sink: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let mut doc_lengths: Vec<u16> = Vec::new();
+        let mut doc_count: u64 = 0;
+        let mut total_doc_len: u64 = 0;
+        for shard in &mut shards {
+            doc_count += shard.doc_count;
+            total_doc_len += shard.total_doc_len;
+            if doc_lengths.is_empty() {
+                doc_lengths = std::mem::take(&mut shard.doc_lengths);
+            } else {
+                if shard.doc_lengths.len() > doc_lengths.len() {
+                    doc_lengths.resize(shard.doc_lengths.len(), 0);
+                }
+                for (i, &dl) in shard.doc_lengths.iter().enumerate() {
+                    if dl != 0 {
+                        doc_lengths[i] = dl;
+                    }
+                }
+                shard.doc_lengths = Vec::new();
+            }
+        }
+
+        let mut w = StreamWriter::new(&mut sink);
+        let doc_lengths_offset = write_v3_header_and_doc_lengths(&mut w, &doc_lengths)?;
+        let doc_lengths_len = doc_lengths.len() as u32;
+        drop(doc_lengths);
+
         let mut vocab_size: u32 = 0;
         let mut sparse_index: Vec<SparseBlockRef> = Vec::new();
-        let mut pending: Vec<(&str, DiskPostingRef, Option<DiskPostingRef>)> =
-            Vec::with_capacity(DICT_BLOCK_TERMS);
         let mut blk_buf: Vec<u8> = Vec::with_capacity(DICT_BLOCK_TERMS * 24 + 8);
         let mut bm_buf: Vec<u8> = Vec::new();
 
-        for (_, id) in order {
-            let entry = &entries[id as usize];
-            let term = &arena[entry.off as usize..entry.off as usize + entry.len as usize];
-            let (all_ref, title_ref) = match &entry.postings {
-                BulkPostings::Empty => (None, None),
-                BulkPostings::BothOne(doc) => (
-                    Some(DiskPostingRef::Singleton(*doc)),
-                    Some(DiskPostingRef::Singleton(*doc)),
-                ),
-                BulkPostings::BodyOne(doc) => (Some(DiskPostingRef::Singleton(*doc)), None),
-                BulkPostings::General(pair) => {
-                    let a = write_posting_set_buf(&mut w, &pair.0, &mut bm_buf)?;
-                    let t = match pair.1 {
-                        Some(ref tps) => write_posting_set_buf(&mut w, tps, &mut bm_buf)?,
-                        None => None,
-                    };
-                    (a, t)
-                }
-            };
-            if let Some(all) = all_ref {
-                vocab_size += 1;
-                pending.push((term, all, title_ref));
-                if pending.len() >= DICT_BLOCK_TERMS {
-                    flush_dict_block_entries(
-                        &mut w,
-                        pending.iter().copied(),
-                        &mut blk_buf,
-                        &mut sparse_index,
-                    )?;
-                    pending.clear();
+        if shards.len() == 1 {
+            let shard = &shards[0];
+            let mut pending: Vec<(&str, DiskPostingRef, Option<DiskPostingRef>)> =
+                Vec::with_capacity(DICT_BLOCK_TERMS);
+            for &(_, id) in &shard.order {
+                let entry = &shard.entries[id as usize];
+                let term =
+                    &shard.arena[entry.off as usize..entry.off as usize + entry.len as usize];
+                let (all_ref, title_ref) =
+                    write_bulk_postings(&mut w, &entry.postings, &mut bm_buf)?;
+                if let Some(all) = all_ref {
+                    vocab_size += 1;
+                    pending.push((term, all, title_ref));
+                    if pending.len() >= DICT_BLOCK_TERMS {
+                        flush_dict_block_entries(
+                            &mut w,
+                            pending.iter().copied(),
+                            &mut blk_buf,
+                            &mut sparse_index,
+                        )?;
+                        pending.clear();
+                    }
                 }
             }
-        }
-        if !pending.is_empty() {
-            flush_dict_block_entries(
-                &mut w,
-                pending.iter().copied(),
-                &mut blk_buf,
-                &mut sparse_index,
-            )?;
-            pending.clear();
+            if !pending.is_empty() {
+                flush_dict_block_entries(
+                    &mut w,
+                    pending.iter().copied(),
+                    &mut blk_buf,
+                    &mut sparse_index,
+                )?;
+                pending.clear();
+            }
+        } else if !shards.is_empty() {
+            let mut pos = vec![0usize; shards.len()];
+            let mut matched: Vec<usize> = Vec::with_capacity(shards.len());
+            let mut pending: Vec<(usize, u32, DiskPostingRef, Option<DiskPostingRef>)> =
+                Vec::with_capacity(DICT_BLOCK_TERMS);
+            loop {
+                matched.clear();
+                let mut best_pk = u64::MAX;
+                let mut best_shard = usize::MAX;
+                let mut best_id = 0u32;
+                for (si, shard) in shards.iter().enumerate() {
+                    let p = pos[si];
+                    if p >= shard.order.len() {
+                        continue;
+                    }
+                    let (pk, id) = shard.order[p];
+                    if best_shard == usize::MAX {
+                        best_pk = pk;
+                        best_shard = si;
+                        best_id = id;
+                        matched.push(si);
+                    } else {
+                        let ord = pk.cmp(&best_pk).then_with(|| {
+                            shard
+                                .term_bytes(id)
+                                .cmp(shards[best_shard].term_bytes(best_id))
+                        });
+                        match ord {
+                            std::cmp::Ordering::Less => {
+                                best_pk = pk;
+                                best_shard = si;
+                                best_id = id;
+                                matched.clear();
+                                matched.push(si);
+                            }
+                            std::cmp::Ordering::Equal => {
+                                matched.push(si);
+                            }
+                            std::cmp::Ordering::Greater => {}
+                        }
+                    }
+                }
+                if best_shard == usize::MAX {
+                    break;
+                }
+                let (all_ref, title_ref) = if matched.len() == 1 {
+                    pos[best_shard] += 1;
+                    write_bulk_postings(
+                        &mut w,
+                        &shards[best_shard].entries[best_id as usize].postings,
+                        &mut bm_buf,
+                    )?
+                } else {
+                    let mut merged = BulkPostings::Empty;
+                    for &si in &matched {
+                        let id = shards[si].order[pos[si]].1;
+                        pos[si] += 1;
+                        let part = std::mem::replace(
+                            &mut shards[si].entries[id as usize].postings,
+                            BulkPostings::Empty,
+                        );
+                        merged.merge_from(part);
+                    }
+                    write_bulk_postings(&mut w, &merged, &mut bm_buf)?
+                };
+                if let Some(all) = all_ref {
+                    vocab_size += 1;
+                    pending.push((best_shard, best_id, all, title_ref));
+                    if pending.len() >= DICT_BLOCK_TERMS {
+                        flush_dict_block_entries(
+                            &mut w,
+                            pending
+                                .iter()
+                                .map(|&(si, eid, a, t)| (shards[si].term_str(eid), a, t)),
+                            &mut blk_buf,
+                            &mut sparse_index,
+                        )?;
+                        pending.clear();
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                flush_dict_block_entries(
+                    &mut w,
+                    pending
+                        .iter()
+                        .map(|&(si, eid, a, t)| (shards[si].term_str(eid), a, t)),
+                    &mut blk_buf,
+                    &mut sparse_index,
+                )?;
+                pending.clear();
+            }
         }
 
         write_v3_sparse_and_footer(
             &mut w,
             persisted_ts,
-            self.doc_count,
-            self.total_doc_len,
-            self.doc_lengths.len() as u32,
+            doc_count,
+            total_doc_len,
+            doc_lengths_len,
             doc_lengths_offset,
             vocab_size,
             &sparse_index,
         )
+    }
+
+    /// Streams this bulk-built index and its `persisted_ts` directly into a format v3
+    /// (`RZFTS003`) byte sink, consuming the builder so staging memory is freed on return.
+    ///
+    /// # Errors
+    ///
+    /// Propagates sink I/O errors.
+    pub fn write_with_ts<F>(self, persisted_ts: u64, sink: F) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        Self::write_merged_with_ts(vec![self.into_sorted_shard()], persisted_ts, sink)
     }
 
     /// Encodes this bulk-built index into a format v3 (`RZFTS003`) byte buffer.
@@ -2865,5 +3111,34 @@ mod tests {
             stream_bytes, inc_bytes,
             "FtsBulkBuilder streaming/interning v3 bytes must be byte-for-byte identical to FtsIndex"
         );
+
+        // Verify 2-shard and 4-shard K-way merges produce byte-for-byte identical v3 output.
+        for num_shards in [2usize, 4] {
+            let mut shards: Vec<FtsBulkBuilder> =
+                (0..num_shards).map(|_| FtsBulkBuilder::new()).collect();
+            for (idx, &(id, title, body)) in docs.iter().enumerate() {
+                shards[idx % num_shards].add_doc(id, title, body);
+            }
+            for i in 100u32..1_600 {
+                let title = format!("SKU00000-{i:06} Brand{}", i % 17);
+                let series = format!("Series-{} {} GB Wi-Fi", i % 31, (i % 4 + 1) * 16);
+                let bucket = ((i - 100) as usize * num_shards) / 1_500;
+                shards[bucket].add_doc(i, &title, &series);
+            }
+            let sorted: Vec<SortedFtsShard> = shards
+                .into_iter()
+                .map(FtsBulkBuilder::into_sorted_shard)
+                .collect();
+            let mut merged_bytes = Vec::new();
+            FtsBulkBuilder::write_merged_with_ts(sorted, 42, |chunk| {
+                merged_bytes.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                merged_bytes, inc_bytes,
+                "{num_shards}-shard merged FtsBulkBuilder must be byte-for-byte identical to FtsIndex"
+            );
+        }
     }
 }

@@ -775,9 +775,34 @@ impl EngineInner {
                 });
             }
             // Review of 6b/7a (3): sleep on the progress generation (bumped by builds, drops
-            // and `IndexReady`) instead of spinning.
+            // and `IndexReady`) instead of spinning. When backed by a real concurrent worker pool
+            // (not a deterministic single-threaded test executor), also help step this build on
+            // the waiting thread so multi-index builds saturate caller + worker cores.
             let seen = self.lsm_env.progress.generation();
-            if self.tasks.background.load(Ordering::Acquire) || self.build_step(i) == Step::Idle {
+            let can_help = !self.tasks.background.load(Ordering::Acquire)
+                || self
+                    .tasks
+                    .executor
+                    .as_deref()
+                    .is_some_and(|e| e.concurrent_workers() > 0);
+            let step = if can_help {
+                let s = self.build_step(i);
+                if s != Step::Idle {
+                    self.wake_storage_news();
+                }
+                if s == Step::Done {
+                    let handle = lock_map(&self.tasks.storage_tasks)
+                        .as_mut()
+                        .and_then(|m| m.remove(&crate::StorageTask::Build(i)));
+                    if let Some(mut handle) = handle {
+                        handle.stop();
+                    }
+                }
+                s
+            } else {
+                Step::Idle
+            };
+            if step == Step::Idle {
                 self.lsm_env
                     .progress
                     .wait_unchanged(seen, std::time::Duration::from_millis(10));
