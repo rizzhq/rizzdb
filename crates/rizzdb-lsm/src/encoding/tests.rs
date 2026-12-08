@@ -2607,3 +2607,52 @@ fn json_shredded_subcolumns_zone_pruning_and_corruption() {
     let err = ValueChunk::full(bad_zone.into(), s, 600).unwrap_err();
     assert!(err.starts_with("G13"), "{err}");
 }
+
+#[test]
+fn low_cardinality_text_and_shredded_json_skip_redundant_fsst() {
+    // Low-cardinality text (>= FSST_MIN_BYTES total): Dict beats the exact FSST payload lower
+    // bound so raw FSST is skipped and Dict is chosen.
+    let vals: Vec<Value> = (0..400)
+        .map(|i| Value::text(["M4 Pro", "M4 Max", "Core Ultra 9", "Ryzen AI 9"][i % 4]))
+        .collect();
+    let s_txt = spec(DataType::Text, false);
+    let col_txt = column(DataType::Text, &vals);
+    let lens = candidate_lengths(s_txt, &col_txt);
+    assert!(
+        !lens.iter().any(|(e, _)| *e == Encoding::Fsst),
+        "raw FSST should be skipped when Dict beats FSST lower bound: {lens:?}"
+    );
+    let (enc, bytes) = encode(s_txt, &vals);
+    assert_eq!(enc, Encoding::Dict);
+    let c = ValueChunk::full(bytes, s_txt, 400).unwrap();
+    assert_eq!(decoded(&c), vals);
+
+    // Structured JSON where JsonShredded achieves >= 2x compression over Plain skips raw FSST
+    // and raw Dict while round-tripping byte-identically.
+    let jvals: Vec<Value> = (0..400)
+        .map(|i| {
+            Value::Json(
+                Json::parse(&format!(
+                    r#"{{"brand":"{}","cpu":"{}","ram":"{}","touch":{},"weight":{}}}"#,
+                    ["NordTech", "Aether", "Kinetix"][i % 3],
+                    ["M4 Pro", "M4 Max", "Core Ultra 9"][i % 3],
+                    ["16 GB", "32 GB", "64 GB"][(i / 3) % 3],
+                    i % 2 == 0,
+                    1100 + (i % 5) * 100,
+                ))
+                .unwrap(),
+            )
+        })
+        .collect();
+    let s_json = spec(DataType::Json, false);
+    let col_json = column(DataType::Json, &jvals);
+    let jlens = candidate_lengths(s_json, &col_json);
+    assert!(
+        !jlens.iter().any(|(e, _)| *e == Encoding::Fsst),
+        "raw FSST should be skipped when JsonShredded compresses >= 2x: {jlens:?}"
+    );
+    let (jenc, jbytes) = encode(s_json, &jvals);
+    assert_eq!(jenc, Encoding::JsonShredded);
+    let jc = ValueChunk::full(jbytes, s_json, 400).unwrap();
+    assert_eq!(decoded(&jc), jvals);
+}

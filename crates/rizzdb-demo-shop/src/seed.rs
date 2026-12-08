@@ -793,9 +793,25 @@ pub fn seed_database(
     //    inventory movements, and product reviews).
     ensure_extended_seed(db)?;
 
-    // Build all secondary indexes AFTER bulk load (far faster and lower WAL/memtable churn),
-    // wait for all background index builds to attach, then checkpoint to persist .idx + .run
-    // files and reclaim WAL segments.
+    // A served, read-mostly image: compact the bulk load's small flushed row groups into deep
+    // 2 MiB row groups BEFORE building secondary indexes so every index build scans compact
+    // contiguous runs (and fresh instances get deep-level row groups on first scan).
+    for tbl in [
+        "products",
+        "orders",
+        "order_items",
+        "inventory_movements",
+        "shipments",
+        "order_events",
+        "reviews",
+        "product_events",
+    ] {
+        db.compact_table(tbl)?;
+    }
+
+    // Build all secondary indexes AFTER bulk load and compaction (far faster and lower
+    // WAL/memtable churn), wait for all background index builds to attach, then checkpoint to
+    // persist .idx + .jbm + .fts + .run files and reclaim WAL segments.
     ensure_indexes(db)?;
     let wait = std::time::Duration::from_secs(300);
     for tbl in [
@@ -815,21 +831,6 @@ pub fn seed_database(
                 message: format!("timed out waiting for secondary indexes on `{tbl}`"),
             });
         }
-    }
-    // A served, read-mostly image: the bulk load's flushes moved down without a rewrite keep
-    // a flush's small row groups (a scan of one column reads a group at a time); one rewrite
-    // gives them the deep levels' (MS-0006 E2: a fresh instance's first scans).
-    for tbl in [
-        "products",
-        "orders",
-        "order_items",
-        "inventory_movements",
-        "shipments",
-        "order_events",
-        "reviews",
-        "product_events",
-    ] {
-        db.compact_table(tbl)?;
     }
     db.checkpoint()?;
 

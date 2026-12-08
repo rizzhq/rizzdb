@@ -93,6 +93,11 @@ impl Json {
         Self(Arc::from(value.to_string()))
     }
 
+    /// Wraps already-canonical normalized JSON text produced by internal encoders (ADR-0049).
+    pub(crate) fn from_canonical_string(text: String) -> Self {
+        Self(Arc::from(text))
+    }
+
     /// Returns the normalized text.
     pub fn as_str(&self) -> &str {
         &self.0
