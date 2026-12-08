@@ -14,7 +14,7 @@ pub mod http;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use rizzdb_core::{
     ColumnDef, ColumnId, DataType, Error, Key, KeyRange, Result, Row, TableDef, TableDefInput,
@@ -23,12 +23,41 @@ use rizzdb_core::{
 use rizzdb_txn::{Durability, Engine};
 use roaring::RoaringBitmap;
 
+/// Number of per-`(event, bucket)` write-lock stripes. Fits in a `u64` bitmask so multi-bucket
+/// batches acquire stripes in strictly ascending index order without sorting or allocating on
+/// single-stripe operations.
+const WRITE_LOCK_STRIPES: usize = 64;
+
 fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_mutex<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn stripe_index(event: &str, bucket: i64) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in event.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for b in bucket.to_le_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) % WRITE_LOCK_STRIPES
+}
+
+enum StripeLockGuard<'a> {
+    One { _guard: MutexGuard<'a, ()> },
+    Many { _guards: Vec<MutexGuard<'a, ()>> },
 }
 
 /// 64-bit chunked roaring bitmap (`hi = u64 >> 16`, `lo = u16`) with copy-on-write `Arc`
@@ -518,6 +547,10 @@ pub struct EventStore {
     table_id: TableId,
     table_name: String,
     durability: Durability,
+    /// Per-`(event, bucket)` striped writer locks serializing mutations and cold-bucket loads.
+    /// Lock order: acquire stripe(s) in strictly ascending index order, never while holding
+    /// `cache`; `cache` may be locked only after any needed stripe lock(s) are held.
+    write_stripes: Box<[Mutex<()>; WRITE_LOCK_STRIPES]>,
     cache: RwLock<BucketCache>,
 }
 
@@ -555,6 +588,34 @@ impl EventStore {
         max_cached_buckets: usize,
     ) -> Result<Self> {
         Self::open_inner(engine, table_name, Some(max_cached_buckets.max(1)), true)
+    }
+
+    fn new_write_stripes() -> Box<[Mutex<()>; WRITE_LOCK_STRIPES]> {
+        Box::new(std::array::from_fn(|_| Mutex::new(())))
+    }
+
+    fn lock_stripe(&self, event: &str, bucket: i64) -> StripeLockGuard<'_> {
+        let idx = stripe_index(event, bucket);
+        StripeLockGuard::One {
+            _guard: lock_mutex(&self.write_stripes[idx]),
+        }
+    }
+
+    fn lock_stripe_mask(&self, mut mask: u64) -> StripeLockGuard<'_> {
+        debug_assert!(mask != 0);
+        if mask.is_power_of_two() {
+            let idx = mask.trailing_zeros() as usize;
+            return StripeLockGuard::One {
+                _guard: lock_mutex(&self.write_stripes[idx]),
+            };
+        }
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            guards.push(lock_mutex(&self.write_stripes[idx]));
+            mask &= mask - 1;
+        }
+        StripeLockGuard::Many { _guards: guards }
     }
 
     fn open_inner(
@@ -616,6 +677,7 @@ impl EventStore {
                 table_id,
                 table_name: table_name.to_owned(),
                 durability: Durability::Sync,
+                write_stripes: Self::new_write_stripes(),
                 cache: RwLock::new(BucketCache::new(max_cached_buckets, true)),
             });
         }
@@ -658,6 +720,7 @@ impl EventStore {
             table_id,
             table_name: table_name.to_owned(),
             durability: Durability::Sync,
+            write_stripes: Self::new_write_stripes(),
             cache: RwLock::new(cache),
         })
     }
@@ -758,22 +821,45 @@ impl EventStore {
     /// Ensures every `(event, bucket)` in `keys` is present in the hot cache when cold buckets
     /// may exist on disk, returning any I/O or decode error.
     fn ensure_loaded(&self, keys: &[(String, i64)]) -> Result<()> {
-        let missing: Vec<(String, i64)> = {
+        let any_missing = {
             let guard = read(&self.cache);
             if !guard.may_have_cold {
                 return Ok(());
             }
-            keys.iter()
-                .filter(|k| !guard.entries.contains_key(*k))
-                .cloned()
-                .collect()
+            keys.iter().any(|k| !guard.entries.contains_key(k))
         };
-        if missing.is_empty() {
+        if !any_missing {
             if read(&self.cache).max_entries.is_some() {
                 let mut guard = write(&self.cache);
                 for k in keys {
                     guard.touch(k);
                 }
+            }
+            return Ok(());
+        }
+
+        let mut stripe_mask = 0u64;
+        for (ev, b) in keys {
+            stripe_mask |= 1u64 << stripe_index(ev, *b);
+        }
+        let _stripe_guard = self.lock_stripe_mask(stripe_mask);
+
+        // Re-check under the stripe lock(s) so a cold disk scan cannot overwrite a fresher
+        // bitmap written concurrently by a writer on the same `(event, bucket)`.
+        let missing: Vec<(String, i64)> = {
+            let guard = read(&self.cache);
+            let mut uniq = BTreeSet::new();
+            for k in keys {
+                if !guard.entries.contains_key(k) {
+                    uniq.insert(k.clone());
+                }
+            }
+            uniq.into_iter().collect()
+        };
+        if missing.is_empty() {
+            let mut guard = write(&self.cache);
+            for k in keys {
+                guard.touch(k);
             }
             return Ok(());
         }
@@ -814,34 +900,68 @@ impl EventStore {
             return Ok(0);
         }
 
-        if read(&self.cache).may_have_cold {
-            let mut uniq: BTreeSet<(String, i64)> = BTreeSet::new();
-            for &(ev, b, _) in marks {
-                uniq.insert((ev.to_owned(), b));
+        let mut stripe_mask = 0u64;
+        for &(event, bucket, user_id) in marks {
+            if user_id > i64::MAX as u64 {
+                return Err(Error::InvalidQuery {
+                    message: format!("user_id {user_id} exceeds i64::MAX"),
+                });
             }
-            let keys: Vec<(String, i64)> = uniq.into_iter().collect();
-            self.ensure_loaded(&keys)?;
+            stripe_mask |= 1u64 << stripe_index(event, bucket);
         }
 
-        let mut staged: BTreeMap<(String, i64), ChunkBitmap> = BTreeMap::new();
-        let mut dirty_chunks: BTreeSet<(String, i64, u64)> = BTreeSet::new();
-        let mut inserted = 0usize;
+        // Lock-free fast path for idempotent marks already resident in the hot cache.
         {
             let guard = read(&self.cache);
-            for &(event, bucket, user_id) in marks {
-                if user_id > i64::MAX as u64 {
-                    return Err(Error::InvalidQuery {
-                        message: format!("user_id {user_id} exceeds i64::MAX"),
-                    });
-                }
+            let all_present = marks.iter().all(|&(event, bucket, user_id)| {
+                guard
+                    .get(&(event.to_owned(), bucket))
+                    .is_some_and(|bm| bm.contains(user_id))
+            });
+            if all_present {
+                return Ok(0);
+            }
+        }
+
+        let _stripe_guard = self.lock_stripe_mask(stripe_mask);
+
+        let mut staged: BTreeMap<(String, i64), ChunkBitmap> = BTreeMap::new();
+        let mut cold_to_load: Vec<(String, i64)> = Vec::new();
+        {
+            let guard = read(&self.cache);
+            let may_have_cold = guard.may_have_cold;
+            for &(event, bucket, _) in marks {
                 let key = (event.to_owned(), bucket);
-                let bm = staged
-                    .entry(key.clone())
-                    .or_insert_with(|| guard.get(&key).cloned().unwrap_or_default());
-                if bm.insert(user_id) {
-                    inserted += 1;
-                    dirty_chunks.insert((key.0, key.1, user_id >> 16));
+                if staged.contains_key(&key) {
+                    continue;
                 }
+                if let Some(bm) = guard.get(&key) {
+                    staged.insert(key, bm.clone());
+                } else if may_have_cold {
+                    staged.insert(key.clone(), ChunkBitmap::new());
+                    cold_to_load.push(key);
+                } else {
+                    staged.insert(key, ChunkBitmap::new());
+                }
+            }
+        }
+        // Load cold buckets directly into `staged` while holding their stripe lock(s) so LRU
+        // eviction on the cache cannot drop a bucket before we mutate and persist it.
+        for key in cold_to_load {
+            let bm = self.load_bucket_from_disk(&key.0, key.1)?;
+            staged.insert(key, bm);
+        }
+
+        let mut dirty_buckets: BTreeSet<(String, i64)> = BTreeSet::new();
+        let mut dirty_chunks: BTreeSet<(String, i64, u64)> = BTreeSet::new();
+        let mut inserted = 0usize;
+        for &(event, bucket, user_id) in marks {
+            let key = (event.to_owned(), bucket);
+            let bm = staged.get_mut(&key).expect("bucket staged above");
+            if bm.insert(user_id) {
+                inserted += 1;
+                dirty_buckets.insert(key.clone());
+                dirty_chunks.insert((key.0, key.1, user_id >> 16));
             }
         }
         if inserted == 0 {
@@ -876,8 +996,10 @@ impl EventStore {
         tx.commit()?;
 
         let mut guard = write(&self.cache);
-        for (key, bm) in staged {
-            guard.insert(key, bm);
+        for key in dirty_buckets {
+            if let Some(bm) = staged.remove(&key) {
+                guard.insert(key, bm);
+            }
         }
         Ok(inserted)
     }
@@ -894,16 +1016,35 @@ impl EventStore {
             });
         }
         let key = (event.to_owned(), bucket);
-        self.ensure_loaded(std::slice::from_ref(&key))?;
-        let mut updated_bm = {
+        {
             let guard = read(&self.cache);
-            let Some(bm) = guard.get(&key) else {
-                return Ok(false);
-            };
-            if !bm.contains(user_id) {
+            if let Some(bm) = guard.get(&key) {
+                if !bm.contains(user_id) {
+                    return Ok(false);
+                }
+            } else if !guard.may_have_cold {
                 return Ok(false);
             }
-            bm.clone()
+        }
+
+        let _stripe_guard = self.lock_stripe(event, bucket);
+        let mut updated_bm = {
+            let guard = read(&self.cache);
+            if let Some(bm) = guard.get(&key) {
+                if !bm.contains(user_id) {
+                    return Ok(false);
+                }
+                bm.clone()
+            } else if guard.may_have_cold {
+                drop(guard);
+                let bm = self.load_bucket_from_disk(event, bucket)?;
+                if !bm.contains(user_id) {
+                    return Ok(false);
+                }
+                bm
+            } else {
+                return Ok(false);
+            }
         };
         updated_bm.remove(user_id);
 
