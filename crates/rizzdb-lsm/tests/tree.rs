@@ -98,11 +98,12 @@ const DEEP_KEYS: u64 = 48;
 /// Key space of deep trees (appends above `DEEP_KEYS`).
 const DEEP_SPACE: u64 = 160;
 
-/// Levels small enough that random histories reach L3 and below (review of item 4).
+/// Levels small enough that random histories reliably reach L3 and below even with LZ4 and
+/// key-prefix run compression.
 fn deep_config() -> CompactionConfig {
     CompactionConfig {
-        level_base_bytes: 256,
-        run_target_bytes: 400,
+        level_base_bytes: 128,
+        run_target_bytes: 200,
         ..tiny_config()
     }
 }
