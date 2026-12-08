@@ -174,6 +174,7 @@ impl EngineInner {
                 evictions: cache.evictions,
                 inserts: cache.inserts,
                 bytes: cache.bytes,
+                capacity_bytes: self.lsm_env.cache.capacity(),
                 blocks: cache.blocks,
                 filter_probes: cache.filter_probes,
                 filter_negatives: cache.filter_negatives,
@@ -210,6 +211,8 @@ pub struct BlockCacheMetrics {
     pub inserts: u64,
     /// Charged bytes currently held in the cache.
     pub bytes: u64,
+    /// Configured capacity of the block cache in bytes.
+    pub capacity_bytes: u64,
     /// Blocks currently held in the cache.
     pub blocks: u64,
     /// Bloom filter probes on point reads.

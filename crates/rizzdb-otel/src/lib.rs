@@ -8,8 +8,10 @@
 pub mod http;
 pub mod schema;
 pub mod store;
+pub mod system;
 
 pub use http::{OtelHttpServer, dispatch_otel_request};
 pub use store::{
     IngestReport, LogFilter, OtelConfig, OtelStore, RetentionReport, TraceFilter, now_unix_ns,
 };
+pub use system::{SystemCollector, SystemHistoryPoint, SystemSnapshot};

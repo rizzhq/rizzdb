@@ -70,6 +70,8 @@ fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
                 db,
                 OtelConfig {
                     retention_secs: 0,
+                    data_dir: Some(dir.path().to_path_buf()),
+                    open_ms: Some(42.5),
                     ..OtelConfig::default()
                 },
             )
@@ -241,6 +243,32 @@ fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
         assert_eq!(ov["kpis"]["error_logs"], 1);
         assert_eq!(ov["kpis"]["total_metrics"], 2);
         assert!(ov["engine"]["wal_appended_bytes"].as_u64().is_some());
+        assert!(matches!(
+            ov["engine"]["status"].as_str(),
+            Some("healthy" | "warning" | "degraded")
+        ));
+        assert!(ov["engine"]["cache_capacity_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(ov["engine"]["lsm_write_buffer_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(ov["engine"]["lsm_max_open_runs"].as_u64().unwrap_or(0) > 0);
+        assert!(ov["engine"]["durability_lag"].as_u64().is_some());
+        assert!(ov["engine"]["horizon_lag"].as_u64().is_some());
+        assert_eq!(ov["system"]["open_ms"].as_f64(), Some(42.5));
+        assert!(ov["system"]["db_total_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(ov["system"]["db_file_count"].as_u64().unwrap_or(0) > 0);
+        assert!(
+            !ov["system"]["history"]
+                .as_array()
+                .expect("history")
+                .is_empty()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(ov["system"]["rss_bytes"].as_u64().unwrap_or(0) > 0);
+            assert!(ov["system"]["memory_limit_bytes"].as_u64().unwrap_or(0) > 0);
+            assert!(ov["system"]["disk_total_bytes"].as_u64().unwrap_or(0) > 0);
+            assert!(ov["system"]["open_fds"].as_u64().is_some());
+            assert!(ov["system"]["max_fds"].as_u64().unwrap_or(0) > 0);
+        }
 
         // 5. Verify Trace Explorer list + Waterfall detail with correlated logs.
         let tr_list = get_json(&format!("{base}/api/otel/traces?window_secs=3600"));
@@ -435,6 +463,7 @@ fn filtered_trace_search_matches_overview_route_across_full_scan_window() {
         OtelConfig {
             retention_secs: 0,
             max_scan_rows: 2000,
+            ..OtelConfig::default()
         },
     )
     .expect("init OtelStore");

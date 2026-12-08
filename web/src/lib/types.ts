@@ -169,13 +169,103 @@ export interface OtelOverview {
   engine: {
     wal_appended_bytes: number;
     wal_retained_bytes: number;
+    wal_segment_size_bytes?: number;
+    assigned_ts?: number;
+    durable_ts?: number;
+    visible_ts?: number;
+    durability_lag?: number;
     lsm_flushes: number;
+    lsm_flush_bytes?: number;
+    lsm_flush_failures?: number;
     lsm_compactions: number;
+    lsm_compaction_bytes?: number;
+    lsm_write_amp?: number | null;
+    lsm_memtable_bytes?: number;
+    lsm_write_buffer_bytes?: number;
+    lsm_stalls?: number;
+    lsm_stall_timeouts?: number;
+    lsm_stall_ms?: number;
+    lsm_open_run_files?: number;
+    lsm_max_open_runs?: number;
+    lsm_run_file_reopens?: number;
+    lsm_run_file_evictions?: number;
+    lsm_corrupt_trees?: number;
+    lsm_checkpoint_task_dead?: boolean;
     cache_hit_pct: number;
     cache_bytes: number;
+    cache_capacity_bytes?: number;
+    cache_blocks?: number;
+    cache_hits?: number;
+    cache_misses?: number;
+    cache_evictions?: number;
+    bloom_probes?: number;
+    bloom_negatives?: number;
+    bloom_skip_pct?: number | null;
+    query_memory_used_bytes?: number;
+    query_memory_limit_bytes?: number | null;
+    index_representation_bytes?: number;
+    index_scans?: number;
+    index_candidates?: number;
+    index_false_positives?: number;
     active_pins: number;
+    pins_read_write?: number;
+    pins_read_only?: number;
+    oldest_rw_pin_ms?: number;
+    oldest_ro_pin_ms?: number;
+    horizon_lag?: number;
+    retention_retained_bytes?: number;
+    retention_live_bytes?: number;
+    retention_budget_bytes?: number;
+    retention_over_budget?: boolean;
+    snapshot_revocations?: number;
+    txn_expirations?: number;
     gc_passes: number;
+    gc_versions_removed?: number;
+    scan_rows_examined?: number;
+    scan_rows_skipped?: number;
+    zone_map_skip_pct?: number | null;
+    status?: "healthy" | "warning" | "degraded";
+    status_reasons?: string[];
   };
+  system?: OtelSystemResources;
+}
+
+export interface OtelSystemHistoryPoint {
+  ts_ms: number;
+  cpu_pct: number | null;
+  mem_pct: number | null;
+  cache_hit_pct: number;
+}
+
+export interface OtelSystemResources {
+  cpu_utilization_pct: number | null;
+  cpu_user_pct: number | null;
+  cpu_sys_pct: number | null;
+  cpu_count: number | null;
+  rss_bytes: number | null;
+  peak_rss_bytes: number | null;
+  memory_used_bytes: number | null;
+  memory_peak_bytes: number | null;
+  memory_limit_bytes: number | null;
+  memory_available_bytes: number | null;
+  memory_utilization_pct: number | null;
+  memory_source: "cgroup" | "host" | "unknown";
+  disk_total_bytes: number | null;
+  disk_used_bytes: number | null;
+  disk_available_bytes: number | null;
+  disk_utilization_pct: number | null;
+  db_total_bytes: number | null;
+  db_data_bytes: number | null;
+  db_wal_bytes: number | null;
+  db_index_bytes: number | null;
+  db_other_bytes: number | null;
+  db_file_count: number | null;
+  uptime_secs: number;
+  open_ms: number | null;
+  threads: number | null;
+  open_fds: number | null;
+  max_fds: number | null;
+  history: OtelSystemHistoryPoint[];
 }
 
 export interface OtelTraceSummary {

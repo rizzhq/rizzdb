@@ -36,7 +36,12 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
 
     let (db, events) = open_or_create(dir.path()).expect("open_or_create");
     seed_database(&db, &events, Scale::Small).expect("seed small");
-    let app = Arc::new(ShopApp::new(db, events).expect("ShopApp::new"));
+    let otel_cfg = rizzdb_otel::OtelConfig {
+        data_dir: Some(dir.path().to_path_buf()),
+        open_ms: Some(55.2),
+        ..rizzdb_otel::OtelConfig::default()
+    };
+    let app = Arc::new(ShopApp::new_with_otel_config(db, events, otel_cfg).expect("ShopApp::new"));
     let srv = DemoHttpServer::bind_with_assets(
         "127.0.0.1:0",
         Arc::clone(&app),
@@ -80,6 +85,42 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
         overview["kpis"]["total_metrics"].as_u64().unwrap_or(0) >= 3,
         "expected >=3 ingested metric points, got: {overview}"
     );
+    assert!(
+        matches!(
+            overview["engine"]["status"].as_str(),
+            Some("healthy" | "warning" | "degraded")
+        ),
+        "expected engine health status, got: {}",
+        overview["engine"]
+    );
+    assert!(
+        overview["engine"]["cache_capacity_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "expected positive block cache capacity: {}",
+        overview["engine"]
+    );
+    assert!(
+        overview["engine"]["query_memory_limit_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "expected configured query memory limit: {}",
+        overview["engine"]
+    );
+    assert!(
+        overview["system"]["db_total_bytes"].as_u64().unwrap_or(0) > 0,
+        "expected positive db_total_bytes: {}",
+        overview["system"]
+    );
+    assert_eq!(overview["system"]["open_ms"].as_f64(), Some(55.2));
+    assert!(
+        !overview["system"]["history"]
+            .as_array()
+            .expect("history array")
+            .is_empty()
+    );
 
     // 3. Verify Trace Explorer returns traces with RizzDB child spans + correlated logs.
     let traces = get_json(&format!("{base}/api/otel/traces?window_secs=3600"));
@@ -106,6 +147,11 @@ fn demo_shop_dogfoods_embedded_otel_traces_logs_metrics_and_monitoring_ui() {
         names.contains(&"rizzdb.wal.retained_bytes"),
         "metrics: {names:?}"
     );
+    assert!(
+        names.contains(&"rizzdb.query_memory.used_bytes"),
+        "metrics: {names:?}"
+    );
+    assert!(names.contains(&"rizzdb.lsm.stalls"), "metrics: {names:?}");
 
     // 5. Verify Monitoring UI HTML & runtime-served assets load directly under /monitoring.
     let ui_html = ureq::get(&format!("{base}/monitoring"))

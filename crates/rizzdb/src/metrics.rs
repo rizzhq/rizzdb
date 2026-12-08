@@ -187,6 +187,24 @@ impl DatabaseMetrics {
             l.open_run_files as u64,
         );
         metric(
+            "rizzdb_lsm_max_open_runs",
+            "gauge",
+            "Configured bound on open LSM run file descriptors.",
+            l.max_open_runs as u64,
+        );
+        metric(
+            "rizzdb_lsm_memtable_bytes",
+            "gauge",
+            "Heap bytes currently held across LSM memtables.",
+            l.memtable_bytes,
+        );
+        metric(
+            "rizzdb_lsm_write_buffer_bytes",
+            "gauge",
+            "Configured LSM write-buffer budget in bytes.",
+            l.write_buffer_bytes,
+        );
+        metric(
             "rizzdb_lsm_scan_rows_examined_total",
             "counter",
             "Rows examined by columnar scans.",
@@ -223,6 +241,12 @@ impl DatabaseMetrics {
             "gauge",
             "Bytes currently charged to the block cache.",
             c.bytes,
+        );
+        metric(
+            "rizzdb_block_cache_capacity_bytes",
+            "gauge",
+            "Configured block cache capacity in bytes.",
+            c.capacity_bytes,
         );
         metric(
             "rizzdb_block_cache_blocks",
@@ -286,8 +310,11 @@ impl DatabaseMetrics {
                 "\"gc_passes\":{},\"gc_versions_removed\":{},\"over_budget_passes\":{},",
                 "\"revocations\":{},\"expirations\":{}}},",
                 "\"lsm\":{{\"flushes\":{},\"flush_bytes\":{},\"compactions\":{},\"compaction_bytes\":{},",
-                "\"stalls\":{},\"open_run_files\":{},\"scan_rows_examined\":{},\"scan_rows_skipped\":{}}},",
-                "\"block_cache\":{{\"hits\":{},\"misses\":{},\"evictions\":{},\"inserts\":{},\"bytes\":{},\"blocks\":{}}},",
+                "\"stalls\":{},\"open_run_files\":{},\"max_open_runs\":{},",
+                "\"memtable_bytes\":{},\"write_buffer_bytes\":{},",
+                "\"scan_rows_examined\":{},\"scan_rows_skipped\":{}}},",
+                "\"block_cache\":{{\"hits\":{},\"misses\":{},\"evictions\":{},\"inserts\":{},",
+                "\"bytes\":{},\"capacity_bytes\":{},\"blocks\":{}}},",
                 "\"indexes\":{{\"builds\":{},\"index_scans\":{},\"candidates\":{},\"false_positives\":{},",
                 "\"ordered_entries_asked\":{},\"representation_bytes\":{}}},",
                 "\"query_memory\":{{\"used_bytes\":{},\"limit_bytes\":{}}}}}"
@@ -317,6 +344,9 @@ impl DatabaseMetrics {
             l.compaction_bytes,
             l.stalls,
             l.open_run_files,
+            l.max_open_runs,
+            l.memtable_bytes,
+            l.write_buffer_bytes,
             l.scan.rows_examined,
             l.scan.rows_skipped,
             c.hits,
@@ -324,6 +354,7 @@ impl DatabaseMetrics {
             c.evictions,
             c.inserts,
             c.bytes,
+            c.capacity_bytes,
             c.blocks,
             i.builds,
             i.index_scans,

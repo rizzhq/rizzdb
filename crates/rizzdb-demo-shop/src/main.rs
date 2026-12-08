@@ -70,7 +70,14 @@ fn main() {
         return;
     }
 
-    let app = Arc::new(ShopApp::new(db, events).expect("ShopApp::new"));
+    let otel_cfg = rizzdb_otel::OtelConfig {
+        data_dir: Some(dir),
+        open_ms: Some(elapsed_ms),
+        ..rizzdb_otel::OtelConfig::default()
+    };
+    let app = Arc::new(
+        ShopApp::new_with_otel_config(db, events, otel_cfg).expect("ShopApp::new_with_otel_config"),
+    );
     let srv = DemoHttpServer::bind_with_assets(&addr, Arc::clone(&app), assets_dir)
         .expect("DemoHttpServer::bind_with_assets");
     println!("rizzdb-demo-shop listening on http://{}", srv.local_addr());

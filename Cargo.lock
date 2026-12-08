@@ -698,6 +698,7 @@ name = "rizzdb-otel"
 version = "0.1.0"
 dependencies = [
  "rizzdb",
+ "rustix",
  "serde_json",
  "tempfile",
  "ureq",

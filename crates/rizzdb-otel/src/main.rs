@@ -50,6 +50,7 @@ fn main() {
             db,
             OtelConfig {
                 retention_secs,
+                data_dir: Some(data_dir),
                 ..OtelConfig::default()
             },
         )
