@@ -22,6 +22,23 @@ mod probe;
 /// Entries of an ordered index: each entry's tuple and row.
 pub type IndexEntries = Vec<(Vec<Value>, RowId)>;
 
+thread_local! {
+    static THREAD_ORDERED_ENTRIES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Monotonic count of ordered-index entries asked by reads on the current thread, for per-query
+/// diffing without cross-thread leakage.
+pub fn thread_ordered_entries_asked() -> usize {
+    THREAD_ORDERED_ENTRIES_ASKED.with(std::cell::Cell::get)
+}
+
+fn record_ordered_entries_asked(stats: &crate::index::IndexStats, max: usize) {
+    stats
+        .ordered_entries_asked
+        .fetch_add(max, std::sync::atomic::Ordering::Relaxed);
+    THREAD_ORDERED_ENTRIES_ASKED.with(|c| c.set(c.get().wrapping_add(max)));
+}
+
 /// The table's ordered indexes at `version` that are not dropped there (id order), with their
 /// columns as `def` (the table at `version`) encodes them (Phase 29c, B14: the engine's, as it
 /// names the catalog; formerly `OrderedIx::of_table`).
@@ -741,11 +758,7 @@ impl crate::Txn<'_> {
                     Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
                     r => r?,
                 };
-            self.engine
-                .reps
-                .index_stats
-                .ordered_entries_asked
-                .fetch_add(max, std::sync::atomic::Ordering::Relaxed);
+            record_ordered_entries_asked(&self.engine.reps.index_stats, max);
             rizzdb_core::profile::count(
                 rizzdb_core::profile::Counter::OrderedEntries,
                 chunk.entries.len() as u64,
@@ -842,11 +855,7 @@ impl crate::Txn<'_> {
                 Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
                 r => r?,
             };
-            self.engine
-                .reps
-                .index_stats
-                .ordered_entries_asked
-                .fetch_add(max, std::sync::atomic::Ordering::Relaxed);
+            record_ordered_entries_asked(&self.engine.reps.index_stats, max);
             rizzdb_core::profile::count(
                 rizzdb_core::profile::Counter::OrderedEntries,
                 chunk.entries.len() as u64,

@@ -339,12 +339,25 @@ fn handle_connection(
             0
         };
         let query = parse_query(query_str);
+        if is_api {
+            crate::otel::clear_request_traces();
+        }
         let (status, reason, resp_body) = dispatch(&app, &method, path, &query, &body);
         if let Some(ctx) = trace_ctx.as_ref() {
             let end_ns = crate::otel::now_unix_ns();
+            let fallback_traces = crate::otel::take_request_traces();
             let resp_json = match &resp_body {
                 ResponseBody::Json(v) => Some(v),
                 ResponseBody::Static(_, _) | ResponseBody::Text(_, _) => None,
+            };
+            let fallback_val;
+            let effective_json = match resp_json {
+                Some(v) if v.get("queries").is_some() => Some(v),
+                _ if !fallback_traces.is_empty() => {
+                    fallback_val = json!({ "queries": fallback_traces });
+                    Some(&fallback_val)
+                }
+                other => other,
             };
             telemetry_sink.record(
                 ctx.clone(),
@@ -354,7 +367,7 @@ fn handle_connection(
                 status,
                 start_ns,
                 end_ns,
-                resp_json,
+                effective_json,
             );
             crate::otel::record_api_request(
                 ctx.clone(),
@@ -364,7 +377,7 @@ fn handle_connection(
                 status,
                 start_ns,
                 end_ns,
-                resp_json,
+                effective_json,
             );
         }
         let tp_out = trace_ctx

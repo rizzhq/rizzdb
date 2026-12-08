@@ -4,12 +4,12 @@
 //! user/role management, and real-time zero-ETL admin HTAP analytics.
 #![allow(clippy::disallowed_methods)] // wall-clock latency measurements for UI inspector and OTel
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use rizzdb::{Result, Value};
+use rizzdb::{Expr, FacetQuery, Order, Result, Value};
 use serde_json::json;
 
 use crate::seed::{BRANDS, CARRIERS, CATEGORIES, WAREHOUSES};
@@ -207,17 +207,37 @@ impl ShopApp {
     fn timed_query(&self, sql: &str, traces: &mut Vec<QueryTrace>) -> Result<rizzdb::QueryRows> {
         let t0 = Instant::now();
         let (res, profile) = rizzdb::profile::capture(|| self.db.query_with_stats(sql));
-        let (rs, stats) = res?;
-        traces.push(QueryTrace {
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let start_unix_ns = crate::otel::unix_ns_at(t0);
+        let (rs, stats) = match res {
+            Ok(ok) => ok,
+            Err(e) => {
+                crate::otel::push_request_trace(
+                    QueryTrace {
+                        sql: sql.to_owned(),
+                        ms,
+                        start_unix_ns,
+                        profile: Some(profile),
+                        plan: Some(format!("ERROR: {e}")),
+                        ..Default::default()
+                    }
+                    .to_json(),
+                );
+                return Err(e);
+            }
+        };
+        let trace = QueryTrace {
             sql: sql.to_owned(),
-            ms: t0.elapsed().as_secs_f64() * 1_000.0,
-            start_unix_ns: crate::otel::unix_ns_at(t0),
+            ms,
+            start_unix_ns,
             profile: Some(profile),
             rows: rs.len(),
             plan: Some(stats.plan),
             rows_fetched: Some(stats.rows_fetched),
             ordered_entries_asked: Some(stats.ordered_entries_asked),
-        });
+        };
+        crate::otel::push_request_trace(trace.to_json());
+        traces.push(trace);
         Ok(rs)
     }
 
@@ -967,34 +987,51 @@ impl ShopApp {
                     now_ms() - 7 * 86_400_000
                 }
             });
-            let mut ev_conds = vec![format!("created_at_ms >= {cutoff}")];
+            let mut ev_conds = vec![
+                format!("created_at_ms >= {cutoff}"),
+                "user_id > 0".to_owned(),
+                "session_id != ''".to_owned(),
+                "session_id NOT LIKE 'order_%'".to_owned(),
+            ];
             if let Some(to) = to_ms {
                 ev_conds.push(format!("created_at_ms < {to}"));
             }
+            if let Some(ek) = event_key {
+                match funnel_stage_from_key(ek) {
+                    Some(0) => ev_conds.push(
+                        "event_type IN ('page_view', 'category_select', 'filter_apply', \
+                         'search', 'sort_change', 'product_view', 'add_to_cart', 'purchase')"
+                            .to_owned(),
+                    ),
+                    Some(1) => ev_conds.push(
+                        "event_type IN ('category_select', 'filter_apply', 'search', \
+                         'sort_change', 'product_view', 'add_to_cart', 'purchase')"
+                            .to_owned(),
+                    ),
+                    Some(2) => ev_conds.push(
+                        "event_type IN ('product_view', 'add_to_cart', 'purchase')".to_owned(),
+                    ),
+                    Some(3) => {
+                        ev_conds.push("event_type IN ('add_to_cart', 'purchase')".to_owned());
+                    }
+                    Some(4) => ev_conds.push("event_type = 'purchase'".to_owned()),
+                    Some(_) | None => {
+                        ev_conds.push(format!("event_type = '{}'", sql_escape(ek)));
+                    }
+                }
+            }
             let ev_sql = format!(
-                "SELECT session_id, user_id, event_type \
-                 FROM product_events{}",
+                "SELECT user_id \
+                 FROM product_events{} \
+                 GROUP BY user_id",
                 join_where(&ev_conds)
             );
             let ev_rs = self.timed_query(&ev_sql, &mut traces)?;
-            let min_stage = event_key.and_then(funnel_stage_from_key);
             let mut matched_uids: BTreeSet<i64> = BTreeSet::new();
             for row in ev_rs.iter() {
-                let uid = row.get_i64("user_id")?.unwrap_or(0);
-                if uid <= 0 {
-                    continue;
-                }
-                let sess = row.get_str("session_id")?.unwrap_or("");
-                if !is_storefront_session(sess) {
-                    continue;
-                }
-                let et = row.get_str("event_type")?.unwrap_or("");
-                let ok = match (event_key, min_stage) {
-                    (None, _) => true,
-                    (_, Some(ms)) => funnel_stage_of(et).is_some_and(|st| st >= ms),
-                    (Some(exact), None) => et == exact,
-                };
-                if ok {
+                if let Some(uid) = row.get_i64("user_id")?
+                    && uid > 0
+                {
                     matched_uids.insert(uid);
                 }
             }
@@ -1862,48 +1899,202 @@ impl ShopApp {
             }));
         }
 
-        let mut p_conds = Vec::new();
-        if low_stock_only {
-            p_conds.push("stock <= 10".to_owned());
-        }
-        if let Some(search) = q.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(pid) = search.parse::<i64>() {
-                p_conds.push(format!("id = {pid}"));
-            } else {
-                let pat = sql_escape(search);
-                p_conds.push(format!("(sku LIKE '%{pat}%' OR name LIKE '%{pat}%')"));
-            }
-        }
-        let p_where = join_where(&p_conds);
-        let p_cnt_sql = format!("SELECT COUNT(*) AS cnt FROM products{p_where}");
-        let p_cnt_rs = self.timed_query(&p_cnt_sql, &mut traces)?;
-        let total = p_cnt_rs
-            .iter()
-            .next()
-            .and_then(|r| r.get_i64("cnt").ok().flatten())
-            .unwrap_or(0)
-            .max(0) as usize;
-
-        let mut p_page_conds = p_conds;
-        let p_order = match p_cursor {
-            CursorMode::First => "ORDER BY stock ASC, id ASC",
-            CursorMode::After((st, id)) => {
-                p_page_conds.push(format!("(stock > {st} OR (stock = {st} AND id > {id}))"));
-                "ORDER BY stock ASC, id ASC"
-            }
-            CursorMode::Before((st, id)) => {
-                p_page_conds.push(format!("(stock < {st} OR (stock = {st} AND id < {id}))"));
-                "ORDER BY stock DESC, id DESC"
-            }
-        };
-        let p_page_where = join_where(&p_page_conds);
         let p_fetch_lim = lim + 1;
-        let p_sql = format!(
-            "SELECT id, sku, name, brand, price_cents, stock, in_stock \
-             FROM products{p_page_where} \
-             {p_order} LIMIT {p_fetch_lim}"
-        );
-        let p_rs = self.timed_query(&p_sql, &mut traces)?;
+        let search_trimmed = q.map(str::trim).filter(|s| !s.is_empty());
+        let fts_search = search_trimmed.filter(|s| s.parse::<i64>().is_err());
+
+        let (total, p_rs) = if let Some(search) = fts_search {
+            let cols = [
+                "id",
+                "sku",
+                "name",
+                "brand",
+                "price_cents",
+                "stock",
+                "in_stock",
+            ];
+            let low_expr = low_stock_only.then(|| {
+                Expr::le(
+                    Expr::Column("stock".to_owned()),
+                    Expr::Literal(Value::Int64(10)),
+                )
+            });
+            let (cursor_expr, order_by): (Option<Expr>, &[(&str, Order)]) = match p_cursor {
+                CursorMode::First => (None, &[("stock", Order::Asc), ("id", Order::Asc)]),
+                CursorMode::After((st, id)) => (
+                    Some(Expr::or(
+                        Expr::gt(
+                            Expr::Column("stock".to_owned()),
+                            Expr::Literal(Value::Int64(st)),
+                        ),
+                        Expr::and(
+                            Expr::eq(
+                                Expr::Column("stock".to_owned()),
+                                Expr::Literal(Value::Int64(st)),
+                            ),
+                            Expr::gt(
+                                Expr::Column("id".to_owned()),
+                                Expr::Literal(Value::Int64(id)),
+                            ),
+                        ),
+                    )),
+                    &[("stock", Order::Asc), ("id", Order::Asc)],
+                ),
+                CursorMode::Before((st, id)) => (
+                    Some(Expr::or(
+                        Expr::lt(
+                            Expr::Column("stock".to_owned()),
+                            Expr::Literal(Value::Int64(st)),
+                        ),
+                        Expr::and(
+                            Expr::eq(
+                                Expr::Column("stock".to_owned()),
+                                Expr::Literal(Value::Int64(st)),
+                            ),
+                            Expr::lt(
+                                Expr::Column("id".to_owned()),
+                                Expr::Literal(Value::Int64(id)),
+                            ),
+                        ),
+                    )),
+                    &[("stock", Order::Desc), ("id", Order::Desc)],
+                ),
+            };
+            let mut fq_total = FacetQuery::table("products").matching("idx_products_fts", search);
+            if let Some(ref low) = low_expr {
+                fq_total = fq_total.filter(low.clone());
+            }
+            let page_filter = match (low_expr, cursor_expr) {
+                (Some(a), Some(b)) => Some(Expr::and(a, b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            let mut fq_page = FacetQuery::table("products").matching("idx_products_fts", search);
+            if let Some(f) = page_filter {
+                fq_page = fq_page.filter(f);
+            }
+            let total = if matches!(p_cursor, CursorMode::First) {
+                None
+            } else {
+                let t0 = Instant::now();
+                let (res, profile) =
+                    rizzdb::profile::capture(|| self.db.facet_rows(&fq_total, &["id"], &[], 0, 0));
+                let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                let start_unix_ns = crate::otel::unix_ns_at(t0);
+                let trace_sql =
+                    format!("FACET COUNT products MATCHING idx_products_fts \"{search}\"");
+                let (cnt, _) = match res {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        crate::otel::push_request_trace(
+                            QueryTrace {
+                                sql: trace_sql,
+                                ms,
+                                start_unix_ns,
+                                profile: Some(profile),
+                                plan: Some(format!("ERROR: {e}")),
+                                ..Default::default()
+                            }
+                            .to_json(),
+                        );
+                        return Err(e);
+                    }
+                };
+                let trace = QueryTrace {
+                    sql: trace_sql,
+                    ms,
+                    start_unix_ns,
+                    profile: Some(profile),
+                    rows: 1,
+                    plan: Some("FacetRows (idx_products_fts)".to_owned()),
+                    rows_fetched: Some(0),
+                    ..Default::default()
+                };
+                crate::otel::push_request_trace(trace.to_json());
+                traces.push(trace);
+                Some(cnt)
+            };
+            let t0 = Instant::now();
+            let (res, profile) = rizzdb::profile::capture(|| {
+                self.db
+                    .facet_rows(&fq_page, &cols, order_by, 0, p_fetch_lim)
+            });
+            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let start_unix_ns = crate::otel::unix_ns_at(t0);
+            let trace_sql = format!(
+                "FACET ROWS products MATCHING idx_products_fts \"{search}\" ORDER BY stock, id LIMIT {p_fetch_lim}"
+            );
+            let (page_total, rs) = match res {
+                Ok(ok) => ok,
+                Err(e) => {
+                    crate::otel::push_request_trace(
+                        QueryTrace {
+                            sql: trace_sql,
+                            ms,
+                            start_unix_ns,
+                            profile: Some(profile),
+                            plan: Some(format!("ERROR: {e}")),
+                            ..Default::default()
+                        }
+                        .to_json(),
+                    );
+                    return Err(e);
+                }
+            };
+            let trace = QueryTrace {
+                sql: trace_sql,
+                ms,
+                start_unix_ns,
+                profile: Some(profile),
+                rows: rs.len(),
+                plan: Some("FacetRows (idx_products_fts + idx_products_stock)".to_owned()),
+                rows_fetched: Some(rs.len()),
+                ..Default::default()
+            };
+            crate::otel::push_request_trace(trace.to_json());
+            traces.push(trace);
+            (total.unwrap_or(page_total), rs)
+        } else {
+            let mut p_conds = Vec::new();
+            if low_stock_only {
+                p_conds.push("stock <= 10".to_owned());
+            }
+            if let Some(search) = search_trimmed
+                && let Ok(pid) = search.parse::<i64>()
+            {
+                p_conds.push(format!("id = {pid}"));
+            }
+            let p_where = join_where(&p_conds);
+            let p_cnt_sql = format!("SELECT COUNT(*) AS cnt FROM products{p_where}");
+            let p_cnt_rs = self.timed_query(&p_cnt_sql, &mut traces)?;
+            let total = p_cnt_rs
+                .iter()
+                .next()
+                .and_then(|r| r.get_i64("cnt").ok().flatten())
+                .unwrap_or(0)
+                .max(0) as usize;
+
+            let mut p_page_conds = p_conds;
+            let p_order = match p_cursor {
+                CursorMode::First => "ORDER BY stock ASC, id ASC",
+                CursorMode::After((st, id)) => {
+                    p_page_conds.push(format!("(stock > {st} OR (stock = {st} AND id > {id}))"));
+                    "ORDER BY stock ASC, id ASC"
+                }
+                CursorMode::Before((st, id)) => {
+                    p_page_conds.push(format!("(stock < {st} OR (stock = {st} AND id < {id}))"));
+                    "ORDER BY stock DESC, id DESC"
+                }
+            };
+            let p_page_where = join_where(&p_page_conds);
+            let p_sql = format!(
+                "SELECT id, sku, name, brand, price_cents, stock, in_stock \
+                 FROM products{p_page_where} \
+                 {p_order} LIMIT {p_fetch_lim}"
+            );
+            let p_rs = self.timed_query(&p_sql, &mut traces)?;
+            (total, p_rs)
+        };
         let (p_indices, has_more, has_prev) = cursor_row_order(
             p_rs.len(),
             lim,
@@ -2929,10 +3120,12 @@ impl ShopApp {
              FROM order_items oi \
              JOIN orders o ON o.id = oi.order_id \
              WHERE o.created_at_ms >= {cur_start} AND o.created_at_ms < {cur_end} AND o.status != 'cancelled' \
-             GROUP BY oi.product_id"
+             GROUP BY oi.product_id \
+             ORDER BY rev DESC, units DESC \
+             LIMIT 10"
         );
         let prod_rs = self.timed_query(&prod_sql, &mut traces)?;
-        let mut prod_agg: Vec<(i64, i64, i64)> = Vec::new();
+        let mut prod_agg: Vec<(i64, i64, i64)> = Vec::with_capacity(prod_rs.len());
         for row in prod_rs.iter() {
             prod_agg.push((
                 row.get_i64("product_id")?.unwrap_or(0),
@@ -2940,8 +3133,6 @@ impl ShopApp {
                 row.get_i64("rev")?.unwrap_or(0),
             ));
         }
-        prod_agg.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
-        prod_agg.truncate(10);
 
         let mut top_products = Vec::new();
         if !prod_agg.is_empty() {
@@ -2991,50 +3182,66 @@ impl ShopApp {
 
         // 4. Live online users (last 5 minutes) + Storefront funnel over [cur_start, cur_end).
         let online_cutoff = cur_end - 300_000;
-        let ev_sql = format!(
-            "SELECT session_id, user_id, event_type, page_path, created_at_ms \
+        let online_sql = format!(
+            "SELECT session_id, user_id, page_path, created_at_ms \
              FROM product_events \
-             WHERE created_at_ms >= {cur_start} AND created_at_ms < {cur_end}"
+             WHERE created_at_ms >= {online_cutoff} AND created_at_ms < {cur_end}"
         );
-        let ev_rs = self.timed_query(&ev_sql, &mut traces)?;
-
+        let online_rs = self.timed_query(&online_sql, &mut traces)?;
         let mut online_session_latest: BTreeMap<String, (i64, String)> = BTreeMap::new();
         let mut online_users: BTreeSet<i64> = BTreeSet::new();
         let mut events_5m = 0i64;
-        let mut step_sessions: [BTreeSet<String>; 5] = Default::default();
-        let mut step_users: [BTreeSet<i64>; 5] = Default::default();
+        for row in online_rs.iter() {
+            events_5m += 1;
+            let sess = row.get_str("session_id")?.unwrap_or("");
+            if !is_storefront_session(sess) {
+                continue;
+            }
+            let uid = row.get_i64("user_id")?.unwrap_or(0);
+            let path = row.get_str("page_path")?.unwrap_or("/");
+            let ts = row.get_i64("created_at_ms")?.unwrap_or(0);
+            online_session_latest
+                .entry(sess.to_owned())
+                .and_modify(|cur| {
+                    if ts >= cur.0 {
+                        *cur = (ts, path.to_owned());
+                    }
+                })
+                .or_insert_with(|| (ts, path.to_owned()));
+            if uid > 0 {
+                online_users.insert(uid);
+            }
+        }
+
+        let ev_sql = format!(
+            "SELECT session_id, user_id, event_type \
+             FROM product_events \
+             WHERE created_at_ms >= {cur_start} AND created_at_ms < {cur_end} \
+               AND session_id != '' AND session_id NOT LIKE 'order_%'"
+        );
+        let ev_rs = self.timed_query(&ev_sql, &mut traces)?;
+        let mut session_max_stage: HashMap<&str, u8> = HashMap::new();
+        let mut user_max_stage: HashMap<i64, u8> = HashMap::new();
         let mut step_events = [0i64; 5];
 
         for row in ev_rs.iter() {
-            let sess = row.get_str("session_id")?.unwrap_or("").to_owned();
-            let uid = row.get_i64("user_id")?.unwrap_or(0);
-            let et = row.get_str("event_type")?.unwrap_or("");
-            let path = row.get_str("page_path")?.unwrap_or("/");
-            let ts = row.get_i64("created_at_ms")?.unwrap_or(0);
-
-            if ts >= online_cutoff && ts < cur_end {
-                events_5m += 1;
-                if is_storefront_session(&sess) {
-                    online_session_latest
-                        .entry(sess.clone())
-                        .and_modify(|cur| {
-                            if ts >= cur.0 {
-                                *cur = (ts, path.to_owned());
-                            }
-                        })
-                        .or_insert_with(|| (ts, path.to_owned()));
-                    if uid > 0 {
-                        online_users.insert(uid);
-                    }
-                }
-            }
-            if !is_storefront_session(&sess) {
+            let sess = row.get_str("session_id")?.unwrap_or("");
+            if !is_storefront_session(sess) {
                 continue;
             }
+            let et = row.get_str("event_type")?.unwrap_or("");
             if let Some(stage) = funnel_stage_of(et) {
-                step_sessions[stage].insert(sess);
+                let st = stage as u8;
+                session_max_stage
+                    .entry(sess)
+                    .and_modify(|cur| *cur = (*cur).max(st))
+                    .or_insert(st);
+                let uid = row.get_i64("user_id")?.unwrap_or(0);
                 if uid > 0 {
-                    step_users[stage].insert(uid);
+                    user_max_stage
+                        .entry(uid)
+                        .and_modify(|cur| *cur = (*cur).max(st))
+                        .or_insert(st);
                 }
                 step_events[stage] += 1;
             }
@@ -3046,19 +3253,21 @@ impl ShopApp {
         }
 
         // Any session or customer that reached a deeper funnel step also participated in preceding stages.
-        for i in (0..4).rev() {
-            let deeper_s: Vec<String> = step_sessions[i + 1].iter().cloned().collect();
-            for s in deeper_s {
-                step_sessions[i].insert(s);
+        let mut step_session_counts = [0usize; 5];
+        for &max_st in session_max_stage.values() {
+            for c in &mut step_session_counts[..=usize::from(max_st)] {
+                *c += 1;
             }
-            let deeper_u: Vec<i64> = step_users[i + 1].iter().copied().collect();
-            for u in deeper_u {
-                step_users[i].insert(u);
+        }
+        let mut step_user_counts = [0usize; 5];
+        for &max_st in user_max_stage.values() {
+            for c in &mut step_user_counts[..=usize::from(max_st)] {
+                *c += 1;
             }
         }
 
-        let base_u = step_users[0].len().max(1) as f64;
-        let conversion_pct = ((step_users[4].len() as f64 / base_u) * 1000.0).round() / 10.0;
+        let base_u = step_user_counts[0].max(1) as f64;
+        let conversion_pct = ((step_user_counts[4] as f64 / base_u) * 1000.0).round() / 10.0;
         let funnel_labels = [
             ("Page View", "page_view"),
             ("Explore (Search / Filter)", "explore"),
@@ -3070,8 +3279,8 @@ impl ShopApp {
             .iter()
             .enumerate()
             .map(|(i, (label, key))| {
-                let uc = step_users[i].len();
-                let sc = step_sessions[i].len();
+                let uc = step_user_counts[i];
+                let sc = step_session_counts[i];
                 json!({
                     "key": key,
                     "stage": label,
@@ -3128,8 +3337,8 @@ impl ShopApp {
                 "online_users": online_users.len(),
                 "events_5m": events_5m,
                 "conversion_pct": conversion_pct,
-                "tracked_customers": step_users[0].len(),
-                "tracked_sessions": step_sessions[0].len(),
+                "tracked_customers": step_user_counts[0],
+                "tracked_sessions": step_session_counts[0],
                 "pending_fulfillment": pending_fulfillment,
                 "low_stock_count": low_stock_count,
             },

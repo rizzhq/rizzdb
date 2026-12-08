@@ -82,7 +82,7 @@ pub use index::IndexStats;
 pub use json_bitmap::{JsonBitmapPred, JsonFacetResult};
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
-pub use ordered::IndexEntries;
+pub use ordered::{IndexEntries, thread_ordered_entries_asked};
 pub use pipeline::Durability;
 pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
