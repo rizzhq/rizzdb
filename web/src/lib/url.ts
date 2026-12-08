@@ -156,6 +156,7 @@ export function buildAdminUrl(tab: AdminTab, q: Partial<AdminQueryState> = {}): 
     if (q.online) p.set("online", "1");
     if (q.event) p.set("event", q.event);
     if (q.from_ms != null) p.set("from_ms", String(q.from_ms));
+    if (q.to_ms != null) p.set("to_ms", String(q.to_ms));
   }
   const s = p.toString();
   return s ? `${base}?${s}` : base;

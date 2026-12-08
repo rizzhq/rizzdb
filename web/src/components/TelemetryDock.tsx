@@ -100,20 +100,28 @@ export function TelemetryDock() {
       <div
         class="inspector-bar"
         id="inspector-bar"
-        role="button"
-        tabIndex={0}
-        aria-expanded={!collapsed}
-        aria-label="Toggle Telemetry"
-        onClick={(e) => {
-          if ((e.target as HTMLElement).closest("a, button")) return;
-          setCollapsed((c) => !c);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setCollapsed((c) => !c);
-          }
-        }}
+        role={collapsed ? "button" : undefined}
+        tabIndex={collapsed ? 0 : undefined}
+        aria-expanded={collapsed ? false : undefined}
+        aria-label={collapsed ? "Expand Telemetry" : undefined}
+        onClick={
+          collapsed
+            ? (e) => {
+                if ((e.target as HTMLElement).closest("a, button")) return;
+                setCollapsed(false);
+              }
+            : undefined
+        }
+        onKeyDown={
+          collapsed
+            ? (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setCollapsed(false);
+                }
+              }
+            : undefined
+        }
       >
         <div class="inspector-left">
           <span class="live-dot" />
@@ -165,14 +173,6 @@ export function TelemetryDock() {
               Logs
             </button>
           </div>
-          <a
-            href="/monitoring?sql=1"
-            class="insp-sql-btn"
-            title="Open SQL & EXPLAIN Workbench"
-            onClick={(e) => e.stopPropagation()}
-          >
-            SQL
-          </a>
           <a
             href={monitoringHref}
             class="insp-icon-btn"

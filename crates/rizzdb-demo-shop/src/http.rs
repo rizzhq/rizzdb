@@ -649,31 +649,29 @@ fn dispatch(
             let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
                 return bad_req("invalid JSON");
             };
-            let name = val.get("name").and_then(serde_json::Value::as_str);
-            let price_cents = val.get("price_cents").and_then(serde_json::Value::as_i64);
-            let warranty_months = val
-                .get("warranty_months")
-                .and_then(serde_json::Value::as_i64);
-            let color = val.get("color").and_then(serde_json::Value::as_str);
-            let stock_delta = val.get("stock_delta").and_then(serde_json::Value::as_i64);
-            let warehouse_id = val
-                .get("warehouse_id")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(1);
-            let reason = val
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("catalog_edit");
-            match app.admin_update_product(
-                id,
-                name,
-                price_cents,
-                warranty_months,
-                color,
-                stock_delta,
-                warehouse_id,
-                reason,
-            ) {
+            let patch = crate::admin::AdminProductUpdate {
+                sku: val.get("sku").and_then(serde_json::Value::as_str),
+                name: val.get("name").and_then(serde_json::Value::as_str),
+                category_id: val.get("category_id").and_then(serde_json::Value::as_i64),
+                brand: val.get("brand").and_then(serde_json::Value::as_str),
+                color: val.get("color").and_then(serde_json::Value::as_str),
+                warranty_months: val
+                    .get("warranty_months")
+                    .and_then(serde_json::Value::as_i64),
+                price_cents: val.get("price_cents").and_then(serde_json::Value::as_i64),
+                tags: val.get("tags").and_then(serde_json::Value::as_str),
+                specs: val.get("specs").filter(|v| !v.is_null()),
+                stock_delta: val.get("stock_delta").and_then(serde_json::Value::as_i64),
+                warehouse_id: val
+                    .get("warehouse_id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(1),
+                reason: val
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("catalog_edit"),
+            };
+            match app.admin_update_product(id, &patch) {
                 Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
                 Ok(Err(msg)) => bad_req(&msg),
                 Err(e) => server_err(e),
@@ -851,6 +849,7 @@ fn dispatch(
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let event = query.get("event").map(String::as_str);
             let from_ms = query.get("from_ms").and_then(|s| s.parse::<i64>().ok());
+            let to_ms = query.get("to_ms").and_then(|s| s.parse::<i64>().ok());
             let after = query.get("after").map(String::as_str);
             let before = query.get("before").map(String::as_str);
             let limit = query
@@ -858,7 +857,7 @@ fn dispatch(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(25);
             json_result(app.admin_list_users(
-                role, status, q, online, event, from_ms, after, before, limit,
+                role, status, q, online, event, from_ms, to_ms, after, before, limit,
             ))
         }
         ("GET", p) if p.starts_with("/api/customers/") => {
@@ -884,10 +883,17 @@ fn dispatch(
             let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
                 return bad_req("invalid JSON");
             };
-            let role = val.get("role").and_then(serde_json::Value::as_str);
-            let status = val.get("status").and_then(serde_json::Value::as_str);
-            let tier = val.get("loyalty_tier").and_then(serde_json::Value::as_str);
-            match app.admin_update_user(id, role, status, tier) {
+            let patch = crate::admin::AdminUserUpdate {
+                name: val.get("name").and_then(serde_json::Value::as_str),
+                email: val.get("email").and_then(serde_json::Value::as_str),
+                city: val.get("city").and_then(serde_json::Value::as_str),
+                role: val.get("role").and_then(serde_json::Value::as_str),
+                status: val.get("status").and_then(serde_json::Value::as_str),
+                loyalty_tier: val.get("loyalty_tier").and_then(serde_json::Value::as_str),
+                address: val.get("address").and_then(serde_json::Value::as_str),
+                country: val.get("country").and_then(serde_json::Value::as_str),
+            };
+            match app.admin_update_user(id, &patch) {
                 Ok(Ok(v)) => (200, "OK", ResponseBody::Json(v)),
                 Ok(Err(msg)) => bad_req(&msg),
                 Err(e) => server_err(e),

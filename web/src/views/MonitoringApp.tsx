@@ -1524,7 +1524,7 @@ export function MonitoringApp() {
                               class={`row-click${isTarget ? " log-row-target" : ""}`}
                               onClick={() => toggleExpandLogRow(rowKey, !expanded)}
                             >
-                              <td class="mono muted">{fmtTimeFull(l.timestamp_ms)}</td>
+                              <td class="mono muted" style={{ whiteSpace: "nowrap" }}>{fmtTimeFull(l.timestamp_ms)}</td>
                               <td>
                                 <span
                                   class={`pill ${
@@ -1538,14 +1538,14 @@ export function MonitoringApp() {
                                   {sev}
                                 </span>
                               </td>
-                              <td>{l.service}</td>
+                              <td style={{ whiteSpace: "nowrap" }}>{l.service}</td>
                               <td class="mono">
                                 <span class="muted" style={{ marginRight: "6px" }}>
                                   {expanded ? "▾" : "▸"}
                                 </span>
                                 {l.body}
                               </td>
-                              <td>
+                              <td style={{ whiteSpace: "nowrap" }}>
                                 {l.trace_id ? (
                                   (() => {
                                     const tid = l.trace_id;

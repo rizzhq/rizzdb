@@ -9,6 +9,7 @@ export interface CartDrawerProps {
   items: CartItem[];
   customer: CustomerSession;
   onClose: () => void;
+  onOpenProduct?: (productId: number) => void;
   onUpdateQty: (productId: number, delta: number) => void;
   onRemoveItem: (productId: number) => void;
   onCheckoutSuccess: (orderId: number) => void;
@@ -19,6 +20,7 @@ export function CartDrawer({
   items,
   customer,
   onClose,
+  onOpenProduct,
   onUpdateQty,
   onRemoveItem,
   onCheckoutSuccess,
@@ -85,7 +87,23 @@ export function CartDrawer({
             items.map((it) => (
               <div key={it.id} class="cart-item">
                 <div class="cart-item-info">
-                  <div class="cart-item-name">{it.name}</div>
+                  {onOpenProduct ? (
+                    <a
+                      href={`/p/${it.id}`}
+                      class="cart-item-name link-btn"
+                      style={{ textAlign: "left", display: "inline-block" }}
+                      onClick={(e) => {
+                        if (e.metaKey || e.ctrlKey) return;
+                        e.preventDefault();
+                        onClose();
+                        onOpenProduct(it.id);
+                      }}
+                    >
+                      {it.name}
+                    </a>
+                  ) : (
+                    <div class="cart-item-name">{it.name}</div>
+                  )}
                   <div class="cart-item-meta">
                     {it.brand} · {fmtMoney(it.price_cents)} each
                   </div>
