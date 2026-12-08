@@ -129,7 +129,10 @@ jobs:
           done
           docker logs demo
           python3 -c 'import json; h = json.load(open("health.json")); assert h["ok"] and h["stats"]["orders"] > 0, h'
-          curl -fsS http://127.0.0.1:8080/ -o /dev/null
+          for path in / /styles.css /app.js /monitoring /otel.css /otel.js; do
+            body=$(curl -fsS "http://127.0.0.1:8080${path}")
+            test -n "$body" || { echo "empty response for ${path}"; exit 1; }
+          done
           docker rm -f demo
 
       - uses: google-github-actions/auth@v3

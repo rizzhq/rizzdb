@@ -7,6 +7,13 @@
 # Build from repository root:
 #   docker build -f crates/rizzdb-demo-shop/Dockerfile -t rizzdb-demo-shop .
 
+FROM node:22-slim AS web-builder
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 FROM rust:slim-bookworm AS builder
 # Use the pinned toolchain from rust-toolchain.toml via rustup.
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config ca-certificates && rm -rf /var/lib/apt/lists/*
@@ -28,8 +35,10 @@ COPY --from=builder /app/target/release/rizzdb-demo-shop /usr/local/bin/rizzdb-d
 # image (scripts/bench/compare); the service does not run it.
 COPY --from=builder /app/target/release/rizzdb-sqlbench /usr/local/bin/rizzdb-sqlbench
 COPY --from=builder /data /data
+COPY --from=web-builder /web/dist /usr/share/rizzdb/assets
 ENV PORT=8080
 ENV RIZZDB_DEMO_DIR=/data
+ENV RIZZDB_ASSETS_DIR=/usr/share/rizzdb/assets
 # glibc malloc tuned for a small heap (Phase 64, measured on 1M products): two arenas instead of
 # eight per core, and buffers above 128 KiB (column vectors) in their own mappings, returned to
 # the OS when freed (the dynamic mmap threshold otherwise grows and puts them in the heap). With

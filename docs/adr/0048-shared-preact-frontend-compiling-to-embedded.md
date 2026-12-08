@@ -3,7 +3,7 @@ id: ADR-0048
 title: "Shared Preact frontend compiling to embedded assets"
 status: accepted
 created: 2026-12-07
-issues: [ISS-0150]
+issues: [ISS-0150, ISS-0171]
 ---
 
 # ADR-0048 — Shared Preact frontend compiling to embedded assets
@@ -47,3 +47,24 @@ build-time requirement for Rust-only work.
   ~1.3 s dual-bundle build, while Rust-only contributors never need Node.js installed.
 - Any edit under `web/` must run `(cd web && npm run check)` and commit the regenerated assets
   under `crates/rizzdb-demo-shop/assets/` and `crates/rizzdb-otel/assets/` (enforced in CI).
+
+## Amendments
+
+### 2026-12-08, ISS-0171
+
+Decisions 2 and 3 are amended to stop committing generated JS/CSS bundles to git:
+
+- `web/build.mjs` emits compiled bundles into untracked `web/dist/shop/` and `web/dist/otel/`
+  (`web/dist/` is gitignored). Only the small hand-authored `index.html` shells remain embedded via
+  `include_str!`.
+- `rizzdb-demo-shop` and `rizzdb-otel` load compiled `app.js` and `styles.css` from disk at runtime
+  using `--assets-dir` / `RIZZDB_ASSETS_DIR` (defaulting to `web/dist`). When the assets directory
+  is absent, UI routes answer `503 Service Unavailable` with build instructions while `/api/*`,
+  `/v1/*`, and `/metrics` remain available, so `cargo build` and `cargo test --workspace` stay free
+  of any Node.js dependency and local frontend rebuilds take effect without recompiling Rust.
+- `crates/rizzdb-demo-shop/Dockerfile` builds the bundles in a `node:22-slim AS web-builder` stage
+  and copies them into `/usr/share/rizzdb/assets` with `ENV RIZZDB_ASSETS_DIR=/usr/share/rizzdb/assets`.
+- The CI `frontend` job drops `git diff --exit-code` and instead verifies `npm ci`, `npm run check`,
+  and non-empty outputs under `web/dist/{shop,otel}`; `.github/workflows/deploy-demo.yml`
+  smoke-tests `/`, `/styles.css`, `/app.js`, `/monitoring`, `/otel.css`, and `/otel.js` against the
+  built container.

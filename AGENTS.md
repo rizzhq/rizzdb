@@ -93,10 +93,11 @@ When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.py` (`bash -
 `ruff`, `py_compile`).
 
 When `web/` or frontend assets change (CI: `frontend` job in `ci.yml`): run
-`(cd web && npm run check)` (`tsc --noEmit` + Vite build into `crates/rizzdb-demo-shop/assets/`
-and `crates/rizzdb-otel/assets/`), commit the rebuilt assets, and run an interactive
-headless-browser walkthrough (Playwright + Chrome) capturing and visually inspecting screenshots
-of the key views/interactions with zero console/page errors before pushing.
+`(cd web && npm run check)` (`tsc --noEmit` + Vite build into untracked `web/dist/shop/` and
+`web/dist/otel/`, served at runtime via `--assets-dir` / `RIZZDB_ASSETS_DIR`, defaulting to
+`web/dist`), and run an interactive headless-browser walkthrough (Playwright + Chrome) capturing
+and visually inspecting screenshots of the key views/interactions with zero console/page errors
+before pushing. Do not commit generated bundles under `web/dist/`.
 
 Source lints and the line count are Rust (`tools/xtask`, tested with the workspace):
 `cargo xtask check-disallowed`, `cargo xtask count-lines`. Scripts are Python; the only shell

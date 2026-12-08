@@ -47,6 +47,21 @@ fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
     let trace_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     {
+        let assets_dir = tempfile::tempdir().expect("assets tempdir");
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::fs::create_dir_all(assets_dir.path().join("otel")).expect("mkdir otel");
+            std::fs::write(
+                assets_dir.path().join("otel/styles.css"),
+                ".otel-app { color: #222; }\n",
+            )
+            .expect("write css");
+            std::fs::write(
+                assets_dir.path().join("otel/app.js"),
+                "window.__OTEL_TEST__ = 1;\n",
+            )
+            .expect("write js");
+        }
         let db = Arc::new(
             Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"),
         );
@@ -60,7 +75,12 @@ fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
             )
             .expect("init OtelStore"),
         );
-        let srv = OtelHttpServer::bind("127.0.0.1:0", Arc::clone(&store)).expect("bind");
+        let srv = OtelHttpServer::bind_with_assets(
+            "127.0.0.1:0",
+            Arc::clone(&store),
+            assets_dir.path().to_path_buf(),
+        )
+        .expect("bind");
         let base = format!("http://{}", srv.local_addr());
 
         // 1. Ingest traces (2 fresh, 1 aged) via standard OTLP/HTTP JSON.
@@ -267,6 +287,20 @@ fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
             .read_to_string()
             .expect("html");
         assert!(html.contains("RizzDB Observability"));
+        let css = ureq::get(&format!("{base}/otel.css"))
+            .call()
+            .expect("GET /otel.css")
+            .body_mut()
+            .read_to_string()
+            .expect("css");
+        assert!(css.contains(".otel-app"));
+        let js = ureq::get(&format!("{base}/otel.js"))
+            .call()
+            .expect("GET /otel.js")
+            .body_mut()
+            .read_to_string()
+            .expect("js");
+        assert!(js.contains("__OTEL_TEST__"));
 
         // 9. Enforce retention (1h cutoff) -> removes the 2h-old span, log, and metric point.
         let ret = post_json(
@@ -475,4 +509,56 @@ fn filtered_trace_search_matches_overview_route_across_full_scan_window() {
         "expected filtered query to find target trace: {list}"
     );
     assert_eq!(traces[0]["trace_id"], "deadbeef000000000000000000000001");
+}
+
+#[test]
+fn missing_assets_directory_returns_503_fallback_while_api_stays_up() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_assets = dir.path().join("nonexistent-assets");
+    let db =
+        Arc::new(Database::open_or_create(dir.path(), DatabaseConfig::default()).expect("open db"));
+    let store = Arc::new(
+        OtelStore::new(
+            db,
+            OtelConfig {
+                retention_secs: 0,
+                ..OtelConfig::default()
+            },
+        )
+        .expect("init OtelStore"),
+    );
+    let srv = OtelHttpServer::bind_with_assets("127.0.0.1:0", Arc::clone(&store), missing_assets)
+        .expect("bind");
+    let base = format!("http://{}", srv.local_addr());
+
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    for ui_path in ["/", "/otel.css", "/otel.js"] {
+        let mut resp = agent
+            .get(&format!("{base}{ui_path}"))
+            .call()
+            .expect("request");
+        assert_eq!(resp.status(), 503, "expected 503 for {ui_path}");
+        let body = resp.body_mut().read_to_string().expect("read body");
+        assert!(
+            body.contains("npm run build") && body.contains("RIZZDB_ASSETS_DIR"),
+            "expected actionable fallback message on {ui_path}, got: {body}"
+        );
+    }
+
+    drop(agent);
+
+    let health = get_json(&format!("{base}/api/otel/health"));
+    assert_eq!(health["status"], "ok");
+    let prom = ureq::get(&format!("{base}/metrics"))
+        .call()
+        .expect("GET /metrics")
+        .body_mut()
+        .read_to_string()
+        .expect("prom text");
+    assert!(prom.contains("rizzdb_wal_appended_bytes_total"));
+
+    srv.shutdown();
 }
