@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Pagination } from "../components/Pagination";
+import { ProductIllustration } from "../components/ProductIllustration";
 import { SlideDrawer } from "../components/SlideDrawer";
 import { StatusBadge } from "../components/StatusBadge";
 import { apiJson } from "../lib/api";
@@ -13,7 +14,9 @@ export interface AdminViewProps {
   categories: CategorySchema[];
   refreshNonce: number;
   inspectCustomerId: number | null;
+  editProductId: number | null;
   onInspectCustomer: (userId: number | null) => void;
+  onEditProduct: (productId: number | null) => void;
   onSwitchTab: (tab: AdminTab, nextQuery?: Partial<AdminQueryState>) => void;
   onUpdateQuery: (updater: (cur: AdminQueryState) => AdminQueryState, push?: boolean) => void;
   onOpenOrderDetail: (orderId: number) => void;
@@ -25,6 +28,8 @@ type DashboardWindow = "24h" | "7d" | "30d";
 interface DashboardResp {
   window: DashboardWindow;
   window_start_ms?: number;
+  window_end_ms?: number;
+  online_cutoff_ms?: number;
   bucket_ms?: number;
   kpis: {
     revenue_cents: number;
@@ -41,6 +46,7 @@ interface DashboardResp {
     online_users: number;
     events_5m: number;
     conversion_pct: number;
+    tracked_customers?: number;
     tracked_sessions: number;
     pending_fulfillment: number;
     low_stock_count: number;
@@ -74,6 +80,7 @@ interface DashboardResp {
   funnel: {
     key: string;
     stage: string;
+    customers?: number;
     sessions: number;
     events: number;
     pct: number;
@@ -111,7 +118,10 @@ interface AdminProductsResp extends CursorPageMeta {
 }
 
 interface AdminProductDetailResp {
-  product: AdminProductRow & { tags?: string };
+  product: AdminProductRow & {
+    tags?: string;
+    specs?: Record<string, string | number | boolean>;
+  };
   sales: {
     units_7d: number;
     revenue_7d_cents: number;
@@ -141,9 +151,12 @@ interface AdminProductDetailResp {
   }[];
   warehouses: { id: number; code: string; name: string; city: string }[];
   colors: { name: string; hex: string }[];
+  brands?: string[];
+  warranties?: number[];
 }
 
 interface AdminOrdersResp extends CursorPageMeta {
+  total_revenue_cents?: number;
   orders: {
     id: number;
     user_id: number;
@@ -460,13 +473,16 @@ export function AdminView({
   categories,
   refreshNonce,
   inspectCustomerId,
+  editProductId,
   onInspectCustomer,
+  onEditProduct,
   onSwitchTab,
   onUpdateQuery,
   onOpenOrderDetail,
   onToast,
 }: AdminViewProps) {
   const setInspectCustomerId = onInspectCustomer;
+  const setEditProductId = onEditProduct;
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -492,23 +508,61 @@ export function AdminView({
   const [ordersData, setOrdersData] = useState<AdminOrdersResp | null>(null);
   const [customersData, setCustomersData] = useState<AdminUsersResp | null>(null);
 
-  // Product Editor Drawer state (accessible from Dashboard Top Products OR Products tab!)
-  const [editProductId, setEditProductId] = useState<number | null>(null);
+  // Product Editor Drawer state (accessible from Dashboard, Products, Order Detail, Customer 360°)
   const [prodDetail, setProdDetail] = useState<AdminProductDetailResp | null>(null);
   const [loadingProdDetail, setLoadingProdDetail] = useState(false);
+  const [editSku, setEditSku] = useState("");
   const [editName, setEditName] = useState("");
+  const [editCategoryId, setEditCategoryId] = useState(1);
+  const [editBrand, setEditBrand] = useState("");
   const [editPriceDollars, setEditPriceDollars] = useState("");
   const [editWarranty, setEditWarranty] = useState("24");
   const [editColor, setEditColor] = useState("");
+  const [editTags, setEditTags] = useState("");
+  const [editSpecs, setEditSpecs] = useState<Record<string, string | number | boolean>>({});
   const [editStockDelta, setEditStockDelta] = useState("0");
   const [editWarehouse, setEditWarehouse] = useState(1);
   const [editReason, setEditReason] = useState("supplier_delivery");
   const [savingProduct, setSavingProduct] = useState(false);
 
-  // Customer 360° Drawer state (accessible from Customers tab, Orders tab, or Order Detail drawer!)
+  // Customer 360° Drawer state (accessible from Customers, Orders, Order Detail, Product Reviews)
   const [custDetail, setCustDetail] = useState<AdminCustomerDetailResp | null>(null);
   const [loadingCustDetail, setLoadingCustDetail] = useState(false);
-  const [custDrawerTab, setCustDrawerTab] = useState<"orders" | "events">("orders");
+  const [custDrawerTab, setCustDrawerTab] = useState<"orders" | "events" | "edit">("orders");
+  const [editCustName, setEditCustName] = useState("");
+  const [editCustEmail, setEditCustEmail] = useState("");
+  const [editCustCity, setEditCustCity] = useState("");
+  const [editCustCountry, setEditCustCountry] = useState("");
+  const [editCustAddress, setEditCustAddress] = useState("");
+  const [editCustRole, setEditCustRole] = useState("customer");
+  const [editCustStatus, setEditCustStatus] = useState("active");
+  const [editCustTier, setEditCustTier] = useState("bronze");
+  const [savingCustomer, setSavingCustomer] = useState(false);
+
+  const buildSpecsForCategory = (
+    catId: number,
+    existing: Record<string, string | number | boolean> = {},
+  ): Record<string, string | number | boolean> => {
+    const schema = categories.find((c) => c.id === catId);
+    if (!schema) return { ...existing };
+    const next: Record<string, string | number | boolean> = {};
+    for (const tf of schema.text_facets) {
+      const k = tf.path || tf.key;
+      const cur = existing[k];
+      next[k] = typeof cur === "string" && cur.length > 0 ? cur : tf.values[0] || "";
+    }
+    for (const nf of schema.num_facets) {
+      const k = nf.path || nf.key;
+      const cur = existing[k];
+      next[k] = typeof cur === "number" && !Number.isNaN(cur) ? cur : nf.min;
+    }
+    for (const bf of schema.bool_facets) {
+      const k = bf.path || bf.key;
+      const cur = existing[k];
+      next[k] = typeof cur === "boolean" ? cur : false;
+    }
+    return next;
+  };
 
   const buildListUrl = (targetTab: AdminTab, afterCursor?: string) => {
     if (targetTab === "products") {
@@ -535,6 +589,7 @@ export function AdminView({
     if (query.online) qs.set("online", "1");
     if (query.event) qs.set("event", query.event);
     if (query.from_ms !== null) qs.set("from_ms", String(query.from_ms));
+    if (query.to_ms !== null) qs.set("to_ms", String(query.to_ms));
     return `/api/customers?${qs.toString()}`;
   };
 
@@ -669,10 +724,15 @@ export function AdminView({
     try {
       const d = await apiJson<AdminProductDetailResp>(`/api/products/${id}?view=manage`);
       setProdDetail(d);
+      setEditSku(d.product.sku);
       setEditName(d.product.name);
+      setEditCategoryId(d.product.category_id);
+      setEditBrand(d.product.brand);
       setEditPriceDollars((d.product.price_cents / 100).toFixed(2));
       setEditWarranty(String(d.product.warranty_months ?? 24));
       setEditColor(d.product.color);
+      setEditTags(d.product.tags || "");
+      setEditSpecs(buildSpecsForCategory(d.product.category_id, d.product.specs || {}));
       setEditStockDelta("0");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Could not load product");
@@ -689,29 +749,33 @@ export function AdminView({
     void loadProductDetail(editProductId);
   }, [editProductId]);
 
+  const loadCustomerDetail = async (id: number) => {
+    setLoadingCustDetail(true);
+    try {
+      const d = await apiJson<AdminCustomerDetailResp>(`/api/customers/${id}`);
+      setCustDetail(d);
+      setEditCustName(d.customer.name);
+      setEditCustEmail(d.customer.email);
+      setEditCustCity(d.customer.city);
+      setEditCustCountry(d.customer.country);
+      setEditCustAddress(d.customer.address);
+      setEditCustRole(d.customer.role);
+      setEditCustStatus(d.customer.status);
+      setEditCustTier(d.customer.loyalty_tier);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Could not load customer");
+      setInspectCustomerId(null);
+    } finally {
+      setLoadingCustDetail(false);
+    }
+  };
+
   // Load Customer 360° Drawer
   useEffect(() => {
     if (inspectCustomerId === null) {
       return;
     }
-    let cancelled = false;
-    setLoadingCustDetail(true);
-    apiJson<AdminCustomerDetailResp>(`/api/customers/${inspectCustomerId}`)
-      .then((d) => {
-        if (!cancelled) setCustDetail(d);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          onToast(err instanceof Error ? err.message : "Could not load customer");
-          setInspectCustomerId(null);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingCustDetail(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+    void loadCustomerDetail(inspectCustomerId);
   }, [inspectCustomerId]);
 
   const handleSaveProduct = async (e: Event) => {
@@ -723,17 +787,22 @@ export function AdminView({
       return;
     }
     const stockDelta = parseInt(editStockDelta, 10) || 0;
-    const warranty = parseInt(editWarranty, 10) || 24;
+    const warranty = parseInt(editWarranty, 10);
     setSavingProduct(true);
     try {
       await apiJson(`/api/products/${editProductId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          sku: editSku.trim(),
           name: editName.trim(),
+          category_id: editCategoryId,
+          brand: editBrand.trim(),
           price_cents: priceCents,
-          warranty_months: warranty,
+          warranty_months: Number.isNaN(warranty) ? 24 : warranty,
           color: editColor,
+          tags: editTags.trim(),
+          specs: editSpecs,
           stock_delta: stockDelta,
           warehouse_id: editWarehouse,
           reason: editReason.trim() || "catalog_edit",
@@ -750,6 +819,35 @@ export function AdminView({
       onToast(err instanceof Error ? err.message : "Failed to save product");
     } finally {
       setSavingProduct(false);
+    }
+  };
+
+  const handleSaveCustomer = async (e: Event) => {
+    e.preventDefault();
+    if (inspectCustomerId === null || savingCustomer) return;
+    setSavingCustomer(true);
+    try {
+      await apiJson(`/api/customers/${inspectCustomerId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: editCustName.trim(),
+          email: editCustEmail.trim(),
+          city: editCustCity.trim(),
+          country: editCustCountry.trim(),
+          address: editCustAddress.trim(),
+          role: editCustRole,
+          status: editCustStatus,
+          loyalty_tier: editCustTier,
+        }),
+      });
+      onToast(`Saved changes to customer #${inspectCustomerId}.`);
+      await loadCustomerDetail(inspectCustomerId);
+      setLocalNonce((n) => n + 1);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save customer");
+    } finally {
+      setSavingCustomer(false);
     }
   };
 
@@ -794,10 +892,16 @@ export function AdminView({
                   type="button"
                   class="online-badge online-badge-btn"
                   title="View active customers in the last 5 minutes"
-                  onClick={() => onSwitchTab("customers", { online: true })}
+                  onClick={() =>
+                    onSwitchTab("customers", {
+                      online: true,
+                      from_ms: dashboard.online_cutoff_ms ?? null,
+                      to_ms: dashboard.window_end_ms ?? null,
+                    })
+                  }
                 >
                   <span class="online-dot" />
-                  <strong>{fmtInt(dashboard.kpis.online_sessions)}</strong> online now →
+                  <strong>{fmtInt(dashboard.kpis.online_users)}</strong> online now →
                 </button>
               )}
               <div class="segmented-ctrl" role="group" aria-label="Time window">
@@ -850,8 +954,14 @@ export function AdminView({
                 <button
                   type="button"
                   class="kpi-card kpi-clickable"
-                  title={`View orders in the last ${dashWin}`}
-                  onClick={() => onSwitchTab("orders", { from_ms: dashboard.window_start_ms ?? null })}
+                  title={`View active (non-cancelled) orders in the last ${dashWin}`}
+                  onClick={() =>
+                    onSwitchTab("orders", {
+                      status: "active",
+                      from_ms: dashboard.window_start_ms ?? null,
+                      to_ms: dashboard.window_end_ms ?? null,
+                    })
+                  }
                 >
                   <div class="kpi-label">Revenue ({dashWin}) <span class="kpi-drill-hint">→</span></div>
                   <div class="kpi-val">{fmtMoney(dashboard.kpis.revenue_cents)}</div>
@@ -862,8 +972,14 @@ export function AdminView({
                 <button
                   type="button"
                   class="kpi-card kpi-clickable"
-                  title={`View orders in the last ${dashWin}`}
-                  onClick={() => onSwitchTab("orders", { from_ms: dashboard.window_start_ms ?? null })}
+                  title={`View active (non-cancelled) orders in the last ${dashWin}`}
+                  onClick={() =>
+                    onSwitchTab("orders", {
+                      status: "active",
+                      from_ms: dashboard.window_start_ms ?? null,
+                      to_ms: dashboard.window_end_ms ?? null,
+                    })
+                  }
                 >
                   <div class="kpi-label">Orders ({dashWin}) <span class="kpi-drill-hint">→</span></div>
                   <div class="kpi-val">{fmtInt(dashboard.kpis.orders)}</div>
@@ -882,12 +998,19 @@ export function AdminView({
                   type="button"
                   class="kpi-card kpi-clickable"
                   title="View active online customers"
-                  onClick={() => onSwitchTab("customers", { online: true })}
+                  onClick={() =>
+                    onSwitchTab("customers", {
+                      online: true,
+                      from_ms: dashboard.online_cutoff_ms ?? null,
+                      to_ms: dashboard.window_end_ms ?? null,
+                    })
+                  }
                 >
                   <div class="kpi-label">Online &amp; Conversion <span class="kpi-drill-hint">→</span></div>
-                  <div class="kpi-val">{fmtInt(dashboard.kpis.online_sessions)} online</div>
+                  <div class="kpi-val">{fmtInt(dashboard.kpis.online_users)} online</div>
                   <div class="kpi-sub">
-                    {Number(dashboard.kpis.conversion_pct || 0).toFixed(1)}% funnel conv ·{" "}
+                    {fmtInt(dashboard.kpis.online_sessions)} sessions ·{" "}
+                    {Number(dashboard.kpis.conversion_pct || 0).toFixed(1)}% conv ·{" "}
                     {fmtInt(dashboard.kpis.events_5m)} events / 5m
                   </div>
                 </button>
@@ -913,7 +1036,7 @@ export function AdminView({
                   windowKey={dashWin}
                   onSelectBucket={(tsMs) => {
                     const spanMs = dashboard.bucket_ms || (dashWin === "24h" ? 3_600_000 : 86_400_000);
-                    onSwitchTab("orders", { from_ms: tsMs, to_ms: tsMs + spanMs });
+                    onSwitchTab("orders", { status: "active", from_ms: tsMs, to_ms: tsMs + spanMs });
                   }}
                 />
               </div>
@@ -923,7 +1046,7 @@ export function AdminView({
                 <div class="card">
                   <div class="card-head">
                     <h3>Top Categories ({dashWin})</h3>
-                    <span class="muted">click to filter products</span>
+                    <span class="muted">click to browse category SKUs</span>
                   </div>
                   <div class="cat-bars-list">
                     {dashboard.top_categories.map((c) => (
@@ -973,7 +1096,18 @@ export function AdminView({
                             <td>
                               <strong>{p.name}</strong>
                               <div class="muted" style={{ fontSize: "11.5px" }}>
-                                <code>{p.sku}</code> · {p.category_name.split(" & ")[0]}
+                                <code>{p.sku}</code> ·{" "}
+                                <button
+                                  type="button"
+                                  class="link-btn"
+                                  style={{ fontSize: "11.5px" }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onSwitchTab("products", { category: p.category_id });
+                                  }}
+                                >
+                                  {p.category_name.split(" & ")[0]}
+                                </button>
                               </div>
                             </td>
                             <td style={{ textAlign: "right" }}><strong>{fmtInt(p.units_sold)}</strong></td>
@@ -997,7 +1131,8 @@ export function AdminView({
                   <div class="card-head">
                     <h3>Storefront Conversion Funnel ({dashWin})</h3>
                     <span class="muted">
-                      {fmtInt(dashboard.kpis.tracked_sessions)} sessions · click stage to drill down
+                      {fmtInt(dashboard.kpis.tracked_customers ?? dashboard.kpis.tracked_sessions)}{" "}
+                      customers · click stage to drill down
                     </span>
                   </div>
                   <div class="pa-funnel">
@@ -1006,21 +1141,18 @@ export function AdminView({
                         key={st.key}
                         type="button"
                         class="pa-funnel-row is-clickable"
-                        onClick={() => {
-                          if (st.key === "purchase") {
-                            onSwitchTab("orders", { from_ms: dashboard.window_start_ms ?? null });
-                          } else {
-                            onSwitchTab("customers", {
-                              event: st.key,
-                              from_ms: dashboard.window_start_ms ?? null,
-                            });
-                          }
-                        }}
+                        onClick={() =>
+                          onSwitchTab("customers", {
+                            event: st.key,
+                            from_ms: dashboard.window_start_ms ?? null,
+                            to_ms: dashboard.window_end_ms ?? null,
+                          })
+                        }
                       >
                         <div class="pa-funnel-meta">
                           <strong>{st.stage}</strong>
                           <span class="muted">
-                            {fmtInt(st.sessions)} sessions · {fmtInt(st.events)} events ({st.pct}%)
+                            {fmtInt(st.customers ?? st.sessions)} customers · {fmtInt(st.sessions)} sessions ({st.pct}%)
                           </span>
                         </div>
                         <div class="pa-bar-track">
@@ -1037,10 +1169,16 @@ export function AdminView({
                     <button
                       type="button"
                       class="online-badge-sm online-badge-btn"
-                      onClick={() => onSwitchTab("customers", { online: true })}
+                      onClick={() =>
+                        onSwitchTab("customers", {
+                          online: true,
+                          from_ms: dashboard.online_cutoff_ms ?? null,
+                          to_ms: dashboard.window_end_ms ?? null,
+                        })
+                      }
                     >
                       <span class="online-dot" />
-                      {fmtInt(dashboard.kpis.online_sessions)} sessions
+                      {fmtInt(dashboard.kpis.online_users)} online
                     </button>
                   </div>
                   {dashboard.active_pages.length === 0 ? (
@@ -1075,7 +1213,7 @@ export function AdminView({
             <div>
               <h1 class="admin-page-title">Catalog &amp; Inventory</h1>
               <p class="muted" style={{ margin: "2px 0 0" }}>
-                Search any product by name, brand, or SKU and click to edit price, stock, or moderate reviews.
+                Search any product by name, brand, or SKU and click to edit all fields, specs, stock, or moderate reviews.
               </p>
             </div>
           </div>
@@ -1187,19 +1325,33 @@ export function AdminView({
                       >
                         <td><code>{p.sku}</code></td>
                         <td>
-                          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                            <span
-                              class="swatch-dot"
-                              style={{ background: p.color_hex }}
-                              title={p.color}
-                            />
+                          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                            <div class="admin-prod-thumb" title={p.color}>
+                              <ProductIllustration
+                                categoryId={p.category_id}
+                                categorySlug={p.category_name}
+                                colorHex={p.color_hex}
+                                size="mini"
+                              />
+                            </div>
                             <div>
                               <strong>{p.name}</strong>
                               <div class="muted" style={{ fontSize: "11.5px" }}>{p.brand} · #{p.id}</div>
                             </div>
                           </div>
                         </td>
-                        <td class="muted">{p.category_name.split(" & ")[0]}</td>
+                        <td>
+                          <button
+                            type="button"
+                            class="link-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUpdateQuery((cur) => ({ ...cur, category: p.category_id }), false);
+                            }}
+                          >
+                            {p.category_name.split(" & ")[0]}
+                          </button>
+                        </td>
                         <td style={{ textAlign: "right" }}><strong>{fmtMoney(p.price_cents)}</strong></td>
                         <td style={{ textAlign: "right" }}>
                           <span
@@ -1303,6 +1455,7 @@ export function AdminView({
               {(
                 [
                   ["", "All"],
+                  ["active", "Active"],
                   ["paid,packed", "Awaiting Fulfillment"],
                   ["paid", "Paid"],
                   ["packed", "Packed"],
@@ -1350,7 +1503,11 @@ export function AdminView({
             <div class="card-head">
               <h3>Orders</h3>
               <span class="muted">
-                {ordersData ? `${fmtInt(ordersData.total)} orders` : loading ? "Loading..." : ""}
+                {ordersData
+                  ? `${fmtInt(ordersData.total)} orders${ordersData.total_revenue_cents != null ? ` · ${fmtMoney(ordersData.total_revenue_cents)}` : ""}`
+                  : loading
+                    ? "Loading..."
+                    : ""}
               </span>
             </div>
             <div class="table-wrap">
@@ -1449,7 +1606,7 @@ export function AdminView({
             <div>
               <h1 class="admin-page-title">Customers</h1>
               <p class="muted" style={{ margin: "2px 0 0" }}>
-                Find any customer to inspect their complete purchase history and live behavioral event timeline.
+                Find any customer to inspect their complete purchase history, behavioral timeline, or edit profile details.
               </p>
             </div>
           </div>
@@ -1470,7 +1627,7 @@ export function AdminView({
                 onInput={(e) => setCustInputQ((e.currentTarget as HTMLInputElement).value)}
               />
               <button type="submit" class="btn-primary btn-sm">Search</button>
-              {(query.q || query.role || query.online || query.event || query.from_ms !== null) && (
+              {(query.q || query.role || query.online || query.event || query.from_ms !== null || query.to_ms !== null) && (
                 <button
                   type="button"
                   class="btn-outline btn-sm"
@@ -1484,6 +1641,7 @@ export function AdminView({
                         online: false,
                         event: "",
                         from_ms: null,
+                        to_ms: null,
                       }),
                       false,
                     );
@@ -1508,13 +1666,15 @@ export function AdminView({
             </div>
           </div>
 
-          {(query.online || query.event || query.from_ms !== null) && (
+          {(query.online || query.event || query.from_ms !== null || query.to_ms !== null) && (
             <div class="drill-chips-bar">
               {query.online && (
                 <button
                   type="button"
                   class="drill-chip drill-chip-green"
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, online: false }), false)}
+                  onClick={() =>
+                    onUpdateQuery((cur) => ({ ...cur, online: false, from_ms: null, to_ms: null }), false)
+                  }
                 >
                   <span class="online-dot" style={{ width: "6px", height: "6px" }} />
                   <span>Online Now (last 5m)</span>
@@ -1526,20 +1686,26 @@ export function AdminView({
                   type="button"
                   class="drill-chip"
                   onClick={() =>
-                    onUpdateQuery((cur) => ({ ...cur, event: "", from_ms: null }), false)
+                    onUpdateQuery((cur) => ({ ...cur, event: "", from_ms: null, to_ms: null }), false)
                   }
                 >
                   <span>Funnel: {FUNNEL_STAGE_LABELS[query.event] || query.event}</span>
                   <span class="drill-chip-x" aria-label="Remove funnel filter">×</span>
                 </button>
               )}
-              {!query.online && query.from_ms !== null && (
+              {!query.online && (query.from_ms !== null || query.to_ms !== null) && (
                 <button
                   type="button"
                   class="drill-chip"
-                  onClick={() => onUpdateQuery((cur) => ({ ...cur, from_ms: null }), false)}
+                  onClick={() => onUpdateQuery((cur) => ({ ...cur, from_ms: null, to_ms: null }), false)}
                 >
-                  <span>Since {fmtDateTimeShort(query.from_ms)}</span>
+                  <span>
+                    {query.from_ms !== null && query.to_ms !== null
+                      ? `${fmtDateTimeShort(query.from_ms)} – ${fmtDateTimeShort(query.to_ms)}`
+                      : query.from_ms !== null
+                        ? `Since ${fmtDateTimeShort(query.from_ms)}`
+                        : `Until ${fmtDateTimeShort(query.to_ms)}`}
+                  </span>
                   <span class="drill-chip-x" aria-label="Remove date filter">×</span>
                 </button>
               )}
@@ -1639,7 +1805,18 @@ export function AdminView({
                 {prodDetail && (
                   <div class="muted" style={{ fontSize: "12px", marginTop: "2px" }}>
                     <code>{prodDetail.product.sku}</code> · {prodDetail.product.brand} ·{" "}
-                    {prodDetail.product.category_name}
+                    <button
+                      type="button"
+                      class="link-btn"
+                      style={{ fontSize: "12px" }}
+                      onClick={() => {
+                        const cid = prodDetail.product.category_id;
+                        setEditProductId(null);
+                        onSwitchTab("products", { category: cid });
+                      }}
+                    >
+                      {prodDetail.product.category_name}
+                    </button>
                   </div>
                 )}
               </div>
@@ -1656,26 +1833,48 @@ export function AdminView({
             <div class="admin-drawer-body">
               {loadingProdDetail || !prodDetail ? (
                 <p class="muted">Loading product details...</p>
-              ) : (
+              ) : (() => {
+                const editCatSchema = categories.find((c) => c.id === editCategoryId) || null;
+                const editColorHex =
+                  prodDetail.colors.find((c) => c.name === editColor)?.hex ||
+                  prodDetail.product.color_hex;
+                const brandOptions = Array.from(
+                  new Set([
+                    ...(prodDetail.brands || []),
+                    prodDetail.product.brand,
+                    editBrand,
+                  ].filter(Boolean)),
+                );
+                return (
                 <>
-                  {/* Product Sales Summary */}
-                  <div class="drawer-stat-grid">
-                    <div class="drawer-stat">
-                      <span class="muted">7d Sales</span>
-                      <strong>{fmtMoney(prodDetail.sales.revenue_7d_cents)}</strong>
-                      <span class="muted">{fmtInt(prodDetail.sales.units_7d)} units</span>
+                  {/* Live Product Illustration + Sales Summary */}
+                  <div class="drawer-prod-hero">
+                    <div class="drawer-prod-visual">
+                      <ProductIllustration
+                        categoryId={editCategoryId}
+                        categorySlug={editCatSchema?.name || prodDetail.product.category_name}
+                        colorHex={editColorHex}
+                        size="card"
+                      />
                     </div>
-                    <div class="drawer-stat">
-                      <span class="muted">30d Sales</span>
-                      <strong>{fmtMoney(prodDetail.sales.revenue_30d_cents)}</strong>
-                      <span class="muted">{fmtInt(prodDetail.sales.units_30d)} units</span>
-                    </div>
-                    <div class="drawer-stat">
-                      <span class="muted">In Stock</span>
-                      <strong style={{ color: prodDetail.product.stock <= 10 ? "#dc2626" : "#15803d" }}>
-                        {fmtInt(prodDetail.product.stock)} units
-                      </strong>
-                      <span class="muted">★ {(prodDetail.product.rating_tenths / 10).toFixed(1)}</span>
+                    <div class="drawer-stat-grid" style={{ flex: 1, marginBottom: 0 }}>
+                      <div class="drawer-stat">
+                        <span class="muted">7d Sales</span>
+                        <strong>{fmtMoney(prodDetail.sales.revenue_7d_cents)}</strong>
+                        <span class="muted">{fmtInt(prodDetail.sales.units_7d)} units</span>
+                      </div>
+                      <div class="drawer-stat">
+                        <span class="muted">30d Sales</span>
+                        <strong>{fmtMoney(prodDetail.sales.revenue_30d_cents)}</strong>
+                        <span class="muted">{fmtInt(prodDetail.sales.units_30d)} units</span>
+                      </div>
+                      <div class="drawer-stat">
+                        <span class="muted">In Stock</span>
+                        <strong style={{ color: prodDetail.product.stock <= 10 ? "#dc2626" : "#15803d" }}>
+                          {fmtInt(prodDetail.product.stock)} units
+                        </strong>
+                        <span class="muted">★ {(prodDetail.product.rating_tenths / 10).toFixed(1)}</span>
+                      </div>
                     </div>
                   </div>
 
@@ -1691,6 +1890,43 @@ export function AdminView({
                         required
                       />
                     </label>
+                    <div class="drawer-form-row">
+                      <label class="admin-field">
+                        <span>SKU</span>
+                        <input
+                          type="text"
+                          value={editSku}
+                          onInput={(e) => setEditSku((e.currentTarget as HTMLInputElement).value)}
+                          required
+                        />
+                      </label>
+                      <label class="admin-field">
+                        <span>Brand / Manufacturer</span>
+                        <select
+                          value={editBrand}
+                          onChange={(e) => setEditBrand((e.currentTarget as HTMLSelectElement).value)}
+                        >
+                          {brandOptions.map((b) => (
+                            <option key={b} value={b}>{b}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label class="admin-field">
+                        <span>Category</span>
+                        <select
+                          value={String(editCategoryId)}
+                          onChange={(e) => {
+                            const nextCat = parseInt((e.currentTarget as HTMLSelectElement).value, 10);
+                            setEditCategoryId(nextCat);
+                            setEditSpecs((prev) => buildSpecsForCategory(nextCat, prev));
+                          }}
+                        >
+                          {categories.map((c) => (
+                            <option key={c.id} value={String(c.id)}>{c.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
                     <div class="drawer-form-row">
                       <label class="admin-field">
                         <span>Price (USD)</span>
@@ -1725,6 +1961,88 @@ export function AdminView({
                         </select>
                       </label>
                     </div>
+
+                    <label class="admin-field">
+                      <span>Search Tags</span>
+                      <input
+                        type="text"
+                        value={editTags}
+                        onInput={(e) => setEditTags((e.currentTarget as HTMLInputElement).value)}
+                        placeholder="Space-separated keywords..."
+                      />
+                    </label>
+
+                    {editCatSchema && (
+                      <div class="drawer-specs-box">
+                        <div class="drawer-specs-title">
+                          Technical Specifications ({editCatSchema.name.split(" & ")[0]})
+                        </div>
+                        <div class="drawer-specs-grid">
+                          {editCatSchema.text_facets.map((tf) => {
+                            const specKey = tf.path || tf.key;
+                            const val = String(editSpecs[specKey] ?? tf.values[0] ?? "");
+                            const opts = tf.values.includes(val) || !val ? tf.values : [val, ...tf.values];
+                            return (
+                              <label key={specKey} class="admin-field">
+                                <span>{tf.label}</span>
+                                <select
+                                  value={val}
+                                  onChange={(e) => {
+                                    const v = (e.currentTarget as HTMLSelectElement).value;
+                                    setEditSpecs((prev) => ({ ...prev, [specKey]: v }));
+                                  }}
+                                >
+                                  {opts.map((opt) => (
+                                    <option key={opt} value={opt}>{opt}</option>
+                                  ))}
+                                </select>
+                              </label>
+                            );
+                          })}
+                          {editCatSchema.num_facets.map((nf) => {
+                            const specKey = nf.path || nf.key;
+                            const val = editSpecs[specKey] ?? nf.min;
+                            return (
+                              <label key={specKey} class="admin-field">
+                                <span>{nf.label} ({nf.unit})</span>
+                                <input
+                                  type="number"
+                                  value={String(val)}
+                                  onInput={(e) => {
+                                    const parsed = parseInt((e.currentTarget as HTMLInputElement).value, 10);
+                                    setEditSpecs((prev) => ({
+                                      ...prev,
+                                      [specKey]: Number.isNaN(parsed) ? 0 : parsed,
+                                    }));
+                                  }}
+                                />
+                              </label>
+                            );
+                          })}
+                        </div>
+                        {editCatSchema.bool_facets.length > 0 && (
+                          <div class="drawer-bool-row">
+                            {editCatSchema.bool_facets.map((bf) => {
+                              const specKey = bf.path || bf.key;
+                              const checked = Boolean(editSpecs[specKey]);
+                              return (
+                                <label key={specKey} class="drawer-bool-check">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      const next = (e.currentTarget as HTMLInputElement).checked;
+                                      setEditSpecs((prev) => ({ ...prev, [specKey]: next }));
+                                    }}
+                                  />
+                                  <span>{bf.label}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     <div class="drawer-form-row">
                       <label class="admin-field">
@@ -1784,7 +2102,22 @@ export function AdminView({
                               {m.delta_qty > 0 ? `+${m.delta_qty}` : m.delta_qty}
                             </span>
                             <span class="tier-pill">{m.warehouse_code}</span>
-                            <span style={{ flex: 1 }}>{m.reason.replace(/_/g, " ")}</span>
+                            <span style={{ flex: 1 }}>
+                              {m.reason.replace(/_/g, " ")}
+                              {m.ref_order_id > 0 && (
+                                <>
+                                  {" · "}
+                                  <button
+                                    type="button"
+                                    class="link-btn"
+                                    style={{ fontSize: "12px", fontWeight: 600 }}
+                                    onClick={() => onOpenOrderDetail(m.ref_order_id)}
+                                  >
+                                    Order #{m.ref_order_id} →
+                                  </button>
+                                </>
+                              )}
+                            </span>
                             <span class="muted">{fmtDateShort(m.created_at_ms)}</span>
                           </div>
                         ))}
@@ -1829,14 +2162,31 @@ export function AdminView({
                               </div>
                             </div>
                             <p class="muted" style={{ margin: "4px 0" }}>{rv.body}</p>
-                            <div class="muted" style={{ fontSize: "11.5px" }}>{rv.user_name}</div>
+                            <div class="muted" style={{ fontSize: "11.5px", display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                              <button
+                                type="button"
+                                class="link-btn"
+                                style={{ fontSize: "11.5px", fontWeight: 600 }}
+                                title="Open customer 360° profile"
+                                onClick={() => {
+                                  setEditProductId(null);
+                                  setCustDrawerTab("orders");
+                                  setInspectCustomerId(rv.user_id);
+                                }}
+                              >
+                                {rv.user_name} →
+                              </button>
+                              {rv.verified_purchase && <span>· Verified Purchase</span>}
+                              {rv.created_at_ms > 0 && <span>· {fmtDateShort(rv.created_at_ms)}</span>}
+                            </div>
                           </div>
                         ))}
                       </div>
                     )}
                   </div>
                 </>
-              )}
+                );
+              })()}
             </div>
       </SlideDrawer>
 
@@ -1911,6 +2261,13 @@ export function AdminView({
                     >
                       Event Timeline ({custDetail.events.length})
                     </button>
+                    <button
+                      type="button"
+                      class={`drawer-tab${custDrawerTab === "edit" ? " active" : ""}`}
+                      onClick={() => setCustDrawerTab("edit")}
+                    >
+                      Edit Profile
+                    </button>
                   </div>
 
                   {custDrawerTab === "orders" ? (
@@ -1959,21 +2316,163 @@ export function AdminView({
                         ))}
                       </div>
                     )
-                  ) : custDetail.events.length === 0 ? (
-                    <p class="muted">No tracked storefront events for this customer yet.</p>
+                  ) : custDrawerTab === "events" ? (
+                    custDetail.events.length === 0 ? (
+                      <p class="muted">No tracked storefront events for this customer yet.</p>
+                    ) : (
+                      <div class="event-timeline">
+                        {custDetail.events.map((ev) => {
+                          const info = describeEvent(ev);
+                          return (
+                            <div key={ev.id} class="event-tl-row">
+                              <span class="event-tl-time">{fmtDateTime(ev.created_at_ms)}</span>
+                              <span class={`ev-pill ${info.cls}`}>{info.badge}</span>
+                              <span class="event-tl-desc">
+                                {info.summary}
+                                {ev.order_id > 0 && (
+                                  <>
+                                    {" · "}
+                                    <button
+                                      type="button"
+                                      class="link-btn"
+                                      style={{ fontSize: "12px", fontWeight: 600 }}
+                                      onClick={() => onOpenOrderDetail(ev.order_id)}
+                                    >
+                                      Order #{ev.order_id} →
+                                    </button>
+                                  </>
+                                )}
+                                {ev.product_id > 0 && (
+                                  <>
+                                    {" · "}
+                                    <button
+                                      type="button"
+                                      class="link-btn"
+                                      style={{ fontSize: "12px", fontWeight: 600 }}
+                                      onClick={() => {
+                                        setInspectCustomerId(null);
+                                        setEditProductId(ev.product_id);
+                                      }}
+                                    >
+                                      Product #{ev.product_id} →
+                                    </button>
+                                  </>
+                                )}
+                                {ev.category_id > 0 && ev.product_id === 0 && ev.order_id === 0 && (
+                                  <>
+                                    {" · "}
+                                    <button
+                                      type="button"
+                                      class="link-btn"
+                                      style={{ fontSize: "12px", fontWeight: 600 }}
+                                      onClick={() => {
+                                        setInspectCustomerId(null);
+                                        onSwitchTab("products", { category: ev.category_id });
+                                      }}
+                                    >
+                                      Category →
+                                    </button>
+                                  </>
+                                )}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )
                   ) : (
-                    <div class="event-timeline">
-                      {custDetail.events.map((ev) => {
-                        const info = describeEvent(ev);
-                        return (
-                          <div key={ev.id} class="event-tl-row">
-                            <span class="event-tl-time">{fmtDateTime(ev.created_at_ms)}</span>
-                            <span class={`ev-pill ${info.cls}`}>{info.badge}</span>
-                            <span class="event-tl-desc">{info.summary}</span>
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <form class="drawer-form" onSubmit={handleSaveCustomer}>
+                      <h4 class="drawer-section-title">Edit Customer Profile</h4>
+                      <div class="drawer-form-row drawer-form-row-2">
+                        <label class="admin-field">
+                          <span>Full Name</span>
+                          <input
+                            type="text"
+                            value={editCustName}
+                            onInput={(e) => setEditCustName((e.currentTarget as HTMLInputElement).value)}
+                            required
+                          />
+                        </label>
+                        <label class="admin-field">
+                          <span>Email</span>
+                          <input
+                            type="email"
+                            value={editCustEmail}
+                            onInput={(e) => setEditCustEmail((e.currentTarget as HTMLInputElement).value)}
+                            required
+                          />
+                        </label>
+                      </div>
+                      <div class="drawer-form-row drawer-form-row-2">
+                        <label class="admin-field">
+                          <span>City</span>
+                          <input
+                            type="text"
+                            value={editCustCity}
+                            onInput={(e) => setEditCustCity((e.currentTarget as HTMLInputElement).value)}
+                            required
+                          />
+                        </label>
+                        <label class="admin-field">
+                          <span>Country</span>
+                          <input
+                            type="text"
+                            value={editCustCountry}
+                            onInput={(e) => setEditCustCountry((e.currentTarget as HTMLInputElement).value)}
+                            required
+                          />
+                        </label>
+                      </div>
+                      <label class="admin-field">
+                        <span>Shipping Address</span>
+                        <input
+                          type="text"
+                          value={editCustAddress}
+                          onInput={(e) => setEditCustAddress((e.currentTarget as HTMLInputElement).value)}
+                          required
+                        />
+                      </label>
+                      <div class="drawer-form-row">
+                        <label class="admin-field">
+                          <span>Role</span>
+                          <select
+                            value={editCustRole}
+                            onChange={(e) => setEditCustRole((e.currentTarget as HTMLSelectElement).value)}
+                          >
+                            <option value="customer">Customer</option>
+                            <option value="staff">Staff</option>
+                            <option value="admin">Admin</option>
+                          </select>
+                        </label>
+                        <label class="admin-field">
+                          <span>Status</span>
+                          <select
+                            value={editCustStatus}
+                            onChange={(e) => setEditCustStatus((e.currentTarget as HTMLSelectElement).value)}
+                          >
+                            <option value="active">Active</option>
+                            <option value="suspended">Suspended</option>
+                          </select>
+                        </label>
+                        <label class="admin-field">
+                          <span>Loyalty Tier</span>
+                          <select
+                            value={editCustTier}
+                            onChange={(e) => setEditCustTier((e.currentTarget as HTMLSelectElement).value)}
+                          >
+                            <option value="bronze">Bronze</option>
+                            <option value="silver">Silver</option>
+                            <option value="gold">Gold</option>
+                            <option value="platinum">Platinum</option>
+                          </select>
+                        </label>
+                      </div>
+                      <div>
+                        <button type="submit" class="btn-primary" disabled={savingCustomer}>
+                          {savingCustomer ? "Saving..." : "Save Customer"}
+                        </button>
+                      </div>
+                    </form>
                   )}
                 </>
               )}

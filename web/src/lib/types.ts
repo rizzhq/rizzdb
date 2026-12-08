@@ -1,5 +1,6 @@
 export interface TextFacetDef {
   key: "s1" | "s2" | "s3" | "s4" | "s5" | "s6";
+  path?: string;
   label: string;
   widget: "checkbox" | "chips" | "radio";
   default_open: boolean;
@@ -8,6 +9,7 @@ export interface TextFacetDef {
 
 export interface NumFacetDef {
   key: "n1" | "n2";
+  path?: string;
   label: string;
   unit: string;
   min: number;
@@ -18,6 +20,7 @@ export interface NumFacetDef {
 
 export interface BoolFacetDef {
   key: "b1" | "b2" | "b3";
+  path?: string;
   label: string;
 }
 

@@ -5,14 +5,91 @@
 #![allow(clippy::disallowed_methods)] // wall-clock latency measurements for UI inspector and OTel
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rizzdb::{Result, Value};
 use serde_json::json;
 
-use crate::seed::{CARRIERS, WAREHOUSES};
+use crate::seed::{BRANDS, CARRIERS, CATEGORIES, WAREHOUSES};
 use crate::shop::{QueryTrace, ShopApp, sql_escape};
+
+/// Editable fields for `PATCH /api/customers/:id`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdminUserUpdate<'a> {
+    /// Updated full name in `users.name`.
+    pub name: Option<&'a str>,
+    /// Updated email address in `users.email`.
+    pub email: Option<&'a str>,
+    /// Updated city in `users.city`.
+    pub city: Option<&'a str>,
+    /// Updated role (`customer` | `staff` | `admin`) in `user_profiles.role`.
+    pub role: Option<&'a str>,
+    /// Updated account status (`active` | `suspended`) in `user_profiles.status`.
+    pub status: Option<&'a str>,
+    /// Updated loyalty tier (`bronze` | `silver` | `gold` | `platinum`).
+    pub loyalty_tier: Option<&'a str>,
+    /// Updated shipping street address in `user_profiles.address`.
+    pub address: Option<&'a str>,
+    /// Updated 2-letter country code in `user_profiles.country`.
+    pub country: Option<&'a str>,
+}
+
+/// Editable fields for `PATCH /api/products/:id`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdminProductUpdate<'a> {
+    /// Updated SKU code.
+    pub sku: Option<&'a str>,
+    /// Updated product title.
+    pub name: Option<&'a str>,
+    /// Updated category ID (`1..=8`).
+    pub category_id: Option<i64>,
+    /// Updated brand / manufacturer name.
+    pub brand: Option<&'a str>,
+    /// Updated finish / color name.
+    pub color: Option<&'a str>,
+    /// Updated warranty in months (`0..=120`).
+    pub warranty_months: Option<i64>,
+    /// Updated price in cents (`> 0`).
+    pub price_cents: Option<i64>,
+    /// Updated searchable tags.
+    pub tags: Option<&'a str>,
+    /// Updated category-specific JSON specification object.
+    pub specs: Option<&'a serde_json::Value>,
+    /// Optional delta applied to `products.stock` and appended to `inventory_movements`.
+    pub stock_delta: Option<i64>,
+    /// Warehouse ID used for the inventory movement when `stock_delta` is non-zero.
+    pub warehouse_id: i64,
+    /// Audit reason recorded in `inventory_movements`.
+    pub reason: &'a str,
+}
+
+fn is_storefront_session(session_id: &str) -> bool {
+    !session_id.is_empty() && !session_id.starts_with("order_")
+}
+
+fn funnel_stage_of(event_type: &str) -> Option<usize> {
+    match event_type {
+        "page_view" => Some(0),
+        "category_select" | "filter_apply" | "search" | "sort_change" => Some(1),
+        "product_view" => Some(2),
+        "add_to_cart" => Some(3),
+        "purchase" => Some(4),
+        _ => None,
+    }
+}
+
+fn funnel_stage_from_key(stage_key: &str) -> Option<usize> {
+    match stage_key {
+        "page_view" => Some(0),
+        "explore" => Some(1),
+        "product_view" => Some(2),
+        "add_to_cart" => Some(3),
+        "purchase" => Some(4),
+        _ => None,
+    }
+}
 
 /// Valid order lifecycle transitions enforced by [`ShopApp::admin_transition_order`].
 pub fn allowed_next_statuses(current: &str) -> &'static [&'static str] {
@@ -855,6 +932,7 @@ impl ShopApp {
         online: bool,
         event: Option<&str>,
         from_ms: Option<i64>,
+        to_ms: Option<i64>,
         after: Option<&str>,
         before: Option<&str>,
         limit: usize,
@@ -879,110 +957,173 @@ impl ShopApp {
                 ));
             }
         }
-        let mut empty_match = false;
         let event_key = event.map(str::trim).filter(|s| !s.is_empty());
+        let mut event_matched_uids: Option<BTreeSet<i64>> = None;
         if online || event_key.is_some() {
-            let cutoff = if online {
-                now_ms() - 300_000
-            } else {
-                from_ms.unwrap_or_else(|| now_ms() - 7 * 86_400_000)
-            };
+            let cutoff = from_ms.unwrap_or_else(|| {
+                if online {
+                    now_ms() - 300_000
+                } else {
+                    now_ms() - 7 * 86_400_000
+                }
+            });
+            let mut ev_conds = vec![format!("created_at_ms >= {cutoff}")];
+            if let Some(to) = to_ms {
+                ev_conds.push(format!("created_at_ms < {to}"));
+            }
             let ev_sql = format!(
-                "SELECT user_id, event_type, created_at_ms \
-                 FROM product_events \
-                 WHERE created_at_ms >= {cutoff} \
-                 ORDER BY created_at_ms DESC LIMIT 20000"
+                "SELECT session_id, user_id, event_type \
+                 FROM product_events{}",
+                join_where(&ev_conds)
             );
             let ev_rs = self.timed_query(&ev_sql, &mut traces)?;
+            let min_stage = event_key.and_then(funnel_stage_from_key);
             let mut matched_uids: BTreeSet<i64> = BTreeSet::new();
             for row in ev_rs.iter() {
                 let uid = row.get_i64("user_id")?.unwrap_or(0);
                 if uid <= 0 {
                     continue;
                 }
+                let sess = row.get_str("session_id")?.unwrap_or("");
+                if !is_storefront_session(sess) {
+                    continue;
+                }
                 let et = row.get_str("event_type")?.unwrap_or("");
-                let ok = match event_key {
-                    None => true,
-                    Some("page_view") => true,
-                    Some("explore") => matches!(
-                        et,
-                        "category_select"
-                            | "filter_apply"
-                            | "search"
-                            | "sort_change"
-                            | "product_view"
-                            | "add_to_cart"
-                            | "purchase"
-                    ),
-                    Some("product_view") => {
-                        matches!(et, "product_view" | "add_to_cart" | "purchase")
-                    }
-                    Some("add_to_cart") => matches!(et, "add_to_cart" | "purchase"),
-                    Some(exact) => et == exact,
+                let ok = match (event_key, min_stage) {
+                    (None, _) => true,
+                    (_, Some(ms)) => funnel_stage_of(et).is_some_and(|st| st >= ms),
+                    (Some(exact), None) => et == exact,
                 };
                 if ok {
                     matched_uids.insert(uid);
-                    if matched_uids.len() >= 500 {
-                        break;
-                    }
                 }
             }
-            if matched_uids.is_empty() {
-                empty_match = true;
-            } else {
-                let in_list: Vec<String> = matched_uids.iter().map(ToString::to_string).collect();
-                conds.push(format!("u.id IN ({})", in_list.join(", ")));
+            if !conds.is_empty() && !matched_uids.is_empty() {
+                let filter_where = join_where(&conds);
+                let u_sql = format!(
+                    "SELECT u.id FROM users u \
+                     JOIN user_profiles up ON up.user_id = u.id{filter_where}"
+                );
+                let u_rs = self.timed_query(&u_sql, &mut traces)?;
+                let mut filtered_uids: BTreeSet<i64> = BTreeSet::new();
+                for row in u_rs.iter() {
+                    if let Some(uid) = row.get_i64("id")?
+                        && matched_uids.contains(&uid)
+                    {
+                        filtered_uids.insert(uid);
+                    }
+                }
+                matched_uids = filtered_uids;
             }
+            event_matched_uids = Some(matched_uids);
         }
-        if empty_match {
-            return Ok(json!({
-                "limit": lim,
-                "total": 0,
-                "has_more": false,
-                "has_prev": false,
-                "next_cursor": serde_json::Value::Null,
-                "prev_cursor": serde_json::Value::Null,
-                "customers": [],
-                "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
-            }));
-        }
-        let where_clause = join_where(&conds);
-        let cnt_sql = format!(
-            "SELECT COUNT(*) AS cnt FROM users u \
-             JOIN user_profiles up ON up.user_id = u.id{where_clause}"
-        );
-        let cnt_rs = self.timed_query(&cnt_sql, &mut traces)?;
-        let total = cnt_rs
-            .iter()
-            .next()
-            .and_then(|r| r.get_i64("cnt").ok().flatten())
-            .unwrap_or(0)
-            .max(0) as usize;
 
-        let mut page_conds = conds;
-        let order_dir = match cursor {
-            CursorMode::First => "ASC",
-            CursorMode::After(id) => {
-                page_conds.push(format!("u.id > {id}"));
-                "ASC"
-            }
-            CursorMode::Before(id) => {
-                page_conds.push(format!("u.id < {id}"));
-                "DESC"
-            }
-        };
-        let page_where = join_where(&page_conds);
-        let fetch_lim = lim + 1;
-        let sql = format!(
-            "SELECT u.id, u.email, u.name, u.city, u.signup_week, \
-                    up.role, up.status, up.loyalty_tier, up.country, up.address \
-             FROM users u \
-             JOIN user_profiles up ON up.user_id = u.id{page_where} \
-             ORDER BY u.id {order_dir} LIMIT {fetch_lim}"
-        );
-        let rs = self.timed_query(&sql, &mut traces)?;
-        let (row_indices, has_more, has_prev) =
-            cursor_row_order(rs.len(), lim, total, cursor.is_after(), cursor.is_before());
+        let (rs, total, row_indices, has_more, has_prev) =
+            if let Some(matched_uids) = event_matched_uids {
+                let total = matched_uids.len();
+                if total == 0 {
+                    return Ok(json!({
+                        "limit": lim,
+                        "total": 0,
+                        "has_more": false,
+                        "has_prev": false,
+                        "next_cursor": serde_json::Value::Null,
+                        "prev_cursor": serde_json::Value::Null,
+                        "customers": [],
+                        "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
+                    }));
+                }
+                let fetch_lim = lim + 1;
+                let (page_ids, order_dir): (Vec<i64>, &str) = match cursor {
+                    CursorMode::First => (
+                        matched_uids.iter().copied().take(fetch_lim).collect(),
+                        "ASC",
+                    ),
+                    CursorMode::After(id) => (
+                        matched_uids
+                            .range((Bound::Excluded(id), Bound::Unbounded))
+                            .copied()
+                            .take(fetch_lim)
+                            .collect(),
+                        "ASC",
+                    ),
+                    CursorMode::Before(id) => (
+                        matched_uids
+                            .range((Bound::Unbounded, Bound::Excluded(id)))
+                            .rev()
+                            .copied()
+                            .take(fetch_lim)
+                            .collect(),
+                        "DESC",
+                    ),
+                };
+                if page_ids.is_empty() {
+                    return Ok(json!({
+                        "limit": lim,
+                        "total": total,
+                        "has_more": false,
+                        "has_prev": cursor.is_after(),
+                        "next_cursor": serde_json::Value::Null,
+                        "prev_cursor": serde_json::Value::Null,
+                        "customers": [],
+                        "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
+                    }));
+                }
+                let in_list: Vec<String> = page_ids.iter().map(ToString::to_string).collect();
+                let sql = format!(
+                    "SELECT u.id, u.email, u.name, u.city, u.signup_week, \
+                            up.role, up.status, up.loyalty_tier, up.country, up.address \
+                     FROM users u \
+                     JOIN user_profiles up ON up.user_id = u.id \
+                     WHERE u.id IN ({}) \
+                     ORDER BY u.id {order_dir}",
+                    in_list.join(", ")
+                );
+                let rs = self.timed_query(&sql, &mut traces)?;
+                let (indices, has_more, has_prev) =
+                    cursor_row_order(rs.len(), lim, total, cursor.is_after(), cursor.is_before());
+                (rs, total, indices, has_more, has_prev)
+            } else {
+                let where_clause = join_where(&conds);
+                let cnt_sql = format!(
+                    "SELECT COUNT(*) AS cnt FROM users u \
+                     JOIN user_profiles up ON up.user_id = u.id{where_clause}"
+                );
+                let cnt_rs = self.timed_query(&cnt_sql, &mut traces)?;
+                let total = cnt_rs
+                    .iter()
+                    .next()
+                    .and_then(|r| r.get_i64("cnt").ok().flatten())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+
+                let mut page_conds = conds;
+                let order_dir = match cursor {
+                    CursorMode::First => "ASC",
+                    CursorMode::After(id) => {
+                        page_conds.push(format!("u.id > {id}"));
+                        "ASC"
+                    }
+                    CursorMode::Before(id) => {
+                        page_conds.push(format!("u.id < {id}"));
+                        "DESC"
+                    }
+                };
+                let page_where = join_where(&page_conds);
+                let fetch_lim = lim + 1;
+                let sql = format!(
+                    "SELECT u.id, u.email, u.name, u.city, u.signup_week, \
+                            up.role, up.status, up.loyalty_tier, up.country, up.address \
+                     FROM users u \
+                     JOIN user_profiles up ON up.user_id = u.id{page_where} \
+                     ORDER BY u.id {order_dir} LIMIT {fetch_lim}"
+                );
+                let rs = self.timed_query(&sql, &mut traces)?;
+                let (indices, has_more, has_prev) =
+                    cursor_row_order(rs.len(), lim, total, cursor.is_after(), cursor.is_before());
+                (rs, total, indices, has_more, has_prev)
+            };
+
         let mut ids = Vec::with_capacity(row_indices.len());
         for &idx in &row_indices {
             if let Some(id) = rs.row(idx).get_i64("id")? {
@@ -1056,25 +1197,23 @@ impl ShopApp {
         }))
     }
 
-    /// Updates a user's role, account status, and/or loyalty tier.
+    /// Updates a customer's profile fields in `users` and `user_profiles` atomically.
     pub fn admin_update_user(
         &self,
         user_id: i64,
-        role: Option<&str>,
-        status: Option<&str>,
-        loyalty_tier: Option<&str>,
+        patch: &AdminUserUpdate<'_>,
     ) -> Result<std::result::Result<serde_json::Value, String>> {
-        if let Some(r) = role
+        if let Some(r) = patch.role
             && !matches!(r, "customer" | "staff" | "admin")
         {
             return Ok(Err(format!("invalid role '{r}'")));
         }
-        if let Some(s) = status
+        if let Some(s) = patch.status
             && !matches!(s, "active" | "suspended")
         {
             return Ok(Err(format!("invalid status '{s}'")));
         }
-        if let Some(t) = loyalty_tier
+        if let Some(t) = patch.loyalty_tier
             && !matches!(t, "bronze" | "silver" | "gold" | "platinum")
         {
             return Ok(Err(format!("invalid loyalty_tier '{t}'")));
@@ -1083,42 +1222,127 @@ impl ShopApp {
         let t0 = Instant::now();
         let mut conn = self.db.connect();
         conn.begin()?;
-        let cur = conn.query(&format!(
-            "SELECT role, status, loyalty_tier FROM user_profiles WHERE user_id = {user_id}"
+        let u_cur = conn.query(&format!(
+            "SELECT name, email, city FROM users WHERE id = {user_id}"
         ))?;
-        if cur.is_empty() {
+        let p_cur = conn.query(&format!(
+            "SELECT role, status, loyalty_tier, address, country FROM user_profiles WHERE user_id = {user_id}"
+        ))?;
+        if u_cur.is_empty() || p_cur.is_empty() {
             let _ = conn.rollback();
             return Ok(Err(format!("user {user_id} not found")));
         }
-        let r0 = cur.row(0);
-        let new_role = role.unwrap_or(r0.get_str("role")?.unwrap_or("customer"));
-        let new_status = status.unwrap_or(r0.get_str("status")?.unwrap_or("active"));
-        let new_tier = loyalty_tier.unwrap_or(r0.get_str("loyalty_tier")?.unwrap_or("bronze"));
+        let ur = u_cur.row(0);
+        let pr = p_cur.row(0);
 
-        let upd = self.db.prepare(
-            "UPDATE user_profiles SET role = $1, status = $2, loyalty_tier = $3 WHERE user_id = $4",
+        let new_name = match patch.name.map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(_) => {
+                let _ = conn.rollback();
+                return Ok(Err("customer name cannot be empty".to_owned()));
+            }
+            None => ur.get_str("name")?.unwrap_or("").to_owned(),
+        };
+        let new_email = match patch.email.map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(_) => {
+                let _ = conn.rollback();
+                return Ok(Err("customer email cannot be empty".to_owned()));
+            }
+            None => ur.get_str("email")?.unwrap_or("").to_owned(),
+        };
+        let new_city = match patch.city.map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(_) => {
+                let _ = conn.rollback();
+                return Ok(Err("customer city cannot be empty".to_owned()));
+            }
+            None => ur.get_str("city")?.unwrap_or("").to_owned(),
+        };
+        let new_role = patch
+            .role
+            .unwrap_or(pr.get_str("role")?.unwrap_or("customer"))
+            .to_owned();
+        let new_status = patch
+            .status
+            .unwrap_or(pr.get_str("status")?.unwrap_or("active"))
+            .to_owned();
+        let new_tier = patch
+            .loyalty_tier
+            .unwrap_or(pr.get_str("loyalty_tier")?.unwrap_or("bronze"))
+            .to_owned();
+        let new_address = patch
+            .address
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    pr.get_str("address")
+                        .ok()
+                        .flatten()
+                        .unwrap_or("")
+                        .to_owned()
+                },
+                ToOwned::to_owned,
+            );
+        let new_country = patch
+            .country
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    pr.get_str("country")
+                        .ok()
+                        .flatten()
+                        .unwrap_or("")
+                        .to_owned()
+                },
+                ToOwned::to_owned,
+            );
+
+        let upd_u = self
+            .db
+            .prepare("UPDATE users SET name = $1, email = $2, city = $3 WHERE id = $4")?;
+        conn.execute_prepared(
+            &upd_u,
+            &[
+                Value::text(&new_name),
+                Value::text(&new_email),
+                Value::text(&new_city),
+                Value::Int64(user_id),
+            ],
+        )?;
+        let upd_p = self.db.prepare(
+            "UPDATE user_profiles SET role = $1, status = $2, loyalty_tier = $3, address = $4, country = $5 WHERE user_id = $6",
         )?;
         conn.execute_prepared(
-            &upd,
+            &upd_p,
             &[
-                Value::text(new_role),
-                Value::text(new_status),
-                Value::text(new_tier),
+                Value::text(&new_role),
+                Value::text(&new_status),
+                Value::text(&new_tier),
+                Value::text(&new_address),
+                Value::text(&new_country),
                 Value::Int64(user_id),
             ],
         )?;
         conn.commit()?;
         let trace = QueryTrace {
             sql: format!(
-                "UPDATE user_profiles SET role='{new_role}', status='{new_status}', loyalty_tier='{new_tier}' WHERE user_id={user_id}"
+                "BEGIN; UPDATE users ({user_id}); UPDATE user_profiles ({user_id}); COMMIT"
             ),
             ms: t0.elapsed().as_secs_f64() * 1_000.0,
             start_unix_ns: crate::otel::unix_ns_at(t0),
-            rows: 1,
+            rows: 2,
             ..Default::default()
         };
         Ok(Ok(json!({
             "user_id": user_id,
+            "name": new_name,
+            "email": new_email,
+            "city": new_city,
+            "country": new_country,
+            "address": new_address,
             "role": new_role,
             "status": new_status,
             "loyalty_tier": new_tier,
@@ -1146,16 +1370,20 @@ impl ShopApp {
         let cursor = parse_i64_cursor(after, before);
         let mut conds = Vec::new();
         if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
-            let parts: Vec<String> = st
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| format!("'{}'", sql_escape(s)))
-                .collect();
-            if parts.len() == 1 {
-                conds.push(format!("o.status = {}", parts[0]));
-            } else if parts.len() > 1 {
-                conds.push(format!("o.status IN ({})", parts.join(", ")));
+            if st == "active" {
+                conds.push("o.status != 'cancelled'".to_owned());
+            } else {
+                let parts: Vec<String> = st
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("'{}'", sql_escape(s)))
+                    .collect();
+                if parts.len() == 1 {
+                    conds.push(format!("o.status = {}", parts[0]));
+                } else if parts.len() > 1 {
+                    conds.push(format!("o.status IN ({})", parts.join(", ")));
+                }
             }
         }
         if let Some(uid) = user_id {
@@ -1217,6 +1445,7 @@ impl ShopApp {
             return Ok(json!({
                 "limit": lim,
                 "total": 0,
+                "total_revenue_cents": 0,
                 "has_more": false,
                 "has_prev": false,
                 "next_cursor": serde_json::Value::Null,
@@ -1231,14 +1460,20 @@ impl ShopApp {
         }
 
         let where_clause = join_where(&conds);
-        let cnt_sql = format!("SELECT COUNT(*) AS cnt FROM orders o{where_clause}");
+        let cnt_sql = format!(
+            "SELECT COUNT(*) AS cnt, SUM(o.total_cents) AS rev FROM orders o{where_clause}"
+        );
         let cnt_rs = self.timed_query(&cnt_sql, &mut traces)?;
-        let total = cnt_rs
-            .iter()
-            .next()
+        let cnt_row = cnt_rs.iter().next();
+        let total = cnt_row
+            .as_ref()
             .and_then(|r| r.get_i64("cnt").ok().flatten())
             .unwrap_or(0)
             .max(0) as usize;
+        let total_revenue_cents = cnt_row
+            .as_ref()
+            .and_then(|r| r.get_i64("rev").ok().flatten())
+            .unwrap_or(0);
 
         let mut page_conds = conds;
         let order_dir = match cursor {
@@ -1336,6 +1571,7 @@ impl ShopApp {
         Ok(json!({
             "limit": lim,
             "total": total,
+            "total_revenue_cents": total_revenue_cents,
             "has_more": has_more,
             "has_prev": has_prev,
             "next_cursor": next_cursor,
@@ -2565,7 +2801,7 @@ impl ShopApp {
     /// online session activity from `product_events`.
     pub fn admin_dashboard(&self, window: &str) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
-        let now = now_ms();
+        let cur_end = now_ms() + 1;
         const HOUR_MS: i64 = 3_600_000;
         const DAY_MS: i64 = 86_400_000;
 
@@ -2574,14 +2810,14 @@ impl ShopApp {
             "7d" => ("7d", 7 * DAY_MS, DAY_MS, 7usize),
             _ => ("30d", 30 * DAY_MS, DAY_MS, 30usize),
         };
-        let cur_start = now - win_ms;
+        let cur_start = cur_end - win_ms;
         let prev_start = cur_start - win_ms;
 
-        // 1. Orders across [prev_start, now] (both current & previous period in one range scan).
+        // 1. Orders across [prev_start, cur_end) (both current & previous period in one range scan).
         let ord_sql = format!(
             "SELECT id, status, total_cents, created_at_ms \
              FROM orders \
-             WHERE created_at_ms >= {prev_start}"
+             WHERE created_at_ms >= {prev_start} AND created_at_ms < {cur_end}"
         );
         let ord_rs = self.timed_query(&ord_sql, &mut traces)?;
 
@@ -2598,21 +2834,25 @@ impl ShopApp {
             let st = row.get_str("status")?.unwrap_or("paid");
             let total = row.get_i64("total_cents")?.unwrap_or(0);
             let ts = row.get_i64("created_at_ms")?.unwrap_or(0);
-            if ts >= cur_start {
+            if ts >= cur_start && ts < cur_end {
                 if st == "cancelled" {
                     cur_cancelled += 1;
                     continue;
                 }
                 cur_rev_cents += total;
                 cur_orders += 1;
-                let idx = (((ts - cur_start).max(0) / bucket_ms) as usize).min(bucket_count - 1);
-                cur_buckets_rev[idx] += total;
-                cur_buckets_ord[idx] += 1;
-            } else if ts >= prev_start && st != "cancelled" {
+                let idx = ((ts - cur_start) / bucket_ms) as usize;
+                if idx < bucket_count {
+                    cur_buckets_rev[idx] += total;
+                    cur_buckets_ord[idx] += 1;
+                }
+            } else if ts >= prev_start && ts < cur_start && st != "cancelled" {
                 prev_rev_cents += total;
                 prev_orders += 1;
-                let idx = (((ts - prev_start).max(0) / bucket_ms) as usize).min(bucket_count - 1);
-                prev_buckets_rev[idx] += total;
+                let idx = ((ts - prev_start) / bucket_ms) as usize;
+                if idx < bucket_count {
+                    prev_buckets_rev[idx] += total;
+                }
             }
         }
 
@@ -2646,12 +2886,12 @@ impl ShopApp {
             })
             .collect();
 
-        // 2. Top selling categories in the selected window.
+        // 2. Top selling categories in [cur_start, cur_end).
         let cat_sql = format!(
             "SELECT oi.category_id, SUM(oi.qty) AS units, SUM(oi.line_total_cents) AS rev, COUNT(*) AS lines \
              FROM order_items oi \
              JOIN orders o ON o.id = oi.order_id \
-             WHERE o.created_at_ms >= {cur_start} AND o.status != 'cancelled' \
+             WHERE o.created_at_ms >= {cur_start} AND o.created_at_ms < {cur_end} AND o.status != 'cancelled' \
              GROUP BY oi.category_id"
         );
         let cat_rs = self.timed_query(&cat_sql, &mut traces)?;
@@ -2668,7 +2908,7 @@ impl ShopApp {
         let top_categories: Vec<serde_json::Value> = cat_rows
             .into_iter()
             .map(|(cid, units, rev, lines)| {
-                let name = crate::seed::CATEGORIES
+                let name = CATEGORIES
                     .iter()
                     .find(|c| c.0 == cid)
                     .map_or("Other", |c| c.2);
@@ -2683,12 +2923,12 @@ impl ShopApp {
             })
             .collect();
 
-        // 3. Top selling products in the selected window.
+        // 3. Top selling products in [cur_start, cur_end).
         let prod_sql = format!(
             "SELECT oi.product_id, SUM(oi.qty) AS units, SUM(oi.line_total_cents) AS rev \
              FROM order_items oi \
              JOIN orders o ON o.id = oi.order_id \
-             WHERE o.created_at_ms >= {cur_start} AND o.status != 'cancelled' \
+             WHERE o.created_at_ms >= {cur_start} AND o.created_at_ms < {cur_end} AND o.status != 'cancelled' \
              GROUP BY oi.product_id"
         );
         let prod_rs = self.timed_query(&prod_sql, &mut traces)?;
@@ -2729,7 +2969,7 @@ impl ShopApp {
             }
             for (pid, units, rev) in prod_agg {
                 if let Some((sku, name, cid, brand, price_cents, stock)) = pmap.get(&pid) {
-                    let cat_name = crate::seed::CATEGORIES
+                    let cat_name = CATEGORIES
                         .iter()
                         .find(|c| c.0 == *cid)
                         .map_or("Other", |c| c.2);
@@ -2749,21 +2989,20 @@ impl ShopApp {
             }
         }
 
-        // 4. Live online users (last 5 minutes) + Storefront funnel over the selected window.
-        let online_cutoff = now - 300_000;
+        // 4. Live online users (last 5 minutes) + Storefront funnel over [cur_start, cur_end).
+        let online_cutoff = cur_end - 300_000;
         let ev_sql = format!(
             "SELECT session_id, user_id, event_type, page_path, created_at_ms \
              FROM product_events \
-             WHERE created_at_ms >= {cur_start} \
-             ORDER BY created_at_ms DESC LIMIT 20000"
+             WHERE created_at_ms >= {cur_start} AND created_at_ms < {cur_end}"
         );
         let ev_rs = self.timed_query(&ev_sql, &mut traces)?;
 
-        let mut online_sessions: BTreeSet<String> = BTreeSet::new();
+        let mut online_session_latest: BTreeMap<String, (i64, String)> = BTreeMap::new();
         let mut online_users: BTreeSet<i64> = BTreeSet::new();
         let mut events_5m = 0i64;
-        let mut active_pages: BTreeMap<String, i64> = BTreeMap::new();
         let mut step_sessions: [BTreeSet<String>; 5] = Default::default();
+        let mut step_users: [BTreeSet<i64>; 5] = Default::default();
         let mut step_events = [0i64; 5];
 
         for row in ev_rs.iter() {
@@ -2773,56 +3012,53 @@ impl ShopApp {
             let path = row.get_str("page_path")?.unwrap_or("/");
             let ts = row.get_i64("created_at_ms")?.unwrap_or(0);
 
-            if ts >= online_cutoff {
+            if ts >= online_cutoff && ts < cur_end {
                 events_5m += 1;
-                if !sess.is_empty() && !sess.starts_with("order_") {
-                    if online_sessions.insert(sess.clone()) {
-                        *active_pages.entry(path.to_owned()).or_insert(0) += 1;
-                    }
+                if is_storefront_session(&sess) {
+                    online_session_latest
+                        .entry(sess.clone())
+                        .and_modify(|cur| {
+                            if ts >= cur.0 {
+                                *cur = (ts, path.to_owned());
+                            }
+                        })
+                        .or_insert_with(|| (ts, path.to_owned()));
                     if uid > 0 {
                         online_users.insert(uid);
                     }
                 }
             }
-            if sess.is_empty() || sess.starts_with("order_") {
+            if !is_storefront_session(&sess) {
                 continue;
             }
-            match et {
-                "page_view" => {
-                    step_sessions[0].insert(sess);
-                    step_events[0] += 1;
+            if let Some(stage) = funnel_stage_of(et) {
+                step_sessions[stage].insert(sess);
+                if uid > 0 {
+                    step_users[stage].insert(uid);
                 }
-                "category_select" | "filter_apply" | "search" | "sort_change" => {
-                    step_sessions[1].insert(sess);
-                    step_events[1] += 1;
-                }
-                "product_view" => {
-                    step_sessions[2].insert(sess);
-                    step_events[2] += 1;
-                }
-                "add_to_cart" => {
-                    step_sessions[3].insert(sess);
-                    step_events[3] += 1;
-                }
-                "purchase" => {
-                    step_sessions[4].insert(sess);
-                    step_events[4] += 1;
-                }
-                _ => {}
+                step_events[stage] += 1;
             }
         }
 
-        // Any session that reached a deeper funnel step (e.g. product_view -> purchase)
-        // also participated in the preceding stages.
+        let mut active_pages: BTreeMap<String, i64> = BTreeMap::new();
+        for (_, path) in online_session_latest.values() {
+            *active_pages.entry(path.clone()).or_insert(0) += 1;
+        }
+
+        // Any session or customer that reached a deeper funnel step also participated in preceding stages.
         for i in (0..4).rev() {
-            let deeper: Vec<String> = step_sessions[i + 1].iter().cloned().collect();
-            for s in deeper {
+            let deeper_s: Vec<String> = step_sessions[i + 1].iter().cloned().collect();
+            for s in deeper_s {
                 step_sessions[i].insert(s);
             }
+            let deeper_u: Vec<i64> = step_users[i + 1].iter().copied().collect();
+            for u in deeper_u {
+                step_users[i].insert(u);
+            }
         }
 
-        let base_s = step_sessions[0].len().max(1) as f64;
-        let conversion_pct = ((step_sessions[4].len() as f64 / base_s) * 1000.0).round() / 10.0;
+        let base_u = step_users[0].len().max(1) as f64;
+        let conversion_pct = ((step_users[4].len() as f64 / base_u) * 1000.0).round() / 10.0;
         let funnel_labels = [
             ("Page View", "page_view"),
             ("Explore (Search / Filter)", "explore"),
@@ -2834,13 +3070,15 @@ impl ShopApp {
             .iter()
             .enumerate()
             .map(|(i, (label, key))| {
+                let uc = step_users[i].len();
                 let sc = step_sessions[i].len();
                 json!({
                     "key": key,
                     "stage": label,
+                    "customers": uc,
                     "sessions": sc,
                     "events": step_events[i],
-                    "pct": (((sc as f64 / base_s) * 1000.0).round() / 10.0).min(100.0),
+                    "pct": (((uc as f64 / base_u) * 1000.0).round() / 10.0).min(100.0),
                 })
             })
             .collect();
@@ -2872,6 +3110,8 @@ impl ShopApp {
         Ok(json!({
             "window": win_key,
             "window_start_ms": cur_start,
+            "window_end_ms": cur_end,
+            "online_cutoff_ms": online_cutoff,
             "bucket_ms": bucket_ms,
             "kpis": {
                 "revenue_cents": cur_rev_cents,
@@ -2884,10 +3124,11 @@ impl ShopApp {
                 "aov_cents": cur_aov,
                 "prev_aov_cents": prev_aov,
                 "aov_delta_pct": pct_delta(cur_aov, prev_aov),
-                "online_sessions": online_sessions.len(),
+                "online_sessions": online_session_latest.len(),
                 "online_users": online_users.len(),
                 "events_5m": events_5m,
                 "conversion_pct": conversion_pct,
+                "tracked_customers": step_users[0].len(),
                 "tracked_sessions": step_sessions[0].len(),
                 "pending_fulfillment": pending_fulfillment,
                 "low_stock_count": low_stock_count,
@@ -3173,13 +3414,13 @@ impl ShopApp {
         }))
     }
 
-    /// Returns a complete Admin product view: editable fields, 7d/30d sales performance,
-    /// recent ACID inventory movements, and all product reviews (including pending/hidden).
+    /// Returns a complete Admin product view: all editable fields (including specs JSON),
+    /// 7d/30d sales performance, recent ACID inventory movements, and all product reviews.
     pub fn admin_get_product(&self, product_id: i64) -> Result<Option<serde_json::Value>> {
         let mut traces = Vec::new();
         let rs = self.timed_query(
             &format!(
-                "SELECT id, sku, name, category_id, brand, color, warranty_months, price_cents, stock, in_stock, rating_tenths, tags \
+                "SELECT id, sku, name, category_id, brand, color, warranty_months, price_cents, stock, in_stock, rating_tenths, tags, specs \
                  FROM products WHERE id = {product_id}"
             ),
             &mut traces,
@@ -3189,7 +3430,7 @@ impl ShopApp {
         };
         let cid = row.get_i64("category_id")?.unwrap_or(0);
         let col = row.get_str("color")?.unwrap_or("Obsidian Black");
-        let cat_name = crate::seed::CATEGORIES
+        let cat_name = CATEGORIES
             .iter()
             .find(|c| c.0 == cid)
             .map_or("Other", |c| c.2);
@@ -3197,6 +3438,9 @@ impl ShopApp {
             .iter()
             .find(|c| c.name == col)
             .map_or("#334155", |c| c.hex);
+        let specs_raw = row.get_json("specs")?.unwrap_or("{}");
+        let specs_val: serde_json::Value = serde_json::from_str(specs_raw)
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
         let product_json = json!({
             "id": product_id,
@@ -3213,6 +3457,7 @@ impl ShopApp {
             "in_stock": row.get_bool("in_stock")?.unwrap_or(false),
             "rating_tenths": row.get_i64("rating_tenths")?,
             "tags": row.get_str("tags")?,
+            "specs": specs_val,
         });
 
         // 7d & 30d sales for this product via idx_items_product + orders PK join.
@@ -3321,23 +3566,19 @@ impl ShopApp {
             "colors": crate::facets::COLORS.iter().map(|c| json!({
                 "name": c.name, "hex": c.hex
             })).collect::<Vec<_>>(),
+            "brands": BRANDS,
+            "warranties": crate::facets::WARRANTIES,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),
         })))
     }
 
-    /// Updates a product's editable catalog fields (name, price, warranty, color) and optionally
-    /// applies an ACID stock adjustment recorded in `inventory_movements` in one transaction.
-    #[allow(clippy::too_many_arguments)]
+    /// Updates a product's editable catalog fields (SKU, name, category, brand, price, warranty,
+    /// color, tags, specs JSON) and optionally applies an ACID stock adjustment recorded in
+    /// `inventory_movements` in one transaction.
     pub fn admin_update_product(
         &self,
         product_id: i64,
-        name: Option<&str>,
-        price_cents: Option<i64>,
-        warranty_months: Option<i64>,
-        color: Option<&str>,
-        stock_delta: Option<i64>,
-        warehouse_id: i64,
-        reason: &str,
+        patch: &AdminProductUpdate<'_>,
     ) -> Result<std::result::Result<serde_json::Value, String>> {
         let mut traces = Vec::new();
         let t_tx = Instant::now();
@@ -3345,19 +3586,33 @@ impl ShopApp {
         conn.begin()?;
 
         let cur_rs = conn.query(&format!(
-            "SELECT name, price_cents, warranty_months, color, stock FROM products WHERE id = {product_id}"
+            "SELECT sku, name, category_id, brand, price_cents, warranty_months, color, stock, tags, specs \
+             FROM products WHERE id = {product_id}"
         ))?;
         let Some(cur) = cur_rs.iter().next() else {
             conn.rollback()?;
             return Ok(Err(format!("product #{product_id} not found")));
         };
+        let cur_sku = cur.get_str("sku")?.unwrap_or("").to_owned();
         let cur_name = cur.get_str("name")?.unwrap_or("").to_owned();
+        let cur_cat = cur.get_i64("category_id")?.unwrap_or(1);
+        let cur_brand = cur.get_str("brand")?.unwrap_or("NordTech").to_owned();
         let cur_price = cur.get_i64("price_cents")?.unwrap_or(0);
         let cur_warranty = cur.get_i64("warranty_months")?.unwrap_or(24);
         let cur_color = cur.get_str("color")?.unwrap_or("Obsidian Black").to_owned();
         let cur_stock = cur.get_i64("stock")?.unwrap_or(0);
+        let cur_tags = cur.get_str("tags")?.unwrap_or("").to_owned();
+        let cur_specs_raw = cur.get_json("specs")?.unwrap_or("{}").to_owned();
 
-        let next_name = match name.map(str::trim) {
+        let next_sku = match patch.sku.map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(_) => {
+                conn.rollback()?;
+                return Ok(Err("SKU cannot be empty".to_owned()));
+            }
+            None => cur_sku,
+        };
+        let next_name = match patch.name.map(str::trim) {
             Some(s) if !s.is_empty() => s.to_owned(),
             Some(_) => {
                 conn.rollback()?;
@@ -3365,7 +3620,23 @@ impl ShopApp {
             }
             None => cur_name,
         };
-        let next_price = match price_cents {
+        let next_cat = match patch.category_id {
+            Some(cid) if CATEGORIES.iter().any(|c| c.0 == cid) => cid,
+            Some(cid) => {
+                conn.rollback()?;
+                return Ok(Err(format!("invalid category_id {cid}")));
+            }
+            None => cur_cat,
+        };
+        let next_brand = match patch.brand.map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_owned(),
+            Some(_) => {
+                conn.rollback()?;
+                return Ok(Err("brand cannot be empty".to_owned()));
+            }
+            None => cur_brand,
+        };
+        let next_price = match patch.price_cents {
             Some(p) if p > 0 => p,
             Some(_) => {
                 conn.rollback()?;
@@ -3373,7 +3644,7 @@ impl ShopApp {
             }
             None => cur_price,
         };
-        let next_warranty = match warranty_months {
+        let next_warranty = match patch.warranty_months {
             Some(w) if (0..=120).contains(&w) => w,
             Some(_) => {
                 conn.rollback()?;
@@ -3381,12 +3652,27 @@ impl ShopApp {
             }
             None => cur_warranty,
         };
-        let next_color = color
+        let next_color = patch
+            .color
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map_or(cur_color, ToOwned::to_owned);
+        let next_tags = patch
+            .tags
+            .map(str::trim)
+            .map_or(cur_tags, ToOwned::to_owned);
+        let next_specs_val: serde_json::Value = match patch.specs {
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                conn.rollback()?;
+                return Ok(Err("specs must be a JSON object".to_owned()));
+            }
+            None => serde_json::from_str(&cur_specs_raw)
+                .unwrap_or_else(|_| serde_json::Value::Object(Default::default())),
+        };
+        let next_specs_json = rizzdb::Json::from_value(&next_specs_val);
 
-        let delta = stock_delta.unwrap_or(0);
+        let delta = patch.stock_delta.unwrap_or(0);
         let next_stock = cur_stock + delta;
         if next_stock < 0 {
             conn.rollback()?;
@@ -3396,32 +3682,37 @@ impl ShopApp {
         }
 
         let upd = self.db.prepare(
-            "UPDATE products SET name = $1, price_cents = $2, warranty_months = $3, color = $4, stock = $5, in_stock = $6 WHERE id = $7",
+            "UPDATE products SET sku = $1, name = $2, category_id = $3, brand = $4, price_cents = $5, warranty_months = $6, color = $7, stock = $8, in_stock = $9, tags = $10, specs = $11 WHERE id = $12",
         )?;
         conn.execute_prepared(
             &upd,
             &[
+                Value::text(&next_sku),
                 Value::text(&next_name),
+                Value::Int64(next_cat),
+                Value::text(&next_brand),
                 Value::Int64(next_price),
                 Value::Int64(next_warranty),
                 Value::text(&next_color),
                 Value::Int64(next_stock),
                 Value::Bool(next_stock > 0),
+                Value::text(&next_tags),
+                Value::Json(next_specs_json),
                 Value::Int64(product_id),
             ],
         )?;
 
         if delta != 0 {
             let mov_id = self.next_movement_id.fetch_add(1, Ordering::Relaxed);
-            let wh_id = if WAREHOUSES.iter().any(|w| w.0 == warehouse_id) {
-                warehouse_id
+            let wh_id = if WAREHOUSES.iter().any(|w| w.0 == patch.warehouse_id) {
+                patch.warehouse_id
             } else {
                 1
             };
-            let clean_reason = if reason.trim().is_empty() {
+            let clean_reason = if patch.reason.trim().is_empty() {
                 "catalog_edit"
             } else {
-                reason.trim()
+                patch.reason.trim()
             };
             let ins_mov = self
                 .db
@@ -3451,10 +3742,15 @@ impl ShopApp {
 
         Ok(Ok(json!({
             "product_id": product_id,
+            "sku": next_sku,
             "name": next_name,
+            "category_id": next_cat,
+            "brand": next_brand,
             "price_cents": next_price,
             "warranty_months": next_warranty,
             "color": next_color,
+            "tags": next_tags,
+            "specs": next_specs_val,
             "stock": next_stock,
             "in_stock": next_stock > 0,
             "queries": traces.iter().map(QueryTrace::to_json).collect::<Vec<_>>(),

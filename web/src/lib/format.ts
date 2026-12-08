@@ -96,12 +96,12 @@ export function fmtDateTimeShort(ms: number | null | undefined): string {
 export function fmtTimeFull(ms: number | null | undefined): string {
   if (!ms) return "—";
   const d = new Date(ms);
-  return `${d.toLocaleTimeString([], {
+  return d.toLocaleTimeString([], {
     hour12: false,
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-  })}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+  });
 }
 
 export interface HighlightSegment {

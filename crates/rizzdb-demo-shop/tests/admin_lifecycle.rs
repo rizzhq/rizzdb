@@ -610,3 +610,283 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
     srv.shutdown();
     Arc::try_unwrap(app).ok().unwrap().close().unwrap();
 }
+
+#[test]
+fn admin_dashboard_parity_full_editing_and_category_facets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, events) = open_or_create(dir.path()).unwrap();
+    seed_database(&db, &events, Scale::Small).unwrap();
+    let app = Arc::new(ShopApp::new(db, events).unwrap());
+    let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
+    let addr = srv.local_addr();
+
+    // Seed a live online storefront session so online_users > 0 and all 5 funnel stages are populated.
+    for (et, path) in [
+        ("page_view", "/c/laptops"),
+        ("filter_apply", "/c/laptops"),
+        ("product_view", "/p/1"),
+        ("add_to_cart", "/p/1"),
+    ] {
+        let (st, res) = http_json(
+            addr,
+            "POST",
+            "/api/events/track",
+            Some(&json!({
+                "session_id": "parity_live_sess",
+                "user_id": 7,
+                "event_type": et,
+                "page_path": path,
+                "category_id": 1,
+                "product_id": 1,
+                "detail": {"source": "parity_test"},
+            })),
+        );
+        assert_eq!(st, 200, "track {et}: {res}");
+    }
+
+    // 1. Exact Dashboard-to-detail numeric parity across 24h, 7d, and 30d.
+    for win in ["24h", "7d", "30d"] {
+        let (st, dash) = http_json(addr, "GET", &format!("/api/dashboard?window={win}"), None);
+        assert_eq!(st, 200, "dashboard {win}: {dash}");
+
+        let win_start = dash["window_start_ms"].as_i64().unwrap();
+        let win_end = dash["window_end_ms"].as_i64().unwrap();
+        let online_cutoff = dash["online_cutoff_ms"].as_i64().unwrap();
+        let bucket_ms = dash["bucket_ms"].as_i64().unwrap();
+        assert!(win_start < win_end, "{win}: invalid window bounds");
+        assert!(online_cutoff < win_end, "{win}: invalid online cutoff");
+
+        // Orders & Revenue KPI parity (active = non-cancelled orders in [win_start, win_end)).
+        let (st, ord_active) = http_json(
+            addr,
+            "GET",
+            &format!("/api/orders?status=active&from_ms={win_start}&to_ms={win_end}&limit=5"),
+            None,
+        );
+        assert_eq!(st, 200, "{win} orders active: {ord_active}");
+        assert_eq!(
+            dash["kpis"]["orders"].as_u64().unwrap(),
+            ord_active["total"].as_u64().unwrap(),
+            "{win}: KPI orders must exactly match /api/orders?status=active total"
+        );
+        assert_eq!(
+            dash["kpis"]["revenue_cents"].as_i64().unwrap(),
+            ord_active["total_revenue_cents"].as_i64().unwrap(),
+            "{win}: KPI revenue_cents must exactly match /api/orders?status=active total_revenue_cents"
+        );
+
+        // Every Revenue Trend chart bucket must match its exact drill-down query.
+        let series = dash["series"].as_array().unwrap();
+        assert!(!series.is_empty(), "{win}: series empty");
+        let mut bucket_orders_sum = 0u64;
+        let mut bucket_rev_sum = 0i64;
+        for b in series {
+            let b_start = b["ts_ms"].as_i64().unwrap();
+            let b_end = (b_start + bucket_ms).min(win_end);
+            let b_orders = b["orders"].as_u64().unwrap();
+            let b_rev = b["revenue_cents"].as_i64().unwrap();
+            bucket_orders_sum += b_orders;
+            bucket_rev_sum += b_rev;
+
+            let (st, b_detail) = http_json(
+                addr,
+                "GET",
+                &format!("/api/orders?status=active&from_ms={b_start}&to_ms={b_end}&limit=1"),
+                None,
+            );
+            assert_eq!(st, 200, "{win} bucket {b_start}: {b_detail}");
+            assert_eq!(
+                b_orders,
+                b_detail["total"].as_u64().unwrap(),
+                "{win}: bucket {b_start} orders mismatch"
+            );
+            assert_eq!(
+                b_rev,
+                b_detail["total_revenue_cents"].as_i64().unwrap(),
+                "{win}: bucket {b_start} revenue_cents mismatch"
+            );
+        }
+        assert_eq!(
+            bucket_orders_sum,
+            dash["kpis"]["orders"].as_u64().unwrap(),
+            "{win}: sum of series bucket orders must equal KPI orders"
+        );
+        assert_eq!(
+            bucket_rev_sum,
+            dash["kpis"]["revenue_cents"].as_i64().unwrap(),
+            "{win}: sum of series bucket revenue must equal KPI revenue_cents"
+        );
+
+        // Pending fulfillment & low stock parity.
+        let (st, pend) = http_json(addr, "GET", "/api/orders?status=paid,packed&limit=1", None);
+        assert_eq!(st, 200);
+        assert_eq!(
+            dash["kpis"]["pending_fulfillment"].as_u64().unwrap(),
+            pend["total"].as_u64().unwrap(),
+            "{win}: pending_fulfillment mismatch"
+        );
+        let (st, low) = http_json(
+            addr,
+            "GET",
+            "/api/products?view=table&stock=low&limit=1",
+            None,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            dash["kpis"]["low_stock_count"].as_u64().unwrap(),
+            low["total"].as_u64().unwrap(),
+            "{win}: low_stock_count mismatch"
+        );
+
+        // Online users parity ([online_cutoff, win_end)).
+        let (st, online) = http_json(
+            addr,
+            "GET",
+            &format!("/api/customers?online=1&from_ms={online_cutoff}&to_ms={win_end}&limit=5"),
+            None,
+        );
+        assert_eq!(st, 200, "{win} online: {online}");
+        assert_eq!(
+            dash["kpis"]["online_users"].as_u64().unwrap(),
+            online["total"].as_u64().unwrap(),
+            "{win}: online_users must exactly match /api/customers?online=1 total"
+        );
+
+        // Every funnel stage's customer count must exactly match /api/customers?event=<stage>.
+        for stage in dash["funnel"].as_array().unwrap() {
+            let key = stage["key"].as_str().unwrap();
+            let expected_customers = stage["customers"].as_u64().unwrap();
+            let (st, c_res) = http_json(
+                addr,
+                "GET",
+                &format!("/api/customers?event={key}&from_ms={win_start}&to_ms={win_end}&limit=5"),
+                None,
+            );
+            assert_eq!(st, 200, "{win} funnel {key}: {c_res}");
+            assert_eq!(
+                expected_customers,
+                c_res["total"].as_u64().unwrap(),
+                "{win}: funnel stage '{key}' customers mismatch (dashboard={expected_customers}, detail={})",
+                c_res["total"]
+            );
+        }
+    }
+
+    // 2. Full Product editing (including brand/manufacturer, SKU, category, color, warranty, tags, JSON specs, stock).
+    let (st, p1_before) = http_json(addr, "GET", "/api/products/1?view=manage", None);
+    assert_eq!(st, 200, "{p1_before}");
+    assert!(
+        p1_before["product"]["specs"].is_object(),
+        "manage view must return specs"
+    );
+    assert!(
+        !p1_before["brands"].as_array().unwrap().is_empty(),
+        "manage view must return brand options"
+    );
+    let init_stock = p1_before["product"]["stock"].as_i64().unwrap();
+
+    let (st, p1_patch) = http_json(
+        addr,
+        "PATCH",
+        "/api/products/1",
+        Some(&json!({
+            "sku": "RIZZ-EDITED-001",
+            "name": "Apex Pro Studio 16 Edited",
+            "brand": "AetherTech",
+            "category_id": 1,
+            "price_cents": 249900,
+            "warranty_months": 48,
+            "color": "Ocean Blue",
+            "tags": "edited workstation oled studio",
+            "specs": {
+                "cpu": "Ryzen 9",
+                "gpu": "RTX 4080",
+                "panel": "OLED",
+                "ram_gb": 64,
+                "storage_gb": 2048,
+                "touchscreen": true,
+                "backlit_kbd": true
+            },
+            "stock_delta": 5,
+            "warehouse_id": 1,
+            "reason": "full_editor_test"
+        })),
+    );
+    assert_eq!(st, 200, "PATCH product 1: {p1_patch}");
+
+    let (st, p1_after) = http_json(addr, "GET", "/api/products/1?view=manage", None);
+    assert_eq!(st, 200, "{p1_after}");
+    assert_eq!(p1_after["product"]["sku"], "RIZZ-EDITED-001");
+    assert_eq!(p1_after["product"]["name"], "Apex Pro Studio 16 Edited");
+    assert_eq!(p1_after["product"]["brand"], "AetherTech");
+    assert_eq!(p1_after["product"]["price_cents"], 249900);
+    assert_eq!(p1_after["product"]["warranty_months"], 48);
+    assert_eq!(p1_after["product"]["color"], "Ocean Blue");
+    assert_eq!(
+        p1_after["product"]["tags"],
+        "edited workstation oled studio"
+    );
+    assert_eq!(p1_after["product"]["stock"], init_stock + 5);
+    assert_eq!(p1_after["product"]["specs"]["cpu"], "Ryzen 9");
+    assert_eq!(p1_after["product"]["specs"]["ram_gb"], 64);
+    assert_eq!(p1_after["product"]["specs"]["touchscreen"], true);
+
+    // 3. Full Customer editing (name, email, city, country, address, role, status, loyalty_tier).
+    let (st, c_patch) = http_json(
+        addr,
+        "PATCH",
+        "/api/customers/7",
+        Some(&json!({
+            "name": "Eva Kralova",
+            "email": "eva.kralova@example.test",
+            "city": "Brno",
+            "country": "Czechia",
+            "address": "Masarykova 42",
+            "role": "staff",
+            "status": "active",
+            "loyalty_tier": "gold"
+        })),
+    );
+    assert_eq!(st, 200, "PATCH customer 7: {c_patch}");
+
+    let (st, c_after) = http_json(addr, "GET", "/api/customers/7", None);
+    assert_eq!(st, 200, "{c_after}");
+    assert_eq!(c_after["customer"]["name"], "Eva Kralova");
+    assert_eq!(c_after["customer"]["email"], "eva.kralova@example.test");
+    assert_eq!(c_after["customer"]["city"], "Brno");
+    assert_eq!(c_after["customer"]["country"], "Czechia");
+    assert_eq!(c_after["customer"]["address"], "Masarykova 42");
+    assert_eq!(c_after["customer"]["role"], "staff");
+    assert_eq!(c_after["customer"]["status"], "active");
+    assert_eq!(c_after["customer"]["loyalty_tier"], "gold");
+
+    // 4. Category facet scoping: unfiltered catalog includes `facets.categories`, scoped category omits it.
+    let (st, cat_all) = http_json(addr, "GET", "/api/products?limit=4", None);
+    assert_eq!(st, 200, "{cat_all}");
+    assert!(
+        cat_all["facets"]["categories"].is_array(),
+        "unfiltered /api/products should include facets.categories: {cat_all}"
+    );
+    let (st, cat_scoped) = http_json(
+        addr,
+        "GET",
+        "/api/products?category=1&brand=AetherTech&limit=4",
+        None,
+    );
+    assert_eq!(st, 200, "{cat_scoped}");
+    assert!(
+        cat_scoped["facets"].get("categories").is_none(),
+        "category-scoped /api/products must omit facets.categories: {cat_scoped}"
+    );
+    assert!(
+        cat_scoped["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == 1),
+        "updated brand 'AetherTech' on product 1 must be discoverable via catalog filter: {cat_scoped}"
+    );
+
+    srv.shutdown();
+    Arc::try_unwrap(app).ok().unwrap().close().unwrap();
+}

@@ -20,6 +20,7 @@ interface OrderDetailData {
   };
   allowed_transitions?: string[];
   items: {
+    product_id: number;
     sku: string;
     product_name: string;
     qty: number;
@@ -62,6 +63,7 @@ export function OrderDetailModal({
   allowAdminActions = false,
   customerId,
   onOpenCustomer,
+  onOpenProduct,
   onOrderUpdated,
   onToast,
   onClose,
@@ -70,6 +72,7 @@ export function OrderDetailModal({
   allowAdminActions?: boolean;
   customerId?: number;
   onOpenCustomer?: (userId: number) => void;
+  onOpenProduct?: (productId: number) => void;
   onOrderUpdated?: () => void;
   onToast?: (msg: string) => void;
   onClose: () => void;
@@ -262,7 +265,24 @@ export function OrderDetailModal({
                     {data.items.map((it, idx) => (
                       <tr key={idx}>
                         <td><code>{it.sku}</code></td>
-                        <td>{it.product_name}</td>
+                        <td>
+                          {onOpenProduct && it.product_id ? (
+                            <a
+                              href={`/p/${it.product_id}`}
+                              class="link-btn"
+                              style={{ textAlign: "left", fontWeight: 600 }}
+                              onClick={(e) => {
+                                if (e.metaKey || e.ctrlKey) return;
+                                e.preventDefault();
+                                onOpenProduct(it.product_id);
+                              }}
+                            >
+                              {it.product_name}
+                            </a>
+                          ) : (
+                            it.product_name
+                          )}
+                        </td>
                         <td style={{ textAlign: "right" }}>{it.qty}</td>
                         <td style={{ textAlign: "right" }}>{fmtMoney(it.unit_price_cents)}</td>
                         <td style={{ textAlign: "right" }}><strong>{fmtMoney(it.line_total_cents)}</strong></td>

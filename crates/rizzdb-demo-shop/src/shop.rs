@@ -765,9 +765,13 @@ impl ShopApp {
     ) -> Result<(usize, &'static str, serde_json::Value)> {
         let mut fq = product_facet_query(f, text);
 
-        // Counted columns: 6 shared scalar columns + (when category selected) 9 JSON spec paths.
+        // Counted columns: shared scalar columns (omit category_id when already scoped to one
+        // category, since filters do not carry across categories) + 9 JSON spec paths when in a category.
+        let count_categories = f.category_id.is_none();
+        if count_categories {
+            fq = fq.count("category_id");
+        }
         fq = fq
-            .count("category_id")
             .count("brand")
             .count("color")
             .count("warranty_months")
@@ -811,7 +815,12 @@ impl ShopApp {
             ..Default::default()
         });
 
-        let facets_json = format_facet_counts(&fc.columns, &fc.json_columns, f.category_id);
+        let facets_json = format_facet_counts(
+            &fc.columns,
+            &fc.json_columns,
+            f.category_id,
+            count_categories,
+        );
         Ok((fc.matched, path_label, facets_json))
     }
 
@@ -1418,33 +1427,42 @@ fn format_facet_counts(
     columns: &[Vec<(Value, usize)>],
     json_columns: &[Vec<(Value, usize)>],
     category_id: Option<i64>,
+    count_categories: bool,
 ) -> serde_json::Value {
-    // 0: category_id
-    let mut cat_map: BTreeMap<i64, usize> = BTreeMap::new();
-    if let Some(col0) = columns.first() {
-        for (v, c) in col0 {
-            if let Value::Int64(id) = v {
-                cat_map.insert(*id, *c);
+    let base = usize::from(count_categories);
+
+    // Optional 0: category_id (only counted when browsing All products)
+    let cat_facets: Option<Vec<serde_json::Value>> = if count_categories {
+        let mut cat_map: BTreeMap<i64, usize> = BTreeMap::new();
+        if let Some(col0) = columns.first() {
+            for (v, c) in col0 {
+                if let Value::Int64(id) = v {
+                    cat_map.insert(*id, *c);
+                }
             }
         }
-    }
-    let cat_facets: Vec<serde_json::Value> = CATEGORIES
-        .iter()
-        .map(|&(id, _, name)| {
-            json!({
-                "id": id,
-                "name": name,
-                "count": cat_map.get(&id).copied().unwrap_or(0),
-            })
-        })
-        .collect();
+        Some(
+            CATEGORIES
+                .iter()
+                .map(|&(id, _, name)| {
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "count": cat_map.get(&id).copied().unwrap_or(0),
+                    })
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
 
-    // 1: brand
-    let brand_facets = text_counts_json(columns.get(1), BRANDS);
+    // base + 0: brand
+    let brand_facets = text_counts_json(columns.get(base), BRANDS);
 
-    // 2: color
+    // base + 1: color
     let mut color_map: BTreeMap<&str, usize> = BTreeMap::new();
-    if let Some(col2) = columns.get(2) {
+    if let Some(col2) = columns.get(base + 1) {
         for (v, c) in col2 {
             if let Value::Text(s) = v {
                 color_map.insert(s.as_ref(), *c);
@@ -1462,9 +1480,9 @@ fn format_facet_counts(
         })
         .collect();
 
-    // 3: warranty_months
+    // base + 2: warranty_months
     let mut w_map: BTreeMap<i64, usize> = BTreeMap::new();
-    if let Some(col3) = columns.get(3) {
+    if let Some(col3) = columns.get(base + 2) {
         for (v, c) in col3 {
             if let Value::Int64(w) = v {
                 w_map.insert(*w, *c);
@@ -1482,10 +1500,10 @@ fn format_facet_counts(
         })
         .collect();
 
-    // 4: in_stock
+    // base + 3: in_stock
     let mut in_stock_true = 0usize;
     let mut in_stock_false = 0usize;
-    if let Some(col4) = columns.get(4) {
+    if let Some(col4) = columns.get(base + 3) {
         for (v, c) in col4 {
             match v {
                 Value::Bool(true) => in_stock_true = *c,
@@ -1495,9 +1513,9 @@ fn format_facet_counts(
         }
     }
 
-    // 5: rating_tenths -> cumulative thresholds (>= 45, >= 40, >= 35, >= 30)
+    // base + 4: rating_tenths -> cumulative thresholds (>= 45, >= 40, >= 35, >= 30)
     let mut rating_buckets = [0usize; 4]; // 45, 40, 35, 30
-    if let Some(col5) = columns.get(5) {
+    if let Some(col5) = columns.get(base + 4) {
         for (v, c) in col5 {
             if let Value::Int64(r) = v {
                 if *r >= 45 {
@@ -1547,16 +1565,21 @@ fn format_facet_counts(
         }
     }
 
-    json!({
-        "categories": cat_facets,
-        "brands": brand_facets,
-        "colors": color_facets,
-        "warranties": warranty_facets,
-        "in_stock": {"true": in_stock_true, "false": in_stock_false},
-        "ratings": rating_facets,
-        "text": cat_text,
-        "bools": cat_bool,
-    })
+    let mut out = serde_json::Map::new();
+    if let Some(cats) = cat_facets {
+        out.insert("categories".to_owned(), json!(cats));
+    }
+    out.insert("brands".to_owned(), json!(brand_facets));
+    out.insert("colors".to_owned(), json!(color_facets));
+    out.insert("warranties".to_owned(), json!(warranty_facets));
+    out.insert(
+        "in_stock".to_owned(),
+        json!({"true": in_stock_true, "false": in_stock_false}),
+    );
+    out.insert("ratings".to_owned(), rating_facets);
+    out.insert("text".to_owned(), serde_json::Value::Object(cat_text));
+    out.insert("bools".to_owned(), serde_json::Value::Object(cat_bool));
+    serde_json::Value::Object(out)
 }
 
 fn text_counts_json(col: Option<&Vec<(Value, usize)>>, domain: &[&str]) -> Vec<serde_json::Value> {

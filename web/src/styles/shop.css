@@ -2050,35 +2050,8 @@ body.insp-collapsed .inspector-bar:hover {
 }
 
 
-/* Load errors and the last-resort toast */
+/* Load errors */
 .load-error .btn-primary { margin-top: 14px; }
-.toast {
-  position: fixed;
-  left: 50%;
-  bottom: 24px;
-  transform: translate(-50%, 140%);
-  z-index: 200;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  max-width: min(560px, calc(100vw - 32px));
-  padding: 12px 14px 12px 16px;
-  background: #111827;
-  color: #fff;
-  border-radius: 10px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
-  font-size: 14px;
-  transition: transform 0.2s ease;
-}
-.toast.show { transform: translate(-50%, 0); }
-.toast button {
-  background: transparent;
-  border: 0;
-  color: #9ca3af;
-  font-size: 18px;
-  line-height: 1;
-  cursor: pointer;
-}
 
 /* ================= ADMIN CONSOLE & OPERATIONAL WORKFLOWS ================= */
 .admin-tabs {
@@ -3038,15 +3011,35 @@ body.insp-collapsed .inspector-bar:hover {
 .toast {
   position: fixed;
   right: 22px;
-  bottom: 62px;
-  z-index: 90;
+  bottom: 58px;
+  z-index: 200;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(480px, calc(100vw - 44px));
   background: #111827;
   color: #fff;
-  padding: 10px 16px;
+  padding: 10px 14px 10px 16px;
   border-radius: 10px;
   font-size: 13px;
   font-weight: 500;
   box-shadow: var(--shadow-lg);
+}
+.toast-action {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+.toast-action:hover {
+  background: rgba(255, 255, 255, 0.26);
+  border-color: rgba(255, 255, 255, 0.4);
 }
 
 /* ================= UNIFIED RESPONSIVE LAYOUT SYSTEM ================= */
@@ -3217,23 +3210,6 @@ body.insp-collapsed .inspector-bar:hover {
   color: var(--text);
   border-color: var(--border-strong);
 }
-.insp-sql-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 7px;
-  border: 1px solid #bfdbfe;
-  background: #eff6ff;
-  color: #1d4ed8;
-  font-size: 11.5px;
-  font-weight: 700;
-  text-decoration: none;
-  flex-shrink: 0;
-  transition: background 0.14s;
-}
-.insp-sql-btn:hover { background: #dbeafe; }
 
 /* Safe scrollable tables */
 .table-wrap {
@@ -4213,3 +4189,97 @@ button.pa-funnel-row.is-clickable:hover .pa-bar-fill {
 .drill-chip:hover .drill-chip-x {
   opacity: 1;
 }
+
+/* ==================== ADMIN PRODUCT ILLUSTRATIONS & SPECS EDITOR ==================== */
+.product-svg-mini {
+  width: 34px;
+  height: 28px;
+}
+.admin-prod-thumb {
+  width: 44px;
+  height: 36px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #f8fafc 0%, #eef2f7 100%);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.drawer-prod-hero {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+}
+.drawer-prod-visual {
+  width: 146px;
+  min-height: 98px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #f8fafc 0%, #eef2f7 100%);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  flex-shrink: 0;
+}
+.drawer-form-row-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.drawer-specs-box {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.drawer-specs-title {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.drawer-specs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.drawer-bool-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding-top: 4px;
+  border-top: 1px solid #f1f5f9;
+}
+.drawer-bool-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.drawer-bool-check input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--primary);
+  margin: 0;
+  cursor: pointer;
+}
+@media (max-width: 640px) {
+  .drawer-prod-hero {
+    flex-direction: column;
+  }
+  .drawer-prod-visual {
+    width: 100%;
+  }
+  .drawer-specs-grid,
+  .drawer-form-row-2 {
+    grid-template-columns: 1fr;
+  }
+}
+

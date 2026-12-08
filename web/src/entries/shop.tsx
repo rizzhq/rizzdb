@@ -74,15 +74,19 @@ function ShopAppRoot() {
   const [cartOpen, setCartOpen] = useState(false);
   const [detailOrderId, setDetailOrderId] = useState<number | null>(null);
   const [inspectCustomerId, setInspectCustomerId] = useState<number | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [editProductId, setEditProductId] = useState<number | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    action?: { label: string; onClick: () => void };
+  } | null>(null);
 
   const fetchSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
+  const showToast = (msg: string, action?: { label: string; onClick: () => void }) => {
+    setToast({ message: msg, action });
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), action ? 4500 : 3200);
   };
 
   const fetchProducts = async (
@@ -378,7 +382,13 @@ function ShopAppRoot() {
         },
       ];
     });
-    showToast(`Added "${p.name}" to cart.`);
+    showToast(`Added "${p.name}" to cart.`, {
+      label: "View cart",
+      onClick: () => {
+        setToast(null);
+        setCartOpen(true);
+      },
+    });
     trackProductEvent(sessionId, customer.id, "add_to_cart", {
       categoryId: p.category_id,
       productId: p.id,
@@ -394,18 +404,7 @@ function ShopAppRoot() {
   const cartCount = cart.reduce((sum, it) => sum + it.qty, 0);
   const currentSection: AppSection = view === "admin" ? "admin" : "store";
 
-  // Consistent category counts: filtered when globally searching All, catalog totals when in a category.
-  const useFilteredCatCounts =
-    filter.category === null && facetCounts && Array.isArray(facetCounts.categories);
-  const catCountMap = new Map<number, number>();
-  if (useFilteredCatCounts && facetCounts?.categories) {
-    for (const c of facetCounts.categories) catCountMap.set(c.id, c.count);
-  }
-  const allCatTotal =
-    useFilteredCatCounts && facetCounts?.categories
-      ? facetCounts.categories.reduce((acc, c) => acc + c.count, 0)
-      : totalCatalog;
-
+  // Category navigation strip always shows catalog totals because filters do not carry across categories.
   const storeSubbar = (
     <div class="cat-strip-wrap" id="cat-strip-wrap">
       <div class="cat-strip" id="cat-strip" role="navigation" aria-label="Categories">
@@ -419,26 +418,23 @@ function ShopAppRoot() {
           }}
         >
           <span>All</span>
-          <span class="cat-pill-cnt">{fmtInt(allCatTotal)}</span>
+          <span class="cat-pill-cnt">{fmtInt(totalCatalog)}</span>
         </a>
-        {categories.map((c) => {
-          const cnt = catCountMap.has(c.id) ? catCountMap.get(c.id)! : c.product_count;
-          return (
-            <a
-              key={c.id}
-              href={`/c/${c.slug}`}
-              class={`cat-pill${filter.category === c.id ? " active" : ""}`}
-              onClick={(e) => {
-                if (e.metaKey || e.ctrlKey) return;
-                e.preventDefault();
-                selectCategory(c.id);
-              }}
-            >
-              <span>{c.name.split(" & ")[0]}</span>
-              <span class="cat-pill-cnt">{fmtInt(cnt)}</span>
-            </a>
-          );
-        })}
+        {categories.map((c) => (
+          <a
+            key={c.id}
+            href={`/c/${c.slug}`}
+            class={`cat-pill${filter.category === c.id ? " active" : ""}`}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey) return;
+              e.preventDefault();
+              selectCategory(c.id);
+            }}
+          >
+            <span>{c.name.split(" & ")[0]}</span>
+            <span class="cat-pill-cnt">{fmtInt(c.product_count)}</span>
+          </a>
+        ))}
       </div>
     </div>
   );
@@ -567,14 +563,26 @@ function ShopAppRoot() {
             categories={categories}
             refreshNonce={adminRefreshNonce}
             inspectCustomerId={inspectCustomerId}
+            editProductId={editProductId}
             onInspectCustomer={(id) => {
-              if (id !== null) setDetailOrderId(null);
+              if (id !== null) {
+                setDetailOrderId(null);
+                setEditProductId(null);
+              }
               setInspectCustomerId(id);
+            }}
+            onEditProduct={(id) => {
+              if (id !== null) {
+                setDetailOrderId(null);
+                setInspectCustomerId(null);
+              }
+              setEditProductId(id);
             }}
             onSwitchTab={handleOpenAdmin}
             onUpdateQuery={handleUpdateAdminQuery}
             onOpenOrderDetail={(id) => {
               setInspectCustomerId(null);
+              setEditProductId(null);
               setDetailOrderId(id);
             }}
             onToast={showToast}
@@ -587,6 +595,7 @@ function ShopAppRoot() {
         items={cart}
         customer={customer}
         onClose={() => setCartOpen(false)}
+        onOpenProduct={(pid) => handleOpenProduct(pid)}
         onUpdateQty={(id, delta) =>
           setCart((prev) =>
             prev
@@ -611,10 +620,20 @@ function ShopAppRoot() {
           view === "admin"
             ? (uid) => {
                 setDetailOrderId(null);
+                setEditProductId(null);
                 setInspectCustomerId(uid);
               }
             : undefined
         }
+        onOpenProduct={(pid) => {
+          setDetailOrderId(null);
+          if (view === "admin") {
+            setInspectCustomerId(null);
+            setEditProductId(pid);
+          } else {
+            handleOpenProduct(pid);
+          }
+        }}
         onOrderUpdated={() => {
           setAdminRefreshNonce((n) => n + 1);
           setOrdersRefreshNonce((n) => n + 1);
@@ -627,7 +646,16 @@ function ShopAppRoot() {
 
       {toast && (
         <div class="toast" id="toast" role="status" aria-live="polite">
-          {toast}
+          <span>{toast.message}</span>
+          {toast.action && (
+            <button
+              type="button"
+              class="toast-action"
+              onClick={toast.action.onClick}
+            >
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </>
