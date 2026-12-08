@@ -7634,3 +7634,356 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
         );
     }
 }
+
+#[test]
+fn limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
+    for storage in ["row", "column"] {
+        let vfs = Arc::new(SimVfs::new(7178));
+        let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+        for ddl in [
+            format!(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, handle TEXT NOT NULL) WITH (storage = '{storage}')"
+            ),
+            format!(
+                "CREATE TABLE profiles (user_id INT PRIMARY KEY, status TEXT NOT NULL, tier TEXT NOT NULL, pad TEXT NOT NULL) WITH (storage = '{storage}')"
+            ),
+            format!(
+                "CREATE TABLE regions (id INT PRIMARY KEY, active BOOL NOT NULL, code TEXT NOT NULL) WITH (storage = '{storage}')"
+            ),
+            format!(
+                "CREATE TABLE events (id INT PRIMARY KEY, account_id INT NOT NULL, region_id INT NOT NULL) WITH (storage = '{storage}')"
+            ),
+        ] {
+            assert_eq!(execute_sql(&engine, &ddl).unwrap(), SqlResult::Ddl);
+        }
+
+        // 8,000 profiles with 200-byte padding (~2 MiB raw) so materializing `profiles` in a
+        // hash join exceeds the 512 KiB QueryMemoryPool tested below.
+        let pad = "p".repeat(200);
+        for chunk in 0..8 {
+            let mut accs = Vec::with_capacity(1_000);
+            let mut profs = Vec::with_capacity(1_000);
+            for i in 0..1_000 {
+                let id = chunk * 1_000 + i + 1;
+                accs.push(format!("({id}, 'user-{id:04}')"));
+                let status = if id % 10 == 0 { "paused" } else { "active" };
+                let tier = if id > 5_000 && id % 20 == 0 {
+                    "late_vip"
+                } else if id % 25 == 0 {
+                    "vip"
+                } else {
+                    "std"
+                };
+                profs.push(format!("({id}, '{status}', '{tier}', '{pad}')"));
+            }
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO accounts VALUES {}", accs.join(", ")),
+            )
+            .unwrap();
+            execute_sql(
+                &engine,
+                &format!("INSERT INTO profiles VALUES {}", profs.join(", ")),
+            )
+            .unwrap();
+        }
+        execute_sql(
+            &engine,
+            "INSERT INTO regions VALUES (1, true, 'EU'), (2, false, 'OLD'), (3, true, 'US')",
+        )
+        .unwrap();
+        let evs: Vec<String> = (1..=1_000)
+            .map(|e| format!("({e}, {}, {})", e * 7, e % 3 + 1))
+            .collect();
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO events VALUES {}", evs.join(", ")),
+        )
+        .unwrap();
+
+        let pool = rizzdb_query::QueryMemoryPool::new(512 * 1024);
+
+        // 1. Dense lookup filter with filter-only column (status is NOT selected) + ORDER BY +
+        //    LIMIT + OFFSET inside a tight 512 KiB pool.
+        let dense = pool
+            .run(|| {
+                let SqlResult::Query(rs) = execute_sql(
+                    &engine,
+                    "SELECT a.id, a.handle, p.tier \
+                     FROM accounts a \
+                     JOIN profiles p ON p.user_id = a.id \
+                     WHERE p.status = 'active' \
+                     ORDER BY a.id ASC LIMIT 10 OFFSET 5",
+                )?
+                else {
+                    panic!("expected query");
+                };
+                Ok(rs.to_rows())
+            })
+            .unwrap();
+        let expected_dense: Vec<Vec<Value>> = (1..=50_i64)
+            .filter(|id| id % 10 != 0)
+            .skip(5)
+            .take(10)
+            .map(|id| {
+                let tier = if id % 25 == 0 { "vip" } else { "std" };
+                vec![
+                    Value::Int64(id),
+                    Value::text(&format!("user-{id:04}")),
+                    Value::text(tier),
+                ]
+            })
+            .collect();
+        assert_eq!(dense, expected_dense, "[{storage}] dense lookup filter");
+
+        // 2. Sparse lookup filter requiring window widening (`tier = 'vip'` matches 1 in 25),
+        //    still bounded within 512 KiB.
+        let sparse = pool
+            .run(|| {
+                let SqlResult::Query(rs) = execute_sql(
+                    &engine,
+                    "SELECT a.id, p.status \
+                     FROM accounts a \
+                     JOIN profiles p ON p.user_id = a.id \
+                     WHERE p.tier = 'vip' AND p.status = 'active' \
+                     ORDER BY a.id ASC LIMIT 12",
+                )?
+                else {
+                    panic!("expected query");
+                };
+                Ok(rs.to_rows())
+            })
+            .unwrap();
+        let expected_sparse: Vec<Vec<Value>> = (1..=5_000_i64)
+            .filter(|id| id % 25 == 0 && id % 10 != 0)
+            .take(12)
+            .map(|id| vec![Value::Int64(id), Value::text("active")])
+            .collect();
+        assert_eq!(
+            sparse, expected_sparse,
+            "[{storage}] sparse window widening"
+        );
+
+        // 3. Very sparse filter whose first match is past TOP_K_MAX_LIMIT (`id > 5000`):
+        //    falls back cleanly to hash join and returns exact rows.
+        let SqlResult::Query(fallback_rs) = execute_sql(
+            &engine,
+            "SELECT a.id, p.tier \
+             FROM accounts a \
+             JOIN profiles p ON p.user_id = a.id \
+             WHERE p.tier = 'late_vip' \
+             ORDER BY a.id ASC LIMIT 5",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        let expected_fallback: Vec<Vec<Value>> = (5_001..=8_000_i64)
+            .filter(|id| id % 20 == 0)
+            .take(5)
+            .map(|id| vec![Value::Int64(id), Value::text("late_vip")])
+            .collect();
+        assert_eq!(
+            fallback_rs.to_rows(),
+            expected_fallback,
+            "[{storage}] fallback past TOP_K_MAX_LIMIT"
+        );
+
+        // 4. LEFT JOIN with ON-clause filter on lookup table keeps driving rows with NULLs
+        //    when the lookup filter fails, while WHERE on right table filters out NULLs.
+        let left_on = pool
+            .run(|| {
+                let SqlResult::Query(rs) = execute_sql(
+                    &engine,
+                    "SELECT a.id, p.status \
+                     FROM accounts a \
+                     LEFT JOIN profiles p ON p.user_id = a.id AND p.status = 'active' \
+                     ORDER BY a.id ASC LIMIT 12",
+                )?
+                else {
+                    panic!("expected query");
+                };
+                Ok(rs.to_rows())
+            })
+            .unwrap();
+        let expected_left_on: Vec<Vec<Value>> = (1..=12_i64)
+            .map(|id| {
+                vec![
+                    Value::Int64(id),
+                    if id % 10 == 0 {
+                        Value::Null
+                    } else {
+                        Value::text("active")
+                    },
+                ]
+            })
+            .collect();
+        assert_eq!(left_on, expected_left_on, "[{storage}] LEFT JOIN ON filter");
+
+        let SqlResult::Query(left_where_rs) = execute_sql(
+            &engine,
+            "SELECT a.id, p.status \
+             FROM accounts a \
+             LEFT JOIN profiles p ON p.user_id = a.id \
+             WHERE p.status = 'active' \
+             ORDER BY a.id ASC LIMIT 12",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        let expected_left_where: Vec<Vec<Value>> = (1..=20_i64)
+            .filter(|id| id % 10 != 0)
+            .take(12)
+            .map(|id| vec![Value::Int64(id), Value::text("active")])
+            .collect();
+        assert_eq!(
+            left_where_rs.to_rows(),
+            expected_left_where,
+            "[{storage}] LEFT JOIN WHERE filter"
+        );
+
+        // A left-only ON predicate on LEFT JOIN must NOT be pushed into the left scan: rows
+        // failing `a.id > 5` still appear with NULL right columns.
+        let SqlResult::Query(left_on_left_rs) = execute_sql(
+            &engine,
+            "SELECT a.id, p.status \
+             FROM accounts a \
+             LEFT JOIN profiles p ON p.user_id = a.id AND a.id > 5 AND p.status = 'active' \
+             ORDER BY a.id ASC LIMIT 8",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        let expected_left_on_left: Vec<Vec<Value>> = (1..=8_i64)
+            .map(|id| {
+                vec![
+                    Value::Int64(id),
+                    if id > 5 {
+                        Value::text("active")
+                    } else {
+                        Value::Null
+                    },
+                ]
+            })
+            .collect();
+        assert_eq!(
+            left_on_left_rs.to_rows(),
+            expected_left_on_left,
+            "[{storage}] LEFT JOIN left-only ON predicate preserved"
+        );
+
+        // 5. Chained 3-way PK lookup join with residual filters on both lookup tables.
+        let chained = pool
+            .run(|| {
+                let SqlResult::Query(rs) = execute_sql(
+                    &engine,
+                    "SELECT e.id, p.tier, r.code \
+                     FROM events e \
+                     JOIN profiles p ON p.user_id = e.account_id \
+                     JOIN regions r ON r.id = e.region_id \
+                     WHERE p.status = 'active' AND r.active = true \
+                     ORDER BY e.id DESC LIMIT 8",
+                )?
+                else {
+                    panic!("expected query");
+                };
+                Ok(rs.to_rows())
+            })
+            .unwrap();
+        let expected_chained: Vec<Vec<Value>> = (1..=1_000_i64)
+            .rev()
+            .filter(|&e| {
+                let aid = e * 7;
+                let rid = e % 3 + 1;
+                aid % 10 != 0 && rid != 2
+            })
+            .take(8)
+            .map(|e| {
+                let aid = e * 7;
+                let rid = e % 3 + 1;
+                let tier = if aid > 5_000 && aid % 20 == 0 {
+                    "late_vip"
+                } else if aid % 25 == 0 {
+                    "vip"
+                } else {
+                    "std"
+                };
+                let code = if rid == 1 { "EU" } else { "US" };
+                vec![Value::Int64(e), Value::text(tier), Value::text(code)]
+            })
+            .collect();
+        assert_eq!(
+            chained, expected_chained,
+            "[{storage}] chained lookup filters"
+        );
+
+        // 6. Small-side CTE joined to a large filtered PK lookup table (`lookup_by_keys`)
+        //    succeeds inside the 512 KiB budget without materializing all 8,000 profiles.
+        let cte_lookup = pool
+            .run(|| {
+                let SqlResult::Query(rs) = execute_sql(
+                    &engine,
+                    "WITH top_ev AS ( \
+                         SELECT account_id, COUNT(*) AS cnt \
+                         FROM events WHERE id <= 20 GROUP BY account_id \
+                     ) \
+                     SELECT t.account_id, p.tier \
+                     FROM top_ev t \
+                     JOIN profiles p ON p.user_id = t.account_id \
+                     WHERE p.status = 'active' \
+                     ORDER BY t.account_id ASC",
+                )?
+                else {
+                    panic!("expected query");
+                };
+                Ok(rs.to_rows())
+            })
+            .unwrap();
+        let expected_cte: Vec<Vec<Value>> = (1..=20_i64)
+            .map(|e| e * 7)
+            .filter(|aid| aid % 10 != 0)
+            .map(|aid| {
+                let tier = if aid % 25 == 0 { "vip" } else { "std" };
+                vec![Value::Int64(aid), Value::text(tier)]
+            })
+            .collect();
+        assert_eq!(
+            cte_lookup, expected_cte,
+            "[{storage}] small-side lookup_by_keys filter"
+        );
+
+        // 7. Uncommitted transaction overlay (INSERT/UPDATE/DELETE on filtered lookup table).
+        let mut wtx = engine.begin();
+        execute_sql_in_txn(
+            &mut wtx,
+            "UPDATE profiles SET status = 'paused' WHERE user_id = 1",
+        )
+        .unwrap();
+        execute_sql_in_txn(&mut wtx, "DELETE FROM profiles WHERE user_id = 2").unwrap();
+        execute_sql_in_txn(&mut wtx, "INSERT INTO accounts VALUES (0, 'user-0000')").unwrap();
+        execute_sql_in_txn(
+            &mut wtx,
+            "INSERT INTO profiles VALUES (0, 'active', 'vip', 'new')",
+        )
+        .unwrap();
+        let SqlResult::Query(overlay_rs) = execute_sql_in_txn(
+            &mut wtx,
+            "SELECT a.id, p.tier \
+             FROM accounts a \
+             JOIN profiles p ON p.user_id = a.id \
+             WHERE p.status = 'active' \
+             ORDER BY a.id ASC LIMIT 3",
+        )
+        .unwrap() else {
+            panic!("expected query");
+        };
+        assert_eq!(
+            overlay_rs.to_rows(),
+            vec![
+                vec![Value::Int64(0), Value::text("vip")],
+                vec![Value::Int64(3), Value::text("std")],
+                vec![Value::Int64(4), Value::text("std")],
+            ],
+            "[{storage}] uncommitted overlay"
+        );
+    }
+}

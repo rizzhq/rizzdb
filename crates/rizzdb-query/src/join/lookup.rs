@@ -16,7 +16,10 @@ use std::hash::BuildHasherDefault;
 use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{Column, ColumnId, DataType, Result, ResultBatch, TableDef, TableId, Value};
 
-use super::{JoinKey, PkLookup, charged, consolidate_columns, gather_column_opt, pk_lookup_target};
+use super::{
+    JoinKey, PkLookup, charged, consolidate_columns, gather_column_opt, pk_lookup_target,
+    row_matches_filters,
+};
 use crate::exec::run;
 use crate::kernels::FxHasher;
 use crate::logical::{JoinKind, LogicalPlan, Schema};
@@ -159,23 +162,32 @@ pub(super) fn try_eval_limit_pk_lookup_join(
         })
         .collect();
 
-    // Precompute projected `ColumnId`s and `DataType`s to fetch for each PK-looked-up table.
+    // Precompute projected `ColumnId`s (output prefix + filter-only columns) and output
+    // `DataType`s for each PK-looked-up table.
     let step_fetch_specs: Vec<(Vec<ColumnId>, Vec<DataType>)> = chain
         .steps
         .iter()
         .enumerate()
         .map(|(i, step)| {
             let needed = &needed_scan_pos[i + 1];
-            let cols: Vec<ColumnId> = if needed.is_empty() {
-                vec![step.target.def.primary_key[0]]
-            } else {
-                needed.iter().map(|&p| step.target.columns[p]).collect()
-            };
-            let types: Vec<DataType> = cols
+            let mut cols: Vec<ColumnId> = needed.iter().map(|&p| step.target.columns[p]).collect();
+            let out_types: Vec<DataType> = cols
                 .iter()
                 .map(|c| step.target.def.columns[c.index()].data_type)
                 .collect();
-            (cols, types)
+            let mut filter_cols = Vec::new();
+            for f in step.target.filters {
+                f.columns(&mut filter_cols);
+            }
+            for c in filter_cols {
+                if !cols.contains(&c) {
+                    cols.push(c);
+                }
+            }
+            if cols.is_empty() {
+                cols.push(step.target.def.primary_key[0]);
+            }
+            (cols, out_types)
         })
         .collect();
 
@@ -243,7 +255,7 @@ pub(super) fn try_eval_limit_pk_lookup_join(
                 }
             }
 
-            let (fetch_cols, fetch_types) = &step_fetch_specs[i];
+            let (fetch_cols, out_types) = &step_fetch_specs[i];
             let fetched = if distinct_keys.is_empty() {
                 Vec::new()
             } else {
@@ -251,16 +263,19 @@ pub(super) fn try_eval_limit_pk_lookup_join(
             };
             profile::count(Counter::JoinBuildRows, fetched.len() as u64);
 
-            // Pack found parent rows into dense columnar storage indexed by `distinct_to_row`.
+            // Pack matching parent rows into dense columnar storage indexed by `distinct_to_row`.
+            // `parent_cols` holds only the `needed` output prefix; filter-only columns are dropped.
             let found_count = fetched.iter().filter(|x| x.is_some()).count();
-            let mut parent_cols: Vec<Column> = fetch_types
+            let mut parent_cols: Vec<Column> = out_types
                 .iter()
                 .map(|dt| Column::with_capacity(*dt, found_count))
                 .collect();
             let mut distinct_to_row: Vec<Option<usize>> = Vec::with_capacity(fetched.len());
             let mut next_row = 0usize;
             for item in fetched {
-                if let Some((_, vals)) = item {
+                if let Some((_, vals)) = item
+                    && row_matches_filters(step.target.filters, fetch_cols, &vals)
+                {
                     for (col, val) in parent_cols.iter_mut().zip(&vals) {
                         col.push(val);
                     }
@@ -345,7 +360,19 @@ pub(super) fn try_eval_limit_pk_lookup_join(
         }
 
         // An `INNER JOIN` dropped some rows from a full driving window; widen or fall back.
-        if window >= TOP_K_MAX_LIMIT {
+        // When a lookup-side filter is so selective that the observed survival rate cannot fill
+        // `count` within `TOP_K_MAX_LIMIT`, bail out early so the general join path can use
+        // indexes on the filtered lookup table instead of issuing thousands of futile PK probes.
+        let has_filtered_inner = chain
+            .steps
+            .iter()
+            .any(|s| s.kind == JoinKind::Inner && !s.target.filters.is_empty());
+        if window >= TOP_K_MAX_LIMIT
+            || (has_filtered_inner
+                && driving_len >= 100
+                && (cur_len == 0
+                    || driving_len.saturating_mul(count) > TOP_K_MAX_LIMIT.saturating_mul(cur_len)))
+        {
             return Ok(None);
         }
         window = window.saturating_mul(4).min(TOP_K_MAX_LIMIT);
