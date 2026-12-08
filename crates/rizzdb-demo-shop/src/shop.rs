@@ -1579,7 +1579,8 @@ impl ShopApp {
 
         let te = Instant::now();
         let uid = u64::try_from(user_id.max(1)).unwrap_or(1);
-        let _ = self.events.mark("purchase", self.current_week, uid)?;
+        // Best-effort post-commit analytics: never fail an already-committed order.
+        let _ = self.events.mark("purchase", self.current_week, uid);
         let _ = self.events.flush();
         let first_pid = line_details.first().map_or(0, |x| x.0);
         let first_cat = line_details.first().map_or(0, |x| x.1);
