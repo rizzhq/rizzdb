@@ -75,18 +75,45 @@ function ShopAppRoot() {
   const [detailOrderId, setDetailOrderId] = useState<number | null>(null);
   const [inspectCustomerId, setInspectCustomerId] = useState<number | null>(null);
   const [editProductId, setEditProductId] = useState<number | null>(null);
-  const [toast, setToast] = useState<{
-    message: string;
-    action?: { label: string; onClick: () => void };
-  } | null>(null);
+  const [toasts, setToasts] = useState<
+    Array<{
+      id: number;
+      message: string;
+      action?: { label: string; onClick: () => void };
+    }>
+  >([]);
 
   const fetchSeqRef = useRef(0);
-  const toastTimerRef = useRef<number | null>(null);
+  const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+
+  const dismissToast = (id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  };
 
   const showToast = (msg: string, action?: { label: string; onClick: () => void }) => {
-    setToast({ message: msg, action });
-    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), action ? 4500 : 3200);
+    const id = ++toastSeqRef.current;
+    setToasts((prev) => {
+      const next = [...prev, { id, message: msg, action }];
+      if (next.length > 4) {
+        const dropped = next.splice(0, next.length - 4);
+        for (const d of dropped) {
+          const t = toastTimersRef.current.get(d.id);
+          if (t !== undefined) {
+            window.clearTimeout(t);
+            toastTimersRef.current.delete(d.id);
+          }
+        }
+      }
+      return next;
+    });
+    const timer = window.setTimeout(() => dismissToast(id), action ? 4800 : 3500);
+    toastTimersRef.current.set(id, timer);
   };
 
   const fetchProducts = async (
@@ -384,10 +411,7 @@ function ShopAppRoot() {
     });
     showToast(`Added "${p.name}" to cart.`, {
       label: "View cart",
-      onClick: () => {
-        setToast(null);
-        setCartOpen(true);
-      },
+      onClick: () => setCartOpen(true),
     });
     trackProductEvent(sessionId, customer.id, "add_to_cart", {
       categoryId: p.category_id,
@@ -606,14 +630,11 @@ function ShopAppRoot() {
         onRemoveItem={(id) => setCart((prev) => prev.filter((it) => it.id !== id))}
         onCheckoutSuccess={(orderId) => {
           setCart([]);
+          setCartOpen(false);
           setOrdersRefreshNonce((n) => n + 1);
           showToast(`Order #${orderId} placed successfully.`, {
             label: "View order",
-            onClick: () => {
-              setToast(null);
-              setCartOpen(false);
-              setDetailOrderId(orderId);
-            },
+            onClick: () => setDetailOrderId(orderId),
           });
           if (view === "store") void fetchProducts(filter, { syncUrl: false });
         }}
@@ -651,47 +672,57 @@ function ShopAppRoot() {
 
       <TelemetryDock />
 
-      {toast && (() => {
-        const isError = /failed|error|could not|invalid|enter a valid/i.test(toast.message);
-        return (
-          <div class="toast-viewport" aria-live="polite" aria-atomic="true">
-            <div class={`toast${isError ? " toast-error" : ""}`} id="toast" role="status">
-              <span class={`toast-icon${isError ? " is-error" : ""}`} aria-hidden="true">
-                {isError ? (
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                    <circle cx="12" cy="12" r="10" />
-                    <line x1="12" y1="8" x2="12" y2="12" />
-                    <line x1="12" y1="16" x2="12.01" y2="16" />
-                  </svg>
-                ) : (
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-                    <circle cx="12" cy="12" r="10" />
-                    <polyline points="9 12 11.2 14.2 15.5 9.8" />
-                  </svg>
+      {toasts.length > 0 && (
+        <div class="toast-viewport" id="toast-viewport" aria-live="polite" aria-atomic="false">
+          {toasts.map((t) => {
+            const isError = /failed|error|could not|invalid|enter a valid/i.test(t.message);
+            return (
+              <div
+                key={t.id}
+                class={`toast${isError ? " toast-error" : ""}`}
+                role="status"
+              >
+                <span class={`toast-icon${isError ? " is-error" : ""}`} aria-hidden="true">
+                  {isError ? (
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="10" />
+                      <line x1="12" y1="8" x2="12" y2="12" />
+                      <line x1="12" y1="16" x2="12.01" y2="16" />
+                    </svg>
+                  ) : (
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="10" />
+                      <polyline points="9 12 11.2 14.2 15.5 9.8" />
+                    </svg>
+                  )}
+                </span>
+                <span class="toast-msg">{t.message}</span>
+                {t.action && (
+                  <button
+                    type="button"
+                    class="toast-action"
+                    onClick={() => {
+                      const act = t.action;
+                      dismissToast(t.id);
+                      act?.onClick();
+                    }}
+                  >
+                    {t.action.label}
+                  </button>
                 )}
-              </span>
-              <span class="toast-msg">{toast.message}</span>
-              {toast.action && (
                 <button
                   type="button"
-                  class="toast-action"
-                  onClick={toast.action.onClick}
+                  class="toast-close"
+                  aria-label="Dismiss notification"
+                  onClick={() => dismissToast(t.id)}
                 >
-                  {toast.action.label}
+                  ×
                 </button>
-              )}
-              <button
-                type="button"
-                class="toast-close"
-                aria-label="Dismiss notification"
-                onClick={() => setToast(null)}
-              >
-                ×
-              </button>
-            </div>
-          </div>
-        );
-      })()}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </>
   );
 }
