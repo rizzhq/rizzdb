@@ -1736,7 +1736,7 @@ mod tests {
     /// around the lanes, with and without NULLs, added to a group that holds a value or none.
     #[test]
     fn the_extreme_of_a_whole_column_is_the_extreme_of_its_values() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(5));
         for n in (0..=13).chain([63, 64, 65, 1000]) {
             for nulls in [false, true] {
@@ -1830,7 +1830,7 @@ mod tests {
     /// growth, and a key that is not there.
     #[test]
     fn the_table_of_groups_equals_a_map() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(3));
         for _ in 0..40 {
             let mut table = GroupTable::default();
@@ -1918,7 +1918,7 @@ mod tests {
     /// size, so both the dense and the hashed dictionary paths run (the boundary included).
     #[test]
     fn typed_grouping_equals_generic_grouping() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(7));
         let dict: Arc<[Arc<str>]> = (0..40).map(|i| Arc::from(format!("s{i:02}"))).collect();
         for _ in 0..300 {

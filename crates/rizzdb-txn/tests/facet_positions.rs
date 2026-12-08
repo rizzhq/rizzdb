@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{
     Bands, BitmapColumn, ColumnDef, ColumnId, DataType, Error, IndexId, Row, RowId, TableDefInput,

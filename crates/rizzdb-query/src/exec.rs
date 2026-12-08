@@ -954,7 +954,7 @@ mod tests {
     /// dictionary, with strings outside the dictionary, with NULL keys.
     #[test]
     fn dictionary_batches_group_as_text() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(11));
         let q = Query::table("t")
             .group_by(["cat"])

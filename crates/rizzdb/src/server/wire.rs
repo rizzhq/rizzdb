@@ -2,11 +2,15 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+#[cfg(feature = "tls")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(feature = "tls")]
+use std::time::Duration;
+use std::time::Instant;
 
 use rizzdb_core::{DataType, Error, Result, Value};
+#[cfg(feature = "tls")]
 use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 
 pub(super) const PG_PROTOCOL_V3: i32 = 196_608; // 3 << 16
@@ -19,6 +23,7 @@ const WRITE_BUF_CAP: usize = 16 * 1024;
 
 enum Transport {
     Plain(TcpStream),
+    #[cfg(feature = "tls")]
     Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
 }
 
@@ -26,6 +31,7 @@ impl Read for Transport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => s.read(buf),
         }
     }
@@ -35,6 +41,7 @@ impl Write for Transport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => s.write(buf),
         }
     }
@@ -42,6 +49,7 @@ impl Write for Transport {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => s.flush(),
         }
     }
@@ -72,10 +80,17 @@ impl ClientStream {
         }
     }
 
+    #[cfg(feature = "tls")]
     pub(super) fn is_tls(&self) -> bool {
         matches!(self.inner, Transport::Tls(_))
     }
 
+    #[cfg(not(feature = "tls"))]
+    pub(super) fn is_tls(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "tls")]
     pub(super) fn upgrade_tls(mut self, tls_cfg: Arc<RustlsServerConfig>) -> io::Result<Self> {
         self.flush()?;
         match self.inner {

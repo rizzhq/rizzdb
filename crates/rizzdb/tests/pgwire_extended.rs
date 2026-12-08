@@ -6,18 +6,25 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(feature = "tls")]
 use std::process::Command;
+#[cfg(feature = "tls")]
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use rizzdb::server::{AuthConfig, Server, ServerConfig, TlsConfig};
+#[cfg(feature = "tls")]
+use rizzdb::server::{AuthConfig, TlsConfig};
+use rizzdb::server::{Server, ServerConfig};
 use rizzdb::{Database, DatabaseConfig};
+#[cfg(feature = "tls")]
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+#[cfg(feature = "tls")]
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 enum TestStream {
     Plain(TcpStream),
+    #[cfg(feature = "tls")]
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
@@ -25,6 +32,7 @@ impl Read for TestStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => s.read(buf),
         }
     }
@@ -34,6 +42,7 @@ impl Write for TestStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => s.write(buf),
         }
     }
@@ -41,6 +50,7 @@ impl Write for TestStream {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => s.flush(),
         }
     }
@@ -68,6 +78,7 @@ impl ExtClient {
         Ok(client)
     }
 
+    #[cfg(feature = "tls")]
     fn connect_tls(
         addr: SocketAddr,
         ca_cert_pem: &[u8],
@@ -585,6 +596,7 @@ fn extended_query_error_recovery_and_aborted_transaction_pin_release() {
     handle.shutdown().expect("ok");
 }
 
+#[cfg(feature = "tls")]
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn auth_tls_handshake_and_require_tls_enforcement() {

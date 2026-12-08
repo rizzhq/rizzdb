@@ -604,7 +604,7 @@ mod tests {
             b.push(0);
         }
         b.extend_from_slice(&n.to_le_bytes());
-        let crc = crc32c::crc32c(&b);
+        let crc = rizzdb_log::crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
         Arc::new(Block::decode(&b, Tree::Keys).unwrap())
     }
@@ -627,7 +627,7 @@ mod tests {
             b.extend_from_slice(&v);
         }
         b.extend_from_slice(&u32::try_from(n).unwrap().to_le_bytes());
-        let crc = crc32c::crc32c(&b);
+        let crc = rizzdb_log::crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
         Arc::new(Block::decode(&b, Tree::Rows).unwrap())
     }

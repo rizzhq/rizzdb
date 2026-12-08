@@ -513,7 +513,7 @@ fn email_range(e: &Engine, i: IndexId, lo: &str, hi: &str) -> rizzdb_core::KeyRa
 /// Exit 6 (reference): `index_range` equals a filtered, sorted scan after random writes, with
 /// and without a write set to overlay, with limits; `index_entries` is the same without rows.
 fn index_reads_equal_a_filtered_scan() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     rizzdb_model::seed::for_each_seed(4, |seed| {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
         let vfs = SimVfs::new(seed);

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Value};
 use rizzdb_log::checkpoint::CheckpointStats;

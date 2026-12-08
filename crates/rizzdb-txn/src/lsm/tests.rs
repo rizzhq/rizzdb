@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proptest::prelude::*;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{ColumnDef, DataType, Key, KeyRange, TableId, TableStorage};
 use rizzdb_log::manifest::LsmTreeKind;

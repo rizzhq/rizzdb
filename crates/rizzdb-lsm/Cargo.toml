@@ -1,6 +1,6 @@
 [package]
 name = "rizzdb-lsm"
-version = "0.0.0"
+version.workspace = true
 description = "The LSM row store of RizzDB (ADR-0014): key encoding, run files, Bloom filters, block cache, key log, the delta log that is the memtable of every LSM table (ADR-0016, ADR-0035), and the table-columns scan (ADR-0034)."
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,6 @@ repository.workspace = true
 [dependencies]
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true
-crc-fast.workspace = true
 
 # Phase 11, folded in from `rizzdb-column` in Phase 29b: the delta log's atomics and set-once
 # slots (`memtable`) go through `memtable::sync`, so the loom models in `rizzdb-txn` drive the
@@ -28,13 +27,12 @@ testing = []
 
 [dev-dependencies]
 rizzdb-lsm = { path = ".", features = ["testing"] }
-crc32c.workspace = true
 rizzdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 # Already in the workspace (rizzdb-bench): counts allocations for the block charge test.
-stats_alloc = "0.1"
+stats_alloc.workspace = true
 
 [lints]
 workspace = true

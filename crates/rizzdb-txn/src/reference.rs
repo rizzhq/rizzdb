@@ -1238,7 +1238,7 @@ mod tests {
     use super::*;
 
     use proptest::prelude::*;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use rand_chacha::ChaCha8Rng;
     use rizzdb_core::{ColumnDef, ColumnId, DataType, TableId};
 

@@ -1158,7 +1158,7 @@ fn plant(h: &H, c: ChunkId, reseal: bool, edit: impl FnOnce(&mut Vec<u8>)) {
     edit(&mut body);
     assert_eq!(body.len(), r.len() - 4, "a planted chunk keeps its length");
     if reseal {
-        let crc = crc32c::crc32c(&body);
+        let crc = rizzdb_log::crc32c(&body);
         body.extend_from_slice(&crc.to_le_bytes());
     } else {
         body.extend_from_slice(&file[r.end - 4..r.end]);

@@ -161,7 +161,7 @@ impl SmallFooter {
         out[16..20].copy_from_slice(&self.body_crc.to_le_bytes());
         // 20..24 reserved, 0.
         out[24..28].copy_from_slice(&SMALL_FOOTER_MAGIC);
-        let crc = crc32c::crc32c(&out[..28]);
+        let crc = crate::crc32c(&out[..28]);
         out[28..32].copy_from_slice(&crc.to_le_bytes());
         out
     }
@@ -175,7 +175,7 @@ impl SmallFooter {
             return Err("footer magic".to_owned());
         }
         let crc = u32::from_le_bytes(bytes[28..32].try_into().expect("4 bytes"));
-        if crc32c::crc32c(&bytes[..28]) != crc {
+        if crate::crc32c(&bytes[..28]) != crc {
             return Err("footer CRC".to_owned());
         }
         if bytes[20..24] != [0; 4] {
@@ -230,7 +230,7 @@ impl SmallFileWriter {
             name,
             id,
             body_len: 0,
-            crc: crc32c::crc32c(&header),
+            crc: crate::crc32c(&header),
             poisoned: false,
         })
     }
@@ -257,7 +257,7 @@ impl SmallFileWriter {
             self.poisoned = true;
             return Err(e);
         }
-        self.crc = crc32c::crc32c_append(self.crc, body);
+        self.crc = crate::crc32c_append(self.crc, body);
         self.body_len += body.len() as u64;
         Ok(())
     }
@@ -317,7 +317,7 @@ impl VerifiedSmallFile {
         let len = usize::try_from(self.footer.body_len)
             .map_err(|_| corrupted(&self.name, "body length"))?;
         let body = self.read_body_at(0, len)?;
-        let crc = crc32c::crc32c_append(self.header_crc(), &body);
+        let crc = crate::crc32c_append(self.header_crc(), &body);
         if crc != self.footer.body_crc {
             return Err(corrupted(&self.name, "body CRC"));
         }
@@ -384,7 +384,7 @@ pub fn open_small_file(
         file,
         name,
         footer,
-        header_crc: crc32c::crc32c(&header),
+        header_crc: crate::crc32c(&header),
     })
 }
 
@@ -635,7 +635,7 @@ mod tests {
         }
         .encode();
         bytes[20] = 1;
-        let crc = crc32c::crc32c(&bytes[..28]);
+        let crc = crate::crc32c(&bytes[..28]);
         bytes[28..].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(
             SmallFooter::decode(&bytes),

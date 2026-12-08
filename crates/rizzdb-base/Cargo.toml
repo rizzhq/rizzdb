@@ -1,6 +1,6 @@
 [package]
 name = "rizzdb-base"
-version = "0.0.0"
+version.workspace = true
 description = "The concurrency foundation of RizzDB's engine and indexes: the loom switch, lock classes and statistics, the commit-section flag, the clock seam, root cells and the commit stream."
 edition.workspace = true
 rust-version.workspace = true

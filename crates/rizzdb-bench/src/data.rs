@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rand::Rng;
+use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{
     ColumnDef, ColumnId, DataType, Json, Result, Row, TableDefInput, TableId, Value,

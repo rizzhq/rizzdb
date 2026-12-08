@@ -120,7 +120,7 @@ proptest! {
             for (at, x) in &flips {
                 bytes[at % body] ^= x | 1;
             }
-            let crc = crc32c::crc32c(&bytes[..body]);
+            let crc = rizzdb_log::crc32c(&bytes[..body]);
             bytes[body..].copy_from_slice(&crc.to_le_bytes());
             if let Ok(block) = Block::decode(&bytes, Tree::Rows) {
                 touch(&block);

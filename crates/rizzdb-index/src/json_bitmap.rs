@@ -705,7 +705,7 @@ impl JsonBitmapIndex {
                 write_bitmap(&mut out, bm)?;
             }
         }
-        let crc = crc32c::crc32c(&out);
+        let crc = rizzdb_log::crc32c(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         Ok(out)
     }
@@ -724,7 +724,7 @@ impl JsonBitmapIndex {
                 .try_into()
                 .map_err(|_| corrupt("truncated crc"))?,
         );
-        let actual_crc = crc32c::crc32c(&bytes[..body_len]);
+        let actual_crc = rizzdb_log::crc32c(&bytes[..body_len]);
         if actual_crc != expected_crc {
             return Err(corrupt("crc32c mismatch"));
         }

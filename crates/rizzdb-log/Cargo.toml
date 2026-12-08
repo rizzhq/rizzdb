@@ -1,6 +1,6 @@
 [package]
 name = "rizzdb-log"
-version = "0.0.0"
+version.workspace = true
 description = "Durability for RizzDB: Vfs, simulated file system, WAL, checkpoints and recovery."
 edition.workspace = true
 rust-version.workspace = true
@@ -10,9 +10,7 @@ repository.workspace = true
 
 [dependencies]
 rizzdb-core.workspace = true
-crc32c.workspace = true
-rand.workspace = true
-rand_chacha.workspace = true
+crc-fast.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Read-ahead hints (`VfsReadFile::will_need`: `posix_fadvise`, a safe wrapper).
@@ -29,7 +27,9 @@ rizzdb-log = { path = ".", features = ["testing"] }
 rizzdb-model.workspace = true
 rizzdb-seed.workspace = true
 proptest.workspace = true
-stats_alloc = "0.1"
+rand.workspace = true
+rand_chacha.workspace = true
+stats_alloc.workspace = true
 
 [lints]
 workspace = true

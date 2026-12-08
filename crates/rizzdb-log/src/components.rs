@@ -519,7 +519,7 @@ impl TableFileReader {
                 file.footer.count
             ),
         )?;
-        let crc = crc32c::crc32c_append(file.header_crc(), &buf);
+        let crc = crate::crc32c_append(file.header_crc(), &buf);
         Ok(Self {
             header,
             def: def.clone(),
@@ -562,7 +562,7 @@ impl TableFileReader {
         }
         let n = usize::try_from(left.min(READ_SLICE as u64)).expect("bounded by a slice");
         let slice = self.file.read_body_at(self.read, n)?;
-        self.crc = crc32c::crc32c_append(self.crc, &slice);
+        self.crc = crate::crc32c_append(self.crc, &slice);
         self.read += n as u64;
         self.buf.drain(..self.pos);
         self.pos = 0;

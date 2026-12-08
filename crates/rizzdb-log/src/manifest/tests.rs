@@ -451,7 +451,7 @@ fn join(p: &Parts) -> Vec<u8> {
 
 fn resealed(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes.truncate(bytes.len() - 4);
-    let crc = crc32c::crc32c(&bytes);
+    let crc = crate::crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     bytes
 }
@@ -661,7 +661,7 @@ fn byte_level_rules_are_named() {
 }
 
 fn seal_raw(bytes: Vec<u8>) -> Vec<u8> {
-    let crc = crc32c::crc32c(&bytes);
+    let crc = crate::crc32c(&bytes);
     let mut out = bytes;
     out.extend_from_slice(&crc.to_le_bytes());
     out

@@ -583,7 +583,7 @@ fn coded(rows: &[R], dict: &DictEntries) -> (Batch, Vec<usize>) {
 /// with the same dictionary again, another one and texts outside it, and rows left out.
 #[test]
 fn many_groups_a_batch_equal_the_groups_counted_by_hand() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(11));
     // Dictionaries are sorted texts.
     let dicts: Vec<DictEntries> = [(0, 400), (200, 900), (0, 40)]

@@ -378,9 +378,9 @@ fn dir_range(bytes: &[u8]) -> std::ops::Range<usize> {
 fn resealed(vfs: &SimVfs, run: &RunRef, mut bytes: Vec<u8>) -> RunRef {
     let footer = bytes.len() - 64;
     let index_at = u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap()) as usize;
-    let meta_crc = crc32c::crc32c(&bytes[index_at..footer]);
+    let meta_crc = rizzdb_log::crc32c(&bytes[index_at..footer]);
     bytes[footer + 40..footer + 44].copy_from_slice(&meta_crc.to_le_bytes());
-    let crc = crc32c::crc32c(&bytes[footer..footer + 60]);
+    let crc = rizzdb_log::crc32c(&bytes[footer..footer + 60]);
     bytes[footer + 60..footer + 64].copy_from_slice(&crc.to_le_bytes());
     let name = file_name(FileId(5), FileKind::Run);
     vfs.remove(&name).unwrap();
@@ -476,11 +476,11 @@ fn row_group_golden_bytes() {
     let mut keys = vec![1];
     keys.extend_from_slice(&le(10));
     keys.extend_from_slice(&[1, 0b10]);
-    keys.extend_from_slice(&crc32c::crc32c(&keys).to_le_bytes());
+    keys.extend_from_slice(&rizzdb_log::crc32c(&keys).to_le_bytes());
     let mut ts = vec![1];
     ts.extend_from_slice(&le(5));
     ts.push(0);
-    ts.extend_from_slice(&crc32c::crc32c(&ts).to_le_bytes());
+    ts.extend_from_slice(&rizzdb_log::crc32c(&ts).to_le_bytes());
     assert_eq!(&bytes[g0], &[keys, ts].concat()[..]);
     // Group 1's kinds chunk: put, tombstone → 0b01.
     let h = Arc::new(open_with(&vfs, &run, s).unwrap());
@@ -638,7 +638,7 @@ fn group_rules_reject() {
     let mut b = bytes.clone();
     let kinds = g[1].chunk_range(ChunkId::Kinds);
     let mut chunk = vec![0b101];
-    chunk.extend_from_slice(&crc32c::crc32c(&[0b101]).to_le_bytes());
+    chunk.extend_from_slice(&rizzdb_log::crc32c(&[0b101]).to_le_bytes());
     rechunked(&mut b, base1 + kinds.start..base1 + kinds.end, &chunk);
     assert!(decode_err(b).starts_with("G5"));
     // G13 through the directory: group 0's Int64 zone minimum 0 → -1 (not tight).
@@ -668,7 +668,7 @@ fn group_rules_reject() {
     let mut chunk = vec![1];
     chunk.extend_from_slice(&le(0));
     chunk.extend_from_slice(&[0, 0]);
-    chunk.extend_from_slice(&crc32c::crc32c(&chunk).to_le_bytes());
+    chunk.extend_from_slice(&rizzdb_log::crc32c(&chunk).to_le_bytes());
     rechunked(&mut b, 32 + seqs.start..32 + seqs.end, &chunk);
     let r = decode_err(b);
     assert!(r.contains("G14"), "{r}");
@@ -679,7 +679,7 @@ fn group_rules_reject() {
     let mut chunk = vec![1];
     chunk.extend_from_slice(&le(997));
     chunk.extend_from_slice(&[2, 3 | (2 << 2) | (1 << 4)]);
-    chunk.extend_from_slice(&crc32c::crc32c(&chunk).to_le_bytes());
+    chunk.extend_from_slice(&rizzdb_log::crc32c(&chunk).to_le_bytes());
     rechunked(&mut b, base1 + ts.start..base1 + ts.end, &chunk);
     let run2 = resealed(&vfs, &run, b);
     let h = open(&vfs, &run2).unwrap();
@@ -1012,7 +1012,7 @@ fn edit_chunk(
     let range = base + r.start..base + r.end;
     let mut body = bytes[range.start..range.end - 4].to_vec();
     edit(&mut body);
-    body.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
+    body.extend_from_slice(&rizzdb_log::crc32c(&body).to_le_bytes());
     rechunked(bytes, range, &body);
 }
 

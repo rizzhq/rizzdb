@@ -592,12 +592,11 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
 /// crates are allow-listed.
 pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     const BASE_OUT: [&str; 3] = ["rizzdb-core", "rizzdb-log", "loom"];
-    const INDEX_OUT: [&str; 6] = [
+    const INDEX_OUT: [&str; 5] = [
         "rizzdb-core",
         "rizzdb-log",
         "rizzdb-base",
         "roaring",
-        "crc32c",
         "loom",
     ];
     const INDEX_DEV: [&str; 4] = ["rizzdb-seed", "proptest", "rand", "rand_chacha"];

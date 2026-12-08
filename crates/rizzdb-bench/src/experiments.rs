@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::validation::Validator;
 use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{DataType, Timestamp, Value};
 use rizzdb_log::SimVfs;
@@ -2318,11 +2318,14 @@ pub fn lsm_reads_with(
             "key range of 100",
             ops,
             Box::new(|tx, i, _| {
-                let range = rizzdb_model::history::value_range(
+                let lo = [Value::Int64(present[i])];
+                let hi = [Value::Int64(present[i] + 100)];
+                let range = rizzdb_core::KeyRange::from_values(
                     &tx.table_def(ITEMS).expect("def"),
-                    std::ops::Bound::Included(Value::Int64(present[i])),
-                    std::ops::Bound::Excluded(Value::Int64(present[i] + 100)),
-                );
+                    std::ops::Bound::Included(&lo[..]),
+                    std::ops::Bound::Excluded(&hi[..]),
+                )
+                .expect("key range");
                 tx.scan_range(ITEMS, &range).expect("range").len()
             }),
         ),
@@ -2367,11 +2370,14 @@ pub fn lsm_reads_with(
         "key range of 100, ids only",
         ops,
         Box::new(|tx, i, _| {
-            let range = rizzdb_model::history::value_range(
+            let lo = [Value::Int64(present[i])];
+            let hi = [Value::Int64(present[i] + 100)];
+            let range = rizzdb_core::KeyRange::from_values(
                 &tx.table_def(ITEMS).expect("def"),
-                std::ops::Bound::Included(Value::Int64(present[i])),
-                std::ops::Bound::Excluded(Value::Int64(present[i] + 100)),
-            );
+                std::ops::Bound::Included(&lo[..]),
+                std::ops::Bound::Excluded(&hi[..]),
+            )
+            .expect("key range");
             tx.scan_range_columns(ITEMS, &range, &[rizzdb_core::ColumnId::ZERO])
                 .expect("range")
                 .row_ids

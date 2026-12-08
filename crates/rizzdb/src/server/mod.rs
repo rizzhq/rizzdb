@@ -21,7 +21,9 @@ use std::time::Duration;
 use rizzdb_core::{Error, Result};
 use rizzdb_query::QueryMemoryPool;
 use rizzdb_txn::Engine;
+#[cfg(feature = "tls")]
 use rustls::ServerConfig as RustlsServerConfig;
+#[cfg(feature = "tls")]
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 use crate::{Database, DatabaseMetrics};
@@ -65,6 +67,7 @@ impl TlsConfig {
         })
     }
 
+    #[cfg(feature = "tls")]
     fn build_rustls(&self) -> Result<Arc<RustlsServerConfig>> {
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&self.cert_pem)
             .collect::<std::result::Result<Vec<_>, _>>()
@@ -186,6 +189,7 @@ pub(super) struct ServerRuntime {
     pub(super) query_pool: Option<Arc<QueryMemoryPool>>,
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) auth: Option<AuthConfig>,
+    #[cfg(feature = "tls")]
     pub(super) tls_config: Option<Arc<RustlsServerConfig>>,
     pub(super) require_tls: bool,
     pub(super) connection_timeout: Option<Duration>,
@@ -283,11 +287,18 @@ impl Server {
     // deterministic engine core (ADR-0011).
     #[allow(clippy::disallowed_methods)]
     pub fn start(db: Database, config: ServerConfig) -> Result<ServerHandle> {
+        #[cfg(feature = "tls")]
         let tls_config = config
             .tls
             .as_ref()
             .map(TlsConfig::build_rustls)
             .transpose()?;
+        #[cfg(not(feature = "tls"))]
+        if config.tls.is_some() {
+            return Err(Error::Unsupported {
+                message: "TLS support requires the `tls` crate feature".to_owned(),
+            });
+        }
         let require_tls = config.tls.as_ref().is_some_and(|t| t.require_tls);
 
         let listener = TcpListener::bind(&config.listen_addr).map_err(|e| io_err("tcp_bind", e))?;
@@ -303,6 +314,7 @@ impl Server {
             query_pool: db.query_memory_pool().cloned(),
             shutdown: Arc::clone(&shutdown),
             auth: config.auth,
+            #[cfg(feature = "tls")]
             tls_config,
             require_tls,
             connection_timeout: config.connection_timeout,

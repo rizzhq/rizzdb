@@ -66,7 +66,7 @@ fn storage_config(storage: RowStorage) -> EngineConfig {
         }
     }
 }
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 fn table(name: &str) -> TableDefInput {
