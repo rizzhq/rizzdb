@@ -30,6 +30,7 @@ interface DashboardResp {
   window_start_ms?: number;
   window_end_ms?: number;
   online_cutoff_ms?: number;
+  online_end_ms?: number;
   bucket_ms?: number;
   kpis: {
     revenue_cents: number;
@@ -268,6 +269,58 @@ function fmtDateTime(ms: number | null | undefined): string {
   } catch {
     return "—";
   }
+}
+
+function isLocalMidnight(ms: number): boolean {
+  const d = new Date(ms);
+  return (
+    d.getHours() === 0 &&
+    d.getMinutes() === 0 &&
+    d.getSeconds() === 0 &&
+    d.getMilliseconds() === 0
+  );
+}
+
+function fmtClockHHMM(ms: number): string {
+  return new Date(ms).toLocaleTimeString([], {
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function fmtPeriodRange(fromMs: number | null, toMs: number | null): string {
+  if (fromMs !== null && toMs !== null) {
+    if (toMs > fromMs && isLocalMidnight(fromMs) && isLocalMidnight(toMs)) {
+      const start = new Date(fromMs);
+      const endInc = new Date(toMs - 1);
+      if (
+        start.getFullYear() === endInc.getFullYear() &&
+        start.getMonth() === endInc.getMonth() &&
+        start.getDate() === endInc.getDate()
+      ) {
+        return fmtDateShort(fromMs);
+      }
+      return `${fmtDateShort(fromMs)} – ${fmtDateShort(toMs - 1)}`;
+    }
+    const start = new Date(fromMs);
+    const end = new Date(toMs);
+    if (
+      start.getFullYear() === end.getFullYear() &&
+      start.getMonth() === end.getMonth() &&
+      start.getDate() === end.getDate()
+    ) {
+      return `${fmtDateShort(fromMs)}, ${fmtClockHHMM(fromMs)} – ${fmtClockHHMM(toMs)}`;
+    }
+    return `${fmtDateTimeShort(fromMs)} – ${fmtDateTimeShort(toMs)}`;
+  }
+  if (fromMs !== null) {
+    return `Since ${isLocalMidnight(fromMs) ? fmtDateShort(fromMs) : fmtDateTimeShort(fromMs)}`;
+  }
+  if (toMs !== null) {
+    return `Until ${isLocalMidnight(toMs) ? fmtDateShort(toMs - 1) : fmtDateTimeShort(toMs)}`;
+  }
+  return "";
 }
 
 function DeltaBadge({ pct, label }: { pct: number | null | undefined; label: string }) {
@@ -603,7 +656,10 @@ export function AdminView({
       setError(null);
       try {
         if (tab === "dashboard") {
-          const d = await apiJson<DashboardResp>(`/api/dashboard?window=${query.window}`);
+          const tzOffsetMin = new Date().getTimezoneOffset();
+          const d = await apiJson<DashboardResp>(
+            `/api/dashboard?window=${query.window}&tz_offset_min=${tzOffsetMin}`,
+          );
           if (!cancelled && seq === reqSeqRef.current) setDashboard(d);
         } else if (tab === "products") {
           const d = await apiJson<AdminProductsResp>(buildListUrl("products"));
@@ -896,7 +952,7 @@ export function AdminView({
                     onSwitchTab("customers", {
                       online: true,
                       from_ms: dashboard.online_cutoff_ms ?? null,
-                      to_ms: dashboard.window_end_ms ?? null,
+                      to_ms: dashboard.online_end_ms ?? dashboard.window_end_ms ?? null,
                     })
                   }
                 >
@@ -1002,7 +1058,7 @@ export function AdminView({
                     onSwitchTab("customers", {
                       online: true,
                       from_ms: dashboard.online_cutoff_ms ?? null,
-                      to_ms: dashboard.window_end_ms ?? null,
+                      to_ms: dashboard.online_end_ms ?? dashboard.window_end_ms ?? null,
                     })
                   }
                 >
@@ -1486,14 +1542,7 @@ export function AdminView({
                   onUpdateQuery((cur) => ({ ...cur, from_ms: null, to_ms: null }), false)
                 }
               >
-                <span>
-                  Period:{" "}
-                  {query.from_ms !== null && query.to_ms !== null
-                    ? `${fmtDateTimeShort(query.from_ms)} – ${fmtDateTimeShort(query.to_ms)}`
-                    : query.from_ms !== null
-                      ? `Since ${fmtDateTimeShort(query.from_ms)}`
-                      : `Until ${fmtDateTimeShort(query.to_ms)}`}
-                </span>
+                <span>Period: {fmtPeriodRange(query.from_ms, query.to_ms)}</span>
                 <span class="drill-chip-x" aria-label="Remove period filter">×</span>
               </button>
             </div>
@@ -1699,13 +1748,7 @@ export function AdminView({
                   class="drill-chip"
                   onClick={() => onUpdateQuery((cur) => ({ ...cur, from_ms: null, to_ms: null }), false)}
                 >
-                  <span>
-                    {query.from_ms !== null && query.to_ms !== null
-                      ? `${fmtDateTimeShort(query.from_ms)} – ${fmtDateTimeShort(query.to_ms)}`
-                      : query.from_ms !== null
-                        ? `Since ${fmtDateTimeShort(query.from_ms)}`
-                        : `Until ${fmtDateTimeShort(query.to_ms)}`}
-                  </span>
+                  <span>Period: {fmtPeriodRange(query.from_ms, query.to_ms)}</span>
                   <span class="drill-chip-x" aria-label="Remove date filter">×</span>
                 </button>
               )}

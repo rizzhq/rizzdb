@@ -851,7 +851,11 @@ fn dispatch(
         }
         ("GET", "/api/dashboard") => {
             let window = query.get("window").map_or("7d", String::as_str);
-            json_result(app.admin_dashboard(window))
+            let tz_offset_min = query
+                .get("tz_offset_min")
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            json_result(app.admin_dashboard(window, tz_offset_min))
         }
         ("GET", "/api/customers") => {
             let role = query.get("role").map(String::as_str);
