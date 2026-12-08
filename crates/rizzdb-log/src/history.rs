@@ -1,12 +1,12 @@
-//! The catalog history (Phase 13a spec, "System component file"; ADR-0018 amendment 5): every
-//! catalog record with its commit timestamp, answering "the catalog at `ts`".
+//! The catalog history (ADR-0018 amendment 5): every catalog record with its commit timestamp,
+//! answering "the catalog at `ts`".
 //!
 //! The system component stores the history up to its `replay_from`; recovery checks replayed
 //! catalog records against it and validates every replayed record against the catalog at
-//! `commit_ts − 1`. Objects are never removed, but a table's definition is versioned (Phase 16:
-//! `AlterTable`), so the catalog at `ts` is the objects created at or before `ts`, each table
-//! with its newest definition at or before `ts`. Phase 23 (ADR-0030): dropped indexes stay
-//! (their drops and readiness are lifecycle records, at their timestamps).
+//! `commit_ts − 1`. Objects are never removed, but a table's definition is versioned via
+//! `AlterTable`, so the catalog at `ts` is the objects created at or before `ts`, each table
+//! with its newest definition at or before `ts`. Dropped indexes stay (ADR-0030: their drops
+//! and readiness are lifecycle records, at their timestamps).
 
 use std::collections::BTreeMap;
 
@@ -24,7 +24,7 @@ pub struct CatalogHistory {
     /// The catalog after the last record (derived from `records`; counters unused).
     current: DurableMeta,
     /// Every definition of every table with the commit timestamp it starts at (the first is
-    /// the table's creation), in commit order (Phase 16).
+    /// the table's creation), in commit order.
     versions: BTreeMap<TableId, Vec<(Timestamp, TableDef)>>,
 }
 
@@ -246,8 +246,8 @@ mod tests {
         }
     }
 
-    /// Phase 23: lifecycle records keep the dropped objects and answer "ready / dropped at
-    /// `ts`" through `meta_at`.
+    /// Lifecycle records keep the dropped objects and answer "ready / dropped at `ts`" through
+    /// `meta_at`.
     #[test]
     fn lifecycle_records_are_versioned() {
         let mut h = CatalogHistory::default();
@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(at5.bitmap_indexes().count(), 0);
     }
 
-    /// Phase 16: `AlterTable` versions a table's definition: `table_at` and `meta_at` return the
+    /// `AlterTable` versions a table's definition: `table_at` and `meta_at` return the
     /// definition of each timestamp; a drop of a projected column, of the primary key, a
     /// duplicate name and a NOT NULL add with a NULL default are rejected and change nothing.
     #[test]
@@ -430,8 +430,7 @@ mod tests {
     }
 
     /// A valid DDL sequence from `(gap, op, target)` steps: op 0 creates a table, 1 and 2 an
-    /// index (on table `target % tables`, a table if none exists yet; Phase 25b: op 1 created a
-    /// projection).
+    /// index (on table `target % tables`, or a table if none exists yet).
     fn ddl(steps: &[(u64, u8, u32)]) -> Vec<CatalogRecord> {
         let (mut tables, mut indexes) = (0u32, 0u32);
         let mut ts = 0u64;

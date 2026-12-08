@@ -1,4 +1,4 @@
-//! Native inverted roaring-bitmap Full-Text Search index (Phase 56, ISS-0027).
+//! Native inverted roaring-bitmap Full-Text Search index.
 //!
 //! Designed for embedded HTAP and faceted catalog search under tight memory budgets
 //! (e.g. 1,000,000 products with unique SKU tokens inside 512 MiB RAM):
@@ -161,7 +161,7 @@ pub fn tokenize(text: &str, emit_parts: bool) -> Vec<String> {
     out
 }
 
-/// Phase 63: a light English plural stemmer (after Harman's S-stemmer), applied to every token
+/// A light English plural stemmer (after Harman's S-stemmer), applied to every token
 /// at indexing and at query time, so `"laptops"` finds `"laptop"` and `"batteries"` finds
 /// `"battery"`. Only alphabetic tokens of at least 4 letters change (`"ssds"` → `"ssd"`; model
 /// numbers, units and `"gps"` stay):

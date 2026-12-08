@@ -139,7 +139,7 @@ pub struct Snapshot {
     pub catalog_version: CatalogVersion,
 }
 
-/// Inclusive interval of snapshots a representation can answer (Phase 3 spec).
+/// Inclusive interval of snapshots a representation can answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SnapshotInterval {
     /// Lowest answerable read timestamp.

@@ -1,5 +1,4 @@
-//! The block cache (Phase 13b spec, "Block cache"; LevelDB `util/cache.cc`: a sharded LRU with
-//! byte charges).
+//! The block cache (LevelDB `util/cache.cc`: a sharded LRU with byte charges).
 //!
 //! Decoded data blocks keyed by `(file id, block offset)`, in 16 shards, each a `Mutex` over a
 //! map and an LRU order by tick. The capacity in bytes is split evenly across the shards; a
@@ -10,12 +9,12 @@
 //! blocks are evicted when its handle drops, one shard hold per block. The commit section never
 //! takes a shard lock (it does not read), so shards are untimed leaves outside ADR-0019.
 //!
-//! **Growing charges** (Phase 21 review of item 9). A lazy entries block is charged what it
-//! holds ([`Block::charge`]): its raw bytes and framing at insert, plus each value's heap at
-//! its first decode, so its charge only grows. A shard counts every block at the charge it
-//! recorded for it (`bytes` is the sum of those). It reconciles a block, raising the recorded
-//! charge to the current one, on every `get` of it and on `insert`, then evicts least recently
-//! used blocks until it is within its capacity again. Invariants:
+//! **Growing charges.** A lazy entries block is charged what it holds ([`Block::charge`]): its
+//! raw bytes and framing at insert, plus each value's heap at its first decode, so its charge
+//! only grows. A shard counts every block at the charge it recorded for it (`bytes` is the sum of
+//! those). It reconciles a block, raising the recorded charge to the current one, on every `get`
+//! of it and on `insert`, then evicts least recently used blocks until it is within its capacity
+//! again. Invariants:
 //! - after every `get` and `insert` a shard's `bytes` is at most its capacity;
 //! - eviction and removal subtract exactly the recorded charge, so `bytes` stays the sum of
 //!   the recorded charges;
@@ -24,11 +23,11 @@
 //!   all its values (the full charge of an eagerly decoded block minus the lazy base), and in
 //!   practice the values a reader decoded after its `get` (a point read: one).
 //!
-//! **Chunks** (Phase 25a item A5; spec "Run handle, cursor, writer, cache"). A format-2 run's
-//! chunks are cached encoded and checked ([`CheckedChunk`]), keyed by `(file id, group offset,
-//! part)` with `part = 1 + chunk index` (an entries block is part 0). A chunk's charge is fixed
-//! at insert ([`CheckedChunk::charge`]). A group's parts spread over the shards (the shard is
-//! chosen by the whole key). Nothing decoded is held: a point read decodes the values it hands out.
+//! **Chunks.** A format-2 run's chunks are cached encoded and checked ([`CheckedChunk`]), keyed
+//! by `(file id, group offset, part)` with `part = 1 + chunk index` (an entries block is part 0).
+//! A chunk's charge is fixed at insert ([`CheckedChunk::charge`]). A group's parts spread over
+//! the shards (the shard is chosen by the whole key). Nothing decoded is held: a point read
+//! decodes the values it hands out.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -278,16 +277,15 @@ pub struct CacheStats {
     /// timestamp: the false positives, counted from above (a key whose only versions are newer
     /// than the read also counts).
     pub filter_false_positives: u64,
-    /// Phase 21: put values of entries-format blocks decoded (lazily, on first access; a
-    /// projected decode counts too) by the runs reading through this cache.
+    /// Put values of entries-format blocks decoded (lazily, on first access; a projected decode
+    /// counts too) by the runs reading through this cache.
     pub entry_values_decoded: u64,
-    /// Phase 25 (item A0): values of column-format blocks decoded by the runs reading through
-    /// this cache on the point path (point reads, `multi_get`, fetches; not scan cursors,
-    /// compactions or columnar scans). Phase 25a item A5: one per value a point read hands
-    /// out (found ids × needed slots).
+    /// Values of column-format blocks decoded by the runs reading through this cache on the point
+    /// path (point reads, `multi_get`, fetches; not scan cursors, compactions or columnar scans):
+    /// one per value a point read hands out (found ids × needed slots).
     pub column_values_decoded: u64,
-    /// Phase 25a item A5: format-2 chunks read on the point path (point reads, `multi_get`,
-    /// fetches), from the cache or the file; scans count theirs in `ScanStats::chunks_read`.
+    /// Format-2 chunks read on the point path (point reads, `multi_get`, fetches), from the cache
+    /// or the file; scans count theirs in `ScanStats::chunks_read`.
     pub chunks_read: u64,
 }
 
@@ -417,8 +415,8 @@ impl BlockCache {
         }
     }
 
-    /// Phase 25a: chunk `part − 1` of the group at `offset` of `file`, if cached (it becomes
-    /// the most recently used; a hit or a miss is counted).
+    /// Chunk `part − 1` of the group at `offset` of `file`, if cached (it becomes the most
+    /// recently used; a hit or a miss is counted).
     pub fn get_chunk(&self, file: FileId, offset: u64, part: u16) -> Option<Arc<CheckedChunk>> {
         match self.get_entry((file, offset, part)) {
             Some(Entry::Chunk(c)) => Some(c),
@@ -457,7 +455,7 @@ impl BlockCache {
     }
 
     /// The cached block of `(file, offset)` without promoting it in the LRU order or counting a
-    /// hit or a miss (Phase 15 decision 8: columnar scans are scan-resistant).
+    /// hit or a miss (columnar scans are scan-resistant).
     pub fn peek(&self, file: FileId, offset: u64) -> Option<Arc<Block>> {
         match self.peek_entry((file, offset, 0)) {
             Some(Entry::Block(b)) => Some(b),
@@ -465,8 +463,8 @@ impl BlockCache {
         }
     }
 
-    /// Phase 25a: [`BlockCache::peek`] of a chunk (scans and run cursors: no promotion, no
-    /// hit or miss counted).
+    /// [`BlockCache::peek`] for a chunk (scans and run cursors: no promotion, no hit or miss
+    /// counted).
     pub fn peek_chunk(&self, file: FileId, offset: u64, part: u16) -> Option<Arc<CheckedChunk>> {
         match self.peek_entry((file, offset, part)) {
             Some(Entry::Chunk(c)) => Some(c),
@@ -486,8 +484,8 @@ impl BlockCache {
         self.insert_entry((file, offset, 0), Entry::Block(block));
     }
 
-    /// Phase 25a: caches a checked chunk as part `part` of the group at `offset`, as
-    /// [`BlockCache::insert`] does a block.
+    /// Caches a checked chunk as part `part` of the group at `offset`, as [`BlockCache::insert`]
+    /// does a block.
     pub fn insert_chunk(&self, file: FileId, offset: u64, part: u16, chunk: Arc<CheckedChunk>) {
         self.insert_entry((file, offset, part), Entry::Chunk(chunk));
     }
@@ -634,9 +632,8 @@ mod tests {
         Arc::new(Block::decode(&b, Tree::Rows).unwrap())
     }
 
-    /// Phase 21 review of item 9: a lazy block's charge grows with each first decode (not
-    /// with a repeated or a projected one), and the cache charges the growth at the next
-    /// `get`.
+    /// A lazy block's charge grows with each first decode (not with a repeated or a projected
+    /// one), and the cache charges the growth at the next `get`.
     #[test]
     fn growth_is_charged_at_the_next_get() {
         let b = row_block(8);

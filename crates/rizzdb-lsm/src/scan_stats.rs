@@ -1,25 +1,14 @@
-//! Phase 25 scan counters (Phase 25 spec, "Scan", the counter table; item A0): what a
-//! table-columns scan and its batch stream (the engine's `BatchStream`) did, summed engine-wide
-//! into the engine's LSM statistics (`LsmStats::scan`; Relaxed, measurement only) and per query
-//! through [`capture_scan_stats`].
-//!
-//! Item A0 adds every counter on today's code, so each Phase 25a test that reads one fails on
-//! an assertion, not a compile error, at its item's parent commit (finding R2-L11). Today's
-//! scan is the Phase 15 per-entry merge: every sequence it examines is merged
-//! (`rows_merged = rows_examined`), every value it hands out is a `Value` built for a cell
-//! (`values_boxed` for run cells, `mem_values` for memtable cells), a "chunk" is one column
-//! or entries block, and every stream row takes the per-row path. The format-2 counters
-//! (`groups_*`, `rows_bulk`, `rows_local`, `rows_skipped`, the check counters) stay 0 until
-//! run format 2 exists.
+//! Scan counters: what a table-columns scan and its batch stream (the engine's `BatchStream`)
+//! did, summed engine-wide into the engine's LSM statistics (`LsmStats::scan`; Relaxed,
+//! measurement only) and per query through [`capture_scan_stats`].
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 macro_rules! scan_stats {
     ($($(#[$doc:meta])* $field:ident,)*) => {
-        /// The counters of one or more scans (Phase 25 spec, "Scan"; item A0). Every field
-        /// counts from zero; [`ScanStats::add`] sums two sets, [`ScanStats::since`] takes a
-        /// difference of two engine-wide snapshots.
+        /// Counters of one or more scans. Every field counts from zero; [`ScanStats::add`] sums
+        /// two sets, and [`ScanStats::since`] takes a difference of two engine-wide snapshots.
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub struct ScanStats {
             $($(#[$doc])* pub $field: u64,)*
@@ -45,7 +34,7 @@ macro_rules! scan_stats {
 }
 
 scan_stats! {
-    /// Format-2 groups in the scan's root at creation (0 before run format 2).
+    /// Format-2 groups in the scan's root at creation.
     groups_total,
     /// Groups skipped whole by their zone (no chunk read).
     groups_skipped,
@@ -61,29 +50,29 @@ scan_stats! {
     groups_local,
     /// Sequences in locally resolved slices, before visibility and the filter.
     rows_local,
-    /// Sequences decided by the cross-source merge (today: every sequence examined).
+    /// Sequences decided by the cross-source merge.
     rows_merged,
     /// `rows_bulk + rows_local + rows_merged + rows_skipped`.
     rows_examined,
     /// Rows the scan returned (after visibility and the filter).
     rows_emitted,
-    /// Chunks read from the cache or the file (today: column or entries blocks).
+    /// Chunks read from the cache or the file (column chunks or entries blocks).
     chunks_read,
     /// Value slots decoded.
     values_decoded,
     /// Value slots skipped (zone-excluded).
     values_skipped,
-    /// `Value`s built for run cells by the merge (0 by design after Phase 25a's typed merge).
+    /// `Value`s built for run cells by the merge (0 by design for typed format-2 merges).
     values_boxed,
     /// `Value`s built for memtable cells.
     mem_values,
     /// `ValueRange::matches` evaluations of the scan's filter.
     filter_evaluations,
-    /// Rows a `BatchStream` handed over by moving a chunk's batch through (Phase 25a item A6b).
+    /// Rows a `BatchStream` handed over by moving a chunk's batch through.
     stream_rows_moved,
-    /// Rows a `BatchStream` appended in bulk (`Column::append`; item A6b).
+    /// Rows a `BatchStream` appended in bulk (`Column::append`).
     stream_rows_bulk,
-    /// Cursor rows a `BatchStream` copied one at a time (today's path: every row).
+    /// Cursor rows a `BatchStream` copied one at a time.
     stream_rows_per_row,
     /// Values (puts) covered by a completed fused check.
     values_checked_fused,
@@ -176,9 +165,9 @@ fn record(s: &ScanStats) {
 }
 
 /// Runs `f` and returns its result with the counters of the scans and streams that **ended**
-/// (were dropped) on the calling thread inside it (Phase 25 spec, "Attribution"; finding
-/// R2-L10): other threads' scans, and scans this thread ran before or after, are excluded.
-/// Captures nest: an outer capture includes an inner one's counts.
+/// (were dropped) on the calling thread inside it: other threads' scans, and scans this thread
+/// ran before or after, are excluded. Captures nest: an outer capture includes an inner one's
+/// counts.
 pub fn capture_scan_stats<R>(f: impl FnOnce() -> R) -> (R, ScanStats) {
     /// Closes the capture even if `f` panics.
     struct Close;

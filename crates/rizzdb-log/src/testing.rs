@@ -1,8 +1,8 @@
-//! Test support (Phase 13a spec, test plan and review 13a-9): the [`FixtureBuilder`] that
+//! Test support: the [`FixtureBuilder`] that
 //! writes format 2 databases with chosen components at chosen replay points, WAL segment
-//! writers, the byte patchers of the format check's tests (Phase 29a), the model state of a
+//! writers, the byte patchers of the format check's tests, the model state of a
 //! record list, the decoded state of a manifest (content equality), and the full-state writer
-//! path with `MirroredDurable` (Phase 19 spec, exit 2).
+//! path with `MirroredDurable`.
 //! Not used by the database itself.
 
 use std::collections::BTreeMap;
@@ -53,14 +53,14 @@ pub fn model_at(records: &[Record], ts: Timestamp) -> Result<DurableState> {
 }
 
 /// File name of the P0 checkpoint at `ts` (`checkpoint-<ts:020>.ckpt`): such a name above
-/// timestamp 0 holds data for [`crate::checkpoint::holds_data`] (Phase 29a moved it here; the
-/// database never writes one).
+/// timestamp 0 holds data for [`crate::checkpoint::holds_data`] (the database never
+/// writes one).
 pub fn checkpoint_name(ts: Timestamp) -> String {
     format!("checkpoint-{:020}.ckpt", ts.get())
 }
 
 /// Sets the format byte (byte 7) of a format 8 manifest file to `format`, leaving every other
-/// byte (Phase 29a: a byte patcher; a format byte 1 to 7 or above 8 is refused on the magic
+/// byte (a byte patcher: a format byte 1 to 7 or above 8 is refused on the magic
 /// alone, CRC or not; 0 only with a valid CRC over the whole file, [`seal_manifest_crc`]).
 ///
 /// # Panics
@@ -76,7 +76,7 @@ pub fn rewrite_manifest_format(data: &mut [u8], format: u8) {
 }
 
 /// Recomputes the CRC over the whole file but its last four bytes into those bytes: the
-/// trailer manifest formats 0 to 7 ended in (Phase 29a: a manifest whose byte 7 is 0 is
+/// trailer manifest formats 0 to 7 ended in (a manifest whose byte 7 is 0 is
 /// `UnsupportedFormat` only with this CRC valid, else a torn file).
 ///
 /// # Panics
@@ -89,7 +89,7 @@ pub fn seal_manifest_crc(data: &mut [u8]) {
 }
 
 /// Sets the format byte (byte 7) of a WAL segment's header to `format` and recomputes the
-/// 28-byte header's CRC (Phase 29a: a byte patcher for the format check's tests).
+/// 28-byte header's CRC (a byte patcher for the format check's tests).
 ///
 /// # Panics
 ///
@@ -101,8 +101,8 @@ pub fn patch_segment_format(data: &mut [u8], format: u8) {
 }
 
 /// Sets the payload format byte (the payload's first byte) of frame `frame` of a current WAL
-/// segment, or of every frame with `None`, to `format` and recomputes the frame CRCs (Phase
-/// 29a). Frames are walked from the header to the first zero length or the end.
+/// segment, or of every frame with `None`, to `format` and recomputes the frame CRCs. Frames
+/// are walked from the header to the first zero length or the end.
 ///
 /// # Panics
 ///
@@ -217,8 +217,8 @@ pub fn write_wal(
     Ok(names)
 }
 
-/// The newest valid manifest of `vfs` and the state its components hold (Phase 13a spec,
-/// "Content equality replaces byte equality"): the catalog and counters at `checkpoint_ts`,
+/// The newest valid manifest of `vfs` and the state its components hold (for content
+/// equality checks): the catalog and counters at `checkpoint_ts`,
 /// every table's rows read from its file (a carried table's file holds its state at its raised
 /// `replay_from`).
 ///
@@ -232,7 +232,7 @@ pub fn manifest_state(vfs: &Arc<dyn Vfs>) -> Result<(ManifestV2, DurableState)> 
     Ok((manifest, target.into_loaded()))
 }
 
-/// [`manifest_state`] for a manifest that may name LSM entries (Phase 13b): their tables are
+/// [`manifest_state`] for a manifest that may name LSM entries: their tables are
 /// loaded without rows (catalog entry and counters only); the caller reads their runs.
 ///
 /// # Errors
@@ -245,7 +245,7 @@ pub fn manifest_state_without_lsm_rows(vfs: &Arc<dyn Vfs>) -> Result<(ManifestV2
     Ok((manifest, target.into_loaded()))
 }
 
-/// Writes the file of a persisted derived entry for a [`FixtureBuilder`] (Phase 14): file `id`
+/// Writes the file of a persisted derived entry for a [`FixtureBuilder`]: file `id`
 /// of kind [`RepKey::file_kind`] for representation `key`, from `state`, the model at the
 /// entry's `written_at` (`state.visible_ts`), which holds the representation's definition and
 /// its table's rows. The file is synced; the builder syncs the directory. The real encoders
@@ -311,7 +311,7 @@ pub fn write_placeholder_derived_file(
 /// ([`FixtureBuilder::table_at`], [`FixtureBuilder::table_carried`]); its file holds the
 /// table's rows at `written_at` and its entry the `next_sequence` at `replay_from`. Every
 /// bitmap index of the catalog at `system_at` is `rebuild-required` (kind 4) unless
-/// persisted ([`FixtureBuilder::derived_at`], [`FixtureBuilder::derived_carried`], Phase 14):
+/// persisted ([`FixtureBuilder::derived_at`], [`FixtureBuilder::derived_carried`]):
 /// then its entry is kind 5 at `replay_from` with a file written from the model at
 /// `written_at` by [`FixtureBuilder::derived_files`]' writer. The WAL holds the records from
 /// `min_replay_from + 1` (persisted derived entries included, or
@@ -373,8 +373,7 @@ impl FixtureBuilder {
         self
     }
 
-    /// Representation `key` persisted (kind 5) at `replay_from`, its file written there
-    /// (Phase 14).
+    /// Representation `key` persisted (kind 5) at `replay_from`, its file written there.
     #[must_use]
     pub fn derived_at(mut self, key: RepKey, replay_from: u64) -> Self {
         self.derived.insert(key, (replay_from, replay_from));
@@ -383,7 +382,7 @@ impl FixtureBuilder {
 
     /// Representation `key` persisted with its entry raised: its file written at
     /// `written_at`, its entry at `replay_from` (no mutation of its table may lie in between;
-    /// Phase 14's `Raise`).
+    /// corresponds to a `Raise` edit).
     #[must_use]
     pub fn derived_carried(mut self, key: RepKey, written_at: u64, replay_from: u64) -> Self {
         self.derived.insert(key, (written_at, replay_from));

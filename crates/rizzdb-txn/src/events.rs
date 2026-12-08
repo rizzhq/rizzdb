@@ -1,10 +1,9 @@
-//! Background events (ADR-0042 decision 5; Phase 30b item 6): the engine reports what its
-//! background tasks did wrong, and what a `Drop` without `Engine::close` found, through
+//! Background events (ADR-0042 decision 5): the engine reports what its background tasks did
+//! wrong, and what a `Drop` without `Engine::close` found, through
 //! [`EngineConfig::events`](crate::EngineConfig::events) instead of a logging dependency. The
 //! default sink writes one line per event to stderr; an embedder maps events to its logger.
-//! The spec's other events (flush, compaction, checkpoint, GC pass) are cut (decision-log row
-//! 128). Events are sent with no engine lock held (a task step may hold the close gate's
-//! shared side).
+//! Events are sent with no engine lock held (a task step may hold the close gate's shared
+//! side).
 
 use rizzdb_core::Error;
 

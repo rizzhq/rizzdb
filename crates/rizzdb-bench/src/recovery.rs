@@ -1,5 +1,5 @@
-//! `recovery` (Phase 29a, criterion 5: out of `crash`, which needs the `verify` feature): the
-//! Phase 7 crash-and-recovery timing ([`recovery_times`]) and Phase 14 exit criterion 3's pair
+//! `recovery` (separated from `crash`, which needs the `verify` feature): crash-and-recovery
+//! timing ([`recovery_times`]) and the loaded-vs-rebuilt recovery pair
 //! ([`recovery_loaded_vs_rebuilt`]). The measurement build runs the loaded arm only; the
 //! rebuilt arm and the ratio need `TestHooks::load_representations`, so `verify`.
 
@@ -93,12 +93,11 @@ pub struct RecoveryOpen {
     pub load: Duration,
     /// Loaded dirty-set rows settled at the end of replay, and the settle time.
     pub settle: (u64, Duration),
-    /// Phase 26 (exit 11, decision log row 33(d)): open handles of run files once the index
-    /// covered, and per million loaded rows.
+    /// Open handles of run files once the index covered, and per million loaded rows.
     pub open_run_handles: (usize, f64),
 }
 
-/// [`recovery_loaded_vs_rebuilt`]'s figures (Phase 14 exit criterion 3).
+/// [`recovery_loaded_vs_rebuilt`]'s figures.
 #[derive(Debug, Default)]
 pub struct LoadedRecovery {
     /// Rows loaded.
@@ -162,12 +161,11 @@ fn open_and_cover(
     }
 }
 
-/// Phase 14 exit criterion 3, measured: the L1 table (`rows` rows, LSM storage, `SimVfs`) with
-/// its index (Phase 25b: no projection), closed after `checkpoint_flushing()` (nothing
-/// replayed, no re-persist in the timed path), opened twice from the same durable state: once
-/// loading the representations, once with `TestHooks::load_representations = false` (the
-/// rebuilt arm, only with the `verify` feature; Phase 29a). Each figure is the time from `open`
-/// until the index covers `visible_ts`.
+/// Loaded vs. rebuilt recovery measurement: the L1 table (`rows` rows, LSM storage, `SimVfs`)
+/// with its index, closed after `checkpoint_flushing()` (nothing replayed, no re-persist in the
+/// timed path), opened twice from the same durable state: once loading the representations, once
+/// with `TestHooks::load_representations = false` (the rebuilt arm, only with the `verify`
+/// feature). Each figure is the time from `open` until the index covers `visible_ts`.
 ///
 /// With `dirty_updates > 0` (the large-D run, no target): a read-only snapshot is held while
 /// that many single-row category updates of random keys commit (100 per transaction) and while

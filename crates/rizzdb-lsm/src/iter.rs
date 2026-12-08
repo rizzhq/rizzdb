@@ -1,4 +1,4 @@
-//! Point reads and merging iterators over a tree's sources (Phase 13b spec, "Read paths").
+//! Point reads and merging iterators over a tree's sources.
 //!
 //! A tree's sources, newest first: the memtables (active, then frozen newest first; a
 //! [`Mem`] each), then the runs of its [`Levels`] (level 0 newest first, then one sorted level
@@ -202,7 +202,7 @@ pub struct LevelCursor {
     /// The run the cursor is in (`runs.len()` at the end).
     at: usize,
     cursor: Option<RunCursor>,
-    /// Phase 25a: a compaction's input (run cursors outside the cache).
+    /// Whether this cursor is a compaction's input (run cursors outside the cache).
     isolated: bool,
     lazy_values: bool,
 }
@@ -364,7 +364,7 @@ impl MergeCursor {
     }
 
     /// Like [`MergeCursor::new`], but prunes unsealed key-log tail entries and L0 runs whose key
-    /// range does not overlap `[from, upper]` (Phase 36).
+    /// range does not overlap `[from, upper]`.
     ///
     /// # Errors
     ///
@@ -442,12 +442,12 @@ impl MergeCursor {
         Ok(Self::from_sources(sources))
     }
 
-    /// Phase 23 (ADR-0029 decision 3): a merge of `mems` and the runs of `levels` that may
-    /// hold an entry starting with `prefix`, from the first entry at or after `prefix`. A run
-    /// is skipped when its key range ends below `prefix` or starts above every key with it,
-    /// or its Bloom filter (over the entries' tuple prefixes) excludes `prefix`
-    /// ([`RunHandle::may_contain_prefix`]). Only the entries starting with `prefix` are
-    /// complete: the caller stops at the first entry that does not start with it.
+    /// A merge of `mems` and the runs of `levels` that may hold an entry starting with `prefix`
+    /// (ADR-0029 decision 3), from the first entry at or after `prefix`. A run is skipped when
+    /// its key range ends below `prefix` or starts above every key with it, or its Bloom filter
+    /// (over the entries' tuple prefixes) excludes `prefix` ([`RunHandle::may_contain_prefix`]).
+    /// Only the entries starting with `prefix` are complete: the caller stops at the first entry
+    /// that does not start with it.
     ///
     /// # Errors
     ///
@@ -476,9 +476,9 @@ impl MergeCursor {
     }
 
     /// A merge of single runs (newest first, e.g. level-0 inputs) followed by sorted levels
-    /// (each a list of disjoint runs by key), from the first entry (compaction inputs). Phase
-    /// 25a: its run cursors are isolated ([`RunCursor::seek_isolated`]): they read format-2
-    /// groups outside the cache and expose their columns.
+    /// (each a list of disjoint runs by key), from the first entry (compaction inputs). Its
+    /// run cursors are isolated ([`RunCursor::seek_isolated`]): they read format-2 groups
+    /// outside the cache and expose their columns.
     ///
     /// # Errors
     ///
@@ -587,8 +587,8 @@ impl MergeCursor {
     }
 
     /// Like [`MergeCursor::next_key`], reusing `key_buf` to avoid allocating a `Box<[u8]>` per
-    /// key (Phase 39). Returns `Ok(None)` at EOF, else `Ok(Some(version))` with the key's bytes
-    /// written into `key_buf`.
+    /// key. Returns `Ok(None)` at EOF, else `Ok(Some(version))` with the key's bytes written
+    /// into `key_buf`.
     ///
     /// # Errors
     ///
@@ -706,7 +706,7 @@ impl MergeCursor {
     }
 }
 
-/// Phase 55: reverse cursor over a key-log memtable.
+/// Reverse cursor over a key-log memtable.
 #[derive(Debug)]
 struct MemRevCursor {
     inner: KeyLogRevCursor,
@@ -735,7 +735,7 @@ impl MemRevCursor {
     }
 }
 
-/// Phase 55: reverse cursor over a non-overlapping sorted level's runs.
+/// Reverse cursor over a non-overlapping sorted level's runs.
 #[derive(Debug)]
 struct RevLevelCursor {
     runs: Vec<Arc<RunHandle>>,
@@ -812,8 +812,8 @@ impl RevSource {
     }
 }
 
-/// Phase 55: reverse merge cursor over key-tree memtables and LSM levels, yielding keys in
-/// strictly descending key order with exact MVCC visibility at `at`.
+/// Reverse merge cursor over key-tree memtables and LSM levels, yielding keys in strictly
+/// descending key order with exact MVCC visibility at `at`.
 #[derive(Debug)]
 pub struct RevMergeCursor {
     /// Newest first.
@@ -972,8 +972,8 @@ pub fn point_read(
     levels.get(key, key_hash(key), at)
 }
 
-/// [`point_read`] of a row's value without its timestamp (review of A5, 8): a clean format-2
-/// group with `max_ts ≤ at` reads no timestamps. `Some(None)` is a tombstone.
+/// [`point_read`] of a row's value without its timestamp: a clean format-2 group with
+/// `max_ts ≤ at` reads no timestamps. `Some(None)` is a tombstone.
 ///
 /// # Errors
 ///
@@ -996,8 +996,8 @@ pub fn point_read_value(
     levels.get_value(key, key_hash(key), at)
 }
 
-/// Like [`point_read_value`], decoding only the requested column `slots` from runs (Phase 37;
-/// memtable hits return the whole row).
+/// Like [`point_read_value`], decoding only the requested column `slots` from runs (memtable
+/// hits return the whole row).
 ///
 /// # Errors
 ///
@@ -1022,10 +1022,9 @@ pub fn point_read_value_projected(
 }
 
 /// The batched point read at `at` of `keys` (strictly ascending) over `mems` (newest first)
-/// and `levels` (Phase 21 spec, "LSM read path" 2): `out` gets one entry per key, as
-/// [`point_read`] of that key would return it. One pass over the sources, newest first;
-/// each source is asked only for the keys not yet resolved; a run touches each block it
-/// needs once ([`Levels::get_sorted`]).
+/// and `levels`: `out` gets one entry per key, as [`point_read`] of that key would return it.
+/// One pass over the sources, newest first; each source is asked only for the keys not yet
+/// resolved; a run touches each block it needs once ([`Levels::get_sorted`]).
 ///
 /// # Errors
 ///
@@ -1045,9 +1044,9 @@ pub fn multi_point_read(
 /// ([`crate::Block::value_columns`]): a found row holds the requested slots as
 /// [`crate::run::sparse_row`] packs them (memtable rows are whole). `None`: whole values.
 ///
-/// Phase 25a item A5: with `slots`, a row found in a clean format-2 group with `max_ts ≤ at`
-/// reports the group's `max_ts` as its timestamp (no timestamps chunk is read): an upper
-/// bound, not the version's own. A projected read (`Projection::Columns`) drops it.
+/// With `slots`, a row found in a clean format-2 group with `max_ts ≤ at` reports the group's
+/// `max_ts` as its timestamp (no timestamps chunk is read): an upper bound, not the version's
+/// own. A projected read (`Projection::Columns`) drops it.
 ///
 /// # Errors
 ///
@@ -1061,8 +1060,8 @@ pub fn multi_point_read_projected(
     slots: Option<&[usize]>,
     out: &mut Vec<Option<(Timestamp, Option<RunValue>)>>,
 ) -> Result<()> {
-    // A real check (review of items 5–8b): one pass, cheaper than sorting, and a batched
-    // read of unsorted keys would return wrong results silently.
+    // Always assert ordering: one pass is cheaper than sorting, and a batched read of unsorted
+    // keys would return wrong results silently.
     assert!(
         keys.windows(2).all(|w| w[0] < w[1]),
         "multi_point_read keys strictly ascending"
@@ -1087,7 +1086,7 @@ pub fn multi_point_read_projected(
     levels.get_sorted(keys, &hashes, at, slots, out)
 }
 
-/// The answer of [`multi_point_read_columns`] (Phase 25a item A10c).
+/// The answer of [`multi_point_read_columns`].
 #[derive(Debug)]
 pub struct ColumnFetch {
     /// Per key: whether its put was gathered into [`ColumnFetch::columns`].
@@ -1124,7 +1123,7 @@ fn cmp_row_key(k: &[u8], s: u64) -> std::cmp::Ordering {
 fn probe(run: &RunHandle, g: &mut usize, s: u64, at: Timestamp, slots: &[usize]) -> Probe {
     let groups = run.groups();
     if groups.is_empty() {
-        // A run without groups (format 1, Phase 13b entries): the per-key path.
+        // A run without groups (entries-format): use the per-key path.
         return Probe::PerKey;
     }
     while *g < groups.len() && groups[*g].last_seq < s {
@@ -1143,18 +1142,17 @@ fn probe(run: &RunHandle, g: &mut usize, s: u64, at: Timestamp, slots: &[usize])
     }
 }
 
-/// Phase 25a item A10c: the newest put of each of `seqs` (row-tree sequences, strictly
-/// ascending) visible at `at`, projected to `slots` (each of type `types[i]`), answered by
-/// one typed gather per touched group where the newest version lies in a clean, dense group
-/// with `max_ts ≤ at` holding every requested slot, and by [`multi_point_read_projected`]
-/// for every other key (a memtable entry, a run without groups, an unclean or non-dense
-/// group, `max_ts > at`, a slot past the group's). Sources are probed newest first
-/// (memtables, level 0's runs, then each deeper level's covering run); a key whose sequence
-/// no group's range holds is absent from that source. Each gathered value is checked as the
-/// per-key path checks it (`ValueChunk::gather`), each touched group's slot chunk is read
-/// once (counted in `CacheStats::chunks_read`), and the gathered values are counted in
-/// `CacheStats::column_values_decoded`. Debug builds check a gathered group's density once
-/// (G15, as the per-key path does).
+/// The newest put of each of `seqs` (row-tree sequences, strictly ascending) visible at `at`,
+/// projected to `slots` (each of type `types[i]`), answered by one typed gather per touched
+/// group where the newest version lies in a clean, dense group with `max_ts ≤ at` holding every
+/// requested slot, and by [`multi_point_read_projected`] for every other key (a memtable entry,
+/// a run without groups, an unclean or non-dense group, `max_ts > at`, a slot past the group's).
+/// Sources are probed newest first (memtables, level 0's runs, then each deeper level's covering
+/// run); a key whose sequence no group's range holds is absent from that source. Each gathered
+/// value is checked as the per-key path checks it (`ValueChunk::gather`), each touched group's
+/// slot chunk is read once (counted in `CacheStats::chunks_read`), and the gathered values are
+/// counted in `CacheStats::column_values_decoded`. Debug builds check a gathered group's density
+/// once (G15, as the per-key path does).
 ///
 /// # Errors
 ///

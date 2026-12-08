@@ -1,5 +1,5 @@
-//! Manifest edits (format 8's edit frames; ADR-0036 decisions 1 and 4, Phase 26 spec,
-//! "Manifest v8"): [`ManifestEdit`] and [`EditOp`], their payload codec and their apply rules.
+//! Manifest edits (format 8's edit frames; ADR-0036 decisions 1 and 4): [`ManifestEdit`] and
+//! [`EditOp`], their payload codec and their apply rules.
 //! Payload version 1 ([`EDIT_PAYLOAD_VERSION`]) names both: the bytes below **and** what each op
 //! does to a manifest. Goldens pin both (`edit_tests.rs`); changing either is a new payload
 //! version.
@@ -214,9 +214,9 @@ impl ManifestEdit {
 }
 
 impl ManifestEdit {
-    /// [`ManifestEdit::apply_to`], keeping what it replaced (Phase 26 item 26a/3: an install
-    /// validates the applied edit in place, O(edit), and undoes it if a check fails). On an
-    /// error `m` is restored before it is returned.
+    /// [`ManifestEdit::apply_to`], keeping what it replaced (an install validates the applied edit
+    /// in place, O(edit), and undoes it if a check fails). On an error `m` is restored before it
+    /// is returned.
     ///
     /// # Errors
     ///

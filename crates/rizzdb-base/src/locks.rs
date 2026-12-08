@@ -1,4 +1,4 @@
-//! Lock instrumentation (ADR-0019, measurement only; Phase 8 spec, "Lock instrumentation").
+//! Lock instrumentation (ADR-0019, measurement only).
 //!
 //! Every engine owns one [`LockStats`] table: per [`LockClass`] cache-padded sets of relaxed
 //! atomic counters, one per thread stripe (so threads rarely share a counter cache line;
@@ -10,8 +10,8 @@
 //! Only holds outside the commit section report work (ADR-0019 amendment 2): the commit
 //! section's guard sets a thread-local flag in every build (`enter_commit_section`), and
 //! `Timed::work` records nothing while it is set. The same flag lets authority reads assert
-//! (debug builds) that the commit section never calls them (Phase 10 spec, "Key uniqueness
-//! outside the commit section").
+//! (debug builds) that the commit section never calls them (key uniqueness runs outside the
+//! commit section).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
@@ -31,8 +31,8 @@ enum Section {
     Outside,
     /// Inside the commit section: holds report no work; authority reads are engine bugs.
     Inside,
-    /// Inside the commit section, running the Phase 8 debug cross-check: holds report no
-    /// work, authority reads are allowed.
+    /// Inside the commit section, running the debug cross-check: holds report no work,
+    /// authority reads are allowed.
     CrossCheck,
 }
 
@@ -47,9 +47,9 @@ loom::thread_local! {
 
 /// Where this thread is in a WAL rollover inside the commit section: a directory sync is
 /// allowed only right after a new segment's create and header sync (`wal::new_segment`:
-/// create, append the header, sync, `sync_dir`; agent code reviews of items 6 and 7). Read
-/// and set by `CheckedVfs` ([`rollover`], [`set_rollover`]); reset with the section flag
-/// (Phase 29c, B1: it lives beside the flag it is reset with, ADR-0041 decision 6).
+/// create, append the header, sync, `sync_dir`). Read and set by `CheckedVfs` ([`rollover`],
+/// [`set_rollover`]); reset with the section flag (it lives beside the flag it is reset with,
+/// ADR-0041 decision 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum Rollover {
@@ -137,38 +137,36 @@ fn reports_work() -> bool {
     SECTION.with(|s| s.get() == Section::Outside)
 }
 
-/// Lock ranks (Phase 13a spec, "Lock order", review 13a-2.7): a thread takes locks in
-/// non-decreasing rank; equal ranks are allowed only at [`rank::GATE`] (another engine's gate,
-/// reached from inside a step; one engine's gate is taken once per thread, `crate::close`),
-/// [`rank::AUTHORITY`] (a debug cross-check may read one authority while another's guard is
-/// alive) and [`rank::LEAF`].
+/// Lock ranks: a thread takes locks in non-decreasing rank; equal ranks are allowed only at
+/// [`rank::GATE`] (another engine's gate, reached from inside a step; one engine's gate is taken
+/// once per thread, `crate::close`), [`rank::AUTHORITY`] (a debug cross-check may read one
+/// authority while another's guard is alive) and [`rank::LEAF`].
 /// Debug builds check the order with a thread-local stack of held ranks, pushed by the timed
 /// helpers (and by `ranked` for the untimed mutexes) and popped when the guard drops.
 pub mod rank {
-    /// The storage gate's shared side (Phase 26, ADR-0039 decision 3): taken only at an
-    /// outermost entry point, so with no engine lock held (`crate::close`).
+    /// The storage gate's shared side (ADR-0039 decision 3): taken only at an outermost entry
+    /// point, so with no engine lock held (`crate::close`).
     pub const GATE: u8 = 0;
     /// `EngineInner::checkpoint_run`.
     pub const CHECKPOINT_RUN: u8 = 1;
     /// The GC mutex.
     pub const GC: u8 = 2;
-    /// A representation's maintenance mutex (and 13b's compaction and `flush` mutexes).
+    /// A representation's maintenance mutex (and the compaction and `flush` mutexes).
     pub const MAINTENANCE: u8 = 3;
     /// The commit mutex.
     pub const COMMIT: u8 = 4;
     /// The manifest mutex (`EngineInner::manifest`): never taken while a commit or authority
-    /// lock is held. (Rank 5 was the store lock, replaced by the catalog root cell in Phase
-    /// 21.)
+    /// lock is held.
     pub const MANIFEST: u8 = 6;
     /// An authority's lock (and its component cell).
     pub const AUTHORITY: u8 = 7;
-    /// An LSM authority's `install` mutex (Phase 13b, `LockClass::Lsm`).
+    /// An LSM authority's `install` mutex (`LockClass::Lsm`).
     pub const LSM: u8 = 8;
     /// Root cells of the representations, and the LSM root cells (timed as `LockClass::Lsm`,
-    /// ranked here: taken under `install`; review of 13b item 5).
+    /// ranked here because they are taken under `install`).
     pub const ROOT: u8 = 9;
     /// Leaves: registry, subscription queues, retire queue, representation map locks, the
-    /// durability leader (Phase 20).
+    /// durability leader.
     pub const LEAF: u8 = 10;
 }
 
@@ -230,7 +228,7 @@ pub fn ranked(r: u8) -> RankGuard {
 }
 
 /// Asserts (debug builds) that this thread holds no lock of a rank in `ranks` (the manifest
-/// mutex is taken with no commit, store or authority lock held, review 13a-8).
+/// mutex is taken with no commit, store or authority lock held).
 pub fn assert_not_held(ranks: &[u8], what: &str) {
     #[cfg(all(debug_assertions, not(loom)))]
     HELD.with(|held| {
@@ -265,13 +263,13 @@ impl Drop for RankGuard {
 /// `[2^(i-1), 2^i)` µs, the last bucket everything longer.
 pub const BUCKETS: usize = 32;
 
-/// The engine's lock classes (Phase 8 spec).
+/// The engine's lock classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LockClass {
     /// The commit mutex (the commit section).
     Commit,
-    /// The catalog root cell (Phase 21, P2 decision log row 8): one `Arc` clone or swap, no
-    /// work; no storage lock is taken under it.
+    /// The catalog root cell: one `Arc` clone or swap, no work; no storage lock is taken under
+    /// it.
     Catalog,
     /// An authority's internal lock.
     Authority,
@@ -281,11 +279,11 @@ pub enum LockClass {
     Registry,
     /// A commit-stream subscription queue.
     Subscription,
-    /// An LSM authority's root publication: its `install` mutex and root cell (Phase 13b; work:
-    /// runs or frozen memtables copied per install).
+    /// An LSM authority's root publication: its `install` mutex and root cell (work: runs or
+    /// frozen memtables copied per install).
     Lsm,
-    /// The durability leader's state: the sync point and the in-progress flag (Phase 20, ADR
-    /// 0023 decision 8). A leaf, O(1) holds: nothing is locked under it and no thread waits for
+    /// The durability leader's state: the sync point and the in-progress flag (ADR-0023
+    /// decision 8). A leaf, O(1) holds: nothing is locked under it and no thread waits for
     /// another while holding it (the condition variable releases it).
     Durability,
 }
@@ -547,7 +545,7 @@ impl LockStats {
 
     /// [`LockStats::acquire`] with an explicit rank (a lock timed as `class` but ranked apart,
     /// such as the LSM root cells).
-    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+    #[allow(clippy::disallowed_methods)] // clock seam (ADR-0017): measurement only
     fn acquire_ranked<'a, G>(
         &'a self,
         class: LockClass,
@@ -686,7 +684,7 @@ impl<'a, T> Timed<'a, MutexGuard<'a, T>> {
     /// Waits on `condvar`, which releases the mutex: the hold so far is recorded (its work
     /// included), and the re-acquisition starts a new hold whose wait is the time waited. The
     /// rank stays on this thread's stack (nothing else is taken while waiting).
-    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+    #[allow(clippy::disallowed_methods)] // clock seam (ADR-0017): measurement only
     pub fn wait(mut self, condvar: &Condvar) -> Self {
         let guard = self.guard.take().expect("held until dropped");
         let stats = self.stats.take();

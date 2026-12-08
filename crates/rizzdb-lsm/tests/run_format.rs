@@ -1,8 +1,7 @@
-//! Run format (Phase 13b test plan, "Run format" and "`RunRef` cross-check"): random entry
-//! sets round-trip through the writer and the reader (point reads, cursors from every
-//! position, properties); every truncation and every bit flip is rejected with
-//! `StorageCorrupted` naming the check; the decoders are total; a `RunRef` that disagrees with
-//! the run fails `open`.
+//! Run format and `RunRef` cross-check: random entry sets round-trip through the writer and the
+//! reader (point reads, cursors from every position, properties); every truncation and every bit
+//! flip is rejected with `StorageCorrupted` naming the check; the decoders are total; a `RunRef`
+//! that disagrees with the run fails `open`.
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -562,8 +561,8 @@ fn properties_are_tied_to_the_data() {
     }
 }
 
-/// The header carries the 13a envelope, the tree, the table and (Phase 23) the index id; the footer the id and magic;
-/// a handle calls its retire hook once, with its id, when it drops.
+/// The header carries the file envelope, the tree, the table and the index id; the footer
+/// carries the id and magic; a handle calls its retire hook once, with its id, when it drops.
 #[test]
 fn layout_and_retire_hook() {
     let (_, data, run) = fixture();
@@ -660,10 +659,10 @@ fn reads_use_the_block_cache_and_drops_evict() {
     );
 }
 
-/// Phase 23 (ADR-0029): an index tree's run. The header names the index (bytes 24–28), a run
-/// opened for another tree, table or index is `StorageCorrupted`, the filter holds the tuple
-/// prefixes (a prefix passes `may_contain_prefix`, a run's keys outside the prefix do not),
-/// and an entry whose owner differs from its key's `RowId` suffix is corrupt at decode.
+/// An index tree's run (ADR-0029): the header names the index (bytes 24–28), a run opened for
+/// another tree, table or index is `StorageCorrupted`, the filter holds the tuple prefixes (a
+/// prefix passes `may_contain_prefix`, a run's keys outside the prefix do not), and an entry
+/// whose owner differs from its key's `RowId` suffix is corrupt at decode.
 #[test]
 fn index_tree_runs() {
     let index = rizzdb_core::IndexId::new(3);

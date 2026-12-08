@@ -1,4 +1,4 @@
-//! Phase 24 (item 8a, exit 3): the planner's bitmap scan. Conditions are equalities and `OR`s
+//! Planner bitmap scan tests. Conditions are equalities and `OR`s
 //! of equalities on columns with a bitmap index, intersected over several indexes; the
 //! residual keeps every other conjunct. Every path the planner offers answers like the row
 //! path (Invariant 1), on the reference, LSM and column-primary storages, with own writes and
@@ -231,16 +231,16 @@ macro_rules! on_storages {
 }
 
 /// Per seed, on row tables: automatic bitmap plans, about a quarter of the smallest of 48
-/// local histories per storage after item 9's fractions (126 on LSM, 141 on reference
-/// tables). On column-primary tables the column fraction (0.35 since Phase 25a item A10c) is
-/// not pinned per history; none is required there; the rule tests cover that fraction.
+/// local histories per storage (126 on LSM, 141 on reference tables). On column-primary tables
+/// the column fraction (0.35) is not pinned per history; none is required there; the rule tests
+/// cover that fraction.
 const AUTO_BITMAPS: usize = 31;
 /// Per seed: forced bitmap plans (smallest of the same histories: 126).
 const FORCED_BITMAPS: usize = 29;
 
-/// The property test of exit 3 (item 8a): random histories, then queries at a pinned
-/// snapshot, the current one and in a transaction with own writes; every offered path equals
-/// the row path, and some plans are bitmap scans over several conditions.
+/// Property test: random histories, then queries at a pinned snapshot, the current one and in a
+/// transaction with own writes; every offered path equals the row path, and some plans are
+/// bitmap scans over several conditions.
 fn bitmap_plans_equal_the_row_path(storage: RowStorage) {
     rizzdb_model::seed::for_each_seed(4, |seed| {
         let (e, t, indexes) = engine(storage, seed);
@@ -274,7 +274,7 @@ fn bitmap_plans_equal_the_row_path(storage: RowStorage) {
                 }
             }
         }
-        // Item 9: no bound on column-primary tables (the rule tests cover their fraction).
+        // No bound on column-primary tables (the rule tests cover their fraction).
         let auto_bound = if storage == RowStorage::Column {
             0
         } else {
@@ -289,11 +289,11 @@ fn bitmap_plans_equal_the_row_path(storage: RowStorage) {
 
 on_storages!(bitmap_plans_equal_the_row_path);
 
-/// Item 8a: conditions and the residual, in `explain` (forced plans, so the goldens do not
-/// depend on the selectivity rule; review of items 7–8b, L4). An equality and an `OR` of
-/// equalities on two indexed columns become one bitmap scan of both; a range, an equality on the
-/// unindexed `e` and an `OR` across columns stay in the residual; an exactly answered
-/// conjunct leaves it, also for the `Date` and `Decimal` columns.
+/// Conditions and the residual in `explain` (forced plans, so the goldens do not depend on the
+/// selectivity rule). An equality and an `OR` of equalities on two indexed columns become one
+/// bitmap scan of both; a range, an equality on the unindexed `e` and an `OR` across columns
+/// stay in the residual; an exactly answered conjunct leaves it, also for the `Date` and
+/// `Decimal` columns.
 #[test]
 fn bitmap_conditions_and_the_residual_in_explain() {
     let (e, _, _) = engine(RowStorage::Reference, 1);
@@ -358,10 +358,9 @@ fn bitmap_conditions_and_the_residual_in_explain() {
     );
 }
 
-/// Item 8b: `a`'s value of row `id` in the rule tables: 0 for 95 rows, 1 for 105, 2 for 290,
-/// 3 for 310, 5 for 150, 4 for 27, 8 for 20, 6 for 2 and 7 for 1 (Phase 25a item A10c: `a in
-/// (0, 1, 5)` holds 350 rows, the column fraction 0.35 of 1 000); `b` is 0 for the first 150
-/// rows (disjoint from `a = 5`).
+/// `a`'s value of row `id` in the rule tables: 0 for 95 rows, 1 for 105, 2 for 290, 3 for 310,
+/// 5 for 150, 4 for 27, 8 for 20, 6 for 2 and 7 for 1 (`a in (0, 1, 5)` holds 350 rows, the
+/// column fraction 0.35 of 1 000); `b` is 0 for the first 150 rows (disjoint from `a = 5`).
 fn rule_a(id: i64) -> i64 {
     match id {
         0..95 => 0,
@@ -376,10 +375,9 @@ fn rule_a(id: i64) -> i64 {
     }
 }
 
-/// Item 8b: an LSM engine with tables of the same 1 000 rows `(id, a, b, e)`: `tr` (row
-/// table) and `tc` (column-primary), each with bitmap indexes on `a` and `b` built after the
-/// load (clean), and an ordered index on `tr(e)`. Phase 25b (ADR-0035): the projection tables
-/// `tp` and `tcp` are deleted with projections.
+/// An LSM engine with tables of the same 1 000 rows `(id, a, b, e)`: `tr` (row table) and `tc`
+/// (column-primary), each with bitmap indexes on `a` and `b` built after the load (clean), and
+/// an ordered index on `tr(e)` (projections are retired under ADR-0035).
 fn rule_engine() -> Engine {
     rule_engine_with(rizzdb_txn::TestHooks::default())
 }
@@ -447,7 +445,7 @@ fn planned(tx: &Txn<'_>, q: &Query) -> String {
     explain(tx, q).unwrap().to_string()
 }
 
-/// Phase 31 (amending ADR-0032; P2 decision log row 59): the cost model replaces the fixed
+/// Under the cost model (amending ADR-0032), cost-based selection replaces the fixed
 /// fractions. On a column-primary table, a 2-column lookup (`SELECT id, a`) beats
 /// `TableColumnsScan` through 50 % (510/1 000 chooses `BitmapScan`) and switches to
 /// `TableColumnsScan` at 60 % (600/1 000). On a row-primary table, the projected full scan
@@ -672,7 +670,7 @@ fn an_automatic_bitmap_plan_falls_back_on_not_covered_at_run() {
     }
 }
 
-/// Phase 59 (ISS-0032): `t` (`id`, `c = id % 5`, `v = id % 97`, `u = id % 250`) with a bitmap
+/// Table `t` (`id`, `c = id % 5`, `v = id % 97`, `u = id % 250`) with a bitmap
 /// index on `c`, an ordered index on `(c, v)` and an ordered index on `u` (no bitmap): as a
 /// column-primary table (`oc`) and a row-primary one (`or`).
 fn ordered_cost_engine() -> Engine {
@@ -730,11 +728,11 @@ fn ordered_cost_engine() -> Engine {
     e
 }
 
-/// Phase 59 (ISS-0032): an ordered index whose equality prefix alone bounds no work (no range, no
-/// `ORDER BY ... LIMIT` pushdown) no longer wins by rule when the cost model can estimate its
-/// rows: a 20 % equality goes to the bitmap scan. A range, an `ORDER BY ... LIMIT` pushdown, or
-/// an ordered column without a bitmap estimate keeps the ordered read. Every plan returns the
-/// forced row path's result (`planned`).
+/// An ordered index whose equality prefix alone bounds no work (no range, no `ORDER BY ... LIMIT`
+/// pushdown) competes on cost when the cost model can estimate its rows: a 20 % equality goes to
+/// the bitmap scan. A range, an `ORDER BY ... LIMIT` pushdown, or an ordered column without a
+/// bitmap estimate keeps the ordered read. Every plan returns the forced row path's result
+/// (`planned`).
 #[test]
 fn an_unbounded_ordered_prefix_competes_on_cost() {
     let e = ordered_cost_engine();
@@ -788,7 +786,7 @@ fn an_unbounded_ordered_prefix_competes_on_cost() {
     }
 }
 
-/// Phase 61 (ISS-0036): `big` (`id`, `c = id % 5`, `v = id`) with 20 000 rows flushed to runs, a
+/// Table `big` (`id`, `c = id % 5`, `v = id`) with 20 000 rows flushed to runs, a
 /// bitmap index on `c` and an ordered index on `v`, column-primary.
 fn range_cost_engine() -> Engine {
     let e = Engine::create(
@@ -836,11 +834,11 @@ fn range_cost_engine() -> Engine {
     e
 }
 
-/// Phase 61 (ISS-0036): the storage estimates an ordered range from its runs' block index, and a
-/// range without an `ORDER BY ... LIMIT` pushdown competes on cost: the whole table goes to the
-/// column scan, a range with a selective bitmap condition to the bitmap, while a narrow range
-/// (under the estimate's floor) and an `ORDER BY ... LIMIT` keep the ordered read. Results equal
-/// the forced row path's (`planned`).
+/// The storage estimates an ordered range from its runs' block index, and a range without an
+/// `ORDER BY ... LIMIT` pushdown competes on cost: the whole table goes to the column scan, a
+/// range with a selective bitmap condition to the bitmap, while a narrow range (under the
+/// estimate's floor) and an `ORDER BY ... LIMIT` keep the ordered read. Results equal the forced
+/// row path's (`planned`).
 #[test]
 fn an_unbounded_ordered_range_competes_on_cost() {
     let e = range_cost_engine();

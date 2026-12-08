@@ -1,4 +1,4 @@
-//! Phase 13b item 1: fallible authority reads. A test authority that fails its reads
+//! Fallible authority reads: a test authority that fails its reads
 //! (`testing::ReadFaults`, `StorageCorrupted`) and its commit admission (`Io`) surfaces the
 //! error through `Txn` reads and writes, `Txn::commit`'s `prepare`, representation builds, a
 //! checkpoint and recovery's validation reads, without poisoning the engine and without partial
@@ -84,7 +84,7 @@ fn setup_ordered(other_first: bool) -> Setup {
     if other_first {
         // The attempt's full-state table file is retired by the failed checkpoint; an LSM
         // table's flush outputs survive it by design (`lsm_storage.rs`): pinned to the
-        // reference authority (Phase 13b item 7).
+        // reference authority.
         cfg.row_storage = rizzdb_txn::RowStorage::Reference;
     }
     let engine = Engine::create(vfs.clone(), cfg).unwrap();
@@ -459,8 +459,8 @@ fn a_failed_admission_writes_nothing_and_is_retryable() {
     );
 }
 
-/// Two indexes built from the faulted table (Phase 25b: the second in place of the
-/// projection): each failed build is a failed attempt (backoff, `build_failures`), the engine
+/// Two indexes built from the faulted table: each failed build is a failed attempt (backoff,
+/// `build_failures`), the engine
 /// keeps committing to the table, and both attach and answer exactly once the reads succeed
 /// again.
 #[test]
@@ -625,7 +625,7 @@ fn a_validation_read_error_fails_recovery() {
     );
 }
 
-/// Phase 21 item 8a: a batch stream of the faulted table returns the read error (at open or
+/// A batch stream of the faulted table returns the read error (at open or
 /// from a `next()`) and then ends; the other table streams; with the fault gone, a new stream
 /// reads every row.
 #[test]
@@ -658,7 +658,7 @@ fn a_batch_stream_surfaces_the_read_error_and_ends() {
     assert!(!e.poisoned());
 }
 
-/// Phase 21 item 8a: a stream whose transaction's pin is excluded between two `next()` calls
+/// A stream whose transaction's pin is excluded between two `next()` calls
 /// reports `SnapshotTooOld` from the next one and then ends.
 #[test]
 fn a_batch_stream_of_an_excluded_pin_reports_snapshot_too_old() {
@@ -691,7 +691,7 @@ fn a_batch_stream_of_an_excluded_pin_reports_snapshot_too_old() {
     assert!(stream.next().is_none(), "the stream ended");
 }
 
-/// Phase 30a item 18: an ordered index on the faulted table (the wrapper forwards the
+/// An ordered index on the faulted table (the wrapper forwards the
 /// ordered-index methods of `ApplySink` and `TableReader`). With faults on, `index_range`,
 /// `index_entries` and `get_by_unique` return the injected error and nothing is poisoned;
 /// with faults off they answer, and the uniqueness probe refuses a taken tuple.
@@ -748,7 +748,7 @@ fn ordered_index_reads_surface_the_read_error() {
     ));
 }
 
-/// Phase 30a item 18 (batch C review, finding 9): an online build and a drop of a unique
+/// An online build and a drop of a unique
 /// ordered index on the faulted table, through the wrapper's `ApplySink` forwarding. The build
 /// scans and installs (`index_backfilled`, `index_is_backfilled`: else it skips the backfill
 /// and the index misses the rows before it), a writer whose uniqueness probe ran before the

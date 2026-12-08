@@ -1,9 +1,9 @@
-//! Phase 6 exit criteria 1–2: every generated query equals the reference evaluator under the row
+//! Differential query tests: every generated query equals the reference evaluator under the row
 //! path, and the forced table-columns path, every applicable and covered forced index path, and
 //! automatic selection equal the row path at the same snapshot — interleaved with maintenance,
 //! storage work, index rebuilds, disconnects and GC, in read-only and read-write transactions.
-//! Phase 25b (ADR-0035): the projection path is deleted; the table-columns scan is the forced
-//! columnar path on every storage.
+//! Under ADR-0035, projections are retired and the table-columns scan is the forced columnar
+//! path on every storage.
 
 #![allow(clippy::unwrap_used)]
 
@@ -41,26 +41,26 @@ struct Stats {
     queries: usize,
     /// Query errors (overflow is unit-tested; `sum(id)` over 16 keys cannot overflow).
     errors: usize,
-    /// Phase 16: errors of binding a renamed or dropped column.
+    /// Errors of binding a renamed or dropped column.
     bind_errors: usize,
     index: PathCounts,
     auto_fallbacks: usize,
     /// Queries also run through a read-only view (`ReadTxn`) at the same snapshot.
     read_views: usize,
     auto_paths: [usize; 3],
-    /// Phase 15: queries answered by the forced table-columns scan (every table).
+    /// Queries answered by the forced table-columns scan (every table).
     table_columns: usize,
     index_false_positives: usize,
-    /// Phase 21: batches of the streamed row and table-columns scans.
+    /// Batches of the streamed row and table-columns scans.
     streamed_batches: usize,
-    /// Phase 23 item 10: automatic plans through an ordered index (`explain`), and those
+    /// Automatic plans through an ordered index (`explain`), and those
     /// with a pushed-down `ORDER BY … LIMIT`.
     ordered_plans: usize,
     ordered_pushed: usize,
-    /// Phase 24 (review of items 7–8b, M1): automatic fallbacks by the path the plan chose
+    /// Automatic fallbacks by the path the plan chose
     /// first (`bitmap`, `table columns`, `ordered`, `row`).
     fallbacks_by_path: std::collections::BTreeMap<&'static str, usize>,
-    /// Phase 24: armed around the automatic run only, for a facet-capture hook that rebuilds
+    /// Armed around the automatic run only, for a facet-capture hook that rebuilds
     /// an index between a bitmap plan's estimate and its run (`None`: no hook).
     arm: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -76,8 +76,8 @@ fn scan_kind(scan: &rizzdb_query::Scan) -> &'static str {
 }
 
 /// A reader whose scans come as one collected batch: `Txn::scan_table_columns` as
-/// `table_columns` (the `Reader` default until Phase 29a) and the `Reader` default of `rows`
-/// (Phase 21's streamed-vs-collected property).
+/// `table_columns` and the `Reader` default of `rows` (checks streamed-vs-collected
+/// equivalence).
 struct Collected<'a, 'e>(&'a Txn<'e>);
 
 impl Reader for Collected<'_, '_> {
@@ -125,11 +125,11 @@ fn run_query(engine: &Engine, txn: &Txn<'_>, query: &Query, stats: &mut Stats) -
     stats.errors += usize::from(row.is_err());
     stats.bind_errors += usize::from(matches!(row, Err(Error::UnknownColumnName { .. })));
     let ts = txn.snapshot().read_ts;
-    // Phase 15: the table-columns scan answers on every storage, overlay included.
+    // The table-columns scan answers on every storage, overlay included.
     let by_columns = execute_traced(txn, &forced(AccessPath::TableColumns)).map(|(r, _)| r);
     assert_eq!(by_columns, row, "TableColumns at {ts}: {query:?}");
     stats.table_columns += 1;
-    // Phase 21 exit 6: the streamed scans (3-row batches, `config()`) equal the same plans
+    // The streamed scans (3-row batches, `config()`) equal the same plans
     // over the scans collected into one batch, exactly.
     for path in [AccessPath::Row, AccessPath::TableColumns] {
         let q = forced(path);
@@ -221,11 +221,11 @@ fn config() -> EngineConfig {
             ..DurableConfig::default()
         },
         stream_capacity: 3,
-        // Phase 13b exit criterion 1: LSM tables with tiny settings (every history freezes,
-        // flushes and compacts; `EngineTarget` runs storage work after random commits).
+        // LSM tables with tiny settings (every history freezes, flushes and compacts;
+        // `EngineTarget` runs storage work after random commits).
         row_storage: rizzdb_txn::RowStorage::Lsm,
         lsm: rizzdb_txn::LsmConfig::tiny(),
-        // Phase 21: streamed scans of 3-row batches (carry-overs, multi-batch aggregates).
+        // Streamed scans of 3-row batches (carry-overs, multi-batch aggregates).
         stream_batch_rows: 3,
         maintenance: rizzdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
@@ -234,9 +234,8 @@ fn config() -> EngineConfig {
 
 #[test]
 fn queries_match_the_reference_on_every_path() {
-    // About a quarter of the counts of a local run. The bitmap fallbacks were 382 on
-    // 2026-11-18; Phase 25b item B1 (spec note 15): without projection plans the automatic
-    // plans the projection's scan took are bitmap plans or row scans, 2 527 fallbacks.
+    // About a quarter of the counts of a local run (without projection plans, automatic plans
+    // use bitmap or row scans, giving ~2 527 fallbacks).
     const BITMAP_FALLBACKS: usize = 630;
     const MIN_QUERIES: usize = 7_900;
     const MIN_STREAMED: usize = 29_000;
@@ -252,10 +251,9 @@ fn queries_match_the_reference_on_every_path() {
         query_ratio: 0.3,
         ..HistoryConfig::default()
     };
-    // Phase 24 (review of items 7–8b, M1): before every third index root an automatic run
-    // captures (the hook is armed around the automatic `execute` only), the index is rebuilt,
-    // so a bitmap plan chosen on a covered estimate meets `NotCovered` at run and falls back
-    // to the row path.
+    // Before every third index root an automatic run captures (the hook is armed around the
+    // automatic `execute` only), the index is rebuilt, so a bitmap plan chosen on a covered
+    // estimate meets `NotCovered` at run and falls back to the row path.
     let arm = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stats = Rc::new(RefCell::new(Stats {
         arm: Some(arm.clone()),
@@ -313,11 +311,10 @@ fn queries_match_the_reference_on_every_path() {
         c.answered,
         c.applicable
     );
-    // About 25 % of the counts observed on 2026-11-01 (spec Implementation notes); the
-    // projection counts are deleted (Phase 25b item B1, spec note 15).
+    // About 25 % of the counts observed in baseline local runs.
     let minimums = [
         ("queries", st.queries, MIN_QUERIES),
-        // Phase 21: about 25 % of the 118 958 observed on 2026-11-15 (3.8 per query).
+        // About 25 % of the 118 958 observed in baseline runs (~3.8 per query).
         ("streamed batches", st.streamed_batches, MIN_STREAMED),
         (
             "index answered, aggregate",
@@ -334,15 +331,14 @@ fn queries_match_the_reference_on_every_path() {
             st.index.answered_own_writes,
             MIN_INDEX_OWN,
         ),
-        // Review of items 7–8b (M1): bitmap plans that met `NotCovered` at run (the hook).
+        // Bitmap plans that met `NotCovered` at run (triggered by the hook).
         (
             "auto fallbacks of bitmap plans",
             st.fallbacks_by_path.get("bitmap").copied().unwrap_or(0),
             BITMAP_FALLBACKS,
         ),
-        // Phase 24 item 9: the fractions follow the bitmap scan's fetch source (row 0.7
-        // against the row path, column 0.35 since Phase 25a item A10c, against the
-        // table-columns scan).
+        // The fractions follow the bitmap scan's fetch source (row 0.7 against the row path,
+        // column 0.35 against the table-columns scan).
         (
             "auto on the index path",
             st.auto_paths[AccessPath::Index as usize],
@@ -363,9 +359,9 @@ fn queries_match_the_reference_on_every_path() {
     }
 }
 
-/// Phase 15 exit criteria 2 and 5: the same suite on column-primary tables (tiny settings: column
-/// blocks of 16 entries or 1 KiB); the automatic planner answers through the table-columns
-/// scan, and the forced `TableColumns` path is always available.
+/// The same suite on column-primary tables (tiny settings: column blocks of 16 entries or
+/// 1 KiB); the automatic planner answers through the table-columns scan, and the forced
+/// `TableColumns` path is always available.
 #[test]
 fn queries_match_the_reference_on_column_tables() {
     let cfg = HistoryConfig {
@@ -413,10 +409,9 @@ fn queries_match_the_reference_on_column_tables() {
     }
 }
 
-/// Phase 16 exit criterion 2: query histories with `ADD`, `RENAME` and `DROP COLUMN` of
-/// `items` (payload and added columns): every query binds names and `SELECT *` at its
-/// snapshot's definition and equals the reference evaluator on every path, on reference, LSM
-/// and column tables.
+/// Query histories with `ADD`, `RENAME` and `DROP COLUMN` of `items` (payload and added
+/// columns): every query binds names and `SELECT *` at its snapshot's definition and equals
+/// the reference evaluator on every path, on reference, LSM and column tables.
 #[test]
 fn queries_match_the_reference_across_schema_changes() {
     let cfg = HistoryConfig {
@@ -466,11 +461,10 @@ fn queries_match_the_reference_across_schema_changes() {
     }
 }
 
-/// Phase 22 item 10 (exit 7): histories with the `lines` table (composite key, `Decimal`,
-/// `Date`, nullable `Timestamp`), patches of both tables and queries on `lines` (filters on
-/// the leading key column and the new types, `GROUP BY day` with `SUM`/`AVG`/`MIN`/`MAX` of
-/// them): every query equals the reference evaluator on every path, on reference, LSM and
-/// column tables.
+/// Histories with the `lines` table (composite key, `Decimal`, `Date`, nullable `Timestamp`),
+/// patches of both tables and queries on `lines` (filters on the leading key column and the
+/// decimal/date/timestamp types, `GROUP BY day` with `SUM`/`AVG`/`MIN`/`MAX` of them): every
+/// query equals the reference evaluator on every path, on reference, LSM and column tables.
 #[test]
 fn lines_queries_match_the_reference_on_every_storage() {
     let cfg = HistoryConfig {
@@ -528,11 +522,11 @@ fn lines_queries_match_the_reference_on_every_storage() {
     }
 }
 
-/// Phase 23 item 10 (exits 6 and 9): query histories with ordered-index DDL (unique nullable
-/// `Float64` `items(value)`, composite `items(category, value)`, `lines(day, sku)`, unique
-/// `codes(n)`): the planner's ordered-index plans (chosen only
-/// while the index is readable at the snapshot, with `ORDER BY … LIMIT` pushdown) equal the
-/// reference evaluator and the forced row path, on reference, LSM and column tables.
+/// Query histories with ordered-index DDL (unique nullable `Float64` `items(value)`, composite
+/// `items(category, value)`, `lines(day, sku)`, unique `codes(n)`): the planner's ordered-index
+/// plans (chosen only while the index is readable at the snapshot, with `ORDER BY … LIMIT`
+/// pushdown) equal the reference evaluator and the forced row path, on reference, LSM and column
+/// tables.
 #[test]
 fn ordered_index_queries_match_the_reference_on_every_storage() {
     let cfg = HistoryConfig {
@@ -584,12 +578,11 @@ fn ordered_index_queries_match_the_reference_on_every_storage() {
     }
 }
 
-/// Phase 8 exit criterion 3, query layer: on insert-only histories with `items` on the
-/// append-only columnar test authority, every query equals the reference evaluator on every
-/// path, including the automatic fallback to the authority. Phase 25b (ADR-0035): the
-/// fallbacks of projection plans are gone, so the facet-capture hook of
-/// `queries_match_the_reference_on_every_path` rebuilds the index before every third
-/// automatic bitmap capture, and those plans fall back.
+/// On insert-only histories with `items` on the append-only columnar test authority, every query
+/// equals the reference evaluator on every path, including the automatic fallback to the
+/// authority. With projections retired (ADR-0035), the facet-capture hook of
+/// `queries_match_the_reference_on_every_path` rebuilds the index before every third automatic
+/// bitmap capture, and those plans fall back.
 #[test]
 fn queries_match_the_reference_on_the_columnar_authority() {
     let cfg = HistoryConfig {
@@ -652,15 +645,14 @@ fn queries_match_the_reference_on_the_columnar_authority() {
     }
 }
 
-/// P1 exit criterion 3 as restated by Phase 25b (spec exit 10, finding M13): "forced column
-/// queries at `visible_ts` never return `NotCovered`". With projections retired, the forced
-/// column query is `AccessPath::TableColumns`, which the table's authority answers at every
-/// snapshot at or above its lower bound. After every step of the model histories (GC, storage
-/// work, index rebuilds and disconnects included), a fresh `begin_read_only()` snapshot (at
-/// `visible_ts`) answers the forced table-columns `SELECT *` and `COUNT(*)` without an error,
-/// and both equal the model at that snapshot: on the reference and LSM row tables and on
-/// column-primary tables. The forced-index coverage tests (`fresh_snapshots_are_covered_index`
-/// in `rizzdb-txn`) keep the criterion's Phase 11 narrowing for bitmap indexes.
+/// Forced column queries at `visible_ts` never return `NotCovered`. With projections retired
+/// (ADR-0035), the forced column query is `AccessPath::TableColumns`, which the table's
+/// authority answers at every snapshot at or above its lower bound. After every step of the
+/// model histories (GC, storage work, index rebuilds and disconnects included), a fresh
+/// `begin_read_only()` snapshot (at `visible_ts`) answers the forced table-columns `SELECT *`
+/// and `COUNT(*)` without an error, and both equal the model at that snapshot: on the reference
+/// and LSM row tables and on column-primary tables. The forced-index coverage tests
+/// (`fresh_snapshots_are_covered_index` in `rizzdb-txn`) test bitmap index coverage separately.
 #[test]
 fn forced_table_columns_at_visible_ts_is_covered() {
     use rizzdb_model::history::{ITEMS, execute_steps};

@@ -1,5 +1,4 @@
-//! Transactions: net-effect write sets, overlaid reads, writes and commit (Phase 0 semantics,
-//! Phase 2 spec "Transactions", "Commit section").
+//! Transactions: net-effect write sets, overlaid reads, writes and commit.
 
 mod commit;
 mod read;
@@ -24,12 +23,12 @@ use rizzdb_base::sync::Ordering;
 pub(crate) enum WriteOp {
     Insert(Row),
     /// The new row and the encoded length of the committed version it supersedes (the one
-    /// the transaction read at `read_ts`; Phase 13a, `Applied::prev`).
+    /// the transaction read at `read_ts`; passed to `Applied::prev`).
     Update(Row, u32),
     /// Carries the encoded key of the deleted row, read when the transaction saw it (ADR-0017,
     /// 0025), and the encoded length of the committed version it supersedes.
     Delete(Key, u32),
-    /// Phase 22 (ADR-0027): a partial-column update of a committed row. The after-image, the
+    /// A partial-column update of a committed row (ADR-0027). The after-image, the
     /// changed slots (ascending, no key column), the superseded version's encoded length and
     /// its commit timestamp (the record's `base_ts`).
     Patch(Row, Vec<ColumnId>, u32, Timestamp),
@@ -72,7 +71,7 @@ pub enum TxnKind {
     ReadOnly,
 }
 
-/// How a transaction reaches the engine (Phase 26, ADR-0039 decision 1): borrowed
+/// How a transaction reaches the engine (ADR-0039 decision 1): borrowed
 /// (`Engine::begin`, a `Txn<'e>` of the engine's borrow) or shared (`Session`, an
 /// [`OwnedTxn`] that keeps the engine's state alive). Covariant in `'e`; dereferences to the
 /// engine's state, one predictable branch per access.
@@ -107,7 +106,7 @@ pub struct Txn<'e> {
     pub(crate) snapshot: Snapshot,
     txn_id: TxnId,
     pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
-    /// Phase 25a item 11: the primary keys of the write set's rows (its `Insert`, `Update` and
+    /// Primary keys of the write set's rows (its `Insert`, `Update` and
     /// `Patch` writes; a row's key never changes) per table, each with its number of rows, so
     /// `insert`'s check of its own writes is one lookup instead of a scan of the table's writes
     /// (a 10 000-row load transaction was quadratic), and with the lowest `RowId` among them,
@@ -115,20 +114,20 @@ pub struct Txn<'e> {
     /// key was quadratic too). Changed with `writes`, by `insert`, `update`, `update_columns`
     /// and `delete` only.
     own_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>>,
-    /// When `commit()` returns (Phase 20; default [`Durability::Sync`]).
+    /// When `commit()` returns (default [`Durability::Sync`]).
     durability: Durability,
-    /// The catalog snapshot loaded at begin, after the pin's `visible_ts` (Phase 21 spec,
-    /// "Catalog snapshot"): every catalog read of the transaction uses it, without a lock.
+    /// The catalog snapshot loaded at begin, after the pin's `visible_ts`: every catalog read
+    /// of the transaction uses it, without a lock.
     pub(crate) catalog: rizzdb_base::sync::Arc<CatalogSnapshot>,
-    /// Phase 23: ordered-index bookkeeping of the write set (`crate::ordered`).
+    /// Ordered-index bookkeeping of the write set (`crate::ordered`).
     indexes: rizzdb_index::ordered::TxnIndexes,
-    /// The engine (Phase 26: borrowed or shared, ADR-0039). Declared last, so an owned
+    /// The engine (borrowed or shared, ADR-0039). Declared last, so an owned
     /// transaction that holds the last reference drops its pin and catalog snapshot before
     /// the engine's state (and its directory lock).
     pub(crate) engine: EngineRef<'e>,
 }
 
-/// A transaction that does not borrow the engine (Phase 26, ADR-0039): from a `Session`,
+/// A transaction that does not borrow the engine (ADR-0039): from a `Session`,
 /// `Send + 'static`, so it can be stored in a connection or moved to another thread.
 pub type OwnedTxn = Txn<'static>;
 
@@ -147,7 +146,7 @@ pub struct CommitTrace {
 /// Kept so existing callers compile; the kind is a runtime property ([`Txn::kind`]).
 pub type ReadTxn<'e> = Txn<'e>;
 
-/// Commit steps 2–3 (Phase 10 spec, "Two horizons and the commit section"; the order is the
+/// Commit steps 2–3 (the order is the
 /// protocol): load the published conflict horizon, prune the recent-change table up to it,
 /// **then** check the transaction's liveness. If `live` passes, the horizon loaded was not
 /// computed with this pin excluded (an exclusion happens before the horizon relying on it is
@@ -175,7 +174,7 @@ fn unsupported(authority: &dyn ApplySink, t: TableId, op: &str) -> Result<()> {
     })
 }
 
-/// The one write-set overlay every access path uses (ADR-0005, Phase 3 spec): removes committed
+/// The one write-set overlay every access path uses (ADR-0005): removes committed
 /// rows the transaction updated or deleted, adds its inserted and updated rows for which `keep`
 /// holds, and returns rows in `RowId` order.
 pub(crate) fn overlay(
@@ -316,7 +315,7 @@ impl<'e> Txn<'e> {
 
     /// `SnapshotTooOld` if the pin is excluded, or (read-write) older than the age limit, in
     /// which case it is excluded now. Step 1 of the read guard, and the commit's liveness
-    /// check (Phase 10 spec, "Liveness of a snapshot").
+    /// check.
     fn enter(&self) -> Result<()> {
         self.pin.check_live()?;
         if self.kind == TxnKind::ReadWrite {
@@ -444,7 +443,7 @@ mod loom_tests {
 
     /// A reader (enter, chunked authority read of two-version rows at 2, leave) against GC
     /// (exclude the pin, compute the horizon, prune): the reader returns the exact snapshot or
-    /// `SnapshotTooOld`, never pruned data (Phase 10 spec, "Liveness of a snapshot"). Fails if
+    /// `SnapshotTooOld`, never pruned data. Fails if
     /// the leave check is removed (checked by hand).
     #[test]
     fn loom_excluded_reader_never_returns_pruned_data() {
@@ -464,7 +463,7 @@ mod loom_tests {
             let gc = loom::thread::spawn(move || {
                 r2.exclude(&p, &v);
                 let h = r2.horizons(&v, MonoTime(0), Duration::MAX);
-                // Incremental GC: one change-list entry per step (Phase 10, item 4).
+                // Incremental GC: one change-list entry per step.
                 while a.prune(h.version, 1).more {}
             });
             let read = || -> Result<Vec<(RowId, Row)>> {
@@ -550,7 +549,7 @@ mod loom_tests {
     }
 }
 
-/// Phase 16: conforms committed rows to a snapshot's definition ([`Txn::conformer`]); `None`
+/// Conforms committed rows to a snapshot's definition ([`Txn::conformer`]); `None`
 /// for a table without schema changes (rows already conform).
 pub(crate) struct Conformer(Option<rizzdb_core::TableDef>);
 

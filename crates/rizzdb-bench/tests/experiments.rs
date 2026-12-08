@@ -7,11 +7,11 @@ use rizzdb_query::AccessPath;
 
 #[test]
 fn measurement_runs_complete_at_small_scale() {
-    // Phase 25b (ADR-0035): V1 (the projection's delta fraction) is deleted with projections.
+    // ADR-0035: V1 (the projection's delta fraction) is deleted with projections.
     let v3 = experiments::v3(3_000, 1);
     assert_eq!(v3.len(), 4);
     for p in &v3 {
-        // B1 (Phase 12): both forced lookups take the zero-copy path (pushdown exactness).
+        // Both forced lookups take the zero-copy path (pushdown exactness).
         for (path, t) in [
             (AccessPath::Index, p.index_trace),
             (AccessPath::TableColumns, p.column_trace),
@@ -59,9 +59,9 @@ fn commit_disk_completes_at_small_scale() {
     assert_eq!(report.valid, report.gate_reason.is_none());
 }
 
-/// Phase 26 (item 26b/4): the `backup` measurement runs end to end on `StdVfs` (three backups
-/// under paced commits, a window without, the restore checked against the source at `T`
-/// inside the run); only the last backup is kept.
+/// The `backup` measurement runs end to end on `StdVfs` (three backups under paced commits, a
+/// window without, the restore checked against the source at `T` inside the run); only the last
+/// backup is kept.
 #[cfg(unix)]
 #[test]
 #[allow(clippy::disallowed_methods)] // the harness owns its temporary directory
@@ -102,8 +102,8 @@ fn backup_bench_restores_at_small_scale() {
     );
 }
 
-/// The latency runs (Phase 11: standard, heavy maintenance, control) complete at a tiny scale;
-/// the forced paths are never refused once attached (exit criterion 1).
+/// The latency runs (standard, heavy maintenance, control) complete at a tiny scale; the forced
+/// paths are never refused once attached.
 #[test]
 fn latency_runs_complete_at_small_scale() {
     use experiments::LatencyMode;
@@ -124,9 +124,8 @@ fn latency_runs_complete_at_small_scale() {
     }
 }
 
-/// Phase 25 (item A0, decision 8): `latency --representations index` creates the index and no
-/// projection: the index applies every commit, and the index facet counts are answered
-/// (Phase 25b: the applies count the index only).
+/// `latency --representations index` creates the index and no projection: the index applies
+/// every commit (the applies count the index only), and the index facet counts are answered.
 #[test]
 fn latency_index_only_creates_no_projection() {
     let r = experiments::latency(
@@ -150,9 +149,9 @@ fn latency_index_only_creates_no_projection() {
     assert_eq!(r.not_covered.values().sum::<usize>(), 0);
 }
 
-/// The latency run records its storage and WAL segment size and the commit-section anatomy
-/// (Phase 13b item 2a): with LSM tables and 1 MiB segments every second yields a window, and
-/// the commit holds are taken apart.
+/// The latency run records its storage and WAL segment size and the commit-section anatomy:
+/// with LSM tables and 1 MiB segments every second yields a window, and the commit holds are
+/// taken apart.
 #[test]
 fn latency_run_records_segment_size_and_anatomy() {
     let opts = experiments::LatencyOptions {
@@ -206,7 +205,7 @@ fn item_8_harnesses_complete_at_small_scale() {
             let by_key = &r.reads["point by key"];
             assert!((by_key.rows_per_op - 1.0).abs() < f64::EPSILON, "{r:?}");
             assert!(r.reads["RowId range of 100"].rows_per_op > 50.0, "{r:?}");
-            // Phase 23 item 13 (exit 11): the index read kinds return what they read.
+            // The index read kinds return what they read.
             let point = &r.reads["index point (category, id)"];
             assert!((point.rows_per_op - 1.0).abs() < f64::EPSILON, "{r:?}");
             let rows = r.reads["index 100 rows of a category"].rows_per_op;
@@ -216,8 +215,8 @@ fn item_8_harnesses_complete_at_small_scale() {
                 "{r:?}"
             );
             assert!(r.index_build > Duration::ZERO, "{r:?}");
-            // Phase 24 item 0a (exit 5): the fixed-cost kinds answer what their direct calls
-            // answer, and the point query's plan/run split is reported.
+            // The fixed-cost kinds answer what their direct calls answer, and the point query's
+            // plan/run split is reported.
             for kind in [
                 "query point by key",
                 "query point by key, plan + run",
@@ -241,8 +240,7 @@ fn item_8_harnesses_complete_at_small_scale() {
             if storage == rizzdb_txn::RowStorage::Lsm {
                 assert!(by_key.blocks_per_op >= 1.0, "{r:?}");
             }
-            // Phase 25 (item A0): the ids-only key range returns the rows the whole-row kind
-            // returns.
+            // The ids-only key range returns the rows the whole-row kind returns.
             let ids = r.reads["key range of 100, ids only"].rows_per_op;
             assert!(
                 ids > 50.0 && (ids - r.reads["key range of 100"].rows_per_op).abs() < f64::EPSILON,
@@ -250,7 +248,7 @@ fn item_8_harnesses_complete_at_small_scale() {
             );
         }
     }
-    // Phase 25 (item A0, exit 8): a column-primary table runs only its kinds.
+    // A column-primary table runs only its kinds.
     let reports = experiments::lsm_reads(5_000, 200, 1, rizzdb_txn::RowStorage::Column);
     assert_eq!(reports.len(), 2);
     for r in &reports {
@@ -297,9 +295,8 @@ fn item_8_harnesses_complete_at_small_scale() {
     assert_eq!(report.verified.1, report.verified.2);
     assert!(report.workload.0 > 0);
     let _ = std::fs::remove_dir_all(&dir);
-    // Phase 14 item 7: with the representations (Phase 25b: the index alone; its build stage,
-    // the third reader, a reopen that loads it, its full verification), and Phase 23's
-    // ordered index.
+    // With representations (the index alone: its build stage, the third reader, a reopen that
+    // loads it, its full verification) and the ordered index.
     let report = rizzdb_bench::ltm::larger_than_memory(
         &rizzdb_bench::ltm::LtmOptions {
             dir: dir.clone(),
@@ -315,8 +312,7 @@ fn item_8_harnesses_complete_at_small_scale() {
         &|| 0,
     );
     assert_eq!(report.verified.1, report.verified.2);
-    // Phase 25b (ADR-0035): the index is the one representation; the third reader runs index
-    // lookups only.
+    // ADR-0035: the index is the one representation; the third reader runs index lookups only.
     assert_eq!((report.reopen_loaded.0, report.reopen_loaded.1), (1, 0));
     assert_eq!(
         report.verified_reps.0, report.verified.1,
@@ -325,8 +321,8 @@ fn item_8_harnesses_complete_at_small_scale() {
     assert_eq!(report.verified_reps.2, report.verified.1, "index rows");
     assert_eq!(report.verified_reps.3, 0, "no build after the reopen");
     assert!(report.third_reader[0] == 0 && report.third_reader[1] > 0);
-    // Phase 23 item 12: the ordered index (built after the load, the index reader, ready at
-    // the reopen, its full verification).
+    // The ordered index (built after the load, the index reader, ready at the reopen, its full
+    // verification).
     assert_eq!(report.ordered.2, report.verified.1, "ordered-index entries");
     assert!(
         report.ordered.1[0] > 0,
@@ -334,8 +330,7 @@ fn item_8_harnesses_complete_at_small_scale() {
         report.ordered
     );
     let _ = std::fs::remove_dir_all(&dir);
-    // Phase 15 item 4: a column-primary table (the fourth reader's columnar scans, the
-    // columnar verification).
+    // A column-primary table (the fourth reader's columnar scans, the columnar verification).
     let report = rizzdb_bench::ltm::larger_than_memory(
         &rizzdb_bench::ltm::LtmOptions {
             dir: dir.clone(),
@@ -364,13 +359,11 @@ fn item_8_harnesses_complete_at_small_scale() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Phase 14 item 1 acceptance: the `rizzdb-memory build-transient` self-test (handover builds
-/// of a low-cardinality projection, an index and a high-cardinality Text projection, the live
-/// heap's peak kept by the counting allocator during each (ADR-0028), at `N / 4` and `N` rows) finds each
-/// build's transient heap within two measured scan chunks plus the builder's computed terms,
-/// and the low-cardinality transients flat in `N` (streaming builds; the binary asserts it).
-/// `N` is 200 000 in release builds and 100 000 in debug builds, where the full run takes
-/// about a minute (review of item 1, L2).
+/// The `rizzdb-memory build-transient` self-test (handover builds, the live heap's peak kept by
+/// the counting allocator during each (ADR-0028), at `N / 4` and `N` rows) finds each build's
+/// transient heap within two measured scan chunks plus the builder's computed terms, and the
+/// low-cardinality transients flat in `N` (streaming builds; the binary asserts it). `N` is
+/// 200 000 in release builds and 100 000 in debug builds, where the full run takes about a minute.
 #[test]
 #[allow(clippy::disallowed_methods)] // runs the measurement binary
 fn handover_builds_stream_within_two_chunks() {
@@ -391,11 +384,10 @@ fn handover_builds_stream_within_two_chunks() {
     );
 }
 
-/// Phase 14 item 5b acceptance: `Engine::representation_bytes` against the counting allocator
-/// (`rizzdb-memory rep-bytes`): building the `items` index on `category` and the `tags` index
-/// on `name` over 100 000 rows each in an otherwise idle engine, the reported growth of each is
-/// within ±25 % of the live heap growth (the binary asserts it; Phase 25b: the projection's
-/// build is deleted).
+/// `Engine::representation_bytes` against the counting allocator (`rizzdb-memory rep-bytes`):
+/// building the `items` index on `category` and the `tags` index on `name` over 100 000 rows each
+/// in an otherwise idle engine, the reported growth of each is within ±25 % of the live heap
+/// growth (the binary asserts it).
 #[test]
 #[allow(clippy::disallowed_methods)] // runs the measurement binary
 fn representation_bytes_match_the_allocator() {
@@ -411,9 +403,9 @@ fn representation_bytes_match_the_allocator() {
     );
 }
 
-/// Phase 14 item 7: `recovery --storage lsm` at small scale; the loaded open attaches the
-/// index with no build (the function asserts it) and the forced rebuild builds it (Phase 25b:
-/// no projection); with the large-D tail the loaded open settles the dirty rows.
+/// `recovery --storage lsm` at small scale; the loaded open attaches the index with no build
+/// (the function asserts it) and the forced rebuild builds it; with the large-D tail the loaded
+/// open settles the dirty rows.
 #[test]
 fn loaded_recovery_runs_complete_at_small_scale() {
     let r = rizzdb_bench::recovery::recovery_loaded_vs_rebuilt(
@@ -433,10 +425,9 @@ fn loaded_recovery_runs_complete_at_small_scale() {
     assert!(r.loaded.settle.0 > 0, "dirty rows settled: {r:?}");
 }
 
-/// Phase 15 item 4: the `column-scan` experiment at small scale: both sides settle to no
-/// memtable and no level-0 run, answer alike, and the column side reads column blocks; the
-/// filtered query skips values by zone maps (ids are loaded in order, so blocks past
-/// `id < 100 000` are excluded).
+/// The `column-scan` experiment at small scale: both sides settle to no memtable and no level-0
+/// run, answer alike, and the column side reads column blocks; the filtered query skips values by
+/// zone maps (ids are loaded in order, so blocks past `id < 100 000` are excluded).
 #[test]
 fn column_scan_completes_at_small_scale() {
     let r = rizzdb_bench::experiments::column_scan(150_000, 1);
@@ -446,10 +437,10 @@ fn column_scan_completes_at_small_scale() {
     assert!(r.bytes_ratio.0 > 0.0 && r.bytes_ratio.0 < 1.0, "{r:?}");
 }
 
-/// Phase 16 item 5: the `drop-column` experiment at small scale: the dropped column's data
-/// leaves the runs of both storages, and the row tree shrinks within target (LSM ≤ 0.95×,
-/// column ≤ 0.85×; with FSST text compression the dropped `payload` column accounts for ~20 %
-/// of the compressed column run rather than >25 % uncompressed).
+/// The `drop-column` experiment at small scale: the dropped column's data leaves the runs of both
+/// storages, and the row tree shrinks within target (LSM ≤ 0.95×, column ≤ 0.85×; with FSST text
+/// compression the dropped `payload` column accounts for ~20 % of the compressed column run
+/// rather than >25 % uncompressed).
 #[test]
 fn drop_column_completes_at_small_scale() {
     for side in rizzdb_bench::experiments::drop_column(30_000, 1) {
@@ -460,23 +451,22 @@ fn drop_column_completes_at_small_scale() {
     }
 }
 
-/// Phase 24 item 0b (exit 3): `facet-sel` runs at a small scale: every table, sweep and point
-/// with both forced paths (whose results the experiment checks equal), the selections near
-/// their targets. Phase 24b item 0 (exit 6): only the three untimed check passes of each
-/// point convert their answers to rows; the warm-up and timed passes do not.
+/// `facet-sel` runs at a small scale: every table, sweep and point with both forced paths (whose
+/// results the experiment checks equal), the selections near their targets. Only the three
+/// untimed check passes of each point convert their answers to rows; the warm-up and timed passes
+/// do not.
 #[test]
 fn facet_sel_completes_at_small_scale() {
     facet_sel_at_small_scale(false);
 }
 
-/// Phase 24b item 10 (exit 6): `facet-sel --multi` (one three-position index per table)
-/// completes the same way, and every point selects and answers as many rows as with three
-/// single-column indexes.
+/// `facet-sel --multi` (one three-position index per table) completes the same way, and every
+/// point selects and answers as many rows as with three single-column indexes.
 #[test]
 fn facet_sel_multi_completes_and_equals_single_column_indexes() {
     let multi = facet_sel_at_small_scale(true);
     let single = experiments::facet_sel(20_000, 1, 3, false).expect("facet-sel");
-    // Review of items 9–10 (L3): the shapes themselves.
+    // Check the index shapes themselves.
     assert!(multi.iter().all(|p| p.bitmap_positions == [3]), "{multi:?}");
     assert!(
         single.iter().all(|p| p.bitmap_positions == [1, 1, 1]),
@@ -496,7 +486,7 @@ fn facet_sel_at_small_scale(multi: bool) -> Vec<experiments::FacetSelPoint> {
     let rows = 20_000;
     let before = experiments::facet_sel_conversions();
     let points = experiments::facet_sel(rows, 1, 3, multi).expect("facet-sel");
-    // Phase 25b (decision 15(b)): two swept tables; `sel_proj` is loaded but not swept.
+    // Two swept tables; `sel_proj` is loaded but not swept.
     assert_eq!(points.len(), 2 * 3 * experiments::FACET_SEL_POINTS.len());
     assert_eq!(
         experiments::facet_sel_conversions() - before,
@@ -504,8 +494,8 @@ fn facet_sel_at_small_scale(multi: bool) -> Vec<experiments::FacetSelPoint> {
         "conversions outside the three check passes"
     );
     for p in &points {
-        // Phase 25 (item A0, decision 17): `sel_col` and `sel_proj` were compacted after the
-        // load (`lsm_compact_all` installed rewrites), `sel_row` was not.
+        // `sel_col` and `sel_proj` were compacted after the load (`lsm_compact_all` installed
+        // rewrites), `sel_row` was not.
         assert_eq!(
             p.compactions_after_load > 0,
             p.table != "row",
@@ -513,8 +503,8 @@ fn facet_sel_at_small_scale(multi: bool) -> Vec<experiments::FacetSelPoint> {
             p.table,
             p.compactions_after_load
         );
-        // Item 9: the index path (`bitmap`, or `fetch` with the residual), the scan and the
-        // automatic choice, whose path is reported.
+        // The index path (`bitmap`, or `fetch` with the residual), the scan and the automatic
+        // choice, whose path is reported.
         let index_path = if p.sweep == "counts+residual" {
             "fetch"
         } else {
@@ -543,9 +533,9 @@ fn facet_sel_at_small_scale(multi: bool) -> Vec<experiments::FacetSelPoint> {
     points
 }
 
-/// Phase 26 (item 26a/0, exit 4's equal work): `--commits N` commits exactly `N`, the
-/// checkpoints and gc rounds follow the commit count, and the per-source bytes, level-0 samples
-/// and open run handles are reported on today's engine.
+/// Equal-work latency run: `--commits N` commits exactly `N`, the checkpoints and gc rounds
+/// follow the commit count, and the per-source bytes, level-0 samples and open run handles are
+/// reported.
 #[test]
 fn latency_by_commits_reports_counts_and_sources() {
     let opts = experiments::LatencyOptions {
@@ -583,8 +573,7 @@ fn latency_by_commits_reports_counts_and_sources() {
     );
 }
 
-/// Phase 26 (item 26a/0, finding M4): `lsm-reads --unsettled` reads the updated, unsettled
-/// state and names its runs.
+/// `lsm-reads --unsettled` reads the updated, unsettled state and names its runs.
 #[test]
 fn lsm_reads_unsettled_completes() {
     let reports = experiments::lsm_reads_with(
@@ -606,8 +595,8 @@ fn lsm_reads_unsettled_completes() {
     assert!(reports[0].shape.0[0] > 0, "{:?}", reports[0].shape);
 }
 
-/// Spec note 71: `lsm-reads --unsettled-updates 3` reads several flushed rounds of updates in
-/// level 0 and names its runs.
+/// `lsm-reads --unsettled-updates 3` reads several flushed rounds of updates in level 0 and
+/// names its runs.
 #[test]
 fn lsm_reads_unsettled_updates_completes() {
     let reports = experiments::lsm_reads_with(
@@ -627,7 +616,7 @@ fn lsm_reads_unsettled_updates_completes() {
     assert!(reports[0].shape.0[0] > 0, "{:?}", reports[0].shape);
 }
 
-/// Phase 26 (item 26a/0, exit 1): the `manifest-install` command measures both cases.
+/// The `manifest-install` command measures both cases.
 #[test]
 fn manifest_install_completes() {
     let r = rizzdb_bench::manifest_install::manifest_install(100, 20, 1);

@@ -326,8 +326,8 @@ impl LsmColumnScan {
     }
 
     /// The chunk of scan slot `k` in source `i`'s loaded group, or the constant every put of
-    /// the group reads there (Phase 16: a dropped slot reads `Null`, a slot at or beyond the
-    /// group's reads its default).
+    /// the group reads there (a dropped slot reads `Null`, and a slot at or beyond the group's
+    /// slot count reads its default).
     pub(super) fn slot(&mut self, i: usize, k: usize) -> Result<SlotRead> {
         let (dropped, default) = &self.reads[k];
         let c = self.slots[k];
@@ -1753,7 +1753,7 @@ fn places(rows: &[usize], kept: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-/// What a scan slot reads in a group: its chunk, or a constant (Phase 16).
+/// What a scan slot reads in a group: its chunk, or a constant.
 pub(super) enum SlotRead {
     Chunk(Arc<CheckedChunk>),
     Constant(Value),

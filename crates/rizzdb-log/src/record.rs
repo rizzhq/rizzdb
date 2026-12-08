@@ -82,7 +82,7 @@ pub enum MutationOp {
     Put(Row),
     /// Delete.
     Delete,
-    /// Phase 22 (ADR-0027): an update of some slots of a live row. The after-image is the
+    /// An update of some slots of a live row (ADR-0027). The after-image is the
     /// version committed at `base_ts` (the one the patch supersedes), conformed to the
     /// definition at the record's catalog version, with `slots` replaced; replay checks that
     /// the live version is that one.
@@ -114,22 +114,22 @@ pub enum CatalogChange {
     CreateTable(TableDef),
     /// Create an index: a bitmap index (ADR-0008) or an ordered index (ADR-0029).
     CreateIndex(IndexDef),
-    /// Phase 23 (ADR-0030): drop an index of either kind (change tag 6).
+    /// Drop an index of either kind (change tag 6; ADR-0030).
     DropIndex {
         /// The index.
         index: rizzdb_core::IndexId,
     },
-    /// Phase 45: drop a table (change tag 9).
+    /// Drop a table (change tag 9).
     DropTable {
         /// The table.
         table: TableId,
     },
-    /// Phase 23 (ADR-0030 decision 6): an ordered index becomes readable (change tag 8).
+    /// An ordered index becomes readable (change tag 8; ADR-0030 decision 6).
     IndexReady {
         /// The index.
         index: rizzdb_core::IndexId,
     },
-    /// Phase 16 (ADR-0020): `ADD`, `RENAME` or `DROP COLUMN` of a table (change tags 3–5).
+    /// `ADD`, `RENAME` or `DROP COLUMN` of a table (change tags 3–5; ADR-0020).
     AlterTable {
         /// The table.
         table: TableId,

@@ -11,7 +11,7 @@ use rizzdb_index::rep::LiveRoot;
 
 use super::IndexRoot;
 
-/// Counts rows per code of `position` (its value or band, Phase 24b), in code order (zero
+/// Counts rows per code of `position` (its value or band), in code order (zero
 /// counts never appear).
 fn facets(rows: &[(RowId, Row)], position: &rizzdb_core::BitmapColumn) -> Vec<(Value, usize)> {
     let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
@@ -105,7 +105,7 @@ pub(crate) fn merge_batch(
 /// `Txn::index_query`, which refuses an ordered index.
 const BITMAP: &str = "a bitmap index: index_query refuses an ordered index";
 
-/// Index read paths of [`Txn`] (Phase 11 item 4; item 7: one root per query).
+/// Index read paths of [`Txn`] (one root per query).
 impl Txn<'_> {
     /// Resolves and validates an index query: index in the snapshot's catalog, then the value
     /// type (`Null` is a mismatch). The scan references perform the same checks.
@@ -115,7 +115,7 @@ impl Txn<'_> {
             .catalog
             .index_def(self.snapshot.catalog_version, i)?
             .clone();
-        // Phase 23: the bitmap reads refuse an ordered index (its reads are `index_range`).
+        // The bitmap reads refuse an ordered index (its reads are `index_range`).
         if def.is_ordered() || def.is_fulltext() || def.is_json_bitmap() {
             return Err(Error::Unsupported {
                 message: format!("index {:?} is not a scalar bitmap index", def.name),
@@ -125,7 +125,7 @@ impl Txn<'_> {
             let table = store
                 .catalog
                 .table_def(self.snapshot.catalog_version, def.table)?;
-            // Phase 24b (M5): a banded position is read by band number (`Int64`, 0..=len).
+            // A banded position is read by band number (`Int64`, 0..=len).
             let admitted = match &def.bitmap_positions().first().expect(BITMAP).bands {
                 Some(b) => matches!(value, Value::Int64(n)
                     if usize::try_from(*n).is_ok_and(|n| n <= b.len())),
@@ -144,11 +144,11 @@ impl Txn<'_> {
 
     /// Loads one root covering `read_ts` (ADR-0008: atomic capture; bitmaps and D of the same
     /// commit). The forced path: while the index is being rebuilt after a failure, waits up to
-    /// `EngineConfig::reattach_wait` for the re-attach (Phase 11 spec, "Queries during a
-    /// rebuild"), else `NotCovered` at once; `Closed` when the engine closes during the wait.
+    /// `EngineConfig::reattach_wait` for the re-attach, else `NotCovered` at once; `Closed`
+    /// when the engine closes during the wait.
     pub(crate) fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
         let ts = self.snapshot.read_ts;
-        // Phase 23 (ADR-0030 decision 7): an index of the snapshot's catalog without state
+        // ADR-0030 decision 7: an index of the snapshot's catalog without state
         // was dropped since: `NotCovered` at every snapshot.
         let shared = self.engine.index_state(def.id).ok_or(Error::NotCovered {
             table: def.table,
@@ -167,7 +167,7 @@ impl Txn<'_> {
         } else {
             shared.rep.covered(&self.engine.locks, ts)
         };
-        // Phase 26: a forced query waiting for a re-attach at the close returns `Closed` (no
+        // A forced query waiting for a re-attach at the close returns `Closed` (no
         // task re-attaches it any more).
         if wait && covered.is_err() && closed() {
             return Err(Error::Closed);
@@ -180,7 +180,7 @@ impl Txn<'_> {
     }
 
     /// Committed rows holding `value` at `read_ts`, ascending, without the rows this
-    /// transaction wrote (Phase 7c spec, "Exact candidates"): candidates outside the dirty set
+    /// transaction wrote: candidates outside the dirty set
     /// are exact; dirty ones are rechecked against the authority.
     fn committed_matches(
         &self,
@@ -194,7 +194,7 @@ impl Txn<'_> {
             return Ok(Vec::new());
         };
         // Candidates in bitmap order (ascending); the dirty ones are rechecked with one
-        // `multi_get` of the indexed column (Phase 21).
+        // `multi_get` of the indexed column.
         let mut candidates = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
         let mut dirty = Vec::new();
         for seq in bits.iter() {
@@ -225,7 +225,7 @@ impl Txn<'_> {
     }
 
     /// Of the dirty candidates `ids` (ascending), those whose committed row holds `value` in
-    /// the indexed column at `read_ts`: one `multi_get` of that column (Phase 21), conformed to
+    /// the indexed column at `read_ts`: one `multi_get` of that column, conformed to
     /// the snapshot's definition (`Row::slot`).
     fn dirty_matches(
         &self,
@@ -247,7 +247,7 @@ impl Txn<'_> {
             },
         )?;
         let batch = fetched.into_batch().expect("a projected read");
-        // Phase 24b (M5): compared by code (band) at the position.
+        // Compared by code (band) at the position.
         let position = def.bitmap_positions().first().expect(BITMAP);
         Ok(batch
             .row_ids
@@ -274,7 +274,7 @@ impl Txn<'_> {
     }
 
     /// The transaction's own inserted and updated rows of `def`'s table whose code at its
-    /// position is `value` (Phase 24b, M5: the band of a banded position), in `RowId` order.
+    /// position is `value` (or the band of a banded position), in `RowId` order.
     fn own_matches(&self, def: &IndexDef, value: &Value) -> Vec<(RowId, &Row)> {
         let table = def.table;
         let position = def.bitmap_positions().first().expect(BITMAP);
@@ -297,7 +297,7 @@ impl Txn<'_> {
     /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
     /// the bitmap index (ADR-0008); `NotCovered` if the index cannot answer this snapshot.
     /// `wait`: a forced query waits for a re-attach after a failure (`reattach_wait`); the
-    /// automatic planner does not (Phase 11 spec, "Queries during a rebuild").
+    /// automatic planner does not.
     pub(crate) fn index_lookup_unguarded(
         &self,
         i: IndexId,
@@ -310,7 +310,7 @@ impl Txn<'_> {
         let authority = self.reader_of(def.table);
         let conform = self.conformer(def.table)?;
         let ids = self.committed_matches(&def, &captured, value, &*authority)?;
-        // Phase 21: one `multi_get` of the exact ids; each must be visible.
+        // One `multi_get` of the exact ids; each must be visible.
         let fetched = authority.multi_get(ts, &ids, Projection::Rows)?.into_rows();
         if let Some(missing) = first_missing(&ids, fetched.iter().map(|(id, _, _)| *id)) {
             return Err(self.missing_index_row(missing).expect_err("never a row"));
@@ -326,9 +326,9 @@ impl Txn<'_> {
         ))
     }
 
-    /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order)
-    /// (Phase 7c spec, "Index scan returning a batch"): values come from the table's store
-    /// (Phase 25b: no projection fetch source); no row is cloned.
+    /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this
+    /// order): values come from the table's store (no projection fetch source); no row is
+    /// cloned.
     pub(crate) fn index_scan_unguarded(
         &self,
         i: IndexId,
@@ -367,7 +367,7 @@ impl Txn<'_> {
             .index_stats
             .store_fetches
             .fetch_add(1, Ordering::Relaxed);
-        // Phase 21: one projected `multi_get` (the storage may decode only `columns`).
+        // One projected `multi_get` (the storage may decode only `columns`).
         let batch = authority
             .multi_get(
                 self.snapshot.read_ts,
@@ -450,7 +450,7 @@ impl Txn<'_> {
     }
 
     /// Number of visible rows per value of the indexed column (no zeros), in value order,
-    /// through the bitmap index (Phase 7c spec, "Facet counts"): cardinalities for clean rows,
+    /// through the bitmap index: cardinalities for clean rows,
     /// rechecks for dirty ones, then the transaction's own writes.
     pub(crate) fn facet_counts_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
@@ -464,7 +464,7 @@ impl Txn<'_> {
             candidates += bits.len();
             let mut n = i64::try_from(bits.len() - bits.and_len(&captured.position(0).dirty))
                 .expect("fits");
-            // Phase 21: the dirty candidates (ascending) rechecked with one `multi_get`.
+            // The dirty candidates (ascending) rechecked with one `multi_get`.
             let dirty: Vec<RowId> = bits
                 .iter_and(&captured.position(0).dirty)
                 .map(RowId::new)
@@ -495,7 +495,7 @@ impl Txn<'_> {
             )?
             .into_batch()
             .expect("a projected read");
-        // Phase 24b (M5): by code (band) at the position.
+        // Count by code (band) at the position.
         let position = def.bitmap_positions().first().expect(BITMAP);
         for j in 0..replaced.row_ids.len() {
             *counts
@@ -530,7 +530,7 @@ impl Txn<'_> {
         let def = self.index_query(i, Some(value))?;
         let position = def.bitmap_positions().first().expect(BITMAP).clone();
         let column = position.column.index();
-        // Phase 24b (M5): by code (band) at the position.
+        // Filter by code (band) at the position.
         let committed: Vec<(RowId, Row)> = self
             .scan_committed(&*self.reader_of(def.table), def.table)?
             .into_iter()

@@ -1,4 +1,4 @@
-//! Phase 24 (ADR-0032): filtered facet counts through the engine, on the reference, LSM and
+//! Filtered facet counts through the engine (ADR-0032), on the reference, LSM and
 //! column-primary storages.
 //!
 //! The oracle is independent of the engine's bitmap path: it scans the snapshot through
@@ -687,7 +687,7 @@ fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
                     assert_eq!(got, want, "{what}: bitmap_scan {conds:?}");
                     let tried = batch_rows(&txn.try_bitmap_scan(&scan, &columns).unwrap());
                     assert_eq!(tried, want, "{what}: try_bitmap_scan");
-                    // Phase 24b item 0: one root capture per involved index and call.
+                    // One root capture per involved index and call.
                     let involved: std::collections::BTreeSet<usize> =
                         conds.iter().map(|(c, _)| *c).collect();
                     assert_eq!(
@@ -838,12 +838,12 @@ fn estimates_are_none_for_an_uncovered_index() {
     ));
 }
 
-/// Review of items 6a–6c (L1): one involved index is built online over existing data while a
-/// writer commits; once it attaches, requests over all four indexes at fresh snapshots (the
-/// writer still running) equal the oracle. Phase 30a batch D review, finding 6: the index is
-/// rebuilt until its attach tail applied at least one of the writer's records, each of which
-/// inserts a key no write deletes (so a catch-up or tail that drops records fails the oracle on
-/// `d`'s counts), and the requests start after a commit that began after the attach.
+/// One involved index is built online over existing data while a writer commits; once it
+/// attaches, requests over all four indexes at fresh snapshots (the writer still running) equal
+/// the oracle. The index is rebuilt until its attach tail applied at least one of the writer's
+/// records, each of which inserts a key no write deletes (so a catch-up or tail that drops
+/// records fails the oracle on `d`'s counts), and the requests start after a commit that began
+/// after the attach.
 #[allow(clippy::disallowed_methods)] // ADR-0011: a real writer thread in a test
 fn filtered_counts_over_an_index_built_online() {
     rizzdb_model::seed::for_each_seed(2, |seed| {
@@ -882,7 +882,7 @@ fn filtered_counts_over_an_index_built_online() {
                 }
                 commits
             });
-            // Phase 30a item 22: events, not time. The build starts once the writer runs
+            // Synchronize on events, not time. The build starts once the writer runs
             // (under load the build and every query could end before its first commit), and
             // the requests start once it committed after the attach.
             let commits_beyond = |n: usize| {

@@ -1250,9 +1250,9 @@ pub fn open_or_create(dir: &std::path::Path) -> Result<(Database, Arc<EventStore
     // most of its chunks, ~2x its warm time).
     cfg.memory_budget = Some(128 * 1024 * 1024);
     cfg.row_cache_bytes = Some(8 * 1024 * 1024);
-    // Phase 64: what the running read queries (storefront, analytics, SQL playground) may hold
-    // together; past it a query fails (503 "narrow it or retry") instead of the instance
-    // growing past Cloud Run's 512 MiB.
+    // What the running read queries (storefront, analytics, SQL playground) may hold together;
+    // past it a query fails (503 "narrow it or retry") instead of the instance growing past Cloud
+    // Run's 512 MiB.
     cfg.query_memory_limit = Some(QUERY_MEMORY_LIMIT);
     // The engine's read-ahead hints served by parallel reads on the deployed disk
     // (`readahead`; MS-0006 E2).

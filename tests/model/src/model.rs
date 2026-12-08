@@ -9,9 +9,9 @@ use rizzdb_core::{
     Value,
 };
 
-/// Phase 23: an ordered index as the model knows it (ADR-0029, ADR-0030). The model creates it
-/// complete (a history's create and its wait are one step): `CreateIndex` and then
-/// `IndexReady`, or `DropIndex` for a unique build over duplicates.
+/// An ordered index as the model knows it (ADR-0029, ADR-0030). The model creates it complete
+/// (a history's create and its wait are one step): `CreateIndex` and then `IndexReady`, or
+/// `DropIndex` for a unique build over duplicates.
 #[derive(Clone, Debug)]
 struct ModelIndex {
     id: IndexId,
@@ -43,7 +43,7 @@ impl ModelIndex {
     }
 
     /// The row's unique tuple, `None` with a NULL component (never a duplicate). Compared as
-    /// values (review of items 10–11, M-2: one NaN, no −0.0, `Value::float` is canonical).
+    /// values (one NaN, no −0.0, `Value::float` is canonical).
     fn prefix(&self, def: &TableDef, row: &Row) -> Option<Vec<Value>> {
         let tuple = self.tuple(def, row);
         (!tuple.iter().any(|v| matches!(v, Value::Null))).then_some(tuple)
@@ -85,15 +85,14 @@ pub struct Model {
     /// Other DDL (bitmap indexes): commit timestamp and the catalog version it produced.
     other_ddl: Vec<(Timestamp, CatalogVersion)>,
     tables: BTreeMap<TableId, TableState>,
-    /// Phase 23: ordered indexes, by id.
+    /// Ordered indexes, by id.
     ordered: Vec<ModelIndex>,
-    /// Phase 23: the next index id (bitmap and ordered indexes share the id space).
+    /// The next index id (bitmap and ordered indexes share the id space).
     next_index_id: u32,
-    /// Phase 23: the history's ordered-index slots (`history::ordered_slot`) and their
-    /// latest indexes.
+    /// The history's ordered-index slots (`history::ordered_slot`) and their latest indexes.
     pub(crate) ordered_slots: BTreeMap<u8, IndexId>,
-    /// Phase 24b: the `lines` facet indexes, in creation order: id, the catalog version that
-    /// created it, and the one that dropped it.
+    /// The `lines` facet indexes, in creation order: id, the catalog version that created it,
+    /// and the one that dropped it.
     facets: Vec<(IndexId, CatalogVersion, Option<CatalogVersion>)>,
 }
 
@@ -157,8 +156,7 @@ impl Model {
             .take_while(move |e| e.version <= version)
     }
 
-    /// Table `table`'s newest definition at or below `version` (Phase 16: one entry per
-    /// definition).
+    /// Table `table`'s newest definition at or below `version` (one entry per definition).
     fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
         // The catalog is in version order: the newest entry at or below `version`.
         self.catalog
@@ -176,8 +174,8 @@ impl Model {
             .cloned()
     }
 
-    /// Committed rows of a table at `ts`, as the definition at `ts` reads them (Phase 16:
-    /// rows stored before an `ADD COLUMN` read its default, a dropped slot `Null`).
+    /// Committed rows of a table at `ts`, as the definition at `ts` reads them (rows stored
+    /// before an `ADD COLUMN` read its default, a dropped slot `Null`).
     fn committed_at(&self, table: TableId, ts: Timestamp) -> BTreeMap<RowId, Row> {
         let Some(state) = self.tables.get(&table) else {
             return BTreeMap::new();
@@ -197,9 +195,9 @@ impl Model {
             .collect()
     }
 
-    /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` of `table` (auto-commit DDL). Consumes a
-    /// commit timestamp and a catalog version. The model does not know representations:
-    /// histories drop only columns no index references.
+    /// `ADD`, `RENAME` or `DROP COLUMN` of `table` (auto-commit DDL). Consumes a commit
+    /// timestamp and a catalog version. The model does not know representations: histories drop
+    /// only columns no index references.
     ///
     /// # Errors
     ///
@@ -262,13 +260,13 @@ impl Model {
         }
     }
 
-    /// Phase 23: a bitmap index created outside the model (its id is taken).
+    /// Records a bitmap index created outside the model (its id is taken).
     pub fn note_bitmap_index(&mut self) {
         self.next_index_id += 1;
     }
 
-    /// Phase 24b: creates the `lines` facet index (one DDL commit; ready at once, as the
-    /// engine target waits for it).
+    /// Creates the `lines` facet index (one DDL commit; ready at once, as the engine target
+    /// waits for it).
     pub fn create_facet_index(&mut self) {
         let id = IndexId::new(self.next_index_id);
         self.record_other_ddl();
@@ -276,7 +274,7 @@ impl Model {
         self.facets.push((id, self.latest_catalog_version(), None));
     }
 
-    /// Phase 24b: drops the latest `lines` facet index (one DDL commit).
+    /// Drops the latest `lines` facet index (one DDL commit).
     ///
     /// # Errors
     ///
@@ -298,7 +296,7 @@ impl Model {
         Ok(())
     }
 
-    /// Phase 23: creates ordered index `columns` (`unique`) of `table` and builds it at once:
+    /// Creates ordered index `columns` (`unique`) of `table` and builds it at once:
     /// `CreateIndex`, then `IndexReady`, or `DropIndex` and `UniqueViolation` for a unique
     /// index over committed duplicates. Two commit timestamps and catalog versions either way.
     ///
@@ -356,7 +354,7 @@ impl Model {
         result
     }
 
-    /// Phase 23: drops ordered index `id` (one commit timestamp and catalog version).
+    /// Drops ordered index `id` (one commit timestamp and catalog version).
     ///
     /// # Errors
     ///
@@ -372,8 +370,8 @@ impl Model {
         Ok(())
     }
 
-    /// Phase 23 (ADR-0029 decision 5): the catalog version of `table`'s latest ordered-index
-    /// create or drop at or below `version`.
+    /// The catalog version of `table`'s latest ordered-index create or drop at or below `version`
+    /// (ADR-0029 decision 5).
     fn index_version(&self, version: CatalogVersion, table: TableId) -> CatalogVersion {
         self.ordered
             .iter()
@@ -385,7 +383,7 @@ impl Model {
             .unwrap_or(CatalogVersion::ZERO)
     }
 
-    /// Phase 23: the unique ordered indexes of `table` at `version`, by id.
+    /// The unique ordered indexes of `table` at `version`, by id.
     fn unique_at(&self, version: CatalogVersion, table: TableId) -> Vec<&ModelIndex> {
         self.ordered
             .iter()
@@ -393,7 +391,7 @@ impl Model {
             .collect()
     }
 
-    /// Phase 23: whether a commit after `read_ts` took or freed `prefix` of index `ix`.
+    /// Whether a commit after `read_ts` took or freed `prefix` of index `ix`.
     fn index_changed_after(&self, ix: &ModelIndex, prefix: &[Value], read_ts: Timestamp) -> bool {
         let Some(state) = self.tables.get(&ix.table) else {
             return false;
@@ -459,7 +457,7 @@ impl Model {
             .collect())
     }
 
-    /// Committed rows at `ts` with key in `range`, ordered by key (Phase 3 semantics).
+    /// Committed rows at `ts` with key in `range`, ordered by key.
     pub fn scan_range_at(
         &self,
         table: TableId,
@@ -521,9 +519,9 @@ impl Model {
             }
         }
 
-        // Phase 23 (ADR-0029 decision 4): a unique-index tuple a write takes (its image's,
-        // differing from the committed version's) conflicts if a commit after the snapshot
-        // took or freed it; in write-set order, the indexes by id.
+        // A unique-index tuple a write takes (its image's, differing from the committed
+        // version's) conflicts if a commit after the snapshot took or freed it (ADR-0029
+        // decision 4); checked in write-set order, the indexes by id.
         for ((table, id), op) in &txn.writes {
             let def = self.table_def(txn.snapshot.catalog_version, *table)?;
             let image = match op {
@@ -548,8 +546,8 @@ impl Model {
             }
         }
 
-        // Phase 16 (ADR-0020): a writer whose snapshot predates an ADD or DROP of a table it
-        // put rows into fails (after the conflict checks, as the engine).
+        // A writer whose snapshot predates an ADD or DROP of a table it put rows into fails
+        // (ADR-0020; checked after the conflict checks, as the engine).
         let latest = self.latest_catalog_version();
         for ((table, _), op) in &txn.writes {
             if matches!(op, WriteOp::Delete) {
@@ -560,8 +558,8 @@ impl Model {
                 return Err(Error::SchemaChanged { table: *table });
             }
         }
-        // Phase 23 (ADR-0029 decision 5): a writer of a table (deletes included) whose
-        // snapshot predates an ordered index's create or drop on it.
+        // A writer of a table (deletes included) whose snapshot predates an ordered index's
+        // create or drop on it fails (ADR-0029 decision 5).
         let written: BTreeSet<TableId> = txn.writes.keys().map(|(t, _)| *t).collect();
         for table in written {
             if self.index_version(latest, table)
@@ -685,8 +683,8 @@ impl ModelTxn {
         Ok(rows.into_iter().collect())
     }
 
-    /// The overlaid rows with key in `range`, ordered by key (Phase 3 semantics): catalog
-    /// check, then bound types, then an empty range returns no rows.
+    /// The overlaid rows with key in `range`, ordered by key: catalog check, then bound types,
+    /// then an empty range returns no rows.
     pub fn scan_range(
         &self,
         m: &Model,
@@ -796,8 +794,8 @@ impl ModelTxn {
         Ok(())
     }
 
-    /// Phase 22: replaces `columns` of a visible row (`Txn::update_columns` on the model: the
-    /// row with those slots replaced). A failed patch has no effect.
+    /// Replaces `columns` of a visible row (`Txn::update_columns` on the model: the row with
+    /// those slots replaced). A failed patch has no effect.
     ///
     /// # Errors
     ///
@@ -850,11 +848,11 @@ impl ModelTxn {
         self.update(m, table, id, Row::new(values))
     }
 
-    /// Phase 22: the overlaid rows whose key lies between bounds on key prefixes, ordered by
-    /// key, decided on value tuples (`Vec<Value>` order of a key's first components),
-    /// independently of the key encoding: an included lower prefix `p` admits keys whose
-    /// first `|p|` values are at least `p`, an excluded one those above `p`; an included
-    /// upper prefix those at most `p`, an excluded one those below `p`.
+    /// The overlaid rows whose key lies between bounds on key prefixes, ordered by key, decided
+    /// on value tuples (`Vec<Value>` order of a key's first components), independently of the
+    /// key encoding: an included lower prefix `p` admits keys whose first `|p|` values are at
+    /// least `p`, an excluded one those above `p`; an included upper prefix those at most `p`,
+    /// an excluded one those below `p`.
     ///
     /// # Errors
     ///
@@ -894,10 +892,10 @@ impl ModelTxn {
         Ok(rows.into_iter().map(|(_, id, row)| (id, row)).collect())
     }
 
-    /// Phase 23 (ADR-0029 decision 4): the write of `row` (as row `id`, `None` for an insert)
-    /// takes, per unique index of the snapshot, its non-NULL tuple unless the row holds it in
-    /// this transaction's view; a visible committed row the transaction did not write, or one
-    /// of its own rows, holding the tuple is `UniqueViolation` (the first index by id).
+    /// The write of `row` (as row `id`, `None` for an insert) takes, per unique index of the
+    /// snapshot, its non-NULL tuple unless the row holds it in this transaction's view (ADR-0029
+    /// decision 4); a visible committed row the transaction did not write, or one of its own
+    /// rows, holding the tuple is `UniqueViolation` (the first index by id).
     fn unique_check(&self, m: &Model, table: TableId, id: Option<RowId>, row: &Row) -> Result<()> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
         let current = match id {
@@ -940,10 +938,10 @@ impl ModelTxn {
         Ok(())
     }
 
-    /// Phase 23: the entries of ordered index `index` within `bounds` at the snapshot with
-    /// the writes overlaid, in entry order (the tuple under the values' total order, NULL
-    /// first, then the `RowId`), at most `limit`: each entry's tuple, `RowId` and row. Computed
-    /// on values (review of items 10–11, M-2), never on the key encoding.
+    /// The entries of ordered index `index` within `bounds` at the snapshot with the writes
+    /// overlaid, in entry order (the tuple under the values' total order, NULL first, then the
+    /// `RowId`), at most `limit`: each entry's tuple, `RowId` and row. Computed on values, never
+    /// on the key encoding.
     ///
     /// # Errors
     ///
@@ -983,9 +981,9 @@ impl ModelTxn {
         Ok(entries)
     }
 
-    /// Phase 24b: whether the latest `lines` facet index answers at this snapshot, as the
-    /// engine's facet reads do: `UnknownIndex` if the snapshot's catalog does not hold it
-    /// (created later), `NotCovered` once it is dropped (its state is gone; Phase 23 rule).
+    /// Whether the latest `lines` facet index answers at this snapshot, as the engine's facet
+    /// reads do: `UnknownIndex` if the snapshot's catalog does not hold it (created later),
+    /// `NotCovered` once it is dropped (its state is gone).
     ///
     /// # Errors
     ///
@@ -1009,8 +1007,8 @@ impl ModelTxn {
         Ok(())
     }
 
-    /// Phase 23: the columns of ordered index `index` as its entries encode them at the
-    /// snapshot (`None`: unknown there).
+    /// The columns of ordered index `index` as its entries encode them at the snapshot (`None`:
+    /// unknown there).
     pub fn index_columns(&self, m: &Model, index: IndexId) -> Option<Vec<IndexColumn>> {
         let ix = m.ordered.iter().find(|i| i.id == index)?;
         let def = m.table_def(self.snapshot.catalog_version, ix.table).ok()?;
@@ -1340,8 +1338,8 @@ mod tests {
         m.check_invariants();
     }
 
-    /// Phase 30a item 13: `insert_as` checks the unique indexes as `insert` does, against an
-    /// own insert and a committed row.
+    /// `insert_as` checks the unique indexes as `insert` does, against an own insert and a
+    /// committed row.
     #[test]
     fn insert_as_checks_unique_indexes() {
         let (mut m, t) = setup();
@@ -1358,7 +1356,7 @@ mod tests {
         tx.insert_as(&mut m, t, RowId::new(9), row(3, 6)).unwrap();
         m.commit(tx).unwrap();
         // A row that breaks both the primary key and the unique index is a `DuplicateKey`,
-        // as for `insert` (batch B review): key 1 is taken, and so is the value 6.
+        // as for `insert`: key 1 is taken, and so is the value 6.
         let mut tx = m.begin();
         let duplicate = Err(Error::DuplicateKey { table: t });
         assert_eq!(tx.insert(&mut m, t, row(1, 6)).map(|_| ()), duplicate);
@@ -1405,7 +1403,7 @@ mod tests {
         assert_eq!(mid, vec![(four, row(4, 0)), (ids[0], row(5, 0))]);
         let empty = range(Excluded(Value::Int64(4)), Excluded(Value::Int64(4))).unwrap();
         assert_eq!(tx.scan_range(&m, t, &empty).unwrap(), vec![]);
-        // Phase 22: bound types are checked when the range is encoded.
+        // Bound types are checked when the range is encoded.
         assert_eq!(
             range(Included(Value::text("x")), Unbounded),
             Err(Error::TypeMismatch {

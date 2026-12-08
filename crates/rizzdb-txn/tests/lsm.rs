@@ -1,10 +1,10 @@
-//! Phase 13b item 5 at the engine level: LSM tables created, checkpointed (the creating
+//! LSM tables at the engine level: created, checkpointed (the creating
 //! `Replace`) and reopened (`plan`'s entry checks pass, runs opened from the manifest); the
 //! lost-run scenario end to end (WAL truncated below the naming checkpoint, then a crash); the
 //! `installed` race (a flush waiting for the manifest mutex while `installed` builds its
 //! `Version`); replay spills named by the re-persist; mixed databases; the storage kind of a
 //! table created in a replayed tail. Flushes and compactions are driven by the test hooks
-//! (`lsm_freeze`, `lsm_flush`, `lsm_compact`); the storage tasks are item 6.
+//! (`lsm_freeze`, `lsm_flush`, `lsm_compact`); storage tasks are tested in `lsm_storage.rs`.
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)] // real threads in the race test
 
@@ -149,15 +149,15 @@ fn an_entry_less_table_is_checkpointed_and_reopened() {
 /// Exactly the files the manifest references (and the WAL) remain after a cleanup, besides
 /// the orphans the reopen reported as kept: a recovery that writes no manifest (nothing
 /// replayed) runs no orphan scan, so e.g. compaction inputs retired after the last cleanup
-/// stay until the next recovery that writes one (Phase 13a spec, recovery step 6.4).
+/// stay until the next recovery that writes one.
 fn assert_only_referenced_runs(vfs: &SimVfs, e: &EngineInner) {
     let referenced: std::collections::BTreeSet<String> = e
         .current_manifest()
         .files()
         .map(|(kind, f)| rizzdb_log::files::file_name(f.id, kind))
         .collect();
-    // Review of items 9–10 (L3): orphans are kept only by a reopen that wrote no manifest
-    // (no checkpoint at recovery and nothing replayed, Phase 13a recovery step 6.4); any
+    // Orphans are kept only by a reopen that wrote no manifest
+    // (no checkpoint at recovery and nothing replayed); any
     // other reopen deletes them.
     let report = e.recovery_report();
     if report.checkpointed || report.replayed > 0 {
@@ -174,7 +174,7 @@ fn assert_only_referenced_runs(vfs: &SimVfs, e: &EngineInner) {
     }
 }
 
-/// After an install, no orphan a reopen froze (`orphans_kept`) survives (Phase 25a item A1:
+/// After an install, no orphan a reopen froze (`orphans_kept`) survives (cleaned up by
 /// the runtime orphan scan), besides `assert_only_referenced_runs`.
 fn assert_no_kept_orphan_survives(vfs: &SimVfs, e: &EngineInner) {
     assert_only_referenced_runs(vfs, e);
@@ -232,7 +232,7 @@ fn retired_after_the_last_cleanup(
     retired
 }
 
-/// Decision log row 22 (Phase 25a item A1; fails before): a compaction installs after the last
+/// A compaction installs after the last
 /// checkpoint's cleanup (its inputs retired, still on disk) and nothing follows; the reopen
 /// replays nothing, writes no manifest and reports the inputs as kept orphans, which it freezes;
 /// the process's first install (a checkpoint) deletes them.
@@ -277,7 +277,7 @@ fn retired_compaction_inputs_are_deleted_at_the_first_install_after_a_quiet_reop
     assert_eq!(keys_of(&e, t).len(), 31);
 }
 
-/// Phase 25a item A1 (finding H1): the frozen set never holds a run a live reader's root holds.
+/// The frozen set never holds a run a live reader's root holds.
 /// After a quiet reopen with frozen orphans, a stream holds the root across the process's first
 /// install, a compaction that retires runs of the chosen manifest. The first install deletes
 /// the frozen orphans and spares the retired inputs: their files survive while the stream
@@ -512,7 +512,7 @@ fn an_unremovable_frozen_orphan_does_not_stop_cleanup() {
     );
 }
 
-/// Phase 25a item A1 (R2-M4): an LSM install (`install_edit`, here a flush) is the first
+/// An LSM install (`install_edit`, here a flush) is the first
 /// install that runs the deferred scan.
 #[test]
 fn deferred_scan_runs_at_an_lsm_install() {
@@ -864,7 +864,7 @@ fn checkpoints_flushes_and_compactions_run_concurrently() {
     let e = Engine::open(shared(&crashed), cfg).unwrap();
     assert_eq!(e.begin_read_only().scan(t).unwrap(), before);
     e.checkpoint().unwrap();
-    // Phase 25a item A1 (R3-L4): no orphan the reopen froze survives the checkpoint.
+    // No orphan the reopen froze survives the checkpoint.
     assert_no_kept_orphan_survives(&crashed, &e);
 }
 

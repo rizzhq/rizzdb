@@ -73,7 +73,7 @@ pub struct DurableState {
     pub next_txn_id: TxnId,
     /// Index definitions with their creation timestamps (bitmaps are never persisted).
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
-    /// Phase 23: readiness and drops of the objects above.
+    /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
 
@@ -152,8 +152,8 @@ impl DurableState {
     }
 
     /// The state a checkpoint of `header` and `source` holds: the header's catalog and
-    /// counters with every table's rows read from `source` in chunks (Phase 10 spec, "Shadow
-    /// validator": a validator attached to a running engine starts from it).
+    /// counters with every table's rows read from `source` in chunks (a shadow validator
+    /// attached to a running engine starts from it).
     ///
     /// # Errors
     ///
@@ -286,7 +286,7 @@ impl DurableState {
                     let old_key = key_of(&old);
                     table.pk.remove(&old_key);
                 }
-                // Phase 22 (ADR-0027): the base is the live version (validated: its commit
+                // Per ADR-0027, the base is the live version (validated: its commit
                 // timestamp is `base_ts`), the key unchanged (patches name no key column).
                 MutationOp::Patch { slots, .. } => {
                     let (_, base) = table.rows.get(&m.row_id).expect("validated row");
@@ -334,7 +334,7 @@ impl DurableState {
             put_index_def(w, def);
             w.u64(created_at.get());
         }
-        // Phase 23: readiness and drops, each `(id, ts)`.
+        // Readiness and drops, each `(id, ts)`.
         for map in [&self.lifecycle.index_ready, &self.lifecycle.index_dropped] {
             w.len(map.len());
             for (id, ts) in map {
@@ -410,7 +410,7 @@ impl DurableState {
             validate_index(&state, &def, Some(created_at))?;
             state.indexes.insert(def.id, (def, created_at));
         }
-        // Phase 23: readiness and drops, validated as the records would be (in timestamp order,
+        // Readiness and drops, validated as the records would be (in timestamp order,
         // so a drop of a ready index follows its readiness).
         let mut changes: Vec<(Timestamp, CatalogChange)> = Vec::new();
         let n = r.count(12)?;
@@ -568,7 +568,7 @@ mod tests {
         assert!(err(create(3, 0, "u")).contains("catalog version"));
         assert!(err(create_at_version(3, 0, 2, "u")).contains("table id"));
         assert!(err(create(3, 1, "t")).contains("exists"));
-        // Phase 22: a composite key is a valid `CreateTable` (`validate_meta`).
+        // A composite key is a valid `CreateTable` (`validate_meta`).
         let mut composite = create(3, 1, "u");
         if let Record::Catalog(CatalogRecord {
             change: CatalogChange::CreateTable(def),
@@ -642,7 +642,7 @@ mod tests {
         s.tables.get_mut(&TableId::ZERO).unwrap().created_at = Timestamp::new(5);
         assert!(decode_err(&s).contains("created after"));
 
-        // Phase 22: a checkpointed table with a composite key decodes, and its key index holds
+        // A checkpointed table with a composite key decodes, and its key index holds
         // the encoded composite keys.
         let mut s = base();
         let def = &mut s.tables.get_mut(&TableId::ZERO).unwrap().def;
@@ -679,10 +679,10 @@ mod tests {
         assert!(err(index(0, "", 0)).contains("empty"));
         assert!(err(index(0, "i", 1)).contains("NOT NULL"));
         assert!(err(index(0, "i", 7)).contains("out of range"));
-        // Phase 24b (review round 1 M6): a logged bitmap `CreateIndex` whose bands its column's
-        // type does not admit (decoded structurally from the log) is invalid at replay, the
-        // log's corruption, as an invalid ordered index is; valid bands pass. Phase 29a:
-        // unordered bounds fail at decode (`codec`'s `invalid_band_bounds_fail_at_decode`), so
+        // A logged bitmap `CreateIndex` whose bands its column's type does not admit
+        // (decoded structurally from the log) is invalid at replay, indicating log
+        // corruption, just like an invalid ordered index; valid bands pass. Unordered
+        // bounds fail at decode (`codec`'s `invalid_band_bounds_fail_at_decode`), so
         // the cases here are well-formed bounds of a type the `Int64` column does not admit.
         let banded = |bounds: Vec<Value>| {
             let mut r = index(0, "b", 0);
@@ -726,7 +726,7 @@ mod tests {
         );
     }
 
-    /// Phase 23 (ADR-0030): ordered indexes, `IndexReady` and `DropIndex` are validated, applied, counted as DDL statements and checkpointed; a dropped column's
+    /// Ordered indexes, `IndexReady` and `DropIndex` (ADR-0030) are validated, applied, counted as DDL statements and checkpointed; a dropped column's
     /// representation no longer blocks `DROP COLUMN`.
     #[test]
     fn lifecycle_changes_are_validated_and_checkpointed() {
@@ -907,7 +907,7 @@ mod tests {
         );
     }
 
-    /// Phase 22 item 8a (ADR-0027): a patch of the live version resolves to its after-image
+    /// A patch of the live version (ADR-0027) resolves to its after-image
     /// (`ResolvedRows`) and applies; a patch of a missing row, of another version or breaking a
     /// slot rule is a violation naming the mutation; a patch of a row stored before an `ADD`
     /// carries the added slot's default.
@@ -1028,7 +1028,7 @@ mod tests {
         assert!(err(bad_row).starts_with("table 0 \"t\", RowId(9), key Int64(9): row has 1"));
     }
 
-    /// Phase 10: the meta state keeps every rule that needs no rows and drops the row-level
+    /// The meta state keeps every rule that needs no rows and drops the row-level
     /// ones; its apply tracks the same catalog and counters as the full state.
     #[test]
     fn meta_validation_drops_only_row_level_rules() {

@@ -1,16 +1,15 @@
-//! Loom models of the engine's close (Phase 26 spec, exit 6 "Loom"; ADR-0039 decision 3),
-//! driving the real [`CloseState`] (the `closed` flag and the storage gate) through the
-//! `rizzdb_base::sync` shims. The WAL and the storage are modelled by one log of events under a loom
-//! mutex that stands for the commit section; `Engine::drop` by `close()`, the join of the tasks
-//! and the seal in that section.
+//! Loom models of the engine's close (ADR-0039 decision 3), driving the real [`CloseState`]
+//! (the `closed` flag and the storage gate) through the `rizzdb_base::sync` shims. The WAL and
+//! the storage are modelled by one log of events under a loom mutex that stands for the commit
+//! section; `Engine::drop` by `close()`, the join of the tasks and the seal in that section.
 //!
 //! - `close_races_commit`: one commit (its entry check, a help step under the gate, the check
 //!   in the section and the append) races the close. Either the commit returns `Ok` and its
 //!   frame precedes the seal, or it returns `Closed` and appended nothing; no help step runs
 //!   after the barrier, and the close always completes (a deadlock fails the model).
 //! - `close_races_task_entry`: a task between its check of `closed` and its acquisition of the
-//!   gate, and the close joining it (round 3 H1): the join never deadlocks, no storage step
-//!   starts after the barrier, and every step precedes the seal.
+//!   gate, and the close joining it: the join never deadlocks, no storage step starts after
+//!   the barrier, and every step precedes the seal.
 
 #![allow(clippy::unwrap_used)]
 

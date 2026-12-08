@@ -1,8 +1,8 @@
-//! Lazy decoding of entries-format row blocks (Phase 21 spec, "LSM read path", item 6): the
-//! block decode checks the framing and keeps the raw bytes; a value is decoded, with every
-//! check, on first access. Decoding is total (no panic on any bytes, valid CRC or not), the
-//! projected decode equals the whole decode, and a corrupt value under a valid CRC surfaces at
-//! access as an error naming the run and the block, through `get` and cursors alike.
+//! Lazy decoding of entries-format row blocks: the block decode checks the framing and keeps the
+//! raw bytes; a value is decoded, with every check, on first access. Decoding is total (no panic
+//! on any bytes, valid CRC or not), the projected decode equals the whole decode, and a corrupt
+//! value under a valid CRC surfaces at access as an error naming the run and the block, through
+//! `get` and cursors alike.
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -221,9 +221,9 @@ fn a_corrupt_value_fails_at_access_and_names_its_block() {
     assert!(cache.stats().entry_values_decoded >= 1);
 }
 
-/// Phase 21 item 7: the batched point read of a run touches each block holding a requested
-/// key exactly once (cache hits + misses = distinct blocks), decodes one value per found key,
-/// and finds what a `get` per key finds; absent keys (filtered or not) touch no extra block.
+/// The batched point read of a run touches each block holding a requested key exactly once
+/// (cache hits + misses = distinct blocks), decodes one value per found key, and finds what a
+/// `get` per key finds; absent keys (filtered or not) touch no extra block.
 #[test]
 fn a_batched_run_read_touches_each_needed_block_once() {
     let rows: Vec<Option<Row>> = (0..400)
@@ -307,9 +307,9 @@ fn a_batched_run_read_touches_each_needed_block_once() {
     }
 }
 
-/// Phase 21 review of item 9: a scan cursor loads blocks decoded at once and charged in full
-/// (every put counted as decoded); a point read's block is lazy, charged without values, and
-/// grows by each value's heap at its first decode.
+/// A scan cursor loads blocks decoded at once and charged in full (every put counted as
+/// decoded); a point read's block is lazy, charged without values, and grows by each value's
+/// heap at its first decode.
 #[test]
 fn scan_cursors_load_eager_blocks_and_point_reads_lazy_ones() {
     let rows: Vec<Option<Row>> = (0..60).map(|n| Some(row(n, "abcdef", true))).collect();

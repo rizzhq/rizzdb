@@ -1,5 +1,5 @@
-//! Phase 13a item 5a: the engine checkpoint v2. Per-table components with carry-forward
-//! (exit criterion 2), new tables written at the next checkpoint, carried files whose
+//! Engine checkpoint v2: per-table components with carry-forward,
+//! new tables written at the next checkpoint, carried files whose
 //! `written_at` stays below the raised `replay_from`, the columnar test authority as a
 //! full-state component, a failed checkpoint leaving the previous manifest in force, and the
 //! system file from the incremental catalog history.
@@ -44,8 +44,8 @@ fn config(columnar: &[&str]) -> EngineConfig {
             segment_size: 1_024,
             ..DurableConfig::default()
         },
-        // 13a's full-state component: files, entries and carry-forward (Phase 13b item 7:
-        // pinned to the reference authority).
+        // Full-state components (files, entries and carry-forward), pinned to the
+        // reference authority.
         row_storage: rizzdb_txn::RowStorage::Reference,
         test: TestHooks {
             work_batch: 3,
@@ -519,7 +519,7 @@ fn a_failed_manifest_sync_is_removed_and_retried() {
     let sim = SimVfs::new(7);
     let (_vfs, e, t) = faulted_engine(&sim);
     let m0 = e.current_manifest();
-    // Phase 26: a roll (an append's failure is `a_failed_manifest_append_strands_its_files`).
+    // Force a roll (an append's failure is `a_failed_manifest_append_strands_its_files`).
     e.close_manifest_log();
     sim.fail_syncs_matching("MANIFEST-");
     assert!(e.checkpoint().is_err());
@@ -531,7 +531,7 @@ fn a_failed_manifest_sync_is_removed_and_retried() {
     insert(&e, t, 20, 1);
     e.checkpoint().unwrap();
     let m1 = e.current_manifest();
-    // Phase 26: numbered above the failed attempt (the counter counts attempts).
+    // Numbered above the failed attempt (the counter counts attempts).
     assert_eq!(m1.n, m0.n + 2);
     assert!(unreferenced(&sim, &m1).is_empty(), "retired files deleted");
     let expected = ShadowValidator::attach(&e).unwrap().state().clone();
@@ -549,7 +549,7 @@ fn a_stranded_manifest_opens_consistently_and_its_files_become_orphans() {
     let sim = SimVfs::new(8);
     let (vfs, e, t) = faulted_engine(&sim);
     let m0 = e.current_manifest();
-    e.close_manifest_log(); // Phase 26: a roll
+    e.close_manifest_log(); // force a roll
     vfs.faults().remove_prefix = Some("MANIFEST-".to_owned());
     sim.fail_syncs_matching("MANIFEST-");
     assert!(e.checkpoint().is_err());
@@ -616,7 +616,7 @@ fn a_crash_before_the_install_leaves_orphans_for_the_reopen() {
     let (vfs, e, _t) = faulted_engine(&sim);
     let m0 = e.current_manifest();
     let expected = ShadowValidator::attach(&e).unwrap().state().clone();
-    e.close_manifest_log(); // Phase 26: a roll
+    e.close_manifest_log(); // force a roll
     vfs.faults().halt_on_create = Some("MANIFEST-".to_owned());
     assert!(e.checkpoint().is_err());
     drop(e);

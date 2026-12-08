@@ -1,5 +1,5 @@
-//! The measurement runs (Phase 7 spec, "Runs", "Measurements", "Value hypotheses"). Each
-//! function prints its numbers and returns them; thresholds are applied by the caller.
+//! The measurement runs. Each function prints its numbers and returns them; thresholds are
+//! applied by the caller.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -92,7 +92,7 @@ pub struct V3Point {
     pub index_count: Duration,
     /// Median column-path time, count.
     pub column_count: Duration,
-    /// The index-path lookup's trace (one `execute_traced` call outside the timing; Phase 12).
+    /// The index-path lookup's trace (one `execute_traced` call outside the timing).
     pub index_trace: Trace,
     /// The column-path lookup's trace.
     pub column_trace: Trace,
@@ -101,8 +101,8 @@ pub struct V3Point {
     /// Rows of the column-path lookup result.
     pub column_result_rows: usize,
     /// Median `to_rows()` of the pre-built index and column lookup results (9 calls each,
-    /// after the timed pairs), for categories targeting ≤ 1 % selectivity (Phase 12,
-    /// reported only: the client row-assembly cost, ADR-0021).
+    /// after the timed pairs), for categories targeting ≤ 1 % selectivity (reported only: the
+    /// client row-assembly cost, ADR-0021).
     pub to_rows: Option<(Duration, Duration)>,
 }
 
@@ -138,15 +138,14 @@ fn to_rows_median(result: &rizzdb_query::ResultSet) -> Duration {
     median(&samples)
 }
 
-/// V3: `category = c` lookups and counts, forced index vs the forced table-columns scan
-/// (Phase 25b: the projection's column path is deleted).
+/// V3: `category = c` lookups and counts, forced index vs the forced table-columns scan.
 pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     let engine = Engine::create(Arc::new(SimVfs::new(seed)), engine_config(None)).expect("create");
-    // Checks every committed record of `setup` (Phase 10 spec, "Shadow validator"), then is
-    // dropped (drained once more, unsubscribed, its state freed) before anything is timed:
-    // kept alive, its full copy of the table shared the measurement window and moved the
-    // 0.97 % lookup from 0.79 to 1.21 ms (bisect of 2026-11-03, b95b2a2). The 5 % update
-    // phase below is therefore not shadow-validated.
+    // Shadow validator checks every committed record of `setup`, then is dropped (drained once
+    // more, unsubscribed, its state freed) before anything is timed: kept alive, its full copy
+    // of the table shared the measurement window and moved the 0.97 % lookup from 0.79 to
+    // 1.21 ms (bisect of 2026-11-03, b95b2a2). The 5 % update phase below is therefore not
+    // shadow-validated.
     {
         let _validator = Validator::attach(&engine);
         setup(&engine, rows, seed);
@@ -207,8 +206,8 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
                 execute(&view, &forced(&count, AccessPath::TableColumns)).expect("column");
             },
         );
-        // Phase 12 (reported only, outside the timing): the lookup traces and result sizes,
-        // then `to_rows()` on one pre-built result per path.
+        // Reported only, outside the timing: the lookup traces and result sizes, then
+        // `to_rows()` on one pre-built result per path.
         let (index_result, index_trace) =
             execute_traced(&view, &forced(&lookup, AccessPath::Index)).expect("index");
         let (column_result, column_trace) =
@@ -271,8 +270,8 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
         stat(|s| &s.store_fetches),
     );
     drop(view);
-    // Reported only (Phase 7c spec, exit criterion 6): the ~1 % category after 5 % of rows
-    // were updated and pumped (dirty set non-empty), then after a GC.
+    // Reported only: the ~1 % category after 5 % of rows were updated and pumped (dirty set
+    // non-empty), then after a GC.
     let (category, _) = shares
         .iter()
         .min_by(|a, b| (a.1 - 1.0).abs().total_cmp(&(b.1 - 1.0).abs()))
@@ -344,7 +343,7 @@ pub struct V2Result {
     pub target_rows_per_s: f64,
     /// Achieved committed updated rows per second.
     pub achieved_rows_per_s: f64,
-    /// p50 / p99 / max index lag (Phase 25b: the projection's lag is deleted).
+    /// p50 / p99 / max index lag.
     pub index_lag: [Duration; 3],
     /// Mean index lag in the first and last third of the window, reported only.
     pub thirds: [Duration; 2],
@@ -366,15 +365,14 @@ impl V2Result {
 }
 
 /// V2: lag of `complete_through` behind publication at `rate` updated rows/s (100 rows per
-/// commit), for `window`, with GC every 100 ms (Phase 25b: the index's lag; the projection
-/// and its compactions are deleted).
+/// commit), for `window`, with GC every 100 ms.
 pub fn v2(engine: &Engine, rows: i64, rate: f64, window: Duration, seed: u64) -> V2Result {
     // Drain the backlog of a previous run, so lag is measured from this window's commits only.
     let drain = Duration::from_secs(600);
     assert!(engine.wait_for_index(INDEX, engine.visible_ts(), drain));
     std::thread::sleep(Duration::from_secs(1));
-    // Checks this window's commits (Phase 10 spec, "Shadow validator"), drained by the control
-    // thread every 100 ms like the workload and latency runs.
+    // Shadow validator checks this window's commits, drained by the control thread every
+    // 100 ms like the workload and latency runs.
     let mut validator = Validator::attach(engine);
     let published: Mutex<VecDeque<(Timestamp, Instant)>> = Mutex::new(VecDeque::new());
     let done = AtomicBool::new(false);
@@ -490,7 +488,7 @@ pub fn background_engine(rows: i64, seed: u64) -> (Engine, Arc<WorkerPool>, Arc<
     background_engine_with(rows, seed, true)
 }
 
-/// [`background_engine`] with lock statistics on or off (Phase 8 overhead check).
+/// [`background_engine`] with lock statistics on or off (for lock-stats overhead checks).
 pub fn background_engine_with(
     rows: i64,
     seed: u64,
@@ -536,7 +534,7 @@ pub fn background_engine_for(
     )
 }
 
-/// [`background_engine_for`] with the representations `reps` (Phase 25 item A0).
+/// [`background_engine_for`] with the representations `reps`.
 pub fn background_engine_reps(
     rows: i64,
     seed: u64,
@@ -559,53 +557,50 @@ pub fn background_engine_reps(
     (engine, executor, vfs)
 }
 
-/// Which latency run (Phase 10 spec, latency run; Phase 11 spec, "Latency run").
+/// Which latency run mode to execute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LatencyMode {
-    /// The standard run: the index, a checkpoint every 10 s, GC every 100 ms. Phase 25b (ADR
-    /// 0035, decision 15(a)): no projection `items_p`, so the same run as `IndexOnly`.
+    /// The standard run: the index, a checkpoint every 10 s, GC every 100 ms (ADR-0035: no
+    /// projection `items_p`, so the same run as `IndexOnly`).
     Standard,
     /// `--maintenance heavy`: additionally 10 % of updates on 100 hot rows, and read-only pins
     /// rolled every second and kept 20 s (with 12 000 rows updated under the first one before
     /// the run) so the index's dirty set stays above 10 000 rows while GC's prune passes run
-    /// every 100 ms (Phase 25b: the forced projection rewrites and compactions are deleted).
+    /// every 100 ms.
     Heavy,
     /// The control run: no index (readers do point reads only), to attribute the
     /// commit-latency delta of the synchronous representation.
     Control,
-    /// Phase 25 (item A0, decision 8; `--representations index`): the standard run with the
-    /// index and no projection: the readers' share of the projection's column aggregate is a
-    /// point read, as in the control run; the index facet counts stay. The gated latency run
-    /// of Phases 25a and 25b, the same in pre and post; since Phase 25b equal to `Standard`.
+    /// `--representations index`: the standard run with the index and no projection (readers
+    /// run point reads and index facet counts; equivalent to `Standard`).
     IndexOnly,
 }
 
-/// Storage and WAL settings of a latency run (Phase 13b items 2a and 8).
+/// Storage and WAL settings of a latency run.
 #[derive(Clone, Copy, Debug)]
 pub struct LatencyOptions {
-    /// The table's storage (`--storage`; default the reference authority, the Phase 10 and 11
-    /// harness).
+    /// The table's storage (`--storage`; defaults to the reference authority).
     pub storage: rizzdb_txn::RowStorage,
     /// The WAL segment size (`--segment-size`; default the bench's 4 MiB, lowered by the LSM
     /// cap if larger).
     pub segment_size: Option<u64>,
-    /// Seconds between the harness's explicit checkpoints (`--checkpoint-seconds`; default 10,
-    /// the Phase 10 workload; 0: none, only the engine's own checkpoint task by WAL volume).
+    /// Seconds between the harness's explicit checkpoints (`--checkpoint-seconds`; default 10;
+    /// 0: none, only the engine's own checkpoint task by WAL volume).
     pub checkpoint_every: Duration,
     /// LSM only (`--l0-phase K`): after the setup's settle, `K` rounds of a mixed batch (200
     /// inserts, 100 deletes, 700 updates) each followed by a flushing checkpoint and a settle,
-    /// so the window starts at another point of the level-0 cycle (code review of work item 9,
-    /// M3: with `K = 0` every run starts with three level-0 runs per tree).
+    /// so the window starts at another point of the level-0 cycle (with `K = 0` every run
+    /// starts with three level-0 runs per tree).
     pub l0_phase: usize,
-    /// Phase 26 (item 26a/0, exit 4's equal work): `--commits N` ends the window after exactly
-    /// `N` committed write transactions instead of after the window's duration.
+    /// `--commits N`: ends the window after exactly `N` committed write transactions instead
+    /// of after the window's duration (equal-work measurement).
     pub commits: Option<usize>,
-    /// Phase 26 (finding M1): `--checkpoint-commits N`, a harness checkpoint after every `N`
-    /// committed transactions instead of every `checkpoint_every`; the window's due ones are
-    /// caught up before the window closes, so a run of `C` commits runs `C / N` of them.
+    /// `--checkpoint-commits N`: a harness checkpoint after every `N` committed transactions
+    /// instead of every `checkpoint_every`; the window's due ones are caught up before the
+    /// window closes, so a run of `C` commits runs `C / N` of them.
     pub checkpoint_commits: Option<usize>,
-    /// Phase 26 (finding M1): `--gc-commits N`, an `Engine::gc` round after every `N`
-    /// committed transactions instead of every 100 ms (caught up like the checkpoints).
+    /// `--gc-commits N`: an `Engine::gc` round after every `N` committed transactions instead
+    /// of every 100 ms (caught up like the checkpoints).
     pub gc_commits: Option<usize>,
 }
 
@@ -623,8 +618,8 @@ impl Default for LatencyOptions {
     }
 }
 
-/// Bytes written per source (Phase 26 item 26a/0; exit 4's "bytes per source"): a snapshot of
-/// the counters, or (from [`ByteSources::since`]) the bytes between two snapshots.
+/// Bytes written per source: a snapshot of the counters, or (from [`ByteSources::since`]) the
+/// bytes between two snapshots.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ByteSources {
     /// WAL segments (`wal-*`).
@@ -632,7 +627,7 @@ pub struct ByteSources {
     /// Run bytes flushes installed.
     pub flush: u64,
     /// Run bytes compactions installed, per kind: merge, trivial move (0), GC rewrite,
-    /// push-down, intra-L0 merge (Phase 26 item 26a/4).
+    /// push-down, intra-L0 merge.
     pub merge_by_kind: [u64; 5],
     /// Every `.run` file's appended bytes (flushes and compactions, installed or not).
     pub run: u64,
@@ -678,8 +673,7 @@ impl ByteSources {
     }
 }
 
-/// One sample of level 0 during a latency run (Phase 26 item 26a/0: "L0's run count and bytes
-/// over time").
+/// One sample of level 0 during a latency run (run count and bytes over time).
 #[derive(Clone, Copy, Default)]
 pub struct Level0Sample {
     /// Seconds since the window started.
@@ -703,7 +697,7 @@ impl std::fmt::Debug for Level0Sample {
     }
 }
 
-/// One measurement window's longest commit-section hold (Phase 13b item 2a), in µs.
+/// One measurement window's longest commit-section hold, in µs.
 #[derive(Clone, Default)]
 pub struct AnatomyLine {
     /// The window (seconds since the measurement started).
@@ -762,7 +756,7 @@ impl std::fmt::Debug for AnatomyLine {
     }
 }
 
-/// The commit-section anatomy of a latency run (Phase 13b item 2a).
+/// The commit-section anatomy of a latency run.
 #[derive(Debug, Default)]
 pub struct AnatomyReport {
     /// Measurement windows (1 s each).
@@ -779,10 +773,9 @@ pub struct AnatomyReport {
     pub dominant: BTreeMap<String, usize>,
     /// Of the windows whose longest hold is at least 1 ms (`[3]`): those whose longest
     /// `SimVfs` hold (the wait for the mutex excluded, so a commit's WAL append that only
-    /// waited does not count; code review of items 2a, 2b and 8, H1) is at least half of it
-    /// (`[0]`), of these the ones whose `SimVfs` hold was not on a WAL segment, so another
-    /// operation than the commit's own WAL write (`[1]`), and those whose longest `SimVfs`
-    /// wait is at least half of it (`[2]`).
+    /// waited does not count) is at least half of it (`[0]`), of these the ones whose `SimVfs`
+    /// hold was not on a WAL segment, so another operation than the commit's own WAL write
+    /// (`[1]`), and those whose longest `SimVfs` wait is at least half of it (`[2]`).
     pub simvfs_overlap: [usize; 4],
     /// The longest `SimVfs` holds of the run by operation and file kind (`wal`, `run`, `tbl`,
     /// `manifest`, ...): (count of windows where it was the window's longest, longest µs).
@@ -801,7 +794,7 @@ fn file_kind(name: &str) -> &'static str {
     } else if name.ends_with(".sys") {
         "sys"
     } else if name.ends_with(".idx") {
-        "idx" // a persisted index (Phase 14)
+        "idx" // a persisted index
     } else if name.is_empty() {
         "dir"
     } else {
@@ -886,11 +879,11 @@ impl AnatomyReport {
     }
 }
 
-/// The synchronous framework's figures over the latency run (Phase 11 spec, "Latency run").
+/// The synchronous framework's figures over the latency run.
 #[derive(Debug, Default)]
 pub struct SyncLine {
     /// Synchronous apply cost of the index under the commit section, ns per mutation (lock
-    /// statistics only; Phase 25b: the projection's half is deleted).
+    /// statistics only).
     pub apply_ns_per_mutation: f64,
     /// Synchronous index applies during the run.
     pub applies: u64,
@@ -1059,7 +1052,7 @@ pub struct Latencies {
     /// Per operation: p50, p95, p99, count.
     pub ops: BTreeMap<&'static str, ([Duration; 3], usize)>,
     /// Per forced-path operation: executions refused with `NotCovered` (not in `ops`; target
-    /// 0 since Phase 11).
+    /// 0).
     pub not_covered: BTreeMap<&'static str, usize>,
     /// Reader snapshot lifetimes p50 / p99.
     pub pins: [Duration; 2],
@@ -1068,75 +1061,70 @@ pub struct Latencies {
     /// WAL bytes / logical bytes, and (WAL + checkpoint + manifest) / logical bytes, with a
     /// checkpoint every 10 s.
     pub write_amplification: [f64; 2],
-    /// LSM tables only (Phase 13b work item 9, exit criterion 11): the second figure of
-    /// `write_amplification` plus the work the window left owed, over the same logical bytes:
-    /// the bytes written after the window by a flushing checkpoint, a level-0 drain of both
-    /// trees and the storage settling until nothing is due (an upper bound: the window started
-    /// with level 0 settled, not drained). `None` for the reference authority.
+    /// LSM tables only: the second figure of `write_amplification` plus the work the window
+    /// left owed, over the same logical bytes — the bytes written after the window by a
+    /// flushing checkpoint, a level-0 drain of both trees and the storage settling until
+    /// nothing is due (an upper bound: the window started with level 0 settled, not drained).
+    /// `None` for the reference authority.
     pub write_amplification_with_debt: Option<f64>,
-    /// Run bytes the debt step wrote: the row tree's and both trees' (Phase 15 criterion 7
-    /// reports the split). `None` for the reference authority.
+    /// Run bytes the debt step wrote: the row tree's and both trees'. `None` for the reference
+    /// authority.
     pub debt_run_bytes: Option<[u64; 2]>,
-    /// Bytes of persisted representation files (Phase 14: index `.idx`; Phase 25b: no
-    /// segment files) that installs first referenced in the window, part of
-    /// `write_amplification[1]`'s checkpoint bytes (`CheckpointStats::index_bytes`), and the
-    /// same including the debt step (LSM tables only; equal to the window's otherwise).
+    /// Bytes of persisted representation files (index `.idx`) that installs first referenced
+    /// in the window, part of `write_amplification[1]`'s checkpoint bytes
+    /// (`CheckpointStats::index_bytes`), and the same including the debt step (LSM tables
+    /// only; equal to the window's otherwise).
     pub representation_file_bytes: [u64; 2],
     /// Committed transactions per second.
     pub commits_per_s: f64,
     /// Per lock class, recorded during the run only (ADR-0019; empty with lock statistics
     /// off).
     pub locks: Vec<LockLine>,
-    /// Single-row commit latency (Phase 10 spec): duration of the `commit()` call of
-    /// transactions with one mutation, p50 / p99 / p99.9, and the count.
+    /// Single-row commit latency: duration of the `commit()` call of transactions with one
+    /// mutation, p50 / p99 / p99.9, and the count.
     pub single_row_commit: ([Duration; 3], usize),
     /// Single-row `commit()` p50 / p99 / p99.9 and count, for calls that overlapped a
     /// maintenance episode (an index prune pass installing) and for the others.
     pub single_row_commit_windows: [([Duration; 3], usize); 2],
     /// Index lag behind `visible_ts` in commits, sampled every 10 ms: p50 / p99 / max, with
-    /// the sample count (Phase 25b: the split by a projection compaction in progress, F4, is
-    /// deleted).
+    /// the sample count.
     pub index_lag: ([u64; 3], usize),
     /// The index's dirty set D, sampled every 10 ms: p50 / p99 / max rows.
     pub dirty_rows: [u64; 3],
     /// Dirty candidates rechecked against the row store per answered index query.
     pub rechecks_per_index_query: f64,
-    /// The synchronous framework's figures (Phase 11).
+    /// The synchronous framework's figures.
     pub sync: SyncLine,
     /// The table's storage.
     pub storage: String,
-    /// The WAL segment size in use (Phase 13b review 13b-2.6: runs are compared only at equal
-    /// sizes).
+    /// The WAL segment size in use (runs are compared only at equal sizes).
     pub segment_size: u64,
-    /// The commit-section anatomy (Phase 13b item 2a; empty with lock statistics off).
+    /// The commit-section anatomy (empty with lock statistics off).
     pub anatomy: AnatomyReport,
     /// LSM storage figures during the run (`None` for the reference authority).
     pub lsm: Option<LsmLine>,
-    /// Phase 26 (item 26a/0): write transactions committed in the window (with `--commits N`
-    /// exactly `N`).
+    /// Write transactions committed in the window (with `--commits N`, exactly `N`).
     pub commits: usize,
-    /// Phase 26 (finding M1): the harness's checkpoints and `Engine::gc` rounds in the window
-    /// (equal counts are part of exit 4's equal-work protocol).
+    /// The harness's checkpoints and `Engine::gc` rounds in the window (equal counts are part
+    /// of the equal-work protocol).
     pub harness_checkpoints_gc: [u64; 2],
-    /// Phase 26 (item 26a/0): bytes per source written in the window.
+    /// Bytes per source written in the window.
     pub window_bytes: ByteSources,
-    /// Phase 26 (item 26a/0): bytes per source written by the debt step (LSM tables only).
+    /// Bytes per source written by the debt step (LSM tables only).
     pub debt_bytes: Option<ByteSources>,
-    /// Phase 26 (finding M2): exit 4's statistic `r`, `write_amplification_with_debt ÷
-    /// write_amplification[0]` (LSM tables only).
+    /// Write-amplification ratio `write_amplification_with_debt ÷ write_amplification[0]` (LSM
+    /// tables only).
     pub with_debt_over_wal: Option<f64>,
-    /// Phase 26 (item 26a/0): level 0 every 10 s of the window (LSM tables only).
+    /// Level 0 sampled every 10 s of the window (LSM tables only).
     pub level0: Vec<Level0Sample>,
     /// Of `level0`, the most runs in one tree and the most bytes in one tree.
     pub level0_max: (usize, u64),
-    /// Phase 26 (exit 11, decision log row 33(d)): at the window's end, open handles of run
-    /// files (`SimVfs`), the runs the published roots name, and the handles per million loaded
-    /// rows.
+    /// At the window's end: open handles of run files (`SimVfs`), the runs the published roots
+    /// name, and the handles per million loaded rows.
     pub open_run_handles: (usize, usize, f64),
 }
 
-/// LSM storage figures of a latency run (Phase 13b item 8), deltas over the measurement
-/// window unless stated.
+/// LSM storage figures of a latency run, deltas over the measurement window unless stated.
 #[derive(Debug, Default)]
 pub struct LsmLine {
     /// Flushes and compactions installed, memtable run merges.
@@ -1145,18 +1133,18 @@ pub struct LsmLine {
     pub run_bytes_written: [u64; 2],
     /// Of `run_bytes_written`, the row tree's bytes (the rest are the key tree's).
     pub row_tree_bytes: u64,
-    /// Run bytes written per WAL byte appended (exit criterion 9's write amplification).
+    /// Run bytes written per WAL byte appended (write amplification).
     pub run_bytes_per_wal_byte: f64,
     /// Stalled commits, stall timeouts, stall p99 / max bucket upper bound.
     pub stalls: (u64, u64, Duration, Duration),
-    /// Phase 26 (round 3 L1): the total stall time.
+    /// Total stall time.
     pub stall_time: Duration,
     /// Help calls, helper checkpoints (no executor in this run: expected 0).
     pub help: [u64; 2],
     /// Non-WAL `Vfs` operations inside the commit section (release builds count them;
     /// expected 0).
     pub section_io: u64,
-    /// WAL-retention (Phase 26: the age rule's place) and budget freezes, task checkpoints.
+    /// WAL-retention freezes, budget freezes, and task checkpoints.
     pub freezes_checkpoints: [u64; 3],
     /// At the end: runs per level of the row tree and of the key tree, run metadata bytes, run
     /// file bytes, memtable bytes.
@@ -1246,8 +1234,8 @@ impl LsmLine {
     }
 }
 
-/// How long the bench lets `Engine::settle` run before a measurement window (Phase 30b: the
-/// engine settles itself; the bench's own settle loop is gone): ten minutes at most.
+/// How long the bench lets `Engine::settle` run before a measurement window: ten minutes at
+/// most.
 pub const SETTLE: Duration = Duration::from_secs(600);
 
 fn cache_counters(engine: &Engine) -> [u64; 5] {
@@ -1261,7 +1249,7 @@ fn cache_counters(engine: &Engine) -> [u64; 5] {
     ]
 }
 
-/// One lock class of the latency run (Phase 8 exit criterion 5).
+/// One lock class of the latency run.
 #[derive(Debug, Default)]
 pub struct LockLine {
     /// The lock class.
@@ -1380,7 +1368,7 @@ pub fn latency(
 }
 
 /// [`latency`] with the storage and WAL segment size of `opts`. Every second it takes the
-/// commit-section anatomy window and the longest `SimVfs` mutex hold (Phase 13b item 2a).
+/// commit-section anatomy window and the longest `SimVfs` mutex hold.
 #[allow(clippy::too_many_lines)]
 pub fn latency_with(
     rows: i64,
@@ -1401,7 +1389,7 @@ pub fn latency_with(
     let (engine, executor, vfs) = background_engine_reps(rows, seed, lock_stats, reps, opts);
     let mut first_new_id = rows;
     if opts.storage.is_lsm() {
-        // The load's flush and compaction debt is not the workload's (Phase 13b item 8).
+        // The load's flush and compaction debt is not the workload's.
         engine.settle(SETTLE).expect("the engine settles");
         // Another start point of the level-0 cycle (one flush per tree per round).
         let mut rng = ChaCha8Rng::seed_from_u64(seed * 13 + 5);
@@ -1439,7 +1427,7 @@ pub fn latency_with(
         }
     }
     if representations {
-        // The harness measures attached representations only (Phase 11 spec).
+        // The harness measures attached representations only.
         assert_eq!(
             engine.index_lifecycle(INDEX),
             Some(rizzdb_txn::Lifecycle::Attached)
@@ -1454,7 +1442,7 @@ pub fn latency_with(
         update_distinct(&engine, rows, n, &mut rng);
         engine.gc();
     }
-    // Maxima are windowed: the run reports its own (code review of item 8, finding 5).
+    // Maxima are windowed: the run reports its own.
     engine.reset_maxima();
     let lsm0 = (engine.lsm_stats(), cache_counters(&engine));
     vfs.measure_holds(lock_stats);
@@ -1466,7 +1454,7 @@ pub fn latency_with(
     let rechecked0 = engine.index_stats().rechecked.load(Ordering::Relaxed);
     let zipf = Zipf::default();
     let wal0 = vfs.appended_bytes("wal-");
-    let ckpt0 = vfs.appended_bytes("0"); // id-named component files (Phase 13a)
+    let ckpt0 = vfs.appended_bytes("0"); // id-named component files
     let reps0 = engine.checkpoint_stats();
     let rep_bytes = |s: &rizzdb_log::checkpoint::CheckpointStats| s.index_bytes - reps0.index_bytes;
     let manifest0 = vfs.appended_bytes("MANIFEST-");
@@ -1474,9 +1462,8 @@ pub fn latency_with(
     let done = AtomicBool::new(false);
     let logical = AtomicUsize::new(0);
     let commits = AtomicUsize::new(0);
-    // Phase 26 (`--commits N`): write transactions begun and not refunded; a writer begins one
-    // only while fewer than `N` are, and refunds it if it commits nothing, so exactly `N`
-    // commit.
+    // `--commits N`: write transactions begun and not refunded; a writer begins one only while
+    // fewer than `N` are, and refunds it if it commits nothing, so exactly `N` commit.
     let issued = AtomicUsize::new(0);
     let harness = Mutex::new(([0u64; 2], Vec::<Level0Sample>::new()));
     let samples: Mutex<BTreeMap<&'static str, Vec<Duration>>> = Mutex::new(BTreeMap::new());
@@ -1622,14 +1609,14 @@ pub fn latency_with(
             });
         }
         scope.spawn(|| {
-            // Every committed record is checked against the row-level rules (Phase 10 spec).
+            // Every committed record is checked against the row-level rules.
             let mut validator = Validator::attach(&engine);
             let now = Instant::now();
             let (mut last_sample, mut last_versions, mut last_ckpt) = (now, now, now);
             let mut last_pin = now;
             let mut last_window = now;
             let mut last_level0 = now;
-            // Harness checkpoints and gc rounds so far (Phase 26, finding M1).
+            // Harness checkpoints and gc rounds so far.
             let (mut checkpoints, mut gc_rounds) = (0u64, 0u64);
             let due = |every: Option<usize>, done: u64| {
                 every.is_some_and(|k| {
@@ -1843,8 +1830,8 @@ pub fn latency_with(
             vfs.appended_bytes("wal-") - wal0,
         ));
         let debt0 = ByteSources::take(&engine, &vfs);
-        // The window's owed work (exit criterion 11): flush the memtables, drain level 0,
-        // settle; the files and manifests written meanwhile count against the window.
+        // The window's owed work: flush the memtables, drain level 0, settle; the files and
+        // manifests written meanwhile count against the window.
         let files0 = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-");
         let runs0 = engine.lsm_stats();
         engine.checkpoint_flushing().expect("flushing checkpoint");
@@ -1883,10 +1870,10 @@ pub fn latency_with(
     out
 }
 
-/// Commit holds while every commit interns a new value in an index (code review of Phase 11
-/// items 6 and 7, finding 3): `n` single-row inserts, each with a distinct indexed value, on a
-/// table with one index (no executor; the index attaches before the inserts). Returns the
-/// `Commit` hold p99 / p99.9 / max and the `commit()` call p99.9 / max.
+/// Commit holds while every commit interns a new value in an index: `n` single-row inserts,
+/// each with a distinct indexed value, on a table with one index (no executor; the index
+/// attaches before the inserts). Returns the `Commit` hold p99 / p99.9 / max and the
+/// `commit()` call p99.9 / max.
 pub fn new_values(n: i64) -> ([Duration; 3], [Duration; 2]) {
     use rizzdb_core::{ColumnDef, ColumnId, TableDefInput};
     let config = rizzdb_txn::EngineConfig {
@@ -2059,8 +2046,8 @@ pub struct ReadLine {
     pub bloom_per_op: [f64; 3],
     /// Blocks the cache held after the pass (reported: how many blocks the capacity holds).
     pub cache_blocks: u64,
-    /// Phase 21 (exit 5): entries-block values decoded per operation (`entry_values_decoded`,
-    /// whole and projected; 0 for the reference authority).
+    /// Entries-block values decoded per operation (`entry_values_decoded`, whole and
+    /// projected; 0 for the reference authority).
     pub values_decoded_per_op: f64,
 }
 
@@ -2079,18 +2066,17 @@ pub struct ReadsReport {
     pub cache_hit_rate: f64,
     /// The row tree's and the key tree's runs per level (LSM).
     pub shape: ([usize; 7], [usize; 7]),
-    /// Phase 23 (exit 11): the backfill of the ordered index `(category, id)` the index read
-    /// kinds use, from create to `IndexReady` (reported, not gated).
+    /// Backfill time of the ordered index `(category, id)` used by the index read kinds, from
+    /// create to `IndexReady` (reported, not gated).
     pub index_build: Duration,
 }
 
 /// Point reads by key (present and absent) and by `RowId`, `RowId` ranges of 100 and 10 000
-/// and key ranges of 100 (Phase 13b exit criterion 9, test plan "LSM vs reference reads"):
-/// `rows` rows of the experiment table loaded, every tenth deleted (absent keys inside the
-/// runs' key ranges, for the Bloom filter), checkpointed and settled. For each read kind the
-/// engine is reopened (empty block cache), the kind's `ops` operations run once (cold) and
-/// again (warm), single-threaded (a tenth as many ranges of 10 000). Returns the cold and the
-/// warm report.
+/// and key ranges of 100 (LSM vs reference reads): `rows` rows of the experiment table loaded,
+/// every tenth deleted (absent keys inside the runs' key ranges, for the Bloom filter),
+/// checkpointed and settled. For each read kind the engine is reopened (empty block cache),
+/// the kind's `ops` operations run once (cold) and again (warm), single-threaded (a tenth as
+/// many ranges of 10 000). Returns the cold and the warm report.
 ///
 /// # Panics
 ///
@@ -2104,27 +2090,26 @@ pub fn lsm_reads(
     lsm_reads_with(rows, ops, seed, storage, Unsettled::Settled)
 }
 
-/// The state `lsm-reads` reads after its settled load (Phase 26).
+/// The state `lsm-reads` reads after its settled load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsettled {
     /// The settled load itself.
     Settled,
-    /// Item 26a/0 (`--unsettled`, finding M4): `rows / 10` updates, no settle and no flushing
-    /// checkpoint after them (run names end in ` unsettled`).
+    /// `--unsettled`: `rows / 10` updates, no settle and no flushing checkpoint after them (run
+    /// names end in ` unsettled`).
     Updates,
-    /// Spec note 71 (`--unsettled-updates N`, reported, not gated): `N` rounds of `rows / 10`
-    /// updates, each round's memtable frozen and flushed (one level-0 run per round unless the
-    /// storage task merges them), then read with no settle: several flushes' worth of updates
-    /// in level 0, so the tiered level 0's read cost shows (run names end in
-    /// ` unsettled-updates N`).
+    /// `--unsettled-updates N` (reported, not gated): `N` rounds of `rows / 10` updates, each
+    /// round's memtable frozen and flushed (one level-0 run per round unless the storage task
+    /// merges them), then read with no settle: several flushes' worth of updates in level 0,
+    /// so the tiered level 0's read cost shows (run names end in ` unsettled-updates N`).
     FlushedUpdates(usize),
 }
 
-/// [`lsm_reads`] reading the state `unsettled` names: with [`Unsettled::Updates`] (Phase 26
-/// item 26a/0, finding M4) `rows / 10` updates of random present keys follow the settled load
-/// (1 000 per commit), and the kinds read that state with no settle and no flushing
-/// checkpoint after the updates: level 0 as the storage policy left it; with
-/// [`Unsettled::FlushedUpdates`] several such rounds, each flushed.
+/// [`lsm_reads`] reading the state `unsettled` names: with [`Unsettled::Updates`], `rows / 10`
+/// updates of random present keys follow the settled load (1 000 per commit), and the kinds
+/// read that state with no settle and no flushing checkpoint after the updates (level 0 as the
+/// storage policy left it); with [`Unsettled::FlushedUpdates`], several such rounds, each
+/// flushed.
 ///
 /// # Panics
 ///
@@ -2144,9 +2129,9 @@ pub fn lsm_reads_with(
             row_storage: storage,
             ..engine_config(Some(executor.clone()))
         };
-        // The primary-key row cache (Phase 38) is off: these kinds measure the LSM read path
-        // (blocks through the block cache, Bloom probes, values decoded per operation), and a
-        // warm point read by key answered from the row cache touches none of it.
+        // The primary-key row cache is off: these kinds measure the LSM read path (blocks
+        // through the block cache, Bloom probes, values decoded per operation), and a warm
+        // point read by key answered from the row cache touches none of it.
         cfg.lsm.row_cache_bytes = 0;
         (cfg, executor)
     };
@@ -2168,8 +2153,8 @@ pub fn lsm_reads_with(
         }
         tx.commit().expect("delete commit");
     }
-    // Flushing checkpoints (work item 9: a plain one keeps small memtables in the WAL), so
-    // the reads below read runs.
+    // Flushing checkpoints (a plain one keeps small memtables in the WAL), so the reads below
+    // read runs.
     engine.checkpoint_flushing().expect("checkpoint");
     engine.gc();
     if storage.is_lsm() {
@@ -2243,8 +2228,8 @@ pub fn lsm_reads_with(
     let absent: Vec<i64> = (0..ops)
         .map(|_| key_rng.random_range(0..rows / 10) * 10)
         .collect();
-    // Phase 21 (exit 5, "Measurement"): groups of 100 random present RowIds, sorted, as
-    // indexes into `rids` (the same ids for one `get` each and for one `get_many`).
+    // Groups of 100 random present RowIds, sorted, as indexes into `rids` (the same ids for
+    // one `get` each and for one `get_many`).
     let groups: Vec<Vec<usize>> = (0..(ops / 10).max(1))
         .map(|_| {
             let mut g: Vec<usize> = (0..100).map(|_| key_rng.random_range(0..ops)).collect();
@@ -2253,8 +2238,8 @@ pub fn lsm_reads_with(
             g
         })
         .collect();
-    // Reported, not gated (review of item 9): 100 sorted RowIds drawn within a window of
-    // 1 000 sequences (deleted rows' ids included: they read as absent).
+    // Reported, not gated: 100 sorted RowIds drawn within a window of 1 000 sequences (deleted
+    // rows' ids included: they read as absent).
     let clustered: Vec<Vec<rizzdb_core::RowId>> = (0..(ops / 10).max(1))
         .map(|_| {
             let from = key_rng.random_range(0..(rows - 1_000).max(1));
@@ -2318,7 +2303,7 @@ pub fn lsm_reads_with(
             (ops / 10).max(1),
             Box::new(|tx, i, rids| {
                 // `Txn::scan_chunk` walks at most `work_batch` (the default `WORK_BOUND`)
-                // chains per call (code review of item 8, M1): 10 000 chains in ten chunks.
+                // chains per call: 10 000 chains in ten chunks.
                 let (mut rows, mut left, mut after) = (0, 10_000, Some(rids[i]));
                 while let Some(from) = after {
                     let chunk = tx.scan_chunk(ITEMS, Some(from), left).expect("chunk");
@@ -2376,8 +2361,8 @@ pub fn lsm_reads_with(
         clustered.len(),
         Box::new(|tx, i, _| tx.get_many(ITEMS, &clustered[i]).expect("read").len()),
     ));
-    // Phase 25 (item A0, exit 6; decision 6): the key range of 100 projected to the key
-    // column, beside the whole-row kind, so the share of the row-image decode is measured.
+    // Key range of 100 projected to the key column, beside the whole-row kind, so the share of
+    // the row-image decode is measured.
     kinds.push((
         "key range of 100, ids only",
         ops,
@@ -2393,8 +2378,8 @@ pub fn lsm_reads_with(
                 .len()
         }),
     ));
-    // Phase 25 (item A0, exit 8): a column-primary table runs only its kinds (point by key,
-    // reported cold and gated warm; the `RowId` range of 10 000; the ids-only key range).
+    // A column-primary table runs only its kinds (point by key, reported cold and gated warm;
+    // the `RowId` range of 10 000; the ids-only key range).
     let column = storage == rizzdb_txn::RowStorage::Column;
     if column {
         kinds.retain(|(name, ..)| {
@@ -2458,11 +2443,11 @@ pub fn lsm_reads_with(
         }
         return reports.into_iter().collect();
     }
-    // Phase 23 (exit 11, "Measurement"): after the existing kinds, so they ran without it,
-    // the ordered index `(category, id)` is built by backfill and the index read kinds run on
-    // engines reopened like the others. The spec's "unique (category, id)" is refused (a
-    // unique list with every primary-key column is unique by construction, ADR-0029), so the
-    // index is non-unique and the "unique point" kind reads the full tuple: one entry.
+    // After the existing kinds (so they ran without it), the ordered index `(category, id)` is
+    // built by backfill and the index read kinds run on engines reopened like the others. A
+    // unique `(category, id)` index is refused because a unique list with every primary-key
+    // column is unique by construction (ADR-0029), so the index is non-unique and the point
+    // kind reads the full tuple (one entry).
     let index = {
         let (cfg, executor) = config();
         let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
@@ -2537,8 +2522,7 @@ pub fn lsm_reads_with(
             }),
         ),
     ];
-    // Their cache and Bloom counts stay out of the run's totals (exit 10 compares those with
-    // pre runs, which had no index kinds).
+    // Their cache and Bloom counts stay out of the run's totals.
     let (mut index_cache, mut index_bloom) = ([[0u64; 2]; 2], [[0u64; 3]; 2]);
     for (name, n, op) in &index_kinds {
         let (cfg, executor) = config();
@@ -2579,11 +2563,11 @@ pub fn lsm_reads_with(
     reports.into_iter().collect()
 }
 
-/// Phase 24 item 0a (exit 5, "the fixed per-query cost, measured"): after the Phase 23 index
-/// kinds, the query kinds run on engines reopened like the others; a copy of `items` with a
-/// bitmap index on `category` (the same rows) is loaded only before the last kind, its own,
-/// so every other kind ran without it. The kinds, each beside the direct call it is compared
-/// with: `query point by key` (through `rizzdb_query::execute`) against `point by key`, `query first entry of a category`
+/// Fixed per-query cost measurement: after the ordered-index kinds, the query kinds run on
+/// engines reopened like the others; a copy of `items` with a bitmap index on `category` (the
+/// same rows) is loaded only before the last kind, its own, so every other kind ran without
+/// it. The kinds, each beside the direct call it is compared with: `query point by key`
+/// (through `rizzdb_query::execute`) against `point by key`, `query first entry of a category`
 /// (`category = c ORDER BY id LIMIT 1` through `items_category_id`) against `index first
 /// entry of a category` (`Txn::index_range_keep` with `First { n: 1 }`), `plan only` (the
 /// point query's `rizzdb_query::plan`), the point query planned and run as two timed steps
@@ -2856,11 +2840,11 @@ fn measure_kind(
     }
 }
 
-/// The help path's tail (Phase 13b item 8, ADR-0014 amendment 12): single-row inserts into a
-/// fresh LSM table **without an executor**, so stalled committers flush, compact and (once the
-/// entry-less table has `l0_stop` uninstalled runs) checkpoint themselves. Returns `commit()`
-/// p50 / p99 / p99.9 / max and counts for all commits, for commits that helped, and for
-/// commits whose help ran a checkpoint, plus the storage counters.
+/// The help path's tail (ADR-0014 amendment 12): single-row inserts into a fresh LSM table
+/// **without an executor**, so stalled committers flush, compact and (once the entry-less
+/// table has `l0_stop` uninstalled runs) checkpoint themselves. Returns `commit()` p50 / p99 /
+/// p99.9 / max and counts for all commits, for commits that helped, and for commits whose help
+/// ran a checkpoint, plus the storage counters.
 ///
 /// # Panics
 ///
@@ -2960,7 +2944,7 @@ pub struct ColumnScanSide {
     pub column_counters: [[u64; 3]; 3],
 }
 
-/// What [`column_scan`] measured (Phase 15 exit criterion 5).
+/// What [`column_scan`] measured.
 #[derive(Debug, Default)]
 pub struct ColumnScanReport {
     /// Rows loaded.
@@ -3065,9 +3049,9 @@ fn column_scan_side(
     (side, results)
 }
 
-/// The columnar-read measurement (Phase 15 exit criterion 5): the L1 table on a column table
-/// through the table-columns path against the same data (the same seed) on an LSM table through
-/// the row path; both answer alike.
+/// The columnar-read measurement: the L1 table on a column table through the table-columns
+/// path against the same data (the same seed) on an LSM table through the row path; both
+/// answer alike.
 ///
 /// # Panics
 ///
@@ -3116,9 +3100,9 @@ pub struct DropColumnSide {
     pub rewrite: Duration,
 }
 
-/// The same forced rewrite before and after the drop (code review of item 5): a flushing
-/// checkpoint, GC, the storage settled, `lsm_compact_all`, a checkpoint; returns the row-tree
-/// bytes and the rewrite's time.
+/// The same forced rewrite before and after the drop: a flushing checkpoint, GC, the storage
+/// settled, `lsm_compact_all`, a checkpoint; returns the row-tree bytes and the rewrite's
+/// time.
 #[cfg(feature = "verify")]
 fn rewrite_settled(engine: &Engine) -> (u64, Duration) {
     engine.checkpoint_flushing().expect("flushing checkpoint");
@@ -3137,10 +3121,10 @@ fn rewrite_settled(engine: &Engine) -> (u64, Duration) {
     )
 }
 
-/// The data-removal measurement (Phase 16 exit criterion 4): the L1 table loaded and rewritten
-/// (`rewrite_settled`), its row-tree bytes; `DROP COLUMN payload` and the same rewrite, the
-/// bytes after; the stored puts read back (with the engine dropped) before and after to check
-/// that payload values existed and none is left. LSM and column tables, the same seed.
+/// The data-removal measurement: the L1 table loaded and rewritten (`rewrite_settled`), its
+/// row-tree bytes; `DROP COLUMN payload` and the same rewrite, the bytes after; the stored
+/// puts read back (with the engine dropped) before and after to check that payload values
+/// existed and none is left. LSM and column tables, the same seed.
 ///
 /// # Panics
 ///
@@ -3201,23 +3185,22 @@ pub fn drop_column(rows: i64, seed: u64) -> Vec<DropColumnSide> {
     out
 }
 
-/// Phase 24 `facet-sel` (exit 3's selectivity sweep, V3 re-run): the sweep points, in per
-/// cent of the table's rows. None lies on a fraction's boundary (spec review round 2, M2).
+/// `facet-sel` selectivity sweep points, in per cent of the table's rows. None lies on a
+/// fraction's boundary.
 pub const FACET_SEL_POINTS: [f64; 7] = [0.1, 1.0, 3.0, 7.0, 15.0, 25.0, 50.0];
 
 /// Values of `f`, the counted column of [`facet_sel`]'s tables.
 const FACET_SEL_COUNTED: i64 = 20;
 
-/// Phase 25b (decision 15(b)): the kind of `facet-sel`'s `sel_proj`, a row table without its
-/// projection, loaded and compacted but not swept.
+/// The kind of `facet-sel`'s `sel_proj`, a row table without a projection, loaded and
+/// compacted but not swept.
 const SEL_PROJ_KIND: &str = "row (sel_proj, not swept)";
 
 /// One measured point of [`facet_sel`]: a table, a sweep, a selectivity, and each path's
 /// median and fastest time over the iterations.
 #[derive(Clone, Debug)]
 pub struct FacetSelPoint {
-    /// `row` (LSM row table, gated) or `column` (column-primary, gated). Phase 25b (decision
-    /// 15(b)): `sel_proj`'s `row+projection` points are dropped.
+    /// `row` (LSM row table, gated) or `column` (column-primary, gated).
     pub table: &'static str,
     /// `lookup`, `counts` (no residual) or `counts+residual` (an unindexed column keeping
     /// half the rows).
@@ -3234,16 +3217,16 @@ pub struct FacetSelPoint {
     /// Result rows of the query (equal on every path; checked): a facet query's `matched`
     /// and its counted values.
     pub result_rows: usize,
-    /// Item 9: the path the automatic choice took (`Trace::path`, or the facet path).
+    /// The path the automatic choice took (`Trace::path`, or the facet path).
     pub auto_path: String,
-    /// Item 9: what the automatic choice's estimate costs, per call (none on the `counts`
-    /// sweep, whose `Bitmap` path does not estimate).
+    /// What the automatic choice's estimate costs, per call (none on the `counts` sweep, whose
+    /// `Bitmap` path does not estimate).
     pub estimate: Option<Duration>,
-    /// Phase 24b (review of items 9–10, L3): the table's bitmap indexes as their position
-    /// counts (`[1, 1, 1]` for three single-column indexes, `[3]` with `--multi`).
+    /// The table's bitmap indexes as their position counts (`[1, 1, 1]` for three
+    /// single-column indexes, `[3]` with `--multi`).
     pub bitmap_positions: Vec<usize>,
-    /// Phase 25 (item A0, decision 17): compactions installed by the table's
-    /// `lsm_compact_all` after the load (0 for `row`, which is not compacted).
+    /// Compactions installed by the table's `lsm_compact_all` after the load (0 for `row`,
+    /// which is not compacted).
     pub compactions_after_load: u64,
 }
 
@@ -3256,7 +3239,7 @@ impl FacetSelPoint {
             .map(|(_, t)| t[0])
     }
 
-    /// The automatic choice's p50 over the fastest forced path's (exit 3's 1.25 × gate).
+    /// The automatic choice's p50 over the fastest forced path's (1.25 × gate).
     pub fn auto_ratio(&self) -> f64 {
         let fastest = self.p50(self.times[0].0).min(self.p50("scan"));
         self.p50("auto").unwrap_or_default().as_secs_f64()
@@ -3285,13 +3268,12 @@ fn facet_sel_table(name: &str) -> rizzdb_core::TableDefInput {
     }
 }
 
-/// Phase 24 item 0b (exit 3, "Measurement"): the selectivity sweep `facet-sel`, on `SimVfs`.
+/// The selectivity sweep `facet-sel`, on `SimVfs`.
 ///
 /// Three tables of `rows` rows each in one LSM engine: `sel_row`, a row table (gated; the
-/// alternative is the row scan), `sel_proj`, the same row table (Phase 25b, decision 15(b):
-/// without its projection, loaded, indexed and compacted as before so the shared cache sees
-/// the same tables, but not swept), and `sel_col`, a column-primary table (gated; the
-/// alternative is the table-columns scan).
+/// alternative is the row scan), `sel_proj`, the same row table (without a projection, loaded,
+/// indexed and compacted so the shared cache sees the same tables, but not swept), and
+/// `sel_col`, a column-primary table (gated; the alternative is the table-columns scan).
 /// Each has bitmap indexes on `sel` (value `k` selects [`FACET_SEL_POINTS`]`[k]` per cent of
 /// the rows for the first six points, value 6 the rest), on `half` (0 or 1, the 50 % point)
 /// and on the counted column `f` (20 values); `r` (0 or 1) is unindexed, for the residual.
@@ -3300,20 +3282,19 @@ fn facet_sel_table(name: &str) -> rizzdb_core::TableDefInput {
 /// Three sweeps per table and point, each with two forced paths and the automatic choice: one
 /// untimed pass per path (whose results must be equal), then per path a warm-up pass and
 /// `iterations` timed passes back to back. The lookup (`SELECT id, f WHERE cond`) through the
-/// planner: `bitmap` (`AccessPath::Index`), `scan` (the table's alternative) and `auto`. Item
-/// 9: the counts without a residual (`rizzdb_query::facets` counting `f` under `cond`):
-/// `bitmap` (`FacetPath::Bitmap`), `scan` (`FacetPath::Scan`) and `auto`; the counts with the
-/// residual `r = 0`: `fetch` (`FacetPath::Fetch`), `scan` and `auto` (item 0b measured both
-/// counts sweeps as the group-by query on the planner's forced paths). Each line also gives
-/// the automatic choice's path, what its estimate costs per call and its p50 over the fastest
-/// forced path's (exit 3's 1.25 × gate). Prints one line per point and each sweep's crossover,
-/// and returns the points.
+/// planner: `bitmap` (`AccessPath::Index`), `scan` (the table's alternative) and `auto`. The
+/// counts without a residual (`rizzdb_query::facets` counting `f` under `cond`): `bitmap`
+/// (`FacetPath::Bitmap`), `scan` (`FacetPath::Scan`) and `auto`; the counts with the residual
+/// `r = 0`: `fetch` (`FacetPath::Fetch`), `scan` and `auto`. Each line also gives the
+/// automatic choice's path, what its estimate costs per call and its p50 over the fastest
+/// forced path's (1.25 × gate). Prints one line per point and each sweep's crossover, and
+/// returns the points.
 ///
-/// Phase 24b item 0 (exit 6): a timed pass times the engine call only (`execute_traced` or
-/// `rizzdb_query::facets`); the conversion of the answer to rows and the result check are
-/// outside it ([`facet_sel_conversions`]). `multi` (`--multi`) builds each table's `sel`,
-/// `half` and `f` as one three-position index (Phase 24b item 10) instead of three
-/// single-column indexes; the sweeps address its positions.
+/// A timed pass times the engine call only (`execute_traced` or `rizzdb_query::facets`); the
+/// conversion of the answer to rows and the result check are outside it
+/// ([`facet_sel_conversions`]). `multi` (`--multi`) builds each table's `sel`, `half` and `f`
+/// as one three-position index instead of three single-column indexes; the sweeps address its
+/// positions.
 ///
 /// # Errors
 ///
@@ -3385,7 +3366,7 @@ pub fn facet_sel(
                 .0
                 .into()
         };
-        // Phase 24b item 10: `--multi`, one three-position index (positions 0, 1, 2).
+        // `--multi`: one three-position index (positions 0, 1, 2).
         let (sel, half, f) = if multi {
             let positions: Vec<rizzdb_core::BitmapColumn> = (1..=3)
                 .map(|c| rizzdb_core::BitmapColumn::plain(ColumnId::new(c)))
@@ -3418,10 +3399,8 @@ pub fn facet_sel(
     }
     engine.settle(SETTLE).expect("the engine settles");
     engine.checkpoint_flushing().expect("checkpoint");
-    // Phase 25 (item A0, decision 17; finding R2-H2): `sel_col` and `sel_proj`'s row tree are
-    // rewritten once (`lsm_compact_all`: every run into level 1 and below), in pre and post,
-    // so post's `sel_col` reads deep groups and pre a settled Phase 15 layout; `sel_row` stays
-    // as Phase 24b measured it (row 27(b)'s repeat).
+    // `sel_col` and `sel_proj`'s row trees are rewritten once (`lsm_compact_all`: every run
+    // into level 1 and below) so `sel_col` reads deep groups; `sel_row` is left as settled.
     let mut compacted: Vec<(&str, u64)> = Vec::new();
     for (kind, name, t, ..) in &tables {
         if *kind != "row" {
@@ -3441,15 +3420,15 @@ pub fn facet_sel(
         started.elapsed()
     );
     println!(
-        "facet-sel timing: the engine call only (execute_traced or rizzdb_query::facets); the conversion to rows and the result check are untimed (Phase 24b item 0); variant: {}",
+        "facet-sel timing: the engine call only (execute_traced or rizzdb_query::facets); the conversion to rows and the result check are untimed; variant: {}",
         if multi {
             "one three-position index per table (--multi)"
         } else {
             "three single-column indexes per table"
         }
     );
-    // Review of items 0a–0b: each table's size against the block cache (whose unit is a
-    // run's data block), so the misses the lines report can be read against it.
+    // Each table's size against the block cache (whose unit is a run's data block), so the
+    // misses the lines report can be read against it.
     let cache_bytes = crate::workload::bench_lsm().cache_bytes();
     for (kind, name, t, ..) in &tables {
         let status = engine.lsm_status(*t).unwrap_or_default();
@@ -3470,10 +3449,10 @@ pub fn facet_sel(
     let tx = engine.begin_read_only();
     for (kind, name, t, sel, half, f) in &tables {
         if *kind == SEL_PROJ_KIND {
-            continue; // Phase 25b (decision 15(b)): not swept
+            continue; // not swept
         }
         let scan_path = AccessPath::TableColumns;
-        // Phase 24b item 10: by position (the one-index `facet_counts` reads position 0).
+        // By position (the one-index `facet_counts` reads position 0).
         let cardinality = |i: IndexColumn, v: i64| {
             tx.facet_counts_filtered(&rizzdb_txn::FacetRequest {
                 rows: None,
@@ -3504,8 +3483,8 @@ pub fn facet_sel(
                 index.position,
                 vec![Value::Int64(value)],
             );
-            // Item 9: the lookup through the planner (forced paths and the automatic choice),
-            // the counts and the counts with the residual through `rizzdb_query::facets`.
+            // Lookup through the planner (forced paths and the automatic choice), counts and
+            // counts with the residual through `rizzdb_query::facets`.
             let counts = FacetQuery::table(name).filter(cond.clone()).count("f");
             let sweeps = [
                 (
@@ -3568,13 +3547,13 @@ pub fn facet_sel(
                         Some(want) => assert_eq!(&got, want, "{name} {sweep} {target}% {label}"),
                     }
                 }
-                // Warm figures (the cost model's). Item 9: the automatic choice alternates pass
-                // by pass with the forced path it takes (its partner), after a warm-up pass
-                // each, so neither gains from running second or from the other forced path's
-                // cache state. When it takes the index path, the scan's warm-up and passes
-                // come after, back to back, so the scan does not evict the blocks the index
-                // path's fetches read (item 0b's timing choice); when it takes the scan, the
-                // index path's passes come first, back to back.
+                // Warm figures (the cost model's): the automatic choice alternates pass by pass
+                // with the forced path it takes (its partner), after a warm-up pass each, so
+                // neither gains from running second or from the other forced path's cache
+                // state. When it takes the index path, the scan's warm-up and passes come
+                // after, back to back, so the scan does not evict the blocks the index path's
+                // fetches read; when it takes the scan, the index path's passes come first,
+                // back to back.
                 let work_now = || {
                     let c = engine.lsm_cache_stats();
                     let l = engine.lsm_stats();
@@ -3582,9 +3561,9 @@ pub fn facet_sel(
                 };
                 let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); paths.len()];
                 let mut totals = vec![[0_u64; 2]; paths.len()];
-                // Phase 24b item 0 (exit 6): only the engine call is timed; the path checks
-                // (forced path without a fallback, the automatic choice's path equal to the
-                // check pass's) run after it, and the answer is dropped unconverted.
+                // Only the engine call is timed; the path checks (forced path without a
+                // fallback, the automatic choice's path equal to the check pass's) run after
+                // it, and the answer is dropped unconverted.
                 let mut timed = |k: usize| {
                     let before = work_now();
                     let (elapsed, answer) = q.timed(&tx, paths[k].1);
@@ -3688,8 +3667,8 @@ pub fn facet_sel(
                         / b.unwrap_or_default().as_secs_f64().max(1e-12)
                 };
                 let auto_ratio = point.auto_ratio();
-                // Review of items 9–10 (M3): the forced path the automatic choice took (its
-                // timing partner) against the other forced path.
+                // The forced path the automatic choice took (its timing partner) against the
+                // other forced path.
                 let (partner, other) = if took_scan {
                     ("scan", index_path)
                 } else {
@@ -3714,7 +3693,7 @@ pub fn facet_sel(
             }
         }
         // What the cache holds after the table's sweeps: its charge per held block against
-        // the run blocks' file bytes above (review of items 0a–0b).
+        // the run blocks' file bytes above.
         let c = engine.lsm_cache_stats();
         #[allow(clippy::cast_precision_loss)]
         let charge = c.bytes as f64 / c.blocks.max(1) as f64;
@@ -3737,7 +3716,7 @@ pub fn facet_sel(
             let last_bitmap = of.iter().rev().find(faster).map(|p| p.target);
             let first_scan = of.iter().find(|p| !faster(p)).map(|p| p.target);
             // Monotonic: every point where the bitmap path is faster lies before every point
-            // where the scan is; otherwise the whole sequence is printed (review of 0a–0b).
+            // where the scan is; otherwise the whole sequence is printed.
             let monotonic = match (last_bitmap, first_scan) {
                 (Some(b), Some(s)) => b < s,
                 _ => true,
@@ -3799,20 +3778,20 @@ enum SelAnswer {
     Facets(rizzdb_txn::FacetCounts, FacetPath),
 }
 
-/// Phase 24b item 0 (exit 6): `SelAnswer::into_rows` conversions, which the timed passes never
-/// make (the test checks the count).
+/// `SelAnswer::into_rows` conversions, which the timed passes never make (the test checks the
+/// count).
 static SEL_CONVERSIONS: AtomicU64 = AtomicU64::new(0);
 
-/// `SelAnswer::into_rows` conversions so far in this process (Phase 24b item 0: only the
-/// untimed result checks convert, three per sweep and point).
+/// `SelAnswer::into_rows` conversions so far in this process (only the untimed result checks
+/// convert, three per sweep and point).
 pub fn facet_sel_conversions() -> u64 {
     SEL_CONVERSIONS.load(Ordering::Relaxed)
 }
 
 impl SelQuery {
-    /// Runs the query on `path` and times only the engine call (Phase 24b item 0, exit 6:
-    /// `execute_traced` or `rizzdb_query::facets`; no conversion and no check in the timed
-    /// span): the elapsed time and the answer.
+    /// Runs the query on `path` and times only the engine call (`execute_traced` or
+    /// `rizzdb_query::facets`; no conversion and no check in the timed span): returns the
+    /// elapsed time and the answer.
     fn timed(&self, tx: &rizzdb_txn::Txn<'_>, path: SelPath) -> (Duration, SelAnswer) {
         match (self, path) {
             (Self::Lookup(q), SelPath::Query(force)) => {

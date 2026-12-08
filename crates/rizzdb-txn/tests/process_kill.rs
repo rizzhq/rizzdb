@@ -1,4 +1,4 @@
-//! Process-kill test on a real directory (Phase 9 spec, exit criterion 5).
+//! Process-kill test on a real directory.
 //!
 //! The test re-executes its own binary as a child (`ROLE_VAR` selects the role). The child
 //! commits single-row upserts on `StdVfs` and records every acknowledged commit timestamp in a
@@ -42,8 +42,8 @@ const KEYS: u64 = 64;
 /// The child checkpoints after every this many commits.
 const CHECKPOINT_EVERY: u64 = 7;
 
-/// The engine of the child and of the parent's reopen. With an LSM storage (Phase 13b exit
-/// criterion 3; Phase 15 criterion 3 for column tables): an LSM or column table with tiny
+/// The engine of the child and of the parent's reopen. With LSM or column storage:
+/// an LSM or column table with tiny
 /// settings and a thread executor, so flushes, compactions and checkpoints of the storage tasks
 /// run constantly beside the commits and kills land in them. Column tables get blocks of at most
 /// 16 entries, so their runs hold several blocks.
@@ -99,8 +99,7 @@ fn key_at(seed: u64, ts: u64) -> i64 {
 }
 
 /// The model: key -> value after every commit up to `visible`. Timestamps 1–3 are
-/// `create_table` and two `create_index` (Phase 25b: the second in place of a projection's
-/// creation).
+/// `create_table` and two `create_index`.
 fn model(seed: u64, visible: u64) -> BTreeMap<i64, i64> {
     (4..=visible)
         .map(|ts| (key_at(seed, ts), ts as i64))
@@ -178,15 +177,14 @@ fn child(root: &Path, seed: u64, storage: RowStorage) -> ! {
         Err(Error::NotADatabase) => Engine::create(vfs, cfg).unwrap(),
         Err(e) => panic!("open: {e:?}"),
     };
-    // The shadow validator checks every committed record (Phase 10 spec, review finding 1).
+    // The shadow validator checks every committed record.
     let mut validator = rizzdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
     let t = match engine.begin().table("kv") {
         Ok(t) => t,
         Err(_) => engine.create_table(kv()).unwrap().0,
     };
     // Two indexes (timestamps 2 and 3), attached before the first commit of every run, so
-    // every kill lands with attached synchronous representations (Phase 11 spec,
-    // "Persistence and recovery impact").
+    // every kill lands with attached synchronous representations.
     if engine.begin().index("kv_k").is_none() {
         engine.create_index("kv_k", t, ColumnId::ZERO).unwrap();
         engine.create_index("kv_v", t, ColumnId::new(1)).unwrap();
@@ -247,7 +245,7 @@ fn process_kill_keeps_acknowledged_commits() {
     process_kill(TEST_NAME, RowStorage::Reference);
 }
 
-/// Phase 13b exit criterion 3: the same with an LSM table (tiny settings, storage tasks on a
+/// The same with an LSM table (tiny settings, storage tasks on a
 /// thread executor), so kills land in flushes, compactions, run-merge installs and
 /// checkpoints on a real directory.
 #[test]
@@ -255,7 +253,7 @@ fn process_kill_keeps_acknowledged_commits_with_lsm() {
     process_kill(TEST_NAME_LSM, RowStorage::Lsm);
 }
 
-/// Phase 15 exit criterion 3: the same with a column-primary table.
+/// The same with a column-primary table.
 #[test]
 fn process_kill_keeps_acknowledged_commits_with_column_tables() {
     process_kill(TEST_NAME_COLUMN, RowStorage::Column);
@@ -340,7 +338,7 @@ fn process_kill(test_name: &str, storage: RowStorage) {
                 .sum();
             runs_seen = runs_seen.max(named);
         }
-        // Phase 14 exit criterion 5: the representations the child's durable manifest persisted
+        // The representations the child's durable manifest persisted
         // are loaded at open, and none falls back for a content reason.
         let persisted: Vec<_> = rizzdb_txn::testing::persisted_derived(&vfs)
             .unwrap()

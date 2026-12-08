@@ -1,7 +1,7 @@
-//! The engine's close (Phase 26 exit 6, ADR-0039 decisions 3 and 4) against the real engine:
-//! commits, stalled commits and task waits after the close, a help step in flight at the close,
-//! a flush that starts between the close and the seal, the gate taken once per thread, and the
-//! directory lock held until the last session and transaction drop.
+//! The engine's close (ADR-0039 decisions 3 and 4) against the real engine: commits, stalled
+//! commits and task waits after the close, a help step in flight at the close, a flush that
+//! starts between the close and the seal, the gate taken once per thread, and the directory
+//! lock held until the last session and transaction drop.
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};

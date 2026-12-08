@@ -1,5 +1,5 @@
-//! Component files (Phase 13a spec, "System component file" and "Full-state table file"): the
-//! system file codec and the streaming full-state table file writer and reader.
+//! Component files: the system file codec and the streaming full-state table file writer and
+//! reader.
 //!
 //! Both are small id-named files (`crate::files`): a 16-byte header, the body and the 32-byte
 //! footer holding the body length, the record or row count and the body CRC. A writer fails
@@ -189,7 +189,7 @@ impl TableFileHeader {
         })
     }
 
-    /// The per-row rules (the Phase 10 chunk contract's row part plus the sequence bound):
+    /// The per-row rules (the chunk contract's row part plus the sequence bound):
     /// `after` the previous row, `sequence < next_sequence`,
     /// `created_at < commit_ts ≤ written_at`.
     fn check_row(
@@ -217,14 +217,13 @@ impl TableFileHeader {
     }
 }
 
-/// Streams a full-state table file `<id>.tbl` (Phase 13a spec, "Full-state table file"):
+/// Streams a full-state table file `<id>.tbl`:
 /// [`TableFileWriter::new`] → [`TableFileWriter::push_chunk`] for every chunk of the table
 /// at `written_at` → [`TableFileWriter::finish`]. Rows are encoded into a buffer that is
 /// appended once it holds [`WRITE_BUFFER`] bytes, so the writer holds at most one chunk (the
-/// caller's) and `WRITE_BUFFER` plus one row of encoded bytes ([`TableFileWriter::max_buffered`],
-/// exit criterion 9).
+/// caller's) and `WRITE_BUFFER` plus one row of encoded bytes ([`TableFileWriter::max_buffered`]).
 ///
-/// The Phase 10 chunk contract is checked while writing: rows strictly ascending and after
+/// The chunk contract is checked while writing: rows strictly ascending and after
 /// the chunk's start, `sequence < next_sequence`, `commit_ts` within
 /// `(created_at, written_at]`, resume points advancing past every row returned. A violation
 /// fails with `CheckpointCorrupted` naming the file and poisons the writer, so no
@@ -419,7 +418,7 @@ impl TableFileWriter {
     }
 }
 
-/// Streams the rows of a full-state table file (Phase 13a spec, "Streaming reader"). `open`
+/// Streams the rows of a full-state table file. `open`
 /// verifies the envelope (reference, footer, header) and the body's fixed fields against the
 /// manifest entry and the catalog; [`TableFileReader::next_row`] reads the body in
 /// [`READ_SLICE`] slices and checks every row; the body CRC, the row count and the body length
@@ -602,7 +601,7 @@ impl TableFileReader {
                     if let Err(e) = self.header.check_row(self.last, row_id, ts) {
                         return Err(self.fail(format!("row {row_no}: {e}")));
                     }
-                    // Phase 16: a row stored before an ADD is short and one stored before a
+                    // A row stored before an ADD is short and one stored before a
                     // DROP holds a value in the dropped slot; checked as the definition reads it.
                     if row.values().len() > self.def.columns.len() {
                         return Err(self.fail(format!(

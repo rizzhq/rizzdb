@@ -1,4 +1,4 @@
-//! Opening the engine (Phase 19 split of `lib.rs`): [`EngineInner::from_parts`] and the
+//! Opening the engine: [`EngineInner::from_parts`] and the
 //! construction of table authorities, new or from their manifest components.
 
 use rizzdb_core::{Error, Result, TableDef, TableId, Timestamp};
@@ -18,7 +18,7 @@ use crate::{
 };
 use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 
-/// Phase 15: a manifest component that does not match the catalog's storage of its table.
+/// A manifest component that does not match the catalog's storage of its table.
 pub(crate) fn component_mismatch(def: &TableDef, kind: &str) -> Error {
     Error::CheckpointCorrupted {
         file: "manifest".to_owned(),
@@ -58,11 +58,11 @@ impl EngineInner {
             attach,
             last_mutation,
         } = recovered;
-        // Phase 26 (ADR-0036 decision 3): the manifest's volume rule.
+        // The manifest's volume rule (ADR-0036 decision 3).
         checkpointer.set_roll_min(config.lsm.manifest_roll_min);
         let mut authorities = tables;
         let meta = durable.meta().clone();
-        // Phase 20: the WAL was synced through the recovered (or created) state.
+        // The WAL was synced through the recovered (or created) state.
         debug_assert_eq!(durable.synced_through(), meta.visible_ts);
         let sync_point = durable.sync_point().ok();
         let wal_spare = durable.wal_spare_maker();
@@ -107,7 +107,7 @@ impl EngineInner {
                     version: r.catalog_version,
                     def: def.clone(),
                 }),
-                // Phase 16: the table's definition from this record on.
+                // The table's definition from this record on.
                 CatalogChange::AlterTable { table, .. } => {
                     let (def, _) = history
                         .table_at(*table, r.commit_ts)
@@ -118,8 +118,8 @@ impl EngineInner {
                         def: def.clone(),
                     });
                 }
-                // Phase 23 (ADR-0030): readiness and drops. The representation of a dropped
-                // index is never built (`DurableMeta::bitmap_indexes`).
+                // Readiness and drops (ADR-0030). The representation of a dropped index is
+                // never built (`DurableMeta::bitmap_indexes`).
                 CatalogChange::IndexReady { index } => {
                     store.catalog.add_lifecycle(LifecycleEntry {
                         commit_ts: r.commit_ts,
@@ -137,8 +137,8 @@ impl EngineInner {
                     version: r.catalog_version,
                     change: Lifecycle::DropTable(*table),
                 }),
-                // Phase 25b: the format of a history with a projection's change (payload 5) is
-                // refused at its manifest (v6), and payload 6 has no such change.
+                // The format of a history with a projection's change (payload 5) is refused at
+                // its manifest (v6), and payload 6 has no such change.
                 other => unreachable!("engine bug: catalog change {other:?} has no engine form"),
             }
         }
@@ -146,16 +146,15 @@ impl EngineInner {
             authorities.is_empty(),
             "every authority is a table of the history"
         );
-        // Phase 14 recovery step 7 (code review of item 5a, M1): the tables' last-mutation
-        // timestamps start at the last replayed commit that mutated them, before any storage
-        // task, checkpoint or `RepPersist` exists.
+        // Recovery step 7: the tables' last-mutation timestamps start at the last replayed
+        // commit that mutated them, before any storage task, checkpoint or `RepPersist` exists.
         for (table, ts) in last_mutation {
             if let Some(t) = store.tables.get(&table) {
                 t.note_mutation(ts);
             }
         }
         // Recovery's re-persist is done (or the database was just created): durable flush
-        // installs may start (Phase 13b, review 13b-3.2).
+        // installs may start.
         for storage in store.tables.values().filter_map(|t| t.storage()) {
             storage.start_storage();
         }
@@ -181,10 +180,10 @@ impl EngineInner {
             })
             .collect();
         let inject_rep_panic = config.test_inject_rep_panic();
-        // Phase 14 recovery step 7 (P4, ADR-0016 note): every loaded writer is attached before
-        // anything can commit, in the Phase 11 attach order (root → `Attached` → `applied =
-        // visible_ts`), with its `RepPersist` describing its entry in the current manifest
-        // (`replay_wal = 0`, the current epoch); no subscription, no catch-up.
+        // Recovery step 7 (P4, ADR-0016 note): every loaded writer is attached before anything
+        // can commit, in the standard attach order (root → `Attached` → `applied = visible_ts`),
+        // with its `RepPersist` describing its entry in the current manifest (`replay_wal = 0`,
+        // the current epoch); no subscription, no catch-up.
         let mut sync = rizzdb_index::sync_rep::SyncReps::new(inject_rep_panic);
         for (mut writer, persisted) in attach {
             let control = writer.control();
@@ -196,7 +195,7 @@ impl EngineInner {
             sync.insert(writer);
         }
         drop(sync.take_retired());
-        // Phase 30b (ADR-0042 decision 1): who runs the tasks.
+        // Who runs the tasks (ADR-0042 decision 1).
         let (executor, owned_executor): (Option<std::sync::Arc<dyn crate::Executor>>, bool) =
             match std::mem::replace(&mut config.maintenance, crate::Maintenance::Manual) {
                 crate::Maintenance::Background { workers } => (
@@ -317,7 +316,7 @@ impl EngineInner {
     ///
     /// # Errors
     ///
-    /// `Unsupported` for an LSM table under `RowStorage::Reference` (Phase 13b: a table created
+    /// `Unsupported` for an LSM table under `RowStorage::Reference` (a table created
     /// in a replayed tail keeps its kind, and the reference configuration cannot open it).
     pub(crate) fn new_authority(
         config: &EngineConfig,
@@ -380,13 +379,12 @@ impl EngineInner {
         Ok(std::sync::Arc::new(with_read_faults(config, &name, table)))
     }
 
-    /// Recovery (Phase 13a spec, "Authority trait", `open`): the authority of a table whose
-    /// component is `component`. A full-state entry (13a's `CreateTable` records have
-    /// `kind_version` 1: the reference authority, or the columnar test authority for a table
-    /// `config.test.columnar_tables` names) streams its rows from its `.tbl` file
-    /// ([`TableFileReader`]: file and row checks, `body_crc` before the authority is returned);
-    /// coverage `[replay_from, replay_from]`, `next_sequence` from the entry, `component()` the
-    /// entry. An LSM entry (Phase 13b) opens every run it names.
+    /// Recovery: the authority of a table whose component is `component`. A full-state entry
+    /// (`CreateTable` records with `kind_version` 1: the reference authority, or the columnar
+    /// test authority for a table `config.test.columnar_tables` names) streams its rows from
+    /// its `.tbl` file ([`TableFileReader`]: file and row checks, `body_crc` before the
+    /// authority is returned); coverage `[replay_from, replay_from]`, `next_sequence` from the
+    /// entry, `component()` the entry. An LSM entry opens every run it names.
     ///
     /// # Errors
     ///
@@ -472,7 +470,7 @@ impl EngineInner {
 }
 
 /// `table`, wrapped in the read-fault injector of `TestHooks::read_faults` if that names it
-/// (only with the `testing` feature; Phase 29a).
+/// (only with the `testing` feature).
 #[inline]
 fn with_read_faults(config: &EngineConfig, name: &str, table: Table) -> Table {
     #[cfg(feature = "testing")]
@@ -485,7 +483,7 @@ fn with_read_faults(config: &EngineConfig, name: &str, table: Table) -> Table {
 }
 
 /// The reference authority with its apply checks off under `TestHooks::break_uniqueness`
-/// (only with the `testing` feature; Phase 29a).
+/// (only with the `testing` feature).
 #[inline]
 fn with_apply_checks(config: &EngineConfig, a: RefAuthority) -> RefAuthority {
     #[cfg(feature = "testing")]

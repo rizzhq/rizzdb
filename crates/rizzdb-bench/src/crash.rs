@@ -1,43 +1,40 @@
-//! The crash loop (Phase 7 spec, "Crash loop"): a deterministic single driver runs transactions
-//! and maintenance until a halt, the file system crashes, the engine recovers and continues.
-//! Each recovery must land on the last acknowledged commit `A`, or on `A + 1` when the commit in
-//! flight had an unknown outcome; contents are compared by key (RowIds of lost inserts may
-//! differ), and the rebuilt index must answer like the row store (Phase 25b: the projection
-//! `items_p` is deleted; the forced table-columns aggregate is checked instead, and a second
+//! The crash loop: a deterministic single driver runs transactions and maintenance until a halt,
+//! the file system crashes, the engine recovers and continues. Each recovery must land on the
+//! last acknowledged commit `A`, or on `A + 1` when the commit in flight had an unknown outcome;
+//! contents are compared by key (RowIds of lost inserts may differ), and the rebuilt index must
+//! answer like the row store (the forced table-columns aggregate is also checked, and a second
 //! bitmap index, `items_id` banded on `id`, is the second persisted representation of `items`:
 //! it equals a fresh build and its band counts equal the recovered keys').
 //!
-//! With `--storage lsm` (Phase 13b exit criterion 3) the table is an LSM table with tiny
-//! settings (memtable 4 KiB, run target 16 KiB, L0 trigger 2), the driver also runs storage
-//! steps (`maintain`, `maintain_storage`; commits and GC land between flush and compaction
-//! steps), and after **every install** (each new durable manifest: flushes, compactions,
-//! lease extensions, checkpoints, re-persists) the content check reads what a crash keeps:
-//! every table's rows from its component alone (a full-state file, or an LSM entry's runs
-//! without memtable or WAL) at its replay point must equal the shadow validator's state there
-//! (`ShadowValidator::state_at`).
+//! With `--storage lsm`, the table is an LSM table with tiny settings (memtable 4 KiB, run
+//! target 16 KiB, L0 trigger 2), the driver also runs storage steps (`maintain`,
+//! `maintain_storage`; commits and GC land between flush and compaction steps), and after
+//! **every install** (each new durable manifest: flushes, compactions, lease extensions,
+//! checkpoints, re-persists) the content check reads what a crash keeps: every table's rows from
+//! its component alone (a full-state file, or an LSM entry's runs without memtable or WAL) at
+//! its replay point must equal the shadow validator's state there (`ShadowValidator::state_at`).
 //!
-//! Phase 21 (ADR-0024: a commit applies only to the tables it touches): besides `items`, the
-//! database has a hot side table that about a third of the driver's commits also write (a
-//! multi-table transaction, one row keyed by the commit's timestamp), with an index of its
-//! own, and a cold table written once at setup and never again. Every recovery checks both:
-//! the side table holds exactly the side rows of the recovered prefix (keys and values), its
-//! index answers like them, the cold table holds its one row; the install and checkpoint
-//! content checks compare every table.
+//! Per ADR-0024 (a commit applies only to the tables it touches), besides `items`, the database
+//! has a hot side table that about a third of the driver's commits also write (a multi-table
+//! transaction, one row keyed by the commit's timestamp), with an index of its own, and a cold
+//! table written once at setup and never again. Every recovery checks both: the side table holds
+//! exactly the side rows of the recovered prefix (keys and values), its index answers like them,
+//! the cold table holds its one row; the install and checkpoint content checks compare every
+//! table.
 //!
-//! Phase 22 (item 8d): half of the driver's `items` updates are patches
-//! (`Txn::update_columns` of the changed slots), and a fifth of its commits write the
-//! `lines` table, keyed `(order, line)` with `Decimal`, `Date` and `Timestamp` columns: two
-//! lines keyed by the commit's timestamp, or a patch of an earlier line. Every recovery checks
-//! `lines` by key order, point reads and a prefix range against the recovered prefix of those
-//! writes (Phase 25b: no representation is rebuilt at a patch in its derived-only replay; the
-//! projection that was, decision 10, is deleted).
+//! Half of the driver's `items` updates are patches (`Txn::update_columns` of the changed
+//! slots), and a fifth of its commits write the `lines` table, keyed `(order, line)` with
+//! `Decimal`, `Date` and `Timestamp` columns: two lines keyed by the commit's timestamp, or a
+//! patch of an earlier line. Every recovery checks `lines` by key order, point reads and a
+//! prefix range against the recovered prefix of those writes (no representation is rebuilt at a
+//! patch in its derived-only replay).
 //!
-//! Phase 23 (item 11): the setup adds a non-unique ordered `items(category, value)` and a unique
-//! `lines(price)`, and a separate stream creates and drops a run-time ordered index (one of
-//! three, a unique build that fails among them) whose builds advance in `maintain()`. After
-//! every recovery each ready ordered index equals a fresh build of its recovered table.
-//! [`build_crash_points`] halts at every operation of one build (each build step), recovers and
-//! checks the resumed build and the orphan scan.
+//! The setup adds a non-unique ordered `items(category, value)` and a unique `lines(price)`, and
+//! a separate stream creates and drops a run-time ordered index (one of three, a unique build
+//! that fails among them) whose builds advance in `maintain()`. After every recovery each ready
+//! ordered index equals a fresh build of its recovered table. [`build_crash_points`] halts at
+//! every operation of one build (each build step), recovers and checks the resumed build and the
+//! orphan scan.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -62,8 +59,7 @@ use crate::workload::{INDEX, engine_config, setup};
 #[derive(Debug, Default)]
 pub struct CrashStats {
     /// Installs whose durable content was checked: new manifests with at least one table
-    /// compared (agent code review of 13b item 7: checks that compared nothing are counted
-    /// in `installs_not_compared`).
+    /// compared (checks that compared nothing are counted in `installs_not_compared`).
     pub installs_checked: usize,
     /// New manifests whose every table's replay point was below the validator's history (no
     /// table compared).
@@ -75,7 +71,7 @@ pub struct CrashStats {
     pub flushes: u64,
     /// Compactions installed (LSM storage only).
     pub compactions: u64,
-    /// Phase 26 (review of 26a/4): of `compactions`, intra-L0 merges (ADR-0037 rules 2 and 3).
+    /// Of `compactions`, intra-L0 merges (ADR-0037 rules 2 and 3).
     pub intra_l0_merges: u64,
     /// Crash/recover iterations.
     pub iterations: usize,
@@ -93,60 +89,59 @@ pub struct CrashStats {
     pub interleaved_commits: usize,
     /// Recoveries that re-persisted (each checked for content equality like a checkpoint).
     pub repersists: usize,
-    /// Phase 14 content equality (exit criterion 2): persisted index files decoded
-    /// and checked against the shadow state at their `written_at`, after every checkpoint and
-    /// every recovery (the files it loaded or its re-persist wrote).
+    /// Content equality: persisted index files decoded and checked against the shadow state at
+    /// their `written_at`, after every checkpoint and every recovery (the files it loaded or its
+    /// re-persist wrote).
     pub derived_files_checked: usize,
     /// Recoveries whose chosen manifest had persisted derived entries; each loaded exactly
-    /// those representations and attached them at open (exit criterion 5, asserted).
+    /// those representations and attached them at open (asserted).
     pub recoveries_loading: usize,
     /// Representations loaded at those recoveries.
     pub representations_loaded: usize,
-    /// Phase 20: commits acknowledged as `Durability::Async`.
+    /// Commits acknowledged as `Durability::Async`.
     pub async_commits: usize,
-    /// Phase 20: recoveries below the last acknowledged commit (acknowledged `Async` commits
-    /// lost, only together with every later one).
+    /// Recoveries below the last acknowledged commit (acknowledged `Async` commits lost, only
+    /// together with every later one).
     pub async_lost: usize,
-    /// Phase 20: recoveries that found a torn group (valid frames after the tear).
+    /// Recoveries that found a torn group (valid frames after the tear).
     pub torn_groups: usize,
-    /// Phase 22: `lines` rows checked after recoveries (composite keys, new types, patches).
+    /// `lines` rows checked after recoveries (composite keys, new types, patches).
     pub lines_checked: usize,
-    /// Phase 22: acknowledged `items` patches (`Txn::update_columns`).
+    /// Acknowledged `items` patches (`Txn::update_columns`).
     pub item_patches: usize,
-    /// Phase 22: acknowledged commits that inserted `lines` rows.
+    /// Acknowledged commits that inserted `lines` rows.
     pub line_inserts: usize,
-    /// Phase 22: acknowledged `lines` patches.
+    /// Acknowledged `lines` patches.
     pub line_patches: usize,
-    /// Phase 23 (item 11): ordered-index creates and drops the driver committed during the
-    /// run (`DDL_NAME`), and unique builds that failed over duplicates.
+    /// Ordered-index creates the driver committed during the run (`DDL_NAME`).
     pub index_creates: usize,
-    /// Phase 23: drops of the driver's run-time index.
+    /// Drops of the driver's run-time index.
     pub index_drops: usize,
-    /// Phase 23: unique builds that ended in `UniqueViolation` (and dropped the index).
+    /// Unique builds that ended in `UniqueViolation` (and dropped the index).
     pub unique_build_failures: usize,
-    /// Phase 23: halts that hit a maintenance round while a build was in each step (0 start,
-    /// 1 scan with its chunk spills, 2 install with the merge, 3 flag, 4 validation, 5
-    /// `IndexReady`), counted once per building index.
+    /// Halts that hit a maintenance round while a build was in each step (0 start, 1 scan with
+    /// its chunk spills, 2 install with the merge, 3 flag, 4 validation, 5 `IndexReady`),
+    /// counted once per building index.
     pub build_halts: [usize; 6],
-    /// Phase 23: builds a recovery found unfinished (resumed by `start_index_builds`).
+    /// Builds a recovery found unfinished (resumed by `start_index_builds`).
     pub builds_resumed: usize,
-    /// Phase 23: side inserts refused by a building unique `side(v)` (`UniqueViolation`).
+    /// Side inserts refused by a building unique `side(v)` (`UniqueViolation`).
     pub unique_refusals: usize,
-    /// Phase 24b (review of items 5–6): acknowledged side updates (of `v`, of `w`, or both)
-    /// and deletes, so codes change at both positions of `side_v` and `w` crosses bands.
+    /// Acknowledged side updates (of `v`, of `w`, or both), so codes change at both positions of
+    /// `side_v` and `w` crosses bands.
     pub side_updates: usize,
     /// Side deletes acknowledged.
     pub side_deletes: usize,
     /// Recoveries that loaded `side_v` (two positions, one banded) from its index file.
     pub side_v_loaded: usize,
-    /// Phase 25b (review of items B1–B2): recoveries that loaded both representations of
-    /// `items` (`items_category` and `items_id`) from their files.
+    /// Recoveries that loaded both representations of `items` (`items_category` and `items_id`)
+    /// from their files.
     pub items_both_loaded: usize,
-    /// Phase 23: ready ordered indexes checked against a fresh build after recoveries.
+    /// Ready ordered indexes checked against a fresh build after recoveries.
     pub ordered_checked: usize,
-    /// Phase 23: entries of those indexes checked.
+    /// Entries of those indexes checked.
     pub ordered_entries_checked: usize,
-    /// Phase 26 (item 26b/5): backups the driver started (the backup stream).
+    /// Backups the driver started (the backup stream).
     pub backups: usize,
     /// Backups whose destination, crashed, opened as a complete backup and recovered to `T`
     /// with the model's state at `T` (rows, indexes, side and `lines` tables).
@@ -164,8 +159,8 @@ pub struct CrashStats {
 type FileStates =
     BTreeMap<Timestamp, BTreeMap<rizzdb_core::TableId, rizzdb_txn::testing::TableRows>>;
 
-/// Phase 14 content equality after a checkpoint or a re-persist: every persisted derived file
-/// of the durable manifest decodes to the shadow state at its `written_at`
+/// Content equality after a checkpoint or a re-persist: every persisted derived file of the
+/// durable manifest decodes to the shadow state at its `written_at`
 /// ([`rizzdb_txn::testing::check_derived_files_with`]); the states of the files it holds are
 /// kept for later checks.
 fn check_derived(
@@ -220,7 +215,7 @@ fn recovered_entries(
     (recovered, persisted)
 }
 
-/// Exit criterion 5's forbidden fallbacks ([`rizzdb_txn::testing::CONTENT_FALLBACKS`]).
+/// Asserts that no forbidden fallback occurred ([`rizzdb_txn::testing::CONTENT_FALLBACKS`]).
 fn assert_no_content_fallback(engine: &Engine) {
     let fallbacks = rizzdb_txn::testing::content_fallbacks(engine.recovery_report());
     assert!(fallbacks.is_empty(), "rebuilt after a crash: {fallbacks:?}");
@@ -228,7 +223,7 @@ fn assert_no_content_fallback(engine: &Engine) {
 
 type Contents = HashMap<i64, (Arc<str>, Option<i64>)>;
 
-/// What a backup's restore must hold (Phase 26, item 26b/5): the model at `T`.
+/// What a backup's restore must hold: the model at `T`.
 struct BackupModel<'a> {
     ts: Timestamp,
     contents: Contents,
@@ -247,10 +242,10 @@ struct LoopTables<'a> {
     ordered: &'a [rizzdb_core::IndexId],
 }
 
-/// Phase 26 (item 26b/5, exit 8's crash safety): crashes `dest` and opens it. It is refused as
-/// an interrupted backup (`ManifestMissing` or `NotADatabase`; only if the backup failed), or
-/// it is a complete backup: recovered to exactly `T`, with the model's rows, representations,
-/// side and `lines` tables, and ready ordered indexes equal to fresh builds.
+/// Backup crash safety: crashes `dest` and opens it. It is refused as an interrupted backup
+/// (`ManifestMissing` or `NotADatabase`; only if the backup failed), or it is a complete backup:
+/// recovered to exactly `T`, with the model's rows, representations, side and `lines` tables,
+/// and ready ordered indexes equal to fresh builds.
 fn check_backup_restore(
     dest: &SimVfs,
     crash_seed: u64,
@@ -366,7 +361,7 @@ fn check_representations(engine: &Engine, expected: &Contents) {
             .collect();
         assert_eq!(&found, keys, "index lookup of {cat} after recovery");
     }
-    // Phase 24 item 7 (exit 6): filtered counts over the category index.
+    // Filtered counts over the category index.
     let mut values: Vec<Value> = per_category
         .keys()
         .map(|c| Value::Text(c.clone()))
@@ -375,11 +370,10 @@ fn check_representations(engine: &Engine, expected: &Contents) {
     check_filtered_counts(&tx, ITEMS, INDEX, 1, &values, ts.get());
 }
 
-/// Phase 24 item 7 (exit 6): after a recovery, `facet_counts_filtered` over `index` (on slot
-/// `column` of `table`) with a random filter and a random selection on that index, each of
-/// 1–3 of `values` (seeded by `seed`), equals counting the row store's rows at the same
-/// snapshot: `matched` under both, and the index's counts under the filter alone (its own
-/// selection is excluded).
+/// After a recovery, `facet_counts_filtered` over `index` (on slot `column` of `table`) with a
+/// random filter and a random selection on that index, each of 1–3 of `values` (seeded by
+/// `seed`), equals counting the row store's rows at the same snapshot: `matched` under both, and
+/// the index's counts under the filter alone (its own selection is excluded).
 fn check_filtered_counts(
     tx: &rizzdb_txn::Txn<'_>,
     table: rizzdb_core::TableId,
@@ -423,22 +417,22 @@ fn check_filtered_counts(
     );
 }
 
-/// The crash driver's write-stall timeout (review of items B1–B2): a stall before the halt is
-/// waited out this long on the real clock, so help steps slowed by a loaded machine no longer
-/// end a run in `WriteStalled` (LSM seed 808 did with one second), while a stall that never
-/// clears still fails the run. After the halt [`HaltClock`] runs [`HALT_SPEEDUP`] times as fast.
+/// The crash driver's write-stall timeout: a stall before the halt is waited out this long on
+/// the real clock, so help steps slowed by a loaded machine do not end a run in `WriteStalled`,
+/// while a stall that never clears still fails the run. After the halt [`HaltClock`] runs
+/// [`HALT_SPEEDUP`] times as fast.
 const DRIVER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How much faster the [`HaltClock`] runs after the halt: a stalled commit then times out in
-/// 0.3 s of real time (before, the one-second timeout did), and the read-write pin limit (15
-/// minutes) is 4.5 s away, far beyond a run's last operations after its halt.
+/// 0.3 s of real time, and the read-write pin limit (15 minutes) is 4.5 s away, far beyond a
+/// run's last operations after its halt.
 const HALT_SPEEDUP: u64 = 200;
 
-/// The crash driver's clock (review of items B1–B2): the system clock until the engine's
-/// device halts, then [`HALT_SPEEDUP`] times as fast from the moment it first saw the halt
-/// (so it never goes back). After the halt every help step of a stalled commit fails for
-/// good, and the commit would wait out the whole timeout (an engine is poisoned only once it
-/// writes the WAL); nothing after the halt is durable.
+/// The crash driver's clock: the system clock until the engine's device halts, then
+/// [`HALT_SPEEDUP`] times as fast from the moment it first saw the halt (so it never goes back).
+/// After the halt every help step of a stalled commit fails for good, and the commit would wait
+/// out the whole timeout (an engine is poisoned only once it writes the WAL); nothing after the
+/// halt is durable.
 struct HaltClock {
     system: rizzdb_txn::SystemClock,
     vfs: SimVfs,
@@ -468,8 +462,7 @@ impl rizzdb_txn::Clock for HaltClock {
 
 /// The crash loop's engine over `vfs`: small WAL segments, so rollovers (and segment deletions
 /// by checkpoint cleanup) happen often, and checkpoints read in chunks of 64 rows, so commits
-/// interleave with them (Phase 10 spec, checkpoint/WAL interleaving); the [`HaltClock`] of
-/// `vfs`.
+/// interleave with them (checkpoint/WAL interleaving); uses the [`HaltClock`] of `vfs`.
 fn crash_config(storage: RowStorage, preallocate: bool, vfs: &SimVfs) -> EngineConfig {
     let mut config = engine_config(None);
     config.clock = Arc::new(HaltClock {
@@ -477,7 +470,7 @@ fn crash_config(storage: RowStorage, preallocate: bool, vfs: &SimVfs) -> EngineC
         vfs: vfs.clone(),
         halted_at: std::sync::OnceLock::new(),
     });
-    // Phase 20 exit 6: preallocated (zero-filled) WAL segments.
+    // Preallocated (zero-filled) WAL segments.
     config.wal_preallocation = if preallocate {
         rizzdb_txn::WalPreallocation::On
     } else {
@@ -493,7 +486,7 @@ fn crash_config(storage: RowStorage, preallocate: bool, vfs: &SimVfs) -> EngineC
         // which the `HaltClock` then runs through fast (a `WriteStalled` ends the run like a
         // failed commit).
         stall_timeout: DRIVER_STALL_TIMEOUT,
-        // Phase 23: a small sort buffer, so builds over `items` spill chunks.
+        // Small sort buffer, so builds over `items` spill chunks.
         backfill_buffer_bytes: 4 << 10,
         // Not `default()`: the tuned seeds stay valid under `RIZZDB_LSM_TINY=1`.
         ..LsmConfig::standard()
@@ -502,7 +495,7 @@ fn crash_config(storage: RowStorage, preallocate: bool, vfs: &SimVfs) -> EngineC
     config
 }
 
-/// The side and cold tables (Phase 21): two `Int64` columns, primary key `k`.
+/// The side and cold tables: two `Int64` columns, primary key `k`.
 fn small_table(name: &str) -> rizzdb_core::TableDefInput {
     let col = |name: &str| rizzdb_core::ColumnDef {
         name: name.to_owned(),
@@ -516,9 +509,8 @@ fn small_table(name: &str) -> rizzdb_core::TableDefInput {
     }
 }
 
-/// Phase 25b (review of items B1–B2): the second persisted representation of `items`, in
-/// place of the projection `items_p`: a bitmap index on `id` banded at [`items_id_bounds`], so
-/// a checkpoint decides two representations of one table again.
+/// The second persisted representation of `items`: a bitmap index on `id` banded at
+/// [`items_id_bounds`], so a checkpoint decides two representations of one table.
 const ITEMS_ID_INDEX: &str = "items_id";
 
 /// The bounds of `items_id`'s bands for a loop over `rows` loaded rows (four bands: the first
@@ -602,7 +594,7 @@ fn check_items_id_index(
     );
 }
 
-/// The side and cold tables and the side table's index (Phase 21).
+/// The side and cold tables and the side table's index.
 #[derive(Clone, Copy)]
 struct SideTables {
     side: rizzdb_core::TableId,
@@ -612,8 +604,8 @@ struct SideTables {
 
 /// Values of the side table's indexed column `v`: the key modulo this.
 const SIDE_VALUES: i64 = 7;
-/// Phase 24b item 6: values of the side table's `w`, the key modulo this, banded at
-/// [`SIDE_W_BOUNDS`] in `side_v`'s second position.
+/// Values of the side table's `w`, the key modulo this, banded at [`SIDE_W_BOUNDS`] in
+/// `side_v`'s second position.
 const SIDE_W_VALUES: i64 = 13;
 /// The bounds of `w`'s bands in `side_v` (bands 0, 1, 2).
 const SIDE_W_BOUNDS: [i64; 2] = [3, 10];
@@ -632,9 +624,8 @@ fn ts_key(ts: rizzdb_core::Timestamp) -> i64 {
     i64::try_from(ts.get()).expect("timestamp fits i64")
 }
 
-/// Phase 24b (review of items 5–6): one commit's side write, by commit timestamp: an insert of
-/// [`side_row`] of the timestamp, an update of an earlier key (`v`, `w` or both; `None`: kept),
-/// or its delete.
+/// One commit's side write, by commit timestamp: an insert of [`side_row`] of the timestamp, an
+/// update of an earlier key (`v`, `w` or both; `None`: kept), or its delete.
 #[derive(Clone, Copy, Debug)]
 enum SideWrite {
     Insert,
@@ -663,7 +654,7 @@ fn side_state(writes: &BTreeMap<i64, SideWrite>) -> BTreeMap<i64, (i64, i64)> {
     rows
 }
 
-/// Phase 24b item 6: the side table, `(k, v, w)`.
+/// The side table, `(k, v, w)`.
 fn side_table() -> rizzdb_core::TableDefInput {
     let mut def = small_table("side");
     def.columns.push(rizzdb_core::ColumnDef {
@@ -674,14 +665,13 @@ fn side_table() -> rizzdb_core::TableDefInput {
     def
 }
 
-/// Creates the side and cold tables and the side index, and writes the cold table's only row
-/// (Phase 21).
+/// Creates the side and cold tables and the side index, and writes the cold table's only row.
 fn setup_side_tables(engine: &Engine) -> SideTables {
     let (side, _) = engine.create_table(side_table()).expect("side table");
     let (cold, _) = engine
         .create_table(small_table("cold"))
         .expect("cold table");
-    // Phase 24b item 6: two positions, `v` and `w` banded.
+    // Two positions: `v` and `w` banded.
     let bands = rizzdb_core::Bands::new(
         rizzdb_core::DataType::Int64,
         SIDE_W_BOUNDS.iter().map(|b| Value::Int64(*b)).collect(),
@@ -718,10 +708,10 @@ fn cold_row() -> rizzdb_core::Row {
     rizzdb_core::Row::new(vec![Value::Int64(0), Value::Int64(7)])
 }
 
-/// The side table's rows and index, and the cold table's rows, after a recovery. Phase 24b
-/// item 6: the recovered `side_v` equals a fresh build at both positions (its whole image
-/// but `lower`, and its bit counters; `Engine::check_bitmap_index_fresh`). `side` is the
-/// expected live rows `k → (v, w)` ([`side_state`]).
+/// The side table's rows and index, and the cold table's rows, after a recovery. The recovered
+/// `side_v` equals a fresh build at both positions (its whole image except `lower`, and its bit
+/// counters; `Engine::check_bitmap_index_fresh`). `side` is the expected live rows `k → (v, w)`
+/// ([`side_state`]).
 fn check_side_tables(engine: &Engine, t: SideTables, side: &BTreeMap<i64, (i64, i64)>) {
     let ts = engine.visible_ts();
     assert!(
@@ -763,7 +753,7 @@ fn check_side_tables(engine: &Engine, t: SideTables, side: &BTreeMap<i64, (i64, 
             .collect();
         assert_eq!(found, want, "side index lookup of {v} at {ts}");
     }
-    // Phase 24 item 7 (exit 6): filtered counts over `side_v` (one value no row holds).
+    // Filtered counts over `side_v` (one value no row holds).
     let values: Vec<Value> = (0..=SIDE_VALUES).map(Value::Int64).collect();
     check_filtered_counts(&tx, t.side, t.side_index, 1, &values, ts.get() ^ 0x5eed);
     check_side_band_counts(&tx, t, ts.get() ^ 0xba4d);
@@ -776,11 +766,11 @@ fn check_side_tables(engine: &Engine, t: SideTables, side: &BTreeMap<i64, (i64, 
     assert_eq!(rows, vec![cold_row()], "cold table at {ts}");
 }
 
-/// Phase 24b item 9 (exit 7): after a recovery, `facet_counts_filtered` over both positions
-/// of `side_v`, with a random filter on `v` (position 0; 1–3 values, one may hold no row) and a
-/// random band selection on `w` (position 1; 1–2 of bands 0..=2), counting both positions,
-/// equals counting the row store's rows at the same snapshot, with bands from the check's own
-/// bound search; `FacetCounts::bands` gives `w`'s bounds.
+/// After a recovery, `facet_counts_filtered` over both positions of `side_v`, with a random
+/// filter on `v` (position 0; 1–3 values, one may hold no row) and a random band selection on
+/// `w` (position 1; 1–2 of bands 0..=2), counting both positions, equals counting the row
+/// store's rows at the same snapshot, with bands from the check's own bound search;
+/// `FacetCounts::bands` gives `w`'s bounds.
 fn check_side_band_counts(tx: &rizzdb_txn::Txn<'_>, t: SideTables, seed: u64) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let filter: Vec<i64> = (0..rng.random_range(1..=3))
@@ -844,10 +834,10 @@ fn check_side_band_counts(tx: &rizzdb_txn::Txn<'_>, t: SideTables, seed: u64) {
     );
 }
 
-/// Phase 22 item 8d: the order-lines table `lines(order Int64, line Int64, price Decimal(12,2),
-/// day Date, at Timestamp NULL)` keyed `(order, line)` (a composite key of new types' table),
-/// which about a fifth of the driver's commits write: two lines keyed by the commit's timestamp
-/// and, from another fifth, a patch of an earlier line's price and timestamp.
+/// The order-lines table `lines(order Int64, line Int64, price Decimal(12,2), day Date, at
+/// Timestamp NULL)` keyed `(order, line)` (a composite key table with decimal/date/timestamp
+/// columns), which about a fifth of the driver's commits write: two lines keyed by the commit's
+/// timestamp and, from another fifth, a patch of an earlier line's price and timestamp.
 fn lines_table() -> rizzdb_core::TableDefInput {
     let col = |name: &str, data_type, nullable| rizzdb_core::ColumnDef {
         name: name.to_owned(),
@@ -971,19 +961,19 @@ fn check_lines(
     want.len()
 }
 
-/// Phase 23 (item 11): the name of the driver's run-time ordered index (created and dropped
-/// during the run on one of [`DDL_TARGETS`]).
+/// The name of the driver's run-time ordered index (created and dropped during the run on one of
+/// [`DDL_TARGETS`]).
 const DDL_NAME: &str = "run_time";
 
-/// Phase 23: the run-time index's choices: the table (0 `items`, 1 `side`, 2 `lines`), its
-/// columns and uniqueness. A unique `lines(order, price)` always holds (prices never
-/// repeat); a unique `side(v)` fails its build once two side rows share `v` (the key modulo
-/// 7): the failure path of a unique build in the loop.
+/// The run-time index's choices: the table (0 `items`, 1 `side`, 2 `lines`), its columns and
+/// uniqueness. A unique `lines(order, price)` always holds (prices never repeat); a unique
+/// `side(v)` fails its build once two side rows share `v` (the key modulo 7): the failure path
+/// of a unique build in the loop.
 const DDL_TARGETS: [(u8, &[u16], bool); 3] =
     [(0, &[2], false), (2, &[0, 2], true), (1, &[1], true)];
 
-/// Phase 23: the ordered indexes of the setup: a non-unique `items(category, value)` (with
-/// NULL values) and a unique `lines(price)` (prices of inserts and patches never repeat).
+/// The ordered indexes of the setup: a non-unique `items(category, value)` (with NULL values)
+/// and a unique `lines(price)` (prices of inserts and patches never repeat).
 fn setup_ordered_indexes(
     engine: &Engine,
     lines: rizzdb_core::TableId,
@@ -1011,8 +1001,8 @@ fn setup_ordered_indexes(
     ids
 }
 
-/// Phase 23: the run-time index after a recovery (its create may have had an unknown
-/// outcome, its unique build may have failed): the live index named [`DDL_NAME`], if any.
+/// The run-time index after a recovery (its create may have had an unknown outcome, its unique
+/// build may have failed): the live index named [`DDL_NAME`], if any.
 fn find_run_time_index(
     engine: &Engine,
     tables: &[rizzdb_core::TableId],
@@ -1025,10 +1015,9 @@ fn find_run_time_index(
         .map(|d| d.id)
 }
 
-/// Phase 23 (spec "Crash loop"): every ordered index of `tables` ready at the current
-/// snapshot equals a fresh build of its table: the multiset of `(tuple, RowId)` entries
-/// (NULL components included), and no repeated non-NULL tuple in a unique index. Returns the
-/// indexes and entries checked.
+/// Every ordered index of `tables` ready at the current snapshot equals a fresh build of its
+/// table: the multiset of `(tuple, RowId)` entries (NULL components included), and no repeated
+/// non-NULL tuple in a unique index. Returns the indexes and entries checked.
 fn check_ordered_indexes(engine: &Engine, tables: &[rizzdb_core::TableId]) -> (usize, usize) {
     let tx = engine.begin_read_only();
     let (mut indexes, mut entries) = (0, 0);
@@ -1079,9 +1068,9 @@ fn check_ordered_indexes(engine: &Engine, tables: &[rizzdb_core::TableId]) -> (u
     (indexes, entries)
 }
 
-/// Phase 23: the commits that are not the driver's (index DDL, a build's `IndexReady`, the
-/// drop of a failed unique build) up to `visible_ts`, as commits that change no row, so the
-/// prefix bookkeeping stays dense.
+/// Records commits that are not the driver's (index DDL, a build's `IndexReady`, the drop of a
+/// failed unique build) up to `visible_ts` as commits that change no row, so the prefix
+/// bookkeeping stays dense.
 fn catch_up(
     engine: &Engine,
     acknowledged: &mut Timestamp,
@@ -1099,8 +1088,7 @@ fn catch_up(
     unsynced.fold(contents, engine.durable_ts());
 }
 
-/// Phase 23: the steps of the builds in progress among `ids`
-/// (`EngineInner::index_build_state`).
+/// The steps of the builds in progress among `ids` (`EngineInner::index_build_state`).
 fn build_phases(engine: &Engine, ids: impl IntoIterator<Item = rizzdb_core::IndexId>) -> Vec<u8> {
     ids.into_iter()
         .filter_map(|i| engine.index_build_state(i))
@@ -1118,8 +1106,8 @@ struct Interleaved {
 }
 
 /// A checkpoint hook that, before some chunk reads, commits a single-row update of a random
-/// existing key below `keys` (Phase 10 spec: commits between a checkpoint's chunks, and WAL
-/// rollovers while its cleanup runs).
+/// existing key below `keys` (commits between a checkpoint's chunks, and WAL rollovers while
+/// its cleanup runs).
 fn interleaving_hook(
     keys: i64,
     seed: u64,
@@ -1164,18 +1152,17 @@ fn interleaving_hook(
             Err(e) => panic!("interleaved commit: {e:?}"),
         }
         // Only the checkpoint's maintenance pin keeps the versions its chunks read: a GC pass
-        // here prunes everything else up to the new commit (review of items 6b–10, finding 1).
+        // here prunes everything else up to the new commit.
         engine.gc();
     })
 }
 
-/// The install content check (Phase 13a's content equality, extended by Phase 13b): reads
-/// what a crash now keeps (the newest durable manifest; its files and the manifest itself
-/// durable), and compares every table's rows read from its component alone at the
-/// component's replay point with the validator's state there; with `checkpoint_ts`, the
-/// manifest must be that checkpoint and its catalog and counters the validator's state.
-/// Returns the manifest number, how many tables and how many of them LSM components were
-/// compared, or why it failed.
+/// The install content check: reads what a crash now keeps (the newest durable manifest; its
+/// files and the manifest itself durable), and compares every table's rows read from its
+/// component alone at the component's replay point with the validator's state there; with
+/// `checkpoint_ts`, the manifest must be that checkpoint and its catalog and counters the
+/// validator's state. Returns the manifest number, how many tables and how many of them LSM
+/// components were compared, or why it failed.
 fn durable_holds(
     vfs: &SimVfs,
     validator: &ShadowValidator,
@@ -1187,10 +1174,9 @@ fn durable_holds(
     // ignored, lets the checkpoint succeed while later operations fail).
     let shared: Arc<dyn Vfs> = Arc::new(vfs.crash(0));
     let (m, state, tables) = manifest_contents(&shared).map_err(|e| format!("{e:?}"))?;
-    // Phase 26: the manifest file may end in an unsynced edit frame (a halted append). A crash
-    // may drop it (a torn tail) or keep it (ADR-0036 decision 5: both states are consistent),
-    // so the file's durable bytes must decode on their own and be a prefix of what the crash
-    // kept.
+    // The manifest file may end in an unsynced edit frame (a halted append). A crash may drop
+    // it (a torn tail) or keep it (ADR-0036 decision 5: both states are consistent), so the
+    // file's durable bytes must decode on their own and be a prefix of what the crash kept.
     let name = manifest_name(m.n);
     let kept = shared.open(&name).and_then(|f| f.read_all()).ok();
     let manifest_durable = vfs.durable_content(&name).is_some_and(|data| {
@@ -1245,8 +1231,8 @@ fn durable_holds(
     Ok((m.n, compared, lsm))
 }
 
-/// Checks the durable content if a manifest change was installed since `checked` (Phase 26:
-/// counted by installs, since an appended edit keeps the manifest's number).
+/// Checks the durable content if a manifest change was installed since `checked` (counted by
+/// installs, since an appended edit keeps the manifest's number).
 fn check_installs(
     engine: &Engine,
     vfs: &SimVfs,
@@ -1259,11 +1245,11 @@ fn check_installs(
         return;
     }
     validator.drain();
-    // Phase 26 (review of 26a/2–3): the current manifest file's durable bytes alone decode to
-    // the engine's manifest. The engine holds the last acknowledged install's state (an undone
-    // failed install leaves the one before it), and that install synced its frame; a failed
-    // append's unsynced frame is not among the durable bytes. `durable_holds` alone accepts
-    // any durable prefix that decodes; this fails without the append's `sync_data`.
+    // The current manifest file's durable bytes alone decode to the engine's manifest. The
+    // engine holds the last acknowledged install's state (an undone failed install leaves the
+    // one before it), and that install synced its frame; a failed append's unsynced frame is
+    // not among the durable bytes. `durable_holds` alone accepts any durable prefix that
+    // decodes; this fails without the append's `sync_data`.
     let memory = engine.current_manifest();
     let name = manifest_name(memory.n);
     let durable = vfs
@@ -1307,8 +1293,8 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
     crash_loop_durability(rows, iterations, seed, storage, 0.0, false, false)
 }
 
-/// Acknowledged commits not yet known durable (Phase 20): folded into the contents once
-/// `durable_ts` covers them; after a crash the recovered prefix decides how many apply.
+/// Acknowledged commits not yet known durable: folded into the contents once `durable_ts` covers
+/// them; after a crash the recovered prefix decides how many apply.
 #[derive(Default)]
 struct Unsynced(Vec<Commit>);
 
@@ -1323,14 +1309,13 @@ impl Unsynced {
 }
 
 /// [`crash_loop_with`] where each driver commit is `Durability::Async` with probability
-/// `async_ratio` (Phase 20 exit criterion 3): a recovery lands on a prefix `k` of the commit
-/// order between the last commit known durable (every acknowledged `Sync` commit included) and
-/// the last acknowledged one (or the in-flight one), and the contents equal that prefix's.
-/// Unsynced `Async` frames make torn groups (several unsynced frames in the last segment).
-/// With `preallocate`, WAL segments are preallocated zero-filled (Phase 20 exit 6). With
-/// `backups` (Phase 26 item 26b/5), the backup stream runs: backups into a second file system
-/// at random points, halted on either side, each crashed destination refused or recovered to
-/// the model at `T`.
+/// `async_ratio`: a recovery lands on a prefix `k` of the commit order between the last commit
+/// known durable (every acknowledged `Sync` commit included) and the last acknowledged one (or
+/// the in-flight one), and the contents equal that prefix's. Unsynced `Async` frames make torn
+/// groups (several unsynced frames in the last segment). With `preallocate`, WAL segments are
+/// preallocated zero-filled. With `backups`, the backup stream runs: backups into a second file
+/// system at random points, halted on either side, each crashed destination refused or recovered
+/// to the model at `T`.
 ///
 /// # Panics
 ///
@@ -1362,24 +1347,23 @@ pub fn crash_loop_durability(
     let items_id = setup_items_id_index(&engine, rows);
     let side_tables = setup_side_tables(&engine);
     let (lines, _) = engine.create_table(lines_table()).expect("lines table");
-    // Phase 23 (item 11): two ordered indexes from the setup, and a run-time one created and
-    // dropped by a separate stream (so the driver's other choices stay as they were).
+    // Two ordered indexes from the setup, and a run-time one created and dropped by a separate
+    // stream (so the driver's other choices stay independent).
     let ordered = setup_ordered_indexes(&engine, lines);
     let ddl_tables = [ITEMS, side_tables.side, lines];
     let mut ddl_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x23_1dc0_ffee);
     let mut run_time: Option<rizzdb_core::IndexId> = None;
-    // Phase 22: separate streams decide patches of `items` and the `lines` writes, so the
-    // driver's other choices stay as they were.
+    // Separate streams decide patches of `items` and the `lines` writes, so the driver's other
+    // choices stay independent.
     let mut patch_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x22_0bad_cafe);
     let mut line_writes: BTreeMap<i64, LineWrite> = BTreeMap::new();
-    // Phase 21: which driver commits also write the side table; a separate stream, so the
-    // driver's own choices stay as they were.
+    // Which driver commits also write the side table; a separate stream, so the driver's own
+    // choices stay independent.
     let mut side_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x5151_dead_beef);
-    // Phase 26 (item 26b/5): the backup stream's own random stream.
+    // The backup stream's own random stream.
     let mut backup_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x26_bac0_0b5e);
-    // The side table's writes by commit timestamp, acknowledged or in flight; after a
-    // recovery, those at or below its `visible_ts` (review of items 5–6: inserts, updates of
-    // `v` and `w`, deletes).
+    // The side table's writes by commit timestamp, acknowledged or in flight; after a recovery,
+    // those at or below its `visible_ts` (inserts, updates of `v` and `w`, deletes).
     let mut side_writes: BTreeMap<i64, SideWrite> = BTreeMap::new();
     let mut next_id = rows;
     let mut stats = CrashStats::default();
@@ -1396,7 +1380,7 @@ pub fn crash_loop_durability(
         let mut unsynced = Unsynced::default();
         'run: loop {
             if rng.random_bool(0.05) {
-                // Phase 23: a halt inside this round hits the builds in their current steps.
+                // A halt inside this round hits the builds in their current steps.
                 let phases = build_phases(&engine, ordered.iter().copied().chain(run_time));
                 let halted = vfs.halted();
                 engine.maintain();
@@ -1470,10 +1454,9 @@ pub fn crash_loop_durability(
             if lsm && !engine.poisoned() {
                 check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
             }
-            // Phase 14 (item 8, decided by agent judgment, delegated 2026-11-13): an LSM loop
-            // checkpoints ten times as often, so most recoveries find persisted
-            // representations (exit criterion 5: loaded after every such recovery) and halts
-            // land in representation writes; the reference loop keeps the P0 rate.
+            // An LSM loop checkpoints ten times as often, so most recoveries find persisted
+            // representations (loaded after every such recovery) and halts land in
+            // representation writes; the reference loop keeps the lower rate.
             if rng.random_bool(if lsm { 0.03 } else { 0.003 }) {
                 // The state the checkpoint must hold: the header is captured before the hook's
                 // first commit, so at the current `visible_ts`.
@@ -1514,8 +1497,8 @@ pub fn crash_loop_durability(
                 }
                 match result {
                     Ok(()) => {}
-                    // Only the halt fails a checkpoint here (Phase 20: also through its drain's
-                    // own WAL sync, which poisons).
+                    // Only the halt fails a checkpoint here (including through its drain's own
+                    // WAL sync, which poisons).
                     Err(Error::Io { .. } | Error::Poisoned) if vfs.halted() => break 'run,
                     Err(e) => panic!("checkpoint: {e:?}"),
                 }
@@ -1532,10 +1515,10 @@ pub fn crash_loop_durability(
                 stats.installs_checked += 1;
                 stats.checkpoints += 1;
             }
-            // Phase 26 (item 26b/5): the backup stream, on its own random stream. A backup into
-            // a second file system, halted on either side: the driver's halt may land in it,
-            // and half of the backups also halt their destination. The crashed destination is
-            // refused or recovers to the model at `T` (`check_backup_restore`).
+            // The backup stream, on its own random stream. A backup into a second file system,
+            // halted on either side: the driver's halt may land in it, and half of the backups
+            // also halt their destination. The crashed destination is refused or recovers to the
+            // model at `T` (`check_backup_restore`).
             if backups && backup_rng.random_bool(0.01) && !engine.poisoned() && !vfs.halted() {
                 stats.backups += 1;
                 let dest = SimVfs::new(backup_rng.random());
@@ -1619,7 +1602,7 @@ pub fn crash_loop_durability(
                             }
                             let row = rizzdb_core::Row::new(values);
                             changes.push(change_of(&row));
-                            // Phase 22: half of the updates are patches of the changed slots.
+                            // Half of the updates are patches of the changed slots.
                             if patch_rng.random_bool(0.5) {
                                 let mut slots = Vec::new();
                                 if named {
@@ -1648,10 +1631,9 @@ pub fn crash_loop_durability(
             if changes.is_empty() {
                 continue;
             }
-            // Phase 21: a multi-table transaction (single driver: the commit's timestamp is
-            // the next one).
-            // Review of items 5–6: half of the side writes insert, the others update `w`
-            // (crossing the bands at 3 and 10), `v`, both, or delete a live row.
+            // Multi-table transaction (single driver: the commit's timestamp is the next one).
+            // Half of the side writes insert; the others update `w` (crossing the bands at 3 and
+            // 10), `v`, both, or delete a live row.
             let mut side_write = side_rng.random_bool(0.3).then(|| {
                 let live = side_state(&side_writes);
                 let pick = |rng: &mut ChaCha8Rng| {
@@ -1709,8 +1691,8 @@ pub fn crash_loop_durability(
                 };
                 match written {
                     Ok(()) => {}
-                    // Phase 23: a run-time unique `side(v)` (building, before its validation
-                    // fails it) refuses a repeated `v`; the transaction goes on without it.
+                    // A run-time unique `side(v)` (building, before its validation fails it)
+                    // refuses a repeated `v`; the transaction goes on without it.
                     Err(Error::UniqueViolation { .. }) => {
                         side_write = None;
                         stats.unique_refusals += 1;
@@ -1719,11 +1701,11 @@ pub fn crash_loop_durability(
                     Err(e) => panic!("side write: {e:?}"),
                 }
             }
-            // Phase 22: the lines of this commit, or a patch of an earlier line.
+            // The lines of this commit, or a patch of an earlier line.
             let order = i64::try_from(acknowledged.next().get()).expect("timestamp fits i64");
             let line_write = match patch_rng.random_range(0..10) {
                 0 | 1 => Some(LineWrite::Insert),
-                // Any inserted order (code review of items 8c and 8d, L4: not only the first 8).
+                // Any inserted order (not only the first 8).
                 2 | 3 => {
                     let inserted = line_writes
                         .values()
@@ -1832,8 +1814,8 @@ pub fn crash_loop_durability(
             stats.compactions += s.compactions;
             stats.intra_l0_merges += s.compactions_by_kind[4];
         }
-        // Phase 14 (code review of item 5b, L2): no checkpoint fell back for a derived
-        // entry it could not build (an engine bug the release fallback would hide).
+        // No checkpoint fell back for a derived entry it could not build (an engine bug the
+        // release fallback would hide).
         assert_eq!(engine.checkpoint_stats().derived_mismatches, 0);
         if std::env::var("RIZZDB_DEBUG_CRASH").is_ok() {
             let m = engine.current_manifest();
@@ -1858,8 +1840,8 @@ pub fn crash_loop_durability(
             crash_config(storage, preallocate, &vfs),
         )
         .expect("recover");
-        // Phase 14 exit criterion 5: the representations the chosen manifest persisted are
-        // loaded and attached when `open` returns; no forbidden fallback.
+        // The representations the chosen manifest persisted are loaded and attached when `open`
+        // returns; no forbidden fallback.
         assert_no_content_fallback(&engine);
         let loaded: BTreeSet<_> = engine
             .recovery_report()
@@ -1867,8 +1849,7 @@ pub fn crash_loop_durability(
             .iter()
             .copied()
             .collect();
-        // Every persisted representation loads (Phase 25b: the projection rebuilt at a patch
-        // in its derived-only replay, Phase 22 decision 10, is deleted).
+        // Every persisted representation loads.
         assert_eq!(
             loaded,
             persisted,
@@ -1879,11 +1860,11 @@ pub fn crash_loop_durability(
             stats.recoveries_loading += 1;
             stats.representations_loaded += loaded.len();
         }
-        // Review of items 5–6: `side_v` (two positions, one banded) loaded from its file.
+        // `side_v` (two positions, one banded) loaded from its file.
         if loaded.contains(&rizzdb_log::manifest::RepKey::Index(side_tables.side_index)) {
             stats.side_v_loaded += 1;
         }
-        // Phase 25b (review of items B1–B2): both representations of `items` from their files.
+        // Both representations of `items` loaded from their files.
         if [INDEX, items_id]
             .iter()
             .all(|i| loaded.contains(&rizzdb_log::manifest::RepKey::Index(*i)))
@@ -1959,9 +1940,9 @@ pub fn crash_loop_durability(
         check_side_tables(&engine, side_tables, &side_state(&side_writes));
         line_writes.retain(|ts, _| *ts <= recovered_key);
         stats.lines_checked += check_lines(&engine, lines, &line_writes);
-        // Phase 23: the run-time index as recovered (an unknown create outcome, a failed
-        // unique build); every ready ordered index equals a fresh build of its table, and the
-        // setup's two are ready.
+        // The run-time index as recovered (an unknown create outcome or a failed unique build);
+        // every ready ordered index equals a fresh build of its table, and the setup's two are
+        // ready.
         run_time = find_run_time_index(&engine, &ddl_tables);
         stats.builds_resumed +=
             build_phases(&engine, ordered.iter().copied().chain(run_time)).len();
@@ -2004,14 +1985,13 @@ pub struct BuildCrashStats {
     pub orphans_deleted: usize,
 }
 
-/// Phase 23 (item 11, spec "Crash loop": crash points in every build step): from one
-/// fixture (`rows` loaded `items`, checkpointed), each run creates an ordered index (a
-/// non-unique `items(category, value)`, or with `unique` a unique `items(value)`, which fails
-/// over the fixture's duplicates), halts the file system after `k` more operations while it
-/// steps the build (with a commit changing an indexed row between steps), crashes, recovers
-/// and waits for the build: the index must be ready and equal a fresh build of the recovered
-/// table, or (unique) have failed with `UniqueViolation` and be dropped. `k` sweeps the
-/// operations of one uninterrupted build in steps of `stride`.
+/// Crash points in every build step: from one fixture (`rows` loaded `items`, checkpointed),
+/// each run creates an ordered index (a non-unique `items(category, value)`, or with `unique` a
+/// unique `items(value)`, which fails over the fixture's duplicates), halts the file system
+/// after `k` more operations while it steps the build (with a commit changing an indexed row
+/// between steps), crashes, recovers and waits for the build: the index must be ready and equal
+/// a fresh build of the recovered table, or (unique) have failed with `UniqueViolation` and be
+/// dropped. `k` sweeps the operations of one uninterrupted build in steps of `stride`.
 ///
 /// # Panics
 ///
@@ -2078,7 +2058,7 @@ pub fn build_crash_points(
         let engine = Engine::open(Arc::new(vfs.clone()), config(&vfs)).expect("open fixture");
         // The workload's interleaving (commits, maintenance) depends on `seed` alone, so every
         // run is the same up to its halt and the stride-1 sweep halts in every operation of
-        // the build (review of A5, 9); `seed ^ k` only picks the crash's unsynced survivors.
+        // the build; `seed ^ k` only picks the crash's unsynced survivors.
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut crash_rng = ChaCha8Rng::seed_from_u64(seed ^ k);
         let start = vfs.ops();
@@ -2230,11 +2210,11 @@ pub struct BackupCrashStats {
     pub hook_commits: usize,
 }
 
-/// Phase 26 (item 26b/5, exit 8's crash safety; as [`build_crash_points`]): from one fixture
-/// (`rows` loaded `items` and a small table `bk`, checkpointed with flushes, then four `bk`
-/// commits after each open, so the backup has runs and a WAL tail), each run halts the
-/// **source** after `k` operations of one backup (first sweep), or the **destination** (second
-/// sweep), while a backup hook commits a `bk` row before every export (above `T`). Then:
+/// Backup crash safety (as [`build_crash_points`]): from one fixture (`rows` loaded `items` and
+/// a small table `bk`, checkpointed with flushes, then four `bk` commits after each open, so
+/// the backup has runs and a WAL tail), each run halts the **source** after `k` operations of
+/// one backup (first sweep), or the **destination** (second sweep), while a backup hook commits
+/// a `bk` row before every export (above `T`). Then:
 /// - the crashed destination is refused at open (`ManifestMissing` or `NotADatabase`; only if
 ///   the backup failed) or recovers to exactly `T` with the rows of both tables at `T`;
 /// - the crashed source recovers every acknowledged commit (all `Sync`), and at most the one

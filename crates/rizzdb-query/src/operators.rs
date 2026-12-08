@@ -1,4 +1,4 @@
-//! Pull-based streaming physical operators (Phase 32):
+//! Pull-based streaming physical operators:
 //!
 //! - [`FilterProjectOp`]: streams batches through residual filter evaluation, column projection
 //!   and optional `LIMIT` (without `ORDER BY`), holding one input batch at a time and stopping
@@ -374,7 +374,7 @@ impl Operator for SortOp<'_> {
 
         while let Some(batch) = next_input(&mut self.input)? {
             self.batches += 1;
-            // Phase 64 (ISS-0037): the sort keeps its whole input.
+            // The sort keeps its whole input.
             crate::budget::charge_batch(&batch);
             crate::budget::check()?;
             let sel = select(self.plan.residual.as_ref(), &batch, &layout);

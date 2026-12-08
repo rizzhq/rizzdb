@@ -1,8 +1,8 @@
-//! `rizzdb-experiment <run> [options]`: the Phase 7 runs (Phase 7 spec, "Runs").
+//! `rizzdb-experiment <run> [options]`: experiment and benchmark subcommands.
 //!
 //! Runs: `correctness --rows N --seconds S`.
 
-// The bench measures with `Instant::now` (Phase 10 spec, "Clock seam": measurement code).
+// The bench measures with `Instant::now` (measurement code).
 #![allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
 
 #[cfg(feature = "verify")]
@@ -25,8 +25,7 @@ fn arg(name: &str, default: u64) -> u64 {
         .map_or(default, |v| v.parse().expect("number"))
 }
 
-/// Exits 2 with one line when the run needs the `verify` feature and this build lacks it
-/// (Phase 29a, criterion 5).
+/// Exits 2 with one line when the run needs the `verify` feature and this build lacks it.
 fn needs_verify(run: &str) {
     if !cfg!(feature = "verify") {
         eprintln!("{run}: needs the verify feature (cargo build --features verify)");
@@ -100,7 +99,7 @@ fn crash() {
     let iterations = usize::try_from(arg("--iterations", 20)).expect("iterations");
     let storage = storage();
     let t = Instant::now();
-    // Phase 20: `--async-percent P` makes P % of the driver's commits `Durability::Async`.
+    // `--async-percent P` makes P % of the driver's commits `Durability::Async`.
     #[allow(clippy::cast_precision_loss)]
     let async_ratio = arg("--async-percent", 0).min(100) as f64 / 100.0;
     let stats = rizzdb_bench::crash::crash_loop_durability(
@@ -109,9 +108,9 @@ fn crash() {
         arg("--seed", 1),
         storage,
         async_ratio,
-        // Phase 20 exit 6: `--preallocate` preallocates the WAL segments.
+        // `--preallocate` preallocates the WAL segments.
         flag("--preallocate"),
-        // Phase 26 (item 26b/5): the backup stream runs unless `--no-backups`.
+        // The backup stream runs unless `--no-backups`.
         !flag("--no-backups"),
     );
     println!(
@@ -120,9 +119,8 @@ fn crash() {
     );
 }
 
-/// `recovery` (reference storage: the Phase 7 rebuild timing); with `--storage lsm|column` the
-/// Phase 14 criterion 3 pair, loaded against forced rebuild, `--runs` times
-/// (`--dirty-updates N`: the large-D run).
+/// `recovery` (reference storage: rebuild timing); with `--storage lsm|column`, the loaded
+/// against forced rebuild pair, `--runs` times (`--dirty-updates N`: the large-D run).
 fn recovery() {
     let rows = i64::try_from(arg("--rows", 1_000_000)).expect("rows");
     let seed = arg("--seed", 1);
@@ -178,16 +176,15 @@ fn str_arg(name: &str) -> Option<String> {
         .cloned()
 }
 
-/// `eshop --dir D [--products P] [--seconds S] [--clients C] [--rate R] [--analytics 0|1]`
-/// (Phase 18 spec): the e-shop workload on `StdVfs` in an empty directory.
+/// `eshop --dir D [--products P] [--seconds S] [--clients C] [--rate R] [--analytics 0|1]`:
+/// the e-shop workload on `StdVfs` in an empty directory.
 fn eshop(seed: u64) {
     use rizzdb_bench::eshop;
     let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
     let vfs =
         std::sync::Arc::new(rizzdb_log::StdVfs::new(std::path::Path::new(&dir)).expect("dir"));
-    // Phase 30b item 13: the default configuration (maintenance, WAL preallocation and GC on)
-    // with the bench's LSM settings; the measured run calls no `gc()`, `checkpoint()` or
-    // `maintain*`.
+    // The default configuration (maintenance, WAL preallocation and GC on) with the bench's LSM
+    // settings; the measured run calls no `gc()`, `checkpoint()` or `maintain*`.
     let engine = rizzdb_txn::Engine::create(
         vfs,
         eshop::config(rizzdb_txn::EngineConfig {
@@ -207,7 +204,7 @@ fn eshop(seed: u64) {
         clients: usize::try_from(arg("--clients", 8)).expect("clients"),
         rate: str_arg("--rate").map(|r| r.parse().expect("--rate")),
         analytics: arg("--analytics", 1) != 0,
-        // Phase 25 (item A0): `--analytics-rate R` paces the analytics thread.
+        // `--analytics-rate R` paces the analytics thread.
         analytics_rate: str_arg("--analytics-rate").map(|r| r.parse().expect("--analytics-rate")),
         seed,
         ..eshop::EshopOpts::default()
@@ -238,27 +235,26 @@ fn eshop(seed: u64) {
     );
 }
 
-/// `eshop-analytics --dir D --lines N [--csv F] [--results R] [--reuse [--only-query Q]]`
-/// (Phase 18 spec, "Analytics comparison"). Phase 30b item 9: `--results R` writes each
-/// query's full result to `R/q{1,2,3}.rizzdb.csv`, and with `--csv` the DuckDB SQL writing
-/// DuckDB's to `R/q{1,2,3}.duckdb.csv` (`D/duckdb-results.sql`), for
-/// `scripts/bench/compare-results.py`.
+/// `eshop-analytics --dir D --lines N [--csv F] [--results R] [--reuse [--only-query Q]]`:
+/// analytics comparison. `--results R` writes each query's full result to
+/// `R/q{1,2,3}.rizzdb.csv`, and with `--csv` the DuckDB SQL writing DuckDB's to
+/// `R/q{1,2,3}.duckdb.csv` (`D/duckdb-results.sql`), for `scripts/bench/compare-results.py`.
 fn eshop_analytics(seed: u64) {
     use rizzdb_bench::eshop;
     let dir = str_arg("--dir").expect("--dir <empty directory>");
     let lines = i64::try_from(arg("--lines", 10_000_000)).expect("lines");
     let csv = str_arg("--csv");
     let results = str_arg("--results");
-    // Phase 27 item 27a/1: `--only-query Q` (1-3, with `--reuse`) runs query Q's warm passes
-    // alone (no cold pass), so a profile of the process samples Q alone.
+    // `--only-query Q` (1-3, with `--reuse`) runs query Q's warm passes alone (no cold pass), so
+    // a profile of the process samples Q alone.
     let only = str_arg("--only-query").map(|q| {
         let q: usize = q.parse().expect("--only-query 1|2|3");
         assert!((1..=3).contains(&q), "--only-query 1|2|3, not {q}");
         assert!(flag("--reuse"), "--only-query needs --reuse");
         q - 1
     });
-    // Phase 25a item A10: `--reuse` times the queries over an earlier run's database in
-    // `--dir`, without loading (Phase 27: also on the gateway, suite q3-profile).
+    // `--reuse` times the queries over an earlier run's database in `--dir`, without loading
+    // (also used on the gateway in suite `q3-profile`).
     let report = if flag("--reuse") {
         eshop::analytics_reuse(std::path::Path::new(&dir), lines, only)
     } else {
@@ -306,7 +302,7 @@ fn rows() -> i64 {
 }
 
 /// `--lsm standard|tiny` (default standard): the LSM settings of every engine of the run,
-/// printed with the results (agent code review of Phase 13b item 7).
+/// printed with the results.
 fn lsm_settings() {
     let args: Vec<String> = std::env::args().collect();
     let config = match args
@@ -326,7 +322,7 @@ fn lsm_settings() {
 fn main() {
     use rizzdb_bench::experiments;
     use rizzdb_bench::validation::VALIDATION;
-    // Phase 29a (criterion 5): the build and its effective settings head every run.
+    // The build and its effective settings head every run.
     println!("{}", rizzdb_bench::build_header());
     lsm_settings();
     let seed = arg("--seed", 1);
@@ -364,8 +360,8 @@ fn main() {
                     .and_then(|i| args.get(i + 1))
                     .map(String::as_str)
             };
-            // Phase 25 (item A0, decision 8): `--representations index`, the index alone;
-            // since Phase 25b every mode with representations is index-only.
+            // `--representations index`: the index alone; every mode with representations is
+            // index-only.
             let mode = match (value("--maintenance"), value("--representations")) {
                 (_, Some("0")) => experiments::LatencyMode::Control,
                 (_, Some("index")) => experiments::LatencyMode::IndexOnly,
@@ -381,9 +377,8 @@ fn main() {
                 segment_size: value("--segment-size").map(|v| v.parse().expect("bytes")),
                 checkpoint_every: seconds("--checkpoint-seconds", 10),
                 l0_phase: usize::try_from(arg("--l0-phase", 0)).expect("phase"),
-                // Phase 26 (item 26a/0, exit 4's equal work): the window ends after
-                // `--commits N` commits (`--seconds` is then ignored); checkpoints and gc
-                // rounds by commit count (finding M1).
+                // Equal work: the window ends after `--commits N` commits (`--seconds` is then
+                // ignored); checkpoints and gc rounds by commit count.
                 commits: count_arg("--commits"),
                 checkpoint_commits: count_arg("--checkpoint-commits"),
                 gc_commits: count_arg("--gc-commits"),
@@ -411,12 +406,12 @@ fn main() {
                 arg("--seconds", 20),
                 arg("--paced-seconds", 60),
                 arg("--checkpoints", 1) != 0,
-                // Phase 18: the device's raw fdatasync p50 from fio, for the validity gate.
+                // The device's raw fdatasync p50 from fio, for the validity gate.
                 args.iter()
                     .position(|a| a == "--fio-p50-us")
                     .and_then(|i| args.get(i + 1))
                     .map(|v| std::time::Duration::from_micros(v.parse().expect("--fio-p50-us"))),
-                // Phase 20 exit 6: preallocated (zero-filled) WAL segments.
+                // Preallocated (zero-filled) WAL segments.
                 flag("--preallocate"),
             );
             println!("commit-disk: {report:#?}");
@@ -427,16 +422,15 @@ fn main() {
         }
         Some("lsm-reads") => {
             let ops = usize::try_from(arg("--ops", 20_000)).expect("ops");
-            // Phase 26 (item 26a/0, finding M4): `--unsettled` reads after a tenth of the rows
-            // was updated, with no settle or flushing checkpoint; only the tables with a
-            // level 0 (LSM and column-primary).
-            // Spec note 71: `--unsettled-updates N`, N such rounds, each flushed (reported).
+            // `--unsettled` reads after a tenth of the rows was updated, with no settle or
+            // flushing checkpoint; only the tables with a level 0 (LSM and column-primary).
+            // `--unsettled-updates N`: N such rounds, each flushed (reported).
             let unsettled = match count_arg("--unsettled-updates") {
                 Some(n) => experiments::Unsettled::FlushedUpdates(n),
                 None if flag("--unsettled") => experiments::Unsettled::Updates,
                 None => experiments::Unsettled::Settled,
             };
-            // Phase 25 (item A0): and a column-primary table (its own kinds only).
+            // Include a column-primary table (its own kinds only).
             for storage in [
                 rizzdb_txn::RowStorage::Reference,
                 rizzdb_txn::RowStorage::Lsm,
@@ -449,9 +443,8 @@ fn main() {
             }
         }
         Some("facet-sel") => {
-            // Phase 24 (exit 3): `--iterations K` timed passes per path and point. Phase 24b
-            // (exit 6): `--multi`, the three bitmap columns as one three-position index
-            // (item 10; refused before the multi-column indexes).
+            // `--iterations K`: timed passes per path and point. `--multi`: the three bitmap
+            // columns as one three-position index.
             let iterations = usize::try_from(arg("--iterations", 5)).expect("iterations");
             if let Err(e) = experiments::facet_sel(rows(), iterations, seed, flag("--multi")) {
                 eprintln!("facet-sel: {e}");
@@ -459,8 +452,8 @@ fn main() {
             }
         }
         Some("drop-column") => {
-            // Phase 16 exit criterion 4: `--runs N` runs (seeds `seed..seed + N`). Its result
-            // check reads runs through the test support (Phase 29a: `verify`).
+            // `--runs N` runs (seeds `seed..seed + N`). Its result check reads runs through the
+            // test support (`verify`).
             needs_verify("drop-column");
             #[cfg(feature = "verify")]
             for run in 0..arg("--runs", 1) {
@@ -468,7 +461,7 @@ fn main() {
             }
         }
         Some("column-scan") => {
-            // Phase 15 exit criterion 5: `--runs N` runs (seeds `seed..seed + N`).
+            // `--runs N` runs (seeds `seed..seed + N`).
             for run in 0..arg("--runs", 1) {
                 experiments::column_scan(rows(), seed + run);
             }
@@ -478,7 +471,7 @@ fn main() {
             experiments::help_tail(n, seed);
         }
         Some("facet-plan") => {
-            // Phase 25a item A2 (local only): `facet_plan` over seven positions against one.
+            // `facet_plan` over seven positions against one (local only).
             let engine = rizzdb_txn::Engine::create(
                 std::sync::Arc::new(SimVfs::new(seed)),
                 rizzdb_bench::eshop::config(rizzdb_txn::EngineConfig {
@@ -500,9 +493,8 @@ fn main() {
         Some("eshop") => eshop(seed),
         Some("eshop-analytics") => eshop_analytics(seed),
         Some("scan-costs") => {
-            // Phase 25 item A0: the analytics cost model's constants; Phase 27 item 27a/1:
-            // Q3's per-step breakdown (local and suite q3-profile). It reports the gated
-            // kernel counters (Phase 29a: `verify`).
+            // The analytics cost model's constants and Q3's per-step breakdown (local and suite
+            // `q3-profile`). Reports the gated kernel counters (`verify`).
             needs_verify("scan-costs");
             #[cfg(feature = "verify")]
             {
@@ -518,8 +510,8 @@ fn main() {
             }
         }
         Some("manifest-install") => {
-            // Phase 26 (item 26a/0, exit 1; local, release build): one flush install's time
-            // with about 10 and about `--runs R` runs in other tables.
+            // Local release benchmark: one flush install's time with about 10 and about
+            // `--runs R` runs in other tables.
             let r = rizzdb_bench::manifest_install::manifest_install(
                 usize::try_from(arg("--runs", 2_000)).expect("runs"),
                 usize::try_from(arg("--installs", 200)).expect("installs"),
@@ -540,9 +532,9 @@ fn main() {
             );
         }
         Some("backup") => {
-            // Phase 26 (item 26b/4, exit 8): `--backups N` backups in a row of a loaded LSM
-            // database on `StdVfs` under `--commit-rate`, a window of equal length without,
-            // and a restore check. Every export copies (the cut-list item 1).
+            // `--backups N` backups in a row of a loaded LSM database on `StdVfs` under
+            // `--commit-rate`, a window of equal length without, and a restore check. Every
+            // export copies.
             let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
             let dest = str_arg("--dest").expect("--dest <directory for the backups>");
             #[allow(clippy::cast_precision_loss)]

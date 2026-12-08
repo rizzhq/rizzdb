@@ -1,7 +1,7 @@
-//! The clock seam (ADR-0017, amends ADR-0011; Phase 10 spec, "Clock seam"): monotonic time for
-//! pin ages and timeouts. Production uses [`SystemClock`]; deterministic tests use [`SimClock`],
-//! which moves only when the test moves it. `Instant::now` is disallowed elsewhere in engine
-//! code (clippy `disallowed-methods`), so nothing that decides anything bypasses this seam.
+//! The clock seam (ADR-0017, amends ADR-0011): monotonic time for pin ages and timeouts.
+//! Production uses [`SystemClock`]; deterministic tests use [`SimClock`], which moves only when
+//! the test moves it. `Instant::now` is disallowed elsewhere in engine code (clippy
+//! `disallowed-methods`), so nothing that decides anything bypasses this seam.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,8 +34,8 @@ pub trait Clock: Send + Sync + std::fmt::Debug {
     /// Monotonic: a later call never returns less (invariant 6 relies on it for pin ages).
     fn now(&self) -> MonoTime;
 
-    /// Registers `wake`, called after every move of a test clock (Phase 13b: waits in real-time
-    /// slices re-read the clock, and [`SimClock`] wakes them at once so they time out
+    /// Registers `wake`, called after every move of a test clock (waits in real-time slices
+    /// re-read the clock, and [`SimClock`] wakes them at once so they time out
     /// deterministically). The system clock never calls it; dropped hooks are forgotten.
     fn on_advance(&self, wake: std::sync::Weak<dyn Fn() + Send + Sync>) {
         let _ = wake;
@@ -51,7 +51,7 @@ pub struct SystemClock {
 
 impl SystemClock {
     /// A clock whose origin is now.
-    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": the system clock itself
+    #[allow(clippy::disallowed_methods)] // clock seam (ADR-0017): the system clock itself
     pub fn new() -> Self {
         Self {
             origin: std::time::Instant::now(),
@@ -66,7 +66,7 @@ impl Default for SystemClock {
 }
 
 impl Clock for SystemClock {
-    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": the system clock itself
+    #[allow(clippy::disallowed_methods)] // clock seam (ADR-0017): the system clock itself
     fn now(&self) -> MonoTime {
         MonoTime(nanos(self.origin.elapsed()))
     }

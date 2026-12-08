@@ -1,4 +1,4 @@
-//! `Engine::settle` (Phase 30b, ADR-0042 decision 6; spec "Settle"): runs until no task has
+//! `Engine::settle` (ADR-0042 decision 6): runs until no task has
 //! work. Without an executor the caller steps every task itself; with one, every task step
 //! reports what it found ([`EngineInner::note_step`]) and settle waits until each live task's
 //! last step found nothing to do and began after the last work made anywhere (a "work
@@ -46,8 +46,8 @@ struct Steps {
     /// before the last work was made may not have seen it: only an entry equal to
     /// `generation` says the task has nothing to do.
     idle_at: BTreeMap<TaskName, u64>,
-    /// Tasks whose step panicked (review of 30b, D2): the executor removed them, their
-    /// handles stay in the engine's maps, and settle no longer waits for them.
+    /// Tasks whose step panicked: the executor removed them, their handles stay in the
+    /// engine's maps, and settle no longer waits for them.
     dead: std::collections::BTreeSet<TaskName>,
 }
 
@@ -67,7 +67,7 @@ impl EngineInner {
         self.tasks.settle.changed.notify_all();
     }
 
-    /// Phase 30b: notes what a step of background task `task` found (`busy`: another holder
+    /// Notes what a step of background task `task` found (`busy`: another holder
     /// had its tree); `seen` is the work generation the step began at. Called by the task
     /// after its step, with no lock held.
     pub(crate) fn note_step(&self, task: TaskName, step: Step, busy: bool, seen: u64) {

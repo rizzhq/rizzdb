@@ -1,5 +1,5 @@
-//! Checkpointer v2 tests (Phase 13a item 3): bootstrap, lease, install checks, retire and
-//! suspension rules, retention, the full-state wrappers (test support since Phase 19), and
+//! Checkpointer v2 tests: bootstrap, lease, install checks, retire and
+//! suspension rules, retention, the full-state test-support wrappers, and
 //! crashes at every operation with synthetic components.
 
 use super::*;
@@ -199,8 +199,8 @@ fn assert_exact(vfs: &dyn Vfs, m: &ManifestV2) {
     );
 }
 
-/// WAL segments at `at`, and the segment list of every segment of `vfs` (Phase 26: cleanup
-/// deletes segments from the writer's list, never listing).
+/// WAL segments at `at`, and the segment list of every segment of `vfs` (cleanup deletes
+/// segments from the writer's list, never listing).
 fn segments(vfs: &SimVfs, at: &[u64]) -> SegmentList {
     for &t in at {
         WalWriter::create(shared(vfs), ts(t), 1 << 20).unwrap();
@@ -370,7 +370,7 @@ fn bootstrap_removes_leftovers_but_not_data() {
     }
 }
 
-/// Phase 30a item 2: a name no interrupted `create` writes is not a leftover. Bootstrap refuses
+/// A name no interrupted `create` writes is not a leftover. Bootstrap refuses
 /// the directory with `DirectoryNotEmpty` naming it, before anything is removed: the foreign
 /// file and the leftovers beside it remain, byte for byte.
 #[test]
@@ -419,7 +419,7 @@ fn bootstrap_refuses_a_foreign_file_and_deletes_nothing() {
     }
 }
 
-/// Phase 30a item 2: every name an interrupted `create` can leave is a leftover, one case per
+/// Every name an interrupted `create` can leave is a leftover, one case per
 /// shape of the writers on the create path (none of them writes a temporary name): `LOCK`
 /// (kept), `<0>.sys` and `<1>.sys`, a torn manifest, a P0 checkpoint at timestamp 0, a WAL
 /// segment without data (torn header, header only), and a spare.
@@ -488,7 +488,7 @@ fn bootstrap_removes_each_leftover_shape_of_an_interrupted_create() {
     }
 }
 
-/// Phase 26 (exit 5, ADR-0038): the lock file is not data, and neither the bootstrap's leftover
+/// The lock file is not data (ADR-0038), and neither the bootstrap's leftover
 /// removal nor a cleanup deletes it.
 #[test]
 fn holds_data_ignores_lock() {
@@ -560,7 +560,7 @@ fn three_leases_of_allocations_write_exactly_three_extension_manifests() {
     );
     assert_eq!(c.stats().lease_extensions, 3);
     assert_eq!(c.stats().installs, 4, "bootstrap + 3 extensions");
-    // Phase 26: each extension is one edit appended to `MANIFEST-1`.
+    // Each extension is one edit appended to `MANIFEST-1`.
     assert_eq!(c.stats().rolls, 1, "the bootstrap's snapshot only");
     let m = v2(&vfs);
     assert_eq!(m.n, 1);
@@ -594,7 +594,7 @@ fn explicit_lease_extension_covers_the_next_ids() {
     assert_eq!(r.next_id(), FileId(5_001));
     r.extend_lease(10).unwrap();
     assert_eq!(r.current().next_file_id, FileId(5_011));
-    // Phase 26: the first install after open rolls, above every listed manifest.
+    // The first install after open rolls, above every listed manifest.
     assert_eq!(r.current().n, 2);
     let before = r.stats().installs;
     for want in 5_001..5_011 {
@@ -731,7 +731,7 @@ fn install_checks_entries_and_files_before_writing() {
     assert_eq!(c.stats().failed_installs, 0);
 }
 
-/// Phase 26: roll numbers come from a counter seeded by recovery's listing (a torn file
+/// Roll numbers come from a counter seeded by recovery's listing (a torn file
 /// numbered 5 there puts the next roll at 6, and cleanup removes it as a known manifest), not
 /// from a listing per install.
 #[test]
@@ -779,7 +779,7 @@ fn failed_manifest_sync_removes_the_manifest_and_keeps_current() {
     assert_eq!(c.stats().failed_installs, 1);
     vfs.clear_faults();
     // The failed attempt's files were retired and are deleted after the next install, which
-    // rolls above the failed attempt's number (Phase 26, ADR-0036 decision 5).
+    // rolls above the failed attempt's number (ADR-0036 decision 5).
     assert_eq!(queued_ids(&c), vec![FileId(2), FileId(3)]);
     checkpoint(&mut c, 4, &[0], false, &mut log).unwrap();
     assert_eq!(c.current().n, 3);
@@ -914,7 +914,7 @@ fn a_failed_remove_keeps_the_file_queued_and_suspends_deletions() {
     assert_eq!(queued, vec![FileId(2), FileId(3)]);
     let names = sim.list().unwrap();
     assert!(names.contains(&old_table));
-    // Phase 26 (finding M9): the superseded manifest went first, before any retired file.
+    // The superseded manifest went first, before any retired file.
     assert!(!names.contains(&manifest_name(2)), "manifests first");
 
     // Still suspended without an install, even with the fault gone.
@@ -942,7 +942,7 @@ fn a_failed_sync_dir_keeps_removed_files_queued_until_a_later_cleanup() {
     vfs.faults().sync_dir_failures = 1;
     c.cleanup();
     assert!(c.deletions_suspended());
-    // Phase 26 (finding M9): the manifests' `sync_dir` failed, so no retired file was removed.
+    // The manifests' `sync_dir` failed, so no retired file was removed.
     assert_eq!(queued_ids(&c), vec![FileId(2), FileId(3)]);
     assert!(
         sim.list()
@@ -1088,7 +1088,7 @@ fn persisted_at(at: u64, file: FileRef) -> DerivedState {
     })
 }
 
-/// Phase 14 exit criterion 4a: a WAL segment is deleted only when the system, every table and
+/// A WAL segment is deleted only when the system, every table and
 /// every **persisted** derived component have `replay_from` at or past its last record;
 /// `rebuild-required` entries never hold it. Derived files go through the install check, are
 /// counted per kind, and are retired and deleted when their entry turns `rebuild-required`.
@@ -1104,7 +1104,7 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
             .map(|(t, _)| t.get())
             .collect()
     };
-    // Phase 25b: index 2 in place of the projection (index files only).
+    // Index 2 (index files only).
     let p0 = RepKey::Index(IndexId::new(2));
     let i0 = RepKey::Index(IndexId::ZERO);
     let i1 = RepKey::Index(IndexId::new(1));
@@ -1164,8 +1164,7 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     assert_eq!(all(&vfs), vec![5, 9, 13], "index 2 holds records 5..");
     assert_exact(&vfs, c.current());
 
-    // A carried file keeps its kind: a table file named by an index entry is refused (review
-    // of item 3, L1; Phase 25b: a table file in place of the projection's segment file),
+    // A carried file keeps its kind: a table file named by an index entry is refused,
     // although id, length and CRC match.
     let mut bad = c.current().clone();
     let TableComponent::FullState(FullStateEntry {
@@ -1675,7 +1674,7 @@ fn holds_data_uses_the_segment_salt() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Phase 25a item A1: the runtime orphan scan over a frozen set
+// The runtime orphan scan over a frozen set
 // ---------------------------------------------------------------------------------------------
 
 /// A database with one checkpoint and two orphans (allocated, written, never installed, as a

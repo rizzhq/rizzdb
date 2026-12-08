@@ -27,8 +27,8 @@ pub trait Vfs: Send + Sync {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>>;
     /// Opens an existing file for reading and appending.
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>>;
-    /// Creates a new file **preallocated** with `len` zero bytes (written, not sparse; Phase 20
-    /// WAL preallocation, exit 6): its appends overwrite the zeros from offset 0 on (and extend
+    /// Creates a new file **preallocated** with `len` zero bytes (written, not sparse): its
+    /// appends overwrite the zeros from offset 0 on (and extend
     /// the file past `len`), so a later `sync_data` need not record a size change. The
     /// caller syncs it. Its length and reads cover the whole file, zeros included. Fails if the
     /// name exists. The default creates a plain file (appends at its end): the same content
@@ -38,7 +38,7 @@ pub trait Vfs: Send + Sync {
         self.create(name)
     }
     /// Opens an existing file for reading only: a handle that threads share (`Sync`), for
-    /// immutable files such as LSM runs (Phase 13b spec, "Run file lifecycle"). It reads the
+    /// immutable files such as LSM runs. It reads the
     /// file's current content; whether it keeps working after the name is removed is not part
     /// of the contract (callers delete a file only once no handle reads it).
     ///
@@ -64,7 +64,7 @@ pub trait Vfs: Send + Sync {
     fn remove(&self, name: &str) -> Result<()>;
     /// Makes directory changes (create, remove, rename) durable.
     fn sync_dir(&self) -> Result<()>;
-    /// Whether WAL segments here should be preallocated by default (Phase 20 item 4): `true`
+    /// Whether WAL segments here should be preallocated by default: `true`
     /// for real files ([`StdVfs`]), where it saves a size change per `sync_data`; `false` (the
     /// default) for the simulated file system, whose files live in memory.
     fn prefers_preallocation(&self) -> bool {
@@ -73,8 +73,8 @@ pub trait Vfs: Send + Sync {
     /// 64 random bits (WAL segment salts). `SimVfs`: from a seeded stream separate from its
     /// fault decisions; `StdVfs`: from the OS (ADR-0011, amended by ADR-0018).
     fn random_u64(&self) -> u64;
-    /// Takes the directory's exclusive lock (Phase 26, ADR-0038 decision 1), held until the
-    /// returned guard drops. Required, with no default, so no wrapper can lose it (finding L6).
+    /// Takes the directory's exclusive lock (ADR-0038 decision 1), held until the
+    /// returned guard drops. Required, with no default, so no wrapper can lose it.
     /// [`StdVfs`] locks the file [`LOCK_FILE`], which it creates if missing and never deletes;
     /// `SimVfs` keeps a flag in its shared state, which a crash clears.
     ///
@@ -83,22 +83,22 @@ pub trait Vfs: Send + Sync {
     /// `DatabaseLocked` while a guard of this directory is alive, in this process or in another
     /// one; `Io` for any other failure.
     fn lock(&self) -> Result<Box<dyn VfsLock>>;
-    /// Whether `name` exists: a stat, not a listing (Phase 26, ADR-0038 decision 2). Required,
+    /// Whether `name` exists: a stat, not a listing (ADR-0038 decision 2). Required,
     /// like [`Vfs::lock`].
     ///
     /// # Errors
     ///
     /// I/O errors other than "not found".
     fn exists(&self, name: &str) -> Result<bool>;
-    /// Places the first `len` bytes of `name` in `dest` as the new file `to` (Phase 26, ADR
-    /// 0038 decision 3; the online backup's primitive). The caller guarantees that those bytes
+    /// Places the first `len` bytes of `name` in `dest` as the new file `to` (ADR-0038
+    /// decision 3; the online backup's primitive). The caller guarantees that those bytes
     /// are durable and never change (write-once files: runs, `.sys`, `.idx`, `.tbl`, sealed
     /// segments). On `Ok` the content is durable in `dest`; its directory entry is durable
     /// after `dest.sync_dir()`, which the caller runs (once for many exports). Required, like
     /// [`Vfs::lock`]; a wrapper forwards it or calls [`copy_export`].
     ///
-    /// Every implementation copies (Phase 26 cut-list item 1; Phase 29a removed the mode and
-    /// the link result, ADR-0038 and ADR-0040 amendments) and returns the bytes copied, `len`.
+    /// Every implementation copies (ADR-0038 and ADR-0040 amendments) and returns the bytes
+    /// copied, `len`.
     ///
     /// # Errors
     ///
@@ -181,7 +181,7 @@ pub trait VfsFile: Send {
     /// of appended data is included.
     fn sync_data(&mut self) -> Result<()>;
     /// A handle that makes this file's content durable from another thread, while this handle
-    /// keeps appending (Phase 20 spec, "WAL"; ADR-0023 decision 2.3: the durability leader syncs
+    /// keeps appending (ADR-0023 decision 2.3: the durability leader syncs
     /// with no lock held). Its `sync_data` has this file's own `sync_data` semantics, crash
     /// model included; it covers at least every byte appended before the call.
     ///
@@ -334,10 +334,10 @@ fn owed_name(dir: &Path) -> PathBuf {
 }
 
 /// Creates `path` and its missing ancestors, then calls `sync` on the parent of each directory
-/// the probe found missing, deepest first (Phase 30a item 3): a new directory's entry is
-/// durable only once its parent is synced. The parent of `path` is synced also when `path`
-/// exists, so a retry after a failed or interrupted first attempt still makes its entry durable
-/// (batch A review, finding 1). `.` components and a trailing slash are dropped first.
+/// the probe found missing, deepest first: a new directory's entry is durable only once its
+/// parent is synced. The parent of `path` is synced also when `path` exists, so a retry
+/// after a failed or interrupted first attempt still makes its entry durable. `.` components
+/// and a trailing slash are dropped first.
 ///
 /// The levels are created one by one with `create_dir`, shallowest first; a level whose
 /// `create_dir` finds it existing was made by someone else (batch D review, finding 1). The
@@ -459,15 +459,14 @@ impl Drop for StdLock {
 #[cfg(unix)]
 impl StdVfs {
     /// Uses `dir`, creating it if it does not exist. A created directory, and each ancestor it
-    /// created, is made durable: the parent of each is synced (Phase 30a item 3). The parent of
+    /// created, is made durable: the parent of each is synced. The parent of
     /// `dir` is synced also when `dir` exists, so a retry after a failed first call still makes
     /// its entry durable.
     ///
     /// A failed call removes nothing (a concurrent `new` of the same path that returned `Ok`
     /// keeps its directory) and owes the syncs it did not get to: a retry in this process
     /// syncs them too. A retry in another process (the first one died, or gave up) guarantees
-    /// the sync of `dir`'s parent only: an ancestor the failed call created may stay unsynced
-    /// (Phase 30a batch D review, decision-log row 111).
+    /// the sync of `dir`'s parent only: an ancestor the failed call created may stay unsynced.
     ///
     /// # Errors
     ///
@@ -635,7 +634,7 @@ impl Vfs for StdVfs {
             .map_err(|e| io_error("exists", name, e))
     }
 
-    /// A copy ([`copy_export`]): hard links are Phase 26's cut-list item 1 (spec note 26).
+    /// A copy ([`copy_export`]); hard links are not used.
     fn export(&self, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64> {
         copy_export(self, name, len, dest, to)
     }
@@ -1032,7 +1031,7 @@ impl VfsReadFile for StdFile {
 mod tests {
     use super::*;
 
-    /// Phase 30a item 3: creating a directory syncs the parent of each directory it created,
+    /// Creating a directory syncs the parent of each directory it created,
     /// deepest first, so the new entries survive a crash; an existing directory syncs its
     /// parent only; a failing sync fails the creation and names `sync_dir` and the parent.
     #[test]
@@ -1077,7 +1076,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Phase 30a batch A review, finding 1: a first attempt that created two levels and whose
+    /// A first attempt that created two levels and whose
     /// parent sync failed leaves them and owes their parents' syncs, so the retry (which finds
     /// both existing) syncs the directory's parent and the owed one; the next call syncs the
     /// directory's parent only.
@@ -1210,7 +1209,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Phase 30a batch D review, finding 3: `.` components and a trailing slash are dropped
+    /// `.` components and a trailing slash are dropped
     /// before the probe, so `root/a/db/.` on a fresh path is created with each level's parent
     /// synced (by the retry of a failed attempt too).
     #[test]
@@ -1235,7 +1234,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Phase 26 (exit 5, ADR-0038): a second lock of one directory is refused in the same
+    /// Per ADR-0038, a second lock of one directory is refused in the same
     /// process (through another `StdVfs` of the same path, a relative spelling included),
     /// the guard's drop releases it, and `LOCK` stays.
     #[test]
@@ -1309,7 +1308,7 @@ mod tests {
         assert_eq!(g.read_all().unwrap(), b"hello world!");
         vfs.remove("b").unwrap();
         assert!(vfs.list().unwrap().is_empty());
-        // Phase 20: a preallocated file is zero-filled; appends overwrite from offset 0.
+        // A preallocated file is zero-filled; appends overwrite from offset 0.
         let mut p = vfs.create_preallocated("p", 4096).unwrap();
         assert_eq!(p.len().unwrap(), 4096);
         p.append(b"abc").unwrap();

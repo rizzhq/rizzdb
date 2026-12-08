@@ -1,6 +1,5 @@
-//! The engine tests of the synchronous framework and of the lifecycle handover (Phase 29c, I3:
-//! they need an `Engine`, so they stay in `rizzdb-txn` when the framework moves to
-//! `rizzdb-index`; formerly the `tests` modules of `synchronous.rs` and `handover.rs`).
+//! The engine tests of the synchronous framework and of the lifecycle handover (they need an
+//! `Engine`, so they live in `rizzdb-txn` alongside the engine rather than in `rizzdb-index`).
 
 /// The synchronous apply step and its failure semantics (formerly `synchronous::tests`).
 #[allow(clippy::unwrap_used)]
@@ -88,8 +87,8 @@ mod synchronous {
     }
 
     /// Applies in commit order; `applied` rises only with the commits that touch its table
-    /// (Phase 21 P1a: no dense advance for unrelated commits and DDL); every fresh snapshot is
-    /// covered without waiting.
+    /// (no dense advance for unrelated commits and DDL); every fresh snapshot is covered
+    /// without waiting.
     #[test]
     fn applies_in_commit_order_and_advances_only_with_its_table() {
         let e = engine(EngineConfig {
@@ -545,7 +544,7 @@ mod handover {
         assert_exact(&e, &b);
     }
 
-    /// Phase 30a item 12: one queued record (≤ N = 3) of 13 mutations (> 4 N = 12) is not
+    /// One queued record (≤ N = 3) of 13 mutations (> 4 N = 12) is not
     /// applied under the section: the first attempt retries, the catch-up applies it outside,
     /// and the next attempt attaches with nothing queued.
     #[test]
@@ -581,7 +580,7 @@ mod handover {
         assert_exact(&e, &b);
     }
 
-    /// Phase 30a item 12: a record of 13 mutations queued before every attempt: the first two
+    /// A record of 13 mutations queued before every attempt: the first two
     /// retry, the last restarts the handover (`Overflow`) instead of applying it.
     #[test]
     fn a_large_commit_before_the_last_attempt_restarts_the_handover() {
@@ -609,7 +608,7 @@ mod handover {
         assert_eq!(b.shared.lifecycle(), Lifecycle::Registered);
     }
 
-    /// Phase 30a item 17: after an attach overflow (`restart_after_overflow`: `retry_at` set,
+    /// After an attach overflow (`restart_after_overflow`: `retry_at` set,
     /// no rebuild counted) `wait_for_index` without an executor waits for the backoff (clock
     /// seam) and covers, instead of counting three idle steps and panicking. The real index
     /// build has no `before_attach` hook, so the overflow's restart is called on the index's
@@ -659,10 +658,9 @@ mod handover {
         assert_eq!(ctl.lifecycle(), Lifecycle::Attached);
     }
 
-    /// Phase 30a item 17 (batch C review, finding 8): `backing_off` is true only while a
-    /// registered index's `retry_at` is in the future: not before an overflow (`retry_at` in
-    /// the past), not at `retry_at` itself, not for an index in another lifecycle, not for an
-    /// unknown index.
+    /// `backing_off` is true only while a registered index's `retry_at` is in the future: not
+    /// before an overflow (`retry_at` in the past), not at `retry_at` itself, not for an index
+    /// in another lifecycle, not for an unknown index.
     #[test]
     fn backing_off_holds_only_while_a_registered_index_waits() {
         let clock = SimClock::new();
@@ -965,7 +963,7 @@ mod handover {
         })
     }
 
-    /// Phase 69: commits that arrive twice as fast as the catch-up applies them. After the
+    /// Commits that arrive twice as fast as the catch-up applies them. After the
     /// build's backlog the catch-up slows committers (the priority gate stays raised) and
     /// goes on until at most N records are behind; the attach is an ordinary one, and the
     /// gate is lowered when the attempt ends.
@@ -1012,7 +1010,7 @@ mod handover {
         assert_exact(&e, &b);
     }
 
-    /// Phase 69: under commits that never let the catch-up close the gap, the slowed catch-up
+    /// Under commits that never let the catch-up close the gap, the slowed catch-up
     /// ends at `catch_up_slowdown`: the handover step returns (three attach attempts, each
     /// after one round of what was queued; then the restart after a backoff), and attaches
     /// once the writers let it.

@@ -1,18 +1,17 @@
-//! Phase 26 exit 3, `l0_cost_per_flushed_byte` (ADR-0037 decision 4, "Cost"; spec, "Freeze and
-//! level-0 rules"): a simulation of level 0 over run sizes only, driven by the picker's own
-//! level-0 rules ([`level0_rule`], [`level0_score`]) on synthetic sizes: no I/O, no
-//! tombstones, random keys (every L0 → L1 merge takes the whole level-1 overlap `O`),
-//! `l0_trigger` 4, `l0_stop` 12, one step run to completion before the next flush.
+//! `l0_cost_per_flushed_byte` (ADR-0037 decision 4): a simulation of level 0 over run sizes
+//! only, driven by the picker's own level-0 rules ([`level0_rule`], [`level0_score`]) on
+//! synthetic sizes: no I/O, no tombstones, random keys (every L0 → L1 merge takes the whole
+//! level-1 overlap `O`), `l0_trigger` 4, `l0_stop` 12, one step run to completion before the
+//! next flush.
 //!
-//! **Protocol** (pre-registered, spec exit 3; round 3 M4): flush sizes `f ∈ {64, 128, 256,
-//! 512} KiB ∪ {1, 2, 4, 8, 16} MiB`, each as a uniform stream and as a varying one (sizes
-//! uniform in `[f/3, 3f]`, 10 seeds), against a fixed `O` of 32, 40 and 48 MiB, each case run
-//! until it has flushed `50 × O` bytes, for `l0_overlap_ratio ∈ {1, 2, 4}`. The cost is the
-//! output bytes of intra-L0 merges plus those of L0 → L1 merges (`B0 + O`) over the flushed
-//! bytes. **Selection:** the ratio with the lowest maximum over every gated case and seed;
-//! ratios within 5 % of that maximum tie and the smaller wins; the selected ratio must be
-//! [`DEFAULT_L0_OVERLAP_RATIO`], and its maximum at most 8. Adversarial size streams are
-//! reported, not gated.
+//! **Protocol:** flush sizes `f ∈ {64, 128, 256, 512} KiB ∪ {1, 2, 4, 8, 16} MiB`, each as a
+//! uniform stream and as a varying one (sizes uniform in `[f/3, 3f]`, 10 seeds), against a fixed
+//! `O` of 32, 40 and 48 MiB, each case run until it has flushed `50 × O` bytes, for
+//! `l0_overlap_ratio ∈ {1, 2, 4}`. The cost is the output bytes of intra-L0 merges plus those of
+//! L0 → L1 merges (`B0 + O`) over the flushed bytes. **Selection:** the ratio with the lowest
+//! maximum over every gated case and seed; ratios within 5 % of that maximum tie and the smaller
+//! wins; the selected ratio must be [`DEFAULT_L0_OVERLAP_RATIO`], and its maximum at most 8.
+//! Adversarial size streams are reported, not gated.
 
 use rizzdb_lsm::CompactionConfig;
 use rizzdb_lsm::compact::{

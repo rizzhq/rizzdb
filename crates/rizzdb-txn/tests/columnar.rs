@@ -1,4 +1,4 @@
-//! Phase 8 exit criterion 3: the append-only columnar test authority passes the model
+//! The append-only columnar test authority passes the model
 //! differential suite on insert-only histories, the same histories the reference authority
 //! passes; updates and deletes on it fail with `Error::Unsupported` at operation time.
 

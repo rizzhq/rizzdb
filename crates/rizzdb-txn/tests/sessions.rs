@@ -1,4 +1,4 @@
-//! Owned sessions and the engine's close (Phase 26 exit 6, ADR-0039): owned transactions move
+//! Owned sessions and the engine's close (ADR-0039): owned transactions move
 //! between real threads (`owned_txns_cross_threads`), and 1 000 closes race 8 writers, one of
 //! them held in a write stall (`close_stress`): no acknowledged commit is lost, a commit
 //! refused with `Closed` is not there either, and nothing is written after the close.

@@ -21,7 +21,7 @@
 
 pub mod attach;
 
-/// Phase 63: the full-text match set type, for the crates above.
+/// The full-text match set type, re-exported for the crates above.
 pub use roaring::RoaringBitmap;
 pub mod check;
 pub mod codes;

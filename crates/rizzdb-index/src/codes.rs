@@ -12,12 +12,12 @@ const VALUE_PAGE: usize = 1_024;
 
 /// Value ↔ `u32` code, per index. Codes are never freed: an index interns at most `limit`
 /// distinct values over its lifetime (a rebuild starts afresh); exceeding it is an assertion,
-/// i.e. a disconnect (failure semantics). Freeing unused codes is a known gap (Phase 17).
+/// i.e. a disconnect (failure semantics). Freeing unused codes is a known gap.
 ///
 /// Each value is stored once, in fixed pages of `VALUE_PAGE` (the commit section never
 /// reallocates value data, only the page table); the reverse map is a `BTreeMap` from the
 /// value's hash to its code(s), which grows by one node at a time instead of rehashing the
-/// whole map inside the commit section (code review of items 6 and 7, finding 3).
+/// whole map inside the commit section.
 pub struct ValueCodes {
     pages: Vec<Vec<Value>>,
     len: u32,
@@ -139,7 +139,7 @@ impl ValueCodes {
 
 /// The "no value" code (a deleted or never inserted row).
 const NONE: u32 = u32::MAX;
-/// The "not resolved yet" code (Phase 14, "Index file"): the latest value of a row of a loaded
+/// The "not resolved yet" code: the latest value of a row of a loaded
 /// D before the end-of-replay settle. Only a writer loaded from a file holds it, and only until
 /// [`LoadedIndexWriter::settle_inner`](crate::writer::LoadedIndexWriter::settle_inner);
 /// [`ValueCodes`] never hands it out.
@@ -382,7 +382,7 @@ impl LatestValues {
         self.pages.len() * (PAGE * self.width.bytes() + 32)
     }
 
-    /// **Test support** (Phase 29c, B16): one past the last row of the highest page (0 with no
+    /// **Test support**: one past the last row of the highest page (0 with no
     /// page), a bound for walking every row the table may hold.
     #[cfg(feature = "testing")]
     pub(crate) fn page_bound(&self) -> u64 {

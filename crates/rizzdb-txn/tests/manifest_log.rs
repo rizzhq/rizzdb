@@ -1,4 +1,4 @@
-//! Phase 26 item 26a/3 (exit 1): the manifest edit log through the engine. No install or
+//! The manifest edit log through the engine. No install or
 //! cleanup lists the directory after `create`/`open` returns, and a flush install writes the
 //! same manifest bytes whatever the other tables hold.
 

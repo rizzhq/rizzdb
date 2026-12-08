@@ -1,11 +1,11 @@
-//! Commit-section anatomy (Phase 13b item 2a, measurement only): for every hold of the commit
-//! mutex, the durations of its pipeline phases, and per measurement window the longest hold with
-//! its phases and each phase's own maximum.
+//! Commit-section anatomy (measurement only): for every hold of the commit mutex, the
+//! durations of its pipeline phases, and per measurement window the longest hold with its
+//! phases and each phase's own maximum.
 //!
 //! Recorded only when lock statistics are on (`EngineConfig::lock_stats`; never under loom): a
 //! section then reads the clock once when it is entered, once per phase mark and once before it
 //! is released. With lock statistics off the guard carries no anatomy and a mark is one branch
-//! on `None` (measured: Phase 13 results, "Anatomy overhead").
+//! on `None`.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -26,8 +26,8 @@ pub enum SectionKind {
     /// Anything else (captures of representation builds, statistics reads, tests).
     #[default]
     Other,
-    /// Phase 26 (ADR-0040): a backup's WAL seal (`EngineInner::backup`, step 3), so a run can
-    /// read the seal's hold of the section apart from the installs.
+    /// A backup's WAL seal (`EngineInner::backup`, step 3; ADR-0040), so a run can read the
+    /// seal's hold of the section apart from the installs.
     Seal,
 }
 
@@ -43,8 +43,7 @@ impl SectionKind {
     ];
 }
 
-/// A phase of the commit pipeline inside the commit section (Phase 10 spec, "Commit
-/// pipeline"; Phase 11 order).
+/// A phase of the commit pipeline inside the commit section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CommitPhase {
     /// `validate_and_assign`: recent-change table prune, liveness, validation, record built.
@@ -66,14 +65,14 @@ pub enum CommitPhase {
     /// otherwise, once the WAL write was marked (a commit that fails before it leaves its rest
     /// unmarked).
     Publication,
-    /// Phase 20: the rest of the sequence step after the recent-change table (sync point,
-    /// watermarks, publish queue).
+    /// The rest of the sequence step after the recent-change table (sync point, watermarks,
+    /// publish queue).
     Sequence,
-    /// Phase 20: a durability leader's `sync_data`, outside the section (recorded by itself,
-    /// not as part of a hold: only its maximum, in [`AnatomyWindow::phase_max`]).
+    /// A durability leader's `sync_data`, outside the section (recorded by itself, not as part
+    /// of a hold: only its maximum, in [`AnatomyWindow::phase_max`]).
     DurableWait,
-    /// Phase 20: a publish step's rest after the commit stream (queue pops, `visible_ts`), per
-    /// hold that published.
+    /// A publish step's rest after the commit stream (queue pops, `visible_ts`), per hold that
+    /// published.
     Publish,
 }
 
@@ -148,9 +147,8 @@ pub(crate) struct AnatomyStats {
 }
 
 impl AnatomyStats {
-    /// Records a finished hold; called after the commit mutex was released (code review of
-    /// Phase 13b items 2a, 2b and 8, L1: the atomics and the window mutex are not part of the
-    /// hold).
+    /// Records a finished hold; called after the commit mutex was released (the atomics and
+    /// the window mutex are not part of the hold).
     pub(crate) fn record(&self, a: &SectionAnatomy) {
         self.holds.fetch_add(1, Relaxed);
         for (max, d) in self.phase_max_ns.iter().zip(a.phases) {
@@ -170,8 +168,8 @@ impl AnatomyStats {
         }
     }
 
-    /// Records a durability leader's sync, which is not part of any hold (Phase 20): only the
-    /// window's [`CommitPhase::DurableWait`] maximum.
+    /// Records a durability leader's sync, which is not part of any hold: only the window's
+    /// [`CommitPhase::DurableWait`] maximum.
     pub(crate) fn record_durable_wait(&self, d: Duration) {
         self.phase_max_ns[CommitPhase::DurableWait as usize].fetch_max(nanos(d), Relaxed);
     }
@@ -205,13 +203,13 @@ pub(crate) struct Recorder {
     last: Instant,
     anatomy: SectionAnatomy,
     /// The WAL write was marked: only then is the rest of a commit's hold its publication
-    /// (a commit that failed before it leaves the rest unmarked; L2).
+    /// (a commit that failed before it leaves the rest unmarked).
     wal_marked: bool,
 }
 
 impl Recorder {
     /// Starts at the acquisition (the caller has just taken the mutex).
-    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+    #[allow(clippy::disallowed_methods)] // measurement only
     pub(crate) fn start() -> Self {
         let now = Instant::now();
         Self {
@@ -262,8 +260,8 @@ impl Recorder {
     }
 }
 
-/// Where one `commit()` call spent its time (Phase 20 item 4, measurement only; recorded with
-/// lock statistics on).
+/// Where one `commit()` call spent its time (measurement only; recorded with lock statistics
+/// on).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommitBreakdown {
     /// The whole call.

@@ -1,5 +1,5 @@
-//! Index file tests that need an engine (Phase 14 item 4; Phase 29c, B18: the engine half,
-//! which stays with the engine): round trips from random index histories, replay-exact apply
+//! Index file tests that need an engine: round trips from random index histories, replay-exact
+//! apply
 //! and the end-of-replay settle against a fresh build or the authority, the settle paths'
 //! equivalence, the recovery fixtures' files, and the engine-free fixture's agreement with
 //! the engine. The decode-rule tests are in `rizzdb-index`'s `file_tests.rs`.
@@ -252,8 +252,8 @@ fn load(
 }
 
 /// The loaded writer equals the original by value: bitmaps, D, dirty codes, latest values
-/// outside D, `lower`, `rows`; the latest value of every row of D is unresolved (Phase 14 test
-/// plan, "Index file: round trip"; codes restricted to values that have bits).
+/// outside D, `lower`, `rows`; the latest value of every row of D is unresolved (codes
+/// restricted to values that have bits).
 fn assert_round_trip(original: &WriterImage, loaded: &WriterImage) {
     assert_eq!(loaded.bitmaps, original.bitmaps, "bitmaps");
     assert_eq!(loaded.dirty, original.dirty, "D");
@@ -426,7 +426,7 @@ fn replay_case(seed: u64, before: usize, after: usize) -> Coverage {
     coverage
 }
 
-/// Phase 24 (ADR-0031 decision 3; spec review round 1, L6): a writer loaded from an index file
+/// ADR-0031 decision 3: a writer loaded from an index file
 /// replays puts that keep a row's value without the dirty-on-change rule (`replay_exact`: no
 /// skip counted, the loaded D untouched, every replayed row exact), and after its settle (D
 /// empty, every bit exact) the live rule applies: a put keeping the value is skipped and
@@ -568,7 +568,7 @@ fn test_engine() -> Engine {
     engine(&std::sync::Arc::new(SimVfs::new(1)), 4)
 }
 
-/// Phase 29c (B18): the decode tests' engine-free shared state of each index
+/// The decode tests' engine-free shared state of each index
 /// (`tests::shared`) is the one the engine registers: the same definition and defaults.
 #[test]
 fn the_decode_fixture_is_the_engines_index_state() {
@@ -666,7 +666,7 @@ fn a_replay_past_the_code_limit_is_an_error() {
     w.check_rules(3);
 }
 
-/// Phase 22 item 9 (the patch rule in replay): a loaded writer replays patches without
+/// A loaded writer replays patches without
 /// after-images (a record replayed only for derived components): a patch naming the indexed
 /// column moves the row's bit with the value from the record, one not naming it changes
 /// nothing.
@@ -925,8 +925,9 @@ fn fixture_index_files_load_as_the_model() {
     assert_eq!((image.lower, image.rows), (Timestamp::new(5), 2));
 }
 
-/// Phase 24b (exit 1, M5: `from_loaded`, the patch slot of `replay_exact`, `settle_loaded`): a
-/// banded index (`cat` at `[3, 7]`, through `create_bitmap_index`) with rows of D written to
+/// Banded index round-trip, replay, and settle (`from_loaded`, the patch slot of
+/// `replay_exact`, `settle_loaded`): a banded index (`cat` at `[3, 7]`, through
+/// `create_bitmap_index`) with rows of D written to
 /// a file loads back equal, with codes that are band numbers; its replay of band-crossing and
 /// in-band patches (no images: the slot's value is banded), puts and deletes, then the settle,
 /// equals a fresh build by band at `visible_ts`, by every settle path.
@@ -1056,7 +1057,7 @@ fn a_banded_index_file_round_trips_replays_and_settles() {
     });
 }
 
-/// Phase 24b item 6 (exit 4): a seven-position index (two banded) with rows of D at several
+/// A seven-position index (two banded) with rows of D at several
 /// positions written to a file and loaded back equals the writer at every position (codes of
 /// the banded positions are band numbers); the loaded writer's replay of the later commits
 /// (patches of single positions, puts, deletes, inserts) and its settle, by every path, equal

@@ -1,5 +1,5 @@
-//! Phase 15 work item 2a: column-primary tables through the engine (storage selection, exit
-//! criterion 9): `RowStorage::Column` and `column_primary_tables` create `TableStorage::Column`
+//! Column-primary tables through the engine (storage selection):
+//! `RowStorage::Column` and `column_primary_tables` create `TableStorage::Column`
 //! tables whose row runs are column-format; the catalog persists the storage (tag 3), so a
 //! reopen under any LSM configuration keeps it; a reference engine refuses column tables;
 //! databases mix the three storages.
@@ -63,7 +63,7 @@ fn storage_of(e: &Engine, t: TableId) -> TableStorage {
 }
 
 /// The format byte (header byte 17) of every run file in the directory: 2 for a column-format
-/// row run (run format 2, Phase 25a), 0 for entries runs.
+/// row run (run format 2), 0 for entries runs.
 fn run_formats(vfs: &SimVfs) -> Vec<u8> {
     vfs.list()
         .unwrap()
@@ -170,7 +170,7 @@ fn a_reference_engine_refuses_column_primary_tables() {
     assert_eq!(storage_of(&e, t), TableStorage::Reference);
 }
 
-/// Phase 15 item 3b: `scan_table_columns` with the write-set overlay equals the projection and
+/// `scan_table_columns` with the write-set overlay equals the projection and
 /// filter of `scan` on every storage: own updates moving a row into and out of the filter's
 /// range, an own delete, an own insert, an update of a key flushed to a run.
 #[test]
@@ -229,7 +229,7 @@ fn scan_table_columns_overlays_own_writes_on_every_storage() {
     }
 }
 
-/// Phase 22 item 5a (ADR-0026): `Decimal`, `Date` and `Timestamp` columns and a `Date` primary
+/// ADR-0026: `Decimal`, `Date` and `Timestamp` columns and a `Date` primary
 /// key through every storage: rows inserted, updated and deleted, flushed to runs
 /// (column-format for the column-primary table) and checkpointed, then reread after a reopen;
 /// `get_by_pk` and a key range on the `Date` key; `scan_table_columns` with a `Date` filter
@@ -366,7 +366,7 @@ fn new_types_through_every_storage() {
     }
 }
 
-/// Phase 25 (item A0; spec "Scan", R2-L11): the scan and stream counters land on today's code.
+/// Scan and stream counters on the merge-all scan path.
 /// A table-columns scan of a column-primary table with runs and memtable rows merges every
 /// sequence (`rows_merged = rows_examined`), builds a `Value` per run and memtable cell, and
 /// streams every row through the per-row path; the format-2 counters stay 0. With a filter,
@@ -376,8 +376,8 @@ fn new_types_through_every_storage() {
 #[test]
 #[allow(clippy::disallowed_methods)] // a second reader thread, outside the engine
 fn scan_counters_on_todays_merge() {
-    // Phase 25a item A6a: today's merge is kept as the oracle (`merge_all`); this thread's
-    // scans run on it (the other thread's scan below runs the new scan, which examines the
+    // The merge-all scan is kept as the oracle (`merge_all`); this thread's
+    // scans run on it (the other thread's scan below runs the default scan, which examines the
     // same sequences).
     rizzdb_txn::testing::with_merge_all_scan(scan_counters_on_the_phase_15_merge);
 }
@@ -482,7 +482,7 @@ fn scan_counters_on_the_phase_15_merge() {
     assert!(n >= 3 * 2 && n.is_multiple_of(2), "{n}");
 }
 
-/// Phase 25a item A4 (decision 3; finding M5): a flush writes shallow groups, a trivial move
+/// A flush writes shallow groups, a trivial move
 /// into level 1 keeps them (known limit), and `lsm_compact_all`'s rewrite into level 1 writes
 /// deep groups. Group bounds 16 / 64 entries, as under tiny settings.
 #[test]
@@ -519,7 +519,7 @@ fn deep_rewrites_use_the_deep_target_and_trivial_moves_keep_shallow_groups() {
     assert_eq!(rows(&e, t).len(), 320);
 }
 
-/// Phase 25a item A4 (R3-M5): an engine with `max_group_entries` below the deep target, or
+/// An engine with `max_group_entries` below the deep target, or
 /// above 2^20, is refused.
 #[test]
 fn max_group_entries_below_the_deep_target_is_refused() {
@@ -559,7 +559,7 @@ fn assert_directory_exact(e: &Engine, t: TableId, at: &str) -> (usize, usize) {
     (groups, continued)
 }
 
-/// Phase 25a item A4 (exit 1; review of A3–A4, L1): the directory is exact after a flush, a
+/// The directory is exact after a flush, a
 /// compaction into the deep level and a replay's spill: every group's entry equals the one
 /// recomputed from its chunks, with versions, tombstones and continued sequences (a pinned
 /// reader keeps a hot row's 150 versions, above `max_group_entries` = 64).
@@ -617,7 +617,7 @@ fn directory_is_exact_after_flush_compaction_and_spill() {
     assert_eq!(rows(&e, t), want);
 }
 
-/// Phase 25a item A5 (exit 2): a cold `multi_get` decodes only the values it hands out: found
+/// A cold `multi_get` decodes only the values it hands out: found
 /// ids × slots (fails before: a column block decoded and checked whole, its puts × slots).
 #[test]
 fn multi_get_decodes_only_found_ids() {

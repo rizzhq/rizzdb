@@ -1,4 +1,4 @@
-//! Phase 23 item 9 (spec "Planner", exit 6): the ordered-index rule, the `ORDER BY … LIMIT`
+//! Ordered-index planner tests: the ordered-index rule, the `ORDER BY … LIMIT`
 //! pushdown with the tie rule, `explain`, and the fallback on `NotCovered`.
 
 #![allow(clippy::unwrap_used)]

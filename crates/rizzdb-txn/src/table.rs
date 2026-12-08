@@ -1,8 +1,7 @@
-//! The table-storage traits (ADR-0024; Phase 21 spec, "Types and interfaces"): the engine
-//! reaches a table's authoritative rows through [`TableReader`] (snapshot reads),
-//! [`ApplySink`] (the commit apply), [`DurableComponent`] (the manifest component), [`Gc`]
-//! (version GC) and the test-only [`TableProbe`], all built from one implementation and held
-//! together as one [`Table`].
+//! The table-storage traits (ADR-0024): the engine reaches a table's authoritative rows
+//! through [`TableReader`] (snapshot reads), [`ApplySink`] (the commit apply),
+//! [`DurableComponent`] (the manifest component), [`Gc`] (version GC) and the test-only
+//! [`TableProbe`], all built from one implementation and held together as one [`Table`].
 //!
 //! Rules (README invariants 1, 4, 5; ADR-0013 as amended by ADR-0024): a table's storage holds
 //! committed data only (transactions overlay their own writes), identifies rows by `RowId`, and
@@ -10,18 +9,18 @@
 //! implementations synchronize internally, and a table lock is never held together with a
 //! index lock.
 //!
-//! Lock-hold invariant (ADR-0019, Phase 10): every read holds the table lock for a bounded
-//! number of items (a row chain, or a key's `RowId`); scans are chunked, releasing the lock
-//! between chunks. Chunked reads are consistent: the reader's pin keeps `ts` at or above the
-//! version horizon, apply never changes versions at or below `ts`, and GC keeps the version
-//! visible at any horizon at or below `ts`. The commit section never calls a read method
-//! (asserted in debug builds; Phase 10 spec, "Key uniqueness outside the commit section").
+//! Lock-hold invariant (ADR-0019): every read holds the table lock for a bounded number of
+//! items (a row chain, or a key's `RowId`); scans are chunked, releasing the lock between
+//! chunks. Chunked reads are consistent: the reader's pin keeps `ts` at or above the version
+//! horizon, apply never changes versions at or below `ts`, and GC keeps the version visible at
+//! any horizon at or below `ts`. The commit section never calls a read method (asserted in
+//! debug builds).
 //!
-//! Reads are fallible (Phase 13b, item 1): an LSM table reads run files and fails with
-//! `Error::Io` or `Error::StorageCorrupted`; the reference and columnar tables never fail. A
-//! read error never poisons the engine: callers propagate it (a `Txn` read after its read
-//! guard's leave check, so an excluded pin still reports `SnapshotTooOld` first), count it as a
-//! failed build attempt, end an index prune pass at it, or fail the checkpoint with it.
+//! Reads are fallible: an LSM table reads run files and fails with `Error::Io` or
+//! `Error::StorageCorrupted`; the reference and columnar tables never fail. A read error never
+//! poisons the engine: callers propagate it (a `Txn` read after its read guard's leave check,
+//! so an excluded pin still reports `SnapshotTooOld` first), count it as a failed build
+//! attempt, end an index prune pass at it, or fail the checkpoint with it.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -52,7 +51,7 @@ use rizzdb_base::locks::WORK_BOUND;
 /// Which columns a read returns (ADR-0024 decision 1).
 #[derive(Clone, Copy, Debug)]
 pub enum Projection<'a> {
-    /// Whole stored rows (the caller conforms them to its definition, Phase 16).
+    /// Whole stored rows (the caller conforms them to its definition).
     Rows,
     /// `columns` of `def` (the reader's definition), in this order, as a `Batch`. Stored rows
     /// of older shapes read missing slots as the slot's default (`Row::slot`). The storage
@@ -119,11 +118,11 @@ pub trait ChunkedRead {
     /// Examines at most `max` **units** (`scan`) or keys (`key_range`) under at most one lock
     /// hold of the table and returns the visible rows among them that pass the filter. A unit
     /// is one row chain examined, or, in a column-primary scan, one group skipped whole by its
-    /// zone (Phase 25a, the amended contract). `examined_through` is the last sequence examined
-    /// or skipped: it is non-decreasing across calls, at or above every row returned so far,
-    /// and below every row a later call returns; a stream overlays own writes up to it. Two
-    /// implementations of one read may cut chunks differently: only the concatenated rows and
-    /// the final `more = false` are defined. An empty `fetched` with `more == true` is legal.
+    /// zone. `examined_through` is the last sequence examined or skipped: it is non-decreasing
+    /// across calls, at or above every row returned so far, and below every row a later call
+    /// returns; a stream overlays own writes up to it. Two implementations of one read may cut
+    /// chunks differently: only the concatenated rows and the final `more = false` are defined.
+    /// An empty `fetched` with `more == true` is legal.
     ///
     /// # Errors
     ///
@@ -151,11 +150,11 @@ pub trait TableReader: Send + Sync {
     /// # Errors
     ///
     /// As [`TableReader::get`]; an LSM table also returns `SnapshotTooOld` for a reader whose
-    /// versions a compaction dropped (Phase 13b spec, "Read paths").
+    /// versions a compaction dropped.
     fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>>;
 
     /// Like [`TableReader::get_by_key`], decoding only the requested column `slots` from storage
-    /// (Phase 37: avoids allocating unused columns such as wide `Text`/`Bytes` fields).
+    /// (avoids allocating unused columns such as wide `Text`/`Bytes` fields).
     ///
     /// # Errors
     ///
@@ -187,9 +186,9 @@ pub trait TableReader: Send + Sync {
         keys.iter().map(|k| self.key_owner(ts, k)).collect()
     }
 
-    /// Phase 23 (ADR-0029 decision 3): a row visible at `ts` whose entry of ordered index
-    /// `index` starts with `prefix` (a full non-NULL tuple's encoding), if any: the uniqueness
-    /// probe. One seek. Default: `Unsupported` (a storage without ordered indexes).
+    /// A row visible at `ts` whose entry of ordered index `index` starts with `prefix` (a full
+    /// non-NULL tuple's encoding), if any: the uniqueness probe (ADR-0029 decision 3). One
+    /// seek. Default: `Unsupported` (a storage without ordered indexes).
     ///
     /// # Errors
     ///
@@ -200,24 +199,24 @@ pub trait TableReader: Send + Sync {
         Err(Error::UnknownIndex { index })
     }
 
-    /// Phase 61 (ISS-0036): about how many entries of ordered index `index` lie in `range`, from
-    /// the storage's run metadata (no I/O, versions and tombstones included, memtables not);
-    /// `None` when the storage cannot tell. Default: `None`.
+    /// About how many entries of ordered index `index` lie in `range`, from the storage's run
+    /// metadata (no I/O, versions and tombstones included, memtables not); `None` when the
+    /// storage cannot tell. Default: `None`.
     fn index_entries_estimate(&self, index: IndexId, range: &KeyRange) -> Option<u64> {
         let _ = (index, range);
         None
     }
 
-    /// Phase 61 (ISS-0036): about how many rows the table holds (its row tree's distinct keys);
-    /// `None` when the storage cannot tell. Default: `None`.
+    /// About how many rows the table holds (its row tree's distinct keys); `None` when the
+    /// storage cannot tell. Default: `None`.
     fn rows_estimate(&self) -> Option<u64> {
         None
     }
 
-    /// Phase 23 (ADR-0029): one chunk of ordered index `index`'s entries in `range` visible at
-    /// `ts`, in entry order, after `after` (exclusive; `None`: from the range's start). At most
-    /// `max ≥ 1` entries are walked (the work bound; invisible ones count), so a chunk may hold
-    /// none while `IndexChunk::more` is set. Default: `UnknownIndex`.
+    /// One chunk of ordered index `index`'s entries in `range` visible at `ts`, in entry order,
+    /// after `after` (exclusive; `None`: from the range's start; ADR-0029). At most `max ≥ 1`
+    /// entries are walked (the work bound; invisible ones count), so a chunk may hold none
+    /// while `IndexChunk::more` is set. Default: `UnknownIndex`.
     ///
     /// # Errors
     ///
@@ -234,7 +233,7 @@ pub trait TableReader: Send + Sync {
         Err(Error::UnknownIndex { index })
     }
 
-    /// Phase 55: reverse mirror of [`TableReader::index_entries`], walking backwards from
+    /// Reverse mirror of [`TableReader::index_entries`], walking backwards from
     /// `before` (or `range.upper`) in strictly descending key order. Default: `UnknownIndex`.
     ///
     /// # Errors
@@ -556,10 +555,9 @@ pub trait ApplySink: Send + Sync {
     fn supports_updates(&self) -> bool;
 
     /// The admission check of a commit that writes this table, run by `Txn::commit`'s
-    /// `prepare` before the commit mutex is taken (Phase 13b spec, "Fallible reads and
-    /// errors", review 13b-19): an error fails the commit with nothing written and nothing
-    /// poisoned. The LSM table fails fast with `StorageCorrupted` once a tree of the table
-    /// is corrupt (13b item 6). Default: always admitted.
+    /// `prepare` before the commit mutex is taken: an error fails the commit with nothing
+    /// written and nothing poisoned. The LSM table fails fast with `StorageCorrupted` once a
+    /// tree of the table is corrupt. Default: always admitted.
     ///
     /// # Errors
     ///
@@ -568,8 +566,7 @@ pub trait ApplySink: Send + Sync {
         Ok(())
     }
 
-    /// Applies the table's mutations of the commit at `commit_ts` (in Phase 21 items 1a–3 still
-    /// possibly none: every commit reaches every table until item 4a), in commit order, and
+    /// Applies the table's mutations of the commit at `commit_ts`, in commit order, and
     /// advances `applied_through` to `commit_ts`. Infallible; an unwind poisons the engine.
     /// Each mutation carries the superseded version's length and key ([`Applied::prev`]).
     fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]);
@@ -577,32 +574,30 @@ pub trait ApplySink: Send + Sync {
     /// The last commit applied (0 before any; after `end_replay`, the replay's `visible_ts`).
     fn applied_through(&self) -> Timestamp;
 
-    /// Phase 16 (ADR-0020): `def` holds from `ts` on (DDL publish, drained section; replay).
+    /// `def` holds from `ts` on (DDL publish, drained section; replay; ADR-0020).
     /// Infallible and `O(slots)`. Default: nothing (the reference table stores rows of any slot
     /// count).
     fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
         let _ = (def, ts);
     }
 
-    /// Phase 23: whether a sequence was ever allocated (the test-only empty index create's
-    /// O(1) emptiness check; an aborted insert counts, ADR-0019: no scan; only with the
-    /// `testing` feature). Default: `true` (a storage that cannot tell refuses the empty
-    /// create).
+    /// Whether a sequence was ever allocated (the test-only empty index create's O(1)
+    /// emptiness check; an aborted insert counts, ADR-0019: no scan; only with the `testing`
+    /// feature). Default: `true` (a storage that cannot tell refuses the empty create).
     #[cfg(feature = "testing")]
     fn sequence_allocated(&self) -> bool {
         true
     }
 
-    /// Phase 23: whether this storage holds ordered indexes ([`ApplySink::index_added`]
-    /// succeeds for an ordered definition). The DDL checks it before its append (review of
-    /// items 10–11, M-1). Default: `false`.
+    /// Whether this storage holds ordered indexes ([`ApplySink::index_added`] succeeds for an
+    /// ordered definition). The DDL checks it before its append. Default: `false`.
     fn supports_ordered_indexes(&self) -> bool {
         false
     }
 
-    /// Phase 23 (ADR-0030 decision 2): ordered index `def` over this table (`table` is the
-    /// table's definition at `ts`) exists from `ts` on; every commit after `ts` writes its
-    /// entries (`Applied::index`). Called in the DDL's drained section and by replay. Default:
+    /// Ordered index `def` over this table (`table` is the table's definition at `ts`) exists
+    /// from `ts` on (ADR-0030 decision 2); every commit after `ts` writes its entries
+    /// (`Applied::index`). Called in the DDL's drained section and by replay. Default:
     /// `Unsupported` (a storage without ordered indexes; the DDL fails before anything is
     /// written).
     ///
@@ -616,16 +611,16 @@ pub trait ApplySink: Send + Sync {
         })
     }
 
-    /// Phase 23 (ADR-0030 decision 7): ordered index `index` no longer exists from `ts` on
-    /// (its entries stop; reads answer `NotCovered`). Default: nothing.
+    /// Ordered index `index` no longer exists from `ts` on (ADR-0030 decision 7; its entries
+    /// stop; reads answer `NotCovered`). Default: nothing.
     fn index_dropped(&self, index: IndexId, ts: Timestamp) {
         let _ = (index, ts);
     }
 
-    /// Phase 23 (ADR-0030 decision 3): ordered index `index`'s **tree** holds every row's
-    /// entry: its state becomes `Backfilled`, persisted in the table's manifest entry by the
-    /// next install or checkpoint. This is the first of two states the online build sets, at
-    /// different points; the other is the commit section's completion flag
+    /// Ordered index `index`'s **tree** holds every row's entry (ADR-0030 decision 3): its
+    /// state becomes `Backfilled`, persisted in the table's manifest entry by the next install
+    /// or checkpoint. This is the first of two states the online build sets, at different
+    /// points; the other is the commit section's completion flag
     /// ([`ApplySink::set_index_complete`]). The LSM table sets this state itself when
     /// `install_backfill` installs the backfill (build step 4); this method sets it at open for
     /// a `Ready` index (`start_index_builds`) and on the test-only empty create. Default:
@@ -634,8 +629,8 @@ pub trait ApplySink: Send + Sync {
         let _ = index;
     }
 
-    /// Phase 23 (ADR-0030 decision 3): whether ordered index `index`'s tree is `Backfilled`
-    /// ([`ApplySink::index_backfilled`]; read from the manifest entry at open). Read by the
+    /// Whether ordered index `index`'s tree is `Backfilled` (ADR-0030 decision 3;
+    /// [`ApplySink::index_backfilled`]; read from the manifest entry at open). Read by the
     /// build (`build_advance`): a backfilled tree skips the scan and the install and goes on at
     /// the completion flag (unique) or `IndexReady`, which is how a build that a crash
     /// interrupted after its install resumes. Default: `true` (a storage whose indexes are
@@ -645,23 +640,22 @@ pub trait ApplySink: Send + Sync {
         true
     }
 
-    /// Phase 23 (ADR-0030 decision 4): sets ordered index `index`'s **completion flag**, an
-    /// in-memory set never persisted. The build sets it in an O(1) hold of the commit section
-    /// after the tree is `Backfilled` (its `Flag` step, unique indexes only), so every commit
-    /// validated after the hold sees it and every one before is in the snapshot the
-    /// validation reads; at open it is set for a `Ready` index (`start_index_builds`), and on
-    /// the test-only empty create. It exists beside the tree state because the tree becomes
-    /// `Backfilled` in a manifest edit outside the commit section, while commits are
-    /// validated inside it: the flag flipped there is the point every commit's uniqueness
-    /// probe is ordered against, and `F` bounds what the validation must see. Nothing sets it
-    /// for an index the table no longer holds. Default: nothing (a storage whose flag is
-    /// always set).
+    /// Sets ordered index `index`'s **completion flag** (ADR-0030 decision 4), an in-memory
+    /// set never persisted. The build sets it in an O(1) hold of the commit section after the
+    /// tree is `Backfilled` (its `Flag` step, unique indexes only), so every commit validated
+    /// after the hold sees it and every one before is in the snapshot the validation reads; at
+    /// open it is set for a `Ready` index (`start_index_builds`), and on the test-only empty
+    /// create. It exists beside the tree state because the tree becomes `Backfilled` in a
+    /// manifest edit outside the commit section, while commits are validated inside it: the
+    /// flag flipped there is the point every commit's uniqueness probe is ordered against, and
+    /// `F` bounds what the validation must see. Nothing sets it for an index the table no
+    /// longer holds. Default: nothing (a storage whose flag is always set).
     fn set_index_complete(&self, index: IndexId) {
         let _ = index;
     }
 
-    /// Phase 23 (ADR-0030 decision 4): whether ordered index `index`'s completion flag is set
-    /// ([`ApplySink::set_index_complete`]). Read by `Txn`'s write path before a unique index's
+    /// Whether ordered index `index`'s completion flag is set (ADR-0030 decision 4;
+    /// [`ApplySink::set_index_complete`]). Read by `Txn`'s write path before a unique index's
     /// probe (a probe taken before the flag never counts as complete) and by `commit`, which
     /// refuses a tuple taken by such a probe once the flag is set (`SchemaChanged`). Default:
     /// `true` (an index created complete).
@@ -671,14 +665,14 @@ pub trait ApplySink: Send + Sync {
     }
 }
 
-/// The table's manifest component (ADR-0018; Phase 13a spec, "Authority trait").
+/// The table's manifest component (ADR-0018).
 pub trait DurableComponent: Send + Sync {
     /// The manifest entry this table is durable as (its last installed component); `None` for
     /// a table created after the current manifest (no entry yet).
     fn component(&self) -> Option<TableComponent>;
 
     /// Whether the next checkpoint must write files even if no mutation was applied: no
-    /// entry, or an entry without a file (no recovered entry lacks one since Phase 19).
+    /// entry, or an entry without a file.
     fn needs_write(&self) -> bool;
 
     /// Commit section, O(1) or O(memtable freeze), no I/O: a checkpoint at `ts`
@@ -708,27 +702,27 @@ pub trait DurableComponent: Send + Sync {
     /// place an installed edit becomes visible in memory. Full-state: O(1).
     fn installed(&self, entry: &TableComponent);
 
-    /// Phase 16: a checkpoint captured at `c` is installed (its system file holds the catalog
-    /// through `c`). Default: nothing.
+    /// A checkpoint captured at `c` is installed (its system file holds the catalog through
+    /// `c`). Default: nothing.
     fn checkpoint_installed(&self, c: Timestamp) {
         let _ = c;
     }
 
     /// Recovery: the replay of the records above `component().replay_from` ended at
-    /// `visible_ts` (Phase 13a spec, "Recovery v2", step 4); `lower` and `applied_through`
-    /// become `visible_ts` (ADR-0006: only latest versions are needed). Records replayed into
-    /// the table are applied with [`ApplySink::apply`] (only those touching it, so
-    /// `applied_through` may lag `visible_ts` until this call).
+    /// `visible_ts` (step 4); `lower` and `applied_through` become `visible_ts` (ADR-0006:
+    /// only latest versions are needed). Records replayed into the table are applied with
+    /// [`ApplySink::apply`] (only those touching it, so `applied_through` may lag `visible_ts`
+    /// until this call).
     fn end_replay(&self, visible_ts: Timestamp);
 }
 
 /// Version GC of one table (ADR-0006, ADR-0017).
 pub trait Gc: Send + Sync {
-    /// One GC step at `horizon` (ADR-0006, Phase 10 incremental GC): raises the coverage
-    /// lower bound to `horizon`, then processes at most `max` change-list entries at or below
-    /// it under one lock hold, reclaiming versions no snapshot at or above `horizon` can see.
-    /// `more`: entries at or below `horizon` remain. Steps until `more` is false equal P0's
-    /// full prune at `horizon`.
+    /// One incremental GC step at `horizon` (ADR-0006): raises the coverage lower bound to
+    /// `horizon`, then processes at most `max` change-list entries at or below it under one
+    /// lock hold, reclaiming versions no snapshot at or above `horizon` can see. `more`:
+    /// entries at or below `horizon` remain. Steps until `more` is false equal P0's full prune
+    /// at `horizon`.
     fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep;
 
     /// ADR-0017 retained bytes between the horizons (`version <= conflict`): the encoded
@@ -742,14 +736,12 @@ pub trait Gc: Send + Sync {
 
     /// The values of `column` among the retained versions at `horizon` (the version visible at
     /// `horizon` and all newer ones) of a prefix of `rows`, with the `applied_through` they
-    /// reflect, under one lock hold. For per-row index prunes (Phase 10 spec, "Incremental
-    /// representation prunes"). Work: the versions walked, at least 1 per row; the prefix
-    /// ends before the row that would take the work above `max`, but always contains the
-    /// first row. A row whose retained chain is longer than
-    /// [`WORK_BOUND`](rizzdb_base::locks::WORK_BOUND) is not walked (`None`, 1 item): the caller
-    /// leaves it alone. Rows the table no longer holds are
-    /// omitted from [`RetainedBatch::rows`] (1 item each). No row is cloned (review of items
-    /// 6b–10, finding 5).
+    /// reflect, under one lock hold. Used for incremental per-row index prunes. Work: the
+    /// versions walked, at least 1 per row; the prefix ends before the row that would take the
+    /// work above `max`, but always contains the first row. A row whose retained chain is
+    /// longer than [`WORK_BOUND`](rizzdb_base::locks::WORK_BOUND) is not walked (`None`, 1
+    /// item): the caller leaves it alone. Rows the table no longer holds are omitted from
+    /// [`RetainedBatch::rows`] (1 item each). No row is cloned.
     ///
     /// # Errors
     ///
@@ -777,7 +769,7 @@ pub trait TableProbe: Send + Sync {
     /// The latest committed version of every live row with its commit timestamp, in `RowId`
     /// order, read in chunks at `applied_through`. Unpinned: only for a table no commit or GC
     /// step changes meanwhile (unit tests); the engine's `latest_versions` reads from a pin
-    /// instead (review finding 3).
+    /// instead.
     ///
     /// # Errors
     ///
@@ -812,7 +804,7 @@ pub trait TableProbe: Send + Sync {
     }
 
     /// How often the engine called the table's `ApplySink::apply` and `schema_changed`
-    /// (Phase 21 exit 3, touched-only apply); `None` if the table does not count them.
+    /// (touched-only apply); `None` if the table does not count them.
     #[cfg(feature = "testing")]
     fn sink_calls(&self) -> Option<SinkCalls> {
         None
@@ -830,7 +822,7 @@ pub struct SinkCalls {
     pub schema_changes: u64,
 }
 
-/// Phase 23: a backfill's sorted entries (entry key, owner), as a merge yields them.
+/// A backfill's sorted entries (entry key, owner), as a merge yields them.
 pub(crate) type BackfillEntries = Box<dyn Iterator<Item = Result<(Box<[u8]>, u64)>> + Send>;
 
 /// [`TableProbe::latest`] of a table whose reads are `reader`: every live row's latest version
@@ -870,18 +862,17 @@ pub(crate) struct Table {
     pub durable: Arc<dyn DurableComponent>,
     /// Version GC.
     pub gc: Arc<dyn Gc>,
-    /// Test and measurement probes, private to this module (Phase 29b; ADR-0024 decision 1 as
-    /// amended): reached only through the named delegates of [`Table`].
+    /// Test and measurement probes, private to this module (ADR-0024 decision 1 as amended):
+    /// reached only through the named delegates of [`Table`].
     probe: Arc<dyn TableProbe>,
-    /// The background storage of an LSM table (ADR-0024 decision 1, as amended in Phase 29a),
-    /// private to this module (Phase 29b): reached only through [`Table::storage`], whose
-    /// [`LsmStorage`] names the background storage calls the engine makes.
+    /// The background storage of an LSM table (ADR-0024 decision 1 as amended), private to
+    /// this module: reached only through [`Table::storage`], whose [`LsmStorage`] names the
+    /// background storage calls the engine makes.
     storage: Option<LsmStorage>,
-    /// Phase 14's last-mutation timestamp: raised (`fetch_max`, Relaxed) by the publish step
+    /// The table's last-mutation timestamp: raised (`fetch_max`, Relaxed) by the publish step
     /// for each table a commit mutates and by the engine start after recovery; read by the
     /// checkpoint capture in a drained section, so exact there. A checkpoint raises a persisted
-    /// representation only when its table's value is at or below the entry's `replay_from`
-    /// (review finding 14-1).
+    /// representation only when its table's value is at or below the entry's `replay_from`.
     pub last_mutation: std::sync::atomic::AtomicU64,
 }
 
@@ -955,12 +946,12 @@ impl Table {
         self.probe.key_count()
     }
 
-    /// [`TableProbe::changed_after`]: the debug cross-check against P0 (Phase 8 spec).
+    /// [`TableProbe::changed_after`]: the debug cross-check against the reference authority.
     pub fn changed_after(&self, id: RowId, ts: Timestamp) -> Option<bool> {
         self.probe.changed_after(id, ts)
     }
 
-    /// [`TableProbe::key_changed_after`]: the debug cross-check against P0 (Phase 8 spec).
+    /// [`TableProbe::key_changed_after`]: the debug cross-check against the reference authority.
     pub fn key_changed_after(&self, key: &Key, ts: Timestamp) -> Option<bool> {
         self.probe.key_changed_after(key, ts)
     }
@@ -985,19 +976,19 @@ impl Table {
         )
     }
 
-    /// Raises the last-mutation timestamp to `ts` (monotone, `fetch_max`: code review of
-    /// Phase 14 item 5a, M1): commits in the publish step, and the engine start after recovery
-    /// (the last replayed mutation), which can never lower what a commit stored.
+    /// Raises the last-mutation timestamp to `ts` (monotone, `fetch_max`): commits in the
+    /// publish step, and the engine start after recovery (the last replayed mutation), which
+    /// can never lower what a commit stored.
     pub fn note_mutation(&self, ts: Timestamp) {
         self.last_mutation
             .fetch_max(ts.get(), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// The background storage of an LSM table, as the engine holds it ([`Table::storage`]; Phase
-/// 29b): the storage task, the stall rules, the checkpoint capture, recovery's spill, the
-/// index build's backfill and the `lsm_*` wrappers. Each method forwards to the LSM table's
-/// method of the same name; nothing else of the LSM table is reachable through it.
+/// The background storage of an LSM table, as the engine holds it ([`Table::storage`]): the
+/// storage task, the stall rules, the checkpoint capture, recovery's spill, the index build's
+/// backfill and the `lsm_*` wrappers. Each method forwards to the LSM table's method of the
+/// same name; nothing else of the LSM table is reachable through it.
 #[derive(Clone)]
 pub(crate) struct LsmStorage(Arc<LsmAuthority>);
 
@@ -1027,8 +1018,8 @@ impl LsmStorage {
         self.0.storage_view()
     }
 
-    /// Phase 30b: takes the table's new-storage-work mark (a freeze or an install since the
-    /// storage task's last step).
+    /// Takes the table's new-storage-work mark (a freeze or an install since the storage task's
+    /// last step).
     pub fn take_news(&self) -> bool {
         self.0.take_storage_news()
     }
@@ -1267,7 +1258,7 @@ impl LsmStorage {
     }
 }
 
-/// The LSM test and measurement hooks of a table ([`Table::lsm`]; Phase 29b), as the engine's
+/// The LSM test and measurement hooks of a table ([`Table::lsm`]), as the engine's
 /// `lsm_*` wrappers call them. Each method forwards to the LSM table's method of the same
 /// name; nothing else of the LSM table is reachable through it.
 #[derive(Clone, Copy)]
@@ -1359,8 +1350,8 @@ pub(crate) fn coverage_of<T: TableReader + ApplySink + ?Sized>(
     }
 }
 
-/// Phase 29c (B6): the index code reads a table through [`crate::index::RowSource`], one call
-/// of the same reader method each.
+/// The index code reads a table through [`crate::index::RowSource`], one call of the same
+/// reader method each.
 impl crate::index::RowSource for dyn TableReader + '_ {
     type Chunks<'a>
         = ReaderRows<'a>

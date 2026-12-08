@@ -17,7 +17,7 @@ use rizzdb_txn::{Engine, EngineConfig, TestHooks};
 
 const ITEMS: TableId = TableId::ZERO;
 
-/// The suites' engine (Phase 13b exit criterion 1): LSM tables with tiny settings (memtable
+/// The suites' engine: LSM tables with tiny settings (memtable
 /// 4 KiB, run target 16 KiB, L0 trigger 2), so every history freezes, flushes and compacts;
 /// `EngineTarget` runs `maintain_storage()` after random commits; streams of 3-row batches.
 fn config() -> EngineConfig {
@@ -29,7 +29,7 @@ fn config() -> EngineConfig {
         },
         row_storage: rizzdb_txn::RowStorage::Lsm,
         lsm: rizzdb_txn::LsmConfig::tiny(),
-        // Phase 21 item 8a: batch streams of a few rows, so every scan the target streams
+        // Batch streams of a few rows, so every scan the target streams
         // spans several batches and carry-overs.
         stream_batch_rows: 3,
         maintenance: rizzdb_txn::Maintenance::Manual,
@@ -62,7 +62,7 @@ fn reference_config() -> EngineConfig {
     }
 }
 
-/// Phase 15: column-primary tables with the same tiny settings (column blocks of 16 entries or
+/// Column-primary tables with the same tiny settings (column blocks of 16 entries or
 /// 1 KiB), so every history writes multi-block column runs.
 fn column_config() -> EngineConfig {
     EngineConfig {
@@ -83,13 +83,13 @@ fn engine_matches_model_on_10k_histories() {
     engine_matches_model(10_000, config());
 }
 
-/// Phase 15 exit criterion 2: the same with column-primary tables.
+/// The same with column-primary tables.
 #[test]
 fn column_engine_matches_model_on_3k_histories() {
     engine_matches_model(3_000, column_config());
 }
 
-/// Phase 16 exit criterion 2: histories with `ADD`, `RENAME` and `DROP COLUMN` of `items`
+/// Histories with `ADD`, `RENAME` and `DROP COLUMN` of `items`
 /// between and across transactions (writers straddling them fail with `SchemaChanged` exactly
 /// as in the model; every snapshot reads its own schema), on reference, LSM and column tables
 /// (tiny settings), with flushes and compactions across the DDL, and a reopen at the end that
@@ -151,7 +151,7 @@ fn ddl_histories_match_the_model_on_every_storage() {
     }
 }
 
-/// Phase 21 item 5: batched point reads (`Txn::get_many`, `get_many_columns`: live,
+/// Batched point reads (`Txn::get_many`, `get_many_columns`: live,
 /// deleted, updated, never committed and never allocated `RowId`s, through each storage's
 /// `multi_get`) and key ranges (`key_range` cursors) equal the model's at the same snapshot,
 /// with schema changes in between, on reference, LSM and column tables.
@@ -189,13 +189,13 @@ fn batched_reads_match_the_model_on_every_storage() {
     }
 }
 
-/// Phase 24 item 7 (exit 6): histories with filtered facet counts (`Op::FacetCounts`:
+/// Histories with filtered facet counts (`Op::FacetCounts`:
 /// filters, disjunctive selections, several indexes on `lines`, own writes of the open
 /// transaction) and bitmap scans (`Op::BitmapQuery`) over `items(category)`, `lines(sku)` and
 /// `lines(day)`, mixed with `lines` and `items` writes, patches, GC, index rebuilds and (in a
 /// third of the histories) `items` DDL, equal the model, which counts its own rows with the
 /// disjunctive rule, on reference, LSM and column tables. Requests with no counted column
-/// check `matched`. Phase 24b item 9 (exit 7): also the `lines` facet index (`sku` and four
+/// check `matched`. Also exercises the `lines` facet index (`sku` and four
 /// banded positions of four types), created and dropped by the history, read by band
 /// numbers; the model bands its own rows. The kinds are counted over a fixed seed set.
 #[test]
@@ -220,8 +220,8 @@ fn facet_histories_match_the_model_on_every_storage() {
     // lines reads after a `lines(sku)` rebuild.
     let (mut one_dirty, mut rebuilds, mut after_rebuild) = (0, 0, 0);
     let mut seen = std::collections::BTreeMap::<&str, usize>::new();
-    // Phase 24b (exit 7): the kinds below are counted over a fixed seed set (deterministic,
-    // as Phase 24 item 1's), then a tenth as many random seeds are checked, not counted.
+    // The kinds below are counted over a fixed seed set (deterministic),
+    // then a tenth as many random seeds are checked, not counted.
     let fixed = seed::fixed_seeds(150, FACET_COVERAGE_MASTER);
     let counted: std::collections::BTreeSet<u64> = fixed.iter().copied().collect();
     let seeds = match seed::env_seed() {
@@ -242,7 +242,7 @@ fn facet_histories_match_the_model_on_every_storage() {
                     continue;
                 }
                 let kind = match (&ops[i], b) {
-                    // Phase 24b: the `lines` facet index's DDL and reads.
+                    // The `lines` facet index's DDL and reads.
                     (Op::CreateFacet, OpResult::Altered) => "create facet",
                     (Op::DropFacet, OpResult::Altered) => "drop facet",
                     (
@@ -376,11 +376,10 @@ fn facet_histories_match_the_model_on_every_storage() {
     }
 }
 
-/// The master seed of `facet_histories_match_the_model_on_every_storage`'s fixed coverage set
-/// (Phase 24b item 9).
+/// The master seed of `facet_histories_match_the_model_on_every_storage`'s fixed coverage set.
 const FACET_COVERAGE_MASTER: u64 = 0x24b9;
 
-/// Phase 22 item 10 (exit 7): histories with the `lines` table (composite key `(order_id,
+/// Histories with the `lines` table (composite key `(order_id,
 /// line)`, `Decimal(12, 2)`, `Date`, nullable `Timestamp`): inserts, full updates, deletes,
 /// `update_columns` patches of `lines` and `items`, point reads by the composite key, one-order
 /// prefix ranges and ranges with one- or two-component bounds, equal the model (whose ranges
@@ -407,7 +406,7 @@ fn lines_histories_match_the_model_on_every_storage() {
         b.iter()
             .any(|b| matches!(b, std::ops::Bound::Excluded(n) if *n == 2))
     };
-    // Phase 24 item 1 (the flaky coverage count): the kinds are counted over a fixed set of
+    // The kinds are counted over a fixed set of
     // 300 histories per storage, the same on every run, so the bound below is checked once
     // for that set and cannot fail by the draw of a run's master seed; the random histories
     // of `history_seeds` still run the differential. With `RIZZDB_SEED` only that history runs.
@@ -481,8 +480,8 @@ fn lines_histories_match_the_model_on_every_storage() {
     }
 }
 
-/// Phase 24 item 1: the master seed of `lines_histories_match_the_model_on_every_storage`'s
-/// fixed coverage set (any constant; this one is the phase number).
+/// The master seed of `lines_histories_match_the_model_on_every_storage`'s
+/// fixed coverage set (arbitrary constant).
 const COVERAGE_MASTER: u64 = 0x24;
 
 /// Code review of item 11, M2: insert-only histories with `lines_ratio` (the append-only
@@ -687,7 +686,7 @@ fn engine_recovers_after_crash_to_a_model_state() {
     });
 }
 
-/// Phase 20 exit criterion 3 (the model with durability modes): histories whose commits are
+/// Durability modes against the model: histories whose commits are
 /// randomly `Async` or `Sync`, halted and crashed anywhere. The recovered state equals the model
 /// at a prefix `k` of the commit order that contains every acknowledged `Sync` commit; `Async`
 /// commits after it may be lost (only together with everything after them), and nothing beyond
@@ -757,7 +756,7 @@ fn range_config() -> HistoryConfig {
     }
 }
 
-/// Phase 3, exit criterion 1.
+/// Range scans equal the model across 10k generated histories.
 #[test]
 fn range_scans_match_model_on_10k_histories() {
     seed::for_each_seed(10_000, |s| {
@@ -771,7 +770,7 @@ fn range_scans_match_model_on_10k_histories() {
     });
 }
 
-/// Phase 3, exit criterion 2: pinned historical views stay exactly the model's state at their
+/// Pinned historical views stay exactly the model's state at their
 /// timestamp, after more commits and GC.
 #[test]
 fn historical_reads_match_model() {
@@ -893,8 +892,7 @@ fn historical_reads(cfg: EngineConfig) {
     }
 }
 
-/// The representation histories' engine: small batches (Phase 11; Phase 25b: the projection
-/// histories' engine, now for the indexes).
+/// The index histories' engine: small batches.
 fn small_batch_config() -> EngineConfig {
     EngineConfig {
         test: TestHooks {
@@ -907,7 +905,7 @@ fn small_batch_config() -> EngineConfig {
 
 /// [`small_batch_config`] for the crash suites: after `halt_after` every device operation
 /// fails for good, so a commit stalled on a flush that cannot succeed waits `stall_timeout`
-/// (the engine waits storage I/O errors out by design, Phase 13b spec "Write stall") and fails
+/// (the engine waits storage I/O errors out by design) and fails
 /// with `WriteStalled`. With the default 60 s on the real clock a history whose halt left
 /// `max_frozen` frozen memtables (and the engine not poisoned) took minutes per remaining
 /// commit (`RIZZDB_LSM_TINY=1 RIZZDB_SEED=3991809560650445925`). The short timeout leaves the
@@ -923,8 +921,8 @@ fn crash_config() -> EngineConfig {
     }
 }
 
-/// Phase 4, exit criterion 5, for indexes (Phase 25b: in place of the projection's): index DDL
-/// is durable; after a crash the index is rebuilt and answers exactly the model's state at the
+/// Index DDL is durable; after a crash the index is rebuilt and answers exactly the model's
+/// state at the
 /// recovered timestamp.
 #[test]
 fn indexes_rebuild_after_crash() {
@@ -972,9 +970,8 @@ fn indexes_rebuild_after_crash() {
     }
 }
 
-/// Phase 14 (item 6, reopen steps in the model suites): histories using the `items` index, and
-/// a second bitmap index on `items.id` created by the history's first op (Phase 25b: in place of the
-/// projection, so a checkpoint decides two representations of one table), with maintenance and
+/// Histories using the `items` index and a second bitmap index on `items.id` created by the
+/// history's first op (so a checkpoint decides two representations of one table), with maintenance and
 /// plain or flushing checkpoints at random steps, crash at a random operation; the reopen loads
 /// every representation whose entry is persisted (never falling back for a file check, a replay
 /// panic or a settle read error) and each loaded index answers the model's state at the
@@ -1077,7 +1074,7 @@ fn representations_load_after_crash() {
     }
 }
 
-/// Phase 11 exit criterion 1 (index): after every step of the model histories, a forced index
+/// After every step of the model histories, a forced index
 /// lookup per category and the facet counts at a fresh `begin_read_only()` snapshot succeed
 /// without waiting whenever the index is `Attached`, and equal the model at that snapshot.
 #[test]
@@ -1161,7 +1158,7 @@ fn fresh_snapshots_are_covered_index() {
     }
 }
 
-/// Phase 13b item 6 (exit criterion 1's engine part, review 13b-2.10): an LSM engine with
+/// An LSM engine with
 /// tiny settings (memtable 4 KiB, run target 8 KiB, L0 trigger 2) and random storage work
 /// between operations (`maintain_storage`, freezes) returns exactly what a reference engine
 /// fed the same history returns, for every operation (results, errors, `RowId`s), with range
@@ -1178,8 +1175,7 @@ fn lsm_engine_matches_the_reference_engine_without_the_block_cache() {
     lsm_matches_reference(40, false);
 }
 
-/// Phase 15 exit criterion 2 (and a fix of the 13b test, whose "reference" engine was built
-/// from the LSM `config()`): on identical histories the reference, LSM and column-primary
+/// On identical histories the reference, LSM and column-primary
 /// engines answer every step alike, with random storage steps on both LSM engines.
 fn lsm_matches_reference(seeds: usize, block_cache: bool) {
     use rizzdb_model::history::execute_steps;
@@ -1252,7 +1248,7 @@ fn lsm_matches_reference(seeds: usize, block_cache: bool) {
     );
 }
 
-/// Phase 23 item 10 (exit 9): histories with ordered-index DDL (`CreateOrdered` waiting for
+/// Histories with ordered-index DDL (`CreateOrdered` waiting for
 /// the build, `DropOrdered`), index reads (entries and rows, equality
 /// prefixes, bounds and limits) and `GetByUnique` on the unique nullable `Float64`
 /// `items(value)`, the composite `items(category, value)`, `lines(day, sku)` (`Date`, `Text`)
@@ -1286,11 +1282,10 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
             300,
         ),
     ] {
-        // Phase 24b (code review of items 5–6): the coverage below is counted over a fixed seed
-        // set, so it holds on every run (random seeds once saw `(Column, "index key
-        // conflict")` 3 times); review of items 7–8 (L5): then a tenth as many random seeds,
-        // checked against the model but not counted. With `RIZZDB_SEED` only that seed runs,
-        // without the coverage assertion.
+        // The coverage below is counted over a fixed seed set, so it holds on every run (random
+        // seeds once saw `(Column, "index key conflict")` 3 times); then a tenth as many random
+        // seeds are checked against the model but not counted. With `RIZZDB_SEED` only that seed
+        // runs, without the coverage assertion.
         let fixed = seed::fixed_seeds(n, ORDERED_COVERAGE_MASTER);
         let seeds = match seed::env_seed() {
             Some(s) => vec![s],
@@ -1363,8 +1358,7 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
     }
 }
 
-/// The master seed of `ordered_index_histories_match_the_model_on_every_storage`'s fixed set
-/// (Phase 24b, code review of items 5–6). Any constant whose set covers every kind at least 5
-/// times on every storage; this one's lowest is 15 (`"index key conflict"` on each storage,
-/// observed 2026-11-19).
+/// The master seed of `ordered_index_histories_match_the_model_on_every_storage`'s fixed set.
+/// Any constant whose set covers every kind at least 5 times on every storage; this one's
+/// lowest is 15 (`"index key conflict"` on each storage).
 const ORDERED_COVERAGE_MASTER: u64 = 0x24b;

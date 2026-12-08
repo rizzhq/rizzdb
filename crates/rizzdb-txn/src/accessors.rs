@@ -1,6 +1,5 @@
-//! Engine accessors (Phase 19 split of `lib.rs`): transaction entry, horizons and pins,
-//! commit-stream subscription, index accessors, the id lease, representation
-//! bytes and the engine as a checkpoint source.
+//! Engine accessors: transaction entry, horizons and pins, commit-stream subscription,
+//! index accessors, the id lease, representation bytes and the engine as a checkpoint source.
 
 use rizzdb_core::{Error, IndexId, Result, TableId, Timestamp, TxnId};
 #[cfg(feature = "testing")]
@@ -19,8 +18,8 @@ use rizzdb_base::sync::Ordering;
 
 impl EngineInner {
     /// **Test only:** allocates (and discards) the ids left in the durable id lease, so the
-    /// next allocation extends it (a lease extension inside a flush or compaction; Phase 13b
-    /// item 7). Returns how many it used. The ids name no file (gaps are allowed).
+    /// next allocation extends it (a lease extension inside a flush or compaction). Returns
+    /// how many it used. The ids name no file (gaps are allowed).
     ///
     /// # Errors
     ///
@@ -67,7 +66,7 @@ impl EngineInner {
     }
 
     /// **Test only:** the last commit a representation's writer applied (its catch-up
-    /// position; Phase 21: not a read bound). `None` for an unknown representation.
+    /// position, not a read bound). `None` for an unknown representation.
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn rep_applied(&self, rep: crate::RepId) -> Option<Timestamp> {
@@ -75,7 +74,7 @@ impl EngineInner {
         Some(self.index_state(i)?.rep.applied())
     }
 
-    /// An index's lifecycle state (Phase 11: synchronous).
+    /// An index's lifecycle state (synchronous).
     pub fn index_lifecycle(&self, i: IndexId) -> Option<Lifecycle> {
         Some(self.index_state(i)?.rep.lifecycle())
     }
@@ -87,8 +86,8 @@ impl EngineInner {
         Some(root.position(0).dirty.len())
     }
 
-    /// **Measurement only** (Phase 24b item 10): the length of D at each position of bitmap
-    /// index `i` (`None` while not attached).
+    /// **Measurement only:** the length of D at each position of bitmap index `i` (`None`
+    /// while not attached).
     #[doc(hidden)]
     pub fn index_dirty_lens_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
         let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
@@ -99,8 +98,8 @@ impl EngineInner {
         )
     }
 
-    /// **Test support** (Phase 24b item 9, the cross-check): the rows of D at position `p` of
-    /// bitmap index `i`, ascending (`None` while not attached or for a position it lacks).
+    /// **Test support:** the rows of D at position `p` of bitmap index `i`, ascending
+    /// (`None` while not attached or for a position it lacks).
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn index_dirty_rows(&self, i: IndexId, p: usize) -> Option<Vec<u64>> {
@@ -109,7 +108,7 @@ impl EngineInner {
     }
 
     /// **Measurement only:** rows that entered an index's dirty set D since it was registered,
-    /// rebuilds and handover catch-up included (`None`: no such index; Phase 22 item 0, exit 6).
+    /// rebuilds and handover catch-up included (`None`: no such index).
     #[doc(hidden)]
     pub fn index_dirty_inserts(&self, i: IndexId) -> Option<u64> {
         Some(crate::index::IndexShared::sum(
@@ -117,7 +116,7 @@ impl EngineInner {
         ))
     }
 
-    /// **Measurement only:** [`Self::index_dirty_inserts`] per position (Phase 24b).
+    /// **Measurement only:** [`Self::index_dirty_inserts`] per position.
     #[doc(hidden)]
     pub fn index_dirty_inserts_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
         Some(
@@ -129,9 +128,8 @@ impl EngineInner {
         )
     }
 
-    /// **Measurement only** (Phase 24b, review of items 9–10, M2): per position, prune
-    /// installs into the index's root and the rows they took out of D, since the index was
-    /// registered (`None`: no such index).
+    /// **Measurement only:** per position, prune installs into the index's root and the rows
+    /// they took out of D, since the index was registered (`None`: no such index).
     #[doc(hidden)]
     pub fn index_prunes_by_position(&self, i: IndexId) -> Option<Vec<[u64; 2]>> {
         let s = self.index_state(i)?;
@@ -145,7 +143,7 @@ impl EngineInner {
         )
     }
 
-    /// **Measurement only:** [`Self::index_unchanged_skips`] per position (Phase 24b).
+    /// **Measurement only:** [`Self::index_unchanged_skips`] per position.
     #[doc(hidden)]
     pub fn index_unchanged_skips_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
         Some(
@@ -159,7 +157,7 @@ impl EngineInner {
 
     /// **Measurement only:** mutations the writer of index `i` skipped because they keep the
     /// row's indexed value (ADR-0031), since it was registered, rebuilds included (`None`: no
-    /// such index; Phase 24 exit 1).
+    /// such index).
     #[doc(hidden)]
     pub fn index_unchanged_skips(&self, i: IndexId) -> Option<u64> {
         Some(crate::index::IndexShared::sum(
@@ -261,12 +259,12 @@ impl EngineInner {
         self.snapshots.registry.pin_count()
     }
 
-    /// Heap of every attached index (Phase 14 spec, "Out": representations are resident,
-    /// reported here and not part of `LsmConfig::memory_budget`): per index its published root
-    /// and the writer's tables as of its last publication. Estimates from slot sizes and
-    /// lengths. Loads each published root (a root-cell hold of an `Arc` clone each) and reads
-    /// it with no lock: O(indexes + index values and chunks), no row work. Not counted: an
-    /// index that is not attached (its build) and old roots readers still hold.
+    /// Heap of every attached index (representations are resident, reported here and not part
+    /// of `LsmConfig::memory_budget`): per index its published root and the writer's tables as
+    /// of its last publication. Estimates from slot sizes and lengths. Loads each published
+    /// root (a root-cell hold of an `Arc` clone each) and reads it with no lock: O(indexes +
+    /// index values and chunks), no row work. Not counted: an index that is not attached (its
+    /// build) and old roots readers still hold.
     pub fn representation_bytes(&self) -> RepresentationBytes {
         let mut out = RepresentationBytes::default();
         for i in self.index_states() {
@@ -279,8 +277,7 @@ impl EngineInner {
     }
 }
 
-/// The heap of the attached indexes ([`EngineInner::representation_bytes`], estimates; Phase
-/// 14; Phase 25b: the projections' segment and delta parts are deleted).
+/// The heap of the attached indexes ([`EngineInner::representation_bytes`], estimates).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RepresentationBytes {
     /// The indexes' published roots (bitmaps, D) and their writers' tables (latest values,
@@ -323,7 +320,7 @@ impl CheckpointSource for EngineSource<'_> {
     }
 }
 
-/// A handle for transactions that does not borrow the engine (Phase 26, ADR-0039 decision 2):
+/// A handle for transactions that does not borrow the engine (ADR-0039 decision 2):
 /// `Clone + Send + Sync + 'static`, from [`crate::Engine::session`]. Its transactions are
 /// [`OwnedTxn`]s. DDL and maintenance stay on `Engine`.
 ///

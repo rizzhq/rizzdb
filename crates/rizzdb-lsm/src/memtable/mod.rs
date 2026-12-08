@@ -1,7 +1,6 @@
-//! The delta log of RizzDB (ADR-0016, Phase 11): a chunked append-only log of row versions
-//! with its single writer, immutable roots, sorted runs and arenas, the memtable of every LSM
-//! table (ADR-0014 amendment 2). Since Phase 25b it holds nothing else: the resident column
-//! projections it was built for are retired (ADR-0035).
+//! The delta log of RizzDB (ADR-0016): a chunked append-only log of row versions with its
+//! single writer, immutable roots, sorted runs and arenas, serving as the memtable of every LSM
+//! table (ADR-0014 amendment 2; the resident column projections are retired, ADR-0035).
 
 #[cfg(feature = "testing")]
 mod delta;
@@ -17,8 +16,7 @@ pub use schema::MemSchema;
 pub use sync::SetOnce;
 pub use view::{DeltaCursor, DeltaRoot};
 
-/// The P0 delta store, kept as the test oracle of the delta log (Phase 11 spec, "Delta log").
-/// Test-only: compiled with the `testing` feature (Phase 29a).
+/// Test-oracle delta store for the delta log. Test-only: compiled with the `testing` feature.
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod oracle {

@@ -1,4 +1,4 @@
-//! Phase 21 exit 6 counting tests: the executor consumes a streamed scan batch by batch. A
+//! Streaming-batch counting tests: the executor consumes a streamed scan batch by batch. A
 //! synthetic reader generates the batches and counts, at every pull, how many batches the
 //! consumer still holds: every row of every batch shares one `Arc<str>` sentinel in a text
 //! column, so its strong count is the number of rows alive. An aggregate over 100 000 rows
@@ -223,10 +223,8 @@ fn a_limit_without_order_by_stops_pulling() {
     assert_eq!(result.to_rows()[0], vec![Value::Int64(99_999)]);
 }
 
-/// Phase 25 (items A0 and A9; spec "Executor", finding M12): `GROUP_KEY_VALUES` counts the
-/// `Vec<Value>` group keys built. Today's executor built one per local group of each batch and
-/// one per new global group (100 batches of 10 categories: 100 × 10 + 10); since A9 a typed
-/// `Int64` key builds one per group (fails before), and every row goes through the kernel.
+/// `GROUP_KEY_VALUES` counts the `Vec<Value>` group keys built. A typed `Int64` key builds one
+/// key per group (not per batch), and every row goes through the typed kernel.
 #[test]
 fn group_key_values_counts_one_key_per_group() {
     let r = Synthetic::new(100_000, 1_000);
@@ -244,7 +242,7 @@ fn group_key_values_counts_one_key_per_group() {
 
 #[test]
 fn top_k_and_un_ordered_projection_hold_one_batch_at_a_time() {
-    // Phase 32: streaming TopKOp holds at most one input batch at a time over 100 000 rows.
+    // Streaming TopKOp holds at most one input batch at a time over 100 000 rows.
     let r = Synthetic::new(100_000, 1_000);
     let q = Query::table("t")
         .select(["cat", "v"])
@@ -268,7 +266,7 @@ fn top_k_and_un_ordered_projection_hold_one_batch_at_a_time() {
         assert_eq!(row, &vec![Value::Int64(0), Value::Int64(expected_v)]);
     }
 
-    // Phase 32: non-ordered FilterProjectOp streams batches without concatenating them.
+    // Non-ordered FilterProjectOp streams batches without concatenating them.
     let r = Synthetic::new(100_000, 1_000);
     let q = Query::table("t")
         .select(["v"])

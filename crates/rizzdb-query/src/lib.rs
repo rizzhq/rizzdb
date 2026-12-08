@@ -1,4 +1,4 @@
-//! Query core for RizzDB (Phase 6 spec): rule-based access-path selection over the table's
+//! Query core for RizzDB: rule-based access-path selection over the table's
 //! store (row or column-primary) and its secondary indexes, batch operators and plan printing.
 //!
 //! An engine on the simulated file system (`SimVfs`, in memory): create a table, commit rows,

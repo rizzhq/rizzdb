@@ -1,4 +1,4 @@
-//! Phase 34 `sqllogictest`-style SQL frontend corpus: DDL, DML, transactions, 3VL predicates,
+//! `sqllogictest`-style SQL frontend corpus: DDL, DML, transactions, 3VL predicates,
 //! typed literals (`DECIMAL`, `DATE`, `TIMESTAMP`, `JSON`), aggregates, `ORDER BY`/`LIMIT`,
 //! `EXPLAIN [LOGICAL]`, all four `JOIN` kinds, 3-way e-shop analytical queries, recursion-depth
 //! and type-error guards, and differential checks against `rizzdb-model`.
@@ -2005,9 +2005,9 @@ fn ordered_index_early_stop_filter_limit() {
     assert!(empty.is_empty());
 }
 
-/// Phase 60 (ISS-0033): a small join side against a table joined on its primary key reads that table
+/// A small join side against a table joined on its primary key reads that table
 /// by key; the results equal the ones computed here (inner either way round, `LEFT` with missing
-/// and `NULL` keys, duplicate keys, and more keys than the lookup cap, which scans as before).
+/// and `NULL` keys, duplicate keys, and more keys than the lookup cap, which scans as usual).
 #[test]
 fn small_side_joins_on_a_primary_key_read_by_key() {
     let vfs = Arc::new(SimVfs::new(6001));
@@ -2107,7 +2107,7 @@ fn small_side_joins_on_a_primary_key_read_by_key() {
     );
 }
 
-/// Phase 62 (ISS-0034): an aggregate over a join streams the probe side batch by batch; the
+/// An aggregate over a join streams the probe side batch by batch; the
 /// result equals the aggregate computed here, whichever side is the build side, for inner and
 /// left joins, `i64` and text keys, `NULL` and unmatched keys and duplicate build keys.
 #[test]

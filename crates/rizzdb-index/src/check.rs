@@ -13,7 +13,7 @@ use crate::root::{IndexRoot, insert_bit, position_mut};
 use crate::writer::IndexWriter;
 
 /// **Test support**: a writer's state by value, comparable across writers whose codes differ
-/// (tests, and the crash loop's loaded-equals-fresh-build check, Phase 24b item 6).
+/// (tests, and the crash loop's loaded-equals-fresh-build check).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg(feature = "testing")]
 pub struct WriterImage {
@@ -43,8 +43,7 @@ impl IndexWriter {
 }
 
 impl IndexWriter {
-    /// **Test support**: the writer's state by value at position `p` (Phase 24b), for rows below
-    /// `upto`.
+    /// **Test support**: the writer's state by value at position `p`, for rows below `upto`.
     #[cfg(feature = "testing")]
     pub fn image_at(&self, p: usize, upto: u64) -> WriterImage {
         let (root, position) = (self.root(), &self.positions()[p]);
@@ -93,11 +92,10 @@ impl IndexWriter {
         }
     }
 
-    /// [`Self::check_rules`] at position `p` (Phase 24b).
+    /// [`Self::check_rules`] at position `p`.
     pub fn check_rules_at(&self, p: usize, upto: u64) {
         let position = &self.positions()[p];
-        // Every value-map key is the interned value: one string per value (code review of
-        // item 6, L7).
+        // Every value-map key is the interned value: one string per value.
         for (v, _) in self.root().positions[p].bitmaps.iter() {
             let code = position
                 .codes()
@@ -161,8 +159,8 @@ pub fn exact_root<'a>(
     )
 }
 
-/// **Test support**: [`exact_root`] of `positions` positions (Phase 24b): `rows` gives each live
-/// row's code at every position (test fixtures and oracles).
+/// **Test support**: [`exact_root`] of `positions` positions: `rows` gives each live row's code
+/// at every position (test fixtures and oracles).
 #[cfg(feature = "testing")]
 pub fn exact_root_codes(
     lower: Timestamp,
@@ -180,10 +178,10 @@ pub fn exact_root_codes(
     root
 }
 
-/// **Test support** (Phase 29c, B15; the crash loop's check, Phase 24b item 6): `writer`
-/// equals `fresh`, a writer just built from `index`'s table at `ts`: the same number of
-/// positions, and at each its whole image except `lower` (bitmaps, D, the dirty rows' values,
-/// latest and unresolved codes by value, the root's row count) and its bit counters.
+/// **Test support** (used by the crash loop's check): `writer` equals `fresh`, a writer just
+/// built from `index`'s table at `ts`: the same number of positions, and at each its whole image
+/// except `lower` (bitmaps, D, the dirty rows' values, latest and unresolved codes by value, the
+/// root's row count) and its bit counters.
 ///
 /// # Errors
 ///

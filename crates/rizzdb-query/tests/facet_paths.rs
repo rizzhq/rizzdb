@@ -1,11 +1,11 @@
-//! Phase 24 (item 9, exit 3): `rizzdb_query::facets` and its three paths. Every path answers a
+//! `rizzdb_query::facets` and its three paths. Every path answers a
 //! facet query like counting the rows the forced row path's filter returns (Invariant 1), on
 //! the reference, LSM and column-primary storages, with own writes and at pinned snapshots;
 //! a filter on a counted column is never excluded; a counted or selected column without a
 //! bitmap index makes the automatic choice `Scan`; `NotCovered` on the automatic `Bitmap`
-//! path falls back to `Scan`; `explain_facets` names the path. Review of items 9–10 (L1): the
-//! table has two nullable columns, and the oracle evaluates the filter with its own
-//! three-valued evaluator over a plain scan. A bitmap index on a nullable column is refused
+//! path falls back to `Scan`; `explain_facets` names the path. The table has two nullable
+//! columns, and the oracle evaluates the filter with its own three-valued evaluator over a plain
+//! scan. A bitmap index on a nullable column is refused
 //! by the schema ("indexed column must be NOT NULL", checked here), so both are unindexed:
 //! `g` is selected and counted (its NULLs are a counted value, on the `Scan` path), `h` is
 //! filtered.
@@ -110,7 +110,7 @@ fn engine(storage: RowStorage, seed: u64, test: rizzdb_txn::TestHooks) -> (Engin
     (e, t)
 }
 
-/// Phase 66 (ISS-0035): ordered indexes on `e`, `(a, e)` and the nullable `h` of the empty table
+/// Adds ordered indexes on `e`, `(a, e)` and the nullable `h` of the empty table
 /// (ready at once), so the automatic path answers their range conjuncts as row sets (none on
 /// the reference storage).
 fn add_ordered(e: &Engine, t: TableId) {
@@ -159,7 +159,7 @@ fn conjunct(rng: &mut ChaCha8Rng) -> Expr {
     let v = |rng: &mut ChaCha8Rng| lit(value(c, rng.random_range(0..5)));
     let h = |rng: &mut ChaCha8Rng| lit(rng.random_range(0..5_i64));
     match rng.random_range(0..17) {
-        // Phase 66: ranges an ordered index answers (`e`, `h`; with `a = v` a prefix).
+        // Ranges an ordered index answers (`e`, `h`; with `a = v` a prefix).
         13 => col("e").ge(lit(rng.random_range(0..5_i64))),
         14 => col("e")
             .gt(lit(rng.random_range(0..3_i64)))
@@ -693,12 +693,11 @@ fn explain_facets_names_the_path() {
     );
 }
 
-/// Review of items 9–10 (L2): the automatic `Fetch` path on a column-primary table, whose
-/// fraction is 0.35 since Phase 25a item A10c. 60 rows with `a = id % 6` (10 rows a value): a
-/// residual query on one value of `a` with a selection on the counted `b` estimates 20
-/// candidates, within 0.35 × 60 = 21, and takes `Fetch`; one on
-/// three values, or with own writes (whose rows add to the estimate), the `Scan`; every path
-/// equals the oracle.
+/// Tests the automatic `Fetch` path on a column-primary table (column fraction 0.35).
+/// 60 rows with `a = id % 6` (10 rows a value): a residual query on one value of `a` with a
+/// selection on the counted `b` estimates 20 candidates, within 0.35 × 60 = 21, and takes
+/// `Fetch`; one on three values, or with own writes (whose rows add to the estimate), takes
+/// `Scan`; every path equals the oracle.
 #[test]
 fn a_column_primary_table_takes_the_automatic_fetch() {
     let (e, t) = engine(RowStorage::Column, 11, rizzdb_txn::TestHooks::default());
@@ -779,9 +778,9 @@ fn a_column_primary_table_takes_the_automatic_fetch() {
 /// local runs).
 const FETCH_ON_COLUMN_TABLES: usize = 15;
 
-/// Phase 66 (ISS-0035): a range holding most of an ordered index's entries (by the storage's
-/// estimate, so on committed runs) is answered by the entries outside it, left out; the counts
-/// equal the oracle's, with own writes too.
+/// A range holding most of an ordered index's entries (by the storage's estimate, so on
+/// committed runs) is answered by the entries outside it, left out; the counts equal the
+/// oracle's, with own writes too.
 fn wide_ranges_equal_the_oracle(storage: RowStorage) {
     let (e, t) = engine(storage, 9, rizzdb_txn::TestHooks::default());
     add_ordered(&e, t);

@@ -1,8 +1,8 @@
-//! Online backup (Phase 26 spec, "Backup"; ADR-0040): a held manifest, its immutable files and
-//! a sealed WAL tail exported into another directory, which `Engine::open` recovers to exactly
-//! the commits at or below the backup's timestamp `T`.
+//! Online backup (ADR-0040): a held manifest, its immutable files and a sealed WAL tail
+//! exported into another directory, which `Engine::open` recovers to exactly the commits at
+//! or below the backup's timestamp `T`.
 //!
-//! The algorithm (spec, "Backup", steps 1–7):
+//! The algorithm:
 //! 1. `dest.lock()`; `dest` holds nothing but `LOCK` (else `DatabaseExists`); a poisoned engine
 //!    refuses (`Poisoned`).
 //! 2. **Hold** (manifest mutex): `M` = the current manifest and a [`FileHold`] on its files and
@@ -20,11 +20,11 @@
 //!    `ManifestMissing`).
 //! 7. The hold drops. On an error the hold drops and the files this backup created in `dest`
 //!    are removed (best effort): the manifest first, synced, then the data files; if the
-//!    manifest's removal or that sync fails, nothing else (Phase 30a item 5).
+//!    manifest's removal or that sync fails, nothing else.
 //!
 //! The backup syncs `dest`'s own entries; `dest`'s entry in its parent directory is made
-//! durable when `dest` is created: `StdVfs::new` syncs the parent of each directory it creates
-//! (Phase 30a item 3), as for `Engine::create`.
+//! durable when `dest` is created: `StdVfs::new` syncs the parent of each directory it
+//! creates, as for `Engine::create`.
 //!
 //! [`FileHold`]: rizzdb_log::checkpoint::FileHold
 
@@ -39,8 +39,8 @@ use rizzdb_log::{LOCK_FILE, Vfs};
 use crate::EngineInner;
 use crate::authority::lock_manifest;
 
-/// Options of [`EngineInner::backup`]. None remain: every file is copied (`Vfs::export`;
-/// Phase 26's cut-list item 1), and Phase 29a removed the export mode (ADR-0040 amendment).
+/// Options of [`EngineInner::backup`]. Currently empty: every file is copied
+/// (`Vfs::export`; ADR-0040 amendment).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BackupOptions {}
 
@@ -95,9 +95,9 @@ impl EngineInner {
     /// directory without a manifest: `Engine::open` refuses it with `ManifestMissing`, and a new
     /// backup into it with `DatabaseExists`. Delete such a directory. A backup that fails
     /// without a crash removes the files it created, the manifest first; if the manifest's
-    /// removal or the `sync_dir` after it fails, it removes nothing else (Phase 30a item 5), so
-    /// a failed backup may then leave a complete backup behind (it opens) or, after a crash,
-    /// a directory without a manifest.
+    /// removal or the `sync_dir` after it fails, it removes nothing else, so a failed backup
+    /// may then leave a complete backup behind (it opens) or, after a crash, a directory
+    /// without a manifest.
     ///
     /// # Errors
     ///
@@ -185,7 +185,7 @@ impl EngineInner {
             report.files += 1;
         }
         for name in &chosen {
-            // Phase 65 (ISS-0031): a sealed segment without its preallocated zero tail.
+            // A sealed segment without its preallocated zero tail.
             let len = rizzdb_log::wal::frames_end(&*self.vfs, name)?;
             export(name, len, &mut report)?;
             report.wal_segments += 1;
@@ -197,9 +197,9 @@ impl EngineInner {
             .encode(dest.random_u64())
             .map_err(|rule| corrupted(&name, rule))?;
         // Named in `created` once its `create` succeeded: only then can it hold a snapshot, and
-        // only then does the cleanup need its synced removal before the data files go (batch A
-        // review, finding 3). A failed `create` leaves at most an empty file, which no open
-        // takes for a manifest (torn); its removal is best effort.
+        // only then does the cleanup need its synced removal before the data files go. A failed
+        // `create` leaves at most an empty file, which no open takes for a manifest (torn); its
+        // removal is best effort.
         let mut file = dest.create(&name).inspect_err(|_| {
             let _ = dest.remove(&name);
         })?;
@@ -231,7 +231,7 @@ impl EngineInner {
         let Some(mut section) = self.maintenance_section() else {
             return Err(Error::Poisoned);
         };
-        // Measurement: the anatomy reads the seal's hold apart from the installs (exit 8).
+        // Measurement: the anatomy reads the seal's hold apart from the installs.
         section.set_kind(crate::anatomy::SectionKind::Seal);
         let sealed = section.durable.seal_wal_through();
         if let Ok(t) = sealed {
@@ -264,9 +264,9 @@ impl EngineInner {
 /// effort; a halted or crashed `dest` keeps them: an interrupted backup). The manifest, if it
 /// was created (`created` names it only after its `create` succeeded), goes first and its
 /// removal is synced before any data file goes, so a crash during this cleanup never leaves a
-/// manifest without its files. If that removal or its `sync_dir` fails (Phase 30a item 5),
-/// nothing else is removed: the manifest may survive, so its files stay, and `dest` may then
-/// hold a complete backup. Without a manifest no barrier is needed and every file is removed.
+/// manifest without its files. If that removal or its `sync_dir` fails, nothing else is
+/// removed: the manifest may survive, so its files stay, and `dest` may then hold a complete
+/// backup. Without a manifest no barrier is needed and every file is removed.
 fn remove_created(dest: &dyn Vfs, created: &[String]) {
     let mut names = created.iter().rev();
     if let Some(last) = names.next() {

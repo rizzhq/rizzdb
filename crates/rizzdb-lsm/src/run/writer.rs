@@ -25,7 +25,7 @@ use crate::key::{entry_cmp, row_sequence};
 enum Put<'a> {
     Bytes(&'a [u8]),
     Row(&'a Row),
-    /// Phase 25a: put `j` of a decoded group's columns, with the slots to write as NULL.
+    /// Put `j` of a decoded group's columns, with the slots to write as NULL.
     Columns(&'a [rizzdb_core::Column], usize, &'a [usize]),
 }
 
@@ -38,19 +38,18 @@ pub struct RunOptions {
     pub bloom_bits_per_key: u32,
     /// What writes the run.
     pub origin: Origin,
-    /// How the data blocks are encoded (Phase 15; the key tree is always `Entries`).
+    /// How the data blocks are encoded (the key tree is always `Entries`).
     pub format: BlockFormat,
     /// Compression policy for entries-format runs (`Lz4` writes Format 3; `None` writes Format 0).
     pub compression: BlockCompression,
     /// Format 2: a group closes at this many entries, at the next sequence boundary
     /// (`LsmConfig::group_entries`, shallow or deep by the output level).
     pub group_entries: usize,
-    /// Format 2: a group closes when its estimate reaches this (see "Writing a group";
-    /// `LsmConfig::group_bytes`).
+    /// Format 2: a group closes when its estimate reaches this (`LsmConfig::group_bytes`).
     pub group_bytes: usize,
     /// Format 2: a group closes **inside** a sequence when its entries reach this (≤ the format
     /// bound 2^20, which G2 checks; default 2^20, 128 under `RIZZDB_LSM_TINY`, never below the
-    /// deep `group_entries`; `LsmConfig::max_group_entries`; findings R2-M2, R2-M3).
+    /// deep `group_entries`; `LsmConfig::max_group_entries`).
     pub max_group_entries: usize,
     /// Format 2: the groups written together, column by column, hold at most this many bytes
     /// (one group may hold more); 0 writes each group alone (ADR-0034, amendment of
@@ -61,8 +60,8 @@ pub struct RunOptions {
 /// ADR-0034, amendment of 2026-12-04: the default bound of a cluster of groups.
 pub const DEFAULT_CLUSTER_BYTES: usize = 8 << 20;
 
-/// Phase 25a decision 3: the group targets, shallow (flush, spill and level-0 outputs) then
-/// deep (rewrites into level 1 and below), in entries.
+/// Default group targets, shallow (flush, spill and level-0 outputs) then deep (rewrites into
+/// level 1 and below), in entries.
 pub const DEFAULT_GROUP_ENTRIES: [usize; 2] = [4_096, 65_536];
 /// The same in estimated bytes.
 pub const DEFAULT_GROUP_BYTES: [usize; 2] = [64 << 10, 2 << 20];
@@ -124,9 +123,9 @@ pub struct RunWriter {
     /// Key and ts of the last entry pushed.
     last: Option<(Box<[u8]>, Timestamp)>,
     poisoned: bool,
-    /// Phase 25a: the row group being filled (column runs only).
+    /// The row group being filled (column runs only).
     columns: Option<GroupBuilder>,
-    /// Phase 25a: the encoded directory entries of the written groups.
+    /// The encoded directory entries of the written groups.
     dir: Vec<u8>,
     /// The group being written continues into the next (a close inside a sequence).
     continued: bool,
@@ -150,13 +149,13 @@ impl RunWriter {
         assert!(id.get() >= 1, "id 0 names no file");
         let name = file_name(id, FileKind::Run);
         let origin = options.origin;
-        // The key and index trees are always entries-format (Phase 15 decision 4).
+        // The key and index trees are always entries-format.
         let mut options = options;
         if tree.is_key_form() {
             options.format = BlockFormat::Entries;
         }
-        // Phase 16: a column run's slots are the first `schema_columns` of the format (a
-        // compaction's inputs may predate an `ADD COLUMN` of the format).
+        // A column run's slots are the first `schema_columns` of the format (a compaction's
+        // inputs may predate an `ADD COLUMN` of the format).
         if let BlockFormat::Columns(specs) = &options.format {
             let n = (schema_columns as usize).min(specs.len());
             if n < specs.len() {
@@ -275,8 +274,7 @@ impl RunWriter {
     }
 
     /// [`RunWriter::push`] of a decoded value (flushes and compactions): a column run takes the
-    /// row directly (no `put_row` encode and decode, code review of Phase 15 items 1a–1b); an
-    /// entries run encodes it.
+    /// row directly (avoiding a `put_row` encode and decode); an entries run encodes it.
     ///
     /// # Panics
     ///
@@ -300,10 +298,9 @@ impl RunWriter {
         }
     }
 
-    /// Phase 25a (finding M1): [`RunWriter::push`] of put `j` of a decoded row group's
-    /// `columns`, with the slots in `nulled` written as NULL (Phase 16 data removal). A column
-    /// run copies the values by index (`Column::push_from`), building no `Row`; an entries run
-    /// encodes the row.
+    /// [`RunWriter::push`] of put `j` of a decoded row group's `columns`, with the slots in
+    /// `nulled` written as NULL (dropped-column data removal). A column run copies the values by
+    /// index (`Column::push_from`), building no `Row`; an entries run encodes the row.
     ///
     /// # Panics
     ///
@@ -400,8 +397,8 @@ impl RunWriter {
             p.max_shadow_ts = p.max_shadow_ts.max(newer);
         } else {
             p.distinct_keys += 1;
-            // Phase 23: an index tree's filter holds the tuple prefixes (one hash per distinct
-            // key, so the filter keeps a bit per distinct key, the open check's rule).
+            // An index tree's filter holds the tuple prefixes (one hash per distinct key, so the
+            // filter keeps a bit per distinct key, the open check's rule).
             self.hashes.push(key_hash(self.tree.filter_key(key)));
             if p.distinct_keys == 1 {
                 p.min_key = key.into();
@@ -415,9 +412,9 @@ impl RunWriter {
         Ok(())
     }
 
-    /// Phase 25a: adds a row-tree entry to the row group, closing the group first by the
-    /// spec's "Closing a group" (`GroupBuilder::close_before`). A row that does not fit the
-    /// format poisons the writer (`StorageCorrupted`, a caller bug).
+    /// Adds a row-tree entry to the row group, closing the group first according to
+    /// `GroupBuilder::close_before`. A row that does not fit the format poisons the writer
+    /// (`StorageCorrupted`, a caller bug).
     fn push_column(&mut self, key: &[u8], ts: Timestamp, put: Option<Put<'_>>) -> Result<()> {
         let decoded;
         let (row, columns) = match put {

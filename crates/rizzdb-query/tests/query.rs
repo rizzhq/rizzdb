@@ -1,4 +1,4 @@
-//! Planner, forced paths, `explain` and cross-path results (Phase 6 spec, exit criteria 3–4).
+//! Planner, forced paths, `explain` and cross-path results.
 
 #![allow(clippy::unwrap_used)]
 
@@ -25,9 +25,8 @@ fn row(id: i64, cat: &str, value: Option<f64>) -> Row {
     ])
 }
 
-/// `items` with the `category` index, covered. Phase 25b (ADR-0035): the `(id, category,
-/// value)` projection is deleted with projections; the table-columns scan is the forced
-/// columnar path on every table.
+/// `items` with the `category` index, covered. Under ADR-0035, projections are retired and the
+/// table-columns scan is the forced columnar path on every table.
 fn engine() -> Engine {
     engine_with(EngineConfig {
         maintenance: rizzdb_txn::Maintenance::Manual,
@@ -36,8 +35,7 @@ fn engine() -> Engine {
 }
 
 /// [`engine`] with a row-primary `items` (`RIZZDB_STORAGE=column` makes the default
-/// column-primary, whose planner rules differ: Phase 15 spec, "Planner"), for tests of the
-/// row-table rules.
+/// column-primary, whose planner rules differ), for tests of the row-table rules.
 fn row_engine() -> Engine {
     let mut cfg = EngineConfig {
         maintenance: rizzdb_txn::Maintenance::Manual,
@@ -105,7 +103,7 @@ fn plan_text(e: &Engine, q: &Query) -> String {
     explain(&e.begin(), q).unwrap().to_string()
 }
 
-/// Phase 22 review (M1): literals of the new types bind, explain with their text forms and
+/// Literals of the decimal, date, and timestamp types bind, explain with their text forms and
 /// execute on every access path.
 #[test]
 fn explain_renders_new_type_literals() {
@@ -225,11 +223,11 @@ fn selection_rules_and_explain() {
                 .force_access_path(AccessPath::Index)
         ),
         "Project [id]\n  BitmapScan items_category in ('books') (forced)\n",
-        "the exact index scan answers the conjunct (Phase 7c)"
+        "the exact index scan answers the conjunct"
     );
-    // Rule 3 (Phase 25b, ADR-0035: the covering-projection rule is deleted): a row table
-    // without a usable key or index conjunct is the row scan; the forced table-columns scan
-    // pushes down a range conjunct.
+    // Rule 3 (under ADR-0035, the covering-projection rule is retired): a row table
+    // without a usable key or index conjunct uses the table-columns scan with pushed-down
+    // range conjuncts (or row scan on reference storage).
     let agg = q
         .clone()
         .filter(col("value").gt(lit(1.0)))
@@ -315,9 +313,9 @@ fn forced_paths_fail_instead_of_falling_back() {
         })
     );
     drop(tx);
-    // An index being rebuilt (Phase 11: attached, it is synchronous and never lags): the
-    // forced path says NotCovered; the automatic plan leaves the uncovered index out (Phase
-    // 24's selectivity rule estimates without waiting) and answers on the row path.
+    // An index being rebuilt (once attached, it is synchronous and never lags): the forced path
+    // says NotCovered; the automatic plan leaves the uncovered index out (the selectivity rule
+    // estimates without waiting) and answers on the table-columns/row path.
     let mut tx = e.begin();
     tx.insert(T, row(7, "books", Some(1.0))).unwrap();
     tx.commit().unwrap();
@@ -342,9 +340,8 @@ fn forced_paths_fail_instead_of_falling_back() {
     // 'café' holds 1 of the 7 rows (14.3 %, below the ~20 % row-primary COUNT(*) crossover),
     // so the caught-up automatic plan is the bitmap scan again, without a fallback.
     assert_eq!((trace.path, trace.fallback), (AccessPath::Index, false));
-    // Review of items 7–8b (L3): a selective value (1 'café' row of 507, within both
-    // fractions: the column fraction 0.02 of Phase 25a item A10b admits 10.14 rows) is a caught-up automatic
-    // bitmap scan again, without a fallback.
+    // A selective value (1 'café' row of 507, well below both selectivity thresholds) takes a
+    // caught-up automatic bitmap scan again, without a fallback.
     let mut tx = e.begin();
     for id in 100..600 {
         tx.insert(T, row(id, "toys", Some(2.0))).unwrap();
@@ -423,7 +420,7 @@ fn int64_sum_overflow_is_an_error_on_every_path() {
     }
 }
 
-/// Kernel shapes the `items` histories cannot produce (Phase 6 code review): Bool columns in
+/// Kernel shapes the `items` histories cannot produce: Bool columns in
 /// boolean position, Text ranges, IS NULL of compound expressions, on every path.
 #[test]
 fn bool_text_and_compound_null_kernels() {
@@ -556,9 +553,9 @@ fn grouped_overflow_with_limit_is_an_error_on_every_path() {
     assert_eq!(expected.err(), Some(Error::NumericOverflow));
 }
 
-/// Typed grouping and dictionary kernels (Phase 7b spec): strings added after the stored rows
-/// (newer versions and own writes) group and compare with the stored strings, on every path
-/// (Phase 25b: the table-columns scan in place of the projection's).
+/// Typed grouping and dictionary kernels: strings added after the stored rows (newer versions
+/// and own writes) group and compare with the stored strings, on every path (including the
+/// table-columns scan).
 #[test]
 fn typed_grouping_over_dictionary_extras() {
     let e = engine();
@@ -605,7 +602,7 @@ fn typed_grouping_over_dictionary_extras() {
     }
 }
 
-/// Residual filters (Phase 7c): an exact index scan answers one `=` conjunct on its column,
+/// Residual filters: an exact index scan answers one `=` conjunct on its column,
 /// the rest still runs; duplicates and contradictions stay correct; the row fallback restores
 /// the full filter and columns.
 #[test]
@@ -669,7 +666,7 @@ fn index_scans_drop_only_the_answered_conjunct() {
     );
 }
 
-/// Phase 15 planner rules for a column-primary table: a key equality is a point lookup, a key
+/// Planner rules for a column-primary table: a key equality is a point lookup, a key
 /// range a key-tree seek, everything else the table-columns scan with its pushdown; a forced
 /// `TableColumns` path works on every table; every path equals the reference evaluator.
 #[test]
@@ -737,7 +734,7 @@ fn column_table_planner_rules_and_explain() {
     matches(&expected, &execute(&tx, &forced).unwrap()).unwrap();
 }
 
-/// Phase 16 item 2a: queries bind names per snapshot: a renamed column by its new name, a
+/// Queries bind names per snapshot: a renamed column by its new name, a
 /// dropped one not at all (and not in `SELECT *`), an added one with its default for the rows
 /// stored before; the row and table-columns paths agree.
 #[test]
@@ -787,10 +784,10 @@ fn queries_bind_the_evolved_schema() {
     }
 }
 
-/// Phase 30a item 6: a plan made before a schema change is refused by `run` with
-/// `SchemaChanged`, not run against the old definition. A dropped and re-added `payload` (the
-/// review's reproduction) read the dropped column's slot (`[[Null]]` instead of the default);
-/// a rename invalidates a plan too. On every path the planner offers.
+/// A plan made before a schema change is refused by `run` with `SchemaChanged`, not run against
+/// the old definition. A dropped and re-added `payload` must not read the dropped column's slot
+/// (`[[Null]]` instead of the default); a rename invalidates a plan too, on every path the
+/// planner offers.
 #[test]
 fn a_retained_plan_is_refused_after_a_schema_change() {
     let e = engine_with(EngineConfig {
@@ -849,10 +846,9 @@ fn a_retained_plan_is_refused_after_a_schema_change() {
     );
 }
 
-/// Phase 30a item 6 (batch B review, finding 6): a plain `DROP COLUMN`, with nothing re-added,
-/// changes the definition too (the slot stays; its evolution records the drop), so a retained
-/// plan of each of the six scan kinds is refused. Index DDL does not change the table's
-/// definition and refuses nothing.
+/// A plain `DROP COLUMN`, with nothing re-added, changes the definition too (the slot stays; its
+/// evolution records the drop), so a retained plan of each of the six scan kinds is refused.
+/// Index DDL does not change the table's definition and refuses nothing.
 #[test]
 fn a_retained_plan_of_every_scan_kind_is_refused_after_a_drop_column() {
     let e = engine_with(EngineConfig {
@@ -931,7 +927,7 @@ fn a_retained_plan_of_every_scan_kind_is_refused_after_a_drop_column() {
     }
 }
 
-/// Phase 30a item 8: a `BitmapCond` built over an ordered index (its fields are public) is
+/// A `BitmapCond` built over an ordered index (its fields are public) is
 /// refused with an error where a plan consumes it (`run`), and the plan still prints: no
 /// panic.
 #[test]
@@ -962,7 +958,7 @@ fn a_bitmap_condition_over_an_ordered_index_is_an_error() {
     }
 }
 
-/// Phase 30a item 16: `Float64` equality and order agree across the layers. `F64::new`
+/// `Float64` equality and order agree across the layers. `F64::new`
 /// stores `-0.0` as `0.0` and every NaN as one NaN, the greatest non-NULL value of the total
 /// order, so `= -0.0` finds a stored `0.0`, `= NaN` finds NaN, `> +inf` returns the NaN rows,
 /// and NULL matches no comparison: on the row path, an ordered index on `value`, the
@@ -1047,9 +1043,9 @@ fn pushdown(e: &Engine, filter: rizzdb_query::Expr) -> Vec<rizzdb_core::ValueRan
     }
 }
 
-/// Phase 30a item 20: the pushdown folds every usable conjunct on its column into one range
-/// (the tighter bound wins, `Excluded` at equal values); a contradictory pair keeps the
-/// first conjunct only. The whole filter stays residual.
+/// The pushdown folds every usable conjunct on its column into one range (the tighter bound
+/// wins, `Excluded` at equal values); a contradictory pair keeps the first conjunct only. The
+/// whole filter stays residual.
 #[test]
 fn a_two_sided_range_pushes_down_both_bounds() {
     use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -1222,8 +1218,8 @@ fn grouped_engine() -> Engine {
     e
 }
 
-/// Phase 30a item 20: with both bounds pushed down, the column scan skips the groups wholly
-/// above the upper bound (before, only the lower bound reached it and no group was skipped).
+/// With both bounds pushed down, the column scan skips the groups wholly above the upper
+/// bound.
 #[test]
 fn a_two_sided_range_skips_groups_above_its_upper_bound() {
     let e = grouped_engine();
@@ -1240,11 +1236,10 @@ fn a_two_sided_range_skips_groups_above_its_upper_bound() {
     assert_eq!(s.groups_skipped + 1, s.groups_total, "{s:?}");
 }
 
-/// Phase 30a item 20: results are unchanged on every path (against the model) for two-sided
-/// ranges: equal bounds, inverted bounds, mixed inclusive and exclusive sides, a NULL literal,
-/// and the stored NULL, NaN and 0.0 rows; on the row and column-primary storages, and over
-/// compacted column groups. Besides `value` (`Float64`), the integer key `id` and (on
-/// `lines`) a `Decimal` column (batch B review, finding 7).
+/// Results are unchanged on every path (against the model) for two-sided ranges: equal bounds,
+/// inverted bounds, mixed inclusive and exclusive sides, a NULL literal, and the stored NULL,
+/// NaN and 0.0 rows; on the row and column-primary storages, and over compacted column groups.
+/// Covers `value` (`Float64`), the integer key `id`, and (on `lines`) a `Decimal` column.
 #[test]
 fn two_sided_ranges_match_the_model_on_every_path() {
     let points = [
@@ -1351,8 +1346,8 @@ fn two_sided(column: &str, points: &[Value], check: &mut dyn FnMut(rizzdb_query:
     made
 }
 
-/// A `lines` table of the new types (Phase 22 item 5b): `id`, `day Date` (indexed), `price
-/// Decimal(12, 2)`, `wide Decimal(14, 2)`, `at Timestamp`, `big Decimal(18, 0)`.
+/// A `lines` table with `Decimal`, `Date`, and `Timestamp` columns: `id`, `day Date` (indexed),
+/// `price Decimal(12, 2)`, `wide Decimal(14, 2)`, `at Timestamp`, `big Decimal(18, 0)`.
 fn typed_engine() -> (Engine, TableId) {
     use rizzdb_core::{ColumnDef, DataType, TableDefInput};
     let c = |name: &str, data_type, nullable| ColumnDef {
@@ -1423,9 +1418,9 @@ fn same_on_every_path(e: &Engine, t: TableId, q: &Query) -> rizzdb_query::Result
     auto
 }
 
-/// Phase 22 item 5b (ADR-0026 decisions 1 and 5): filters, `GROUP BY`, `ORDER BY` and the
-/// aggregates on `Decimal`, `Date` and `Timestamp` columns, with their result types, on every
-/// access path against the reference evaluator.
+/// Filters, `GROUP BY`, `ORDER BY` and aggregates on `Decimal`, `Date` and `Timestamp` columns
+/// (ADR-0026 decisions 1 and 5), with their result types, on every access path against the
+/// reference evaluator.
 #[test]
 fn new_type_queries_on_every_path() {
     use rizzdb_core::DataType;
@@ -1492,10 +1487,10 @@ fn new_type_queries_on_every_path() {
     assert_eq!(r.to_rows()[0][1], Value::float(avg));
 }
 
-/// Review of items 4–5b (finding 1): a decimal literal beyond its column's precision binds
-/// (precision does not matter to comparison) but is no key, key bound, index value or pushed-down
-/// range of the column, so its conjunct stays residual; every path, on every storage, equals the
-/// reference evaluator. Also a `Decimal` index scan through the planner (finding 2).
+/// A decimal literal beyond its column's precision binds (precision does not matter to
+/// comparison) but is no key, key bound, index value or pushed-down range of the column, so its
+/// conjunct stays residual; every path, on every storage, equals the reference evaluator. Also
+/// tests a `Decimal` index scan through the planner.
 #[test]
 fn decimal_literals_beyond_the_column_precision() {
     use rizzdb_core::{ColumnDef, DataType, TableDefInput};
@@ -1550,8 +1545,8 @@ fn decimal_literals_beyond_the_column_precision() {
                 }
             }
         }
-        // A literal within the precision uses the `Decimal` index (forced: Phase 24 item 9's
-        // column fraction keeps the automatic plan of 1 row in 40 on the column-primary
+        // A literal within the precision uses the `Decimal` index (forced: the column
+        // selectivity threshold keeps the automatic plan of 1 row in 40 on the column-primary
         // table's scan).
         let q = Query::table("t").filter(col("p").eq(cents(1_200)));
         let r = same_on_every_path(&e, t, &q);
@@ -1574,7 +1569,7 @@ fn decimal_literals_beyond_the_column_precision() {
     }
 }
 
-/// Phase 22 item 5b: what a query of the new types cannot do is rejected when it is built:
+/// Invalid queries on `Decimal`, `Date`, and `Timestamp` columns are rejected when built:
 /// `SUM`/`AVG` of a date or timestamp, a decimal literal at another scale, a comparison across
 /// kinds; `SUM` of decimals beyond 18 digits is `NumericOverflow` on every path.
 #[test]
@@ -1768,12 +1763,11 @@ mod key_lists {
     }
 }
 
-/// Phase 22 item 7d (decision 12): on a composite key `(a, b)`, the planner pushes the
-/// conjuncts on the leading column `a` into a key range of one-component prefixes, and a point
-/// read only for a one-column key. Over random conjunctions of comparisons on `a`, `b` and `v`
-/// (literals inside and outside the stored keys), the plan's result equals the reference
-/// evaluator's on every storage and access path, and a filter with an `a` conjunct plans a
-/// key-range scan.
+/// On a composite key `(a, b)`, the planner pushes the conjuncts on the leading column `a` into
+/// a key range of one-component prefixes, and uses a point read only for a one-column key. Over
+/// random conjunctions of comparisons on `a`, `b` and `v` (literals inside and outside the
+/// stored keys), the plan's result equals the reference evaluator's on every storage and access
+/// path, and a filter with an `a` conjunct plans a key-range scan.
 mod composite_pushdown {
     use super::*;
     use proptest::prelude::*;
@@ -1781,8 +1775,8 @@ mod composite_pushdown {
     use rizzdb_query::Expr;
     use rizzdb_query::Scan;
 
-    /// The leading key column's types (review of items 7b–7d, finding 2): an integer, a
-    /// terminated text component, a one-byte boolean.
+    /// The leading key column's types: an integer, a terminated text component, a one-byte
+    /// boolean.
     const LEADING: [DataType; 3] = [DataType::Int64, DataType::Text, DataType::Bool];
 
     /// The leading column's value number `i` of type `LEADING[kind]`: text values with NULs and

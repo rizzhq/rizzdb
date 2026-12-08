@@ -1,4 +1,4 @@
-//! Phase 26 item 26a/4 (exit 3, ADR-0037): the change-driven storage policy through the
+//! Change-driven storage policy (ADR-0037) through the
 //! engine. No storage decision reads the clock (`storage_bytes_ignore_the_clock`); a deleted
 //! table reclaims its space once it is idle by volume, while a tree that keeps flushing, or is
 //! written once per 1.05 × `checkpoint_wal_bytes`, makes no idle push-down, and a 2.1 C trickle
@@ -170,8 +170,7 @@ fn filled(e: &Engine, name: &str, rows: i64) -> TableId {
 /// an executor by `maintain()` and `maintain_storage()`, holding no pin across commits (every
 /// transaction ends before the next begins), writes byte-identical run, system, index and
 /// manifest totals and the same flushes, compactions and installs whether the simulated clock
-/// advances 1 ms or 1 s per commit. Fails before Phase 26: the age rule froze about every 60
-/// commits at 1 s per commit, and never at 1 ms.
+/// advances 1 ms or 1 s per commit (regression test against time-based age freezes).
 #[test]
 fn storage_bytes_ignore_the_clock() {
     for storage in [RowStorage::Lsm, RowStorage::Column] {

@@ -1,17 +1,15 @@
-//! Persisted representations at recovery (Phase 14 spec, "Recovery", steps 2–5 and 7; ADR-0022
-//! amendments 2, 5 and 6; ADR-0016 note at the Phase 14 spec).
+//! Persisted representations at recovery (ADR-0022 amendments 2, 5 and 6; ADR-0016).
 //!
 //! Recovery loads every kind 5 entry's file into a **private** writer ([`LoadedRep`]): an
-//! index's [`LoadedIndexWriter`] (Phase 25b, ADR-0035: indexes are the only persisted
-//! representations; a database written before Phase 25b, which may hold a projection, is
-//! refused at its manifest). Replay hands each loaded writer the records of its table above
-//! its own `replay_from`, under `catch_unwind` (a panic drops that writer: reason "replay panic").
-//! At the end of replay, after the authorities, each loaded writer is checked against the
-//! recovered table (`next_sequence`, rule X8), and an index settles its loaded D. The
-//! survivors are re-persisted (written if they replayed
-//! a mutation, raised otherwise) and attached at the engine start without the handover (P4).
-//! Every failure makes that representation rebuild through the handover instead (P3), with the
-//! reason in [`RecoveryReport::derived_rebuilt`](rizzdb_log::recovery::RecoveryReport).
+//! index's [`LoadedIndexWriter`] (ADR-0035: indexes are the only persisted representations;
+//! an older manifest that holds a projection is refused). Replay hands each loaded writer the
+//! records of its table above its own `replay_from`, under `catch_unwind` (a panic drops that
+//! writer: reason "replay panic"). At the end of replay, after the authorities, each loaded
+//! writer is checked against the recovered table (`next_sequence`, rule X8), and an index
+//! settles its loaded D. The survivors are re-persisted (written if they replayed a mutation,
+//! raised otherwise) and attached at the engine start without the handover (P4). Every failure
+//! makes that representation rebuild through the handover instead (P3), with the reason in
+//! [`RecoveryReport::derived_rebuilt`](rizzdb_log::recovery::RecoveryReport).
 
 use std::collections::BTreeMap;
 
@@ -43,7 +41,7 @@ pub struct RepStates {
     pub index_stats: std::sync::Arc<IndexStats>,
 }
 
-/// What the engine start receives from recovery (Phase 14 recovery step 7).
+/// What the engine start receives from recovery.
 #[derive(Default)]
 pub struct Recovered {
     /// The representations' shared states, handed to the engine.
@@ -51,14 +49,13 @@ pub struct Recovered {
     /// Loaded writers to attach (root → `Attached` → `applied = visible_ts`), each with its
     /// entry in the manifest now current (`replay_wal = 0`; the epoch is set at the attach).
     pub attach: Vec<(Box<dyn SyncWriter>, PersistState)>,
-    /// Per table, the last replayed commit that mutated it (5a review M1: set when the first
-    /// catalog snapshot is built, before any storage task or checkpoint can run).
+    /// Per table, the last replayed commit that mutated it (set when the first catalog snapshot
+    /// is built, before any storage task or checkpoint can run).
     pub last_mutation: BTreeMap<TableId, Timestamp>,
 }
 
-/// What the loading of representations takes from the engine's configuration (Phase 29c,
-/// B11: built by recovery from `EngineConfig`'s accessors, so this module names no engine
-/// type).
+/// What the loading of representations takes from the engine's configuration (built by
+/// recovery from `EngineConfig`'s accessors, so this module names no engine type).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadOptions {
     /// Load kind 5 entries' files (`EngineConfig::test_load_representations`); off, every
@@ -119,7 +116,7 @@ pub struct DerivedReport {
 }
 
 /// Nanoseconds since `start` (measurement only).
-#[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
+#[allow(clippy::disallowed_methods)] // measurement only (clock seam)
 fn now() -> std::time::Instant {
     std::time::Instant::now()
 }
@@ -178,14 +175,12 @@ pub fn load(
                 report.bytes_read += entry.file.len;
                 loaded.insert(key, rep);
             }
-            // Phase 14 invariant P3: a file that fails its checks, or cannot be read, makes the
-            // representation rebuild (decided by agent judgment, delegated 2026-11-02: I/O
-            // errors too, as item 4's `from_file` documents). An I/O error (a missing file is
-            // S1/X1, a check) has its own reason (code review of item 6, L2): it is not a
-            // content failure, and criterion 5's crash tests tell them apart. It still
-            // rebuilds rather than failing the open (decided by agent judgment, delegated
-            // 2026-11-02): unlike a table file, a representation file is derived and its
-            // rebuild reads only the tables, as for the settle's read errors.
+            // Invariant P3: a file that fails its checks, or cannot be read (I/O errors too,
+            // as `from_file` documents), makes the representation rebuild rather than failing
+            // the open. An I/O error (a missing file is S1/X1, a check) has its own reason:
+            // it is not a content failure, and crash tests tell them apart. Unlike a table
+            // file, a representation file is derived and its rebuild reads only the tables, as
+            // for the settle's read errors.
             Err(e) => report.rebuilt.push((key, load_reason(&e))),
         }
     }
@@ -195,7 +190,7 @@ pub fn load(
 
 /// The `derived_rebuilt` reason of a failed load: `"file read error: …"` for an I/O error,
 /// `"file check: …"` for everything else (a decode rule, `Unsupported`; a missing file is
-/// S1/X1, checked against the directory listing; code review of item 6, L2).
+/// S1/X1, checked against the directory listing).
 fn load_reason(e: &rizzdb_core::Error) -> String {
     match e {
         rizzdb_core::Error::Io { .. } => format!("file read error: {e}"),
@@ -208,12 +203,11 @@ fn load_reason(e: &rizzdb_core::Error) -> String {
 /// A file that does not match the engine's configuration fails its checks and rebuilds: an
 /// index file with more distinct values than `max_index_codes` allows (X6, the code limit).
 ///
-/// Not under `catch_unwind` (code review of item 6, L3; decided by agent judgment, delegated
-/// 2026-11-02): like [`LoadedIndexWriter::settle`] in [`end_replay`], a panic here fails the open
-/// instead of rebuilding the representation. The loaders and the settle return every decode-rule
-/// violation, read error and code-limit error as an `Err` (P3), so a panic is an engine bug, which
-/// an open should surface; only the replay apply runs under `catch_unwind`, as Phase 11's apply
-/// discipline requires.
+/// Not under `catch_unwind`: like [`LoadedIndexWriter::settle`] in [`end_replay`], a panic here
+/// fails the open instead of rebuilding the representation. The loaders and the settle return
+/// every decode-rule violation, read error and code-limit error as an `Err` (P3), so a panic is
+/// an engine bug, which an open should surface; only the replay apply runs under `catch_unwind`,
+/// matching the synchronous apply discipline.
 #[allow(clippy::too_many_arguments)]
 fn load_one(
     catalog: &DurableMeta,
@@ -281,9 +275,9 @@ pub(crate) fn rep_id(key: RepKey) -> RepId {
 /// Recovery step 3 for derived components: gives `record` to every loaded writer of a table it
 /// mutates whose own `replay_from` is below the record (per-writer filter: two components on
 /// one table at different points each skip what their file holds), each under `catch_unwind`
-/// (Phase 11's apply discipline); a panic drops that writer (reason "replay panic"), and so
-/// does an index's code-limit error (reason "replay error", code review of item 6, L3). The
-/// `inject_rep_panic` hook fires for a writer at a replayed timestamp. Phase 22: `images` are the
+/// (matching the synchronous apply discipline); a panic drops that writer (reason "replay
+/// panic"), and so does an index's code-limit error (reason "replay error"). The
+/// `inject_rep_panic` hook fires for a writer at a replayed timestamp. `images` are the
 /// record's resolved patch after-images (all `None` for a record the tables do not replay); a
 /// writer that needs an image it does not get fails the record ("patch in derived replay")
 /// and is rebuilt.

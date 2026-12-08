@@ -1,4 +1,4 @@
-//! The full-state writer path and `MirroredDurable` (Phase 19 spec, exit 2): test support that
+//! The full-state writer path and `MirroredDurable`: test support that
 //! drives `rizzdb-log`'s own recovery tests (the crash loops, `ManifestMissing`, replay gaps, the
 //! lease and cleanup cases). The engine does not use it: its checkpoints carry components
 //! forward and write only dirty ones.
@@ -82,7 +82,7 @@ impl CheckpointSource for DurableState {
 }
 
 /// The component file encoders the full-state wrappers ([`Checkpointer::write_from_with`]) use:
-/// the system file codec and the streaming table writer (Phase 13a item 2), or synthetic
+/// the system file codec and the streaming table writer, or synthetic
 /// writers in tests. Each method creates the id-named file `id` in place, writes it completely
 /// and syncs it (not the directory: the wrapper syncs it once), returning its reference.
 #[doc(hidden)]
@@ -105,7 +105,7 @@ pub trait FullStateFiles {
     ) -> Result<(FileRef, usize)>;
 }
 
-/// The real component encoders (Phase 13a item 2's codecs): the system file from the catalog
+/// The real component encoders: the system file from the catalog
 /// history of the header ([`CatalogHistory::from_meta`]) and the streaming [`TableFileWriter`].
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -146,7 +146,7 @@ impl FullStateFiles for ComponentFileWriters {
     }
 }
 
-/// The full-state writer path (test support, Phase 19 spec exit 2).
+/// The full-state writer path (test support).
 impl Checkpointer {
     /// [`Checkpointer::write_from`] with `state` as both the header and the source.
     #[doc(hidden)]
@@ -179,7 +179,7 @@ impl Checkpointer {
         self.write_from_with(header, source, &mut ComponentFileWriters)
     }
 
-    /// The full-state wrapper (`MirroredDurable`; Phase 13a spec): writes a system
+    /// The full-state wrapper (`MirroredDurable`): writes a system
     /// file and one full-state file for **every** table of `header` (no carry-forward), syncs
     /// the directory, and installs a manifest of full-state components at `header.visible_ts`
     /// with a `rebuild-required` derived entry per bitmap index. Then retires the files
@@ -289,8 +289,8 @@ impl MirroredDurable {
         })
     }
 
-    /// Opens and recovers an existing database with the full-state recovery driver (Phase 13a
-    /// spec, "Recovery v2", with a [`FullStateTarget`]): every table's rows are loaded and the
+    /// Opens and recovers an existing database with the full-state recovery driver (with a
+    /// [`FullStateTarget`]): every table's rows are loaded and the
     /// WAL replayed into them.
     ///
     /// # Errors
@@ -397,11 +397,11 @@ pub struct FullRecovery {
     pub report: RecoveryReport,
 }
 
-/// The full-state recovery driver of [`MirroredDurable`] (the steps of the Phase 13a spec with
-/// a [`FullStateTarget`]): plan, open, pre-replay lease, replay, re-persist through
-/// [`Checkpointer::write`] if anything was replayed, the tail was torn or the recovery was
-/// truncated (after a torn tail, a lease extension if that write was a no-op and no manifest
-/// of this process is current: Phase 30a item 4), then [`finish`].
+/// The full-state recovery driver of [`MirroredDurable`] (with a [`FullStateTarget`]):
+/// plan, open, pre-replay lease, replay, re-persist through [`Checkpointer::write`] if
+/// anything was replayed, the tail was torn or the recovery was truncated (after a torn
+/// tail, a lease extension if that write was a no-op and no manifest of this process is
+/// current), then [`finish`].
 ///
 /// # Errors
 ///
@@ -425,7 +425,7 @@ pub fn recover_full_state(
     let needed = replayed.replayed > 0 || replayed.torn_tail || replayed.truncated.is_some();
     let checkpointed = needed && checkpointer.write(&state)?;
     plan.report.checkpointed = checkpointed;
-    // Phase 30a item 4: after a torn tail a no-op write leaves the loaded manifest, which is
+    // After a torn tail a no-op write leaves the loaded manifest, which is
     // not known durable; if a later crash lost it, recovery would fall back to an older one
     // that needs the torn segment, by then not the last one and refused as corrupted. A lease
     // extension installs the same state durably (`finish` requires it), as the engine's

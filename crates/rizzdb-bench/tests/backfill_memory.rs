@@ -1,5 +1,5 @@
-//! Phase 23 exit 4 (bounded memory): the backfill of an ordered index holds at most its sort
-//! buffer plus 8 MiB of heap above the engine's level just before the build starts, with the
+//! Bounded memory for ordered-index backfill: the backfill of an ordered index holds at most its
+//! sort buffer plus 8 MiB of heap above the engine's level just before the build starts, with the
 //! block cache disabled (its fill is not counted). The counting allocator of `rizzdb-memory`
 //! (ADR-0028) keeps the exact peak. One thread and no executor: every allocation counted is
 //! the build's (and its flushing checkpoint's). 1 M rows in release builds, 150 000 in debug

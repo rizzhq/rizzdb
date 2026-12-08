@@ -1,5 +1,5 @@
-//! The shadow oracle (Phase 7 spec, "Shadow oracle"): replays committed write sets in timestamp
-//! order over `key → (category, value)` and checks every recorded observation at its snapshot.
+//! The shadow oracle: replays committed write sets in timestamp order over
+//! `key → (category, value)` and checks every recorded observation at its snapshot.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

@@ -1,4 +1,4 @@
-//! Phase 16 work item 1: the catalog part of schema evolution (ADR-0020). `add_column`,
+//! Schema evolution (ADR-0020): `add_column`,
 //! `rename_column` and `drop_column` commit `AlterTable` records; every snapshot resolves the
 //! definition of its catalog version; `SchemaChanged` and `ColumnInUse`; the definitions
 //! survive a reopen (from the WAL tail and from a checkpoint).
@@ -146,7 +146,7 @@ fn schema_changed_fails_straddling_writers_only() {
     assert_eq!(added.commit(), Err(Error::SchemaChanged { table: t }));
 }
 
-/// Phase 21 (review finding 1 of the spec): the sequence step checks the write set against the
+/// The sequence step checks the write set against the
 /// commit section's catalog snapshot, not the transaction's own: an `ADD COLUMN` committed
 /// after `begin`, then a put to that table, fails with `SchemaChanged` on every storage.
 #[test]
@@ -258,9 +258,8 @@ fn a_delete_only_writer_survives_an_add() {
     assert!(e.begin_read_only().scan(t).unwrap().is_empty());
 }
 
-/// `ColumnInUse` for a column an index references (Phase 25b: a bitmap and an ordered index,
-/// the ordered one in place of the projection); the other rules return `InvalidSchema` and
-/// change nothing.
+/// `ColumnInUse` for a column an index references (a bitmap and an ordered index);
+/// the other rules return `InvalidSchema` and change nothing.
 #[test]
 fn rejected_ddl_changes_nothing() {
     let e = Engine::create(Arc::new(SimVfs::new(3)), reference()).unwrap();
@@ -302,10 +301,10 @@ fn rejected_ddl_changes_nothing() {
     assert_eq!(e.visible_ts(), ts, "nothing committed");
 }
 
-/// Phase 16 item 2a (exit criterion 3, reference storage): rows stored before an `ADD` read the
+/// Reference storage schema evolution: rows stored before an `ADD` read the
 /// default on every read path at or after it, and have the old slot count before it; a dropped
 /// slot reads `Null` from the drop on and its values before; an index created on the added
-/// column builds over the old rows (Phase 25b: the projection that did too is deleted).
+/// column builds over the old rows.
 #[test]
 fn every_read_path_conforms_rows_to_the_snapshot() {
     use rizzdb_core::ValueRange;
@@ -411,8 +410,8 @@ fn every_read_path_conforms_rows_to_the_snapshot() {
         assert_eq!(values[1], Value::Null);
         assert_eq!(values[2], Value::Int64(7));
     }
-    // An index on the added column builds over the old rows (Phase 25b: the projection is
-    // deleted; the table-columns scan reads the added column).
+    // An index on the added column builds over the old rows, and the table-columns scan
+    // reads the added column.
     let (i, _) = e.create_index("i", t, n).unwrap();
     let ts = e.visible_ts();
     let wait = std::time::Duration::from_secs(60);
@@ -504,7 +503,7 @@ fn an_lsm_table_reads_a_dropped_slot_as_null() {
     assert_eq!(row.values()[2], Value::Null);
 }
 
-/// Phase 16 item 2b (exit criterion 3, LSM and column tables): an `ADD` with rows in runs, in a
+/// LSM and column tables: an `ADD` with rows in runs, in a
 /// frozen memtable and in the active memtable; commits right after it (a new memtable
 /// generation); flushes and compactions across it (column runs with blocks of both slot
 /// counts); a `DROP` of a NOT NULL column (blocks holding `Null` there); every read equals the
@@ -652,7 +651,7 @@ fn evolve_like_the_reference(storage: RowStorage, crash: bool) {
     );
 }
 
-/// Phase 16 item 3 (exit criterion 4): after a `DROP COLUMN`, `checkpoint_flushing` and
+/// After a `DROP COLUMN`, `checkpoint_flushing` and
 /// `lsm_compact_all`, no put of the row-tree runs holds a value in the dropped slot; while a
 /// snapshot older than the drop is held, the rewrite keeps the values (the horizon rule;
 /// must-fail: nulling below the horizon would break that reader) and the reader still reads
@@ -748,7 +747,7 @@ fn a_drop_before_a_reopen_is_removed_after_it() {
     );
 }
 
-/// Phase 16 exit criterion 6 (SimVfs): `ADD COLUMN`, commits at the new schema, a flush, a
+/// Crash recovery over DDL (`SimVfs`): `ADD COLUMN`, commits at the new schema, a flush, a
 /// `DROP COLUMN` and a checkpoint, crashed at every operation, on LSM and column tables: every
 /// recovery opens (no C13 or invariant failure: the durability rule), holds every row of the
 /// fixture plus a prefix of the new ones, reads rows of its recovered definition's slot count,

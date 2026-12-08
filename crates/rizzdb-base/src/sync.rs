@@ -1,4 +1,4 @@
-//! Synchronization primitives: `std` normally, `loom` under `--cfg loom` (Phase 2 spec, Q3).
+//! Synchronization primitives: `std` normally, `loom` under `--cfg loom`.
 
 // `doc(hidden)`: the switch re-exports `std`'s and `loom`'s types under their own names; hidden,
 // rustc and rustdoc keep naming them by their own paths once this module is another crate's.

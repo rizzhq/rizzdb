@@ -17,7 +17,7 @@ impl ApplySink for LsmAuthority {
         self.next_sequence.load(Ordering::Relaxed) != 0
     }
 
-    /// Phase 23: the index's entries are complete (created so, or recovered `Ready`): its
+    /// Marks the index's entries complete (created so, or recovered `Ready`): its
     /// state becomes `Backfilled` (persisted by the next install or checkpoint).
     fn index_backfilled(&self, index: rizzdb_core::IndexId) {
         if let Some(st) = std_lock(&self.index_states).get_mut(&index) {
@@ -25,7 +25,7 @@ impl ApplySink for LsmAuthority {
         }
     }
 
-    /// Phase 23 item 8: the index's tree leaves the table: no key log in the active memtable
+    /// Detaches the index's tree from the table: no key log in the active memtable
     /// from now on (frozen ones keep theirs until flushed; their entries leave with the
     /// tree), no tree in the next `Version`, and none in the next manifest edit, which lists
     /// only attached indexes. Its runs retire once no root holds them.
@@ -67,7 +67,7 @@ impl ApplySink for LsmAuthority {
         std_lock(&self.complete).contains(&index)
     }
 
-    /// Phase 23 (ADR-0029 decision 1): the index's tree joins the table. A tree the version
+    /// ADR-0029 decision 1: the index's tree joins the table. A tree the version
     /// has already (opened from the manifest entry) is kept, with its state; else an empty
     /// one is added (`Building`) with a key log in the active memtable, published in one
     /// root. Later commits write its entries (`apply`); the next install or checkpoint lists
@@ -143,7 +143,7 @@ impl ApplySink for LsmAuthority {
             "an apply carries the table's mutations"
         );
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
-        // Phase 38: mark write in progress (odd gen) so concurrent read-miss fills skip
+        // Mark write in progress (odd gen) so concurrent read-miss fills skip
         // inserting stale rows while mutations are being applied.
         self.write_gen
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -160,7 +160,7 @@ impl ApplySink for LsmAuthority {
             self.next_sequence.fetch_max(seq + 1, Ordering::Relaxed);
             self.committed_next.fetch_max(seq + 1, Ordering::Relaxed);
             let prev = a.prev.map_or(0, |p| u64::from(p.len));
-            // Phase 22: the after-image (a put's row or a patch's resolved image); an update or
+            // The after-image (a put's row or a patch's resolved image); an update or
             // a patch writes no key-tree entry (its key is unchanged).
             debug_assert!(
                 a.row.is_some() || matches!(m.op, rizzdb_log::MutationOp::Delete),
@@ -204,7 +204,7 @@ impl ApplySink for LsmAuthority {
                     }
                 }
             }
-            // Phase 23 (ADR-0029 decision 5): the index entries, a tombstone of the old one and
+            // ADR-0029 decision 5: the index entries, a tombstone of the old one and
             // a put of the new; a delta of an index the table does not hold is skipped.
             for d in a.index {
                 let tree = Tree::Index(d.index);
@@ -249,7 +249,7 @@ impl ApplySink for LsmAuthority {
         Timestamp::new(self.applied.load(Ordering::Acquire))
     }
 
-    /// Phase 16: the table's definition from `ts` on (inside the commit section; replay). A
+    /// Updates the table's definition from `ts` on (inside the commit section; replay). A
     /// shape change of the memtable's columns (`ADD`) freezes a non-empty active memtable with
     /// the old schema and starts a new generation with the new types.
     fn schema_changed(&self, def: &TableDef, ts: Timestamp) {

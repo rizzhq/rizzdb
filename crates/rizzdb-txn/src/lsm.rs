@@ -1,5 +1,4 @@
-//! The LSM authority (ADR-0014; Phase 13b spec, "Memtable", "Read paths", "Flush", "Leveled
-//! compaction", "`LsmAuthority`", "Durability methods"): a table's rows as a row tree (`RowId →
+//! The LSM authority (ADR-0014): a table's rows as a row tree (`RowId →
 //! row image`) and a key tree (primary key → `RowId`), each a memtable plus levels of runs
 //! (`rizzdb-lsm`), published together in one root per table.
 //!
@@ -8,7 +7,7 @@
 //! Every root publication takes the `install` mutex ([`LockClass::Lsm`]) and is an O(1) swap
 //! built from the root current under it (the commit's apply and freeze, flush and compaction
 //! installs); swapped-out roots are dropped after `install` is released (review 13b-9). Writer
-//! order (Phase 11): memtable data → root → `applied` (Release) → `visible_ts`.
+//! order: memtable data → root → `applied` (Release) → `visible_ts`.
 //!
 //! **Durability.** `installed` (manifest mutex held) is the only place an installed entry
 //! becomes visible in memory and the only place runs leave the **uninstalled** list: runs a
@@ -90,22 +89,22 @@ use row_cache::RowCache;
 type Handle = std::sync::Arc<RunHandle>;
 
 /// The LSM authority of one table. `#[doc(hidden)] pub` (in a private module, so not nameable
-/// outside the crate) because [`TableProbe::lsm`](crate::TableProbe::lsm) returns it (Phase
-/// 29a, ADR-0024 amendment: the probe trait it returned had this one implementor); its
+/// outside the crate) because [`TableProbe::lsm`](crate::TableProbe::lsm) returns it
+/// (ADR-0024 amendment: the probe trait it returned had this one implementor); its
 /// methods are `pub(crate)`.
 #[doc(hidden)]
 pub struct LsmAuthority {
     /// The definition at creation or open: its id, name and primary key never change; the
-    /// current slots are in `schema` (Phase 16).
+    /// current slots are in `schema`.
     def: TableDef,
-    /// Phase 16: the current schema snapshot (definition, row-tree format, memtable types);
+    /// The current schema snapshot (definition, row-tree format, memtable types);
     /// replaced by `schema_changed`, captured once by each job and by each frozen memtable.
     schema: std::sync::Mutex<std::sync::Arc<SchemaSnapshot>>,
-    /// Phase 16: the capture timestamp of the newest installed checkpoint (its system file
+    /// The capture timestamp of the newest installed checkpoint (its system file
     /// holds the catalog through it): a schema snapshot whose `changed_at` is at most this is
     /// durable ("Durability of a schema change").
     durable_through: AtomicU64,
-    /// Phase 16: the current schema's `changed_at` (what `storage_view` compares with
+    /// The current schema's `changed_at` (what `storage_view` compares with
     /// `durable_through` without the schema mutex; code review of items 2b and 3, finding 8).
     schema_changed_at: AtomicU64,
     config: LsmConfig,
@@ -152,15 +151,15 @@ pub struct LsmAuthority {
     /// Per tree, the `StorageCorrupted` error its compaction met (review 13b-11): the tree's
     /// compaction stops and commits to the table fail fast in `admit_write`.
     corrupt: std::sync::Mutex<std::collections::BTreeMap<Tree, Error>>,
-    /// Phase 23 (ADR-0029 decision 1): the table's ordered indexes attached to its storage,
+    /// ADR-0029 decision 1: the table's ordered indexes attached to its storage,
     /// with their build state (every install lists them; a leaf mutex held O(indexes)).
     index_states:
         std::sync::Mutex<std::collections::BTreeMap<rizzdb_core::IndexId, IndexTreeState>>,
-    /// Phase 23 item 7b (ADR-0030 decision 4): the indexes whose completion flag is set
+    /// ADR-0030 decision 4: the indexes whose completion flag is set
     /// (in the commit section; a leaf mutex, O(log indexes) per unique probe and validation).
     complete: std::sync::Mutex<std::collections::BTreeSet<rizzdb_core::IndexId>>,
     any_corrupt: AtomicBool,
-    /// Phase 26 (ADR-0037 rule 4): per tree, the WAL append counter at its last run-writing
+    /// ADR-0037 rule 4: per tree, the WAL append counter at its last run-writing
     /// flush install (absent: 0, the open's start); with the traffic flag, the idle mark. A
     /// write into a memtable needs no mark of its own: while its entry is in a memtable the
     /// traffic flag is set, and the flush that takes it out sets a later mark. In memory, so
@@ -169,13 +168,13 @@ pub struct LsmAuthority {
     /// The table's storage task panicked (agent code review of item 6): stalled committers
     /// help as if there were no executor.
     task_dead: AtomicBool,
-    /// Phase 30b (wake points): new storage work since the storage task's last step (a frozen
+    /// New storage work since the storage task's last step (a frozen
     /// memtable, an installed flush, compaction or backfill); set under the table's locks,
     /// taken by whoever then wakes the task with no lock held.
     storage_news: AtomicBool,
-    /// Phase 38: MVCC-safe sharded primary-key row cache (untimed leaf lock).
+    /// MVCC-safe sharded primary-key row cache (untimed leaf lock).
     row_cache: RowCache,
-    /// Phase 38: even/odd generation bracket around `apply` / `schema_changed` guarding cache
+    /// Even/odd generation bracket around `apply` / `schema_changed` guarding cache
     /// miss population against concurrent writes.
     write_gen: std::sync::atomic::AtomicU64,
 }

@@ -1,4 +1,4 @@
-//! SQL frontend (Phase 34): lexer, recursive-descent parser, binder, and executor for
+//! SQL frontend: lexer, recursive-descent parser, binder, and executor for
 //! `SELECT`, `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`,
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX`.
 
@@ -83,7 +83,7 @@ enum ArgBound {
 
 /// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> >= $1 AND <col> < $2 [ORDER BY
 /// <col> ASC] [LIMIT N] [OFFSET M]` (single-table, no joins/grouping/distinct) so repeated OLTP
-/// range scans skip binder, optimizer, and planner (Phase 40/44).
+/// range scans skip binder, optimizer, and planner.
 #[derive(Clone, Debug)]
 struct PkRangeFastPath {
     table: String,
@@ -226,7 +226,7 @@ pub struct SqlQueryStats {
 
 thread_local! {
     static LAST_SQL_PLAN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    /// Phase 67: the plans of the plain selects an `EXPLAIN ANALYZE` on this thread has run
+    /// The plans of the plain selects an `EXPLAIN ANALYZE` on this thread has run
     /// (`None`: no `EXPLAIN ANALYZE` is running).
     static ANALYZE_PLANS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
@@ -752,9 +752,8 @@ fn exec_explain(
     analyze: bool,
 ) -> Result<String> {
     if analyze {
-        // Phase 67 (ISS-0041): `EXPLAIN ANALYZE` runs the query and reports the plan of every
-        // plain select it ran (one per CTE, subquery or expression layer, in execution order)
-        // and what the run did.
+        // `EXPLAIN ANALYZE` runs the query and reports the plan of every plain select it ran
+        // (one per CTE, subquery or expression layer, in execution order) and what the run did.
         ANALYZE_PLANS.with(|p| *p.borrow_mut() = Some(Vec::new()));
         let (rs, profile) = rizzdb_core::profile::capture(|| exec_select(reader, select));
         let plans = ANALYZE_PLANS
@@ -1709,7 +1708,7 @@ fn try_exec_pk_range(
     if slice.is_empty() {
         return Ok(Some(ResultSet::new(meta, Vec::new())));
     }
-    // Phase 42: push directly into columnar `Column`s (zero intermediate `Vec<Vec<Value>>`
+    // Push directly into columnar `Column`s (zero intermediate `Vec<Vec<Value>>`
     // allocations and zero `Value::clone` on the range-scan SQL fast path).
     let mut cols: Vec<rizzdb_core::Column> = out_cols
         .iter()

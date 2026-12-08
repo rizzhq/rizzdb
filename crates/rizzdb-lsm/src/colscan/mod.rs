@@ -1,41 +1,38 @@
-//! The columnar scan of an LSM table over run format 2 (Phase 25 spec, "The scan"; ADR-0034
-//! decisions 6–7; item A6a). Sources: each memtable, each level-0 run, one per deeper level.
-//! Each `next_chunk` takes the smallest head `s` of source `S` and decides it by one of four
-//! paths, each counted:
+//! The columnar scan of an LSM table over run format 2 (ADR-0034 decisions 6–7). Sources: each
+//! memtable, each level-0 run, one per deeper level. Each `next_chunk` takes the smallest head
+//! `s` of source `S` and decides it by one of four paths, each counted:
 //!
-//! - **merge** (step 5): several sources hold `s`, `S` is a memtable or an entries run, or `s`
-//!   is a continued sequence of `S`. The newest entry `≤ T` across the holders decides, as in
-//!   Phase 15. A format-2 winner reserves its output position (a placeholder) and is gathered
-//!   into it, one `gather` per (source, group), when the source leaves the group or at the
-//!   chunk's end (R2-M6, R3-M3, R4-L9): no `Value` is built for a run cell.
-//! - **skip** (step 3): `S` is at a group boundary, its next group `g` lies below every other
-//!   head and has no continuation flag, and `g`'s zone (or a constant slot) excludes the
-//!   filter: `g` is passed whole, no chunk read, one unit.
-//! - **excluded slice** (step 4): a slice `[p, q)` of `S`'s group below every other head, whose
-//!   zone excludes the filter: nothing emitted, no further chunk read.
-//! - **bulk** (step 4): such a slice of a clean group with `max_ts ≤ T`: every entry is its
-//!   row's only version, a visible put; emitted by `select` / `select_i64` / `decode_range` /
-//!   `gather`.
-//! - **local** (step 4): such a slice otherwise: per sequence its newest entry `≤ T` decides.
+//! - **merge**: several sources hold `s`, `S` is a memtable or an entries run, or `s` is a
+//!   continued sequence of `S`. The newest entry `≤ T` across the holders decides (per-entry
+//!   merge). A format-2 winner reserves its output position (a placeholder) and is gathered into
+//!   it, one `gather` per (source, group), when the source leaves the group or at the chunk's
+//!   end: no `Value` is built for a run cell.
+//! - **skip**: `S` is at a group boundary, its next group `g` lies below every other head and
+//!   has no continuation flag, and `g`'s zone (or a constant slot) excludes the filter: `g` is
+//!   passed whole, no chunk read, one unit.
+//! - **excluded slice**: a slice `[p, q)` of `S`'s group below every other head, whose zone
+//!   excludes the filter: nothing emitted, no further chunk read.
+//! - **bulk**: such a slice of a clean group with `max_ts ≤ T`: every entry is its row's only
+//!   version, a visible put; emitted by `select` / `select_i64` / `decode_range` / `gather`.
+//! - **local**: such a slice otherwise: per sequence its newest entry `≤ T` decides.
 //!
-//! Step 2's argument (no other source holds a sequence in `[s, b)`, `b` the other heads'
-//! minimum) makes the slice paths equal to the merge (the spec's "Equivalence argument"). Dense
-//! groups (clean, no gaps) read no sequences chunk: positions are `seq − first_seq`. Chunks are
-//! read through `RunHandle::chunk_for_scan_read`: the cache peeked and never filled, or, for a
-//! scan of columns small against the cache, read through it (`LsmColumnScan::keep_chunks`).
-//! The Phase 15 scan
-//! is kept as `MergeAllScan` (with `testing`), the oracle.
+//! Because no other source holds a sequence in `[s, b)` (`b` being the other heads' minimum),
+//! the slice paths are equivalent to the per-entry merge. Dense groups (clean, no gaps) read no
+//! sequences chunk: positions are `seq − first_seq`. Chunks are read through
+//! `RunHandle::chunk_for_scan_read`: the cache peeked and never filled, or, for a scan of
+//! columns small against the cache, read through it (`LsmColumnScan::keep_chunks`). The
+//! per-entry merging scan is kept as `MergeAllScan` (with `testing`), the test oracle.
 //!
-//! **Checks** (item A6b; the spec's "Checks on the scan's chunks"). A chunk read from the file is
-//! structurally checked (`chunks_checked_structural`, `crc_bytes`); every value handed out is
-//! checked as it is decoded. Each slot chunk of a loaded group carries a `Fold`: a
-//! structurally checked chunk's `FusedCheck`, folded by every contiguous `decode_range`,
-//! `select` or `select_i64` of it across `next_chunk` calls and finished, with the directory's zone, at the slice
-//! that ends the chunk (`values_checked_fused`); a cached (fully checked) chunk's next put,
-//! counted in `values_checked_cached` once decoded contiguously to its end. A gather, a local
-//! selection or an excluded slice leaves a gap: the next contiguous slice meets it
-//! (`FusedCheck` abandons itself), or the group ends with the check incomplete. Either way the
-//! check counts once in `fused_abandoned` when the source leaves the group or the scan drops.
+//! **Checks.** A chunk read from the file is structurally checked (`chunks_checked_structural`,
+//! `crc_bytes`); every value handed out is checked as it is decoded. Each slot chunk of a loaded
+//! group carries a `Fold`: a structurally checked chunk's `FusedCheck`, folded by every
+//! contiguous `decode_range`, `select` or `select_i64` of it across `next_chunk` calls and
+//! finished, with the directory's zone, at the slice that ends the chunk
+//! (`values_checked_fused`); a cached (fully checked) chunk's next put, counted in
+//! `values_checked_cached` once decoded contiguously to its end. A gather, a local selection or
+//! an excluded slice leaves a gap: the next contiguous slice meets it (`FusedCheck` abandons
+//! itself), or the group ends with the check incomplete. Either way the check counts once in
+//! `fused_abandoned` when the source leaves the group or the scan drops.
 
 mod entries;
 mod group;
@@ -83,7 +80,7 @@ pub struct ColumnScanStats {
     /// Value slots not decoded because the filter excluded their block, group or slice (zone
     /// maps or a constant slot).
     pub values_skipped: u64,
-    /// Phase 25: the spec's scan counters (`crate::scan_stats`).
+    /// Scan counters (`crate::scan_stats`).
     pub scan: crate::scan_stats::ScanStats,
 }
 
@@ -95,7 +92,7 @@ thread_local! {
 
 /// **Test only:** the slices whose filter the scans on the calling thread tested in
 /// `ValueChunk::select_i64`'s unpack loop (the select path of the filter step), since the
-/// thread started (batch A review of Phase 30a, finding 5).
+/// thread started.
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 #[must_use]
@@ -125,19 +122,18 @@ fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> rizzdb_core::Error
     }
 }
 
-/// What a scan reads: the sources of one published root, and what keeps its runs (Phase 29b,
-/// cut C2). The sources must be one root's, so that the scan reads one snapshot (README
-/// invariant 1). What the type enforces: its fields are private, so no struct literal builds
-/// one outside `colscan` (and its `merge_all` child), and [`ColumnScanInput::new`], the only
-/// constructor, holds the root it hands to the caller's closure. What it does not check: that
-/// the closure reads the sources only from that root (a closure that read another root's
-/// memtables or version would build a torn input); that is the caller's obligation.
+/// What a scan reads: the sources of one published root, and what keeps its runs. The sources
+/// must be one root's, so that the scan reads one snapshot (README invariant 1). What the type
+/// enforces: its fields are private, so no struct literal builds one outside `colscan` (and its
+/// `merge_all` child), and [`ColumnScanInput::new`], the only constructor, holds the root it
+/// hands to the caller's closure. What it does not check: that the closure reads the sources
+/// only from that root (a closure that read another root's memtables or version would build a
+/// torn input); that is the caller's obligation.
 ///
-/// The order of the sources decides nothing on a tie, because one root has none (Phase 30a
-/// item 19): no two of its sources hold an entry of one sequence at one timestamp. A flush
-/// removes the frozen memtable and adds its run in one root swap; a compaction's inputs and
-/// outputs never share a version; replay starts above the installed `freeze_ts`. Debug builds
-/// assert it in the merge.
+/// The order of the sources decides nothing on a tie, because one root has none: no two of its
+/// sources hold an entry of one sequence at one timestamp. A flush removes the frozen memtable
+/// and adds its run in one root swap; a compaction's inputs and outputs never share a version;
+/// replay starts above the installed `freeze_ts`. Debug builds assert it in the merge.
 pub struct ColumnScanInput {
     /// Held for the scan's life: the runs are not retired while the scan reads them (README
     /// invariant 6). The first field of the scan too, so it drops before the sources.
@@ -169,10 +165,9 @@ impl ColumnScanInput {
     }
 }
 
-/// Phase 30a item 19: no second source offers sequence `s` at the timestamp `chosen` an
-/// earlier source won with (`t` is a candidate entry's, `ts` the scan's). A published root
-/// never holds two such entries (see [`ColumnScanInput`]), so the merge's choice on a tie is
-/// free; a debug build asserts it.
+/// No second source offers sequence `s` at the timestamp `chosen` an earlier source won with
+/// (`t` is a candidate entry's, `ts` the scan's). A published root never holds two such entries
+/// (see [`ColumnScanInput`]), so the merge's choice on a tie is free; a debug build asserts it.
 fn debug_assert_no_tie(s: u64, t: Timestamp, ts: Timestamp, chosen: Option<Timestamp>) {
     debug_assert!(
         !(t <= ts && chosen == Some(t)),
@@ -180,20 +175,18 @@ fn debug_assert_no_tie(s: u64, t: Timestamp, ts: Timestamp, chosen: Option<Times
     );
 }
 
-/// One chunk of a column scan (Phase 29b, cut C3): what the engine's `ChunkedRead` returns,
-/// with the rows as a batch.
+/// One chunk of a column scan: what the engine's `ChunkedRead` returns, with the rows as a batch.
 pub struct ScanChunk {
     /// The visible rows among the examined units that pass the filter.
     pub batch: Batch,
-    /// The last sequence examined or skipped (the stream's overlay point; the amended
-    /// `ChunkedRead` contract).
+    /// The last sequence examined or skipped (the stream's overlay point; the `ChunkedRead`
+    /// contract).
     pub examined_through: Option<RowId>,
     /// Rows may follow.
     pub more: bool,
 }
 
-/// A column scan read in chunks (Phase 29b, cut C3): the engine's `ChunkedRead` contract, with
-/// the rows as a batch.
+/// A column scan read in chunks: the engine's `ChunkedRead` contract, with the rows as a batch.
 pub trait ColumnChunks {
     /// Examines at most `max` units and returns the visible rows among them that pass the
     /// filter (the engine's `ChunkedRead::next_chunk`).
@@ -204,8 +197,8 @@ pub trait ColumnChunks {
     fn next_chunk(&mut self, max: usize) -> Result<ScanChunk>;
 }
 
-/// `Unsupported` for `max == 0` (a chunk of no items would claim the end of the table; code
-/// review of Phase 13b item 8, M2). The scan's copy of the engine's `check_chunk_max`.
+/// `Unsupported` for `max == 0` (a chunk of no items would claim the end of the table). The
+/// scan's copy of the engine's `check_chunk_max`.
 fn check_chunk_max(max: usize) -> Result<()> {
     if max == 0 {
         return Err(rizzdb_core::Error::Unsupported {
@@ -262,8 +255,8 @@ pub struct LsmColumnScan {
     json_filters: Arc<[(usize, JsonPathFilter)]>,
     /// Extra projected JSON subcolumns appended after `0..columns` in each output `Batch`.
     json_projs: Arc<[(usize, JsonPathProj)]>,
-    /// Phase 16, per entry of `slots`: whether the reader drops it (reads `Null`), and its
-    /// default (what a group without the slot reads).
+    /// Per entry of `slots`: whether the reader drops it (reads `Null`), and its default (what a
+    /// group without the slot reads).
     reads: Vec<(bool, Value)>,
     /// Precomputed sorted `(stored_slot, out_col)` for non-dropped output columns (`< columns`).
     entries_wanted: Vec<(usize, usize)>,
@@ -280,7 +273,7 @@ pub struct LsmColumnScan {
     sink: Box<dyn Fn(ColumnScanStats) + Send>,
 }
 
-// The scans are `Send` (a compile-time check; Phase 29b's cut C2 keeps them so).
+// Compile-time check that the scans are `Send`.
 const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<LsmColumnScan>();
@@ -560,7 +553,7 @@ impl LsmColumnScan {
         Ok(scan)
     }
 
-    /// The Phase 15 scan of the same read (the oracle; `#[doc(hidden)]` in spirit).
+    /// Per-entry merging scan of the same read (the oracle; `#[doc(hidden)]` in spirit).
     ///
     /// # Errors
     ///

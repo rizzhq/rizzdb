@@ -200,8 +200,7 @@ impl Seek<'_> {
 }
 
 /// Called with a run's id when its last handle drops (the checkpointer's retire queue: the
-/// file is deleted only once no durable manifest references it, Phase 13b "Run file
-/// lifecycle").
+/// file is deleted only once no durable manifest references it).
 pub type Retire = Arc<dyn Fn(FileId) + Send + Sync>;
 
 impl std::fmt::Debug for RunHandle {
@@ -217,19 +216,19 @@ impl std::fmt::Debug for RunHandle {
 }
 
 impl RunHandle {
-    /// Opens the run a manifest references and checks it: 13a's `FileRef` checks (length,
-    /// footer magic and CRC equal to the reference, footer id), the header (envelope magic and
-    /// id, `tree`, `table`), the layout of the meta region and its `meta_crc` (one `read_at`),
-    /// the index, filter and properties, and the properties against `run` (`entries`,
-    /// `data_bytes`, `min/max_ts`, `min/max_key`). Any failure is `StorageCorrupted` naming the
-    /// check; a missing file is the `Io` error of [`Vfs::open_read`].
+    /// Opens the run a manifest references and checks it: `FileRef` checks (length, footer magic
+    /// and CRC equal to the reference, footer id), the header (envelope magic and id, `tree`,
+    /// `table`), the layout of the meta region and its `meta_crc` (one `read_at`), the index,
+    /// filter and properties, and the properties against `run` (`entries`, `data_bytes`,
+    /// `min/max_ts`, `min/max_key`). Any failure is `StorageCorrupted` naming the check; a
+    /// missing file is the `Io` error of [`Vfs::open_read`].
     pub fn open(vfs: &dyn Vfs, run: &RunRef, tree: Tree, table: TableId) -> Result<Self> {
         Self::open_format(vfs, run, tree, table, &BlockFormat::Entries)
     }
 
-    /// [`RunHandle::open`] for a run of data block `format` (Phase 15): the header's format
-    /// byte must match it and the footer's `zones_len` must be 0 exactly for an entries run
-    /// (rule C1); a column run's zone block is read and checked (C11 layout, C12) and pinned.
+    /// [`RunHandle::open`] for a run of data block `format`: the header's format byte must match
+    /// it and the footer's `zones_len` must be 0 exactly for an entries run (rule C1); a column
+    /// run's zone block is read and checked (C11 layout, C12) and pinned.
     pub fn open_format(
         vfs: &dyn Vfs,
         run: &RunRef,
@@ -279,7 +278,7 @@ impl RunHandle {
             ));
         }
         let want = if tree.is_key_form() { 0 } else { format.tag() };
-        // G0 (Phase 25a): a format-1 column run (Phase 15's blocks) is refused by name.
+        // G0: a legacy format-1 column run is refused by name.
         if header[17] == 1 && want == 2 {
             return Err(corrupt(0, "G0: format 1 column run".into()));
         }
@@ -400,7 +399,7 @@ impl RunHandle {
         let dir_at = f.props_offset + u64::from(f.props_len);
         let mut groups = Vec::new();
         if let (BlockFormat::Columns(specs), Tree::Rows) = (format, tree) {
-            // Phase 16 (C13): a run's slots are a prefix of the format's (slots only append).
+            // C13: a run's slots are a prefix of the format's (slots only append).
             if props.schema_columns as usize > specs.len() {
                 return Err(corrupt(
                     f.props_offset,
@@ -425,7 +424,7 @@ impl RunHandle {
                 last_seqs.push(seq);
                 lens.push(e.len);
             }
-            // G2 and the open checks (finding M1): Σ entries and the distinct sum rule.
+            // G2 and the open checks: Σ entries and the distinct sum rule.
             groups = decode_directory(
                 zone_bytes,
                 run_specs,
@@ -450,7 +449,7 @@ impl RunHandle {
             props,
             retire: None,
             cache: None,
-            // Phase 16: a column run's own slots, the first `schema_columns` of the format.
+            // A column run's own slots: the first `schema_columns` of the format.
             format: match (format, tree) {
                 (BlockFormat::Columns(specs), Tree::Rows) => {
                     BlockFormat::Columns(specs[..schema_columns].into())
@@ -504,9 +503,9 @@ impl RunHandle {
         self
     }
 
-    /// Phase 65 (ADR-0043): reads the run's file through `files`, the environment's bounded
-    /// cache of open run files, which takes the file this open checked (and may close it, and
-    /// reopen it by name on a later read).
+    /// Reads the run's file through `files` (ADR-0043), the environment's bounded cache of open
+    /// run files, which takes the file this open checked (and may close it, and reopen it by
+    /// name on a later read).
     #[must_use]
     pub fn with_files(mut self, files: Arc<RunFiles>) -> Self {
         if let RunFile::Own(file) =
@@ -643,10 +642,9 @@ impl RunHandle {
         &self.props
     }
 
-    /// Phase 61 (ISS-0036): about how many entries of this run have a key in `[lower, upper]`,
-    /// from its index alone (no I/O): the blocks whose key ranges meet the bounds times the
-    /// run's mean entries per block. Over by at most a block at each end; versions and
-    /// tombstones count as entries.
+    /// Estimates how many entries of this run have a key in `[lower, upper]`, from its index
+    /// alone (no I/O): the blocks whose key ranges meet the bounds times the run's mean entries
+    /// per block. Over by at most a block at each end; versions and tombstones count as entries.
     pub fn estimate_entries(
         &self,
         lower: std::ops::Bound<&[u8]>,
@@ -723,7 +721,7 @@ impl RunHandle {
     }
 
     /// Counts `n` values decoded from this run's chunks in `CacheStats::column_values_decoded`
-    /// (item A10c: the batched gather of `multi_point_read_columns`).
+    /// (for the batched gather of `multi_point_read_columns`).
     pub(crate) fn count_column_values(&self, n: u64) {
         if let Some(cache) = &self.cache {
             cache.count_column_values(n);
@@ -746,7 +744,7 @@ impl Drop for RunHandle {
                     (0..index.count).map(|i| (index.entry(i).offset, 0)),
                 );
             } else {
-                // Phase 25a: a group's chunks, parts 1 to 3 + slots.
+                // Evict each group's chunks (parts 1 through 3 + slots).
                 let keys = self.groups.iter().enumerate().flat_map(|(g, m)| {
                     let offset = index.entry(g).offset;
                     (1..=3 + m.slots).map(move |part| (offset, part))

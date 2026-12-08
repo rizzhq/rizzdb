@@ -1,7 +1,6 @@
-//! Phase 25a item A4: run format 2's row groups (exit 1; test plan "Groups and runs"): group
-//! boundaries and continuations, the hard cap, the estimate's determinism, the exact directory,
-//! the directory's golden bytes, one rejection per group rule, and the refusal of a format-1
-//! column run.
+//! Run format 2's row groups: group boundaries and continuations, the hard cap, the estimate's
+//! determinism, the exact directory, the directory's golden bytes, one rejection per group rule,
+//! and the refusal of a format-1 column run.
 
 #![allow(clippy::unwrap_used)]
 
@@ -116,8 +115,7 @@ fn groups(h: &RunHandle) -> Vec<GroupMeta> {
     h.groups().to_vec()
 }
 
-/// Exit 1 (fails before: Phase 15 blocks closed at 1 024 entries inside a sequence): groups
-/// split only between sequences, at `group_entries`.
+/// Groups split only between sequences, at `group_entries`.
 #[test]
 fn groups_split_between_sequences() {
     let vfs = SimVfs::new(1);
@@ -492,7 +490,7 @@ fn row_group_golden_bytes() {
     assert_eq!(collect(&h), entries);
 }
 
-/// G0 (decision 13): a format-1 column run (Phase 15's) is `StorageCorrupted` naming G0.
+/// G0: a legacy format-1 column run is `StorageCorrupted` naming G0.
 #[test]
 fn format_1_column_run_is_corrupt_under_v6() {
     let vfs = SimVfs::new(1);

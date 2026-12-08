@@ -1,4 +1,4 @@
-//! Phase 7 exit criterion 2 at CI scale: the workload with cross-path checks, verified by the
+//! Workload correctness test at CI scale: the workload with cross-path checks, verified by the
 //! shadow oracle.
 
 #![allow(clippy::unwrap_used)]
@@ -37,9 +37,9 @@ fn workload_matches_the_shadow_oracle() {
         duration: std::time::Duration::from_secs(3),
         until: Some(covered),
         max_duration: std::time::Duration::from_secs(60),
-        // Phase 30a item 24: counted triggers. A rebuild every second of wall time let a loaded
-        // host rebuild the index before it answered ten reads; now a rebuild follows four
-        // answered index reads, and a checkpoint every 500 commits.
+        // Counted triggers: a rebuild every second of wall time let a loaded host rebuild the
+        // index before it answered ten reads; instead a rebuild follows four answered index reads,
+        // and a checkpoint every 500 commits.
         rebuild_every: None,
         rebuild_after_index_reads: Some(4),
         checkpoint_every: None,

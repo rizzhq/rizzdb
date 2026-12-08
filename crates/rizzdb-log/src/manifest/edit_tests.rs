@@ -1,4 +1,4 @@
-//! Format 8's edit log (Phase 26 test plan, exit 2): the golden encoding of each op, the apply
+//! Format 8's edit log: the golden encoding of each op, the apply
 //! goldens on fixed base entries (payload version 1's rules, ADR-0036 decision 1), and each rule
 //! of recovery's read (ADR-0036 decision 4), each with its own test.
 
@@ -390,7 +390,7 @@ fn edit_decode_classifies_failures() {
     v[13] = 1;
     invalid(
         &v,
-        "op 0: derived entry: rep 1 (a column projection, before Phase 25b)",
+        "op 0: derived entry: rep 1 (removed column projection, ADR-0035)",
     );
     let mut v = one(table(
         T_LSM,
@@ -928,7 +928,7 @@ fn edit_apply_goldens_ops_in_order() {
     );
 }
 
-// ---- recovery's read (ADR-0036 decision 4; Phase 26 spec, "Recovery of a manifest") ---------
+// ---- recovery's read (ADR-0036 decision 4) --------------------------------------------------
 
 /// `base()` numbered `n`.
 fn base_n(n: u64) -> ManifestV2 {
@@ -1228,8 +1228,7 @@ fn final_manifest_breaks_a_rule_is_corruption() {
     );
 }
 
-/// A CRC-valid snapshot that breaks a structural rule is `CheckpointCorrupted`, not a fallback
-/// (Phase 26 finding M9; before Phase 26 it fell back).
+/// A CRC-valid snapshot that breaks a structural rule is `CheckpointCorrupted`, not a fallback.
 #[test]
 fn invalid_snapshot_is_corruption() {
     let mut broken = base_n(5);

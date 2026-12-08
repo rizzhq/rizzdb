@@ -43,14 +43,13 @@ pub fn put_row(m: &RowMutation) -> Option<&Row> {
 }
 
 /// The after-image a mutation gives its row: a put's row, else `image` (a patch's resolved
-/// image; `None` for a delete). Phase 29c (B3): what `Applied::new(m, image, _).row` was; the
-/// writer reads only the mutation and this row.
+/// image; `None` for a delete). The writer reads only the mutation and this row.
 fn after_image<'a>(m: &'a rizzdb_log::RowMutation, image: Option<&'a Row>) -> Option<&'a Row> {
     put_row(m).or(image)
 }
 
 /// The single writer of one index (commit section once attached; private during the
-/// handover). Phase 24b (ADR-0033 decision 2): one writer for every position, with one
+/// handover). Per ADR-0033 decision 2, one writer serves every position, with one
 /// [`PositionState`] per position and the one root.
 pub struct IndexWriter {
     shared: Arc<IndexShared>,
@@ -67,8 +66,7 @@ pub struct IndexWriter {
     install_panic: bool,
 }
 
-/// One position's writer state (Phase 24b): what one index's writer held before, beside the
-/// position's part of the root.
+/// One position's writer state, beside the position's part of the root.
 pub struct PositionState {
     /// The position's column slot.
     column: usize,
@@ -87,11 +85,11 @@ pub struct PositionState {
     /// The bits the row rules require: per row of D its dirty codes, per other row one if it
     /// has a known latest value; maintained per touched row ([`IndexWriter::touched`]). Debug
     /// builds assert `bits == expected_bits` after every touched row: the global form of the
-    /// row rules, cheap for any number of values (code review of item 4, L4).
+    /// row rules, cheap for any number of values.
     expected_bits: u64,
 }
 
-/// **Test support** (Phase 29c, B16): read accessors of a position's writer state.
+/// **Test support**: read accessors of a position's writer state.
 #[cfg(feature = "testing")]
 impl PositionState {
     /// The position's value codes.
@@ -162,10 +160,9 @@ impl IndexWriter {
         }
     }
 
-    /// The handover build of an index at `tb` (Phase 29c, B7: the row loop of the engine's
-    /// `IndexBuild`): every row of `rows` at `tb`, read in chunks of `work_batch` rows, each
-    /// loaded once for every position (`Self::load`: an exact bit, not dirty); D empty.
-    /// Counts the rows read and the build.
+    /// The handover build of an index at `tb`: every row of `rows` at `tb`, read in chunks of
+    /// `work_batch` rows, each loaded once for every position (`Self::load`: an exact bit, not
+    /// dirty); D empty. Counts the rows read and the build.
     ///
     /// Builds a fresh writer over `rows` at snapshot `tb`, projecting only the columns
     /// referenced by `shared.positions` (`ADR-0008`).
@@ -234,8 +231,7 @@ impl IndexWriter {
     /// Sets `seq`'s bit for the value of `code`, counting it; returns the containers copied.
     /// A value whose bitmap is absent is inserted as the **interned** value
     /// ([`ValueCodes::value`]), never a caller's copy: a re-added value would otherwise keep a
-    /// second `Arc<str>` in the value map that `heap_bytes` does not count (code review of item
-    /// 6, L7).
+    /// second `Arc<str>` in the value map that `heap_bytes` does not count.
     fn set_bit(&mut self, p: usize, code: u32, seq: u64) -> u64 {
         let (copied, added) = insert_bit(
             &mut position_mut(&mut self.root.positions, p).bitmaps,
@@ -273,8 +269,8 @@ impl IndexWriter {
         self.debug_check_row(p, seq);
     }
 
-    /// The build's row `seq` (Phase 24b: one row read for every position) at `Tb`: an exact
-    /// bit per position, not dirty.
+    /// The build's row `seq` (one row read for every position) at `Tb`: an exact bit per
+    /// position, not dirty.
     #[cfg(feature = "testing")]
     fn load_inner(&mut self, seq: u64, row: &Row) {
         let shared = Arc::clone(&self.shared);
@@ -289,19 +285,17 @@ impl IndexWriter {
         self.root.rows = self.positions[0].latest.rows();
     }
 
-    /// Applies one mutation of a commit at `ts` (Phase 11 spec, "Apply"): the row joins D with
-    /// its old value's code, moves to `ts` in the dirty order, and a put sets its bit and adds
-    /// the code.
-    /// Returns the containers copied. Phase 22: `row` is the mutation's after-image (a put's
-    /// row, or a patch's resolved image: `after_image`; `None` for a delete).
+    /// Applies one mutation of a commit at `ts`: the row joins D with its old value's code,
+    /// moves to `ts` in the dirty order, and a put sets its bit and adds the code. Returns the
+    /// containers copied. `row` is the mutation's after-image (a put's row, or a patch's
+    /// resolved image: `after_image`; `None` for a delete).
     ///
-    /// Phase 24 (ADR-0031): a mutation that keeps the row's value (`Self::unchanged`)
-    /// changes nothing (not D, not the codes, not `dirty_inserts`).
+    /// Per ADR-0031, a mutation that keeps the row's value (`Self::unchanged`) changes nothing
+    /// (not D, not the codes, not `dirty_inserts`).
     ///
-    /// Phase 24b (spec "Apply", review round 1 H2): a patch that names none of the index's
-    /// columns reads no image and changes nothing; otherwise each position is applied in
-    /// turn by `Self::apply_position`, a position whose column the patch does not name
-    /// being skipped with no comparison.
+    /// A patch that names none of the index's columns reads no image and changes nothing;
+    /// otherwise each position is applied in turn by `Self::apply_position`, skipping any
+    /// position whose column the patch does not name with no comparison.
     fn apply_mutation_inner(
         &mut self,
         ts: Timestamp,
@@ -404,14 +398,14 @@ impl IndexWriter {
             .collect()
     }
 
-    /// The writer's row rules for `seq` (Phase 14 item 4; Phase 11 writer invariant): a row in
-    /// D has exactly the bits of its dirty codes, a row outside D exactly the bit of its latest
-    /// value (none if it has none). Debug builds check it for every row an apply, a replay
-    /// apply or a prune install touches, bounded per call: the codes' bits when the row has at
-    /// most [`ROW_CHECK_VALUES`] codes, and that no other bit is set when also the index holds
-    /// at most that many values (the check walks the value map); for any size, the global
-    /// count `bits == expected_bits`, which an extra bit of any row breaks. The test helper
-    /// [`IndexWriter::check_rules`] checks the full rules for every row.
+    /// The writer's row rules for `seq` (writer invariant): a row in D has exactly the bits of
+    /// its dirty codes, a row outside D exactly the bit of its latest value (none if it has
+    /// none). Debug builds check it for every row an apply, a replay apply or a prune install
+    /// touches, bounded per call: the codes' bits when the row has at most [`ROW_CHECK_VALUES`]
+    /// codes, and that no other bit is set when also the index holds at most that many values
+    /// (the check walks the value map); for any size, the global count `bits == expected_bits`,
+    /// which an extra bit of any row breaks. The test helper [`IndexWriter::check_rules`]
+    /// checks the full rules for every row.
     fn debug_check_row(&self, p: usize, seq: u64) {
         if !cfg!(debug_assertions) {
             return;
@@ -448,28 +442,26 @@ impl IndexWriter {
         }
     }
 
-    /// Phase 24, the dirty-on-change rule (ADR-0031): whether mutation `a` keeps the index as
-    /// it is, so the live writer skips it.
+    /// The dirty-on-change rule (ADR-0031): whether mutation `m` keeps the index as it is, so
+    /// the live writer skips it.
     ///
     /// 1. A patch whose slots do not name the column is unchanged, with no image read
-    ///    ([`Self::names_column`]; Phase 22's patch rule, which is this rule's image-free
-    ///    case).
+    ///    ([`Self::names_column`], the image-free case).
     /// 2. Otherwise a delete always changes, and a put (a full row, or a patch's resolved
     ///    image) is unchanged only if the row is outside D, its latest value is known, and
     ///    that value's code is the code of the after-image's value (`IndexShared::default` for
     ///    a short row). An insert's row has no latest value, so it always changes.
     ///
     /// Exact because outside D the row's bit is its latest value at every covered snapshot
-    /// (ADR-0008 as amended by Phase 7c), and a version with the same value keeps that true
-    /// below and above its timestamp; a row in D is applied as before, so the prune's keep-set
-    /// rules are unchanged (Invariant 1: index reads stay exact at every covered snapshot). A
-    /// skip of the second kind counts one [`IndexShared::unchanged_skips`] (attached writer only). Only the live
-    /// writer applies it: [`Self::replay_exact_inner`] uses step 1 only (a loaded writer's D is the
-    /// file's, and its unresolved latest values never equal).
+    /// (ADR-0008), and a version with the same value keeps that true below and above its
+    /// timestamp; a row in D is applied as before, so the prune's keep-set rules are unchanged
+    /// (Invariant 1: index reads stay exact at every covered snapshot). A skip of the second
+    /// kind counts one [`IndexShared::unchanged_skips`] (attached writer only). Only the live
+    /// writer applies it: [`Self::replay_exact_inner`] uses step 1 only (a loaded writer's D is
+    /// the file's, and its unresolved latest values never equal).
     ///
-    /// Phase 24b: per position `p` (its code, its D, its counter `unchanged_skips[p]`); a
-    /// patch that does not name `p`'s column is unchanged at `p` with nothing counted (review
-    /// round 1 H2).
+    /// Applied per position `p` (its code, its D, its counter `unchanged_skips[p]`); a patch
+    /// that does not name `p`'s column is unchanged at `p` with nothing counted.
     fn unchanged(&self, p: usize, m: &rizzdb_log::RowMutation, row: Option<&Row>) -> bool {
         if !self.names_column(p, m) {
             return true;
@@ -485,9 +477,8 @@ impl IndexWriter {
             .codes
             .code_of(&self.shared.row_code(p, row))
             == Some(latest);
-        // Counted only for the attached writer (review of items 1–2, L5): the handover's
-        // private catch-up and attach tail re-apply commits to build a writer, and their skips
-        // are not skips of the live index.
+        // Counted only for the attached writer: the handover's private catch-up and attach tail
+        // re-apply commits to build a writer, and their skips are not skips of the live index.
         if same && self.shared.rep.lifecycle() == Lifecycle::Attached {
             self.shared.unchanged_skips[p].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -495,7 +486,7 @@ impl IndexWriter {
     }
 
     /// Whether a mutation names the indexed column: a put or a delete, or a patch whose slots
-    /// hold it (step 1 of [`Self::unchanged`]; Phase 22 exit 6).
+    /// hold it (step 1 of [`Self::unchanged`]).
     fn names_column(&self, p: usize, m: &rizzdb_log::RowMutation) -> bool {
         match &m.op {
             MutationOp::Patch { slots, .. } => self.patch_names(p, slots),
@@ -516,15 +507,15 @@ impl IndexWriter {
     /// # Errors
     ///
     /// `Unsupported` ("engine limit") when a put would exceed the index's code limit
-    /// (`ValueCodes::try_intern`, code review of item 6, L3); the record is then partly
-    /// applied, and the caller drops the writer (the index is rebuilt, P3). Phase 22: the
-    /// patch rule (step 1 of [`Self::unchanged`], [`Self::names_column`]); a patch naming the
-    /// column takes its new value from the record, so it needs no after-image (`images[i]`
-    /// may be `None`: a record replayed only for derived components). Phase 24: the rest of
-    /// the dirty-on-change rule is not applied here (ADR-0031 decision 3).
+    /// (`ValueCodes::try_intern`); the record is then partly applied, and the caller drops the
+    /// writer (the index is rebuilt, P3). Uses the patch rule (step 1 of [`Self::unchanged`],
+    /// [`Self::names_column`]); a patch naming the column takes its new value from the record,
+    /// so it needs no after-image (`images[i]` may be `None`: a record replayed only for derived
+    /// components). The rest of the dirty-on-change rule is not applied here (ADR-0031 decision
+    /// 3).
     ///
-    /// Phase 24b: per position, each first testing whether the mutation names its column
-    /// (review round 1 H2: a patch of another column leaves the position untouched).
+    /// Applied per position, each first testing whether the mutation names its column (a patch
+    /// of another column leaves the position untouched).
     fn replay_exact_inner(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
         debug_assert_eq!(images.len(), c.mutations.len(), "one image per mutation");
         let table = self.table;
@@ -543,7 +534,7 @@ impl IndexWriter {
                 }
             }
             if named && first {
-                injection_point(); // `inject_rep_panic` at a replayed ts (Phase 14 item 6)
+                injection_point(); // `inject_rep_panic` at a replayed ts
                 first = false;
             }
         }
@@ -560,7 +551,7 @@ impl IndexWriter {
         {
             let seq = m.row_id.sequence;
             let before = self.row_expected(p, seq);
-            // Phase 24b (M5): the slot's or the image's code (band) at the position.
+            // The slot's or the image's code (band) at the position.
             let shared = Arc::clone(&self.shared);
             let value = match &m.op {
                 MutationOp::Patch { slots, .. } => slots
@@ -599,8 +590,7 @@ impl IndexWriter {
         Ok(())
     }
 
-    /// The error of a replay or settle (`during`) that would exceed the code limit (code
-    /// reviews of item 4, L3, and item 6, L3).
+    /// The error of a replay or settle (`during`) that would exceed the code limit.
     fn code_limit(&self, p: usize, during: &str) -> Error {
         Error::Unsupported {
             message: format!(
@@ -613,8 +603,8 @@ impl IndexWriter {
     /// The end-of-replay settle ([`LoadedIndexWriter::settle`]; only a loaded, unsettled
     /// writer runs it).
     ///
-    /// Phase 24b: per position ([`Self::settle_position`]), then the index-wide `lower` and
-    /// `rows`; the report sums the positions'.
+    /// Applied per position ([`Self::settle_position`]), then the index-wide `lower` and `rows`;
+    /// the report sums the positions'.
     fn settle_loaded_inner<R: RowSource + ?Sized>(
         &mut self,
         authority: &R,
@@ -656,7 +646,7 @@ impl IndexWriter {
             SettlePath::Points => false,
             SettlePath::Scan => true,
         } && !unknown.is_empty();
-        // Phase 24b (M5): resolved rows take their code (band) at the position.
+        // Resolved rows take their code (band) at the position.
         let shared = Arc::clone(&self.shared);
         let mut scan_chunks = 0;
         if scanned {
@@ -732,7 +722,7 @@ impl IndexWriter {
         })
     }
 
-    /// **Test support**: heap bytes of the writer and its root (estimate, Phase 14
+    /// **Test support**: heap bytes of the writer and its root (estimate, for
     /// `representation_bytes`): [`IndexRoot::heap_bytes`] plus `Self::tables_bytes`. O(values +
     /// chunks).
     #[cfg(all(feature = "testing", not(loom)))]
@@ -743,8 +733,8 @@ impl IndexWriter {
 
     /// Heap bytes of the writer's own tables (estimate, O(1)): latest-value pages, interned
     /// values, and D's writer maps at about 64 bytes per `dirty_since` entry and 100 per
-    /// `dirty_values` entry (its set counted with one code; Phase 14 item 5b: computed at
-    /// every publication, so it may not walk D).
+    /// `dirty_values` entry (its set counted with one code; computed at every publication, so it
+    /// may not walk D).
     pub(crate) fn tables_bytes(&self) -> usize {
         self.positions
             .iter()
@@ -771,8 +761,8 @@ impl IndexWriter {
     }
 }
 
-/// **Test support** (Phase 29c, B16): a constructor, read accessors and one mutator for the
-/// tests and loom models, which reach the writer from outside its module.
+/// **Test support**: a constructor, read accessors and one mutator for the tests and loom
+/// models, which reach the writer from outside its module.
 #[cfg(feature = "testing")]
 impl IndexWriter {
     /// An empty private writer of `shared` at `lower` with the code limit `limit` (what a
@@ -855,28 +845,27 @@ impl IndexWriter {
     }
 }
 
-/// An index writer reconstructed from an index file, before its end-of-replay settle (Phase 14
-/// item 4, recovery steps 2–4). Its rows of D have no `dirty_since`/`dirty_by_ts` and their
-/// latest values may be `UNKNOWN`, so it must not be used like an attached writer: a commit
-/// apply would overwrite the loaded dirty codes, a prune never visits the loaded rows of D,
-/// and a settle of an attached writer would clear D rows that older snapshots need (code
-/// review of item 4, L1). The type allows only the recovery steps: `Self::apply_replay`
-/// while replaying, then `Self::settle_inner`, which consumes it and returns the [`IndexWriter`]
-/// that recovery attaches. It does not implement [`SyncWriter`] (no publish, attach, commit
-/// apply or prune install), and an [`IndexWriter`] has no replay-exact apply or settle.
+/// An index writer reconstructed from an index file, before its end-of-replay settle (recovery
+/// steps 2–4). Its rows of D have no `dirty_since`/`dirty_by_ts` and their latest values may be
+/// `UNKNOWN`, so it must not be used like an attached writer: a commit apply would overwrite
+/// the loaded dirty codes, a prune never visits the loaded rows of D, and a settle of an
+/// attached writer would clear D rows that older snapshots need. The type allows only the
+/// recovery steps: `Self::apply_replay` while replaying, then `Self::settle_inner`, which
+/// consumes it and returns the [`IndexWriter`] that recovery attaches. It does not implement
+/// [`SyncWriter`] (no publish, attach, commit apply or prune install), and an [`IndexWriter`]
+/// has no replay-exact apply or settle.
 pub struct LoadedIndexWriter {
     writer: IndexWriter,
 }
 
 impl LoadedIndexWriter {
-    /// A writer reconstructed from a decoded index file (Phase 14, "Index file", load): codes
-    /// interned in value order, the bitmaps and D taken over, then the **inversion**: a row
-    /// outside D with a bit gets that code as its latest value (rule X9: at most one), a row
-    /// in D gets every code it has a bit for as its dirty codes and an unresolved (`UNKNOWN`)
-    /// latest value; `dirty_since` and `dirty_by_ts` stay empty (nothing reads them before the
-    /// settle). Rule X10 is checked against the file's `rows`, which the root keeps until the
-    /// settle. Phase 14 invariant P1: the result answers every snapshot at the entry's
-    /// `replay_from` as the original did.
+    /// A writer reconstructed from a decoded index file: codes interned in value order, the
+    /// bitmaps and D taken over, then the **inversion**: a row outside D with a bit gets that
+    /// code as its latest value (rule X9: at most one), a row in D gets every code it has a
+    /// bit for as its dirty codes and an unresolved (`UNKNOWN`) latest value; `dirty_since` and
+    /// `dirty_by_ts` stay empty (nothing reads them before the settle). Rule X10 is checked
+    /// against the file's `rows`, which the root keeps until the settle. Invariant P1: the
+    /// result answers every snapshot at the entry's `replay_from` as the original did.
     ///
     /// # Errors
     ///
@@ -901,7 +890,7 @@ impl LoadedIndexWriter {
                 w.positions.len()
             ));
         }
-        // Phase 24b: the inversion per position (X6, X9, X10 per position).
+        // The inversion per position (X6, X9, X10 per position).
         for (p, crate::file::LoadedPosition { values, dirty }) in positions.into_iter().enumerate()
         {
             if values.len() > w.positions[p].codes.limit as usize {
@@ -968,9 +957,9 @@ impl LoadedIndexWriter {
             );
             position_mut(&mut w.root.positions, p).dirty = dirty;
         }
-        // X10 across the positions (code review of item 6): every position holds the same live
-        // rows, so a row clean with a bit at one position (live) has a bit or is in D at every
-        // other. Set operations on whole containers: O(chunks), not O(rows).
+        // X10 across the positions: every position holds the same live rows, so a row clean
+        // with a bit at one position (live) has a bit or is in D at every other. Set operations
+        // on whole containers: O(chunks), not O(rows).
         if w.root.positions.len() > 1 {
             use crate::pbitmap::Candidates;
             let mut clean_somewhere = Candidates::new();
@@ -995,20 +984,21 @@ impl LoadedIndexWriter {
         Ok(Self { writer: w })
     }
 
-    /// **Test support**: replay-exact apply of one record (Phase 14 recovery step 3; no snapshot
-    /// below the recovered `visible_ts` exists, so nothing needs the old bits): for a row outside
-    /// D, a put of `v` removes the bit of its latest value (if any and not `v`), sets `v`'s bit and
-    /// `latest = v`, a delete removes the latest bit and clears `latest`; a row in D (loaded dirty)
-    /// gets the bit and the dirty code added and its latest value set (resolved), without
-    /// `dirty_since`/`dirty_by_ts`. No row enters D. `rows` and `lower` are left to the settle.
-    /// Calls the `inject_rep_panic` hook after the first mutation, as the commit-path apply does.
+    /// **Test support**: replay-exact apply of one record (recovery step 3; no snapshot below
+    /// the recovered `visible_ts` exists, so nothing needs the old bits): for a row outside D,
+    /// a put of `v` removes the bit of its latest value (if any and not `v`), sets `v`'s bit
+    /// and `latest = v`, a delete removes the latest bit and clears `latest`; a row in D
+    /// (loaded dirty) gets the bit and the dirty code added and its latest value set
+    /// (resolved), without `dirty_since`/`dirty_by_ts`. No row enters D. `rows` and `lower` are
+    /// left to the settle. Calls the `inject_rep_panic` hook after the first mutation, as the
+    /// commit-path apply does.
     ///
     /// # Errors
     ///
-    /// `Unsupported` ("engine limit") at the code limit (`ValueCodes::try_intern`; code review
-    /// of item 6, L3: no panic); the writer must then be dropped (recovery rebuilds the index,
-    /// reason "replay error"). Other panics (engine bugs, the `inject_rep_panic` hook) are
-    /// caught by recovery's `catch_unwind` (reason "replay panic").
+    /// `Unsupported` ("engine limit") at the code limit (`ValueCodes::try_intern`, no panic);
+    /// the writer must then be dropped (recovery rebuilds the index, reason "replay error").
+    /// Other panics (engine bugs, the `inject_rep_panic` hook) are caught by recovery's
+    /// `catch_unwind` (reason "replay panic").
     #[cfg(all(feature = "testing", not(loom)))]
     pub fn apply_replay(&mut self, record: &Record) -> Result<()> {
         match record {
@@ -1020,7 +1010,7 @@ impl LoadedIndexWriter {
     }
 
     /// `Self::apply_replay` of a commit record (recovery's replay target receives commit
-    /// records, Phase 14 recovery step 3).
+    /// records, recovery step 3).
     ///
     /// # Errors
     ///
@@ -1033,21 +1023,21 @@ impl LoadedIndexWriter {
         self.writer.replay_exact_inner(record, images)
     }
 
-    /// The end-of-replay step of a loaded index (Phase 14 recovery step 4, decision 9): the
-    /// rows of D whose latest value replay did not resolve are read from `authority` at
-    /// `visible_ts` (which must cover it: authorities end replay first) — by `get` in ascending
-    /// `RowId` order when they are at most `max(work_batch, rows / 64)` (`rows` = the root's,
-    /// the file's value), otherwise by one ordered `scan_chunk` pass (chunks of `work_batch`)
-    /// merged with them; `path` forces either for tests. Then every row of D keeps only its
-    /// latest value's bit, D and the dirty maps are cleared, `lower = visible_ts`, and `rows`
-    /// and `root.rows` are recomputed from `latest`. The returned writer holds exactly the state
-    /// a fresh build at `visible_ts` holds (bits exact, D empty), so it may be attached.
+    /// The end-of-replay step of a loaded index (recovery step 4): the rows of D whose latest
+    /// value replay did not resolve are read from `authority` at `visible_ts` (which must
+    /// cover it: authorities end replay first) — by `get` in ascending `RowId` order when they
+    /// are at most `max(work_batch, rows / 64)` (`rows` = the root's, the file's value),
+    /// otherwise by one ordered `scan_chunk` pass (chunks of `work_batch`) merged with them;
+    /// `path` forces either for tests. Then every row of D keeps only its latest value's bit, D
+    /// and the dirty maps are cleared, `lower = visible_ts`, and `rows` and `root.rows` are
+    /// recomputed from `latest`. The returned writer holds exactly the state a fresh build at
+    /// `visible_ts` holds (bits exact, D empty), so it may be attached.
     ///
     /// # Errors
     ///
     /// An authority read error, or `Unsupported` ("engine limit") when a value read would
-    /// exceed the index's code limit (no panic, L3); the writer is dropped and the caller
-    /// rebuilds the index (P3).
+    /// exceed the index's code limit (no panic); the writer is dropped and the caller rebuilds
+    /// the index (P3).
     pub(crate) fn settle_inner<R: RowSource + ?Sized>(
         mut self,
         authority: &R,
@@ -1062,12 +1052,11 @@ impl LoadedIndexWriter {
     }
 }
 
-/// **Test support** (Phase 29c, B16; `image`, `check_rules`, `writer_image_at` and
-/// `set_code_limit` were in `check.rs`, beside the writer's own images).
+/// **Test support**: test accessors and settle wrapper for [`LoadedIndexWriter`].
 #[cfg(all(feature = "testing", not(loom)))]
 impl LoadedIndexWriter {
-    /// **Test support** (review of item 7, F2): the end-of-replay settle (`settle_inner`,
-    /// which recovery calls), consuming the loaded writer.
+    /// **Test support**: the end-of-replay settle (`settle_inner`, which recovery calls),
+    /// consuming the loaded writer.
     ///
     /// # Errors
     ///
@@ -1108,7 +1097,7 @@ impl LoadedIndexWriter {
         self.writer.image_at(p, upto)
     }
 
-    /// Lowers the code limit (L3 tests: the settle's first new value exceeds it).
+    /// Lowers the code limit (for tests where the settle's first new value exceeds it).
     pub fn set_code_limit(&mut self, limit: u32) {
         for p in &mut self.writer.positions {
             p.codes.limit = limit;
@@ -1225,20 +1214,17 @@ impl SyncWriter for IndexWriter {
 }
 
 impl LoadedIndexWriter {
-    /// `IndexWriter::from_file` of the spec (Phase 14 item 4): reads index file `file` (rules
-    /// X1–X8, `read_index_file`) and reconstructs the writer from it (inversion, X9, X10;
-    /// [`LoadedIndexWriter::from_loaded`]). The writer is private (not attached, nothing
-    /// published) and of its own type, so it can only be replayed into
-    /// (`LoadedIndexWriter::apply_replay`) and settled (`LoadedIndexWriter::settle_inner`, which
-    /// returns the [`IndexWriter`] to attach; code review of item
-    /// 4, L1). Returns the file's
-    /// fixed fields with it (the caller checks `next_sequence` against the recovered table
-    /// after replay, X8).
+    /// Reads index file `file` (rules X1–X8, `read_index_file`) and reconstructs the writer
+    /// from it (inversion, X9, X10; [`LoadedIndexWriter::from_loaded`]). The writer is private
+    /// (not attached, nothing published) and of its own type, so it can only be replayed into
+    /// (`LoadedIndexWriter::apply_replay`) and settled (`LoadedIndexWriter::settle_inner`,
+    /// which returns the [`IndexWriter`] to attach). Returns the file's fixed fields with it
+    /// (the caller checks `next_sequence` against the recovered table after replay, X8).
     ///
     /// # Errors
     ///
     /// `CheckpointCorrupted` naming the file and the rule; I/O errors. Both make the index
-    /// rebuild instead (Phase 14 invariant P3).
+    /// rebuild instead (invariant P3).
     pub fn from_file(
         shared: Arc<IndexShared>,
         stats: std::sync::Arc<IndexStats>,

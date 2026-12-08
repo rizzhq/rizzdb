@@ -1,4 +1,4 @@
-//! LSM control (Phase 19 split of `lib.rs`): explicit freezes, flushes and compactions of an
+//! LSM control: explicit freezes, flushes and compactions of an
 //! LSM table, its status, cache statistics and test hooks.
 
 use rizzdb_core::{Error, Result, TableId};
@@ -13,8 +13,8 @@ fn not_lsm(table: TableId) -> Error {
     }
 }
 
-/// Every explicit freeze, flush and compaction below is a storage entry point (Phase 26,
-/// `crate::close`): `Closed` after the engine's close, and one in flight at the close finishes
+/// Every explicit freeze, flush and compaction below is a storage entry point (`crate::close`):
+/// `Closed` after the engine's close, and one in flight at the close finishes
 /// before the WAL is sealed.
 impl EngineInner {
     /// The background storage of `table`, if it is an LSM table.
@@ -29,7 +29,7 @@ impl EngineInner {
         Ok(f(probe))
     }
 
-    /// **Test only** (Phase 13b item 5's hooks; item 6's storage task drives the same steps):
+    /// **Test only** (the storage task drives the same steps):
     /// a drained commit-section step that freezes `table`'s active memtable at the section's
     /// `visible_ts` if it is non-empty. Returns whether it froze.
     ///
@@ -78,7 +78,7 @@ impl EngineInner {
         })?
     }
 
-    /// **Test only** (Phase 30b, the close): one step of a compaction of `table`, of the first
+    /// **Test only:** one step of a compaction of `table`, of the first
     /// tree in list order that has one (picking one if none is in progress). Returns whether
     /// that tree has a compaction job in memory after it.
     ///
@@ -100,7 +100,7 @@ impl EngineInner {
         Ok(false)
     }
 
-    /// Phase 16: rewrites every run of an LSM table's row tree once (no trivial moves), so the
+    /// Rewrites every run of an LSM table's row tree once (no trivial moves), so the
     /// data of dropped columns leaves them once no snapshot predates the drop (spec "Data
     /// removal"). Make the drop durable and the memtables flushed first (`checkpoint_flushing`).
     ///
@@ -113,7 +113,7 @@ impl EngineInner {
             .compact_all(&self.checkpoint.manifest)
     }
 
-    /// **Measurement only** (Phase 13b work item 9, exit criterion 11): compacts every
+    /// **Measurement only:** compacts every
     /// level-0 run of both trees of `table` into level 1 whatever the score, until level 0 of
     /// both trees is empty (a compaction in progress is finished first; a stale install is
     /// planned again). Returns whether a compaction was installed.
@@ -135,12 +135,12 @@ impl EngineInner {
     }
 
     /// **Measurement only:** the LSM block cache's counters (hits, misses, evictions, held
-    /// bytes, Bloom filter probes; Phase 13b exit criterion 9).
+    /// bytes, Bloom filter probes).
     pub fn lsm_cache_stats(&self) -> rizzdb_lsm::cache::CacheStats {
         self.lsm_env.cache.stats()
     }
 
-    /// **Measurement only** (Phase 25 item A0; exits 3, 4 and 9): the group-size histogram of
+    /// **Measurement only:** the group-size histogram of
     /// `table`'s row tree: `out[k]` groups hold `2^k ≤ entries < 2^(k + 1)` entries (one
     /// group is one block before run format 2). It reads every block of the tree.
     ///

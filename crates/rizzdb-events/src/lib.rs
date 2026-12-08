@@ -1,5 +1,4 @@
-//! Experimental `bitmapist`-style event and retention-cohort analytics layered over RizzDB
-//! (`E1`, Phases 49–51).
+//! Experimental `bitmapist`-style event and retention-cohort analytics layered over RizzDB.
 //!
 //! Each `(event, bucket)` pair is represented as a 64-bit chunked roaring bitmap ([`UserSet`])
 //! of user IDs, backed durably by a standard RizzDB table of raw binary roaring chunks:

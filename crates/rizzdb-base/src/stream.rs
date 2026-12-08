@@ -10,9 +10,9 @@ use rizzdb_log::Record;
 use crate::locks::{LockClass, LockStats, Timed};
 use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
-/// A published commit as the commit stream carries it (Phase 22, "Patch after-images, live"):
-/// the record and, per mutation, a patch's after-image (`None` otherwise; empty for a catalog
-/// record), so a consumer applies a patch as the publish step does. Derefs to the record.
+/// A published commit as the commit stream carries it: the record and, per mutation, a patch's
+/// after-image (`None` otherwise; empty for a catalog record), so a consumer applies a patch as
+/// the publish step does. Derefs to the record.
 #[derive(Debug)]
 pub struct Published {
     /// The record.
@@ -118,7 +118,7 @@ impl Subscription {
         self.mutations.load(Ordering::Relaxed)
     }
 
-    /// Cancels the subscription: the next publish drops it (Phase 5, `rebuild_index`).
+    /// Cancels the subscription: the next publish drops it (used by `rebuild_index`).
     #[doc(hidden)]
     pub fn cancel(&self) {
         self.disconnected.store(true, Ordering::Release);

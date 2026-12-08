@@ -1,5 +1,4 @@
-//! Storage and checkpoint tasks, write stalls and help (Phase 13b, "Storage tasks, stalls and
-//! the flushing rule"; reviews 13b-3.2, 13b-5, 13b-11, 13b-12, 13b-16, 13b-2.8).
+//! Storage and checkpoint tasks, write stalls and help.
 //!
 //! - **One storage task per LSM table** and one engine **checkpoint task** on the executor;
 //!   without an executor, `maintain()` runs one step of each and
@@ -7,9 +6,9 @@
 //!   after recovery's re-persist (`LsmAuthority::start_storage`, asserted per step).
 //! - A **storage step** does the first that applies: one step of the oldest frozen memtable's
 //!   flush; a memtable run merge (computed outside, installed in a maintenance-priority commit
-//!   section); the WAL-retention rule (Phase 26, ADR-0037 decision 1: freeze an active
-//!   memtable once `checkpoint_wal_bytes` of WAL was appended since its first entry; no storage
-//!   decision reads the clock) and the budget rule (freeze the largest active memtable while all
+//!   section); the WAL-retention rule (ADR-0037 decision 1: freeze an active memtable once
+//!   `checkpoint_wal_bytes` of WAL was appended since its first entry; no storage decision
+//!   reads the clock) and the budget rule (freeze the largest active memtable while all
 //!   memtables exceed half the write buffer); one step of a compaction. A table without a manifest entry and
 //!   `l0_trigger` uninstalled runs requests a checkpoint, which the checkpoint task runs
 //!   holding no LSM lock.
@@ -20,9 +19,9 @@
 //!   clock, until `stall_timeout` (`WriteStalled`). Without an executor the committer **helps**,
 //!   bounded per call to one flush, or the steps of one compaction of the tree over `l0_stop`; a
 //!   table without an entry flushes in memory, and once it has `l0_stop` uninstalled runs the
-//!   helper runs a checkpoint that names them (agent code review of item 6). Committers also
-//!   help when the table's storage task panicked. A failed help step is waited out until
-//!   `stall_timeout`; the committer helps again only after the failed job's backoff.
+//!   helper runs a checkpoint that names them. Committers also help when the table's storage
+//!   task panicked. A failed help step is waited out until `stall_timeout`; the committer helps
+//!   again only after the failed job's backoff.
 
 use std::sync::atomic::{
     AtomicBool as StdAtomicBool, AtomicI64 as StdAtomicI64, AtomicU32 as StdAtomicU32,
@@ -47,7 +46,7 @@ const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxe
 /// The longest real-time slice a stalled committer sleeps before it re-reads the clock.
 const STALL_SLICE: Duration = Duration::from_millis(10);
 
-/// The storage progress generation (review 13b-12): every flush, compaction and freeze install
+/// The storage progress generation: every flush, compaction and freeze install
 /// bumps it and wakes every waiter; a waiter reads it, re-checks its condition, and sleeps
 /// only while it is unchanged, so a wake-up between the check and the sleep is never lost.
 #[derive(Debug, Default)]
@@ -111,17 +110,17 @@ pub(crate) struct StorageCounters {
     pub compactions_by_kind: [StdAtomicU64; 5],
     /// Bytes installed compactions wrote, per input level.
     pub compaction_bytes_by_level: [StdAtomicU64; 7],
-    /// Bytes installed compactions wrote, per kind (Phase 26 item 26a/0).
+    /// Bytes installed compactions wrote, per kind.
     pub compaction_bytes_by_kind: [StdAtomicU64; 5],
-    /// Phase 26 (ADR-0037 rule 4): installed push-downs from level 0 of idle trees.
+    /// Installed push-downs from level 0 of idle trees (ADR-0037 rule 4).
     pub idle_push_downs: StdAtomicU64,
-    /// Phase 26: run bytes those push-downs wrote.
+    /// Run bytes those push-downs wrote.
     pub idle_push_down_bytes: StdAtomicU64,
     pub run_merges: StdAtomicU64,
     pub corrupt_trees: StdAtomicU64,
     pub wal_retention_freezes: StdAtomicU64,
     pub budget_freezes: StdAtomicU64,
-    /// Freezes by a checkpoint for the WAL bound alone (work item 9, rule A).
+    /// Freezes by a checkpoint for the WAL bound alone (rule A).
     pub wal_bound_freezes: StdAtomicU64,
     pub checkpoint_requests: StdAtomicU64,
     pub task_checkpoints: StdAtomicU64,
@@ -137,23 +136,22 @@ pub(crate) struct StorageCounters {
     /// Release builds: `Vfs` operations inside the commit section on non-WAL files
     /// (`CheckedVfs`; expected 0).
     pub section_io: std::sync::Arc<StdAtomicU64>,
-    /// Phase 26 (item 26a/0): `Vfs::list` calls through the engine's `CheckedVfs`.
+    /// `Vfs::list` calls through the engine's `CheckedVfs`.
     pub vfs_lists: std::sync::Arc<StdAtomicU64>,
-    /// Phase 15: column blocks a columnar scan read from the file or took from the cache.
+    /// Column blocks a columnar scan read from the file or took from the cache.
     pub column_blocks_read: StdAtomicU64,
-    /// Phase 15: bytes of those blocks.
+    /// Bytes of those blocks.
     pub column_bytes_read: StdAtomicU64,
-    /// Phase 15: values a columnar scan decoded.
+    /// Values a columnar scan decoded.
     pub column_values_decoded: StdAtomicU64,
-    /// Phase 15: value slots a columnar scan skipped (zone maps excluded their block).
+    /// Value slots a columnar scan skipped (zone maps excluded their block).
     pub column_values_skipped: StdAtomicU64,
-    /// Phase 25 (item A0): the scan and stream counters behind [`LsmStats::scan`].
+    /// The scan and stream counters behind [`LsmStats::scan`].
     pub scan: rizzdb_lsm::scan_stats::ScanCounters,
     /// A checkpoint was requested (an entry-less table with `l0_trigger` uninstalled runs).
     pub checkpoint_requested: StdAtomicBool,
     /// Heap bytes of every LSM table's memtables (active and frozen, corrupt tables
-    /// included), updated at every root publication: the stall rule's O(1) fast check
-    /// (agent code review of item 6).
+    /// included), updated at every root publication: the stall rule's O(1) fast check.
     pub memtable_total: StdAtomicI64,
     /// Consecutive failed checkpoints of the checkpoint task (backoff).
     pub checkpoint_failures: StdAtomicU32,
@@ -204,7 +202,7 @@ impl StorageCounters {
     }
 }
 
-/// Engine-wide LSM storage counters (Phase 13b; tests and measurements).
+/// Engine-wide LSM storage counters (tests and measurements).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LsmStats {
     /// Flushes installed (durably or in memory).
@@ -213,38 +211,36 @@ pub struct LsmStats {
     pub flush_failures: u64,
     /// Compactions installed.
     pub compactions: u64,
-    /// Bytes of the run files installed flushes wrote (exit criterion 9: write amplification).
+    /// Bytes of the run files installed flushes wrote (write amplification).
     pub flush_bytes: u64,
     /// Bytes of the run files installed compactions wrote (trivial moves write none).
     pub compaction_bytes: u64,
     /// Of `flush_bytes + compaction_bytes`, the bytes of row-tree runs (the rest are the key
-    /// tree's; Phase 15 criterion 7 reports the split).
+    /// tree's).
     pub row_tree_bytes: u64,
     /// Installed compactions per kind: merge, trivial move, GC rewrite, push-down, intra-L0
     /// merge (`CompactionKind::ALL`).
     pub compactions_by_kind: [u64; 5],
     /// Bytes installed compactions wrote, per input level (L0 → L1 at index 0).
     pub compaction_bytes_by_level: [u64; 7],
-    /// Phase 26 (item 26a/0): bytes installed compactions wrote, per kind (as
-    /// `compactions_by_kind`).
+    /// Bytes installed compactions wrote, per kind (matching `compactions_by_kind`).
     pub compaction_bytes_by_kind: [u64; 5],
-    /// Phase 26 (ADR-0037 rule 4): installed push-downs from level 0 of idle trees (each
-    /// also counts as a push-down in `compactions_by_kind`).
+    /// Installed push-downs from level 0 of idle trees (ADR-0037 rule 4; each also counts as
+    /// a push-down in `compactions_by_kind`).
     pub idle_push_downs: u64,
-    /// Phase 26: run bytes those push-downs wrote (the cost limit keeps them at most a quarter
-    /// of the WAL appended, per tree).
+    /// Run bytes those push-downs wrote (the cost limit keeps them at most a quarter of the
+    /// WAL appended, per tree).
     pub idle_push_down_bytes: u64,
     /// Memtable run merges installed.
     pub run_merges: u64,
     /// Trees whose compaction met corrupt data and stopped (`corrupt_trees`).
     pub corrupt_trees: u64,
-    /// Phase 26 (ADR-0037 decision 1): freezes by the WAL-retention rule (the age rule's
-    /// place).
+    /// Freezes by the WAL-retention rule (ADR-0037 decision 1).
     pub wal_retention_freezes: u64,
     /// Freezes by the budget rule.
     pub budget_freezes: u64,
     /// Active memtables a checkpoint froze because the table held back at least
-    /// `checkpoint_wal_bytes / 2` of WAL (work item 9, rule A; not for the other freeze cases).
+    /// `checkpoint_wal_bytes / 2` of WAL (rule A; not for the other freeze cases).
     pub wal_bound_freezes: u64,
     /// Checkpoints requested for tables without a manifest entry.
     pub checkpoint_requests: u64,
@@ -278,35 +274,34 @@ pub struct LsmStats {
     /// `Vfs` operations on non-WAL files inside the commit section (release builds count
     /// them; debug builds panic). Expected 0.
     pub section_io: u64,
-    /// Phase 26 (item 26a/0; exit 1): `Vfs::list` calls the engine made, recovery's and the
-    /// bootstrap's included. Counted, not yet asserted (item 26a/3 asserts that it stays
-    /// unchanged after `open`/`create` returns).
+    /// `Vfs::list` calls the engine made, recovery's and the bootstrap's included (steady-state
+    /// operation after `open`/`create` makes none).
     pub vfs_lists: u64,
-    /// Phase 15: column blocks columnar scans read (raw: from the cache's bytes or the file).
+    /// Column blocks columnar scans read (raw: from the cache's bytes or the file).
     pub column_blocks_read: u64,
-    /// Phase 15: bytes of those blocks (their length on disk).
+    /// Bytes of those blocks (their length on disk).
     pub column_bytes_read: u64,
-    /// Phase 15: values columnar scans decoded.
+    /// Values columnar scans decoded.
     pub column_values_decoded: u64,
-    /// Phase 15: value slots columnar scans skipped because a zone map excluded their block.
+    /// Value slots columnar scans skipped because a zone map excluded their block.
     pub column_values_skipped: u64,
-    /// Phase 21: put values of entries-format row blocks decoded (lazily, on first access; a
-    /// projected decode counts too), through the engine's block cache.
+    /// Put values of entries-format row blocks decoded (lazily, on first access; a projected
+    /// decode counts too), through the engine's block cache.
     pub entry_values_decoded: u64,
-    /// Phase 25 (item A0): values of column-format blocks decoded on the point path (point
-    /// reads, `multi_get`, fetches; not scan cursors, compactions or columnar scans).
-    /// Today a block decodes whole: its puts × slots at its decode.
+    /// Values of column-format blocks decoded on the point path (point reads, `multi_get`,
+    /// fetches; not scan cursors, compactions or columnar scans). Today a block decodes whole:
+    /// its puts × slots at its decode.
     pub point_values_decoded: u64,
-    /// Phase 25 (item A0): the table-columns scans' and batch streams' counters, summed
-    /// (Phase 25 spec, "Scan"; [`crate::capture_scan_stats`] for one query's).
+    /// The table-columns scans' and batch streams' counters, summed
+    /// ([`crate::capture_scan_stats`] for one query's).
     pub scan: crate::ScanStats,
-    /// Phase 65 (ADR-0043): run files open now (at most `LsmConfig::max_open_runs`).
+    /// Run files open now, at most `LsmConfig::max_open_runs` (ADR-0043).
     pub open_run_files: usize,
     /// Configured bound on open LSM run file descriptors (`LsmConfig::max_open_runs`).
     pub max_open_runs: usize,
-    /// Phase 65: reopens of run files the bound had closed.
+    /// Reopens of run files the bound had closed.
     pub run_file_reopens: u64,
-    /// Phase 65: run files closed to stay within the bound.
+    /// Run files closed to stay within the bound.
     pub run_file_evictions: u64,
     /// Heap bytes currently held across all LSM active and frozen memtables.
     pub memtable_bytes: u64,
@@ -445,16 +440,16 @@ impl EngineInner {
         }
     }
 
-    /// One storage step of `lsm` (a task step; spec "Storage tasks"): `Progress` if it did
-    /// work. Errors are counted by the step (flush and compaction backoff, corrupt trees) and
-    /// report no progress. A storage entry point (Phase 26, `crate::close`): `Done` after the
-    /// close, and a step in flight at the close finishes before the WAL is sealed.
+    /// One storage step of `lsm` (a task step): `Progress` if it did work. Errors are counted
+    /// by the step (flush and compaction backoff, corrupt trees) and report no progress. A
+    /// storage entry point (`crate::close`): `Done` after the close, and a step in flight at
+    /// the close finishes before the WAL is sealed.
     pub(crate) fn storage_step(&self, lsm: &LsmStorage) -> Step {
         self.storage_step_outcome(lsm).0
     }
 
     /// [`EngineInner::storage_step`], and whether it found a flush or a tree's compaction held
-    /// by another holder (Phase 30b, `Engine::settle`: that work is not done yet).
+    /// by another holder (`Engine::settle`: that work is not done yet).
     pub(crate) fn storage_step_outcome(&self, lsm: &LsmStorage) -> (Step, bool) {
         assert!(
             lsm.storage_started(),
@@ -463,12 +458,11 @@ impl EngineInner {
         let Ok(_gate) = self.close.enter() else {
             return (Step::Done, false);
         };
-        // Phase 30b: this step sees the table's new work; a later freeze or install marks it
-        // again (and wakes the task).
+        // This step sees the table's new work; a later freeze or install marks it again (and
+        // wakes the task).
         lsm.take_news();
-        // Phase 30b (I3): a failed step records its error before it returns; a step without
-        // an error clears it once no flush or compaction of the table backs off and no tree
-        // is corrupt.
+        // A failed step records its error before it returns; a step without an error clears it
+        // once no flush or compaction of the table backs off and no tree is corrupt.
         let task = crate::TaskName::Storage(lsm.table());
         let (mut extra, mut busy) = (0, false);
         let step = match self.storage_step_inner(lsm, &mut extra, &mut busy) {
@@ -479,11 +473,11 @@ impl EngineInner {
                 if progress { Step::Progress } else { Step::Idle }
             }
             Err(e) => {
-                // Review of 30b (D1): a concurrent step of the table (a `maintain_storage`
-                // caller, a settle) whose flush or compaction succeeded after this failure
-                // cleared its backoff, possibly before this record: the record is then
-                // cleared too. Every flush and compaction error backs off or marks a tree
-                // corrupt; `Poisoned` (no maintenance section) stays.
+                // A concurrent step of the table (a `maintain_storage` caller, a settle) whose
+                // flush or compaction succeeded after this failure cleared its backoff,
+                // possibly before this record: the record is then cleared too. Every flush and
+                // compaction error backs off or marks a tree corrupt; `Poisoned` (no
+                // maintenance section) stays.
                 let poisoned = matches!(e, Error::Poisoned);
                 self.record_failure_unless(task, e, extra, || {
                     !poisoned && lsm.corruption().is_none() && self.storage_retry_at(lsm).is_none()
@@ -503,8 +497,8 @@ impl EngineInner {
         busy: &mut bool,
     ) -> Result<bool> {
         let config = *lsm.config();
-        // (1) One step of the oldest frozen memtable's flush. Phase 30b: an install wakes the
-        // checkpoint task (the flush's runs may be uninstalled, or its WAL released).
+        // (1) One step of the oldest frozen memtable's flush. An install wakes the checkpoint
+        // task (the flush's runs may be uninstalled, or its WAL released).
         match lsm.flush_step(&self.checkpoint.manifest, true)? {
             FlushStep::Nothing => {}
             FlushStep::Busy => *busy = true,
@@ -540,10 +534,10 @@ impl EngineInner {
             return Ok(true);
         }
         // The budget rule compares the **active** memtables with half the write buffer
-        // (agent code review of item 6: counting frozen bytes made a slow flush freeze tiny
-        // active memtables in a busy loop); frozen bytes count only for the stall. A candidate
-        // smaller than a quarter memtable is frozen only while nothing is frozen anywhere
-        // (else the frozen flushes free the memory first).
+        // (counting frozen bytes would make a slow flush freeze tiny active memtables in a
+        // busy loop); frozen bytes count only for the stall. A candidate smaller than a
+        // quarter memtable is frozen only while nothing is frozen anywhere (else the frozen
+        // flushes free the memory first).
         if view.active_bytes > 0
             && !view.corrupt
             && self.lsm_env.counters.memtable_total() > config.write_buffer_bytes() / 2
@@ -575,7 +569,7 @@ impl EngineInner {
         }
         // A table without an entry names its runs only at a checkpoint: request one once it
         // has `l0_trigger` uninstalled runs (run by the checkpoint task, no LSM lock held).
-        // Phase 16: any table with `l0_trigger` uninstalled runs (an entry's flushes stay
+        // Also covers any table with `l0_trigger` uninstalled runs (an entry's flushes stay
         // uninstalled while its definition is not durable), and a table whose definition is
         // not durable yet.
         if (view.uninstalled >= config.l0_trigger.max(1) || view.schema_pending)
@@ -677,9 +671,8 @@ impl EngineInner {
     }
 
     /// One step of the checkpoint task: a checkpoint if one is due.
-    /// After a failure it backs off `rebuild_backoff × 2^(k−1)` (clock seam; agent code
-    /// review of item 6: it re-polled every millisecond), keeping a request pending. A
-    /// checkpoint entry point (Phase 26, `crate::close`): `Done` after the close.
+    /// After a failure it backs off `rebuild_backoff × 2^(k−1)` (clock seam), keeping a request
+    /// pending. A checkpoint entry point (`crate::close`): `Done` after the close.
     pub(crate) fn checkpoint_step(&self) -> Step {
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
@@ -703,23 +696,23 @@ impl EngineInner {
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         #[cfg(feature = "testing")]
         self.run_checkpoint_step_probe();
-        // Phase 30a item 11: the checkpoint runs, and a failed run restores the WAL mark
-        // (`checkpoint_holding_run`, item 26), under the checkpoint-run mutex, so a checkpoint
-        // that ran before this step took it is never undone by the restore (the rank
-        // `checkpoint()` takes it at, inside the close gate as before).
+        // The checkpoint runs, and a failed run restores the WAL mark
+        // (`checkpoint_holding_run`), under the checkpoint-run mutex, so a checkpoint that ran
+        // before this step took it is never undone by the restore (the rank `checkpoint()`
+        // takes it at, inside the close gate as before).
         let _rank = ranked(locks::rank::CHECKPOINT_RUN);
         let _run = self
             .checkpoint
             .checkpoint_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Batch C review, finding 5: a checkpoint that ran before this step took the mutex
-        // moved the WAL mark; the volume rule is evaluated again under it.
+        // A checkpoint that ran before this step took the mutex moved the WAL mark; the volume
+        // rule is evaluated again under it.
         if !requested && !self.checkpoint_due() {
             return Step::Idle;
         }
-        // Review of 30b (D1): the outcome is recorded under the checkpoint-run mutex, so a
-        // failure is never recorded after a later checkpoint's success cleared the record
+        // The outcome is recorded under the checkpoint-run mutex, so a failure is never
+        // recorded after a later checkpoint's success cleared the record
         // (`checkpoint_holding_run` clears it, and the backoff, on every successful run); the
         // event is sent with the mutex released.
         let (result, recovered) =
@@ -762,13 +755,12 @@ impl EngineInner {
     }
 
     /// Without an executor: storage steps of every LSM table, and checkpoint steps, until none
-    /// has work (spec "Storage tasks"). Returns whether any did. A maintenance entry point
-    /// (Phase 26): `false` after the close.
+    /// has work. Returns whether any did. A maintenance entry point: `false` after the close.
     pub fn maintain_storage(&self) -> bool {
         let Ok(_gate) = self.close.enter() else {
             return false;
         };
-        // Phase 20 item 4: the next preallocated WAL segment, as the background task would.
+        // Preallocate the next WAL segment, as the background task would.
         let mut any = self.wal_spare_step();
         loop {
             let mut progress = false;
@@ -788,7 +780,7 @@ impl EngineInner {
     }
 
     /// Storage steps of `table` until none has work. Returns whether any did (`false` after
-    /// the close, Phase 26).
+    /// the close).
     pub fn maintain_storage_for(&self, table: TableId) -> bool {
         let Ok(_gate) = self.close.enter() else {
             return false;
@@ -817,8 +809,8 @@ impl EngineInner {
             .any(|t| t.storage().is_some())
     }
 
-    /// The stall rule for a commit writing `lsm` (spec "Write stall"); corrupt tables are
-    /// excluded from the global rule (review 13b-11).
+    /// The stall rule for a commit writing `lsm`; corrupt tables are excluded from the global
+    /// rule.
     fn stall_of(&self, lsm: &LsmStorage) -> Option<Stall> {
         let config = lsm.config();
         let view = lsm.storage_view();
@@ -831,21 +823,21 @@ impl EngineInner {
         // Only a tree a compaction can reduce stalls by its level 0: a table without an entry
         // (or with uninstalled runs) does not stall on them; a checkpoint names them (the
         // checkpoint task's, or without an executor a helper's at `l0_stop` uninstalled runs,
-        // ADR-0014 amendment 12) (decided by agent judgment (delegated 2026-11-02)).
+        // ADR-0014 amendment 12).
         if view.compactable
             && let Some(tree) = view.l0_full
         {
             return Some(Stall::LevelZero(lsm.table(), tree));
         }
-        // Phase 16 (review 3 finding 1): a table with an entry whose flushes stay uninstalled
-        // (a definition not durable yet) stalls at `l0_stop` uninstalled runs; help clears it
-        // with a checkpoint, also without an executor.
+        // A table with an entry whose flushes stay uninstalled (a definition not durable yet)
+        // stalls at `l0_stop` uninstalled runs; help clears it with a checkpoint, also without
+        // an executor.
         if view.has_entry && view.uninstalled >= config.l0_stop.max(1) {
             return Some(Stall::LevelZero(lsm.table(), Tree::Rows));
         }
-        // O(1) fast check (agent code review of item 6): the engine-wide counter includes
-        // corrupt tables, so it is at least the rule's total; only above the buffer are the
-        // tables scanned (to exclude corrupt ones and pick the largest).
+        // O(1) fast check: the engine-wide counter includes corrupt tables, so it is at least
+        // the rule's total; only above the buffer are the tables scanned (to exclude corrupt
+        // ones and pick the largest).
         if self.lsm_env.counters.memtable_total() <= config.write_buffer_bytes() {
             return None;
         }
@@ -869,16 +861,16 @@ impl EngineInner {
     }
 
     /// The write stall and help of `Txn::prepare` for a commit writing `table` (before the
-    /// commit mutex; spec "Write stall"): returns once the stall rule clears. Nothing for a
-    /// table without background storage.
+    /// commit mutex): returns once the stall rule clears. Nothing for a table without
+    /// background storage.
     ///
     /// # Errors
     ///
     /// `WriteStalled` after `stall_timeout` (clock seam; its reason names the last failed help
     /// step's error, such as a flush's `Io`, which is waited out until then),
     /// `StorageCorrupted` if the table's tree became corrupt meanwhile, `Poisoned` at once if
-    /// the engine is poisoned, `Closed` once the engine is closed (Phase 26: checked before
-    /// every help step and every wait, so no help runs after the close); nothing is written.
+    /// the engine is poisoned, `Closed` once the engine is closed (checked before every help
+    /// step and every wait, so no help runs after the close); nothing is written.
     pub(crate) fn admit_storage(&self, table: &Table) -> Result<()> {
         let Some(lsm) = table.storage() else {
             return Ok(());
@@ -889,9 +881,8 @@ impl EngineInner {
         }
         let counters = &self.lsm_env.counters;
         counters.stalls.fetch_add(1, RELAXED);
-        // Phase 30b: a committer that waits for the tasks wakes the one that clears its stall
-        // (the budget rule's freeze has no other wake point); before the commit mutex, with no
-        // lock held.
+        // A committer that waits for the tasks wakes the one that clears its stall (the budget
+        // rule's freeze has no other wake point); before the commit mutex, with no lock held.
         if let Some(stall) = self.stall_of(lsm)
             && !self.storage_task_dead(stall)
         {
@@ -906,12 +897,10 @@ impl EngineInner {
             counters.stall_times.record_wait(d);
         };
         let progress = self.lsm_env.progress.clone();
-        // After a failed help step, no help before the failed job's backoff ends (agent code
-        // review of item 7: a failing flush was retried every slice).
+        // After a failed help step, no help before the failed job's backoff ends.
         let mut help_not_before: Option<MonoTime> = None;
         // The last failed help step's error: a timeout after failed help steps names it in
-        // `WriteStalled`'s reason (p25-analytics-50m-1 reported only the stall rule while
-        // every help flush failed with "Too many open files").
+        // `WriteStalled`'s reason.
         let mut help_error: Option<Error> = None;
         loop {
             let seen = progress.generation();
@@ -930,9 +919,9 @@ impl EngineInner {
                 record();
                 return Err(Error::Poisoned);
             }
-            // Phase 26 (ADR-0039 decision 3), point 2 of 3: a stalled committer neither
-            // flushes, nor compacts, nor checkpoints after the close, and no task will clear
-            // the stall any more (the close wakes this wait).
+            // Point 2 of 3 (ADR-0039 decision 3): a stalled committer neither flushes, nor
+            // compacts, nor checkpoints after the close, and no task will clear the stall any
+            // more (the close wakes this wait).
             if self.close.is_closed() {
                 record();
                 return Err(Error::Closed);
@@ -944,7 +933,7 @@ impl EngineInner {
                 if let Some(e) = &help_error {
                     reason = format!("{reason}; last help error: {e}");
                 }
-                // Phase 30b (ADR-0042 decision 4): the failing task's error is the cause.
+                // The failing task's error is the cause (ADR-0042 decision 4).
                 let cause = self
                     .background_error(crate::TaskName::Storage(stall.table()))
                     .or_else(|| self.background_error(crate::TaskName::Checkpoint))
@@ -957,7 +946,7 @@ impl EngineInner {
                 });
             }
             // Without an executor, or when the stalled table's storage task died (it
-            // panicked; agent code review of item 6), the committer helps.
+            // panicked), the committer helps.
             if (self.tasks.executor.is_none() || self.storage_task_dead(stall))
                 && help_not_before.is_none_or(|t| clock.now() >= t)
             {
@@ -966,8 +955,7 @@ impl EngineInner {
                     Ok(true) => continue,
                     Ok(false) => {}
                     // A failed help step (a flush's I/O error, retried with backoff by the
-                    // next one) is waited out: the commit fails only at `stall_timeout`
-                    // (agent code review of item 6).
+                    // next one) is waited out: the commit fails only at `stall_timeout`.
                     Err(e @ (Error::Poisoned | Error::Closed)) => {
                         record();
                         return Err(e);
@@ -1000,16 +988,16 @@ impl EngineInner {
         }
     }
 
-    /// One bounded help call of a stalled committer without an executor (reviews 13b-5,
-    /// 13b-16, 13b-2.8): for the frozen rule one flush of the table; for the level-0 rule the
-    /// steps of one compaction of that tree (until it is below `l0_stop` or the compaction
-    /// finished); for the budget rule a freeze of the largest table's active memtable if it has
-    /// nothing frozen, then one flush; then, if the table has `l0_stop` uninstalled runs and no
-    /// checkpoint runs, a checkpoint (ADR-0014 amendment 12). Returns whether it did work.
+    /// One bounded help call of a stalled committer without an executor: for the frozen rule
+    /// one flush of the table; for the level-0 rule the steps of one compaction of that tree
+    /// (until it is below `l0_stop` or the compaction finished); for the budget rule a freeze
+    /// of the largest table's active memtable if it has nothing frozen, then one flush; then,
+    /// if the table has `l0_stop` uninstalled runs and no checkpoint runs, a checkpoint
+    /// (ADR-0014 amendment 12). Returns whether it did work.
     ///
-    /// A storage entry point (Phase 26, `crate::close`): it holds the storage gate across the
-    /// step (its checkpoint is nested) and releases it before the committer waits again;
-    /// `Closed` after the close.
+    /// A storage entry point (`crate::close`): it holds the storage gate across the step (its
+    /// checkpoint is nested) and releases it before the committer waits again; `Closed` after
+    /// the close.
     fn help(&self, stall: Stall) -> Result<bool> {
         let _gate = self.close.enter()?;
         let counters = &self.lsm_env.counters;

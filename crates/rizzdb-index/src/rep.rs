@@ -1,12 +1,11 @@
-//! Published roots of synchronous representations (Phase 11 spec, "Publication: root cells,
-//! `applied_through`, lifecycle"; ADR-0016 amendments 4, 6, 7 and 11).
+//! Published roots of synchronous representations (ADR-0016 amendments 4, 6, 7 and 11).
 //!
 //! A synchronous representation publishes immutable roots through a [`RootCell`]; readers load
 //! one root and hold no lock while they read it. Its [`Lifecycle`] says whether it answers
-//! queries at all. Phase 21 (ADR-0024 decision 5): a commit applies only the writers of the
-//! tables it touches, so an `Attached` representation with a live root covers every
-//! `read_ts` in `[lower, visible_ts]`; [`RepControl::applied`] is the last commit it applied
-//! (the catch-up position), not a read bound. The orders are the protocol:
+//! queries at all. Per ADR-0024 decision 5, a commit applies only the writers of the tables it
+//! touches, so an `Attached` representation with a live root covers every `read_ts` in
+//! `[lower, visible_ts]`; [`RepControl::applied`] is the last commit it applied (the catch-up
+//! position), not a read bound. The orders are the protocol:
 //!
 //! - writer (commit section): data → [`RootCell::swap`] → `applied` (Release) → `visible_ts`;
 //! - reader ([`RepShared::covered`]): `read_ts` (Acquire of `visible_ts`) → root →
@@ -24,18 +23,17 @@ use rizzdb_base::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use rizzdb_base::cell::RootCell;
 
-/// An asynchronous representation, the unit of maintenance (Phase 10 spec, F4: one task per
-/// representation). Phase 25b (ADR-0035 decision 4): bitmap indexes are the only synchronous
-/// representations; the projection variant is deleted.
+/// An asynchronous representation, the unit of maintenance (one task per representation).
+/// Per ADR-0035 decision 4, bitmap indexes are the only synchronous representations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RepId {
     /// A bitmap index.
     Index(IndexId),
 }
 
-/// Lifecycle of a synchronous representation (replaces Phase 4's `Registered → CatchingUp →
-/// Ready` and ADR-0008's `CATCHING_UP → READY`; ADR-0016 amendment 7). Only `Attached`
-/// answers queries. `Failed` is terminal until an explicit rebuild request or a reopen.
+/// Lifecycle of a synchronous representation (supersedes ADR-0008's `CATCHING_UP → READY`;
+/// ADR-0016 amendment 7). Only `Attached` answers queries. `Failed` is terminal until an
+/// explicit rebuild request or a reopen.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifecycle {
@@ -67,9 +65,8 @@ impl Lifecycle {
         Self::ALL[usize::from(v)]
     }
 
-    /// Whether a forced query waits for this state to end, given failed attempts: the
-    /// representation is being rebuilt after a failure (Phase 11 spec, "Queries during a
-    /// rebuild").
+    /// Whether a forced query waits for this state to end, given failed attempts: true while the
+    /// representation is being rebuilt after a failure.
     fn rebuilding(self, rebuilds: u32) -> bool {
         rebuilds > 0
             && matches!(
@@ -139,9 +136,9 @@ pub struct RepControl {
     /// Notified on every lifecycle store (forced-query waits). A std pair: no loom model
     /// waits on it, and it is held only for a check or a notify.
     changed: (std::sync::Mutex<()>, std::sync::Condvar),
-    /// The representation's entry in the current manifest (Phase 14, work item 5a): written
-    /// under the manifest mutex, read by checkpoint captures. Lives as long as the
-    /// representation (rebuilds keep it; the epoch tells incarnations apart).
+    /// The representation's entry in the current manifest: written under the manifest mutex,
+    /// read by checkpoint captures. Lives as long as the representation (rebuilds keep it; the
+    /// epoch tells incarnations apart).
     pub persist: std::sync::Arc<crate::persist::RepPersist>,
 }
 
@@ -181,7 +178,7 @@ impl RepControl {
         self.changed.1.notify_all();
     }
 
-    /// Phase 30b (`wait_until_covered`): calls `done` under the mutex every lifecycle store
+    /// Used by `wait_until_covered`: calls `done` under the mutex every lifecycle store
     /// and [`RepControl::notify`] take, and waits for the next of them, until `done` answers
     /// (`Some`) or `deadline` passes on `clock` (`None`). No wake-up is lost: `done` runs
     /// with the mutex held.
@@ -211,7 +208,7 @@ impl RepControl {
     }
 
     /// The last commit the writer applied, at attach the attach point (Acquire): the
-    /// catch-up position (Phase 21: not a read bound).
+    /// catch-up position (not a read bound).
     #[inline]
     pub fn applied(&self) -> Timestamp {
         Timestamp::new(self.applied.load(Ordering::Acquire))
@@ -312,9 +309,9 @@ impl<T: HasLower> RepShared<T> {
     /// `Building` or `CatchingUp`), waits for the re-attach until `wait` has passed on `clock`
     /// (re-checking after every lifecycle store or [`RepControl::notify`]), then returns
     /// `Err(None)`. Otherwise (never attached since create or open, `Failed`, attached but `ts`
-    /// outside) it answers at once (Phase 11 spec, "Queries during a rebuild"). It also returns
-    /// `Err(None)` once `closed` holds (Phase 26: the engine's close stops the tasks that would
-    /// re-attach it, and notifies every representation after setting its flag).
+    /// outside) it answers at once. It also returns `Err(None)` once `closed` holds (the
+    /// engine's close stops the tasks that would re-attach it, and notifies every representation
+    /// after setting its flag).
     pub fn covered_or_wait(
         &self,
         locks: &LockStats,

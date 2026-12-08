@@ -1,8 +1,8 @@
-//! Encoding tests (Phase 25 spec, test plan "Encodings", item A3): round trips and random access
-//! against the decoded column, gather and select against decode-then-filter, the writer's
-//! choice, one case per rule and mode, a fuzz of the structural check, the trust boundary of a
-//! gather-only read, and golden bytes per encoding. Per-entry DICT `select` (A7), RLE (A8) and
-//! the fused check across a scan's slices (A6b) are tested with their items.
+//! Encoding tests: round trips and random access against the decoded column, gather and select
+//! against decode-then-filter, the writer's choice, one case per rule and mode, a fuzz of the
+//! structural check, the trust boundary of a gather-only read, and golden bytes per encoding.
+//! Per-entry DICT `select`, RLE, and the fused check across a scan's slices are tested with
+//! their respective suites.
 
 use super::*;
 use proptest::prelude::*;
@@ -254,10 +254,10 @@ proptest! {
         let _ = ValueChunk::full(bad, s, puts);
     }
 
-    /// Phase 70: the one-pass check of a cache insert (`full_zoned`) accepts exactly what the
-    /// full check followed by `check_zone` accepts: for a valid chunk with its own zone, with
-    /// another chunk's zone and with the zone's presence flipped, and for the chunk with one
-    /// byte changed under a recomputed CRC. A chunk both reject, they reject for G13 together.
+    /// The one-pass check of a cache insert (`full_zoned`) accepts exactly what the full check
+    /// followed by `check_zone` accepts: for a valid chunk with its own zone, with another
+    /// chunk's zone and with the zone's presence flipped, and for the chunk with one byte
+    /// changed under a recomputed CRC. A chunk both reject, they reject for G13 together.
     #[test]
     fn the_one_pass_check_equals_the_full_check_and_the_zone(
         (ty, seeds, wide) in values_strategy(),
@@ -1513,10 +1513,9 @@ fn select_equals_decode(c: &ValueChunk, cuts: &[usize], (lo, hi): (i64, i64)) {
     assert_eq!(fa.finish(c, None), fb.finish(c, None));
 }
 
-/// Phase 30a item 1 (review of `0766432`, finding 6; kills M21): `select_i64` equals
-/// `decode_range` then the bounds on hand-built structural chunks of every width 0–64, with
-/// bases at 0, around the bias point and up to `u64::MAX`, canonical and corrupt (a G7
-/// overflow), random and extreme deltas, bounds at the extremes and around the base and the
+/// `select_i64` equals `decode_range` then the bounds on hand-built structural chunks of every
+/// width 0–64, with bases at 0, around the bias point and up to `u64::MAX`, canonical and corrupt
+/// (a G7 overflow), random and extreme deltas, bounds at the extremes and around the base and the
 /// values, over two slices, appending to a non-empty `kept` and `out`.
 #[test]
 fn select_i64_equals_decode_on_structural_chunks_of_every_width() {
@@ -1660,10 +1659,9 @@ fn block_unpacking_equals_the_values_one_by_one() {
     );
 }
 
-/// Phase 30a item 1 (review of `0766432`, findings 1 and 6; kills M16): a G7 overflow and a G12
-/// value at a slot the bounds drop are still errors, the values kept before them are the
-/// checked ones, and the F rules of the completed check (padding, a non-minimal width) hold
-/// on the arm where no value passes.
+/// A G7 overflow and a G12 value at a slot the bounds drop are still errors, the values kept
+/// before them are the checked ones, and the F rules of the completed check (padding, a
+/// non-minimal width) hold on the arm where no value passes.
 #[test]
 fn select_i64_checks_the_values_it_drops() {
     // G7 at the slots 3 and 4: bounds that keep, exclude or reverse.
@@ -1744,9 +1742,9 @@ fn select_i64_checks_the_values_it_drops() {
     }
 }
 
-/// Phase 30a item 1 (review of `0766432`, finding 1; kills M13): a slice that does not start at
-/// the check's next slot abandons the fused check (a first slice after a gap, a later one), as
-/// `decode_range` does; empty slices at the start, in the middle and at the end do not.
+/// A slice that does not start at the check's next slot abandons the fused check (a first slice
+/// after a gap, or a later one), as `decode_range` does; empty slices at the start, in the
+/// middle and at the end do not.
 #[test]
 fn select_i64_abandons_the_fused_check_after_a_gap() {
     let c = for_chunk(DataType::Int64, bias(10), 3, &[0, 7, 3]).unwrap();

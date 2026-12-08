@@ -1,6 +1,6 @@
-//! Phase 10 item 6b: checkpoints from a maintenance pin (exit criterion 6). Content equality
-//! (Phase 13a: decoding the manifest's component files gives the validated state; it replaced
-//! byte equality with the P0 encoding), commits interleaved with a checkpoint's chunk reads
+//! Checkpoints from a maintenance pin: content equality
+//! (decoding the manifest's component files gives the validated state),
+//! commits interleaved with a checkpoint's chunk reads
 //! and file operations (with a crash at every operation of that interleaving), the commit
 //! section's share of a checkpoint, and the shadow validator.
 
@@ -27,8 +27,8 @@ use rizzdb_model::seed::for_each_seed;
 use rizzdb_txn::testing::{ShadowValidator, check_derived_files, check_derived_files_with};
 use rizzdb_txn::{Engine, EngineConfig, EngineInner, LockClass, RowStorage, TestHooks};
 
-/// The full-state checkpoint's tests (13a: table files, chunked reads, content equality)
-/// pin the reference authority (Phase 13b item 7); the LSM checkpoint is tested in
+/// The full-state checkpoint's tests (table files, chunked reads, content equality)
+/// pin the reference authority; the LSM checkpoint is tested in
 /// `lsm.rs`, `lsm_storage.rs` and the crash loop.
 fn reference() -> EngineConfig {
     EngineConfig {
@@ -92,7 +92,7 @@ fn row(k: i64, v: i64) -> Row {
     Row::new(vec![Value::Int64(k), Value::Int64(v)])
 }
 
-/// The state the newest manifest's component files hold (content equality, Phase 13a); its
+/// The state the newest manifest's component files hold (content equality); its
 /// `checkpoint_ts` must be `ts`.
 fn checkpoint_state(vfs: &SimVfs, ts: Timestamp) -> DurableState {
     let (m, state) = manifest_state(&(Arc::new(vfs.clone()) as Arc<dyn Vfs>)).unwrap();
@@ -171,7 +171,7 @@ fn checkpoint_files_equal_the_validated_state() {
         let mut next_key = 0;
         let (mut second, mut index, mut checkpoints, mut reopens) = (false, false, 0, 0);
         let mut derived = Checked::default();
-        // Validators of earlier opens: since Phase 14 item 6 a reopen loads the
+        // Validators of earlier opens: a reopen loads the persisted
         // representations and keeps their entries, so a kept or raised file may have been
         // written before the current open (its state is in an earlier validator's history).
         let mut earlier: Vec<ShadowValidator> = Vec::new();
@@ -182,7 +182,7 @@ fn checkpoint_files_equal_the_validated_state() {
                     engine.create_table(table(&format!("t{tables}"))).unwrap();
                     tables += 1;
                 }
-                // Phase 25b: a second index (on the key) in place of the projection.
+                // A second index (on the key).
                 63 if !second => {
                     engine
                         .create_index("j", TableId::ZERO, ColumnId::ZERO)
@@ -211,7 +211,7 @@ fn checkpoint_files_equal_the_validated_state() {
                 }
                 75..=89 => {
                     // Maintenance (no executor) attaches the representations, so checkpoints
-                    // write, raise and keep their files (Phase 14 content equality).
+                    // write, raise and keep their files (derived content equality).
                     for _ in 0..rng.random_range(0..4) {
                         engine.maintain();
                     }
@@ -258,7 +258,7 @@ fn checkpoint_files_equal_the_validated_state() {
     );
 }
 
-/// Phase 14 content equality over a run: index files checked, and entries whose file was
+/// Derived content equality over a run: index files checked, and entries whose file was
 /// written before their `replay_from` (raised or kept).
 #[derive(Debug, Default)]
 struct Checked {
@@ -330,7 +330,7 @@ fn commits_between_checkpoint_chunks() {
         .map(|k| tx.insert(t, row(k, k % 3)).unwrap())
         .collect();
     tx.commit().unwrap();
-    // Phase 14: two attached indexes, written by the checkpoint from the roots it
+    // Two attached indexes, written by the checkpoint from the roots it
     // captured while the hook commits, collects garbage and runs their maintenance before each
     // file write (so the files are read outside the commit section: a commit from the hook
     // would deadlock otherwise).
@@ -377,7 +377,7 @@ fn commits_between_checkpoint_chunks() {
         before,
         "the state at the checkpoint's visible_ts"
     );
-    // Content equality (Phase 14 exit criterion 2): both files hold the state at `ts0`.
+    // Content equality: both files hold the state at `ts0`.
     let rows = |ts: Timestamp| {
         (ts == ts0).then(|| {
             before
@@ -508,7 +508,7 @@ struct Shared {
 impl Shared {
     /// Runs the hook if armed and not already running (its own commits do I/O too), on
     /// another thread and waits for it: the operation it interrupts may hold the manifest
-    /// mutex, which a committing thread never holds (Phase 13a lock order; ADR-0011: a real
+    /// mutex, which a committing thread never holds (lock order; ADR-0011: a real
     /// thread in a test).
     #[allow(clippy::disallowed_methods)]
     fn fire(&self) {
@@ -725,10 +725,10 @@ fn interleaving(
     // Code review of item 5a: a second table, written by a first checkpoint and clean during
     // the interleaved one (carried forward at every crash point).
     let (idle, _) = engine.create_table(table("idle")).unwrap();
-    // Phase 13a item 6 (test plan: 3 tables of which 1 idle, two representations): a third
-    // table, dirty at the interleaved checkpoint but not written by the hook's commits.
+    // A third table (3 tables total, of which 1 is idle, plus two indexes),
+    // dirty at the interleaved checkpoint but not written by the hook's commits.
     let (other, _) = engine.create_table(table("other")).unwrap();
-    // Phase 25b: an index on the key in place of the projection.
+    // Two indexes on `t`: one on the key and one on the value column.
     engine.create_index("p", t, ColumnId::ZERO).unwrap();
     engine.create_index("i", t, ColumnId::new(1)).unwrap();
     let mut tx = engine.begin();
@@ -751,7 +751,7 @@ fn interleaving(
     tx.commit().unwrap();
     let before = engine.visible_ts();
     // The state the interleaved checkpoint must hold: its header is captured before the hook's
-    // first commit, so at `before` (content equality, Phase 13a).
+    // first commit, so at `before` (content equality).
     let at_before = ShadowValidator::attach(&engine).unwrap().state().clone();
 
     let log = Arc::new(Mutex::new(Log::default()));
@@ -770,7 +770,7 @@ fn interleaving(
     // not commit again).
     let s = shared.clone();
     engine.set_checkpoint_hook(Some(Arc::new(move |_: &EngineInner| s.fire())));
-    // Phase 26: the interleaved checkpoint rolls (a new manifest file a crash may tear, the
+    // The interleaved checkpoint rolls (a new manifest file a crash may tear, the
     // torn-newer case); the LSM installs inside it append edits after the roll.
     engine.close_manifest_log();
     let ops0 = sim.ops();
@@ -817,8 +817,7 @@ fn interleaving(
 /// crash at every operation index of that interleaving recovers every acknowledged commit and
 /// nothing beyond the one in flight.
 ///
-/// Phase 13a item 6 (exit criteria 3 and 7; three tables of which one idle, and two indexes,
-/// one in place of the projection since Phase 25b): the re-persist's files decode to the recovered
+/// With three tables (one idle) and two indexes: the re-persist's files decode to the recovered
 /// state; when a manifest numbered above the chosen one survived the crash (torn or unsynced), the
 /// first recovery deletes no orphan and keeps that manifest; the next recovery that writes a
 /// manifest deletes the kept orphans and leaves exactly the referenced files, the current manifest
@@ -836,7 +835,7 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_lsm() {
     crash_at_every_operation_of_the_interleaving(RowStorage::Lsm);
 }
 
-/// Phase 15 exit criterion 3: the checkpoint/WAL interleaving crashed at every operation with
+/// The checkpoint/WAL interleaving crashed at every operation with
 /// column-primary tables.
 #[test]
 fn crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_column_tables() {
@@ -1022,9 +1021,9 @@ fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
          {repersist_compared} LSM re-persist entries compared, {in_flight_recovered} \
          recoveries at A + 1"
     );
-    // The in-flight (`A + 1`) recovery path, deterministically (code review of Phase 13b item
-    // 9, L4: the randomized crash loop reaches it only for some seeds; observed 2026-11-03:
-    // 12 crash points with the reference authority, 14 with LSM tables).
+    // The in-flight (`A + 1`) recovery path, deterministically (the randomized crash loop
+    // reaches it only for some seeds; observed: 12 crash points with the reference authority,
+    // 14 with LSM tables).
     assert!(in_flight_recovered >= 1, "the A + 1 path ran");
     assert!(
         torn_newer > 0 && kept_orphans > 0,

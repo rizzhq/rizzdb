@@ -1,5 +1,5 @@
-//! Ordered secondary indexes on the write path (Phase 23, ADR-0029 decisions 4–5; Phase 29c:
-//! the ordered core, without the engine): the key encoding of an index's entries
+//! Ordered secondary indexes on the write path (ADR-0029 decisions 4–5; the ordered core,
+//! without the engine): the key encoding of an index's entries
 //! (`OrderedIx`), a transaction's index bookkeeping, the uniqueness probe's inputs, and the
 //! deltas and tuples a commit carries (`IndexDelta`, `replay_deltas`).
 
@@ -305,10 +305,9 @@ pub fn replay_deltas(
         .collect()
 }
 
-/// Phase 23 item 9 (the planner's `ORDER BY … LIMIT` pushdown, spec "Planner" 3): which
-/// entries of an index read are kept. `tie` is the range of the index's columns the
-/// `ORDER BY` names: the entries at the cut whose values there equal the `n`-th's are kept
-/// too (the executor orders ties by its own rule).
+/// Which entries of an index read are kept (for the planner's `ORDER BY … LIMIT` pushdown).
+/// `tie` is the range of the index's columns the `ORDER BY` names: the entries at the cut whose
+/// values there equal the `n`-th's are kept too (the executor orders ties by its own rule).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexKeep {
     /// Every entry.

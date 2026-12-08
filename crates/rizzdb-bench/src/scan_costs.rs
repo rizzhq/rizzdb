@@ -1,24 +1,23 @@
-//! `rizzdb-experiment scan-costs --dir D --lines N [--reps K]` (Phase 25 item A0, exit 3: "the
-//! model is provisional"; local until Phase 27): the constants of the analytics cost model measured on
-//! today's code, in a release build, on the `eshop-analytics` table (column-primary
+//! `rizzdb-experiment scan-costs --dir D --lines N [--reps K]`: the constants of the analytics
+//! cost model measured in a release build on the `eshop-analytics` table (column-primary
 //! `order_lines`, compacted by `lsm_compact_all`, reopened):
 //!
 //! - **the per-row `BatchStream::pull` cost**: a stream replaying the scan's chunks
 //!   ([`rizzdb_txn::BatchStream::replay`]), so no storage read is timed;
 //! - **the executor's per-row (`rows`, `group_of`, sums) and per-batch costs**: Q1 and Q2 run
-//!   over recorded batches ([`Recorded`]) of 8 192 rows (today's stream) and of 1 024 rows
-//!   (a chunk moved through), the per-batch cost from the difference;
+//!   over recorded batches ([`Recorded`]) of 8 192 rows and of 1 024 rows (a chunk moved
+//!   through), the per-batch cost from the difference;
 //! - **the per-`next_chunk` fixed cost**: the same table-columns stream at `work_batch`
-//!   1 024 and 65 536, the time difference over the difference in calls (spec finding R4-M3);
+//!   1 024 and 65 536, the time difference over the difference in calls;
 //! - **an `extend_from_slice` replica**: an `i64` vector plus a `Vec<bool>` validity, chunks
 //!   of 1 024 values appended into 8 192-value batches (the bulk append's cost per value);
 //! - Q1–Q3 end to end, for reference;
-//! - Phase 27 item 27a/1: **Q3's per-step cost** ([`q3_steps`], [`Q3Steps`]): bench-side
-//!   replicas of the column scan's steps for Q3 over the table's run files, the stream, the
-//!   executor, summed against Q3's measured warm time (exit 1: within 10 %).
+//! - **Q3's per-step cost** ([`q3_steps`], [`Q3Steps`]): bench-side replicas of the column
+//!   scan's steps for Q3 over the table's run files, the stream, the executor, summed against
+//!   Q3's measured warm time (target: within 10 %).
 //!
-//! Every figure is the median of `reps` runs, the alternatives interleaved. Since Phase 27 it
-//! also runs on the gateway (suite `q3-profile`, `--dir` on the VM's disk).
+//! Every figure is the median of `reps` runs, the alternatives interleaved. Also runs on the
+//! gateway (suite `q3-profile`, `--dir` on the VM's disk).
 
 #![allow(clippy::print_stdout)]
 
@@ -65,13 +64,13 @@ pub struct ScanCosts {
     pub executor_ms: [[f64; 2]; 2],
     /// `GROUP_KEY_VALUES` of one Q2 run over 8 192-row batches.
     pub q2_group_keys: u64,
-    /// Phase 25a item A9: the rows of Q2's replay (8 192-row batches) the typed kernel folded.
+    /// The rows of Q2's replay (8 192-row batches) the typed kernel folded.
     pub q2_kernel_rows: u64,
     /// The `extend_from_slice` replica per value (`i64` and its validity bit).
     pub extend_per_value: f64,
     /// Q1–Q3 end to end (warm), ms.
     pub queries_ms: [f64; 3],
-    /// Phase 27 item 27a/1: Q3's per-step cost ([`q3_steps`]).
+    /// Q3's per-step cost ([`q3_steps`]).
     pub q3: Q3Steps,
 }
 
@@ -90,7 +89,7 @@ fn ns(d: Duration) -> f64 {
 pub struct Recorded<'a> {
     tx: &'a Txn<'a>,
     batches: RefCell<Vec<Batch>>,
-    /// Phase 27 item 27a/1: the columns and pushdown of the last `table_columns` call.
+    /// The columns and pushdown of the last `table_columns` call.
     seen: RefCell<Option<(Vec<ColumnId>, Vec<ValueRange>)>>,
 }
 
@@ -158,9 +157,9 @@ fn rechunk(batches: &[Batch], rows: usize) -> Vec<Batch> {
     out
 }
 
-/// `batches` concatenated and cut again into batches of `rows` rows (the last shorter): since
-/// Phase 25a item A6b's move-through a drained stream already yields 1 024-row batches, so the
-/// executor's per-row and per-batch costs are separated over 8 192-row and 1 024-row sets.
+/// `batches` concatenated and cut again into batches of `rows` rows (the last shorter): a
+/// drained move-through stream already yields 1 024-row batches, so the executor's per-row and
+/// per-batch costs are separated over 8 192-row and 1 024-row sets.
 fn regroup(batches: &[Batch], rows: usize) -> Vec<Batch> {
     let mut out: Vec<Batch> = Vec::new();
     for b in batches {
@@ -244,8 +243,8 @@ fn copy_table(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// Phase 25 item A0's measurement (module doc). `dir` must be empty: the table is
-/// built there by [`crate::eshop::analytics`] (`lines` lines, `seed`), then reopened.
+/// Measures the analytics scan cost model constants (see module doc). `dir` must be empty: the
+/// table is built there by [`crate::eshop::analytics`] (`lines` lines, `seed`), then reopened.
 ///
 /// # Panics
 ///
@@ -267,9 +266,9 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
             built.load, built.compact, built.warm
         );
     }
-    // Phase 27 item 27a/1: since Phase 26's directory lock one directory holds one engine,
-    // so the engines at the other work batches open copies of the table (siblings of `dir`
-    // named `<dir>.wb<N>`, replaced on every run).
+    // Because the directory lock allows only one open engine per directory, the engines at the
+    // other work batches open copies of the table (siblings of `dir` named `<dir>.wb<N>`,
+    // replaced on every run).
     let open = |work_batch: usize| {
         let at = if work_batch == rizzdb_txn::locks::WORK_BOUND {
             dir.to_path_buf()
@@ -418,7 +417,7 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
     out
 }
 
-// ---- Phase 27 item 27a/1: Q3's step replicas ------------------------------------------------
+// ---- Q3's step replicas ---------------------------------------------------------------------
 
 /// Q3's steps as [`Q3Steps::steps_ms`] lists them.
 pub const Q3_STEPS: [&str; 8] = [
@@ -432,9 +431,8 @@ pub const Q3_STEPS: [&str; 8] = [
     "executor: plan and typed kernel over the stream's batches",
 ];
 
-/// Phase 27 item 27a/1 (spec, "Item 27a/1"; exit 1): Q3's per-step cost, measured with
-/// bench-side replicas of its steps (no timer in the engine), so that the steps sum to Q3's
-/// measured warm time.
+/// Q3's per-step cost, measured with bench-side replicas of its steps (no timer in the engine),
+/// so that the steps sum to Q3's measured warm time.
 ///
 /// The scan's replicas run the steps of `LsmColumnScan::next_chunk` for Q3's bulk slices
 /// (`colscan.rs`: `slice`, `emit_puts`, `decode_over`, `folded`) over the table's real run
@@ -551,7 +549,7 @@ impl Out {
         use rizzdb_core::ColumnVec;
         self.row_ids.clear();
         for c in &mut self.columns {
-            // The parts cleared and rebuilt into a checked column, or a new column (Phase 29a).
+            // The parts cleared and rebuilt into a checked column, or a new column.
             let t = c.data_type();
             let (mut data, mut validity) =
                 std::mem::replace(c, rizzdb_core::Column::empty(t)).into_parts();
@@ -871,8 +869,8 @@ fn concat(batches: impl IntoIterator<Item = Batch>, types: &[rizzdb_core::DataTy
     out
 }
 
-/// Phase 27 item 27a/1: Q3's step replicas ([`Q3Steps`]) on `engine` (its `work_batch`
-/// default) and `wide` (`work_batch` 65 536), `reps` repetitions interleaved.
+/// Q3's step replicas ([`Q3Steps`]) on `engine` (its `work_batch` default) and `wide`
+/// (`work_batch` 65 536), `reps` repetitions interleaved.
 ///
 /// # Panics
 ///

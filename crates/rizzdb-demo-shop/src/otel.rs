@@ -99,14 +99,14 @@ pub struct DbSpan {
     pub ordered_entries_asked: Option<usize>,
     /// Wall-clock start (Unix nanoseconds), when the shop recorded it.
     pub start_unix_ns: Option<u64>,
-    /// Phase 67: the operation's profile phases `(name, exclusive ms, calls)`, longest first.
+    /// The operation's profile phases `(name, exclusive ms, calls)`, longest first.
     pub phases: Vec<(String, f64, u64)>,
-    /// Phase 67: the operation's non-zero profile counters.
+    /// The operation's non-zero profile counters.
     pub counters: Vec<(String, u64)>,
 }
 
-/// An operation at least this long gets a child span per profile phase (Phase 67); a shorter
-/// one carries its phases as attributes only.
+/// An operation at least this long gets a child span per profile phase; a shorter one carries its
+/// phases as attributes only.
 const PHASE_SPANS_MIN_MS: f64 = 50.0;
 /// A phase shorter than this gets no child span.
 const PHASE_SPAN_MIN_MS: f64 = 1.0;
@@ -551,9 +551,9 @@ fn build_otlp_payload(
                 db_attrs.push(kv_double(&format!("db.rizzdb.phase_ms.{name}"), *ms));
             }
             let db_span_id = gen_span_id();
-            // Phase 67: a slow operation's phases as child spans, longest first, one after
-            // another from its start: a phase's time is the sum of its calls, so the spans show
-            // where the time went, not when.
+            // A slow operation's phases as child spans, longest first, one after another from its
+            // start: a phase's time is the sum of its calls, so the spans show where the time
+            // went, not when.
             if db.ms >= PHASE_SPANS_MIN_MS {
                 let mut phase_start = start_ns;
                 for (name, ms, calls) in &db.phases {
@@ -1224,8 +1224,8 @@ mod tests {
         assert!(received.contains("\"demo-project\""));
     }
 
-    /// Phase 67: a slow operation's profile phases become child spans of its span, laid out
-    /// from its start; a fast operation and a short phase get none.
+    /// A slow operation's profile phases become child spans of its span, laid out from its start;
+    /// a fast operation and a short phase get none.
     #[test]
     fn a_slow_operation_gets_a_child_span_per_phase() {
         let response = json!({ "queries": [

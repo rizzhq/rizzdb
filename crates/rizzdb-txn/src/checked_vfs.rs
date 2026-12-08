@@ -1,14 +1,13 @@
-//! The checking `Vfs` (Phase 13b, "Concurrency"; exit criterion 6): the engine wraps its file
-//! system in [`CheckedVfs`], which flags every operation inside the commit section (Phase 10's
-//! thread-local flag) on a file whose name does not start with `wal-`, and every directory
-//! sync there except the one right after a new WAL segment's create (or a spare's rename to it)
-//! and header sync. The WAL
-//! append, sync and rollover (with its directory sync) are the commit section's only I/O by
-//! design (ADR-0003); anything else — a run read, a manifest write — is an engine bug. Debug builds panic;
+//! The checking `Vfs`: the engine wraps its file system in [`CheckedVfs`], which flags every
+//! operation inside the commit section (via the thread-local flag) on a file whose name does
+//! not start with `wal-`, and every directory sync there except the one right after a new WAL
+//! segment's create (or a spare's rename to it) and header sync. The WAL append, sync and
+//! rollover (with its directory sync) are the commit section's only I/O by design (ADR-0003);
+//! anything else — a run read, a manifest write — is an engine bug. Debug builds panic;
 //! release builds count it (`LsmStats::section_io`, expected 0).
 //!
-//! Phase 26 (item 26a/0): it also counts every `Vfs::list` call (`LsmStats::vfs_lists`), so
-//! exit 1's "no directory listing on an install or cleanup path" can be asserted (item 26a/3).
+//! It also counts every `Vfs::list` call (`LsmStats::vfs_lists`), so tests can assert that no
+//! directory listing runs on an install or cleanup path.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +28,7 @@ struct Check {
 pub(crate) struct VfsCounters {
     /// Non-WAL operations inside the commit section (`LsmStats::section_io`).
     pub section_io: Arc<AtomicU64>,
-    /// `Vfs::list` calls (`LsmStats::vfs_lists`; Phase 26 exit 1).
+    /// `Vfs::list` calls (`LsmStats::vfs_lists`).
     pub lists: Arc<AtomicU64>,
 }
 
@@ -43,7 +42,7 @@ impl Check {
         let (allowed, next) = match name {
             Some(n) if n.starts_with("wal-") => {
                 let next = match (op, state) {
-                    // Phase 20: a rollover renames a preallocated spare to the new segment.
+                    // A rollover renames a preallocated spare to the new segment.
                     ("create" | "rename", _) => Rollover::Created,
                     ("append", Rollover::Created) => Rollover::Created,
                     ("sync" | "sync_data", Rollover::Created) => Rollover::Armed,
@@ -61,9 +60,8 @@ impl Check {
         self.violation(op, name);
     }
 
-    /// Phase 26 (review of 26b/1–2, N3): an operation that is never a commit-section
-    /// operation, whatever its file (`export`, a bulk copy): flagged inside the section, and
-    /// the rollover state is left as it is.
+    /// An operation that is never a commit-section operation, whatever its file (`export`, a
+    /// bulk copy): flagged inside the section, and the rollover state is left as it is.
     fn never_in_section(&self, op: &str, name: &str) {
         if rizzdb_base::locks::in_commit_section() {
             self.violation(op, Some(name));
@@ -177,7 +175,7 @@ impl Vfs for CheckedVfs {
         self.inner.prefers_preallocation()
     }
 
-    /// Forwarded (Phase 26, ADR-0038: required, so this wrapper cannot lose the lock).
+    /// Forwarded (ADR-0038: required, so this wrapper cannot lose the lock).
     fn lock(&self) -> Result<Box<dyn rizzdb_log::VfsLock>> {
         self.check.op("lock", Some(rizzdb_log::LOCK_FILE));
         self.inner.lock()
@@ -194,8 +192,8 @@ impl Vfs for CheckedVfs {
         dest: &dyn rizzdb_log::Vfs,
         to: &str,
     ) -> rizzdb_core::Result<u64> {
-        // Never in the commit section, the WAL's included: the export and so every operation
-        // of `dest` it makes (Phase 26, review of 26b/1–2, N3; the backup exports outside it).
+        // Never in the commit section, the WAL's included: the export and every operation of
+        // `dest` it makes (the backup exports outside it).
         self.check.never_in_section("export", name);
         self.inner.export(name, len, dest, to)
     }
@@ -324,10 +322,9 @@ mod tests {
         )
     }
 
-    /// Phase 26 (exit 5, ADR-0038): the wrapper forwards the lock and `exists` (required
-    /// methods, finding L6): a lock through it excludes one through another wrapper of the same
-    /// directory and one on the raw file system, on `SimVfs` and on `StdVfs`; item 26b/2: it
-    /// forwards `export` too.
+    /// The wrapper forwards the lock, `exists`, and `export` (ADR-0038): a lock through it
+    /// excludes one through another wrapper of the same directory and one on the raw file
+    /// system, on `SimVfs` and on `StdVfs`.
     #[test]
     #[allow(clippy::disallowed_methods)] // the test owns its temporary directory
     fn lock_and_exists_are_forwarded() {
@@ -363,7 +360,7 @@ mod tests {
             assert!(!a.exists("x").unwrap());
             drop(a.create("x").unwrap());
             assert!(a.exists("x").unwrap());
-            // Phase 26 item 26b/2: `export` too.
+            // `export` too.
             let mut f = a.create("y").unwrap();
             f.append(b"abc").unwrap();
             f.sync().unwrap();
@@ -376,8 +373,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Phase 26 (item 26a/0): every listing is counted, inside the section or not; no other
-    /// operation is.
+    /// Every listing is counted, inside the section or not; no other operation is.
     #[test]
     fn listings_are_counted() {
         let lists = Arc::new(AtomicU64::new(0));
@@ -420,8 +416,8 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 
-    /// The test-only hook of the test plan: reading a run inside the commit section panics in
-    /// debug builds (release builds count it).
+    /// Reading a run inside the commit section panics in debug builds (release builds count
+    /// it).
     #[test]
     #[cfg_attr(debug_assertions, should_panic(expected = "inside the commit section"))]
     fn reading_a_run_in_the_commit_section_is_an_engine_bug() {
@@ -434,10 +430,10 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
 
-    /// Phase 26 (review of 26b/1–2, N3): an export inside the commit section is flagged even
-    /// of a WAL segment (a bulk copy is never a section operation) and leaves the rollover
-    /// state alone: a segment's create and header sync, then an export, still allow the
-    /// rollover's directory sync, which is not counted.
+    /// An export inside the commit section is flagged even of a WAL segment (a bulk copy is
+    /// never a section operation) and leaves the rollover state alone: a segment's create and
+    /// header sync, then an export, still allow the rollover's directory sync, which is not
+    /// counted.
     #[test]
     #[cfg_attr(debug_assertions, should_panic(expected = "export of wal-"))]
     fn an_export_in_the_commit_section_is_an_engine_bug() {
@@ -545,9 +541,8 @@ mod tests {
         }
     }
 
-    /// Phase 29c (B1, written before the cut; outcome recorded in the log): entering and
-    /// leaving the debug cross-check inside a section resets the rollover state, so a segment
-    /// armed before the cross-check allows no directory sync after it.
+    /// Entering and leaving the debug cross-check inside a section resets the rollover state,
+    /// so a segment armed before the cross-check allows no directory sync after it.
     #[test]
     fn a_cross_check_inside_a_section_resets_the_rollover_state() {
         let (vfs, counter) = vfs();
@@ -571,9 +566,8 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
 
-    /// Phase 29c (B1, written before the cut; outcome recorded in the log): a panic after a
-    /// segment was armed unwinds through the section guard, which resets the rollover state:
-    /// the next section's directory sync is flagged.
+    /// A panic after a segment was armed unwinds through the section guard, which resets the
+    /// rollover state: the next section's directory sync is flagged.
     #[test]
     fn a_panic_after_arming_leaves_no_rollover_state() {
         let (vfs, counter) = vfs();

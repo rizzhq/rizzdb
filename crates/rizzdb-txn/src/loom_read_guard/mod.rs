@@ -1,9 +1,7 @@
-//! The read-guard loom models (Phase 10 spec, "Liveness of a snapshot"; Phase 11 spec, "Loom
-//! models"): a reader under the read guard (enter, read, leave) against GC (exclude the pin,
-//! compute the horizon, prune). The reader returns the snapshot's data or `SnapshotTooOld`,
-//! never pruned data. [`Guarded`] is the shared harness; Phase 11 item 7 adds the index's
-//! model (`index.rs`) beside the Phase 10 model below (Phase 25b: the projection's model is
-//! deleted with projections).
+//! The read-guard loom models: a reader under the read guard (enter, read, leave) against GC
+//! (exclude the pin, compute the horizon, prune). The reader returns the snapshot's data or
+//! `SnapshotTooOld`, never pruned data. [`Guarded`] is the shared harness; `index.rs` holds
+//! the index model beside the delta-store model below.
 
 #![allow(clippy::unwrap_used)]
 
@@ -80,11 +78,9 @@ pub(crate) fn exact_or_too_old<R>(outcome: Result<R>, exact: impl FnOnce(R)) {
     }
 }
 
-/// The Phase 10 model over a representation's delta (Phase 10: a projection's; Phase 25b: the
-/// delta store, the oracle of the delta log, since projections are retired): a reader (the
-/// rows visible at 2 under the representation's lock, refused below the pruned bound) against
-/// GC (delta coverage raise and one-entry prune steps). Its index half moved to `index.rs` with
-/// Phase 11 item 7.
+/// Read-guard model over a delta store (the oracle of the delta log): a reader (the rows
+/// visible at 2 under the store's lock, refused below the pruned bound) against GC (delta
+/// coverage raise and one-entry prune steps). The index model lives in `index.rs`.
 #[test]
 fn loom_excluded_reader_never_sees_pruned_representations() {
     use rizzdb_core::{DataType, RowId, Value};

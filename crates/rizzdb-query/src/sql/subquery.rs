@@ -1,4 +1,4 @@
-//! Phase 47 CTE (`WITH ... AS (...)`) and subquery materialization (`FROM (SELECT ...)`,
+//! CTE (`WITH ... AS (...)`) and subquery materialization (`FROM (SELECT ...)`,
 //! `JOIN (SELECT ...)`, `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, and scalar
 //! subqueries `(SELECT ...)`).
 
@@ -432,7 +432,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
     }
 
     fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
-        // A virtual table's rows are known exactly (Phase 62: a join's probe-side choice).
+        // A virtual table's rows are known exactly (used for a join's probe-side choice).
         if let Some(vt) = self.by_id.get(&t) {
             return u64::try_from(vt.row_count).ok();
         }

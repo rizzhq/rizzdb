@@ -1,5 +1,4 @@
-//! Phase 24 (ADR-0032): filtered facet counts over a table's single-column bitmap indexes, as
-//! one engine call (spec "Filtered counts").
+//! Filtered facet counts over a table's bitmap indexes, as one engine call (ADR-0032).
 //!
 //! A request has **filters** (applied to every count, the counted column's own included) and
 //! **selections** (AND across columns, OR of values within one, each left out of its own
@@ -9,11 +8,10 @@
 //! is its value at every covered snapshot), the committed rows of `X − W` that could count are
 //! read once and evaluated, and the write set's rows `W` count only through their own images.
 //!
-//! Phase 24b (ADR-0033; spec "Reads"): a condition or a counted column addresses one
-//! **position** of a bitmap index ([`IndexColumn`]), and "index" above reads as "position":
-//! `X` is `W` and the union of every involved position's D, each involved index's root is
-//! captured once whatever its number of positions, and a rechecked or own row is evaluated by
-//! band at a banded position (its code, `BitmapColumn::code_of`).
+//! Each condition or counted column addresses one **position** of a bitmap index
+//! ([`IndexColumn`]; ADR-0033): `X` is `W` and the union of every involved position's D, each
+//! involved index's root is captured once whatever its number of positions, and a rechecked or
+//! own row is evaluated by band at a banded position (its code, `BitmapColumn::code_of`).
 
 use std::collections::BTreeMap;
 
@@ -29,10 +27,10 @@ use rizzdb_index::facets::{
 };
 
 impl Txn<'_> {
-    /// Phase 24 (ADR-0032): the facet counts of `r` in one call: per counted index its values'
+    /// Returns the facet counts of `r` in one call (ADR-0032): per counted index its values'
     /// rows under every filter and every selection on another column, `matched` under all,
     /// exact at the snapshot with this transaction's writes overlaid (Invariant 1: equal to
-    /// counting a scan of the snapshot), and `rows_fetched` (spec "Filtered counts").
+    /// counting a scan of the snapshot), and `rows_fetched`.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
@@ -49,10 +47,9 @@ impl Txn<'_> {
         })
     }
 
-    /// **Measurement and test only** (Phase 25a item A2, decision log row 27(a)): validates
-    /// `r` as a facet request does (`facet_plan`, the checks of spec "Errors") and drops the
-    /// plan, so its cost is timed apart from the read. It skips the read guard (the plan reads
-    /// only the snapshot's catalog): not an API for anything but that measurement.
+    /// **Measurement and test only:** validates `r` as a facet request does (`facet_plan`) and
+    /// drops the plan, so its cost is timed apart from the read. It skips the read guard (the
+    /// plan reads only the snapshot's catalog): not an API for anything but that measurement.
     ///
     /// # Errors
     ///
@@ -163,13 +160,13 @@ impl Txn<'_> {
             .collect()
     }
 
-    /// Phase 24 (ADR-0032 decision 4): the rows whose values meet every condition of `s`, as a
+    /// Returns the rows whose values meet every condition of `s` (ADR-0032 decision 4), as a
     /// batch of `columns` (table columns, in this order), `RowId` order, at the snapshot with
     /// this transaction's writes overlaid (Invariant 1: the rows a filtered scan returns).
     /// Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked with one
     /// `multi_get` of the condition columns; the write set's rows are taken from their own
-    /// images. The values come from the table's store (as [`Txn::index_scan`]; Phase 25b, ADR
-    /// 0035 decision 6: no projection fetch source).
+    /// images. The values come from the table's store (as [`Txn::index_scan`]; ADR-0035
+    /// decision 6).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
@@ -242,11 +239,11 @@ impl Txn<'_> {
         Some(roots)
     }
 
-    /// Phase 24 (spec "Bitmap scan"): the upper bound of [`Txn::bitmap_scan`]'s rows, the
-    /// smallest condition's cardinality (the sum of its values' bitmaps) in the captured roots
-    /// plus the write set's rows of the table, with the table's rows bound (item 8b, the
-    /// selectivity rule's denominator); `None` if an index does not cover the snapshot now (no
-    /// wait) or the scan is invalid. O(conditions × values).
+    /// Returns the upper bound of [`Txn::bitmap_scan`]'s rows: the smallest condition's
+    /// cardinality (the sum of its values' bitmaps) in the captured roots plus the write set's
+    /// rows of the table, with the table's rows bound (the selectivity rule's denominator);
+    /// `None` if an index does not cover the snapshot now (no wait) or the scan is invalid.
+    /// O(conditions × values).
     pub fn bitmap_estimate(&self, s: &BitmapScan) -> Option<Estimate> {
         let plan = self.facet_plan(&s.as_request()).map(|(_, plan)| plan);
         let plan = FacetPlan::of_estimate(plan, "bitmap_estimate of an invalid scan")?;
@@ -281,13 +278,12 @@ impl Txn<'_> {
         sets.into_filter_candidates_and_dirty()
     }
 
-    /// Phase 24 (spec review round 2, M1): the `Fetch` facet path's candidates, the visible
-    /// rows of `⋃_c E_c ∪ E_all` (every row once, a superset of the rows any count or
-    /// `matched` of `r` can take), as a batch of `columns`, `RowId` order: the committed
-    /// versions of the write set's rows are left out and every own image (insert, update,
-    /// patch) is added. No recheck: the caller evaluates every filter, selection and residual
-    /// on the fetched columns, so `columns` must hold the condition columns. With no condition
-    /// in some `E`, every visible row.
+    /// Returns the `Fetch` facet path's candidates: the visible rows of `⋃_c E_c ∪ E_all`
+    /// (every row once, a superset of the rows any count or `matched` of `r` can take), as a
+    /// batch of `columns`, `RowId` order: the committed versions of the write set's rows are
+    /// left out and every own image (insert, update, patch) is added. No recheck: the caller
+    /// evaluates every filter, selection and residual on the fetched columns, so `columns` must
+    /// hold the condition columns. With no condition in some `E`, every visible row.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
@@ -301,8 +297,7 @@ impl Txn<'_> {
     }
 
     /// [`Txn::facet_candidates`] without the re-attach wait: `NotCovered` at once (the
-    /// automatic `Fetch` path of `rizzdb_query::facets`, which then falls back to a scan; review
-    /// of items 6a–6c, M1).
+    /// automatic `Fetch` path of `rizzdb_query::facets`, which then falls back to a scan).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
@@ -346,11 +341,11 @@ impl Txn<'_> {
         }
     }
 
-    /// Phase 68 (ISS-0040): the rows `r` matches, as a set of row sequences, without reading them:
-    /// the captured bitmaps' answer, with the rows changed since their capture rechecked by
-    /// value (as [`Txn::facet_counts_filtered`]'s `matched`, whose count is this set's size).
-    /// `None` if this transaction has writes on the table (their images are not in a set of
-    /// committed rows) or `r` has no condition. Does not wait for a re-attach.
+    /// Returns the rows `r` matches, as a set of row sequences, without reading them: the
+    /// captured bitmaps' answer, with the rows changed since their capture rechecked by value
+    /// (as [`Txn::facet_counts_filtered`]'s `matched`, whose count is this set's size). `None`
+    /// if this transaction has writes on the table (their images are not in a set of committed
+    /// rows) or `r` has no condition. Does not wait for a re-attach.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
@@ -383,20 +378,20 @@ impl Txn<'_> {
         })
     }
 
-    /// Phase 24: the bound of [`Txn::facet_candidates`]' rows, `min(rows, Σ over the distinct
-    /// E_c and E_all of their smallest condition's cardinality) + |W|` (an `E` without a
-    /// condition counts every row; item 9: an `E_c` whose column has no selection equals
-    /// `E_all` and is counted once, spec deviation, note 11); `None` if an index does not cover the snapshot now (no wait) or the
-    /// request is invalid. `rows` is the smallest total of an involved index's bitmaps: every
-    /// row visible at the snapshot has a bit in every index (ADR-0008), so it bounds the rows
-    /// at any covered snapshot, where a root's row count (the rows that exist now) would
-    /// undercount an older snapshot of a table that shrank since (spec deviation, note 7).
+    /// Returns the upper bound of [`Txn::facet_candidates`]' rows, `min(rows, Σ over the
+    /// distinct E_c and E_all of their smallest condition's cardinality) + |W|` (an `E`
+    /// without a condition counts every row; an `E_c` whose column has no selection equals
+    /// `E_all` and is counted once); `None` if an index does not cover the snapshot now (no
+    /// wait) or the request is invalid. `rows` is the smallest total of an involved index's
+    /// bitmaps: every row visible at the snapshot has a bit in every index (ADR-0008), so it
+    /// bounds the rows at any covered snapshot, where a root's row count (the rows that exist
+    /// now) would undercount an older snapshot of a table that shrank since.
     ///
-    /// Review of items 6a–6c, M2: the bound holds against the roots this call captures. A
-    /// later read captures its own roots, whose bits can include a row that took a selected
-    /// value after this capture (its bit is in the later root only), so the later read's
-    /// candidates can exceed this estimate. It is a plan-time figure for the selectivity
-    /// rule, never a hard cap or a buffer size.
+    /// The bound holds against the roots this call captures. A later read captures its own
+    /// roots, whose bits can include a row that took a selected value after this capture (its
+    /// bit is in the later root only), so the later read's candidates can exceed this
+    /// estimate. It is a plan-time figure for the selectivity rule, never a hard cap or a
+    /// buffer size.
     pub fn facet_candidates_estimate(&self, r: &FacetRequest) -> Option<Estimate> {
         let plan = self.facet_plan(r).map(|(_, plan)| plan);
         let plan = FacetPlan::of_estimate(plan, "facet_candidates_estimate of an invalid request")?;

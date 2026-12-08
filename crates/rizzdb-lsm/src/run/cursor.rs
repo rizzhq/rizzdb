@@ -23,8 +23,8 @@ pub struct EntryRef<'a> {
 enum EntryValue<'a> {
     Tombstone,
     Value(&'a RunValue),
-    /// Entry `i` of a decoded row group (Phase 25a, finding M1): values by index into its
-    /// columns; the row is built only if asked for.
+    /// Entry `i` of a decoded row group: values by index into its columns; the row is built
+    /// only if asked for.
     Group(&'a Block, usize),
     /// Entry `i` of a block of cached chunks (a row-read cursor's): the row is built on the
     /// first call into the cursor's cell for its current entry.
@@ -104,9 +104,9 @@ impl<'a> EntryRef<'a> {
         }
     }
 
-    /// Phase 25a (finding M1): a put of a decoded row group as its group's columns and its
-    /// index into them (`None` for a tombstone and for entries of other runs). A compaction
-    /// copies these with `Column::push_from`, building no `Row`.
+    /// A put of a decoded row group as its group's columns and its index into them (`None` for a
+    /// tombstone and for entries of other runs). A compaction copies these with
+    /// `Column::push_from`, building no `Row`.
     pub fn columns(&self) -> Option<(&'a [rizzdb_core::Column], usize)> {
         match self.value {
             EntryValue::Group(b, i) => {
@@ -151,7 +151,8 @@ impl<'a> EntryRef<'a> {
 #[derive(Debug)]
 pub struct RunCursor {
     run: Arc<RunHandle>,
-    /// Phase 25a: a compaction's or GC rewrite's input, which reads without the cache.
+    /// Whether this cursor is a compaction's or GC rewrite's input, which reads without the
+    /// cache.
     isolated: bool,
     /// When true, entries in row-format blocks are read in coalesced spans without inserting into
     /// the block cache and left un-decoded on advance until projected or materialized via
@@ -165,8 +166,8 @@ pub struct RunCursor {
     block_index: usize,
     block: Option<Arc<Block>>,
     pos: usize,
-    /// Phase 25a: a row-read cursor's current row over cached chunks, built on first use
-    /// and dropped at the next move.
+    /// A row-read cursor's current row over cached chunks, built on first use and dropped at the
+    /// next move.
     row: std::cell::OnceCell<Option<RunValue>>,
     /// The current put's stored bytes failed their check (an isolated cursor's): the move
     /// returned the error and the cursor shows no entry.
@@ -183,9 +184,9 @@ impl RunCursor {
         Self::seek_as(run, to, false)
     }
 
-    /// [`RunCursor::seek`] for a compaction's or a GC rewrite's input (Phase 25a item A5): a
-    /// format-2 group is read from the file and checked whole, outside the cache, and its
-    /// entries expose their columns ([`EntryRef::columns`]).
+    /// [`RunCursor::seek`] for a compaction's or a GC rewrite's input: a format-2 group is read
+    /// from the file and checked whole, outside the cache, and its entries expose their columns
+    /// ([`EntryRef::columns`]).
     ///
     /// # Errors
     ///
@@ -368,8 +369,8 @@ impl RunCursor {
         Ok(())
     }
 
-    /// Phase 55: a cursor positioned at the last entry whose key satisfies `upper` (or at the
-    /// end if no entry satisfies `upper`). Use [`RunCursor::retreat`] to walk backwards in
+    /// A cursor positioned at the last entry whose key satisfies `upper` (or at the end if no
+    /// entry satisfies `upper`). Use [`RunCursor::retreat`] to walk backwards in
     /// `(key DESC, ts ASC)` order.
     ///
     /// # Errors

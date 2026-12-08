@@ -4,22 +4,22 @@
 use rizzdb_core::{Error, Result};
 use rizzdb_lsm::CompactionConfig;
 
-/// How tables store their rows (Phase 13b, "Configuration"; `EngineConfig::row_storage`).
+/// How tables store their rows (`EngineConfig::row_storage`).
 /// Applies to tables created from now on; a table keeps the kind its `CreateTable` record names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowStorage {
-    /// New tables are LSM tables (the P1 default, Phase 13b item 7).
+    /// New tables are LSM tables (the default).
     Lsm,
     /// New tables use the reference authority (the oracle). Opening a database with LSM
     /// tables (row- or column-primary) fails with `Unsupported`.
     Reference,
-    /// Phase 15: new tables are column-primary (LSM tables with column-format runs).
+    /// New tables are column-primary (LSM tables with column-format runs).
     Column,
 }
 
 /// The environment variable that makes `RowStorage::Column` the default in builds with the
-/// `testing` feature (Phase 15: the CI job `storage-column` runs the workspace suite with
-/// `RIZZDB_STORAGE=column`; Phase 29a: read only with the feature, in release builds too).
+/// `testing` feature (the CI job `storage-column` runs the workspace suite with
+/// `RIZZDB_STORAGE=column`; read only with the feature, in release builds too).
 pub const STORAGE_VAR: &str = "RIZZDB_STORAGE";
 
 impl Default for RowStorage {
@@ -44,7 +44,7 @@ impl RowStorage {
     }
 }
 
-/// LSM settings (Phase 13b, "Configuration" and "Memory budget"; `EngineConfig::lsm`).
+/// LSM settings (`EngineConfig::lsm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LsmConfig {
     /// Memory for all LSM tables: 1/4 write buffer (memtables), 1/2 block cache, 1/4 run
@@ -66,13 +66,13 @@ pub struct LsmConfig {
     pub l0_stop: usize,
     /// Frozen memtables that stall writes (2; a soft limit, review 13b-8).
     pub max_frozen: usize,
-    /// Phase 26 (ADR-0037 decision 2): level 0 is merged into level 1 once `bytes(L0) ×
+    /// ADR-0037 decision 2: level 0 is merged into level 1 once `bytes(L0) ×
     /// l0_overlap_ratio` reaches the overlapping level-1 bytes; below that, tiered intra-L0
     /// merges, and a pair merge at `l0_stop − 2` runs. The default, 2, was set by exit 3's
     /// pre-registered selection (`rizzdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO`).
     pub l0_overlap_ratio: u64,
-    /// WAL bytes after which the checkpoint task checkpoints (64 MiB; item 6). Phase 26 (ADR
-    /// 0037 decision 1): also the **WAL-retention rule**, which freezes an active memtable once
+    /// WAL bytes after which the checkpoint task checkpoints (64 MiB). Under ADR-0037 decision 1,
+    /// this is also the **WAL-retention rule**, which freezes an active memtable once
     /// this much WAL was appended since its first entry, and the volume of a tree's idle
     /// interval before an idle push-down from level 0.
     pub checkpoint_wal_bytes: u64,
@@ -80,7 +80,7 @@ pub struct LsmConfig {
     pub stall_timeout: std::time::Duration,
     /// The memtable size, overriding `min(16 MiB, write_buffer / 4)`: none by default, 4 KiB
     /// in [`LsmConfig::tiny`]; tests set it with `LsmConfig::with_memtable_bytes` (the
-    /// `testing` feature). Read through [`LsmConfig::memtable_bytes`]. Phase 29a: the
+    /// `testing` feature). Read through [`LsmConfig::memtable_bytes`]. The
     /// override's value is private, so no other production code can choose one, while a
     /// literal still takes `..Default::default()`.
     #[doc(hidden)]
@@ -97,14 +97,14 @@ pub struct LsmConfig {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_chunks: bool,
-    /// Phase 25a (decision 3): a row group closes at this many entries at the next sequence
+    /// A row group closes at this many entries at the next sequence
     /// boundary, shallow (flush, spill, level-0 outputs) then deep (rewrites into level 1 and
     /// below): `[4 096, 65 536]`; tiny `[16, 64]`.
     pub group_entries: [usize; 2],
-    /// Phase 25a: a row group closes when its estimate reaches this, shallow then deep:
+    /// A row group closes when its estimate reaches this, shallow then deep:
     /// `[64 KiB, 2 MiB]` (ADR-0034, amendment of 2026-12-05); tiny `[1 KiB, 4 KiB]`.
     pub group_bytes: [usize; 2],
-    /// Phase 25a (R3-M5): a row group closes **inside** a sequence when its entries reach this,
+    /// A row group closes **inside** a sequence when its entries reach this,
     /// a hard cap of at most 2^20 and at least the deep `group_entries` (2^20; tiny 128).
     pub max_group_entries: usize,
     /// ADR-0034, amendment of 2026-12-04: a column run writes the row groups it closes
@@ -112,21 +112,21 @@ pub struct LsmConfig {
     /// few columns reads a few ranges per cluster (8 MiB; tiny 16 KiB; 0: each group alone).
     /// A run being written keeps one cluster in memory.
     pub cluster_bytes: usize,
-    /// Phase 23 (decision 15): an index backfill's sort buffer; a full buffer is spilled as a
+    /// An index backfill's sort buffer; a full buffer is spilled as a
     /// temporary run (4 MiB; tiny 4 KiB). Not charged to the memtable budget.
     pub backfill_buffer_bytes: usize,
-    /// Phase 26 (ADR-0036 decision 3): a manifest file rolls to a new snapshot once its edits
+    /// ADR-0036 decision 3: a manifest file rolls to a new snapshot once its edits
     /// reach `max(manifest_roll_min, snapshot bytes)` (1 MiB; tiny 4 KiB).
     pub manifest_roll_min: u64,
-    /// Phase 38: per-table MVCC-safe primary-key row cache budget in bytes (`32 MiB` default;
+    /// Per-table MVCC-safe primary-key row cache budget in bytes (`32 MiB` default;
     /// `0` disables the cache, as in [`LsmConfig::tiny`] or when `block_cache` is disabled).
     pub row_cache_bytes: u64,
-    /// Phase 65 (ISS-0031, ADR-0043): the most run files open at once across every LSM table of
+    /// ADR-0043: the most run files open at once across every LSM table of
     /// the engine (512; tiny 8); a run the bound closed is reopened by name when read again.
     pub max_open_runs: usize,
 }
 
-/// [`LsmConfig::memtable_bytes`]'s override (Phase 29a): its value is private to this module,
+/// [`LsmConfig::memtable_bytes`]'s override: its value is private to this module,
 /// set only by [`LsmConfig::tiny`] and, with the `testing` feature,
 /// `LsmConfig::with_memtable_bytes`.
 #[doc(hidden)]
@@ -134,14 +134,12 @@ pub struct LsmConfig {
 pub struct MemtableOverride(Option<usize>);
 
 /// The environment variable that makes every [`LsmConfig::default`] tiny in builds with the
-/// `testing` feature (Phase 13b, exit criterion 10: the CI job running the whole workspace's
-/// tests with `RIZZDB_LSM_TINY=1`).
+/// `testing` feature (the CI job runs the whole workspace's tests with `RIZZDB_LSM_TINY=1`).
 pub const LSM_TINY_VAR: &str = "RIZZDB_LSM_TINY";
 
 /// Whether [`LSM_TINY_VAR`] is set to `1` (read once per process) in a build with the
 /// `testing` feature. A build without it ignores the variable, so no measurement build runs
-/// with tiny settings by accident (agent code review of item 7, delegated 2026-11-02; Phase
-/// 29a: the feature, not `debug_assertions`, decides).
+/// with tiny settings by accident (the feature, not `debug_assertions`, decides).
 pub fn lsm_tiny() -> bool {
     static TINY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(feature = "testing")
@@ -193,9 +191,8 @@ impl LsmConfig {
         }
     }
 
-    /// Settings small enough that every history freezes, flushes and compacts (Phase 13b exit
-    /// criteria 1 and 10): memtable 4 KiB, run target 16 KiB, L0 trigger 2, 1 KiB blocks, L1
-    /// 64 KiB; the rest standard.
+    /// Settings small enough that every history freezes, flushes and compacts: memtable 4 KiB,
+    /// run target 16 KiB, L0 trigger 2, 1 KiB blocks, L1 64 KiB; the rest standard.
     pub fn tiny() -> Self {
         Self {
             block_bytes: 1 << 10,
@@ -215,7 +212,7 @@ impl LsmConfig {
         }
     }
 
-    /// Checks the group bounds (Phase 25a, R3-M5): `max_group_entries` within
+    /// Checks the group bounds: `max_group_entries` within
     /// `[deep group_entries, 2^20]`, shallow ≤ deep, every bound at least 1.
     ///
     /// # Errors
@@ -272,7 +269,7 @@ impl LsmConfig {
     }
 
     /// Whether the block cache is on: the test-only `block_cache` field with the `testing`
-    /// feature, always `true` without it (Phase 29a).
+    /// feature, always `true` without it.
     pub fn block_cache_enabled(&self) -> bool {
         #[cfg(feature = "testing")]
         return self.block_cache;

@@ -1,6 +1,4 @@
-//! Phase 23 item 8 (ADR-0030 decision 7): `drop_index` (ordered and bitmap) on every storage
-//! (Phase 25b: a projection's drop is deleted with projections; its test drops a second bitmap
-//! index).
+//! `drop_index` (ordered and bitmap) on every storage (ADR-0030 decision 7).
 //!
 //! After a drop every read of the representation answers `NotCovered`, also at a snapshot
 //! older than the drop that still lists it; a writer of the table from before a drop of an

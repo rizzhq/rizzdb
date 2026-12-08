@@ -1,6 +1,6 @@
-//! Loom model of the worker pool (Phase 30b spec, "Concurrency"): park, wake and the worker
-//! loop of the real [`Shared`] with two workers and one task, **without the tick** (the tick
-//! is the second line of defence, not the argument).
+//! Loom model of the worker pool: park, wake and the worker loop of the real [`Shared`] with
+//! two workers and one task, **without the tick** (the tick is the second line of defence, not
+//! the argument).
 //!
 //! The task has no work at first, so its first step may park it. The test thread then gives it
 //! work and wakes it, in any interleaving with the workers: before the first step, during it

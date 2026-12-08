@@ -19,7 +19,7 @@ use super::{LsmAuthority, entry_tree, retry_after, std_lock};
 pub(super) struct CompactionState {
     picker: Picker,
     job: Option<Compaction>,
-    /// Phase 26 (ADR-0037 rule 4): the WAL append counter at this tree's last idle push-down
+    /// ADR-0037 rule 4: the WAL append counter at this tree's last idle push-down
     /// from level 0 (0, the open's start, before the first): the cost limit's mark. In memory.
     idle_push_at: u64,
     /// Consecutive failed attempts (not `StorageCorrupted`, which stops the tree).
@@ -32,7 +32,7 @@ pub(super) struct CompactionState {
 pub(crate) enum CompactStep {
     /// Nothing to compact (or waiting: no entry, uninstalled runs, backoff, corrupt tree).
     Nothing,
-    /// Phase 30b (`Engine::settle`): a task step found the tree's compaction mutex held by
+    /// A task step (`Engine::settle`) found the tree's compaction mutex held by
     /// another holder, who runs its compaction.
     Busy,
     /// One bounded step.
@@ -42,7 +42,7 @@ pub(crate) enum CompactStep {
 }
 
 impl LsmAuthority {
-    /// Phase 25a (decision 3): the shallow and the deep group bounds.
+    /// The shallow and the deep group bounds.
     pub(super) fn group_bounds(&self) -> [rizzdb_lsm::group::GroupBounds; 2] {
         let c = &self.config;
         // With a block cache, a group is at most a quarter of a cache shard (and never
@@ -61,15 +61,14 @@ impl LsmAuthority {
         })
     }
 
-    /// A compaction of `plan` with this table's settings: row-tree outputs in its block
-    /// format (Phase 15).
+    /// A compaction of `plan` with this table's settings: row-tree outputs in its block format.
     fn compaction(
         &self,
         plan: rizzdb_lsm::CompactionPlan,
         config: &CompactionConfig,
     ) -> Compaction {
         // One source of the block settings: the flush's options (code review of item 2a).
-        // Phase 16: the current schema's format (outputs hold at most their inputs' slots),
+        // Use the current schema's format (outputs hold at most their inputs' slots),
         // and the data removal of dropped columns: a slot whose drop is durable and at or
         // below the plan's horizon (no reader's snapshot predates it) is written `Null`.
         let schema = self.schema();
@@ -124,7 +123,7 @@ impl LsmAuthority {
         std_lock(&slot).job.is_some()
     }
 
-    /// Phase 30b (the close, I4): runs `tree`'s compaction job in memory, if any, to its
+    /// Runs `tree`'s compaction job in memory, if any, to its
     /// install (its remaining steps, bounded by its inputs; no new job is picked).
     ///
     /// # Errors
@@ -166,7 +165,7 @@ impl LsmAuthority {
         }
     }
 
-    /// Phase 16: drains level 0 of the row tree, then rewrites every run of levels 1… once in
+    /// Drains level 0 of the row tree, then rewrites every run of levels 1… once in
     /// place at the current horizon (no trivial moves; outputs split at the run target): the
     /// data of dropped columns leaves the runs (`Engine::lsm_compact_all`). The key tree holds
     /// no row values and is not rewritten.
@@ -343,7 +342,7 @@ impl LsmAuthority {
             let traffic = Self::tree_traffic(&root, tree);
             drop(root);
             let activity = self.tree_activity(tree, traffic, state.idle_push_at);
-            // Phase 23 (ADR-0030 decision 3): a building index tree reserves its last level and
+            // ADR-0030 decision 3: a building index tree reserves its last level and
             // keeps its tombstones.
             let building = self.index_building(tree);
             let Some(plan) = state

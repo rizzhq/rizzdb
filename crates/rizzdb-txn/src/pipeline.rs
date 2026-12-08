@@ -1,4 +1,4 @@
-//! The commit pipeline (Phase 20 spec; ADR-0023): durability modes, the publish queue's
+//! The commit pipeline (ADR-0023): durability modes, the publish queue's
 //! entries, the durability leader and the flat-combining wait loop.
 //!
 //! The engine's three watermarks (`EngineInner::{assigned_ts, durable_ts, visible_ts}`):
@@ -48,13 +48,13 @@ pub(crate) struct Pending {
     pub record: Record,
     /// Per mutation, the superseded version (the authorities' `Applied::prev`).
     pub prevs: Vec<Option<OwnedPrev>>,
-    /// Phase 22: per mutation, a patch's after-image (`Applied::row`), built in `prepare`,
+    /// Per mutation, a patch's after-image (`Applied::row`), built in `prepare`,
     /// outside the section; `None` for a put or a delete (and every mutation of DDL).
     pub images: Vec<Option<rizzdb_core::Row>>,
-    /// Phase 23: per mutation, its ordered-index deltas (`Applied::index`; empty for DDL and
+    /// Per mutation, its ordered-index deltas (`Applied::index`; empty for DDL and
     /// for tables without ordered indexes).
     pub deltas: Vec<Vec<crate::authority::IndexDelta>>,
-    /// The tables the commit mutates, in `TableId` order (Phase 21, ADR-0024 decision 3;
+    /// The tables the commit mutates, in `TableId` order (ADR-0024 decision 3;
     /// none for DDL): the publish step applies exactly these, without a catalog lookup.
     pub tables: Vec<std::sync::Arc<crate::Table>>,
     /// The transaction's durability.
@@ -255,8 +255,7 @@ pub(crate) fn await_visible<P: Clone>(
             return visible();
         }
         // Only a `Sync` commit at or before this one blocks its publication: an `Async` commit
-        // ahead of every pending `Sync` one publishes without waiting for a sync (code review
-        // of Phase 20, finding 3).
+        // ahead of every pending `Sync` one publishes without waiting for a sync.
         let pending = marks.lowest_pending_sync.load(Ordering::Acquire);
         if pending <= ts && pending > marks.durable.load(Ordering::Acquire) {
             leader.await_durable(locks, marks.durable, marks.poisoned, pending, &sync);
@@ -288,9 +287,8 @@ mod tests {
         }
     }
 
-    /// Code review of Phase 20, finding 3: an `Async` commit queued ahead of a non-durable
-    /// `Sync` one publishes without running the durability step (the sync here would panic);
-    /// the `Sync` one behind it does run it.
+    /// An `Async` commit queued ahead of a non-durable `Sync` one publishes without running
+    /// the durability step (the sync here would panic); the `Sync` one behind it does run it.
     #[test]
     fn an_async_commit_ahead_of_a_sync_one_does_not_wait_for_its_sync() {
         let queue = Mutex::new(VecDeque::from([

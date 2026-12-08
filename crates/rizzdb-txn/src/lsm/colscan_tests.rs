@@ -1,5 +1,5 @@
-//! Phase 25a item A6a: the table-columns scan over run format 2 (test plan "Scan"; exit 2).
-//! Every test compares the scan with two oracles at its snapshots: the Phase 15 merge
+//! Table-columns scan tests over run format 2.
+//! Every test compares the scan with two oracles at its snapshots: the merge-all oracle
 //! (`merge_all`) and a row scan (the reference authority fed the same history, and the LSM's own
 //! `LsmRowScan`). The counter tests pin each path (skip, excluded slice, bulk, local, merge) on
 //! constructed roots, so that a path that misroutes a sequence changes a count.
@@ -126,7 +126,7 @@ impl H {
 /// One chunk's shape: its rows, `examined_through`, `more`.
 type Shape = (usize, Option<RowId>, bool);
 
-/// The scan's rows and chunk shapes at `t` (`oracle`: the Phase 15 merge, opened by
+/// The scan's rows and chunk shapes at `t` (`oracle`: the merge-all scan, opened by
 /// [`merge_all_oracle`] on sources of its own).
 fn scan(
     f: &Fixture,
@@ -172,7 +172,7 @@ fn scan(
     }
 }
 
-/// The Phase 15 merge at `t` on the table's published root, its input built here from the
+/// The merge-all oracle at `t` on the table's published root, its input built here from the
 /// root itself rather than by `LsmRoot::column_scan_input`, which the scan under test uses
 /// (code review of 29b batch 2, finding 12: with a shared input a wrong or missing source
 /// would be the same on both sides): the active memtable, then the frozen ones ordered newest
@@ -421,7 +421,7 @@ fn run_history_with(
     }
 }
 
-/// Phase 30a item 19: no published root offers one sequence at one timestamp from two
+/// No published root offers one sequence at one timestamp from two
 /// sources, so the scan's choice on a tie is free; a debug assertion pins it. An input built
 /// by hand that offers the active memtable twice trips it.
 #[cfg(debug_assertions)]
@@ -456,7 +456,7 @@ fn two_sources_offering_one_entry_are_an_engine_bug() {
     panic!("the scan chose a source on a tie and returned {rows} rows");
 }
 
-/// Phase 30a item 19 (batch C review, finding 10): the same pin on the format-2 path
+/// The same invariant on the format-2 path
 /// (`consume_group`): an input built by hand that offers a flushed run beside the run its
 /// compaction wrote (the same entries; a compaction's inputs and outputs never share a
 /// published version) trips the assertion.
@@ -515,7 +515,7 @@ proptest! {
         ..rizzdb_seed::proptest_config()
     })]
 
-    /// Exit 2: the scan equals the Phase 15 merge and a row scan at every snapshot checked,
+    /// The scan equals the merge-all oracle and a row scan at every snapshot checked,
     /// with the amended chunk contract, over random histories.
     #[test]
     fn scan_equals_merge_all(seed in any::<u64>()) {
@@ -645,7 +645,7 @@ fn memtable_entry_inside_a_deep_group_merges_one_row() {
     assert_eq!(s.rows_merged, 1);
     assert_eq!((s.rows_bulk, s.groups_bulk, s.groups_total), (39, 1, 1));
     assert_eq!(s.rows_emitted, 40);
-    // R2-M6: the run's cells are gathered typed, never boxed (fails on the Phase 15 merge).
+    // The run's cells are gathered typed, never boxed (fails on the merge-all oracle).
     assert_eq!(
         s.values_boxed, 0,
         "typed_merge_builds_no_value_per_run_cell"
@@ -663,7 +663,7 @@ fn keys_from(from: i64) -> ValueRange {
 }
 
 /// Exit 2: an isolated group whose zone excludes the filter is skipped as one unit and reads no
-/// chunk (fails on the Phase 15 merge, which reads every block).
+/// chunk (fails on the merge-all oracle, which reads every block).
 #[test]
 fn zone_excluded_isolated_group_reads_no_chunk() {
     let mut h = H::new(16, 16);
@@ -750,7 +750,7 @@ fn tombstones_in_an_isolated_group_hide_rows() {
     assert_eq!(rows.len(), 20);
 }
 
-/// Phase 30a item 1 (review of `0766432`, finding 2): the puts after a tombstone are a local
+/// Puts after a tombstone form a local
 /// slice whose candidates are their whole put range (`n = R`) at positions one above their put
 /// indices, so a filter on the FOR slot `k` takes the select path (`select_i64`) there; the
 /// scan equals both oracles, at the snapshot with the tombstone and at the one before it.
@@ -1764,7 +1764,7 @@ fn late_materialization_decodes_the_kept_rows() {
 /// Item A10b: the typed filter check (raw `i64` bounds, no `Value`) never passes a NULL of a
 /// nullable `Int64` slot, whose stored placeholder lies inside the bounds: on bulk slices
 /// (step 1 over the whole range, no mask), with the range's values decoded around a memtable
-/// entry (a mask over the range), and both against the row oracle and the Phase 15 merge.
+/// entry (a mask over the range), and both against the row oracle and the merge-all oracle.
 #[test]
 fn typed_filter_never_passes_a_null() {
     let mut d = def();
@@ -1823,7 +1823,7 @@ fn typed_filter_never_passes_a_null() {
                 "{what}: a NULL passed {f:?}"
             );
             let (merged, _) = scan(&h.f, t, &cols, std::slice::from_ref(&f), 1_000, true);
-            assert_eq!(merged, got, "{what}: the Phase 15 merge, {f:?}");
+            assert_eq!(merged, got, "{what}: the merge-all oracle, {f:?}");
         }
         let (all, s) = counters(
             h,
@@ -2104,7 +2104,7 @@ fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
     assert_eq!(got.row_ids.len(), 47, "the deleted id is absent");
 }
 
-/// Phase 71: a fetch reads a group's missing chunks in one file read (the span covering them),
+/// A fetch reads a group's missing chunks in one file read (the span covering them),
 /// answers as the per-key path does, and still fully checks each chunk at cache insert. With
 /// one chunk cached, the other is read alone. (A debug build also reads the group's sequences
 /// for its cross-check, uncached: one more file read per fetch.)

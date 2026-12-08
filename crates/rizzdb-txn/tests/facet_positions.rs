@@ -1,4 +1,4 @@
-//! Phase 24b item 7 (exit 3): facet reads over positions of multi-column and banded bitmap
+//! Facet reads over positions of multi-column and banded bitmap
 //! indexes, on the reference, LSM and column-primary storages.
 //!
 //! The oracle is independent of the engine: it scans the snapshot through `Txn::scan` (own

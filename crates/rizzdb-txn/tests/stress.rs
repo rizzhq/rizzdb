@@ -69,7 +69,7 @@ struct TxnRecord {
     end: End,
 }
 
-/// Runs one data op on the engine with the Phase 0 executor's semantics.
+/// Runs one data op on the engine with the model executor's semantics.
 fn run_op(txn: &mut Txn<'_>, op: &Op) -> OpResult {
     let lookup = |txn: &Txn<'_>, key: i64| {
         txn.get_by_pk(ITEMS, &[Value::Int64(key)])
@@ -147,7 +147,7 @@ fn worker(
             txn.abort();
             End::Abort
         } else {
-            // Phase 20: mixed durability; the model is indifferent (no crash here).
+            // Mixed durability; the model is indifferent (no crash here).
             if rng.random_bool(0.3) {
                 txn.set_durability(rizzdb_txn::Durability::Async);
             }
@@ -320,7 +320,7 @@ fn concurrent_transactions_match_the_model() {
     for _ in 0..rounds {
         seed::for_each_seed(200, |s| {
             let mut rng = ChaCha8Rng::seed_from_u64(s);
-            // Phase 20: every fourth history runs 16 writers (group commit with in-flight
+            // Every fourth history runs 16 writers (group commit with in-flight
             // commits validated against `assigned_ts`).
             let threads = if s % 4 == 0 {
                 16
@@ -483,13 +483,11 @@ fn readers_never_see_a_partial_transfer() {
     );
 }
 
-/// Phase 11, exit criteria 1 and 7: with a real maintenance thread, 4 writers, GC every 2 ms
+/// With a real maintenance thread, 4 writers, GC every 2 ms
 /// (index prune installs, `work_batch = 7`) and checkpoints, 4 readers run forced index
 /// lookups and facet counts at fresh snapshots without waiting: once the index is attached,
 /// every forced read is answered and equals the row path at the same snapshot (the row path is
-/// itself verified against the model by `concurrent_transactions_match_the_model`). Phase 25b
-/// (ADR-0035): the projection half (forced column scans, compactions, rewrites and run merges)
-/// is deleted with projections.
+/// itself verified against the model by `concurrent_transactions_match_the_model`; ADR-0035).
 #[test]
 fn index_reads_at_fresh_snapshots_under_concurrency() {
     use rizzdb_core::ColumnId;
@@ -595,7 +593,7 @@ fn index_reads_at_fresh_snapshots_under_concurrency() {
     );
 }
 
-/// Phase 5, exit criterion 4: with a real maintenance thread, concurrent writers, GC and rebuild
+/// With a real maintenance thread, concurrent writers, GC and rebuild
 /// requests, every answered index lookup and facet count equals the scan path at the same
 /// snapshot.
 #[test]
@@ -620,7 +618,7 @@ fn index_queries_under_concurrency() {
         let _validator = rizzdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
         engine.create_table(items_table()).unwrap();
         let (i, _) = engine.create_index("i", ITEMS, ColumnId::new(1)).unwrap();
-        // Phase 25b: `index_scan` fetches the scanned columns from the table's store.
+        // `index_scan` fetches the scanned columns from the table's store.
         let scanned = [ColumnId::new(2), ColumnId::ZERO, ColumnId::new(1)];
         let done = AtomicBool::new(false);
         let (a, n) = std::thread::scope(|scope| {

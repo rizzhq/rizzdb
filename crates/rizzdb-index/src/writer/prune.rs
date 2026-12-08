@@ -15,8 +15,7 @@ use rizzdb_base::locks::LockStats;
 
 use super::{IndexWriter, bump};
 
-/// Most bitmap containers one prune install copies (about 512 KiB; Phase 11 spec, "Per-row
-/// prune at `H`").
+/// Most bitmap containers one prune install copies (about 512 KiB).
 pub const PRUNE_INSTALL_CONTAINERS: u64 = 64;
 
 /// The size trigger of the index task's prune, per position: `|D_p|` above `max(this,
@@ -32,16 +31,16 @@ pub struct PruneCursor {
 }
 
 impl PruneCursor {
-    /// **Test support** (Phase 29c, B16): whether the cursor stops inside a row (an install
-    /// handled only some of its codes).
+    /// **Test support**: whether the cursor stops inside a row (an install handled only some
+    /// of its codes).
     #[cfg(all(feature = "testing", not(loom)))]
     pub fn in_row(&self) -> bool {
         self.in_row.is_some()
     }
 }
 
-/// An in-row cursor (Phase 11 spec, step 3): the row's `dirty_by_ts` key, its `dirty_since` at
-/// its first install in this pass, and the last code handled (`None`: none yet).
+/// An in-row cursor: the row's `dirty_by_ts` key, its `dirty_since` at its first install in
+/// this pass, and the last code handled (`None`: none yet).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InRow {
     key: (Timestamp, u64),
@@ -107,7 +106,7 @@ pub enum InstallOutcome {
     Disconnected,
 }
 
-/// Step 3 of the per-row prune of position `position` (Phase 29c, B8; ADR-0041 decision 4):
+/// Step 3 of the per-row prune of position `position` (ADR-0041 decision 4):
 /// everything a prune pass does between taking the maintenance section and leaving it, on the
 /// section's synchronous set `sync`. Takes the retired list out of the set; under
 /// `catch_unwind`, the writer of `rep` if the index's epoch is still `epoch`
@@ -337,8 +336,8 @@ impl IndexWriter {
     }
 }
 
-/// **Test support** (Phase 29c item 7, the spec's "none outside the gate"): the tests that
-/// drive the prune install directly, without the install step.
+/// **Test support**: helpers for tests that drive the prune install directly, without the
+/// install step.
 #[cfg(feature = "testing")]
 impl IndexWriter {
     /// [`install_step`]'s install of the examined `rows` against `keeps` from `cursor` (at most

@@ -1,4 +1,4 @@
-//! Rule-based logical plan rewrites (Phase 31):
+//! Rule-based logical plan rewrites:
 //!
 //! 1. 3-valued constant folding, boolean simplification and comparison normalization
 //!    (`simplify_expr`).

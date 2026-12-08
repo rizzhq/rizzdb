@@ -1,6 +1,4 @@
-//! The catalog history and the table registry as one immutable snapshot (Phase 2 spec,
-//! "Catalog history"; Phase 8 spec, "Catalog and tables"; Phase 21 spec, "Catalog snapshot",
-//! P2 decision log row 8).
+//! The catalog history and the table registry as one immutable snapshot.
 //!
 //! The engine publishes the current [`CatalogSnapshot`] through a root cell
 //! (`LockClass::Catalog`, rank `ROOT`, O(1) holds). Only DDL (in a drained commit section) and
@@ -47,14 +45,14 @@ pub(crate) struct IndexEntry {
     pub def: IndexDef,
 }
 
-/// Phase 23 (ADR-0030): a change to an existing index.
+/// A lifecycle change to an existing index or table (ADR-0030).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lifecycle {
     /// An ordered index became readable.
     IndexReady(IndexId),
     /// An index (either kind) was dropped.
     DropIndex(IndexId),
-    /// Phase 45: a table was dropped.
+    /// A table was dropped.
     DropTable(TableId),
 }
 
@@ -77,7 +75,7 @@ pub struct GcStats {
     pub rows_removed: usize,
 }
 
-/// One GC step of an authority (Phase 10 spec, "Authority trait changes").
+/// One GC step of an authority.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PruneStep {
     /// What the step reclaimed.
@@ -86,8 +84,7 @@ pub struct PruneStep {
     pub more: bool,
 }
 
-/// The catalog history: every DDL step with its commit timestamp and catalog version
-/// (Phase 2 spec, "Catalog history"), unchanged from P0.
+/// The catalog history: every DDL step with its commit timestamp and catalog version.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
     /// Table DDL, ascending catalog version (versions are shared with `indexes` and
@@ -95,11 +92,11 @@ pub(crate) struct Catalog {
     pub tables: Vec<CatalogEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
-    /// Phase 23: readiness and drops, ascending catalog version.
+    /// Readiness and drops, ascending catalog version.
     pub lifecycle: Vec<LifecycleEntry>,
 }
 
-/// The catalog and every table (Phase 21 spec, "Catalog snapshot"): immutable once
+/// The catalog and every table as one snapshot: immutable once
 /// published, replaced as a whole by DDL. Tables are never dropped, so a table's `Arc<Table>`
 /// is the same in every snapshot that has it.
 #[derive(Clone, Debug, Default)]
@@ -139,7 +136,7 @@ impl Catalog {
         t.max(i).max(l).unwrap_or(CatalogVersion::ZERO)
     }
 
-    /// Phase 23: records a readiness or a drop.
+    /// Records a readiness or a drop.
     pub fn add_lifecycle(&mut self, entry: LifecycleEntry) {
         self.lifecycle.push(entry);
     }
@@ -152,7 +149,7 @@ impl Catalog {
             .find(|e| e.change == change)
     }
 
-    /// Phase 23: table `table`'s ordered indexes at `version` that are not dropped there, in id
+    /// Table `table`'s ordered indexes at `version` that are not dropped there, in id
     /// order.
     pub fn ordered_indexes_of(&self, version: CatalogVersion, table: TableId) -> Vec<&IndexDef> {
         self.indexes
@@ -164,8 +161,8 @@ impl Catalog {
             .collect()
     }
 
-    /// Phase 23 (ADR-0029 decision 5): the catalog version of table `table`'s last
-    /// `CreateIndex` or `DropIndex` of an ordered index at or below `version` (`ZERO` if none).
+    /// The catalog version of table `table`'s last `CreateIndex` or `DropIndex` of an ordered
+    /// index at or below `version` (`ZERO` if none; ADR-0029 decision 5).
     /// A write whose snapshot's value is below the latest one is refused (`SchemaChanged`).
     pub fn index_version(&self, version: CatalogVersion, table: TableId) -> CatalogVersion {
         let ordered_of_table = |i: IndexId| {
@@ -188,15 +185,15 @@ impl Catalog {
         created.chain(dropped).max().unwrap_or(CatalogVersion::ZERO)
     }
 
-    /// Phase 23: whether index `index` is dropped at or below `version`.
+    /// Whether index `index` is dropped at or below `version`.
     pub fn index_dropped(&self, version: CatalogVersion, index: IndexId) -> bool {
         self.happened(version, Lifecycle::DropIndex(index))
             .is_some()
     }
 
-    /// Phase 23: the commit timestamp at which ordered index `index` became readable, if it
-    /// did at or below `version`.
-    #[allow(dead_code)] // Phase 23 item 5: index reads check readiness.
+    /// The commit timestamp at which ordered index `index` became readable, if it did at or
+    /// below `version`.
+    #[allow(dead_code)] // Used by index reads to check readiness.
     pub fn index_ready(&self, version: CatalogVersion, index: IndexId) -> Option<Timestamp> {
         self.happened(version, Lifecycle::IndexReady(index))
             .map(|e| e.commit_ts)
@@ -224,13 +221,13 @@ impl Catalog {
         self.indexes.push(entry);
     }
 
-    /// Phase 45: whether table `table` is dropped at or below `version`.
+    /// Whether table `table` is dropped at or below `version`.
     pub fn table_dropped(&self, version: CatalogVersion, table: TableId) -> bool {
         self.happened(version, Lifecycle::DropTable(table))
             .is_some()
     }
 
-    /// Phase 45: all live (not dropped) indexes belonging to `table` at `version`.
+    /// All live (not dropped) indexes belonging to `table` at `version`.
     pub fn live_indexes_of(&self, version: CatalogVersion, table: TableId) -> Vec<IndexId> {
         self.indexes
             .iter()
@@ -240,7 +237,7 @@ impl Catalog {
             .collect()
     }
 
-    /// Table `table`'s newest definition at or below `version` (Phase 16: a table has one
+    /// Table `table`'s newest definition at or below `version` (a table has one
     /// entry per definition). Returns `UnknownTable` if the table is dropped at `version`.
     pub fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
         if self.table_dropped(version, table) {
@@ -268,7 +265,7 @@ impl Catalog {
             })
     }
 
-    /// The number of tables (Phase 16: entries are per definition, ids are dense).
+    /// The number of tables (entries are per definition, ids are dense).
     pub fn table_count(&self) -> usize {
         self.tables
             .iter()
@@ -378,12 +375,12 @@ impl CatalogSnapshot {
     }
 }
 
-/// Commit step 5, touched-only (Phase 21 spec, "Apply algorithm"; ADR-0024 decision 3): the
+/// Commit step 5, touched-only (ADR-0024 decision 3): the
 /// record's mutations, in write-set order (sorted by `(TableId, RowId)`), are applied run by
 /// run to `tables` (the tables the commit touches, in `TableId` order): exactly one
 /// `ApplySink::apply` per table, none for any other table. Each touched table's
 /// last-mutation timestamp is raised. `prevs[i]` is the version mutation `i` supersedes and
-/// `images[i]` its after-image if it is a patch (Phase 22: resolved in `prepare` or replay). A
+/// `images[i]` its after-image if it is a patch (resolved in `prepare` or replay). A
 /// run whose table differs from the next handle is an engine bug (an unwind, which poisons).
 pub(crate) fn apply_commit(
     tables: &[Arc<Table>],
@@ -462,8 +459,8 @@ pub(crate) fn publish(
     visible.store(commit_ts.get(), Ordering::Release);
 }
 
-/// The first step of a DDL publish, in a drained commit section (Phase 21 spec, "Catalog
-/// snapshot"): the section's copy and the cell take `next`. DDL applies no table (ADR-0024
+/// The first step of a DDL publish, in a drained commit section: the section's copy and the
+/// cell take `next`. DDL applies no table (ADR-0024
 /// decision 3). The caller then runs `schema_changed`,
 /// the commit stream and the history, and publishes `visible_ts` last. A reader that loads
 /// the cell before the swap gets the old snapshot, which does not have the DDL; one that loads
@@ -512,7 +509,7 @@ mod tests {
         }
     }
 
-    /// Phase 23: lifecycle entries count in the catalog versions and answer "ready / dropped at
+    /// Lifecycle entries count in the catalog versions and answer "ready / dropped at
     /// `version`".
     #[test]
     fn lifecycle_entries_are_versioned() {
@@ -710,7 +707,7 @@ mod loom_tests {
         }
     }
 
-    /// The reader side of the engine (Phase 21): one snapshot load resolves the table; row work
+    /// The reader side of the engine: one snapshot load resolves the table; row work
     /// runs on the loaded snapshot, holding no catalog lock.
     fn rows_at(snapshot: &CatalogSnapshot, table: u32, ts: Timestamp) -> usize {
         let table = snapshot.table(TableId::new(table)).clone();
@@ -759,7 +756,7 @@ mod loom_tests {
         });
     }
 
-    /// Atomic multi-table visibility (Phase 8 spec; Phase 21 P2): a reader never sees one
+    /// Atomic multi-table visibility: a reader never sees one
     /// table's part of a commit without the other's, although each table applies it under its
     /// own lock; a third table the commit does not touch is read concurrently, is never applied
     /// and is exact at every snapshot.
@@ -801,7 +798,7 @@ mod loom_tests {
         });
     }
 
-    /// DDL on the catalog root cell (Phase 21 exit 4): the section's copy and the cell take
+    /// DDL on the catalog root cell: the section's copy and the cell take
     /// the next snapshot before `visible_ts` is published. A reader that loads `visible_ts`,
     /// then the snapshot, resolves the new table iff its snapshot is at or above the DDL, and
     /// reads every table it reaches at its snapshot (no table is applied by the DDL).
@@ -864,7 +861,7 @@ mod loom_tests {
         });
     }
 
-    /// Chunked reads are a snapshot (Phase 10 spec): a scan at pinned `T = 2` in chunks of one
+    /// Chunked reads are a snapshot: a scan at pinned `T = 2` in chunks of one
     /// row, against the publish of `T + 1` (updating and deleting the rows) and a GC step at
     /// `T`, returns exactly the rows of `T`.
     #[test]
@@ -917,7 +914,7 @@ mod loom_tests {
     }
 
     /// A reader that observes `visible_ts = k` finds record `k` already queued on every
-    /// subscription (Phase 4: push inside the commit section, before publication).
+    /// subscription (pushed inside the commit section, before publication).
     #[test]
     fn loom_published_commits_are_already_queued() {
         let mut builder = loom::model::Builder::new();

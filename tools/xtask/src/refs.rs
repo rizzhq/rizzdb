@@ -1,6 +1,5 @@
 //! References to milestones, decisions, issues and phases ([identifiers]): each names something that
-//! exists, each is written in its one form, and code does not cite history more than it did
-//! on 2026-12-03.
+//! exists, each is written in its one form, and Rust code does not cite issues or phases.
 //!
 //! - `MS-NNNN` names a file `docs/milestones/NNNN-*.md`;
 //! - `ADR-NNNN` names a file `docs/adr/NNNN-*.md`;
@@ -10,9 +9,8 @@
 //!   added or dropped: Phase 25b is in the spec of Phase 25, Phase 13 in those of 13a and 13b);
 //! - the old forms `ADR 0034` and `` `#45` `` are refused.
 //!
-//! A code comment cites a decision or a rule, not the issue or phase that wrote it: the count
-//! of `Phase N` and `ISS-XXXX` references under `crates/` and `tests/` may only fall
-//! ([`HISTORY_REFS`]).
+//! A code comment cites a decision or a rule, not the issue or phase that wrote it: `Phase N`
+//! and `ISS-XXXX` references are disallowed in Rust under `crates/` and `tests/`.
 //!
 //! [identifiers]: ../../../docs/development-process.md#identifiers
 
@@ -20,10 +18,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 type Res<T> = Result<T, String>;
-
-/// The `Phase N` and `ISS-XXXX` references in Rust under `crates/` and `tests/` (fixtures
-/// excluded). Lower it when references are removed; never raise it.
-pub(crate) const HISTORY_REFS: usize = 3352;
 
 /// A reference found on a line.
 #[derive(Debug, PartialEq, Eq)]

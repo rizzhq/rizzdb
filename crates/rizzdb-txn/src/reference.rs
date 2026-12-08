@@ -1,6 +1,6 @@
-//! The reference authority (ADR-0013; Phase 8 spec, "Reference authority"): the P0 version
-//! map (version chains, key map, `next_sequence`) behind one `RwLock` per table, with the P0
-//! algorithms unchanged. The production authority until Phase 13, the reference afterwards.
+//! The reference authority (ADR-0013): the in-memory version map (version chains, key map,
+//! `next_sequence`) behind one `RwLock` per table, serving as the reference oracle for table
+//! storage.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
@@ -53,7 +53,7 @@ struct Versions {
     keys: BTreeMap<Key, BTreeSet<RowId>>,
     /// Number of versions in `rows` (O(1) `version_count`).
     version_count: usize,
-    /// Updates and deletes in commit order (Phase 10 spec, "change list"): the rows that can
+    /// Updates and deletes in commit order (the change list): the rows that can
     /// have a reclaimable version. Inserts create single-version chains, so a bulk load adds
     /// nothing. Empty after recovery.
     changes: VecDeque<Change>,
@@ -61,7 +61,7 @@ struct Versions {
     popped_cum: u64,
     /// Encoded bytes of the latest version of every live row.
     live_bytes: u64,
-    /// Phase 23 (ADR-0029 decision 6): the table's ordered indexes, the oracle form.
+    /// The table's ordered indexes, the oracle form (ADR-0029 decision 6).
     indexes: BTreeMap<IndexId, RefIndex>,
 }
 
@@ -201,13 +201,11 @@ impl Versions {
         (n, n < reclaimable)
     }
 
-    /// The row of `key` visible at `ts` among the rows that held it, with the number of
-    /// `RowId`s walked (the work items).
-    /// Phase 23 (review of items 1–5, M2; debug builds): the deltas of `a` for the attached
-    /// indexes created before `commit_ts` are exactly those of the superseded live version and
-    /// the after-image: `old` the live version's entry (`None` for an insert), `new` the
-    /// after-image's (`None` for a delete), and no delta where the two are equal. Live commits
-    /// and replay both apply here, so a replay that builds other deltas than the commit fails.
+    /// Debug cross-check: the deltas of `a` for the attached indexes created before
+    /// `commit_ts` are exactly those of the superseded live version and the after-image:
+    /// `old` the live version's entry (`None` for an insert), `new` the after-image's (`None`
+    /// for a delete), and no delta where the two are equal. Live commits and replay both apply
+    /// here, so a replay that builds other deltas than the commit fails.
     fn check_index_deltas(&self, def: &TableDef, commit_ts: Timestamp, a: &Applied<'_>) {
         let id = a.mutation.row_id;
         let live = self
@@ -231,7 +229,7 @@ impl Versions {
             .filter(|d| self.indexes.contains_key(&d.index))
             .cloned()
             .collect();
-        // Review of item 6a, L2: compared as sets (both are in index-id order today).
+        // Compared as sets (both are in index-id order today).
         got.sort_by_key(|d| d.index);
         let mut expected = expected;
         expected.sort_by_key(|d| d.index);
@@ -244,7 +242,7 @@ impl Versions {
 
     /// The row-level record rules the durable layer no longer checks at runtime (ADR-0017
     /// amendment 8; debug builds): a delete or update finds a live row, an update keeps the
-    /// key, and an inserted key has no live owner; a patch (Phase 22) finds a live row.
+    /// key, an inserted key has no live owner, and a patch finds a live row.
     fn check_record_rules(&self, def: &TableDef, a: &Applied<'_>) {
         let (m, prev) = (a.mutation, a.prev);
         let live = self
@@ -252,7 +250,7 @@ impl Versions {
             .get(&m.row_id)
             .and_then(VecDeque::back)
             .and_then(|v| v.row.as_ref());
-        // The engine's bookkeeping of the superseded version (Phase 13a, `Applied::prev`).
+        // The engine's bookkeeping of the superseded version (`Applied::prev`).
         let expected = live.map(|old| (size(Some(old)), def.key_of(old)));
         assert_eq!(
             prev.map(|p| (u64::from(p.len), p.key.clone())),
@@ -345,7 +343,7 @@ pub(crate) struct RefAuthority {
     apply_checks: bool,
     /// `created_at` (the table file's header).
     created_at: Timestamp,
-    /// The installed component and dirty tracking (Phase 13a).
+    /// The installed component and dirty tracking.
     durable: FullStateDurability,
     versions: RwLock<Versions>,
     /// `apply` and `schema_changed` calls (`TableProbe::sink_calls`, with `testing`).
@@ -405,8 +403,8 @@ impl RefAuthority {
         self
     }
 
-    /// Recovery (Phase 13a spec, `open`): the authority of a component at `replay_from`, before
-    /// its rows are loaded ([`RefAuthority::load_row`]); coverage `[replay_from, replay_from]`.
+    /// Recovery: the authority of a component at `replay_from`, before its rows are loaded
+    /// ([`RefAuthority::load_row`]); coverage `[replay_from, replay_from]`.
     pub(crate) fn opened_at(self, replay_from: Timestamp) -> Self {
         {
             let mut v = rizzdb_base::sync::write(&self.versions);
@@ -538,7 +536,7 @@ impl TableReader for RefAuthority {
         Ok(owner)
     }
 
-    /// Phase 23: the entries starting with `prefix`, walked in order; the first whose row is
+    /// The entries starting with `prefix`, walked in order; the first whose row is
     /// visible at `ts` and still holds the tuple.
     fn index_probe(&self, ts: Timestamp, index: IndexId, prefix: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
@@ -570,7 +568,7 @@ impl TableReader for RefAuthority {
         Ok(found)
     }
 
-    /// Phase 23: the entries of the range after `after`, at most `max` walked; an entry is
+    /// The entries of the range after `after`, at most `max` walked; an entry is
     /// kept if its row is visible at `ts` and still holds its tuple.
     fn index_entries(
         &self,
@@ -620,7 +618,7 @@ impl TableReader for RefAuthority {
         Ok(chunk)
     }
 
-    /// Phase 55: reverse mirror of [`Self::index_entries`] on the reference BTreeMap.
+    /// Reverse mirror of [`Self::index_entries`] on the reference BTreeMap.
     fn index_entries_rev(
         &self,
         ts: Timestamp,
@@ -822,7 +820,7 @@ impl TableReader for RefAuthority {
     }
 }
 
-/// The hold primitives of the reference table (Phase 21 item 5): one read hold each.
+/// The hold primitives of the reference table: one read hold each.
 impl ChunkSource for RefAuthority {
     fn row_chunk(&self, ts: Timestamp, range: RowIdRange, max: usize) -> Result<RowsChunk> {
         assert_outside_commit_section();
@@ -912,7 +910,7 @@ impl ApplySink for RefAuthority {
         self.next_sequence.load(Ordering::Relaxed) != 0
     }
 
-    /// Phase 23: the oracle builds the index from every stored version at once (an entry per
+    /// The oracle builds the index from every stored version at once (an entry per
     /// version: stale ones are harmless, [`RefIndex`]).
     fn supports_ordered_indexes(&self) -> bool {
         true
@@ -993,7 +991,7 @@ impl ApplySink for RefAuthority {
             if cfg!(debug_assertions) {
                 v.check_index_deltas(&self.def, commit_ts, applied);
             }
-            // Phase 22: the after-image (a put's row or a patch's image); a patch keeps its key.
+            // The after-image (a put's row or a patch's image); a patch keeps its key.
             debug_assert!(
                 applied.row.is_some() || matches!(m.op, MutationOp::Delete),
                 "engine bug: {:?} without its after-image",
@@ -1006,7 +1004,7 @@ impl ApplySink for RefAuthority {
                     .insert(m.row_id);
                 row.clone()
             });
-            // Phase 23: the new entries (a detached index's delta is skipped).
+            // The new entries (a detached index's delta is skipped).
             for delta in applied.index {
                 if let (Some(new), Some(idx)) = (&delta.new, v.indexes.get_mut(&delta.index)) {
                     idx.entries.insert(new.clone());
@@ -1398,7 +1396,7 @@ mod tests {
 
         /// Chunked scans (`scan_chunk` loops, `scan_key_range` chunks) at a pinned `T` equal
         /// the unchunked result while commits and GC at horizons `<= T` interleave between
-        /// chunks (Phase 10 spec test plan; exit criteria 7, 9).
+        /// chunks.
         #[test]
         fn chunked_scans_are_snapshots(seed in any::<u64>(), batch in 1usize..=4) {
             let mut h = History::new(seed);
@@ -1464,7 +1462,7 @@ mod tests {
 
         /// Incremental GC equals P0's full walk (kept as the oracle): equal version maps after
         /// a complete pass, and every read at or above the horizon equal after each partial
-        /// step (Phase 10 spec test plan; exit criterion 7).
+        /// step.
         #[test]
         fn incremental_gc_equals_the_full_walk(seed in any::<u64>(), batch in 1usize..=5) {
             let mut h = History::new(seed);
@@ -1502,7 +1500,7 @@ mod tests {
         }
 
         /// Retained and live bytes equal the model on random histories with random horizons and
-        /// partial and complete GC passes (ADR-0017 amendment 3; exit criterion 4).
+        /// partial and complete GC passes (ADR-0017 amendment 3).
         #[test]
         fn retained_and_live_bytes_match_the_model(seed in any::<u64>(), batch in 1usize..=5) {
             let mut h = History::new(seed);
@@ -1594,7 +1592,7 @@ mod tests {
         assert_eq!(a.get(Timestamp::new(3), put.row_id).unwrap(), None);
     }
 
-    /// Phase 13a: `apply` cross-checks `Applied::prev` against the chain (debug builds): an
+    /// `apply` cross-checks `Applied::prev` against the chain (debug builds): an
     /// update with the superseded version's length and key passes, a wrong length panics.
     #[test]
     #[cfg(debug_assertions)]

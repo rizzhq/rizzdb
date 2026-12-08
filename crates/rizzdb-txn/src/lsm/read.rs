@@ -24,7 +24,7 @@ use rizzdb_base::sync::Ordering;
 
 use super::{LsmAuthority, LsmRoot, std_lock};
 
-/// Runs `f` with this thread's table-columns scans on the Phase 15 merge (tests).
+/// Runs `f` with this thread's table-columns scans on the merge-all oracle (tests).
 #[cfg(feature = "testing")]
 pub(crate) fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
     with_merge_all(f)
@@ -32,13 +32,12 @@ pub(crate) fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
 
 #[cfg(feature = "testing")]
 thread_local! {
-    /// Test hook: this thread's table-columns scans use the Phase 15 merge
+    /// Test hook: this thread's table-columns scans use the merge-all oracle
     /// ([`colscan::MergeAllScan`]).
     static MERGE_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// **Test only:** runs `f` with this thread's table-columns scans on the Phase 15 merge (the
-/// oracle of exit 2).
+/// **Test only:** runs `f` with this thread's table-columns scans on the merge-all oracle.
 #[cfg(feature = "testing")]
 fn with_merge_all<R>(f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
@@ -57,7 +56,7 @@ fn merge_all_forced() -> bool {
     MERGE_ALL.with(std::cell::Cell::get)
 }
 
-/// A column scan as the engine's table-read contract (Phase 29b, cut C3): its batch as
+/// A column scan as the engine's table-read contract: its batch as
 /// `Fetched::Columns`.
 struct ColumnRead<S: ColumnChunks>(S);
 
@@ -72,7 +71,7 @@ impl<S: ColumnChunks> ChunkedRead for ColumnRead<S> {
     }
 }
 
-/// The row tree's block format of `def` (Phase 15): columns for a column-primary table.
+/// The row tree's block format of `def`: columns for a column-primary table.
 pub(crate) fn block_format(def: &TableDef) -> BlockFormat {
     match def.storage {
         rizzdb_core::TableStorage::Column => BlockFormat::Columns(
@@ -81,7 +80,7 @@ pub(crate) fn block_format(def: &TableDef) -> BlockFormat {
                 .enumerate()
                 .map(|(i, c)| ColumnSpec {
                     data_type: c.data_type,
-                    // Phase 16: a dropped slot holds `Null` in rows written after the drop.
+                    // A dropped slot holds `Null` in rows written after the drop.
                     nullable: def
                         .accepts_null(ColumnId::new(u16::try_from(i).expect("slots fit u16"))),
                 })
@@ -113,18 +112,18 @@ pub(crate) struct StorageView {
     pub has_entry: bool,
     /// Whether a tree's compaction met corrupt data.
     pub corrupt: bool,
-    /// Phase 16: the current definition is newer than the durable system file (flush installs
+    /// Whether the current definition is newer than the durable system file (flush installs
     /// stay in memory until a checkpoint).
     pub schema_pending: bool,
 }
 
-/// Phase 16: one definition of an LSM table with what its storage derives from it.
+/// One definition of an LSM table with what its storage derives from it.
 #[derive(Debug)]
 pub(crate) struct SchemaSnapshot {
     /// The definition.
     pub(crate) def: TableDef,
     /// The row tree's block format: entries for an LSM table, columns for a column-primary
-    /// table (Phase 15), one spec per slot, dropped slots nullable.
+    /// table, one spec per slot, dropped slots nullable.
     pub(crate) format: BlockFormat,
     /// The definition's column types: what a memtable generation's `DeltaWriter` is built
     /// over.
@@ -180,7 +179,7 @@ impl LsmAuthority {
         self
     }
 
-    /// The current schema snapshot (Phase 16).
+    /// The current schema snapshot.
     pub(crate) fn schema(&self) -> std::sync::Arc<SchemaSnapshot> {
         std_lock(&self.schema).clone()
     }
@@ -209,9 +208,8 @@ impl LsmAuthority {
         }
     }
 
-    /// The row of `seq` visible at `ts` in `root`.
-    /// The row of `seq` visible at `ts` in `root`, without its version's timestamp (Phase 25a,
-    /// review of A5 8: a clean format-2 group then reads no timestamps).
+    /// The row of `seq` visible at `ts` in `root`, without its version's timestamp (so a clean
+    /// format-2 group reads no timestamps).
     fn row_in(root: &LsmRoot, seq: u64, ts: Timestamp) -> Result<Option<Row>> {
         let rk = row_key(seq);
         let found = if root.frozen.is_empty() {
@@ -316,7 +314,7 @@ impl LsmAuthority {
     }
 
     /// The visible rows at `ts` among `ids` (`RowId` order) in `root`, by one batched point
-    /// read of the row tree (Phase 21 item 7); with `slots`, run values are decoded projected.
+    /// read of the row tree; with `slots`, run values are decoded projected.
     fn rows_in(
         root: &LsmRoot,
         ids: &[RowId],
@@ -349,7 +347,7 @@ impl LsmAuthority {
             .collect())
     }
 
-    /// Phase 25a item A10c: the visible rows at `ts` among `ids` (`RowId` order) in `root`,
+    /// The visible rows at `ts` among `ids` (`RowId` order) in `root`,
     /// projected to `columns` of `def` as a batch: the newest versions in clean, dense groups
     /// gathered typed per touched group (`multi_point_read_columns`), every other row read per
     /// key and its slots pushed as `Row::slot` reads them (a short row's default); a slot
@@ -583,7 +581,7 @@ impl TableReader for LsmAuthority {
     ) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let key_bytes = key.as_bytes();
-        // Phase 38: a RowCache hit returns the Arc-backed Row in O(1) with zero decoding.
+        // A RowCache hit returns the Arc-backed Row in O(1) with zero decoding.
         if let Some(hit) = self.row_cache.get(key_bytes, ts) {
             return Ok(Some(hit));
         }
@@ -692,7 +690,7 @@ impl TableReader for LsmAuthority {
         Ok(out)
     }
 
-    /// Phase 23 (ADR-0029 decision 3): one root; the merged index tree from `prefix`, runs
+    /// ADR-0029 decision 3: one root; the merged index tree from `prefix`, runs
     /// skipped by their prefix filters; the first entry with the prefix visible at `ts`.
     fn index_probe(
         &self,
@@ -938,7 +936,7 @@ impl TableReader for LsmAuthority {
         Ok(chunk)
     }
 
-    /// Phase 21 item 7: one root for the call and one batched point read of the row tree
+    /// One root for the call and one batched point read of the row tree
     /// (`multi_point_read`; the table holds no lock, so no work bound splits it), projected
     /// for `Projection::Columns`.
     fn multi_get(
@@ -962,10 +960,10 @@ impl TableReader for LsmAuthority {
         Ok(crate::chunked::shape(rows, projection, &[]))
     }
 
-    /// Phase 15: `Projection::Columns` over the whole table is the columnar merge over the
-    /// memtables and runs of one root (`colscan`), for column-format runs and 13b entries runs
-    /// alike; every other shape walks the row tree with one merge cursor of one root for the
-    /// whole read (`LsmRowScan`, Phase 21 review of items 5–8b).
+    /// `Projection::Columns` over the whole table uses the columnar merge over the memtables
+    /// and runs of one root (`colscan`), for column-format runs and entries runs alike; every
+    /// other shape walks the row tree with one merge cursor of one root for the whole read
+    /// (`LsmRowScan`).
     fn scan<'a>(
         &'a self,
         ts: Timestamp,
@@ -1058,7 +1056,7 @@ impl TableReader for LsmAuthority {
             && json_filters_vec.is_empty()
             && json_projs_vec.is_empty()
         {
-            // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
+            // The merge-all oracle for the columnar scan (tests only).
             return Ok(Box::new(ColumnRead(colscan::LsmColumnScan::merge_all(
                 LsmRoot::column_scan_input(self.load()),
                 ts,
@@ -1288,7 +1286,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
     }
 }
 
-/// A row-tree scan of an LSM table (Phase 21 review of items 5–8b): one root and one merge
+/// A row-tree scan of an LSM table: one root and one merge
 /// cursor for the read's life, so a stream keeps its position (and the root's runs) between
 /// chunks instead of loading a root and seeking a new cursor per chunk.
 struct LsmRowScan<'a> {
@@ -1358,8 +1356,8 @@ impl ChunkedRead for LsmRowScan<'_> {
     }
 }
 
-/// The hold primitives of the LSM table (Phase 21 item 5; item 7 batches the point reads of
-/// `key_chunk` and `ids_chunk`): one root load each, no table lock.
+/// The hold primitives of the LSM table (batching the point reads of `key_chunk` and
+/// `ids_chunk`): one root load each, no table lock.
 impl crate::chunked::ChunkSource for LsmAuthority {
     fn row_chunk(
         &self,
@@ -1391,7 +1389,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         // One root for both trees (review 13b-6).
         let root = self.load();
         let mut chunk = crate::chunked::KeysChunk::default();
-        // Phase 39/40: walk keys into a reusable buffer (zero Box<[u8]> allocations per key),
+        // Walk keys into a reusable buffer (zero Box<[u8]> allocations per key),
         // satisfy warm hits via a single shard-batched, scan-resistant RowCache::get_batch call
         // without touching row_tree, and batch-fetch only misses.
         let use_cache = !self.row_cache.is_empty();

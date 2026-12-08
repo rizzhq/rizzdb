@@ -1,4 +1,4 @@
-//! Online builds of ordered indexes (Phase 23, ADR-0030 decisions 1–3 and 6): the backfill of
+//! Online builds of ordered indexes (ADR-0030 decisions 1–3 and 6): the backfill of
 //! an index created by [`EngineInner::create_ordered_index`], in bounded steps outside every
 //! engine lock.
 //!
@@ -48,7 +48,7 @@ pub(crate) struct BuildJob {
     ix: OrderedIx,
     /// The table's definition at `T0` (the index's columns as it encodes them).
     def: TableDef,
-    /// Phase 23 item 7b: a unique index (the flag and the validation follow the install).
+    /// Whether this is a unique index (the completion flag and validation follow the install).
     unique: bool,
     phase: Phase,
     /// Files this attempt created (retired if it fails).
@@ -170,7 +170,7 @@ impl EngineInner {
             .remove(&i);
     }
 
-    /// Phase 23 (drops): ends index `i`'s build, if any, and retires its attempt's files.
+    /// Ends index `i`'s build, if any, and retires its attempt's files (used on index drop).
     pub(crate) fn end_dropped_build(&self, i: IndexId) {
         let Some(job) = self.build_job(i) else {
             return;
@@ -261,13 +261,13 @@ impl EngineInner {
 
     /// One step of index `i`'s build (see the module documentation): `Done` once it is ready
     /// or no longer exists, `Idle` while another caller steps it or it backs off. A build
-    /// entry point (Phase 26, `crate::close`): `Done` after the close (the build resumes at the
+    /// entry point (`crate::close`): `Done` after the close (the build resumes at the
     /// next open).
     pub fn build_step(&self, i: IndexId) -> Step {
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
         };
-        // Phase 30b (I3): a failed attempt records its error; a step that advances clears it,
+        // A failed attempt records its error; a step that advances clears it,
         // and an ended build forgets it (a permanent failure goes to `wait_index_ready`).
         let task = crate::TaskName::Build(i);
         let (step, failure) = self.build_step_inner(i);
@@ -667,7 +667,7 @@ impl EngineInner {
                     let step = weak.upgrade().map_or(Step::Done, |e| {
                         e.guarded_step(crate::TaskName::Build(i), |seen| {
                             let step = e.build_step(i);
-                            // Phase 30b: a backfill install is new work for the table's
+                            // A backfill install is new work for the table's
                             // storage task; a failed attempt retries at its backoff's end.
                             e.wake_storage_news();
                             if step == Step::Idle {
@@ -677,7 +677,7 @@ impl EngineInner {
                             step
                         })
                     });
-                    // Phase 30b: a finished build's handle leaves the engine's map, with the
+                    // A finished build's handle leaves the engine's map, with the
                     // engine released first (a close that no longer finds the handle does not
                     // wait for this step, which then holds no engine reference).
                     if step == Step::Done {
@@ -700,7 +700,7 @@ impl EngineInner {
         }
     }
 
-    /// Phase 23 (recovery, ADR-0030 decision 6): at open, every ready ordered index is marked
+    /// Recovery (ADR-0030 decision 6): at open, every ready ordered index is marked
     /// complete in its storage, and every one neither ready nor dropped gets its build (a
     /// `Backfilled` one goes straight to `IndexReady`).
     pub(crate) fn start_index_builds(&self) {
@@ -733,7 +733,7 @@ impl EngineInner {
     ///
     /// `UnknownIndex` (also once dropped), `Unsupported` for a bitmap index, `Poisoned`, the
     /// build's failure (item 7b: `UniqueViolation`), `NotCovered` when `timeout` passes
-    /// first, or `Closed` once the engine is closed (Phase 26: no task finishes the build any
+    /// first, or `Closed` once the engine is closed (no task finishes the build any
     /// more; the close wakes this wait).
     pub fn wait_index_ready(&self, i: IndexId, timeout: std::time::Duration) -> Result<Timestamp> {
         let deadline = self.clock().now().saturating_add(timeout);

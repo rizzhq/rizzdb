@@ -44,9 +44,9 @@ pub fn history_seeds(count: usize) -> Vec<u64> {
     (0..count as u64).map(|i| splitmix64(master ^ i)).collect()
 }
 
-/// Phase 24 item 1: `count` seeds derived from a fixed `master` as [`history_seeds`] derives
-/// them from a random one (`splitmix64(master ^ i)`), ignoring `RIZZDB_SEED`: a set that is
-/// the same on every run, for assertions about what a set of histories covers.
+/// `count` seeds derived from a fixed `master` as [`history_seeds`] derives them from a random
+/// one (`splitmix64(master ^ i)`), ignoring `RIZZDB_SEED`: a set that is the same on every run,
+/// for assertions about what a set of histories covers.
 pub fn fixed_seeds(count: usize, master: u64) -> Vec<u64> {
     (0..count as u64).map(|i| splitmix64(master ^ i)).collect()
 }
@@ -57,8 +57,8 @@ pub fn for_each_seed(count: usize, f: impl FnMut(u64)) {
     for_seeds(history_seeds(count), f);
 }
 
-/// Runs `f` for each of `seeds` (Phase 24 item 1: also a [`fixed_seeds`] set). On a panic,
-/// prints how to reproduce the failing seed (`RIZZDB_SEED`) and re-raises the panic.
+/// Runs `f` for each of `seeds` (including a [`fixed_seeds`] set). On a panic, prints how to
+/// reproduce the failing seed (`RIZZDB_SEED`) and re-raises the panic.
 pub fn for_seeds(seeds: impl IntoIterator<Item = u64>, mut f: impl FnMut(u64)) {
     for seed in seeds {
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| f(seed))) {

@@ -38,7 +38,7 @@ pub struct QueryTrace {
     pub rows_fetched: Option<usize>,
     /// Optional ordered-index entries requested from storage.
     pub ordered_entries_asked: Option<usize>,
-    /// Phase 67: what the engine did for this operation (counters and exclusive phase times).
+    /// What the engine did for this operation (counters and exclusive phase times).
     pub profile: Option<rizzdb::profile::QueryProfile>,
 }
 
@@ -1144,10 +1144,10 @@ impl ShopApp {
         Ok((fc.matched, path_label, facets_json))
     }
 
-    /// Full-text search as a facet query (Phase 63): the engine restricts the bitmap facet
-    /// request to the `FULLTEXT` match (`FacetQuery::matching`), so the counts and the total are
-    /// exact, and paginates matches with keyset cursors (`Database::facet_rows_after` for explicit
-    /// sorts; bounded BM25 rank cursor `r_{idx}` for default relevance).
+    /// Full-text search as a facet query: the engine restricts the bitmap facet request to the
+    /// `FULLTEXT` match (`FacetQuery::matching`), so the counts and the total are exact, and
+    /// paginates matches with keyset cursors (`Database::facet_rows_after` for explicit sorts;
+    /// bounded BM25 rank cursor `r_{idx}` for default relevance).
     #[allow(clippy::too_many_lines)]
     fn list_products_fts(
         &self,

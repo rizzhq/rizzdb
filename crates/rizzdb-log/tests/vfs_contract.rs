@@ -1,5 +1,4 @@
-//! The `Vfs` contract, run on `SimVfs` and on `StdVfs` in a temporary directory (Phase 9 spec,
-//! exit criterion 4).
+//! The `Vfs` contract, run on `SimVfs` and on `StdVfs` in a temporary directory.
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -63,7 +62,7 @@ fn contract(vfs: &dyn Vfs) {
     assert_ne!(vfs.random_u64(), vfs.random_u64());
 }
 
-/// `open_read` (Phase 13b): a shared read-only handle with `read_at`'s rules, usable from
+/// `open_read`: a shared read-only handle with `read_at`'s rules, usable from
 /// several threads at once, independent of other handles; missing names fail like `open`.
 fn read_handles(vfs: &dyn Vfs) {
     assert!(matches!(
@@ -86,7 +85,7 @@ fn read_handles(vfs: &dyn Vfs) {
     assert!(r.read_at(10_000, 1).unwrap().is_empty());
     assert!(r.read_at(u64::MAX, usize::MAX).unwrap().is_empty());
     assert_eq!(r.read_at(0, usize::MAX).unwrap(), data);
-    // read_into (Phase 21 item 6): the bytes read straight into the caller's buffer, short at
+    // `read_into`: the bytes read straight into the caller's buffer, short at
     // the end, nothing at or past it; bytes past the count stay untouched.
     let mut buf = vec![0xEEu8; 300];
     assert_eq!(r.read_into(100, &mut buf).unwrap(), 300);
@@ -121,7 +120,7 @@ fn read_handles(vfs: &dyn Vfs) {
     vfs.sync_dir().unwrap();
 }
 
-/// `Vfs::export` (Phase 26 exit 7, ADR-0038 decision 3) from `src` into the empty `dest`: the
+/// `Vfs::export` (ADR-0038 decision 3) from `src` into the empty `dest`: the
 /// first `len` bytes arrive as a new file, also across several copy chunks, twice, and the
 /// export returns `len`; a prefix, an empty export; a missing
 /// source, one shorter than `len` (which creates nothing) and an existing destination name
@@ -321,8 +320,8 @@ fn std_vfs_meets_the_contract() {
     remove_dir(&dir);
 }
 
-/// `StdVfs::export` (Phase 26 exit 7) into another directory: the shared contract, then a copy
-/// never a link (cut-list item 1, spec note 26): the source keeps one link and the destination
+/// `StdVfs::export` into another directory: the shared contract, then a copy (never a link):
+/// the source keeps one link and the destination
 /// is another inode.
 #[cfg(unix)]
 #[test]

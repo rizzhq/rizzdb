@@ -1,13 +1,12 @@
-//! The Phase 15 columnar scan, kept as the oracle of Phase 25a's scan (`merge_all`, exit 2;
-//! item A6a): a
-//! merge by `(sequence asc, ts desc)` over the memtables and every run of the root loaded at
-//! creation, deciding visibility on the sequence, ts and kind sections only and decoding a
-//! block's value columns when one of its entries is a candidate. A block whose zone map
-//! excludes the filter still takes part in the merge (its versions hide older ones: skipping it
-//! could expose an older matching version) but its values are never decoded; its winners are
-//! filtered. Column runs are read with `RunHandle::read_raw` (the file, never inserting:
-//! decision 8; since item A5 the cache holds chunks, not groups); a 13b entries run (an LSM
-//! table's) is read through its cached row-form block.
+//! Per-entry merging columnar scan (`merge_all`), kept as the test oracle for the format-2
+//! columnar scan: a merge by `(sequence asc, ts desc)` over the memtables and every run of the
+//! root loaded at creation, deciding visibility on the sequence, ts and kind sections only and
+//! decoding a block's value columns when one of its entries is a candidate. A block whose zone
+//! map excludes the filter still takes part in the merge (its versions hide older ones: skipping
+//! it could expose an older matching version) but its values are never decoded; its winners are
+//! filtered. Column runs are read with `RunHandle::read_raw` (from the file, never inserting into
+//! the block cache, which holds chunks rather than decoded groups); an entries run (a row-primary
+//! LSM table's) is read through its cached row-form block.
 
 use crate::RunHandle;
 use crate::colblock::{BlockFormat, BlockKeys, ColumnSpec};
@@ -70,9 +69,9 @@ enum Candidate {
     Values(Vec<Value>),
 }
 
-/// The Phase 15 scan: every sequence merged per entry (the oracle, `#[doc(hidden)]` in spirit:
-/// tests and the `merge_all` switch only). Its rows equal [`super::LsmColumnScan`]'s (README
-/// invariant 1).
+/// Per-entry merging scan: every sequence merged per entry (the oracle, `#[doc(hidden)]` in
+/// spirit: tests and the `merge_all` switch only). Its rows equal [`super::LsmColumnScan`]'s
+/// (README invariant 1).
 pub struct MergeAllScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
     _hold: Box<dyn Send>,
@@ -86,8 +85,8 @@ pub struct MergeAllScan {
     slots: Vec<usize>,
     /// The filters (a conjunction): each one's index in `slots` and its range.
     filters: Vec<(usize, ValueRange)>,
-    /// Phase 16, per entry of `slots`: whether the reader's definition drops the slot (it reads
-    /// `Null`), and the slot's default (what a stored row too short to hold it reads).
+    /// Per entry of `slots`: whether the reader's definition drops the slot (it reads `Null`),
+    /// and the slot's default (what a stored row too short to hold it reads).
     reads: Vec<(bool, Value)>,
     /// Whether any entry of `reads` is dropped (the override runs only then).
     any_dropped: bool,
@@ -276,8 +275,8 @@ impl MergeAllScan {
                 put_of.push(u32::MAX);
             }
         }
-        // Phase 16: a filter on a slot the block does not hold, or on a dropped slot, tests
-        // the value every put of the block reads there (the default, or `Null`).
+        // A filter on a slot the block does not hold, or on a dropped slot, tests the value
+        // every put of the block reads there (the default, or `Null`).
         // Per filter: `Some(excluded)` for such a constant, else whether its zone excludes
         // the block. The block is excluded when any filter excludes it.
         let constant_of = |k: usize, range: &ValueRange| {
@@ -384,8 +383,8 @@ impl MergeAllScan {
                 Some(e) => {
                     stats.values_decoded += slots.len() as u64;
                     stats.scan.mem_values += slots.len() as u64;
-                    // Phase 16: a memtable generation older than an `ADD COLUMN` has fewer
-                    // columns; its rows read the default there.
+                    // A memtable generation older than an `ADD COLUMN` has fewer columns; its
+                    // rows read the default there.
                     let width = m.root.schema.types().len();
                     Candidate::Values(
                         slots
@@ -413,9 +412,8 @@ impl MergeAllScan {
                 if !b.keys.puts[*pos] {
                     Candidate::Tombstone
                 } else if let Some(rows) = &b.rows {
-                    // Phase 21: only the scanned slots are decoded (item 7); corrupt bytes under
-                    // a valid CRC are an error naming the run and the block (`block` is already
-                    // the next one).
+                    // Only the scanned slots are decoded; corrupt bytes under a valid CRC are an
+                    // error naming the run and the block (`block` is already the next one).
                     let values = rows
                         .value_columns(*pos, slots)
                         .map_err(|r| runs[*run].corrupt_block(block.saturating_sub(1), r))?
@@ -437,9 +435,8 @@ impl MergeAllScan {
                         let raw = b.raw.as_ref().expect("a column block");
                         let mut cols = Vec::with_capacity(slots.len());
                         for (c, (dropped, default)) in slots.iter().zip(reads.iter()) {
-                            // Phase 16: a slot the block does not hold (rows stored before an
-                            // `ADD COLUMN`) reads the default, a dropped one `Null`; neither
-                            // is decoded.
+                            // A slot the block does not hold (rows stored before an `ADD COLUMN`)
+                            // reads the default, a dropped one `Null`; neither is decoded.
                             if *c >= raw.slots() || *dropped {
                                 let v = if *dropped { &Value::Null } else { default };
                                 let mut col = rizzdb_core::Column::with_capacity(
@@ -470,8 +467,8 @@ impl MergeAllScan {
                 }
             }
         };
-        // Phase 16: a slot the reader's definition drops reads `Null` (stored rows and blocks
-        // written before the drop still hold its values).
+        // A slot the reader's definition drops reads `Null` (stored rows and blocks written
+        // before the drop still hold its values).
         let mut out = out;
         if let Candidate::Values(values) = &mut out
             && *any_dropped
@@ -529,7 +526,7 @@ impl ColumnChunks for MergeAllScan {
                 break;
             };
             examined += 1;
-            // Phase 25 (item A0): today every sequence is decided by the merge.
+            // Every sequence in the oracle scan is decided by the merge.
             self.stats.scan.rows_merged += 1;
             self.stats.scan.rows_examined += 1;
             last = Some(row_id(seq));
@@ -558,7 +555,7 @@ impl ColumnChunks for MergeAllScan {
                 row_ids,
                 columns: out,
             },
-            // The last sequence merged (Phase 21: the stream's overlay point).
+            // The last sequence merged (the stream's overlay point).
             examined_through: last,
             more,
         })

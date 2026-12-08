@@ -1,4 +1,4 @@
-//! Phase 33 tests: hash join (`Inner`, `Left`, `Semi`, `Anti`), build-side selection,
+//! Hash join tests: `Inner`, `Left`, `Semi`, `Anti`, build-side selection,
 //! memory budget enforcement, multi-way e-shop joins with aggregates, and randomized
 //! differentials against an independent nested-loop join oracle.
 

@@ -65,7 +65,7 @@ fn with_writer<R>(e: &Engine, f: impl FnOnce(&mut IndexWriter) -> R) -> R {
     f(writer)
 }
 
-/// Superset invariant and exactness of clean rows (Phase 7c spec, "Dirty set") at `ts`,
+/// Superset invariant and exactness of clean rows at `ts`,
 /// from one published root, checked against the authority; whether the index covered `ts`.
 fn check_superset(e: &Engine, ts: Timestamp) -> bool {
     let Ok(root) = shared(e).rep.covered(&e.locks, ts) else {
@@ -79,7 +79,7 @@ fn check_superset(e: &Engine, ts: Timestamp) -> bool {
     .unwrap()
     .into_iter()
     .collect();
-    // Phase 24b: by code (band) at every position of the index.
+    // Check by code (band) at every position of the index.
     let shared = shared(e);
     for p in 0..shared.positions.len() {
         for (id, row) in &committed {
@@ -122,7 +122,7 @@ fn check_superset(e: &Engine, ts: Timestamp) -> bool {
 /// The writer's private state agrees with the authority at `visible_ts` and with its root:
 /// `latest` holds every row's latest value, D = `dirty_since` = `dirty_values`, a dirty
 /// row's bits are exactly its codes, which include its latest value, and a clean row's
-/// bits are exactly its latest value (Phase 14 item 4: equality, was ⊆).
+/// bits are exactly its latest value.
 fn check_writer(e: &Engine) {
     let ts = e.visible_ts();
     let all = crate::table::read_all(
@@ -177,7 +177,7 @@ fn check_writer(e: &Engine) {
                     .map(|(k, ())| *k)
                     .collect()
             );
-            // Phase 14 item 4: a dirty row's bits are exactly its dirty codes (which include
+            // A dirty row's bits are exactly its dirty codes (which include
             // its latest value), a clean row's exactly its latest value.
             w.check_rules_at(p, max);
         });
@@ -235,8 +235,7 @@ fn prune_pass(e: &Engine, horizon: Timestamp, mut after: impl FnMut()) {
     e.prune_index(&shared(e), horizon, &mut after);
 }
 
-/// Phase 11 exit criterion 4 (port of Phase 10's `per_row_prune_matches_p0_dirty_set`):
-/// with `work_batch` 1–3, the superset invariant and exactness outside D hold after every
+/// With `work_batch` 1–3, the superset invariant and exactness outside D hold after every
 /// commit and every prune install, at every pinned snapshot; after complete passes without
 /// concurrent commits D equals P0's rule (rows last touched at or below the horizon that
 /// are reclaimed or settled leave it); the writer's `latest` and `dirty_values` agree with
@@ -595,9 +594,9 @@ fn exhausted_value_codes_disconnect_the_index() {
     );
 }
 
-/// The index task prunes a position when its D is large (`|D_p| > max(4 096, rows / 8)`,
-/// Phase 24b: per position), at the version
-/// horizon GC last pruned the authorities at, loaded fresh at every pass: here GC skipped
+/// The index task prunes a position when its D is large (`|D_p| > max(4 096, rows / 8)`
+/// per position), at the version horizon GC last pruned the authorities at, loaded fresh at
+/// every pass: here GC skipped
 /// the index (its maintenance mutex was held) after publishing the horizon. Below the
 /// trigger, and when nothing is prunable, the step is idle.
 #[test]
@@ -649,7 +648,7 @@ fn the_index_task_prunes_a_large_dirty_set_at_the_version_horizon() {
     // Only the 100 rows changed at or below the held horizon are prunable.
     assert_eq!(e.maintain(), crate::Step::Progress);
     assert_eq!(dirty(&e), (rows - 100) as u64);
-    // `maintain()` also steps LSM storage (Phase 13b): settle it first.
+    // `maintain()` also steps LSM storage: settle it first.
     e.maintain_storage();
     assert_eq!(
         e.maintain(),
@@ -673,7 +672,7 @@ fn the_index_task_prunes_a_large_dirty_set_at_the_version_horizon() {
     assert_eq!(dirty(&e), 100);
 }
 
-/// Phase 22 item 0: `dirty_inserts` counts rows entering D, once per row until a prune
+/// `dirty_inserts` counts rows entering D, once per row until a prune
 /// settles it; a row already in D adds nothing.
 #[test]
 fn dirty_inserts_count_rows_entering_d() {
@@ -695,7 +694,7 @@ fn dirty_inserts_count_rows_entering_d() {
     assert_eq!(e.index_dirty_inserts(IndexId::new(9)), None);
 }
 
-/// Phase 24 exit 1 (ADR-0031), on the reference, LSM and column-primary storages: random
+/// ADR-0031, on the reference, LSM and column-primary storages: random
 /// full-row updates and patches that keep or change `cat`, patches of another column,
 /// deletes, re-inserts, commits of one to three rows, read-only transactions pinned at
 /// past snapshots, and complete prune passes at the oldest pin. After every commit D,
@@ -716,7 +715,7 @@ fn dirty_on_change_matches_a_model_on_every_storage() {
     }
 }
 
-/// Phase 24b (exit 1, M5: `apply_mutation`, `unchanged`, the build, the prune's keep-sets):
+/// Banded dirty-on-change (`apply_mutation`, `unchanged`, the build, the prune's keep-sets):
 /// the same model with the index **banded** at `[1]` (`cat` 0 is band 0, `cat` 1 and 2
 /// band 1, computed by the model's own comparison), created through `create_bitmap_index`
 /// (logged). A put or patch that keeps the band is skipped and counted even when `cat`
@@ -929,7 +928,7 @@ fn dirty_on_change_history(storage: crate::RowStorage, seed: u64, banded: bool) 
     );
 }
 
-/// Phase 24b (exit 2, item 4b): a two-position index (`cat` banded at `[1]`, then `w`
+/// A two-position index (`cat` banded at `[1]`, then `w`
 /// unbanded) against a model with one D per position, on every storage: each position
 /// applies only when its own code changes (a put, a patch naming its column, an insert or
 /// a delete); a patch of the other position's column leaves it untouched with nothing
@@ -1153,7 +1152,7 @@ fn two_position_history(storage: crate::RowStorage, seed: u64) {
     );
 }
 
-/// Phase 24b (item 4c, spec "Prune"): the size trigger is per position, so the index task
+/// The size trigger is per position, so the index task
 /// prunes only a position whose D is large (`D_w` above 4 096 rows, `D_cat` of three rows
 /// is left); a prune of a banded position under a pin keeps both bands of a row that
 /// crossed (its retained version's band), and after the pin only the latest band; an
@@ -1272,7 +1271,7 @@ fn prunes_run_per_position_with_their_own_trigger() {
     check_writer(&e);
 }
 
-/// Phase 24b (exit 2, item 4b): a seven-position index (two banded) built by one scan
+/// A seven-position index (two banded) built by one scan
 /// (`build_rows_read` equals the table's visible rows), one apply per commit, and the
 /// per-position patch rule (review round 1 H2): a patch of `stock` on a row in `D_price`
 /// leaves `D_price`, the row's `dirty_since` and `dirty_by_ts` key at `price` and the
@@ -1447,7 +1446,7 @@ fn seven_positions_one_scan_one_apply_and_the_patch_rule() {
     drop(pin);
 }
 
-/// Phase 24b (review of items 4a–4b): a two-position writer (`cat` banded at `[1]`, `w`)
+/// A two-position writer (`cat` banded at `[1]`, `w`)
 /// built at `Tb`, then `replay_exact` of every later commit (puts, deletes, inserts and
 /// patches of either column, without images) and the settle, equals a fresh build at
 /// `visible_ts` at both positions.
@@ -1563,8 +1562,7 @@ fn two_positions_replay_and_settle_equal_a_fresh_build() {
     }
 }
 
-/// Phase 29c (B7, written before the build's row loop moves into the writer): a
-/// two-position index (`cat` banded at `[1]`, `w`) built through [`IndexBuild`] at
+/// A two-position index (`cat` banded at `[1]`, `w`) built through [`IndexBuild`] at
 /// `visible_ts` with a work batch of 3 (the row loop reads several chunks) equals, at both
 /// positions, a writer that replays the table's whole log from an empty state
 /// (`replay_exact`, no images) and settles at the same point; the build counts one build
@@ -1708,8 +1706,7 @@ fn a_handover_build_equals_a_replay_of_the_whole_log() {
     }
 }
 
-/// Phase 24b item 6 (item 5's test, with the rule lifted; review round 2 L3): a logged
-/// index of two positions (`cat` banded at `[1]`, `w`) and a banded one-position index
+/// A logged index of two positions (`cat` banded at `[1]`, `w`) and a banded one-position index
 /// are persisted by a regular and a flushing checkpoint (kind 5 entries, `.idx` files),
 /// with rows of D under a pin; a help checkpoint writes no file (keeps or releases them);
 /// a crash reopen loads both from their files without a rebuild and replays the tail; the
@@ -1850,7 +1847,7 @@ fn put3(e: &EngineInner, k: i64, cat: i64, w: i64) {
     tx.commit().unwrap();
 }
 
-/// Phase 24b item 4a: a root's heap bytes are the sum of its positions', a position's
+/// A root's heap bytes are the sum of its positions', a position's
 /// count its maps as one index's did, and a published root shares its positions with
 /// the writer until the writer's next write copies them (the published one unchanged).
 #[test]
@@ -1947,7 +1944,7 @@ fn banded_engine(storage: crate::RowStorage, bounds: &[i64]) -> Engine {
     e
 }
 
-/// Phase 24b (exit 1, M5): every read site of a banded index takes the band. The build
+/// Every read site of a banded index takes the band. The build
 /// equals a band oracle (the test's own bound search); a dirty row is rechecked by band
 /// (`dirty_matches`), an own image is matched by band (`own_matches`), the facet counts
 /// and the scan paths (`lookup_by_scan`, `facets_by_scan`) count bands; a value that is
@@ -2084,7 +2081,7 @@ fn banded_reads_and_prunes_take_the_band() {
     }
 }
 
-/// Phase 24b (exit 1, M5: `IndexShared::default`): a column added with a default and then
+/// `IndexShared::default`: a column added with a default and then
 /// banded gives the rows stored before the `ADD` (short rows) the default's band.
 #[test]
 fn short_rows_take_the_default_s_band() {
@@ -2142,7 +2139,7 @@ fn short_rows_take_the_default_s_band() {
     );
 }
 
-/// Phase 24 exit 1, the listed cases one by one (reference storage): a put keeping the
+/// Dirty-on-change cases one by one (reference storage): a put keeping the
 /// value leaves D, the codes and `dirty_inserts` alone and counts a skip; a value change
 /// enters D; a put keeping the value of a row already in D is applied as before (no
 /// skip, the row moves in D's order); a delete and a re-insert enter D.
@@ -2355,7 +2352,7 @@ fn the_keep_set_read_walks_at_most_work_batch_versions() {
 /// A panic in a prune install (after it removed a bit from its private root) disconnects
 /// the index like a failed apply: the engine is not poisoned, the index has an empty root
 /// and its task rebuilds it exactly.
-/// Phase 13b item 1: an authority read error in the keep-set capture ends the prune pass
+/// An authority read error in the keep-set capture ends the prune pass
 /// (`prune_read_errors`): nothing is installed, the index stays attached and exact, the
 /// engine is not poisoned, GC runs; the next pass after the fault prunes as usual.
 #[test]
@@ -2426,7 +2423,7 @@ fn a_panic_in_a_prune_install_disconnects_the_index() {
     check_writer(&e);
 }
 
-/// Phase 11 exit criterion 5 (index): a panic injected after the first path copy of an
+/// Panic injection on an index: a panic injected after the first path copy of an
 /// index apply leaves the commit durable and visible, the engine not poisoned, the authority
 /// exact; the index is `Disconnected` with an empty root (its old root freed once the last
 /// reader drops it), forced queries wait `reattach_wait` (`SimClock`) and then return
@@ -2521,7 +2518,7 @@ fn panic_injection_disconnects_and_rebuilds_the_index() {
     // The task schedules the rebuild after the backoff (10 ms), then rebuilds.
     assert_eq!(e.maintain(), crate::Step::Progress);
     assert_eq!(s.rep.lifecycle(), Lifecycle::Registered);
-    // `maintain()` also steps LSM storage (Phase 13b), which may have work of its own:
+    // `maintain()` also steps LSM storage, which may have work of its own:
     // settle it first.
     e.maintain_storage();
     assert_eq!(e.maintain(), crate::Step::Idle, "backing off");
@@ -2541,7 +2538,7 @@ fn panic_injection_disconnects_and_rebuilds_the_index() {
     assert_eq!(e.reps.index_stats.builds.load(StdRelaxed), 2);
 }
 
-/// Phase 11 exit criterion 2 (index): a reader holding an index root does not delay 10 000
+/// A reader holding an index root does not delay 10 000
 /// commits and GC prunes (no lock is held while it reads); its root still answers its
 /// snapshot, and the `Index` lock class records root-cell holds only (no work).
 #[test]
@@ -2623,7 +2620,7 @@ fn the_global_bit_count_catches_an_extra_bit_in_a_large_index() {
     });
 }
 
-/// Phase 29c (B15): the crash loop's freshness check can fail. An index attached by a build
+/// Verifies that the crash loop's freshness check can fail. An index attached by a build
 /// over existing rows (D empty, as the check requires) equals a fresh build and passes; after
 /// one bit of its root is flipped behind the writer's back (row 0, clean with value 0, gains
 /// the bit of value 2), the check reports the position.
@@ -2669,8 +2666,8 @@ fn the_freshness_check_reports_a_bit_count_that_differs() {
     );
 }
 
-/// Phase 25b exit 12 (decision-log rows 26 and 35(d)): the index half of the deleted
-/// projection test `swaps_install_under_saturation`. W = 16 unpaced writers commit 100-row
+/// Saturation test for bitmap index attach and prune installs. W = 16 unpaced writers commit
+/// 100-row
 /// updates of `t` and one writer 300-row updates (more than `work_batch` = 64 entries per
 /// commit), on the reference authority (with tiny LSM memtables the writers would mostly
 /// wait in the write stall). Under that load an index on `t.k` and one on `u.g` attach
@@ -2857,7 +2854,7 @@ fn prune_installs_under_saturation() {
     }
 }
 
-/// Phase 30a batch B review, finding 2: since item 8 an ordered definition has no bitmap
+/// An ordered definition has no bitmap
 /// positions, so bitmap-only code given one would build an index of no position; debug builds
 /// refuse it loudly in `IndexShared::new`, `IndexShared::of` and
 /// `IndexFileHeader::positions_of` (`IndexWriter::new` takes an `IndexShared`, so it checks

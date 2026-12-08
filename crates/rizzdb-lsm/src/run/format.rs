@@ -8,7 +8,7 @@ use rizzdb_log::files::HEADER_LEN;
 use rizzdb_log::manifest::RunRef;
 
 /// Length of the run header: the envelope plus `tree`, `format`, padding, `table`, `index`
-/// and padding (Phase 23: 32 bytes).
+/// and padding (32 bytes).
 pub const RUN_HEADER_LEN: usize = HEADER_LEN + 16;
 /// Length of the run footer.
 pub const FOOTER_LEN: usize = 64;
@@ -40,15 +40,14 @@ pub enum BlockCompression {
 }
 
 /// Which tree of a table a run belongs to. Ordered as a table lists its trees: the row tree
-/// first, then the key tree, then the ordered indexes by id (Phase 23: the table's trees are a
-/// list).
+/// first, then the key tree, then the ordered indexes by id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tree {
     /// `RowId.sequence → row image` (tag 1).
     Rows,
     /// `primary key → RowId.sequence` (tag 2).
     Keys,
-    /// Phase 23 (ADR-0029): ordered index `id`, `tuple ‖ seq → RowId.sequence` (tag 3).
+    /// Ordered index `id` (ADR-0029): `tuple ‖ seq → RowId.sequence` (tag 3).
     Index(rizzdb_core::IndexId),
 }
 
@@ -127,8 +126,7 @@ pub enum Origin {
     Compaction,
     /// A replay spill (tag 3).
     Spill,
-    /// Phase 23 (ADR-0030 decision 3): an index backfill's run, temporary or installed
-    /// (tag 4).
+    /// An index backfill's run, temporary or installed (tag 4; ADR-0030 decision 3).
     Backfill,
 }
 
@@ -333,7 +331,7 @@ pub(super) struct Footer {
     pub(super) filter_len: u32,
     pub(super) props_offset: u64,
     pub(super) props_len: u32,
-    /// Phase 25a: the directory block's length (bytes 24–28; 0 for an entries run).
+    /// The directory block's length (bytes 24–28; 0 for an entries run).
     pub(super) zones_len: u32,
     pub(super) meta_crc: u32,
     pub(super) block_count: u32,

@@ -1,4 +1,4 @@
-//! Version GC and retention (Phase 19 split of `lib.rs`; ADR-0017): GC passes, live and
+//! Version GC and retention (ADR-0017): GC passes, live and
 //! retained bytes, the retention metrics and their counters.
 
 use crate::clock::MonoTime;
@@ -29,9 +29,9 @@ pub struct RetentionStats {
     pub over_budget_passes: u64,
     /// Read-write transactions excluded for their age.
     pub expirations: u64,
-    /// Phase 30b (ADR-0042 decision 3): GC passes run (the GC task's and `gc()` calls).
+    /// GC passes run, including the GC task's and `gc()` calls (ADR-0042 decision 3).
     pub gc_passes: u64,
-    /// Phase 30b: versions those passes removed from the authorities.
+    /// Versions those passes removed from the authorities.
     pub gc_versions_removed: u64,
 }
 
@@ -44,7 +44,7 @@ pub(crate) struct RetentionCounters {
     gc_versions_removed: std::sync::atomic::AtomicU64,
 }
 
-/// The GC task's due rule (ADR-0042 decision 3; spec "GC task").
+/// The GC task's due rule (ADR-0042 decision 3).
 #[derive(Debug, Default)]
 pub(crate) struct GcTaskState {
     /// When the last pass ended (the engine's start before the first).
@@ -72,7 +72,7 @@ impl EngineInner {
         )
     }
 
-    /// Spawns the GC task with a background executor (Phase 30b, ADR-0042 decision 3); the
+    /// Spawns the GC task with a background executor (ADR-0042 decision 3); the
     /// engine's start is its first interval's start.
     pub(crate) fn spawn_gc_task(&self) {
         let Some(executor) = &self.tasks.executor else {
@@ -135,7 +135,7 @@ impl EngineInner {
     /// Publishes the conflict horizon (commits prune the recent-change table up to it) and
     /// reclaims versions below the version horizon (ADR-0017).
     pub fn gc(&self) -> GcStats {
-        // Serialized: concurrent callers wait (Phase 10 spec, "GC, retention budget").
+        // Serialized: concurrent callers wait.
         let _rank = ranked(locks::rank::GC);
         let _gc = self
             .snapshots
@@ -143,7 +143,7 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let policy = self.config.pin_policy;
-        // 1. (Phase 25b: the projection compactions GC cancelled are deleted with projections.)
+        // 1. Compute current horizons (excluding expired read-write pins).
         let now = self.clock().now();
         let mut horizons = self.horizons(); // excludes expired read-write pins
         // 2. The budget loop (ADR-0017): revoke old read-only horizon holders while over.

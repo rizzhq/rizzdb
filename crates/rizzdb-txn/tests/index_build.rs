@@ -1,4 +1,4 @@
-//! Phase 23 item 7a (ADR-0030): online builds of non-unique ordered indexes on every storage.
+//! Online builds of non-unique ordered indexes on every storage (ADR-0030).
 //!
 //! `create_ordered_index` returns at `T0`; the backfill runs as maintenance (driven here by
 //! `build_step`, `wait_index_ready` or a thread executor); the ready index equals a fresh

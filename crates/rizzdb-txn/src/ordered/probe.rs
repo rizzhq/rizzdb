@@ -1,9 +1,8 @@
-//! **Test support** (Phase 30a item 15): the ordered-index read probe, behind the `testing`
-//! feature.
+//! **Test support**: the ordered-index read probe, behind the `testing` feature.
 
 #[cfg(feature = "testing")]
 impl crate::EngineInner {
-    /// **Test only** (Phase 30a item 15): sets a probe that the next ordered-index read runs
+    /// **Test only**: sets a probe that the next ordered-index read runs
     /// once, between its entry read and its row fetch, with no engine lock held (the probe may
     /// run GC and the storage task's steps, standing in for them running concurrently).
     #[doc(hidden)]

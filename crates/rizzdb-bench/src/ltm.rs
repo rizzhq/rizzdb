@@ -1,38 +1,36 @@
-//! The larger-than-memory run (Phase 13b exit criterion 5, item 8): an LSM table on `StdVfs` in
-//! a real directory, loaded to at least four times the memory budget of live encoded row data,
-//! a mixed workload, a reopen and a full verification, with the live heap sampled every second.
+//! The larger-than-memory run: an LSM table on `StdVfs` in a real directory, loaded to at least
+//! four times the memory budget of live encoded row data, a mixed workload, a reopen and a full
+//! verification, with the live heap sampled every second.
 //!
 //! Rows are a deterministic function of `(key, version)`, so the expected row of every read is
 //! recomputed; the only per-key state is a 16-byte slot per key in a **digest file** outside the
 //! database (read and written with `pread`/`pwrite`, never held in memory): the key's version,
 //! whether it is deleted, whether the version before it was, and a check value. The run does not
-//! use the shadow validator (its state would hold the whole table in memory; spec, test plan).
+//! use the shadow validator (its state would hold the whole table in memory).
 //!
-//! With `representations` (Phase 14 exit criterion 6) the index `big_ver (ver)` is created
-//! after the load (a sampled build stage), a third reader issues forced index lookups checked
-//! against the digest, the reopen must load it (no build across the open), and the
-//! verification checks it completely (Phase 25b, ADR-0035: the projection `big_p (k, ver)` and
-//! the third reader's projection range scans are deleted); the ceiling is `budget + 96 MiB` and
-//! every sample records `Engine::representation_bytes`.
+//! With `representations`, the index `big_ver (ver)` is created after the load (a sampled build
+//! stage), a third reader issues forced index lookups checked against the digest, the reopen must
+//! load it (no build across the open), and the verification checks it completely (ADR-0035: no
+//! projection); the ceiling is `budget + 96 MiB` and every sample records
+//! `Engine::representation_bytes`.
 //!
-//! With `storage` `Column` (Phase 15 exit criterion 4) the table is column-primary: a fourth
-//! reader runs columnar scans of `(k, ver)` with a filter `k` in a range of 100 (a filter, not
-//! a seek: each scan merges the whole table), the next starting one second after the previous
-//! ended, each checked against the digest like the key-range reader; the verification also
-//! scans `(k, ver)` columnarly with filters of 65 536-key ranges.
+//! With `storage` `Column`, the table is column-primary: a fourth reader runs columnar scans of
+//! `(k, ver)` with a filter `k` in a range of 100 (a filter, not a seek: each scan merges the
+//! whole table), the next starting one second after the previous ended, each checked against the
+//! digest like the key-range reader; the verification also scans `(k, ver)` columnarly with
+//! filters of 65 536-key ranges.
 //!
-//! With `ordered` (Phase 23 exit 7) the ordered index `big_ver_k (ver, k)` is built by backfill
-//! after the load (in the build stage, with the representations if both are on), an index
-//! reader issues ordered-index range reads (`ver = v`, `k` in a range of 100) checked against
-//! the digest, the reopen finds the index ready (its tree is the table's authority: no build),
-//! and the verification walks the whole index in pages of 65 536 entries: every entry's
-//! `(ver, k)` equals its key's present digest state and its `RowId` the key's row's, and the
-//! entries count the present keys.
-//! The ceiling is `budget + 96 MiB` (the build's sort buffer is counted, decision 15).
+//! With `ordered`, the ordered index `big_ver_k (ver, k)` is built by backfill after the load
+//! (in the build stage, with the representations if both are on), an index reader issues
+//! ordered-index range reads (`ver = v`, `k` in a range of 100) checked against the digest, the
+//! reopen finds the index ready (its tree is the table's authority: no build), and the
+//! verification walks the whole index in pages of 65 536 entries: every entry's `(ver, k)` equals
+//! its key's present digest state and its `RowId` the key's row's, and the entries count the
+//! present keys. The ceiling is `budget + 96 MiB` (the build's sort buffer is counted).
 //!
 //! The heap is measured by the caller's counting allocator (`live`), so this runs in the
 //! `rizzdb-memory` binary, whose global allocator counts; `rizzdb-experiment` keeps the system
-//! allocator so its latency figures stay comparable with earlier phases.
+//! allocator so its latency figures stay comparable across runs.
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -60,7 +58,7 @@ const BUILD: usize = 1;
 const WORKLOAD: usize = 2;
 const REOPEN: usize = 3;
 const VERIFY: usize = 4;
-/// Keys per range of the columnar and index verifications (Phase 14 test plan).
+/// Keys per range of the columnar and index verifications.
 const VERIFY_RANGE: u64 = 65_536;
 
 /// Options of the run.
@@ -78,14 +76,14 @@ pub struct LtmOptions {
     pub commit_rate: f64,
     /// Seed.
     pub seed: u64,
-    /// Phase 14: create the index `big_ver (ver)` after the load, run the third reader and
-    /// verify it (ceiling `budget + 96 MiB`; Phase 25b: no projection).
+    /// Create the index `big_ver (ver)` after the load, run the third reader and verify it
+    /// (ceiling `budget + 96 MiB`).
     pub representations: bool,
-    /// The table's storage: `Lsm` (Phase 13b) or `Column` (Phase 15: the fourth reader and the
-    /// columnar verification).
+    /// The table's storage: `Lsm` or `Column` (enables the fourth reader and the columnar
+    /// verification).
     pub storage: RowStorage,
-    /// Phase 23: build the ordered index `big_ver_k (ver, k)` after the load, run the index
-    /// reader and verify the whole index (ceiling `budget + 96 MiB`).
+    /// Build the ordered index `big_ver_k (ver, k)` after the load, run the index reader and
+    /// verify the whole index (ceiling `budget + 96 MiB`).
     pub ordered: bool,
 }
 
@@ -98,9 +96,9 @@ pub struct LtmReport {
     pub segment_size: u64,
     /// Rows loaded, live bytes after the load, load time.
     pub load: (u64, u64, Duration),
-    /// On disk after the load (code review of items 2a, 2b and 8, L3; `load.1` is the
-    /// authority's `live_bytes`, the encoded rows the criterion counts): bytes of the runs the
-    /// published `Version` names, of every `.run` file, and of the WAL segments.
+    /// On disk after the load (`load.1` is the authority's `live_bytes`, the encoded rows):
+    /// bytes of the runs the published `Version` names, of every `.run` file, and of the WAL
+    /// segments.
     pub load_disk: (u64, u64, u64),
     /// Live bytes at the end of the workload, keys ever used.
     pub end: (u64, u64),
@@ -108,39 +106,38 @@ pub struct LtmReport {
     /// trees), and bytes of every `.run` file in the directory (including retired runs that the
     /// next checkpoint's cleanup deletes).
     pub run_bytes: (u64, u64),
-    /// The highest 1-second sample in the load, the build (Phase 14; 0 without
-    /// representations), the workload, the reopen (sampled every 10 ms) and the verification.
+    /// The highest 1-second sample in the load, the build (0 without representations), the
+    /// workload, the reopen (sampled every 10 ms) and the verification.
     pub heap_max: [u64; 5],
     /// The heap ceiling: `budget + 64 MiB`, `budget + 96 MiB` with representations.
     pub ceiling: u64,
     /// The highest `Engine::representation_bytes().total()` of each stage's samples (as
     /// `heap_max`; the reopen has no engine to ask until `open` returns).
     pub rep_bytes_max: [u64; 5],
-    /// The build stage: time until both representations cover the load and a checkpoint
-    /// persisted them.
+    /// The build stage: time until the representations cover the load and a checkpoint persisted
+    /// them.
     pub build: Duration,
     /// The block cache's bytes before and after the build stage (the builds' full scans fill
     /// it; part of `memory_budget`, not of the representations).
     pub build_cache: (u64, u64),
-    /// The third reader: forced projection range scans (0 since Phase 25b), forced index
-    /// lookups, rows checked.
+    /// The third reader: reserved projection range scans (always 0), forced index lookups, rows
+    /// checked.
     pub third_reader: [u64; 3],
-    /// Phase 15, column tables: the fourth reader's scans, rows checked, scan duration p50 /
-    /// p99 / p99.9 / max, and block bytes read per scan (mean; `LsmStats::column_bytes_read`).
+    /// Column tables: the fourth reader's scans, rows checked, scan duration p50 / p99 / p99.9 /
+    /// max, and block bytes read per scan (mean; `LsmStats::column_bytes_read`).
     pub fourth_reader: (u64, u64, [Duration; 4], u64),
-    /// Phase 15, column tables: the columnar verification's rows checked and time.
+    /// Column tables: the columnar verification's rows checked and time.
     pub verified_columns: (u64, Duration),
     /// The reopen with representations: loaded at open, builds when `open` returned
     /// (`IndexStats::builds`; a handover rebuild starts after open, so
     /// the assertion that none ran is `verified_reps.3`, read after the verification), rebuilt
     /// with reasons.
     pub reopen_loaded: (usize, usize, Vec<String>),
-    /// The verification of the representations: the digest's present keys (Phase 25b: in place
-    /// of the projection's rows), index values and their rows compared exactly, builds at the
-    /// end, time.
+    /// The verification of the representations: the digest's present keys, index values and
+    /// their rows compared exactly, builds at the end, time.
     pub verified_reps: (u64, u64, u64, usize, Duration),
-    /// Phase 23, the ordered index: its build (backfill to `IndexReady`) time, the index
-    /// reader's range reads and rows checked, and the verification's entries checked and time.
+    /// The ordered index: its build (backfill to `IndexReady`) time, the index reader's range
+    /// reads and rows checked, and the verification's entries checked and time.
     pub ordered: (Duration, [u64; 2], u64, Duration),
     /// Samples above the ceiling (expected 0), and samples taken.
     pub heap_violations: (u64, u64),
@@ -318,8 +315,7 @@ fn int(v: &Value) -> u64 {
     u64::try_from(*i).expect("non-negative")
 }
 
-/// Phase 15: the `(k, ver)` rows of a columnar table scan with the filter `k` in `lo..hi`,
-/// sorted by key.
+/// The `(k, ver)` rows of a columnar table scan with the filter `k` in `lo..hi`, sorted by key.
 fn columns_range(tx: &rizzdb_txn::Txn<'_>, lo: u64, hi: u64) -> Vec<(u64, u64)> {
     let range = ValueRange {
         column: ColumnId::ZERO,
@@ -504,11 +500,11 @@ fn quantiles(mut v: Vec<Duration>) -> [Duration; 4] {
     ]
 }
 
-/// Phase 15: one scan of the fourth reader: a columnar scan of `(k, ver)` filtered to the 100
-/// keys from a random used key (the filter does not seek: the scan merges the whole table),
-/// each key checked against its digest states before and after the snapshot. Returns the rows,
-/// the scan's duration and the block bytes it read (the counter is the engine's; only this
-/// reader scans columnarly during the workload).
+/// One scan of the fourth reader: a columnar scan of `(k, ver)` filtered to the 100 keys from a
+/// random used key (the filter does not seek: the scan merges the whole table), each key checked
+/// against its digest states before and after the snapshot. Returns the rows, the scan's duration
+/// and the block bytes it read (the counter is the engine's; only this reader scans columnarly
+/// during the workload).
 fn fourth_reader_scan(
     engine: &Engine,
     digest: &Digest,
@@ -532,9 +528,8 @@ fn fourth_reader_scan(
     (rows.len() as u64, took, bytes)
 }
 
-/// Phase 15: the columnar verification (no writers): `(k, ver)` scanned columnarly with filters
-/// of 65 536-key ranges, each key's presence and version equal to its digest slot. Returns the
-/// rows.
+/// Columnar verification (no writers): `(k, ver)` scanned columnarly with filters of 65 536-key
+/// ranges, each key's presence and version equal to its digest slot. Returns the rows.
 fn verify_columns(engine: &Engine, digest: &Digest, keys: u64) -> u64 {
     let mut rows_checked = 0;
     let mut lo = 0;
@@ -606,8 +601,8 @@ fn third_reader_lookup(
 
 /// The verification of the index (no writers): every index value's keys (a forced index scan
 /// of `k`) equal, as a set, to the digest's present keys at that version, and the facet counts
-/// equal to the digest's. Returns the digest's present keys (read in ranges of 65 536 keys;
-/// Phase 25b: the projection's rows were checked here), the index values and the index rows.
+/// equal to the digest's. Returns the digest's present keys (read in ranges of 65 536 keys),
+/// the index values and the index rows.
 fn verify_representations(
     engine: &Engine,
     digest: &Digest,
@@ -699,7 +694,7 @@ fn ordered_range(v: u64, lo: u64, hi: u64) -> rizzdb_core::KeyRange {
     .expect("index range")
 }
 
-/// Phase 23, the index reader: the rows of `ver = v` and `k` in a range of 100 keys from a
+/// The ordered-index reader: the rows of `ver = v` and `k` in a range of 100 keys from a
 /// random key, read through the ordered index (`Txn::index_range`) twice. The second read lies
 /// between two reads of the keys' digest states: each of its rows is in key order, has version
 /// `v`, the content of `(k, v)` and its key's version bounds. A key the first read found at
@@ -768,15 +763,13 @@ fn ordered_reader_range(
     rows.len() as u64
 }
 
-/// Phase 23, the verification of the ordered index (no writers): the whole index
-/// (`KeyRange::all`) read in pages of 65 536 entries through `Txn::index_entries`, each page
-/// starting after the last entry of the one before. `index_entries` returns the entries
-/// visible at the snapshot (a stale entry, whose row no longer holds its tuple, is not
-/// returned; Phase 24 item 1, Phase 23 review L2), so the pages hold one entry per present
-/// key. Every entry `(ver, k)` must be
-/// its key's present digest state, and its `RowId` the key's row's (a point read by key); the
-/// entries are in index order and their count is returned (the caller compares it with the
-/// present keys; review of items 12–13).
+/// Verification of the ordered index (no writers): the whole index (`KeyRange::all`) read in
+/// pages of 65 536 entries through `Txn::index_entries`, each page starting after the last entry
+/// of the one before. `index_entries` returns only the entries visible at the snapshot (stale
+/// entries whose row no longer holds their tuple are excluded), so the pages hold one entry per
+/// present key. Every entry `(ver, k)` must match its key's present digest state, and its `RowId`
+/// must match the key's row's (checked via a point read by key); the entries are in index order
+/// and their count is returned (the caller compares it with the present keys).
 fn verify_ordered(engine: &Engine, digest: &Digest, o: IndexId) -> u64 {
     let cols = ordered_columns();
     let mut entries = 0;
@@ -916,8 +909,8 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     );
     println!("load: {:?}, on disk {:?}", report.load, report.load_disk);
 
-    // Stage 1 (Phase 14): the index, created after the load so the streaming handover build
-    // runs at full size, sampled every second.
+    // Stage 1: the index, created after the load so the streaming handover build runs at full
+    // size, sampled every second.
     let mut ids = None;
     let mut ordered = None;
     if opts.representations || opts.ordered {
@@ -935,7 +928,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                 }
             });
             let wait = Duration::from_secs(1_800);
-            // Phase 23: the ordered index's backfill, alone first (its time is reported).
+            // Ordered index backfill, alone first (its time is reported).
             if opts.ordered {
                 let started = Instant::now();
                 let (o, _) = engine
@@ -1302,12 +1295,12 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         assert_eq!(
             (report.reopen_loaded.0, report.reopen_loaded.1),
             (1, 0),
-            "the reopen loads the index and builds none (Phase 25b: no projection)"
+            "the reopen loads the index and builds none (no projection)"
         );
     }
 
     if let Some((o, _)) = ordered {
-        // Phase 23: an index tree is the table's authority: ready at open, no build.
+        // An index tree is the table's authority: ready at open, no build.
         assert!(
             engine.begin_read_only().index_readable(o) && engine.index_build_state(o).is_none(),
             "the reopen finds the ordered index ready"
@@ -1436,15 +1429,15 @@ pub struct OversizedReopen {
     /// Live heap before the reopen, and its peak during the reopen (sampled every 10 ms).
     pub heap: (u64, u64),
     /// The reopen's own peak: `heap.1 − heap.0`, the figure comparable with the 4× run's
-    /// samples, which also subtract their base (code review of items 2a, 2b and 8, L3).
+    /// samples, which also subtract their base.
     pub replay_peak: u64,
     /// The 4× run's ceiling at the reopen's budget (`budget + 64 MiB`).
     pub ceiling: u64,
 }
 
-/// A reopen whose WAL segments are larger than the budget's cap (Phase 13b exit criterion 8:
-/// "reported with its replay heap peak"): an LSM database written with `written_budget`
-/// (segments of its cap) and no checkpoint after the table's creation, reopened with `budget`.
+/// A reopen whose WAL segments are larger than the budget's cap (reported with its replay heap
+/// peak): an LSM database written with `written_budget` (segments of its cap) and no checkpoint
+/// after the table's creation, reopened with `budget`.
 ///
 /// # Panics
 ///

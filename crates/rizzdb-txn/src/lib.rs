@@ -2,8 +2,7 @@
 //! the [`TableReader`], [`ApplySink`], [`DurableComponent`] and [`Gc`] traits, the serialized
 //! commit section on top of the durable layer, snapshot pins and version GC.
 //!
-//! Locks (Phase 2 spec, "Locks"; Phase 8 spec, "Catalog and tables"; Phase 13a spec, "Lock
-//! order"): checkpoint-run mutex → GC mutex → maintenance mutexes → commit mutex →
+//! Lock order: checkpoint-run mutex → GC mutex → maintenance mutexes → commit mutex →
 //! manifest mutex → authority lock → root cells → leaves (registry, subscription queues), as
 //! ranks checked in debug builds ([`locks::rank`]); the manifest mutex is never taken with a
 //! commit, store or authority lock held. An authority lock is never held together with an
@@ -102,8 +101,7 @@ pub use rizzdb_index::json_bitmap::{JsonBitmapIndex, JsonBitmapStats};
 pub use rizzdb_index::ordered::IndexKeep;
 pub use rizzdb_index::pbitmap::Candidates;
 pub use rizzdb_index::rep::Lifecycle;
-/// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
-/// callers of Phase 11 item 7).
+/// The lifecycle of a synchronous representation: alias for [`Lifecycle`].
 pub use rizzdb_index::rep::Lifecycle as SyncLifecycle;
 pub use rizzdb_index::sync_rep::SyncStats;
 pub use rizzdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
@@ -122,38 +120,37 @@ use rizzdb_core::{Result, TableId, Timestamp};
 use rizzdb_log::{CatalogHistory, Checkpointer, Durable, Record, RecoveryReport, Vfs};
 pub use rizzdb_log::{InvalidRecordPolicy, Truncation};
 
-/// Whether this build has the `testing` feature (Phase 29a, criterion 4): test hooks, probes,
-/// oracles and the columnar test authority are compiled in, and the environment switches
-/// [`STORAGE_VAR`] and [`LSM_TINY_VAR`] are read. A measurement reports it (`testing: on|off`).
+/// Whether this build has the `testing` feature: test hooks, probes, oracles and the columnar
+/// test authority are compiled in, and the environment switches [`STORAGE_VAR`] and
+/// [`LSM_TINY_VAR`] are read. A measurement reports it (`testing: on|off`).
 pub const BUILT_WITH_TESTING: bool = cfg!(feature = "testing");
 
 use crate::catalog::CatalogSnapshot;
 use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Ordering};
 
 pub(crate) struct CommitSection {
-    /// The WAL writer and the row-free meta state (Phase 10 item 6b: no row mirror).
+    /// The WAL writer and the row-free meta state (no row mirror).
     pub durable: Durable,
     /// The recent-change table commit validation reads (ADR-0017); empty after recovery.
     pub conflicts: conflict::ConflictTable,
-    /// Commit-stream subscriptions; pushed to inside the commit section (Phase 4, ADR-0003).
+    /// Commit-stream subscriptions; pushed to inside the commit section (ADR-0003).
     pub subscriptions: Vec<std::sync::Arc<Subscription>>,
-    /// Writers of attached synchronous representations (Phase 11 spec, "Single-writer rule").
+    /// Writers of attached synchronous representations (single-writer rule).
     pub sync: rizzdb_index::sync_rep::SyncReps,
-    /// The catalog history (Phase 13a, review 13a-10): extended by every DDL commit after its
-    /// WAL write (`Arc::make_mut`); a checkpoint's capture clones the `Arc`. A DDL commit while
-    /// a checkpoint still holds the captured `Arc` deep-copies the history inside the commit
-    /// section: O(DDL records), bounded by the catalog's size, not by rows (accepted for P1,
-    /// code review of item 5a; an append-only shared form is a later optimization if DDL
-    /// volume grows). Otherwise the push is in place.
+    /// The catalog history: extended by every DDL commit after its WAL write (`Arc::make_mut`);
+    /// a checkpoint's capture clones the `Arc`. A DDL commit while a checkpoint still holds the
+    /// captured `Arc` deep-copies the history inside the commit section: O(DDL records),
+    /// bounded by the catalog's size, not by rows (an append-only shared form is a possible
+    /// optimization if DDL volume grows). Otherwise the push is in place.
     pub history: std::sync::Arc<CatalogHistory>,
-    /// The publish queue (Phase 20, ADR-0023 decision 2): commits sequenced (appended, keys
-    /// recorded, `assigned_ts` advanced) and not yet published, in `commit_ts` order. Whoever
-    /// holds the section publishes its publishable head (flat combining); a draining
-    /// acquisition publishes all of it.
+    /// The publish queue (ADR-0023 decision 2): commits sequenced (appended, keys recorded,
+    /// `assigned_ts` advanced) and not yet published, in `commit_ts` order. Whoever holds the
+    /// section publishes its publishable head (flat combining); a draining acquisition
+    /// publishes all of it.
     pub queue: std::collections::VecDeque<pipeline::Pending>,
-    /// The section's copy of the catalog snapshot (Phase 21 spec, "Catalog snapshot"): equal
-    /// to the engine's cell; replaced by DDL before the cell. The publish step and the sequence
-    /// step's schema check read it, never the transaction's own snapshot.
+    /// The section's copy of the catalog snapshot: equal to the engine's cell; replaced by DDL
+    /// before the cell. The publish step and the sequence step's schema check read it, never
+    /// the transaction's own snapshot.
     pub catalog: Arc<CatalogSnapshot>,
 }
 
@@ -191,7 +188,7 @@ impl Drop for PoisonOnUnwind<'_> {
 
 /// The commit-section guard: the timed commit mutex guard plus the thread's in-section flag
 /// (released in that order); then the roots and writers retired during the section are
-/// dropped, outside the commit mutex (Phase 11 spec, `SyncReps::retired`).
+/// dropped, outside the commit mutex (`SyncReps::retired`).
 pub(crate) struct CommitGuard<'a> {
     /// Always `Some` until dropped.
     timed: Option<rizzdb_base::locks::Timed<'a, std::sync::MutexGuard<'a, CommitSection>>>,
@@ -199,8 +196,8 @@ pub(crate) struct CommitGuard<'a> {
     /// `SyncStats::maintenance_holds` when a maintenance install holds the section: made even
     /// again before the mutex is released.
     maintenance: Option<&'a std::sync::atomic::AtomicU64>,
-    /// The hold's anatomy while lock statistics are on (Phase 13b item 2a), ended just before
-    /// the release and recorded into the engine's counters just after it.
+    /// The hold's anatomy while lock statistics are on, ended just before the release and
+    /// recorded into the engine's counters just after it.
     anatomy: Option<(anatomy::Recorder, &'a anatomy::AnatomyStats)>,
     /// Shared read lock held while in the commit section so direct-run bulk loads can install
     /// a manifest edit atomically without racing commits (dropped after the commit mutex).
@@ -258,7 +255,7 @@ impl Drop for CommitGuard<'_> {
             holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         // The hold ends here (its clock read before the release); it is recorded after the
-        // release, so the recording is not part of the section (L1).
+        // release, so the recording is not part of the section.
         let anatomy = self
             .anatomy
             .take()
@@ -273,9 +270,9 @@ impl Drop for CommitGuard<'_> {
 }
 
 /// A handle to the transactional engine. Background tasks hold a weak reference to the shared
-/// state; closing the handle ([`Engine::close`], or dropping it) closes the engine (Phase 26,
-/// ADR-0039 decision 3; Phase 30b, ADR-0042 decision 6), while [`Session`]s and their
-/// transactions may keep the shared state alive.
+/// state; closing the handle ([`Engine::close`], or dropping it) closes the engine (ADR-0039
+/// decision 3, ADR-0042 decision 6), while [`Session`]s and their transactions may keep the
+/// shared state alive.
 pub struct Engine {
     inner: std::sync::Arc<EngineInner>,
     /// `Engine::close` ran: the drop closes nothing.
@@ -309,13 +306,13 @@ impl std::fmt::Debug for Engine {
 
 impl Engine {
     /// Wraps the inner state (which keeps a weak reference to itself for the tasks it spawns)
-    /// and spawns one maintenance task per existing representation (Phase 10 spec, F4).
+    /// and spawns one maintenance task per existing representation.
     fn start(mut inner: EngineInner, dir_lock: Box<dyn rizzdb_log::VfsLock>) -> Self {
         inner.dir_lock = Some(dir_lock);
         let inner = std::sync::Arc::new_cyclic(|weak: &std::sync::Weak<EngineInner>| {
             inner.tasks.weak = weak.clone();
-            // Phase 30b: a move of the engine's clock wakes coverage waits, so they re-read the
-            // clock (`wait_until_covered`).
+            // A move of the engine's clock wakes coverage waits, so they re-read the clock
+            // (`wait_until_covered`).
             let engine = weak.clone();
             let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
                 if let Some(e) = engine.upgrade() {
@@ -331,7 +328,7 @@ impl Engine {
             inner.tasks.coverage_clock_wake = Some(wake);
             inner
         });
-        // Phase 20: an LSM flush makes its memtable's `freeze_ts` durable before it installs.
+        // An LSM flush makes its memtable's `freeze_ts` durable before it installs.
         let weak = std::sync::Arc::downgrade(&inner);
         let hook: lsm::DurableHook = std::sync::Arc::new(move |ts: Timestamp| {
             let Some(engine) = weak.upgrade() else {
@@ -349,11 +346,11 @@ impl Engine {
         }
         inner.spawn_wal_spare_task();
         inner.spawn_gc_task();
-        // After recovery's re-persist (review 13b-3.2): one storage task per LSM table.
+        // After recovery's re-persist: one storage task per LSM table.
         for storage in inner.storage_tables() {
             inner.spawn_storage_task(storage.table());
         }
-        // Phase 23: the builds of indexes recovery left neither ready nor dropped.
+        // Start builds for ordered indexes recovery left neither ready nor dropped.
         inner.start_index_builds();
         Self {
             inner,
@@ -361,15 +358,15 @@ impl Engine {
         }
     }
 
-    /// Closes the engine (Phase 30b, ADR-0042 decision 6; spec "Close"): (1) stops new work
-    /// and waits for every step in flight (the storage gate's barrier, Phase 26); (2) runs
-    /// each compaction job in memory to its install (one job per tree, not the backlog); (3)
-    /// stops the tasks and shuts an owned pool down, holding no engine lock; (4) seals the WAL
-    /// in the commit section: every assigned commit is durable and the last frames lie in a
-    /// segment that is not the last one. Afterwards no task runs and no compaction job is in
-    /// memory (I4). Sessions and transactions alive after it get `Closed` at `begin*` and at
-    /// commit; the directory lock is released with the last of them. Dropping the engine
-    /// without `close` runs the same steps and sends the result to the event sink.
+    /// Closes the engine (ADR-0042 decision 6): (1) stops new work and waits for every step in
+    /// flight (the storage gate's barrier); (2) runs each compaction job in memory to its
+    /// install (one job per tree, not the backlog); (3) stops the tasks and shuts an owned pool
+    /// down, holding no engine lock; (4) seals the WAL in the commit section: every assigned
+    /// commit is durable and the last frames lie in a segment that is not the last one.
+    /// Afterwards no task runs and no compaction job is in memory (I4). Sessions and
+    /// transactions alive after it get `Closed` at `begin*` and at commit; the directory lock
+    /// is released with the last of them. Dropping the engine without `close` runs the same
+    /// steps and sends the result to the event sink.
     ///
     /// # Errors
     ///
@@ -382,26 +379,24 @@ impl Engine {
         self.inner.shut_down()
     }
 
-    /// A handle for owned transactions (Phase 26, ADR-0039 decision 2): it does not borrow
-    /// the engine, and its transactions are `Send + 'static`.
+    /// A handle for owned transactions (ADR-0039 decision 2): it does not borrow the engine,
+    /// and its transactions are `Send + 'static`.
     pub fn session(&self) -> Session {
         Session::new(self.inner.clone())
     }
 
     /// Creates a database in an empty directory. The directory's lock is taken first
-    /// (Phase 26, ADR-0038), before any other file operation. The directory's own entry is
-    /// durable when `vfs` created it: `StdVfs::new` syncs the parent of each directory it
-    /// creates (Phase 30a item 3).
+    /// (ADR-0038), before any other file operation. The directory's own entry is durable when
+    /// `vfs` created it: `StdVfs::new` syncs the parent of each directory it creates.
     ///
     /// # Errors
     ///
     /// `DatabaseLocked` while another engine holds the directory (in this process or
     /// another); `DatabaseExists` (a directory that holds a database, a manifest of an older
     /// format among them); `DirectoryNotEmpty` naming a file that is not a leftover of an
-    /// interrupted `create`, or a sub-directory or link (Phase 30a item 2: nothing is removed
-    /// then); `UnsupportedFormat`
-    /// for a manifest of a newer format and `Unsupported` for a newer binary's manifest; the
-    /// bootstrap's I/O errors.
+    /// interrupted `create`, or a sub-directory or link (nothing is removed then);
+    /// `UnsupportedFormat` for a manifest of a newer format and `Unsupported` for a newer
+    /// binary's manifest; the bootstrap's I/O errors.
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
         let dir_lock = vfs.lock()?;
         config.lsm.validate()?;
@@ -431,27 +426,26 @@ impl Engine {
         ))
     }
 
-    /// Opens and recovers a database (Phase 13a spec, "Recovery v2"): every table's authority
-    /// is opened from its manifest component (rows streamed from its file), the WAL is replayed
-    /// into the authorities (validated against them at `commit_ts − 1`, with
-    /// `config.durable.invalid_record` deciding what a failing record does), and the recovered
-    /// state is re-persisted through the engine checkpoint if anything was replayed. The engine
-    /// keeps no second copy of the rows.
+    /// Opens and recovers a database: every table's authority is opened from its manifest
+    /// component (rows streamed from its file), the WAL is replayed into the authorities
+    /// (validated against them at `commit_ts − 1`, with `config.durable.invalid_record`
+    /// deciding what a failing record does), and the recovered state is re-persisted through
+    /// the engine checkpoint if anything was replayed. The engine keeps no second copy of the
+    /// rows.
     ///
     /// # Errors
     ///
     /// - `DatabaseLocked` while another engine holds the directory (the lock is taken before
-    ///   any other file operation; Phase 26, ADR-0038);
+    ///   any other file operation; ADR-0038);
     /// - `Unsupported` naming the bound for an invalid `config.lsm` group bound
     ///   ([`LsmConfig::validate`]), before recovery reads a file;
     /// - the errors of `rizzdb_log::recovery::{plan, replay, finish}`: among them
     ///   `ManifestMissing` and `NotADatabase`; `UnsupportedFormat` naming the file for a
     ///   manifest, a WAL segment the replay must read or a record payload of another format,
-    ///   older or newer (Phase 29a; a manifest's and a segment's before recovery writes
-    ///   anything, a payload's met during replay, after the pre-replay lease extension);
-    ///   `Unsupported` for a newer binary's manifest entries, and for a truncated or torn-tail
-    ///   recovery whose current manifest is not durable at the recovered state (Phase 30a
-    ///   item 4);
+    ///   older or newer (a manifest's and a segment's before recovery writes anything, a
+    ///   payload's met during replay, after the pre-replay lease extension); `Unsupported` for
+    ///   a newer binary's manifest entries, and for a truncated or torn-tail recovery whose
+    ///   current manifest is not durable at the recovered state;
     /// - `CheckpointCorrupted` for a component file that is not what its manifest recorded,
     ///   or for a table whose component kind (full-state or LSM) does not match its storage;
     /// - `StorageCorrupted` naming the run for an LSM component whose run fails its checks;
@@ -489,8 +483,7 @@ pub struct EngineInner {
     pub(crate) poisoned: AtomicBool,
     /// The snapshot registry, the GC horizons and mutex, the transaction ids (`Snapshots`).
     pub(crate) snapshots: Snapshots,
-    /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
-    /// work).
+    /// The catalog and every table's authority (a catalog lock, not held across row work).
     pub(crate) catalog: rizzdb_base::cell::RootCell<CatalogSnapshot>,
     /// Lock wait and hold statistics (ADR-0019), shared with authorities, the registry and
     /// subscriptions.
@@ -499,17 +492,16 @@ pub struct EngineInner {
     recovery: RecoveryReport,
     /// What the LSM authorities share (directory, retire queue, block cache).
     pub(crate) lsm_env: std::sync::Arc<lsm::LsmEnv>,
-    /// Phase 23: the ordered-index builds (`IndexBuilds`).
+    /// The ordered-index builds (`IndexBuilds`).
     builds: IndexBuilds,
-    /// Phase 58: engine-managed persistent full-text search indexes (`FtsStore`).
+    /// Engine-managed persistent full-text search indexes (`FtsStore`).
     pub(crate) fts: fts::FtsStore,
     /// Engine-managed persistent dynamic JSON path bitmap indexes (`ADR-0049`).
     pub(crate) json_bitmaps: json_bitmap::JsonBitmapStore,
-    /// The close's `closed` flag and storage gate (Phase 26, ADR-0039 decision 3;
-    /// `crate::close`).
+    /// The close's `closed` flag and storage gate (ADR-0039 decision 3; `crate::close`).
     pub(crate) close: close::CloseState,
-    /// The directory's lock (Phase 26, ADR-0038 and ADR-0039 decision 4), taken before any other
-    /// file operation of `create`/`open` and set by `Engine::start` (`None` only before it).
+    /// The directory's lock (ADR-0038 and ADR-0039 decision 4), taken before any other file
+    /// operation of `create`/`open` and set by `Engine::start` (`None` only before it).
     /// Declared last, so it is released after every other field, when the last `Engine`,
     /// session or transaction drops: another process cannot open the directory while a stale
     /// transaction still reads its files.
@@ -518,11 +510,11 @@ pub struct EngineInner {
 
 /// [`EngineInner`]'s commit section and commit pipeline: the timestamps, the durability leader,
 /// the WAL's spare segment and appended-bytes counter, the maintenance priority gate and the
-/// section's statistics (Phase 29c, criterion 7).
+/// section's statistics.
 struct CommitPipeline {
-    /// Commit-section anatomy (Phase 13b item 2a; recorded with lock statistics on).
+    /// Commit-section anatomy (recorded with lock statistics on).
     anatomy: anatomy::AnatomyStats,
-    /// The slowest commits per window (Phase 20 item 4; recorded with lock statistics on).
+    /// The slowest commits per window (recorded with lock statistics on).
     pub(crate) commit_times: anatomy::CommitTimes,
     /// Maintenance installs waiting for the commit mutex (maintenance priority, ADR-0016
     /// amendment 10); committers wait on `priority_gate` while it is nonzero.
@@ -544,20 +536,20 @@ struct CommitPipeline {
     /// a sync failure (ADR-0023 decisions 1 and 2.3).
     pub(crate) durable_ts: AtomicU64,
     /// The publish queue's oldest `Sync` timestamp (`pipeline::NO_PENDING_SYNC` if none);
-    /// written in the commit section, read by committers outside it (review 2 finding 6).
+    /// written in the commit section, read by committers outside it.
     pub(crate) lowest_pending_sync: AtomicU64,
     /// Prepares the next preallocated WAL segment outside the commit section (`None` without
-    /// preallocation; Phase 20 item 4): a background task, or `maintain_storage`.
+    /// preallocation): a background task, or `maintain_storage`.
     pub(crate) wal_spare: Option<rizzdb_log::wal::SpareMaker>,
     /// The durability leader and the sync-point cell (`LockClass::Durability`).
     pub(crate) leader: pipeline::DurabilityLeader<rizzdb_log::wal::SyncPoint>,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Phase 30b: the WAL's segment list (`Durable::wal_segment_list`; WAL retained).
+    /// The WAL's segment list (`Durable::wal_segment_list`; WAL retained).
     pub(crate) wal_segments: rizzdb_log::wal::SegmentList,
 }
 
-/// [`EngineInner`]'s representations (Phase 29c, criterion 7).
+/// [`EngineInner`]'s representations.
 struct Representations {
     /// Per representation, the maintenance mutex (`try_lock`): a task and a caller of
     /// `maintain()` never maintain the same representation at once; the only structural
@@ -568,17 +560,17 @@ struct Representations {
     pub(crate) indexes: index::Indexes,
     /// Run-wide index counters (shared with the index writers).
     pub(crate) index_stats: std::sync::Arc<IndexStats>,
-    /// Run-wide counters of the synchronous framework (Phase 11).
+    /// Run-wide counters of the synchronous framework.
     pub(crate) sync_stats: std::sync::Arc<SyncStats>,
 }
 
-/// [`EngineInner`]'s snapshots, GC and retention (Phase 29c, criterion 7).
+/// [`EngineInner`]'s snapshots, GC and retention.
 struct Snapshots {
     /// The highest conflict horizon GC published; commits prune the recent-change table up to
     /// it (ADR-0017). GC never takes the commit mutex.
     pub(crate) conflict_horizon: AtomicU64,
     /// The version horizon GC last pruned the authorities at (`fetch_max` after the prune,
-    /// Release); representation tasks load it fresh for their own prunes (Phase 11 spec, GC).
+    /// Release); representation tasks load it fresh for their own prunes.
     pub(crate) version_horizon: AtomicU64,
     pub(crate) registry: Arc<SnapshotRegistry>,
     /// Serializes `gc()` (lock order: GC mutex, then one registry, authority or
@@ -588,11 +580,11 @@ struct Snapshots {
     next_txn_id: AtomicU64,
 }
 
-/// [`EngineInner`]'s checkpoint state (Phase 29c, criterion 7).
+/// [`EngineInner`]'s checkpoint state.
 struct Checkpoints {
-    /// The checkpoint-run mutex (rank 1, Phase 13a spec, "Engine checkpoint"): serializes
-    /// `checkpoint()` calls for their whole duration; taken by nothing else. Checkpoints read
-    /// rows from a maintenance pin outside the commit section (Phase 10 spec).
+    /// The checkpoint-run mutex (rank 1): serializes `checkpoint()` calls for their whole
+    /// duration; taken by nothing else. Checkpoints read rows from a maintenance pin outside
+    /// the commit section.
     checkpoint_run: std::sync::Mutex<()>,
     /// The manifest mutex (rank 6; ADR-0012's single writer of manifests): held for id
     /// allocation, an install and cleanup, never while a commit, store or authority lock is
@@ -605,7 +597,7 @@ struct Checkpoints {
     capture_steps: std::sync::atomic::AtomicU64,
 }
 
-/// [`EngineInner`]'s executor and background tasks (Phase 29c, criterion 7).
+/// [`EngineInner`]'s executor and background tasks.
 struct Tasks {
     /// The executor running the background tasks (from `EngineConfig::maintenance`; `None`
     /// under `Maintenance::Manual`).
@@ -615,52 +607,50 @@ struct Tasks {
     owned_executor: bool,
     /// This state itself, for the tasks it spawns (`Arc::new_cyclic`).
     weak: std::sync::Weak<EngineInner>,
-    /// One maintenance task per representation (Phase 10 spec, F4); emptied by
-    /// `Engine::drop`, after which no task is spawned.
+    /// One maintenance task per representation; emptied by `Engine::drop`, after which no task
+    /// is spawned.
     tasks: std::sync::Mutex<Option<std::collections::BTreeMap<RepId, TaskHandle>>>,
     /// Whether a background executor runs maintenance.
     background: AtomicBool,
     /// The storage tasks (one per LSM table) and the checkpoint task (spawned with the first
     /// LSM table); emptied by `Engine::drop`.
-    /// Shared with build tasks, which remove their own handle once finished (Phase 30b).
+    /// Shared with build tasks, which remove their own handle once finished.
     storage_tasks: StorageTasks,
     /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
     /// committers so they re-read the clock.
     _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
-    /// Phase 30b (wake points): a commit woke the checkpoint task for the WAL-volume rule and
-    /// its step has not started since (so only the commit that crosses the volume wakes it).
+    /// Set when a commit woke the checkpoint task for the WAL-volume rule and its step has not
+    /// started since (so only the commit that crosses the volume wakes it).
     checkpoint_woken: AtomicBool,
-    /// Phase 30b: rollovers that used a WAL spare when a commit last looked (a change wakes the
-    /// spare task).
+    /// Rollovers that used a WAL spare when a commit last looked (a change wakes the spare
+    /// task).
     spares_seen: AtomicU64,
-    /// Phase 30b (ADR-0042 decision 3): the GC task's due rule (a leaf lock, never held
-    /// across a pass).
+    /// The GC task's due rule (ADR-0042 decision 3; a leaf lock, never held across a pass).
     gc_task: rizzdb_base::sync::Mutex<retention::GcTaskState>,
-    /// Phase 30b (ADR-0042 decision 4): the tasks' unresolved failures.
+    /// The tasks' unresolved failures (ADR-0042 decision 4).
     errors: events::BackgroundErrors,
-    /// Phase 30b: registered with the clock (`Clock::on_advance`): a move notifies every
-    /// index's waits (`wait_until_covered`). Set by `Engine::start`.
+    /// Registered with the clock (`Clock::on_advance`): a move notifies every index's waits
+    /// (`wait_until_covered`). Set by `Engine::start`.
     coverage_clock_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    /// Phase 30b (`Engine::settle`): what the tasks' last steps found.
+    /// What the tasks' last steps found (`Engine::settle`).
     settle: settle::SettleState,
 }
 
-/// [`EngineInner`]'s ordered-index builds (Phase 23, `crate::build`; Phase 29c, criterion 7).
+/// [`EngineInner`]'s ordered-index builds (`crate::build`).
 struct IndexBuilds {
-    /// Phase 23: the ordered-index builds in progress (`crate::build`; a leaf map lock).
+    /// The ordered-index builds in progress (`crate::build`; a leaf map lock).
     builds: std::sync::Mutex<
         std::collections::BTreeMap<
             rizzdb_core::IndexId,
             std::sync::Arc<std::sync::Mutex<build::BuildJob>>,
         >,
     >,
-    /// Phase 23: builds that failed, with the reason `wait_index_ready` returns.
+    /// Builds that failed, with the reason `wait_index_ready` returns.
     build_failures:
         std::sync::Mutex<std::collections::BTreeMap<rizzdb_core::IndexId, rizzdb_core::Error>>,
 }
 
-/// [`EngineInner`]'s test hooks and probes (Phase 29c, criterion 7), in the order the fields
-/// had in it.
+/// [`EngineInner`]'s test hooks and probes.
 #[cfg(feature = "testing")]
 struct Hooks {
     /// **Test only:** runs before every checkpoint chunk read (deterministic interleaving).
@@ -671,15 +661,15 @@ struct Hooks {
     /// **Test only:** runs once in an ordered-index read between its entry read and its row
     /// fetch (`EngineInner::set_index_read_probe`).
     index_read_probe: std::sync::Mutex<Option<CheckpointHook>>,
-    /// Phase 23, **test only:** run before every backfill scan chunk.
+    /// **Test only:** run before every backfill scan chunk.
     build_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
-    /// Phase 23, **test only:** run in an ordered create's drained section just before its
-    /// `CreateIndex` append (review of items 10–11, M-1).
+    /// **Test only:** run in an ordered create's drained section just before its
+    /// `CreateIndex` append.
     create_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
-    /// Phase 30b, **test only:** run in an index drop after its section, before the index
-    /// leaves the maps (review of 30b, D3).
+    /// **Test only:** run in an index drop after its section, before the index leaves the
+    /// maps.
     drop_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
-    /// Phase 26, **test only:** run at each point of a backup (`crate::backup`).
+    /// **Test only:** run at each point of a backup (`crate::backup`).
     backup_hook: std::sync::Mutex<Option<BackupHook>>,
     /// **Test only:** called with `true` right after a checkpoint capture entered the commit
     /// section and with `false` right before it leaves it (`EngineInner::set_capture_probe`).
@@ -690,25 +680,25 @@ struct Hooks {
 type StorageTasks =
     std::sync::Arc<std::sync::Mutex<Option<std::collections::BTreeMap<StorageTask, TaskHandle>>>>;
 
-/// A storage-side task (Phase 13b).
+/// A storage-side task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum StorageTask {
     /// The storage task of an LSM table.
     Table(TableId),
     /// The engine's checkpoint task.
     Checkpoint,
-    /// Prepares preallocated WAL segments (Phase 20 item 4).
+    /// Prepares preallocated WAL segments.
     WalSpare,
-    /// Phase 23: the online build of an ordered index (`crate::build`).
+    /// The online build of an ordered index (`crate::build`).
     Build(rizzdb_core::IndexId),
-    /// Phase 30b: version garbage collection (ADR-0042 decision 3).
+    /// Version garbage collection (ADR-0042 decision 3).
     Gc,
 }
 
-/// Spawns a task into `map` under `key` (Phase 30b): nothing once the map is stopped (`None`,
+/// Spawns a task into `map` under `key`: nothing once the map is stopped (`None`,
 /// `Engine::drop`) or, with `once`, while it holds `key`. The executor's lock is taken with the
-/// map's lock released (the pool's lock is a leaf, spec "Concurrency"); a task spawned while
-/// the map was stopped, or for a `once` key another thread inserted meanwhile, is stopped again.
+/// map's lock released (the pool's lock is a leaf); a task spawned while the map was stopped,
+/// or for a `once` key another thread inserted meanwhile, is stopped again.
 fn spawn_into<K: Ord>(
     map: &std::sync::Mutex<Option<std::collections::BTreeMap<K, TaskHandle>>>,
     key: K,
@@ -799,10 +789,10 @@ impl EngineInner {
         })
     }
 
-    /// The commit section **without draining** (Phase 20 spec, `sequence_section`): for the
-    /// commit's sequence and publish steps and the test getters (`wal_sync_stats`,
-    /// `conflict_table_len`, `subscription_count`). It skips the maintenance priority gate.
-    /// Commits may be in flight (`visible_ts ≤ assigned_ts`). `None` if the mutex is poisoned.
+    /// The commit section **without draining**: for the commit's sequence and publish steps
+    /// and the test getters (`wal_sync_stats`, `conflict_table_len`, `subscription_count`). It
+    /// skips the maintenance priority gate. Commits may be in flight (`visible_ts ≤
+    /// assigned_ts`). `None` if the mutex is poisoned.
     pub(crate) fn sequence_section(&self) -> Option<CommitGuard<'_>> {
         self.lock_section()
     }
@@ -893,10 +883,9 @@ impl EngineInner {
         }
     }
 
-    /// Publishes one sequenced commit (Phase 11 order, unchanged by Phase 20): apply to the
-    /// authorities (an unwind poisons), apply to the attached synchronous representations (an
-    /// unwind disconnects only that one) and advance their coverage, push to the commit stream,
-    /// publish `visible_ts`.
+    /// Publishes one sequenced commit: apply to the authorities (an unwind poisons), apply to
+    /// the attached synchronous representations (an unwind disconnects only that one) and
+    /// advance their coverage, push to the commit stream, publish `visible_ts`.
     fn publish_one(&self, section: &mut CommitGuard<'_>, pending: pipeline::Pending) {
         let pipeline::Pending {
             record,
@@ -964,7 +953,7 @@ impl EngineInner {
     ///
     /// With `times`, adds the time spent in publish steps and in this thread's own leader syncs
     /// to it (measurement only).
-    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+    #[allow(clippy::disallowed_methods)] // measurement only
     pub(crate) fn await_visible(
         &self,
         commit_ts: Timestamp,
@@ -1046,10 +1035,10 @@ impl EngineInner {
         }
     }
 
-    /// A clean close (code review of Phase 20, finding 1a): the drain makes every assigned
-    /// commit durable, then the WAL starts a new empty segment, so the last group of frames
-    /// lies in a segment that is not the last one and admits no tear. A poisoned engine is not
-    /// sealed (`Poisoned`); after an error the next open recovers as after a crash.
+    /// A clean close: the drain makes every assigned commit durable, then the WAL starts a new
+    /// empty segment, so the last group of frames lies in a segment that is not the last one
+    /// and admits no tear. A poisoned engine is not sealed (`Poisoned`); after an error the
+    /// next open recovers as after a crash.
     fn seal_on_close(&self) -> Result<()> {
         debug_assert!(self.close.is_closed(), "sealed only after the close");
         if self.poisoned() {
@@ -1061,10 +1050,10 @@ impl EngineInner {
         section.durable.seal_wal()
     }
 
-    /// The close (`Engine::close` and `Engine::drop`; spec "Close"): the gate's barrier, the
-    /// compaction jobs in memory finished, the tasks stopped and an owned pool shut down (no
-    /// engine lock held while its workers are joined), the WAL sealed. Returns the first error
-    /// of the jobs, then of the seal, then of the background map.
+    /// The close (`Engine::close` and `Engine::drop`): the gate's barrier, the compaction jobs
+    /// in memory finished, the tasks stopped and an owned pool shut down (no engine lock held
+    /// while its workers are joined), the WAL sealed. Returns the first error of the jobs,
+    /// then of the seal, then of the background map.
     fn shut_down(&self) -> Result<()> {
         self.close();
         let mut first: Option<rizzdb_core::Error> = None;
@@ -1112,9 +1101,9 @@ impl EngineInner {
         }
     }
 
-    /// Prepares the next preallocated WAL segment if none is ready (outside every lock;
-    /// Phase 20 item 4). Returns whether it made one; an error is recorded (Phase 30b) and left
-    /// to the rollover, which then creates its segment itself. A storage entry point (nothing after the close).
+    /// Prepares the next preallocated WAL segment if none is ready (outside every lock).
+    /// Returns whether it made one; an error is recorded and left to the rollover, which then
+    /// creates its segment itself. A storage entry point (nothing after the close).
     pub(crate) fn wal_spare_step(&self) -> bool {
         let Ok(_gate) = self.close.enter() else {
             return false;
@@ -1122,8 +1111,8 @@ impl EngineInner {
         let Some(maker) = &self.commit.wal_spare else {
             return false;
         };
-        // Phase 30b (I3): a failure is recorded; a call after which no failure counts clears
-        // it (one skipped by the backoff does not).
+        // I3: a failure is recorded; a call after which no failure counts clears it (one
+        // skipped by the backoff does not).
         match maker.make() {
             Ok(made) => {
                 self.record_success(TaskName::WalSpare, || maker.failures() == 0);
@@ -1181,8 +1170,8 @@ impl EngineInner {
             .map(TaskHandle::waker)
     }
 
-    /// Phase 30b (wake points): wakes storage-side task `key` for new work (nothing without
-    /// it), which `Engine::settle` then waits for ([`EngineInner::note_news`]).
+    /// Wakes storage-side task `key` for new work (nothing without it), which `Engine::settle`
+    /// then waits for ([`EngineInner::note_news`]).
     pub(crate) fn wake_task(&self, key: StorageTask) {
         if let Some(w) = self.storage_waker(key) {
             self.note_news();
@@ -1197,8 +1186,8 @@ impl EngineInner {
         }
     }
 
-    /// Phase 30b: a failing step's retry: wakes task `key` at `at` (the engine's clock), if it
-    /// is in the future. Only on the engine's own pool, which reads the engine's clock; another
+    /// Retries a failing step: wakes task `key` at `at` (the engine's clock), if it is in the
+    /// future. Only on the engine's own pool, which reads the engine's clock; another
     /// executor's clock may have another origin, so its tick retries instead.
     pub(crate) fn wake_task_at(&self, key: StorageTask, at: Option<MonoTime>) {
         let Some(at) = at.filter(|t| *t > self.clock().now()) else {
@@ -1211,7 +1200,7 @@ impl EngineInner {
         }
     }
 
-    /// Phase 30b: wakes representation `rep`'s maintenance task (now, or at `at`).
+    /// Wakes representation `rep`'s maintenance task (now, or at `at`).
     pub(crate) fn wake_rep(&self, rep: RepId, at: Option<MonoTime>) {
         if self.tasks.executor.is_none() || (at.is_some() && !self.tasks.owned_executor) {
             return;
@@ -1248,10 +1237,10 @@ impl EngineInner {
         }
     }
 
-    /// Phase 30b: wakes the storage task of every LSM table that has new storage work since its
-    /// last step (a freeze, an install: [`table::LsmStorage::take_news`]); one atomic load per
-    /// table without. Called with no lock held, after a checkpoint, a DDL statement or a build
-    /// step (which freeze and install outside the table's own task).
+    /// Wakes the storage task of every LSM table that has new storage work since its last step
+    /// (a freeze, an install: [`table::LsmStorage::take_news`]); one atomic load per table
+    /// without. Called with no lock held, after a checkpoint, a DDL statement or a build step
+    /// (which freeze and install outside the table's own task).
     pub(crate) fn wake_storage_news(&self) {
         if self.tasks.executor.is_none() {
             return;
@@ -1263,11 +1252,11 @@ impl EngineInner {
         }
     }
 
-    /// Phase 30b (spec "Wake points", commit): after a commit published, with no lock held:
-    /// wakes the storage task of each written table whose memtable was frozen (by this or an
-    /// earlier publish), the checkpoint task once the WAL appended since the last capture
-    /// crossed `checkpoint_wal_bytes`, and the spare task once a rollover took the spare.
-    /// Atomic loads when nothing is due.
+    /// Wakes background tasks after a commit published, with no lock held: wakes the storage
+    /// task of each written table whose memtable was frozen (by this or an earlier publish),
+    /// the checkpoint task once the WAL appended since the last capture crossed
+    /// `checkpoint_wal_bytes`, and the spare task once a rollover took the spare. Atomic loads
+    /// when nothing is due.
     pub(crate) fn wake_after_commit(&self, written: &[table::LsmStorage]) {
         if self.tasks.executor.is_none() {
             return;
@@ -1371,9 +1360,8 @@ impl EngineInner {
         self.timed_committer_section(true)
     }
 
-    /// The commit section for a transaction's sequence step: the maintenance priority gate
-    /// (kept, Phase 20 implementation notes), then the non-draining acquisition. `None` if the
-    /// mutex is poisoned.
+    /// The commit section for a transaction's sequence step: the maintenance priority gate,
+    /// then the non-draining acquisition. `None` if the mutex is poisoned.
     pub(crate) fn txn_section(&self) -> Option<CommitGuard<'_>> {
         self.priority_gate_wait();
         if !self.locks.enabled() {
@@ -1386,7 +1374,7 @@ impl EngineInner {
     /// [`EngineInner::sequence_section`]), recording its wait for the commit mutex, and
     /// separately the waits that overlapped a maintenance install's section
     /// (`maintenance_holds` odd before the wait, or changed during it; measurement only).
-    #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
+    #[allow(clippy::disallowed_methods)] // measurement only
     fn timed_committer_section(&self, drain: bool) -> Option<CommitGuard<'_>> {
         let holds = &self.reps.sync_stats.maintenance_holds;
         let before = holds.load(std::sync::atomic::Ordering::Acquire);
@@ -1442,9 +1430,9 @@ impl EngineInner {
         self.config.stream_batch_rows.max(1)
     }
 
-    /// The freeze and capture point of a **drained** section (Phase 21 P6, P7): `visible_ts`,
-    /// which equals `assigned_ts` there (debug-asserted), so no sequenced commit is above it
-    /// unpublished. The section guard is the witness that the caller holds the section.
+    /// The freeze and capture point of a **drained** section: `visible_ts`, which equals
+    /// `assigned_ts` there (debug-asserted), so no sequenced commit is above it unpublished.
+    /// The section guard is the witness that the caller holds the section.
     pub(crate) fn drained_visible_ts(&self, section: &CommitGuard<'_>) -> Timestamp {
         let visible = self.visible_ts();
         debug_assert!(
@@ -1455,7 +1443,7 @@ impl EngineInner {
     }
 
     /// Debug builds: a read of table storage outside a `Txn` happens at a snapshot at or below
-    /// `visible_ts` (Phase 21: the coverage upper bound; the per-table checks are gone).
+    /// `visible_ts` (the coverage upper bound).
     pub(crate) fn debug_assert_readable(&self, ts: Timestamp) {
         debug_assert!(
             ts <= self.visible_ts(),

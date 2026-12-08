@@ -1,4 +1,4 @@
-//! Phase 48 (`S2`): zero-dependency `sqllogictest`-style SQL verification corpus across all
+//! Zero-dependency `sqllogictest`-style SQL verification corpus across all
 //! three storage authorities (`Reference`, `Lsm`, `Column`), randomized SQL differential testing
 //! against `rizzdb-model`, and cross-engine SQL differential verification against SQLite 3.
 

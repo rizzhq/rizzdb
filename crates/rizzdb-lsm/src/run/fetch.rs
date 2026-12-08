@@ -112,7 +112,7 @@ impl RunHandle {
 
     /// [`RunHandle::block`] for a scan cursor: a block read from the file is decoded eagerly
     /// and charged in full ([`Block::decode_eager`]), since a scan reads (almost) every value;
-    /// a cached block is returned as cached, lazy or not (Phase 21 review of item 9).
+    /// a cached block is returned as cached, lazy or not.
     ///
     /// # Errors
     ///
@@ -121,11 +121,11 @@ impl RunHandle {
         self.block_as(i, true)
     }
 
-    /// The block a run cursor loads (item A5). An entries run's: [`RunHandle::block_for_scan`].
-    /// A format-2 group: for an `isolated` cursor (compaction and GC inputs) read from the file
-    /// and checked whole, neither looked up nor inserted (coordinator, after the review of
-    /// A3–A4 M3); for a row-read cursor built from the cached checked chunks (keys unpacked,
-    /// rows built on first access), which it shares with point reads.
+    /// The block a run cursor loads. For an entries run: [`RunHandle::block_for_scan`]. For a
+    /// format-2 group: an `isolated` cursor (compaction and GC inputs) reads from the file and
+    /// checks whole, neither looking up nor inserting in the cache; a row-read cursor builds
+    /// from the cached checked chunks (keys unpacked, rows built on first access), which it
+    /// shares with point reads.
     pub(super) fn block_for_cursor(&self, i: usize, isolated: bool) -> Result<Arc<Block>> {
         if !self.grouped() {
             if isolated && self.tree == Tree::Rows {
@@ -188,10 +188,10 @@ impl RunHandle {
 
     fn block_as(&self, i: usize, eager: bool) -> Result<Arc<Block>> {
         if self.grouped() {
-            // Phase 25a item A5: the cache holds a format-2 run's chunks, never a decoded
-            // group. A group read as a block (run cursors: compactions, GC, row reads; and
-            // tests) is read from the file and checked whole, neither looked up nor inserted
-            // (coordinator, review of A3–A4 M3: cursors are isolated from the cache).
+            // The cache holds a format-2 run's chunks, never a decoded group. A group read as a
+            // block (run cursors: compactions, GC, row reads; and tests) is read from the file
+            // and checked whole, neither looked up nor inserted (cursors are isolated from the
+            // cache).
             return Ok(Arc::new(self.read_block_as(i, eager)?));
         }
         let offset = self.index.entry(i).offset;
@@ -208,7 +208,7 @@ impl RunHandle {
     }
 
     /// Chunk `c` of group `g`, cached or read, fully checked and inserted (point reads,
-    /// `multi_get` and fetches; item A5). Counted in `CacheStats::chunks_read`.
+    /// `multi_get` and fetches). Counted in `CacheStats::chunks_read`.
     ///
     /// # Errors
     ///
@@ -237,8 +237,8 @@ impl RunHandle {
     }
 
     /// Without inserting: the cached chunk through `peek`, else read and structurally checked
-    /// (scans; Phase 15 decision 8). Not counted in `CacheStats::chunks_read` (the point
-    /// path's): a scan counts its chunks in `ScanStats::chunks_read`.
+    /// (for scan-resistant scans). Not counted in `CacheStats::chunks_read` (the point path's):
+    /// a scan counts its chunks in `ScanStats::chunks_read`.
     ///
     /// # Errors
     ///
@@ -931,8 +931,7 @@ impl RunHandle {
     }
 
     /// Group `i`'s raw bytes with its directory entry (G1 for its length), read from the file
-    /// without the cache (Phase 15 decision 8; item A5: the cache holds chunks, not groups).
-    /// Column runs only.
+    /// without the cache (the cache holds chunks, not groups). Column runs only.
     pub fn read_raw(&self, i: usize) -> Result<RawGroup> {
         let e = self.index.entry(i);
         let corrupt = |reason: String| Error::StorageCorrupted {
@@ -961,8 +960,8 @@ impl RunHandle {
             })
     }
 
-    /// Block `i`'s first and last entries against the run (13b's checks, rule C4): the last is
-    /// the index entry's, the first follows the previous block's last, block 0 starts at
+    /// Checks block `i`'s first and last entries against the run (rule C4): the last is the
+    /// index entry's, the first follows the previous block's last, and block 0 starts at
     /// `min_key` (the last block's last key is `max_key` through the index, checked at open).
     fn check_bounds(
         &self,
@@ -985,10 +984,9 @@ impl RunHandle {
         Ok(())
     }
 
-    /// Phase 23: whether an index tree's run may hold an entry starting with `prefix` (a
-    /// tuple prefix; `hash` is [`key_hash`]`(prefix)`): its key range reaches keys with the
-    /// prefix and its filter, over the entries' prefixes, passes it (counted as a filter
-    /// probe).
+    /// Whether an index tree's run may hold an entry starting with `prefix` (a tuple prefix;
+    /// `hash` is [`key_hash`]`(prefix)`): its key range reaches keys with the prefix and its
+    /// filter, over the entries' prefixes, passes it (counted as a filter probe).
     pub fn may_contain_prefix(&self, prefix: &[u8], hash: u64) -> bool {
         let p = &self.props;
         if *p.max_key < *prefix || (*p.min_key > *prefix && !p.min_key.starts_with(prefix)) {
@@ -1015,8 +1013,8 @@ impl RunHandle {
         }
     }
 
-    /// Reads data block `i` into a buffer of its index length (one read into the caller's
-    /// buffer, Phase 21: no intermediate copy).
+    /// Reads data block `i` into a buffer of its index length (one read directly into the
+    /// caller's buffer, with no intermediate copy).
     fn read_block_bytes(&self, i: usize) -> Result<Vec<u8>> {
         let e = self.index.entry(i);
         let mut bytes = vec![0; e.len as usize];
@@ -1267,9 +1265,9 @@ impl RunHandle {
         Ok(self.get_as(key, hash, at, false, None)?.map(|(_, v)| v))
     }
 
-    /// Like [`RunHandle::get_value`], but decodes only the requested column `slots` (Phase 37):
-    /// a format-2 (column-primary) run reads only those slot chunks, and a format-1 (row-primary)
-    /// block decodes only those slots into a [`sparse_row`] without allocating unused columns.
+    /// Like [`RunHandle::get_value`], but decodes only the requested column `slots`: a format-2
+    /// (column-primary) run reads only those slot chunks, and a format-1 (row-primary) block
+    /// decodes only those slots into a [`sparse_row`] without allocating unused columns.
     ///
     /// # Errors
     ///
@@ -1534,14 +1532,14 @@ impl RunHandle {
         Ok(())
     }
 
-    /// The batched point read of a run (Phase 21 item 7): for each `pending` index `k` (keys
-    /// ascending), the newest entry of `keys[k]` at or below `at`, stored in `out[k]`; keys
-    /// without one are left `None`. Each key is checked against the key range and the Bloom
-    /// filter (counted as in [`RunHandle::get`], skipped when the key falls inside the block
-    /// already held); the index search gallops forward from the previous key's block and each
-    /// needed block is touched once (prefetched in parallel via `read_many` when supported, or
-    /// hinted ahead otherwise). With `slots`, a put of the row tree is decoded projected
-    /// ([`Block::value_columns`], packed by [`sparse_row`]).
+    /// The batched point read of a run: for each `pending` index `k` (keys ascending), the newest
+    /// entry of `keys[k]` at or below `at`, stored in `out[k]`; keys without one are left `None`.
+    /// Each key is checked against the key range and the Bloom filter (counted as in
+    /// [`RunHandle::get`], skipped when the key falls inside the block already held); the index
+    /// search gallops forward from the previous key's block and each needed block is touched once
+    /// (prefetched in parallel via `read_many` when supported, or hinted ahead otherwise). With
+    /// `slots`, a put of the row tree is decoded projected ([`Block::value_columns`], packed by
+    /// [`sparse_row`]).
     ///
     /// # Errors
     ///
@@ -1944,9 +1942,8 @@ pub enum FetchSearch {
     Linear,
 }
 
-// Phase 29a (criterion 4): the two test hooks below exist only with the `testing` feature;
-// their call sites go through `fetch_search` and `count_row_materialized`, which without it
-// return the rule and do nothing.
+// The two test hooks below exist only with the `testing` feature; their call sites go through
+// `fetch_search` and `count_row_materialized`, which without it return the rule and do nothing.
 #[cfg(feature = "testing")]
 thread_local! {
     static FETCH_SEARCH: std::cell::Cell<FetchSearch> = const {

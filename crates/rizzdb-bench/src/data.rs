@@ -1,4 +1,4 @@
-//! The experiment table and its generator (Phase 7 spec, "Data").
+//! The experiment table and its generator.
 
 use std::sync::Arc;
 

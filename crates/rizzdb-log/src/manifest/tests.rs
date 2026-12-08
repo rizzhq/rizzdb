@@ -1,4 +1,4 @@
-//! Manifest codec tests (Phase 13a test plan, "Manifest v2 codec").
+//! Manifest v2 codec tests.
 
 use super::*;
 use crate::sim::SimVfs;
@@ -121,7 +121,7 @@ fn component(large: bool, max_runs: usize) -> impl Strategy<Value = TableCompone
             any::<u64>(),
             tree(replay_from, large, max_runs),
             tree(replay_from, large, max_runs),
-            // Phase 23: up to one index tree, in either state.
+            // Up to one index tree, in either state.
             proptest::option::of((tree(replay_from, large, max_runs), any::<bool>())),
         )
             .prop_map(move |(next_sequence, live_bytes, rows, keys, index)| {
@@ -232,7 +232,7 @@ fn manifest(large: bool, max_tables: usize, max_runs: usize) -> impl Strategy<Va
                     derived: derived
                         .into_iter()
                         .map(|((index, id), mut s)| {
-                            // Phase 25b: the second half of the ids in place of projections.
+                            // Use the second half of the ids for the second group of indexes.
                             let k = RepKey::Index(IndexId::new(if index { id } else { id + 64 }));
                             if let DerivedState::Persisted(e) = &mut s {
                                 e.replay_from = e.replay_from.min(Timestamp::new(checkpoint_ts));
@@ -523,7 +523,7 @@ fn byte_level_rules_are_named() {
     let mut bad = good.clone();
     *bad.last_mut().unwrap() ^= 1;
     rejects(&bad, "CRC mismatch");
-    // Phase 29a: a format byte 1–7 or above 8 is refused on the magic alone, its CRC valid or
+    // A format byte 1–7 or above 8 is refused on the magic alone, its CRC valid or
     // not; 0 only with a valid CRC over the whole file, else it is torn
     // (`unknown_versions_are_unsupported_not_invalid`).
     for format in [0, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
@@ -626,12 +626,12 @@ fn byte_level_rules_are_named() {
     let mut p = split(&m);
     p.entries[3].2[0] = 3;
     rejects(&join(&p), "entry 3: derived entry: unknown rep 3");
-    // Phase 25b (exit 11): rep 1, a column projection's key before Phase 25b, is a broken rule.
+    // rep 1 (a removed column projection, ADR-0035) is a broken rule.
     let mut p = split(&m);
     p.entries[3].2[0] = 1;
     rejects(
         &join(&p),
-        "entry 3: derived entry: rep 1 (a column projection, before Phase 25b)",
+        "entry 3: derived entry: rep 1 (removed column projection, ADR-0035)",
     );
     assert!(matches!(
         ManifestV2::decode_outcome(&manifest_name(5), &join(&p)),
@@ -763,7 +763,7 @@ fn newest_valid_manifest_skips_only_torn_files() {
         let mut f = vfs.create(&manifest_name(n)).unwrap();
         f.append(bytes).unwrap();
     };
-    // 1: an older format (Phase 29a: the format byte patched, refused on the magic alone).
+    // 1: an older format (the format byte patched, refused on the magic alone).
     let mut v1 = base();
     v1.n = 1;
     let mut v1 = v1.encode(SALT).unwrap();
@@ -783,7 +783,7 @@ fn newest_valid_manifest_skips_only_torn_files() {
     write(4, &bytes[..bytes.len() - 1]);
 
     let found = |vfs: &SimVfs| newest_valid_manifest(vfs, &vfs.list().unwrap()).unwrap();
-    // Phase 26 (finding M9): the CRC-valid broken snapshot is corruption, not a fallback.
+    // The CRC-valid broken snapshot is corruption, not a fallback.
     match newest_valid_manifest(&vfs, &vfs.list().unwrap()) {
         Err(Error::CheckpointCorrupted { file, reason }) => {
             assert_eq!(file, manifest_name(3));
@@ -797,7 +797,7 @@ fn newest_valid_manifest_skips_only_torn_files() {
     assert_eq!(m, v2.clone());
     assert_eq!((m.n, m.checkpoint_ts), (2, Timestamp::new(10)));
     vfs.remove(&manifest_name(2)).unwrap();
-    // Phase 29a: an older format is refused, never chosen or skipped.
+    // An older format is refused, never chosen or skipped.
     match newest_valid_manifest(&vfs, &vfs.list().unwrap()) {
         Err(Error::UnsupportedFormat {
             file,
@@ -832,7 +832,7 @@ fn large_key_manifest_rejects_truncations_and_bit_flips() {
     }
 }
 
-/// Phase 26: a file above 64 MiB is never written (a roll comes first), so it is corruption,
+/// A file above 64 MiB is never written (a roll comes first), so it is corruption,
 /// reported unread, not a fallback.
 #[test]
 fn oversized_manifest_is_corruption_unread() {
@@ -864,10 +864,10 @@ fn oversized_manifest_is_corruption_unread() {
     );
 }
 
-/// Phase 29a: the manifest magic with a format byte 1–7 or above 8 is `UnsupportedFormat` on the
+/// The manifest magic with a format byte 1–7 or above 8 is `UnsupportedFormat` on the
 /// magic alone, its CRC valid or not (older formats included: never a fallback), and with
-/// format byte 0 only when the CRC over the whole file is valid (else torn, as before the
-/// phase); a CRC-valid format 8 snapshot with an unknown entry kind or `kind_version` (a newer
+/// format byte 0 only when the CRC over the whole file is valid (else torn); a CRC-valid
+/// format 8 snapshot with an unknown entry kind or `kind_version` (a newer
 /// binary's) is `Unsupported`. Both are unsupported, not invalid: `newest_valid_manifest` fails
 /// instead of falling back.
 #[test]
@@ -901,12 +901,12 @@ fn unknown_versions_are_unsupported_not_invalid() {
     let mut p = split(&m);
     p.entries[4].0 = 9;
     cases.push((join(&p), newer("entry 4: unknown kind 9")));
-    // Phase 14: kind 5 is known; the next kind is a newer binary's.
+    // Kind 5 is known; the next kind is a newer binary's.
     let mut p = split(&m);
     p.entries[4].0 = 6;
     cases.push((join(&p), newer("entry 4: unknown kind 6")));
     // A derived entry with an unknown `rep` (kind 4 or 5) or an unknown kind 4 `state` is a
-    // newer binary's too (review of Phase 14 item 3, L2).
+    // newer binary's too.
     let mut p = split(&m);
     p.entries[3].2[0] = 3;
     cases.push((join(&p), newer("entry 3: derived entry: unknown rep 3")));
@@ -946,7 +946,7 @@ fn unknown_versions_are_unsupported_not_invalid() {
         ManifestV2::decode_outcome(&name, &bad),
         ManifestDecode::Invalid(_)
     ));
-    // Byte 7 = 0 with an invalid CRC over the whole file is torn, as before Phase 29a (the
+    // Byte 7 = 0 with an invalid CRC over the whole file is torn (the
     // magic's bytes 5 and 6 are zero, so the magic's first bytes followed by zeros look like
     // it): the real file patched, and the magic's first five bytes followed by zeros.
     let mut zero = good.clone();
@@ -971,7 +971,7 @@ fn unknown_versions_are_unsupported_not_invalid() {
     );
 }
 
-// ---- kind 5: persisted derived entries (Phase 14) --------------------------------------------
+// ---- kind 5: persisted derived entries -------------------------------------------------------
 
 fn persisted(at: u64, id: u64) -> DerivedState {
     DerivedState::Persisted(DerivedEntry {

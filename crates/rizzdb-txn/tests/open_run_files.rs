@@ -1,4 +1,4 @@
-//! Phase 65 (ISS-0031, ADR-0043): an engine keeps at most `LsmConfig::max_open_runs` run files
+//! Bounded open run files (ADR-0043): an engine keeps at most `LsmConfig::max_open_runs` run files
 //! open; reads of the runs it closed reopen them, and every row stays readable, also after a
 //! reopen of the database.
 

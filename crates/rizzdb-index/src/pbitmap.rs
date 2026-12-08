@@ -1,4 +1,4 @@
-//! Persistent `u64` bitmap (Phase 11 spec, "Index on a persistent root"): values chunked by
+//! Persistent `u64` bitmap: values chunked by
 //! 2^16, one roaring container per chunk, chunks shared through `Arc` in a [`PMap`]. Cloning is
 //! O(1); an insert or removal copies the shared map nodes on one path and at most one
 //! container (≤ 8 KiB). `RoaringTreemap` cannot share containers between bitmaps, hence this
@@ -165,25 +165,25 @@ impl PBitmap {
         })
     }
 
-    /// `|self ∪ other|` without materializing the union (Phase 49).
+    /// `|self ∪ other|` without materializing the union.
     #[inline]
     pub fn or_len(&self, other: &PBitmap) -> u64 {
         self.len + other.len - self.and_len(other)
     }
 
-    /// `|self △ other|` without materializing the symmetric difference (Phase 49).
+    /// `|self △ other|` without materializing the symmetric difference.
     #[inline]
     pub fn xor_len(&self, other: &PBitmap) -> u64 {
         self.len + other.len - 2 * self.and_len(other)
     }
 
-    /// `|self \ other|` without materializing the difference (Phase 49).
+    /// `|self \ other|` without materializing the difference.
     #[inline]
     pub fn andnot_len(&self, other: &PBitmap) -> u64 {
         self.len - self.and_len(other)
     }
 
-    /// Materializes `self ∩ other` (Phase 49).
+    /// Materializes `self ∩ other`.
     pub fn and(&self, other: &PBitmap) -> PBitmap {
         let mut out = PBitmap::new();
         for (hi, a, b) in self.chunk_pairs(other) {
@@ -201,7 +201,7 @@ impl PBitmap {
         out
     }
 
-    /// Materializes `self ∪ other` (Phase 49).
+    /// Materializes `self ∪ other`.
     pub fn or(&self, other: &PBitmap) -> PBitmap {
         let mut out = PBitmap::new();
         let mut ia = self.chunks.iter().peekable();
@@ -248,7 +248,7 @@ impl PBitmap {
         out
     }
 
-    /// Materializes `self △ other` (symmetric difference, Phase 49).
+    /// Materializes `self △ other` (symmetric difference).
     pub fn xor(&self, other: &PBitmap) -> PBitmap {
         let mut out = PBitmap::new();
         let mut ia = self.chunks.iter().peekable();
@@ -294,7 +294,7 @@ impl PBitmap {
         out
     }
 
-    /// Materializes `self \ other` (`self AND NOT other`, Phase 49).
+    /// Materializes `self \ other` (`self AND NOT other`).
     pub fn andnot(&self, other: &PBitmap) -> PBitmap {
         let mut out = PBitmap::new();
         for (&hi, a) in self.chunks.iter() {
@@ -317,13 +317,13 @@ impl PBitmap {
     }
 
     /// The chunks in ascending key order: `(seq >> 16, the values seq & 0xFFFF)` (the index
-    /// file's layout, Phase 14).
+    /// file's layout).
     pub fn chunks(&self) -> impl Iterator<Item = (u64, &RoaringBitmap)> + '_ {
         self.chunks.iter().map(|(hi, c)| (*hi, &**c))
     }
 
     /// Serializes chunk `hi` into roaring portable bytes, returning `(chunk_len, bytes)` if the
-    /// chunk is present (Phase 50).
+    /// chunk is present.
     pub fn chunk_bytes(&self, hi: u64) -> Option<(u64, Vec<u8>)> {
         let c = self.chunks.get(&hi)?;
         let mut buf = Vec::with_capacity(c.serialized_size());
@@ -332,7 +332,7 @@ impl PBitmap {
         Some((c.len(), buf))
     }
 
-    /// Inserts or replaces chunk `hi` from roaring portable bytes (Phase 50).
+    /// Inserts or replaces chunk `hi` from roaring portable bytes.
     ///
     /// # Errors
     ///
@@ -362,7 +362,7 @@ impl PBitmap {
         self.chunks.len()
     }
 
-    /// Appends a decoded chunk (the index file loader, Phase 14).
+    /// Appends a decoded chunk (used by the index file loader).
     ///
     /// # Panics
     ///
@@ -383,7 +383,7 @@ impl PBitmap {
         self.chunks.insert(key, Arc::new(chunk));
     }
 
-    /// Heap bytes (estimate, Phase 14 `representation_bytes`): the chunk map's nodes, and per
+    /// Heap bytes (estimate, for `representation_bytes`): the chunk map's nodes, and per
     /// chunk its `Arc<RoaringBitmap>` allocation, its container vector (about 32 bytes per
     /// container slot, at least four slots as a vector grows) and its containers' stores
     /// (array stores by capacity, 2 bytes per slot; bitmap stores 8 KiB). O(chunks).
@@ -432,7 +432,7 @@ impl fmt::Debug for PBitmap {
     }
 }
 
-/// Phase 66: [`Candidates`] prepared for many [`DenseCandidates::and_len`] calls (a facet
+/// [`Candidates`] prepared for many [`DenseCandidates::and_len`] calls (a facet
 /// request's clean counts: one `E` against every value bitmap of a position). A sparse chunk
 /// of `E` (an array container, at most [`DENSE_PROBE`] values) is also kept as its complement
 /// in the chunk, `ē` (at least 61,440 values, so a bitmap container), and a value chunk `c` of
@@ -497,11 +497,11 @@ impl DenseCandidates {
     }
 }
 
-/// Phase 24 (ADR-0032, "Filtered counts"): a transient set of row sequences, chunked like
-/// [`PBitmap`] (chunk key `seq >> 16` → one `RoaringBitmap` of `seq & 0xFFFF`), owned by one
-/// read and never published, so it needs no sharing: the unions and intersections of a facet
-/// request's conditions, the set `X` of rows to recheck, and their differences. Invariant: no
-/// chunk is empty.
+/// A transient set of row sequences (ADR-0032, "Filtered counts"), chunked like [`PBitmap`]
+/// (chunk key `seq >> 16` → one `RoaringBitmap` of `seq & 0xFFFF`), owned by one read and never
+/// published, so it needs no sharing: the unions and intersections of a facet request's
+/// conditions, the set `X` of rows to recheck, and their differences. Invariant: no chunk is
+/// empty.
 #[derive(Clone, Default, PartialEq)]
 pub struct Candidates {
     chunks: std::collections::BTreeMap<u64, RoaringBitmap>,
@@ -524,15 +524,14 @@ impl Candidates {
         out
     }
 
-    /// Phase 63: the set of `ids` (a full-text match's document ids, row sequences below
-    /// 2^32).
+    /// The set of `ids` (a full-text match's document ids, row sequences below 2^32).
     pub fn from_u32(ids: &RoaringBitmap) -> Self {
         let mut chunks: std::collections::BTreeMap<u64, RoaringBitmap> =
             std::collections::BTreeMap::new();
         let (Some(min), Some(max)) = (ids.min(), ids.max()) else {
             return Self { chunks };
         };
-        // Phase 68: each chunk built at once from its ascending ids (a per-id map lookup and
+        // Each chunk is built at once from its ascending ids (a per-id map lookup and
         // push cost ~10 ms for a 170k-row match).
         for hi in (min >> 16)..=(max >> 16) {
             let base = hi << 16;
@@ -545,9 +544,8 @@ impl Candidates {
         Self { chunks }
     }
 
-    /// Phase 66 (ISS-0035): the set of `seqs`, ascending (an ordered index range's rows in `RowId`
-    /// order): each chunk built at once from its sorted values. A value out of order is
-    /// inserted, not appended.
+    /// The set of `seqs`, ascending (an ordered index range's rows in `RowId` order): each chunk
+    /// is built at once from its sorted values. A value out of order is inserted, not appended.
     pub fn from_sorted(seqs: impl IntoIterator<Item = u64>) -> Self {
         let mut out = Self::new();
         let mut hi_now = None;
@@ -576,7 +574,7 @@ impl Candidates {
         out
     }
 
-    /// Phase 63: the sequences below 2^32 as one `RoaringBitmap` (a full-text filter).
+    /// The sequences below 2^32 as one `RoaringBitmap` (a full-text filter).
     pub fn to_u32(&self) -> RoaringBitmap {
         let mut out = RoaringBitmap::new();
         for (hi, c) in self.chunks.range(..1 << 16) {
@@ -777,8 +775,7 @@ mod tests {
         #![proptest_config(ProptestConfig { cases: 256, ..rizzdb_seed::proptest_config() })]
 
         /// `PBitmap` equals `RoaringTreemap` on random operations around chunk boundaries;
-        /// emptied chunks leave the map (`check_invariants`) and `len` stays exact (Phase 11
-        /// spec, test plan; exit criterion 4).
+        /// emptied chunks leave the map (`check_invariants`) and `len` stays exact.
         #[test]
         fn matches_roaring_treemap(ops in ops(), probes in prop::collection::vec(value(), 8)) {
             let (b, model) = build(&ops);
@@ -898,10 +895,9 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 256, ..rizzdb_seed::proptest_config() })]
 
-        /// Phase 24 item 6a: `Candidates` equals `BTreeSet` for `or_of` (over persistent
-        /// bitmaps, some sharing chunks), `and`, `and_not`, `or`, `len`, `contains`, `iter`,
-        /// and `and_len` against a `PBitmap`, with values around chunk boundaries; no result
-        /// holds an empty chunk.
+        /// `Candidates` equals `BTreeSet` for `or_of` (over persistent bitmaps, some sharing
+        /// chunks), `and`, `and_not`, `or`, `len`, `contains`, `iter`, and `and_len` against a
+        /// `PBitmap`, with values around chunk boundaries; no result holds an empty chunk.
         #[test]
         fn candidates_match_btreeset(
             a in ops(),
@@ -931,7 +927,7 @@ mod tests {
             check_candidates(&x.and_not(&y), &sx.difference(&sb).copied().collect());
             check_candidates(&y.and_not(&x), &sb.difference(&sx).copied().collect());
             check_candidates(&x.or(&y), &sx.union(&sb).copied().collect());
-            // Phase 66: the dense form counts the same, and `from_sorted` builds the same set.
+            // The dense form counts the same, and `from_sorted` builds the same set.
             let (dx, dor) = (DenseCandidates::new(&x), DenseCandidates::new(&or_of));
             check_candidates(&Candidates::from_sorted(sx.iter().copied()), &sx);
             for p in [&pa, &pb, &pab] {
@@ -949,8 +945,8 @@ mod tests {
         }
     }
 
-    /// Phase 24 item 6a: an intersection or difference that empties a chunk drops it, and a
-    /// set over many chunks counts against a bitmap of few (both walk orders of `and_len`).
+    /// An intersection or difference that empties a chunk drops it, and a set over many chunks
+    /// counts against a bitmap of few (both walk orders of `and_len`).
     #[test]
     fn candidates_drop_emptied_chunks() {
         let mut p = PBitmap::new();
@@ -1045,8 +1041,8 @@ mod tests {
         assert_eq!(a.andnot_len(&a), 0);
     }
 
-    /// Phase 66: sparse and dense chunks on both sides (array and bitmap containers): the
-    /// dense form counts like `Candidates::and_len`.
+    /// Sparse and dense chunks on both sides (array and bitmap containers): the dense form
+    /// counts like `Candidates::and_len`.
     #[test]
     fn dense_candidates_count_sparse_and_dense_chunks() {
         let e = Candidates::from_sorted(

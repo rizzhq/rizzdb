@@ -1,4 +1,4 @@
-//! WAL segments: writer and reader (ADR-0002, ADR-0018; Phase 1 spec, "WAL"; Phase 9 spec).
+//! WAL segments: writer and reader (ADR-0002, ADR-0018).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,14 +21,14 @@ pub const MAX_RECORD: usize = 16 * 1024 * 1024;
 pub const SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
 /// Segment format this binary writes and reads (ADR-0018; frames carry `synced_through`, ADR
 /// 0023 decision 5; ADR-0033). A segment of any other format is refused with
-/// `Error::UnsupportedFormat`, never read (Phase 29a: one classifier, `segment_format_error`).
+/// `Error::UnsupportedFormat`, never read (via one classifier, `segment_format_error`).
 pub const SEGMENT_FORMAT: u8 = 6;
 /// Header length: magic, format byte, `first_commit_ts`, `salt` and `header_crc`.
 pub const HEADER_LEN: usize = 28;
 /// Frame header: `len`, `crc`, `synced_through`.
 const FRAME_HEADER: usize = 16;
 
-/// A valid segment header (Phase 9 spec, "Segment header").
+/// A valid segment header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentHeader {
     /// Segment format: [`SEGMENT_FORMAT`] in every header this binary writes or parses.
@@ -96,7 +96,7 @@ impl SegmentHeader {
     }
 }
 
-/// The class of a segment's first bytes (Phase 29a spec, "Format check"): one classifier, which
+/// The class of a segment's first bytes: one classifier, which
 /// every reader runs before the name and contiguity checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SegmentClass {
@@ -139,7 +139,7 @@ fn classify(data: &[u8]) -> SegmentClass {
 }
 
 /// The `UnsupportedFormat` error of segment `name` if its first bytes (`data`, at least the
-/// header's 28 when the segment has them) are of another format (Phase 29a): an older (2 to
+/// header's 28 when the segment has them) are of another format: an older (2 to
 /// 5), newer (above 6) or P0 (1) format byte. `None` for a current or an invalid header.
 pub(crate) fn segment_format_error(name: &str, data: &[u8]) -> Option<Error> {
     match classify(data) {
@@ -154,7 +154,7 @@ pub(crate) fn segment_format_error(name: &str, data: &[u8]) -> Option<Error> {
 }
 
 /// The `UnsupportedFormat` error of a CRC-valid frame of segment `name` whose payload format
-/// byte (its first) is not [`FORMAT_VERSION`] (Phase 29a), checked after the frame's CRC.
+/// byte (its first) is not [`FORMAT_VERSION`], checked after the frame's CRC.
 fn payload_format_error(name: &str, payload: &[u8]) -> Option<Error> {
     let found = *payload.first()?;
     (found != FORMAT_VERSION).then(|| Error::UnsupportedFormat {
@@ -190,7 +190,7 @@ pub fn list_segments(vfs: &dyn Vfs) -> Result<Vec<(Timestamp, String)>> {
     Ok(segments)
 }
 
-/// The WAL segments of a database in memory (Phase 26, ADR-0036 decision 6), sorted by
+/// The WAL segments of a database in memory (ADR-0036 decision 6), sorted by
 /// `first_commit_ts`: seeded by the writer's listing at create or recovery, appended at each
 /// rollover, and pruned by [`crate::Checkpointer::cleanup`], which deletes covered segments
 /// from it instead of listing the directory. A leaf lock: every hold is O(segments) at most,
@@ -214,7 +214,7 @@ impl SegmentList {
         self.lock().clone()
     }
 
-    /// How many segments the list holds (Phase 30b: WAL retained, measurement).
+    /// How many segments the list holds (WAL retained, measurement).
     pub fn count(&self) -> usize {
         self.lock().len()
     }
@@ -264,7 +264,7 @@ fn checked_frame<'d>(
     Some((payload, FRAME_HEADER + len, Timestamp::new(synced)))
 }
 
-/// Phase 65 (ISS-0031): where segment `name`'s frames end, by their `len` fields alone (no CRC
+/// Where segment `name`'s frames end, by their `len` fields alone (no CRC
 /// or decode; recovery checks them): the offset after the last frame that fits in the file,
 /// before a zero `len` (a preallocated segment's zero tail) or a frame running past the end.
 /// The whole length for a segment without a current header, which the caller keeps whole. An
@@ -306,8 +306,8 @@ pub fn frames_end(vfs: &dyn Vfs, name: &str) -> Result<u64> {
     Ok(pos)
 }
 
-/// Whether a segment's bytes may hold acknowledged data, by its class ([`classify`], Phase
-/// 29a): a current header followed by a CRC-valid frame (not decoded: any payload format,
+/// Whether a segment's bytes may hold acknowledged data, by its class ([`classify`]): a current
+/// header followed by a CRC-valid frame (not decoded: any payload format,
 /// [`valid_frame_after`]); an older or newer segment, whatever follows (a header-only or
 /// preallocated one too); a P0 segment (byte 7 = 1) with a non-zero byte after its 16-byte
 /// header; an invalid header that is not a torn empty segment (non-zero bytes after the header
@@ -325,7 +325,7 @@ pub(crate) fn segment_holds_data(data: &[u8]) -> bool {
 
 /// Cheap pre-filter before the CRC: whether a frame starting at `pos` could hold a record after
 /// `last_ts`. Byte 1 of the payload is a known kind, byte 2 a known `kind_version`, `commit_ts`
-/// at 3 (minimum payload 11 bytes). Byte 0, the payload format, is not filtered (Phase 29a): a
+/// at 3 (minimum payload 11 bytes). Byte 0, the payload format, is not filtered: a
 /// CRC-valid frame of any payload format holds data, and the reader refuses one of another
 /// format.
 fn plausible_frame(data: &[u8], pos: usize, last_ts: Timestamp) -> bool {
@@ -347,8 +347,7 @@ fn plausible_frame(data: &[u8], pos: usize, last_ts: Timestamp) -> bool {
 /// Whether any CRC-valid frame of a segment with `header` starts at or after `from`,
 /// considering only frames whose record could follow `last_ts`. The record is not decoded: a
 /// frame of another payload format holds an older or a newer database's acknowledged data, and
-/// one of this format that does not decode is corruption, which [`read_wal`] reports (Phase 25b
-/// review of B4, M1).
+/// one of this format that does not decode is corruption, which [`read_wal`] reports.
 fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp, header: &SegmentHeader) -> bool {
     (from..data.len()).any(|pos| {
         plausible_frame(data, pos, last_ts) && checked_frame(data, pos, header).is_some()
@@ -361,7 +360,7 @@ fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp, header: &Segm
 /// (frame N + 1 was never known durable when they were appended); `None` otherwise
 /// (corruption). A CRC-valid frame after the tear that does not decode is corruption too, and
 /// one of another payload format is `UnsupportedFormat` naming segment `name` (`Err`), as at the
-/// frame position itself (Phase 25b review of B4, L1; Phase 29a).
+/// frame position itself.
 fn torn_group(
     name: &str,
     data: &[u8],
@@ -399,8 +398,7 @@ fn torn_group(
 /// Whether a segment whose header is invalid can be a torn empty last segment: every byte after
 /// the header area is zero, since the writer syncs the header before appending any frame.
 /// The area is 28 bytes, or 16 when byte 7 is 1 (a P0 header's length; with the magic such a
-/// segment is P0, never invalid, so this is the area of a header without the magic, as before
-/// Phase 29a).
+/// segment is P0, never invalid, so this is the area of a header without the magic).
 fn torn_header(data: &[u8]) -> bool {
     let area = if data.get(7) == Some(&1) {
         16
@@ -469,8 +467,8 @@ pub struct WalSegment {
     pub lost_after_tear: u64,
 }
 
-/// The WAL as a segment iterator (Phase 13a spec, recovery step 3: replay memory is one
-/// segment): the Phase 1/9 header, frame, density, torn-tail and format rules of [`read_wal`],
+/// The WAL as a segment iterator (replay memory is bounded to one segment): the header,
+/// frame, density, torn-tail and format rules of [`read_wal`],
 /// applied one segment at a time. Segments whose every record is at or below `after` are
 /// skipped unread.
 pub struct WalReader<'a> {
@@ -512,7 +510,7 @@ impl<'a> WalReader<'a> {
     /// not a torn tail, invalid frame before a valid one that is not an accepted torn group, a
     /// gap, a CRC-valid frame that does not decode); `UnsupportedFormat` naming the segment for a
     /// segment of another format it must read (covered ones are skipped unread) or a CRC-valid
-    /// frame of another payload format (Phase 29a); I/O errors. After an error the reader yields
+    /// frame of another payload format; I/O errors. After an error the reader yields
     /// nothing more.
     pub fn next_segment(&mut self) -> Result<Option<WalSegment>> {
         if self.done {
@@ -536,7 +534,7 @@ impl<'a> WalReader<'a> {
             }
             let (name_ts, name) = self.segments[i].clone();
             let data = self.vfs.open(&name)?.read_all()?;
-            // Phase 29a: the classifier first, before the name and contiguity checks.
+            // Run the format classifier first, before the name and contiguity checks.
             if let Some(e) = segment_format_error(&name, &data) {
                 return Err(e);
             }
@@ -582,19 +580,18 @@ impl<'a> WalReader<'a> {
             let mut seg_next = name_ts;
             let mut pos = HEADER_LEN;
             while pos < data.len() {
-                // Phase 20 exit 6: a preallocated segment's zero tail (or zeros a crash left
+                // A preallocated segment's zero tail (or zeros a crash left
                 // past the written frames) is the end of the log, in any segment: neither a tear
                 // nor corruption. A missing frame still breaks density at the next segment.
                 if data[pos..].iter().all(|b| *b == 0) {
                     break;
                 }
                 if let Some((payload, len, _)) = checked_frame(&data, pos, &header) {
-                    // Phase 29a: a CRC-valid frame of another payload format is refused, not
-                    // decoded.
+                    // A CRC-valid frame of another payload format is refused, not decoded.
                     if let Some(e) = payload_format_error(&name, payload) {
                         return Err(e);
                     }
-                    // Phase 25b (exit 11): any other CRC-valid frame that does not decode
+                    // Any other CRC-valid frame that does not decode
                     // (catalog change tags 1 and 7) is corruption, not a tear: a torn frame
                     // fails its CRC.
                     let record = decode_record(payload)
@@ -643,7 +640,7 @@ impl<'a> WalReader<'a> {
         Ok(None)
     }
 
-    /// The operator option's loss scan (Phase 13a spec, "The operator option"): over the
+    /// The operator option's loss scan: over the
     /// segments not yet returned, counts the CRC-valid frames (no decode beyond the timestamp)
     /// up to the first invalid frame of each segment, returning the count and the highest
     /// timestamp seen. A segment with an invalid header counts nothing. The reader yields
@@ -686,7 +683,7 @@ const SYNC_SUB: usize = 16;
 /// Powers of two of [`SyncStats`]'s histogram (nanoseconds up to about 69 s).
 const SYNC_OCTAVES: usize = 36;
 
-/// Durations of the WAL's `sync_data` calls (Phase 10 spec, "Group commit decision"):
+/// Durations of the WAL's `sync_data` calls:
 /// count, total and a log2 histogram in nanoseconds with 16 linear sub-buckets per power of
 /// two (quantiles within about 4 %). Measurement only.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -798,8 +795,8 @@ struct WalShared {
     durable: AtomicU64,
     /// Durations of every `sync_data` (writer and sync points); a leaf mutex.
     stats: Mutex<SyncStats>,
-    /// Serializes every `sync_data` of the WAL with the failure flag's update (code review of
-    /// Phase 20, finding 2): the handles share one open file description, and a concurrent
+    /// Serializes every `sync_data` of the WAL with the failure flag's update: the handles
+    /// share one open file description, and a concurrent
     /// `fdatasync` may return success after another one consumed the error (`errseq`). Held
     /// across the `sync_data`, the failure check and the `durable` raise; a leaf of the log
     /// crate (nothing is locked under it but `stats`). A drainer or a rollover holding the
@@ -812,7 +809,7 @@ struct WalShared {
     spare_seq: AtomicU64,
     /// Rollovers that used a spare.
     spares_used: AtomicU64,
-    /// Phase 26: the database's segments, for cleanup without listing.
+    /// The database's segments, for cleanup without listing.
     segments: SegmentList,
     /// Consecutive failed spare creations.
     spare_failures: AtomicU64,
@@ -852,7 +849,7 @@ impl WalShared {
         if self.durable.load(Ordering::Acquire) >= through.get() {
             return Ok(Duration::ZERO);
         }
-        #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": WAL sync timing only
+        #[allow(clippy::disallowed_methods)] // WAL sync timing only
         let started = std::time::Instant::now();
         let synced = file.sync_data();
         if synced.is_err() {
@@ -868,7 +865,7 @@ impl WalShared {
     }
 }
 
-/// A sync point (Phase 20 spec, `WalWriter::sync_point`): the appended-through timestamp and a
+/// A sync point (`WalWriter::sync_point`): the appended-through timestamp and a
 /// handle syncing the segment holding it. Earlier segments were synced at their rollover, so a
 /// successful [`SyncPoint::sync`] makes every frame up to [`SyncPoint::through`] durable. Cheap
 /// to clone; usable from any thread with no lock held.
@@ -930,11 +927,11 @@ pub struct WalWriter {
     #[cfg(feature = "testing")]
     probe: Option<PhaseProbe>,
     shared: Arc<WalShared>,
-    /// Encoded frame bytes appended since this writer was created (Phase 13b: the checkpoint
+    /// Encoded frame bytes appended since this writer was created (used by the checkpoint
     /// task's WAL-volume rule); shared so it can be read without the commit section.
     appended: Arc<std::sync::atomic::AtomicU64>,
-    /// The last successful append's rollover and its sync of the old segment (Phase 13b item
-    /// 2a: the commit-section anatomy splits the WAL write into append and sync without another
+    /// The last successful append's rollover and its sync of the old segment (the
+    /// commit-section anatomy splits the WAL write into append and sync without another
     /// clock read).
     last: LastWrite,
 }
@@ -963,7 +960,7 @@ impl WalWriter {
         Self::create_with(vfs, first_commit_ts, segment_size, false)
     }
 
-    /// [`WalWriter::create`]; with `preallocate` (Phase 20 exit 6) every segment it creates is
+    /// [`WalWriter::create`]; with `preallocate` every segment it creates is
     /// first written zero-filled to `segment_size` ([`Vfs::create_preallocated`]) and synced
     /// with its header, so a commit's `sync_data` does not record a size change. The reader
     /// treats the zero tail as the end of the log.
@@ -975,7 +972,7 @@ impl WalWriter {
     ) -> Result<Self> {
         let preallocate = preallocate.then_some(segment_size);
         // Leftover spares of an earlier writer are never log data; a name of another shape
-        // is not the engine's and stays (Phase 30a item 25).
+        // is not the engine's and stays.
         let spares: Vec<String> = vfs
             .list()?
             .into_iter()
@@ -1015,7 +1012,7 @@ impl WalWriter {
         })
     }
 
-    /// The database's segments in memory (Phase 26): seeded by this writer's listing at
+    /// The database's segments in memory: seeded by this writer's listing at
     /// create, appended at each rollover; [`crate::Checkpointer::set_segments`] hands it to
     /// cleanup.
     pub fn segment_list(&self) -> SegmentList {
@@ -1076,7 +1073,7 @@ impl WalWriter {
         Timestamp::new(self.shared.durable.load(Ordering::Acquire))
     }
 
-    /// Ends the current segment cleanly (code review of Phase 20, finding 1a): if it holds
+    /// Ends the current segment cleanly: if it holds
     /// frames, syncs it and starts a new, empty segment at `appended_through + 1`. A segment
     /// that is not the last one admits no tear, so the final group's frames — protected by no
     /// later frame's `synced_through` — can no longer pass as a torn group. For a clean close;
@@ -1105,8 +1102,7 @@ impl WalWriter {
         })
     }
 
-    /// The current sync point: the appended-through timestamp and the current segment's handle
-    /// (Phase 20 spec, "WAL").
+    /// The current sync point: the appended-through timestamp and the current segment's handle.
     ///
     /// # Errors
     ///
@@ -1143,7 +1139,7 @@ impl WalWriter {
     /// # Errors
     ///
     /// `TransactionTooLarge` (nothing written, the writer stays usable); `Poisoned` after an
-    /// earlier failure (nothing written: code review of Phase 20, finding 4);
+    /// earlier failure (nothing written);
     /// `CommitOutcomeUnknown` if this write fails (the writer is then permanently failed; the
     /// frame may be partly written).
     pub fn append_unsynced(&mut self, record: &Record) -> Result<()> {
@@ -1325,8 +1321,8 @@ impl std::fmt::Debug for Spare {
     }
 }
 
-/// Prepares the next preallocated segment outside the commit section (Phase 20 item 4: the
-/// zero-fill and its sync off the commit path): a background step calls [`SpareMaker::make`];
+/// Prepares the next preallocated segment outside the commit section (moving the zero-fill
+/// and its sync off the commit path): a background step calls [`SpareMaker::make`];
 /// the writer's next rollover renames the spare to the segment's name and writes its header.
 /// A spare is never log data: it is named `wal-spare-<n>.spare` (no segment name, so recovery's
 /// reader never lists it), holds only zeros, and the next writer's creation (open, recovery)
@@ -1432,7 +1428,7 @@ impl SpareMaker {
 }
 
 /// Takes one skipped call off `skip` if any is left; returns whether one was taken. One
-/// atomic update (Phase 30a item 10): two callers that both saw one skip left wrapped a
+/// atomic update: two callers that both saw one skip left would otherwise wrap a
 /// separate load and decrement to `u64::MAX`, which stopped preallocation for good.
 fn take_skip(skip: &AtomicU64) -> bool {
     let taken = skip
@@ -1603,7 +1599,7 @@ mod tests {
         out
     }
 
-    /// Phase 20 (ADR-0023 decision 2): unsynced appends carry the synced-through timestamp;
+    /// Unsynced appends carry the synced-through timestamp (ADR-0023 decision 2);
     /// a sync point syncs from another handle and raises it; `append` still syncs each frame.
     #[test]
     fn unsynced_appends_and_sync_points() {
@@ -1750,7 +1746,7 @@ mod tests {
         ));
     }
 
-    /// Code review of Phase 20, finding 1 (the residual window, ADR-0023 amendment): the final
+    /// The residual window (ADR-0023 amendment): the final
     /// group of the last segment, synced with no later frame appended, has no frame whose
     /// `synced_through` covers it. Bit rot in its first frame then reads as a torn group: a
     /// prefix without the synced frames, reported as `lost_after_tear` (here the whole group;
@@ -1826,7 +1822,7 @@ mod tests {
         }
     }
 
-    /// Code review of Phase 20, finding 2: syncs of one WAL never overlap (a concurrent
+    /// Syncs of one WAL never overlap (a concurrent
     /// `fdatasync` could succeed after another consumed the error), and once one failed no
     /// later sync raises `durable`.
     #[test]
@@ -1864,7 +1860,7 @@ mod tests {
         assert_eq!(shared.durable.load(Ordering::SeqCst), 0);
     }
 
-    /// Phase 20 exit 6: preallocated segments are full-size zero-filled files from creation;
+    /// Preallocated segments are full-size zero-filled files from creation;
     /// frames overwrite the zeros; the zero tail reads as the end of the log in the last and in
     /// earlier segments; a torn group inside the zeros is still a torn group; unsynced frames
     /// may tear across a crash, synced ones survive.
@@ -1924,7 +1920,7 @@ mod tests {
         assert_eq!(timestamps(&scan).last(), Some(&13));
     }
 
-    /// Phase 20 item 4: a spare preallocated segment made outside the writer becomes the next
+    /// A spare preallocated segment made outside the writer becomes the next
     /// segment at rollover (renamed, header written); spares are never read as log data, and a
     /// new writer removes leftovers. A halt at any operation of a rollover from a spare,
     /// followed by a crash, leaves a WAL that reads as a dense prefix.
@@ -2108,10 +2104,9 @@ mod tests {
         assert_eq!(w.synced_through(), Timestamp::new(1));
     }
 
-    /// Phase 29a: a segment of another format (P0 1, older 2–5, newer 7 and 255; the header CRC
+    /// A segment of another format (P0 1, older 2–5, newer 7 and 255; the header CRC
     /// recomputed) that must be read is `UnsupportedFormat`, whatever follows its header, as the
     /// first segment or after a current one; covered by the replay start it is skipped unread.
-    /// (Replaces the per-format tests of Phases 19, 20, 22, 23 and 24b.)
     #[test]
     fn segments_of_another_format_are_refused() {
         let first = segment_name(Timestamp::new(1));
@@ -2142,8 +2137,7 @@ mod tests {
                     vec![3]
                 );
             }
-            // After a current segment (before Phase 29a: corruption, an older format after a
-            // newer one).
+            // After a current segment.
             let vfs = SimVfs::new(2);
             crate::testing::write_segment(&vfs, &[rec(1, 10)], 0, None).unwrap();
             let (second, _) = crate::testing::write_segment(&vfs, &[rec(2, 10)], 0, None).unwrap();
@@ -2156,7 +2150,7 @@ mod tests {
         }
     }
 
-    /// Phase 24b (exit 4, review round 1 L1 and round 2 M1; Phase 29a): a segment of a newer
+    /// A segment of a newer
     /// binary (a valid header CRC, format byte 7) and a CRC-valid frame of payload format 7 are
     /// `UnsupportedFormat`; a newer segment holds data, whatever follows; a torn last segment
     /// whose format byte is high but whose header CRC is invalid keeps the torn-header handling.
@@ -2215,10 +2209,10 @@ mod tests {
         );
     }
 
-    /// Phase 25b (exit 11): a CRC-valid frame that does not decode is corruption, never a tear,
-    /// even as the last frame: a catalog record with change tag 1 or 7 (a column projection's
-    /// create or drop) in payload format 6; a CRC-valid frame of another payload format (0–5,
-    /// 255) is `UnsupportedFormat` (Phase 29a; before, payload 5 was corruption).
+    /// A CRC-valid frame that does not decode is corruption, never a tear, even as the last
+    /// frame: a catalog record with change tag 1 or 7 (a removed column projection's create or
+    /// drop) in payload format 6; a CRC-valid frame of another payload format (0–5, 255) is
+    /// `UnsupportedFormat`.
     #[test]
     fn crc_valid_frames_that_do_not_decode_are_corruption() {
         let header = SegmentHeader::new(Timestamp::new(1), 5);
@@ -2405,7 +2399,7 @@ mod tests {
         data.extend_from_slice(&[0; 700]);
         vfs.overwrite(&name, data);
         let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
-        // Phase 20: a zero tail is the end of the log (preallocated segments), not a tear.
+        // A zero tail is the end of the log (preallocated segments), not a tear.
         assert_eq!(
             (timestamps(&scan), scan.torn_tail),
             (vec![1, 2, 3], false),
@@ -2602,7 +2596,7 @@ mod tests {
         vfs.overwrite(&name, data);
     }
 
-    /// Phase 9 exit criterion 2 (closes the Phase 1 known limitation): a frame built with
+    /// A frame built with
     /// another salt and embedded in user data is not valid in the segment, so the database
     /// recovers.
     #[test]
@@ -2643,7 +2637,7 @@ mod tests {
             flipped[i] ^= 0x10;
             assert_eq!(SegmentHeader::parse(&flipped), None, "byte {i}");
         }
-        // Phase 29a: a header of another format byte parses to nothing, its CRC valid or not
+        // A header of another format byte parses to nothing, its CRC valid or not
         // (the reader refuses it, `segments_of_another_format_are_refused`).
         for format in [0u8, 1, 2, 5, 7, 255] {
             let mut other = bytes.clone();
@@ -2798,7 +2792,7 @@ mod tests {
         assert!(segment_holds_data(&torn));
     }
 
-    /// Phase 29a: a current header whose format byte is 1 (rotted, or a P0 segment) is
+    /// A current header whose format byte is 1 (rotted, or a P0 segment) is
     /// `UnsupportedFormat { found: 1 }` (before, `WalCorrupted` at offset 7), with frames or
     /// header only (never a torn tail), and holds data.
     #[test]
@@ -2830,7 +2824,7 @@ mod tests {
     }
 
     /// The pre-filter's offsets: `commit_ts` at payload offset 3; every filtered byte (kind,
-    /// `kind_version`) matters; the payload format byte is not filtered (Phase 29a); a payload
+    /// `kind_version`) matters; the payload format byte is not filtered; a payload
     /// shorter than 11 bytes is filtered.
     #[test]
     fn pre_filter_offsets() {
@@ -2921,7 +2915,7 @@ mod tests {
             .collect()
     }
 
-    /// Phase 9 exit criterion 3.
+    /// Segment salts are deterministic and never repeat the previous segment.
     #[test]
     fn salts_are_deterministic_and_never_repeat_the_previous_segment() {
         let (a, _) = setup(400, 10);
@@ -2958,7 +2952,7 @@ mod tests {
         assert!(vfs.values.lock().unwrap().is_empty());
     }
 
-    /// Phase 29a (before, Phase 19's P0 segments): segments whose format byte is 1 covered by
+    /// Segments whose format byte is 1 covered by
     /// the replay start are skipped unread; one that must be read is refused, also torn; it
     /// holds data if a byte after its 16-byte header is non-zero.
     #[test]
@@ -3005,7 +2999,7 @@ mod tests {
         assert!(segment_holds_data(&zeros));
     }
 
-    /// Phase 30a item 10: `take_skip` takes a skip only while one is left.
+    /// `take_skip` takes a skip only while one is left.
     #[test]
     fn take_skip_takes_only_what_is_left() {
         let skip = AtomicU64::new(0);
@@ -3018,7 +3012,7 @@ mod tests {
         assert_eq!(skip.load(Ordering::Relaxed), 0);
     }
 
-    /// Phase 30a item 10 (batch C review, finding 7): after a failed creation `make` skips
+    /// After a failed creation `make` skips
     /// `2^k − 1` calls, each through `take_skip`'s one atomic update (not a separate load and
     /// decrement), and then makes the spare.
     #[test]
@@ -3056,7 +3050,7 @@ mod tests {
         assert_eq!(taken() - before, 3);
     }
 
-    /// Phase 30a item 10: two callers that both see one skip left take it once; the counter
+    /// Two callers that both see one skip left take it once; the counter
     /// never wraps (a wrap to `u64::MAX` stopped preallocation for good).
     #[test]
     fn take_skip_never_underflows_under_two_callers() {
@@ -3092,9 +3086,9 @@ mod tests {
     }
 }
 
-/// Phase 25b review of B4: the torn-tail rules (regression tests of the reviewer's cases), a
-/// CRC-valid frame after a tear that does not decode (L1), and a Phase 24b/25a WAL (segment
-/// format 6, payload format 5) or a newer binary's in a directory without a valid manifest (M1).
+/// Regression tests for the torn-tail rules, a CRC-valid frame after a tear that does not
+/// decode, and an older (segment format 6, payload format 5) or newer WAL in a directory
+/// without a valid manifest.
 #[cfg(test)]
 mod review_b4_tests {
     use super::*;
@@ -3283,8 +3277,8 @@ mod review_b4_tests {
     /// L1: frame 3 torn, then a CRC-valid frame 4 whose `synced_through` (3) covers it. A
     /// decodable one breaks the torn-group rule (corruption, unchanged); so does one that does
     /// not decode (a tag 1 or 7 catalog record), which was taken for a torn group losing
-    /// nothing; one of another payload format (0–5, 7, 255) is `UnsupportedFormat` (Phase 29a,
-    /// the second decode site; before, payload 5 was corruption and 0–4 were not even seen).
+    /// nothing; one of another payload format (0–5, 7, 255) is `UnsupportedFormat` (the
+    /// second decode site).
     #[test]
     fn crc_valid_frame_after_a_tear_that_does_not_decode() {
         let h = SegmentHeader::new(Timestamp::new(1), 77);
@@ -3337,8 +3331,8 @@ mod review_b4_tests {
         );
     }
 
-    /// M1: every CRC-valid frame of a format 6 segment holds data, whatever its payload byte
-    /// (Phase 29a: no payload filter, so payload 4 and below too); a frame of another salt does
+    /// Every CRC-valid frame of a format 6 segment holds data, whatever its payload byte
+    /// (no payload filter, so payload 4 and below too); a frame of another salt does
     /// not.
     #[test]
     fn format_6_frames_hold_data_whatever_their_payload() {
@@ -3405,10 +3399,8 @@ mod review_b4_tests {
         assert_eq!(snapshot(vfs), files, "open changed nothing");
     }
 
-    /// M1: a Phase 24b/25a WAL (payload format 5 frames in a format 6 segment) without a valid
-    /// manifest holds data: `create` refuses it (it deleted it before Phase 25b), `open` says
-    /// `ManifestMissing` (Phase 29a; it said `NotADatabase` before Phase 25b, then
-    /// `Unsupported`).
+    /// A WAL with older payload format 5 frames in a format 6 segment without a valid
+    /// manifest holds data: `create` refuses it, and `open` returns `ManifestMissing`.
     #[test]
     fn a_manifestless_wal_of_an_older_payload_is_refused_and_kept() {
         let h = SegmentHeader::new(Timestamp::new(1), 77);
@@ -3416,8 +3408,8 @@ mod review_b4_tests {
         assert_refused(&vfs, |e| matches!(e, Error::ManifestMissing));
     }
 
-    /// M1: a newer binary's payload in a format 6 segment without a valid manifest holds data
-    /// (`ManifestMissing` since Phase 29a), and is kept.
+    /// A newer binary's payload in a format 6 segment without a valid manifest holds data
+    /// (`ManifestMissing`), and is kept.
     #[test]
     fn a_manifestless_newer_payload_wal_is_refused_and_kept() {
         let h = SegmentHeader::new(Timestamp::new(1), 77);

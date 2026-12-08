@@ -1,5 +1,4 @@
-//! Test and bench support (Phase 10 spec, "Checkpoints from a pinned snapshot", review
-//! finding 1). Not used by the engine itself.
+//! Test and bench support. Not used by the engine itself.
 
 use std::collections::BTreeMap;
 
@@ -27,8 +26,8 @@ pub struct ShadowValidator {
     history: Option<History>,
 }
 
-/// Per-row version chains kept by a validator (Phase 13b, the crash loop's install content
-/// check: [`ShadowValidator::state_at`]).
+/// Per-row version chains kept by a validator (for install content checks via
+/// [`ShadowValidator::state_at`]).
 #[derive(Debug)]
 struct History {
     /// The state's `visible_ts` at attach: `state_at` answers at or above it.
@@ -123,8 +122,8 @@ impl ShadowValidator {
     /// Whether row `id` of `table` has a committed version (a put or a delete) at `ts` with
     /// `after < ts ≤ upto`: `Some(true)` if one is recorded; `Some(false)` if none is and the
     /// history covers `(after, upto]` (`after` at or above its start, `upto` at most the last
-    /// drained record); `None` without a history or outside it (Phase 14 content equality:
-    /// rows of an index file's D, code review of item 5b, L4).
+    /// drained record); `None` without a history or outside it (used to verify rows of an
+    /// index file's D set).
     pub fn mutated_in(
         &self,
         table: TableId,
@@ -169,7 +168,7 @@ impl ShadowValidator {
             return;
         };
         for (i, m) in c.mutations.iter().enumerate() {
-            // Phase 22: a patch's version is its published after-image.
+            // A patch's version is its published after-image.
             let image = match &m.op {
                 MutationOp::Put(row) => Some(row.clone()),
                 MutationOp::Patch { .. } => published.images[i].clone(),
@@ -232,11 +231,10 @@ impl Drop for ShadowValidator {
     }
 }
 
-/// **Test only:** read-error injection for one table (Phase 13b item 1, "a test authority that
-/// fails a read"). Set as `TestHooks::read_faults`: the engine wraps the named
-/// table's authority (at creation and at recovery) in an authority that delegates everything
-/// and, while armed, fails every read (`get`, `get_by_key`, `key_owner`, `scan_chunk`,
-/// `scan_key_range`, `retained_values`, and `write_checkpoint`, which reads) with
+/// **Test only:** read-error injection for one table. Set as `TestHooks::read_faults`: the
+/// engine wraps the named table's authority (at creation and at recovery) in an authority that
+/// delegates everything and, while armed, fails every read (`get`, `get_by_key`, `key_owner`,
+/// `scan_chunk`, `scan_key_range`, `retained_values`, and `write_checkpoint`, which reads) with
 /// `StorageCorrupted`, and the commit admission check ([`crate::ApplySink::admit_write`]) with
 /// `Io`. The reference and columnar authorities themselves never fail.
 #[doc(hidden)]
@@ -252,11 +250,11 @@ pub struct ReadFaults {
 /// Runs inside a faulted read, before it fails (deterministic interleavings).
 pub type ReadHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-/// **Test only** (Phase 24, review of items 6a–6c, L1; items 7–8b, M1): runs before and after
-/// each index root a facet read (`facet_counts_filtered`, `bitmap_scan`, `facet_candidates`)
-/// captures, with the index's id and the [`FacetCapture`] phase, outside every lock: a test
-/// commits or drops an index between the per-index captures of one request, or rebuilds the
-/// index just before its capture (a plan's run then meets `NotCovered`).
+/// **Test only:** runs before and after each index root a facet read (`facet_counts_filtered`,
+/// `bitmap_scan`, `facet_candidates`) captures, with the index's id and the [`FacetCapture`]
+/// phase, outside every lock: a test commits or drops an index between the per-index captures
+/// of one request, or rebuilds the index just before its capture (a plan's run then meets
+/// `NotCovered`).
 #[doc(hidden)]
 #[derive(Default)]
 pub struct FacetCaptureHook {
@@ -334,7 +332,7 @@ impl ReadFaults {
     }
 
     /// Sets a hook that runs inside every admission check of the table, armed or not
-    /// (stands in for a wait in `admit_write`, such as item 6's write stall).
+    /// (stands in for a wait in `admit_write`, such as a write stall).
     pub fn set_on_admit(&self, hook: Option<ReadHook>) {
         *self
             .on_admit
@@ -404,8 +402,8 @@ impl ReadFaults {
     }
 }
 
-/// The wrapper of [`ReadFaults`] (Phase 21 spec, "The engine's table value"): the table's
-/// reader, sink, GC and durable component, with the faults checked.
+/// The wrapper of [`ReadFaults`]: the table's reader, sink, GC and durable component, with the
+/// faults checked.
 struct FaultyTable {
     reader: std::sync::Arc<dyn crate::TableReader>,
     sink: std::sync::Arc<dyn crate::ApplySink>,
@@ -444,8 +442,8 @@ mod faulty {
         RowIdRange, TableReader,
     };
 
-    /// A chunked read whose every chunk checks the read fault (Phase 15; Phase 21 note 12:
-    /// `scan` and `key_range` cursors alike).
+    /// A chunked read whose every chunk checks the read fault (`scan` and `key_range` cursors
+    /// alike).
     struct FaultyCursor<'a> {
         inner: Box<dyn ChunkedRead + 'a>,
         faults: &'a super::ReadFaults,
@@ -688,8 +686,8 @@ mod faulty {
         fn schema_changed(&self, def: &rizzdb_core::TableDef, ts: Timestamp) {
             self.sink.schema_changed(def, ts);
         }
-        // Phase 30a item 18: the ordered-index methods forward (the trait defaults refused
-        // an ordered index on a faulted table).
+        // Forward the ordered-index methods (the trait defaults refuse ordered indexes on a
+        // faulted table).
         fn supports_ordered_indexes(&self) -> bool {
             self.sink.supports_ordered_indexes()
         }
@@ -777,13 +775,12 @@ mod faulty {
     }
 }
 
-/// What the newest valid manifest of `vfs` holds (Phase 13b, the crash loop's install content
-/// check): the manifest, its catalog and counters (a [`DurableState`] whose LSM tables have no
-/// rows), and every table's rows at its component's replay point with that point — read from
-/// the full-state file, or from the LSM entry's runs alone (no memtable, no WAL) at its
-/// `replay_from`. The LSM read also checks that no run holds an entry above `replay_from`
-/// and that the key tree at `replay_from` maps exactly the visible rows' primary keys to
-/// their `RowId`s.
+/// What the newest valid manifest of `vfs` holds (for install content checks): the manifest,
+/// its catalog and counters (a [`DurableState`] whose LSM tables have no rows), and every
+/// table's rows at its component's replay point with that point — read from the full-state
+/// file, or from the LSM entry's runs alone (no memtable, no WAL) at its `replay_from`. The
+/// LSM read also checks that no run holds an entry above `replay_from` and that the key tree
+/// at `replay_from` maps exactly the visible rows' primary keys to their `RowId`s.
 ///
 /// # Errors
 ///
@@ -813,8 +810,8 @@ pub fn manifest_contents(vfs: &std::sync::Arc<dyn Vfs>) -> Result<ManifestConten
     Ok((manifest, state, tables))
 }
 
-/// Phase 16 (exit criterion 4): every put row of every row-tree run the durable manifest names
-/// for `table`, every version (not merged), as stored.
+/// Every put row of every row-tree run the durable manifest names for `table`, every version
+/// (not merged), as stored.
 ///
 /// # Errors
 ///
@@ -911,10 +908,10 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &rizzdb_core::TableDef) -> Res
 }
 
 /// The derived file writer of `rizzdb_log::testing::FixtureBuilder` with the real encoders
-/// (Phase 14 items 4 and 5b; pass it as
-/// `FixtureBuilder::derived_files(Arc::new(write_derived_file))`): an index entry gets an index
-/// file of the exact index at the entry's `written_at` (`state`, the model there: bits of
-/// every live row, D empty, `lower = written_at`), written as a checkpoint writes it.
+/// (pass it as `FixtureBuilder::derived_files(Arc::new(write_derived_file))`): an index entry
+/// gets an index file of the exact index at the entry's `written_at` (`state`, the model
+/// there: bits of every live row, D empty, `lower = written_at`), written as a checkpoint
+/// writes it.
 ///
 /// # Errors
 ///
@@ -933,7 +930,7 @@ pub fn write_derived_file(
     let rizzdb_log::manifest::RepKey::Index(index) = key;
     let (def, _) = &state.indexes[&index];
     let table = &state.tables[&def.table];
-    // Phase 24b: every position, by its code (band if banded).
+    // Every position, by its code (band if banded).
     let positions = def.bitmap_positions();
     let root = crate::index::exact_root_codes(
         state.visible_ts,
@@ -961,10 +958,9 @@ pub fn write_derived_file(
 /// and the values (index) it holds.
 pub type DerivedChecked = Vec<(rizzdb_log::manifest::RepKey, Timestamp, usize)>;
 
-/// Phase 14 content equality (exit criterion 2, 13a's check extended): decodes the file of
-/// every persisted derived entry of the newest manifest in `vfs` and checks it against
-/// `rows_at(written_at)` (the shadow state at the file's `written_at`, e.g.
-/// [`ShadowValidator::state_at`]):
+/// Derived-file content equality check: decodes the file of every persisted derived entry of
+/// the newest manifest in `vfs` and checks it against `rows_at(written_at)` (the shadow state
+/// at the file's `written_at`, e.g. [`ShadowValidator::state_at`]):
 ///
 /// - an index file reads (X1–X8) and its bitmaps hold every row's value at `written_at`, a
 ///   row outside D has exactly the bit of its value, every row of D is below the file's
@@ -984,12 +980,12 @@ pub fn check_derived_files(
     check_derived_files_with(vfs, rows_at, &|_, _, _, _| None)
 }
 
-/// [`check_derived_files`] with a version history (code review of item 5b, L4):
-/// `mutated_in(table, row, after, upto)` ([`ShadowValidator::mutated_in`]) tells whether the
-/// row has a committed version in `(after, upto]`; every row of an index file's D must have one
-/// in `(lower, written_at]` (a row enters D only through a commit above the root's lower
-/// bound), so an index root taken after `C` with a racing update of a clean row (its new bit,
-/// the row in D) is caught. `None` answers skip the check.
+/// [`check_derived_files`] with a version history: `mutated_in(table, row, after, upto)`
+/// ([`ShadowValidator::mutated_in`]) tells whether the row has a committed version in
+/// `(after, upto]`; every row of an index file's D must have one in `(lower, written_at]` (a
+/// row enters D only through a commit above the root's lower bound), so an index root taken
+/// after `C` with a racing update of a clean row (its new bit, the row in D) is caught.
+/// `None` answers skip the check.
 ///
 /// # Errors
 ///
@@ -1031,7 +1027,7 @@ pub fn check_derived_files_with(
                         .map_err(|e| fail(e.to_string()))?;
                 let at = loaded.header().written_at;
                 let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;
-                // Phase 24b: every position, by its code (band if banded).
+                // Every position, by its code (band if banded).
                 let mut live_rows = 0;
                 for (p, (position, part)) in def
                     .bitmap_positions()
@@ -1121,10 +1117,9 @@ pub fn check_derived_files_with(
     Ok(out)
 }
 
-/// Phase 14 exit criterion 5: the reasons a representation may never be rebuilt for after a
-/// crash, since a crash never leaves a referenced file corrupt (files are synced before a
-/// manifest names them): a file check, a file read error, a replay panic, a replay error and
-/// a settle read error (the second and fourth since the code review of item 6).
+/// The reasons a representation may never be rebuilt for after a crash, since a crash never
+/// leaves a referenced file corrupt (files are synced before a manifest names them): a file
+/// check, a file read error, a replay panic, a replay error and a settle read error.
 pub const CONTENT_FALLBACKS: [&str; 5] = [
     "file check",
     "file read error",
@@ -1150,9 +1145,7 @@ pub fn recovered_manifest(vfs: &std::sync::Arc<dyn Vfs>) -> Result<RecoveredMani
     Ok(RecoveredManifest { manifest })
 }
 
-/// The representations `report` lists as rebuilt for a [`CONTENT_FALLBACKS`] reason (Phase
-/// 25b: the designed rebuild of a projection at a patch in its derived-only replay, Phase 22
-/// decision 10, is gone with projections).
+/// The representations `report` lists as rebuilt for a [`CONTENT_FALLBACKS`] reason.
 pub fn content_fallbacks(
     report: &rizzdb_log::RecoveryReport,
 ) -> Vec<(rizzdb_log::manifest::RepKey, String)> {
@@ -1165,7 +1158,7 @@ pub fn content_fallbacks(
 }
 
 /// The representations the newest manifest in `vfs` persisted (kind 5 entries): what a
-/// recovery of `vfs` must load (Phase 14 exit criterion 5).
+/// recovery of `vfs` must load.
 ///
 /// # Errors
 ///
@@ -1182,8 +1175,8 @@ pub fn persisted_derived(
         .collect())
 }
 
-/// **Test only** (Phase 25a item A6a): runs `f` with this thread's table-columns scans of LSM
-/// tables on the Phase 15 merge (`merge_all`, the oracle of exit 2).
+/// **Test only:** runs `f` with this thread's table-columns scans of LSM tables on the full
+/// merge oracle (`merge_all`).
 pub fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
     crate::lsm::with_merge_all_scan(f)
 }
@@ -1195,9 +1188,9 @@ mod tests {
     use super::ReadFaults;
     use crate::{Engine, EngineConfig, TestHooks};
 
-    /// Phase 30a item 18: the faulted table's uniqueness probe (`TableReader::index_probe`)
-    /// forwards and checks the read fault. No `Txn` write reaches the probe with faults
-    /// armed (each reads the row or its key first), so the reader is called directly.
+    /// The faulted table's uniqueness probe (`TableReader::index_probe`) forwards and checks
+    /// the read fault. No `Txn` write reaches the probe with faults armed (each reads the row
+    /// or its key first), so the reader is called directly.
     #[test]
     fn the_faulted_uniqueness_probe_checks_the_fault() {
         let faults = ReadFaults::new("t");

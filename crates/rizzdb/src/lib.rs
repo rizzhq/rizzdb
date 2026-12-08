@@ -1,4 +1,4 @@
-//! Public embedding facade and standalone PostgreSQL-wire server for RizzDB (Phase 35).
+//! Public embedding facade and standalone PostgreSQL-wire server for RizzDB.
 //!
 //! Hides internal crates (`rizzdb-lsm`, `rizzdb-base`, `rizzdb-index`) and `EngineInner`
 //! behind an ergonomic SQL + session API:
@@ -30,8 +30,8 @@ use std::time::Duration;
 use rizzdb_log::{SimVfs, StdVfs, Vfs};
 use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, OwnedTxn, RowStorage};
 
-/// Phase 67: the profile of a query — counters and exclusive phase times of what a closure
-/// did on the calling thread ([`profile::capture`]); `EXPLAIN ANALYZE` prints one.
+/// The profile of a query — counters and exclusive phase times of what a closure did on the
+/// calling thread ([`profile::capture`]); `EXPLAIN ANALYZE` prints one.
 pub use rizzdb_core::profile;
 
 /// The file system seam (ADR-0011): a database stores its files through a [`vfs::Vfs`]. The
@@ -80,8 +80,8 @@ pub struct DatabaseConfig {
     /// WAL segment size in bytes (`None` uses engine default; smaller values keep small embedded
     /// databases compact on disk).
     pub wal_segment_size: Option<u64>,
-    /// Phase 64: the bytes the read queries of [`Database`], [`Connection`], [`PreparedStatement`],
-    /// and [`server::Server`] may hold at once, together ([`QueryMemoryPool`]); a query that would
+    /// The bytes the read queries of [`Database`], [`Connection`], [`PreparedStatement`], and
+    /// [`server::Server`] may hold at once, together ([`QueryMemoryPool`]); a query that would
     /// take more fails with `MemoryBudgetExceeded`. `None`: no limit.
     pub query_memory_limit: Option<usize>,
 }
@@ -147,7 +147,7 @@ impl DatabaseConfig {
 /// background maintenance error.
 pub struct Database {
     engine: Arc<Engine>,
-    /// Phase 64: the read queries' memory pool (`DatabaseConfig::query_memory_limit`).
+    /// The read queries' memory pool (`DatabaseConfig::query_memory_limit`).
     query_pool: Option<Arc<QueryMemoryPool>>,
 }
 
@@ -247,7 +247,7 @@ impl Database {
         }
     }
 
-    /// Phase 64: the read queries' memory pool, if the database has a limit.
+    /// The read queries' memory pool, if the database has a limit.
     pub fn query_memory_pool(&self) -> Option<&Arc<QueryMemoryPool>> {
         self.query_pool.as_ref()
     }
@@ -284,7 +284,7 @@ impl Database {
         self.metered(|| rizzdb_query::facets(&ro, query))
     }
 
-    /// Phase 63: the rows a [`FacetQuery`] selects (its filter, selections and full-text match,
+    /// The rows a [`FacetQuery`] selects (its filter, selections and full-text match,
     /// [`FacetQuery::matching`]), sorted by `order_by` (empty, with a full-text match: by BM25
     /// relevance), the page `offset..offset + limit` with `columns`, and the total, at one
     /// snapshot.
@@ -477,7 +477,7 @@ impl Database {
     }
 
     /// Opens (or creates) a durable, `bitmapist`-style [`events::EventStore`] backed by
-    /// `table_name` (Phase 49, `E1`).
+    /// `table_name`.
     pub fn events(&self, table_name: &str) -> Result<events::EventStore> {
         events::EventStore::open(Arc::clone(&self.engine), table_name)
     }

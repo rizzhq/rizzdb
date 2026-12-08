@@ -1,7 +1,6 @@
-//! The append-only columnar **test** authority (Phase 8 spec, "Columnar test authority"): a
-//! second table-storage implementation that validates the traits. Selected per table by
-//! `TestHooks::columnar_tables`; test-only and not persisted (recovery must use the same
-//! configuration).
+//! The append-only columnar **test** authority: a second table-storage implementation that
+//! validates the traits. Selected per table by `TestHooks::columnar_tables`; test-only and not
+//! persisted (recovery must use the same configuration).
 //!
 //! Rows are stored as typed column chunks (`Dict` for text over an append-only dictionary), a
 //! `RowId` vector and a `commit_ts` vector under one lock. It applies inserts only:
@@ -87,7 +86,7 @@ pub(crate) struct AppendOnlyColumnar {
     batch: usize,
     /// `created_at` (the table file's header).
     created_at: Timestamp,
-    /// The installed component and dirty tracking (Phase 13a).
+    /// The installed component and dirty tracking.
     durable: FullStateDurability,
     chunks: RwLock<Chunks>,
 }
@@ -337,7 +336,7 @@ impl TableReader for AppendOnlyColumnar {
     }
 }
 
-/// The hold primitives of the columnar test table (Phase 21 item 5): one read hold each.
+/// The hold primitives of the columnar test table: one read hold each.
 impl ChunkSource for AppendOnlyColumnar {
     fn row_chunk(&self, ts: Timestamp, range: RowIdRange, max: usize) -> Result<RowsChunk> {
         assert_outside_commit_section();
@@ -668,7 +667,7 @@ mod tests {
             a.key_owner(Timestamp::new(4), &k2).unwrap(),
             Some(RowId::new(0))
         );
-        // One key per hold: the same rows (Phase 10, chunked key ranges).
+        // One key per hold: the same rows (chunked key ranges).
         let b = AppendOnlyColumnar::new(def(), Timestamp::new(1), 0, std::sync::Arc::default())
             .with_batch(1);
         b.apply(Timestamp::new(2), &[Applied::insert(&late)]);

@@ -1,7 +1,7 @@
-//! Shared parts of the column-primary row tree's runs (Phase 15 spec, "Data formats"; Phase 25
-//! spec, item A4): the column specs, the block format byte, bit packing, and the zone maps with
-//! their conservative `may_match`. Run format 2's row groups are [`crate::group`], their chunk
-//! encodings [`crate::encoding`]; the Phase 15 column blocks (format byte 1) are refused (G0).
+//! Shared parts of the column-primary row tree's runs: the column specs, the block format byte,
+//! bit packing, and the zone maps with their conservative `may_match`. Run format 2's row groups
+//! are [`crate::group`], their chunk encodings [`crate::encoding`]; legacy format-1 column blocks
+//! (format byte 1) are refused (G0).
 
 use std::sync::Arc;
 
@@ -24,10 +24,10 @@ pub struct ColumnSpec {
 /// How a run's data blocks are encoded (run header byte 17).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockFormat {
-    /// 13b: entries (key, ts, kind, value), row images as `put_row` (byte 0).
+    /// Entries (key, ts, kind, value), row images as `put_row` (byte 0).
     Entries,
-    /// Run format 2 (Phase 25a): row groups of column chunks, for the row tree of a table with
-    /// these columns (byte 2; byte 1, Phase 15's column blocks, is refused: G0).
+    /// Run format 2: row groups of column chunks, for the row tree of a table with these columns
+    /// (byte 2; byte 1, the legacy column-block format, is refused: G0).
     Columns(Arc<[ColumnSpec]>),
 }
 

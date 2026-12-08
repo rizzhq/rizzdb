@@ -1,4 +1,4 @@
-//! Phase 24b item 9 (exit 7, the cross-check): on random histories, a seven-position index
+//! Facet index cross-check: on random histories, a seven-position index
 //! with two banded positions (the post e-shop's shape) and seven single-column indexes over
 //! client-maintained derived band columns (the pre shape) give equal counts and equal
 //! per-position dirty sets after every commit, on the reference, LSM and column-primary

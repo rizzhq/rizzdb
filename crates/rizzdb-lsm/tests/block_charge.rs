@@ -1,8 +1,7 @@
 //! The block cache's charge (the decoded heap bytes computed at decode) matches the decoded size
-//! of a block within ±50 % (Phase 13b spec, "Block cache"), measured with a counting allocator,
-//! for row-tree blocks of typical, wide all-NULL, bool and short-text rows and key-tree blocks of
-//! text and integer keys (review of 13b items 2–3: twice the encoded length was ~4× low for the
-//! wide, bool and short-text rows).
+//! of a block within ±50 %, measured with a counting allocator, for row-tree blocks of typical,
+//! wide all-NULL, bool and short-text rows and key-tree blocks of text and integer keys (estimating
+//! from twice the encoded length was ~4× low for the wide, bool and short-text rows).
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -44,8 +43,8 @@ fn measure(tree: Tree, entries: &[(Vec<u8>, Option<Vec<u8>>)]) -> Vec<(i64, u64)
         .map(|i| {
             let bytes_region = Region::new(GLOBAL);
             let block = h.read_block(i).unwrap();
-            // Phase 21: row-tree values decode lazily; the charge is the upper bound with
-            // every value decoded (and the raw bytes kept).
+            // Row-tree values decode lazily; the charge is the upper bound with every value
+            // decoded (and the raw bytes kept).
             for j in 0..block.len() {
                 let _ = block.value(j).unwrap();
             }
@@ -142,8 +141,8 @@ fn charge_estimates_the_decoded_size() {
     check("text keys", &measure(Tree::Keys, &texts));
 }
 
-/// Phase 15 decision 9: a column block's fixed charge is an upper bound of what it holds once
-/// every row is materialized, and not far above it (within 2× for typical rows).
+/// A column block's fixed charge is an upper bound of what it holds once every row is
+/// materialized, and not far above it (within 2× for typical rows).
 #[test]
 fn column_block_charge_bounds_the_materialized_size() {
     use rizzdb_core::DataType;
@@ -162,7 +161,7 @@ fn column_block_charge_bounds_the_materialized_size() {
     })
     .collect();
     let vfs = SimVfs::new(1);
-    // Phase 25a: groups of at most 1 024 entries, so the run holds several.
+    // Use groups of at most 1 024 entries so the run holds several.
     let options = RunOptions {
         format: BlockFormat::Columns(specs.clone()),
         group_entries: 1_024,
@@ -282,15 +281,15 @@ fn group_run_of(n: u64, group_entries: usize) -> (SimVfs, rizzdb_lsm::RunHandle)
     (vfs, h)
 }
 
-/// Phase 25a item A5 (finding M3): a cached chunk's fixed charge matches what it holds, per
-/// variant (key arrays, kinds with their rank, slots with their validity rank), within the
-/// `Arc` headers' bytes the charge leaves out.
+/// A cached chunk's fixed charge matches what it holds, per variant (key arrays, kinds with
+/// their rank, slots with their validity rank), within the `Arc` headers' bytes the charge
+/// leaves out.
 #[test]
 #[cfg(debug_assertions)] // `read_chunk_unaccounted` exists in debug builds only
 fn chunk_charge_matches_its_allocation() {
     use rizzdb_lsm::group::ChunkId;
     // A deep group of 65 536 entries (plus versions): its ranks (4 bytes per 512) are about
-    // 600 bytes, well above the slack (review of A5, 5).
+    // 600 bytes, well above the slack.
     let (_vfs, h) = group_run_of(70_000, 65_536);
     let g = 0;
     assert!(h.groups()[g].entries >= 65_536 && !h.groups()[g].clean);

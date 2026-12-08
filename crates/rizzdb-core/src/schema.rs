@@ -40,16 +40,16 @@ pub struct TableDef {
     /// types ([`DataType::is_key_type`], ADR-0025), in key order. No key column can be dropped
     /// ([`TableDef::evolve`]).
     pub primary_key: Vec<ColumnId>,
-    /// How the table's authority stores its rows (Phase 13b, "Storage kind in the catalog"):
-    /// chosen at creation and recorded in its `CreateTable` record, never changed.
+    /// How the table's authority stores its rows: chosen at creation and recorded in its
+    /// `CreateTable` record, never changed.
     pub storage: TableStorage,
-    /// Phase 16 (ADR-0020): the schema changes since creation (empty for a created table).
+    /// The schema changes since creation (empty for a created table; ADR-0020).
     pub evolution: Evolution,
 }
 
-/// Schema changes of a table since its creation (Phase 16, ADR-0020). A slot added after
-/// creation has a default (what rows stored before the `ADD` read there); a dropped slot keeps
-/// its place, reads `Null` and is invisible to names and `SELECT *`.
+/// Schema changes of a table since its creation (ADR-0020). A slot added after creation has a
+/// default (what rows stored before the `ADD` read there); a dropped slot keeps its place, reads
+/// `Null` and is invisible to names and `SELECT *`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Evolution {
     /// The default of every slot added after creation (`Null` only for nullable slots).
@@ -61,7 +61,7 @@ pub struct Evolution {
     pub shape_version: u64,
 }
 
-/// One DDL change of a table (Phase 16).
+/// One DDL change of a table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SchemaChange {
     /// `ADD COLUMN` with a default.
@@ -93,18 +93,18 @@ impl SchemaChange {
     }
 }
 
-/// The storage kind of a table's authority (Phase 13b; ADR-0013, ADR-0014). Recorded in the
-/// table's `CreateTable` record (`kind_version` 2 for [`TableStorage::Lsm`]; a version 1 record
-/// means [`TableStorage::Reference`]).
+/// The storage kind of a table's authority (ADR-0013, ADR-0014). Recorded in the table's
+/// `CreateTable` record (`kind_version` 2 for [`TableStorage::Lsm`]; a version 1 record means
+/// [`TableStorage::Reference`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TableStorage {
-    /// The reference authority (full-state files): every P0 and 13a table.
+    /// The reference authority (full-state files).
     #[default]
     Reference,
     /// The LSM row store (runs named in the manifest).
     Lsm,
-    /// Phase 15: a column-primary table, an LSM table whose row-tree runs store their blocks
-    /// column-wise (ADR-0015; catalog storage tag 3).
+    /// A column-primary table: an LSM table whose row-tree runs store their blocks column-wise
+    /// (ADR-0015; catalog storage tag 3).
     Column,
 }
 
@@ -372,9 +372,9 @@ pub struct TableDefInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexKind {
     /// A bitmap index (ADR-0008) over 1 to [`MAX_BITMAP_COLUMNS`] distinct live `NOT NULL`
-    /// columns, its *positions* (Phase 24b, ADR-0033 decision 1): an unbanded position's
-    /// column is of an index type ([`DataType::is_index_type`]), a banded one's of a bandable
-    /// type ([`DataType::is_bandable`]).
+    /// columns, its *positions* (ADR-0033 decision 1): an unbanded position's column is of an
+    /// index type ([`DataType::is_index_type`]), a banded one's of a bandable type
+    /// ([`DataType::is_bandable`]).
     Bitmap {
         /// The positions, in index order.
         columns: Vec<BitmapColumn>,
@@ -389,9 +389,9 @@ pub enum IndexKind {
         /// Whether the index enforces uniqueness of its non-NULL tuples.
         unique: bool,
     },
-    /// Phase 58 (ISS-0030): an inverted roaring-bitmap full-text index over 1 to 16 distinct live
-    /// `Text` or `Json` columns (`columns[0]` receives 2× title boost in BM25; `columns[1..]` form
-    /// the body; `ADR-0049` tokenizes leaf string values of `Json` columns).
+    /// An inverted roaring-bitmap full-text index over 1 to 16 distinct live `Text` or `Json`
+    /// columns (`columns[0]` receives 2× title boost in BM25; `columns[1..]` form the body;
+    /// `ADR-0049` tokenizes leaf string values of `Json` columns).
     Fulltext {
         /// The indexed `Text` or `Json` columns (`columns[0]` is primary/title-boosted).
         columns: Vec<ColumnId>,
@@ -407,11 +407,11 @@ pub enum IndexKind {
 /// Most columns of an ordered index (as of a composite primary key, ADR-0025).
 pub const MAX_INDEX_COLUMNS: usize = MAX_KEY_COLUMNS;
 
-/// Most columns (positions) of a bitmap index (Phase 24b, ADR-0033 decision 1).
+/// Most columns (positions) of a bitmap index (ADR-0033 decision 1).
 pub const MAX_BITMAP_COLUMNS: usize = 16;
 
-/// One position of a bitmap index (Phase 24b): a column, and the bands its value is mapped to
-/// (`None`: the value itself).
+/// One position of a bitmap index: a column, and the bands its value is mapped to (`None`: the
+/// value itself).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitmapColumn {
     /// The indexed column.
@@ -552,7 +552,7 @@ impl IndexDef {
         }
     }
 
-    /// Whether this is a bitmap index of one unbanded position (the form before Phase 24b).
+    /// Whether this is a single-column unbanded bitmap index.
     pub fn is_plain_bitmap(&self) -> bool {
         matches!(&self.kind, IndexKind::Bitmap { columns } if columns.len() == 1 && columns[0].bands.is_none())
     }
@@ -587,10 +587,10 @@ impl IndexDef {
     /// Checks the index against its table.
     ///
     /// A bitmap index needs 1 to 16 distinct live `NOT NULL` columns, each of an index type,
-    /// or of a bandable type with bands it admits when banded (Phase 24b). An ordered index
-    /// needs 1 to 16 distinct live columns of an ordered-index type, not equal to the primary
-    /// key; a unique one may not include every primary-key column (it would be unique by
-    /// construction: the key tree enforces it; Phase 23 spec, review round 1, finding 10).
+    /// or of a bandable type with bands it admits when banded. An ordered index needs 1 to 16
+    /// distinct live columns of an ordered-index type, not equal to the primary key; a unique
+    /// one may not include every primary-key column (it would be unique by construction: the key
+    /// tree enforces it).
     pub fn validate(&self, table: &TableDef) -> Result<()> {
         let invalid = |message: &str| {
             Err(Error::InvalidSchema {
@@ -715,15 +715,14 @@ impl Row {
         self.0.get(column.index())
     }
 
-    /// Slot `index` of a stored row, or `default` if the row is too short (Phase 16: a row
-    /// stored before the slot's `ADD`; `default` is the slot's [`TableDef::default_of`]).
+    /// Slot `index` of a stored row, or `default` if the row is too short (a row stored before
+    /// the slot's `ADD`; `default` is the slot's [`TableDef::default_of`]).
     pub fn get_or<'a>(&'a self, index: usize, default: &'a Value) -> &'a Value {
         self.0.get(index).unwrap_or(default)
     }
 
-    /// Slot `c` of a row stored under `def` or an older definition of the same table
-    /// (Phase 16): the stored value, the slot's default if the row is short, `Null` if `def`
-    /// drops the slot.
+    /// Slot `c` of a row stored under `def` or an older definition of the same table: the stored
+    /// value, the slot's default if the row is short, `Null` if `def` drops the slot.
     pub fn slot<'a>(&'a self, def: &'a TableDef, c: ColumnId) -> &'a Value {
         static NULL: Value = Value::Null;
         if def.is_dropped(c) {
@@ -768,9 +767,9 @@ mod tests {
         }
     }
 
-    /// Phase 22 (items 3, 5a): columns of the new types are accepted (created or added), as
-    /// key and index columns too; `DataType::is_valid` is checked; `check_row` and `ADD`
-    /// defaults check values with `DataType::admits`.
+    /// Columns of `Decimal`, `Date`, and `Timestamp` are accepted (created or added), as key and
+    /// index columns too; `DataType::is_valid` is checked; `check_row` and `ADD` defaults check
+    /// values with `DataType::admits`.
     #[test]
     fn new_types_are_columns_keys_and_index_columns() {
         for t in [
@@ -943,9 +942,9 @@ mod tests {
         );
     }
 
-    /// Phase 22 item 7a (ADR-0025 decision 3): composite keys of 1–16 distinct live NOT NULL
-    /// key-type columns, in key order; no key column can be dropped; `key_of`, `key_types`,
-    /// the `Key`/`KeyRange` wrappers (errors name the key column).
+    /// Composite keys of 1–16 distinct live NOT NULL key-type columns, in key order (ADR-0025
+    /// decision 3); no key column can be dropped; `key_of`, `key_types`, and the `Key`/`KeyRange`
+    /// wrappers (errors name the key column).
     #[test]
     fn composite_primary_keys() {
         let mut d = items();
@@ -1073,8 +1072,8 @@ mod tests {
         );
     }
 
-    /// Phase 16: `evolve` builds the next definition (add with default, rename, drop) and
-    /// `conform` / `slot` read rows stored under older definitions.
+    /// `evolve` builds the next definition (add with default, rename, drop) and `conform` /
+    /// `slot` read rows stored under older definitions.
     #[test]
     fn evolve_conform_and_slot() {
         let d = items();
@@ -1176,7 +1175,7 @@ mod tests {
         );
     }
 
-    /// Phase 23 (ADR-0029): ordered-index validation.
+    /// Ordered-index validation (ADR-0029).
     #[test]
     fn ordered_index_rules() {
         let table = TableDef {
@@ -1250,8 +1249,8 @@ mod tests {
         assert_eq!(def.columns(), [ColumnId::new(1), ColumnId::ZERO]);
         assert!(def.is_ordered() && def.is_unique());
         assert_eq!(def.ordered_columns(), [ColumnId::new(1), ColumnId::ZERO]);
-        // Phase 30a item 8: an ordered index has no bitmap positions (as a bitmap index has no
-        // ordered columns), not a panic.
+        // An ordered index has no bitmap positions (as a bitmap index has no ordered columns),
+        // not a panic.
         assert!(def.bitmap_positions().is_empty());
         assert_eq!(def.bitmap_column(), None);
         let bitmap = IndexDef::bitmap(IndexId::ZERO, "b", TableId::ZERO, ColumnId::ZERO);
@@ -1264,7 +1263,7 @@ mod tests {
         assert!(bitmap.is_plain_bitmap());
     }
 
-    /// Phase 24b (exit 2): bitmap-index validation over positions and bands.
+    /// Bitmap-index validation over positions and bands.
     #[test]
     fn bitmap_index_rules() {
         let mut table = TableDef {

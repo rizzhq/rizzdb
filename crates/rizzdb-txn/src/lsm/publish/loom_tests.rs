@@ -1,4 +1,4 @@
-//! Loom models 1–4, 6 and 7 of the LSM publication protocols (Phase 13b, "Concurrency"),
+//! Loom models 1–4, 6 and 7 of the LSM publication protocols,
 //! driving the real [`Publisher`] (the root cell and the `install` mutex through the
 //! `rizzdb_base::sync` shim) with abstract sources: a memtable is the list of commit timestamps it
 //! holds, a frozen memtable that list plus its token, a version a list of runs. Each model has
@@ -194,7 +194,7 @@ fn loom_lsm_install_never_loses_a_commit_must_fail() {
     install_never_loses_a_commit(true);
 }
 
-/// Model 3 (the Phase 10 read-guard model with a compaction): one key with versions at 2 and
+/// Model 3 (the read-guard model with a compaction): one key with versions at 2 and
 /// 3 in a run; the reader's pin at 2 (`visible_ts` 3). GC excludes the pin, computes the
 /// horizon (3), raises the authority's lower bound; a compaction reads the bound (Acquire) and
 /// drops the version at 2 (the newest at or below the bound is 3), published through the root
@@ -421,7 +421,7 @@ fn loom_retained_values_capture_is_covered_must_fail() {
     retained_values_capture_is_covered(false);
 }
 
-/// Model 7 (Phase 23, `index_added`): an index tree (here the run 100) joins the version in the
+/// Model 7 (`index_added`): an index tree (here the run 100) joins the version in the
 /// DDL's drained section while a compaction or flush install, which built its version from an
 /// older root, swaps it in. The install finishes its version under `install` from the current
 /// one (`swap_version_with`, `Version::with_trees_of`), so the final root keeps the tree. With
