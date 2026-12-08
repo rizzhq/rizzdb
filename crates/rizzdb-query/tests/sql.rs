@@ -8284,3 +8284,253 @@ fn filter_limit_prunes_exact_prefilter_projects_columns_and_counts_rows_fetched(
         "own deleted row must be excluded"
     );
 }
+
+#[test]
+fn vectorized_expr_case_dict_and_derived_flattening() {
+    let engine = Engine::create(Arc::new(SimVfs::new(7920)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE ev ( \
+             id INT PRIMARY KEY, \
+             sess TEXT, \
+             ev_type TEXT, \
+             status TEXT, \
+             ts INT NOT NULL, \
+             amt INT, \
+             denom INT \
+         ) WITH (storage = 'column')",
+    )
+    .unwrap();
+
+    // Seed enough rows across multiple batches & checkpoint so column chunks use Dict encoding
+    // for low-cardinality `ev_type` and `status`, plus NULLs in `ev_type`/`status`/`amt`/`denom`.
+    let mut wtx = engine.begin();
+    let rows = [
+        (
+            1,
+            Some("s1"),
+            Some("page_view"),
+            Some("paid"),
+            1050,
+            Some(100),
+            Some(2),
+        ),
+        (
+            2,
+            Some("s1"),
+            Some("search"),
+            Some("paid"),
+            1080,
+            Some(200),
+            Some(4),
+        ),
+        (
+            3,
+            Some("s1"),
+            Some("purchase"),
+            Some("cancelled"),
+            1120,
+            Some(500),
+            Some(0),
+        ),
+        (
+            4,
+            Some("s2"),
+            Some("product_view"),
+            Some("delivered"),
+            1150,
+            Some(300),
+            Some(3),
+        ),
+        (
+            5,
+            Some("s2"),
+            Some("add_to_cart"),
+            Some("paid"),
+            1210,
+            Some(400),
+            Some(0),
+        ),
+        (6, Some("s3"), None, None, 1250, None, Some(0)),
+        (
+            7,
+            Some("order_9"),
+            Some("purchase"),
+            Some("paid"),
+            1260,
+            Some(999),
+            Some(1),
+        ),
+    ];
+    for (id, sess, ev_type, status, ts, amt, denom) in rows {
+        let fmt_opt_str = |o: Option<&str>| match o {
+            Some(s) => format!("'{s}'"),
+            None => "NULL".to_owned(),
+        };
+        let fmt_opt_i = |o: Option<i64>| match o {
+            Some(v) => v.to_string(),
+            None => "NULL".to_owned(),
+        };
+        execute_sql_in_txn(
+            &mut wtx,
+            &format!(
+                "INSERT INTO ev VALUES ({id}, {}, {}, {}, {ts}, {}, {})",
+                fmt_opt_str(sess),
+                fmt_opt_str(ev_type),
+                fmt_opt_str(status),
+                fmt_opt_i(amt),
+                fmt_opt_i(denom),
+            ),
+        )
+        .unwrap();
+    }
+    wtx.commit().unwrap();
+    engine.checkpoint().unwrap();
+
+    // 1. Derived table under GROUP BY + conditional SUM(CASE ...) must flatten directly onto `ev`
+    //    (no materialized virtual table `o` in EXPLAIN ANALYZE) and return exact bucket sums.
+    let ord_q = "SELECT bkt, \
+                        COUNT(*) AS total_cnt, \
+                        SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_cnt, \
+                        SUM(CASE WHEN status != 'cancelled' THEN amt ELSE 0 END) AS rev_cents \
+                 FROM ( \
+                     SELECT (ts - 1000) / 100 AS bkt, status, amt \
+                     FROM ev \
+                     WHERE ts >= 1000 AND ts < 1300 \
+                 ) o \
+                 GROUP BY bkt \
+                 ORDER BY bkt ASC";
+    assert_eq!(
+        query_rows(&engine, ord_q),
+        vec![
+            vec![
+                Value::Int64(0),
+                Value::Int64(2),
+                Value::Int64(0),
+                Value::Int64(300)
+            ],
+            vec![
+                Value::Int64(1),
+                Value::Int64(2),
+                Value::Int64(1),
+                Value::Int64(300)
+            ],
+            // Row 6 has status = NULL -> `status != 'cancelled'` is NULL (not true) -> ELSE 0.
+            vec![
+                Value::Int64(2),
+                Value::Int64(3),
+                Value::Int64(0),
+                Value::Int64(1399)
+            ],
+        ]
+    );
+    let SqlResult::Explain(ea) = execute_sql(&engine, &format!("EXPLAIN ANALYZE {ord_q}")).unwrap()
+    else {
+        panic!("expected Explain");
+    };
+    assert!(
+        ea.contains("TableColumnsScan ev"),
+        "derived table should flatten onto base table `ev`: {ea}"
+    );
+    assert!(
+        !ea.contains("TableColumnsScan o"),
+        "derived table `o` must not be materialized: {ea}"
+    );
+
+    // 2. Simple CASE over Dict column (`CaseTextToIntLut`) + searched CASE with IN list + NOT LIKE.
+    let funnel_q = "SELECT max_stage, COUNT(*) AS sessions, SUM(e0) AS e0, SUM(e1) AS e1, SUM(e4) AS e4 \
+                    FROM ( \
+                        SELECT sess, \
+                               MAX(CASE ev_type \
+                                   WHEN 'page_view' THEN 0 \
+                                   WHEN 'search' THEN 1 \
+                                   WHEN 'product_view' THEN 2 \
+                                   WHEN 'add_to_cart' THEN 3 \
+                                   WHEN 'purchase' THEN 4 \
+                                   ELSE -1 END) AS max_stage, \
+                               SUM(CASE WHEN ev_type = 'page_view' THEN 1 ELSE 0 END) AS e0, \
+                               SUM(CASE WHEN ev_type IN ('search', 'filter_apply') THEN 1 ELSE 0 END) AS e1, \
+                               SUM(CASE WHEN ev_type = 'purchase' THEN 1 ELSE 0 END) AS e4 \
+                        FROM ev \
+                        WHERE sess != '' AND sess NOT LIKE 'order_%' \
+                        GROUP BY sess \
+                    ) s \
+                    WHERE max_stage >= 0 \
+                    GROUP BY max_stage \
+                    ORDER BY max_stage ASC";
+    assert_eq!(
+        query_rows(&engine, funnel_q),
+        vec![
+            vec![
+                Value::Int64(3),
+                Value::Int64(1),
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::Int64(0)
+            ],
+            vec![
+                Value::Int64(4),
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::Int64(1)
+            ],
+        ]
+    );
+
+    // 3. Searched CASE short-circuits fallible THEN branch (`amt / denom` must not divide by zero
+    //    on rows where `denom = 0`).
+    let sc_q = "SELECT id, CASE WHEN denom != 0 THEN amt / denom ELSE -1 END AS ratio \
+                FROM ev ORDER BY id ASC";
+    assert_eq!(
+        query_rows(&engine, sc_q),
+        vec![
+            vec![Value::Int64(1), Value::Int64(50)],
+            vec![Value::Int64(2), Value::Int64(50)],
+            vec![Value::Int64(3), Value::Int64(-1)],
+            vec![Value::Int64(4), Value::Int64(100)],
+            vec![Value::Int64(5), Value::Int64(-1)],
+            vec![Value::Int64(6), Value::Int64(-1)],
+            vec![Value::Int64(7), Value::Int64(999)],
+        ]
+    );
+
+    // 4. All-NULL dictionary column in `=`, `IN`, `LIKE`, and simple `CASE` must not panic.
+    execute_sql(
+        &engine,
+        "CREATE TABLE all_nulls (id INT PRIMARY KEY, tag TEXT) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO all_nulls VALUES (1, NULL), (2, NULL)").unwrap();
+    engine.checkpoint().unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*), \
+                    SUM(CASE WHEN tag = 'x' THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN tag IN ('x', 'y') THEN 1 ELSE 0 END), \
+                    SUM(CASE WHEN tag LIKE 'x%' THEN 1 ELSE 0 END), \
+                    MAX(CASE tag WHEN 'x' THEN 1 ELSE -1 END) \
+             FROM all_nulls"
+        ),
+        vec![vec![
+            Value::Int64(2),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(-1),
+        ]]
+    );
+
+    // 5. Checked division-by-zero and integer overflow in vectorized scan expressions fail cleanly.
+    let div_err = execute_sql(&engine, "SELECT amt / denom FROM ev WHERE id = 3").unwrap_err();
+    assert!(matches!(div_err, Error::InvalidQuery { .. }), "{div_err:?}");
+
+    // 6. Single-use CTE flattening under GROUP BY + HAVING + ORDER BY + LIMIT.
+    let cte_q = "WITH base AS (SELECT (ts - 1000) / 100 AS bkt, amt FROM ev WHERE amt IS NOT NULL) \
+                 SELECT bkt, SUM(amt) AS total FROM base GROUP BY bkt HAVING SUM(amt) >= 600 ORDER BY total DESC LIMIT 1";
+    assert_eq!(
+        query_rows(&engine, cte_q),
+        vec![vec![Value::Int64(2), Value::Int64(1399)]]
+    );
+}

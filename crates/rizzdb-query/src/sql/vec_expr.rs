@@ -1,0 +1,1866 @@
+//! Vectorized columnar expression compiler and evaluator feeding directly into [`Aggregator`]
+//! and columnar [`ResultSet`] outputs without row-by-row `Vec<Vec<Value>>` materialization.
+//!
+//! Design notes:
+//! - Column references are resolved once at compile time (`ColRef -> usize`), never per row.
+//! - Dictionary-compressed text columns (`ColumnVec::Dict`) evaluate `=`, `!=`, `<`, `<=`, `>`,
+//!   `>=`, `IN`/`OR` lists, `LIKE`/`NOT LIKE`, and simple `CASE col WHEN <lit> THEN <lit> ...`
+//!   once per distinct dictionary code and gather by the `u32` code array (inspired by DuckDB's
+//!   `TryExecuteDictionaryExpression` and DataFusion's `LiteralLookupTable`).
+//! - Searched `CASE` short-circuits fallible branches (`BinOp`/`Neg`) by evaluating them only on
+//!   the matching row slice, preserving exact SQL error semantics (division by zero, overflow).
+//! - Single-table aggregate and scan queries stream batches via `exec::run_each`, keeping memory
+//!   proportional to one scan batch plus aggregate state rather than the full scan output.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use rizzdb_core::profile::{self, Counter, Phase};
+use rizzdb_core::{
+    Batch, Column, ColumnId, ColumnVec, DataType, Dict, Error, F64, PhysicalType, Result,
+    ResultBatch, RowId, Value,
+};
+
+use crate::aggregate::Aggregator;
+use crate::ast::{BoundAgg, BoundQuery, sql_like_match};
+use crate::kernels::Layout;
+use crate::reader::Reader;
+use crate::{AggFunc, CmpOp, Order, ResultSet};
+
+use super::expr_eval::{
+    col_ref_matches, group_expr_matches, resolve_col_in_meta, select_item_name,
+};
+use super::parser::{OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr};
+
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidQuery {
+        message: msg.into(),
+    }
+}
+
+/// A compiled expression bound to positional column indices of an incoming [`ResultBatch`].
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum CompiledExpr {
+    /// Direct column reference.
+    Col { idx: usize, dt: DataType },
+    /// Scalar literal (typed, may be `Value::Null` when unified with a sibling branch).
+    Lit { val: Value, dt: DataType },
+    /// Checked `Int64` or `Float64` binary arithmetic.
+    BinOp {
+        op: SqlArithOp,
+        lhs: Box<CompiledExpr>,
+        rhs: Box<CompiledExpr>,
+        dt: DataType,
+    },
+    /// Unary negation on `Int64` or `Float64`.
+    Neg {
+        expr: Box<CompiledExpr>,
+        dt: DataType,
+    },
+    /// Typed comparison producing `Bool`.
+    Cmp {
+        op: CmpOp,
+        lhs: Box<CompiledExpr>,
+        rhs: Box<CompiledExpr>,
+    },
+    /// `col = lit1 OR col = lit2 ...` (from `IN (...)` or explicit `OR` chains) on a `Text` column.
+    InTextLits { col: usize, lits: Vec<Arc<str>> },
+    /// `col = lit1 OR col = lit2 ...` on an `Int64` column.
+    InIntLits { col: usize, lits: Vec<i64> },
+    /// Three-valued SQL `AND`.
+    And(Box<CompiledExpr>, Box<CompiledExpr>),
+    /// Three-valued SQL `OR`.
+    Or(Box<CompiledExpr>, Box<CompiledExpr>),
+    /// Three-valued SQL `NOT`.
+    Not(Box<CompiledExpr>),
+    /// `expr IS NULL` (always non-null `Bool`).
+    IsNull(Box<CompiledExpr>),
+    /// `LIKE` / `NOT LIKE` with a constant non-null pattern on a `Text` expression.
+    LikeConst {
+        expr: Box<CompiledExpr>,
+        pattern: Arc<str>,
+        negated: bool,
+    },
+    /// `CASE col WHEN 'a' THEN 0 WHEN 'b' THEN 1 ... ELSE <opt> END` over a `Text` column.
+    CaseTextToIntLut {
+        col: usize,
+        entries: Vec<(Arc<str>, i64)>,
+        else_val: Option<i64>,
+    },
+    /// Searched `CASE WHEN cond_i THEN then_i ... [ELSE else_expr] END`.
+    CaseCond {
+        branches: Vec<(CompiledExpr, CompiledExpr)>,
+        else_expr: Option<Box<CompiledExpr>>,
+        dt: DataType,
+    },
+    /// Simple `CASE operand WHEN w_i THEN t_i ... [ELSE else_expr] END`.
+    CaseSimple {
+        operand: Box<CompiledExpr>,
+        branches: Vec<(CompiledExpr, CompiledExpr)>,
+        else_expr: Option<Box<CompiledExpr>>,
+        dt: DataType,
+    },
+}
+
+impl CompiledExpr {
+    pub(super) fn data_type(&self) -> DataType {
+        match self {
+            Self::Col { dt, .. }
+            | Self::Lit { dt, .. }
+            | Self::BinOp { dt, .. }
+            | Self::Neg { dt, .. }
+            | Self::CaseCond { dt, .. }
+            | Self::CaseSimple { dt, .. } => *dt,
+            Self::CaseTextToIntLut { .. } => DataType::Int64,
+            Self::Cmp { .. }
+            | Self::InTextLits { .. }
+            | Self::InIntLits { .. }
+            | Self::And(..)
+            | Self::Or(..)
+            | Self::Not(_)
+            | Self::IsNull(_)
+            | Self::LikeConst { .. } => DataType::Bool,
+        }
+    }
+
+    /// Returns `true` if evaluating this expression on a row can produce a runtime error
+    /// (arithmetic overflow or division by zero) and therefore must be short-circuited in `CASE`.
+    fn may_error(&self) -> bool {
+        match self {
+            Self::BinOp { .. } | Self::Neg { .. } => true,
+            Self::Col { .. }
+            | Self::Lit { .. }
+            | Self::InTextLits { .. }
+            | Self::InIntLits { .. } => false,
+            Self::Cmp { lhs, rhs, .. } | Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
+                lhs.may_error() || rhs.may_error()
+            }
+            Self::Not(e) | Self::IsNull(e) | Self::LikeConst { expr: e, .. } => e.may_error(),
+            Self::CaseTextToIntLut { .. } => false,
+            Self::CaseCond {
+                branches,
+                else_expr,
+                ..
+            } => {
+                branches.iter().any(|(w, t)| w.may_error() || t.may_error())
+                    || else_expr.as_deref().is_some_and(Self::may_error)
+            }
+            Self::CaseSimple {
+                operand,
+                branches,
+                else_expr,
+                ..
+            } => {
+                operand.may_error()
+                    || branches.iter().any(|(w, t)| w.may_error() || t.may_error())
+                    || else_expr.as_deref().is_some_and(Self::may_error)
+            }
+        }
+    }
+}
+
+fn literal_data_type(v: &Value) -> Option<DataType> {
+    match v {
+        Value::Int64(_) => Some(DataType::Int64),
+        Value::Float64(_) => Some(DataType::Float64),
+        Value::Bool(_) => Some(DataType::Bool),
+        Value::Text(_) => Some(DataType::Text),
+        Value::Bytes(_) => Some(DataType::Bytes),
+        Value::Json(_) => Some(DataType::Json),
+        _ => None,
+    }
+}
+
+/// Attempts to recognize an `OR`-chain of equalities on the same column against non-null literals
+/// (the shape produced by `col IN ('a', 'b', ...)`).
+fn try_compile_in_or_chain(
+    expr: &SqlExpr,
+    cols: &[(String, DataType)],
+    quals: &[String],
+) -> Option<CompiledExpr> {
+    let mut parts = Vec::new();
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            SqlExpr::Or(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut target_col: Option<(usize, DataType)> = None;
+    let mut text_lits: Vec<Arc<str>> = Vec::new();
+    let mut int_lits: Vec<i64> = Vec::new();
+    for part in parts {
+        let SqlExpr::Cmp(CmpOp::Eq, a, b) = part else {
+            return None;
+        };
+        let (col_ref, lit_val) = match (a.as_ref(), b.as_ref()) {
+            (SqlExpr::Column(c), SqlExpr::Literal(v))
+            | (SqlExpr::Literal(v), SqlExpr::Column(c)) => (c, v),
+            _ => return None,
+        };
+        let idx = resolve_col_in_meta(col_ref, cols, quals).ok()?;
+        let dt = cols[idx].1;
+        match target_col {
+            None => target_col = Some((idx, dt)),
+            Some((prev_idx, _)) if prev_idx == idx => {}
+            _ => return None,
+        }
+        match (dt, lit_val) {
+            (DataType::Text, Value::Text(s)) => text_lits.push(Arc::clone(s)),
+            (DataType::Int64, Value::Int64(n)) => int_lits.push(*n),
+            _ => return None,
+        }
+    }
+    let (col, dt) = target_col?;
+    match dt {
+        DataType::Text => Some(CompiledExpr::InTextLits {
+            col,
+            lits: text_lits,
+        }),
+        DataType::Int64 => Some(CompiledExpr::InIntLits {
+            col,
+            lits: int_lits,
+        }),
+        _ => None,
+    }
+}
+
+/// Compiles `expr` against the input batch schema `(cols, quals)`.
+/// Returns `None` if `expr` uses constructs not handled by the vectorized evaluator (e.g. scalar
+/// functions, `CAST`, mixed-type comparisons, or untyped `NULL`), so the caller falls back cleanly
+/// to the row-based interpreter.
+pub(super) fn compile_expr(
+    expr: &SqlExpr,
+    cols: &[(String, DataType)],
+    quals: &[String],
+) -> Option<CompiledExpr> {
+    compile_expr_hint(expr, cols, quals, None)
+}
+
+fn compile_expr_hint(
+    expr: &SqlExpr,
+    cols: &[(String, DataType)],
+    quals: &[String],
+    null_hint: Option<DataType>,
+) -> Option<CompiledExpr> {
+    match expr {
+        SqlExpr::Column(c) => {
+            let idx = resolve_col_in_meta(c, cols, quals).ok()?;
+            Some(CompiledExpr::Col {
+                idx,
+                dt: cols[idx].1,
+            })
+        }
+        SqlExpr::Literal(Value::Null) => Some(CompiledExpr::Lit {
+            val: Value::Null,
+            dt: null_hint?,
+        }),
+        SqlExpr::Literal(v) => Some(CompiledExpr::Lit {
+            val: v.clone(),
+            dt: literal_data_type(v)?,
+        }),
+        SqlExpr::BinOp(op, a, b) => {
+            let lhs = compile_expr_hint(a, cols, quals, None);
+            let rhs = compile_expr_hint(b, cols, quals, None);
+            let (lhs, rhs) = match (lhs, rhs) {
+                (Some(l), Some(r)) => (l, r),
+                (Some(l), None) => {
+                    let r = compile_expr_hint(b, cols, quals, Some(l.data_type()))?;
+                    (l, r)
+                }
+                (None, Some(r)) => {
+                    let l = compile_expr_hint(a, cols, quals, Some(r.data_type()))?;
+                    (l, r)
+                }
+                (None, None) => return None,
+            };
+            let dt = lhs.data_type();
+            if dt != rhs.data_type() || !matches!(dt, DataType::Int64 | DataType::Float64) {
+                return None;
+            }
+            Some(CompiledExpr::BinOp {
+                op: *op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                dt,
+            })
+        }
+        SqlExpr::Neg(a) => {
+            let inner = compile_expr_hint(a, cols, quals, null_hint)?;
+            let dt = inner.data_type();
+            if !matches!(dt, DataType::Int64 | DataType::Float64) {
+                return None;
+            }
+            Some(CompiledExpr::Neg {
+                expr: Box::new(inner),
+                dt,
+            })
+        }
+        SqlExpr::Cmp(op, a, b) => {
+            let lhs = compile_expr_hint(a, cols, quals, None);
+            let rhs = compile_expr_hint(b, cols, quals, None);
+            let (lhs, rhs) = match (lhs, rhs) {
+                (Some(l), Some(r)) => (l, r),
+                (Some(l), None) => {
+                    let r = compile_expr_hint(b, cols, quals, Some(l.data_type()))?;
+                    (l, r)
+                }
+                (None, Some(r)) => {
+                    let l = compile_expr_hint(a, cols, quals, Some(r.data_type()))?;
+                    (l, r)
+                }
+                (None, None) => return None,
+            };
+            let ldt = lhs.data_type();
+            let rdt = rhs.data_type();
+            if ldt != rdt
+                || !matches!(
+                    ldt,
+                    DataType::Int64
+                        | DataType::Float64
+                        | DataType::Bool
+                        | DataType::Text
+                        | DataType::Bytes
+                )
+            {
+                return None;
+            }
+            Some(CompiledExpr::Cmp {
+                op: *op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        }
+        SqlExpr::And(a, b) => {
+            let lhs = compile_expr_hint(a, cols, quals, Some(DataType::Bool))?;
+            let rhs = compile_expr_hint(b, cols, quals, Some(DataType::Bool))?;
+            if lhs.data_type() != DataType::Bool || rhs.data_type() != DataType::Bool {
+                return None;
+            }
+            Some(CompiledExpr::And(Box::new(lhs), Box::new(rhs)))
+        }
+        SqlExpr::Or(a, b) => {
+            if let Some(in_chain) = try_compile_in_or_chain(expr, cols, quals) {
+                return Some(in_chain);
+            }
+            let lhs = compile_expr_hint(a, cols, quals, Some(DataType::Bool))?;
+            let rhs = compile_expr_hint(b, cols, quals, Some(DataType::Bool))?;
+            if lhs.data_type() != DataType::Bool || rhs.data_type() != DataType::Bool {
+                return None;
+            }
+            Some(CompiledExpr::Or(Box::new(lhs), Box::new(rhs)))
+        }
+        SqlExpr::Not(a) => {
+            let inner = compile_expr_hint(a, cols, quals, Some(DataType::Bool))?;
+            if inner.data_type() != DataType::Bool {
+                return None;
+            }
+            Some(CompiledExpr::Not(Box::new(inner)))
+        }
+        SqlExpr::IsNull(a) => {
+            let inner = compile_expr_hint(a, cols, quals, Some(DataType::Int64))?;
+            Some(CompiledExpr::IsNull(Box::new(inner)))
+        }
+        SqlExpr::Like {
+            expr: subj,
+            pattern,
+            negated,
+        } => {
+            let SqlExpr::Literal(Value::Text(pat)) = pattern.as_ref() else {
+                return None;
+            };
+            let inner = compile_expr_hint(subj, cols, quals, Some(DataType::Text))?;
+            if inner.data_type() != DataType::Text {
+                return None;
+            }
+            Some(CompiledExpr::LikeConst {
+                expr: Box::new(inner),
+                pattern: Arc::clone(pat),
+                negated: *negated,
+            })
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => compile_case(
+            operand.as_deref(),
+            branches,
+            else_expr.as_deref(),
+            cols,
+            quals,
+            null_hint,
+        ),
+        SqlExpr::Func { .. }
+        | SqlExpr::Cast { .. }
+        | SqlExpr::Agg { .. }
+        | SqlExpr::Param(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_) => None,
+    }
+}
+
+fn compile_case(
+    operand: Option<&SqlExpr>,
+    branches: &[(SqlExpr, SqlExpr)],
+    else_expr: Option<&SqlExpr>,
+    cols: &[(String, DataType)],
+    quals: &[String],
+    null_hint: Option<DataType>,
+) -> Option<CompiledExpr> {
+    if branches.is_empty() {
+        return match else_expr {
+            Some(e) => compile_expr_hint(e, cols, quals, null_hint),
+            None => Some(CompiledExpr::Lit {
+                val: Value::Null,
+                dt: null_hint?,
+            }),
+        };
+    }
+
+    // Fast specialization: `CASE text_col WHEN 'lit1' THEN int1 ... [ELSE int_or_null] END`.
+    if let Some(SqlExpr::Column(c)) = operand
+        && let Ok(col) = resolve_col_in_meta(c, cols, quals)
+        && cols[col].1 == DataType::Text
+    {
+        let mut entries = Vec::with_capacity(branches.len());
+        let mut all_lit = true;
+        for (w, t) in branches {
+            match (w, t) {
+                (SqlExpr::Literal(Value::Text(ws)), SqlExpr::Literal(Value::Int64(tv))) => {
+                    entries.push((Arc::clone(ws), *tv));
+                }
+                _ => {
+                    all_lit = false;
+                    break;
+                }
+            }
+        }
+        if all_lit {
+            let else_ok = match else_expr {
+                None | Some(SqlExpr::Literal(Value::Null)) => Some(None),
+                Some(SqlExpr::Literal(Value::Int64(v))) => Some(Some(*v)),
+                _ => None,
+            };
+            if let Some(else_val) = else_ok {
+                return Some(CompiledExpr::CaseTextToIntLut {
+                    col,
+                    entries,
+                    else_val,
+                });
+            }
+        }
+    }
+
+    // Infer the result DataType across all non-NULL THEN and ELSE expressions.
+    let mut res_dt: Option<DataType> = None;
+    for (_, t) in branches {
+        if let Some(ct) = compile_expr_hint(t, cols, quals, None) {
+            let dt = ct.data_type();
+            match res_dt {
+                None => res_dt = Some(dt),
+                Some(prev) if prev == dt => {}
+                _ => return None,
+            }
+        }
+    }
+    if let Some(e) = else_expr
+        && let Some(ce) = compile_expr_hint(e, cols, quals, None)
+    {
+        let dt = ce.data_type();
+        match res_dt {
+            None => res_dt = Some(dt),
+            Some(prev) if prev == dt => {}
+            _ => return None,
+        }
+    }
+    let dt = res_dt.or(null_hint)?;
+    if !matches!(
+        dt,
+        DataType::Int64 | DataType::Float64 | DataType::Bool | DataType::Text | DataType::Bytes
+    ) {
+        return None;
+    }
+
+    let compiled_else = match else_expr {
+        Some(e) => {
+            let ce = compile_expr_hint(e, cols, quals, Some(dt))?;
+            if ce.data_type() != dt {
+                return None;
+            }
+            Some(Box::new(ce))
+        }
+        None => None,
+    };
+
+    match operand {
+        None => {
+            let mut compiled_branches = Vec::with_capacity(branches.len());
+            for (w, t) in branches {
+                let cw = compile_expr_hint(w, cols, quals, Some(DataType::Bool))?;
+                if cw.data_type() != DataType::Bool {
+                    return None;
+                }
+                let ct = compile_expr_hint(t, cols, quals, Some(dt))?;
+                if ct.data_type() != dt {
+                    return None;
+                }
+                compiled_branches.push((cw, ct));
+            }
+            Some(CompiledExpr::CaseCond {
+                branches: compiled_branches,
+                else_expr: compiled_else,
+                dt,
+            })
+        }
+        Some(op) => {
+            let cop = compile_expr_hint(op, cols, quals, None)?;
+            let op_dt = cop.data_type();
+            if !matches!(
+                op_dt,
+                DataType::Int64
+                    | DataType::Float64
+                    | DataType::Bool
+                    | DataType::Text
+                    | DataType::Bytes
+            ) {
+                return None;
+            }
+            let mut compiled_branches = Vec::with_capacity(branches.len());
+            for (w, t) in branches {
+                let cw = compile_expr_hint(w, cols, quals, Some(op_dt))?;
+                if cw.data_type() != op_dt {
+                    return None;
+                }
+                let ct = compile_expr_hint(t, cols, quals, Some(dt))?;
+                if ct.data_type() != dt {
+                    return None;
+                }
+                compiled_branches.push((cw, ct));
+            }
+            Some(CompiledExpr::CaseSimple {
+                operand: Box::new(cop),
+                branches: compiled_branches,
+                else_expr: compiled_else,
+                dt,
+            })
+        }
+    }
+}
+
+/// Evaluates `expr` over an entire columnar [`ResultBatch`], returning a typed [`Column`] of
+/// length `batch.len()`.
+pub(super) fn eval_column(expr: &CompiledExpr, batch: &ResultBatch) -> Result<Column> {
+    let n = batch.len();
+    match expr {
+        CompiledExpr::Col { idx, .. } => Ok(batch.columns()[*idx].clone()),
+        CompiledExpr::Lit { val, dt } => Ok(lit_column(val, *dt, n)),
+        CompiledExpr::BinOp { op, lhs, rhs, dt } => eval_binop(*op, lhs, rhs, *dt, batch),
+        CompiledExpr::Neg { expr: inner, dt } => eval_neg(inner, *dt, batch),
+        CompiledExpr::Cmp { op, lhs, rhs } => eval_cmp(*op, lhs, rhs, batch),
+        CompiledExpr::InTextLits { col, lits } => {
+            Ok(eval_in_text_lits(&batch.columns()[*col], lits))
+        }
+        CompiledExpr::InIntLits { col, lits } => Ok(eval_in_int_lits(&batch.columns()[*col], lits)),
+        CompiledExpr::And(a, b) => eval_and(a, b, batch),
+        CompiledExpr::Or(a, b) => eval_or(a, b, batch),
+        CompiledExpr::Not(a) => eval_not(a, batch),
+        CompiledExpr::IsNull(a) => eval_is_null(a, batch),
+        CompiledExpr::LikeConst {
+            expr: inner,
+            pattern,
+            negated,
+        } => eval_like_const(inner, pattern, *negated, batch),
+        CompiledExpr::CaseTextToIntLut {
+            col,
+            entries,
+            else_val,
+        } => Ok(eval_case_text_to_int_lut(
+            &batch.columns()[*col],
+            entries,
+            *else_val,
+        )),
+        CompiledExpr::CaseCond {
+            branches,
+            else_expr,
+            dt,
+        } => eval_case_cond(branches, else_expr.as_deref(), *dt, batch),
+        CompiledExpr::CaseSimple {
+            operand,
+            branches,
+            else_expr,
+            dt,
+        } => eval_case_simple(operand, branches, else_expr.as_deref(), *dt, batch),
+    }
+}
+
+fn lit_column(val: &Value, dt: DataType, n: usize) -> Column {
+    if *val == Value::Null {
+        return null_column(dt, n);
+    }
+    match (dt, val) {
+        (DataType::Int64, Value::Int64(x)) => {
+            Column::typed(dt, ColumnVec::Int64(vec![*x; n]), vec![true; n])
+        }
+        (DataType::Float64, Value::Float64(f)) => {
+            Column::typed(dt, ColumnVec::Float64(vec![*f; n]), vec![true; n])
+        }
+        (DataType::Bool, Value::Bool(b)) => {
+            Column::typed(dt, ColumnVec::Bool(vec![*b; n]), vec![true; n])
+        }
+        (DataType::Text, Value::Text(s)) => {
+            Column::typed(dt, ColumnVec::Text(vec![Arc::clone(s); n]), vec![true; n])
+        }
+        (DataType::Bytes, Value::Bytes(b)) => {
+            Column::typed(dt, ColumnVec::Bytes(vec![Arc::clone(b); n]), vec![true; n])
+        }
+        _ => {
+            let mut c = Column::with_capacity(dt, n);
+            for _ in 0..n {
+                c.push(val);
+            }
+            c
+        }
+    }
+}
+
+fn null_column(dt: DataType, n: usize) -> Column {
+    let data = match dt.physical() {
+        PhysicalType::I64 => ColumnVec::Int64(vec![0; n]),
+        PhysicalType::F64 => ColumnVec::Float64(vec![F64::new(0.0); n]),
+        PhysicalType::Bool => ColumnVec::Bool(vec![false; n]),
+        PhysicalType::Text => ColumnVec::Text(vec![Arc::from(""); n]),
+        PhysicalType::Bytes => ColumnVec::Bytes(vec![Arc::from(&[][..]); n]),
+        PhysicalType::Json => {
+            let null_j = rizzdb_core::Json::parse("null").expect("valid JSON");
+            ColumnVec::Json(vec![null_j; n])
+        }
+    };
+    Column::typed(dt, data, vec![false; n])
+}
+
+#[inline]
+fn arith_i64(op: SqlArithOp, a: i64, b: i64) -> Result<i64> {
+    let res = match op {
+        SqlArithOp::Add => a.checked_add(b),
+        SqlArithOp::Sub => a.checked_sub(b),
+        SqlArithOp::Mul => a.checked_mul(b),
+        SqlArithOp::Div => {
+            if b == 0 {
+                return Err(invalid("division by zero"));
+            }
+            a.checked_div(b)
+        }
+    };
+    res.ok_or_else(|| invalid("integer arithmetic overflow"))
+}
+
+#[inline]
+fn arith_f64(op: SqlArithOp, a: f64, b: f64) -> Result<F64> {
+    let res = match op {
+        SqlArithOp::Add => a + b,
+        SqlArithOp::Sub => a - b,
+        SqlArithOp::Mul => a * b,
+        SqlArithOp::Div => {
+            if b == 0.0 {
+                return Err(invalid("division by zero"));
+            }
+            a / b
+        }
+    };
+    Ok(F64::new(res))
+}
+
+fn eval_binop(
+    op: SqlArithOp,
+    lhs: &CompiledExpr,
+    rhs: &CompiledExpr,
+    dt: DataType,
+    batch: &ResultBatch,
+) -> Result<Column> {
+    let n = batch.len();
+    // Scalar-RHS fast path: avoids allocating a constant vector of length `n`.
+    if let CompiledExpr::Lit { val, .. } = rhs {
+        let lcol = eval_column(lhs, batch)?;
+        if *val == Value::Null {
+            return Ok(null_column(dt, n));
+        }
+        let lval = lcol.validity();
+        return match (dt, lcol.data(), val) {
+            (DataType::Int64, ColumnVec::Int64(lv), Value::Int64(rv)) => {
+                let rv = *rv;
+                let mut out = Vec::with_capacity(n);
+                if crate::kernels::all_valid(lval) {
+                    if matches!(op, SqlArithOp::Div) && rv == 0 && n > 0 {
+                        return Err(invalid("division by zero"));
+                    }
+                    for &a in lv {
+                        out.push(arith_i64(op, a, rv)?);
+                    }
+                    Ok(Column::typed(dt, ColumnVec::Int64(out), vec![true; n]))
+                } else {
+                    for (&a, &ok) in lv.iter().zip(lval) {
+                        out.push(if ok { arith_i64(op, a, rv)? } else { 0 });
+                    }
+                    Ok(Column::typed(dt, ColumnVec::Int64(out), lval.to_vec()))
+                }
+            }
+            (DataType::Float64, ColumnVec::Float64(lv), Value::Float64(rv)) => {
+                let rv = rv.get();
+                let mut out = Vec::with_capacity(n);
+                for (&a, &ok) in lv.iter().zip(lval) {
+                    out.push(if ok {
+                        arith_f64(op, a.get(), rv)?
+                    } else {
+                        F64::new(0.0)
+                    });
+                }
+                Ok(Column::typed(dt, ColumnVec::Float64(out), lval.to_vec()))
+            }
+            _ => unreachable!("checked numeric binop types"),
+        };
+    }
+
+    let lcol = eval_column(lhs, batch)?;
+    let rcol = eval_column(rhs, batch)?;
+    let lval = lcol.validity();
+    let rval = rcol.validity();
+    match (dt, lcol.data(), rcol.data()) {
+        (DataType::Int64, ColumnVec::Int64(lv), ColumnVec::Int64(rv)) => {
+            let mut out = Vec::with_capacity(n);
+            let mut val = Vec::with_capacity(n);
+            for i in 0..n {
+                if lval[i] && rval[i] {
+                    out.push(arith_i64(op, lv[i], rv[i])?);
+                    val.push(true);
+                } else {
+                    out.push(0);
+                    val.push(false);
+                }
+            }
+            Ok(Column::typed(dt, ColumnVec::Int64(out), val))
+        }
+        (DataType::Float64, ColumnVec::Float64(lv), ColumnVec::Float64(rv)) => {
+            let mut out = Vec::with_capacity(n);
+            let mut val = Vec::with_capacity(n);
+            for i in 0..n {
+                if lval[i] && rval[i] {
+                    out.push(arith_f64(op, lv[i].get(), rv[i].get())?);
+                    val.push(true);
+                } else {
+                    out.push(F64::new(0.0));
+                    val.push(false);
+                }
+            }
+            Ok(Column::typed(dt, ColumnVec::Float64(out), val))
+        }
+        _ => unreachable!("checked numeric binop types"),
+    }
+}
+
+fn eval_neg(inner: &CompiledExpr, dt: DataType, batch: &ResultBatch) -> Result<Column> {
+    let col = eval_column(inner, batch)?;
+    let n = col.len();
+    let val = col.validity();
+    match (dt, col.data()) {
+        (DataType::Int64, ColumnVec::Int64(v)) => {
+            let mut out = Vec::with_capacity(n);
+            for (&x, &ok) in v.iter().zip(val) {
+                if ok {
+                    out.push(
+                        x.checked_neg()
+                            .ok_or_else(|| invalid("integer negation overflow"))?,
+                    );
+                } else {
+                    out.push(0);
+                }
+            }
+            Ok(Column::typed(dt, ColumnVec::Int64(out), val.to_vec()))
+        }
+        (DataType::Float64, ColumnVec::Float64(v)) => {
+            let out: Vec<F64> = v
+                .iter()
+                .zip(val)
+                .map(|(&f, &ok)| {
+                    if ok {
+                        F64::new(-f.get())
+                    } else {
+                        F64::new(0.0)
+                    }
+                })
+                .collect();
+            Ok(Column::typed(dt, ColumnVec::Float64(out), val.to_vec()))
+        }
+        _ => unreachable!("checked numeric neg type"),
+    }
+}
+
+#[inline]
+fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Eq,
+        CmpOp::Ne => CmpOp::Ne,
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+    }
+}
+
+fn eval_cmp_col_lit(col: &Column, op: CmpOp, lit: &Value) -> Column {
+    let n = col.len();
+    if *lit == Value::Null {
+        return null_column(DataType::Bool, n);
+    }
+    let validity = col.validity();
+    let mut out = Vec::with_capacity(n);
+    match (col.data(), lit) {
+        (ColumnVec::Int64(v), Value::Int64(rv)) => {
+            let rv = *rv;
+            for &x in v {
+                out.push(op.holds(x.cmp(&rv)));
+            }
+        }
+        (ColumnVec::Float64(v), Value::Float64(rv)) => {
+            let rv = *rv;
+            for &x in v {
+                out.push(op.holds(x.cmp(&rv)));
+            }
+        }
+        (ColumnVec::Bool(v), Value::Bool(rv)) => {
+            let rv = *rv;
+            for &x in v {
+                out.push(op.holds(x.cmp(&rv)));
+            }
+        }
+        (ColumnVec::Dict(d), Value::Text(rv)) => {
+            let rv_str = rv.as_ref();
+            let lut = dict_match_lut(d, |s| op.holds(s.cmp(rv_str)));
+            dict_apply_lut(d, validity, &lut, &mut out);
+        }
+        (ColumnVec::Text(v), Value::Text(rv)) => {
+            let rv_str = rv.as_ref();
+            for s in v {
+                out.push(op.holds(s.as_ref().cmp(rv_str)));
+            }
+        }
+        (ColumnVec::Bytes(v), Value::Bytes(rv)) => {
+            let rv_bytes = rv.as_ref();
+            for b in v {
+                out.push(op.holds(b.as_ref().cmp(rv_bytes)));
+            }
+        }
+        _ => unreachable!("checked cmp column/literal types"),
+    }
+    Column::typed(DataType::Bool, ColumnVec::Bool(out), validity.to_vec())
+}
+
+fn dict_match_lut(d: &Dict, pred: impl Fn(&str) -> bool) -> Vec<bool> {
+    let mut lut = Vec::with_capacity(d.code_count());
+    for s in d.dict.iter() {
+        lut.push(pred(s.as_ref()));
+    }
+    for s in d.extra() {
+        lut.push(pred(s.as_ref()));
+    }
+    lut
+}
+
+#[inline]
+fn dict_apply_lut(d: &Dict, validity: &[bool], lut: &[bool], out: &mut Vec<bool>) {
+    if crate::kernels::all_valid(validity) {
+        for &c in &d.codes {
+            out.push(lut[c as usize]);
+        }
+    } else {
+        for (&c, &ok) in d.codes.iter().zip(validity) {
+            out.push(if ok { lut[c as usize] } else { false });
+        }
+    }
+}
+
+fn eval_cmp(
+    op: CmpOp,
+    lhs: &CompiledExpr,
+    rhs: &CompiledExpr,
+    batch: &ResultBatch,
+) -> Result<Column> {
+    if let CompiledExpr::Lit { val, .. } = rhs {
+        let lcol = eval_column(lhs, batch)?;
+        return Ok(eval_cmp_col_lit(&lcol, op, val));
+    }
+    if let CompiledExpr::Lit { val, .. } = lhs {
+        let rcol = eval_column(rhs, batch)?;
+        return Ok(eval_cmp_col_lit(&rcol, flip_cmp(op), val));
+    }
+    let lcol = eval_column(lhs, batch)?;
+    let rcol = eval_column(rhs, batch)?;
+    let n = batch.len();
+    let lv = lcol.validity();
+    let rv = rcol.validity();
+    let mut out = Vec::with_capacity(n);
+    let mut val = Vec::with_capacity(n);
+    match (lcol.data(), rcol.data()) {
+        (ColumnVec::Int64(a), ColumnVec::Int64(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a[i].cmp(&b[i])));
+            }
+        }
+        (ColumnVec::Float64(a), ColumnVec::Float64(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a[i].cmp(&b[i])));
+            }
+        }
+        (ColumnVec::Bool(a), ColumnVec::Bool(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a[i].cmp(&b[i])));
+            }
+        }
+        (ColumnVec::Text(a), ColumnVec::Text(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a[i].as_ref().cmp(b[i].as_ref())));
+            }
+        }
+        (ColumnVec::Dict(a), ColumnVec::Dict(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(
+                    ok && op.holds(
+                        a.string(a.codes[i])
+                            .as_ref()
+                            .cmp(b.string(b.codes[i]).as_ref()),
+                    ),
+                );
+            }
+        }
+        (ColumnVec::Dict(a), ColumnVec::Text(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a.string(a.codes[i]).as_ref().cmp(b[i].as_ref())));
+            }
+        }
+        (ColumnVec::Text(a), ColumnVec::Dict(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a[i].as_ref().cmp(b.string(b.codes[i]).as_ref())));
+            }
+        }
+        (ColumnVec::Bytes(a), ColumnVec::Bytes(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a[i].as_ref().cmp(b[i].as_ref())));
+            }
+        }
+        _ => unreachable!("checked cmp operand types"),
+    }
+    Ok(Column::typed(DataType::Bool, ColumnVec::Bool(out), val))
+}
+
+fn eval_in_text_lits(col: &Column, lits: &[Arc<str>]) -> Column {
+    let n = col.len();
+    let validity = col.validity();
+    let mut out = Vec::with_capacity(n);
+    match col.data() {
+        ColumnVec::Dict(d) => {
+            let lut = dict_match_lut(d, |s| lits.iter().any(|l| l.as_ref() == s));
+            dict_apply_lut(d, validity, &lut, &mut out);
+        }
+        ColumnVec::Text(v) => {
+            for s in v {
+                let ss = s.as_ref();
+                out.push(lits.iter().any(|l| l.as_ref() == ss));
+            }
+        }
+        _ => unreachable!("InTextLits requires Text column"),
+    }
+    Column::typed(DataType::Bool, ColumnVec::Bool(out), validity.to_vec())
+}
+
+fn eval_in_int_lits(col: &Column, lits: &[i64]) -> Column {
+    let validity = col.validity();
+    let ColumnVec::Int64(v) = col.data() else {
+        unreachable!("InIntLits requires Int64 column");
+    };
+    let out: Vec<bool> = v.iter().map(|x| lits.contains(x)).collect();
+    Column::typed(DataType::Bool, ColumnVec::Bool(out), validity.to_vec())
+}
+
+fn eval_and(a: &CompiledExpr, b: &CompiledExpr, batch: &ResultBatch) -> Result<Column> {
+    let ac = eval_column(a, batch)?;
+    let bc = eval_column(b, batch)?;
+    let n = batch.len();
+    let (ColumnVec::Bool(ab), ColumnVec::Bool(bb)) = (ac.data(), bc.data()) else {
+        unreachable!("checked Bool AND");
+    };
+    let av = ac.validity();
+    let bv = bc.validity();
+    let mut out = Vec::with_capacity(n);
+    let mut val = Vec::with_capacity(n);
+    for i in 0..n {
+        if (av[i] && !ab[i]) || (bv[i] && !bb[i]) {
+            out.push(false);
+            val.push(true);
+        } else if av[i] && bv[i] {
+            out.push(true);
+            val.push(true);
+        } else {
+            out.push(false);
+            val.push(false);
+        }
+    }
+    Ok(Column::typed(DataType::Bool, ColumnVec::Bool(out), val))
+}
+
+fn eval_or(a: &CompiledExpr, b: &CompiledExpr, batch: &ResultBatch) -> Result<Column> {
+    let ac = eval_column(a, batch)?;
+    let bc = eval_column(b, batch)?;
+    let n = batch.len();
+    let (ColumnVec::Bool(ab), ColumnVec::Bool(bb)) = (ac.data(), bc.data()) else {
+        unreachable!("checked Bool OR");
+    };
+    let av = ac.validity();
+    let bv = bc.validity();
+    let mut out = Vec::with_capacity(n);
+    let mut val = Vec::with_capacity(n);
+    for i in 0..n {
+        if (av[i] && ab[i]) || (bv[i] && bb[i]) {
+            out.push(true);
+            val.push(true);
+        } else if av[i] && bv[i] {
+            out.push(false);
+            val.push(true);
+        } else {
+            out.push(false);
+            val.push(false);
+        }
+    }
+    Ok(Column::typed(DataType::Bool, ColumnVec::Bool(out), val))
+}
+
+fn eval_not(a: &CompiledExpr, batch: &ResultBatch) -> Result<Column> {
+    let ac = eval_column(a, batch)?;
+    let ColumnVec::Bool(ab) = ac.data() else {
+        unreachable!("checked Bool NOT");
+    };
+    let out: Vec<bool> = ab.iter().map(|b| !*b).collect();
+    Ok(Column::typed(
+        DataType::Bool,
+        ColumnVec::Bool(out),
+        ac.validity().to_vec(),
+    ))
+}
+
+fn eval_is_null(a: &CompiledExpr, batch: &ResultBatch) -> Result<Column> {
+    let ac = eval_column(a, batch)?;
+    let n = ac.len();
+    let out: Vec<bool> = ac.validity().iter().map(|&v| !v).collect();
+    Ok(Column::typed(
+        DataType::Bool,
+        ColumnVec::Bool(out),
+        vec![true; n],
+    ))
+}
+
+fn eval_like_const(
+    inner: &CompiledExpr,
+    pattern: &str,
+    negated: bool,
+    batch: &ResultBatch,
+) -> Result<Column> {
+    let col = eval_column(inner, batch)?;
+    let n = col.len();
+    let validity = col.validity();
+    let mut out = Vec::with_capacity(n);
+    match col.data() {
+        ColumnVec::Dict(d) => {
+            let lut = dict_match_lut(d, |s| sql_like_match(s, pattern) ^ negated);
+            dict_apply_lut(d, validity, &lut, &mut out);
+        }
+        ColumnVec::Text(v) => {
+            for s in v {
+                out.push(sql_like_match(s.as_ref(), pattern) ^ negated);
+            }
+        }
+        _ => unreachable!("checked Text LIKE"),
+    }
+    Ok(Column::typed(
+        DataType::Bool,
+        ColumnVec::Bool(out),
+        validity.to_vec(),
+    ))
+}
+
+fn eval_case_text_to_int_lut(
+    col: &Column,
+    entries: &[(Arc<str>, i64)],
+    else_val: Option<i64>,
+) -> Column {
+    let n = col.len();
+    let validity = col.validity();
+    let default_v = else_val.unwrap_or(0);
+    let default_valid = else_val.is_some();
+
+    let lookup_str = |s: &str| -> (i64, bool) {
+        for (pat, out_v) in entries {
+            if pat.as_ref() == s {
+                return (*out_v, true);
+            }
+        }
+        (default_v, default_valid)
+    };
+
+    match col.data() {
+        ColumnVec::Dict(d) => {
+            let code_cnt = d.code_count();
+            let mut lut_v = Vec::with_capacity(code_cnt);
+            let mut lut_ok = Vec::with_capacity(code_cnt);
+            for s in d.dict.iter().chain(d.extra().iter()) {
+                let (v, ok) = lookup_str(s.as_ref());
+                lut_v.push(v);
+                lut_ok.push(ok);
+            }
+            let mut out = Vec::with_capacity(n);
+            if crate::kernels::all_valid(validity) && default_valid {
+                for &c in &d.codes {
+                    out.push(lut_v[c as usize]);
+                }
+                Column::typed(DataType::Int64, ColumnVec::Int64(out), vec![true; n])
+            } else {
+                let mut out_val = Vec::with_capacity(n);
+                for (&c, &ok) in d.codes.iter().zip(validity) {
+                    if ok {
+                        let ci = c as usize;
+                        out.push(lut_v[ci]);
+                        out_val.push(lut_ok[ci]);
+                    } else {
+                        out.push(default_v);
+                        out_val.push(default_valid);
+                    }
+                }
+                Column::typed(DataType::Int64, ColumnVec::Int64(out), out_val)
+            }
+        }
+        ColumnVec::Text(v) => {
+            let mut out = Vec::with_capacity(n);
+            if crate::kernels::all_valid(validity) && default_valid {
+                for s in v {
+                    out.push(lookup_str(s.as_ref()).0);
+                }
+                Column::typed(DataType::Int64, ColumnVec::Int64(out), vec![true; n])
+            } else {
+                let mut out_val = Vec::with_capacity(n);
+                for (s, &ok) in v.iter().zip(validity) {
+                    if ok {
+                        let (val, valid) = lookup_str(s.as_ref());
+                        out.push(val);
+                        out_val.push(valid);
+                    } else {
+                        out.push(default_v);
+                        out_val.push(default_valid);
+                    }
+                }
+                Column::typed(DataType::Int64, ColumnVec::Int64(out), out_val)
+            }
+        }
+        _ => unreachable!("CaseTextToIntLut requires Text column"),
+    }
+}
+
+fn gather_batch(batch: &ResultBatch, rows: &[usize]) -> ResultBatch {
+    let cols = batch.columns().iter().map(|c| c.gather(rows)).collect();
+    ResultBatch::new(cols)
+}
+
+fn eval_case_cond(
+    branches: &[(CompiledExpr, CompiledExpr)],
+    else_expr: Option<&CompiledExpr>,
+    dt: DataType,
+    batch: &ResultBatch,
+) -> Result<Column> {
+    let n = batch.len();
+
+    // Fast path for the most common conditional-aggregate form:
+    // `CASE WHEN <cond> THEN <int_expr_or_lit> ELSE <int_lit> END` when both sides are infallible.
+    if dt == DataType::Int64
+        && let [(cond, then_e)] = branches
+        && !then_e.may_error()
+        && else_expr.is_none_or(|e| !e.may_error())
+    {
+        let cond_col = eval_column(cond, batch)?;
+        let ColumnVec::Bool(cb) = cond_col.data() else {
+            unreachable!("checked Bool CASE condition");
+        };
+        let cv = cond_col.validity();
+
+        // `CASE WHEN cond THEN <int_lit> ELSE <int_lit> END`
+        if let CompiledExpr::Lit {
+            val: Value::Int64(tv),
+            ..
+        } = then_e
+        {
+            match else_expr {
+                Some(CompiledExpr::Lit {
+                    val: Value::Int64(ev),
+                    ..
+                }) => {
+                    let tv = *tv;
+                    let ev = *ev;
+                    let mut out = Vec::with_capacity(n);
+                    if crate::kernels::all_valid(cv) {
+                        for &b in cb {
+                            out.push(if b { tv } else { ev });
+                        }
+                    } else {
+                        for (&b, &ok) in cb.iter().zip(cv) {
+                            out.push(if ok && b { tv } else { ev });
+                        }
+                    }
+                    return Ok(Column::typed(
+                        DataType::Int64,
+                        ColumnVec::Int64(out),
+                        vec![true; n],
+                    ));
+                }
+                None
+                | Some(CompiledExpr::Lit {
+                    val: Value::Null, ..
+                }) => {
+                    let tv = *tv;
+                    let mut out = Vec::with_capacity(n);
+                    let mut val = Vec::with_capacity(n);
+                    for (&b, &ok) in cb.iter().zip(cv) {
+                        let m = ok && b;
+                        out.push(if m { tv } else { 0 });
+                        val.push(m);
+                    }
+                    return Ok(Column::typed(DataType::Int64, ColumnVec::Int64(out), val));
+                }
+                _ => {}
+            }
+        }
+
+        // `CASE WHEN cond THEN <int_col> ELSE <int_lit> END`
+        if let CompiledExpr::Col { idx, .. } = then_e
+            && let Some(CompiledExpr::Lit {
+                val: Value::Int64(ev),
+                ..
+            }) = else_expr
+        {
+            let ev = *ev;
+            let tcol = &batch.columns()[*idx];
+            let ColumnVec::Int64(tv) = tcol.data() else {
+                unreachable!("checked Int64 THEN column");
+            };
+            let tval = tcol.validity();
+            let mut out = Vec::with_capacity(n);
+            if crate::kernels::all_valid(cv) && crate::kernels::all_valid(tval) {
+                for i in 0..n {
+                    out.push(if cb[i] { tv[i] } else { ev });
+                }
+                return Ok(Column::typed(
+                    DataType::Int64,
+                    ColumnVec::Int64(out),
+                    vec![true; n],
+                ));
+            }
+            let mut val = Vec::with_capacity(n);
+            for i in 0..n {
+                if cv[i] && cb[i] {
+                    out.push(tv[i]);
+                    val.push(tval[i]);
+                } else {
+                    out.push(ev);
+                    val.push(true);
+                }
+            }
+            return Ok(Column::typed(DataType::Int64, ColumnVec::Int64(out), val));
+        }
+    }
+
+    // General multi-branch vectorized CASE with exact short-circuiting over remaining rows.
+    let mut result = null_column(dt, n);
+    let mut remaining: Vec<usize> = (0..n).collect();
+    for (cond, then_e) in branches {
+        if remaining.is_empty() {
+            break;
+        }
+        let full = remaining.len() == n;
+        let sub_batch_opt = if full {
+            None
+        } else {
+            Some(gather_batch(batch, &remaining))
+        };
+        let cur_batch = sub_batch_opt.as_ref().unwrap_or(batch);
+        let cond_col = eval_column(cond, cur_batch)?;
+        let ColumnVec::Bool(cb) = cond_col.data() else {
+            unreachable!("checked Bool CASE condition");
+        };
+        let cv = cond_col.validity();
+        let mut matched_local = Vec::new();
+        let mut matched_orig = Vec::new();
+        let mut next_remaining = Vec::new();
+        for (li, &orig_i) in remaining.iter().enumerate() {
+            if cv[li] && cb[li] {
+                matched_local.push(li);
+                matched_orig.push(orig_i);
+            } else {
+                next_remaining.push(orig_i);
+            }
+        }
+        if !matched_local.is_empty() {
+            if matched_local.len() == n && full {
+                return eval_column(then_e, batch);
+            }
+            if !then_e.may_error() && matched_local.len() == cur_batch.len() {
+                let then_col = eval_column(then_e, cur_batch)?;
+                for (li, &orig_i) in matched_orig.iter().enumerate() {
+                    result.set_from(orig_i, &then_col, li);
+                }
+            } else {
+                let then_batch = gather_batch(cur_batch, &matched_local);
+                let then_col = eval_column(then_e, &then_batch)?;
+                for (ti, &orig_i) in matched_orig.iter().enumerate() {
+                    result.set_from(orig_i, &then_col, ti);
+                }
+            }
+        }
+        remaining = next_remaining;
+    }
+    if !remaining.is_empty()
+        && let Some(e) = else_expr
+    {
+        if remaining.len() == n {
+            return eval_column(e, batch);
+        }
+        let else_batch = gather_batch(batch, &remaining);
+        let else_col = eval_column(e, &else_batch)?;
+        for (ei, &orig_i) in remaining.iter().enumerate() {
+            result.set_from(orig_i, &else_col, ei);
+        }
+    }
+    Ok(result)
+}
+
+fn eval_case_simple(
+    operand: &CompiledExpr,
+    branches: &[(CompiledExpr, CompiledExpr)],
+    else_expr: Option<&CompiledExpr>,
+    dt: DataType,
+    batch: &ResultBatch,
+) -> Result<Column> {
+    let n = batch.len();
+    let op_col = eval_column(operand, batch)?;
+    let op_val = op_col.validity();
+
+    let mut result = null_column(dt, n);
+    // Rows where operand is NULL skip all WHEN branches and go straight to ELSE.
+    let mut remaining: Vec<usize> = Vec::with_capacity(n);
+    let mut null_rows: Vec<usize> = Vec::new();
+    for (i, &ok) in op_val.iter().enumerate() {
+        if ok {
+            remaining.push(i);
+        } else {
+            null_rows.push(i);
+        }
+    }
+
+    for (when_e, then_e) in branches {
+        if remaining.is_empty() {
+            break;
+        }
+        let full = remaining.len() == n;
+        let sub_batch_opt = if full {
+            None
+        } else {
+            Some(gather_batch(batch, &remaining))
+        };
+        let cur_batch = sub_batch_opt.as_ref().unwrap_or(batch);
+        let when_col = eval_column(when_e, cur_batch)?;
+        let wv = when_col.validity();
+
+        let mut matched_local = Vec::new();
+        let mut matched_orig = Vec::new();
+        let mut next_remaining = Vec::new();
+        for (li, &orig_i) in remaining.iter().enumerate() {
+            let eq = wv[li] && cols_slot_eq(&op_col, orig_i, &when_col, li);
+            if eq {
+                matched_local.push(li);
+                matched_orig.push(orig_i);
+            } else {
+                next_remaining.push(orig_i);
+            }
+        }
+        if !matched_local.is_empty() {
+            let then_batch = gather_batch(cur_batch, &matched_local);
+            let then_col = eval_column(then_e, &then_batch)?;
+            for (ti, &orig_i) in matched_orig.iter().enumerate() {
+                result.set_from(orig_i, &then_col, ti);
+            }
+        }
+        remaining = next_remaining;
+    }
+
+    if let Some(e) = else_expr {
+        remaining.extend_from_slice(&null_rows);
+        if !remaining.is_empty() {
+            if remaining.len() == n {
+                return eval_column(e, batch);
+            }
+            let else_batch = gather_batch(batch, &remaining);
+            let else_col = eval_column(e, &else_batch)?;
+            for (ei, &orig_i) in remaining.iter().enumerate() {
+                result.set_from(orig_i, &else_col, ei);
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[inline]
+fn cols_slot_eq(a: &Column, ai: usize, b: &Column, bi: usize) -> bool {
+    match (a.data(), b.data()) {
+        (ColumnVec::Int64(x), ColumnVec::Int64(y)) => x[ai] == y[bi],
+        (ColumnVec::Float64(x), ColumnVec::Float64(y)) => x[ai] == y[bi],
+        (ColumnVec::Bool(x), ColumnVec::Bool(y)) => x[ai] == y[bi],
+        (ColumnVec::Text(x), ColumnVec::Text(y)) => x[ai].as_ref() == y[bi].as_ref(),
+        (ColumnVec::Dict(x), ColumnVec::Dict(y)) => {
+            x.string(x.codes[ai]).as_ref() == y.string(y.codes[bi]).as_ref()
+        }
+        (ColumnVec::Dict(x), ColumnVec::Text(y)) => {
+            x.string(x.codes[ai]).as_ref() == y[bi].as_ref()
+        }
+        (ColumnVec::Text(x), ColumnVec::Dict(y)) => {
+            x[ai].as_ref() == y.string(y.codes[bi]).as_ref()
+        }
+        (ColumnVec::Bytes(x), ColumnVec::Bytes(y)) => x[ai].as_ref() == y[bi].as_ref(),
+        _ => a.get(ai).sql_cmp(&b.get(bi)) == Some(Ordering::Equal),
+    }
+}
+
+/// Applies a compiled boolean `post_filter` to `batch`, returning `None` if zero rows match.
+fn filter_batch(batch: ResultBatch, post_filter: &CompiledExpr) -> Result<Option<ResultBatch>> {
+    let pred = eval_column(post_filter, &batch)?;
+    let ColumnVec::Bool(bits) = pred.data() else {
+        unreachable!("post_filter must be Bool");
+    };
+    let val = pred.validity();
+    let n = batch.len();
+    let mut sel = Vec::with_capacity(n);
+    for i in 0..n {
+        if val[i] && bits[i] {
+            sel.push(i);
+        }
+    }
+    if sel.is_empty() {
+        return Ok(None);
+    }
+    if sel.len() == n {
+        return Ok(Some(batch));
+    }
+    Ok(Some(gather_batch(&batch, &sel)))
+}
+
+/// Attempts vectorized columnar execution for a non-aggregate `SelectStmt` (`exec_scan_with_exprs`).
+///
+/// Returns `Ok(Some(rs))` when every expression in `select` compiles to [`CompiledExpr`] and no
+/// post-sort/distinct row conversion is required (or only simple output column ordering is needed);
+/// returns `Ok(None)` to fall back to the row interpreter.
+pub(super) fn try_exec_scan_vectorized(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    base_stmt: &SelectStmt,
+    post_filter: Option<&SqlExpr>,
+    col_qualifiers: &[String],
+    pushed_order_limit: bool,
+) -> Result<Option<ResultSet>> {
+    // Only take the direct columnar output path when ORDER BY / DISTINCT / OFFSET / LIMIT are
+    // either pushed into the base scan or absent; otherwise let the row path handle complex
+    // expression sort keys cleanly.
+    let needs_post_ops = !pushed_order_limit
+        && (!select.order_by.is_empty()
+            || select.distinct
+            || select.offset.unwrap_or(0) > 0
+            || select.limit.is_some());
+    if needs_post_ops {
+        return Ok(None);
+    }
+
+    let Ok(plan) = super::PlainPlan::prepare(reader, base_stmt) else {
+        return Ok(None);
+    };
+    let base_schema = plan.schema();
+    let compiled_filter = match post_filter {
+        Some(pf) => match compile_expr(pf, &base_schema, col_qualifiers) {
+            Some(c) if c.data_type() == DataType::Bool => Some(c),
+            _ => return Ok(None),
+        },
+        None => None,
+    };
+
+    enum CompiledItem {
+        Wildcard,
+        Expr { expr: CompiledExpr },
+    }
+    let mut compiled_items = Vec::with_capacity(select.items.len());
+    let mut out_meta: Vec<(String, DataType)> = Vec::new();
+    for (i, item) in select.items.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard => {
+                compiled_items.push(CompiledItem::Wildcard);
+                out_meta.extend_from_slice(&base_schema);
+            }
+            SelectItem::Column { col, alias } => {
+                let Ok(idx) = resolve_col_in_meta(col, &base_schema, col_qualifiers) else {
+                    return Ok(None);
+                };
+                let dt = base_schema[idx].1;
+                let name = alias.clone().unwrap_or_else(|| base_schema[idx].0.clone());
+                compiled_items.push(CompiledItem::Expr {
+                    expr: CompiledExpr::Col { idx, dt },
+                });
+                out_meta.push((name, dt));
+            }
+            SelectItem::Expr { expr, alias } => {
+                let Some(ce) = compile_expr(expr, &base_schema, col_qualifiers) else {
+                    return Ok(None);
+                };
+                let dt = ce.data_type();
+                let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
+                compiled_items.push(CompiledItem::Expr { expr: ce });
+                out_meta.push((name, dt));
+            }
+            SelectItem::Agg { .. } => return Ok(None),
+        }
+    }
+
+    let mut out_batches: Vec<ResultBatch> = Vec::new();
+    plan.stream(reader, |batch| {
+        let _t = profile::timer(Phase::FilterProject);
+        let batch = match &compiled_filter {
+            Some(pf) => match filter_batch(batch, pf)? {
+                Some(b) => b,
+                None => return Ok(()),
+            },
+            None => batch,
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut cols = Vec::with_capacity(out_meta.len());
+        for item in &compiled_items {
+            match item {
+                CompiledItem::Wildcard => cols.extend_from_slice(batch.columns()),
+                CompiledItem::Expr { expr } => cols.push(eval_column(expr, &batch)?),
+            }
+        }
+        let rb = ResultBatch::new(cols);
+        crate::budget::charge_result(&rb);
+        crate::budget::check()?;
+        out_batches.push(rb);
+        Ok(())
+    })?;
+
+    Ok(Some(ResultSet::new(out_meta, out_batches)))
+}
+
+/// Attempts streaming vectorized aggregation (`exec_agg_from_rows` fast path):
+/// compiles `post_filter`, `effective_group_by`, and all aggregate argument expressions once,
+/// streams batches from `base_stmt` through [`eval_column`] straight into [`Aggregator::fold_all`],
+/// and returns either the direct columnar [`ResultSet`] or `Ok(None)` when fallback is required.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_exec_agg_vectorized(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    base_stmt: &SelectStmt,
+    post_filter: Option<&SqlExpr>,
+    aggs: &[(AggFunc, Option<SqlExpr>)],
+    col_qualifiers: &[String],
+) -> Result<Option<ResultSet>> {
+    let Ok(plan) = super::PlainPlan::prepare(reader, base_stmt) else {
+        return Ok(None);
+    };
+    let base_schema = plan.schema();
+    let effective_group_by =
+        super::expr_eval::expand_group_by_aliases(select, &base_schema, col_qualifiers);
+
+    let compiled_filter = match post_filter {
+        Some(pf) => match compile_expr(pf, &base_schema, col_qualifiers) {
+            Some(c) if c.data_type() == DataType::Bool => Some(c),
+            _ => return Ok(None),
+        },
+        None => None,
+    };
+
+    // Compile all GROUP BY expressions and aggregate input expressions, deduplicating identical
+    // expressions (local CSE) so repeated sub-expressions are evaluated once per batch.
+    let mut eval_exprs: Vec<CompiledExpr> = Vec::new();
+    let mut intern = |ce: CompiledExpr| -> usize {
+        if let Some(pos) = eval_exprs.iter().position(|e| e == &ce) {
+            pos
+        } else {
+            let pos = eval_exprs.len();
+            eval_exprs.push(ce);
+            pos
+        }
+    };
+
+    let mut group_slots: Vec<ColumnId> = Vec::with_capacity(effective_group_by.len());
+    let mut agg_output: Vec<(String, DataType)> =
+        Vec::with_capacity(effective_group_by.len() + aggs.len());
+
+    for (gi, g) in effective_group_by.iter().enumerate() {
+        let Some(ce) = compile_expr(g, &base_schema, col_qualifiers) else {
+            return Ok(None);
+        };
+        let dt = ce.data_type();
+        // Let the row path emit the exact "GROUP BY on Json" error if any rows arrive.
+        if dt == DataType::Json {
+            return Ok(None);
+        }
+        let slot = intern(ce);
+        let Ok(slot_u16) = u16::try_from(slot) else {
+            return Ok(None);
+        };
+        group_slots.push(ColumnId::new(slot_u16));
+        let name = match g {
+            SqlExpr::Column(c) => resolve_col_in_meta(c, &base_schema, col_qualifiers)
+                .map(|i| base_schema[i].0.clone())
+                .unwrap_or_else(|_| format!("group_{gi}")),
+            _ => format!("group_{gi}"),
+        };
+        agg_output.push((name, dt));
+    }
+
+    let mut bound_aggs: Vec<BoundAgg> = Vec::with_capacity(aggs.len());
+    for (ai, (func, arg)) in aggs.iter().enumerate() {
+        let (col_id, input_dt, out_dt) = match arg {
+            None => (None, DataType::Int64, DataType::Int64),
+            Some(arg_expr) => {
+                let Some(ce) = compile_expr(arg_expr, &base_schema, col_qualifiers) else {
+                    return Ok(None);
+                };
+                let dt = ce.data_type();
+                let Some(out_dt) = func.output_type(dt) else {
+                    // Invalid aggregate input type (e.g. SUM on Text) -> fall back so the row
+                    // interpreter raises the exact expected InvalidQuery message.
+                    return Ok(None);
+                };
+                let slot = intern(ce);
+                let Ok(slot_u16) = u16::try_from(slot) else {
+                    return Ok(None);
+                };
+                (Some(ColumnId::new(slot_u16)), dt, out_dt)
+            }
+        };
+        bound_aggs.push(BoundAgg {
+            func: *func,
+            column: col_id,
+            input: input_dt,
+        });
+        agg_output.push((format!("agg_{ai}"), out_dt));
+    }
+
+    // Check if the outer SELECT items map directly to Aggregator output columns (no HAVING, no
+    // post-aggregate arithmetic like `SUM(a) / COUNT(*)`, no DISTINCT/OFFSET) so we can return
+    // Aggregator's columnar ResultBatch directly AND push ORDER BY / LIMIT straight into it.
+    let direct_proj = build_direct_agg_projection(select, &effective_group_by, aggs, &agg_output);
+
+    let (agg_order_by, agg_limit) = match &direct_proj {
+        Some(dp) => (dp.order_by.clone(), select.limit),
+        None => (Vec::new(), None),
+    };
+
+    let bound = BoundQuery {
+        filter: None,
+        select: Vec::new(),
+        group_by: group_slots,
+        aggs: bound_aggs,
+        order_by: agg_order_by,
+        limit: agg_limit,
+        output: agg_output.clone(),
+    };
+
+    let needed: Vec<ColumnId> = (0..eval_exprs.len())
+        .map(|i| ColumnId::new(u16::try_from(i).expect("eval_exprs fit in u16")))
+        .collect();
+    let layout = Layout(&needed);
+    let mut agg = Aggregator::new(&bound);
+
+    // Stream batches from `base_stmt`: evaluate compiled expressions under FilterProject, then
+    // fold straight into `Aggregator` under Aggregate.
+    plan.stream(reader, |batch| {
+        let filtered = {
+            let _t = profile::timer(Phase::FilterProject);
+            let batch = match &compiled_filter {
+                Some(pf) => match filter_batch(batch, pf)? {
+                    Some(b) => b,
+                    None => return Ok(()),
+                },
+                None => batch,
+            };
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let len = batch.len();
+            let mut cols = Vec::with_capacity(eval_exprs.len());
+            for expr in &eval_exprs {
+                cols.push(eval_column(expr, &batch)?);
+            }
+            (cols, len)
+        };
+        let (cols, len) = filtered;
+        {
+            let _t = profile::timer(Phase::Aggregate);
+            profile::count(Counter::AggregateRows, len as u64);
+            let synth = Batch {
+                row_ids: (0..len as u64).map(RowId::new).collect(),
+                columns: cols,
+            };
+            agg.fold_all(&layout, &synth);
+        }
+        crate::budget::check()
+    })?;
+
+    let (finished, _) = {
+        let _t = profile::timer(Phase::Aggregate);
+        agg.finish()?
+    };
+
+    if let Some(dp) = direct_proj {
+        let batches = match finished {
+            None => Vec::new(),
+            Some(rb) => {
+                let src = rb.columns();
+                let out_cols: Vec<Column> = dp.positions.iter().map(|&p| src[p].clone()).collect();
+                vec![ResultBatch::new(out_cols)]
+            }
+        };
+        return Ok(Some(ResultSet::new(dp.out_meta, batches)));
+    }
+
+    // Complex HAVING / post-agg arithmetic / DISTINCT / OFFSET: only the compact grouped output
+    // rows (typically a handful of groups) pass into `finish_agg_rows`.
+    let _t = profile::timer(Phase::Aggregate);
+    let agg_rs = ResultSet::new(agg_output.clone(), finished.into_iter().collect());
+    let agg_rows = agg_rs.to_rows();
+    super::expr_eval::finish_agg_rows(select, aggs, &agg_output, &agg_rows, &effective_group_by)
+        .map(Some)
+}
+
+struct DirectAggProjection {
+    positions: Vec<usize>,
+    out_meta: Vec<(String, DataType)>,
+    order_by: Vec<(usize, Order)>,
+}
+
+fn build_direct_agg_projection(
+    select: &SelectStmt,
+    effective_group_by: &[SqlExpr],
+    aggs: &[(AggFunc, Option<SqlExpr>)],
+    agg_output: &[(String, DataType)],
+) -> Option<DirectAggProjection> {
+    if select.having.is_some() || select.distinct || select.offset.unwrap_or(0) > 0 {
+        return None;
+    }
+    let gb_len = effective_group_by.len();
+
+    let find_group = |expr: &SqlExpr| -> Option<usize> {
+        effective_group_by
+            .iter()
+            .position(|g| group_expr_matches(expr, g))
+    };
+    let find_agg = |func: AggFunc, arg: Option<&SqlExpr>| -> Option<usize> {
+        aggs.iter()
+            .position(|(f, a)| *f == func && a.as_ref() == arg)
+            .map(|p| gb_len + p)
+    };
+
+    let mut positions = Vec::with_capacity(select.items.len());
+    let mut out_meta = Vec::with_capacity(select.items.len());
+    for (i, item) in select.items.iter().enumerate() {
+        let pos = match item {
+            SelectItem::Wildcard => return None,
+            SelectItem::Column { col, .. } => effective_group_by
+                .iter()
+                .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)))?,
+            SelectItem::Agg { func, col, .. } => {
+                let arg = col.clone().map(SqlExpr::Column);
+                find_agg(*func, arg.as_ref())?
+            }
+            SelectItem::Expr { expr, .. } => {
+                if let Some(p) = find_group(expr) {
+                    p
+                } else if let SqlExpr::Agg { func, arg } = expr {
+                    find_agg(*func, arg.as_deref())?
+                } else {
+                    return None;
+                }
+            }
+        };
+        positions.push(pos);
+        out_meta.push((select_item_name(item, i), agg_output[pos].1));
+    }
+
+    let mut order_by = Vec::with_capacity(select.order_by.len());
+    for o in &select.order_by {
+        let pos = match &o.target {
+            OrderTarget::Ordinal(ord) => {
+                let idx = ord.checked_sub(1)?;
+                *positions.get(idx)?
+            }
+            OrderTarget::Col(c) => {
+                // Match output alias first, then GROUP BY column.
+                if c.table.is_none()
+                    && let Some(out_i) = out_meta
+                        .iter()
+                        .position(|(name, _)| name.eq_ignore_ascii_case(&c.column))
+                {
+                    positions[out_i]
+                } else {
+                    effective_group_by
+                        .iter()
+                        .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(c, gc)))?
+                }
+            }
+            OrderTarget::Agg { func, col } => {
+                let arg = col.clone().map(SqlExpr::Column);
+                find_agg(*func, arg.as_ref())?
+            }
+            OrderTarget::Expr(e) => {
+                if let Some(p) = find_group(e) {
+                    p
+                } else if let SqlExpr::Agg { func, arg } = e {
+                    find_agg(*func, arg.as_deref())?
+                } else {
+                    return None;
+                }
+            }
+        };
+        order_by.push((pos, o.order));
+    }
+
+    Some(DirectAggProjection {
+        positions,
+        out_meta,
+        order_by,
+    })
+}

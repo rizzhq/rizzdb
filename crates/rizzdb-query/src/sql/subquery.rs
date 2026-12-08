@@ -734,6 +734,9 @@ fn exec_in_virtual<R: Reader>(
             Some(columns) => projected(rs, columns),
         });
     }
+    if let Some(flattened) = flatten_derived_select(select) {
+        return exec_in_virtual(vreader, &flattened);
+    }
     let saved_names = vreader.by_name.clone();
     let res = (|| {
         // 1. Materialize WITH CTEs in order (later CTEs can reference earlier ones).
@@ -1153,6 +1156,360 @@ fn pass_through(select: &SelectStmt) -> Option<PassThrough> {
     Some(PassThrough {
         query,
         columns: Some(columns),
+    })
+}
+
+/// Rewrites every [`SqlExpr::Column`] inside `expr` via `resolve`, including inside aggregate
+/// arguments, returning `None` if any column cannot be resolved or if `expr` contains subqueries.
+fn rewrite_outer_expr(
+    expr: &SqlExpr,
+    resolve: &impl Fn(&ColRef) -> Option<SqlExpr>,
+    allow_aggs: bool,
+) -> Option<SqlExpr> {
+    Some(match expr {
+        SqlExpr::Column(c) => resolve(c)?,
+        SqlExpr::Literal(_) | SqlExpr::Param(_) => expr.clone(),
+        SqlExpr::Agg { func, arg } => {
+            if !allow_aggs {
+                return None;
+            }
+            SqlExpr::Agg {
+                func: *func,
+                arg: match arg {
+                    Some(a) => Some(Box::new(rewrite_outer_expr(a, resolve, false)?)),
+                    None => None,
+                },
+            }
+        }
+        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
+            *op,
+            Box::new(rewrite_outer_expr(a, resolve, allow_aggs)?),
+            Box::new(rewrite_outer_expr(b, resolve, allow_aggs)?),
+        ),
+        SqlExpr::And(a, b) => SqlExpr::And(
+            Box::new(rewrite_outer_expr(a, resolve, allow_aggs)?),
+            Box::new(rewrite_outer_expr(b, resolve, allow_aggs)?),
+        ),
+        SqlExpr::Or(a, b) => SqlExpr::Or(
+            Box::new(rewrite_outer_expr(a, resolve, allow_aggs)?),
+            Box::new(rewrite_outer_expr(b, resolve, allow_aggs)?),
+        ),
+        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
+            *op,
+            Box::new(rewrite_outer_expr(a, resolve, allow_aggs)?),
+            Box::new(rewrite_outer_expr(b, resolve, allow_aggs)?),
+        ),
+        SqlExpr::Not(a) => SqlExpr::Not(Box::new(rewrite_outer_expr(a, resolve, allow_aggs)?)),
+        SqlExpr::IsNull(a) => {
+            SqlExpr::IsNull(Box::new(rewrite_outer_expr(a, resolve, allow_aggs)?))
+        }
+        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(rewrite_outer_expr(a, resolve, allow_aggs)?)),
+        SqlExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => SqlExpr::Like {
+            expr: Box::new(rewrite_outer_expr(expr, resolve, allow_aggs)?),
+            pattern: Box::new(rewrite_outer_expr(pattern, resolve, allow_aggs)?),
+            negated: *negated,
+        },
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => SqlExpr::Case {
+            operand: match operand {
+                Some(e) => Some(Box::new(rewrite_outer_expr(e, resolve, allow_aggs)?)),
+                None => None,
+            },
+            branches: branches
+                .iter()
+                .map(|(w, t)| {
+                    Some((
+                        rewrite_outer_expr(w, resolve, allow_aggs)?,
+                        rewrite_outer_expr(t, resolve, allow_aggs)?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?,
+            else_expr: match else_expr {
+                Some(e) => Some(Box::new(rewrite_outer_expr(e, resolve, allow_aggs)?)),
+                None => None,
+            },
+        },
+        SqlExpr::Func { name, args } => SqlExpr::Func {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| rewrite_outer_expr(a, resolve, allow_aggs))
+                .collect::<Option<Vec<_>>>()?,
+        },
+        SqlExpr::Cast { expr, data_type } => SqlExpr::Cast {
+            expr: Box::new(rewrite_outer_expr(expr, resolve, allow_aggs)?),
+            data_type: *data_type,
+        },
+        SqlExpr::InSubquery { .. } | SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) => {
+            return None;
+        }
+    })
+}
+
+/// Flattens a simple ungrouped, non-distinct, unlimited derived table (or single-use CTE) into its
+/// outer `SELECT` — including when the outer query performs `GROUP BY`, aggregation, `HAVING`,
+/// `ORDER BY`, `LIMIT`, or `DISTINCT` — eliminating temporary virtual-table materialization.
+fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
+    let from = select.from.as_ref()?;
+    if !select.joins.is_empty() {
+        return None;
+    }
+    let (inner, renames) = match (select.ctes.as_slice(), &from.subquery) {
+        ([], Some(sub)) => (sub.as_ref(), None),
+        ([cte], None) if cte.name.eq_ignore_ascii_case(&from.name) => {
+            (&cte.query, cte.columns.as_deref())
+        }
+        _ => return None,
+    };
+    if inner.from.is_none()
+        || !inner.ctes.is_empty()
+        || !inner.group_by.is_empty()
+        || inner.having.is_some()
+        || inner.distinct
+        || !inner.order_by.is_empty()
+        || inner.limit.is_some()
+        || inner.offset.is_some()
+        || inner.items.iter().any(item_has_agg)
+        || select_has_subqueries(inner)
+    {
+        return None;
+    }
+    if renames.is_some_and(|r| r.len() != inner.items.len()) {
+        return None;
+    }
+
+    // Build unambiguous map: inner output column name -> inner expression.
+    let mut inner_cols: Vec<(&str, SqlExpr)> = Vec::with_capacity(inner.items.len());
+    for (i, item) in inner.items.iter().enumerate() {
+        let expr = match item {
+            SelectItem::Column { col, .. } => SqlExpr::Column(col.clone()),
+            SelectItem::Expr { expr, .. } => expr.clone(),
+            SelectItem::Wildcard | SelectItem::Agg { .. } => return None,
+        };
+        let name: &str = match renames {
+            Some(r) => r[i].as_str(),
+            None => match item {
+                SelectItem::Column { col, alias } => alias.as_deref().unwrap_or(&col.column),
+                SelectItem::Expr { alias: Some(a), .. } => a.as_str(),
+                _ => return None,
+            },
+        };
+        if inner_cols
+            .iter()
+            .any(|(prev, _)| prev.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
+        inner_cols.push((name, expr));
+    }
+
+    let of_table = |col: &ColRef| {
+        col.table.as_ref().is_none_or(|t| {
+            t.eq_ignore_ascii_case(&from.name)
+                || from
+                    .alias
+                    .as_ref()
+                    .is_some_and(|a| t.eq_ignore_ascii_case(a))
+        })
+    };
+    let resolve_inner = |col: &ColRef| -> Option<SqlExpr> {
+        if !of_table(col) {
+            return None;
+        }
+        inner_cols
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&col.column))
+            .map(|(_, e)| e.clone())
+    };
+
+    // Collect outer output names for alias resolution in GROUP BY / HAVING / ORDER BY.
+    let outer_aliases: Vec<Option<&str>> = select
+        .items
+        .iter()
+        .map(|it| match it {
+            SelectItem::Column { col, alias } => Some(alias.as_deref().unwrap_or(&col.column)),
+            SelectItem::Agg { alias, .. } | SelectItem::Expr { alias, .. } => alias.as_deref(),
+            SelectItem::Wildcard => None,
+        })
+        .collect();
+    let is_unique_outer_alias = |name: &str| {
+        outer_aliases
+            .iter()
+            .filter(|a| a.is_some_and(|s| s.eq_ignore_ascii_case(name)))
+            .count()
+            == 1
+    };
+
+    // Rewrite outer SELECT items while preserving output names.
+    let mut items = Vec::with_capacity(select.items.len());
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard => return None,
+            SelectItem::Column { col, alias } => {
+                let resolved = resolve_inner(col)?;
+                let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
+                match resolved {
+                    SqlExpr::Column(inner_col) => {
+                        let keep_alias = if alias.is_some()
+                            || !inner_col.column.eq_ignore_ascii_case(&out_name)
+                        {
+                            Some(out_name)
+                        } else {
+                            None
+                        };
+                        items.push(SelectItem::Column {
+                            col: inner_col,
+                            alias: keep_alias,
+                        });
+                    }
+                    other => items.push(SelectItem::Expr {
+                        expr: other,
+                        alias: Some(out_name),
+                    }),
+                }
+            }
+            SelectItem::Agg { func, col, alias } => match col {
+                None => items.push(SelectItem::Agg {
+                    func: *func,
+                    col: None,
+                    alias: alias.clone(),
+                }),
+                Some(c) => {
+                    let resolved = resolve_inner(c)?;
+                    let default_alias = alias
+                        .clone()
+                        .or_else(|| Some(func.output_name(Some(&c.column))));
+                    match resolved {
+                        SqlExpr::Column(inner_col) => items.push(SelectItem::Agg {
+                            func: *func,
+                            col: Some(inner_col),
+                            alias: default_alias,
+                        }),
+                        other => items.push(SelectItem::Expr {
+                            expr: SqlExpr::Agg {
+                                func: *func,
+                                arg: Some(Box::new(other)),
+                            },
+                            alias: default_alias,
+                        }),
+                    }
+                }
+            },
+            SelectItem::Expr { expr, alias } => {
+                let rewritten = rewrite_outer_expr(expr, &resolve_inner, true)?;
+                items.push(SelectItem::Expr {
+                    expr: rewritten,
+                    alias: alias.clone(),
+                });
+            }
+        }
+    }
+
+    // Rewrite outer WHERE and combine with inner WHERE.
+    let outer_filter = match &select.filter {
+        Some(f) => Some(rewrite_outer_expr(f, &resolve_inner, false)?),
+        None => None,
+    };
+    let filter = match (inner.filter.clone(), outer_filter) {
+        (Some(a), Some(b)) => Some(SqlExpr::And(Box::new(a), Box::new(b))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    // Rewrite GROUP BY: inner columns rewrite to their expressions; unqualified outer aliases not
+    // in `inner` stay intact for `expand_group_by_aliases`.
+    let resolve_group_or_having = |col: &ColRef| -> Option<SqlExpr> {
+        if let Some(e) = resolve_inner(col) {
+            return Some(e);
+        }
+        if col.table.is_none() && is_unique_outer_alias(&col.column) {
+            return Some(SqlExpr::Column(col.clone()));
+        }
+        None
+    };
+    let group_by = select
+        .group_by
+        .iter()
+        .map(|g| rewrite_outer_expr(g, &resolve_group_or_having, false))
+        .collect::<Option<Vec<_>>>()?;
+
+    let having = match &select.having {
+        Some(h) => {
+            // If an unqualified column in HAVING collides between an outer aggregate alias and an
+            // inner column, leave it to materialization so alias precedence stays exact.
+            let resolve_having = |col: &ColRef| -> Option<SqlExpr> {
+                let in_inner = resolve_inner(col);
+                let in_outer = col.table.is_none() && is_unique_outer_alias(&col.column);
+                match (in_inner, in_outer) {
+                    (Some(_), true) => None,
+                    (Some(e), false) => Some(e),
+                    (None, true) => Some(SqlExpr::Column(col.clone())),
+                    (None, false) => None,
+                }
+            };
+            Some(rewrite_outer_expr(h, &resolve_having, true)?)
+        }
+        None => None,
+    };
+
+    let mut order_by = Vec::with_capacity(select.order_by.len());
+    for o in &select.order_by {
+        let target = match &o.target {
+            OrderTarget::Ordinal(n) => OrderTarget::Ordinal(*n),
+            OrderTarget::Col(c) => {
+                if c.table.is_none() && is_unique_outer_alias(&c.column) {
+                    OrderTarget::Col(c.clone())
+                } else {
+                    match resolve_inner(c)? {
+                        SqlExpr::Column(inner_col) => OrderTarget::Col(inner_col),
+                        other => OrderTarget::Expr(other),
+                    }
+                }
+            }
+            OrderTarget::Agg { func, col } => match col {
+                None => OrderTarget::Agg {
+                    func: *func,
+                    col: None,
+                },
+                Some(c) => match resolve_inner(c)? {
+                    SqlExpr::Column(inner_col) => OrderTarget::Agg {
+                        func: *func,
+                        col: Some(inner_col),
+                    },
+                    other => OrderTarget::Expr(SqlExpr::Agg {
+                        func: *func,
+                        arg: Some(Box::new(other)),
+                    }),
+                },
+            },
+            OrderTarget::Expr(e) => OrderTarget::Expr(rewrite_outer_expr(e, &resolve_inner, true)?),
+        };
+        order_by.push(OrderItem {
+            target,
+            order: o.order,
+        });
+    }
+
+    Some(SelectStmt {
+        ctes: Vec::new(),
+        distinct: select.distinct,
+        items,
+        from: inner.from.clone(),
+        joins: inner.joins.clone(),
+        filter,
+        group_by,
+        having,
+        order_by,
+        limit: select.limit,
+        offset: select.offset,
     })
 }
 
