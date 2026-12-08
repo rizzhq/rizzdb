@@ -1554,3 +1554,77 @@ fn chunks_coalesces_adjacent_large_chunks_past_gap_limit() {
         "adjacent large Slot(0)+Slot(1) must coalesce into 1 read while distant Slot(3) takes 1 read"
     );
 }
+
+#[test]
+fn push_encoded_group_matches_push_value_byte_for_byte() {
+    let specs: Arc<[ColumnSpec]> =
+        vec![spec(DataType::Int64, false), spec(DataType::Text, true)].into();
+    let opts = RunOptions {
+        format: BlockFormat::Columns(specs.clone()),
+        group_entries: 64,
+        group_bytes: 1 << 20,
+        max_group_entries: 128,
+        cluster_bytes: 4_096,
+        ..RunOptions::default()
+    };
+    let rows: Vec<Row> = (0..200i64).map(row).collect();
+    let ts = Timestamp::new(77);
+
+    let vfs_a = SimVfs::new(1);
+    let mut w_a = RunWriter::new(
+        &vfs_a,
+        FileId(1),
+        Tree::Rows,
+        TableId::new(1),
+        2,
+        opts.clone(),
+    )
+    .unwrap();
+    for (seq, r) in rows.iter().enumerate() {
+        let rk = rizzdb_lsm::key::row_key(seq as u64);
+        w_a.push_value(&rk, ts, Some(&rizzdb_lsm::RunValue::Row(r.clone())))
+            .unwrap();
+    }
+    let ref_a = w_a.finish().unwrap();
+
+    let vfs_b = SimVfs::new(1);
+    let mut w_b = RunWriter::new(
+        &vfs_b,
+        FileId(1),
+        Tree::Rows,
+        TableId::new(1),
+        2,
+        opts.clone(),
+    )
+    .unwrap();
+    let bounds = opts.group_bounds();
+    let mut gb = GroupBuilder::new(specs.clone());
+    let mut g_bytes = 0u64;
+    for (seq, r) in rows.iter().enumerate() {
+        if gb.close_before(seq as u64, Some(r.values().len()), &bounds)
+            != rizzdb_lsm::group::Close::No
+        {
+            let (bytes, meta) = gb.finish(false);
+            w_b.push_encoded_group(bytes, meta, std::mem::take(&mut g_bytes))
+                .unwrap();
+        }
+        gb.push(seq as u64, ts, Some(r)).unwrap();
+        g_bytes += rizzdb_log::codec::row_len(r) as u64;
+    }
+    if !gb.is_empty() {
+        let (bytes, meta) = gb.finish(false);
+        w_b.push_encoded_group(bytes, meta, g_bytes).unwrap();
+    }
+    let ref_b = w_b.finish().unwrap();
+
+    assert_eq!(ref_a, ref_b);
+    let name = rizzdb_log::files::file_name(FileId(1), rizzdb_log::files::FileKind::Run);
+    let f_a = vfs_a.open_read(&name).unwrap();
+    let f_b = vfs_b.open_read(&name).unwrap();
+    let bytes_a = f_a.read_at(0, f_a.len().unwrap() as usize).unwrap();
+    let bytes_b = f_b.read_at(0, f_b.len().unwrap() as usize).unwrap();
+    assert_eq!(
+        bytes_a, bytes_b,
+        "push_encoded_group must produce byte-identical run files"
+    );
+}

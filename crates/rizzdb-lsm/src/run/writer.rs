@@ -16,7 +16,9 @@ use super::{
 };
 use crate::bloom::{BloomFilter, key_hash};
 use crate::colblock::BlockFormat;
-use crate::group::{Close, GroupBounds, GroupBuilder, MAX_GROUP_ENTRIES, encode_directory};
+use crate::group::{
+    Close, GroupBounds, GroupBuilder, GroupMeta, MAX_GROUP_ENTRIES, encode_directory,
+};
 use crate::key::{entry_cmp, row_sequence};
 
 /// A put value handed to the writer: encoded (`put_row` or an owner) or a decoded row.
@@ -617,6 +619,90 @@ impl RunWriter {
         self.block_prev_key.clear();
         block.clear();
         self.block = block;
+        Ok(())
+    }
+
+    /// Appends a pre-encoded clean dense column row group produced by [`GroupBuilder::finish`]
+    /// (for parallel pipelined bulk loading).
+    ///
+    /// # Panics
+    ///
+    /// Panics if this writer is not a `Tree::Rows` column run, if a partial group is buffered,
+    /// if `meta` is not clean/dense, or if `meta.first_seq` is not strictly greater than the
+    /// previously pushed sequence.
+    pub fn push_encoded_group(
+        &mut self,
+        bytes: Vec<u8>,
+        mut meta: GroupMeta,
+        data_bytes: u64,
+    ) -> Result<()> {
+        self.check()?;
+        assert!(
+            self.columns.is_some(),
+            "push_encoded_group requires a column run"
+        );
+        assert_eq!(
+            self.tree,
+            Tree::Rows,
+            "push_encoded_group requires Tree::Rows"
+        );
+        assert_eq!(
+            self.block_entries, 0,
+            "cannot call push_encoded_group with buffered entries"
+        );
+        assert!(
+            meta.clean && !meta.continues && !meta.continued && meta.entries > 0,
+            "push_encoded_group requires a clean non-empty group"
+        );
+        assert_eq!(
+            u64::from(meta.entries),
+            meta.last_seq - meta.first_seq + 1,
+            "push_encoded_group requires dense contiguous sequences"
+        );
+        if let Some((prev_key, _)) = &self.last {
+            let prev_seq = row_sequence(prev_key).expect("row keys are 8 bytes");
+            assert!(
+                meta.first_seq > prev_seq,
+                "push_encoded_group sequences must strictly increase"
+            );
+        }
+
+        for seq in meta.first_seq..=meta.last_seq {
+            let rk = crate::key::row_key(seq);
+            self.hashes.push(key_hash(&rk));
+        }
+        let first_key = crate::key::row_key(meta.first_seq);
+        let last_key = crate::key::row_key(meta.last_seq);
+        if self.props.distinct_keys == 0 {
+            self.props.min_key = first_key.into();
+        }
+        self.props.entries += u64::from(meta.entries);
+        self.props.distinct_keys += u64::from(meta.distinct);
+        self.props.data_bytes += data_bytes;
+        self.props.min_ts = self.props.min_ts.min(meta.min_ts);
+        self.props.max_ts = self.props.max_ts.max(meta.max_ts);
+        self.last = Some((last_key.into(), meta.max_ts));
+
+        if self.cluster_len + bytes.len() > self.options.cluster_bytes {
+            self.write_cluster()?;
+        }
+        meta.clustered = !self.cluster.is_empty();
+        meta.encode(&mut self.dir);
+        let lens = meta.chunk_lens;
+        let offset = self.written;
+        let len = u32::try_from(bytes.len()).expect("a block fits a u32 length");
+        self.written += bytes.len() as u64;
+        self.cluster_len += bytes.len();
+        self.cluster.push((bytes, lens));
+
+        let at = u32::try_from(self.index_entries.len()).expect("index fits a u32 offset");
+        self.index_offsets.push(at);
+        let mut w = Writer::new();
+        put_bytes(&mut w, &last_key);
+        w.u64(meta.max_ts.get());
+        w.u64(offset);
+        w.u32(len);
+        self.index_entries.extend_from_slice(&w.into_bytes());
         Ok(())
     }
 

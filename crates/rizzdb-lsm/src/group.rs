@@ -1028,13 +1028,7 @@ impl GroupBuilder {
                 encode_slot(*spec, col, o);
             }));
             if zoned(spec.data_type) {
-                let present: Vec<Value> = (0..col.len())
-                    .map(|j| col.get(j))
-                    .filter(|v| *v != Value::Null)
-                    .collect();
-                let refs: Vec<&Value> = present.iter().collect();
-                let nulls = u32::try_from(col.len() - present.len()).expect("fits");
-                zones.push(Zone::of(&refs, nulls));
+                zones.push(Zone::of_column(col));
             }
         }
         let meta = GroupMeta {

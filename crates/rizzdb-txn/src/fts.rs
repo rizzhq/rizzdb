@@ -447,14 +447,103 @@ impl DecodedFtsCol {
     }
 }
 
+fn build_fts_shard_from_groups(
+    groups: &[(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)],
+    unique_slots: &[usize],
+    pos_to_col: &[usize],
+) -> Result<rizzdb_index::fts::SortedFtsShard> {
+    let mut builder = FtsBulkBuilder::new();
+    let mut doc_ids: Vec<u32> = Vec::new();
+    for (run, g_idx) in groups {
+        let g = &run.groups()[*g_idx];
+        crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids)?;
+        if doc_ids.is_empty() {
+            continue;
+        }
+        let mut decoded: Vec<DecodedFtsCol> = Vec::with_capacity(unique_slots.len());
+        for &slot in unique_slots {
+            let chunk =
+                run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
+            let vc = chunk.slot();
+            if let Some((subcols, residual)) = vc.shredded_parts() {
+                let parent_q_idx = if vc.has_nulls() {
+                    let mut map = Vec::with_capacity(doc_ids.len());
+                    let mut q = 0u32;
+                    for i in 0..doc_ids.len() {
+                        if vc.is_valid(i) {
+                            map.push(q);
+                            q += 1;
+                        } else {
+                            map.push(u32::MAX);
+                        }
+                    }
+                    Some(map)
+                } else {
+                    None
+                };
+                let mut text_subcols = Vec::new();
+                for sc in subcols {
+                    if sc.data_type == rizzdb_core::DataType::Text {
+                        let col = sc.chunk.decode_all_column().map_err(|reason| {
+                            Error::StorageCorrupted {
+                                file: run.name().to_owned(),
+                                offset: 0,
+                                reason,
+                            }
+                        })?;
+                        text_subcols.push(DecodedTextCol::from_column(col));
+                    }
+                }
+                let res_col =
+                    match residual {
+                        Some(r) => Some(r.decode_all_column().map_err(|reason| {
+                            Error::StorageCorrupted {
+                                file: run.name().to_owned(),
+                                offset: 0,
+                                reason,
+                            }
+                        })?),
+                        None => None,
+                    };
+                decoded.push(DecodedFtsCol::Shredded {
+                    parent_q_idx,
+                    text_subcols,
+                    residual: res_col,
+                });
+            } else {
+                let col = vc
+                    .decode_all_column()
+                    .map_err(|reason| Error::StorageCorrupted {
+                        file: run.name().to_owned(),
+                        offset: 0,
+                        reason,
+                    })?;
+                decoded.push(DecodedFtsCol::Regular(DecodedTextCol::from_column(col)));
+            }
+        }
+
+        for (j, &doc_id) in doc_ids.iter().enumerate() {
+            builder.begin_doc();
+            for (pos, &col_idx) in pos_to_col.iter().enumerate() {
+                decoded[col_idx].feed_row(j, pos == 0, &mut builder);
+            }
+            builder.finish_doc(doc_id);
+        }
+    }
+    Ok(builder.into_sorted_shard())
+}
+
 impl EngineInner {
-    /// Builds an [`FtsBulkBuilder`] by scanning only the indexed columns of `table` at `ts`.
-    fn build_fts_builder_from_table(
+    /// Builds one or more disjoint-document [`rizzdb_index::fts::SortedFtsShard`]s by scanning
+    /// only the indexed columns of `table` at `ts`, parallelizing across the engine's
+    /// [`crate::Executor`] when clean column runs and background workers are available (ADR-0011).
+    fn build_fts_shards_from_table(
         &self,
+        id: IndexId,
         table: TableId,
         columns: &[ColumnId],
         ts: Timestamp,
-    ) -> Result<FtsBulkBuilder> {
+    ) -> Result<Vec<rizzdb_index::fts::SortedFtsShard>> {
         let cat = self.catalog_snapshot();
         let version = cat.catalog.catalog_version_at(ts);
         let table_def = cat.catalog.table_def(version, table)?.clone();
@@ -473,92 +562,41 @@ impl EngineInner {
             }
         }
 
-        let mut builder = FtsBulkBuilder::new();
         let unique_slots: Vec<usize> = unique_cols.iter().map(|c| c.index()).collect();
         if let Some(lsm) = tbl.storage()
             && let Some(runs) = lsm.clean_column_runs_at(ts, &unique_slots)
             && unique_slots.iter().all(|&s| u16::try_from(s).is_ok())
         {
-            let mut doc_ids: Vec<u32> = Vec::new();
+            let mut all_groups: Vec<(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
             for run in runs {
-                for (g_idx, g) in run.groups().iter().enumerate() {
-                    crate::lsm::clean_group_doc_ids(&run, g_idx, g, &mut doc_ids)?;
-                    if doc_ids.is_empty() {
-                        continue;
-                    }
-                    let mut decoded: Vec<DecodedFtsCol> = Vec::with_capacity(unique_slots.len());
-                    for &slot in &unique_slots {
-                        let chunk = run
-                            .chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
-                        let vc = chunk.slot();
-                        if let Some((subcols, residual)) = vc.shredded_parts() {
-                            let parent_q_idx = if vc.has_nulls() {
-                                let mut map = Vec::with_capacity(doc_ids.len());
-                                let mut q = 0u32;
-                                for i in 0..doc_ids.len() {
-                                    if vc.is_valid(i) {
-                                        map.push(q);
-                                        q += 1;
-                                    } else {
-                                        map.push(u32::MAX);
-                                    }
-                                }
-                                Some(map)
-                            } else {
-                                None
-                            };
-                            let mut text_subcols = Vec::new();
-                            for sc in subcols {
-                                if sc.data_type == rizzdb_core::DataType::Text {
-                                    let col = sc.chunk.decode_all_column().map_err(|reason| {
-                                        Error::StorageCorrupted {
-                                            file: run.name().to_owned(),
-                                            offset: 0,
-                                            reason,
-                                        }
-                                    })?;
-                                    text_subcols.push(DecodedTextCol::from_column(col));
-                                }
-                            }
-                            let res_col = match residual {
-                                Some(r) => Some(r.decode_all_column().map_err(|reason| {
-                                    Error::StorageCorrupted {
-                                        file: run.name().to_owned(),
-                                        offset: 0,
-                                        reason,
-                                    }
-                                })?),
-                                None => None,
-                            };
-                            decoded.push(DecodedFtsCol::Shredded {
-                                parent_q_idx,
-                                text_subcols,
-                                residual: res_col,
-                            });
-                        } else {
-                            let col = vc.decode_all_column().map_err(|reason| {
-                                Error::StorageCorrupted {
-                                    file: run.name().to_owned(),
-                                    offset: 0,
-                                    reason,
-                                }
-                            })?;
-                            decoded.push(DecodedFtsCol::Regular(DecodedTextCol::from_column(col)));
-                        }
-                    }
-
-                    for (j, &doc_id) in doc_ids.iter().enumerate() {
-                        builder.begin_doc();
-                        for (pos, &col_idx) in pos_to_col.iter().enumerate() {
-                            decoded[col_idx].feed_row(j, pos == 0, &mut builder);
-                        }
-                        builder.finish_doc(doc_id);
-                    }
+                for g_idx in 0..run.groups().len() {
+                    all_groups.push((std::sync::Arc::clone(&run), g_idx));
                 }
             }
-            return Ok(builder);
+            let executor = self.tasks.executor.as_deref();
+            let workers = executor.map_or(0, crate::Executor::concurrent_workers);
+            if workers >= 1 && all_groups.len() >= 4 {
+                let num_shards = (1 + workers).min(4).min(all_groups.len() / 2);
+                let total = all_groups.len();
+                let mut tasks = Vec::with_capacity(num_shards);
+                for s in 0..num_shards {
+                    let start = (s * total) / num_shards;
+                    let end = ((s + 1) * total) / num_shards;
+                    let slice = all_groups[start..end].to_vec();
+                    let slots = unique_slots.clone();
+                    let p2c = pos_to_col.clone();
+                    tasks.push(move || build_fts_shard_from_groups(&slice, &slots, &p2c));
+                }
+                return crate::executor::run_parallel(executor, crate::TaskName::Build(id), tasks);
+            }
+            return Ok(vec![build_fts_shard_from_groups(
+                &all_groups,
+                &unique_slots,
+                &pos_to_col,
+            )?]);
         }
 
+        let mut builder = FtsBulkBuilder::new();
         let mut cursor = reader.scan(
             ts,
             RowIdRange::all(),
@@ -593,12 +631,12 @@ impl EngineInner {
                 break;
             }
         }
-        Ok(builder)
+        Ok(vec![builder.into_sorted_shard()])
     }
 
     /// Bulk-builds a fulltext index at `ts`, streams it directly to `fts-{id:08}.fts` via
-    /// [`FtsBulkBuilder::write_with_ts`] (freeing staging memory before reopening), and returns
-    /// the lazy disk-backed [`FtsIndex`].
+    /// [`FtsBulkBuilder::write_merged_with_ts`] (freeing staging memory before reopening), and
+    /// returns the lazy disk-backed [`FtsIndex`].
     fn build_and_persist_fts_from_table(
         &self,
         id: IndexId,
@@ -606,13 +644,13 @@ impl EngineInner {
         columns: &[ColumnId],
         ts: Timestamp,
     ) -> Result<FtsIndex> {
-        let builder = self.build_fts_builder_from_table(table, columns, ts)?;
+        let shards = self.build_fts_shards_from_table(id, table, columns, ts)?;
         let final_name = fts_filename(id);
         let tmp_name = format!("{final_name}.tmp");
         let _ = self.vfs.remove(&tmp_name);
         {
             let mut f = self.vfs.create(&tmp_name)?;
-            builder.write_with_ts(ts.get(), |chunk| f.append(chunk))?;
+            FtsBulkBuilder::write_merged_with_ts(shards, ts.get(), |chunk| f.append(chunk))?;
             f.sync()?;
         }
         self.vfs.rename(&tmp_name, &final_name)?;

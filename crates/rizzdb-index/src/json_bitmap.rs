@@ -233,6 +233,29 @@ impl JsonBitmapIndex {
         });
     }
 
+    /// Merges a disjoint-document shard `other` into `self` (for parallel bulk index builds).
+    ///
+    /// Exact under path/value cardinality caps; any paths or values exceeding the caps are folded
+    /// into overflow bitmaps so callers retain zero false negatives (`ADR-0008`).
+    pub fn merge_disjoint(&mut self, other: Self) {
+        self.live_docs |= other.live_docs;
+        self.overflow_path_docs |= other.overflow_path_docs;
+        for (path, other_pb) in other.paths {
+            if self.paths.contains_key(&path) || self.paths.len() < MAX_JSON_BITMAP_PATHS {
+                let dst = self.paths.entry(path).or_default();
+                dst.overflow_docs |= other_pb.overflow_docs;
+                for (val, bm) in other_pb.values {
+                    dst.merge_bitmap(val, bm, MAX_JSON_BITMAP_VALUES_PER_PATH);
+                }
+            } else {
+                self.overflow_path_docs |= other_pb.overflow_docs;
+                for (_, bm) in other_pb.values {
+                    self.overflow_path_docs |= bm;
+                }
+            }
+        }
+    }
+
     /// Bulk-indexes one decoded shredded subcolumn (`path`, `col`) aligned 1:1 with unique
     /// snapshot `doc_ids` (already marked live via [`Self::add_live_docs`]) without reconstructing
     /// or re-parsing JSON strings (`ADR-0049`).
@@ -1063,6 +1086,22 @@ mod tests {
             bulk.encode_with_ts(77).unwrap(),
             inc.encode_with_ts(77).unwrap(),
             "shredded column build must produce byte-identical JsonBitmapIndex"
+        );
+
+        let mut shard_a = JsonBitmapIndex::new();
+        let mut shard_b = JsonBitmapIndex::new();
+        for (i, (&id, doc)) in doc_ids.iter().zip(docs.iter()).enumerate() {
+            if i < 2 {
+                shard_a.insert_doc_json(id, doc.as_ref());
+            } else {
+                shard_b.insert_doc_json(id, doc.as_ref());
+            }
+        }
+        shard_a.merge_disjoint(shard_b);
+        assert_eq!(
+            shard_a.encode_with_ts(77).unwrap(),
+            inc.encode_with_ts(77).unwrap(),
+            "merged disjoint JsonBitmapIndex shards must be byte-identical to single build"
         );
     }
 }

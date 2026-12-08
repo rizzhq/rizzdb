@@ -749,12 +749,17 @@ impl LsmAuthority {
     /// using deep level group bounds (no WAL, no memtable, no L0 compaction). Validates every
     /// row against `def` and rejects duplicate primary keys before returning. Every created
     /// `FileId` is pushed to `files` so the caller can retire them on error.
+    ///
+    /// When `rows_opts` uses column format and `executor` has background workers (ADR-0011),
+    /// closed row groups are encoded (`GroupBuilder::finish`) in parallel on worker threads while
+    /// the calling thread builds the next group and extracts primary keys.
     pub(crate) fn bulk_load_write(
         &self,
         def: &TableDef,
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = rizzdb_core::Row>,
         manifest: &std::sync::Mutex<Checkpointer>,
+        executor: Option<&dyn crate::Executor>,
         files: &mut Vec<FileId>,
     ) -> Result<BulkLoadRuns> {
         let schema = self.schema();
@@ -784,36 +789,217 @@ impl LsmAuthority {
         let mut seq = 0u64;
         let mut live_bytes = 0u64;
 
-        for row in rows {
-            def.check_row(&row)?;
-            let key = def.key_of(&row);
-            live_bytes += rizzdb_log::codec::row_len(&row) as u64;
-            if row_writer.is_none() {
-                let id = Self::allocate(manifest)?;
-                files.push(id);
-                row_writer = Some(rizzdb_lsm::RunWriter::new(
-                    &*self.env.vfs,
-                    id,
-                    Tree::Rows,
-                    self.def.id,
-                    slot_count,
-                    rows_opts.clone(),
-                )?);
+        let workers = executor.map_or(0, crate::Executor::concurrent_workers);
+        if workers >= 1
+            && let rizzdb_lsm::colblock::BlockFormat::Columns(ref specs) = rows_opts.format
+        {
+            let exec = executor.expect("workers >= 1 implies an executor");
+            let n = (slot_count as usize).min(specs.len());
+            let gb_specs: std::sync::Arc<[rizzdb_lsm::colblock::ColumnSpec]> = specs[..n].into();
+            let bounds = rows_opts.group_bounds();
+            let max_in_flight = workers.min(4);
+            let mut gb = rizzdb_lsm::group::GroupBuilder::new(std::sync::Arc::clone(&gb_specs));
+            let mut group_data_bytes = 0u64;
+
+            type EncodedGroup = (Vec<u8>, rizzdb_lsm::group::GroupMeta);
+            struct PendingGroup {
+                rx: std::sync::mpsc::Receiver<EncodedGroup>,
+                fallback: std::sync::Arc<std::sync::Mutex<Option<rizzdb_lsm::group::GroupBuilder>>>,
+                data_bytes: u64,
             }
-            let w = row_writer.as_mut().expect("created above");
-            let rk = rizzdb_lsm::key::row_key(seq);
-            w.push_value(&rk, load_ts, Some(&rizzdb_lsm::RunValue::Row(row)))?;
-            if w.bytes() >= target {
-                row_runs.push(row_writer.take().expect("open").finish()?);
+            let mut in_flight: std::collections::VecDeque<PendingGroup> =
+                std::collections::VecDeque::with_capacity(max_in_flight + 1);
+
+            let push_encoded = |bytes: Vec<u8>,
+                                meta: rizzdb_lsm::group::GroupMeta,
+                                g_data_bytes: u64,
+                                row_writer: &mut Option<rizzdb_lsm::RunWriter>,
+                                row_runs: &mut Vec<rizzdb_log::manifest::RunRef>,
+                                files: &mut Vec<FileId>|
+             -> Result<()> {
+                if row_writer.is_none() {
+                    let id = Self::allocate(manifest)?;
+                    files.push(id);
+                    *row_writer = Some(rizzdb_lsm::RunWriter::new(
+                        &*self.env.vfs,
+                        id,
+                        Tree::Rows,
+                        self.def.id,
+                        slot_count,
+                        rows_opts.clone(),
+                    )?);
+                }
+                let w = row_writer.as_mut().expect("created above");
+                w.push_encoded_group(bytes, meta, g_data_bytes)?;
+                if w.bytes() >= target {
+                    row_runs.push(row_writer.take().expect("open").finish()?);
+                }
+                Ok(())
+            };
+
+            let recv_pending = |p: PendingGroup| -> Result<(EncodedGroup, u64)> {
+                let stolen = p
+                    .fallback
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let encoded = match stolen {
+                    Some(mut b) => b.finish(false),
+                    None => match p.rx.recv() {
+                        Ok(res) => res,
+                        Err(_) => return Err(Error::Poisoned),
+                    },
+                };
+                Ok((encoded, p.data_bytes))
+            };
+
+            for row in rows {
+                def.check_row(&row)?;
+                let key = def.key_of(&row);
+                let rlen = rizzdb_log::codec::row_len(&row) as u64;
+                live_bytes += rlen;
+                if gb.close_before(seq, Some(row.values().len()), &bounds)
+                    != rizzdb_lsm::group::Close::No
+                {
+                    let mut full_gb = std::mem::replace(
+                        &mut gb,
+                        rizzdb_lsm::group::GroupBuilder::new(std::sync::Arc::clone(&gb_specs)),
+                    );
+                    let g_bytes = std::mem::take(&mut group_data_bytes);
+                    // Drain any already-finished front groups without blocking.
+                    while let Some(front) = in_flight.front() {
+                        match front.rx.try_recv() {
+                            Ok((bytes, meta)) => {
+                                let p = in_flight.pop_front().expect("non-empty");
+                                push_encoded(
+                                    bytes,
+                                    meta,
+                                    p.data_bytes,
+                                    &mut row_writer,
+                                    &mut row_runs,
+                                    files,
+                                )?;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                let p = in_flight.pop_front().expect("non-empty");
+                                let ((bytes, meta), d_bytes) = recv_pending(p)?;
+                                push_encoded(
+                                    bytes,
+                                    meta,
+                                    d_bytes,
+                                    &mut row_writer,
+                                    &mut row_runs,
+                                    files,
+                                )?;
+                            }
+                        }
+                    }
+                    if in_flight.len() >= max_in_flight {
+                        // All background workers are busy encoding earlier groups: encode this
+                        // group on the calling thread in parallel with them, then drain earlier
+                        // groups in strict FIFO order before appending ours.
+                        let (my_bytes, my_meta) = full_gb.finish(false);
+                        while let Some(p) = in_flight.pop_front() {
+                            let ((bytes, meta), d_bytes) = recv_pending(p)?;
+                            push_encoded(
+                                bytes,
+                                meta,
+                                d_bytes,
+                                &mut row_writer,
+                                &mut row_runs,
+                                files,
+                            )?;
+                        }
+                        push_encoded(
+                            my_bytes,
+                            my_meta,
+                            g_bytes,
+                            &mut row_writer,
+                            &mut row_runs,
+                            files,
+                        )?;
+                    } else {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let fallback = std::sync::Arc::new(std::sync::Mutex::new(Some(full_gb)));
+                        let worker_slot = std::sync::Arc::clone(&fallback);
+                        let _handle = exec.spawn(
+                            crate::TaskName::Storage(self.def.id),
+                            Box::new(move || {
+                                let b = worker_slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take();
+                                if let Some(mut builder) = b {
+                                    let _ = tx.send(builder.finish(false));
+                                }
+                                crate::Step::Done
+                            }),
+                        );
+                        in_flight.push_back(PendingGroup {
+                            rx,
+                            fallback,
+                            data_bytes: g_bytes,
+                        });
+                    }
+                }
+                gb.push(seq, load_ts, Some(&row))
+                    .map_err(|reason| Error::StorageCorrupted {
+                        file: format!("table-{}", self.def.id.get()),
+                        offset: 0,
+                        reason,
+                    })?;
+                group_data_bytes += rlen;
+                if keys_strictly_ascending
+                    && let Some((prev, _)) = keys.last()
+                    && key <= *prev
+                {
+                    keys_strictly_ascending = false;
+                }
+                keys.push((key, seq));
+                seq += 1;
             }
-            if keys_strictly_ascending
-                && let Some((prev, _)) = keys.last()
-                && key <= *prev
-            {
-                keys_strictly_ascending = false;
+            // Encode the final partial group inline while workers complete earlier groups.
+            let last_group = (!gb.is_empty()).then(|| (gb.finish(false), group_data_bytes));
+            while let Some(p) = in_flight.pop_front() {
+                let ((bytes, meta), d_bytes) = recv_pending(p)?;
+                push_encoded(bytes, meta, d_bytes, &mut row_writer, &mut row_runs, files)?;
             }
-            keys.push((key, seq));
-            seq += 1;
+            if let Some(((bytes, meta), d_bytes)) = last_group {
+                push_encoded(bytes, meta, d_bytes, &mut row_writer, &mut row_runs, files)?;
+            }
+        } else {
+            for row in rows {
+                def.check_row(&row)?;
+                let key = def.key_of(&row);
+                live_bytes += rizzdb_log::codec::row_len(&row) as u64;
+                if row_writer.is_none() {
+                    let id = Self::allocate(manifest)?;
+                    files.push(id);
+                    row_writer = Some(rizzdb_lsm::RunWriter::new(
+                        &*self.env.vfs,
+                        id,
+                        Tree::Rows,
+                        self.def.id,
+                        slot_count,
+                        rows_opts.clone(),
+                    )?);
+                }
+                let w = row_writer.as_mut().expect("created above");
+                let rk = rizzdb_lsm::key::row_key(seq);
+                w.push_value(&rk, load_ts, Some(&rizzdb_lsm::RunValue::Row(row)))?;
+                if w.bytes() >= target {
+                    row_runs.push(row_writer.take().expect("open").finish()?);
+                }
+                if keys_strictly_ascending
+                    && let Some((prev, _)) = keys.last()
+                    && key <= *prev
+                {
+                    keys_strictly_ascending = false;
+                }
+                keys.push((key, seq));
+                seq += 1;
+            }
         }
         if let Some(w) = row_writer {
             row_runs.push(w.finish()?);

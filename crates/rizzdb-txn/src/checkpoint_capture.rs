@@ -1063,8 +1063,14 @@ impl EngineInner {
             installed: false,
         };
         let mut run_ids = Vec::new();
-        let write_res =
-            lsm.bulk_load_write(&def, load_ts, rows, &self.checkpoint.manifest, &mut run_ids);
+        let write_res = lsm.bulk_load_write(
+            &def,
+            load_ts,
+            rows,
+            &self.checkpoint.manifest,
+            self.tasks.executor.as_deref(),
+            &mut run_ids,
+        );
         guard.files.extend(
             run_ids
                 .into_iter()
