@@ -128,15 +128,16 @@ impl Dict {
     pub fn build_lookup(dict: &[Arc<str>]) -> Arc<[u32]> {
         let cap = (dict.len().saturating_mul(2)).next_power_of_two().max(16);
         let mask = cap - 1;
-        let mut table = vec![u32::MAX; cap];
+        let mut table: Arc<[u32]> = std::iter::repeat_n(u32::MAX, cap).collect();
+        let slice = Arc::get_mut(&mut table).expect("fresh Arc<[u32]> is unique");
         for (i, s) in dict.iter().enumerate() {
             let mut slot = dict_hash(s) & mask;
-            while table[slot] != u32::MAX {
+            while slice[slot] != u32::MAX {
                 slot = (slot + 1) & mask;
             }
-            table[slot] = u32::try_from(i).expect("dictionary codes fit in u32");
+            slice[slot] = u32::try_from(i).expect("dictionary codes fit in u32");
         }
-        Arc::from(table)
+        table
     }
 
     /// An empty column over `dict` with a prebuilt lookup table ([`Dict::build_lookup`]) and
