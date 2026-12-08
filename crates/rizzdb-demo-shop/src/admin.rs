@@ -3236,115 +3236,135 @@ impl ShopApp {
             rev: i64,
         }
 
-        let (ord_res, cat_res, prod_res, online_res, fsess_res, fuser_res, alerts_res) =
-            std::thread::scope(|s| {
-                let h_ord = s.spawn(|| {
-                    let mut t = Vec::new();
-                    let rs = self.timed_query_at_local(snap_ts, &ord_sql, &mut t);
-                    (rs, t)
-                });
-                let h_cat = s.spawn(|| {
-                    let mut t = Vec::new();
-                    let rs = self.timed_query_at_local(snap_ts, &cat_sql, &mut t);
-                    (rs, t)
-                });
-                let h_prod = s.spawn(|| {
-                    let mut t = Vec::new();
-                    let out = (|| -> Result<(Vec<TopProdAgg>, Option<rizzdb::QueryRows>)> {
-                        let prod_rs = self.timed_query_at_local(snap_ts, &prod_sql, &mut t)?;
-                        let mut prod_agg = Vec::with_capacity(prod_rs.len());
-                        for row in prod_rs.iter() {
-                            prod_agg.push(TopProdAgg {
-                                id: row.get_i64("product_id")?.unwrap_or(0),
-                                units: row.get_i64("units")?.unwrap_or(0),
-                                rev: row.get_i64("rev")?.unwrap_or(0),
-                            });
-                        }
-                        if prod_agg.is_empty() {
-                            return Ok((prod_agg, None));
-                        }
-                        let ids: Vec<String> = prod_agg.iter().map(|p| p.id.to_string()).collect();
-                        let pinfo_sql = format!(
-                            "SELECT id, sku, name, category_id, brand, price_cents, stock \
-                             FROM products WHERE id IN ({})",
-                            ids.join(", ")
-                        );
-                        let pinfo_rs = self.timed_query_at_local(snap_ts, &pinfo_sql, &mut t)?;
-                        Ok((prod_agg, Some(pinfo_rs)))
-                    })();
-                    (out, t)
-                });
-                let h_online = s.spawn(|| {
-                    let mut t = Vec::new();
-                    let rs = self.timed_query_at_local(snap_ts, &online_sql, &mut t);
-                    (rs, t)
-                });
-                let h_fsess = s.spawn(|| {
-                    let mut t = Vec::new();
-                    let rs = self.timed_query_at_local(snap_ts, &funnel_sess_sql, &mut t);
-                    (rs, t)
-                });
-                let h_fuser = s.spawn(|| {
-                    let mut t = Vec::new();
-                    let rs = self.timed_query_at_local(snap_ts, &funnel_user_sql, &mut t);
-                    (rs, t)
-                });
-                let h_alerts = s.spawn(|| {
-                    let mut t = Vec::new();
-                    let out = (|| -> Result<(i64, i64)> {
-                        let pending_rs = self.timed_query_at_local(snap_ts, pending_sql, &mut t)?;
-                        let pending_fulfillment = pending_rs
-                            .iter()
-                            .next()
-                            .and_then(|r| r.get_i64("cnt").ok().flatten())
-                            .unwrap_or(0);
-                        // Banded bitmap (`idx_products_stock_bands` with `BANDS (1, 11)`):
-                        // `stock < 11` aligns exactly on band bound 11 (zero edge-band row fetches).
-                        let fq = FacetQuery::table("products")
-                            .filter(rizzdb::col("stock").lt(rizzdb::lit(Value::Int64(11))));
-                        let t0 = Instant::now();
-                        let (res, profile) =
-                            rizzdb::profile::capture(|| self.db.facets_at(snap_ts, &fq));
-                        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-                        let start_unix_ns = crate::otel::unix_ns_at(t0);
-                        let (fc, path) = match res {
-                            Ok(ok) => ok,
-                            Err(e) => {
-                                t.push(QueryTrace {
-                                    sql: "FACETS products WHERE stock < 11 (low_stock)".to_owned(),
-                                    ms,
-                                    start_unix_ns,
-                                    profile: Some(profile),
-                                    plan: Some(format!("ERROR: {e}")),
-                                    ..Default::default()
-                                });
-                                return Err(e);
-                            }
-                        };
+        let run_ord = || {
+            let mut t = Vec::new();
+            let rs = self.timed_query_at_local(snap_ts, &ord_sql, &mut t);
+            (rs, t)
+        };
+        let run_cat = || {
+            let mut t = Vec::new();
+            let rs = self.timed_query_at_local(snap_ts, &cat_sql, &mut t);
+            (rs, t)
+        };
+        let run_prod = || {
+            let mut t = Vec::new();
+            let out = (|| -> Result<(Vec<TopProdAgg>, Option<rizzdb::QueryRows>)> {
+                let prod_rs = self.timed_query_at_local(snap_ts, &prod_sql, &mut t)?;
+                let mut prod_agg = Vec::with_capacity(prod_rs.len());
+                for row in prod_rs.iter() {
+                    prod_agg.push(TopProdAgg {
+                        id: row.get_i64("product_id")?.unwrap_or(0),
+                        units: row.get_i64("units")?.unwrap_or(0),
+                        rev: row.get_i64("rev")?.unwrap_or(0),
+                    });
+                }
+                if prod_agg.is_empty() {
+                    return Ok((prod_agg, None));
+                }
+                let ids: Vec<String> = prod_agg.iter().map(|p| p.id.to_string()).collect();
+                let pinfo_sql = format!(
+                    "SELECT id, sku, name, category_id, brand, price_cents, stock \
+                     FROM products WHERE id IN ({})",
+                    ids.join(", ")
+                );
+                let pinfo_rs = self.timed_query_at_local(snap_ts, &pinfo_sql, &mut t)?;
+                Ok((prod_agg, Some(pinfo_rs)))
+            })();
+            (out, t)
+        };
+        let run_online = || {
+            let mut t = Vec::new();
+            let rs = self.timed_query_at_local(snap_ts, &online_sql, &mut t);
+            (rs, t)
+        };
+        let run_fsess = || {
+            let mut t = Vec::new();
+            let rs = self.timed_query_at_local(snap_ts, &funnel_sess_sql, &mut t);
+            (rs, t)
+        };
+        let run_fuser = || {
+            let mut t = Vec::new();
+            let rs = self.timed_query_at_local(snap_ts, &funnel_user_sql, &mut t);
+            (rs, t)
+        };
+        let run_alerts = || {
+            let mut t = Vec::new();
+            let out = (|| -> Result<(i64, i64)> {
+                let pending_rs = self.timed_query_at_local(snap_ts, pending_sql, &mut t)?;
+                let pending_fulfillment = pending_rs
+                    .iter()
+                    .next()
+                    .and_then(|r| r.get_i64("cnt").ok().flatten())
+                    .unwrap_or(0);
+                // Banded bitmap (`idx_products_stock_bands` with `BANDS (1, 11)`):
+                // `stock < 11` aligns exactly on band bound 11 (zero edge-band row fetches).
+                let fq = FacetQuery::table("products")
+                    .filter(rizzdb::col("stock").lt(rizzdb::lit(Value::Int64(11))));
+                let t0 = Instant::now();
+                let (res, profile) = rizzdb::profile::capture(|| self.db.facets_at(snap_ts, &fq));
+                let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                let start_unix_ns = crate::otel::unix_ns_at(t0);
+                let (fc, path) = match res {
+                    Ok(ok) => ok,
+                    Err(e) => {
                         t.push(QueryTrace {
-                            sql: format!("FACETS products [{path:?}] WHERE stock < 11 (low_stock)"),
+                            sql: "FACETS products WHERE stock < 11 (low_stock)".to_owned(),
                             ms,
                             start_unix_ns,
                             profile: Some(profile),
-                            rows: 1,
-                            plan: Some(format!("FacetPath::{path:?}")),
-                            rows_fetched: Some(fc.rows_fetched),
+                            plan: Some(format!("ERROR: {e}")),
                             ..Default::default()
                         });
-                        Ok((pending_fulfillment, fc.matched as i64))
-                    })();
-                    (out, t)
+                        return Err(e);
+                    }
+                };
+                t.push(QueryTrace {
+                    sql: format!("FACETS products [{path:?}] WHERE stock < 11 (low_stock)"),
+                    ms,
+                    start_unix_ns,
+                    profile: Some(profile),
+                    rows: 1,
+                    plan: Some(format!("FacetPath::{path:?}")),
+                    rows_fetched: Some(fc.rows_fetched),
+                    ..Default::default()
                 });
-                (
-                    h_ord.join().expect("dashboard orders thread"),
-                    h_cat.join().expect("dashboard categories thread"),
-                    h_prod.join().expect("dashboard products thread"),
-                    h_online.join().expect("dashboard online thread"),
-                    h_fsess.join().expect("dashboard funnel sessions thread"),
-                    h_fuser.join().expect("dashboard funnel users thread"),
-                    h_alerts.join().expect("dashboard alerts thread"),
-                )
-            });
+                Ok((pending_fulfillment, fc.matched as i64))
+            })();
+            (out, t)
+        };
+
+        // Bound concurrency by hardware CPU quota: on 1-vCPU hosts (e.g. Cloud Run `--cpu=1`),
+        // running branches sequentially over the pinned snapshot avoids thread oversubscription,
+        // cold block-cache thundering herd, and multiplied peak query memory. On multi-core hosts,
+        // group same-table scans (`cat`+`prod`, `fsess`+`fuser`) sequentially per worker so the
+        // first scan warms the block cache for the second while disjoint tables run in parallel.
+        let parallel = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            > 1;
+        let (ord_res, cat_res, prod_res, online_res, fsess_res, fuser_res, alerts_res) = if parallel
+        {
+            std::thread::scope(|s| {
+                let h_ord_alerts = s.spawn(|| (run_ord(), run_online(), run_alerts()));
+                let h_items = s.spawn(|| (run_cat(), run_prod()));
+                let h_funnel = s.spawn(|| (run_fsess(), run_fuser()));
+                let (ord_r, online_r, alerts_r) =
+                    h_ord_alerts.join().expect("dashboard orders/alerts thread");
+                let (cat_r, prod_r) = h_items.join().expect("dashboard items thread");
+                let (fsess_r, fuser_r) = h_funnel.join().expect("dashboard funnel thread");
+                (ord_r, cat_r, prod_r, online_r, fsess_r, fuser_r, alerts_r)
+            })
+        } else {
+            (
+                run_ord(),
+                run_cat(),
+                run_prod(),
+                run_online(),
+                run_fsess(),
+                run_fuser(),
+                run_alerts(),
+            )
+        };
         drop(snap_pin);
 
         // Flush all branch traces onto the request thread's OTel context in deterministic order.

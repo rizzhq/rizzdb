@@ -810,6 +810,12 @@ fn admin_dashboard_parity_full_editing_and_category_facets() {
             ord_trace["rows"].as_u64().unwrap() <= (series.len() * 2) as u64,
             "{win}: orders query returned too many rows: {ord_trace}"
         );
+        let ord_plan = ord_trace["plan"].as_str().unwrap_or("");
+        assert!(
+            !ord_plan.contains("TableColumnsScan o")
+                && (ord_plan.contains("orders") || ord_plan.contains("idx_orders_created_at")),
+            "{win}: orders derived table should flatten onto `orders`: {ord_trace}"
+        );
         let funnel_traces: Vec<_> = queries
             .iter()
             .filter(|q| {

@@ -792,7 +792,19 @@ fn exec_scan_with_exprs(
             None
         },
     };
+    if let Some(rs) = super::vec_expr::try_exec_scan_vectorized(
+        reader,
+        select,
+        &base_stmt,
+        post_filter.as_ref(),
+        &col_qualifiers,
+        pushed_order_limit,
+    )? {
+        return Ok(rs);
+    }
+
     let base_rs = exec_plain(&base_stmt)?;
+    let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::FilterProject);
     let base_cols = base_rs.columns().to_vec();
     if crate::budget::metered() {
         crate::budget::charge_checked(crate::budget::result_rows_bytes(&base_rs))?;
@@ -1241,7 +1253,7 @@ fn exec_agg_with_exprs(
     finish_agg_rows(select, &aggs, &base_cols, &base_rows, &select.group_by)
 }
 
-fn expand_group_by_aliases(
+pub(super) fn expand_group_by_aliases(
     select: &SelectStmt,
     scan_cols: &[(String, DataType)],
     col_qualifiers: &[String],
@@ -1484,7 +1496,19 @@ fn exec_agg_from_rows(
         limit: None,
         offset: None,
     };
+    if let Some(rs) = super::vec_expr::try_exec_agg_vectorized(
+        reader,
+        select,
+        &base_stmt,
+        post_filter.as_ref(),
+        aggs,
+        &col_qualifiers,
+    )? {
+        return Ok(rs);
+    }
+
     let base_rs = exec_plain(&base_stmt)?;
+    let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Aggregate);
     let scan_cols = base_rs.columns().to_vec();
     if crate::budget::metered() {
         crate::budget::charge_checked(crate::budget::result_rows_bytes(&base_rs))?;
@@ -1716,14 +1740,14 @@ fn exec_agg_with_json_pushdown(
     finish_agg_rows(select, aggs, &agg_cols, &agg_rows, effective_group_by)
 }
 
-fn group_expr_matches(a: &SqlExpr, b: &SqlExpr) -> bool {
+pub(super) fn group_expr_matches(a: &SqlExpr, b: &SqlExpr) -> bool {
     match (a, b) {
         (SqlExpr::Column(ca), SqlExpr::Column(cb)) => col_ref_matches(ca, cb),
         _ => a == b,
     }
 }
 
-fn finish_agg_rows(
+pub(super) fn finish_agg_rows(
     select: &SelectStmt,
     aggs: &[(AggFunc, Option<SqlExpr>)],
     base_cols: &[(String, DataType)],
@@ -2249,29 +2273,31 @@ fn try_push_order_limit(
     Some(pushed)
 }
 
-fn resolve_col_in_meta(c: &ColRef, cols: &[(String, DataType)], quals: &[String]) -> Result<usize> {
-    let matches: Vec<usize> = cols
-        .iter()
-        .enumerate()
-        .filter(|(i, (name, _))| {
-            name.eq_ignore_ascii_case(&c.column)
-                && match &c.table {
-                    Some(t) => quals.get(*i).is_some_and(|q| q.eq_ignore_ascii_case(t)),
-                    None => true,
-                }
-        })
-        .map(|(i, _)| i)
-        .collect();
-    match matches.as_slice() {
-        [one] => Ok(*one),
-        [] => Err(Error::UnknownColumnName {
-            name: c.column.clone(),
-        }),
-        _ => Err(invalid(format!("ambiguous column {:?}", c.column))),
+pub(super) fn resolve_col_in_meta(
+    c: &ColRef,
+    cols: &[(String, DataType)],
+    quals: &[String],
+) -> Result<usize> {
+    let mut found: Option<usize> = None;
+    for (i, (name, _)) in cols.iter().enumerate() {
+        if name.eq_ignore_ascii_case(&c.column)
+            && match &c.table {
+                Some(t) => quals.get(i).is_some_and(|q| q.eq_ignore_ascii_case(t)),
+                None => true,
+            }
+        {
+            if found.is_some() {
+                return Err(invalid(format!("ambiguous column {:?}", c.column)));
+            }
+            found = Some(i);
+        }
     }
+    found.ok_or_else(|| Error::UnknownColumnName {
+        name: c.column.clone(),
+    })
 }
 
-fn col_ref_matches(a: &ColRef, b: &ColRef) -> bool {
+pub(super) fn col_ref_matches(a: &ColRef, b: &ColRef) -> bool {
     if !a.column.eq_ignore_ascii_case(&b.column) {
         return false;
     }
@@ -2281,7 +2307,7 @@ fn col_ref_matches(a: &ColRef, b: &ColRef) -> bool {
     }
 }
 
-fn select_item_name(item: &SelectItem, idx: usize) -> String {
+pub(super) fn select_item_name(item: &SelectItem, idx: usize) -> String {
     match item {
         SelectItem::Wildcard => "*".to_owned(),
         SelectItem::Column { col, alias } => alias.clone().unwrap_or_else(|| col.column.clone()),

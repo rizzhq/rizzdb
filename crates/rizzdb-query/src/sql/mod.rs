@@ -9,6 +9,7 @@ mod json_pushdown;
 mod lexer;
 mod parser;
 mod subquery;
+mod vec_expr;
 
 use std::ops::Bound;
 
@@ -608,6 +609,101 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
         select.offset.unwrap_or(0),
         select.limit,
     )
+}
+
+/// Pre-planned base scan for vectorized expression evaluation (`vec_expr`), avoiding duplicate
+/// binding/planning and enabling single-table batch streaming via [`crate::exec::run_each`].
+pub(super) struct PlainPlan {
+    opt: LogicalPlan,
+    physical: Option<crate::plan::Plan>,
+    distinct: bool,
+    offset: usize,
+    limit: Option<usize>,
+}
+
+impl PlainPlan {
+    pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
+        use rizzdb_core::profile::{self, Phase};
+        let (opt, physical) = profile::timed(Phase::Plan, || {
+            let opt = optimize(binder::bind_select(reader, select)?);
+            let physical = if !contains_join(&opt) && !matches!(opt, LogicalPlan::Empty { .. }) {
+                plan_logical(reader, &opt).ok()
+            } else {
+                None
+            };
+            Ok::<_, Error>((opt, physical))
+        })?;
+        Ok(Self {
+            opt,
+            physical,
+            distinct: select.distinct,
+            offset: select.offset.unwrap_or(0),
+            limit: select.limit,
+        })
+    }
+
+    pub(super) fn schema(&self) -> Vec<(String, rizzdb_core::DataType)> {
+        match &self.physical {
+            Some(p) => p.query.output.clone(),
+            None => self.opt.schema(),
+        }
+    }
+
+    /// Executes the planned base scan, streaming one [`rizzdb_core::ResultBatch`] at a time via
+    /// [`crate::exec::run_each`] whenever the physical plan is an unaggregated, unordered scan.
+    pub(super) fn stream(
+        self,
+        reader: &impl Reader,
+        mut sink: impl FnMut(rizzdb_core::ResultBatch) -> Result<()>,
+    ) -> Result<()> {
+        ANALYZE_PLANS.with(|p| {
+            if let Some(plans) = p.borrow_mut().as_mut() {
+                plans.push(match &self.physical {
+                    Some(physical) => physical.to_string(),
+                    None => self.opt.to_string(),
+                });
+            }
+        });
+        if let Some(physical) = self.physical {
+            let scan_line = format!("{physical}")
+                .lines()
+                .last()
+                .unwrap_or("physical")
+                .trim()
+                .to_owned();
+            LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
+            if !physical.query.is_aggregate()
+                && physical.query.order_by.is_empty()
+                && physical.query.limit.is_none()
+                && !self.distinct
+                && self.offset == 0
+                && self.limit.is_none()
+            {
+                return crate::exec::run_each(reader, &physical, sink);
+            }
+            let mut rs = run(reader, &physical)?;
+            if self.distinct || self.offset > 0 {
+                rs = apply_distinct_and_offset(rs, self.distinct, self.offset, self.limit)?;
+            }
+            for rb in rs.into_batches() {
+                if !rb.is_empty() {
+                    sink(rb)?;
+                }
+            }
+            return Ok(());
+        }
+        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
+        let mut rs = execute_logical(reader, &self.opt)?;
+        if self.distinct || self.offset > 0 {
+            rs = apply_distinct_and_offset(rs, self.distinct, self.offset, self.limit)?;
+        }
+        for rb in rs.into_batches() {
+            if !rb.is_empty() {
+                sink(rb)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn apply_distinct_and_offset(
