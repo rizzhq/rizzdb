@@ -589,12 +589,94 @@ fn insert_shredded_path(
     })
 }
 
+/// Writes a JSON string literal matching `serde_json`'s canonical escaping into `out`.
+fn write_json_str(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    } else {
+        out.push_str(&serde_json::to_string(s).expect("string serializes to JSON"));
+    }
+}
+
+/// Fast path for [`reconstruct_json_row`] when `residual` is `None` and every non-null subcolumn
+/// path is a single flat key already in strictly ascending UTF-8 byte order (the standard layout
+/// emitted by [`shred_json_batch`]). Avoids allocating a `serde_json::Map` (`BTreeMap`) and owned
+/// `String` keys/values per row while emitting byte-identical canonical JSON.
+///
+/// Returns `Ok(None)` if any non-null path is nested (`'.'`), empty, or out of order, letting the
+/// caller fall back to the general `serde_json::Map` path (which also handles error reporting for
+/// duplicate/empty paths).
+fn try_reconstruct_flat_json_row(subcol_vals: &[(&str, Value)]) -> Result<Option<Json>> {
+    use std::fmt::Write as _;
+
+    let mut prev: Option<&str> = None;
+    let mut est_len = 2usize;
+    for (path, val) in subcol_vals {
+        if matches!(val, Value::Null) {
+            continue;
+        }
+        if path.is_empty() || path.as_bytes().contains(&b'.') {
+            return Ok(None);
+        }
+        if let Some(p) = prev
+            && *path <= p
+        {
+            return Ok(None);
+        }
+        prev = Some(path);
+        est_len += path.len() + 12;
+    }
+
+    let mut out = String::with_capacity(est_len);
+    out.push('{');
+    let mut first = true;
+    for (path, val) in subcol_vals {
+        if matches!(val, Value::Null) {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        write_json_str(&mut out, path);
+        out.push(':');
+        match val {
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Int64(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Float64(f) => {
+                let num =
+                    serde_json::Number::from_f64(f.get()).ok_or_else(|| Error::InvalidJson {
+                        message: format!("non-finite float in shredded JSON: {}", f.get()),
+                    })?;
+                let _ = write!(out, "{num}");
+            }
+            Value::Text(s) => write_json_str(&mut out, s),
+            other => {
+                return Err(Error::InvalidJson {
+                    message: format!("invalid scalar value in shredded JSON: {other:?}"),
+                });
+            }
+        }
+    }
+    out.push('}');
+    Ok(Some(Json::from_canonical_string(out)))
+}
+
 /// Reconstructs one canonical [`Json`] document from its shredded subcolumn values and optional
 /// residual [`Json`] value (ADR-0049).
 pub fn reconstruct_json_row(
     subcol_vals: &[(&str, Value)],
     residual: Option<&Json>,
 ) -> Result<Json> {
+    if residual.is_none()
+        && let Some(fast) = try_reconstruct_flat_json_row(subcol_vals)?
+    {
+        return Ok(fast);
+    }
     let mut root = match residual {
         None => serde_json::Map::new(),
         Some(r) => match parse_doc(r)? {
@@ -842,5 +924,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reconstruct_json_row_flat_fast_path_matches_serde_json() {
+        let cases: &[(&[(&str, Value)], &str)] = &[
+            (&[], "{}"),
+            (&[("a", Value::Null), ("b", Value::Null)], "{}"),
+            (
+                &[
+                    ("a_bool", Value::Bool(true)),
+                    ("b_esc", Value::text("quote\"slash\\nl\nctrl\x07utf8-čř")),
+                    ("c_float", Value::float(1.0)),
+                    ("d_int", Value::Int64(-42)),
+                    ("e_null", Value::Null),
+                    ("f_plain", Value::text("M4 Pro")),
+                    ("g_zero", Value::float(0.0)),
+                ],
+                r#"{"a_bool":true,"b_esc":"quote\"slash\\nl\nctrl\u0007utf8-čř","c_float":1.0,"d_int":-42,"f_plain":"M4 Pro","g_zero":0.0}"#,
+            ),
+        ];
+        for &(pairs, expected) in cases {
+            let fast = try_reconstruct_flat_json_row(pairs)
+                .unwrap()
+                .expect("should hit flat fast path");
+            assert_eq!(fast.as_str(), expected);
+            assert_eq!(
+                reconstruct_json_row(pairs, None).unwrap().as_str(),
+                Json::parse(expected).unwrap().as_str()
+            );
+        }
+        // Fallback cases: nested path, unsorted keys, duplicate keys (error), empty key (error).
+        assert!(
+            try_reconstruct_flat_json_row(&[("a.b", Value::Int64(1))])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            reconstruct_json_row(&[("b", Value::Int64(2)), ("a", Value::Int64(1))], None)
+                .unwrap()
+                .as_str(),
+            r#"{"a":1,"b":2}"#
+        );
+        assert!(
+            reconstruct_json_row(&[("a", Value::Int64(1)), ("a", Value::Int64(2))], None).is_err()
+        );
+        assert_eq!(
+            reconstruct_json_row(&[("", Value::Int64(1))], None)
+                .unwrap()
+                .as_str(),
+            r#"{"":1}"#
+        );
     }
 }

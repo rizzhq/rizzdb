@@ -1868,13 +1868,15 @@ impl ValueChunk {
         residual: Option<&ValueChunk>,
         j: usize,
     ) -> Result<Json, String> {
-        let mut sub_vals = Vec::with_capacity(subcols.len());
+        let mut sub_vals = Vec::with_capacity(subcols.len().min(16));
         for sc in subcols {
-            sub_vals.push((sc.path.as_ref(), sc.chunk.get(j)?));
+            if sc.chunk.is_valid(j) {
+                sub_vals.push((sc.path.as_ref(), sc.chunk.get(j)?));
+            }
         }
         let res_val = match residual {
-            Some(r) => Some(r.get(j)?),
-            None => None,
+            Some(r) if r.is_valid(j) => Some(r.get(j)?),
+            _ => None,
         };
         let res_ref = match &res_val {
             Some(Value::Json(rj)) => Some(rj),
@@ -2550,9 +2552,14 @@ impl ValueChunk {
                     }
                     sub_vals.clear();
                     for (sc, col) in subcols.iter().zip(decoded_subs.iter()) {
-                        sub_vals.push((sc.path.as_ref(), col.get(local_j)));
+                        if col.validity()[local_j] {
+                            sub_vals.push((sc.path.as_ref(), col.get(local_j)));
+                        }
                     }
-                    let res_v = decoded_res.as_ref().map(|c| c.get(local_j));
+                    let res_v = decoded_res
+                        .as_ref()
+                        .filter(|c| c.validity()[local_j])
+                        .map(|c| c.get(local_j));
                     let res_ref = match &res_v {
                         Some(Value::Json(rj)) => Some(rj),
                         _ => None,
@@ -4554,46 +4561,79 @@ fn candidates(
         (_, PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes) => {
             let strings: Vec<Value> = present.iter().map(|i| values.get(*i)).collect();
             let raw: Vec<&[u8]> = strings.iter().map(text_bytes).collect();
-            out.push((Encoding::Plain, offsets_and_bytes(&raw)));
+            let plain = offsets_and_bytes(&raw);
+            let plain_len = plain.len();
+            out.push((Encoding::Plain, plain));
             if q > 0 {
-                if let Some(fsst_data) = fsst_encode_slice(&raw) {
-                    out.push((Encoding::Fsst, fsst_data));
-                }
-                let mut entries = raw.clone();
-                entries.sort_unstable();
-                entries.dedup();
-                let width = width_of((entries.len() - 1) as u64);
-                let mut packed_codes = Vec::with_capacity(packed_len(q, width));
-                let codes = raw
-                    .iter()
-                    .map(|x| entries.binary_search(x).expect("an entry") as u64);
-                pack(codes, width, &mut packed_codes);
-
-                let mut data = Vec::new();
-                data.extend_from_slice(&u32::try_from(entries.len()).expect("fits").to_le_bytes());
-                data.extend_from_slice(&offsets_and_bytes(&entries));
-                data.push(width);
-                data.extend_from_slice(&packed_codes);
-                out.push((Encoding::Dict, data));
-
-                if entries.len() < q
-                    && let Some(fsst_entries) = fsst_encode_slice(&entries)
-                {
-                    let mut df = Vec::with_capacity(5 + fsst_entries.len() + packed_codes.len());
-                    df.extend_from_slice(
-                        &u32::try_from(entries.len()).expect("fits").to_le_bytes(),
-                    );
-                    df.extend_from_slice(&fsst_entries);
-                    df.push(width);
-                    df.extend_from_slice(&packed_codes);
-                    out.push((Encoding::DictFsst, df));
-                }
-
+                let mut best_len = plain_len;
+                // For structured JSON (ADR-0049), try JsonShredded first: when shredding already
+                // compresses by >= 2x over Plain, skip raw FSST/Dict training over the unshredded
+                // JSON blobs (shredded subcolumns also enable subcolumn pushdown).
+                let mut shredded_won = false;
                 if t == PhysicalType::Json
                     && allow_json_shred
                     && let Some(shredded_data) = json_shredded_candidate(&strings)
                 {
+                    best_len = best_len.min(shredded_data.len());
+                    shredded_won = shredded_data.len() * 2 <= plain_len;
                     out.push((Encoding::JsonShredded, shredded_data));
+                }
+
+                if !shredded_won {
+                    let mut entries = raw.clone();
+                    entries.sort_unstable();
+                    entries.dedup();
+                    let width = width_of((entries.len() - 1) as u64);
+                    let mut packed_codes = Vec::with_capacity(packed_len(q, width));
+                    let codes = raw
+                        .iter()
+                        .map(|x| entries.binary_search(x).expect("an entry") as u64);
+                    pack(codes, width, &mut packed_codes);
+
+                    let mut data = Vec::new();
+                    data.extend_from_slice(
+                        &u32::try_from(entries.len()).expect("fits").to_le_bytes(),
+                    );
+                    data.extend_from_slice(&offsets_and_bytes(&entries));
+                    data.push(width);
+                    data.extend_from_slice(&packed_codes);
+                    best_len = best_len.min(data.len());
+                    out.push((Encoding::Dict, data));
+
+                    if entries.len() < q {
+                        // Exact FSST payload lower bound on `entries`: each symbol represents at
+                        // most 8 bytes (ADR-0034), so `fsst_entries` is strictly larger than
+                        // `sum(ceil(len / 8))`.
+                        let dict_fsst_lb = 5
+                            + packed_codes.len()
+                            + entries.iter().map(|v| v.len().div_ceil(8)).sum::<usize>();
+                        if best_len > dict_fsst_lb
+                            && let Some(fsst_entries) = fsst_encode_slice(&entries)
+                        {
+                            let mut df =
+                                Vec::with_capacity(5 + fsst_entries.len() + packed_codes.len());
+                            df.extend_from_slice(
+                                &u32::try_from(entries.len()).expect("fits").to_le_bytes(),
+                            );
+                            df.extend_from_slice(&fsst_entries);
+                            df.push(width);
+                            df.extend_from_slice(&packed_codes);
+                            best_len = best_len.min(df.len());
+                            out.push((Encoding::DictFsst, df));
+                        }
+                    }
+
+                    // Exact lower bound for raw FSST: each string emits >= ceil(len / 8) payload
+                    // bytes (MAX_SYM_LEN = 8) plus table and FOR offset headers. Both `Dict` and
+                    // `DictFsst` win ties over `Fsst`, so when `best_len <= fsst_lb` raw FSST
+                    // cannot win and training its symbol table can be skipped cleanly.
+                    let fsst_payload_lb: usize = raw.iter().map(|v| v.len().div_ceil(8)).sum();
+                    let fsst_lb = 11 + fsst_payload_lb;
+                    if best_len > fsst_lb
+                        && let Some(fsst_data) = fsst_encode_slice(&raw)
+                    {
+                        out.push((Encoding::Fsst, fsst_data));
+                    }
                 }
             }
         }
