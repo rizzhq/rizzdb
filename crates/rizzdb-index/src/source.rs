@@ -12,6 +12,11 @@ pub trait RowSource {
     where
         Self: 'a;
 
+    /// A chunked projected read of specific columns ([`RowSource::rows_projected`]).
+    type BatchChunks<'a>: BatchChunks
+    where
+        Self: 'a;
+
     /// One row at `ts` (the table reader's `get`).
     ///
     /// # Errors
@@ -25,6 +30,18 @@ pub trait RowSource {
     ///
     /// As [`RowSource::row`].
     fn rows(&self, ts: Timestamp) -> Result<Self::Chunks<'_>>;
+
+    /// Projected columns of every visible row at `ts`, in row-id order (`Projection::Columns`).
+    ///
+    /// # Errors
+    ///
+    /// As [`RowSource::row`].
+    fn rows_projected<'a>(
+        &'a self,
+        ts: Timestamp,
+        def: &'a TableDef,
+        columns: &'a [ColumnId],
+    ) -> Result<Self::BatchChunks<'a>>;
 
     /// The given rows' columns as a batch (the reader's projected `multi_get`).
     ///
@@ -55,6 +72,25 @@ pub trait RowChunks {
 pub struct RowChunk {
     /// The chunk's rows, ascending by row id, with the timestamp of each visible version.
     pub rows: Vec<(RowId, Timestamp, Row)>,
+    /// Rows may follow.
+    pub more: bool,
+}
+
+/// A chunked projected read of a [`RowSource`]'s columns.
+pub trait BatchChunks {
+    /// The next batch of projected columns, at most `max` row chains examined per step.
+    ///
+    /// # Errors
+    ///
+    /// A storage read failed.
+    fn next_batch(&mut self, max: usize) -> Result<BatchChunk>;
+}
+
+/// One chunk of [`BatchChunks::next_batch`].
+#[derive(Debug)]
+pub struct BatchChunk {
+    /// Projected columns of visible rows, ascending by row id.
+    pub batch: Batch,
     /// Rows may follow.
     pub more: bool,
 }

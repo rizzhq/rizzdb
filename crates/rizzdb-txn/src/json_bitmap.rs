@@ -317,15 +317,33 @@ impl EngineInner {
         ts: Timestamp,
     ) -> Result<JsonBitmapIndex> {
         let cat = self.catalog_snapshot();
+        let version = cat.catalog.catalog_version_at(ts);
+        let table_def = cat.catalog.table_def(version, table)?.clone();
         let reader = cat.table(table).reader.clone();
+        drop(cat);
+        let cols = [column];
         let mut idx = JsonBitmapIndex::new();
-        let mut cursor = reader.scan(ts, RowIdRange::all(), Projection::Rows, &[])?;
+        let mut cursor = reader.scan(
+            ts,
+            RowIdRange::all(),
+            Projection::Columns {
+                def: &table_def,
+                columns: &cols,
+            },
+            &[],
+        )?;
         loop {
             let chunk = cursor.next_chunk(4_096)?;
-            for (row_id, _vts, row) in chunk.fetched.into_rows() {
+            let batch = chunk
+                .fetched
+                .into_batch()
+                .expect("a projected read gives a batch");
+            let col = &batch.columns[0];
+            for (j, row_id) in batch.row_ids.iter().enumerate() {
                 if let Ok(doc_id) = u32::try_from(row_id.sequence) {
-                    let json = match row.get(column) {
-                        Some(Value::Json(j)) => Some(j),
+                    let val = col.get(j);
+                    let json = match &val {
+                        Value::Json(j) => Some(j),
                         _ => None,
                     };
                     idx.insert_doc_json(doc_id, json);

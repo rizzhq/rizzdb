@@ -20,7 +20,7 @@ use crate::codes::{LatestValues, ValueCodes};
 use crate::root::{IndexRoot, insert_bit, position_mut, remove_bit};
 use crate::shared::{IndexShared, IndexStats};
 
-use crate::source::{RowChunks, RowSource};
+use crate::source::{BatchChunks, RowChunks, RowSource};
 
 mod prune;
 
@@ -167,6 +167,9 @@ impl IndexWriter {
     /// loaded once for every position (`Self::load`: an exact bit, not dirty); D empty.
     /// Counts the rows read and the build.
     ///
+    /// Builds a fresh writer over `rows` at snapshot `tb`, projecting only the columns
+    /// referenced by `shared.positions` (`ADR-0008`).
+    ///
     /// # Errors
     ///
     /// A read error of `rows`.
@@ -175,27 +178,57 @@ impl IndexWriter {
         stats: std::sync::Arc<IndexStats>,
         limit: u32,
         tb: Timestamp,
+        table_def: &rizzdb_core::TableDef,
         rows: &R,
         work_batch: usize,
     ) -> Result<Self> {
         let table = shared.def.table;
-        let mut writer = Self::new(shared, stats, table, limit, tb);
-        // Phase 14 item 1: rows stream into the writer chunk by chunk (the transient heap is
-        // one chunk; no collected row set).
-        let mut cursor = rows.rows(tb)?;
-        loop {
-            let chunk = cursor.next_rows(work_batch)?;
-            for (id, _, row) in &chunk.rows {
-                // Phase 24b: one row read for every position (M5: their codes or bands).
-                writer.load_inner(id.sequence, row);
-                bump(&writer.stats.build_rows_read, 1);
+        let mut unique_cols: Vec<rizzdb_core::ColumnId> =
+            Vec::with_capacity(shared.positions.len());
+        let mut pos_to_col: Vec<usize> = Vec::with_capacity(shared.positions.len());
+        for pos in &shared.positions {
+            if let Some(idx) = unique_cols.iter().position(|&c| c == pos.column) {
+                pos_to_col.push(idx);
+            } else {
+                pos_to_col.push(unique_cols.len());
+                unique_cols.push(pos.column);
             }
+        }
+        let mut writer = Self::new(shared, stats, table, limit, tb);
+        // Project only the indexed columns so column-primary tables skip unindexed wide/JSON
+        // columns during bitmap index builds, streaming one chunk at a time.
+        let mut cursor = rows.rows_projected(tb, table_def, &unique_cols)?;
+        loop {
+            let chunk = cursor.next_batch(work_batch)?;
+            writer.load_batch(&chunk.batch, &pos_to_col);
             if !chunk.more {
                 break;
             }
         }
         bump(&writer.stats.builds, 1);
         Ok(writer)
+    }
+
+    fn load_batch(&mut self, batch: &rizzdb_core::Batch, pos_to_col: &[usize]) {
+        if batch.row_ids.is_empty() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        for (j, id) in batch.row_ids.iter().enumerate() {
+            let seq = id.sequence;
+            for (p, &col_idx) in pos_to_col.iter().enumerate() {
+                let val = batch.columns[col_idx].get(j);
+                let code_val = shared.code_of(p, &val);
+                let before = self.row_expected(p, seq);
+                let code = self.positions[p].codes.intern(&code_val);
+                self.set_bit(p, code, seq);
+                self.positions[p].latest.set(seq, Some(code));
+                self.positions[p].expected_bits =
+                    self.positions[p].expected_bits + self.row_expected(p, seq) - before;
+            }
+        }
+        self.root.rows = self.positions[0].latest.rows();
+        bump(&self.stats.build_rows_read, batch.row_ids.len());
     }
 
     /// Sets `seq`'s bit for the value of `code`, counting it; returns the containers copied.
@@ -242,6 +275,7 @@ impl IndexWriter {
 
     /// The build's row `seq` (Phase 24b: one row read for every position) at `Tb`: an exact
     /// bit per position, not dirty.
+    #[cfg(feature = "testing")]
     fn load_inner(&mut self, seq: u64, row: &Row) {
         let shared = Arc::clone(&self.shared);
         for p in 0..self.positions.len() {
