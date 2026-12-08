@@ -13,29 +13,19 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0017 — Demo polish, engine Top-N lookup join, and Preact UI](milestones/0017-demo-polish-engine-top-n-lookup-join-and-preact.md):
-  engine streaming PK lookup join with `ORDER BY ... LIMIT` pushdown (`ISS-0147`), OTel
-  root-span detection under external `traceparent` + small-data Overview + Telemetry Dock UX
-  (`ISS-0148`), DB-backed global FTS suggest / auto demo customer / clean category reset / Admin
-  pagination (`ISS-0149`), and shared Preact + TypeScript + Vite UI migration (`ISS-0150`).
-- [MS-0014 — Performance quick wins, storage compression and footprint](milestones/0014-performance-quick-wins-storage-compression-and.md)
-  *(in execution, planned pending MS-0017 close)*: per-column `DESC` ordered indexes (`ISS-0134`),
-  FSST + RLE column compression (`ISS-0135`), LZ4/Zstd + prefix compression for row/index runs
-  (`ISS-0136`), `MIN`/`MAX` from index ends (`ISS-0074`), `IN` on ordered indexes (`ISS-0097`),
-  `ORDER BY` aggregates (`ISS-0137`), pgwire `IN` optimization (`ISS-0138`), CTE filter pushdown
-  (`ISS-0121`), and scan quick wins (`ISS-0083`, `ISS-0103`, `ISS-0113`).
+- [MS-0018 — Cooldown: stability, dependency audit, architecture review, and codebase hygiene](milestones/0018-cooldown-stability-dependency-audit-architecture.md):
+  fix live CI/Nightly failures & fast-tier flakes (`ISS-tcst`), closeout/CI/tooling/docs hygiene
+  (`ISS-cfqn`), testing strategy & pre-push speed redesign (`ISS-t47s`), development process
+  retrospective & ceremony pruning (`ISS-ckp5`), direct & transitive dependency audit (`ISS-4kap`)
+  + cleanup (`ISS-bkrf`), independent architecture/pruning/ADR/README review (`ISS-jqcp`), and
+  targeted splits of oversized production (`ISS-92d3`) and test (`ISS-2jy4`) modules.
 
 ## Next
 
-- [MS-0018 — Cooldown: stability, dependency audit, architecture review, and codebase hygiene](milestones/0018-cooldown-stability-dependency-audit-architecture.md):
-  fix live CI/Nightly failures & fast-tier flakes (`ISS-tcst`), closeout/CI/tooling/docs/branch
-  hygiene (`ISS-cfqn`), direct & transitive dependency audit (`ISS-4kap`) + cleanup (`ISS-bkrf`),
-  independent architecture/ADR/README review (`ISS-jqcp`), and targeted splits of oversized
-  production (`ISS-92d3`) and test (`ISS-2jy4`) modules.
 - [MS-0015 — Full-text search and facets at Tantivy scale](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md):
   $O(\text{terms})$ incremental FTS updates (`ISS-0139`), lazy disk-backed FST & posting blocks
   for sub-5 ms open (`ISS-0140`), Block-Max WAND exact top-K BM25 (`ISS-0141`), FST Levenshtein
-  typo search & SQL FTS syntax (`ISS-0142`).
+  typo search & SQL FTS predicate (`ISS-0142`).
 - [MS-0016 — Observability OTel rollups, ingest and time-series compression](milestones/0016-observability-otel-rollups-ingest-and-time.md):
   SQL-pushed OTel `overview()` rollup (`ISS-0143`), batched OTLP ingest & adaptive WAL sizing
   (`ISS-0144`), delta-of-delta timestamp/metric encoding & Zstd (`ISS-0145`).
@@ -75,3 +65,12 @@ scripts/records.py issue next                       # what to work on
   closed on 2026-12-06; E1–E4 met (complete e-shop storefront + 6-tab `/admin` console over
   live RizzDB tables, verified under hot-SKU contention and Playwright walkthrough, plus 3-way
   cross-DB benchmark against PostgreSQL 16 and SQLite WAL with `results_agree = true`).
+- [MS-0017 — Demo polish, engine Top-N lookup join, and Preact UI](milestones/0017-demo-polish-engine-top-n-lookup-join-and-preact.md):
+  closed on 2026-12-08; E1–E4 met (streaming Top-N PK lookup join, OTel root-span & Telemetry Dock
+  UX, DB-backed FTS suggest & keyset pagination, shared Preact + TypeScript + Vite UI).
+- [MS-0014 — Performance quick wins, storage compression and footprint](milestones/0014-performance-quick-wins-storage-compression-and.md):
+  closed on 2026-12-08; E1–E5 met on local release builds (1M OLAP disk 3.36× smaller column at
+  84.5 MiB and 3.89× smaller row at 98.1 MiB via FSST/RLE/LZ4/prefix compression, `DESC` ordered
+  indexes `catalog_filter` 0.30 ms, `MIN`/`MAX` 0.15–0.21 ms, pgwire `IN (50)` 0.65 ms, CTE
+  pushdown, and 49× fewer cold cluster `file_reads`; optional GCP closeout run waived).
+

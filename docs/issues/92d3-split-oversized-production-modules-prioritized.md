@@ -23,14 +23,18 @@ performance sprint, hurting navigation, reviewability, and incremental clarity:
   (2,531 LOC), `kernels.rs` (2,501 LOC), `aggregate.rs` (2,168 LOC)
 - `crates/rizzdb-lsm/src/run/fetch.rs` (2,280 LOC)
 
-Using the prioritized list from the independent architecture review (`ISS-jqcp`), split the
-highest-ROI monolithic modules into cohesive submodules and remove any confirmed dead code without
-changing runtime behavior.
+Using the prioritized list from the independent architecture review (`ISS-jqcp`), execute both:
+1. **Pruning & simplification:** Delete user-approved obsolete/misaligned features, code paths,
+   flags, and confirmed dead code (with ADRs amended/superseded where contracts change).
+2. **Module splits:** Split the highest-ROI monolithic production files into cohesive submodules
+   without changing runtime behavior.
 
 When this issue closes:
+- Approved obsolete features, misaligned approaches, and dead code from `ISS-jqcp` are cleanly
+  removed (net LOC reduction recorded in `## Outcome`).
 - The production modules selected in `ISS-jqcp` are split into clean, cohesive submodules (pure move
-  commits kept separate from any logic/dead-code cleanup, verified with `scripts/check-move.py`
-  where applicable).
-- Public APIs, on-disk/wire formats, and performance characteristics are unchanged, and the full
-  closeout verification matrix passes.
+  commits kept separate from logic edits or removals, verified with `scripts/check-move.py` where
+  applicable).
+- Remaining public APIs, on-disk/wire formats, and performance characteristics are intact, and the
+  full closeout verification matrix passes.
 

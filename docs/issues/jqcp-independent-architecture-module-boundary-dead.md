@@ -25,9 +25,11 @@ review (without reading archived reviews in `docs/archive/reviews/`):
 1. **Crate & module boundaries:** Evaluate cohesion and coupling across `rizzdb-txn`, `rizzdb-lsm`,
    `rizzdb-query`, `rizzdb-index`, `rizzdb-log`, `rizzdb-otel`, and `rizzdb-demo-shop`, identifying
    oversized files, leaky abstractions, and misplaced responsibilities (feeding `ISS-92d3`).
-2. **Dead code & duplicated fast paths:** Identify unreachable/obsolete code paths, duplicate logic
-   between row/column/JSON/index paths, and unnecessary test seams or config knobs left over from
-   iterative tuning.
+2. **Subtraction, dead code & misaligned features/approaches:** Explicitly hunt for features,
+   abstractions, storage/query paths, flags, or historical approaches that were introduced for an
+   earlier phase or workaround and no longer fit the overall architecture — recommend concrete
+   candidates for **deletion/pruning**, alongside dead code, duplicate fast paths, and leftover
+   test seams or config knobs.
 3. **Invariants & safety check:** Spot-check memory-budget enforcement (`QueryMemoryPool`), lock
    ordering / concurrency invariants, crash-recovery boundaries for new formats (FSST/RLE/LZ4/Zstd,
    `JsonShredded`, `bulk_load`), and `unsafe` hygiene.
@@ -38,8 +40,10 @@ review (without reading archived reviews in `docs/archive/reviews/`):
 
 When this issue closes:
 - An independent review report is committed under `docs/reviews/` with prioritized, concrete
-  findings (distinguishing real tech debt from acceptable complexity).
+  findings — including an explicit **"Delete / Prune" candidate list** (misaligned features,
+  obsolete approaches, dead code) for user decision, distinguishing real tech debt from acceptable
+  complexity.
 - Missing ADRs / amendments are written and `README.md` is updated to match current reality.
-- Any real defect found is filed as an issue (`P0` if safety/liveness/resource-bound); structural
-  refactor items are fed into `ISS-92d3`.
+- Any real defect found is filed as an issue (`P0` if safety/liveness/resource-bound); approved
+  removals and structural refactor items are fed into `ISS-92d3` (or dedicated removal issues).
 
