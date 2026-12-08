@@ -4,7 +4,7 @@
 //! user/role management, and real-time zero-ETL admin HTAP analytics.
 #![allow(clippy::disallowed_methods)] // wall-clock latency measurements for UI inspector and OTel
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -67,17 +67,6 @@ pub struct AdminProductUpdate<'a> {
 
 fn is_storefront_session(session_id: &str) -> bool {
     !session_id.is_empty() && !session_id.starts_with("order_")
-}
-
-fn funnel_stage_of(event_type: &str) -> Option<usize> {
-    match event_type {
-        "page_view" => Some(0),
-        "category_select" | "filter_apply" | "search" | "sort_change" => Some(1),
-        "product_view" => Some(2),
-        "add_to_cart" => Some(3),
-        "purchase" => Some(4),
-        _ => None,
-    }
 }
 
 fn funnel_stage_from_key(stage_key: &str) -> Option<usize> {
@@ -238,6 +227,46 @@ impl ShopApp {
         };
         crate::otel::push_request_trace(trace.to_json());
         traces.push(trace);
+        Ok(rs)
+    }
+
+    /// Snapshot-pinned read query helper that records its [`QueryTrace`] into the caller's local
+    /// `traces` vector without touching thread-local OTel request context (safe inside
+    /// `std::thread::scope`; the request thread flushes traces in deterministic order on join).
+    fn timed_query_at_local(
+        &self,
+        ts: rizzdb::Timestamp,
+        sql: &str,
+        traces: &mut Vec<QueryTrace>,
+    ) -> Result<rizzdb::QueryRows> {
+        let t0 = Instant::now();
+        let (res, profile) = rizzdb::profile::capture(|| self.db.query_at_with_stats(ts, sql));
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let start_unix_ns = crate::otel::unix_ns_at(t0);
+        let (rs, stats) = match res {
+            Ok(ok) => ok,
+            Err(e) => {
+                traces.push(QueryTrace {
+                    sql: sql.to_owned(),
+                    ms,
+                    start_unix_ns,
+                    profile: Some(profile),
+                    plan: Some(format!("ERROR: {e}")),
+                    ..Default::default()
+                });
+                return Err(e);
+            }
+        };
+        traces.push(QueryTrace {
+            sql: sql.to_owned(),
+            ms,
+            start_unix_ns,
+            profile: Some(profile),
+            rows: rs.len(),
+            plan: Some(stats.plan),
+            rows_fetched: Some(stats.rows_fetched),
+            ordered_entries_asked: Some(stats.ordered_entries_asked),
+        });
         Ok(rs)
     }
 
@@ -2996,7 +3025,6 @@ impl ShopApp {
     /// - `7d` / `30d`: whole calendar days from local midnight (`00:00`) through the end of today.
     /// - `24h`: whole clock hours (`:00`) through the end of the current hour.
     pub fn admin_dashboard(&self, window: &str, tz_offset_min: i32) -> Result<serde_json::Value> {
-        let mut traces = Vec::new();
         let now = now_ms();
         let online_end = now + 1;
         const HOUR_MS: i64 = 3_600_000;
@@ -3012,15 +3040,241 @@ impl ShopApp {
         let cur_end = (local_now.div_euclid(bucket_ms) + 1) * bucket_ms + tz_offset_ms;
         let cur_start = cur_end - win_ms;
         let prev_start = cur_start - win_ms;
+        let online_cutoff = online_end - 300_000;
 
-        // 1. Orders across [prev_start, cur_end) (both current & previous period in one range scan).
+        // Pin one MVCC read snapshot across all parallel branches so KPIs, categories, products,
+        // funnel, and operational counts reflect one consistent point in time.
+        let snap_session = self.db.session();
+        let snap_pin = snap_session.begin_read_only()?;
+        let snap_ts = snap_pin.snapshot().read_ts;
+
+        // Branch 1: Orders KPIs & bucket series aggregated in SQL (returns <= 2 * bucket_count rows).
         let ord_sql = format!(
-            "SELECT id, status, total_cents, created_at_ms \
-             FROM orders \
-             WHERE created_at_ms >= {prev_start} AND created_at_ms < {cur_end}"
+            "SELECT bkt, \
+                    COUNT(*) AS total_cnt, \
+                    SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_cnt, \
+                    SUM(CASE WHEN status != 'cancelled' THEN total_cents ELSE 0 END) AS rev_cents \
+             FROM ( \
+                 SELECT (created_at_ms - {prev_start}) / {bucket_ms} AS bkt, status, total_cents \
+                 FROM orders \
+                 WHERE created_at_ms >= {prev_start} AND created_at_ms < {cur_end} \
+             ) o \
+             GROUP BY bkt"
         );
-        let ord_rs = self.timed_query(&ord_sql, &mut traces)?;
+        // Branch 2: Top selling categories in [cur_start, cur_end).
+        let cat_sql = format!(
+            "SELECT oi.category_id, SUM(oi.qty) AS units, SUM(oi.line_total_cents) AS rev, COUNT(*) AS lines \
+             FROM order_items oi \
+             JOIN orders o ON o.id = oi.order_id \
+             WHERE o.created_at_ms >= {cur_start} AND o.created_at_ms < {cur_end} AND o.status != 'cancelled' \
+             GROUP BY oi.category_id"
+        );
+        // Branch 3: Top selling products in [cur_start, cur_end) + batched PK detail lookup.
+        let prod_sql = format!(
+            "SELECT oi.product_id, SUM(oi.qty) AS units, SUM(oi.line_total_cents) AS rev \
+             FROM order_items oi \
+             JOIN orders o ON o.id = oi.order_id \
+             WHERE o.created_at_ms >= {cur_start} AND o.created_at_ms < {cur_end} AND o.status != 'cancelled' \
+             GROUP BY oi.product_id \
+             ORDER BY rev DESC, units DESC \
+             LIMIT 10"
+        );
+        // Branch 4: Live online users (last 5 minutes).
+        let online_sql = format!(
+            "SELECT session_id, user_id, page_path, created_at_ms \
+             FROM product_events \
+             WHERE created_at_ms >= {online_cutoff} AND created_at_ms < {online_end}"
+        );
+        // Branch 5: Storefront funnel sessions + stage event totals aggregated in SQL (<= 5 rows).
+        let funnel_stage_case = "CASE event_type \
+            WHEN 'page_view' THEN 0 \
+            WHEN 'category_select' THEN 1 \
+            WHEN 'filter_apply' THEN 1 \
+            WHEN 'search' THEN 1 \
+            WHEN 'sort_change' THEN 1 \
+            WHEN 'product_view' THEN 2 \
+            WHEN 'add_to_cart' THEN 3 \
+            WHEN 'purchase' THEN 4 \
+            ELSE -1 END";
+        let funnel_sess_sql = format!(
+            "SELECT max_stage, \
+                    COUNT(*) AS sessions, \
+                    SUM(e0) AS e0, SUM(e1) AS e1, SUM(e2) AS e2, SUM(e3) AS e3, SUM(e4) AS e4 \
+             FROM ( \
+                 SELECT session_id, \
+                        MAX({funnel_stage_case}) AS max_stage, \
+                        SUM(CASE WHEN event_type = 'page_view' THEN 1 ELSE 0 END) AS e0, \
+                        SUM(CASE WHEN event_type IN ('category_select', 'filter_apply', 'search', 'sort_change') THEN 1 ELSE 0 END) AS e1, \
+                        SUM(CASE WHEN event_type = 'product_view' THEN 1 ELSE 0 END) AS e2, \
+                        SUM(CASE WHEN event_type = 'add_to_cart' THEN 1 ELSE 0 END) AS e3, \
+                        SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS e4 \
+                 FROM product_events \
+                 WHERE created_at_ms >= {cur_start} AND created_at_ms < {cur_end} \
+                   AND session_id != '' AND session_id NOT LIKE 'order_%' \
+                 GROUP BY session_id \
+             ) s \
+             WHERE max_stage >= 0 \
+             GROUP BY max_stage"
+        );
+        // Branch 6: Storefront funnel customers aggregated in SQL (<= 5 rows).
+        let funnel_user_sql = format!(
+            "SELECT max_stage, COUNT(*) AS customers \
+             FROM ( \
+                 SELECT user_id, MAX({funnel_stage_case}) AS max_stage \
+                 FROM product_events \
+                 WHERE created_at_ms >= {cur_start} AND created_at_ms < {cur_end} \
+                   AND user_id > 0 AND session_id != '' AND session_id NOT LIKE 'order_%' \
+                 GROUP BY user_id \
+             ) u \
+             WHERE max_stage >= 0 \
+             GROUP BY max_stage"
+        );
+        let pending_sql =
+            "SELECT COUNT(*) AS cnt FROM orders WHERE status = 'paid' OR status = 'packed'";
 
+        struct TopProdAgg {
+            id: i64,
+            units: i64,
+            rev: i64,
+        }
+
+        let (ord_res, cat_res, prod_res, online_res, fsess_res, fuser_res, alerts_res) =
+            std::thread::scope(|s| {
+                let h_ord = s.spawn(|| {
+                    let mut t = Vec::new();
+                    let rs = self.timed_query_at_local(snap_ts, &ord_sql, &mut t);
+                    (rs, t)
+                });
+                let h_cat = s.spawn(|| {
+                    let mut t = Vec::new();
+                    let rs = self.timed_query_at_local(snap_ts, &cat_sql, &mut t);
+                    (rs, t)
+                });
+                let h_prod = s.spawn(|| {
+                    let mut t = Vec::new();
+                    let out = (|| -> Result<(Vec<TopProdAgg>, Option<rizzdb::QueryRows>)> {
+                        let prod_rs = self.timed_query_at_local(snap_ts, &prod_sql, &mut t)?;
+                        let mut prod_agg = Vec::with_capacity(prod_rs.len());
+                        for row in prod_rs.iter() {
+                            prod_agg.push(TopProdAgg {
+                                id: row.get_i64("product_id")?.unwrap_or(0),
+                                units: row.get_i64("units")?.unwrap_or(0),
+                                rev: row.get_i64("rev")?.unwrap_or(0),
+                            });
+                        }
+                        if prod_agg.is_empty() {
+                            return Ok((prod_agg, None));
+                        }
+                        let ids: Vec<String> = prod_agg.iter().map(|p| p.id.to_string()).collect();
+                        let pinfo_sql = format!(
+                            "SELECT id, sku, name, category_id, brand, price_cents, stock \
+                             FROM products WHERE id IN ({})",
+                            ids.join(", ")
+                        );
+                        let pinfo_rs = self.timed_query_at_local(snap_ts, &pinfo_sql, &mut t)?;
+                        Ok((prod_agg, Some(pinfo_rs)))
+                    })();
+                    (out, t)
+                });
+                let h_online = s.spawn(|| {
+                    let mut t = Vec::new();
+                    let rs = self.timed_query_at_local(snap_ts, &online_sql, &mut t);
+                    (rs, t)
+                });
+                let h_fsess = s.spawn(|| {
+                    let mut t = Vec::new();
+                    let rs = self.timed_query_at_local(snap_ts, &funnel_sess_sql, &mut t);
+                    (rs, t)
+                });
+                let h_fuser = s.spawn(|| {
+                    let mut t = Vec::new();
+                    let rs = self.timed_query_at_local(snap_ts, &funnel_user_sql, &mut t);
+                    (rs, t)
+                });
+                let h_alerts = s.spawn(|| {
+                    let mut t = Vec::new();
+                    let out = (|| -> Result<(i64, i64)> {
+                        let pending_rs = self.timed_query_at_local(snap_ts, pending_sql, &mut t)?;
+                        let pending_fulfillment = pending_rs
+                            .iter()
+                            .next()
+                            .and_then(|r| r.get_i64("cnt").ok().flatten())
+                            .unwrap_or(0);
+                        // Banded bitmap (`idx_products_stock_bands` with `BANDS (1, 11)`):
+                        // `stock < 11` aligns exactly on band bound 11 (zero edge-band row fetches).
+                        let fq = FacetQuery::table("products")
+                            .filter(rizzdb::col("stock").lt(rizzdb::lit(Value::Int64(11))));
+                        let t0 = Instant::now();
+                        let (res, profile) =
+                            rizzdb::profile::capture(|| self.db.facets_at(snap_ts, &fq));
+                        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                        let start_unix_ns = crate::otel::unix_ns_at(t0);
+                        let (fc, path) = match res {
+                            Ok(ok) => ok,
+                            Err(e) => {
+                                t.push(QueryTrace {
+                                    sql: "FACETS products WHERE stock < 11 (low_stock)".to_owned(),
+                                    ms,
+                                    start_unix_ns,
+                                    profile: Some(profile),
+                                    plan: Some(format!("ERROR: {e}")),
+                                    ..Default::default()
+                                });
+                                return Err(e);
+                            }
+                        };
+                        t.push(QueryTrace {
+                            sql: format!("FACETS products [{path:?}] WHERE stock < 11 (low_stock)"),
+                            ms,
+                            start_unix_ns,
+                            profile: Some(profile),
+                            rows: 1,
+                            plan: Some(format!("FacetPath::{path:?}")),
+                            rows_fetched: Some(fc.rows_fetched),
+                            ..Default::default()
+                        });
+                        Ok((pending_fulfillment, fc.matched as i64))
+                    })();
+                    (out, t)
+                });
+                (
+                    h_ord.join().expect("dashboard orders thread"),
+                    h_cat.join().expect("dashboard categories thread"),
+                    h_prod.join().expect("dashboard products thread"),
+                    h_online.join().expect("dashboard online thread"),
+                    h_fsess.join().expect("dashboard funnel sessions thread"),
+                    h_fuser.join().expect("dashboard funnel users thread"),
+                    h_alerts.join().expect("dashboard alerts thread"),
+                )
+            });
+        drop(snap_pin);
+
+        // Flush all branch traces onto the request thread's OTel context in deterministic order.
+        let mut traces = Vec::new();
+        for branch_traces in [
+            ord_res.1,
+            cat_res.1,
+            prod_res.1,
+            online_res.1,
+            fsess_res.1,
+            fuser_res.1,
+            alerts_res.1,
+        ] {
+            for tr in branch_traces {
+                crate::otel::push_request_trace(tr.to_json());
+                traces.push(tr);
+            }
+        }
+
+        let ord_rs = ord_res.0?;
+        let cat_rs = cat_res.0?;
+        let (prod_agg, pinfo_rs_opt) = prod_res.0?;
+        let online_rs = online_res.0?;
+        let fsess_rs = fsess_res.0?;
+        let fuser_rs = fuser_res.0?;
+        let (pending_fulfillment, low_stock_count) = alerts_res.0?;
+
+        // 1. Assemble orders KPIs & bucket series from SQL-aggregated buckets.
         let mut cur_rev_cents = 0i64;
         let mut prev_rev_cents = 0i64;
         let mut cur_orders = 0i64;
@@ -3031,28 +3285,23 @@ impl ShopApp {
         let mut cur_buckets_ord = vec![0i64; bucket_count];
 
         for row in ord_rs.iter() {
-            let st = row.get_str("status")?.unwrap_or("paid");
-            let total = row.get_i64("total_cents")?.unwrap_or(0);
-            let ts = row.get_i64("created_at_ms")?.unwrap_or(0);
-            if ts >= cur_start && ts < cur_end {
-                if st == "cancelled" {
-                    cur_cancelled += 1;
-                    continue;
-                }
-                cur_rev_cents += total;
-                cur_orders += 1;
-                let idx = ((ts - cur_start) / bucket_ms) as usize;
-                if idx < bucket_count {
-                    cur_buckets_rev[idx] += total;
-                    cur_buckets_ord[idx] += 1;
-                }
-            } else if ts >= prev_start && ts < cur_start && st != "cancelled" {
-                prev_rev_cents += total;
-                prev_orders += 1;
-                let idx = ((ts - prev_start) / bucket_ms) as usize;
-                if idx < bucket_count {
-                    prev_buckets_rev[idx] += total;
-                }
+            let bkt = row.get_i64("bkt")?.unwrap_or(-1);
+            let total_cnt = row.get_i64("total_cnt")?.unwrap_or(0);
+            let cancelled_cnt = row.get_i64("cancelled_cnt")?.unwrap_or(0);
+            let rev_cents = row.get_i64("rev_cents")?.unwrap_or(0);
+            let active_cnt = total_cnt - cancelled_cnt;
+            if bkt >= 0 && (bkt as usize) < bucket_count {
+                let idx = bkt as usize;
+                prev_rev_cents += rev_cents;
+                prev_orders += active_cnt;
+                prev_buckets_rev[idx] += rev_cents;
+            } else if bkt >= bucket_count as i64 && (bkt as usize) < bucket_count * 2 {
+                let idx = (bkt as usize) - bucket_count;
+                cur_cancelled += cancelled_cnt;
+                cur_rev_cents += rev_cents;
+                cur_orders += active_cnt;
+                cur_buckets_rev[idx] += rev_cents;
+                cur_buckets_ord[idx] += active_cnt;
             }
         }
 
@@ -3086,15 +3335,7 @@ impl ShopApp {
             })
             .collect();
 
-        // 2. Top selling categories in [cur_start, cur_end).
-        let cat_sql = format!(
-            "SELECT oi.category_id, SUM(oi.qty) AS units, SUM(oi.line_total_cents) AS rev, COUNT(*) AS lines \
-             FROM order_items oi \
-             JOIN orders o ON o.id = oi.order_id \
-             WHERE o.created_at_ms >= {cur_start} AND o.created_at_ms < {cur_end} AND o.status != 'cancelled' \
-             GROUP BY oi.category_id"
-        );
-        let cat_rs = self.timed_query(&cat_sql, &mut traces)?;
+        // 2. Top selling categories.
         let mut cat_rows: Vec<(i64, i64, i64, i64)> = Vec::new();
         for row in cat_rs.iter() {
             let cid = row.get_i64("category_id")?.unwrap_or(0);
@@ -3123,35 +3364,9 @@ impl ShopApp {
             })
             .collect();
 
-        // 3. Top selling products in [cur_start, cur_end).
-        let prod_sql = format!(
-            "SELECT oi.product_id, SUM(oi.qty) AS units, SUM(oi.line_total_cents) AS rev \
-             FROM order_items oi \
-             JOIN orders o ON o.id = oi.order_id \
-             WHERE o.created_at_ms >= {cur_start} AND o.created_at_ms < {cur_end} AND o.status != 'cancelled' \
-             GROUP BY oi.product_id \
-             ORDER BY rev DESC, units DESC \
-             LIMIT 10"
-        );
-        let prod_rs = self.timed_query(&prod_sql, &mut traces)?;
-        let mut prod_agg: Vec<(i64, i64, i64)> = Vec::with_capacity(prod_rs.len());
-        for row in prod_rs.iter() {
-            prod_agg.push((
-                row.get_i64("product_id")?.unwrap_or(0),
-                row.get_i64("units")?.unwrap_or(0),
-                row.get_i64("rev")?.unwrap_or(0),
-            ));
-        }
-
+        // 3. Top selling products.
         let mut top_products = Vec::new();
-        if !prod_agg.is_empty() {
-            let ids: Vec<String> = prod_agg.iter().map(|(pid, _, _)| pid.to_string()).collect();
-            let pinfo_sql = format!(
-                "SELECT id, sku, name, category_id, brand, price_cents, stock \
-                 FROM products WHERE id IN ({})",
-                ids.join(", ")
-            );
-            let pinfo_rs = self.timed_query(&pinfo_sql, &mut traces)?;
+        if let Some(pinfo_rs) = pinfo_rs_opt {
             let mut pmap: BTreeMap<i64, (String, String, i64, String, i64, i64)> = BTreeMap::new();
             for row in pinfo_rs.iter() {
                 let id = row.get_i64("id")?.unwrap_or(0);
@@ -3167,7 +3382,12 @@ impl ShopApp {
                     ),
                 );
             }
-            for (pid, units, rev) in prod_agg {
+            for TopProdAgg {
+                id: pid,
+                units,
+                rev,
+            } in prod_agg
+            {
                 if let Some((sku, name, cid, brand, price_cents, stock)) = pmap.get(&pid) {
                     let cat_name = CATEGORIES
                         .iter()
@@ -3189,14 +3409,7 @@ impl ShopApp {
             }
         }
 
-        // 4. Live online users (last 5 minutes) + Storefront funnel over [cur_start, cur_end).
-        let online_cutoff = online_end - 300_000;
-        let online_sql = format!(
-            "SELECT session_id, user_id, page_path, created_at_ms \
-             FROM product_events \
-             WHERE created_at_ms >= {online_cutoff} AND created_at_ms < {online_end}"
-        );
-        let online_rs = self.timed_query(&online_sql, &mut traces)?;
+        // 4. Live online users (last 5 minutes) + SQL-aggregated storefront funnel.
         let mut online_session_latest: BTreeMap<String, (i64, String)> = BTreeMap::new();
         let mut online_users: BTreeSet<i64> = BTreeSet::new();
         let mut events_5m = 0i64;
@@ -3222,57 +3435,37 @@ impl ShopApp {
             }
         }
 
-        let ev_sql = format!(
-            "SELECT session_id, user_id, event_type \
-             FROM product_events \
-             WHERE created_at_ms >= {cur_start} AND created_at_ms < {cur_end} \
-               AND session_id != '' AND session_id NOT LIKE 'order_%'"
-        );
-        let ev_rs = self.timed_query(&ev_sql, &mut traces)?;
-        let mut session_max_stage: HashMap<&str, u8> = HashMap::new();
-        let mut user_max_stage: HashMap<i64, u8> = HashMap::new();
+        let mut step_session_counts = [0usize; 5];
         let mut step_events = [0i64; 5];
-
-        for row in ev_rs.iter() {
-            let sess = row.get_str("session_id")?.unwrap_or("");
-            if !is_storefront_session(sess) {
-                continue;
-            }
-            let et = row.get_str("event_type")?.unwrap_or("");
-            if let Some(stage) = funnel_stage_of(et) {
-                let st = stage as u8;
-                session_max_stage
-                    .entry(sess)
-                    .and_modify(|cur| *cur = (*cur).max(st))
-                    .or_insert(st);
-                let uid = row.get_i64("user_id")?.unwrap_or(0);
-                if uid > 0 {
-                    user_max_stage
-                        .entry(uid)
-                        .and_modify(|cur| *cur = (*cur).max(st))
-                        .or_insert(st);
+        for row in fsess_rs.iter() {
+            let max_st = row.get_i64("max_stage")?.unwrap_or(-1);
+            let cnt = usize::try_from(row.get_i64("sessions")?.unwrap_or(0)).unwrap_or(0);
+            if (0..5).contains(&max_st) {
+                for c in &mut step_session_counts[..=max_st as usize] {
+                    *c += cnt;
                 }
-                step_events[stage] += 1;
+            }
+            step_events[0] += row.get_i64("e0")?.unwrap_or(0);
+            step_events[1] += row.get_i64("e1")?.unwrap_or(0);
+            step_events[2] += row.get_i64("e2")?.unwrap_or(0);
+            step_events[3] += row.get_i64("e3")?.unwrap_or(0);
+            step_events[4] += row.get_i64("e4")?.unwrap_or(0);
+        }
+
+        let mut step_user_counts = [0usize; 5];
+        for row in fuser_rs.iter() {
+            let max_st = row.get_i64("max_stage")?.unwrap_or(-1);
+            let cnt = usize::try_from(row.get_i64("customers")?.unwrap_or(0)).unwrap_or(0);
+            if (0..5).contains(&max_st) {
+                for c in &mut step_user_counts[..=max_st as usize] {
+                    *c += cnt;
+                }
             }
         }
 
         let mut active_pages: BTreeMap<String, i64> = BTreeMap::new();
         for (_, path) in online_session_latest.values() {
             *active_pages.entry(path.clone()).or_insert(0) += 1;
-        }
-
-        // Any session or customer that reached a deeper funnel step also participated in preceding stages.
-        let mut step_session_counts = [0usize; 5];
-        for &max_st in session_max_stage.values() {
-            for c in &mut step_session_counts[..=usize::from(max_st)] {
-                *c += 1;
-            }
-        }
-        let mut step_user_counts = [0usize; 5];
-        for &max_st in user_max_stage.values() {
-            for c in &mut step_user_counts[..=usize::from(max_st)] {
-                *c += 1;
-            }
         }
 
         let base_u = step_user_counts[0].max(1) as f64;
@@ -3304,26 +3497,6 @@ impl ShopApp {
         let mut pages_vec: Vec<(String, i64)> = active_pages.into_iter().collect();
         pages_vec.sort_by_key(|a| std::cmp::Reverse(a.1));
         pages_vec.truncate(5);
-
-        // 5. Operational alerts (pending fulfillment & low stock).
-        let pending_rs = self.timed_query(
-            "SELECT COUNT(*) AS cnt FROM orders WHERE status = 'paid' OR status = 'packed'",
-            &mut traces,
-        )?;
-        let pending_fulfillment = pending_rs
-            .iter()
-            .next()
-            .and_then(|r| r.get_i64("cnt").ok().flatten())
-            .unwrap_or(0);
-        let low_stock_rs = self.timed_query(
-            "SELECT COUNT(*) AS cnt FROM products WHERE stock <= 10",
-            &mut traces,
-        )?;
-        let low_stock_count = low_stock_rs
-            .iter()
-            .next()
-            .and_then(|r| r.get_i64("cnt").ok().flatten())
-            .unwrap_or(0);
 
         Ok(json!({
             "window": win_key,

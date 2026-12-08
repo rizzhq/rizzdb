@@ -501,6 +501,28 @@ impl Database {
         Ok(QueryRows::from_result_set(rs))
     }
 
+    /// Executes a read-only SQL `SELECT` at snapshot timestamp `ts` and returns both rows and
+    /// [`SqlQueryStats`] (physical scan plan, rows fetched, and ordered-index entries asked).
+    pub fn query_at_with_stats(
+        &self,
+        ts: Timestamp,
+        sql: &str,
+    ) -> Result<(QueryRows, SqlQueryStats)> {
+        let before = rizzdb_txn::thread_ordered_entries_asked();
+        let ro = self.engine.read_at(ts)?;
+        let (rs, mut stats) =
+            self.metered(|| rizzdb_query::execute_sql_query_with_stats(&ro, sql))?;
+        let after = rizzdb_txn::thread_ordered_entries_asked();
+        stats.ordered_entries_asked = after.wrapping_sub(before);
+        Ok((QueryRows::from_result_set(rs), stats))
+    }
+
+    /// Executes a disjunctive [`FacetQuery`] at snapshot timestamp `ts`.
+    pub fn facets_at(&self, ts: Timestamp, query: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
+        let ro = self.engine.read_at(ts)?;
+        self.metered(|| rizzdb_query::facets(&ro, query))
+    }
+
     /// Opens an owned, `Clone + Send + Sync + 'static` low-level [`Session`] handle supporting
     /// `begin`, `begin_read_only`, `read_at`, `sync`, and `metrics`.
     pub fn session(&self) -> Session {
