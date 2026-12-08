@@ -702,19 +702,40 @@ impl ShopApp {
                         part_limit,
                     )
                 });
-                let (_, rs) = res?;
-                traces.push(QueryTrace {
-                    sql: format!(
-                        "FACET ROWS products (specs JSON bitmap) ORDER BY {order_by_sql} LIMIT {part_limit} OFFSET {part_offset}"
-                    ),
-                    ms: t0.elapsed().as_secs_f64() * 1_000.0,
-                    start_unix_ns: crate::otel::unix_ns_at(t0),
+                let trace_sql = format!(
+                    "FACET ROWS products (specs JSON bitmap) ORDER BY {order_by_sql} LIMIT {part_limit} OFFSET {part_offset}"
+                );
+                let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                let start_unix_ns = crate::otel::unix_ns_at(t0);
+                let (_, rs) = match res {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        crate::otel::push_request_trace(
+                            QueryTrace {
+                                sql: trace_sql,
+                                ms,
+                                start_unix_ns,
+                                profile: Some(profile),
+                                plan: Some(format!("ERROR: {e}")),
+                                ..Default::default()
+                            }
+                            .to_json(),
+                        );
+                        return Err(e);
+                    }
+                };
+                let trace = QueryTrace {
+                    sql: trace_sql,
+                    ms,
+                    start_unix_ns,
                     profile: Some(profile),
                     rows: rs.len(),
                     plan: Some("FacetRows (idx_products_facets ∩ idx_products_specs)".to_owned()),
                     rows_fetched: Some(rs.len()),
                     ..Default::default()
-                });
+                };
+                crate::otel::push_request_trace(trace.to_json());
+                traces.push(trace);
                 for row in rs.iter() {
                     items.push(product_row_to_json(row)?);
                 }
@@ -728,17 +749,37 @@ impl ShopApp {
                 let t0 = Instant::now();
                 let (res, profile) =
                     rizzdb::profile::capture(|| self.db.query_with_stats(&list_sql));
-                let (rs, stats) = res?;
-                traces.push(QueryTrace {
+                let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                let start_unix_ns = crate::otel::unix_ns_at(t0);
+                let (rs, stats) = match res {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        crate::otel::push_request_trace(
+                            QueryTrace {
+                                sql: list_sql,
+                                ms,
+                                start_unix_ns,
+                                profile: Some(profile),
+                                plan: Some(format!("ERROR: {e}")),
+                                ..Default::default()
+                            }
+                            .to_json(),
+                        );
+                        return Err(e);
+                    }
+                };
+                let trace = QueryTrace {
                     sql: list_sql,
-                    ms: t0.elapsed().as_secs_f64() * 1_000.0,
-                    start_unix_ns: crate::otel::unix_ns_at(t0),
+                    ms,
+                    start_unix_ns,
                     profile: Some(profile),
                     rows: rs.len(),
                     plan: Some(stats.plan),
                     rows_fetched: Some(stats.rows_fetched),
                     ordered_entries_asked: Some(stats.ordered_entries_asked),
-                });
+                };
+                crate::otel::push_request_trace(trace.to_json());
+                traces.push(trace);
                 for row in rs.iter() {
                     items.push(product_row_to_json(row)?);
                 }
@@ -1339,8 +1380,24 @@ impl ShopApp {
 
         let t0 = Instant::now();
         let (res, profile) = rizzdb::profile::capture(|| self.db.execute(trimmed));
-        let res = res?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let res = match res {
+            Ok(ok) => ok,
+            Err(e) => {
+                crate::otel::push_request_trace(
+                    QueryTrace {
+                        sql: trimmed.to_owned(),
+                        ms,
+                        start_unix_ns: crate::otel::unix_ns_at(t0),
+                        profile: Some(profile),
+                        plan: Some(format!("ERROR: {e}")),
+                        ..Default::default()
+                    }
+                    .to_json(),
+                );
+                return Err(e);
+            }
+        };
         match res {
             rizzdb::SqlResult::Query(rs) => {
                 let cols: Vec<String> = rs.columns().iter().map(|(n, _)| n.clone()).collect();
@@ -1400,17 +1457,36 @@ impl ShopApp {
     fn timed_count(&self, sql: &str, traces: &mut Vec<QueryTrace>) -> Result<i64> {
         let t0 = Instant::now();
         let (res, profile) = rizzdb::profile::capture(|| self.db.query(sql));
-        let rs = res?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let start_unix_ns = crate::otel::unix_ns_at(t0);
+        let rs = match res {
+            Ok(ok) => ok,
+            Err(e) => {
+                crate::otel::push_request_trace(
+                    QueryTrace {
+                        sql: sql.to_owned(),
+                        ms,
+                        start_unix_ns,
+                        profile: Some(profile),
+                        plan: Some(format!("ERROR: {e}")),
+                        ..Default::default()
+                    }
+                    .to_json(),
+                );
+                return Err(e);
+            }
+        };
         let val = rs.row(0).get_i64("c")?.unwrap_or(0);
-        traces.push(QueryTrace {
+        let trace = QueryTrace {
             sql: sql.to_owned(),
             ms,
-            start_unix_ns: crate::otel::unix_ns_at(t0),
+            start_unix_ns,
             profile: Some(profile),
             rows: 1,
             ..Default::default()
-        });
+        };
+        crate::otel::push_request_trace(trace.to_json());
+        traces.push(trace);
         Ok(val)
     }
 }

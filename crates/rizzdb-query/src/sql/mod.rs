@@ -623,9 +623,13 @@ fn apply_distinct_and_offset(
     let meta = rs.columns().to_vec();
     let mut rows = rs.to_rows();
     if distinct {
+        let mut table = crate::kernels::GroupTable::default();
         let mut unique: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
         for row in rows {
-            if !unique.contains(&row) {
+            let h = crate::kernels::key_hash(&row);
+            if table.find(h, |i| unique[i] == row).is_none() {
+                let idx = table.insert(h) as usize;
+                debug_assert_eq!(idx, unique.len());
                 unique.push(row);
             }
         }

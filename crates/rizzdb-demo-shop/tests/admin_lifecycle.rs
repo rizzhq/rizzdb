@@ -450,6 +450,7 @@ fn admin_full_eshop_lifecycle_and_hot_sku_contention() {
         ("/api/products?view=table&q=NordTech&", "products"),
         ("/api/orders?", "orders"),
         ("/api/inventory?", "products"),
+        ("/api/inventory?q=NordTech&", "products"),
         ("/api/shipments?", "shipments"),
         ("/api/customers?", "customers"),
         ("/api/reviews?", "reviews"),
@@ -885,6 +886,43 @@ fn admin_dashboard_parity_full_editing_and_category_facets() {
             .iter()
             .any(|p| p["id"] == 1),
         "updated brand 'AetherTech' on product 1 must be discoverable via catalog filter: {cat_scoped}"
+    );
+
+    // 5. Failing API queries (HTTP 400/503) still record their DB span in OTel traces.
+    let (err_st, err_body) = http_json(
+        addr,
+        "POST",
+        "/api/sql",
+        Some(&json!({"sql": "SELECT * FROM missing_trace_test_table"})),
+    );
+    assert_eq!(err_st, 400, "expected 400 for missing table: {err_body}");
+    let mut found_error_span = false;
+    for _ in 0..30 {
+        let (st, traces_resp) = http_json(addr, "GET", "/api/otel/traces?limit=50", None);
+        if st == 200
+            && let Some(arr) = traces_resp["traces"].as_array()
+            && let Some(t) = arr.iter().find(|t| {
+                t["route"].as_str() == Some("POST /api/sql")
+                    && t["http_status"].as_u64() == Some(400)
+            })
+        {
+            let tid = t["trace_id"].as_str().unwrap();
+            let (dst, detail) = http_json(addr, "GET", &format!("/api/otel/traces/{tid}"), None);
+            if dst == 200
+                && let Some(spans) = detail["spans"].as_array()
+                && spans
+                    .iter()
+                    .any(|s| s["name"].as_str() == Some("rizzdb.sql"))
+            {
+                found_error_span = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        found_error_span,
+        "expected failing POST /api/sql HTTP 400 trace to include a rizzdb.sql DB span"
     );
 
     srv.shutdown();

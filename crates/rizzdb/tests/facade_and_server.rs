@@ -1758,3 +1758,63 @@ fn an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default() {
         }
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // verifies per-OS-thread isolation of thread-local counter
+fn query_with_stats_ordered_entries_asked_is_isolated_per_thread() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let db = Arc::new(Database::in_memory().unwrap());
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY, score INT NOT NULL)")
+        .unwrap();
+    let vals: Vec<String> = (1..=2_000)
+        .map(|i| format!("({i}, {})", (i * 37) % 500))
+        .collect();
+    db.execute(&format!("INSERT INTO items VALUES {}", vals.join(", ")))
+        .unwrap();
+    db.execute("CREATE INDEX idx_items_score ON items USING ORDERED (score, id)")
+        .unwrap();
+    assert!(
+        db.wait_indexes_ready("items", Duration::from_secs(10))
+            .unwrap()
+    );
+
+    // Sanity check: ordered-index query on this thread reports > 0 entries asked.
+    let (_, ord_stats) = db
+        .query_with_stats("SELECT id, score FROM items ORDER BY score ASC, id ASC LIMIT 25")
+        .unwrap();
+    assert!(
+        ord_stats.ordered_entries_asked > 0,
+        "expected ordered index query to ask entries, got {ord_stats:?}"
+    );
+
+    // Run continuous ordered-index scans on a background thread while this thread runs plain
+    // PK/full-scan queries; this thread must never observe cross-thread ordered_entries_asked.
+    let stop = Arc::new(AtomicBool::new(false));
+    let db_bg = Arc::clone(&db);
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let mut total_asked = 0usize;
+        while !stop_bg.load(Ordering::Relaxed) {
+            let (_, st) = db_bg
+                .query_with_stats("SELECT id, score FROM items ORDER BY score ASC, id ASC LIMIT 50")
+                .unwrap();
+            total_asked += st.ordered_entries_asked;
+        }
+        total_asked
+    });
+
+    for _ in 0..30 {
+        let (_, plain_stats) = db
+            .query_with_stats("SELECT COUNT(*) AS c FROM items")
+            .unwrap();
+        assert_eq!(
+            plain_stats.ordered_entries_asked, 0,
+            "plain COUNT(*) must not inherit concurrent thread's ordered_entries_asked"
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    let bg_asked = handle.join().unwrap();
+    assert!(bg_asked > 0);
+}

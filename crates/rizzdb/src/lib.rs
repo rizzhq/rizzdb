@@ -267,20 +267,12 @@ impl Database {
     /// Executes a read-only SQL `SELECT` query and returns both rows and [`SqlQueryStats`]
     /// (physical scan plan, rows fetched, and ordered-index entries asked).
     pub fn query_with_stats(&self, sql: &str) -> Result<(QueryRows, SqlQueryStats)> {
-        let before = self
-            .engine
-            .index_stats()
-            .ordered_entries_asked
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let before = rizzdb_txn::thread_ordered_entries_asked();
         let ro = self.engine.begin_read_only();
         let (rs, mut stats) =
             self.metered(|| rizzdb_query::execute_sql_query_with_stats(&ro, sql))?;
-        let after = self
-            .engine
-            .index_stats()
-            .ordered_entries_asked
-            .load(std::sync::atomic::Ordering::Relaxed);
-        stats.ordered_entries_asked = after.saturating_sub(before);
+        let after = rizzdb_txn::thread_ordered_entries_asked();
+        stats.ordered_entries_asked = after.wrapping_sub(before);
         Ok((QueryRows::from_result_set(rs), stats))
     }
 

@@ -322,6 +322,26 @@ pub fn unix_ns_at(t: Instant) -> u64 {
     now_unix_ns().saturating_sub(ago)
 }
 
+thread_local! {
+    static REQUEST_TRACES: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Clears any per-request DB query traces accumulated on the current HTTP worker thread.
+pub fn clear_request_traces() {
+    REQUEST_TRACES.with(|t| t.borrow_mut().clear());
+}
+
+/// Appends one serialized `QueryTrace` JSON object to the current HTTP worker thread's buffer so
+/// OTel still records DB spans when an API handler returns an error (such as HTTP 503/400).
+pub fn push_request_trace(trace_json: Value) {
+    REQUEST_TRACES.with(|t| t.borrow_mut().push(trace_json));
+}
+
+/// Drains the serialized `QueryTrace` objects recorded on the current HTTP worker thread.
+pub fn take_request_traces() -> Vec<Value> {
+    REQUEST_TRACES.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
 /// Records a completed HTTP API request: emits a structured Cloud Logging JSON line (when enabled)
 /// and queues its OTLP spans for the background exporter (non-blocking, bounded).
 #[allow(clippy::too_many_arguments)]
