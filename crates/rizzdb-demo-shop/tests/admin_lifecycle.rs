@@ -645,17 +645,35 @@ fn admin_dashboard_parity_full_editing_and_category_facets() {
         assert_eq!(st, 200, "track {et}: {res}");
     }
 
-    // 1. Exact Dashboard-to-detail numeric parity across 24h, 7d, and 30d.
+    // 1. Exact Dashboard-to-detail numeric parity across 24h, 7d, and 30d (aligned to CET midnight / clock hours).
+    let tz_offset_min: i32 = -60;
+    let tz_offset_ms: i64 = i64::from(tz_offset_min) * 60_000;
     for win in ["24h", "7d", "30d"] {
-        let (st, dash) = http_json(addr, "GET", &format!("/api/dashboard?window={win}"), None);
+        let (st, dash) = http_json(
+            addr,
+            "GET",
+            &format!("/api/dashboard?window={win}&tz_offset_min={tz_offset_min}"),
+            None,
+        );
         assert_eq!(st, 200, "dashboard {win}: {dash}");
 
         let win_start = dash["window_start_ms"].as_i64().unwrap();
         let win_end = dash["window_end_ms"].as_i64().unwrap();
         let online_cutoff = dash["online_cutoff_ms"].as_i64().unwrap();
+        let online_end = dash["online_end_ms"].as_i64().unwrap();
         let bucket_ms = dash["bucket_ms"].as_i64().unwrap();
         assert!(win_start < win_end, "{win}: invalid window bounds");
-        assert!(online_cutoff < win_end, "{win}: invalid online cutoff");
+        assert!(online_cutoff < online_end, "{win}: invalid online bounds");
+        assert_eq!(
+            (win_start - tz_offset_ms).rem_euclid(bucket_ms),
+            0,
+            "{win}: window_start_ms must align to local midnight / clock hour"
+        );
+        assert_eq!(
+            (win_end - tz_offset_ms).rem_euclid(bucket_ms),
+            0,
+            "{win}: window_end_ms must align to local midnight / clock hour"
+        );
 
         // Orders & Revenue KPI parity (active = non-cancelled orders in [win_start, win_end)).
         let (st, ord_active) = http_json(
@@ -739,11 +757,11 @@ fn admin_dashboard_parity_full_editing_and_category_facets() {
             "{win}: low_stock_count mismatch"
         );
 
-        // Online users parity ([online_cutoff, win_end)).
+        // Online users parity ([online_cutoff, online_end)).
         let (st, online) = http_json(
             addr,
             "GET",
-            &format!("/api/customers?online=1&from_ms={online_cutoff}&to_ms={win_end}&limit=5"),
+            &format!("/api/customers?online=1&from_ms={online_cutoff}&to_ms={online_end}&limit=5"),
             None,
         );
         assert_eq!(st, 200, "{win} online: {online}");

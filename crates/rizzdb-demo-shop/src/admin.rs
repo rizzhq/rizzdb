@@ -2990,9 +2990,15 @@ impl ShopApp {
     /// Time-windowed business dashboard (`24h` | `7d` | `30d`) with period-over-period comparisons,
     /// daily/hourly revenue series, top selling categories & products, storefront funnel, and live
     /// online session activity from `product_events`.
-    pub fn admin_dashboard(&self, window: &str) -> Result<serde_json::Value> {
+    ///
+    /// Windows and buckets align to natural boundaries in the caller's timezone (`tz_offset_min`,
+    /// matching JS `Date.prototype.getTimezoneOffset()`, i.e. `UTC - local` in minutes):
+    /// - `7d` / `30d`: whole calendar days from local midnight (`00:00`) through the end of today.
+    /// - `24h`: whole clock hours (`:00`) through the end of the current hour.
+    pub fn admin_dashboard(&self, window: &str, tz_offset_min: i32) -> Result<serde_json::Value> {
         let mut traces = Vec::new();
-        let cur_end = now_ms() + 1;
+        let now = now_ms();
+        let online_end = now + 1;
         const HOUR_MS: i64 = 3_600_000;
         const DAY_MS: i64 = 86_400_000;
 
@@ -3001,6 +3007,9 @@ impl ShopApp {
             "7d" => ("7d", 7 * DAY_MS, DAY_MS, 7usize),
             _ => ("30d", 30 * DAY_MS, DAY_MS, 30usize),
         };
+        let tz_offset_ms = i64::from(tz_offset_min.clamp(-840, 840)) * 60_000;
+        let local_now = now - tz_offset_ms;
+        let cur_end = (local_now.div_euclid(bucket_ms) + 1) * bucket_ms + tz_offset_ms;
         let cur_start = cur_end - win_ms;
         let prev_start = cur_start - win_ms;
 
@@ -3181,11 +3190,11 @@ impl ShopApp {
         }
 
         // 4. Live online users (last 5 minutes) + Storefront funnel over [cur_start, cur_end).
-        let online_cutoff = cur_end - 300_000;
+        let online_cutoff = online_end - 300_000;
         let online_sql = format!(
             "SELECT session_id, user_id, page_path, created_at_ms \
              FROM product_events \
-             WHERE created_at_ms >= {online_cutoff} AND created_at_ms < {cur_end}"
+             WHERE created_at_ms >= {online_cutoff} AND created_at_ms < {online_end}"
         );
         let online_rs = self.timed_query(&online_sql, &mut traces)?;
         let mut online_session_latest: BTreeMap<String, (i64, String)> = BTreeMap::new();
@@ -3321,6 +3330,7 @@ impl ShopApp {
             "window_start_ms": cur_start,
             "window_end_ms": cur_end,
             "online_cutoff_ms": online_cutoff,
+            "online_end_ms": online_end,
             "bucket_ms": bucket_ms,
             "kpis": {
                 "revenue_cents": cur_rev_cents,
