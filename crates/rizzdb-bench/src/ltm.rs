@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{
     ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Value, ValueRange,
@@ -1097,12 +1097,14 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                             counters[5].fetch_add(1, Ordering::Relaxed);
                         }
                         6..8 => {
-                            let hi = Value::Int64(i64::try_from(key + 100).expect("k"));
-                            let range = rizzdb_model::history::value_range(
+                            let lo = [pk.clone()];
+                            let hi = [Value::Int64(i64::try_from(key + 100).expect("k"))];
+                            let range = rizzdb_core::KeyRange::from_values(
                                 &tx.table_def(T).expect("def"),
-                                std::ops::Bound::Included(pk.clone()),
-                                std::ops::Bound::Excluded(hi),
-                            );
+                                std::ops::Bound::Included(&lo[..]),
+                                std::ops::Bound::Excluded(&hi[..]),
+                            )
+                            .expect("key range");
                             let rows = tx.scan_range(T, &range).expect("key range");
                             let d2s = digest_ref.states(key, 100);
                             // Every key of the range: present rows in key order with their

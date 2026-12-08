@@ -40,7 +40,7 @@ fn decoded(c: &ValueChunk) -> Vec<Value> {
 fn resealed(bytes: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Arc<[u8]> {
     let mut body = bytes[..bytes.len() - 4].to_vec();
     edit(&mut body);
-    let crc = crc32c::crc32c(&body);
+    let crc = rizzdb_log::crc32c(&body);
     body.extend_from_slice(&crc.to_le_bytes());
     body.into()
 }
@@ -308,7 +308,7 @@ proptest! {
         let mut body = body;
         body.insert(0, head.1);
         body.insert(0, head.0);
-        let crc = crc32c::crc32c(&body);
+        let crc = rizzdb_log::crc32c(&body);
         body.extend_from_slice(&crc.to_le_bytes());
         let t = TYPES[ty];
         if let Ok(c) = ValueChunk::structural(body.into(), spec(t, true), puts) {
@@ -345,7 +345,7 @@ fn golden_bytes_per_encoding() {
         let (e, bytes) = encode(s, values);
         assert_eq!(e, want_enc, "{values:?}");
         assert_eq!(&bytes[..bytes.len() - 4], body, "{values:?}");
-        let crc = crc32c::crc32c(body).to_le_bytes();
+        let crc = rizzdb_log::crc32c(body).to_le_bytes();
         assert_eq!(&bytes[bytes.len() - 4..], &crc);
         let c = ValueChunk::full(bytes, s, u32::try_from(values.len()).unwrap()).unwrap();
         assert_eq!(decoded(&c), values);
@@ -1464,7 +1464,7 @@ fn for_chunk(t: DataType, base: u64, width: u8, ds: &[u64]) -> Result<ValueChunk
     body.extend_from_slice(&base.to_le_bytes());
     body.push(width);
     pack(ds.iter().copied(), width, &mut body);
-    let crc = crc32c::crc32c(&body);
+    let crc = rizzdb_log::crc32c(&body);
     body.extend_from_slice(&crc.to_le_bytes());
     ValueChunk::structural(
         body.into(),
@@ -1519,7 +1519,7 @@ fn select_equals_decode(c: &ValueChunk, cuts: &[usize], (lo, hi): (i64, i64)) {
 /// values, over two slices, appending to a non-empty `kept` and `out`.
 #[test]
 fn select_i64_equals_decode_on_structural_chunks_of_every_width() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let seed = rizzdb_seed::env_seed().unwrap_or(0x9E37_79B9_7F4A_7C15);
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     let (mut chunks, mut corrupt) = (0u64, 0u64);
@@ -1591,7 +1591,7 @@ fn select_i64_equals_decode_on_structural_chunks_of_every_width() {
 /// `decode_range` appends the values before the first violation and returns its error.
 #[test]
 fn block_unpacking_equals_the_values_one_by_one() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let seed = rizzdb_seed::env_seed().unwrap_or(0x51ED_270B_3A1C_99F5);
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     let (mut chunks, mut corrupt) = (0u64, 0u64);
@@ -1721,7 +1721,7 @@ fn select_i64_checks_the_values_it_drops() {
     body.push(3);
     pack([0u64, 7, 3], 3, &mut body);
     *body.last_mut().unwrap() |= 0x80;
-    let crc = crc32c::crc32c(&body);
+    let crc = rizzdb_log::crc32c(&body);
     body.extend_from_slice(&crc.to_le_bytes());
     let padded = ValueChunk::structural(body.into(), s, 3).unwrap();
     let wide = for_chunk(DataType::Int64, bias(10), 5, &[0, 7, 3]).unwrap();
@@ -1908,7 +1908,7 @@ fn for_gather_equals_values_at_every_width() {
 /// bytes, over cuts anywhere, by `decode_range` and by `select_i64`, at every width.
 #[test]
 fn a_fully_checked_chunk_decodes_as_the_structural_one() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let seed = rizzdb_seed::env_seed().unwrap_or(0x0117_C0DE);
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     let mut fors = 0;
@@ -2002,7 +2002,7 @@ fn full_zoned_rejects_utf8_split_across_offsets() {
     let mut plain = vec![Encoding::Plain as u8, 0];
     put_for_u64(&[0, 1, 3], &mut plain);
     plain.extend_from_slice("éa".as_bytes());
-    let crc = crc32c::crc32c(&plain);
+    let crc = rizzdb_log::crc32c(&plain);
     plain.extend_from_slice(&crc.to_le_bytes());
     let plain_bytes: Arc<[u8]> = plain.into();
     let err = ValueChunk::full(plain_bytes.clone(), s, 2).unwrap_err();
@@ -2017,7 +2017,7 @@ fn full_zoned_rejects_utf8_split_across_offsets() {
     dict.extend_from_slice("éa".as_bytes());
     dict.push(1); // code width = 1 bit
     dict.push(0b10); // codes [0, 1]
-    let crc = crc32c::crc32c(&dict);
+    let crc = rizzdb_log::crc32c(&dict);
     dict.extend_from_slice(&crc.to_le_bytes());
     let dict_bytes: Arc<[u8]> = dict.into();
     let err = ValueChunk::full(dict_bytes.clone(), s, 2).unwrap_err();

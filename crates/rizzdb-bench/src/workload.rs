@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::time::{Duration, Instant};
 
 use crate::validation::Validator;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{Error, IndexId, Timestamp, Value};
 use rizzdb_query::{AccessPath, Query, col, count_star, lit, sum};

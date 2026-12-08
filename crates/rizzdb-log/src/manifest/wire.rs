@@ -19,7 +19,7 @@ use crate::files::{FileId, FileRef};
 /// Appends the CRC of everything written.
 pub(super) fn seal(w: Writer) -> Vec<u8> {
     let mut bytes = w.into_bytes();
-    let crc = crc32c::crc32c(&bytes);
+    let crc = crate::crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     bytes
 }
@@ -27,7 +27,7 @@ pub(super) fn seal(w: Writer) -> Vec<u8> {
 /// The bytes before a valid trailing CRC.
 pub(super) fn check_crc(data: &[u8]) -> Option<&[u8]> {
     let (body, crc) = data.split_at_checked(data.len().checked_sub(4)?)?;
-    (crc32c::crc32c(body).to_le_bytes() == crc).then_some(body)
+    (crate::crc32c(body).to_le_bytes() == crc).then_some(body)
 }
 
 /// The length of the snapshot frame at the start of a format 8 file, CRC included, from its
@@ -137,8 +137,8 @@ fn edit_frame_at(data: &[u8], at: usize, salt: u64) -> Option<(u64, &[u8])> {
     let crc = u32::from_le_bytes(header[20..24].try_into().expect("4 bytes"));
     let start = at + EDIT_HEADER_LEN;
     let payload = data.get(start..start.checked_add(len)?)?;
-    let mut digest = crc32c::crc32c(&header[..20]);
-    digest = crc32c::crc32c_append(digest, payload);
+    let mut digest = crate::crc32c(&header[..20]);
+    digest = crate::crc32c_append(digest, payload);
     (digest == crc).then_some((u64_at(8), payload))
 }
 

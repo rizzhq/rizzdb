@@ -493,7 +493,7 @@ fn own_write_uniqueness_follows_every_write_kind() {
 /// Seeded: `RIZZDB_SEED`.
 #[test]
 fn own_write_uniqueness_matches_a_model() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use std::collections::BTreeMap;
     let seeds: Vec<u64> = match std::env::var("RIZZDB_SEED") {
         Ok(s) => vec![s.parse().unwrap()],

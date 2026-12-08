@@ -15,7 +15,7 @@ mod common;
 
 use std::sync::Arc;
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{ColumnId, ConflictTarget, Error, Row, RowId, TableDefInput, TableId, Value};
 use rizzdb_log::{DurableConfig, SimVfs};

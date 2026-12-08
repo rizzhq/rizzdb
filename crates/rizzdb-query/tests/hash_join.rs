@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, Value};
 use rizzdb_log::SimVfs;

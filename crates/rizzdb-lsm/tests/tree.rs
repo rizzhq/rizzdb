@@ -1651,7 +1651,7 @@ fn scores_pick_the_highest_level_and_round_robin() {
 fn every_kind_occurs_in_random_histories() {
     // Deterministic coverage of the proptest's operations: merges, trivial moves, GC
     // rewrites, push-downs and intra-L0 merges (ADR-0037) all happen.
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let seed = rizzdb_seed::env_seed().unwrap_or(0x13b4);
     eprintln!("seed={seed} reproduce: RIZZDB_SEED={seed} cargo nextest run every_kind_occurs");
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);

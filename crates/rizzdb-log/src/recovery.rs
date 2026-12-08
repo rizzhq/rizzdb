@@ -1003,7 +1003,7 @@ fn encode_report(t: &Truncation) -> Vec<u8> {
     w.str(&t.record);
     w.str(&t.rule);
     let mut bytes = w.into_bytes();
-    let crc = crc32c::crc32c(&bytes);
+    let crc = crate::crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     bytes
 }
@@ -1012,7 +1012,7 @@ fn decode_report(data: &[u8]) -> std::result::Result<Truncation, String> {
     let (body, crc) = data
         .split_last_chunk::<4>()
         .ok_or_else(|| "too short".to_owned())?;
-    if crc32c::crc32c(body) != u32::from_le_bytes(*crc) {
+    if crate::crc32c(body) != u32::from_le_bytes(*crc) {
         return Err("CRC mismatch".to_owned());
     }
     let mut r = Reader::new(body);

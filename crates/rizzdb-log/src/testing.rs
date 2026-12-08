@@ -84,7 +84,7 @@ pub fn rewrite_manifest_format(data: &mut [u8], format: u8) {
 /// If `data` is shorter than four bytes.
 pub fn seal_manifest_crc(data: &mut [u8]) {
     let at = data.len() - 4;
-    let crc = crc32c::crc32c(&data[..at]);
+    let crc = crate::crc32c(&data[..at]);
     data[at..].copy_from_slice(&crc.to_le_bytes());
 }
 
@@ -96,7 +96,7 @@ pub fn seal_manifest_crc(data: &mut [u8]) {
 /// If `data` is shorter than a header.
 pub fn patch_segment_format(data: &mut [u8], format: u8) {
     data[7] = format;
-    let crc = crc32c::crc32c(&data[..24]);
+    let crc = crate::crc32c(&data[..24]);
     data[24..crate::wal::HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
 }
 
@@ -288,7 +288,7 @@ pub fn write_placeholder_derived_file(
     let footer: [u8; SMALL_FOOTER_LEN] = SmallFooter {
         body_len: body.len() as u64,
         count: 0,
-        body_crc: crc32c::crc32c_append(crc32c::crc32c(&header), &body),
+        body_crc: crate::crc32c_append(crate::crc32c(&header), &body),
     }
     .encode();
     let mut file = vfs.create(&file_name(id, kind))?;

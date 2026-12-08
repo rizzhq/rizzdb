@@ -1017,7 +1017,7 @@ mod tests {
     /// small alphabet with multi-byte characters, and the edge cases.
     #[test]
     fn a_compiled_like_pattern_equals_the_reference() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         for (text, pattern) in [
             ("", ""),
             ("", "%"),

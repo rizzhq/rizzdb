@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{
     ColumnDef, ColumnId, DataType, Error, Json, KeyRange, Row, RowId, Snapshot, TableDef, TableId,

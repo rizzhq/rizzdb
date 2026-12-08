@@ -2,37 +2,78 @@
 //! `v1/metrics`), overview/trace/log/metric analytics, TTL retention, persistence across reopen,
 //! and Prometheus `/metrics`.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rizzdb::{Database, DatabaseConfig};
 use rizzdb_otel::{OtelConfig, OtelHttpServer, OtelStore, now_unix_ns};
 use serde_json::{Value, json};
 
+/// Minimal HTTP/1.1 client for local integration tests (avoids pulling `ureq`/TLS into
+/// `rizzdb-otel`).
+#[allow(clippy::disallowed_methods)]
+fn http_request(method: &str, url: &str, body: Option<&[u8]>) -> (u16, String) {
+    let rest = url
+        .strip_prefix("http://")
+        .expect("http:// URL in integration test");
+    let (addr, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let mut stream = TcpStream::connect(addr).expect("connect to local otel test server");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let body_bytes = body.unwrap_or(&[]);
+    let content_type = if body.is_some() {
+        "Content-Type: application/json\r\n"
+    } else {
+        ""
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write req head");
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).expect("write req body");
+    }
+    stream.flush().expect("flush req");
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read http response");
+    let text = String::from_utf8(raw).expect("utf-8 http response");
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .expect("http response header/body separator");
+    let status: u16 = head
+        .lines()
+        .next()
+        .expect("status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status");
+    (status, resp_body.to_owned())
+}
+
+fn get_text(url: &str) -> String {
+    let (status, text) = http_request("GET", url, None);
+    assert_eq!(status, 200, "GET {url} failed ({status}): {text}");
+    text
+}
+
 fn post_json(url: &str, body: &Value) -> Value {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut resp = agent
-        .post(url)
-        .header("content-type", "application/json")
-        .send(body.to_string().as_bytes())
-        .expect("POST ok");
-    let status = resp.status().as_u16();
-    let text = resp.body_mut().read_to_string().expect("read body");
+    let payload = body.to_string();
+    let (status, text) = http_request("POST", url, Some(payload.as_bytes()));
     assert_eq!(status, 200, "POST {url} failed ({status}): {text}");
     serde_json::from_str(&text).expect("valid json response")
 }
 
 fn get_json(url: &str) -> Value {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut resp = agent.get(url).call().expect("GET ok");
-    let status = resp.status().as_u16();
-    let text = resp.body_mut().read_to_string().expect("read body");
-    assert_eq!(status, 200, "GET {url} failed ({status}): {text}");
+    let text = get_text(url);
     serde_json::from_str(&text).expect("valid json response")
 }
 
@@ -301,33 +342,13 @@ fn otlp_http_ingest_analytics_waterfall_retention_and_reopen() {
         assert_eq!(m["metrics"].as_array().expect("metrics").len(), 2);
 
         // 8. Verify Prometheus /metrics and static UI assets.
-        let prom = ureq::get(&format!("{base}/metrics"))
-            .call()
-            .expect("GET /metrics")
-            .body_mut()
-            .read_to_string()
-            .expect("prom text");
+        let prom = get_text(&format!("{base}/metrics"));
         assert!(prom.contains("rizzdb_wal_appended_bytes_total"));
-        let html = ureq::get(&format!("{base}/"))
-            .call()
-            .expect("GET /")
-            .body_mut()
-            .read_to_string()
-            .expect("html");
+        let html = get_text(&format!("{base}/"));
         assert!(html.contains("RizzDB Observability"));
-        let css = ureq::get(&format!("{base}/otel.css"))
-            .call()
-            .expect("GET /otel.css")
-            .body_mut()
-            .read_to_string()
-            .expect("css");
+        let css = get_text(&format!("{base}/otel.css"));
         assert!(css.contains(".otel-app"));
-        let js = ureq::get(&format!("{base}/otel.js"))
-            .call()
-            .expect("GET /otel.js")
-            .body_mut()
-            .read_to_string()
-            .expect("js");
+        let js = get_text(&format!("{base}/otel.js"));
         assert!(js.contains("__OTEL_TEST__"));
 
         // 9. Enforce retention (1h cutoff) -> removes the 2h-old span, log, and metric point.
@@ -560,33 +581,18 @@ fn missing_assets_directory_returns_503_fallback_while_api_stays_up() {
         .expect("bind");
     let base = format!("http://{}", srv.local_addr());
 
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
     for ui_path in ["/", "/otel.css", "/otel.js"] {
-        let mut resp = agent
-            .get(&format!("{base}{ui_path}"))
-            .call()
-            .expect("request");
-        assert_eq!(resp.status(), 503, "expected 503 for {ui_path}");
-        let body = resp.body_mut().read_to_string().expect("read body");
+        let (status, body) = http_request("GET", &format!("{base}{ui_path}"), None);
+        assert_eq!(status, 503, "expected 503 for {ui_path}");
         assert!(
             body.contains("npm run build") && body.contains("RIZZDB_ASSETS_DIR"),
             "expected actionable fallback message on {ui_path}, got: {body}"
         );
     }
 
-    drop(agent);
-
     let health = get_json(&format!("{base}/api/otel/health"));
     assert_eq!(health["status"], "ok");
-    let prom = ureq::get(&format!("{base}/metrics"))
-        .call()
-        .expect("GET /metrics")
-        .body_mut()
-        .read_to_string()
-        .expect("prom text");
+    let prom = get_text(&format!("{base}/metrics"));
     assert!(prom.contains("rizzdb_wal_appended_bytes_total"));
 
     srv.shutdown();

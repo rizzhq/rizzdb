@@ -484,7 +484,7 @@ struct BoundRun {
 /// One run of the bound test: a table of `rows` rows with the index `P`, `cwb`, upserts of one
 /// row per commit.
 fn bounded_run(seed: u64, cwb: u64, rows: i64) -> BoundRun {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     let vfs = SimVfs::new(8);
     let e = Engine::create(shared(&vfs), config(cwb)).unwrap();

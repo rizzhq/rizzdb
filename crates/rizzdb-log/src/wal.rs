@@ -56,7 +56,7 @@ impl SegmentHeader {
         h.push(self.format);
         h.extend_from_slice(&self.first_commit_ts.get().to_le_bytes());
         h.extend_from_slice(&self.salt.to_le_bytes());
-        let crc = crc32c::crc32c(&h);
+        let crc = crate::crc32c(&h);
         h.extend_from_slice(&crc.to_le_bytes());
         h
     }
@@ -73,9 +73,9 @@ impl SegmentHeader {
 
     /// Frame CRC: `crc32c(salt_le ‖ len_le ‖ synced_through_le ‖ payload)`.
     fn frame_crc(&self, len_le: &[u8], synced_le: &[u8], payload: &[u8]) -> u32 {
-        let seed = crc32c::crc32c(&self.salt.to_le_bytes());
-        let seed = crc32c::crc32c_append(crc32c::crc32c_append(seed, len_le), synced_le);
-        crc32c::crc32c_append(seed, payload)
+        let seed = crate::crc32c(&self.salt.to_le_bytes());
+        let seed = crate::crc32c_append(crate::crc32c_append(seed, len_le), synced_le);
+        crate::crc32c_append(seed, payload)
     }
 
     /// Frames a payload for this segment: `len | crc | synced_through | payload` (ADR-0023
@@ -124,7 +124,7 @@ fn classify(data: &[u8]) -> SegmentClass {
         return SegmentClass::Invalid;
     };
     let crc = u32::from_le_bytes(head[24..28].try_into().expect("4 bytes"));
-    if format == 0 || crc32c::crc32c(&head[..24]) != crc {
+    if format == 0 || crate::crc32c(&head[..24]) != crc {
         return SegmentClass::Invalid;
     }
     if format != SEGMENT_FORMAT {
@@ -2624,7 +2624,7 @@ mod tests {
         let mut expected = b"NXWAL\0\0\x06".to_vec();
         expected.extend_from_slice(&7u64.to_le_bytes());
         expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
-        let crc = crc32c::crc32c(&expected);
+        let crc = crate::crc32c(&expected);
         expected.extend_from_slice(&crc.to_le_bytes());
         assert_eq!(bytes, expected);
         assert_eq!(bytes.len(), HEADER_LEN);
@@ -2657,7 +2657,7 @@ mod tests {
         covered.extend_from_slice(&0x55u64.to_le_bytes());
         covered.extend_from_slice(&payload);
         assert_eq!(framed[..4], len);
-        assert_eq!(framed[4..8], crc32c::crc32c(&covered).to_le_bytes());
+        assert_eq!(framed[4..8], crate::crc32c(&covered).to_le_bytes());
         assert_eq!(framed[8..16], 0x55u64.to_le_bytes(), "synced_through");
         assert_eq!(framed[16..], payload[..]);
         assert_eq!(

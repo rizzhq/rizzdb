@@ -4,6 +4,7 @@
 //! (`Error::UnsupportedFormat`, one check per kind).
 
 pub mod checkpoint;
+pub mod checksum;
 pub mod codec;
 pub mod components;
 pub mod files;
@@ -22,6 +23,7 @@ pub mod vfs;
 pub mod wal;
 
 pub use checkpoint::{CheckpointSource, Checkpointer};
+pub use checksum::{crc32c, crc32c_append};
 pub use history::CatalogHistory;
 pub use meta::{CatalogLifecycle, DurableMeta, TableMeta};
 #[cfg(feature = "testing")]

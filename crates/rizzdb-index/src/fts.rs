@@ -557,7 +557,7 @@ impl DiskFtsSegment {
         }
         let body_len = raw.len() - 4;
         let expected_crc = u32::from_le_bytes(raw[body_len..].try_into().expect("4-byte crc"));
-        if crc32c::crc32c(&raw[..body_len]) != expected_crc {
+        if rizzdb_log::crc32c(&raw[..body_len]) != expected_crc {
             return Err(self.corrupt(b.block_off + body_len as u64, "fts dict block crc mismatch"));
         }
 
@@ -683,7 +683,7 @@ impl DiskFtsSegment {
                 }
                 let expected_crc =
                     u32::from_le_bytes(raw[len as usize..].try_into().expect("4-byte crc"));
-                if crc32c::crc32c(&raw[..len as usize]) != expected_crc {
+                if rizzdb_log::crc32c(&raw[..len as usize]) != expected_crc {
                     return Err(self.corrupt(offset + u64::from(len), "fts posting crc mismatch"));
                 }
                 let bm = RoaringBitmap::deserialize_from(&raw[..len as usize])
@@ -808,7 +808,7 @@ fn write_v3_header_and_doc_lengths<F: FnMut(&[u8]) -> Result<()>>(
     let mut dl_crc = 0u32;
     for &dl in doc_lengths {
         let b = dl.to_le_bytes();
-        dl_crc = crc32c::crc32c_append(dl_crc, &b);
+        dl_crc = rizzdb_log::crc32c_append(dl_crc, &b);
         w.write_all(&b)?;
     }
     w.write_all(&dl_crc.to_le_bytes())?;
@@ -877,7 +877,7 @@ fn flush_dict_block_entries<'a, F: FnMut(&[u8]) -> Result<()>>(
         }
         prev = tb;
     }
-    let crc = crc32c::crc32c(blk);
+    let crc = rizzdb_log::crc32c(blk);
     blk.extend_from_slice(&crc.to_le_bytes());
     let block_len = blk.len() as u32;
     w.write_all(blk)?;
@@ -926,7 +926,7 @@ fn write_posting_bm_buf<F: FnMut(&[u8]) -> Result<()>>(
     let _ = bm.serialize_into(&mut *tmp);
     let offset = w.offset();
     let len = tmp.len() as u32;
-    let crc = crc32c::crc32c(tmp);
+    let crc = rizzdb_log::crc32c(tmp);
     w.write_all(tmp)?;
     w.write_all(&crc.to_le_bytes())?;
     Ok(Some(DiskPostingRef::Range {
@@ -983,10 +983,10 @@ fn write_v3_sparse_and_footer<F: FnMut(&[u8]) -> Result<()>>(
         let tlen = (tb.len() as u16).to_le_bytes();
         let off = b.block_off.to_le_bytes();
         let len = b.block_len.to_le_bytes();
-        idx_crc = crc32c::crc32c_append(idx_crc, &tlen);
-        idx_crc = crc32c::crc32c_append(idx_crc, tb);
-        idx_crc = crc32c::crc32c_append(idx_crc, &off);
-        idx_crc = crc32c::crc32c_append(idx_crc, &len);
+        idx_crc = rizzdb_log::crc32c_append(idx_crc, &tlen);
+        idx_crc = rizzdb_log::crc32c_append(idx_crc, tb);
+        idx_crc = rizzdb_log::crc32c_append(idx_crc, &off);
+        idx_crc = rizzdb_log::crc32c_append(idx_crc, &len);
         w.write_all(&tlen)?;
         w.write_all(tb)?;
         w.write_all(&off)?;
@@ -1009,7 +1009,7 @@ fn write_v3_sparse_and_footer<F: FnMut(&[u8]) -> Result<()>>(
     footer[56..64].copy_from_slice(MAGIC_V3);
     footer[64..68].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     // [68..72] reserved = 0
-    let f_crc = crc32c::crc32c(&footer[..72]);
+    let f_crc = rizzdb_log::crc32c(&footer[..72]);
     footer[72..76].copy_from_slice(&f_crc.to_le_bytes());
     w.write_all(&footer)?;
     w.flush()
@@ -2171,7 +2171,7 @@ impl FtsIndex {
             return Err(corrupt(footer_off, "truncated fts footer"));
         }
         let expected_fcrc = u32::from_le_bytes(footer[72..76].try_into().expect("crc"));
-        if crc32c::crc32c(&footer[..72]) != expected_fcrc {
+        if rizzdb_log::crc32c(&footer[..72]) != expected_fcrc {
             return Err(corrupt(footer_off + 72, "fts footer crc32c mismatch"));
         }
         if &footer[56..64] != MAGIC_V3 {
@@ -2206,7 +2206,7 @@ impl FtsIndex {
         }
         let dl_body = dl_bytes - 4;
         let dl_crc = u32::from_le_bytes(dl_raw[dl_body..].try_into().expect("crc"));
-        if crc32c::crc32c(&dl_raw[..dl_body]) != dl_crc {
+        if rizzdb_log::crc32c(&dl_raw[..dl_body]) != dl_crc {
             return Err(corrupt(
                 dl_offset + dl_body as u64,
                 "fts doc_lengths crc mismatch",
@@ -2227,7 +2227,7 @@ impl FtsIndex {
         }
         let idx_body = dict_index_len - 4;
         let idx_crc = u32::from_le_bytes(idx_raw[idx_body..].try_into().expect("crc"));
-        if crc32c::crc32c(&idx_raw[..idx_body]) != idx_crc {
+        if rizzdb_log::crc32c(&idx_raw[..idx_body]) != idx_crc {
             return Err(corrupt(
                 dict_index_offset + idx_body as u64,
                 "fts dict_index crc mismatch",

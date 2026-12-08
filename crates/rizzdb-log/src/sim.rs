@@ -18,9 +18,9 @@
 //!    by per-object reference counts; `sync_dir` replays the pending operations on the
 //!    durable entries, so neither scans the directory (an install's time must not grow with
 //!    the database's files).
-//! 8. `random_u64` draws from its own ChaCha stream derived from the seed (re-derived from the
-//!    crash seed after a crash), so salts never shift fault decisions; it is not an operation
-//!    for halts or faults.
+//! 8. `random_u64` draws from its own deterministic PRNG stream derived from the seed
+//!    (re-derived from the crash seed after a crash), so salts never shift fault decisions; it is
+//!    not an operation for halts or faults.
 //! 11. A preallocated file (`Vfs::create_preallocated`) starts as `len` zero bytes;
 //!     its appends overwrite them from offset 0 (copy-on-write of shared pages), so a crash
 //!     keeps, per differing sector, the durable or the current bytes (rule 4), and a failed sync
@@ -38,11 +38,74 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{Error, Result};
 
 use crate::vfs::{SyncHandle, Vfs, VfsFile, VfsReadFile};
+
+/// Self-contained deterministic PRNG (`xoshiro256++`, seeded via SplitMix64) so `rizzdb-log`
+/// needs no external RNG dependency in production builds.
+#[derive(Clone, Debug)]
+struct SimRng {
+    s: [u64; 4],
+}
+
+impl SimRng {
+    fn seed_from_u64(seed: u64) -> Self {
+        Self::with_stream(seed, 0)
+    }
+
+    fn with_stream(seed: u64, stream: u64) -> Self {
+        let mut z = seed ^ stream.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = || {
+            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut x = z;
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+        Self {
+            s: [next(), next(), next(), next()],
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let result = self.s[0]
+            .wrapping_add(self.s[3])
+            .rotate_left(23)
+            .wrapping_add(self.s[0]);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+
+    fn random_bool(&mut self, p: f64) -> bool {
+        if p <= 0.0 {
+            return false;
+        }
+        if p >= 1.0 {
+            return true;
+        }
+        const SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
+        ((self.next_u64() >> 11) as f64) * SCALE < p
+    }
+
+    fn random_usize_below(&mut self, upper: usize) -> usize {
+        debug_assert!(upper > 0);
+        let bound = upper as u64;
+        let threshold = u64::MAX - (u64::MAX % bound);
+        loop {
+            let x = self.next_u64();
+            if x < threshold {
+                return (x % bound) as usize;
+            }
+        }
+    }
+}
 
 /// Sector size used for torn writes.
 pub const SECTOR: usize = 512;
@@ -268,9 +331,9 @@ struct Inner {
     current: BTreeMap<String, FileId>,
     durable: BTreeMap<String, FileId>,
     pending: Vec<DirOp>,
-    rng: ChaCha8Rng,
+    rng: SimRng,
     /// Source of `random_u64`, separate from `rng` (rule 8).
-    random: ChaCha8Rng,
+    random: SimRng,
     fail_writes: f64,
     fail_syncs: f64,
     fail_sync_prefix: Option<String>,
@@ -476,7 +539,7 @@ impl SimVfs {
             durable: BTreeMap::new(),
             refs: HashMap::new(),
             pending: Vec::new(),
-            rng: ChaCha8Rng::seed_from_u64(seed),
+            rng: SimRng::seed_from_u64(seed),
             random: random_stream(seed),
             fail_writes: 0.0,
             fail_syncs: 0.0,
@@ -580,7 +643,7 @@ impl SimVfs {
     /// has no faults or halt configured.
     pub fn crash(&self, seed: u64) -> SimVfs {
         let inner = self.state();
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut rng = SimRng::seed_from_u64(seed);
         let mut entries = inner.durable.clone();
         for op in &inner.pending {
             if rng.random_bool(0.5) {
@@ -617,7 +680,7 @@ impl SimVfs {
             current: entries.clone(),
             durable: entries,
             pending: Vec::new(),
-            rng: ChaCha8Rng::seed_from_u64(rng.random()),
+            rng: SimRng::seed_from_u64(rng.next_u64()),
             random: random_stream(seed),
             fail_writes: 0.0,
             fail_syncs: 0.0,
@@ -737,16 +800,14 @@ impl SimVfs {
     }
 }
 
-/// The `random_u64` stream for `seed`: the same seed as the fault RNG, another ChaCha stream.
-fn random_stream(seed: u64) -> ChaCha8Rng {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    rng.set_stream(1);
-    rng
+/// The `random_u64` stream for `seed`: the same seed as the fault RNG, on an independent stream.
+fn random_stream(seed: u64) -> SimRng {
+    SimRng::with_stream(seed, 1)
 }
 
 /// Content after a crash: a length among the durable length, the current length and the sector
 /// boundaries between them; each differing sector from either version; absent bytes zero.
-fn crash_content(durable: &[u8], current: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
+fn crash_content(durable: &[u8], current: &[u8], rng: &mut SimRng) -> Vec<u8> {
     if durable == current {
         return durable.to_vec();
     }
@@ -761,7 +822,7 @@ fn crash_content(durable: &[u8], current: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8
         b += SECTOR;
     }
     lengths.push(hi);
-    let len = lengths[rng.random_range(0..lengths.len())];
+    let len = lengths[rng.random_usize_below(lengths.len())];
     let byte = |v: &[u8], i: usize| v.get(i).copied().unwrap_or(0);
     let mut out = vec![0; len];
     for start in (0..len).step_by(SECTOR) {
@@ -914,7 +975,7 @@ impl Vfs for SimVfs {
     }
 
     fn random_u64(&self) -> u64 {
-        self.state().random.random()
+        self.state().random.next_u64()
     }
 
     /// The `locked` flag of the shared state: clones behave as processes on one directory. Not
@@ -1029,7 +1090,7 @@ impl VfsFile for SimFile {
         SimVfs::begin(&mut inner, "append", &self.name)?;
         let p = inner.fail_writes;
         let written = if p > 0.0 && inner.rng.random_bool(p) {
-            Some(inner.rng.random_range(0..=data.len()))
+            Some(inner.rng.random_usize_below(data.len() + 1))
         } else {
             None
         };

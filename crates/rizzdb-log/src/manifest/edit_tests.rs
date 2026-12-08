@@ -292,7 +292,7 @@ fn edit_frame_golden() {
         hex(&frame[..20]),
         "887766554433221103000000000000000e000000"
     );
-    let crc = crc32c::crc32c_append(crc32c::crc32c(&frame[..20]), &payload);
+    let crc = crate::crc32c_append(crate::crc32c(&frame[..20]), &payload);
     assert_eq!(frame[20..24], crc.to_le_bytes());
     assert_eq!(&frame[24..], payload.as_slice());
     assert_eq!(
@@ -1123,7 +1123,7 @@ fn invalid_edit_is_corruption() {
         w.u64(seq);
         w.len(payload.len());
         let mut frame = w.into_bytes();
-        let crc = crc32c::crc32c_append(crc32c::crc32c(&frame), payload);
+        let crc = crate::crc32c_append(crate::crc32c(&frame), payload);
         frame.extend(crc.to_le_bytes());
         frame.extend(payload);
         frame
@@ -1284,7 +1284,7 @@ fn unknown_op_is_unsupported() {
         w.u64(2);
         w.len(payload.len());
         let header = w.into_bytes();
-        let crc = crc32c::crc32c_append(crc32c::crc32c(&header), &payload);
+        let crc = crate::crc32c_append(crate::crc32c(&header), &payload);
         bytes.extend(header);
         bytes.extend(crc.to_le_bytes());
         bytes.extend(&payload);

@@ -1,6 +1,6 @@
 [package]
 name = "rizzdb-core"
-version = "0.0.0"
+version.workspace = true
 description = "Shared identifiers, schema, values, query results and errors for RizzDB."
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,6 @@ repository.workspace = true
 
 [dependencies]
 serde_json.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 # The RIZZDB_SEED proptest config (ADR-0011).

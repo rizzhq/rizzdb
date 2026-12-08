@@ -1,6 +1,6 @@
 [package]
 name = "rizzdb-query"
-version = "0.0.0"
+version.workspace = true
 description = "Query core for RizzDB: the logical query AST and binder, access-path selection, batch operators and plans (Phase 6)."
 edition.workspace = true
 rust-version.workspace = true

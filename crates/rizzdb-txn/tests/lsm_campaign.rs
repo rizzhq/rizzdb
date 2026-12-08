@@ -817,7 +817,7 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
     }
     let (start, len) = found.unwrap();
     let body = start + len - 4;
-    let crc = crc32c::crc32c(&bytes[start..body]);
+    let crc = rizzdb_log::crc32c(&bytes[start..body]);
     bytes[body..body + 4].copy_from_slice(&crc.to_le_bytes());
     vfs.remove(&name).unwrap();
     let mut f = vfs.create(&name).unwrap();

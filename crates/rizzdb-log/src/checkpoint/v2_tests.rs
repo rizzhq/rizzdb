@@ -1067,7 +1067,7 @@ fn synth_derived(vfs: &dyn Vfs, kind: FileKind, id: FileId, tag: u64) -> FileRef
         return synth_file(vfs, kind, id, tag).unwrap();
     }
     let mut footer = [0u8; 32];
-    let crc = crc32c::crc32c(&footer[..28]);
+    let crc = crate::crc32c(&footer[..28]);
     footer[28..].copy_from_slice(&crc.to_le_bytes());
     let mut f = vfs.create(&file_name(id, kind)).unwrap();
     f.append(&crate::files::encode_header(kind, id)).unwrap();

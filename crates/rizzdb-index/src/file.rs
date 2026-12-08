@@ -329,7 +329,7 @@ impl Body {
         let len = usize::try_from(need.max(READ_SLICE as u64).min(self.unread()))
             .expect("bounded by a slice or a fill request");
         let slice = self.file.read_body_at(self.read, len)?;
-        self.crc = crc32c::crc32c_append(self.crc, &slice);
+        self.crc = rizzdb_log::crc32c_append(self.crc, &slice);
         self.read += len as u64;
         self.buf.extend_from_slice(&slice);
         Ok(())

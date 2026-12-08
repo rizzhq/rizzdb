@@ -136,11 +136,17 @@ pub(super) fn handle_client(
     let startup_params = loop {
         match read_startup_packet(&mut stream, &runtime.shutdown, startup_deadline) {
             Ok(StartupPacket::SslRequest) => {
+                #[cfg(feature = "tls")]
                 if let Some(tls_cfg) = &runtime.tls_config {
                     stream.write_all(b"S")?;
                     stream.flush()?;
                     stream = stream.upgrade_tls(Arc::clone(tls_cfg))?;
                 } else {
+                    stream.write_all(b"N")?;
+                    stream.flush()?;
+                }
+                #[cfg(not(feature = "tls"))]
+                {
                     stream.write_all(b"N")?;
                     stream.flush()?;
                 }

@@ -409,7 +409,7 @@ pub fn edit_frame(
     w.u64(seq);
     w.len(payload.len());
     let mut frame = w.into_bytes();
-    let crc = crc32c::crc32c_append(crc32c::crc32c(&frame), &payload);
+    let crc = crate::crc32c_append(crate::crc32c(&frame), &payload);
     frame.extend_from_slice(&crc.to_le_bytes());
     frame.extend_from_slice(&payload);
     debug_assert_eq!(frame.len(), EDIT_HEADER_LEN + payload.len());

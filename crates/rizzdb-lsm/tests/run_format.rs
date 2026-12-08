@@ -233,7 +233,7 @@ proptest! {
         let _ = RunProps::decode(&bytes);
         let mut b = bytes.clone();
         b.extend_from_slice(&count.to_le_bytes());
-        let crc = crc32c::crc32c(&b);
+        let crc = rizzdb_log::crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
         let _ = Block::decode(&b, Tree::Rows);
         let _ = Block::decode(&b, Tree::Keys);
@@ -263,16 +263,16 @@ proptest! {
             for b in 0..h.block_count() {
                 let blen = block_len(&h, b);
                 if (off..off + blen).contains(&i) {
-                    let crc = crc32c::crc32c(&d[off..off + blen - 4]);
+                    let crc = rizzdb_log::crc32c(&d[off..off + blen - 4]);
                     d[off + blen - 4..off + blen].copy_from_slice(&crc.to_le_bytes());
                 }
                 off += blen;
             }
         } else {
-            let crc = crc32c::crc32c(&d[data_end..meta_end]);
+            let crc = rizzdb_log::crc32c(&d[data_end..meta_end]);
             d[len - 24..len - 20].copy_from_slice(&crc.to_le_bytes());
         }
-        let fcrc = crc32c::crc32c(&d[len - 64..len - 4]);
+        let fcrc = rizzdb_log::crc32c(&d[len - 64..len - 4]);
         d[len - 4..].copy_from_slice(&fcrc.to_le_bytes());
         let mut run = run;
         run.file.footer_crc = fcrc;
@@ -491,9 +491,9 @@ fn recraft(
     footer[20..24].copy_from_slice(&(filter.len() as u32).to_le_bytes());
     footer[28..36].copy_from_slice(&(props_offset as u64).to_le_bytes());
     footer[36..40].copy_from_slice(&((out.len() - props_offset) as u32).to_le_bytes());
-    let meta_crc = crc32c::crc32c(&out[index_offset..]);
+    let meta_crc = rizzdb_log::crc32c(&out[index_offset..]);
     footer[40..44].copy_from_slice(&meta_crc.to_le_bytes());
-    let footer_crc = crc32c::crc32c(&footer[..60]);
+    let footer_crc = rizzdb_log::crc32c(&footer[..60]);
     footer[60..64].copy_from_slice(&footer_crc.to_le_bytes());
     out.extend_from_slice(&footer);
     let mut run = run.clone();
@@ -904,7 +904,7 @@ fn format_3_decoders_are_total_on_corrupt_blocks() {
         // Also craft valid-CRC buffers with LZ4 flag toggled.
         if buf.len() >= 8 && next() & 1 == 0 {
             let n = buf.len();
-            let crc = crc32c::crc32c(&buf[..n - 4]);
+            let crc = rizzdb_log::crc32c(&buf[..n - 4]);
             buf[n - 4..].copy_from_slice(&crc.to_le_bytes());
         }
         let _ = Block::decode_v3_owned(buf.clone(), Tree::Rows);

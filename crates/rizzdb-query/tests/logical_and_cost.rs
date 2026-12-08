@@ -493,7 +493,7 @@ fn column_primary_50_percent_lookup_vs_facet_fetch() {
 
 #[test]
 fn randomized_three_valued_rewrites_match_model() {
-    use rand::Rng;
+    use rand::RngExt;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
     use rizzdb_query::{CmpOp, Expr};

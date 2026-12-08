@@ -1,6 +1,6 @@
 [package]
 name = "rizzdb-model"
-version = "0.0.0"
+version.workspace = true
 description = "Reference MVCC model: the single-threaded oracle later phases are checked against, with the reference query evaluator."
 edition.workspace = true
 rust-version.workspace = true

@@ -1,7 +1,7 @@
 //! Deterministic crash/recover/continue cycles at CI scale.
 
 use rizzdb_bench::crash::{CrashStats, crash_loop, crash_loop_durability, crash_loop_with};
-use rizzdb_model::seed;
+use rizzdb_seed as seed;
 
 /// Pinned LSM crash-loop seed that covers both recovery outcomes (`A` and `A + 1`) along with
 /// checkpoints, flushes, compactions, intra-L0 merges, ordered-index DDL, side updates/deletes,
@@ -14,10 +14,10 @@ const SEED_LSM: u64 = 1001;
 
 #[test]
 fn crash_loop_recovers_every_time() {
-    // Seed 36 with 8 iterations covers both recovery outcomes (`A` and `A + 1`), checkpoints,
+    // Seed 5 with 8 iterations covers both recovery outcomes (`A` and `A + 1`), checkpoints,
     // re-persists, index DDL, and loaded recoveries (if operation counts shift, search forward
     // in a `release-checked` run).
-    let stats = crash_loop(5_000, 8, 36);
+    let stats = crash_loop(5_000, 8, 5);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");
@@ -136,10 +136,10 @@ struct Pinned {
     torn: bool,
 }
 
-/// Reference storage: seed 7 tears a group, loses an `Async` suffix, checkpoints and loads
+/// Reference storage: seed 30 tears a group, loses an `Async` suffix, checkpoints and loads
 /// `side_v` from its file at a recovery (first match of a `release-checked` search from 0).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 7,
+    seed: 30,
     torn: true,
 };
 /// Reference storage, preallocated: seed 0 tears (inside the zeros' sectors), loses an `Async`
@@ -148,10 +148,10 @@ const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
     seed: 0,
     torn: true,
 };
-/// LSM storage: seed 847 tears a group, loses an `Async` suffix, checkpoints and loads `side_v`
-/// (first match of a `release-checked` search from 0 after format-3 LZ4/prefix run compression).
+/// LSM storage: seed 70 tears a group, loses an `Async` suffix, checkpoints and loads `side_v`
+/// (first match of a `release-checked` search from 0).
 const PIN_LSM: Pinned = Pinned {
-    seed: 847,
+    seed: 70,
     torn: true,
 };
 /// LSM storage, preallocated: seed 38 tears (inside the zeros' sectors), loses an `Async`

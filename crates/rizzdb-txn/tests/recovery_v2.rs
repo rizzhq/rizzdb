@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{
     CatalogVersion, ColumnDef, ColumnId, DataType, Error, FormatKind, IndexDef, IndexId, Row,

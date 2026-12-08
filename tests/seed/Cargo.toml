@@ -1,6 +1,6 @@
 [package]
 name = "rizzdb-seed"
-version = "0.0.0"
+version.workspace = true
 description = "Seeds for RizzDB's randomized tests (ADR-0011): RIZZDB_SEED and the proptest configuration."
 edition.workspace = true
 rust-version.workspace = true
