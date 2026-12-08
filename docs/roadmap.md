@@ -27,6 +27,11 @@ scripts/records.py issue next                       # what to work on
 
 ## Next
 
+- [MS-0018 — Cooldown: stability, dependency audit, architecture review, and codebase hygiene](milestones/0018-cooldown-stability-dependency-audit-architecture.md):
+  fix live CI/Nightly failures & fast-tier flakes (`ISS-tcst`), closeout/CI/tooling/docs/branch
+  hygiene (`ISS-cfqn`), direct & transitive dependency audit (`ISS-4kap`) + cleanup (`ISS-bkrf`),
+  independent architecture/ADR/README review (`ISS-jqcp`), and targeted splits of oversized
+  production (`ISS-92d3`) and test (`ISS-2jy4`) modules.
 - [MS-0015 — Full-text search and facets at Tantivy scale](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md):
   $O(\text{terms})$ incremental FTS updates (`ISS-0139`), lazy disk-backed FST & posting blocks
   for sub-5 ms open (`ISS-0140`), Block-Max WAND exact top-K BM25 (`ISS-0141`), FST Levenshtein
