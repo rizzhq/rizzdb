@@ -1,6 +1,5 @@
-//! The real-disk commit measurement (Phase 10 spec, "Group commit decision"; RFC question 8):
-//! `StdVfs` on a real directory, saturated and paced single-row commits, the validity gate
-//! and the Phase 20 exit criterion 2 check.
+//! The real-disk commit measurement: `StdVfs` on a real directory, saturated and paced
+//! single-row commits, the validity gate and the group-commit throughput/latency check.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +13,7 @@ use rizzdb_txn::Engine;
 
 use crate::experiments::{lock_lines, percentile};
 
-/// One run of the real-disk commit measurement (Phase 10 spec, "Group commit decision").
+/// One run of the real-disk commit measurement.
 #[derive(Debug, Default, Clone)]
 pub struct DiskRun {
     /// Writer threads.
@@ -32,7 +31,7 @@ pub struct DiskRun {
     /// `commit()` calls that took 100 ms or more.
     pub slow_commits: usize,
     /// Commits per writer, fewest and most (unequal shares under a saturated, unfair commit
-    /// mutex show writer starvation; review of items 6b–10, finding 2).
+    /// mutex show writer starvation).
     pub per_writer: [usize; 2],
     /// Mean wait for the commit mutex (from asking to holding it).
     pub commit_wait_mean: Duration,
@@ -41,11 +40,11 @@ pub struct DiskRun {
     pub section_max: Duration,
     /// Checkpoints written during the run.
     pub checkpoints: usize,
-    /// Phase 20 (group commit): commits per WAL `sync_data` during the run (mean group size;
-    /// 1 without grouping).
+    /// Group commit: commits per WAL `sync_data` during the run (mean group size; 1 without
+    /// grouping).
     pub group_size: f64,
-    /// Phase 20 item 4: the run's slowest commit taken apart, and the commits of 100 ms or
-    /// more by dominating part (prepare, section wait, sequence, visible wait).
+    /// The run's slowest commit taken apart, and the commits of 100 ms or more by dominating part
+    /// (prepare, section wait, sequence, visible wait).
     pub slow: rizzdb_txn::anatomy::SlowCommits,
     /// LSM write stalls during the run, and the flushes and compactions.
     pub stalls: u64,
@@ -68,7 +67,7 @@ pub struct DiskReport {
     pub saturated: Vec<DiskRun>,
     /// B: 8 writers paced at 1 000 commits/s in total.
     pub paced: DiskRun,
-    /// Phase 20 exit criterion 2, per target met or missed.
+    /// Group-commit target summary, per target met or missed.
     pub outcome: String,
     /// WAL preallocation: segments taken over from a prepared spare at rollover (the zero-fill
     /// off the commit path).
@@ -254,11 +253,11 @@ fn environment(dir: &std::path::Path) -> String {
 
 /// The validity gate: `None` when the device honors `fdatasync`, else why not.
 ///
-/// With the device's raw fdatasync p50 from `fio` (Phase 18 spec, "fsync gate"), the run is
-/// valid when that p50 is at least 20 µs (faster acknowledgements do not reach stable media)
-/// and the WAL's `sync_data` p50 at W = 1 (`small`) is at least half of it. Without it, the
-/// Phase 10 gate: `small` at least 50 µs and 16 KiB rows (`big`) more than 10 % slower. The
-/// Phase 10 gate misjudges latency-bound network disks (GCP smoke run, 2026-11-14).
+/// With the device's raw fdatasync p50 from `fio`, the run is valid when that p50 is at least
+/// 20 µs (faster acknowledgements do not reach stable media) and the WAL's `sync_data` p50 at
+/// W = 1 (`small`) is at least half of it. Without `fio`, the fallback size-delta gate requires
+/// `small` at least 50 µs and 16 KiB rows (`big`) more than 10 % slower (which can misjudge
+/// latency-bound network disks).
 pub fn gate(small: Duration, big: Duration, fio_p50: Option<Duration>) -> Option<String> {
     if let Some(fio) = fio_p50 {
         return if fio < Duration::from_micros(20) {
@@ -283,9 +282,8 @@ pub fn gate(small: Duration, big: Duration, fio_p50: Option<Duration>) -> Option
     }
 }
 
-/// Phase 20 exit criterion 2 on one device: W = 16 commits/s at least 4 × W = 1, B (8 writers
-/// paced at 1 000/s) p99 at most 2 ms, no `commit()` of 100 ms or more in any run. (Phase 10's
-/// group-commit decision rule, and its fsync share, ended with ADR-0023.)
+/// Group-commit target check on one device (ADR-0023): W = 16 commits/s at least 4 × W = 1, B
+/// (8 writers paced at 1 000/s) p99 at most 2 ms, no `commit()` of 100 ms or more in any run.
 fn exit_2(saturated: &[DiskRun], paced: &DiskRun) -> String {
     let (w1, w16) = (&saturated[0], &saturated[saturated.len() - 1]);
     let scaling = w16.commits_per_s / w1.commits_per_s.max(1e-9);
@@ -312,12 +310,11 @@ fn exit_2(saturated: &[DiskRun], paced: &DiskRun) -> String {
         .join("; ")
 }
 
-/// The real-disk commit measurement (Phase 10 spec, "Group commit decision"): `StdVfs` in
-/// `dir` (a real directory, not tmpfs), a 100 000-row table; the validity gate first, then
-/// A (saturated, W in {1, 2, 4, 8, 16}, `seconds` each) and B (8 writers paced at 1 000
-/// commits/s, `paced_seconds`), and the exit 2 check. With `checkpoints` false the control
-/// thread writes no checkpoint during the runs (the attribution run of review finding 2). With
-/// `preallocate` the WAL segments are preallocated (Phase 20 exit 6, `--preallocate`).
+/// The real-disk commit measurement: `StdVfs` in `dir` (a real directory, not tmpfs), a
+/// 100 000-row table; the validity gate first, then A (saturated, W in {1, 2, 4, 8, 16},
+/// `seconds` each) and B (8 writers paced at 1 000 commits/s, `paced_seconds`), and the target
+/// check. With `checkpoints` false the control thread writes no checkpoint during the runs. With
+/// `preallocate` the WAL segments are preallocated (`--preallocate`).
 ///
 /// # Panics
 ///
@@ -333,10 +330,9 @@ pub fn commit_disk(
     preallocate: bool,
 ) -> DiskReport {
     let vfs = Arc::new(rizzdb_log::StdVfs::new(dir).expect("directory"));
-    // Phase 20 item 4: a background executor runs the storage tasks (flushes, compactions,
-    // checkpoints of the LSM tables) and prepares preallocated WAL segments, as a server would;
-    // without one, committers help a stalled table themselves (p20-commit-1: 500 ms commits at
-    // W = 16 on NVMe, every writer once).
+    // A background executor runs the storage tasks (flushes, compactions, checkpoints of the LSM
+    // tables) and prepares preallocated WAL segments, as a server would; without one, committers
+    // help a stalled table themselves.
     let executor: Arc<dyn rizzdb_txn::Executor> = rizzdb_txn::WorkerPool::new(2);
     let mut config = rizzdb_txn::EngineConfig {
         maintenance: rizzdb_txn::Maintenance::Executor(executor.clone()),
@@ -421,12 +417,12 @@ mod tests {
     #[test]
     fn fio_gate_accepts_honest_devices_and_rejects_fast_acknowledgements() {
         // Local NVMe and pd-balanced of the smoke run: valid, although 16 KiB rows on pd are
-        // within 10 % (the Phase 10 gate's false rejection).
+        // within 10 % (which the fallback size-delta gate falsely rejects).
         assert_eq!(gate(US(209), US(303), Some(US(90))), None);
         assert_eq!(gate(US(803), US(835), Some(US(930))), None);
         assert!(
             gate(US(803), US(835), None).is_some(),
-            "Phase 10 gate without fio"
+            "fallback size-delta gate without fio"
         );
         // A write-back cache acknowledging in microseconds.
         assert!(gate(US(60), US(90), Some(US(8))).is_some());

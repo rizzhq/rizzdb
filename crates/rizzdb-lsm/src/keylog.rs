@@ -1,5 +1,5 @@
-//! The key log: the key tree's memtable (Phase 13b spec, "Memtable"), the delta log's
-//! single-writer discipline (Phase 11, ADR-0016) applied to byte keys.
+//! The key log: the key tree's memtable, applying the delta log's single-writer discipline
+//! (ADR-0016) to byte keys.
 //!
 //! Entries `(key, ts, owner)` (owner a `RowId.sequence`, or [`TOMBSTONE`]) live in an
 //! append-only set-once [`Arena`] in log order (= commit order). The single writer sets an
@@ -11,10 +11,10 @@
 //! writer in O(runs)).
 //!
 //! **One commit can hold a tombstone and a put of one key at one timestamp** (a transaction
-//! deletes the row owning a key and inserts another row with that key; implementation notes of
-//! item 3). The put wins: it is the key's state after the commit, and no snapshot sees the
-//! state between the two. Two puts of one key at one timestamp cannot happen (uniqueness).
-//! Seals, merges and reads resolve such pairs, also when a seal split them across sources.
+//! deletes the row owning a key and inserts another row with that key). The put wins: it is the
+//! key's state after the commit, and no snapshot sees the state between the two. Two puts of one
+//! key at one timestamp cannot happen (uniqueness). Seals, merges and reads resolve such pairs,
+//! also when a seal split them across sources.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::VecDeque;
@@ -291,7 +291,7 @@ impl KeyLogRoot {
     /// `tail_bound` entries) and one binary search per run; a put wins over a tombstone at the
     /// same timestamp, in whichever sources they are.
     pub fn newest_at(&self, key: &[u8], at: Timestamp) -> Option<(Timestamp, Option<u64>)> {
-        // Phase 43: O(1) out-of-range skip (e.g. monotonic bulk-load uniqueness probes).
+        // O(1) out-of-range skip (e.g. monotonic bulk-load uniqueness probes).
         if self.len == 0
             || self.max_key.as_deref().is_some_and(|m| key > m)
             || self.min_key.as_deref().is_some_and(|m| key < m)
@@ -304,10 +304,8 @@ impl KeyLogRoot {
             Some((bts, bowner)) => ts > *bts || (ts == *bts && *bowner == TOMBSTONE),
         };
         let mut best: Option<(u64, u64)> = None;
-        // Phase 23 item 13b (the carried Phase 22 warm point-read regression; a callgrind
-        // profile of `lsm-reads`): the tail scan borrows each entry instead of cloning its
-        // `Arc` (an atomic increment and decrement per entry, about 400 per point read), and
-        // rejects on the first eight bytes before a full comparison.
+        // Borrow each tail entry instead of cloning its `Arc` (avoiding an atomic increment and
+        // decrement per entry), and reject on the first eight bytes before a full comparison.
         let head = key.first_chunk::<8>();
         self.log
             .for_each_in(self.sealed, self.len, |(k, ts, owner)| {
@@ -348,8 +346,7 @@ impl KeyLogRoot {
     }
 
     /// Like [`KeyLogRoot::cursor`], but skips unsealed tail entries outside `[from, upper]`
-    /// before cloning or sorting (Phase 36: avoids cloning/sorting the whole tail on short
-    /// range scans).
+    /// before cloning or sorting (avoids cloning/sorting the whole tail on short range scans).
     pub fn cursor_bounded(&self, from: Bound<&[u8]>, upper: Bound<&[u8]>) -> KeyLogCursor {
         let mut tail_entries = Vec::new();
         if self.sealed < self.len {
@@ -384,8 +381,8 @@ impl KeyLogRoot {
         }
     }
 
-    /// Phase 55: a reverse cursor over entries in `[from, upper]`, yielding keys in descending
-    /// key order (and within each key, newest timestamp first).
+    /// A reverse cursor over entries in `[from, upper]`, yielding keys in descending key order
+    /// (and within each key, newest timestamp first).
     pub fn cursor_rev(&self, from: Bound<&[u8]>, upper: Bound<&[u8]>) -> KeyLogRevCursor {
         let mut tail_entries = Vec::new();
         if self.sealed < self.len {
@@ -470,8 +467,8 @@ impl KeyLogRoot {
         Some(MergedKeyRun { inputs, run })
     }
 
-    /// Heap bytes (Phase 13b: counted against the write buffer): the arena's slots, the keys
-    /// (with their `Arc` headers) and the runs' entries. An estimate from slot sizes, O(runs).
+    /// Heap bytes (counted against the write buffer): the arena's slots, the keys (with their
+    /// `Arc` headers) and the runs' entries. An estimate from slot sizes, O(runs).
     pub fn heap_bytes(&self) -> usize {
         let slot = std::mem::size_of::<crate::memtable::SetOnce<KeyEntry>>();
         let entry = std::mem::size_of::<KeyEntry>();
@@ -584,8 +581,8 @@ impl Iterator for KeyLogCursor {
     }
 }
 
-/// Phase 55: reverse cursor over a [`KeyLogRoot`], yielding `(key, ts, owner)` in
-/// `(key DESC, ts DESC)` order.
+/// Reverse cursor over a [`KeyLogRoot`], yielding `(key, ts, owner)` in `(key DESC, ts DESC)`
+/// order.
 pub struct KeyLogRevCursor {
     runs: Arc<[Arc<KeyRun>]>,
     tail: Box<[KeyEntry]>,

@@ -1,11 +1,9 @@
-//! The lock-hold invariant in CI (ADR-0019; Phase 10 spec, exit criterion 9; Phase 11 spec,
-//! exit criterion 8): over a workload that exercises every bounded operation on a table larger
-//! than 3 N rows, no hold outside the commit section reports more than N = 1 024 work items,
-//! for every lock class but `Commit`, and every commit-section install of the synchronous
-//! representations (handover tail, prune install) handles at most N items, each exercised. No
-//! executor; one phase commits from a second thread so handovers meet concurrent commits (ADR
-//! 0011: real threads in tests). Phase 25b (ADR-0035): the projection, its swaps (follower
-//! tails), tail seals and run-merge installs are deleted; a second index takes its place.
+//! The lock-hold invariant in CI (ADR-0019, ADR-0035): over a workload that exercises every
+//! bounded operation on a table larger than 3 N rows, no hold outside the commit section
+//! reports more than N = 1 024 work items, for every lock class but `Commit`, and every
+//! commit-section install of the synchronous representations (handover tail, prune install)
+//! handles at most N items, each exercised. No executor; one step commits from a second thread
+//! so handovers meet concurrent commits (ADR-0011: real threads in tests).
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
@@ -61,7 +59,7 @@ fn read_everything(tx: &rizzdb_txn::Txn<'_>) {
     tx.facet_counts(j).unwrap();
 }
 
-/// The `SyncStats` maxima of commit-section installs (Phase 11 spec, "Lock-hold invariant").
+/// The `SyncStats` maxima of commit-section installs (lock-hold invariant).
 #[derive(Debug, Default, Clone, Copy)]
 struct Installs {
     attach_records: u64,
@@ -140,7 +138,7 @@ fn under_commits(e: &Engine, ids: &[RowId]) {
                         break;
                     }
                     let mut tx = e.begin();
-                    // Phase 22: every other write is a patch (one read of the row).
+                    // Every other write is a patch (one read of the row).
                     if round % 2 == 0 {
                         tx.update(T, *id, row(k as i64, round)).unwrap();
                     } else {
@@ -191,7 +189,7 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     let validator = ShadowValidator::attach(&e).unwrap();
     e.create_table(items()).unwrap();
     // An idle table: written by the first checkpoint, carried forward by the second
-    // (Phase 13a: carried and dirty tables in one checkpoint).
+    // (carried and dirty tables in one checkpoint).
     let (idle, _) = e
         .create_table(TableDefInput {
             name: "idle".to_owned(),
@@ -248,7 +246,7 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     e.gc();
     read_everything(&e.begin_read_only());
     e.checkpoint().unwrap();
-    // Phase 14 exit criterion 8 (CI part): the capture decided the two attached indexes in the
+    // The capture decided the two attached indexes in the
     // commit section, one step per table and representation (the count of
     // decisions; that a step's cost does not depend on the data is checked by allocation
     // counts in `rizzdb-bench/tests/capture_bound.rs`, code review of item 5a, L1), with no
@@ -317,7 +315,7 @@ fn every_hold_outside_the_commit_section_is_bounded() {
     // items 6b–10, finding 6). `Catalog` reports 0 (asserted below): its holds are root-cell
     // loads and swaps. `Registry` work comes only from exclusions and revocations, which this workload
     // does not trigger: `registry_exclusions_report_full_batches` covers it. `Index` reports
-    // 0 since Phase 11 (item 7): its holds are root-cell clones and swaps (O(1)); its
+    // 0: its holds are root-cell clones and swaps (O(1)); its
     // commit-section installs are the `Installs` asserted above and in
     // `hot_row_index_prune_is_bounded`.
     for class in [LockClass::Authority, LockClass::Subscription] {
@@ -327,23 +325,18 @@ fn every_hold_outside_the_commit_section_is_bounded() {
             stats[&class].max_work
         );
     }
-    // Phase 20 (ADR-0023 decision 8): the durability leader's state is a leaf class with O(1)
+    // ADR-0023 decision 8: the durability leader's state is a leaf class with O(1)
     // holds (the sync point cell and the in-progress flag; the sync runs with no lock held):
     // listed, taken by every commit, and reporting no work.
     let durability = &stats[&LockClass::Durability];
     assert!(durability.count > 0, "the leader state was taken");
     assert_eq!(durability.max_work, 0);
-    // Phase 21 (exit 4): the catalog root cell replaces the store lock; loaded by every
+    // The catalog root cell replaces the store lock; loaded by every
     // transaction and engine accessor, it reports no work.
     let catalog = &stats[&LockClass::Catalog];
     assert!(catalog.count > 0, "the catalog cell was loaded");
     assert_eq!(catalog.max_work, 0);
-    assert_eq!(
-        LockClass::ALL.len(),
-        8,
-        "the ADR-0019 class list (Store replaced by Catalog in Phase 21; Projection deleted in \
-         Phase 25b)"
-    );
+    assert_eq!(LockClass::ALL.len(), 8, "the ADR-0019 lock class list");
 }
 
 /// With `work_batch = 7` every bounded operation of the authority and the indexes uses batches
@@ -362,7 +355,7 @@ fn a_lower_work_batch_bounds_every_batch() {
     }
 }
 
-/// Phase 11 exit criterion 8 (index prune installs): one row updated through 50 000 distinct
+/// Index prune installs: one row updated through 50 000 distinct
 /// indexed values under an old pin (every value also held by another row of the same 2^16
 /// chunk), then the pin released and GC run: every prune install handles at most N codes and
 /// copies at most `PRUNE_INSTALL_CONTAINERS` (64) containers, so the row is pruned across about
@@ -472,7 +465,7 @@ fn registry_exclusions_report_full_batches() {
     drop(txns);
 }
 
-/// Code review of Phase 13b item 8 (M1, M2): `Txn::scan_chunk` with a `max` above the engine's
+/// `Txn::scan_chunk` with a `max` above the engine's
 /// `work_batch` walks at most `work_batch` chains under one `Authority` hold on the reference
 /// authority (ADR-0019), so a chunk may stop early with `resume_after` set; the chunks still
 /// cover the table. `max == 0` is refused (its `resume_after` would read as the end of the
@@ -523,7 +516,7 @@ fn scan_chunk_is_clamped_to_the_work_batch() {
     }
 }
 
-/// Phase 21 item 5 (work bound for the new reads): on reference storage with `work_batch = 7`,
+/// Work bound for batched reads and cursors: on reference storage with `work_batch = 7`,
 /// a `get_many` of 5 000 ids, a key-range read and a projected, filtered `RowId` scan each walk
 /// at most 7 items per hold of the table's lock, and return the exact rows.
 #[test]
@@ -568,7 +561,7 @@ fn multi_get_and_cursors_are_bounded() {
     );
 }
 
-/// Phase 13b exit criterion 6 (item 6): with LSM tables (tiny memtables, so freezes, flushes,
+/// With LSM tables (tiny memtables, so freezes, flushes,
 /// memtable run merges and compactions run constantly, help included), checkpoints and a
 /// reopen, every hold outside the commit section reports at most N items for every class but
 /// `Commit`, and the `Lsm` class (the `install` mutex) records holds within the bound.
@@ -577,7 +570,7 @@ fn lsm_holds_are_bounded() {
     lsm_holds_bounded_with(true, rizzdb_txn::RowStorage::Lsm);
 }
 
-/// Phase 15 exit criterion 6: the same with a column-primary table (column blocks of at most 16
+/// The same with a column-primary table (column blocks of at most 16
 /// entries), columnar scans included.
 #[test]
 fn column_table_holds_are_bounded() {
@@ -671,14 +664,14 @@ fn read_everything_lsm(e: &Engine) {
     let all = rizzdb_core::KeyRange::all();
     assert_eq!(tx.scan_range(T, &all).unwrap().len(), ROWS as usize);
     assert!(tx.get_by_pk(T, &[Value::Int64(5)]).unwrap().is_some());
-    // Phase 15: a columnar scan (the column merge on column tables, chunks on others).
+    // A columnar scan (the column merge on column tables, chunks on others).
     let columns = tx
         .scan_table_columns(T, &[rizzdb_core::ColumnId::ZERO], &[])
         .unwrap();
     assert_eq!(columns.len(), ROWS as usize);
 }
 
-/// Phase 16 exit criterion 7: DDL between commits of an LSM and a column table (`ADD COLUMN`
+/// DDL between commits of an LSM and a column table (`ADD COLUMN`
 /// freezing a non-empty memtable into a new generation, `DROP COLUMN`, a rename), with
 /// flushes, compactions, checkpoints and a reopen: every hold but `Commit` stays within N.
 #[test]
@@ -750,7 +743,7 @@ fn ddl_holds_are_bounded() {
     }
 }
 
-/// Phase 22 (test plan, "Work bound"): `update_columns` reads its row once — one hold of the
+/// Work bound: `update_columns` reads its row once — one hold of the
 /// table's lock walking one item — however many slots it changes, and a second call on the
 /// same row reads the transaction's own write (no hold); on all three storages, an LSM read
 /// counted as its one root load (code review

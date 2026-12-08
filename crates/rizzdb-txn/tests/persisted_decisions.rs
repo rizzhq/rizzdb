@@ -1,11 +1,9 @@
-//! Phase 14 work item 5a: the checkpoint decisions for representations (exit
-//! criterion 2, decision table), the no-op rule, `checkpoint_flushing`, raises across
-//! incarnations (review finding 14-1, the epoch check), and WAL retention (exit criterion 4b:
-//! a disconnected representation releases the WAL at the next checkpoint; 4c: the WAL an
-//! attached representation holds back stays bounded). Since item 5b the representation files
-//! are real index files; their content is checked against the shadow state here and in
-//! `checkpoint.rs` (content equality). Phase 25b (ADR-0035): the representation `P` is a
-//! bitmap index on `k` in place of the projection `P (k, v)`.
+//! Checkpoint decisions for representations (decision table), the no-op rule,
+//! `checkpoint_flushing`, raises across incarnations (the epoch check), and WAL retention
+//! (a disconnected representation releases the WAL at the next checkpoint; the WAL an
+//! attached representation holds back stays bounded). Representation files are real index
+//! files whose content is checked against the shadow state here and in `checkpoint.rs`
+//! (content equality); `P` is a bitmap index on `k` (ADR-0035).
 
 #![allow(clippy::unwrap_used)]
 
@@ -290,7 +288,7 @@ fn the_no_op_rule_writes_a_newly_attached_representation() {
     let vfs = SimVfs::new(4);
     let (e, _t, _u) = fixture(&vfs, config(64 << 20));
     e.checkpoint().unwrap();
-    // Phase 26: installs are counted (an appended edit keeps the manifest's number).
+    // Installs are counted (an appended edit keeps the manifest's number).
     let n = e.checkpoint_stats().installs;
     e.checkpoint().unwrap();
     assert_eq!(e.checkpoint_stats().installs, n, "unchanged: no install");
@@ -461,7 +459,7 @@ fn the_wal_an_attached_representation_holds_stays_bounded() {
     rizzdb_model::seed::for_each_seed(3, |seed| {
         let small = bounded_run(seed, 8 << 10, 10);
         assert!(small.f < (8 << 10) / 2, "small file: {small:?}");
-        // Phase 25b: an index file on `k` holds a bitmap per key (about 40 bytes a row), so 60
+        // An index file on `k` holds a bitmap per key (about 40 bytes a row), so 60
         // rows give a file above `cwb / 2` that the 8 × `cwb` of writes still rewrite.
         let large = bounded_run(seed, 2 << 10, 60);
         assert!(large.f > (2 << 10) / 2, "file above cwb / 2: {large:?}");

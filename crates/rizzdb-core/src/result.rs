@@ -244,7 +244,7 @@ impl<'a> Iterator for Rows<'a> {
 
 impl ExactSizeIterator for Rows<'_> {}
 
-/// Phase 12 test plan U2–U4: result construction, logical equality and `Debug`, row views.
+/// Result construction, logical equality and `Debug`, and row views.
 #[cfg(test)]
 mod result_tests {
     use super::*;

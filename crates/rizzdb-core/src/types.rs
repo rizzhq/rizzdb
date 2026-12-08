@@ -1,11 +1,11 @@
 //! Data types and everything type-specific (ADR-0026: the one type-dispatch point).
 //!
 //! `DataType`, its physical mapping, the checks of values against a type, the type predicates,
-//! the aggregate result types and finishers, and parsing and display of the three Phase 22
-//! types (`Decimal`, `Date`, `Timestamp`). Every other module dispatches on [`PhysicalType`]
-//! (or [`Physical`]) or calls these functions; outside this file and `value.rs` (the `Value`
-//! definition) no non-test code names a `Decimal`, `Date` or `Timestamp` variant (ADR-0026
-//! decision 3, `cargo xtask check-disallowed`).
+//! the aggregate result types and finishers, and parsing and display of `Decimal`, `Date`, and
+//! `Timestamp`. Every other module dispatches on [`PhysicalType`] (or [`Physical`]) or calls
+//! these functions; outside this file and `value.rs` (the `Value` definition) no non-test code
+//! names a `Decimal`, `Date` or `Timestamp` variant (ADR-0026 decision 3,
+//! `cargo xtask check-disallowed`).
 
 use std::fmt;
 
@@ -31,7 +31,7 @@ const MAX_UNITS: i64 = POW10[MAX_DECIMAL_PRECISION as usize] - 1;
 
 /// The largest magnitude of a value of `Decimal(precision, scale)`: `10^precision − 1`;
 /// `None` for an invalid type (`precision` outside `1..=18` or `scale > precision`), which
-/// the variant's public fields let a caller build (Phase 30a item 7). Total.
+/// the variant's public fields let a caller build. Total.
 const fn max_units(precision: u8, scale: u8) -> Option<i64> {
     if precision >= 1 && precision <= MAX_DECIMAL_PRECISION && scale <= precision {
         Some(POW10[precision as usize] - 1)
@@ -288,9 +288,8 @@ impl fmt::Display for Decimal {
         }
         let width = usize::from(self.scale);
         let Some(div) = POW10.get(width) else {
-            // A scale above 18, which only `Value::from_physical` builds for an invalid type
-            // (Phase 30a batch B review, finding 1): every `i64` is below `10^19`, so the
-            // integer part is 0.
+            // A scale above 18, which only `Value::from_physical` builds for an invalid type:
+            // every `i64` is below `10^19`, so the integer part is 0.
             return write!(f, "{sign}0.{abs:0width$}");
         };
         let div = div.unsigned_abs();
@@ -473,7 +472,7 @@ impl DataType {
         }
     }
 
-    /// Phase 25a item A10b: for an `I64` type, the integers that are values of it, inclusive
+    /// For an `I64` type, the integers that are values of it, inclusive
     /// (`Value::try_from_physical(self, Physical::I64(v))` is `Some` exactly inside): all of
     /// `i64` for `Int64`, `±(10^p − 1)` units for `Decimal(p, s)`, the day and microsecond
     /// numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`. `None` for other types
@@ -563,8 +562,8 @@ impl DataType {
         self.is_key_type()
     }
 
-    /// Whether a bitmap-index position on a column of the type can be banded (Phase 24b, ADR
-    /// 0033 decision 3): `Int64`, `Decimal`, `Date`, `Timestamp`.
+    /// Whether a bitmap-index position on a column of the type can be banded (ADR-0033 decision
+    /// 3): `Int64`, `Decimal`, `Date`, `Timestamp`.
     pub fn is_bandable(self) -> bool {
         matches!(
             self,
@@ -1212,11 +1211,10 @@ mod tests {
         assert!(DataType::Date.is_valid() && dec(1, 0).is_valid());
     }
 
-    /// Phase 30a batch B review, finding 1: a decimal of a scale above 18 (which only
-    /// `Value::from_physical` builds, unchecked in release, for a hand-built invalid type)
-    /// displays instead of indexing `POW10` out of bounds; its integer part is 0, as every
-    /// `i64` is below `10^19`. In a release build the value is read back through
-    /// `from_physical` too (a debug build refuses it there).
+    /// A decimal of a scale above 18 (which only `Value::from_physical` builds, unchecked in
+    /// release, for a hand-built invalid type) displays instead of indexing `POW10` out of bounds;
+    /// its integer part is 0, as every `i64` is below `10^19`. In a release build the value is
+    /// read back through `from_physical` too (a debug build refuses it there).
     #[test]
     fn a_decimal_of_a_scale_above_18_displays() {
         let at = |units, scale| Decimal { scale, units }.to_string();
@@ -1240,16 +1238,16 @@ mod tests {
         }
     }
 
-    /// Phase 30a item 7: a `Decimal` type built by hand outside `1 ≤ p ≤ 18`, `s ≤ p` (the
-    /// variant's fields are public) admits no value and has no integer range, and the public
-    /// functions over it return their errors instead of indexing `POW10` out of bounds.
+    /// A `Decimal` type built by hand outside `1 ≤ p ≤ 18`, `s ≤ p` (the variant's fields are
+    /// public) admits no value and has no integer range, and the public functions over it return
+    /// their errors instead of indexing `POW10` out of bounds.
     #[test]
     fn an_invalid_decimal_type_panics_nowhere() {
         use crate::{Bands, Column, ColumnId, Key, ValueRange};
         use std::ops::Bound;
         let invalid = |precision, scale| DataType::Decimal { precision, scale };
-        // The `f64` path of an invalid scale (batch B review, finding 8): exact, as `10^19`,
-        // `2 × 10^19` and the one division are (in debug and release builds alike).
+        // The `f64` path of an invalid scale: exact, as `10^19`, `2 × 10^19` and the one division
+        // are (in debug and release builds alike).
         assert_eq!(invalid(19, 19).avg_finish(10, 2), 5e-19);
         for t in [
             invalid(19, 0),
@@ -1520,7 +1518,7 @@ mod tests {
         }
     }
 
-    /// Phase 22 item 5a: the limits of `try_from_physical`.
+    /// The limits of `try_from_physical`.
     #[test]
     fn try_from_physical_limits() {
         let d = dec(3, 1);
@@ -1571,8 +1569,8 @@ mod tests {
             prop_assert_eq!(t.parse_value(&text_of(&v)), Ok(v));
         }
 
-        /// Phase 22 item 5a: `try_from_physical` admits exactly the integers that are values
-        /// of the type (the storage decoders' check).
+        /// `try_from_physical` admits exactly the integers that are values of the type (the
+        /// storage decoders' check).
         #[test]
         fn try_from_physical_checks_the_range((t, _) in typed_value(), n in any::<i64>()) {
             let got = Value::try_from_physical(t, Physical::I64(n));

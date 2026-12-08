@@ -1,4 +1,4 @@
-//! Batch kernels (Phase 6 spec, "Operators"): three-valued filter evaluation with typed
+//! Batch kernels: three-valued filter evaluation with typed
 //! comparison kernels, and typed `COUNT`/`SUM` accumulation.
 
 use std::cmp::Ordering;
@@ -30,8 +30,7 @@ impl Layout<'_> {
 }
 
 /// Compares slot `i` with slot `j` of one column in the total value order (NULL first), equal
-/// to `col.get(i).cmp(&col.get(j))` without building values (Phase 12 spec, "Typed
-/// comparator").
+/// to `col.get(i).cmp(&col.get(j))` without building values.
 ///
 /// Validity first: no code or value of a NULL slot is read (a NULL slot's `Dict` code is
 /// unspecified). `Dict` codes below `dict.len()` compare as codes, which relies on the `Dict`
@@ -1085,9 +1084,9 @@ impl FxHasher {
 pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Group keys (one `Vec<Value>` per group, in first-seen order) and the group of each
-/// selected row. Each key column is grouped typed ([`assign`]: `Dict` codes, `Int64`, `Text`;
-/// Phase 7b spec) and several columns' groups are combined pairwise, so a key is built once
-/// per group, not per row.
+/// selected row. Each key column is grouped typed ([`assign`]: `Dict` codes, `Int64`, `Text`)
+/// and several columns' groups are combined pairwise, so a key is built once per group, not per
+/// row.
 #[cfg(test)]
 pub(crate) fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
     if columns.is_empty() {
@@ -1462,22 +1461,21 @@ fn assign_by<K>(
 
 #[cfg(feature = "testing")]
 thread_local! {
-    /// Phase 25 (item A0; spec "Executor", finding M12): the `Vec<Value>` group keys this
-    /// thread's aggregations built (test-only reading, `group_key_values`). Today a batch
-    /// builds one per local group (one per row for several key columns), and the aggregator
-    /// one more per new global group.
+    /// The `Vec<Value>` group keys this thread's aggregations built (test-only reading,
+    /// `group_key_values`). A batch builds one per local group (one per row for several key
+    /// columns), and the aggregator one more per new global group.
     static GROUP_KEY_VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(feature = "testing")]
 thread_local! {
-    /// Phase 25a item A9: the rows this thread's aggregations folded by the typed kernel
+    /// The rows this thread's aggregations folded by the typed kernel
     /// (test and measurement reading, `kernel_rows`).
     static KERNEL_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts `n` rows folded by the kernel (`KERNEL_ROWS`; a no-op without the `testing`
-/// feature, Phase 29a).
+/// feature).
 #[inline]
 pub(crate) fn count_kernel_rows(n: usize) {
     #[cfg(feature = "testing")]
@@ -1487,15 +1485,14 @@ pub(crate) fn count_kernel_rows(n: usize) {
 }
 
 /// **Test and measurement only:** the rows the calling thread's aggregations folded by the
-/// typed kernel so far (Phase 25a item A9).
+/// typed kernel so far.
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub fn kernel_rows() -> u64 {
     KERNEL_ROWS.with(std::cell::Cell::get)
 }
 
-/// Counts `n` group keys built (`GROUP_KEY_VALUES`; a no-op without the `testing` feature,
-/// Phase 29a).
+/// Counts `n` group keys built (`GROUP_KEY_VALUES`; a no-op without the `testing` feature).
 #[inline]
 pub(crate) fn count_group_keys(n: usize) {
     #[cfg(feature = "testing")]
@@ -1505,7 +1502,7 @@ pub(crate) fn count_group_keys(n: usize) {
 }
 
 /// **Test and measurement only:** the `Vec<Value>` group keys the calling thread's
-/// aggregations have built so far (Phase 25 spec, "Executor": `GROUP_KEY_VALUES`).
+/// aggregations have built so far (`GROUP_KEY_VALUES`).
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub fn group_key_values() -> u64 {
@@ -2062,7 +2059,7 @@ mod tests {
         );
     }
 
-    /// A random orderable column (Phase 12 test U6): kind 0 `Int64`, 1 `Float64` (NaN, ±0.0,
+    /// A random orderable column: kind 0 `Int64`, 1 `Float64` (NaN, ±0.0,
     /// ±inf), 2 `Bool`, 3 `Text`, 4 `Dict` over `b, d, f` (other strings are extras), 5 `Dict`
     /// over an empty dictionary (extras only). NULL slots get garbage payloads, `u32::MAX` codes
     /// for `Dict`.
@@ -2154,11 +2151,10 @@ pub(crate) const LANES: usize = 8;
 /// takes today's path from that row on (the Fx-map fallback was cut, spec note 9).
 pub(crate) const MAX_SPAN: usize = 65_536;
 
-/// Phase 25a item A9: the per-batch typed aggregation kernel's state (spec "Executor", "The
-/// per-batch typed aggregation kernel"). It serves `COUNT`, `SUM` and `AVG` over `I64` inputs
-/// with no `GROUP BY` or with one `I64` key, for batches without NULLs in the key and the
-/// aggregated columns whose every row is selected; every other batch takes today's per-row
-/// fold, and [`Kernel::merge`] adds this state to the groups at the end.
+/// The per-batch typed aggregation kernel's state. It serves `COUNT`, `SUM` and `AVG` over `I64`
+/// inputs with no `GROUP BY` or with one `I64` key, for batches without NULLs in the key and the
+/// aggregated columns whose every row is selected; every other batch takes the per-row fold, and
+/// [`Kernel::merge`] adds this state to the groups at the end.
 ///
 /// - **Typed slots.** A key's slot is `key − base` in arrays grown to cover the keys seen (at
 ///   most [`MAX_SPAN`] values; a key that would widen it further stops the kernel for the rest

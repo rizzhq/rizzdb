@@ -1,9 +1,8 @@
-//! Phase 25a item A5: the chunk cache, point reads and fetches over run format 2, and the
-//! cursors of compactions and GC rewrites (test plan "Cache and point reads"; the cursor and
-//! compaction tests moved from A4, review of A3–A4 M3). Point reads and fetches read the chunks
-//! they need (`CacheStats::chunks_read`), at computed positions in dense groups, by galloping
-//! or by a linear pass otherwise, across continuations; a compaction copies values by index,
-//! building no `Row`, and neither it nor a GC rewrite fills the cache.
+//! Tests for the chunk cache, point reads and fetches over run format 2, and the cursors of
+//! compactions and GC rewrites. Point reads and fetches read the chunks they need
+//! (`CacheStats::chunks_read`), at computed positions in dense groups, by galloping or by a
+//! linear pass otherwise, across continuations; a compaction copies values by index, building no
+//! `Row`, and neither it nor a GC rewrite fills the cache.
 
 #![allow(clippy::unwrap_used)]
 

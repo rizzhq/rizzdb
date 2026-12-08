@@ -1,4 +1,4 @@
-//! Deterministic little-endian binary encoding (Phase 1 spec, "Records and codec").
+//! Deterministic little-endian binary encoding for WAL records and values.
 //!
 //! Decoding is total: malformed input returns an error, never panics, and never allocates more
 //! than the input length allows.
@@ -13,18 +13,17 @@ use rizzdb_core::{
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 
-/// Record payload format version written by this binary (Phase 9 spec, "Payload"; format 3:
-/// Phase 22, ADR-0025; format 4: Phase 23, ADR-0029/ADR-0030; format 5: Phase 24b, ADR-0033, a
-/// bitmap `CreateIndex` with positions and bands; format 6: Phase 25b, ADR-0035, catalog change
-/// tags 1 and 7, a column projection's create and drop, invalid). It is the payload format of
-/// WAL segment format 6; the WAL reader refuses a frame of any other payload format with
-/// `Error::UnsupportedFormat` before decoding it (Phase 29a).
+/// Record payload format version written by this binary (format 3: ADR-0025; format 4:
+/// ADR-0029/ADR-0030; format 5: ADR-0033, bitmap `CreateIndex` with positions and bands;
+/// format 6: ADR-0035, catalog change tags 1 and 7 for removed column projections are invalid).
+/// It is the payload format of WAL segment format 6; the WAL reader refuses a frame of any
+/// other payload format with `Error::UnsupportedFormat` before decoding it.
 pub const FORMAT_VERSION: u8 = 6;
 /// Version of the record kinds' field layout, after the kind byte.
 pub const KIND_VERSION: u8 = 1;
-/// Version 2 of the catalog record kind (Phase 13b, "Storage kind in the catalog"): a
-/// `CreateTable` is followed by its storage kind (`1` reference, `2` LSM). Written only for a
-/// table stored as an LSM tree, so a database without LSM tables stays byte-identical to 13a's
+/// Version 2 of the catalog record kind: a `CreateTable` is followed by its storage kind
+/// (`1` reference, `2` LSM). Written only for a table stored as an LSM tree, so a database
+/// without LSM tables stays byte-identical to version 1
 /// (decided by agent judgment (delegated 2026-11-02)); the other catalog changes keep version 1
 /// and decode under either version.
 pub const CATALOG_KIND_VERSION_2: u8 = 2;
@@ -302,7 +301,7 @@ pub fn value_len(v: &Value) -> usize {
     }
 }
 
-/// The length [`put_row`] writes for `row`, without encoding it (Phase 10: retained and live
+/// The length [`put_row`] writes for `row`, without encoding it (retained and live
 /// bytes are measured in encoded sizes).
 pub fn row_len(row: &Row) -> usize {
     4 + row.values().iter().map(value_len).sum::<usize>()
@@ -323,7 +322,7 @@ pub fn arc_str_heap(len: usize) -> usize {
     (16 + len).next_multiple_of(8)
 }
 
-/// Walks one encoded value without allocating (Phase 21, lazy blocks): the tag, the lengths
+/// Walks one encoded value without allocating (for lazy blocks): the tag, the lengths
 /// and the fixed-size parts are checked as [`get_value`] checks them (canonical floats
 /// included); text is not checked for UTF-8 and JSON is not parsed. Returns the heap bytes
 /// the decoded value holds outside its slot (an `Arc<str>` per text and JSON value: exact,
@@ -520,7 +519,7 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
 }
 
 /// Decodes the values of `slots` of one encoded row that [`skip_row`] has walked (a lazy
-/// block's entry; Phase 21, projected decode): `out[i]` is slot `slots[i]`'s value, `None`
+/// block's entry, for projected decode): `out[i]` is slot `slots[i]`'s value, `None`
 /// for a slot the stored row does not have (stored under an older definition). The slots
 /// before the last one of `slots` are passed by their lengths and the ones after it are not
 /// read, so the cost follows the position of the columns read, not the row's width.
@@ -861,7 +860,7 @@ pub fn get_row_id(r: &mut Reader<'_>) -> DecodeResult<RowId> {
 /// The data-type tag of `Decimal`, after which [`put_data_type`] writes precision and scale.
 pub const DECIMAL_TYPE_TAG: u8 = 5;
 
-/// Encodes a data type (catalog records, the Phase 14 index files): a tag (0 `Int64`,
+/// Encodes a data type (catalog records and persisted index files): a tag (0 `Int64`,
 /// 1 `Float64`, 2 `Bool`, 3 `Text`, 4 `Json`, 5 `Decimal` followed by `precision: u8` and
 /// `scale: u8`, 6 `Date`, 7 `Timestamp`; ADR-0026 decision 7).
 pub fn put_data_type(w: &mut Writer, t: DataType) {
@@ -938,7 +937,7 @@ fn get_patch(r: &mut Reader<'_>, commit_ts: Timestamp) -> DecodeResult<MutationO
 }
 
 /// Encodes a table definition (without its storage kind, which only a version 2 catalog
-/// record carries). Phase 22 (ADR-0025): the primary key is `key_count: u8` (1–16), then the
+/// record carries). Per ADR-0025, the primary key is `key_count: u8` (1–16), then the
 /// key column ids (`u16` each).
 ///
 /// # Panics
@@ -996,10 +995,10 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
     w.u32(def.id.get());
     w.str(&def.name);
     w.u32(def.table.get());
-    // Phase 23 (payload format 4): the kind tag, then the kind's columns.
+    // Payload format 4+: the kind tag, then the kind's columns.
     match &def.kind {
         IndexKind::Bitmap { columns } => {
-            // Phase 24b (payload format 5): `count u8`, then per position `column u16 |
+            // Payload format 5+: `count u8`, then per position `column u16 |
             // band_count u8 (0: unbanded) | band_count × value`.
             w.u8(1);
             w.u8(u8::try_from(columns.len()).expect("a validated index has at most 16 columns"));
@@ -1117,8 +1116,8 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
 }
 
 /// The positions of a bitmap `CreateIndex` (structure only: 1 to 16 positions, value tags, and
-/// bounds by [`rizzdb_core::Bands::from_decoded`]'s type-free rules, Phase 29a; the catalog
-/// checks columns, types and the bounds' type, Phase 24b).
+/// bounds by [`rizzdb_core::Bands::from_decoded`]'s type-free rules; the catalog checks
+/// columns, types and the bounds' type).
 fn get_bitmap_columns(r: &mut Reader<'_>) -> DecodeResult<Vec<rizzdb_core::BitmapColumn>> {
     let n = r.u8()?;
     if n == 0 || usize::from(n) > rizzdb_core::MAX_BITMAP_COLUMNS {
@@ -1134,7 +1133,7 @@ fn get_bitmap_columns(r: &mut Reader<'_>) -> DecodeResult<Vec<rizzdb_core::Bitma
                 let bounds = (0..band_count)
                     .map(|_| get_value(r))
                     .collect::<DecodeResult<Vec<_>>>()?;
-                // Type-free rules here; the catalog checks the column type (Phase 29a).
+                // Type-free rules here; the catalog checks the column type.
                 Some(
                     rizzdb_core::Bands::from_decoded(bounds)
                         .map_err(|e| format!("band bounds of column {}: {e}", column.get()))?,
@@ -1240,9 +1239,9 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
 }
 
 /// Decodes a record payload of format [`FORMAT_VERSION`]; the whole input must be consumed. A
-/// payload of another format byte is an error (the WAL reader refuses one first, Phase 29a), and
-/// so is an unknown `kind_version`. Catalog change tags 1 and 7 (a column projection's create
-/// and drop, before Phase 25b) are invalid (ADR-0035 decision 5).
+/// payload of another format byte is an error (the WAL reader refuses one first), and
+/// so is an unknown `kind_version`. Catalog change tags 1 and 7 (removed column projections'
+/// create and drop) are invalid (ADR-0035 decision 5).
 pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
@@ -1300,7 +1299,7 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                     CatalogChange::CreateTable(def)
                 }
                 2 => CatalogChange::CreateIndex(get_index_def(&mut r)?),
-                // Phase 16: ALTER TABLE (structure only; `validate_meta` checks the change).
+                // ALTER TABLE (structure only; `validate_meta` checks the change).
                 3 => {
                     let table = TableId::new(r.u32()?);
                     let name = r.str()?;
@@ -1332,8 +1331,7 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                         column: ColumnId::new(r.u16()?),
                     },
                 },
-                // Phase 23 (ADR-0030): drops and readiness (structure only; `validate_meta`
-                // checks them).
+                // Drops and readiness (ADR-0030; structure only; `validate_meta` checks them).
                 6 => CatalogChange::DropIndex {
                     index: IndexId::new(r.u32()?),
                 },
@@ -1343,11 +1341,11 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                 9 => CatalogChange::DropTable {
                     table: TableId::new(r.u32()?),
                 },
-                // Phase 25b (ADR-0035 decision 5): a column projection's create (1) and drop
-                // (7) are no longer catalog changes.
+                // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
+                // are no longer catalog changes.
                 t @ (1 | 7) => {
                     return Err(format!(
-                        "invalid catalog change tag {t} (a column projection, before Phase 25b)"
+                        "invalid catalog change tag {t} (removed column projection, ADR-0035)"
                     ));
                 }
                 t => return Err(format!("invalid catalog change tag {t}")),
@@ -1438,7 +1436,7 @@ pub(crate) mod strategies {
             })
     }
 
-    /// A mutation of a record at `commit_ts`: a put, a delete or (Phase 22) a canonical patch
+    /// A mutation of a record at `commit_ts`: a put, a delete or a canonical patch
     /// (`0 < base_ts < commit_ts`, 1–3 strictly ascending slots), the latter only above 1.
     pub fn mutation(commit_ts: u64) -> impl Strategy<Value = RowMutation> {
         let patch = (
@@ -1509,7 +1507,7 @@ pub(crate) mod strategies {
                         }),
                     }
                 )),
-            // Phase 23: readiness and drops.
+            // Readiness and drops.
             (any::<u64>(), any::<u64>(), any::<u32>(), 0u8..2).prop_map(|(ts, cv, id, kind)| {
                 Record::Catalog(CatalogRecord {
                     commit_ts: Timestamp::new(ts),
@@ -1524,7 +1522,7 @@ pub(crate) mod strategies {
                     },
                 })
             }),
-            // Phase 16: the three schema changes.
+            // The three schema changes.
             (any::<u64>(), any::<u64>(), any::<u32>(), schema_change()).prop_map(
                 |(ts, cv, table, change)| Record::Catalog(CatalogRecord {
                     commit_ts: Timestamp::new(ts),
@@ -1538,12 +1536,12 @@ pub(crate) mod strategies {
         ]
     }
 
-    /// Phase 23: both index kinds (an ordered index with 0–16 columns: the codec checks
+    /// Both index kinds (an ordered index with 0–16 columns: the codec checks
     /// structure only).
     pub fn index_kind() -> impl Strategy<Value = IndexKind> {
         prop_oneof![
-            // Phase 24b: 1–16 positions, each unbanded or with 1–3 tagged bounds. Phase 29a:
-            // the bounds are strictly ascending values of one variant (`from_decoded`'s
+            // 1–16 positions, each unbanded or with 1–3 tagged bounds; the bounds are
+            // strictly ascending values of one variant (`from_decoded`'s
             // type-free rules; the catalog checks the column type).
             prop::collection::vec(
                 (
@@ -1768,7 +1766,7 @@ mod tests {
             let bytes = encode_record(&rec);
             prop_assert_eq!(&bytes, &encode_record(&rec.clone()));
             prop_assert_eq!(decode_record(&bytes).unwrap(), rec.clone());
-            // Phase 29a: any other payload format byte is rejected.
+            // Any other payload format byte is rejected.
             for other in [0u8, 1, 5, 7, 255] {
                 let mut bytes = bytes.clone();
                 bytes[0] = other;
@@ -1848,7 +1846,7 @@ mod tests {
         assert!(decode_record(&bytes).unwrap_err().contains("trailing"));
     }
 
-    /// Phase 22 item 3 (ADR-0026 decision 7): value tags 6 (`Decimal`: scale, units), 7
+    /// Value tags 6 (`Decimal`: scale, units), 7 (ADR-0026 decision 7),
     /// (`Date`: days `i32`), 8 (`Timestamp`: micros `i64`), and the data-type encoding (tag,
     /// then precision and scale for `Decimal`); out-of-range values and invalid decimal types
     /// are decode errors.
@@ -1985,7 +1983,7 @@ mod tests {
         assert_eq!(encode_record(&catalog), expected);
     }
 
-    /// Phase 22 item 7a (ADR-0025): a `CreateTable` with a composite key of new types encodes
+    /// A `CreateTable` with a composite key of new types (ADR-0025) encodes
     /// `key_count: u8`, then the key column ids (`u16` each), in key order; a key count of 0
     /// or above 16 is a decode error.
     #[test]
@@ -2041,7 +2039,7 @@ mod tests {
         }
     }
 
-    /// Phase 22 item 8a (ADR-0027; exit 5): a patch is mutation tag 2, `base_ts: u64`,
+    /// A patch (ADR-0027) is mutation tag 2, `base_ts: u64`,
     /// `count: u32`, then per slot `column: u16` and a value. The e-shop's stock decrement (one
     /// `Int64` slot) is a 36-byte mutation. Non-canonical patches are decode errors.
     #[test]
@@ -2101,10 +2099,9 @@ mod tests {
         assert!(bad(5, &[(1, 1), (1, 2)]).contains("strictly ascending"));
     }
 
-    /// Phase 16: `AlterTable` change tags 3 (add: table, column as in `put_table_def`,
-    /// default value), 4 (rename: table, slot u16, name), 5 (drop: table, slot u16), catalog
-    /// `kind_version` 1; a Phase 15 decoder, which knows tags 0–2, rejects them ("invalid
-    /// catalog change tag").
+    /// `AlterTable` change tags 3 (add: table, column as in `put_table_def`, default value),
+    /// 4 (rename: table, slot u16, name), 5 (drop: table, slot u16), catalog `kind_version` 1;
+    /// an older decoder that knows only tags 0–2 rejects them ("invalid catalog change tag").
     #[test]
     fn alter_table_golden_bytes() {
         let rec = |change| {
@@ -2171,7 +2168,7 @@ mod tests {
         );
     }
 
-    /// Phase 24b (exit 4): golden bytes of a bitmap `CreateIndex` with one position, seven
+    /// Golden bytes of a bitmap `CreateIndex` with one position, seven
     /// positions and banded `Decimal`, `Date` and `Timestamp` positions (written by hand), and
     /// the decoder's structural refusals: a count of 0 or 17 and an unknown value tag in a
     /// bound.
@@ -2275,7 +2272,7 @@ mod tests {
         );
     }
 
-    /// Phase 29a (criterion 6): a bitmap position's bounds that are not strictly ascending
+    /// A bitmap position's bounds that are not strictly ascending
     /// values of one variant fail at decode (the WAL reader's `WalCorrupted`), not at the
     /// catalog's check. A count of 0 is an unbanded position and a count is a `u8`, so an empty
     /// or a 256-entry list cannot be encoded (`Bands::from_decoded`'s own tests cover both).
@@ -2318,7 +2315,7 @@ mod tests {
         }
     }
 
-    /// Phase 23: golden bytes of the index kinds and of the three lifecycle changes (tags 6–8,
+    /// Golden bytes of the index kinds and of the three lifecycle changes (tags 6–8,
     /// `u32` id), and refusal of an unknown index kind.
     #[test]
     fn phase_23_catalog_golden_bytes() {
@@ -2352,7 +2349,7 @@ mod tests {
         let bitmap = rec(CatalogChange::CreateIndex(index(IndexKind::Bitmap {
             columns: vec![rizzdb_core::BitmapColumn::plain(ColumnId::new(5))],
         })));
-        // Phase 24b (payload format 5): count 1, column 5, no bands.
+        // Payload format 5+: count 1, column 5, no bands.
         let mut expected = def_head();
         expected.extend_from_slice(&[1, 1, 5, 0, 0]);
         assert_eq!(encode_record(&bitmap), expected);
@@ -2416,21 +2413,21 @@ mod tests {
             assert_eq!(encode_record(&record), expected);
             assert_eq!(decode_record(&expected), Ok(record));
         }
-        // Phase 25b (exit 11): tags 1 and 7, a column projection's create and drop in payload
-        // format 5, are invalid in payload format 6 (the WAL's corruption error).
+        // Tags 1 and 7 (removed column projection create/drop, ADR-0035) are invalid in
+        // payload format 6 (the WAL's corruption error).
         for tag in [1u8, 7] {
             let mut bytes = head(tag);
             bytes.extend_from_slice(&0x0102u32.to_le_bytes());
             assert_eq!(
                 decode_record(&bytes),
                 Err(format!(
-                    "invalid catalog change tag {tag} (a column projection, before Phase 25b)"
+                    "invalid catalog change tag {tag} (removed column projection, ADR-0035)"
                 ))
             );
         }
     }
 
-    /// Phase 29a: the payload's format byte is checked first (any value but 6 is an error the
+    /// The payload's format byte is checked first (any value but 6 is an error the
     /// WAL reader never lets through), then the record kind's `kind_version`.
     #[test]
     fn format_byte_and_kind_version() {
@@ -2458,11 +2455,11 @@ mod tests {
         );
     }
 
-    /// Phase 13b, "Storage kind in the catalog": an LSM table's `CreateTable` is written with
-    /// catalog `kind_version` 2 and its storage byte and round-trips; a reference table's stays
+    /// Storage kind in the catalog: an LSM table's `CreateTable` is written with catalog
+    /// `kind_version` 2 and its storage byte and round-trips; a reference table's stays
     /// version 1 and byte-identical; a version 1 record decodes as the reference authority; a
     /// version 2 record with a reference byte is accepted, an unknown byte rejected, and
-    /// version 2 of a commit record stays unknown. Phase 15: a column-primary table (byte 3)
+    /// version 2 of a commit record stays unknown. A column-primary table (byte 3) also
     /// round-trips.
     #[test]
     fn create_table_records_the_storage_kind() {
@@ -2497,7 +2494,7 @@ mod tests {
         let mut explicit = lsm.clone();
         *explicit.last_mut().unwrap() = 1;
         assert_eq!(decode_record(&explicit), Ok(rec(TableStorage::Reference)));
-        // Phase 15: tag 3 is a column-primary table and round-trips; 4 is unknown.
+        // Tag 3 is a column-primary table and round-trips; 4 is unknown.
         let column = encode_record(&rec(TableStorage::Column));
         assert_eq!(column[2], CATALOG_KIND_VERSION_2);
         assert_eq!(*column.last().unwrap(), 3);

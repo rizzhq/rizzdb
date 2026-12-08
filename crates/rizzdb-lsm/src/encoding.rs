@@ -1,7 +1,6 @@
-//! Column chunk encodings of run format 2 (Phase 25 spec, "Encodings" and "Data formats"; ADR
-//! 0034 decisions 4–5; item A3): one slot's values in one row group, written by
-//! [`encode_slot`] and read in place by [`ValueChunk`], and the FOR-packed key arrays
-//! ([`PackedU64`]).
+//! Column chunk encodings of run format 2 (ADR-0034 decisions 4–5): one slot's values in one
+//! row group, written by [`encode_slot`] and read in place by [`ValueChunk`], and the FOR-packed
+//! key arrays ([`PackedU64`]).
 //!
 //! A value chunk is `encoding u8 | nulls u8 | [validity bitmap(puts)] | data | crc32c u32`, its
 //! data over the `q` non-NULL puts:
@@ -13,7 +12,7 @@
 //! | 3 | BOOL | `Bool` | `bitmap(q)` |
 //! | 4 | DICT | `I64`, `Text`, `Json` | `k u32` \| entries \| `width u8` \| `packed(q codes)` |
 //! | 5 | PLAIN | `Text`, `Json` | `FOR_u64(q + 1)` offsets \| bytes |
-//! | 6 | RLE | `I64`, `Bool` | item A8; refused (G6) until then |
+//! | 6 | RLE | `I64`, `Bool` | unimplemented; refused (G6) |
 //!
 //! `FOR_u64(n) = base u64 | width u8 | packed(n values of v − base)`, LSB first, padding bits 0;
 //! `FOR_i64` is `FOR_u64` of `v XOR 2^63` (order-preserving). DICT entries are `FOR_i64(k)`
@@ -21,7 +20,7 @@
 //! one used; codes are `width_of(k − 1)` bits. With `q = 0` a slot uses its type's base encoding
 //! (FOR, FLOAT, BOOL, PLAIN) with empty data.
 //!
-//! **Checks** (decision 5; findings H4, R2-H1, R2-L4). A chunk is built [`Checked::Structural`]
+//! **Checks** (ADR-0034 decision 5). A chunk is built [`Checked::Structural`]
 //! (G1, G6, G7 and G8 widths and lengths, G9 ends, G11, G14: every access is in bounds) or
 //! [`Checked::Full`] (every rule G6–G12). Every value handed out is checked (G8 code, G9
 //! offsets, G12, and G16: `base + delta` with checked addition). A [`FusedCheck`] folds a
@@ -2344,10 +2343,10 @@ impl ValueChunk {
             None => false,
         };
         let end = r.end;
-        // Phase 29a: the parts in place; the column is checked (debug builds) before each return.
+        // Mutate the column parts in place; debug builds verify the column before each return.
         let (data, validity) = out.raw_parts_mut();
-        // Phase 25a item A10 (decision 18, the one lever): a FOR slot without NULLs unpacks
-        // word-wise, one unaligned 8-byte load per value instead of a loop over its bytes.
+        // A FOR slot without NULLs unpacks word-wise, one unaligned 8-byte load per value
+        // instead of a loop over its bytes.
         if self.validity.is_none()
             && let (Data::For(h), ColumnVec::Int64(v)) = (&self.data, &mut *data)
         {
@@ -2923,13 +2922,13 @@ impl ValueChunk {
         self.validity.is_none() && matches!(self.data, Data::For(_))
     }
 
-    /// Phase 27 item 27a/2 (lever L1, the code-domain filter): over slots `r` of a FOR slot
-    /// without NULLs ([`ValueChunk::selects_i64`]), appends to `kept` the offset `i − r.start`
-    /// of every slot whose value lies in `lo..=hi`, and the value to `out`, in one pass of the
-    /// word-wise unpack: no decoded column of the range. Every value is checked and folded
-    /// into `fused` exactly as by [`ValueChunk::decode_range`]. The bounds are compared in the
-    /// code domain: rebased once against the base, a delta `d` passes iff
-    /// `d − dlo ≤ dhi − dlo` (unsigned), since the bias keeps the order of `i64`.
+    /// Code-domain filter: over slots `r` of a FOR slot without NULLs
+    /// ([`ValueChunk::selects_i64`]), appends to `kept` the offset `i − r.start` of every slot
+    /// whose value lies in `lo..=hi`, and the value to `out`, in one pass of the word-wise
+    /// unpack: no decoded column of the range. Every value is checked and folded into `fused`
+    /// exactly as by [`ValueChunk::decode_range`]. The bounds are compared in the code domain:
+    /// rebased once against the base, a delta `d` passes iff `d − dlo ≤ dhi − dlo` (unsigned),
+    /// since the bias keeps the order of `i64`.
     ///
     /// # Errors
     ///
@@ -2952,7 +2951,7 @@ impl ValueChunk {
             "slots {r:?} of {}",
             self.puts
         );
-        // Phase 29a: the parts in place; the column is checked (debug builds) before the return.
+        // Mutate the column parts in place; debug builds verify the column before the return.
         let (data, validity) = out.raw_parts_mut();
         let (Some(Data::For(h)), ColumnVec::Int64(v)) =
             (self.selects_i64().then_some(&self.data), data)
@@ -2970,8 +2969,7 @@ impl ValueChunk {
         let (blo, bhi) = (bias(lo), bias(hi));
         let dlo = blo.saturating_sub(h.base);
         let result = match bhi.checked_sub(h.base) {
-            // `dlo ≤ dhi` iff `lo ≤ hi` (the bias keeps the order; Phase 30a item 1: the one
-            // guard of the two equivalent ones).
+            // `dlo ≤ dhi` iff `lo ≤ hi` (the bias preserves order).
             Some(dhi) if dlo <= dhi => {
                 let span = dhi - dlo;
                 // Without a branch per value: each value is written past the kept ones, and
@@ -4197,7 +4195,7 @@ impl ValueChunk {
         {
             return self.gather_for(h, sel, out);
         }
-        // Phase 29a: the parts in place; the column is checked (debug builds) before the return.
+        // Mutate the column parts in place; debug builds verify the column before the return.
         let (data, validity) = out.raw_parts_mut();
         let mut result = Ok(());
         for &i in sel {

@@ -1,31 +1,27 @@
-//! `rizzdb-memory [--rows N]`: V4 (Phase 7 spec, "Memory (V4)"). Live heap bytes from a counting
-//! global allocator, minus the simulated file system's bytes, after each stage.
+//! `rizzdb-memory [--rows N]`: V4 memory measurement. Live heap bytes from a counting global
+//! allocator, minus the simulated file system's bytes, after each stage.
 //!
 //! `rizzdb-memory larger-than-memory --dir D [--budget-mib 64] [--data-mib 256] [--seconds 300]
 //! [--commit-rate R] [--seed X] [--representations] [--ordered] [--storage lsm|column]`: the
-//! Phase 13b 4× memory run ([`rizzdb_bench::ltm`]; `--ordered`: Phase 23's ordered index).
+//! 4× larger-than-memory run ([`rizzdb_bench::ltm`]; `--ordered` adds an ordered index).
 //!
 //! `rizzdb-memory oversized-reopen --dir D [--written-budget-mib 1024] [--budget-mib 64]
 //! [--wal-mib 128]`: the replay heap peak of a reopen with segments above the budget's cap.
 //!
-//! `rizzdb-memory build-transient [--rows N]`: the Phase 14 item 1 self-test. The handover
-//! build of the `items` index on `category` in an otherwise idle engine with no executor, at
-//! `N / 4` and `N` rows (default 200 000); the counting allocator keeps the live heap's peak
-//! during the build (ADR-0028). Asserts that the build's transient heap (peak minus the heap
-//! once attached) stays within two measured scan chunks plus, for a column-primary `items`
-//! (`RIZZDB_STORAGE=column`), the row groups its scan cursors hold outside the cache (Phase 25a
-//! item A5: measured per cursor, one per level-0 run and one per non-empty deeper level), and
-//! that its transient does not grow with `N` beyond the bound's growth. Phase 25b (ADR-0035):
-//! the projection builds (`items (id, category, value)` and the high-cardinality Text
-//! `tags (id, name)`) are deleted with projections.
+//! `rizzdb-memory build-transient [--rows N]`: transient-heap self-test. The handover build of
+//! the `items` index on `category` in an otherwise idle engine with no executor, at `N / 4` and
+//! `N` rows (default 200 000); the counting allocator keeps the live heap's peak during the build
+//! (ADR-0028). Asserts that the build's transient heap (peak minus the heap once attached) stays
+//! within two measured scan chunks plus, for a column-primary `items` (`RIZZDB_STORAGE=column`),
+//! the row groups its scan cursors hold outside the cache (measured per cursor, one per level-0
+//! run and one per non-empty deeper level), and that its transient does not grow with `N` beyond
+//! the bound's growth. Per ADR-0035, projection builds are deleted with projections.
 //!
-//! `rizzdb-memory rep-bytes [--rows N]`: the Phase 14 item 5b self-test of
-//! `Engine::representation_bytes`. In an otherwise idle engine with no executor and `N` loaded
-//! `items` rows (default 100 000) and `N` `tags` rows (every name distinct), builds the index
-//! on `category` and the index on `tags.name`
-//! (high-cardinality Text, code review of item 5b, L3) through the handover; for each, the
-//! growth of the reported total equals the live-heap growth the counting allocator saw over
-//! the build within ±25 % (Phase 25b: the projection's build is deleted).
+//! `rizzdb-memory rep-bytes [--rows N]`: self-test of `Engine::representation_bytes`. In an
+//! otherwise idle engine with no executor and `N` loaded `items` rows (default 100 000) and `N`
+//! `tags` rows (every name distinct), builds the index on `category` and the index on `tags.name`
+//! (high-cardinality Text) through the handover; for each, the growth of the reported total equals
+//! the live-heap growth the counting allocator saw over the build within ±25 %.
 //!
 //! `rizzdb-memory --workload S [--rows N]`: runs the correctness workload for `S` seconds and
 //! samples live heap and simulated file system bytes every 30 s, to tell heap growth from
@@ -105,8 +101,8 @@ fn peak_during<T>(f: impl FnOnce() -> T) -> (i128, T) {
     (i128::try_from(GLOBAL.peak()).expect("fits"), out)
 }
 
-/// The `tags(id Int64 PK, name Text NOT NULL)` table of `rep-bytes`: one distinct name per
-/// row (a high-cardinality Text index, code review of Phase 14 item 5b, L3).
+/// The `tags(id Int64 PK, name Text NOT NULL)` table of `rep-bytes`: one distinct name per row
+/// (a high-cardinality Text index).
 const TAGS: TableId = TableId::new(1);
 
 /// Creates the [`TAGS`] table (after `items`).
@@ -168,13 +164,12 @@ fn max_chunk(engine: &Engine, table: TableId, work_batch: usize) -> i128 {
     }
 }
 
-/// Phase 25a item A5: the heap of the row groups `table`'s scan cursors may hold at once,
-/// outside the block cache. A row-read run cursor over a format-2 row tree holds one group
-/// built from the cached chunks (its row keys and the row it is on; spec "Row cursors over
-/// format 2"), which the warm-up scan cannot keep out of a build's transient. A merge has one
-/// cursor per level-0 run and one per non-empty deeper level; each is charged the largest peak
-/// a real `RunCursor::seek` walk over one run reached, every row touched, with the run's chunks
-/// already cached. 0 for entries runs, whose blocks are cached.
+/// The heap of the row groups `table`'s scan cursors may hold at once, outside the block cache. A
+/// row-read run cursor over a format-2 row tree holds one group built from the cached chunks (its
+/// row keys and the row it is on), which the warm-up scan cannot keep out of a build's transient.
+/// A merge has one cursor per level-0 run and one per non-empty deeper level; each is charged the
+/// largest peak a real `RunCursor::seek` walk over one run reached, every row touched, with the
+/// run's chunks already cached. 0 for entries runs, whose blocks are cached.
 fn cursor_groups(engine: &Engine, table: TableId) -> i128 {
     let (Ok(runs), Some(status)) = (engine.lsm_row_runs(table), engine.lsm_status(table)) else {
         return 0;
@@ -319,7 +314,7 @@ fn rep_bytes(rows: i64) -> bool {
 }
 
 fn main() {
-    // Phase 29a (criterion 5): the build and its effective settings head every run.
+    // The build and its effective settings head every run.
     println!("{}", rizzdb_bench::build_header());
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| {
@@ -459,7 +454,7 @@ fn main() {
     let heap = |vfs: &SimVfs| live() - base - vfs.heap_bytes() as i128;
     let row_store = heap(&vfs);
     let wait = Duration::from_secs(600);
-    // Phase 25b (ADR-0035): no projection stage.
+    // ADR-0035: no projection stage.
     engine
         .create_index("items_category", ITEMS, ColumnId::new(1))
         .expect("index");

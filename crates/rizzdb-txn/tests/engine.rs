@@ -1,4 +1,4 @@
-//! Engine unit tests (Phase 2 spec, work items 3–4).
+//! Engine unit tests.
 
 #![allow(clippy::unwrap_used)]
 
@@ -51,7 +51,7 @@ fn config() -> EngineConfig {
 }
 
 /// Tests of the reference authority's physical GC and chunking (version counts, GC steps per
-/// hold) pin it (Phase 13b item 7).
+/// hold) pin it.
 fn reference() -> EngineConfig {
     EngineConfig {
         row_storage: rizzdb_txn::RowStorage::Reference,
@@ -71,8 +71,8 @@ fn engine(vfs: &SimVfs) -> (Engine, TableId) {
     (e, t)
 }
 
-/// Phase 22 review (M2): a key its column's type does not admit (another P0 type, a new
-/// type, NULL) is `TypeMismatch` on reference and LSM tables, never a panic in the key
+/// A key its column's type does not admit (wrong type or NULL) is
+/// `TypeMismatch` on reference and LSM tables, never a panic in the key
 /// encoding.
 #[test]
 fn get_by_pk_rejects_keys_of_another_type() {
@@ -97,7 +97,7 @@ fn get_by_pk_rejects_keys_of_another_type() {
                 "{key:?}, lsm {lsm}"
             );
         }
-        // Phase 22: NULL and a key of another arity (`Key::encode`'s errors).
+        // NULL and a key of another arity (`Key::encode`'s errors).
         assert_eq!(
             tx.get_by_pk(t, &[Value::Null]),
             Err(Error::NullViolation {
@@ -437,7 +437,7 @@ fn scan_range_edges_and_overlay() {
             .len(),
         4
     );
-    // Phase 22: bounds are checked when the range is encoded (`KeyRange::from_values`).
+    // Bounds are checked when the range is encoded (`KeyRange::from_values`).
     let def = tx.table_def(t).unwrap();
     assert_eq!(
         KeyRange::from_values(&def, Included(&[Value::Null]), Unbounded),
@@ -628,9 +628,9 @@ fn engine_with_thread_executor_shuts_down_cleanly() {
     assert!(executor.panics().is_empty());
 }
 
-/// Phase 8 exit criterion 5: per lock class, holds, the maximum hold and the maximum work per
-/// hold are recorded (GC rows, keep-set rows); nothing with recording off. Since Phase 10, holds
-/// inside the commit section report no work.
+/// Per lock class, holds, the maximum hold and the maximum work per hold are recorded (GC
+/// rows, keep-set rows); nothing is recorded with recording off. Holds inside the commit
+/// section report no work.
 #[test]
 fn lock_stats_cover_every_class() {
     use rizzdb_txn::LockClass;
@@ -684,7 +684,7 @@ fn lock_stats_cover_every_class() {
     }
 }
 
-/// Phase 10 (part of exit criterion 9): with `work_batch = 7`, reads and builds hold the
+/// With `work_batch = 7`, reads and builds hold the
 /// authority lock for at most 7 items: chunked scans, key ranges, point and key reads.
 #[test]
 fn chunked_reads_respect_work_batch() {
@@ -726,7 +726,7 @@ fn chunked_reads_respect_work_batch() {
     assert_eq!(authority.max_work, 7, "full chunks of 7");
 }
 
-/// Phase 10 item 4: authority GC runs in steps of at most `work_batch` change-list entries,
+/// Authority GC runs in steps of at most `work_batch` change-list entries,
 /// one hold each, and a complete pass reclaims everything below the horizon.
 #[test]
 fn gc_steps_respect_work_batch() {
@@ -769,7 +769,7 @@ fn gc_steps_respect_work_batch() {
     );
 }
 
-/// Code review of Phase 13b items 2a, 2b and 8 (L2): a commit that fails in validation
+/// A commit that fails in validation
 /// attributes its section time to `validate`, not to `publication`.
 #[test]
 fn a_failed_validation_is_validate_time_in_the_anatomy() {
@@ -802,7 +802,7 @@ fn a_failed_validation_is_validate_time_in_the_anatomy() {
     );
 }
 
-/// Phase 20 (ADR-0023 decisions 1 and 4): an `Async` commit returns visible (read-your-writes)
+/// ADR-0023 decisions 1 and 4: an `Async` commit returns visible (read-your-writes)
 /// but possibly not durable; `assigned_ts` covers it; `Engine::sync` makes it durable and
 /// returns `durable_ts`; a `Sync` commit returns durable; DDL drains.
 #[test]
@@ -860,7 +860,7 @@ fn async_commits_are_visible_and_sync_makes_them_durable() {
     );
 }
 
-/// Phase 20 (ADR-0023 decisions 2.3 and 6): a failed sync poisons; the commit's outcome is
+/// ADR-0023 decisions 2.3 and 6: a failed sync poisons; the commit's outcome is
 /// unknown (its record is in the WAL), `durable_ts` never rises again, `Engine::sync` and later
 /// commits fail, and recovery opens.
 #[test]
@@ -906,7 +906,7 @@ fn frame_offsets(data: &[u8]) -> Vec<usize> {
     out
 }
 
-/// Code review of Phase 20, finding 1d: bit rot in the final synced group of the last segment
+/// Bit rot in the final synced group of the last segment
 /// (no later frame protects it) is not detected as corruption; recovery reports it as frames
 /// lost after a tear in its open result (`RecoveryReport::lost_after_tear`, `torn_tail`). A
 /// clean close seals the segment, after which the same damage is `WalCorrupted`.
@@ -955,7 +955,7 @@ fn bit_rot_in_the_final_synced_group_is_reported_at_open() {
     ));
 }
 
-/// Phase 20 item 4: preallocated WAL segments on real files (`StdVfs`, a background executor
+/// Preallocated WAL segments on real files (`StdVfs`, a background executor
 /// preparing spares): commits roll over many segments, and the database reopens with all of
 /// them, also after a clean close.
 #[cfg(unix)]
@@ -993,7 +993,7 @@ fn preallocated_segments_on_real_files() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Phase 20 item 4: a spare segment survives checkpoint cleanup (which deletes temporary
+/// A spare segment survives checkpoint cleanup (which deletes temporary
 /// files) and becomes the next segment; preallocation forced on `SimVfs` without an executor
 /// (`maintain_storage` prepares the spare).
 #[test]
@@ -1021,7 +1021,7 @@ fn spare_segments_survive_checkpoints() {
     assert_eq!(e.visible_ts(), last);
 }
 
-/// Phase 22 item 0: `wal_appended_bytes` grows by exactly the WAL frames a commit appends (the
+/// `wal_appended_bytes` grows by exactly the WAL frames a commit appends (the
 /// `SimVfs` bytes under `wal-`), and a read-only transaction appends nothing.
 #[test]
 fn wal_appended_bytes_count_commit_frames() {

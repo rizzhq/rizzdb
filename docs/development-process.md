@@ -60,10 +60,10 @@ created rarely and keep 4-digit sequential IDs, checking `origin/main` before al
 number.
 
 A code comment says why the code is so and cites a decision (`ADR-NNNN`) or a rule, not the
-issue or phase that wrote it: that history is in `git blame` and the commit's issue. Existing
-`Phase N` and `ISS-XXXX` references in code stay; `cargo xtask check-disallowed` fails on a
-new one in `crates/` or `tests/`, on a reference to a record or phase that does not exist, and
-on the old forms (an ADR number after a space, an issue as a hash and its number).
+issue or phase that wrote it: that history is in `git blame` and the commit's issue.
+`cargo xtask check-disallowed` fails on any `Phase N` or `ISS-XXXX` reference in Rust under
+`crates/` or `tests/`, on a reference to a record or phase that does not exist, and on the old
+forms (an ADR number after a space, an issue as a hash and its number).
 
 ### Issue workflow
 

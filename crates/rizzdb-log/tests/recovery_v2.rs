@@ -1,8 +1,8 @@
-//! Recovery v2 at log level (Phase 13a item 4; exit criteria 3–6 for `rizzdb-log`): the
-//! recovery matrix on `FixtureBuilder` fixtures (components at different points), replay
-//! contiguity and history checks, row-level and commit-context validation, the operator option
-//! (`StopBefore`) with a crash at every operation of its recovery, the pre-replay lease, orphans
-//! with a newer manifest, and the format check (Phase 29a: a manifest, segment or payload of
+//! Recovery v2 at log level: the recovery matrix on `FixtureBuilder` fixtures (components at
+//! different points), replay contiguity and history checks, row-level and commit-context
+//! validation, the operator option (`StopBefore`) with a crash at every operation of its
+//! recovery, the pre-replay lease, orphans with a newer manifest, and the format check (a
+//! manifest, segment or payload of
 //! another format, and manifest-less directories that hold data) at `open` and `create`, which
 //! remove no file.
 
@@ -138,7 +138,7 @@ fn commit(ts: u64, version: u64, mutations: Vec<RowMutation>) -> Record {
 }
 
 /// 18 records over three tables and two indexes (the matrix history): t0 at 1, t1 at 4, index
-/// 0 on t0 at 7, index 1 on t1 at 11 (a projection before Phase 25b), t2 at 13.
+/// 0 on t0 at 7, index 1 on t1 at 11, t2 at 13.
 fn history() -> Log {
     let mut log = Log::default();
     log.table(); // 1
@@ -353,7 +353,7 @@ fn matrix() -> Vec<Case> {
             replayed: 0,
             torn: false,
         },
-        // Phase 14: persisted derived entries hold the WAL; a `MirroredDurable` (no derived
+        // Persisted derived entries hold the WAL; a `MirroredDurable` (no derived
         // components) replays from their point, skips every record its tables hold, and its
         // re-persist turns them `rebuild-required` and deletes their files.
         Case {
@@ -726,7 +726,7 @@ fn stop_before_repersists_a_lagging_table_before_the_quarantine() {
     assert_eq!(db.state(), &model(&records, 18));
 }
 
-/// Phase 30a item 4: a torn tail driven through `plan` → `replay` → `finish` without the
+/// A torn tail driven through `plan` → `replay` → `finish` without the
 /// re-persist is refused (`Unsupported`) before `finish` creates the next segment. Without the
 /// check, `finish` returned `Ok` and the next open failed with `WalCorrupted`: the torn
 /// segment the replay still needs was then followed by the fresh one.
@@ -756,7 +756,7 @@ fn finish_refuses_a_torn_tail_its_manifest_does_not_cover() {
     assert_eq!(list_segments(&vfs).unwrap(), segments, "no segment created");
 }
 
-/// Phase 30a item 4: a torn tail with nothing replayed, where the full-state driver's write is
+/// A torn tail with nothing replayed, where the full-state driver's write is
 /// a no-op (every component already at the recovered point): the recovery succeeds and leaves
 /// a manifest this process made durable (a loaded one is not known durable).
 #[test]
@@ -1061,7 +1061,7 @@ fn a_file_above_the_lease_is_left_by_the_recovery_that_finds_it() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The format check (Phase 29a): one check per kind, no refusal weakened
+// The format check: one check per kind, no refusal weakened
 // ---------------------------------------------------------------------------------------------
 
 /// Every file of the directory with its content.
@@ -1151,7 +1151,7 @@ fn assert_refused_by_both(
 /// The manifest format bytes of the table test: every older one, and newer ones.
 const OTHER_MANIFEST_FORMATS: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 255];
 
-/// Phase 29a, table row 1 (log level): the newest manifest's format byte patched to 1–7, 9 or
+/// Format check (manifest): the newest manifest's format byte patched to 1–7, 9 or
 /// 255 (CRC left invalid), or to 0 with a valid CRC over the whole file, alone or above an
 /// older valid manifest, is `UnsupportedFormat` at `open` (never a fallback to the older
 /// manifest, never a torn file); `create` says `DatabaseExists` for an older format and returns
@@ -1214,14 +1214,13 @@ fn torn_byte_7_0_manifests(real: &[u8]) -> Vec<(String, Vec<u8>)> {
     cases
 }
 
-/// Phase 29a, table row 2 (log level; the contract change of 2026-11-26): a manifest whose
-/// byte 7 is 0 keeps the CRC-first rule of formats 0–7, so a torn one is a torn file as before
-/// the phase. Above a valid manifest it is skipped: `open` recovers the state it recovers
-/// without it, twice, and `create` says `DatabaseExists`. Alone, the directory gets the
-/// pre-phase outcome: with the WAL's data, `ManifestMissing` at `open` and `DatabaseExists` at
-/// `create`, nothing changed; with no data (a header-only segment and `<1>.sys`),
-/// `NotADatabase` at `open`, nothing changed, and `create` removes the leftovers (the torn
-/// manifest among them) and bootstraps.
+/// Format check (manifest byte 7 = 0): a manifest whose byte 7 is 0 keeps the CRC-first
+/// rule of formats 0–7, so a torn one is a torn file. Above a valid manifest it is skipped:
+/// `open` recovers the state it recovers without it, twice, and `create` says `DatabaseExists`.
+/// Alone, the directory gets the manifest-less outcome: with the WAL's data, `ManifestMissing`
+/// at `open` and `DatabaseExists` at `create`, nothing changed; with no data (a header-only
+/// segment and `<1>.sys`), `NotADatabase` at `open`, nothing changed, and `create` removes the
+/// leftovers (the torn manifest among them) and bootstraps.
 #[test]
 fn a_torn_manifest_whose_format_byte_is_0_is_a_torn_file() {
     let real = {
@@ -1281,7 +1280,7 @@ fn a_torn_manifest_whose_format_byte_is_0_is_a_torn_file() {
     }
 }
 
-/// Phase 29a, the manifest-less rows (log level): without a valid manifest, a directory that
+/// Format check (manifest-less directories): without a valid manifest, a directory that
 /// holds data is `ManifestMissing` at `open` (no per-format error any more) and
 /// `DatabaseExists` at `create`, and neither changes anything: a P0 checkpoint name above
 /// timestamp 0, a `.seg` leftover, a P0 segment (format byte 1) with frames or a torn first
@@ -1388,7 +1387,7 @@ fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
         if f == file && *k == kind && *n == u32::from(found))
 }
 
-/// Phase 29a, the WAL rows under a current manifest (log level): the only (frameless) segment,
+/// Format check (WAL segments under a current manifest): the only (frameless) segment,
 /// header-only or with a zero tail to the segment size (a preallocated one), or a later one
 /// whose header is patched to format 2–5, 7 or 255 (CRC recomputed), and a segment whose byte 7
 /// is 1 (header-only, with a zero tail, or with frames), are `UnsupportedFormat` at `plan` and
@@ -1503,8 +1502,8 @@ fn patch_format(data: &mut [u8], found: u8) {
     }
 }
 
-/// Phase 29a ("`replay_bytes` runs the classifier on every segment it will read"; review
-/// finding 6): a segment wholly below the manifest's replay start is not read, so a header of
+/// `replay_bytes` runs the classifier on every segment it will read: a segment wholly below
+/// the manifest's replay start is not read, so a header of
 /// another format there (older 2–5, newer 7, P0 1) does not prevent `plan` or `open`. The
 /// fixture's components are at 16 and its WAL holds every record from 1 in segments 1, 5, 9,
 /// 13 and 17; the first four are covered (13's successor starts at 17, the first record
@@ -1561,7 +1560,7 @@ fn a_covered_segment_of_another_format_is_not_read() {
     }
 }
 
-/// Phase 29a, the payload row under a current manifest (log level): one frame's payload format
+/// Format check (payload under a current manifest): one frame's payload format
 /// byte patched to 0–5, 7 or 255 (frame CRC recomputed), the first frame of a segment or the
 /// last frame of the last one, is `UnsupportedFormat` at `open` and `DatabaseExists` at
 /// `create`; no segment changes (the open may extend the lease first).
@@ -1611,7 +1610,7 @@ fn a_manifestless_header_followed_by_zeros_is_no_database() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Persisted derived entries (Phase 14 work item 3)
+// Persisted derived entries
 // ---------------------------------------------------------------------------------------------
 
 /// The fixture of the routing tests: the system and every table at 14, the index on t0
@@ -1790,7 +1789,7 @@ fn route(vfs: &SimVfs, derived: Vec<(TableId, Timestamp)>) -> (Routing, recovery
     (target, replayed)
 }
 
-/// Replay routing (Phase 14 spec): a record is validated only when one of its tables applies
+/// Replay routing: a record is validated only when one of its tables applies
 /// it, and applied when a table or a persisted derived component over one of its tables
 /// needs it; a derived-only record carries `prevs` that are all `None`; the WAL is read from
 /// the lowest derived point; the meta state (`next_sequence` rises only for table-applied
@@ -1907,7 +1906,7 @@ fn a_full_state_recovery_releases_persisted_derived_entries() {
     assert_eq!(r.components, 1 + 3 + 2);
     assert_eq!(r.min_replay_from, Timestamp::new(9));
     assert_eq!(r.replayed, 9);
-    // The full-state wrapper never loads derived files (only the engine does, Phase 14 item 6),
+    // The full-state wrapper never loads derived files (only the engine does),
     // so its derived report fields stay empty.
     assert!(r.derived_loaded.is_empty() && r.derived_rebuilt.is_empty());
     assert_eq!(
@@ -1935,7 +1934,7 @@ fn a_full_state_recovery_releases_persisted_derived_entries() {
     );
 }
 
-/// Phase 25a item A1: a settled database (one recovery re-persisted the history) with two
+/// A settled database (one recovery re-persisted the history) with two
 /// orphan table files below the lease, reopened by a recovery that writes no manifest.
 fn quiet_reopen_with_orphans() -> (SimVfs, Vec<String>) {
     let records = history().records;
@@ -1957,7 +1956,7 @@ fn quiet_reopen_with_orphans() -> (SimVfs, Vec<String>) {
     (vfs, orphans)
 }
 
-/// Phase 25a item A1 (decision log row 22): a recovery that writes no manifest and sees no
+/// A recovery that writes no manifest and sees no
 /// newer one reports its orphans as kept and freezes them; this process's first checkpoint
 /// deletes them.
 #[test]
@@ -1985,7 +1984,7 @@ fn quiet_reopen_defers_its_orphans_to_the_first_install() {
     assert_eq!(open(&vfs).unwrap().state(), &model(&records, 17));
 }
 
-/// Phase 25a item A1 (ADR-0018 amendment 2): with a manifest numbered above the chosen one, the
+/// With a manifest numbered above the chosen one (ADR-0018 amendment 2), the
 /// recovery freezes nothing, and the process's installs delete no orphan.
 #[test]
 fn deferred_scan_waits_when_a_newer_manifest_was_seen() {
@@ -2009,7 +2008,7 @@ fn deferred_scan_waits_when_a_newer_manifest_was_seen() {
     assert_eq!(db.checkpointer().stats().runtime_orphans_deleted, 0);
 }
 
-/// Phase 25a item A1: a crash at every operation of the first checkpoint after a quiet reopen
+/// A crash at every operation of the first checkpoint after a quiet reopen
 /// (so before the first remove, between the removes and before the `sync_dir` of the runtime
 /// orphan scan, among the others) leaves a legal directory: the next recovery opens it with
 /// the committed state, every referenced file verified, and at most the frozen names left.
@@ -2061,7 +2060,7 @@ fn crash_during_the_runtime_orphan_scan() {
     assert!(crashes > 0);
 }
 
-/// Phase 30a item 25: `open` removes only the engine's own leftovers. A P0 checkpoint's
+/// `open` removes only the engine's own leftovers. A P0 checkpoint's
 /// temporary name (`checkpoint-<ts>.ckpt.tmp`, the only `.tmp` name an engine wrote) and a
 /// spare (`wal-spare-<n:020>.spare`) are removed; a foreign `notes.tmp`, `wal-spare-mine.txt`
 /// and near misses of both shapes survive the open byte for byte.

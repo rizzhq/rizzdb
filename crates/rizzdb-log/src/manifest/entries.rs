@@ -11,8 +11,8 @@ use crate::files::{FileKind, FileRef};
 pub struct SystemEntry {
     /// Equals the manifest's `checkpoint_ts`.
     pub replay_from: Timestamp,
-    /// The `.sys` file; a decoded or encoded entry always has one. An `Option` since the
-    /// removed format 1 upgrade synthesized entries without files (Phase 19 keeps the type).
+    /// The `.sys` file; a decoded or encoded entry always has one. Kept as an `Option` for
+    /// compatibility after removing the format 1 upgrade path that synthesized entries without files.
     pub file: Option<FileRef>,
 }
 
@@ -26,14 +26,13 @@ pub struct FullStateEntry {
     pub replay_from: Timestamp,
     /// The table's next row sequence at `replay_from`.
     pub next_sequence: u64,
-    /// A decoded or encoded entry always has one. An `Option` since the removed format 1
-    /// upgrade synthesized entries without files (review 13a-2.1; Phase 19 keeps the type).
+    /// A decoded or encoded entry always has one. Kept as an `Option` for compatibility after
+    /// removing the format 1 upgrade path that synthesized entries without files.
     pub file: Option<FileRef>,
 }
 
-/// One run of an LSM tree as the manifest records it (Phase 13b, "Run file"): its file and a
-/// copy of the run's properties, so a manifest can be checked and compactions planned without
-/// opening files.
+/// One run of an LSM tree as the manifest records it: its file and a copy of the run's
+/// properties, so a manifest can be checked and compactions planned without opening files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunRef {
     /// The `.run` file.
@@ -76,7 +75,7 @@ impl LsmTree {
     }
 }
 
-/// An LSM table component (Phase 13b, "The table's manifest entry").
+/// An LSM table component.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LsmEntry {
     /// The table.
@@ -91,13 +90,13 @@ pub struct LsmEntry {
     pub rows: LsmTree,
     /// The key tree.
     pub keys: LsmTree,
-    /// Phase 23 (ADR-0029 decision 1): the trees of the table's ordered indexes, by id. The
+    /// The trees of the table's ordered indexes, by id (ADR-0029 decision 1). The
     /// entry lists exactly the ordered indexes of the table that are not dropped; one created
     /// above `replay_from` may be missing (replay adds it).
     pub indexes: Vec<IndexTreeEntry>,
 }
 
-/// Phase 23: the tree of one ordered index in an LSM entry.
+/// The tree of one ordered index in an LSM entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexTreeEntry {
     /// The index.
@@ -108,7 +107,7 @@ pub struct IndexTreeEntry {
     pub tree: LsmTree,
 }
 
-/// Phase 23 (ADR-0030): the build state of an index tree in the manifest.
+/// The build state of an index tree in the manifest (ADR-0030).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndexTreeState {
     /// The backfill is not installed (tag 1).
@@ -138,7 +137,7 @@ impl IndexTreeState {
 
 impl LsmEntry {
     /// The table's trees in list order: the row tree, the key tree, then the index trees by
-    /// id (Phase 23).
+    /// id.
     pub fn trees(&self) -> impl Iterator<Item = (LsmTreeKind, &LsmTree)> {
         [
             (LsmTreeKind::Rows, &self.rows),
@@ -167,7 +166,7 @@ impl LsmEntry {
     }
 
     /// Sets the entry's index trees to `indexes` (by id): a listed tree the entry lacks is
-    /// added empty, an unlisted one is removed (Phase 23 item 8: a dropped index; its runs
+    /// added empty, an unlisted one is removed (a dropped index; its runs
     /// leave the manifest), and a listed `Backfilled` state is set (states only advance).
     pub fn merge_indexes(&mut self, indexes: &[(IndexId, IndexTreeState)]) {
         self.indexes
@@ -240,7 +239,7 @@ impl LsmEntry {
 pub enum TableComponent {
     /// Kind 2: one full-state file.
     FullState(FullStateEntry),
-    /// Kind 3: LSM runs (Phase 13b).
+    /// Kind 3: LSM runs.
     Lsm(LsmEntry),
 }
 
@@ -280,9 +279,9 @@ impl TableComponent {
     }
 }
 
-/// A derived representation (Phase 13: rebuilt after recovery, Phase 14: persisted or
-/// rebuilt): a bitmap index. Phase 25b (ADR-0035 decision 5): `rep = 1`, a column projection,
-/// is invalid; an enum, so that a later kind adds a variant.
+/// A derived representation (persisted or rebuilt after recovery): a bitmap index.
+/// Per ADR-0035 decision 5, `rep = 1` (a removed column projection) is invalid; kept as
+/// an enum so that a later kind can add a variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RepKey {
     /// `rep = 2`.
@@ -299,14 +298,14 @@ impl RepKey {
     pub(super) fn decode(rep: u8, id: u32) -> std::result::Result<Self, String> {
         match rep {
             REP_RETIRED_PROJECTION => {
-                Err("derived entry: rep 1 (a column projection, before Phase 25b)".to_owned())
+                Err("derived entry: rep 1 (removed column projection, ADR-0035)".to_owned())
             }
             2 => Ok(RepKey::Index(IndexId::new(id))),
             _ => Err(format!("derived entry: unknown rep {rep}")),
         }
     }
 
-    /// The kind of the representation's persisted file: an index file (Phase 14).
+    /// The kind of the representation's persisted file: an index file.
     pub const fn file_kind(self) -> FileKind {
         match self {
             RepKey::Index(_) => FileKind::Index,
@@ -314,9 +313,8 @@ impl RepKey {
     }
 }
 
-/// A persisted derived component (kind 5, Phase 14): its file is a valid state of the
-/// representation at `replay_from` (Phase 14 invariant P1), and the WAL after `replay_from`
-/// is retained for it (P2).
+/// A persisted derived component (kind 5): its file is a valid state of the
+/// representation at `replay_from`, and the WAL after `replay_from` is retained for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DerivedEntry {
     /// WAL records with `commit_ts > replay_from` are replayed into the representation; at
@@ -329,10 +327,10 @@ pub struct DerivedEntry {
 /// The durable state of a derived representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DerivedState {
-    /// Kind 4: no persisted state; rebuilt through the Phase 11 handover after recovery
-    /// (`state = 1`). Such entries never hold the WAL (Phase 14 invariant P2).
+    /// Kind 4: no persisted state; rebuilt through handover after recovery
+    /// (`state = 1`). Such entries never hold the WAL.
     RebuildRequired,
-    /// Kind 5 (Phase 14): a persisted file and its replay point; holds the WAL (P2).
+    /// Kind 5: a persisted file and its replay point; holds the WAL.
     Persisted(DerivedEntry),
 }
 
@@ -432,7 +430,7 @@ impl ManifestV2 {
             }
             check_component(c)?;
         }
-        // Phase 14 invariant P3: a derived point never exceeds the system's, so no truncation
+        // A derived point never exceeds the system's, so no truncation
         // can drop a record a derived file needs.
         for (key, state) in &self.derived {
             if let Some(r) = state.replay_from()
@@ -463,8 +461,8 @@ impl ManifestV2 {
     }
 }
 
-/// The shape rules `rizzdb_lsm::Levels` enforces when a version is built (Phase 13b item 4,
-/// note 2), checked before an edit is installed (review of 13b item 5): an install the
+/// The shape rules `rizzdb_lsm::Levels` enforces when a version is built, checked before
+/// an edit is installed: an install the
 /// in-memory build or a later recovery would reject is refused instead. Level 0 is strictly
 /// ordered by timestamps (each run's `min_ts` above the next, older, run's `max_ts`); levels
 /// ≥ 1 do not overlap (checked by [`check_tree`]); no run is named twice.

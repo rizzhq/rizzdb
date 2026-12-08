@@ -1,6 +1,6 @@
-//! The chunked reads of [`crate::table::TableReader`] (Phase 21 spec, "Types and interfaces";
-//! work item 5) built once over a storage's three hold primitives ([`ChunkSource`]): a chunk
-//! of row chains in `RowId` order, a chunk of keys in key order, and a batch of point reads.
+//! The chunked reads of [`crate::table::TableReader`] built once over a storage's three hold
+//! primitives ([`ChunkSource`]): a chunk of row chains in `RowId` order, a chunk of keys in
+//! key order, and a batch of point reads.
 //! The cursors apply the projection and the filter; every primitive call is one lock hold of
 //! the table walking at most the given number of items (ADR-0019), and no lock is held between
 //! calls. Consistency between holds: the reader's pin keeps `ts` at or above the version
@@ -44,8 +44,8 @@ pub(crate) trait ChunkSource: Send + Sync {
 
     /// Walks at most `max ≥ 1` keys of a non-empty `range` after `after` (exclusive) under one
     /// hold. With `slots` (a `Projection::Columns`' positions) a row needs to hold only those
-    /// slots as [`rizzdb_core::Row::slot`] reads them (the LSM table decodes them projected,
-    /// Phase 21 item 7); other storages return whole rows.
+    /// slots as [`rizzdb_core::Row::slot`] reads them (the LSM table decodes them projected);
+    /// other storages return whole rows.
     ///
     /// # Errors
     ///
@@ -91,8 +91,7 @@ pub(crate) trait ChunkSource: Send + Sync {
     fn batch(&self) -> usize;
 }
 
-/// `Unsupported` for `max == 0` (a chunk of no items would claim the end of the table; code
-/// review of Phase 13b item 8, M2).
+/// `Unsupported` for `max == 0` (a chunk of no items would claim the end of the table).
 pub(crate) fn check_chunk_max(max: usize) -> Result<()> {
     if max == 0 {
         return Err(Error::Unsupported {

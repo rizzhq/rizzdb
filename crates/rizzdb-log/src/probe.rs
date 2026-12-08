@@ -1,5 +1,5 @@
 //! Test instrumentation: which protocol step the durable layer is in. The probe itself is
-//! compiled only with the `testing` feature (Phase 29a); the durable layer's call sites go
+//! compiled only with the `testing` feature; the durable layer's call sites go
 //! through `#[inline]` helpers that are empty without it.
 
 #[cfg(feature = "testing")]
@@ -31,8 +31,7 @@ pub enum Phase {
     RecoveryRepersist,
     /// Recovery step 5: cleanup.
     RecoveryCleanup,
-    /// Phase 25a (item A1): the runtime orphan scan at the first install after a recovery
-    /// that wrote no manifest.
+    /// The runtime orphan scan at the first install after a recovery that wrote no manifest.
     RuntimeOrphanScan,
 }
 

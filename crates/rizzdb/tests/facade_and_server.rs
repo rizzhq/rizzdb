@@ -1,5 +1,5 @@
-//! Phase 35 integration tests: public `rizzdb` embedding facade and real TCP PostgreSQL v3.0
-//! wire protocol server sessions.
+//! Integration tests: public `rizzdb` embedding facade and real TCP PostgreSQL v3.0 wire
+//! protocol server sessions.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -970,8 +970,8 @@ fn phase58_persistent_fulltext_index_ddl_dml_reopen_and_crash_rebuild() {
     assert!(remaining_fts.is_empty(), "DROP INDEX must remove .fts file");
 }
 
-/// Phase 63: a facet query restricted to a full-text match counts exactly the matching rows
-/// on every path, and `facet_rows` lists them sorted, paged, or by relevance.
+/// A facet query restricted to a full-text match counts exactly the matching rows on every path,
+/// and `facet_rows` lists them sorted, paged, or by relevance.
 #[test]
 fn full_text_matches_restrict_facets_and_rows() {
     use rizzdb::{FacetPath, FacetQuery, Order, col, lit};
@@ -1071,7 +1071,7 @@ fn full_text_matches_restrict_facets_and_rows() {
     assert_eq!(got, (0..400).step_by(20).collect::<Vec<i64>>());
 }
 
-/// Phase 64: read queries share a memory pool; a query that would hold more fails with
+/// Read queries share a memory pool; a query that would hold more fails with
 /// `MemoryBudgetExceeded` and frees its share, and small queries keep running.
 #[test]
 fn read_queries_fail_past_the_query_memory_limit() {
@@ -1180,11 +1180,11 @@ fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
     assert_eq!(got, expected[3..8].to_vec());
 }
 
-/// Phase 68 (ISS-0040): `facet_rows` pages from the query's row set (an ordered index walked
-/// within it, the sort column's bitmap values, BM25 within it, or the rows' sort column alone)
-/// and returns what sorting every matching row by the keys and then `RowId` returns: every
-/// query shape, order, direction and page, before and after rows change; and a page from the
-/// set reads only its own rows.
+/// `facet_rows` pages from the query's row set (an ordered index walked within it, the sort
+/// column's bitmap values, BM25 within it, or the rows' sort column alone) and returns what
+/// sorting every matching row by the keys and then `RowId` returns: every query shape, order,
+/// direction and page, before and after rows change; and a page from the set reads only its own
+/// rows.
 #[test]
 fn facet_rows_pages_from_the_row_set_equal_the_sorted_rows() {
     facet_rows_pages_equal_the_sorted_rows(rizzdb::StorageKind::Row);
@@ -1469,8 +1469,8 @@ fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
     check(&model, "after changes");
 }
 
-/// Phase 67 (ISS-0041): a captured profile names the phases and counters of what a query did, and
-/// `EXPLAIN ANALYZE` prints the plan with the profile of a real run.
+/// A captured profile names the phases and counters of what a query did, and `EXPLAIN ANALYZE`
+/// prints the plan with the profile of a real run.
 #[test]
 fn query_profile_and_explain_analyze() {
     use rizzdb::profile::{self, Counter, Phase};
@@ -1585,8 +1585,8 @@ fn query_profile_and_explain_analyze() {
     println!("{text}");
 }
 
-/// Phase 67: `EXPLAIN ANALYZE` also covers the query forms evaluated above the planner
-/// (expressions over aggregates, CTEs): it prints the plan of each plain select that ran.
+/// `EXPLAIN ANALYZE` also covers the query forms evaluated above the planner (expressions over
+/// aggregates, CTEs): it prints the plan of each plain select that ran.
 #[test]
 fn explain_analyze_covers_expressions_and_ctes() {
     let db = Database::in_memory().unwrap();

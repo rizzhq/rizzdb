@@ -1,5 +1,4 @@
-//! Sorted runs: the `RowId` index over the sealed entries of the delta log, merged in tiers
-//! (Phase 11 spec, "Delta log", runs and tiered merges).
+//! Sorted runs: the `RowId` index over the sealed entries of the delta log, merged in tiers.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -52,8 +51,8 @@ impl SortedRun {
     }
 }
 
-/// The tiered run merge policy (Phase 11 spec): `fan_in` adjacent runs of one tier merge into
-/// one run of the next tier, so each entry is merged `O(log_F(len / N))` times.
+/// The tiered run merge policy: `fan_in` adjacent runs of one tier merge into one run of the next
+/// tier, so each entry is merged `O(log_F(len / N))` times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunMergePolicy {
     /// Runs merged at once (at least 2).

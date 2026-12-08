@@ -1,5 +1,4 @@
-//! The engine's close (Phase 26 spec, "Close"; ADR-0039 decision 3): the `closed` flag and the
-//! **storage gate**.
+//! The engine's close (ADR-0039 decision 3): the `closed` flag and the **storage gate**.
 //!
 //! `Engine::drop` sets `closed`, then takes the gate's exclusive side and releases it at once
 //! ([`CloseState::close`], a barrier), then stops the tasks and seals the WAL. Every storage,
@@ -7,17 +6,17 @@
 //! ([`CloseState::enter`]) for its whole step, so a step that started before the close finishes
 //! before the barrier passes (and so before the seal), and one that acquires after it re-reads
 //! `closed` and leaves. Holding the exclusive side across `stop_tasks` would deadlock: a task
-//! blocked on the shared side behind the waiting writer is joined there (round 3 H1).
+//! blocked on the shared side behind the waiting writer is joined there.
 //!
-//! The gate is taken once per thread and engine (round 3 M1): a thread-local depth counter per
-//! `CloseState` (keyed by its address; review of 26b/1–2, L1) marks a thread that holds that
-//! engine's gate, and a nested entry point of the same engine (help → checkpoint, `maintain()`
-//! → storage step, a checkpoint hook's commit with a help step) only counts. Re-acquiring would
-//! deadlock behind a waiting writer (`std` read locks are writer-preferring), and the debug rank
-//! checker refuses it. An entry point of **another** engine reached from inside a step takes
-//! that engine's gate, so that engine's close waits for it too. An outermost acquisition is
-//! ranked [`locks::rank::GATE`] (0), so debug builds check that no engine lock is held when it
-//! is taken (another engine's gate, also rank 0, is allowed).
+//! The gate is taken once per thread and engine: a thread-local depth counter per
+//! `CloseState` (keyed by its address) marks a thread that holds that engine's gate, and a
+//! nested entry point of the same engine (help → checkpoint, `maintain()` → storage step, a
+//! checkpoint hook's commit with a help step) only counts. Re-acquiring would deadlock behind a
+//! waiting writer (`std` read locks are writer-preferring), and the debug rank checker refuses
+//! it. An entry point of **another** engine reached from inside a step takes that engine's
+//! gate, so that engine's close waits for it too. An outermost acquisition is ranked
+//! [`locks::rank::GATE`] (0), so debug builds check that no engine lock is held when it is
+//! taken (another engine's gate, also rank 0, is allowed).
 
 use std::cell::RefCell;
 

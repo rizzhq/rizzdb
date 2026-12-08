@@ -1,4 +1,4 @@
-//! Phase 31 integration tests: logical plan IR, rule-based rewrites (verified against the
+//! Integration tests: logical plan IR, rule-based rewrites (verified against the
 //! reference model), cost-based access-path selection (closing P2 decision log row 59), and
 //! light-query planner fast paths.
 

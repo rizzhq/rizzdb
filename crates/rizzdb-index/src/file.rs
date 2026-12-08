@@ -1,12 +1,11 @@
-//! Index files `<id>.idx` (Phase 14 spec, "Data formats", "Index file"; ADR-0022 amendment 2):
-//! the published [`IndexRoot`] of an attached index at a checkpoint timestamp — bitmaps in value
-//! order, D as row sequences, `lower` and `rows` — in the 13a small-file envelope (magic
-//! `NXIDX\0\0\x02` since Phase 24b, footer `count` = number of values over the positions,
-//! `body_crc` over header and body). The writer's tables are not in the file:
-//! [`LoadedIndexWriter::from_file`](crate::writer::LoadedIndexWriter::from_file) reconstructs
-//! them (inversion, `UNKNOWN` latest values for the rows of D).
+//! Index files `<id>.idx` (ADR-0022 amendment 2): the published [`IndexRoot`] of an attached
+//! index at a checkpoint timestamp — bitmaps in value order, D as row sequences, `lower` and
+//! `rows` — in the small-file envelope (magic `NXIDX\0\0\x02`, footer `count` = number of
+//! values over the positions, `body_crc` over header and body). The writer's tables are not in
+//! the file: [`LoadedIndexWriter::from_file`](crate::writer::LoadedIndexWriter::from_file)
+//! reconstructs them (inversion, `UNKNOWN` latest values for the rows of D).
 //!
-//! Body version 2 (Phase 24b, ADR-0033; little-endian, `rizzdb_log::codec` primitives):
+//! Body version 2 (ADR-0033; little-endian, `rizzdb_log::codec` primitives):
 //!
 //! ```text
 //! written_at u64 | index u32 | table u32 | next_sequence u64 | schema_columns u32
@@ -20,14 +19,13 @@
 //! ```
 //!
 //! Decode rules X1–X11 (each failure is `CheckpointCorrupted { file, reason }`, the reason
-//! starting with the rule's name). Phase 14 invariant P1: a file that passes them is a valid
-//! index state at its entry's `replay_from`. Phase 24b: X2's footer `count` is the sum of the
-//! positions' `value_count`s; at a banded position X5 requires `Int64` band numbers in
-//! `0..=band_count` and X6 `value_count ≤ min(limit, band_count + 1)`; X11 requires the
-//! positions, their columns, types and bands to equal the definition's. This binary writes and
-//! reads one position (the root has one until item 6 of Phase 24b).
+//! starting with the rule's name). Invariant P1: a file that passes them is a valid index state
+//! at its entry's `replay_from`. X2's footer `count` is the sum of the positions'
+//! `value_count`s; at a banded position X5 requires `Int64` band numbers in `0..=band_count`
+//! and X6 `value_count ≤ min(limit, band_count + 1)`; X11 requires the positions, their
+//! columns, types and bands to equal the definition's.
 
-// The checkpoint write (Phase 14 item 5b) and recovery (item 6) are the production callers.
+// The checkpoint write and recovery are the production callers.
 
 use rizzdb_core::{
     Bands, ColumnId, DataType, Error, IndexDef, IndexId, Result, TableId, Timestamp, Value,
@@ -44,7 +42,7 @@ use roaring::RoaringBitmap;
 use crate::pbitmap::PBitmap;
 use crate::root::IndexRoot;
 
-/// Body bytes read per slice (as 13a's table reader).
+/// Body bytes read per slice (matching the table reader).
 pub(crate) const READ_SLICE: usize = 1 << 20;
 /// Bytes the writer buffers before an append.
 const WRITE_BUFFER: usize = 1 << 20;
@@ -65,16 +63,15 @@ pub struct IndexFileHeader {
     ///
     /// The loader bounds sequences only by this value of the file itself; its memory does not
     /// depend on it: the latest-value table is sparse in pages (`LatestValues`), so a crafted
-    /// file naming a sequence near `2^64` costs one page per row present (code review of
-    /// item 4, L2).
+    /// file naming a sequence near `2^64` costs one page per row present.
     pub next_sequence: u64,
-    /// Phase 24b: the positions (column, type, bands), in the definition's order.
+    /// The positions (column, type, bands), in the definition's order.
     pub positions: Vec<PositionHeader>,
     /// The table's column slots at `written_at` (ADR-0020).
     pub schema_columns: u32,
 }
 
-/// One position's fields of an index file (Phase 24b, body version 2).
+/// One position's fields of an index file (body version 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PositionHeader {
     /// The indexed column.
@@ -126,7 +123,7 @@ pub struct LoadedIndex {
     pub(crate) lower: Timestamp,
     /// The root's row count.
     pub(crate) rows: u64,
-    /// Per position (Phase 24b), its values and D.
+    /// Per position, its values and D.
     pub(crate) positions: Vec<LoadedPosition>,
 }
 
@@ -138,8 +135,8 @@ pub struct LoadedPosition {
     pub(crate) dirty: PBitmap,
 }
 
-/// **Test support** (Phase 29c, the spec's "Features and tests": the loaded types' fields
-/// through accessors): the engine's gated checks read a decoded file.
+/// **Test support**: read accessors for the loaded types' fields, used by the engine's gated
+/// checks to read a decoded file.
 #[cfg(feature = "testing")]
 impl LoadedIndex {
     /// The fixed fields.
@@ -191,10 +188,10 @@ fn put_bitmap(out: &mut Vec<u8>, bitmap: &PBitmap) {
     }
 }
 
-/// **Test support**: writes index file `id` from `root` (Phase 14, "Checkpoint decisions", write:
-/// values in `PMap` order, each bitmap's chunks serialized, D the same way; no authority read and
-/// no writer access) and syncs it; the caller syncs the directory before a manifest names it.
-/// Buffers at most about 1 MiB plus one bitmap.
+/// **Test support**: writes index file `id` from `root` (values in `PMap` order, each bitmap's
+/// chunks serialized, D the same way; no authority read and no writer access) and syncs it; the
+/// caller syncs the directory before a manifest names it. Buffers at most about 1 MiB plus one
+/// bitmap.
 ///
 /// # Errors
 ///
@@ -210,7 +207,7 @@ pub fn write_index_file(
 }
 
 /// `write_index_file` (test support), also returning the largest buffer it held (its
-/// capacity before each append; `CheckpointStats::max_buffered`, code review of item 5b, L6).
+/// capacity before each append; `CheckpointStats::max_buffered`).
 pub(crate) fn write_index_file_buffered(
     vfs: &dyn Vfs,
     id: FileId,
@@ -232,7 +229,7 @@ pub(crate) fn write_index_file_buffered(
     w.u32(header.schema_columns);
     w.u64(root.lower.get());
     w.u64(root.rows);
-    // Body version 2 (Phase 24b): the positions, each with its header, values and D.
+    // Body version 2: the positions, each with its header, values and D.
     w.u8(u8::try_from(header.positions.len()).expect("at most 16 positions"));
     let mut buf = w.into_bytes();
     let mut peak = 0;
@@ -369,8 +366,8 @@ impl Body {
             0 => 1,
             1 => 2,
             2 | 3 | 8 => 9,
-            // Phase 24b: a decimal (scale and units) and a date (days), as bounds of a banded
-            // position or values of an unbanded one.
+            // A decimal (scale and units) and a date (days), as bounds of a banded position
+            // or values of an unbanded one.
             6 => 10,
             7 => 5,
             4 | 5 => {
@@ -474,9 +471,8 @@ impl Body {
     }
 }
 
-/// **Test support** (review of item 7, F2): reads and checks index file `file`
-/// (`read_index_file_inner`, which the loaded writer's `from_file` calls), for the tests and
-/// the engine's gated file checks.
+/// **Test support**: reads and checks index file `file` (`read_index_file_inner`, which the
+/// loaded writer's `from_file` calls), for the tests and the engine's gated file checks.
 ///
 /// # Errors
 ///
@@ -504,7 +500,7 @@ pub(crate) fn read_index_file_inner(
     file: &FileRef,
     expect: &IndexFileExpect,
 ) -> Result<LoadedIndex> {
-    // X1: the 13a FileRef and small-file checks.
+    // X1: FileRef and small-file checks.
     let verified = open_small_file(vfs, names, FileKind::Index, file).map_err(|e| match e {
         Error::CheckpointCorrupted { file, reason } => Error::CheckpointCorrupted {
             file,
@@ -586,7 +582,7 @@ pub(crate) fn read_index_file_inner(
         let bands = if band_count == 0 {
             None
         } else {
-            // Type-free rules here; X11 below compares them with the definition (Phase 29a).
+            // Type-free rules here; X11 below compares them with the definition.
             let bands = Bands::from_decoded(bounds)
                 .map_err(|e| body.fail(format!("X11: position {p}: band bounds: {e}")))?;
             Some(bands)

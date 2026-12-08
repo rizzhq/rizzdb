@@ -1,7 +1,7 @@
-//! Phase 25a item A6a: the table-columns scan over run format 2 through the engine (test plan
-//! "Scan"): own writes over bulk slices, dropped and added slots as constants, and the scan's
+//! Table-columns scan over run format 2 through the engine:
+//! own writes over bulk slices, dropped and added slots as constants, and the scan's
 //! memory bound with tiny groups (counting allocator, sampled between batches). Each result is compared with a reference
-//! engine fed the same history, and with the Phase 15 merge (`with_merge_all_scan`).
+//! engine fed the same history, and with the merge-all oracle (`with_merge_all_scan`).
 
 #![allow(clippy::unwrap_used)]
 
@@ -163,7 +163,7 @@ fn own_writes_over_bulk_slices_at(work_batch: usize) {
     );
 }
 
-/// Phase 16 (exit 2): a filter on a slot a group does not hold (added later: its default) or
+/// A filter on a slot a group does not hold (added later: its default) or
 /// on a dropped slot (`Null`) is a constant for the group: an isolated group it excludes is
 /// skipped without a chunk read, one it admits is bulk with the constant.
 #[test]

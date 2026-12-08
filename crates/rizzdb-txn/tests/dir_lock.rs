@@ -1,4 +1,4 @@
-//! The directory lock (Phase 26 exit 5, ADR-0038): `Engine::create` and `Engine::open` take
+//! The directory lock (ADR-0038): `Engine::create` and `Engine::open` take
 //! the directory's lock before any other file operation, so a second engine on one directory
 //! gets `DatabaseLocked` in the same process or another one, on `StdVfs` and `SimVfs`; the
 //! lock file is never deleted.

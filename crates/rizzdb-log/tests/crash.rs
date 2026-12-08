@@ -1,6 +1,6 @@
-//! Crash-recovery harness (Phase 1 spec, exit criteria 1–4).
+//! Crash-recovery harness.
 //!
-//! Records come from Phase 0 model histories. Each seed runs 2–3 cycles of "open or create,
+//! Records come from model histories. Each seed runs 2–3 cycles of "open or create,
 //! commit and checkpoint until a random halt, crash", then checks that recovery lands on a
 //! model state between the last acknowledged and the last written commit.
 
@@ -340,7 +340,7 @@ fn assert_halt(vfs: &SimVfs, e: &Error) {
 }
 
 /// File names and contents. Recovery recreates the empty segment after the recovered state
-/// with a fresh salt (Phase 9), so a header-only segment is compared without its salt and CRC.
+/// with a fresh salt, so a header-only segment is compared without its salt and CRC.
 fn vfs_files(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
     use rizzdb_log::Vfs;
     use rizzdb_log::wal::{HEADER_LEN, parse_segment_name};

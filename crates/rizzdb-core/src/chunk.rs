@@ -1,6 +1,5 @@
-//! Bounded slices of a table (Phase 10 spec, "Authority trait changes"): readers and
-//! checkpoints walk a table chunk by chunk, so no lock is held for more than a bounded number
-//! of rows (ADR-0019).
+//! Bounded slices of a table: readers and checkpoints walk a table chunk by chunk, so no lock
+//! is held for more than a bounded number of rows (ADR-0019).
 
 use crate::{Row, RowId, Timestamp};
 

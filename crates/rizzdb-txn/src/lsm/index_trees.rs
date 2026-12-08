@@ -14,7 +14,7 @@ use crate::authority::{ComponentEdit, TableComponent, lock_manifest};
 use super::{LsmAuthority, std_lock};
 
 impl LsmAuthority {
-    /// Phase 23: the attached ordered indexes and their tree states, by id.
+    /// The attached ordered indexes and their tree states, by id.
     pub(super) fn index_list(&self) -> Vec<(rizzdb_core::IndexId, IndexTreeState)> {
         std_lock(&self.index_states)
             .iter()
@@ -22,7 +22,7 @@ impl LsmAuthority {
             .collect()
     }
 
-    /// Phase 23: whether `tree` is an index tree in `Building` (ADR-0030 decision 3).
+    /// Whether `tree` is an index tree in `Building` (ADR-0030 decision 3).
     pub(super) fn index_building(&self, tree: Tree) -> bool {
         match tree {
             Tree::Index(i) => {
@@ -32,7 +32,7 @@ impl LsmAuthority {
         }
     }
 
-    /// Phase 23 (ADR-0030 decision 3): writes `entries` (sorted, distinct keys, each with its
+    /// Writes `entries` (ADR-0030 decision 3; sorted, distinct keys, each with its
     /// owner) of index `index` as runs of entries at `t0`: one temporary run (`split = false`,
     /// a spill), or runs closed at `run_target_bytes` (the tree's last level). The files are
     /// synced, and the directory too. Every file created is in `files` (retired by the caller
@@ -85,7 +85,7 @@ impl LsmAuthority {
         Ok(out)
     }
 
-    /// Phase 23: the entries of temporary backfill runs `spills` of index `index`, merged in
+    /// The entries of temporary backfill runs `spills` of index `index`, merged in
     /// key order (one block resident per run).
     ///
     /// # Errors
@@ -129,7 +129,7 @@ impl LsmAuthority {
         })))
     }
 
-    /// Phase 23 (ADR-0030 decision 3, build step 4): installs index `index`'s backfill `runs`
+    /// Installs index `index`'s backfill `runs` (ADR-0030 decision 3, build step 4)
     /// as its tree's last level and its state `Backfilled`, in one manifest edit. `Ok(false)`
     /// (nothing changed) while the table has no entry, its `replay_from` is below `t0` (the
     /// runs' timestamp; a flush or checkpoint raises it) or the tree is not in the entry yet.
@@ -201,12 +201,12 @@ impl LsmAuthority {
         Ok(true)
     }
 
-    /// Phase 23: retires backfill files (temporary runs, or outputs of a failed attempt).
+    /// Retires backfill files (temporary runs, or outputs of a failed attempt).
     pub(crate) fn retire_files(&self, ids: &[FileId]) {
         self.retire(ids.iter().copied());
     }
 
-    /// Phase 23: the attached ordered indexes' trees, by id.
+    /// The attached ordered indexes' trees, by id.
     pub(super) fn index_trees(&self) -> Vec<Tree> {
         std_lock(&self.index_states)
             .keys()
@@ -214,7 +214,7 @@ impl LsmAuthority {
             .collect()
     }
 
-    /// Phase 23: bytes of index `index`'s tree above its last level (`None`: no such tree).
+    /// Bytes of index `index`'s tree above its last level (`None`: no such tree).
     pub(crate) fn index_upper_bytes(&self, index: rizzdb_core::IndexId) -> Option<u64> {
         let root = self.load();
         let levels = root.version.get(Tree::Index(index))?;

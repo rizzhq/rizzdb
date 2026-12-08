@@ -1,7 +1,6 @@
-//! Flushing a frozen memtable into runs (Phase 13b spec, "Flush", step 3): the stepped run
-//! writer with the **memtable drop rule**. Pure: memtable roots in, run files out; the
-//! authority (item 5) owns the in-progress state (`flush_state`), the install and the retire of
-//! failed outputs.
+//! Flushing a frozen memtable into runs: the stepped run writer with the **memtable drop rule**.
+//! Pure: memtable roots in, run files out; the authority owns the in-progress state
+//! (`flush_state`), the install and the retire of failed outputs.
 //!
 //! **Memtable drop rule** at `H = min(version_horizon, freeze_ts)`: for each key, keep every
 //! entry with `ts > H` and the newest entry with `ts ≤ H`; drop older ones. Tombstones are kept
@@ -46,7 +45,7 @@ pub struct WriteStats {
     pub bytes_written: u64,
     /// Steps taken.
     pub steps: u64,
-    /// Phase 16: puts whose dropped slots a compaction wrote as `Null`.
+    /// Puts whose dropped slots a compaction wrote as `Null`.
     pub values_nulled: u64,
 }
 

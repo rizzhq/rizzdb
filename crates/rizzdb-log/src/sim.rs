@@ -1,6 +1,6 @@
 //! A deterministic in-memory file system that models crashes (ADR-0011).
 //!
-//! Rules (Phase 1 spec, "SimVfs"):
+//! Rules:
 //! 1. Directory entries map names to file objects. `create`, `remove` and `rename` change the
 //!    current entries; `sync_dir` makes them durable.
 //! 2. `append` changes a file's current content; `sync` makes it durable.
@@ -14,23 +14,23 @@
 //!    and so do the shared handles of `open_read` (an operation, like `open`).
 //! 6. [`SimVfs::halt_after`] stops all operations after a number of calls.
 //! 7. A file object no directory entry (current or durable), pending operation or open handle
-//!    refers to is freed (Phase 7: long runs must not keep removed checkpoints and segments).
-//!    Phase 26: found by per-object reference counts, and `sync_dir` replays the pending
-//!    operations on the durable entries, so neither scans the directory (an install's time
-//!    must not grow with the database's files, exit 1).
+//!    refers to is freed (long runs must not keep removed checkpoints and segments), found
+//!    by per-object reference counts; `sync_dir` replays the pending operations on the
+//!    durable entries, so neither scans the directory (an install's time must not grow with
+//!    the database's files).
 //! 8. `random_u64` draws from its own ChaCha stream derived from the seed (re-derived from the
 //!    crash seed after a crash), so salts never shift fault decisions; it is not an operation
-//!    for halts or faults (Phase 9 spec, "File interface").
-//! 11. A preallocated file (`Vfs::create_preallocated`, Phase 20) starts as `len` zero bytes;
+//!    for halts or faults.
+//! 11. A preallocated file (`Vfs::create_preallocated`) starts as `len` zero bytes;
 //!     its appends overwrite them from offset 0 (copy-on-write of shared pages), so a crash
 //!     keeps, per differing sector, the durable or the current bytes (rule 4), and a failed sync
 //!     loses everything written since the last sync (rule 3).
-//! 10. A file's sync handle (`VfsFile::sync_handle`, Phase 20) syncs the same file object as
+//! 10. A file's sync handle (`VfsFile::sync_handle`) syncs the same file object as
 //!     the file's own `sync_data` (an operation for halts and faults like it) and keeps the
 //!     object alive like an open handle.
 //! 9. File contents are kept in [`PAGE`]-byte pages shared between the current and the durable
-//!    content, so no operation but `read_all` and a crash copy touches a whole file (Phase 13b
-//!    item 2b: whole-file copies under the one mutex stalled the WAL behind checkpoints).
+//!    content, so no operation but `read_all` and a crash copy touches a whole file
+//!    (whole-file copies under the one mutex would stall the WAL behind checkpoints).
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -49,15 +49,15 @@ pub const SECTOR: usize = 512;
 
 type FileId = u64;
 
-/// Page size of file contents (Phase 13b item 2b).
+/// Page size of file contents.
 pub const PAGE: usize = 64 * 1024;
 
-/// A file's content in fixed pages (Phase 13b item 2b): full pages of exactly [`PAGE`] bytes,
+/// A file's content in fixed pages: full pages of exactly [`PAGE`] bytes,
 /// immutable and shared (`Arc`) between a file's current and durable content, then an owned
 /// tail of fewer than [`PAGE`] bytes. Appending never moves earlier bytes, and a sync of an
 /// append-only file shares the new full pages and copies only the tail's new bytes, so no
-/// operation copies or reallocates a whole file (the Phase 11 `Commit` maxima: whole-file copies
-/// of 64 MiB checkpoint files under the file system's one mutex, Phase 13 results).
+/// operation copies or reallocates a whole file (avoiding whole-file copies of large
+/// checkpoint files under the file system's single mutex).
 #[derive(Clone, Debug, Default)]
 struct Content {
     full: Vec<Arc<Vec<u8>>>,
@@ -276,18 +276,18 @@ struct Inner {
     fail_sync_prefix: Option<String>,
     ops: u64,
     halt_after: Option<u64>,
-    /// Phase 26 (ADR-0038): a [`Vfs::lock`] guard of this file system is alive. Not part of the
+    /// A [`Vfs::lock`] guard of this file system is alive (ADR-0038). Not part of the
     /// crash model: [`SimVfs::crash`] returns an unlocked instance (the process died).
     locked: bool,
     /// Open handles per file object.
     handles: HashMap<FileId, usize>,
-    /// Phase 26: per file object, the directory entries (current and durable) and pending
+    /// Per file object, the directory entries (current and durable) and pending
     /// `Create` and `Rename` operations that refer to it; a file object whose count and
     /// handles are both zero is freed (rule 7) without a scan of every file.
     refs: HashMap<FileId, u32>,
     /// Bytes ever appended, per file name.
     appended: BTreeMap<String, u64>,
-    /// Hold measurement (Phase 13b item 2a, [`SimVfs::measure_holds`]): the operation in
+    /// Hold measurement ([`SimVfs::measure_holds`]): the operation in
     /// progress and the longest hold of the file system's mutex since the last take.
     holds: HoldLog,
 }
@@ -322,8 +322,7 @@ struct HoldLog {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SimHolds {
     /// The longest hold: from the acquisition of the mutex to its release, so a hold never
-    /// includes the time its operation waited (code review of Phase 13b items 2a, 2b and 8,
-    /// H1: before, the wait was counted as the waiter's hold).
+    /// includes the time its operation waited.
     pub hold: SimHold,
     /// The longest wait for the mutex, labelled with the waiting operation.
     pub wait: SimHold,
@@ -498,7 +497,7 @@ impl SimVfs {
         }
     }
 
-    #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
+    #[allow(clippy::disallowed_methods)] // measurement only
     fn state(&self) -> Held<'_> {
         let asked = self.measure.load(Relaxed).then(Instant::now);
         let mut guard = self
@@ -516,7 +515,7 @@ impl SimVfs {
         Held { guard, started }
     }
 
-    /// **Measurement only** (Phase 13b item 2a): times every hold of the file system's mutex
+    /// **Measurement only**: times every hold of the file system's mutex
     /// while on, and every wait for it, keeping the longest of each ([`SimVfs::take_holds`]).
     /// Every operation of every file serializes on that one mutex, so a long hold delays every
     /// other file's operations, the WAL's included; that delay is the waiter's wait, not part
@@ -643,8 +642,8 @@ impl SimVfs {
             .sum()
     }
 
-    /// Bytes ever appended to files whose name ends with `suffix` (Phase 26 item 26a/0: the
-    /// bench's bytes per source, `.sys` and `.idx`).
+    /// Bytes ever appended to files whose name ends with `suffix` (used for bytes per source,
+    /// such as `.sys` and `.idx`).
     pub fn appended_bytes_ending(&self, suffix: &str) -> u64 {
         let inner = self.state();
         inner
@@ -655,8 +654,7 @@ impl SimVfs {
             .sum()
     }
 
-    /// Open handles of files whose current name ends with `suffix` (Phase 26 item 26a/0: the
-    /// open run handles, `.run`, that decision log row 33(d) bounds).
+    /// Open handles of files whose current name ends with `suffix` (e.g. open `.run` handles).
     pub fn open_handles_ending(&self, suffix: &str) -> usize {
         let inner = self.state();
         inner
@@ -1184,7 +1182,7 @@ mod tests {
         }
     }
 
-    /// Phase 26 (exit 5, ADR-0038): clones share one lock, a guard's drop releases it, and a
+    /// Clones share one lock (ADR-0038), a guard's drop releases it, and a
     /// crash returns an unlocked file system while the crashed one stays locked. The lock is
     /// not an operation of the crash model.
     #[test]

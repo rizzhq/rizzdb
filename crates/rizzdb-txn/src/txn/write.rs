@@ -92,7 +92,7 @@ impl<'e> Txn<'e> {
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
     /// `key_owner` (ADR-0017) and the own writes; returns the row's key too.
     fn insert_check(&self, t: TableId, row: &Row) -> Result<(IndexWrite, Key)> {
-        // Phase 43: borrow `&TableDef` and `&Table` directly from `&*self.catalog` (zero
+        // Borrow `&TableDef` and `&Table` directly from `&*self.catalog` (zero
         // `Arc<Table>` clone per inserted row).
         let store = &*self.catalog;
         let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
@@ -136,7 +136,7 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Phase 22 (ADR-0027): replaces the slots in `changes` of a visible row and keeps the
+    /// Replaces the slots in `changes` of a visible row (ADR-0027) and keeps the
     /// others. The after-image is the row as this transaction sees it (its own write, else the
     /// committed version at `read_ts`, conformed to the snapshot's definition) with `changes`
     /// applied. It logs a `Patch` of the changed slots unless the row's write is already an
@@ -863,7 +863,7 @@ impl<'e> Txn<'e> {
         Ok((self.def_of(t)?.key_of(&current), prev_len, indexed))
     }
 
-    /// Phase 23: table `t`'s ordered indexes at the snapshot, as the write path encodes them
+    /// Table `t`'s ordered indexes at the snapshot, as the write path encodes them
     /// (empty for a table without any).
     pub(super) fn ordered_of(&self, t: TableId) -> Result<Vec<OrderedIx>> {
         let def = self.def_of(t)?;
@@ -874,7 +874,7 @@ impl<'e> Txn<'e> {
         ))
     }
 
-    /// Phase 23 (ADR-0029 decisions 4–5): the index check of a write of row `id` (`None`: an
+    /// The index check of a write of row `id` (ADR-0029 decisions 4–5; `None`: an
     /// insert) whose overlaid version is `current` (`committed`: it is the committed version
     /// the write supersedes) and whose after-image is `after` (`None`: a delete). Records the
     /// committed version's entries at the row's first touch; for each unique index whose
@@ -929,7 +929,7 @@ impl<'e> Txn<'e> {
                 // The flag before the probe: a probe that may have missed backfilled entries
                 // never counts as complete (ADR-0030 decision 4).
                 let complete = authority.sink.index_complete(ix.id);
-                // Phase 23 item 8 (ADR-0030 decision 7): the probe of an index dropped since
+                // ADR-0030 decision 7: the probe of an index dropped since
                 // the snapshot is skipped (the drop's `index_version` refuses the commit).
                 let probed =
                     match authority

@@ -1,5 +1,4 @@
-//! The published-root cell (Phase 11 spec, "Publication: root cells"; ADR-0016
-//! reclamation): a mutex held only to clone or swap an `Arc`.
+//! The published-root cell (ADR-0016 reclamation): a mutex held only to clone or swap an `Arc`.
 
 use crate::locks::{LockClass, LockStats};
 use crate::sync::{Arc, Mutex};

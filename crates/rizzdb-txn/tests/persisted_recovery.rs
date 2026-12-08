@@ -1,12 +1,11 @@
-//! Phase 14 work item 6: recovery loads persisted representations (exit criterion 3). Loaded
+//! Recovery loads persisted representations (ADR-0035). Loaded
 //! indexes are attached when `open` returns (no build, no `NotCovered`
 //! window); every fallback (kind 4, created in the tail, a corrupt or missing file, a replay
 //! panic, a settle read error) rebuilds through the handover with its reason and the open
 //! succeeds; the re-persist writes what replayed a mutation and raises the rest; both LSM
-//! rule-A orders (exit 4d); the tables' last-mutation timestamps after recovery (code review of
-//! item 5a, M1); a randomized differential with reopen steps against a model and against an
-//! engine that rebuilt its representations. Phase 25b (ADR-0035): the representation `P` is a
-//! bitmap index on `k` in place of the projection `P (k, v)`.
+//! rule-A orders; the tables' last-mutation timestamps after recovery; and a randomized
+//! differential with reopen steps against a model and against an engine that rebuilt its
+//! representations.
 
 #![allow(clippy::unwrap_used)]
 
@@ -193,7 +192,7 @@ fn builds(e: &EngineInner) -> usize {
 /// mutations), a second open replays nothing, loads them again and writes nothing.
 #[test]
 fn loaded_representations_are_attached_when_open_returns() {
-    // Phase 15 exit criterion 8: also on column-primary tables.
+    // Covers reference, LSM and column-primary tables.
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
         let what = format!("{storage:?}");
         let vfs = SimVfs::new(11);
@@ -309,7 +308,7 @@ fn the_re_persist_writes_what_replayed_raises_the_rest() {
     assert!(derived(&e, kc).persisted().is_some());
 }
 
-/// Phase 24b (review of items 2–3, the index file reader's value tags 6–8): an unbanded
+/// Value tags 6–8 in the index file reader: an unbanded
 /// bitmap index on a `Date`, a `Decimal` and a `Timestamp` column, persisted with rows of D,
 /// loads at open without a rebuild, and answers like the row store.
 #[test]
@@ -405,8 +404,7 @@ enum Break {
     Corrupt(RepKey),
     /// The representation's file removed.
     Missing(RepKey),
-    /// Phase 24b (review round 1 M1): the index file's magic set to version 1, the format of
-    /// the generation before (this one cannot write it).
+    /// The index file's magic set to version 1, an older format this binary cannot write.
     VersionOne(RepKey),
     /// `inject_rep_panic` at the tail commit (replayed).
     ReplayPanic(RepId),
@@ -619,7 +617,7 @@ fn a_dropped_representation_writes_at_its_first_checkpoint_instead_of_raising() 
     check(&e, t, Some(P), Some(I), &model, "after the rewrite");
 }
 
-/// Review of Phase 29c item 2, finding 5 (B11): the loading takes its code limit from the
+/// Loading takes its code limit from the
 /// reopening engine's configuration. Reopened with `max_index_codes` 10, the file of `P` (20
 /// distinct keys) fails rule X6 and is rebuilt with that reason; `I` (4 values) is loaded.
 #[test]
@@ -838,7 +836,7 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
     for seed in seeds {
         eprintln!("seed {seed}");
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        // The three storages in turn (Phase 15: column-primary tables too).
+        // The three storages in turn (LSM, reference, and column-primary).
         let storage =
             [RowStorage::Lsm, RowStorage::Reference, RowStorage::Column][seed as usize % 3];
         let cfg = EngineConfig {
@@ -1018,8 +1016,7 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
     }
 }
 
-/// A [`Vfs`] whose reads of one `<id>.idx` file fail (code review of item 6, L2; Phase 25b:
-/// one file, as both representations are indexes).
+/// A [`Vfs`] whose reads of one `<id>.idx` file fail.
 struct FailIndexReads(SimVfs, String);
 
 impl FailIndexReads {
@@ -1109,7 +1106,7 @@ fn a_file_read_error_rebuilds_with_its_own_reason() {
     check(&e, t, Some(P), Some(I), &model, "after the read error");
 }
 
-/// Phase 22 item 8c: `t3(k, v, w)` with rows 0..20 (`v = k % 4`, `w = 0`), the indexes `P (k)`
+/// `t3(k, v, w)` with rows 0..20 (`v = k % 4`, `w = 0`), the indexes `P (k)`
 /// and `I (v)` on it, and the two-column table `u`.
 fn patch_fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) {
     let col = |name: &str| ColumnDef {
@@ -1149,10 +1146,9 @@ fn patch(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, slot: u16, v: 
     tx.commit().unwrap().expect("a write commit")
 }
 
-/// Phase 22 item 8c (test plan, "loaded projection and index across patches the table also
-/// replays"; Phase 25b: two indexes): persisted representations, then patches naming and not
-/// naming the indexed slot `v` above both their and the table's `replay_from`: after recovery both
-/// are loaded (not rebuilt) and equal the row store, on all three storages.
+/// Loaded indexes across patches the table also replays: persisted representations, then patches
+/// naming and not naming the indexed slot `v` above both their and the table's `replay_from`;
+/// after recovery both are loaded (not rebuilt) and equal the row store, on all three storages.
 #[test]
 fn loaded_representations_replay_patches_the_table_replays() {
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
@@ -1200,12 +1196,10 @@ fn loaded_representations_replay_patches_the_table_replays() {
     }
 }
 
-/// Phase 22 item 8c (test plan, the derived-only cases): with the representations held below
+/// Derived-only patch replay (ADR-0035): with the representations held below
 /// the table (LSM rule A), the records between are replayed only for them. A patch there gives
 /// them no after-image: the loaded indexes replay it by the patch rule (one naming the column
-/// of `I`, one not) and stay loaded; afterwards both equal the row store. Phase 25b (ADR-0035):
-/// the projection that was rebuilt at such a patch (Phase 22 decision 10) is deleted, and so
-/// is the designed-rebuild exception of `content_fallbacks`.
+/// of `I`, one not) and stay loaded; afterwards both equal the row store.
 #[test]
 fn derived_only_patches_keep_both_indexes() {
     let vfs = SimVfs::new(22);

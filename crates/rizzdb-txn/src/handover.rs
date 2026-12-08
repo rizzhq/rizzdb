@@ -1,5 +1,4 @@
-//! The lifecycle handover of synchronous representations (Phase 11 spec, "Lifecycle
-//! handover"; ADR-0016 amendment 7).
+//! The lifecycle handover of synchronous representations (ADR-0016 amendment 7).
 //!
 //! A new, recovered, disconnected or rebuild-requested representation is built privately from
 //! a pinned snapshot at `Tb`, catches up from the commit stream outside the commit section, and
@@ -21,7 +20,7 @@ use rizzdb_index::attach::{Attach, catch_up, try_attach};
 use rizzdb_index::rep::{HasLower, Lifecycle, RepControl, RepShared};
 use rizzdb_index::sync_rep::SyncWriter;
 
-/// How a synchronous representation is built for the handover (Phase 11 spec, item 5b).
+/// How a synchronous representation is built for the handover.
 pub(crate) trait SyncBuild: Send + Sync {
     /// The representation.
     fn rep(&self) -> RepId;
@@ -32,8 +31,8 @@ pub(crate) trait SyncBuild: Send + Sync {
     ///
     /// # Errors
     ///
-    /// An authority read error (Phase 13b: `Io`, `StorageCorrupted`): a failed attempt,
-    /// retried after the backoff like a panic; nothing is poisoned.
+    /// An authority read error (`Io`, `StorageCorrupted`): a failed attempt, retried after the
+    /// backoff like a panic; nothing is poisoned.
     fn build(
         &self,
         engine: &EngineInner,
@@ -45,13 +44,12 @@ pub(crate) trait SyncBuild: Send + Sync {
     fn after_catch_up(&self, _engine: &EngineInner) {}
 }
 
-/// Attach attempts of one handover attempt; the last applies the whole queue (code review of
-/// items 6 and 7, finding 2).
+/// Attach attempts of one handover attempt; the last applies the whole queue.
 const ATTACH_ATTEMPTS: u32 = 3;
 
-/// Committers slowed while a handover's catch-up is behind them (Phase 69): the maintenance
-/// priority gate held raised, so every commit waits up to `maintenance_priority_wait` before
-/// its section. Dropped at the end of the handover attempt.
+/// Committers slowed while a handover's catch-up is behind them: the maintenance priority gate
+/// held raised, so every commit waits up to `maintenance_priority_wait` before its section.
+/// Dropped at the end of the handover attempt.
 struct Slowdown<'a>(&'a EngineInner);
 
 impl Drop for Slowdown<'_> {
@@ -116,8 +114,8 @@ impl EngineInner {
 
     /// A failed attempt (build, catch-up or attach-tail panic) that began at `epoch`. If a
     /// rebuild request changed the epoch meanwhile, it is a restart instead: not counted, and
-    /// the request's lifecycle stays (code review of items 1–5b, finding 2). Checked and
-    /// stored under the commit section, where rebuild requests run.
+    /// the request's lifecycle stays. Checked and stored under the commit section, where
+    /// rebuild requests run.
     fn fail_attempt(&self, ctl: &RepControl, epoch: u64) {
         let Some(_section) = self.commit_section() else {
             return; // poisoned
@@ -202,8 +200,8 @@ impl EngineInner {
         let built =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build.build(self, tb)));
         drop(pin);
-        // A panic and a read error are both a failed attempt (Phase 13b spec, "Fallible reads
-        // and errors": builds count an error as a failed attempt, Phase 11 backoff).
+        // A panic and a read error are both counted as a failed attempt and retried with
+        // backoff.
         let Ok(Ok(mut writer)) = built else {
             sub.cancel();
             self.fail_attempt(ctl, epoch);
@@ -227,11 +225,10 @@ impl EngineInner {
         let mut slowdown: Option<(Slowdown<'_>, rizzdb_base::clock::MonoTime)> = None;
         loop {
             // 4. Catch up outside the section until at most N records are behind. Bounded by
-            // work and time, not by rounds (Phase 69; decision-log row 37(d)): a round applies
-            // what was queued when it started; if more than N arrived meanwhile, the rest of
-            // the attempt runs with committers slowed (each waits up to
-            // `maintenance_priority_wait` per commit) for at most `catch_up_slowdown`, and
-            // the attach takes what is left.
+            // work and time, not by rounds: a round applies what was queued when it started;
+            // if more than N arrived meanwhile, the rest of the attempt runs with committers
+            // slowed (each waits up to `maintenance_priority_wait` per commit) for at most
+            // `catch_up_slowdown`, and the attach takes what is left.
             loop {
                 if sub.disconnected() || ctl.epoch() != epoch {
                     sub.cancel();
@@ -280,8 +277,8 @@ impl EngineInner {
             attempts += 1;
             // The last attempt applies the whole queue under the section, if it holds at most
             // `FORCED_ATTACH_FACTOR × N` mutations; otherwise the handover restarts after a
-            // backoff (code review of items 6 and 7, finding 2; of item 8, finding 1), so the
-            // commit section never applies more than 4 N mutations for an attach.
+            // backoff, so the commit section never applies more than 4 N mutations for an
+            // attach.
             let last_attempt = attempts >= ATTACH_ATTEMPTS;
             // 5. Attach under the commit section, with maintenance priority.
             build.before_attach(self);

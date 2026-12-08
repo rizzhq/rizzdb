@@ -1,6 +1,6 @@
-//! XXH64 (Phase 13b spec, "Dependencies": the Bloom filter is a persisted format, so its hash
-//! is ours and frozen). Implements the public specification `xxHash/doc/xxhash_spec.md`
-//! (XXH64, little-endian lanes); tested against reference values of the C implementation.
+//! XXH64 (the Bloom filter is a persisted format, so its hash is in-house and frozen).
+//! Implements the public specification `xxHash/doc/xxhash_spec.md` (XXH64, little-endian lanes);
+//! tested against reference values of the C implementation.
 
 const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
 const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;

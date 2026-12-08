@@ -1,4 +1,4 @@
-//! The row-free durable meta state (Phase 10 spec, "Checkpoints from a pinned snapshot"):
+//! The row-free durable meta state (used for checkpoints from a pinned snapshot):
 //! catalog, high-water marks and `visible_ts`. It is what [`crate::Durable`] validates records
 //! against and the header of every checkpoint.
 
@@ -40,11 +40,11 @@ pub struct DurableMeta {
     pub tables: BTreeMap<TableId, TableMeta>,
     /// Index definitions with their creation timestamps.
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
-    /// Phase 23: readiness and drops of the objects above.
+    /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
 
-/// Phase 23 (ADR-0030): what happened to indexes after their creation. Dropped indexes stay in
+/// What happened to indexes after their creation (ADR-0030). Dropped indexes stay in
 /// their map, so ids stay dense and are never reused.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogLifecycle {
@@ -52,7 +52,7 @@ pub struct CatalogLifecycle {
     pub index_ready: BTreeMap<IndexId, Timestamp>,
     /// Indexes dropped, with the `DropIndex` commit timestamp.
     pub index_dropped: BTreeMap<IndexId, Timestamp>,
-    /// Phase 45: tables dropped, with the `DropTable` commit timestamp.
+    /// Tables dropped, with the `DropTable` commit timestamp.
     pub table_dropped: BTreeMap<TableId, Timestamp>,
 }
 
@@ -103,7 +103,7 @@ impl CatalogLifecycle {
 }
 
 impl DurableMeta {
-    /// Phase 23: the indexes that are representations, in id order: bitmap indexes not
+    /// The indexes that are representations, in id order: bitmap indexes not
     /// dropped (ordered indexes are trees of their table, ADR-0029 decision 1).
     pub fn bitmap_indexes(&self) -> impl Iterator<Item = (&IndexId, &(IndexDef, Timestamp))> + '_ {
         self.indexes.iter().filter(|(id, (def, _))| {
@@ -237,7 +237,7 @@ pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) 
     }
 }
 
-/// Phase 22 (ADR-0027): a patch's slots against the definition at the record's catalog version:
+/// Checks a patch's slots against the definition at the record's catalog version (ADR-0027):
 /// in range, live, not key columns, each value admitted by its column's type and NULL only in
 /// a nullable column.
 fn check_patch(def: &TableDef, slots: &[(ColumnId, Value)]) -> Result<(), String> {
@@ -333,14 +333,14 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                 CatalogChange::AlterTable { table, change } => {
                     validate_alter(view, *table, change, ts, c.catalog_version).map(|_| ())
                 }
-                // Phase 23 (ADR-0030): drops and readiness of live objects.
+                // Drops and readiness of live objects (ADR-0030).
                 change => validate_lifecycle(view, change),
             }
         }
     }
 }
 
-/// Phase 23 (ADR-0030): checks a `DropIndex` or `IndexReady` against the catalog: the index
+/// Checks a `DropIndex` or `IndexReady` against the catalog (ADR-0030): the index
 /// exists and is not dropped; `IndexReady` names an ordered index not
 /// ready yet.
 pub(crate) fn validate_lifecycle(
@@ -384,7 +384,7 @@ fn live_index(view: &impl CatalogView, index: IndexId) -> Result<&IndexDef, Stri
     Ok(def)
 }
 
-/// Phase 16: checks an `AlterTable` against the current definition (`TableDef::evolve`) and the
+/// Checks an `AlterTable` against the current definition (`TableDef::evolve`) and the
 /// representations (`DROP COLUMN` of a referenced column is refused). Returns the new definition.
 pub(crate) fn validate_alter(
     view: &impl CatalogView,
@@ -397,7 +397,7 @@ pub(crate) fn validate_alter(
         .table(table)
         .ok_or_else(|| format!("alter of unknown table {table}"))?;
     if let rizzdb_core::SchemaChange::DropColumn { column } = change {
-        // Phase 23: dropped representations no longer reference the column.
+        // Dropped representations no longer reference the column.
         let lifecycle = view.lifecycle();
         let indexed = view.indexes().iter().any(|(id, (i, _))| {
             i.table == table
@@ -440,7 +440,7 @@ pub(crate) fn validate_index(
     if def.id != IndexId::new(next_id) {
         return Err(format!("index id {}, expected {next_id}", def.id));
     }
-    // Phase 23: a dropped index's name is free again.
+    // A dropped index's name is free again.
     if view
         .indexes()
         .iter()

@@ -182,9 +182,10 @@ impl LsmAuthority {
         a
     }
 
-    /// Recovery (Phase 13b, "Open"): every run of `entry` opened (`RunHandle::open_format` with
-    /// the table's block format, Phase 15: the manifest checks and C1), a `Version` from the levels (shape checked), empty memtables, coverage
-    /// `[replay_from, replay_from]`, `next_sequence` and live bytes from the entry.
+    /// Recovery open: opens every run of `entry` (`RunHandle::open_format` with the table's
+    /// block format, checking the manifest metadata), builds a shape-checked `Version` from the
+    /// levels with empty memtables, coverage `[replay_from, replay_from]`, and restores
+    /// `next_sequence` and live bytes from the entry.
     ///
     /// # Errors
     ///
@@ -248,7 +249,7 @@ impl LsmAuthority {
         files: &[FileId],
     ) -> Result<()> {
         let id = self.def.id;
-        // Phase 23 item 8: the run of an index dropped during the flush is not installed.
+        // The run of an index dropped during the flush is not installed.
         // (A drop under the manifest mutex below is ordered after this by the edit's list.)
         let attached = self.index_trees();
         let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut out.runs)
@@ -292,7 +293,7 @@ impl LsmAuthority {
         }
         drop(root);
         let mut d = std_lock(&self.durability);
-        // Phase 16 ("Durability of a schema change"): a memtable whose schema is newer than the
+        // A memtable whose schema is newer than the
         // durable system file installs in memory only; the next checkpoint names it.
         if d.component.is_some() && self.storage.load(Ordering::Acquire) && self.durable(&f.schema)
         {
@@ -346,7 +347,7 @@ impl LsmAuthority {
         Ok(())
     }
 
-    /// Installs `edit` of this table's entry (manifest mutex held; Phase 26: one edit
+    /// Installs `edit` of this table's entry (manifest mutex held; one edit
     /// appended to the manifest, O(entry), no clone of the manifest); returns the installed
     /// entry. The runs it stopped referencing are retired when their handles drop, not from
     /// the outcome: an older `Version` may still read them.
@@ -372,8 +373,8 @@ impl LsmAuthority {
     /// removed: O(frozen) under `install`, the old root dropped after it; then bumps the
     /// storage progress generation (stalled committers re-check).
     fn swap_version(&self, version: Version, remove: Option<u64>, uninstalled: usize) {
-        // Phase 23: an index tree added (`index_added`) after `version` was built is kept.
-        // Phase 23 item 8: and only attached index trees (a drop meanwhile removes one).
+        // Keep any index tree added (`index_added`) after `version` was built, and retain
+        // only attached index trees (a drop meanwhile removes one).
         let old = self.publisher.swap_version_with(
             &self.locks,
             |cur| {
@@ -408,7 +409,7 @@ impl LsmAuthority {
         // Everything here runs under the manifest mutex, which every change of `uninstalled`
         // and `component` holds (flush step 0 included), so the list read now is the list
         // adopted after the swap's build; the test hook below sits in that window.
-        // Phase 23 item 8: a dropped index's run is never named; it does not keep a flush
+        // A dropped index's run is never named; it does not keep a flush
         // uninstalled.
         let attached_now = self.index_trees();
         let still = |u: &Uninstalled| {
@@ -452,7 +453,7 @@ impl LsmAuthority {
             })
             .expect("engine bug: an installed LSM entry does not open")
         };
-        // Phase 23: the entry's trees and the attached index trees it does not list yet (an
+        // The entry's trees and the attached index trees it does not list yet (an
         // index added after the edit was made; its runs, if any, are uninstalled).
         // An entry tree of an index dropped since stays out (item 8).
         let attached = self.index_trees();
@@ -528,7 +529,7 @@ impl DurableComponent for LsmAuthority {
             );
             let empty = w.is_empty();
             let lag = wal.saturating_sub(base);
-            // Phase 16: never for a definition newer than the durable one (replay would feed
+            // Never for a definition newer than the durable one (replay would feed
             // the kept WAL to a table opened with the older definition).
             let eligible = !needs_write
                 && !uninstalled
@@ -557,7 +558,7 @@ impl DurableComponent for LsmAuthority {
         });
         // Uninstalled runs are read from the published root (review of 13b item 1, finding 1).
         let root = self.load();
-        // Phase 23: an attached index tree the entry does not list yet must be named (an index
+        // An attached index tree the entry does not list yet must be named (an index
         // created at or below `C` is listed by every entry with `replay_from ≥ C`).
         let unlisted = {
             let d = std_lock(&self.durability);
@@ -598,7 +599,7 @@ impl DurableComponent for LsmAuthority {
             }
         }
         let (_m, _mrank) = lock_manifest(manifest);
-        // Phase 23 (review of item 6a, L3): the attached index trees, read under the manifest
+        // The attached index trees, read under the manifest
         // mutex. An index attached at or below `C` was attached before the capture; one
         // attached later may be listed too (its tree is empty at `C`).
         let indexes = self.index_list();
@@ -613,7 +614,7 @@ impl DurableComponent for LsmAuthority {
         if ticket.keeps_wal {
             // Work item 9: the active memtable was not frozen at `C`, so `replay_from` stays
             // at the newest flushed freeze point (the flushes above installed their own). No
-            // uninstalled run existed at the capture; one installed since (Phase 16: a flush of
+            // uninstalled run existed at the capture; one installed since (a flush of
             // a schema newer than the durable one) is of a memtable frozen after `C`, which
             // this checkpoint does not name.
             debug_assert!(d.component.is_some() && d.uninstalled.iter().all(|u| u.freeze_ts > c));
@@ -639,7 +640,7 @@ impl DurableComponent for LsmAuthority {
             }
             Some(_) => ComponentEdit::AddL0Runs {
                 indexes: indexes.clone(),
-                // Phase 23 item 8: not the runs of an index dropped since.
+                // Exclude the runs of any index dropped since.
                 runs: named
                     .iter()
                     .flat_map(|u| u.runs.iter())

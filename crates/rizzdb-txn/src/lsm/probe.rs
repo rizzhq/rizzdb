@@ -43,23 +43,23 @@ pub struct LsmStatus {
     /// Trees whose compaction met corrupt data and stopped (`[rows, keys]`).
     pub corrupt: [bool; 2],
     /// Run metadata pinned by the published `Version` (index, filter and properties of every
-    /// run; the memory budget's quarter, Phase 13b "Memory budget").
+    /// run; one quarter of the memory budget).
     pub metadata_bytes: usize,
     /// Bytes of the run files the published `Version` names (every tree).
     pub run_bytes: u64,
-    /// Phase 23: the table's ordered-index trees.
+    /// The table's ordered-index trees.
     pub index_trees: usize,
-    /// Phase 23: runs of every ordered-index tree.
+    /// Runs of every ordered-index tree.
     pub index_runs: usize,
-    /// Phase 23: ordered-index trees whose compaction met corrupt data.
+    /// Ordered-index trees whose compaction met corrupt data.
     pub corrupt_index_trees: usize,
-    /// Of `run_bytes`, the row tree's (Phase 15: column against row format on disk).
+    /// Of `run_bytes`, the row tree's (column or row format on disk).
     pub row_run_bytes: u64,
-    /// Phase 24 (measurement): data blocks of the row tree's runs, entries or column blocks
+    /// Measurement: data blocks of the row tree's runs, entries or column blocks
     /// (the block cache's unit; `row_run_bytes / row_blocks` is the average block's file
     /// bytes, metadata included).
     pub row_blocks: usize,
-    /// Phase 26 (item 26a/0): level 0's run file bytes, row tree and key tree.
+    /// Level 0's run file bytes, row tree and key tree.
     pub level0_bytes: [u64; 2],
 }
 
@@ -116,7 +116,7 @@ impl LsmAuthority {
             .collect()
     }
 
-    /// Phase 25 (item A0; spec exits 3, 4 and 9, finding M5): the row tree's groups by their
+    /// Histogram of the row tree's groups by their
     /// entries, `out[k]` counting those with `2^k ≤ entries < 2^(k + 1)`, over every run of
     /// the published root. Before run format 2 a group is one block: a column block's
     /// entries come from its header (the cache's bytes or the file, never inserting), an

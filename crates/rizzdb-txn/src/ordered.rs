@@ -1,4 +1,4 @@
-//! Ordered secondary indexes on the write path (Phase 23, ADR-0029 decisions 4–5): a
+//! Ordered secondary indexes on the write path (ADR-0029 decisions 4–5): a
 //! transaction's index bookkeeping, the uniqueness probe's inputs, and the deltas and tuples a
 //! commit carries.
 //!
@@ -40,8 +40,7 @@ fn record_ordered_entries_asked(stats: &crate::index::IndexStats, max: usize) {
 }
 
 /// The table's ordered indexes at `version` that are not dropped there (id order), with their
-/// columns as `def` (the table at `version`) encodes them (Phase 29c, B14: the engine's, as it
-/// names the catalog; formerly `OrderedIx::of_table`).
+/// columns as `def` (the table at `version`) encodes them.
 pub(crate) fn ordered_of_table(
     catalog: &Catalog,
     version: CatalogVersion,
@@ -55,8 +54,8 @@ pub(crate) fn ordered_of_table(
 }
 
 impl crate::Txn<'_> {
-    /// Phase 23 item 9: whether ordered index `i` is readable at this snapshot (ready at it and
-    /// not dropped since; the planner's choice, which `NotCovered` would otherwise undo).
+    /// Whether ordered index `i` is readable at this snapshot (ready at it and not dropped
+    /// since; the planner's choice, which `NotCovered` would otherwise undo).
     pub fn index_readable(&self, i: IndexId) -> bool {
         let version = self.snapshot.catalog_version;
         let latest = self.engine.catalog_snapshot();
@@ -66,7 +65,7 @@ impl crate::Txn<'_> {
                 .index_dropped(latest.catalog.latest_catalog_version(), i)
     }
 
-    /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
+    /// The rows of ordered index `i` in `range` that `keep` selects, in index
     /// order, at the snapshot with the write set overlaid (as [`crate::Txn::index_range`]).
     /// Only the kept entries' rows are read; their number is the read's rows fetched.
     ///
@@ -86,12 +85,11 @@ impl crate::Txn<'_> {
         })
     }
 
-    /// Phase 61 (ISS-0036): [`crate::Txn::index_range_keep`] as a batch of `columns` (table columns, in
+    /// [`crate::Txn::index_range_keep`] as a batch of `columns` (table columns, in
     /// this order), in `RowId` order: the committed rows by one projected `multi_get`
     /// (`Projection::Columns`, the storage decodes only `columns`; none for `COUNT(*)`), the
-    /// write set's images merged in. An ordered read over 190k of the demo's 1M products
-    /// materialized every column of every row (~350 MB of small allocations for a
-    /// `COUNT(*)`, most of it then held by the allocator).
+    /// write set's images merged in. Reading only the projected columns avoids materializing
+    /// wide unused columns on large ordered-index scans.
     ///
     /// # Errors
     ///
@@ -107,7 +105,7 @@ impl crate::Txn<'_> {
         self.guarded(Some(table), || {
             let read = self.index_keep_read(i, range, keep)?;
             if cfg!(debug_assertions) {
-                // The Phase 30a recheck of every committed row against its entry.
+                // Debug recheck of every committed row against its index entry.
                 drop(self.index_rows(i, table, read.clone())?);
             }
             if columns.is_empty() {
@@ -249,9 +247,9 @@ impl crate::Txn<'_> {
         })
     }
 
-    /// Phase 61 (ISS-0036): about how many entries of ordered index `i` lie in `range` (committed
-    /// runs' metadata, no I/O; the write set and memtables not counted), for the planner's cost
-    /// model; `None` when the index is not readable or its storage cannot tell.
+    /// About how many entries of ordered index `i` lie in `range` (committed runs' metadata,
+    /// no I/O; the write set and memtables not counted), for the planner's cost model; `None`
+    /// when the index is not readable or its storage cannot tell.
     pub fn ordered_range_estimate(&self, i: IndexId, range: &rizzdb_core::KeyRange) -> Option<u64> {
         if !self.index_readable(i) {
             return None;
@@ -260,8 +258,8 @@ impl crate::Txn<'_> {
         self.reader_of(table).index_entries_estimate(i, range)
     }
 
-    /// Phase 61 (ISS-0036): about how many committed rows table `t` holds (its row tree's run
-    /// metadata), for the planner's cost model; `None` when its storage cannot tell.
+    /// About how many committed rows table `t` holds (its row tree's run metadata), for the
+    /// planner's cost model; `None` when its storage cannot tell.
     pub fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
         self.reader_of(t).rows_estimate()
     }
@@ -284,7 +282,7 @@ impl crate::Txn<'_> {
                 IndexKeep::All => self.index_read(i, range, None)?.1,
                 IndexKeep::First { n: 0, .. } | IndexKeep::Last { n: 0, .. } => Vec::new(),
                 IndexKeep::Last { n, tie } => {
-                    // Phase 55: read `n + 1` entries backwards from the upper bound, doubling
+                    // Read `n + 1` entries backwards from the upper bound, doubling
                     // while the entry past the cut ties (mirror of `IndexKeep::First`).
                     let mut limit = n.saturating_add(1);
                     loop {
@@ -404,10 +402,9 @@ impl crate::Txn<'_> {
                 if let Some(ref c) = allowed {
                     entries.retain(|(_, id, own)| own.is_some() || c.contains(id.sequence));
                 }
-                // Phase 68 (ISS-0040): with the predicate's columns named, a chunk's committed
-                // rows are read in two steps: those columns, then the whole rows of the entries
-                // that pass, and of those only up to the limit and its ties (a chunk of 384
-                // whole rows of a column table cost ~100 ms to keep 24).
+                // With the predicate's columns named, a chunk's committed rows are read in two
+                // steps: those columns, then the whole rows of the entries that pass, and of
+                // those only up to the limit and its ties.
                 if !predicate_columns.is_empty() && !entries.is_empty() {
                     let def = self.def_of(table)?.clone();
                     let mut ids: Vec<RowId> = entries
@@ -754,7 +751,7 @@ impl crate::Txn<'_> {
         })
     }
 
-    /// Phase 68 (ISS-0040): the first `limit` entries of ordered index `i` whose row is in
+    /// The first `limit` entries of ordered index `i` whose row is in
     /// `allowed`, in index order (`desc`: reversed), and every later one that shares their last
     /// entry's first `tie` tuple values: each entry's tuple and row, no row read. The caller
     /// orders within the ties itself.
@@ -873,10 +870,10 @@ impl crate::Txn<'_> {
         })
     }
 
-    /// Phase 23 (ADR-0029): rows with their tuple of ordered index `i` in `range`, in index
-    /// order (tuple, then `RowId`), at most `limit`, at the snapshot with the write set
-    /// overlaid. `NotCovered` unless the index is ready at the snapshot and not dropped since
-    /// (ADR-0030 decision 7).
+    /// Rows with their tuple of ordered index `i` in `range`, in index order (tuple, then
+    /// `RowId`), at most `limit`, at the snapshot with the write set overlaid (ADR-0029).
+    /// `NotCovered` unless the index is ready at the snapshot and not dropped since (ADR-0030
+    /// decision 7).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
@@ -916,8 +913,7 @@ impl crate::Txn<'_> {
             read.into_iter()
                 .map(|(key, id, _)| match ix.decode(&key) {
                     Some((tuple, _)) => Ok((tuple, id)),
-                    // Review of items 1–5, L3: a stored entry that is not one of the index's
-                    // is corruption, not a panic.
+                    // A stored entry that is not one of the index's is corruption, not a panic.
                     None => Err(rizzdb_core::Error::StorageCorrupted {
                         file: format!("table {table}"),
                         offset: 0,
@@ -992,8 +988,8 @@ impl crate::Txn<'_> {
         let version = self.snapshot.catalog_version;
         let def = self.catalog.catalog.index_def(version, i)?;
         let table = def.table;
-        // ADR-0030 decision 7 (review round 1, finding 5): ready at the snapshot and not
-        // dropped in the latest catalog (an older snapshot still lists a dropped index).
+        // ADR-0030 decision 7: ready at the snapshot and not dropped in the latest catalog
+        // (an older snapshot still lists a dropped index).
         let latest = self.engine.catalog_snapshot();
         let dropped = latest
             .catalog
@@ -1015,19 +1011,18 @@ impl crate::Txn<'_> {
         let batch = self.engine.work_batch();
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
         let mut after: Option<Key> = None;
-        // Item 13 (found by the `lsm-reads` index kinds): a limited read asks for the entries
-        // it still needs, not a whole work batch. The storage's `max` bounds the keys walked,
-        // not the visible entries (tombstones and invisible versions count), so after a chunk
-        // that came back short the ask doubles, up to the batch (review of items 12–13, M2:
-        // else each chunk of a churned prefix re-seeks every level for one key). Phase 24
-        // item 1 (Phase 23 review, L1): after a full chunk the ask returns to the need (a full
-        // chunk walked no dead key, so the doubling has nothing left to amortize).
+        // A limited read asks for the entries it still needs, not a whole work batch. The
+        // storage's `max` bounds the keys walked, not the visible entries (tombstones and
+        // invisible versions count), so after a chunk that came back short the ask doubles, up
+        // to the batch (else each chunk of a churned prefix re-seeks every level for one key).
+        // After a full chunk the ask returns to the need (a full chunk walked no dead key, so
+        // the doubling has nothing left to amortize).
         let mut ask = 0;
         loop {
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
-            // Review of items 1–5, L6: a drop between the check above and this read detaches
-            // the index from the storage, which is the same `NotCovered`.
+            // A drop between the check above and this read detaches the index from the
+            // storage, which is the same `NotCovered`.
             let chunk =
                 match reader.index_entries(self.snapshot.read_ts, i, range, after.as_ref(), max) {
                     Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
@@ -1083,7 +1078,7 @@ impl crate::Txn<'_> {
         Ok((ix, committed))
     }
 
-    /// Phase 55: reverse mirror of [`Self::index_read`], returning up to `limit` overlaid entries
+    /// Reverse mirror of [`Self::index_read`], returning up to `limit` overlaid entries
     /// in **descending** key order.
     #[allow(clippy::type_complexity)]
     fn index_read_rev(
@@ -1180,10 +1175,10 @@ impl crate::Txn<'_> {
     }
 
     /// The rows of an overlaid read of index `i`, in its order: own images as they are,
-    /// committed rows by one sorted `multi_get` (Phase 21), conformed to the snapshot's
-    /// definition. Debug builds recheck each committed row: its entry, recomputed from the
-    /// row, must be the entry read (Phase 30a item 15; an index that names a row whose tuple
-    /// moved is an engine bug). No cost in release builds.
+    /// committed rows by one sorted `multi_get`, conformed to the snapshot's definition. Debug
+    /// builds recheck each committed row: its entry, recomputed from the row, must be the entry
+    /// read (an index that names a row whose tuple moved is an engine bug). No cost in release
+    /// builds.
     fn index_rows(
         &self,
         i: IndexId,

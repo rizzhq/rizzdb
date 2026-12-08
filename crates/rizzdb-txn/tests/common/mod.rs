@@ -13,7 +13,7 @@ use rizzdb_model::history::{
 use rizzdb_txn::testing::ShadowValidator;
 use rizzdb_txn::{Durability, Engine, Txn};
 
-/// Drives an engine with Phase 0 histories.
+/// Drives an engine with model histories.
 pub struct EngineTarget<'e> {
     pub engine: &'e Engine,
     /// Index lookups and facet counts answered by the index path.
@@ -22,46 +22,45 @@ pub struct EngineTarget<'e> {
     pub index_fallbacks: usize,
     /// Runs `Op::Query` (set by the query crate's tests, which can depend on `rizzdb-query`).
     pub query_hook: Option<QueryHook<'e>>,
-    /// Checks every committed record against the full row-level rules (Phase 10 spec).
+    /// Checks every committed record against the full row-level rules.
     pub validator: ShadowValidator,
-    /// Random storage work after commits (Phase 13b exit criterion 1: with LSM tables every
-    /// history freezes, flushes and compacts between its operations): `maintain_storage()`
+    /// Random storage work after commits (with LSM tables every history freezes,
+    /// flushes and compacts between its operations): `maintain_storage()`
     /// with this probability, from a deterministic sequence. 0 disables it.
     pub storage_ratio: f64,
     storage_rng: u64,
     /// `maintain_storage()` calls that did work.
     pub storage_steps: usize,
-    /// Phase 20: the probability that a commit is `Durability::Async` (from its own
+    /// The probability that a commit is `Durability::Async` (from its own
     /// deterministic sequence; 0, the default, keeps every commit `Sync`).
     pub async_ratio: f64,
     async_rng: u64,
     /// The highest acknowledged `Sync` commit (it must survive every crash).
     pub sync_acked: Option<Timestamp>,
-    /// Phase 23: the history's ordered-index slots and their latest indexes.
-    /// Phase 23: each history slot's latest ordered index, and its table.
+    /// Each history slot's latest ordered index, and its table.
     pub ordered_slots: std::collections::BTreeMap<u8, (IndexId, TableId)>,
     /// Acknowledged `Async` commits.
     pub async_commits: usize,
-    /// Phase 24: the bitmap indexes on `lines(sku)` and `lines(day)`, once created.
+    /// The bitmap indexes on `lines(sku)` and `lines(day)`, once created.
     pub lines_indexes: Option<[IndexId; 2]>,
-    /// Phase 24b: the latest `lines` facet index, its create commit, and whether it is
+    /// The latest `lines` facet index, its create commit, and whether it is
     /// dropped.
     pub lines_facet: Option<(IndexId, Timestamp, bool)>,
-    /// Phase 24: facet ops answered by the engine's filtered counts or bitmap scan.
+    /// Facet ops answered by the engine's filtered counts or bitmap scan.
     pub facet_reads: usize,
-    /// Phase 24: facet ops whose snapshot an involved index did not cover (answered from the
+    /// Facet ops whose snapshot an involved index did not cover (answered from the
     /// scan, as `facets_by_scan` does for `Facets`).
     pub facet_fallbacks: usize,
-    /// Phase 24b (review of items 9–10, M1): those fallbacks on the `lines` facet index, kept
+    /// Fallbacks on the `lines` facet index, kept
     /// apart so a test can require none (a fallback answers from the model's own banding).
     pub facet_index_fallbacks: usize,
-    /// Phase 24 (review of items 7–8b, L6): engine-answered `lines` counts over both indexes
+    /// Engine-answered `lines` counts over both indexes
     /// while exactly one of them had a non-empty dirty set (one index rechecks, the other
     /// does not).
     pub lines_one_dirty: usize,
-    /// Phase 24: `RebuildIndex` ops that also rebuilt `lines(sku)`.
+    /// `RebuildIndex` ops that also rebuilt `lines(sku)`.
     pub lines_rebuilds: usize,
-    /// Phase 24: engine-answered `lines` facet ops after a `lines(sku)` rebuild.
+    /// Engine-answered `lines` facet ops after a `lines(sku)` rebuild.
     pub lines_reads_after_rebuild: usize,
 }
 
@@ -81,7 +80,7 @@ fn splitmix(state: &mut u64) -> f64 {
 pub type QueryHook<'e> = Box<dyn FnMut(&Txn<'e>, &Query) -> OpResult + 'e>;
 
 impl<'e> EngineTarget<'e> {
-    /// Phase 23: the encoded columns of `slot`'s index at the snapshot.
+    /// The encoded columns of `slot`'s index at the snapshot.
     fn slot_columns(&self, txn: &Txn<'e>, slot: u8) -> Vec<rizzdb_core::IndexColumn> {
         let (_, table) = self.ordered_slots[&slot];
         let def = txn.table_def(table).expect("the slot's table");
@@ -118,7 +117,7 @@ impl<'e> EngineTarget<'e> {
         }
     }
 
-    /// Phase 24: the bitmap indexes of `facet`'s positions.
+    /// The bitmap indexes of `facet`'s positions.
     fn facet_indexes(&self, facet: FacetTable) -> Vec<IndexId> {
         match facet {
             FacetTable::Items => vec![ITEMS_INDEX],
@@ -127,7 +126,7 @@ impl<'e> EngineTarget<'e> {
         }
     }
 
-    /// Phase 24b: the index position of `facet`'s position `p`.
+    /// The index position of `facet`'s position `p`.
     fn facet_at(&self, facet: FacetTable, p: u8) -> rizzdb_txn::IndexColumn {
         let index = self.facet_indexes(facet)[usize::from(p)];
         match facet {
@@ -136,8 +135,8 @@ impl<'e> EngineTarget<'e> {
         }
     }
 
-    /// Phase 24: whether every index of `positions` covers `ts` (waiting for maintenance).
-    /// Phase 24b: the facet index answers by itself (`UnknownIndex` before its creation,
+    /// Whether every index of `positions` covers `ts` (waiting for maintenance).
+    /// The facet index answers by itself (`UnknownIndex` before its creation,
     /// `NotCovered` once dropped, as the model predicts); while it is live and the snapshot is
     /// not older than its creation, this waits for it as for the others.
     fn facet_covers(&self, facet: FacetTable, positions: &[u8], ts: Timestamp) -> bool {
@@ -188,7 +187,7 @@ impl<'e> EngineTarget<'e> {
 
 /// The index on `items.category` histories use.
 pub const ITEMS_INDEX: IndexId = IndexId::ZERO;
-/// Phase 25b: the name of the history's bitmap index on `items(id)` (`HistoryConfig::id_index`).
+/// The name of the history's bitmap index on `items(id)` (`HistoryConfig::id_index`).
 pub const ITEMS_ID_INDEX: &str = "items_id";
 
 impl<'e> HistoryTarget for EngineTarget<'e> {
@@ -237,8 +236,8 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     ) -> Result<Option<(RowId, Row)>, Error> {
         txn.get_by_pk(table, key)
     }
-    /// `Txn::scan`, checked against the whole-row batch stream (`Txn::rows`, Phase 21 item 8a:
-    /// the differential stream op): both results are equal, or every differing one is
+    /// `Txn::scan`, checked against the whole-row batch stream (`Txn::rows`):
+    /// both results are equal, or every differing one is
     /// `SnapshotTooOld` of a pin that is no longer live (an exclusion between the two reads).
     fn scan(&self, txn: &Txn<'e>, table: TableId) -> Result<Vec<(RowId, Row)>, Error> {
         let rows = txn.scan(table);
@@ -426,8 +425,8 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     ) -> Result<Vec<(RowId, Row)>, Error> {
         if self.index_covers(txn.snapshot().read_ts) {
             let rows = txn.index_lookup(ITEMS_INDEX, category)?;
-            // The batch form agrees (Phase 7c): every slot of the snapshot's definition
-            // (Phase 16: four before any `ADD COLUMN`), from the table's store.
+            // The batch form agrees: every slot of the snapshot's definition
+            // (four before any `ADD COLUMN`), from the table's store.
             let slots = txn.table_def(TableId::ZERO)?.columns.len();
             let all: Vec<ColumnId> = (0..slots)
                 .map(|c| ColumnId::new(u16::try_from(c).unwrap()))
@@ -459,7 +458,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     }
     fn rebuild_index(&mut self) {
         self.engine.rebuild_index(ITEMS_INDEX);
-        // Phase 24 (review of items 7–8b, L6): one `lines` index is rebuilt too.
+        // One `lines` index is rebuilt too.
         if let Some([sku, _]) = self.lines_indexes {
             self.engine.rebuild_index(sku);
             self.lines_rebuilds += 1;
@@ -605,9 +604,9 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     }
 }
 
-/// Phase 15: column blocks of at most 16 entries or 256 bytes, so the small tables of the
+/// Column blocks of at most 16 entries or 256 bytes, so the small tables of the
 /// crash and campaign tests write column runs of several blocks (no effect on entries runs).
-/// Phase 25a (review of A3–A4, L7): `max_group_entries` 16 (the deep target, its lowest
+/// Sets `max_group_entries` to 16 (the deep target, its lowest
 /// valid value), so a row with more than 16 versions in one run continues across groups and
 /// continuations run end to end in the model and crash tests.
 pub fn small_column_blocks(cfg: &mut rizzdb_txn::EngineConfig) {

@@ -1,4 +1,4 @@
-//! Anomaly catalogue (Phase 0 spec, exit criteria 3 and 4).
+//! Anomaly catalogue.
 //!
 //! Each test pins one expected outcome of snapshot isolation with first-committer-wins
 //! (ADR-0005). Cases follow refs/toydb/src/storage/testscripts/mvcc/anomaly_* plus the

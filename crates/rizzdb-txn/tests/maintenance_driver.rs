@@ -1,5 +1,5 @@
-//! Phase 30b (ADR-0042), the maintenance driver on the engine: the worker pool's step count on
-//! an idle engine (criterion 3: no polling, only the fallback tick's wake-ups) and the pool's
+//! The maintenance driver on the engine (ADR-0042): the worker pool's step count on
+//! an idle engine (no polling, only the fallback tick's wake-ups) and the pool's
 //! tables after tasks end. Time is a `SimClock` shared by the engine and the pool, so what runs
 //! is decided by the clock's moves; real time only bounds the waits for the workers.
 

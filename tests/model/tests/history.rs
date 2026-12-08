@@ -1,4 +1,4 @@
-//! Randomized histories checked by an independent shadow (Phase 0 spec, exit criterion 5).
+//! Randomized histories checked by an independent shadow.
 //!
 //! The shadow re-derives every expected result from the `Op` log alone, at key level, without
 //! using model internals. It then checks the model's `OpResult`s in both directions: every
@@ -200,7 +200,7 @@ impl Shadow {
             | Op::CodeScanRange { .. }
             | Op::IndexRead { .. }
             | Op::GetByUnique { .. } => {
-                unreachable!("the Phase 0 shadow runs without these")
+                unreachable!("the shadow model runs without these")
             }
             Op::Pump { .. } | Op::RebuildIndex => unreachable!("handled above"),
             Op::Abort { .. } => {

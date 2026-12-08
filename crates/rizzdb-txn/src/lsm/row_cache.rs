@@ -1,4 +1,4 @@
-//! MVCC-safe sharded O(1) LRU primary-key row cache (Phase 38).
+//! MVCC-safe sharded O(1) LRU primary-key row cache.
 //!
 //! Eliminates the two-tree LSM indirection (`key_tree` `PK -> RowId`, then `row_tree` `RowId -> Row`)
 //! on warm primary-key point reads while preserving exact MVCC snapshot isolation:
@@ -148,7 +148,7 @@ impl Shard {
     }
 
     /// Scan-resistant read-only lookup: verifies `read_ts >= valid_from` and matching `seq`
-    /// without mutating LRU order (Phase 40).
+    /// without mutating LRU order.
     #[inline]
     fn get_no_lru(
         &self,
@@ -368,7 +368,7 @@ impl RowCache {
         self.shard(key).get(key, read_ts)
     }
 
-    /// Shard-batched, scan-resistant lookup for range scans (Phase 40): groups `specs`
+    /// Shard-batched, scan-resistant lookup for range scans: groups `specs`
     /// `(key_start, key_len, expected_seq)` in `arena` by shard, locks each touched shard at most
     /// once, and populates `out[i]` without mutating LRU order. Returns the number of cache hits.
     pub(crate) fn get_batch(

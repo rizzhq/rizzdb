@@ -48,7 +48,7 @@ pub(super) struct FlushState {
 pub(super) struct IdleMarks {
     /// Per tree, the WAL append counter at its last run-writing flush install (absent: 0).
     flushed: std::collections::HashMap<Tree, u64>,
-    /// Phase 26 (26a/4 follow-up, spec note 70): the trees an explicit
+    /// The trees an explicit
     /// `Engine::checkpoint_flushing` marked idle. Such a tree counts as idle without the
     /// volume interval and the cost limit until its next run-writing flush, its next write
     /// (the traffic flag, seen by its next pick) or its next idle push-down from level 0,
@@ -67,7 +67,7 @@ pub(crate) fn retry_after(now: MonoTime, backoff: std::time::Duration, failures:
 pub(crate) enum FlushStep {
     /// No frozen memtable (or, for a task step, the flush backs off).
     Nothing,
-    /// Phase 30b (`Engine::settle`): a task step found the flush mutex held by another
+    /// A task step (`Engine::settle`) found the flush mutex held by another
     /// holder, who runs the flush.
     Busy,
     /// One bounded step of the oldest frozen memtable's flush.
@@ -106,12 +106,12 @@ impl LsmAuthority {
         self.task_dead.store(true, Ordering::Release);
     }
 
-    /// Phase 30b: the table has new storage work (a freeze or an install) for its task.
+    /// Marks that the table has new storage work (a freeze or an install) for its task.
     pub(crate) fn note_storage_news(&self) {
         self.storage_news.store(true, Ordering::Release);
     }
 
-    /// Phase 30b: takes the new-work mark (`true` once per mark; one load while unset).
+    /// Takes the new-work mark (`true` once per mark; one load while unset).
     pub(crate) fn take_storage_news(&self) -> bool {
         self.storage_news.load(Ordering::Acquire) && self.storage_news.swap(false, Ordering::AcqRel)
     }
@@ -139,8 +139,8 @@ impl LsmAuthority {
         self.flush_locked(&mut state, manifest)
     }
 
-    /// One step of the oldest frozen memtable's flush (storage step 1, Phase 13b "Storage
-    /// tasks"): at most one block written, or the install once the job is done. A **task**
+    /// One step of the oldest frozen memtable's flush (storage step 1): at most one block
+    /// written, or the install once the job is done. A **task**
     /// step (`task`) skips the flush while another holder has the `flush` mutex (it continues
     /// the same shared flush) or while a failed flush backs off (`backoff × 2^(k−1)`, clock
     /// seam); a helper's step waits for the mutex and ignores the backoff (its error goes to
@@ -177,7 +177,7 @@ impl LsmAuthority {
         (state.failures > 0).then_some(state.retry_at)
     }
 
-    /// Replay (Phase 13b, "Replay"): spills every frozen memtable to runs installed in memory
+    /// Replay spill: spills every frozen memtable to runs installed in memory
     /// (named by the re-persist), if `allowed` (the pre-replay lease has ids left); else the
     /// memtables stay frozen and the skip is counted.
     pub(crate) fn spill(
@@ -243,7 +243,7 @@ impl LsmAuthority {
         }
         if state.job.is_none() {
             let origin = if self.storage.load(Ordering::Acquire) {
-                // Phase 20: the install raises `replay_from` to `freeze_ts`, which an apply
+                // The install raises `replay_from` to `freeze_ts`, which an apply
                 // freeze may have taken at a not yet durable `Async` commit.
                 if let Err(e) = self.env.make_durable(f.freeze_ts) {
                     self.flush_failed(state);
@@ -254,8 +254,8 @@ impl LsmAuthority {
                 Origin::Spill
             };
             let h = Timestamp::new(self.lower.load(Ordering::Acquire));
-            // Phase 16: the memtable's own schema (a later `ADD` does not reach its rows).
-            // Phase 23 item 8: a dropped index's log in a frozen memtable is not flushed.
+            // Use the memtable's own schema (a later `ADD` does not reach its rows).
+            // A dropped index's log in a frozen memtable is not flushed.
             let attached = self.index_trees();
             let logs: Vec<(Tree, &KeyLogRoot)> = f
                 .mem

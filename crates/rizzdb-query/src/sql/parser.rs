@@ -1,4 +1,4 @@
-//! Recursive-descent SQL parser (Phase 34) with an explicit expression recursion depth cap.
+//! Recursive-descent SQL parser with an explicit expression recursion depth cap.
 
 use rizzdb_core::{ColumnDef, DataType, Error, Json, Result, Value};
 
@@ -34,7 +34,7 @@ pub enum Statement {
     Explain {
         /// `true` for `EXPLAIN LOGICAL`, `false` for physical `EXPLAIN`.
         logical: bool,
-        /// Phase 67: `true` for `EXPLAIN ANALYZE` (the query runs; its profile follows the plan).
+        /// `true` for `EXPLAIN ANALYZE` (the query runs; its profile follows the plan).
         analyze: bool,
         /// The explained query.
         query: SelectStmt,
@@ -104,28 +104,28 @@ pub enum Statement {
         /// Index name.
         name: String,
     },
-    /// `DROP TABLE [IF EXISTS] name` (Phase 45).
+    /// `DROP TABLE [IF EXISTS] name`.
     DropTable {
         /// Table name.
         name: String,
         /// Suppress error if table does not exist.
         if_exists: bool,
     },
-    /// `ALTER TABLE name <op>` (Phase 45).
+    /// `ALTER TABLE name <op>`.
     AlterTable {
         /// Table name.
         table: String,
         /// Schema evolution operation.
         op: AlterTableOp,
     },
-    /// `TRUNCATE [TABLE] name` (Phase 45).
+    /// `TRUNCATE [TABLE] name`.
     Truncate {
         /// Table name.
         table: String,
     },
 }
 
-/// One `ALTER TABLE` operation (Phase 45).
+/// One `ALTER TABLE` operation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlterTableOp {
     /// `ADD [COLUMN] name type [NOT NULL] [DEFAULT lit]`
@@ -149,7 +149,7 @@ pub enum AlterTableOp {
     },
 }
 
-/// One Common Table Expression (`name [(c1, c2)] AS (SELECT ...)`) (Phase 47).
+/// One Common Table Expression (`name [(c1, c2)] AS (SELECT ...)`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CteDef {
     /// CTE name.
@@ -163,7 +163,7 @@ pub struct CteDef {
 /// A parsed `SELECT` statement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectStmt {
-    /// Zero or more `WITH` Common Table Expressions (Phase 47).
+    /// Zero or more `WITH` Common Table Expressions.
     pub ctes: Vec<CteDef>,
     /// `SELECT DISTINCT`.
     pub distinct: bool,
@@ -177,7 +177,7 @@ pub struct SelectStmt {
     pub filter: Option<SqlExpr>,
     /// `GROUP BY` expressions (plain columns or scalar expressions, ADR-0049).
     pub group_by: Vec<SqlExpr>,
-    /// Optional `HAVING` expression (Phase 45).
+    /// Optional `HAVING` expression.
     pub having: Option<SqlExpr>,
     /// `ORDER BY` items.
     pub order_by: Vec<OrderItem>,
@@ -194,7 +194,7 @@ pub struct TableRef {
     pub name: String,
     /// Optional alias.
     pub alias: Option<String>,
-    /// Derived-table subquery when `FROM (SELECT ...)` or `JOIN (SELECT ...)` (Phase 47).
+    /// Derived-table subquery when `FROM (SELECT ...)` or `JOIN (SELECT ...)`.
     pub subquery: Option<Box<SelectStmt>>,
 }
 
@@ -239,7 +239,7 @@ pub enum SelectItem {
         /// Optional output alias.
         alias: Option<String>,
     },
-    /// General scalar/arithmetic/`CASE`/function expression `[AS alias]` (Phase 46).
+    /// General scalar/arithmetic/`CASE`/function expression `[AS alias]`.
     Expr {
         /// Expression to evaluate.
         expr: SqlExpr,
@@ -284,7 +284,7 @@ pub enum SqlArg {
     Param(usize),
 }
 
-/// Binary arithmetic operator in `UPDATE SET` expressions (Phase 44).
+/// Binary arithmetic operator in `UPDATE SET` expressions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlArithOp {
     /// `+`
@@ -297,7 +297,7 @@ pub enum SqlArithOp {
     Div,
 }
 
-/// Right-hand-side expression of an `UPDATE table SET col = <expr>` assignment (Phase 44).
+/// Right-hand-side expression of an `UPDATE table SET col = <expr>` assignment.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SqlUpdateExpr {
     /// Constant literal.
@@ -345,11 +345,11 @@ pub enum SqlExpr {
         /// `true` for `NOT LIKE`.
         negated: bool,
     },
-    /// Arithmetic binary operation `+`, `-`, `*`, `/` (Phase 46).
+    /// Arithmetic binary operation `+`, `-`, `*`, `/`.
     BinOp(SqlArithOp, Box<SqlExpr>, Box<SqlExpr>),
-    /// Unary negation `-expr` (Phase 46).
+    /// Unary negation `-expr`.
     Neg(Box<SqlExpr>),
-    /// `CASE [operand] WHEN cond THEN val ... [ELSE val] END` (Phase 46).
+    /// `CASE [operand] WHEN cond THEN val ... [ELSE val] END`.
     Case {
         /// Optional simple-CASE operand (`None` for searched `CASE WHEN ...`).
         operand: Option<Box<SqlExpr>>,
@@ -358,7 +358,7 @@ pub enum SqlExpr {
         /// Optional `ELSE` expression (defaults to `NULL`).
         else_expr: Option<Box<SqlExpr>>,
     },
-    /// Scalar function call `FUNC(arg1, ...)` (Phase 46).
+    /// Scalar function call `FUNC(arg1, ...)`.
     Func {
         /// Uppercase function name.
         name: String,
@@ -372,7 +372,7 @@ pub enum SqlExpr {
         /// Target SQL type.
         data_type: DataType,
     },
-    /// `expr [NOT] IN (SELECT ...)` (Phase 47).
+    /// `expr [NOT] IN (SELECT ...)`.
     InSubquery {
         /// Left-hand expression.
         expr: Box<SqlExpr>,
@@ -381,14 +381,14 @@ pub enum SqlExpr {
         /// `true` for `NOT IN`.
         negated: bool,
     },
-    /// `[NOT] EXISTS (SELECT ...)` (Phase 47).
+    /// `[NOT] EXISTS (SELECT ...)`.
     Exists {
         /// Subquery tested for non-emptiness.
         subquery: Box<SelectStmt>,
         /// `true` for `NOT EXISTS`.
         negated: bool,
     },
-    /// Scalar subquery `(SELECT ...)` returning at most one row of one column (Phase 47).
+    /// Scalar subquery `(SELECT ...)` returning at most one row of one column.
     ScalarSubquery(Box<SelectStmt>),
 }
 

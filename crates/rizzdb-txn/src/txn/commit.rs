@@ -52,15 +52,15 @@ struct Prepared {
     /// Per mutation, the superseded version (`None` for inserts): what the authorities'
     /// `apply` receives as `Applied::prev`.
     prevs: Vec<Option<OwnedPrev>>,
-    /// Phase 22: per mutation, a patch's after-image (`Applied::row`); `None` for puts and
+    /// Per mutation, a patch's after-image (`Applied::row`); `None` for puts and
     /// deletes (item 8b2 builds patches).
     images: Vec<Option<Row>>,
     /// The tables the write set touches, in `TableId` order, resolved once from the
-    /// transaction's snapshot (Phase 21 spec, "Apply algorithm", step 1).
+    /// transaction's snapshot.
     tables: Vec<Arc<Table>>,
-    /// Phase 23: per mutation, its ordered-index deltas (`Applied::index`).
+    /// Per mutation, its ordered-index deltas (`Applied::index`).
     deltas: Vec<Vec<crate::authority::IndexDelta>>,
-    /// Phase 23: the unique-index tuples the commit takes and frees.
+    /// The unique-index tuples the commit takes and frees.
     tuples: rizzdb_index::ordered::WriteIndexes,
 }
 
@@ -93,12 +93,12 @@ impl<'e> Txn<'e> {
             .map(|(t, key)| (t, ConflictTarget::Key(key.clone())))
     }
 
-    /// Debug cross-check (Phase 8 spec): P0's checks (`changed_after`, `key_changed_after`),
-    /// answered by authorities that keep them, and whether a row the transaction rewrites was
-    /// reclaimed. Runs under the read guard (Phase 10): the caller judges the verdict only if
+    /// Debug cross-check: checks `changed_after` and `key_changed_after` on authorities that
+    /// support them, and verifies whether a row the transaction rewrites was reclaimed. Runs
+    /// under the read guard: the caller judges the verdict only if
     /// the pin is still live afterwards. Tables whose authority cannot answer are skipped.
     fn cross_check(&self, keys: &[Key]) -> CrossCheck {
-        // Authority reads are allowed here, and report no work (Phase 10 spec).
+        // Authority reads are allowed here, and report no work.
         let _cross_check = rizzdb_base::locks::enter_cross_check();
         let read_ts = self.snapshot.read_ts;
         let authorities: BTreeMap<TableId, Arc<Table>> = self
@@ -119,7 +119,7 @@ impl<'e> Txn<'e> {
                 {
                     verdict.reclaimed = Some(*id);
                 }
-                // The debug cross-check against P0 (Phase 8 spec).
+                // Debug cross-check against authority row change tracking.
                 match authorities[t].changed_after(*id, read_ts) {
                     None => {
                         verdict.p0 = None;
@@ -141,7 +141,7 @@ impl<'e> Txn<'e> {
             .map(|(((t, _), _), key)| (*t, key))
             .collect();
         for (t, key) in inserted {
-            // The debug cross-check against P0 (Phase 8 spec).
+            // Debug cross-check against authority key change tracking.
             match authorities[&t].key_changed_after(key, read_ts) {
                 None => {
                     verdict.p0 = None;
@@ -170,8 +170,8 @@ impl<'e> Txn<'e> {
     /// `SnapshotTooOld`, `WriteConflict`, `SchemaChanged`, `TransactionTooLarge` and admission
     /// errors with nothing written; `Poisoned` if the engine was poisoned before the commit was
     /// sequenced; `CommitOutcomeUnknown` for any failure after it was sequenced (its record is
-    /// in the WAL, ADR-0023 decision 6); `Closed` after the engine's close (an owned
-    /// transaction, Phase 26), with nothing written, for every kind of transaction.
+    /// in the WAL, ADR-0023 decision 6); `Closed` after the engine's close (for an owned
+    /// transaction), with nothing written, for every kind of transaction.
     pub fn commit(self) -> Result<Option<Timestamp>> {
         self.commit_traced().0
     }
@@ -179,7 +179,7 @@ impl<'e> Txn<'e> {
     /// Like [`Txn::commit`], also returning the watermarks the commit was validated against
     /// (`None` if no validation happened). Test instrumentation for the stress test.
     pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
-        // Phase 26 (ADR-0039 decision 3), point 1 of 3: after the close every commit returns
+        // ADR-0039 decision 3 (point 1 of 3): after the close every commit returns
         // `Closed` with nothing written, and no stall help runs.
         if let Err(e) = self.engine.close.check() {
             return (Err(e), None);
@@ -192,15 +192,15 @@ impl<'e> Txn<'e> {
             // ADR-0017: "at commit past it" — the age limit applies to every read-write commit.
             return (self.enter().map(|()| None), None);
         }
-        // The commit pipeline (Phase 10 spec, RFC question 8; Phase 20, ADR-0023): `prepare`
+        // The commit pipeline (ADR-0023): `prepare`
         // outside the commit section; the sequence step in it (validate, append unsynced,
         // record the keys, advance `assigned_ts`, queue); then outside it the wait for
         // durability and visibility, publishing what is ready under the section.
         // `prepare` fails before the commit mutex is taken and before anything is written
-        // (Phase 13b spec, review 13b-19): the error is returned as is, nothing is poisoned.
+        // so the error is returned as is and nothing is poisoned.
         let engine = &*self.engine;
-        // Phase 20 item 4: where a commit spends its time (measurement only).
-        #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+        // Track where a commit spends its time (measurement only).
+        #[allow(clippy::disallowed_methods)] // Clock seam: measurement only
         let now = || engine.locks.enabled().then(std::time::Instant::now);
         let started = now();
         let prepared = match self.prepare() {
@@ -208,7 +208,7 @@ impl<'e> Txn<'e> {
             Err(e) => return (Err(e), None),
         };
         let prepared_at = now();
-        // Phase 30b (wake points): the written LSM tables, whose storage tasks this commit
+        // The written LSM tables, whose storage tasks this commit
         // wakes after publishing if a memtable froze (only with background maintenance).
         let written: Vec<crate::table::LsmStorage> = if engine.tasks.executor.is_some() {
             prepared
@@ -227,7 +227,7 @@ impl<'e> Txn<'e> {
         if engine.poisoned.load(Ordering::Acquire) {
             return (Err(Error::Poisoned), None);
         }
-        // Phase 26, point 3: before a timestamp is assigned. The close seals the WAL in this
+        // Point 3 of close check: before a timestamp is assigned. The close seals the WAL in this
         // section after setting `closed`, so a commit that passes here appends before the
         // seal, and none appends after it (invariants 2 and 3; loom `close_races_commit`).
         if let Err(e) = engine.close.check() {
@@ -307,7 +307,7 @@ impl<'e> Txn<'e> {
     ///
     /// `SnapshotTooOld` if the pin is excluded or past the read-write age limit, before or
     /// after the admissions (so an expired transaction never reports an admission error); an
-    /// admission check's error (Phase 13b: `StorageCorrupted` for a table with a corrupt tree,
+    /// admission check's error (`StorageCorrupted` for a table with a corrupt tree,
     /// `Io`, and from item 6 `WriteStalled`). Nothing was written and the commit mutex was
     /// not taken: the database is unchanged; after `Io` or `WriteStalled` the caller may retry
     /// with a new transaction.
@@ -318,7 +318,7 @@ impl<'e> Txn<'e> {
         for t in ids {
             let table = self.authority_of(t);
             table.sink.admit_write()?;
-            // Phase 13b: the write stall (and, without an executor, its bounded help).
+            // The write stall (and, without an executor, its bounded help).
             self.engine.admit_storage(&table)?;
             tables.push(table);
         }
@@ -347,7 +347,7 @@ impl<'e> Txn<'e> {
                 row_id: *id,
                 op: match op {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) => MutationOp::Put(row.clone()),
-                    // Phase 22 (ADR-0027): the changed slots' values of the after-image.
+                    // ADR-0027: the changed slots' values of the after-image.
                     WriteOp::Patch(row, changed, _, base_ts) => MutationOp::Patch {
                         base_ts: *base_ts,
                         slots: changed
@@ -367,13 +367,13 @@ impl<'e> Txn<'e> {
                 op.prev_len().map(|len| OwnedPrev {
                     len,
                     key: key.clone(),
-                    // Read by replay only (a patch's base check, Phase 22).
+                    // Read by replay only (a patch's base check).
                     ts: Timestamp::ZERO,
                     row: None,
                 })
             })
             .collect();
-        // Phase 22: a patch's after-image goes to the publish step (`Applied::row`), built
+        // A patch's after-image goes to the publish step (`Applied::row`), built
         // here, outside the commit section.
         let images = self
             .writes
@@ -383,7 +383,7 @@ impl<'e> Txn<'e> {
                 _ => None,
             })
             .collect();
-        // Phase 23 (ADR-0029 decision 5): each write's index deltas, from its recorded old
+        // ADR-0029 decision 5: each write's index deltas, from its recorded old
         // entries and its after-image; no read.
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
@@ -453,7 +453,7 @@ impl<'e> Txn<'e> {
         // Steps 2–3: prune the recent-change table up to the published conflict horizon
         // (budget: twice the entries this commit records, at least the batch, so the table
         // stays bounded at any commit size and a commit's prune is proportional to its own
-        // size, Phase 8 review finding 1, Phase 30a item 9, decision row 110), then liveness:
+        // size), then liveness:
         // an expired or excluded transaction fails with `SnapshotTooOld`, not counted as a
         // conflict.
         let recorded = crate::conflict::ConflictTable::entries_of(
@@ -478,7 +478,7 @@ impl<'e> Txn<'e> {
             // the commit fails as too old.
             let mut verdict = self.cross_check(keys);
             self.pin.check_live()?;
-            // Phase 20 (ADR-0023 consequences): the authorities hold the commits up to
+            // ADR-0023 consequences: the authorities hold the commits up to
             // `visible_ts` only (stable here: publication needs the section). If an in-flight
             // commit changed one of the write set's rows or keys, P0's checks cannot see it:
             // the comparison is skipped (the reclaimed check still applies).
@@ -493,7 +493,7 @@ impl<'e> Txn<'e> {
         if let Some((table, target)) = conflict {
             return Err(Error::WriteConflict { table, target });
         }
-        // Phase 23 (ADR-0029 decision 4): a unique-index tuple this commit takes, changed by a
+        // ADR-0029 decision 4: a unique-index tuple this commit takes, changed by a
         // commit after the snapshot, conflicts (in write-set order).
         if let Some(t) = taken.iter().find(|t| {
             section.conflicts.index_changed_after(
@@ -516,7 +516,7 @@ impl<'e> Txn<'e> {
             // exists to see DDL committed after the transaction began).
             let store = &*section.catalog;
             let latest = store.catalog.latest_catalog_version();
-            // Phase 16 (ADR-0020): in the section, so no DDL can interleave after the check; a
+            // ADR-0020: checked inside the section, so no DDL can interleave after the check; a
             // writer whose snapshot predates an ADD or DROP of a table it wrote would write rows
             // of the old slot count.
             if latest != self.snapshot.catalog_version {
@@ -532,7 +532,7 @@ impl<'e> Txn<'e> {
                         return Err(Error::SchemaChanged { table: t });
                     }
                 }
-                // Phase 23 (ADR-0029 decision 5): every write, deletes included, computed its
+                // ADR-0029 decision 5: every write, deletes included, computed its
                 // entries for the snapshot's ordered indexes, which must be the latest set.
                 let written: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
                 for t in written {
@@ -547,9 +547,8 @@ impl<'e> Txn<'e> {
             }
             latest
         };
-        // Phase 23 (ADR-0030 decision 4; review round 1, finding 9): on every commit, after the
-        // `index_version` rule (spec "Write path" 3.4–3.5; review of items 1–5, L5), a tuple
-        // taken by a probe that ran before its index completed is refused once it has.
+        // ADR-0030 decision 4: on every commit, after the `index_version` rule, a tuple taken
+        // by a probe that ran before its index completed is refused once it has.
         for t in taken {
             let table = tables
                 .iter()
@@ -610,8 +609,8 @@ impl<'e> Txn<'e> {
         match section.durable.append(&record) {
             Ok(()) => {}
             Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
-            // An earlier WAL failure, nothing written: not sequenced (code review of Phase 20,
-            // finding 4; the spec's `Poisoned` before sequencing).
+            // An earlier WAL failure, nothing written: not sequenced (`Poisoned` before
+            // sequencing).
             Err(Error::Poisoned) => {
                 engine.poison();
                 return Err(Error::Poisoned);

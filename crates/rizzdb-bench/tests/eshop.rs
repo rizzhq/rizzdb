@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)] // a real directory and a CSV file, like the harness
-//! Phase 18: the e-shop workload's smoke test (every operation runs, no lost stock update) and
-//! the analytics queries against a client-side computation.
+//! The e-shop workload's smoke test (every operation runs, no lost stock update) and the
+//! analytics queries against a client-side computation.
 
 use std::sync::Arc;
 
@@ -49,7 +49,7 @@ fn eshop_runs_every_operation_and_loses_no_stock_update() {
         .1;
     assert!(checkout.count > checkout.skipped, "some checkout committed");
     assert_eq!(eshop::check_stock(&engine, &shop, first_order), 1_000);
-    // Phase 24b item 0 (decision 12): about 10 % of the products load out of stock.
+    // About 10 % of the products load out of stock.
     let out = shop.initial_stock.iter().filter(|s| **s == 0).count();
     assert!((60..=140).contains(&out), "{out} of 1000 out of stock");
     assert!(
@@ -57,7 +57,7 @@ fn eshop_runs_every_operation_and_loses_no_stock_update() {
         "{}",
         report.in_stock_fraction
     );
-    // Phase 22 exit 5: checkout and price_stock need no emulation.
+    // Checkout and price_stock need no emulation.
     assert!(
         eshop::EMULATIONS
             .iter()
@@ -67,10 +67,9 @@ fn eshop_runs_every_operation_and_loses_no_stock_update() {
     );
 }
 
-/// Review of Phase 24b item 0: in `--ops` mode the window is the whole run, so the facet
-/// reads' root captures equal the roots their requests name exactly (pre shape: five, plus
-/// brand and the stock band when drawn; one per `facet_global`), and the per-op line was
-/// about 6. Item 10 (post shape): exactly 1. The derived-column lines count the run's price changes and stock commits.
+/// In `--ops` mode the window is the whole run, so the facet reads' root captures equal the roots
+/// their requests name exactly (1 per facet operation). The derived-column lines count the run's
+/// price changes and stock commits.
 #[test]
 fn ops_mode_counts_every_facet_root_capture() {
     let engine = engine();
@@ -103,8 +102,7 @@ fn ops_mode_counts_every_facet_root_capture() {
         "{} against {exact}",
         report.facet_roots_per_op
     );
-    // Phase 24b item 10 (exit 5, deterministic): one capture per facet operation (pre: about
-    // 6).
+    // Deterministic: one capture per facet operation.
     assert!(
         (report.facet_roots_per_op - 1.0).abs() < 1e-9,
         "{}",
@@ -119,8 +117,8 @@ fn ops_mode_counts_every_facet_root_capture() {
         "{:?}",
         report.facet_dirty_inserts
     );
-    // Review of items 9–10 (M2): the per-position change ratios and prune installs, in the
-    // text and as one JSON line; the plain positions never change their codes.
+    // The per-position change ratios and prune installs, in the text and as one JSON line; the
+    // plain positions never change their codes.
     let text = eshop::render(&report, std::time::Duration::ZERO);
     assert!(text.contains("facet change ratio per position"), "{text}");
     assert!(text.contains("facet prune installs per position"), "{text}");
@@ -136,10 +134,10 @@ fn ops_mode_counts_every_facet_root_capture() {
     assert_eq!(json["prune_installs"].as_array().unwrap().len(), 7);
 }
 
-/// Phase 23 item 13 (exit 8): after a run (orders inserted by checkouts), the history query
-/// through `orders_customer_created` returns, for every customer, the customer's orders sorted
-/// by `created` descending (ties in `RowId` order) and cut at 20, as a client-side sort of a
-/// scan does, and it fetches at most 20 rows plus the ties at the cut.
+/// After a run (orders inserted by checkouts), the history query through
+/// `orders_customer_created` returns, for every customer, the customer's orders sorted by
+/// `created` descending (ties in `RowId` order) and cut at 20, as a client-side sort of a scan
+/// does, and it fetches at most 20 rows plus the ties at the cut.
 #[test]
 fn history_equals_a_client_side_sort() {
     let engine = engine();
@@ -193,11 +191,11 @@ fn history_equals_a_client_side_sort() {
     assert!(eshop::EMULATIONS.iter().all(|(op, _)| *op != "history"));
 }
 
-/// Phase 24 item 0a ("E-shop facet v2"): the client-side facet emulation equals counts
-/// computed from a scan of the products, for drawn queries and for queries with every
-/// selection at once, after a run whose price changes left rows in the price-band index's
-/// dirty set. Item 10: the engine call (`facet_of`, one `rizzdb_query::facets` on the bitmap
-/// path) equals the emulation and the oracle, and reads at most the dirty rows for rechecks.
+/// The client-side facet emulation equals counts computed from a scan of the products, for drawn
+/// queries and for queries with every selection at once, after a run whose price changes left
+/// rows in the price-band index's dirty set. The engine call (`facet_of`, one
+/// `rizzdb_query::facets` on the bitmap path) equals the emulation and the oracle, and reads at
+/// most the dirty rows for rechecks.
 #[test]
 fn facet_emulation_equals_a_scan_oracle() {
     use rand::SeedableRng;
@@ -218,8 +216,8 @@ fn facet_emulation_equals_a_scan_oracle() {
         .expect("scan")
         .into_iter()
         .map(|(_, row)| {
-            // brand, category, color, size, material, price, stock (Phase 24b item 10: no
-            // derived columns; the oracle bands price and stock with its own search).
+            // brand, category, color, size, material, price, stock (no derived columns; the
+            // oracle bands price and stock with its own search).
             let mut r = [1, 2, 3, 4, 5, 6, 7]
                 .map(|c| match &row.values()[c] {
                     Value::Int64(v) => *v,
@@ -242,7 +240,7 @@ fn facet_emulation_equals_a_scan_oracle() {
             if r[1] != q.category || q.brand.is_some_and(|b| r[0] != b) {
                 continue;
             }
-            // Phase 24b: the in-stock selection is on no counted column.
+            // The in-stock selection is on no counted column.
             if q.in_stock && r[6] != 1 {
                 continue;
             }
@@ -265,8 +263,8 @@ fn facet_emulation_equals_a_scan_oracle() {
     let mut draws: Vec<eshop::FacetDraw> = (0..300)
         .map(|_| eshop::draw_facet(&shop, &mut rng, &mut in_stock_rng))
         .collect();
-    // The draws' shape (review of items 0a–0b): at most two distinct colors in 0..20, none or
-    // two or three adjacent price bands in 0..10, at most one size in 0..12.
+    // The draws' shape: at most two distinct colors in 0..20, none or two or three adjacent
+    // price bands in 0..10, at most one size in 0..12.
     for q in &draws {
         let in_range = |v: &[i64], n: i64| v.iter().all(|x| (0..n).contains(x));
         assert!(q.colors.len() <= 2 && in_range(&q.colors, 20), "{q:?}");
@@ -278,7 +276,7 @@ fn facet_emulation_equals_a_scan_oracle() {
         assert!(q.price_bands.windows(2).all(|w| w[1] == w[0] + 1), "{q:?}");
         assert!(q.sizes.len() <= 1 && in_range(&q.sizes, 12), "{q:?}");
     }
-    // Phase 24b: the in-stock selection in about half the draws.
+    // The in-stock selection appears in about half the draws.
     let in_stock = draws.iter().filter(|q| q.in_stock).count();
     assert!(
         (100..=200).contains(&in_stock),
@@ -350,11 +348,10 @@ fn facet_emulation_equals_a_scan_oracle() {
     );
 }
 
-/// Review of items 0a–0b: the facet emulation on six products whose values are set by hand,
-/// with the expected counts written out (not derived from the exclusion rule): filters
-/// category 1 and brand 1, selections colors {3, 7} and size 2 (two columns at once). Phase
-/// 24b item 0: product 1 is out of stock, and the same query with the in-stock selection
-/// leaves it out of every count.
+/// The facet emulation on six products whose values are set by hand, with the expected counts
+/// written out (not derived from the exclusion rule): filters category 1 and brand 1, selections
+/// colors {3, 7} and size 2 (two columns at once). Product 1 is out of stock, and the same query
+/// with the in-stock selection leaves it out of every count.
 #[test]
 fn facet_emulation_matches_hand_computed_counts() {
     let engine = engine();
@@ -379,8 +376,8 @@ fn facet_emulation_matches_hand_computed_counts() {
             .zip(values)
             .map(|(c, v)| (rizzdb_core::ColumnId::new(*c), Value::Int64(*v)))
             .collect();
-        // Phase 24b item 10: a price inside the band (60.00 in band 4, 80.00 in 5, 600.00 in
-        // 9) and a stock in the stock band, set on `price` (slot 6) and `stock` (slot 7).
+        // A price inside the band (60.00 in band 4, 80.00 in 5, 600.00 in 9) and a stock in the
+        // stock band, set on `price` (slot 6) and `stock` (slot 7).
         let cents = match values[5] {
             4 => 6_000,
             5 => 8_000,
@@ -404,7 +401,7 @@ fn facet_emulation_matches_hand_computed_counts() {
         in_stock: false,
     };
     let got = eshop::facet_emulated(&engine, &shop, &q);
-    // Item 10: the engine call answers the same counts.
+    // The engine call answers the same counts.
     let engine_got = eshop::facet_of(&engine, &shop, &q);
     assert_eq!(
         (engine_got.matched, &engine_got.counts),
@@ -426,7 +423,7 @@ fn facet_emulation_matches_hand_computed_counts() {
     );
     // Whichever filter goes to the index (brand 1 or category 1), it holds five products.
     assert_eq!(got.rows_fetched, 5);
-    // Phase 24b item 0: the in-stock selection leaves product 1 out.
+    // The in-stock selection leaves product 1 out.
     let q = eshop::FacetDraw {
         in_stock: true,
         ..q
@@ -454,9 +451,8 @@ fn facet_emulation_matches_hand_computed_counts() {
     assert_eq!(got.rows_fetched, 5);
 }
 
-/// Phase 24 exit 7 (item 8a): the plans of the analytics queries Q1–Q3 are unchanged by the
-/// bitmap planner (`order_lines` is column-primary with no bitmap index), as recorded before
-/// item 8a.
+/// The plans of the analytics queries Q1–Q3 are unchanged by the bitmap planner (`order_lines` is
+/// column-primary with no bitmap index).
 #[test]
 fn analytics_plans_are_unchanged() {
     let engine = engine();
@@ -521,12 +517,11 @@ fn analytics_queries_match_a_client_side_computation() {
     let _ = Value::Null;
 }
 
-/// Phase 25 (item A0, exit 3): `eshop-analytics` completes at a small scale with its counter
-/// lines, Q1–Q3 equal to a scan oracle (every line read back, summed here), and the
-/// group-size histogram counting every line once. Since item A6a the compacted table's one
-/// deep group is scanned in bulk slices: nothing merged, no run cell boxed, values decoded per
-/// row exactly the slots each query reads (Q3: its filter over every line, then its output
-/// slots at the kept lines).
+/// `eshop-analytics` completes at a small scale with its counter lines, Q1–Q3 equal to a scan
+/// oracle (every line read back, summed here), and the group-size histogram counting every line
+/// once. The compacted table's one deep group is scanned in bulk slices: nothing merged, no run
+/// cell boxed, values decoded per row equal to the slots each query reads (Q3: its filter over
+/// every line, then its output slots at the kept lines).
 #[test]
 fn eshop_analytics_completes_at_small_scale() {
     let dir = std::env::temp_dir().join(format!("rizzdb-eshop-a0-{}", std::process::id()));
@@ -544,7 +539,7 @@ fn eshop_analytics_completes_at_small_scale() {
             q + 1
         );
         assert!(s.groups_total >= 1 && s.groups_bulk == s.groups_total);
-        // Item A6b: no own write, so the stream moves or appends every chunk.
+        // No own write, so the stream moves or appends every chunk.
         assert_eq!(s.stream_rows_per_row, 0, "Q{}", q + 1);
         assert_eq!(
             s.stream_rows_moved + s.stream_rows_bulk,
@@ -560,17 +555,16 @@ fn eshop_analytics_completes_at_small_scale() {
     let slots: Vec<u64> = report.scan.iter().map(|s| s.values_decoded).collect();
     assert_eq!(&slots[..2], &[n, 2 * n]);
     // Q3 decodes its filter's `day` over every line, then gathers its two other output slots
-    // (`category`, `amount`) at the kept lines (fewer than an eighth of each slice); since
-    // item A7 the output `day` comes from the filter's decoded values, not decoded again.
+    // (`category`, `amount`) at the kept lines (fewer than an eighth of each slice); the output
+    // `day` comes from the filter's decoded values, not decoded again.
     assert_eq!(
         (report.scan[0].rows_emitted, report.scan[1].rows_emitted),
         (n, n)
     );
-    // Exit 3 (item A6b) was the fused check at the default work batch. These scans' columns
-    // are small against the block cache, so their chunks are read through it, fully checked
-    // at the read (ADR-0034, amendment of 2026-12-05, a scan's chunks): no fused check runs
-    // or is abandoned, and the slots decoded whole count as checked (Q1's, Q2's, Q3's filter
-    // slot; Q3's two gathered output slots count nothing).
+    // These scans' columns are small against the block cache, so their chunks are read through
+    // it, fully checked at the read (ADR-0034, amendment of 2026-12-05, a scan's chunks): no
+    // fused check runs or is abandoned, and the slots decoded whole count as checked (Q1's, Q2's,
+    // Q3's filter slot; Q3's two gathered output slots count nothing).
     let checked: Vec<u64> = report
         .scan
         .iter()
@@ -600,8 +594,8 @@ fn eshop_analytics_completes_at_small_scale() {
     assert!(lines_text.contains("Q2 (rows_bulk + rows_skipped) / rows_examined: 1.0000"));
     assert!(report.peak_rss_kib > 0);
     // Every line in exactly one group: the bins hold the table's `lines` entries,
-    // Σ n_k 2^k ≤ lines < Σ n_k 2^(k+1); after `lsm_compact_all` the groups are deep (Phase
-    // 25a: 30 000 lines are one group, below the deep target of 65 536).
+    // Σ n_k 2^k ≤ lines < Σ n_k 2^(k+1); after `lsm_compact_all` the groups are deep (30 000
+    // lines are one group, below the deep target of 65 536).
     let h = &report.histogram;
     let low: u64 = h.iter().enumerate().map(|(k, n)| n << k).sum();
     let high: u64 = h.iter().enumerate().map(|(k, n)| n << (k + 1)).sum();
@@ -653,9 +647,9 @@ fn eshop_analytics_completes_at_small_scale() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Phase 27 item 27a/1: `eshop-analytics --reuse --only-query 3` runs Q3 alone, warm only (no
-/// cold pass, no other query), and its result and counters equal those of the full run's Q3
-/// on the same database; the other queries' fields stay zero.
+/// `eshop-analytics --reuse --only-query 3` runs Q3 alone, warm only (no cold pass, no other
+/// query), and its result and counters equal those of the full run's Q3 on the same database;
+/// the other queries' fields stay zero.
 #[test]
 fn eshop_analytics_only_query_equals_the_full_run() {
     let dir = std::env::temp_dir().join(format!("rizzdb-eshop-only-{}", std::process::id()));
@@ -689,10 +683,10 @@ fn eshop_analytics_only_query_equals_the_full_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Phase 27 item 27a/1: `scan-costs`' Q3 step replicas at a small scale. The replica's chunks
-/// equal the real scan's rows (asserted inside), its counts are the table's (every line
-/// examined in slices of at most 1 024 sequences, the kept rows Q3's), and the steps are
-/// finite with a positive sum; the copies for the other work batches sit beside the table.
+/// `scan-costs`' Q3 step replicas at a small scale. The replica's chunks equal the real scan's
+/// rows (asserted inside), its counts are the table's (every line examined in slices of at most
+/// 1 024 sequences, the kept rows Q3's), and the steps are finite with a positive sum; the
+/// copies for the other work batches sit beside the table.
 #[test]
 fn scan_costs_q3_steps_at_small_scale() {
     let dir = std::env::temp_dir().join(format!("rizzdb-scan-costs-{}", std::process::id()));
@@ -747,9 +741,9 @@ fn eshop_day(day: i64) -> Value {
     Value::date_days(i32::try_from(day).expect("day")).expect("date")
 }
 
-/// Phase 25 (item A0, decision 16; finding R2-L10): `--analytics-rate R` paces the analytics
-/// thread at `R` queries per second from a fixed start, skipping (not bursting) a slot whose
-/// start passed while a query ran; the queries' scans are captured per query.
+/// `--analytics-rate R` paces the analytics thread at `R` queries per second from a fixed start,
+/// skipping (not bursting) a slot whose start passed while a query ran; the queries' scans are
+/// captured per query.
 #[test]
 fn eshop_paced_analytics_runs_at_its_rate() {
     let engine = engine();
@@ -778,7 +772,7 @@ fn eshop_paced_analytics_runs_at_its_rate() {
     assert!(analytics + report.analytics_skipped <= 22);
     assert_eq!(report.analytics_rate, Some(10.0));
     assert!(report.analytics_scan.rows_examined > 0);
-    // Phase 25a item A6a: the sum identity of the scan's paths.
+    // The sum identity of the scan's paths.
     let a = &report.analytics_scan;
     assert_eq!(
         a.rows_examined,
@@ -792,11 +786,10 @@ fn eshop_paced_analytics_runs_at_its_rate() {
     assert!(report.lines_histogram.iter().sum::<u64>() > 0);
 }
 
-/// Phase 25 (item A0; review L2): far above the thread's capacity, a paced analytics thread
-/// skips slots instead of bursting: the queries and the skipped slots together are the window's
-/// slots (rate × window), and some are skipped. That a query runs at the first slot after the
-/// previous one ended is the slot arithmetic's unit test
-/// (`the_paced_analytics_slots_skip_instead_of_bursting`, Phase 30a item 23), and that its
+/// Far above the thread's capacity, a paced analytics thread skips slots instead of bursting:
+/// the queries and the skipped slots together are the window's slots (rate × window), and some
+/// are skipped. That a query runs at the first slot after the previous one ended is the slot
+/// arithmetic's unit test (`the_paced_analytics_slots_skip_instead_of_bursting`), and that its
 /// latency counts from that slot's scheduled start is `slot_start`'s
 /// (`a_paced_query_s_latency_counts_from_its_slot_s_start`); measured here, a bound on the
 /// latency was the host's wake-up latency.
@@ -834,11 +827,10 @@ fn eshop_paced_analytics_skips_above_its_capacity() {
     assert!(report.analytics_skipped > 0);
 }
 
-/// Review of Phase 24b items 9–10 (L4): the bands' bounds, pinned by hand. Six products of
-/// category 1 at prices exactly on a bound and one cent below it (50.00 and 49.99, 10.00 and
-/// 9.99, 500.00 and 499.99) and stocks 0, 1 and 2; two of category 2. The engine's counts and
-/// the emulation's equal the counts written out here, with and without the in-stock
-/// selection and with a price-band selection.
+/// The bands' bounds, pinned by hand. Six products of category 1 at prices exactly on a bound
+/// and one cent below it (50.00 and 49.99, 10.00 and 9.99, 500.00 and 499.99) and stocks 0, 1
+/// and 2; two of category 2. The engine's counts and the emulation's equal the counts written
+/// out here, with and without the in-stock selection and with a price-band selection.
 #[test]
 fn facet_bands_are_pinned_at_their_bounds() {
     let engine = engine();
@@ -911,8 +903,8 @@ fn facet_bands_are_pinned_at_their_bounds() {
     );
 }
 
-/// Phase 25a item A2: `facet-plan` completes at a small scale; the two requests answer the same
-/// counts (checked inside), every figure is measured, and the rule is the spec's.
+/// `facet-plan` completes at a small scale; the two requests answer the same counts (checked
+/// inside), every figure is measured, and the threshold rule matches the expected predicate.
 #[test]
 fn facet_plan_measure_completes_at_small_scale() {
     let engine = engine();
@@ -924,9 +916,9 @@ fn facet_plan_measure_completes_at_small_scale() {
     assert_eq!(r.fires, r.d > 0.0 && r.p >= 1_000.0 && r.p >= r.d / 2.0);
 }
 
-/// Phase 30b item 9: each cold query (Q1, Q2, Q3) runs on an engine opened for it after the
-/// page cache was dropped, so Q2 and Q3 do not share Q1's engine: no block was read on the
-/// engine when each cold query starts.
+/// Each cold query (Q1, Q2, Q3) runs on an engine opened for it after the page cache was
+/// dropped, so Q2 and Q3 do not share Q1's engine: no block was read on the engine when each
+/// cold query starts.
 #[test]
 fn each_cold_query_runs_on_a_freshly_opened_engine() {
     let dir = std::env::temp_dir().join(format!("rizzdb-eshop-cold-{}", std::process::id()));
@@ -938,10 +930,10 @@ fn each_cold_query_runs_on_a_freshly_opened_engine() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Phase 30b item 9: `eshop-analytics --results R` writes each query's full result, every
-/// row, as CSV in the shape DuckDB's `COPY … (HEADER)` writes (the input of
-/// `scripts/bench/compare-results.py`); the rows equal a client-side computation over the
-/// load's CSV, and the DuckDB SQL writes the three files beside them.
+/// `eshop-analytics --results R` writes each query's full result, every row, as CSV in the shape
+/// DuckDB's `COPY … (HEADER)` writes (the input of `scripts/bench/compare-results.py`); the rows
+/// equal a client-side computation over the load's CSV, and the DuckDB SQL writes the three
+/// files beside them.
 #[test]
 fn analytics_writes_each_query_s_full_result_as_csv() {
     let dir = std::env::temp_dir().join(format!("rizzdb-eshop-results-{}", std::process::id()));
@@ -1002,11 +994,11 @@ fn analytics_writes_each_query_s_full_result_as_csv() {
     let _ = std::fs::remove_file(&csv);
 }
 
-/// Phase 30b review of items 9–12, row 3 (mutant r7): in seconds mode the window starts after
-/// the warm-up, so its counts leave out the load's maintenance and are at most the change
-/// around `run`. With the tiny LSM settings the load itself flushes (7 times), so counts
-/// taken from the engine's start would exceed that change. Timing does not decide the
-/// outcome: the window lies inside the run whatever its length, and the counters only grow.
+/// In seconds mode the window starts after the warm-up, so its counts leave out the load's
+/// maintenance and are at most the change around `run`. With the tiny LSM settings the load
+/// itself flushes (7 times), so counts taken from the engine's start would exceed that change.
+/// Timing does not decide the outcome: the window lies inside the run whatever its length, and
+/// the counters only grow.
 #[test]
 fn a_seconds_window_counts_only_its_own_maintenance() {
     let counts = |engine: &Engine| {
@@ -1062,16 +1054,15 @@ fn shop_versions(engine: &Engine, shop: &eshop::Eshop) -> u64 {
     .sum()
 }
 
-/// Phase 30b item 10 (spec "Harness and protocol", "Steady state"): the report holds the
-/// measuring window's flushes, compactions and checkpoints and the version counts at its ends,
-/// read from the engine's statistics; in `--ops` mode the window is the whole run, so they
-/// equal the statistics' change around `run`. One client and no executor: the run is
-/// deterministic. With the tiny LSM settings it flushes and compacts on the committers' path
-/// but no checkpoint runs (no checkpoint task, no helper stalled at `l0_stop`): "not steady
-/// (no checkpoint)", the test plan's case; with the standard settings at this size nothing is
-/// flushed: "not steady (no checkpoint, no compaction)". A steady window is the unit test's
-/// (`a_window_without_a_checkpoint_or_a_compaction_is_not_steady`): a checkpoint inside an
-/// `--ops` window needs the checkpoint task, which items 1–8 and 13 bring.
+/// Steady-state reporting: the report holds the measuring window's flushes, compactions and
+/// checkpoints and the version counts at its ends, read from the engine's statistics; in `--ops`
+/// mode the window is the whole run, so they equal the statistics' change around `run`. One
+/// client and no executor: the run is deterministic. With the tiny LSM settings it flushes and
+/// compacts on the committers' path but no checkpoint runs (no checkpoint task, no helper stalled
+/// at `l0_stop`): "not steady (no checkpoint)"; with the standard settings at this size nothing
+/// is flushed: "not steady (no checkpoint, no compaction)". A steady window is covered by the
+/// unit test (`a_window_without_a_checkpoint_or_a_compaction_is_not_steady`), since a checkpoint
+/// inside an `--ops` window needs the background checkpoint task.
 #[test]
 fn the_report_counts_the_window_s_maintenance() {
     let counts = |engine: &Engine, shop: &eshop::Eshop| {

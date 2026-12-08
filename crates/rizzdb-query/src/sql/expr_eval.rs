@@ -1,4 +1,4 @@
-//! Phase 46 SQL expression evaluator: arithmetic (`+`, `-`, `*`, `/`, unary `-`),
+//! SQL expression evaluator: arithmetic (`+`, `-`, `*`, `/`, unary `-`),
 //! `CASE [operand] WHEN ... THEN ... [ELSE ...] END`, scalar functions (`COALESCE`, `NULLIF`,
 //! `ABS`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`), and `SELECT` without `FROM`.
 
@@ -25,7 +25,7 @@ fn value_data_type(v: &Value) -> Option<DataType> {
     crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
-/// Returns `true` if `expr` uses Phase 46 computed constructs (`BinOp`, `Neg`, `Case`, `Func`,
+/// Returns `true` if `expr` uses computed expression constructs (`BinOp`, `Neg`, `Case`, `Func`,
 /// `Cast`, or an aggregate over a non-column expression).
 pub(crate) fn expr_needs_row_eval(expr: &SqlExpr) -> bool {
     match expr {
@@ -87,7 +87,7 @@ fn expr_contains_agg(expr: &SqlExpr) -> bool {
     }
 }
 
-/// Returns `true` if `select` requires the Phase 46 expression evaluator instead of the plain
+/// Returns `true` if `select` requires the expression evaluator instead of the plain
 /// `LogicalPlan` fast path.
 pub(crate) fn select_needs_expr_eval(select: &SelectStmt) -> bool {
     select.from.is_none()
@@ -651,7 +651,7 @@ fn eval_scalar_func(
     }
 }
 
-/// Executes a `SELECT` statement that uses Phase 46 features (`SELECT` without `FROM`,
+/// Executes a `SELECT` statement that uses computed expression features (`SELECT` without `FROM`,
 /// `SelectItem::Expr`, or computed `WHERE`/`HAVING` expressions).
 pub(crate) fn exec_select_with_exprs(
     reader: &impl Reader,

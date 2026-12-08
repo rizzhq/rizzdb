@@ -20,7 +20,7 @@ use super::{
 };
 
 /// Per-index hook run by the prune between the batch selection and the keep-set capture
-/// (Phase 29c, B9: here because it names the engine; [`EngineInner::set_index_prune_hook`]
+/// (defined here because it names the engine; [`EngineInner::set_index_prune_hook`]
 /// wraps it in the engine-free closure the index's shared state holds).
 #[cfg(feature = "testing")]
 pub type PruneHook = Box<dyn FnMut(&EngineInner, &[u64]) + Send>;
@@ -81,9 +81,8 @@ impl SyncBuild for IndexBuild {
 impl EngineInner {
     /// One task step of an index (the caller holds its maintenance mutex): the handover while
     /// not attached; once attached, a per-row prune pass of each position whose D is large
-    /// (`|D_p| > max(4 096, rows / 8)`, Phase 24b) at the version horizon GC last pruned the
-    /// authorities at, loaded fresh
-    /// (Phase 11 spec, "Per-row prune at `H`"). Returns whether it made progress (a prune
+    /// (`|D_p| > max(4 096, rows / 8)`) at the version horizon GC last pruned the
+    /// authorities at, loaded fresh. Returns whether it made progress (a prune
     /// that removed nothing, e.g. while the horizon is held, is no progress).
     pub(crate) fn maintain_index(&self, shared: &Arc<IndexShared>) -> bool {
         let build = IndexBuild {
@@ -97,7 +96,7 @@ impl EngineInner {
         if shared.rep.lifecycle() != Lifecycle::Attached {
             return false;
         }
-        // Phase 24b: the size trigger is per position (`|D_p| > max(4 096, rows / 8)`), and
+        // The size trigger is per position (`|D_p| > max(4 096, rows / 8)`), and
         // only the large positions are pruned.
         let large: Vec<usize> = {
             let root = shared.rep.root.load(&self.locks);
@@ -120,7 +119,7 @@ impl EngineInner {
         pruned
     }
 
-    /// GC's index step (Phase 11 spec, "GC"): a per-row prune pass at `horizon` over every
+    /// GC's index step: a per-row prune pass at `horizon` over every
     /// attached index whose maintenance mutex is free (`try_lock`; a busy index is skipped),
     /// yielding between installs.
     pub(crate) fn prune_indexes(&self, horizon: Timestamp) {
@@ -147,7 +146,7 @@ impl EngineInner {
     /// the commit section, which stops if the index was rebuilt or disconnected; then
     /// `between` runs (GC yields). Returns whether it removed a bit or a row left D.
     ///
-    /// Phase 24b: one pass per position, in order ([`Self::prune_position`]); returns whether
+    /// Runs one pass per position, in order ([`Self::prune_position`]); returns whether
     /// any pruned.
     pub(crate) fn prune_index(
         &self,
@@ -159,14 +158,14 @@ impl EngineInner {
         for p in 0..shared.positions.len() {
             pruned |= self.prune_position(shared, p, horizon, between);
         }
-        // Phase 30b: an install may have raised the index's lower bound (coverage changed):
+        // An install may have raised the index's lower bound (coverage changed):
         // coverage waits re-check (`wait_until_covered`).
         shared.rep.control().notify();
         pruned
     }
 
-    /// One per-row prune pass of position `p` of `shared` at `horizon` (Phase 24b spec,
-    /// "Prune"): the batch from `D_p`'s order, keep-sets mapped to `p`'s codes (bands), and
+    /// One per-row prune pass of position `p` of `shared` at `horizon`: the batch from
+    /// `D_p`'s order, keep-sets mapped to `p`'s codes (bands), and
     /// installs of `p` only into the one root, each raising the index-wide `lower` (which only
     /// narrows coverage: the other positions stay supersets above it). Two positions'
     /// installs never interleave within one install; the cursor is this pass's, of `p`.
@@ -214,7 +213,7 @@ impl EngineInner {
                 hook(&seqs);
             }
             // 2. Keep-sets (at most `work_batch` versions walked: possibly only a prefix).
-            // A read error ends the pass (Phase 13b spec, "Fallible reads and errors"): nothing
+            // A read error ends the pass: nothing
             // of this batch was installed; the next pass selects it again.
             let ids: Vec<RowId> = seqs.iter().map(|seq| RowId::new(*seq)).collect();
             let position = &shared.positions[p];
@@ -326,7 +325,7 @@ impl EngineInner {
 }
 
 impl EngineInner {
-    /// **Test support** (Phase 24b item 6, the crash loop): the attached writer of bitmap
+    /// **Test support:** verifies that the attached writer of bitmap
     /// index `i` equals a fresh build of its table at `visible_ts`: the same number of
     /// positions, and at each its whole image except `lower` (bitmaps, D, the dirty rows'
     /// values, latest and unresolved codes by value, the root's row count) and its bit

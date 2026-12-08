@@ -81,10 +81,9 @@ impl IndexColumn {
 /// An encoded key: the memcomparable encoding of one value per key column (ADR-0025).
 /// Byte order equals tuple order under `Value`'s order for keys of one table.
 ///
-/// Phase 23 item 13b (Phase 22 decision 16's remedy for the carried warm point-read
-/// regression): a key of at most [`Key::INLINE`] bytes is held inline, without an
-/// allocation; a longer one is one shared allocation that clones share. Equality, hashing
-/// and order are those of the bytes, whichever form holds them.
+/// A key of at most [`Key::INLINE`] bytes is held inline, without an allocation; a longer one
+/// is one shared allocation that clones share. Equality, hashing and order are those of the
+/// bytes, whichever form holds them.
 #[derive(Clone)]
 pub struct Key(Repr);
 
@@ -112,8 +111,8 @@ impl std::hash::Hash for Key {
 
 impl Ord for Key {
     /// Byte order (ADR-0025). Keys of eight bytes or more compare their first eight as one
-    /// big-endian integer first (an `Int64` key in one comparison; Phase 22 measurement:
-    /// ordered maps of keys compare many times per lookup), then the rest.
+    /// big-endian integer first (an `Int64` key in one comparison, since ordered maps of keys
+    /// compare many times per lookup), then the rest.
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         let (a, b) = (self.bytes(), other.bytes());
@@ -182,8 +181,8 @@ impl Key {
     }
 
     /// [`Key::encode_typed`] over the key columns' types as an iterator (no vector of them),
-    /// encoded through a stack buffer into one allocation (Phase 22 measurement: a point read
-    /// allocated the type vector, the byte vector and the `Arc`).
+    /// encoded through a stack buffer into one allocation (avoiding separate allocations for the
+    /// type vector, byte vector, and `Arc` on point reads).
     fn encode_checked(types: impl Iterator<Item = DataType>, values: &[Value]) -> Result<Key> {
         let mut out = KeyBuf::new();
         for (i, (t, v)) in types.zip(values).enumerate() {
@@ -948,9 +947,9 @@ pub(crate) mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 1024, ..rizzdb_seed::proptest_config() })]
 
-        /// Phase 23 exit 2: entry byte order equals the per-column ASC/DESC order of
-        /// `(tuple, RowId)` under `Value`'s order; a tuple prefix's encoding is a byte prefix of
-        /// the entry; the entry round-trips; the entry's prefix is the tuple's encoding.
+        /// Entry byte order equals the per-column ASC/DESC order of `(tuple, RowId)` under
+        /// `Value`'s order; a tuple prefix's encoding is a byte prefix of the entry; the entry
+        /// round-trips; the entry's prefix is the tuple's encoding.
         #[test]
         fn index_entry_order_prefix_and_round_trip((cols, a, b, sa, sb) in index_pair()) {
             let ea = Key::encode_index(&cols, &a, RowId::new(sa)).unwrap();
@@ -996,7 +995,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Phase 23: the index encoding's errors and fixed bytes.
+    /// The index encoding's errors and fixed bytes.
     #[test]
     fn index_encoding_errors_and_fixed_bytes() {
         let int = IndexColumn {

@@ -1,4 +1,4 @@
-//! Phase 30b item 7 (ADR-0042 decision 6, criterion 4, I4): `Engine::close` returns the seal's
+//! Engine close semantics (ADR-0042 decision 6, I4): `Engine::close` returns the seal's
 //! error and an unresolved background failure; it finishes a compaction job in memory, so a
 //! reopen's orphan scan removes nothing; a drop without `close` runs the same steps and
 //! reports through the event sink.

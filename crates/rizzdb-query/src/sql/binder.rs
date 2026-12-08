@@ -1,4 +1,4 @@
-//! SQL binder (Phase 34): lowers parsed [`SelectStmt`] into a typed [`LogicalPlan`] under
+//! SQL binder: lowers parsed [`SelectStmt`] into a typed [`LogicalPlan`] under
 //! ADR-0010 / ADR-0026 type rules.
 
 use rizzdb_core::types::TypeKind;

@@ -1,6 +1,6 @@
-//! Engine configuration (Phase 19 split of `lib.rs`): [`EngineConfig`], the pin policy, the
-//! retention budget and the test hooks (`TestHooks`, only with the `testing` feature; the
-//! engine reads them through `EngineConfig`'s `test_*` accessors, Phase 29a).
+//! Engine configuration: [`EngineConfig`], the pin policy, the retention budget and the test
+//! hooks (`TestHooks`, only with the `testing` feature; the engine reads them through
+//! `EngineConfig`'s `test_*` accessors).
 
 use rizzdb_core::Timestamp;
 use rizzdb_log::DurableConfig;
@@ -54,7 +54,7 @@ impl RetentionBudget {
     }
 }
 
-/// WAL segment preallocation (Phase 20 exit 6; [`EngineConfig::wal_preallocation`]).
+/// WAL segment preallocation ([`EngineConfig::wal_preallocation`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WalPreallocation {
     /// Preallocate if the file system prefers it (`Vfs::prefers_preallocation`: real files)
@@ -68,8 +68,8 @@ pub enum WalPreallocation {
     Off,
 }
 
-/// Phase 29a (criterion 4): the engine's reads of the test hooks. Each returns the hook's value
-/// with the `testing` feature and the production default without it.
+/// The engine's reads of the test hooks. Each returns the hook's value with the `testing`
+/// feature and the production default without it.
 impl EngineConfig {
     /// The batch size of every bounded operation (ADR-0019's work bound,
     /// [`locks::WORK_BOUND`]; tests lower it through `TestHooks::work_batch`).
@@ -82,7 +82,7 @@ impl EngineConfig {
     }
 
     /// The recent-change table's minimum prune budget per commit (ADR-0019; a commit prunes up
-    /// to `max(batch, 2 × the entries it records)`, Phase 30a item 9; tests lower it through
+    /// to `max(batch, 2 × the entries it records)`; tests lower it through
     /// `TestHooks::conflict_prune_batch`).
     #[inline]
     pub fn test_conflict_prune_batch(&self) -> usize {
@@ -177,8 +177,7 @@ pub enum Maintenance {
         workers: usize,
     },
     /// Nothing runs in the background: the caller runs `maintain()`, `maintain_storage()`,
-    /// `checkpoint()` and `gc()`, and a stalled committer helps (the behaviour without an
-    /// executor before Phase 30b).
+    /// `checkpoint()` and `gc()`, and a stalled committer helps.
     Manual,
     /// The tasks run on this executor (shared by several engines, or a test's own); the
     /// engine stops its tasks but does not shut the executor down.
@@ -210,9 +209,9 @@ pub struct EngineConfig {
     /// Durable layer configuration (`durable.preallocate` is set from
     /// [`EngineConfig::wal_preallocation`] when the engine is created or opened).
     pub durable: DurableConfig,
-    /// WAL segment preallocation (Phase 20 exit 6, adopted): `Auto` (the default) preallocates
-    /// when the file system prefers it (real files) and a background executor prepares the
-    /// spare segments off the commit path.
+    /// WAL segment preallocation: `Auto` (the default) preallocates when the file system
+    /// prefers it (real files) and a background executor prepares the spare segments off the
+    /// commit path.
     pub wal_preallocation: WalPreallocation,
     /// Queue capacity of each commit-stream subscription (ADR-0003).
     pub stream_capacity: usize,
@@ -231,13 +230,13 @@ pub struct EngineConfig {
     /// Where the engine reports background failures, recoveries and a failed close by drop
     /// (ADR-0042 decision 5); default [`StderrSink`](crate::StderrSink), one line each.
     pub events: std::sync::Arc<dyn crate::EventSink>,
-    /// Phase 15: names of tables created column-primary under `RowStorage::Lsm` (mixed
-    /// databases); `Unsupported` under `RowStorage::Reference`. A name in `test.columnar_tables`
-    /// wins. Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
+    /// Names of tables created column-primary under `RowStorage::Lsm` (mixed databases);
+    /// `Unsupported` under `RowStorage::Reference`. A name in `test.columnar_tables` wins.
+    /// Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
     pub column_primary_tables: Vec<String>,
     /// Records lock wait and hold times per lock class (ADR-0019; measurement only). Off by
-    /// default: recording costs about 9 % of saturated commit throughput (Phase 8 review);
-    /// the bench turns it on explicitly.
+    /// default: recording costs about 9 % of saturated commit throughput; the bench turns it
+    /// on explicitly.
     pub lock_stats: bool,
     /// Snapshot age limits (ADR-0017).
     pub pin_policy: PinPolicy,
@@ -261,86 +260,84 @@ pub struct EngineConfig {
     /// The longest a handover's catch-up keeps committers slowed (each waits up to
     /// `maintenance_priority_wait` per commit) once commits arrive faster than it applies
     /// them; then the attach takes what is left (default 200 ms, clock seam; ADR-0016
-    /// amendment of Phase 69).
+    /// amendment).
     pub catch_up_slowdown: std::time::Duration,
-    /// The tiered merge policy of the delta runs of LSM memtables (Phase 11 spec, "Delta
-    /// log").
+    /// The tiered merge policy of the delta runs of LSM memtables.
     pub run_merge_policy: rizzdb_lsm::memtable::RunMergePolicy,
-    /// How new tables store their rows (Phase 13b; default [`RowStorage::Lsm`] since item 7).
-    /// A database's existing tables keep their kind (mixed databases).
+    /// How new tables store their rows (default [`RowStorage::Lsm`]). A database's existing
+    /// tables keep their kind (mixed databases).
     pub row_storage: RowStorage,
-    /// LSM settings (Phase 13b).
+    /// LSM settings.
     pub lsm: LsmConfig,
     /// The most rows a batch of a batch stream holds (`Txn::table_columns`, `Txn::rows`;
-    /// Phase 21 spec, "Streaming"; default 8 192).
+    /// default 8 192).
     pub stream_batch_rows: usize,
-    /// **Test only:** test hooks and fault injection, separate from tuning (Phase 19 spec,
-    /// exit 4). Only with the `testing` feature (Phase 29a): build an `EngineConfig` with
-    /// `..Default::default()`; the engine reads it through the `test_*` accessors.
+    /// **Test only:** test hooks and fault injection, separate from tuning. Only with the
+    /// `testing` feature: build an `EngineConfig` with `..Default::default()`; the engine
+    /// reads it through the `test_*` accessors.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub test: TestHooks,
 }
 
-/// **Test only:** the test-only and fault-injection settings of [`EngineConfig`] (Phase 19
-/// spec, exit 4); `rizzdb-bench` sets `work_batch` and `load_representations` for measurements.
-/// The default is the production behavior.
+/// **Test only:** the test-only and fault-injection settings of [`EngineConfig`];
+/// `rizzdb-bench` sets `work_batch` and `load_representations` for measurements. The default
+/// is the production behavior.
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct TestHooks {
     /// **Test only:** names of tables whose authority is the append-only columnar test
-    /// authority (Phase 8), which supports inserts only. Not persisted: reopening a database
-    /// must pass the same list.
+    /// authority, which supports inserts only. Not persisted: reopening a database must pass
+    /// the same list.
     pub columnar_tables: Vec<String>,
     /// **Test only:** the recent-change table's minimum prune budget per commit (default
-    /// 1 024, ADR-0019; a commit prunes up to `max(batch, 2 × the entries it records)`, Phase
-    /// 30a item 9); tests lower it so prunes stop inside a commit's entries.
+    /// 1 024, ADR-0019; a commit prunes up to `max(batch, 2 × the entries it records)`); tests
+    /// lower it so prunes stop inside a commit's entries.
     pub conflict_prune_batch: usize,
     /// **Test only:** the batch size of every bounded operation (chunked reads, GC steps,
     /// prunes, checkpoint reads; default [`locks::WORK_BOUND`], ADR-0019); tests lower it.
     pub work_batch: usize,
     /// **Test only:** skips the insert-time uniqueness check and the reference authority's
     /// apply checks, so a test can commit a record that breaks a row-level rule (the shadow
-    /// validator test, Phase 10 spec).
+    /// validator test).
     pub break_uniqueness: bool,
-    /// **Test only** (Phase 30a item 15): a commit writes no tombstone for the old entry of a
-    /// row it updates in an ordered index (the delta keeps its new entry only), so the old
-    /// entry stays visible and names a row whose tuple moved: the engine bug that the
-    /// ordered reads' debug recheck catches. The reference authority's own delta check
-    /// refuses such a commit in debug builds; tests use an LSM table.
+    /// **Test only:** a commit writes no tombstone for the old entry of a row it updates in an
+    /// ordered index (the delta keeps its new entry only), so the old entry stays visible and
+    /// names a row whose tuple moved: the engine bug that the ordered reads' debug recheck
+    /// catches. The reference authority's own delta check refuses such a commit in debug
+    /// builds; tests use an LSM table.
     pub skip_index_tombstones: bool,
     /// **Test only:** panics inside that representation's synchronous apply of that commit,
-    /// after half of its mutations were appended (Phase 11 spec, "Failure semantics"); the
-    /// representation is disconnected and rebuilt, the commit succeeds. At a timestamp that
-    /// recovery replays into a loaded representation (Phase 14), the replay apply panics and
-    /// the representation is rebuilt instead of attached ("replay panic"). Requires `panic =
-    /// "unwind"` (the workspace default): under `abort` a representation panic aborts the
-    /// process and recovery rebuilds the representation.
+    /// after half of its mutations were appended; the representation is disconnected and
+    /// rebuilt, the commit succeeds. At a timestamp that recovery replays into a loaded
+    /// representation, the replay apply panics and the representation is rebuilt instead of
+    /// attached ("replay panic"). Requires `panic = "unwind"` (the workspace default): under
+    /// `abort` a representation panic aborts the process and recovery rebuilds the
+    /// representation.
     pub inject_rep_panic: Option<(RepId, Timestamp)>,
     /// **Test only:** panics inside the authority apply of that commit, which poisons the
     /// engine (ADR-0016: only an authority failure poisons).
     pub inject_authority_panic: Option<Timestamp>,
     /// **Test only:** distinct values one index may intern over its lifetime (default and
-    /// maximum `u32::MAX − 1`, Phase 11 spec `ValueCodes`); exceeding it is a failed apply,
-    /// which disconnects the index (or a failed build).
+    /// maximum `u32::MAX − 1`); exceeding it is a failed apply, which disconnects the index
+    /// (or a failed build).
     pub max_index_codes: u32,
-    /// **Test only:** read-error injection for one table ([`testing::ReadFaults`], Phase 13b
-    /// item 1); `None` (the default) injects nothing.
+    /// **Test only:** read-error injection for one table ([`testing::ReadFaults`]); `None`
+    /// (the default) injects nothing.
     pub read_faults: Option<std::sync::Arc<testing::ReadFaults>>,
-    /// **Measurement only:** load persisted indexes at recovery (default
-    /// `true`, Phase 14). `false` treats every derived entry as `rebuild-required`: every
-    /// representation is rebuilt through the handover after open (exit criterion 3's
-    /// comparison).
+    /// **Measurement only:** load persisted indexes at recovery (default `true`). `false`
+    /// treats every derived entry as `rebuild-required`: every representation is rebuilt
+    /// through the handover after open.
     ///
-    /// **Destructive** (code review of item 6, L6): when the open replays a WAL tail (or
-    /// otherwise re-persists), the re-persist installs every representation as
-    /// `rebuild-required` and retires its persisted file, and without a re-persist the first
-    /// checkpoint after the rebuild replaces it; a later open with `true` finds no file to load
-    /// until the rebuilt representations are persisted again.
+    /// **Destructive:** when the open replays a WAL tail (or otherwise re-persists), the
+    /// re-persist installs every representation as `rebuild-required` and retires its
+    /// persisted file, and without a re-persist the first checkpoint after the rebuild
+    /// replaces it; a later open with `true` finds no file to load until the rebuilt
+    /// representations are persisted again.
     pub load_representations: bool,
     /// **Test only:** runs after each index root a facet read captures
-    /// ([`testing::FacetCaptureHook`], Phase 24); `None` (the default) runs nothing.
+    /// ([`testing::FacetCaptureHook`]); `None` (the default) runs nothing.
     pub facet_capture: Option<std::sync::Arc<testing::FacetCaptureHook>>,
 }
 

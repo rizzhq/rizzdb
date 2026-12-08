@@ -1,4 +1,4 @@
-//! `LsmAuthority` unit tests (Phase 13b test plan, item 5): the authority-equivalence proptest
+//! `LsmAuthority` unit tests: the authority-equivalence proptest
 //! against the reference authority, driven through the test hooks (freeze, flush, compaction,
 //! checkpoints, GC prunes); `get_by_key`'s excluded-reader rule; more than `max_frozen` frozen
 //! memtables; the retained log's coarsening; the dirty rule; the lost-run scenario.
@@ -56,7 +56,7 @@ fn tiny() -> LsmConfig {
         level_base_bytes: 1_024,
         level_ratio: 2,
         l0_trigger: 2,
-        // Phase 15: column runs of several blocks (as the 128-byte entry blocks).
+        // Column runs of several blocks (matching the 128-byte entry blocks).
         group_entries: [4, 4],
         group_bytes: [128, 128],
         ..LsmConfig::default()
@@ -100,7 +100,7 @@ impl Fixture {
         Self::with_def(config, def())
     }
 
-    /// Phase 15: the fixture over a table of `def` (a column-primary `def` writes column runs).
+    /// Builds a fixture over a table of `def` (a column-primary `def` writes column runs).
     fn with_def(config: LsmConfig, def: TableDef) -> Self {
         let sim = SimVfs::new(7);
         let vfs: Arc<dyn Vfs> = Arc::new(sim.clone());
@@ -264,7 +264,7 @@ fn column_scan_rows(
     }
 }
 
-/// Phase 15 exit criterion 2 (columnar part, without the overlay): `column_scan` of the
+/// Columnar scan equivalence (without the overlay): `column_scan` of the
 /// authority equals the projection and filter of the reference's `scan` at `t`.
 fn assert_column_scans_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp) {
     use std::ops::Bound;
@@ -368,7 +368,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             "scan in chunks of {max} at {t}"
         );
     }
-    // Phase 15: the columnar scan equals the projection of the scan, for column subsets,
+    // The columnar scan equals the projection of the scan, for column subsets,
     // filters on both columns (inside and outside every zone) and chunk sizes.
     assert_column_scans_equal(lsm, reference, t);
     // Every chunk returns only visible rows in RowId order, and resumes after its last key.
@@ -382,7 +382,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             Err(Error::Unsupported { .. })
         ));
     }
-    // Phase 21 item 5: `multi_get` equals a `get` per id (absent, deleted and updated ids
+    // `multi_get` equals a `get` per id (absent, deleted and updated ids
     // included), both projections; partial `RowId` ranges, projected and filtered.
     let d = def();
     let columns = [ColumnId::new(1), ColumnId::ZERO];
@@ -476,7 +476,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             crate::chunked::collect_key_range(reference, t, r).unwrap(),
             "key_range({r:?}) at {t}"
         );
-        // Phase 21 item 7: projected key ranges (the LSM table decodes the slots only) in
+        // Projected key ranges (the LSM table decodes the slots only) in
         // chunks of 1, 2 and 5 keys.
         for max in [1, 2, 5] {
             let mut seen = Vec::new();
@@ -536,7 +536,7 @@ fn run_equivalence(seed: u64, steps: usize) -> BTreeMap<&'static str, usize> {
     run_equivalence_on(seed, steps, TableStorage::Lsm)
 }
 
-/// [`run_equivalence`] on a table of `storage` (Phase 15: `Column`, column-format row runs).
+/// [`run_equivalence`] on a table of `storage` (`Column` uses column-format row runs).
 fn run_equivalence_on(
     seed: u64,
     steps: usize,
@@ -692,7 +692,7 @@ proptest! {
         run_equivalence(seed, 100);
     }
 
-    /// Phase 15 exit criterion 2: the same with column-format row runs.
+    /// Authority equivalence with column-format row runs.
     #[test]
     fn column_authority_equals_the_reference(seed in any::<u64>()) {
         run_equivalence_on(seed, 100, TableStorage::Column);
@@ -798,7 +798,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     ));
 }
 
-/// Phase 22 item 7c (ADR-0025): the key tree holds `Key` bytes, so text keys with embedded NULs
+/// ADR-0025: the key tree holds `Key` bytes, so text keys with embedded NULs
 /// and shared prefixes order as their values do, in memtables and in runs: point reads, a
 /// delete, and key ranges (in chunks of the fixture's three keys) equal the reference table.
 #[test]
@@ -1307,8 +1307,8 @@ fn held_tickets_keep_newer_flush_installs_and_measure_from_replay_from() {
     assert!(f.lsm.begin_checkpoint(ts(3), 3).keeps_wal);
 }
 
-/// Work item 9, rule B through the authority, per tree (code review of item 9, M1), with
-/// Phase 26's rules (ADR-0037): a tombstone-heavy flushed key-tree run over an L1 is not pushed
+/// Per-tree level-0 push-down rules (ADR-0037): a tombstone-heavy flushed key-tree run over an
+/// L1 is not pushed
 /// down while the key tree has write traffic (an insert in the active memtable, so a key-tree
 /// flush is coming), and leaves with that flush's run by the byte rule; an update-only memtable
 /// is row-tree traffic only and does not hold the key tree's idle push-down back (it gets no
@@ -1526,7 +1526,7 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
             commit(&[&f.lsm, &reference], &reference, ts(t), &[m]);
         }
         assert!(f.lsm.freeze());
-        // Phase 30b: a task step reports the flush another holder runs.
+        // A task step reports `Busy` when another holder runs the flush.
         let held = std_lock(&f.lsm.flush);
         assert_eq!(
             f.lsm.flush_step(&f.manifest, true).unwrap(),
@@ -1556,7 +1556,7 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
     assert_eq!(
         f.lsm.compact_step(Tree::Rows, &f.manifest, true).unwrap(),
         CompactStep::Busy,
-        "a task step skips while another holder has the mutex (Phase 30b: and says so)"
+        "a task step skips while another holder has the mutex and reports Busy"
     );
     drop(held);
     let mut steps = 1;
@@ -1576,7 +1576,7 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
     assert_reads_equal(&f.lsm, &reference, ts(t), 1_500);
 }
 
-/// Phase 15 (columnar scan, step 4): a block whose zone map excludes the filter still takes
+/// Columnar scan zone-map shadowing: a block whose zone map excludes the filter still takes
 /// part in the merge. Row 0's old version `"zz"` (matches `v ≥ "m"`) is in an older run; its
 /// newer version `"a"` is in a newer run whose only block the zone excludes. The scan returns
 /// nothing at the newer snapshot and the old row at the older one (must-fail: skipping the
@@ -1696,6 +1696,6 @@ fn a_backfill_install_after_the_drop_installs_nothing() {
     );
 }
 
-/// Phase 25a item A6a: the scan over run format 2 (`colscan_tests.rs`).
+/// Columnar scan tests over run format 2 (`colscan_tests.rs`).
 #[path = "colscan_tests.rs"]
 mod colscan_tests;

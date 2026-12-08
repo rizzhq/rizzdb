@@ -1,6 +1,5 @@
-//! Numeric bands (Phase 24b, ADR-0033 decision 3): fixed, strictly ascending bounds of one
-//! column type, so a bitmap position can index the band number of a value instead of the
-//! value.
+//! Numeric bands (ADR-0033 decision 3): fixed, strictly ascending bounds of one column type,
+//! so a bitmap position can index the band number of a value instead of the value.
 
 use crate::{DataType, Error, Result, Value};
 
@@ -21,7 +20,7 @@ impl Bands {
     ///
     /// `InvalidSchema` unless `ty` is bandable ([`DataType::is_bandable`]) and `bounds` holds 1 to
     /// [`MAX_BAND_BOUNDS`] strictly ascending values each admitted by `ty` (for `Decimal`:
-    /// the column's scale, within its precision; Phase 24b review round 1 M6).
+    /// the column's scale, within its precision).
     pub fn new(ty: DataType, bounds: Vec<Value>) -> Result<Self> {
         let bands = Self { bounds };
         bands.check(ty)?;
@@ -175,8 +174,8 @@ mod tests {
         assert!(!b.is_empty());
     }
 
-    /// Phase 29a (criterion 6): decoded bounds are 1 to 255 strictly ascending values of one
-    /// variant; the typed rules stay with [`Bands::admits`].
+    /// Decoded bounds are 1 to 255 strictly ascending values of one variant; the typed rules
+    /// stay with [`Bands::admits`].
     #[test]
     fn from_decoded_checks_count_order_and_variant() {
         let all: Vec<i64> = (0..256).collect();
@@ -265,7 +264,7 @@ mod tests {
                 _ => (DataType::Timestamp, |m| Value::timestamp_micros(m).unwrap()),
             };
             let bands = Bands::new(ty, sorted.iter().map(|v| of(*v)).collect()).unwrap();
-            // Every list the checked constructor accepts decodes to the same bands (Phase 29a).
+            // Every list the checked constructor accepts decodes to the same bands.
             prop_assert_eq!(&Bands::from_decoded(bands.bounds().to_vec()).unwrap(), &bands);
             for p in probes {
                 let linear = sorted.iter().filter(|b| **b <= p).count();

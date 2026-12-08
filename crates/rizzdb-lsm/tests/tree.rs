@@ -1,10 +1,10 @@
-//! Tree level (Phase 13b test plan, "Tree level" and "GC termination"): random puts and
-//! tombstones in both trees, freezes, stepped flushes and compactions (merge, trivial move, GC
-//! rewrite, push-down) at random points with random horizons. After every install the source
-//! order invariant holds, every point read and merge scan at every `T ≥ H` equals a model of
-//! versions, the physical entries are exactly what the drop rules allow, and every finished
-//! flush and compaction wrote exactly the rule's output of its inputs. Every step reads at most
-//! 1 024 entries and writes at most one block. Without new writes, repeated picking ends.
+//! Tree-level tests and GC termination: random puts and tombstones in both trees, freezes,
+//! stepped flushes and compactions (merge, trivial move, GC rewrite, push-down) at random points
+//! with random horizons. After every install the source order invariant holds, every point read
+//! and merge scan at every `T ≥ H` equals a model of versions, the physical entries are exactly
+//! what the drop rules allow, and every finished flush and compaction wrote exactly the rule's
+//! output of its inputs. Every step reads at most 1 024 entries and writes at most one block.
+//! Without new writes, repeated picking ends.
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -610,9 +610,9 @@ impl Harness {
                     let expected = newest(&key, at).filter(|(_, v)| v.is_some());
                     assert_eq!(got, expected, "{tree:?} key {k} at {at}");
                 }
-                // Phase 21 item 7: the batched point read equals a point read per key, for
-                // every key, every second and every third from an offset (absent keys
-                // included), whole and, on the row tree, projected.
+                // The batched point read equals a point read per key, for every key, every
+                // second and every third from an offset (absent keys included), whole and, on
+                // the row tree, projected.
                 for (step, offset) in [(1, 0), (2, 1), (3, 2)] {
                     let keys: Vec<Vec<u8>> = (offset..self.space)
                         .step_by(step)
@@ -1739,10 +1739,10 @@ fn every_kind_occurs_in_random_histories() {
     );
 }
 
-/// Phase 23 (ADR-0030 decision 3; review of item 7a): with `building`, a tree whose level 5
-/// (`LEVELS − 2`) is far over its target never compacts it into the reserved last level, by
-/// score or by push-down of its tombstones; no plan drops a tombstone; and a GC rewrite of its
-/// shadowed versions still runs. Without `building` the same tree compacts level 5 down.
+/// With `building` (ADR-0030 decision 3), a tree whose level 5 (`LEVELS − 2`) is far over its
+/// target never compacts it into the reserved last level, by score or by push-down of its
+/// tombstones; no plan drops a tombstone; and a GC rewrite of its shadowed versions still runs.
+/// Without `building` the same tree compacts level 5 down.
 #[test]
 fn a_building_tree_never_compacts_into_the_reserved_last_level() {
     let config = CompactionConfig {

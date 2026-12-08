@@ -1,4 +1,4 @@
-//! Phase 21 exit 3 and P7 (ADR-0024 decisions 3 and 4): a commit applies only to the tables it
+//! Touched-table apply and freeze points (ADR-0024 decisions 3 and 4, P7): a commit applies only to the tables it
 //! mutates, DDL applies to none, and the points in time a freeze uses come from the caller's
 //! drained `visible_ts`, not from a table's own `applied_through`.
 
@@ -162,8 +162,7 @@ fn a_cold_lsm_table_freezes_at_the_drained_visible_ts() {
     assert_eq!(tx.scan(a).unwrap().len(), 2);
 }
 
-/// Phase 21 exit 3 and P1a: with 200 tables, 20 of them indexed (two with a second index, in
-/// place of the projection since Phase 25b),
+/// P1a: with 200 tables, 20 of them indexed (two with a second index),
 /// a commit touching tables {3, 7} calls exactly their representation writers; the other
 /// writers' `applied` does not change, and lookups on them at the new `visible_ts` are covered
 /// at once (no `NotCovered`, no wait).
@@ -258,7 +257,7 @@ fn a_commit_calls_only_the_writers_of_its_tables() {
     }
 }
 
-/// Phase 21 (ADR-0024 consequences): a table written once, while another is written and the
+/// ADR-0024 consequences: a table written once, while another is written and the
 /// engine checkpoints 10 times with WAL rollovers in between, does not hold the WAL back: its
 /// `replay_from` is raised to every checkpoint's `C` (`RaiseReplayFrom`), and the segments
 /// below its write are deleted. Reference storage with plain checkpoints, LSM storage with

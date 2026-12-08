@@ -1,6 +1,5 @@
-//! The install's derived-entry rules on their own (code review of item 5a, L4): mismatches
-//! between the capture and the current manifest, and files this attempt did not create
-//! (moved out of `lib.rs` in Phase 19; the code is in `checkpoint_capture.rs`).
+//! The install's derived-entry rules on their own: mismatches between the capture and the
+//! current manifest, and files this attempt did not create (testing `checkpoint_capture.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +10,7 @@ use rizzdb_log::manifest::{DerivedEntry, DerivedState, ManifestV2, RepKey, Syste
 use crate::checkpoint_capture::{check_derived_file, derived_entry};
 use rizzdb_index::persist::{CapturedRep, PersistState, RepCapture};
 
-/// A second index (Phase 25b: in place of the projection the rules were tested with).
+/// A second index used alongside `KI` to exercise multi-representation rules.
 const KP: RepKey = RepKey::Index(IndexId::new(1));
 const KI: RepKey = RepKey::Index(IndexId::ZERO);
 

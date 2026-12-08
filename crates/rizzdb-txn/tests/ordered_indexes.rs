@@ -1,9 +1,8 @@
-//! Phase 23 (ADR-0029, ADR-0030): ordered secondary indexes through the engine.
+//! Ordered secondary indexes through the engine (ADR-0029, ADR-0030).
 //!
-//! Item 4 (reference storage): uniqueness at the snapshot and against concurrent commits, NULL
+//! Covers uniqueness at the snapshot and against concurrent commits, NULL
 //! tuples, own rows, first-touch old entries, the `index_version` rule, and replay of the
-//! entries after a reopen. Indexes are created with the test-only
-//! `create_ordered_index_empty` until the online build (items 7a–7b).
+//! entries after a reopen.
 
 #![allow(clippy::unwrap_used)]
 
@@ -737,7 +736,7 @@ on_storages!(
     projected_keep_reads_equal_projected_rows,
 );
 
-/// Phase 61 (ISS-0036): `index_range_keep_columns` returns the columns `index_range_keep`'s rows
+/// `index_range_keep_columns` returns the columns `index_range_keep`'s rows
 /// hold, in `RowId` order, for every `keep`, with the write set's inserts, updates and deletes
 /// overlaid, and only the row ids when no column is asked (`COUNT(*)`).
 fn projected_keep_reads_equal_projected_rows() {
@@ -906,7 +905,7 @@ fn a_point_read_over_a_churned_tuple_does_not_seek_per_dead_key() {
     assert!(touched < 150, "{touched} blocks touched for one point read");
 }
 
-/// Phase 24 item 1 (Phase 23 review, L1): after a full chunk a limited read's ask returns to
+/// After a full chunk a limited read's ask returns to
 /// the entries it still needs. Reference storage (its walk is exact): `team = 1` holds five
 /// dead entries (rows moved to team 2), then ten rows this transaction rewrote (so a full
 /// chunk of them commits nothing), then committed rows. With `limit 5` the read asks 5 (all
@@ -984,11 +983,11 @@ fn all_teams() -> rizzdb_core::KeyRange {
     .unwrap()
 }
 
-/// Phase 30a item 15: in a debug build an ordered-index read rechecks each committed row's
+/// In a debug build an ordered-index read rechecks each committed row's
 /// entry against the entry it read. Under `TestHooks::skip_index_tombstones` an update leaves
 /// the row's old entry behind; a range read over the old tuple finds the entry of an untouched
 /// row, then the old entry and its row (now outside the range), and must panic as an engine
-/// bug naming that row instead of returning it (batch C review, finding 4: not the first row).
+/// bug naming that row instead of returning it (exercising a non-first row).
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "names row")]
@@ -1031,7 +1030,7 @@ fn an_ordered_read_rechecks_the_entry_of_each_row() {
     panic!("the read returned {rows:?}, a row whose team is 9");
 }
 
-/// Phase 30a item 15 (batch C review, finding 3): a read whose pin is excluded between its
+/// A read whose pin is excluded between its
 /// entry read and its row fetch, followed by a flush at the raised horizon, fetches a row
 /// whose entry is not the one it read. The read guard's contract is `SnapshotTooOld`; the
 /// recheck must not panic first.

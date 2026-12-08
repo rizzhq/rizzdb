@@ -1,7 +1,7 @@
-//! The reference query evaluator (Phase 6 spec, "Reference evaluator"): row at a time over a
-//! snapshot's rows, with the ADR-0010 semantics, written independently of the engine's batch
-//! operators. Its results are batches of at most [`REFERENCE_BATCH_ROWS`] rows (ADR-0021).
-//! Also the result comparison with the float tolerance.
+//! The reference query evaluator: row at a time over a snapshot's rows, with the ADR-0010
+//! semantics, written independently of the engine's batch operators. Its results are batches of
+//! at most [`REFERENCE_BATCH_ROWS`] rows (ADR-0021). Also the result comparison with the float
+//! tolerance.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -135,7 +135,7 @@ impl Acc {
         self.non_null += 1;
         match v {
             Value::Int64(x) => self.int_sum += i128::from(*x),
-            // Phase 22 (ADR-0026 decision 5): decimals sum their units exactly.
+            // Decimals sum their units exactly (ADR-0026 decision 5).
             Value::Decimal(d) => self.int_sum += i128::from(d.units()),
             Value::Float64(x) => {
                 self.float_sum += x.get();
@@ -158,9 +158,9 @@ impl Acc {
 
     /// The aggregate's value and tolerance.
     fn finish(&self, agg: &BoundAgg) -> Result<(Value, f64), Error> {
-        // Phase 6 spec, "Reference evaluator": a finite part that can overflow makes any order's
-        // result legitimate (unchecked); integral inputs below 2^53 and infinite/NaN outcomes are
-        // order-independent (exact); otherwise the ADR-0010 relative bound.
+        // A finite part that can overflow makes any order's result legitimate (unchecked);
+        // integral inputs below 2^53 and infinite/NaN outcomes are order-independent (exact);
+        // otherwise use the ADR-0010 relative bound.
         let tol = |abs: f64| {
             if abs > f64::MAX / 2.0 {
                 f64::INFINITY
@@ -309,7 +309,7 @@ pub fn evaluate(q: &BoundQuery, mut rows: Vec<(RowId, Row)>) -> Result<Expected,
 
 /// Rows per batch of a reference result. The engine emits one batch per non-empty result, so
 /// every differential comparison crosses batch boundaries and physical text forms on the
-/// expected side (Phase 12 spec, "Reference evaluator").
+/// expected side.
 pub const REFERENCE_BATCH_ROWS: usize = 3;
 
 /// The rows as consecutive batches of at most [`REFERENCE_BATCH_ROWS`] rows, plain `Text`.
@@ -552,8 +552,7 @@ mod tests {
         );
     }
 
-    /// Hand-computed output shapes, so a `Query::bind` bug shared with the engine shows up
-    /// (Phase 6 code review).
+    /// Hand-computed output shapes, so a `Query::bind` bug shared with the engine shows up.
     #[test]
     fn output_shapes_by_hand() {
         // Default select is every column, in table order.

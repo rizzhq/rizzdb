@@ -1,4 +1,4 @@
-//! What the query layer reads through (Phase 6 spec, "`Reader` trait"): catalog and the three
+//! What the query layer reads through (`Reader` trait): catalog and the three
 //! access paths of a transaction, each with the transaction's write-set overlay applied.
 
 use rizzdb_core::{
@@ -23,7 +23,7 @@ pub trait Reader {
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
     /// The row with this primary key (one value per key column, ADR-0025).
     fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>>;
-    /// Projected primary-key point read returning only `columns` (Phase 37).
+    /// Projected primary-key point read returning only `columns`.
     fn get_by_pk_projected(
         &self,
         t: TableId,
@@ -240,7 +240,7 @@ pub trait Reader {
             .index_range_keep(i, range, &rizzdb_txn::IndexKeep::All)?
             .len() as u64)
     }
-    /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
+    /// The rows of ordered index `i` in `range` that `keep` selects, in index
     /// order (`Txn::index_range_keep`). Default: `Unsupported`.
     fn index_range_keep(
         &self,
@@ -253,19 +253,19 @@ pub trait Reader {
             message: format!("this reader has no ordered index {i}"),
         })
     }
-    /// Phase 61 (ISS-0036): about how many entries of ordered index `i` lie in `range`
+    /// Estimate of how many entries of ordered index `i` lie in `range`
     /// (`Txn::ordered_range_estimate`). Default: `None` (no estimate).
     fn ordered_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {
         let _ = (i, range);
         None
     }
-    /// Phase 61 (ISS-0036): about how many rows table `t` holds (`Txn::table_rows_estimate`).
+    /// Estimate of how many rows table `t` holds (`Txn::table_rows_estimate`).
     /// Default: `None`.
     fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
         let _ = t;
         None
     }
-    /// Phase 61 (ISS-0036): [`Reader::index_range_keep`] as a batch of `columns` of table `t`, in
+    /// [`Reader::index_range_keep`] as a batch of `columns` of table `t`, in
     /// `RowId` order (`Txn::index_range_keep_columns`: the storage decodes only `columns`).
     /// Default: the full rows of `index_range_keep`, projected.
     fn index_range_keep_columns(
@@ -300,7 +300,7 @@ pub trait Reader {
     /// Chunked early-stopping ordered-index scan with a row predicate and `ORDER BY … LIMIT`
     /// pushdown (`Txn::index_range_filter_limit`). Default: falls back to `index_range_keep`
     /// with `IndexKeep::All` and filters in memory. `predicate_columns`: every column the
-    /// predicate reads (Phase 68: rows that fail are then rejected from those columns alone).
+    /// predicate reads (rows that fail are rejected from those columns alone).
     #[allow(clippy::too_many_arguments)]
     fn index_range_filter_limit(
         &self,
@@ -367,13 +367,13 @@ pub trait Reader {
             columns: out,
         })
     }
-    /// Phase 23 item 9: whether ordered index `i` is readable at the snapshot (the planner
+    /// Whether ordered index `i` is readable at the snapshot (the planner
     /// chooses only such indexes). Default: `false`.
     fn index_readable(&self, i: IndexId) -> bool {
         let _ = i;
         false
     }
-    /// Phase 24: [`rizzdb_txn::Txn::bitmap_scan`]. Default: `Unsupported`.
+    /// [`rizzdb_txn::Txn::bitmap_scan`]. Default: `Unsupported`.
     ///
     /// # Errors
     ///
@@ -382,7 +382,7 @@ pub trait Reader {
         let _ = (s, columns);
         Err(unsupported("bitmap_scan"))
     }
-    /// Phase 24: [`Reader::bitmap_scan`] without the re-attach wait. Default: `bitmap_scan`.
+    /// [`Reader::bitmap_scan`] without the re-attach wait. Default: `bitmap_scan`.
     ///
     /// # Errors
     ///
@@ -390,12 +390,12 @@ pub trait Reader {
     fn try_bitmap_scan(&self, s: &rizzdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
         self.bitmap_scan(s, columns)
     }
-    /// Phase 24: [`rizzdb_txn::Txn::bitmap_estimate`]. Default: `None` (no estimate).
+    /// [`rizzdb_txn::Txn::bitmap_estimate`]. Default: `None` (no estimate).
     fn bitmap_estimate(&self, s: &rizzdb_txn::BitmapScan) -> Option<rizzdb_txn::Estimate> {
         let _ = s;
         None
     }
-    /// Phase 24: [`rizzdb_txn::Txn::facet_counts_filtered`]. Default: `Unsupported`.
+    /// [`rizzdb_txn::Txn::facet_counts_filtered`]. Default: `Unsupported`.
     ///
     /// # Errors
     ///
@@ -407,7 +407,7 @@ pub trait Reader {
         let _ = r;
         Err(unsupported("facet_counts_filtered"))
     }
-    /// Phase 24: [`Reader::facet_counts_filtered`] without the re-attach wait. Default:
+    /// [`Reader::facet_counts_filtered`] without the re-attach wait. Default:
     /// `facet_counts_filtered`.
     ///
     /// # Errors
@@ -419,7 +419,7 @@ pub trait Reader {
     ) -> Result<rizzdb_txn::FacetCounts> {
         self.facet_counts_filtered(r)
     }
-    /// Phase 24: [`rizzdb_txn::Txn::facet_candidates`]. Default: `Unsupported`.
+    /// [`rizzdb_txn::Txn::facet_candidates`]. Default: `Unsupported`.
     ///
     /// # Errors
     ///
@@ -432,7 +432,7 @@ pub trait Reader {
         let _ = (r, columns);
         Err(unsupported("facet_candidates"))
     }
-    /// Phase 24: [`Reader::facet_candidates`] without the re-attach wait (the automatic
+    /// [`Reader::facet_candidates`] without the re-attach wait (the automatic
     /// `Fetch` path). Default: `facet_candidates`.
     ///
     /// # Errors
@@ -445,7 +445,7 @@ pub trait Reader {
     ) -> Result<Batch> {
         self.facet_candidates(r, columns)
     }
-    /// Phase 68: the rows a facet request matches, as a set, without reading them
+    /// The rows a facet request matches, as a set, without reading them
     /// (`Txn::try_facet_matched_rows`). Default: `None` (the caller reads the candidates).
     ///
     /// # Errors
@@ -458,7 +458,7 @@ pub trait Reader {
         let _ = r;
         Ok(None)
     }
-    /// Phase 68: the first `limit` entries of ordered index `i` whose row is in `allowed`, with
+    /// The first `limit` entries of ordered index `i` whose row is in `allowed`, with
     /// their ties (`Txn::index_entries_within`). Default: `None` (no such walk).
     ///
     /// # Errors
@@ -563,7 +563,7 @@ pub trait Reader {
         let _ = (index, base, base_not, ranges, selections, counts);
         Err(unsupported("json_bitmap_facet_counts"))
     }
-    /// Phase 63: [`rizzdb_txn::Txn::fts_search`]. Default: `Unsupported`.
+    /// [`rizzdb_txn::Txn::fts_search`]. Default: `Unsupported`.
     ///
     /// # Errors
     ///
@@ -634,7 +634,7 @@ pub trait Reader {
         }
         Ok(out)
     }
-    /// Phase 24: [`rizzdb_txn::Txn::facet_candidates_estimate`]. Default: `None`.
+    /// [`rizzdb_txn::Txn::facet_candidates_estimate`]. Default: `None`.
     fn facet_candidates_estimate(
         &self,
         r: &rizzdb_txn::FacetRequest,
@@ -642,9 +642,7 @@ pub trait Reader {
         let _ = r;
         None
     }
-    /// Phase 21: the table-columns scan (Phase 15) as a stream of batches in `RowId` order
-    /// (`Txn::table_columns`). Required since Phase 29a removed `scan_table_columns`, the
-    /// collected scan its default returned.
+    /// The table-columns scan as a stream of batches in `RowId` order (`Txn::table_columns`).
     ///
     /// # Errors
     ///
@@ -729,7 +727,7 @@ pub trait Reader {
         }
         Ok(Box::new(std::iter::once(Ok(batch))))
     }
-    /// Phase 21: the row path's rows (`Reader::scan`) as a stream of batches of `columns`
+    /// The row path's rows (`Reader::scan`) as a stream of batches of `columns`
     /// (table columns, in this order), `RowId` order (`Txn::rows_columns`). Default:
     /// [`Reader::scan`] as one batch.
     ///
@@ -1250,7 +1248,7 @@ impl Reader for Txn<'_> {
     }
 }
 
-/// A table scan's batches, each pull timed as [`Phase::Scan`] (Phase 67).
+/// A table scan's batches, each pull timed as [`Phase::Scan`].
 struct ProfiledScan<I>(I);
 
 impl<I: Iterator<Item = Result<Batch>>> Iterator for ProfiledScan<I> {

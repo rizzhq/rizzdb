@@ -1,4 +1,4 @@
-//! Engine-managed persistent Full-Text Search indexes (Phase 58, ISS-0030).
+//! Engine-managed persistent Full-Text Search indexes.
 //!
 //! Each `IndexKind::Fulltext` index is maintained automatically on `INSERT`/`UPDATE`/`PATCH`/
 //! `DELETE` commits, persisted as a CRC32C-checked `fts-{id:08}.fts` file via the engine's
@@ -42,9 +42,9 @@ pub struct FtsHits {
     pub table_def: TableDef,
     /// Up to `limit` visible `(bm25_score, row)` pairs in descending score order.
     pub rows: Vec<(f32, Row)>,
-    /// Phase 63: every matching document (row sequence), exact (latest committed state).
+    /// Every matching document (row sequence), exact (latest committed state).
     pub matched: rizzdb_index::RoaringBitmap,
-    /// Phase 63: the row of each of `rows`, in the same order.
+    /// The row of each of `rows`, in the same order.
     pub ids: Vec<RowId>,
 }
 
@@ -839,13 +839,13 @@ impl Engine {
 }
 
 impl crate::Txn<'_> {
-    /// Searches the `FULLTEXT` index `index_name` (Phase 63: from a transaction): the exact
-    /// match set and up to `limit` BM25-ranked rows visible at the snapshot. With `within`,
-    /// only those documents (row sequences) match: ranked search inside a facet query's rows.
+    /// Searches the `FULLTEXT` index `index_name` from a transaction: returns the exact match
+    /// set and up to `limit` BM25-ranked rows visible at the snapshot. With `within`, only
+    /// those documents (row sequences) match: ranked search inside a facet query's rows.
     ///
-    /// The index holds the latest committed state, not the snapshot's (Phase 58): `matched`
-    /// and `total_hits` may include a row committed after the snapshot or miss one deleted
-    /// after it; the returned rows are read at the snapshot. The write set is not searched.
+    /// The index holds the latest committed state, not the snapshot's: `matched` and
+    /// `total_hits` may include a row committed after the snapshot or miss one deleted after
+    /// it; the returned rows are read at the snapshot. The write set is not searched.
     ///
     /// # Errors
     ///

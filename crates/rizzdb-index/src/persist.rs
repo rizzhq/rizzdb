@@ -1,5 +1,4 @@
-//! Checkpoint decisions for persisted representations (Phase 14 spec, "Checkpoint decisions",
-//! work item 5a; ADR-0022 amendments 1, 3 and 4).
+//! Checkpoint decisions for persisted representations (ADR-0022 amendments 1, 3 and 4).
 //!
 //! The checkpoint capture (commit section) decides, per bitmap index of the catalog at
 //! `C`, in O(1) and without I/O: write a file at `C` from the attached writer's root, raise the
@@ -18,21 +17,21 @@ use rizzdb_log::{DurableMeta, Vfs};
 use crate::rep::RepId;
 use crate::root::IndexRoot;
 
-/// Describes a representation's entry in the **current manifest** (Phase 14 spec, "Types and
-/// interfaces"); written only under the manifest mutex (installs, and the engine start after
-/// recovery), read by the checkpoint capture. Shared per representation beside its root
-/// ([`crate::rep::RepControl::persist`]), all atomics, no lock.
+/// Describes a representation's entry in the **current manifest**; written only under the
+/// manifest mutex (installs, and the engine start after recovery), read by the checkpoint
+/// capture. Shared per representation beside its root ([`crate::rep::RepControl::persist`]),
+/// all atomics, no lock.
 #[derive(Debug, Default)]
 pub struct RepPersist {
     /// The persisted entry's `replay_from` (0: none, i.e. kind 4 or never written).
     replay_from: AtomicU64,
-    /// Its file's length (`F` of decision 4).
+    /// Its file's length (`F` of the rewrite threshold).
     file_bytes: AtomicU64,
-    /// The WAL appended-bytes position at which `replay_from` was set (this open's counter, as
-    /// 13b's `replay_wal`; 0 after recovery).
+    /// The WAL appended-bytes position at which `replay_from` was set (this open's counter;
+    /// 0 after recovery).
     replay_wal: AtomicU64,
     /// The representation's `epoch` **at the capture** whose install wrote or raised the
-    /// entry: the incarnation the entry vouches for (review finding 14-1).
+    /// entry: the incarnation the entry vouches for.
     epoch: AtomicU64,
 }
 
@@ -85,7 +84,7 @@ pub enum RepRoot {
     Index(std::sync::Arc<IndexRoot>),
 }
 
-/// What the checkpoint capture decided for one representation (Phase 14 spec, decision table).
+/// What the checkpoint capture decided for one representation.
 pub enum RepCapture {
     /// Write a file at `C` from this root.
     Write(RepRoot),
@@ -145,7 +144,7 @@ pub struct Inputs {
     /// `LsmConfig::checkpoint_wal_bytes`.
     pub checkpoint_wal_bytes: u64,
     /// A stalled committer's help checkpoint (ADR-0014 amendment 12): it never writes a
-    /// representation file (code review of item 5b, M1).
+    /// representation file.
     pub help: bool,
 }
 
@@ -162,8 +161,8 @@ pub enum Decided {
     RebuildRequired,
 }
 
-/// The decision for an attached representation (Phase 14 decision 4; review finding 14-1: the
-/// raise reads the **table's** last mutation and the epoch, never a writer-side mark).
+/// The decision for an attached representation (a raise reads the **table's** last mutation
+/// and the epoch, never a writer-side mark).
 pub(crate) fn decide(i: &Inputs) -> Decided {
     let p = &i.persisted;
     // In the table's order: no persisted entry; rebuilt since the entry (its file is not this
@@ -185,23 +184,21 @@ pub(crate) fn decide(i: &Inputs) -> Decided {
 
 /// `decide` (the rewrite rule) for a capture: a help checkpoint (a stalled committer's,
 /// inside `commit()`; ADR-0014 amendment 12) never writes a representation file, whose write
-/// takes hundreds of
-/// milliseconds per million rows (code review of item 5b, M1; decided by agent judgment,
-/// delegated 2026-11-02): its `Write` becomes `Keep` when the entry is a persisted one (it
-/// still holds the WAL after it), else `RebuildRequired`; the next regular checkpoint writes.
+/// takes hundreds of milliseconds per million rows: its `Write` becomes `Keep` when the entry
+/// is a persisted one (it still holds the WAL after it), else `RebuildRequired`; the next
+/// regular checkpoint writes.
 ///
-/// - **Any incarnation's entry is kept** (code review of item 6, L5): a kept entry names a
-///   file valid at its own `replay_from` whose WAL is retained ("Why `Keep` is sound across
-///   incarnations"), and a non-zero `RepPersist::replay_from` always describes a file this
-///   engine wrote or loaded (representations not loaded at open start at 0). The stored epoch
-///   stays the old one, so the next regular capture writes.
-/// - **The keep is capped** (code review of item 6, M1): help checkpoints are triggered by
-///   uninstalled runs, not WAL volume, so in an LSM database without an executor whose user
-///   never checkpoints every checkpoint may be a help one; an uncapped `Keep` would hold the
-///   WAL without limit and the reopen would replay all of it into the loaded index. Once the entry
-///   holds back at least `2 × max(cwb / 2, F)` of WAL since its `replay_wal`, the help checkpoint
-///   installs `RebuildRequired` instead: the writer stays attached, the install releases the WAL,
-///   and the next regular checkpoint writes a file.
+/// - **Any incarnation's entry is kept**: a kept entry names a file valid at its own
+///   `replay_from` whose WAL is retained, and a non-zero `RepPersist::replay_from` always
+///   describes a file this engine wrote or loaded (representations not loaded at open start at
+///   0). The stored epoch stays the old one, so the next regular capture writes.
+/// - **The keep is capped**: help checkpoints are triggered by uninstalled runs, not WAL
+///   volume, so in an LSM database without an executor whose user never checkpoints every
+///   checkpoint may be a help one; an uncapped `Keep` would hold the WAL without limit and the
+///   reopen would replay all of it into the loaded index. Once the entry holds back at least
+///   `2 × max(cwb / 2, F)` of WAL since its `replay_wal`, the help checkpoint installs
+///   `RebuildRequired` instead: the writer stays attached, the install releases the WAL, and
+///   the next regular checkpoint writes a file.
 pub fn decide_capture(i: &Inputs) -> Decided {
     match decide(i) {
         Decided::Write if i.help => {
@@ -218,26 +215,26 @@ pub fn decide_capture(i: &Inputs) -> Decided {
 }
 
 /// The WAL a help checkpoint's `Keep` may hold back since the entry's `replay_wal`: twice the
-/// rewrite threshold, `2 × max(cwb / 2, F)` (code review of item 6, M1).
+/// rewrite threshold, `2 × max(cwb / 2, F)`.
 fn help_keep_cap(checkpoint_wal_bytes: u64, file_bytes: u64) -> u64 {
     (checkpoint_wal_bytes / 2).max(file_bytes).saturating_mul(2)
 }
 
-/// Writes the representation's file at the capture's `C` (Phase 14 spec, "Checkpoint
-/// decisions", Write: checkpoint step 4, outside every engine lock; ADR-0022 amendment 1) and
-/// syncs it; returns it with the writer's largest buffer (code review of item 5b, L6); the checkpoint's one `sync_dir` covers it before the manifest names it. `header`
-/// is the capture's (catalog and counters at `C`).
+/// Writes the representation's file at the capture's `C` (outside every engine lock; ADR-0022
+/// amendment 1) and syncs it; returns it with the writer's largest buffer; the checkpoint's
+/// one `sync_dir` covers it before the manifest names it. `header` is the capture's (catalog
+/// and counters at `C`).
 ///
 /// - Index: the index file of the `IndexRoot` (`write_index_file`: values in `PMap` order, each
 ///   bitmap's chunks and D serialized; no authority read, no root cell or writer access).
 ///
-/// Phase 14 invariant P1: the root holds exactly the commits `≤ C` (taken in the commit
-/// section), so the file is the representation's state at `C`.
+/// Invariant P1: the root holds exactly the commits `≤ C` (taken in the commit section), so
+/// the file is the representation's state at `C`.
 ///
 /// # Errors
 ///
 /// I/O errors and the writers' `CheckpointCorrupted`/`Unsupported` (the caller retires the
-/// file on every error, 13a).
+/// file on every error).
 ///
 /// # Panics
 ///

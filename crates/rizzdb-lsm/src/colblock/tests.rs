@@ -1,6 +1,6 @@
-//! Phase 15's shared column codec parts that run format 2 keeps (Phase 25a item A4): bit
-//! packing and zone maps. The format-1 block tests went with the format (its blocks are refused,
-//! G0); the encodings are tested in `crate::encoding`, the row groups in `tests/run_format.rs`.
+//! Shared column codec parts used by run format 2: bit packing and zone maps. Format-1 column
+//! blocks are refused (G0); the encodings are tested in `crate::encoding`, and the row groups in
+//! `tests/run_format.rs`.
 
 use std::ops::Bound;
 use std::sync::Arc;

@@ -1,6 +1,6 @@
-//! The recent-change table (ADR-0017; Phase 8 spec, "Recent-change table", single horizon):
-//! the last commit timestamp per row and per primary key, written and read inside the commit
-//! section only, so commit validation does not depend on any authority.
+//! The recent-change table (ADR-0017, single horizon): the last commit timestamp per row and
+//! per primary key, written and read inside the commit section only, so commit validation does
+//! not depend on any authority.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -10,8 +10,8 @@ use rizzdb_core::{IndexId, Key, RowId, TableId, Timestamp};
 /// twice what it records ([`ConflictTable::prune_budget`]).
 pub(crate) const PRUNE_BATCH: usize = 1_024;
 
-/// Which keys of a table a recorded key belongs to (Phase 23: the primary key, or the tuples
-/// of a unique ordered index, ADR-0029 decision 4).
+/// Which keys of a table a recorded key belongs to: the primary key, or the tuples of a unique
+/// ordered index (ADR-0029 decision 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum KeySpace {
     /// The encoded primary key.
@@ -33,14 +33,14 @@ enum Entry {
 pub(crate) struct ConflictTable {
     /// Last `commit_ts` per row.
     rows: HashMap<(TableId, RowId), Timestamp>,
-    /// Last `commit_ts` per encoded primary key (and, Phase 23, per unique-index tuple), per
-    /// table and key space (looked up by reference; a recorded key shares the commit's
-    /// allocation, ADR-0025).
+    /// Last `commit_ts` per encoded primary key (and per unique-index tuple), per table and
+    /// key space (looked up by reference; a recorded key shares the commit's allocation,
+    /// ADR-0025).
     keys: HashMap<(TableId, KeySpace), HashMap<Key, Timestamp>>,
     /// Recorded entries in commit order, for pruning.
     by_ts: VecDeque<(Timestamp, Vec<Entry>)>,
-    /// Entries recorded and not yet pruned (Phase 30a item 9): `record` adds what it pushed,
-    /// `prune` subtracts what it removed.
+    /// Entries recorded and not yet pruned: `record` adds what it pushed, `prune` subtracts
+    /// what it removed.
     owed: usize,
     /// **Test only:** prunes that stopped at their budget with prunable entries left.
     #[cfg(feature = "testing")]
@@ -49,8 +49,8 @@ pub(crate) struct ConflictTable {
 
 impl ConflictTable {
     /// Records one commit: for each write, the row and the key it held (for a put the new
-    /// row's key, for a delete the key of the row deleted), and (Phase 23) every unique-index
-    /// tuple a write took or freed. Commits are recorded in order.
+    /// row's key, for a delete the key of the row deleted), and every unique-index tuple a
+    /// write took or freed. Commits are recorded in order.
     pub fn record(
         &mut self,
         commit_ts: Timestamp,
@@ -93,10 +93,10 @@ impl ConflictTable {
     }
 
     /// The prune budget of a commit that records `recorded` entries
-    /// ([`ConflictTable::entries_of`]): `max(batch, 2 × recorded)` (Phase 30a item 9, decision
-    /// row 110). Twice what a commit records keeps the table bounded behind the horizon at any
-    /// commit size (bulk loads and unique-index tuples included) and drains a backlog over the
-    /// following commits, while a commit's prune stays proportional to its own size.
+    /// ([`ConflictTable::entries_of`]): `max(batch, 2 × recorded)`. Twice what a commit
+    /// records keeps the table bounded behind the horizon at any commit size (bulk loads and
+    /// unique-index tuples included) and drains a backlog over the following commits, while a
+    /// commit's prune stays proportional to its own size.
     pub fn prune_budget(batch: usize, recorded: usize) -> usize {
         batch.max(recorded.saturating_mul(2))
     }
@@ -113,8 +113,8 @@ impl ConflictTable {
         self.space_changed_after((table, KeySpace::Primary), key, read_ts)
     }
 
-    /// Phase 23: whether any row holding tuple `key` (an encoded prefix) of unique index
-    /// `index` took or freed it after `read_ts` (a write taking it conflicts).
+    /// Whether any row holding tuple `key` (an encoded prefix) of unique index `index` took or
+    /// freed it after `read_ts` (a write taking it conflicts).
     pub fn index_changed_after(
         &self,
         table: TableId,
@@ -236,8 +236,8 @@ mod tests {
         assert!(!c.row_changed_after(T, r(1), ts(0)));
     }
 
-    /// Phase 23: unique-index tuples are their own key space (not the primary key's, not
-    /// another index's) and prune like keys.
+    /// Unique-index tuples are their own key space (not the primary key's, not another
+    /// index's) and prune like keys.
     #[test]
     fn index_tuples_are_a_key_space_of_their_own() {
         let _section = rizzdb_base::locks::enter_commit_section();
@@ -255,7 +255,7 @@ mod tests {
         assert_eq!(c.len(), (0, 0));
     }
 
-    /// Pruning removes an entry only if no newer write replaced it (spec review B2).
+    /// Pruning removes an entry only if no newer write replaced it.
     #[test]
     fn prune_keeps_newer_writes() {
         let _section = rizzdb_base::locks::enter_commit_section();
@@ -289,8 +289,8 @@ mod tests {
     }
 
     /// A bulk load (commits far above `PRUNE_BATCH / 2` writes) with the horizon trailing one
-    /// commit behind keeps the table at about two commits' entries (review finding 1); a
-    /// backlog left behind drains a batch per call.
+    /// commit behind keeps the table at about two commits' entries; a backlog left behind
+    /// drains a batch per call.
     #[test]
     fn bulk_load_stays_bounded() {
         let _section = rizzdb_base::locks::enter_commit_section();
@@ -319,8 +319,8 @@ mod tests {
         assert_eq!(c.owed, 0);
     }
 
-    /// Phase 30a item 9: `entries_of` counts what `record` pushes (a row and a key per write,
-    /// one entry per taken or freed tuple), so the budget follows every entry a commit adds.
+    /// `entries_of` counts what `record` pushes (a row and a key per write, one entry per
+    /// taken or freed tuple), so the budget follows every entry a commit adds.
     #[test]
     fn entries_of_counts_what_record_pushes() {
         let mut c = ConflictTable::default();

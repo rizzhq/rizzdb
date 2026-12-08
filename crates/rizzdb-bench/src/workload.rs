@@ -1,6 +1,5 @@
-//! The workload driver (Phase 7 spec, "Workload driver", "Runs"): writers, readers with
-//! cross-path checks and shadow-oracle observations, and a control thread for GC, compaction,
-//! rebuilds, checkpoints and a rolling history pin.
+//! The workload driver: writers, readers with cross-path checks and shadow-oracle observations,
+//! and a control thread for GC, compaction, rebuilds, checkpoints and a rolling history pin.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -18,7 +17,7 @@ use rizzdb_txn::Engine;
 use crate::data::{ITEMS, Zipf, gen_row};
 use crate::shadow::{Commit, Observation, Shadow, change_of};
 
-/// The category index the experiment creates (Phase 25b: the projection `items_p` is deleted).
+/// The category index the experiment creates.
 pub const INDEX: IndexId = IndexId::ZERO;
 
 /// Workload parameters.
@@ -40,15 +39,14 @@ pub struct WorkloadConfig {
     pub gc_every: Duration,
     /// Index rebuild period.
     pub rebuild_every: Option<Duration>,
-    /// Phase 30a item 24: a rebuild once the index answered this many forced reads since the
-    /// last rebuild (counted, so a loaded host cannot rebuild the index faster than it
-    /// answers); beside `rebuild_every`. `None` is off. The forced index reads run only with
-    /// `cross_check`, so without it this never fires.
+    /// A rebuild once the index answered this many forced reads since the last rebuild (counted,
+    /// so a loaded host cannot rebuild the index faster than it answers); beside `rebuild_every`.
+    /// `None` is off. The forced index reads run only with `cross_check`, so without it this never
+    /// fires.
     pub rebuild_after_index_reads: Option<usize>,
     /// Checkpoint period.
     pub checkpoint_every: Option<Duration>,
-    /// Phase 30a item 24: a checkpoint every this many commits; beside `checkpoint_every`.
-    /// `None` is off.
+    /// A checkpoint every this many commits; beside `checkpoint_every`. `None` is off.
     pub checkpoint_after_commits: Option<usize>,
     /// Run every reader query also through the applicable forced paths.
     pub cross_check: bool,
@@ -100,8 +98,7 @@ pub struct Counters {
     pub historical: AtomicUsize,
     /// Historical reads refused as too old.
     pub too_old: AtomicUsize,
-    /// Forced table-columns executions answered (Phase 25b: the forced projection path is
-    /// deleted).
+    /// Forced table-columns executions answered.
     pub columns_answered: AtomicUsize,
     /// Forced table-columns executions not covered (the table's store answers every snapshot:
     /// expected 0).
@@ -465,8 +462,8 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
         // Control thread: GC, compaction, rebuilds, checkpoints, rolling history pin.
         scope.spawn(|| {
             let _stop = StopOnPanic(&done);
-            // Every committed record is checked against the row-level rules (Phase 10 spec,
-            // "Shadow validator").
+            // Every committed record is checked against the row-level rules by the shadow
+            // validator.
             let mut validator = Validator::attach(engine);
             let mut history = engine.read_at(engine.visible_ts()).expect("pin");
             let (mut last_pin, mut last_rebuild, mut last_ckpt) =
@@ -562,9 +559,8 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
 }
 
 /// The LSM settings every bench engine uses: [`rizzdb_txn::LsmConfig::standard`] unless
-/// [`set_bench_lsm`] chose others (`rizzdb-experiment --lsm tiny`), never
-/// `LsmConfig::default()`, so `RIZZDB_LSM_TINY` cannot change a measurement (agent code review
-/// of Phase 13b item 7).
+/// [`set_bench_lsm`] chose others (`rizzdb-experiment --lsm tiny`), never `LsmConfig::default()`,
+/// so `RIZZDB_LSM_TINY` cannot change a measurement.
 pub fn bench_lsm() -> rizzdb_txn::LsmConfig {
     *BENCH_LSM.get_or_init(rizzdb_txn::LsmConfig::standard)
 }
@@ -577,7 +573,7 @@ pub fn set_bench_lsm(config: rizzdb_txn::LsmConfig) -> bool {
     *BENCH_LSM.get_or_init(|| config) == config
 }
 
-/// The engine configuration of every run (Phase 7 spec, "Data"), with [`bench_lsm`].
+/// The engine configuration of every run, with [`bench_lsm`].
 pub fn engine_config(
     executor: Option<std::sync::Arc<dyn rizzdb_txn::Executor>>,
 ) -> rizzdb_txn::EngineConfig {
@@ -597,8 +593,7 @@ pub fn engine_config(
 }
 
 /// Creates the table, loads `rows` rows, then creates the category index, waits until it covers
-/// the load and collects. Returns the load's commits (Phase 25b: the projection `items_p` and
-/// its compaction are deleted).
+/// the load and collects. Returns the load's commits.
 ///
 /// # Panics
 ///
@@ -631,9 +626,7 @@ pub fn setup_with(engine: &Engine, rows: i64, seed: u64, representations: bool) 
 pub enum Representations {
     /// None (the latency control run).
     None,
-    /// Phase 25 (item A0, decision 8): the index `items_category` (`latency --representations
-    /// index`); since Phase 25b the only representation (the projection `items_p` and the mode
-    /// `Both` are deleted).
+    /// The index `items_category` (`latency --representations index`), the only representation.
     IndexOnly,
 }
 

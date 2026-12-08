@@ -1,5 +1,4 @@
-//! Levels and versions (Phase 13b spec, "The table's manifest entry", "Read paths", "Leveled
-//! compaction"): the open runs of a table's trees, shaped as the manifest's levels.
+//! Levels and versions: the open runs of a table's trees, shaped as the manifest's levels.
 //!
 //! Level 0 lists runs **newest first**, with disjoint timestamp ranges (`min_ts` of a run above
 //! `max_ts` of the next one: flushes and spills cover consecutive freeze intervals, and a GC
@@ -12,7 +11,7 @@
 //! by [`Levels::verify_source_order`] (tests).
 //!
 //! A [`Version`] is immutable and shared (`Arc`) by every root that names it; installs build a
-//! new one (O(runs), outside the root-publication mutex, review 13b-9).
+//! new one (O(runs), outside the root-publication mutex).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,8 +36,8 @@ pub struct Levels {
     /// the manifest through the current version is O(runs), not O(runs²) (it runs under the
     /// manifest mutex).
     index: HashMap<FileId, (usize, usize)>,
-    /// Tree-wide key bounds across all runs (Phase 43: O(1) out-of-range skip for point reads
-    /// and bulk-load uniqueness probes).
+    /// Tree-wide key bounds across all runs (O(1) out-of-range skip for point reads and
+    /// bulk-load uniqueness probes).
     min_key: Option<Box<[u8]>>,
     max_key: Option<Box<[u8]>>,
 }
@@ -266,8 +265,8 @@ impl Levels {
             .flat_map(|(l, runs)| runs.iter().map(move |r| (l, r)))
     }
 
-    /// Phase 61 (ISS-0036): about how many entries of the tree's runs have a key in `[lower,
-    /// upper]` ([`RunHandle::estimate_entries`] summed; memtables not counted).
+    /// Estimates how many entries of the tree's runs have a key in `[lower, upper]`
+    /// ([`RunHandle::estimate_entries`] summed; memtables not counted).
     pub fn estimate_entries(
         &self,
         lower: std::ops::Bound<&[u8]>,
@@ -423,7 +422,7 @@ impl Levels {
         Ok(None)
     }
 
-    /// Like [`Levels::get_value`], decoding only the requested column `slots` (Phase 37).
+    /// Like [`Levels::get_value`], decoding only the requested column `slots`.
     ///
     /// # Errors
     ///
@@ -450,10 +449,10 @@ impl Levels {
         Ok(None)
     }
 
-    /// The batched point read over the runs (Phase 21 item 7): `out[k]` is set for each key
-    /// still `None` from the first run holding an entry of it at or below `at`, level 0 newest
-    /// first, then each deeper level (its keys grouped by the one run covering them). Each run
-    /// is visited once, for the keys not yet resolved ([`RunHandle::get_sorted`]).
+    /// The batched point read over the runs: `out[k]` is set for each key still `None` from the
+    /// first run holding an entry of it at or below `at`, level 0 newest first, then each deeper
+    /// level (its keys grouped by the one run covering them). Each run is visited once, for the
+    /// keys not yet resolved ([`RunHandle::get_sorted`]).
     ///
     /// # Errors
     ///
@@ -650,8 +649,8 @@ impl Levels {
                 return Ok(());
             }
             if !run.groups().is_empty() {
-                // Phase 25a (review of A5, 2): format 2 by the point path, not a cursor that
-                // would rebuild the key's group.
+                // Read format 2 via the point path rather than a cursor that would rebuild the
+                // key's group.
                 out.extend(run.versions_of(key)?);
                 return Ok(());
             }
@@ -724,9 +723,9 @@ impl Levels {
 /// The trees every version lists first, in order ([`Tree::PRIMARY`]: rows, then keys).
 pub const PRIMARY_TREES: usize = Tree::PRIMARY.len();
 
-/// The runs of a table's trees: what a reader's root names besides the memtables. Phase 23
-/// item 6a: a list of trees, the row tree first and the primary-key tree second (both always
-/// present), each tree at most once; flush, compaction and install iterate it.
+/// The runs of a table's trees: what a reader's root names besides the memtables — a list of
+/// trees with the row tree first and the primary-key tree second (both always present), each
+/// tree at most once; flush, compaction and install iterate it.
 #[derive(Clone, Debug)]
 pub struct Version {
     trees: Vec<Levels>,
@@ -785,7 +784,7 @@ impl Version {
         &self.trees
     }
 
-    /// Phase 23: the ordered-index trees (every tree after the primary ones), by id.
+    /// The ordered-index trees (every tree after the primary ones), by id.
     #[inline]
     pub fn index_trees(&self) -> &[Levels] {
         &self.trees[PRIMARY_TREES..]
@@ -828,8 +827,8 @@ impl Version {
         v
     }
 
-    /// This version plus every tree of `current` it lacks (Phase 23: an install built from an
-    /// older tree list keeps an index tree added meanwhile, `index_added`).
+    /// This version plus every tree of `current` it lacks (an install built from an older tree
+    /// list keeps an index tree added meanwhile, `index_added`).
     #[must_use]
     pub fn with_trees_of(mut self, current: &Version) -> Self {
         let missing: Vec<Levels> = current
@@ -845,8 +844,8 @@ impl Version {
         self
     }
 
-    /// This version with only the trees `keep` accepts (the row and key trees always stay;
-    /// Phase 23 item 8: a dropped index's tree leaves).
+    /// This version with only the trees `keep` accepts (the row and key trees always stay; a
+    /// dropped index's tree leaves).
     #[must_use]
     pub fn retain_trees(mut self, keep: impl Fn(Tree) -> bool) -> Self {
         let mut i = 0;

@@ -18,7 +18,7 @@ impl<'e> Txn<'e> {
     }
 
     /// The overlaid rows among `ids` (sorted and deduplicated here), in `RowId` order; ids
-    /// with no visible row are omitted. Committed rows come from one `multi_get` (Phase 21).
+    /// with no visible row are omitted. Committed rows come from one `multi_get`.
     ///
     /// # Errors
     ///
@@ -185,7 +185,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Like [`Txn::get_by_pk`], returning only the requested `columns` in order and decoding
-    /// only those slots from storage when the transaction has no buffered writes (Phase 37).
+    /// only those slots from storage when the transaction has no buffered writes.
     ///
     /// # Errors
     ///
@@ -197,7 +197,7 @@ impl<'e> Txn<'e> {
         columns: &[ColumnId],
     ) -> Result<Option<(RowId, Vec<Value>)>> {
         self.guarded(Some(t), || {
-            // Phase 42: borrow `&TableDef` and `&dyn TableReader` directly from the transaction's
+            // Borrow `&TableDef` and `&dyn TableReader` directly from the transaction's
             // immutable catalog snapshot (zero `TableDef::clone`, zero `Arc::clone`).
             let store = &*self.catalog;
             let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
@@ -403,13 +403,13 @@ impl<'e> Txn<'e> {
 
     /// One chunk of the snapshot's committed rows in `RowId` order: the rows of at most `max`
     /// row chains after `after` (the table's chunked scan; `resume_after` continues it). For
-    /// bounded `RowId` range reads of large tables (Phase 13b item 8); unlike [`Txn::scan`] it
+    /// bounded `RowId` range reads of large tables; unlike [`Txn::scan`] it
     /// does not overlay this transaction's own writes, so a transaction that wrote `t` gets
     /// `Error::Unsupported`.
     ///
     /// `max` is clamped to the engine's `work_batch` (ADR-0019: the reference authority walks
-    /// the chains under one hold of its lock, at most `work_batch` items; code review of Phase
-    /// 13b item 8, M1). A chunk holds the visible rows among the chains walked, so it may hold
+    /// the chains under one hold of its lock, at most `work_batch` items). A chunk holds the
+    /// visible rows among the chains walked, so it may hold
     /// fewer than `max` rows (even none) while `resume_after` is `Some`; only `None` means the
     /// end of the table.
     ///
@@ -440,7 +440,7 @@ impl<'e> Txn<'e> {
         let max = max.min(self.engine.work_batch());
         self.guarded(Some(t), || {
             let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
-            // Phase 21: one chunk of the table's scan cursor.
+            // One chunk of the table's scan cursor.
             let mut chunk =
                 crate::table::scan_chunk(&*authority.reader, self.snapshot.read_ts, after, max)?;
             conform.in_place(&mut chunk.rows);
@@ -448,7 +448,7 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// The overlaid rows with key in `range`, in key order (Phase 3; ADR-0025: `range` is a
+    /// The overlaid rows with key in `range`, in key order (ADR-0025: `range` is a
     /// range of encoded keys of this table, built with [`KeyRange::from_values`] or
     /// [`KeyRange::prefix`], which check its bounds).
     ///
@@ -1197,8 +1197,8 @@ impl<'e> Txn<'e> {
         self.scan_range_columns(t, range, columns).map(Some)
     }
 
-    /// **Measurement only** (Phase 25 item A0, the `lsm-reads` kind "key range of 100, ids
-    /// only"): [`Txn::scan_range`]'s committed rows projected to `columns` (the storage may
+    /// **Measurement only:** [`Txn::scan_range`]'s committed rows projected to `columns` (the
+    /// storage may
     /// decode only those slots of a stored row), in the storage's key order, as one batch.
     /// It measures the share of the row-image decode in a key range read (decision 6).
     ///
@@ -1262,8 +1262,7 @@ impl<'e> Txn<'e> {
 
     /// The table's visible rows at the snapshot as a batch of `columns` (table columns, in this
     /// order), keeping rows whose `filter` column lies in its range, with the write-set overlay
-    /// (Phase 15; the planner's `Scan::TableColumns`): [`Txn::table_columns`] collected into
-    /// one batch (Phase 21).
+    /// (the planner's `Scan::TableColumns`): [`Txn::table_columns`] collected into one batch.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn scan_table_columns(
@@ -1277,7 +1276,7 @@ impl<'e> Txn<'e> {
 
     /// The table's visible rows at the snapshot as batches of `columns` (table columns, in this
     /// order), `RowId` order, keeping rows whose `filter` column lies in its range, with the
-    /// write-set overlay (Phase 21 spec, "Streaming"): each batch has at most
+    /// write-set overlay: each batch has at most
     /// `EngineConfig::stream_batch_rows` rows and at least one unless it is the last. Opening
     /// the stream and each `next()` run under the read guard (`SnapshotTooOld` once the pin is
     /// excluded); no lock is held between calls.
@@ -1380,15 +1379,14 @@ impl<'e> Txn<'e> {
 
     /// [`Txn::index_lookup`] without the re-attach wait: `NotCovered` at once while the index
     /// does not cover the snapshot (the automatic planner, which then falls back to the row
-    /// store; Phase 11 spec, "Queries during a rebuild").
+    /// store).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn try_index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
         self.guarded(None, || self.index_lookup_unguarded(i, value, false))
     }
 
-    /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order)
-    /// (Phase 7c spec, "Index scan returning a batch").
+    /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
@@ -1396,7 +1394,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Number of visible rows per value of the indexed column (no zeros), in value order,
-    /// through the bitmap index (Phase 7c spec, "Facet counts").
+    /// through the bitmap index.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn facet_counts(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
@@ -1432,8 +1430,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Resolves table `t` in the transaction's catalog snapshot (no lock): runs `f` on its
-    /// definition (catalog work only) and clones its table handle (Phase 8 spec, "Catalog and
-    /// tables"; Phase 21 spec, "Catalog snapshot").
+    /// definition (catalog work only) and clones its table handle.
     pub(super) fn resolve<R>(
         &self,
         t: TableId,
@@ -1455,7 +1452,7 @@ impl<'e> Txn<'e> {
         self.authority_of(t).reader.clone()
     }
 
-    /// Phase 16: what turns committed rows (stored under any definition of `t`) into rows of
+    /// Turns committed rows (stored under any definition of `t`) into rows of
     /// the snapshot's definition; a no-op for a table without schema changes at the snapshot
     /// (rows of such a table are stored with its creation's slot count).
     pub(crate) fn conformer(&self, t: TableId) -> Result<Conformer> {
@@ -1484,7 +1481,7 @@ impl<'e> Txn<'e> {
     /// [`Txn::overlaid`] with the encoded length of the committed version a write to the row
     /// would supersede: the version read at `read_ts` (first-committer-wins makes it the one
     /// the commit supersedes), carried over from an earlier own update; `None` for an own
-    /// insert. Phase 22: and that version's commit timestamp (a patch's `base_ts`), read
+    /// insert. Also returns that version's commit timestamp (a patch's `base_ts`), read
     /// through `multi_get` or carried over from an own patch (`None` after an own insert or
     /// update, which keep the full image).
     pub(super) fn overlaid_with_prev(
@@ -1592,7 +1589,7 @@ impl<'e> Txn<'e> {
         Ok(overlay(committed, &self.writes, t, |_| true))
     }
 
-    /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
+    /// The overlaid rows with key in `range`, in key order: catalog check, bound types,
     /// then an empty range returns no rows.
     fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         let store = &*self.catalog;
@@ -1601,7 +1598,7 @@ impl<'e> Txn<'e> {
             return Ok(Vec::new());
         }
         let reader = &*store.table(t).reader;
-        // Phase 21: the table's key-range cursor, collected.
+        // Collect the table's key-range cursor.
         let mut cursor =
             reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
         let mut found = Vec::new();
@@ -1620,7 +1617,7 @@ impl<'e> Txn<'e> {
         }
         let conform = Conformer::of(def);
         let committed = conform.rows(found);
-        // Phase 36: `key_range` already emits rows in primary-key order; when the transaction
+        // `key_range` already emits rows in primary-key order; when the transaction
         // has no buffered writes to `t`, skip both overlay and re-sorting.
         let has_table_writes = self
             .writes
@@ -1635,7 +1632,7 @@ impl<'e> Txn<'e> {
             range.contains(&def.key_of(row))
         });
         // Key order is the order of the key columns' value tuples (ADR-0025's order
-        // property): sort by them, without encoding a key per row (Phase 22 measurement).
+        // property): sort by them, without encoding a key per row.
         rows.sort_by(|a, b| {
             def.primary_key
                 .iter()

@@ -1,4 +1,4 @@
-//! The e-shop workload (Phase 18 spec): a deterministic catalog, carts, orders and order lines,
+//! The e-shop workload: a deterministic catalog, carts, orders and order lines,
 //! and a mix of checkout, cart, price/stock, facet, order-history and analytics operations run
 //! by closed-loop or paced clients. Operations the P1 API cannot express are emulated in the
 //! client; [`EMULATIONS`] names them for the report.
@@ -17,17 +17,15 @@ use rizzdb_txn::Engine;
 
 use crate::experiments::percentile;
 
-/// Operations the P1 API cannot express directly, and how the workload emulates them (Phase 18
-/// spec, "Operations and mix"; exit criterion 7).
+/// Operations the P1 API cannot express directly, and how the workload emulates them.
 ///
-/// Phase 22: checkout and price_stock need none (order lines keyed `(order_id, line)`, stock and
-/// price changes through `Txn::update_columns`). Phase 23: history needs none (a query through
-/// the ordered index `orders_customer_created (customer, created)`). Phase 24 (item 10): facet
-/// needs none (one `rizzdb_query::facets` call on the bitmap path; [`facet_emulated`] keeps the
-/// emulation for the post-equals-emulation test). Phase 24b item 10 (the post shape): one
-/// facet index `products_facets` over brand, category, color, size, material, `price` banded
-/// at [`PRICE_BOUNDS`] and `stock` banded at `[1]`; the derived `price_band` and `stock_band`
-/// columns are gone, so price and stock changes patch one slot each.
+/// Checkout and `price_stock` need no emulation (order lines are keyed `(order_id, line)`, and
+/// stock and price changes go through `Txn::update_columns`). History needs none (a query through
+/// the ordered index `orders_customer_created (customer, created)`). Facet needs none (one
+/// `rizzdb_query::facets` call on the bitmap path; [`facet_emulated`] keeps the emulation for the
+/// post-equals-emulation test): one facet index `products_facets` covers brand, category, color,
+/// size, material, `price` banded at [`PRICE_BOUNDS`] and `stock` banded at `[1]`, without
+/// derived `price_band` or `stock_band` columns, so price and stock changes patch one slot each.
 pub const EMULATIONS: &[(&str, &str)] = &[(
     "analytics",
     "no expressions in aggregates: SUM over a stored amount = qty * price column",
@@ -50,16 +48,16 @@ mod p {
     pub const SIZE: usize = 4;
     pub const MATERIAL: usize = 5;
     pub const PRICE: usize = 6;
-    /// Phase 24b item 10: 7 (8 before `price_band` was dropped; spec decision 11).
+    /// Stock column index (7; `price_band` is computed by the banded facet index, not stored).
     pub const STOCK: usize = 7;
 }
 
-/// Phase 24b item 10: the price bands' bounds in cents (10 bands, 0..10), the `price`
-/// position's bounds as `Decimal(14, 2)` values (10.00, 20.00, …, 500.00).
+/// Price band bounds in cents (10 bands, 0..10), used as the `price` position's bounds as
+/// `Decimal(14, 2)` values (10.00, 20.00, …, 500.00).
 pub const PRICE_BOUNDS: [i64; 9] = [
     1_000, 2_000, 3_000, 5_000, 7_500, 10_000, 15_000, 25_000, 50_000,
 ];
-/// Phase 24b item 10: the `stock` position's bound (band 0 out of stock, 1 in stock).
+/// The `stock` position's bound (band 0 out of stock, 1 in stock).
 pub const STOCK_BOUNDS: [i64; 1] = [1];
 /// The positions of `products_facets`, in order: brand, category, color, size, material,
 /// price (banded), stock (banded).
@@ -76,14 +74,13 @@ pub mod position {
     pub const STOCK: u8 = 6;
 }
 
-/// Phase 24b item 0 (spec decision 12): the share of products loaded out of stock (stock 0),
-/// drawn per product from the load's seed by a generator of its own, so the other columns
-/// keep Phase 24's draws.
+/// Share of products loaded out of stock (stock 0), drawn per product from the load's seed by a
+/// dedicated generator so the other columns keep their original random draws.
 const OUT_OF_STOCK: f64 = 0.1;
 /// Salt of the out-of-stock draws' generator (`seed ^ OUT_OF_STOCK_SALT`).
 const OUT_OF_STOCK_SALT: u64 = 0x0057_0c4b;
 /// Salt of each client's in-stock selection generator (`(seed ^ IN_STOCK_SALT) + client`),
-/// so the clients' main generators keep Phase 24's operation sequence (review of item 0).
+/// so the clients' main generators keep their original operation sequence.
 const IN_STOCK_SALT: u64 = 0x0001_5700_c4b5;
 
 /// Distinct colors, sizes, materials and price bands of the catalog (`0..n` each).
@@ -101,9 +98,9 @@ pub enum Op {
     Cart,
     /// One product's price or stock changes.
     PriceStock,
-    /// Category (and brand) filter, sidebar selections of colors, price bands and a size, and
-    /// disjunctive counts per color, size, material, price band (Phase 24 facet v2); Phase 24b
-    /// adds the in-stock selection (`stock_band = 1`) in half the queries.
+    /// Category (and brand) filter, sidebar selections of colors, price bands and a size,
+    /// disjunctive counts per color, size, material, price band, and an in-stock selection
+    /// (`stock_band = 1`) in half the queries.
     Facet,
     /// Unfiltered counts of one facet index.
     FacetGlobal,
@@ -139,7 +136,7 @@ impl Op {
     }
 }
 
-/// The default mix in per cent (Phase 18 spec; `facet_global` takes 5 of the facet share).
+/// The default mix in per cent (`facet_global` takes 5 of the facet share).
 /// Analytics is not in the client mix: one dedicated thread runs it back to back.
 const MIX: [(Op, u32); 6] = [
     (Op::Checkout, 10),
@@ -153,7 +150,7 @@ const MIX: [(Op, u32); 6] = [
 /// Workload options.
 #[derive(Clone, Debug)]
 pub struct EshopOpts {
-    /// Products; the other sizes follow (Phase 18 spec, "E-shop data set").
+    /// Products; the other dataset sizes follow from this count.
     pub products: i64,
     /// Measured seconds.
     pub seconds: f64,
@@ -167,10 +164,10 @@ pub struct EshopOpts {
     pub seed: u64,
     /// Whether the dedicated analytics thread runs.
     pub analytics: bool,
-    /// Phase 25 (item A0, decision 16; `--analytics-rate R`): the analytics thread starts its
-    /// queries at `R` per second from a fixed start, its latency counted from the scheduled
-    /// start; a query whose slot passed while the previous one still ran is **skipped**, not
-    /// bursted (the next one starts at the next slot after now). `None`: the thread loops.
+    /// Analytics pacing rate (`--analytics-rate R`): the analytics thread starts its queries at
+    /// `R` per second from a fixed start, its latency counted from the scheduled start; a query
+    /// whose slot passed while the previous one still ran is **skipped**, not bursted (the next
+    /// one starts at the next slot after now). `None`: the thread loops.
     pub analytics_rate: Option<f64>,
     /// Test mode: each client runs exactly this many operations, cycling through every
     /// operation of the mix (no warm-up, no time limit), and analytics runs once.
@@ -205,16 +202,16 @@ pub struct Eshop {
     pub orders: TableId,
     /// `order_lines` (column-primary).
     pub lines: TableId,
-    /// Phase 24b item 10: the facet index `products_facets` (positions brand, category,
-    /// color, size, material, price banded, stock banded; [`position`]).
+    /// The facet index `products_facets` (positions brand, category, color, size, material,
+    /// price banded, stock banded; [`position`]).
     pub facet: IndexId,
-    /// Phase 23: the ordered index `orders_customer_created (customer, created)`.
+    /// The ordered index `orders_customer_created (customer, created)`.
     pub orders_by_customer: IndexId,
     /// Products per brand and per category (fixed after load).
     pub brand_count: Vec<usize>,
     /// Products per category.
     pub category_count: Vec<usize>,
-    /// Initial stock per product (0 for about 10 % of them, Phase 24b).
+    /// Initial stock per product (0 for about 10 % of them).
     pub initial_stock: Vec<i64>,
     /// Stock added by committed restocks, per product.
     pub restocked: Vec<AtomicI64>,
@@ -265,7 +262,7 @@ fn column(name: &str, data_type: DataType) -> ColumnDef {
     }
 }
 
-/// Phase 22: prices and amounts, in units of cents.
+/// Prices and amounts, in units of cents.
 fn money_type() -> DataType {
     DataType::decimal(14, 2).expect("a valid decimal type")
 }
@@ -340,22 +337,22 @@ pub fn price_band(price_cents: i64) -> i64 {
     band
 }
 
-/// Phase 24b item 0: the in-stock band of a stock (the band of `stock` under the bound 1).
+/// The in-stock band of a stock (the band of `stock` under the bound 1).
 pub fn stock_band(stock: i64) -> i64 {
     i64::from(stock >= STOCK_BOUNDS[0])
 }
 
-/// Phase 24b item 10: a stock change, one slot (no derived `stock_band`).
+/// A stock change, one slot (no derived `stock_band`).
 fn stock_patch(stock: i64) -> Vec<(ColumnId, Value)> {
     vec![(cid(p::STOCK), Value::Int64(stock))]
 }
 
-/// Phase 24b item 10: a price change, one slot (no derived `price_band`).
+/// A price change, one slot (no derived `price_band`).
 fn price_patch(cents: i64) -> Vec<(ColumnId, Value)> {
     vec![(cid(p::PRICE), money(cents))]
 }
 
-/// Phase 24b item 10: the positions of `products_facets`.
+/// The positions of `products_facets`.
 ///
 /// # Panics
 ///
@@ -382,8 +379,8 @@ fn facet_positions() -> Vec<rizzdb_core::BitmapColumn> {
     positions
 }
 
-/// A product row and its stock. Out of stock (Phase 24b): stock 0, the stock draw still made
-/// so the later columns keep their draws.
+/// A product row and its stock. Out-of-stock products get stock 0, while the stock draw is still
+/// made so the later columns keep their draws.
 fn product_row(
     id: i64,
     brand: i64,
@@ -646,12 +643,11 @@ pub fn setup(engine: &Engine, products: i64, seed: u64) -> Eshop {
     load(engine, t_orders, orders.into_iter());
     load(engine, t_lines, lines.into_iter());
 
-    // Phase 24b item 10: one index, built by one table scan.
+    // One facet index, built by one table scan.
     let (facet, _) = engine
         .create_bitmap_index("products_facets", t_products, &facet_positions())
         .expect("facet index");
-    // Phase 23 (exit 8): the ordered index in place of the bitmap `orders_customer`, built by
-    // backfill after the load.
+    // Ordered index in place of the bitmap `orders_customer`, built by backfill after the load.
     let (orders_by_customer, _) = engine
         .create_ordered_index(
             "orders_customer_created",
@@ -706,7 +702,7 @@ fn is_conflict(e: &Error) -> bool {
     matches!(e, Error::WriteConflict { .. })
 }
 
-/// Checkout of cart `cart`: one transaction (Phase 18 spec, "Operations and mix").
+/// Checkout of cart `cart`: one transaction.
 fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
     for attempt in 0..=RETRIES {
         let mut tx = engine.begin();
@@ -725,8 +721,8 @@ fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
             if stock < qty {
                 continue;
             }
-            // Phase 22: a patch of the stock slot (36 bytes logged, not the whole row); Phase
-            // 24b item 10: that slot only again (the `stock` position bands it).
+            // Patch only the stock slot (36 bytes logged, not the whole row); the `stock`
+            // facet position bands it directly.
             tx.update_columns(s.products, pid, &stock_patch(stock - qty))
                 .expect("stock update");
             sold.push((
@@ -796,8 +792,8 @@ fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> (Outcome, bool
             .get_by_pk(s.products, &[Value::Int64(product)])
             .expect("product")
             .expect("product exists");
-        // Phase 22: a patch of the changed slots.
-        // Phase 24b item 10: one slot each (the positions band `price` and `stock`).
+        // Patch only the changed slot (one slot each; the facet positions band `price` and
+        // `stock`).
         let changes = if restock {
             stock_patch(int(&row, p::STOCK) + add)
         } else {
@@ -825,11 +821,10 @@ fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> (Outcome, bool
     (Outcome::Aborted, restock)
 }
 
-/// Phase 24 (item 0a, "E-shop facet v2"): one facet query. Category and brand are filters
-/// (applied to every count); colors, price bands and a size are sidebar selections (OR within
-/// one, AND across), each excluded from its own column's counts (disjunctive facets). An empty
-/// selection selects every row. The rates are a benchmark choice, not derived from data (spec
-/// decision 16).
+/// One facet query. Category and brand are filters (applied to every count); colors, price
+/// bands and a size are sidebar selections (OR within one, AND across), each excluded from its
+/// own column's counts (disjunctive facets). An empty selection selects every row. The rates
+/// are a benchmark choice, not derived from data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FacetDraw {
     /// The category filter.
@@ -842,8 +837,8 @@ pub struct FacetDraw {
     pub price_bands: Vec<i64>,
     /// One size in 15 %.
     pub sizes: Vec<i64>,
-    /// Phase 24b item 0 (exit 5): the in-stock selection `stock_band = 1` in 50 %, drawn from
-    /// a generator of its own (so the Phase 24 draws and operation sequence are kept).
+    /// In-stock selection `stock_band = 1` in 50 % of queries, drawn from a dedicated generator
+    /// so the other facet draws and operation sequence are unaffected.
     pub in_stock: bool,
 }
 
@@ -861,9 +856,8 @@ pub struct FacetResult {
     pub rows_fetched: usize,
 }
 
-/// Draws one facet query (the order of the draws is fixed: pre and post run the same shape).
-/// Phase 24b item 0: the in-stock selection comes from `in_stock`, a generator of its own,
-/// so `rng` makes Phase 24's draws.
+/// Draws one facet query (the order of the draws is fixed for reproducibility). The in-stock
+/// selection comes from `in_stock`, a dedicated generator so `rng` keeps its draw sequence.
 #[allow(clippy::cast_possible_wrap)]
 pub fn draw_facet(s: &Eshop, rng: &mut impl Rng, in_stock: &mut impl Rng) -> FacetDraw {
     let category = s.category_zipf.sample(rng) as i64;
@@ -905,16 +899,14 @@ pub fn draw_facet(s: &Eshop, rng: &mut impl Rng, in_stock: &mut impl Rng) -> Fac
     }
 }
 
-/// Item 10 (exit 4): the facet query as one engine call, `rizzdb_query::facets` on the bitmap
-/// path: filters on category (and brand), selections on color, price band and size (Phase 24b
-/// item 0: and the in-stock selection), counts of color, size, material and price band. Phase
-/// 24b item 10: the price bands and the in-stock selection are bands of `price` and `stock`
-/// (`select_bands`, `count_bands`), all on `products_facets`.
+/// The facet query as one engine call (`rizzdb_query::facets` on the bitmap path): filters on
+/// category (and brand), selections on color, price band, size and in-stock, and counts of
+/// color, size, material and price band. Price bands and in-stock are banded positions of
+/// `price` and `stock` (`select_bands`, `count_bands`), all on `products_facets`.
 ///
 /// # Panics
 ///
-/// On engine errors, or if the path is not `FacetPath::Bitmap` (as history asserts its path,
-/// Phase 23 review of items 12–13, M1).
+/// On engine errors, or if the path is not `FacetPath::Bitmap`.
 pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
     use rizzdb_query::{col, lit};
     let tx = engine.begin_read_only();
@@ -961,13 +953,11 @@ pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
     }
 }
 
-/// Item 0a: the facet query emulated in the client (the pre runs' `EMULATIONS` entry): one
-/// index scan on the more selective of category and brand fetching brand, category, color,
-/// size, material, price band and (Phase 24b) stock band; the other filter, the selections
-/// and the disjunctive counts over the fetched rows. Item 10 keeps it for the
-/// post-equals-emulation test. Phase 24b item 10: the scan is a one-condition bitmap scan of
-/// `products_facets`' brand or category position, fetching `price` and `stock`, and the
-/// client computes their bands itself ([`price_band`], [`stock_band`]).
+/// The facet query emulated in the client: a one-condition bitmap scan of `products_facets`'
+/// brand or category position (whichever is more selective) fetching brand, category, color,
+/// size, material, `price` and `stock`, with the client applying the other filter, computing
+/// the price and stock bands ([`price_band`], [`stock_band`]), and tallying the selections and
+/// disjunctive counts over the fetched rows. Kept for the engine-equals-emulation test.
 ///
 /// # Panics
 ///
@@ -1064,9 +1054,8 @@ pub fn facet_emulated(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult 
     }
 }
 
-/// The facet operation: one drawn query. Returns the rows its read fetched and the indexes
-/// its request names, the roots it captures (Phase 24b item 10, the post shape: one,
-/// `products_facets`; the pre shape named five to seven).
+/// The facet operation: one drawn query. Returns the rows its read fetched and the number of
+/// indexes its request names (the roots it captures: one, `products_facets`).
 fn facet(engine: &Engine, s: &Eshop, rng: &mut impl Rng, in_stock: &mut impl Rng) -> (usize, u64) {
     let q = draw_facet(s, rng, in_stock);
     let result = facet_of(engine, s, &q);
@@ -1075,8 +1064,8 @@ fn facet(engine: &Engine, s: &Eshop, rng: &mut impl Rng, in_stock: &mut impl Rng
     (fetched, 1)
 }
 
-/// Unfiltered counts of the color facet: item 10, one `facet_counts_filtered` with no filter
-/// or selection (exit 4).
+/// Unfiltered counts of the color facet: one `facet_counts_filtered` call with no filter or
+/// selection.
 fn facet_global(engine: &Engine, s: &Eshop) {
     let tx = engine.begin_read_only();
     let request = rizzdb_txn::FacetRequest {
@@ -1090,8 +1079,7 @@ fn facet_global(engine: &Engine, s: &Eshop) {
     std::hint::black_box(tx.facet_counts_filtered(&request).expect("facet counts"));
 }
 
-/// A customer's last 20 orders. Returns the rows the read fetched (Phase 23 item 0: the
-/// emulation fetched every order of the customer).
+/// A customer's last 20 orders. Returns the rows the read fetched.
 fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
     #[allow(clippy::cast_possible_wrap)]
     let customer = s.customer_zipf.sample(rng) as i64;
@@ -1100,9 +1088,9 @@ fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
     fetched
 }
 
-/// Phase 23 (exit 8): the history query of `customer` (`customer = c ORDER BY created DESC
-/// LIMIT 20`), answered through `orders_customer_created` with the limit pushed down: its
-/// rows and the rows the read fetched (`Trace::rows_fetched`: 20 plus ties at the cut).
+/// The history query of `customer` (`customer = c ORDER BY created DESC LIMIT 20`), answered
+/// through `orders_customer_created` with the limit pushed down: returns its rows and the rows
+/// the read fetched (`Trace::rows_fetched`: 20 plus ties at the cut).
 ///
 /// # Panics
 ///
@@ -1114,8 +1102,8 @@ pub fn history_of(engine: &Engine, customer: i64) -> (Vec<Vec<Value>>, usize) {
         .order_by("created", Order::Desc)
         .limit(20);
     let (result, trace) = rizzdb_query::execute_traced(&tx, &q).expect("history");
-    // Review of items 12–13 (M1): `rows_fetched` counts only ordered-index reads, so a history
-    // answered any other way would pass the rows-fetched gate trivially: the bench fails.
+    // `rows_fetched` counts only ordered-index reads, so a history answered any other way
+    // would pass the rows-fetched gate trivially: the bench fails.
     assert!(
         trace.path == rizzdb_query::AccessPath::Index && !trace.fallback,
         "history of customer {customer} not answered through orders_customer_created: {trace:?}"
@@ -1123,7 +1111,7 @@ pub fn history_of(engine: &Engine, customer: i64) -> (Vec<Vec<Value>>, usize) {
     (result.to_rows(), trace.rows_fetched)
 }
 
-/// Revenue per category over the days from `from_day` (Phase 18 spec, analytics Q3).
+/// Revenue per category over the days from `from_day` (analytics Q3).
 ///
 /// # Panics
 ///
@@ -1139,7 +1127,7 @@ pub fn revenue_since(engine: &Engine, from_day: i64) -> Vec<(i64, i64)> {
 }
 
 /// The rows of an analytics result as `(category, sum in cents)`, sorted (`-1` for an
-/// ungrouped sum): Phase 22 compares the decimal sums by their units.
+/// ungrouped sum), comparing decimal sums by their units.
 fn unit_rows(result: &rizzdb_query::ResultSet) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = result
         .to_rows()
@@ -1162,8 +1150,8 @@ pub struct OpStats {
     /// Latency p50 / p99 / p99.9 / max, retries included. Paced runs count from the
     /// operation's scheduled start (queueing included).
     pub latency: [Duration; 4],
-    /// Phase 23 item 0: service time p50 / p99 / p99.9 / max, from the operation's execution
-    /// start (equal to `latency` in a closed loop).
+    /// Service time p50 / p99 / p99.9 / max, from the operation's execution start (equal to
+    /// `latency` in a closed loop).
     pub service: [Duration; 4],
     /// Commits that needed at least one retry.
     pub retried: u64,
@@ -1191,79 +1179,74 @@ pub struct EshopReport {
     /// Bytes the process wrote to storage per committed write transaction (Linux
     /// `/proc/self/io` `write_bytes`; 0 elsewhere or on `SimVfs`).
     pub bytes_written_per_commit: f64,
-    /// Largest dirty-set length seen per facet index during the window (sampled each
-    /// second): rows a write marked for re-check (P2 exit criterion 3's baseline). Phase 24b
-    /// item 10: per position of `products_facets` (the pre shape's per index, in the same
-    /// order; this and the other per-facet arrays).
+    /// Largest dirty-set length seen per position of `products_facets` during the window
+    /// (sampled each second): rows a write marked for re-check (this and the other per-facet
+    /// arrays are indexed by position).
     pub facet_dirty_max: [u64; 7],
     /// WAL frame bytes appended per committed write transaction over the measured window
-    /// (`Engine::wal_appended_bytes`; Phase 22 exit 5).
+    /// (`Engine::wal_appended_bytes`).
     pub wal_bytes_per_commit: f64,
-    /// Rows that entered each facet index's dirty set during the measured window
-    /// (`Engine::index_dirty_inserts`; Phase 22 exit 6).
+    /// Rows that entered each facet position's dirty set during the measured window
+    /// (`Engine::index_dirty_inserts`).
     pub facet_dirty_inserts: [u64; 7],
     /// Index memory at the end (`Engine::representation_bytes`).
     pub representation_bytes: String,
-    /// Phase 23 item 0: rows the history reads fetched over the measured window, mean and
-    /// max per operation.
+    /// Rows the history reads fetched over the measured window, mean and max per operation.
     pub history_rows_fetched: (f64, u64),
-    /// Phase 24 item 0a (exit 4): rows the facet reads fetched, mean and max per operation.
+    /// Rows the facet reads fetched, mean and max per operation.
     pub facet_rows_fetched: (f64, u64),
-    /// Phase 24 item 2 (exit 1, ADR-0031): mutations each facet index's writer skipped during
-    /// the measured window because they kept its value (`Engine::index_unchanged_skips`).
+    /// Mutations each facet index's writer skipped during the measured window because they kept
+    /// its value (`Engine::index_unchanged_skips`; ADR-0031).
     pub facet_unchanged_skips: [u64; 7],
-    /// Phase 24b (review of items 9–10, M2): per position, prune installs over the measured
-    /// window (`Engine::index_prunes_by_position`), so the dirty-insert lines can be read
-    /// against the prune cadence (a row enters D again only after a prune took it out).
+    /// Per position, prune installs over the measured window
+    /// (`Engine::index_prunes_by_position`), so the dirty-insert lines can be read against the
+    /// prune cadence (a row enters D again only after a prune took it out).
     pub facet_prune_installs: [u64; 7],
     /// Per position, rows the window's prune installs took out of D.
     pub facet_rows_cleaned: [u64; 7],
-    /// Phase 24 item 0a ("Measurement"): the commit section's bitmap-index work over the
-    /// measured window per committed write transaction: index applies, `PMap` nodes copied
-    /// and containers copied (`IndexStats::apply_commits`, `apply_nodes`, `apply_containers`).
+    /// The commit section's bitmap-index work over the measured window per committed write
+    /// transaction: index applies, `PMap` nodes copied and containers copied
+    /// (`IndexStats::apply_commits`, `apply_nodes`, `apply_containers`).
     pub index_apply_per_commit: [f64; 3],
-    /// Phase 24b item 0 (exit 5): committed price changes (`price_stock` without a restock)
-    /// over the measured window, the denominator of the price-band dirty inserts per change.
+    /// Committed price changes (`price_stock` without a restock) over the measured window, the
+    /// denominator of the price-band dirty inserts per change.
     pub price_changes: u64,
-    /// Phase 24b item 0: committed stock-changing transactions (checkouts and restocks) over
-    /// the measured window, the denominator of the stock-band dirty inserts per commit.
+    /// Committed stock-changing transactions (checkouts and restocks) over the measured window,
+    /// the denominator of the stock-band dirty inserts per commit.
     pub stock_commits: u64,
-    /// Phase 24b item 0 (exit 5): index roots the facet reads captured over the measured
-    /// window (`IndexStats::facet_root_captures`).
+    /// Index roots the facet reads captured over the measured window
+    /// (`IndexStats::facet_root_captures`).
     pub facet_root_captures: u64,
-    /// Phase 24b item 0: `facet_root_captures` per facet operation, after taking one capture
-    /// per `facet_global` operation (which counts one index).
+    /// `facet_root_captures` per facet operation, after taking one capture per `facet_global`
+    /// operation (which counts one index).
     pub facet_roots_per_op: f64,
-    /// Review of item 0: the roots the recorded facet and `facet_global` operations' requests
-    /// name (one per named index; `facet_global` names one). Equal to `facet_root_captures`
-    /// in `--ops` mode, where the window is the whole run.
+    /// The roots the recorded facet and `facet_global` operations' requests name (one per named
+    /// index; `facet_global` names one). Equal to `facet_root_captures` in `--ops` mode, where
+    /// the window is the whole run.
     pub facet_roots_expected: u64,
-    /// Phase 24b item 0 (exit 5): products in stock (`stock_band = 1`, counted through the
-    /// stock-band index) over all products, after the run.
+    /// Products in stock (`stock_band = 1`, counted through the stock-band index) over all
+    /// products, after the run.
     pub in_stock_fraction: f64,
-    /// Phase 25 (item A0): the analytics thread's rate (`None`: unpaced).
+    /// The analytics thread's pacing rate (`None`: unpaced).
     pub analytics_rate: Option<f64>,
-    /// Phase 25 (item A0, finding R2-L10): analytics slots skipped in the measured window
-    /// because the previous query still ran; a slot counts when its scheduled start lies in
-    /// the window (Phase 30a item 23).
+    /// Analytics slots skipped in the measured window because the previous query still ran; a
+    /// slot counts when its scheduled start lies in the window.
     pub analytics_skipped: u64,
-    /// Phase 25 (item A0, exit 4): the scan counters of the measured analytics queries, summed
-    /// from per-query captures (`rizzdb_txn::capture_scan_stats`), so `check_stock` and other
-    /// threads' scans are excluded.
+    /// The scan counters of the measured analytics queries, summed from per-query captures
+    /// (`rizzdb_txn::capture_scan_stats`), so `check_stock` and other threads' scans are
+    /// excluded.
     pub analytics_scan: rizzdb_txn::ScanStats,
-    /// Phase 25 (item A0, exit 4): `order_lines`' group-size histogram after the run
-    /// (`Engine::lsm_group_histogram`; empty if it is not an LSM table).
+    /// `order_lines`' group-size histogram after the run (`Engine::lsm_group_histogram`; empty
+    /// if it is not an LSM table).
     pub lines_histogram: Vec<u64>,
-    /// Phase 30b item 10: the run's seed (`EshopOpts::seed`; the three runs of a launch take
-    /// 1, 2 and 3).
+    /// The run's seed (`EshopOpts::seed`; the three runs of a launch take 1, 2 and 3).
     pub seed: u64,
-    /// Phase 30b item 10: the measuring window's maintenance counts and version counts.
+    /// The measuring window's maintenance counts and version counts.
     pub window: WindowCounts,
 }
 
-/// Phase 30b items 10 and 13 (spec "Harness and protocol", "Steady state"): what maintenance
-/// did in a measuring window, read from the engine's statistics at the window's ends (in
-/// `--ops` mode the window is the whole run).
+/// What maintenance did in a measuring window, read from the engine's statistics at the window's
+/// ends (in `--ops` mode the window is the whole run).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowCounts {
     /// Flushes installed (`LsmStats::flushes`).
@@ -1277,11 +1260,9 @@ pub struct WindowCounts {
     /// Versions held by the e-shop's tables (`Engine::version_count`) at the window's start
     /// and end.
     pub versions: [u64; 2],
-    /// Item 13: GC passes (`RetentionStats::gc_passes`: the GC task's; the run calls no
-    /// `gc()`).
+    /// GC passes (`RetentionStats::gc_passes`: the GC task's; the run calls no `gc()`).
     pub gc_passes: u64,
-    /// Item 13: WAL bytes retained (`Engine::wal_retained_bytes`) at the window's start and
-    /// end.
+    /// WAL bytes retained (`Engine::wal_retained_bytes`) at the window's start and end.
     pub wal_retained: [u64; 2],
 }
 
@@ -1338,14 +1319,13 @@ struct Counters {
     /// Price changes, stock-changing commits.
     changes: [u64; 2],
     captures: u64,
-    /// Phase 30b items 10 and 13: flushes, compactions, checkpoints ([`WindowCounts`]),
-    /// versions, GC passes, WAL bytes retained.
+    /// Flushes, compactions, checkpoints ([`WindowCounts`]), versions, GC passes, WAL bytes
+    /// retained.
     maintenance: [u64; 6],
 }
 
-/// Phase 30b items 10 and 13: the engine-wide counts behind [`WindowCounts`] and the versions
-/// held by the e-shop's tables: `[flushes, compactions, checkpoints, versions, gc passes, wal
-/// bytes retained]`.
+/// Engine-wide counts behind [`WindowCounts`] and the versions held by the e-shop's tables:
+/// `[flushes, compactions, checkpoints, versions, gc passes, wal bytes retained]`.
 fn maintenance_counts(engine: &Engine, s: &Eshop) -> [u64; 6] {
     let versions = [s.products, s.customers, s.carts, s.orders, s.lines]
         .iter()
@@ -1389,9 +1369,9 @@ struct Samples {
     stats: HashMap<Op, OpStats>,
     /// Rows fetched per operation kind (history, facet): sum, max.
     rows_fetched: HashMap<Op, (u64, u64)>,
-    /// Phase 24b item 0: indexes the recorded facet operations' requests name.
+    /// Indexes the recorded facet operations' requests name.
     facet_indexes: u64,
-    /// Phase 25 (item A0): analytics slots skipped, and the recorded queries' scan counters.
+    /// Analytics slots skipped, and the recorded queries' scan counters.
     analytics_skipped: u64,
     analytics_scan: rizzdb_txn::ScanStats,
 }
@@ -1457,11 +1437,11 @@ fn pick(rng: &mut impl Rng) -> Op {
     Op::History
 }
 
-/// The paced analytics thread's slot arithmetic (Phase 25 item A0; a pure function since
-/// Phase 30a item 23): slot `k` starts at `k × interval` after the first. When the query of
-/// `slot` ends `elapsed` after the first slot's start, the next query runs at the first slot
-/// that starts after `elapsed` (`due`; skip, not burst) and never before `slot + 1`. Returns
-/// that slot and the number of slots skipped on the way. Saturates at slot `u32::MAX`.
+/// The paced analytics thread's slot arithmetic: slot `k` starts at `k × interval` after the
+/// first. When the query of `slot` ends `elapsed` after the first slot's start, the next query
+/// runs at the first slot that starts after `elapsed` (`due`; skip, not burst) and never before
+/// `slot + 1`. Returns that slot and the number of slots skipped on the way. Saturates at slot
+/// `u32::MAX`.
 fn next_slot(slot: u32, elapsed: Duration, interval: Duration) -> (u32, u32) {
     let due =
         u32::try_from((elapsed.as_nanos() / interval.as_nanos().max(1)) + 1).unwrap_or(u32::MAX);
@@ -1469,18 +1449,17 @@ fn next_slot(slot: u32, elapsed: Duration, interval: Duration) -> (u32, u32) {
     (next, (next - slot).saturating_sub(1))
 }
 
-/// The scheduled start of paced slot `slot` (Phase 25 item A0): `first + slot × interval`. The
-/// analytics thread sleeps until it and records a query's latency from it (open loop), not
-/// from the query's own start nor from the first slot's.
+/// The scheduled start of paced slot `slot`: `first + slot × interval`. The analytics thread
+/// sleeps until it and records a query's latency from it (open loop), not from the query's own
+/// start nor from the first slot's.
 fn slot_start(first: Instant, interval: Duration, slot: u32) -> Instant {
     first + interval * slot
 }
 
-/// How many of `slots` start inside `window` (Phase 30a item 23, batch D review finding 5):
-/// slot `k` starts `k × interval` after the first slot (`next_slot`'s arithmetic, an interval
-/// of at least 1 ns), and `window` is the measuring window as offsets from the first slot's
-/// start, `[t0, end)`. A skipped slot counts in the window its scheduled start lies in, not in
-/// the one the query that skipped it ends in.
+/// How many of `slots` start inside `window`: slot `k` starts `k × interval` after the first
+/// slot (`next_slot`'s arithmetic, an interval of at least 1 ns), and `window` is the measuring
+/// window as offsets from the first slot's start, `[t0, end)`. A skipped slot counts in the
+/// window its scheduled start lies in, not in the one the query that skipped it ends in.
 fn slots_in_window(
     slots: std::ops::Range<u32>,
     interval: Duration,
@@ -1494,7 +1473,7 @@ fn slots_in_window(
     u64::try_from(hi.saturating_sub(lo)).unwrap_or(u64::MAX)
 }
 
-/// Runs the mix (Phase 18 spec, "Driver").
+/// Runs the mix.
 ///
 /// # Panics
 ///
@@ -1503,7 +1482,7 @@ fn slots_in_window(
 pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     let measuring = AtomicBool::new(false);
     // The measuring window's start and end, set as `measuring` goes true and false: the paced
-    // analytics thread counts a skipped slot by its scheduled start (Phase 30a item 23).
+    // analytics thread counts a skipped slot by its scheduled start.
     let window_at = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     let stop = AtomicBool::new(false);
     let commits = AtomicU64::new(0);
@@ -1519,7 +1498,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     let mut all = Samples::default();
     let mut window = Duration::ZERO;
     let mut dirty = [0_u64; 7];
-    // Phase 24b item 10: per position of the one facet index.
+    // Per position of the one facet index.
     let by_position = |v: Option<Vec<u64>>| -> [u64; 7] {
         let v = v.unwrap_or_default();
         std::array::from_fn(|k| v.get(k).copied().unwrap_or(0))
@@ -1530,8 +1509,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         let v = engine.index_prunes_by_position(s.facet).unwrap_or_default();
         std::array::from_fn(|k| v.get(k).copied().unwrap_or_default())
     };
-    // Phase 24b item 0: price changes and stock-changing commits, and the facet reads' root
-    // captures, sampled at the window's ends as `commits`.
+    // Price changes and stock-changing commits, and the facet reads' root captures, sampled at
+    // the window's ends like `commits`.
     let price_changes = AtomicU64::new(0);
     let stock_commits = AtomicU64::new(0);
     let roots = || {
@@ -1557,8 +1536,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         captures: roots(),
         maintenance: maintenance_counts(engine, s),
     };
-    // The counters at the window's ends. Phase 24b review of item 0: in `--ops` mode the
-    // window is the whole run, from before the clients start to after they are joined.
+    // The counters at the window's ends. In `--ops` mode the window is the whole run, from
+    // before the clients start to after they are joined.
     let mut ends = [Counters::default(); 2];
     let start_mark = Instant::now();
     if opts.ops.is_some() {
@@ -1667,7 +1646,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
             let (measuring, stop, window_at) = (&measuring, &stop, &window_at);
             handles.push(scope.spawn(move || {
                 let mut samples = Samples::default();
-                // Phase 25 (item A0): slot k starts at `first + k × interval`.
+                // Slot `k` starts at `first + k × interval`.
                 let paced = opts
                     .analytics_rate
                     .filter(|r| *r > 0.0 && opts.ops.is_none())
@@ -1853,8 +1832,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     report
 }
 
-/// What [`facet_plan_measure`] measured (Phase 25a item A2; spec exit 6, decision log row
-/// 27(a)): per operation, medians over the rounds, ns.
+/// What [`facet_plan_measure`] measured: per-operation medians over the rounds, in ns.
 #[derive(Clone, Debug, Default)]
 pub struct FacetPlanReport {
     /// Operations per round and rounds.
@@ -1870,15 +1848,15 @@ pub struct FacetPlanReport {
     pub d: f64,
     /// `P`: `facet_plan`, seven minus one.
     pub p: f64,
-    /// The rule (fixed in the spec): `D > 0`, `P ≥ 1 µs` and `P ≥ D / 2`.
+    /// The firing rule: `D > 0`, `P ≥ 1 µs` and `P ≥ D / 2`.
     pub fires: bool,
 }
 
-/// Phase 25a item A2 (local only; `rizzdb-experiment facet-plan --ops N`): times
-/// `facet_counts_filtered` in `facet_global`'s shape (one counted position, no filter) over
-/// the seven-position `products_facets` index and over a one-position index of the same
-/// column (`products_color`, created here), and `facet_plan` alone for both, `ops` operations
-/// per case and round, `rounds` rounds interleaved; applies the spec's rule.
+/// Measures `facet_counts_filtered` in `facet_global`'s shape (`rizzdb-experiment facet-plan
+/// --ops N`; one counted position, no filter) over the seven-position `products_facets` index
+/// and over a one-position index of the same column (`products_color`, created here), plus
+/// `facet_plan` alone for both, `ops` operations per case and round, `rounds` rounds
+/// interleaved; applies the firing rule.
 ///
 /// # Panics
 ///
@@ -1950,8 +1928,7 @@ pub fn facet_plan_measure(
     }
 }
 
-/// Phase 24b item 0: the share of products in stock, through the stock position's band
-/// counts (item 10).
+/// The share of products in stock, counted through the stock position's band counts.
 fn in_stock_fraction(engine: &Engine, s: &Eshop) -> f64 {
     let tx = engine.begin_read_only();
     let counts = tx
@@ -1979,8 +1956,8 @@ fn in_stock_fraction(engine: &Engine, s: &Eshop) -> f64 {
 
 /// Checks that no stock update was lost: for every product, the initial stock plus committed
 /// restocks minus the quantities in order lines written by the workload equals its stock now,
-/// and no stock is negative (Phase 24b item 10: no derived `stock_band` to check; the stock
-/// position bands `stock` itself). Returns the number of products checked.
+/// and no stock is negative (no derived `stock_band` to check; the stock position bands
+/// `stock` itself). Returns the number of products checked.
 ///
 /// # Panics
 ///
@@ -2022,7 +1999,7 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
         report.commits_per_s,
         report.bytes_written_per_commit
     );
-    // Phase 30b item 10: the seed and the window's maintenance, after the headline.
+    // Report the seed and the window's maintenance right after the headline.
     let _ = writeln!(out, "seed: {}", report.seed);
     let _ = writeln!(out, "{}", report.window.line());
     let _ = writeln!(
@@ -2041,14 +2018,12 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
         "facet unchanged skips (brand, category, color, size, material, price_band, stock_band): {:?}",
         report.facet_unchanged_skips
     );
-    // Phase 24b item 0 (exit 5): the derived columns' dirty inserts per change of their
-    // source (post: the banded positions'), with the absolute counts.
+    // Dirty inserts per change of the banded columns' source, with the absolute counts.
     #[allow(clippy::cast_precision_loss)]
     let per = |n: u64, d: u64| n as f64 / d.max(1) as f64;
-    // Phase 24b (review of items 9–10, M2): per position, the share of the writer's
-    // comparisons that changed the code (dirty inserts over inserts plus unchanged skips),
-    // and the prune installs and rows they cleaned, for reading the dirty inserts against
-    // the prune cadence. Reported, not gated.
+    // Per position, the share of the writer's comparisons that changed the code (dirty inserts
+    // over inserts plus unchanged skips), and the prune installs and rows they cleaned, for
+    // reading the dirty inserts against the prune cadence. Reported, not gated.
     let ratio: [f64; 7] = std::array::from_fn(|k| {
         per(
             report.facet_dirty_inserts[k],
@@ -2120,8 +2095,8 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
         report.index_apply_per_commit[2]
     );
     let _ = writeln!(out, "representations: {}", report.representation_bytes);
-    // Phase 25 (item A0, exit 4): the analytics thread's pacing and its queries' scan counters
-    // (per-query captures), per query next to the absolute counts; `order_lines`' groups.
+    // The analytics thread's pacing and its queries' scan counters (per-query captures), per
+    // query next to the absolute counts, followed by `order_lines`' groups.
     let analytics = report
         .ops
         .iter()
@@ -2204,9 +2179,9 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
     out
 }
 
-/// Phase 25 (item A0; exits 3 and 4): the scan counters of `queries` queries of one kind, in
-/// all and per query, then the ratios the gates read: `(rows_bulk + rows_skipped) /
-/// rows_examined` and values decoded per row examined.
+/// The scan counters of `queries` queries of one kind, in all and per query, followed by the
+/// key ratios: `(rows_bulk + rows_skipped) / rows_examined` and values decoded per row
+/// examined.
 pub fn analytics_scan_lines(name: &str, s: &rizzdb_txn::ScanStats, queries: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let per = |v: u64, d: u64| v as f64 / d.max(1) as f64;
@@ -2237,8 +2212,8 @@ pub fn config(base: rizzdb_txn::EngineConfig) -> rizzdb_txn::EngineConfig {
     }
 }
 
-/// The analytics comparison's queries (Phase 18 spec, "Analytics comparison"): Q1 total, Q2 per
-/// category, Q3 per category from day `from_day`. Results as `(category or -1, sum)` sorted.
+/// The analytics comparison's queries: Q1 total, Q2 per category, Q3 per category from day
+/// `from_day`. Results as `(category or -1, sum)` sorted.
 ///
 /// # Panics
 ///
@@ -2249,7 +2224,8 @@ pub fn analytics_queries(engine: &Engine, from_day: i64) -> [Vec<(i64, i64)>; 3]
         .map(|q| unit_rows(&rizzdb_query::execute(&tx, &q).expect("analytics")))
 }
 
-/// The analytics comparison's queries Q1–Q3 (Phase 24 exit 7: their `explain` is a golden).
+/// The analytics comparison's queries Q1–Q3 (their `explain` output is covered by a golden
+/// test).
 pub fn analytics_query_defs(from_day: i64) -> [Query; 3] {
     [
         Query::table("order_lines").agg(sum("amount")),
@@ -2311,33 +2287,32 @@ pub struct AnalyticsReport {
     pub compact: Duration,
     /// Q1–Q3 cold (first run after a reopen, page cache dropped if allowed).
     pub cold: [Duration; 3],
-    /// Q1–Q3 warm (best of the first 3 warm runs, as before Phase 25a).
+    /// Q1–Q3 warm (best of the first 3 warm runs).
     pub warm: [Duration; 3],
-    /// Phase 25a item A10 (A10's protocol, R4-L8): Q1–Q3's median of [`WARM_RUNS`] warm runs.
+    /// Q1–Q3 median of [`WARM_RUNS`] warm runs.
     pub warm_median: [Duration; 3],
-    /// Whether the page cache was dropped before each cold run (Phase 30b item 9: before
-    /// each; before, once before Q1's).
+    /// Whether the page cache was dropped before each cold run.
     pub caches_dropped: bool,
     /// Q3's day literal (also passed to DuckDB).
     pub from_day: i64,
     /// Q1's total and a checksum of Q2 and Q3 (sum of category * sum), for the DuckDB
     /// cross-check.
     pub checks: [i128; 3],
-    /// Phase 25 (item A0, exit 3): Q1–Q3's scan counters, captured per query
-    /// (`rizzdb_txn::capture_scan_stats`) on the last warm run.
+    /// Q1–Q3's scan counters, captured per query (`rizzdb_txn::capture_scan_stats`) on the last
+    /// warm run.
     pub scan: [rizzdb_txn::ScanStats; 3],
-    /// Phase 25 (item A0): the group-size histogram of `order_lines` after the compaction.
+    /// The group-size histogram of `order_lines` after the compaction.
     pub histogram: Vec<u64>,
     /// Peak resident set of the process at the end, KiB (Linux `VmHWM`; 0 elsewhere).
     pub peak_rss_kib: u64,
-    /// Phase 25 (item A0, exit 3; review M1): bytes of `order_lines`' row-tree run files after
-    /// the compaction (`LsmStatus::row_run_bytes`), and every tree's (`run_bytes`).
+    /// Bytes of `order_lines`' row-tree run files after the compaction
+    /// (`LsmStatus::row_run_bytes`), and every tree's (`run_bytes`).
     pub run_bytes: [u64; 2],
-    /// Phase 30b item 9: the block reads the engine had served when each cold query started
-    /// (`prior_reads`); 0 when the engine was opened for that query.
+    /// The block reads the engine had served when each cold query started (`prior_reads`); 0
+    /// when the engine was opened for that query.
     pub cold_prior_reads: [u64; 3],
-    /// Phase 30b item 9: Q1–Q3's full results (of the cold passes; with `--only-query`, of
-    /// the selected query's first pass), written as CSV by [`write_results`].
+    /// Q1–Q3's full results (of the cold passes; with `--only-query`, of the selected query's
+    /// first pass), written as CSV by [`write_results`].
     pub results: QueryResults,
 }
 
@@ -2353,15 +2328,15 @@ impl std::fmt::Debug for QueryResults {
 }
 
 impl AnalyticsReport {
-    /// Phase 25 (item A0, exit 3): run-file bytes per line, the row tree's and every tree's.
+    /// Run-file bytes per line, for the row tree and across every tree.
     #[allow(clippy::cast_precision_loss)]
     pub fn bytes_per_row(&self) -> [f64; 2] {
         self.run_bytes
             .map(|b| b as f64 / u64::try_from(self.lines).unwrap_or(0).max(1) as f64)
     }
 
-    /// Phase 25 (item A0, exit 3): the report's counter lines, per query: the capture, values
-    /// decoded per row, and Q3's selected fraction (rows emitted over rows examined).
+    /// The report's counter lines, per query: the capture, values decoded per row, and Q3's
+    /// selected fraction (rows emitted over rows examined).
     pub fn counter_lines(&self) -> String {
         let mut out = String::new();
         for (q, s) in self.scan.iter().enumerate() {
@@ -2421,12 +2396,11 @@ fn drop_caches() -> bool {
         && std::fs::write("/proc/sys/vm/drop_caches", "3").is_ok()
 }
 
-/// Warm runs per query of [`analytics`] (A10's protocol: the median of 5).
+/// Warm runs per query of [`analytics`] (median of 5).
 pub const WARM_RUNS: usize = 5;
 
-/// `eshop-analytics` (Phase 18 spec): loads `lines` order lines into a column-primary table in
-/// `dir` (a real directory), writes them to `csv` if given, compacts, reopens and times Q1–Q3
-/// cold and warm.
+/// `eshop-analytics`: loads `lines` order lines into a column-primary table in `dir` (a real
+/// directory), writes them to `csv` if given, compacts, reopens and times Q1–Q3 cold and warm.
 ///
 /// # Panics
 ///
@@ -2445,12 +2419,11 @@ pub fn analytics(
         from_day: analytics_from_day(),
         ..AnalyticsReport::default()
     };
-    // Phase 25a item 11 (p25-analytics-50m-1): the load runs with background maintenance (the
-    // storage and checkpoint tasks flush, compact and checkpoint, so the WAL is truncated, as
-    // a server would) and GC (it publishes the conflict horizon, so commits prune the
-    // recent-change table; without it the 50 M line load grew ~175 B of RSS per line). Phase
-    // 30b item 13: the default configuration's GC task runs the passes. The query phase
-    // reopens without an executor and runs no GC.
+    // The load runs with background maintenance (the storage and checkpoint tasks flush,
+    // compact and checkpoint, so the WAL is truncated, as a server would) and the default
+    // configuration's GC task (it publishes the conflict horizon, so commits prune the
+    // recent-change table; without it a 50 M line load grew ~175 B of RSS per line). The query
+    // phase reopens without an executor and runs no GC.
     {
         let vfs = std::sync::Arc::new(rizzdb_log::StdVfs::new(dir).expect("directory"));
         let cfg = config(rizzdb_txn::EngineConfig::default());
@@ -2473,8 +2446,8 @@ pub fn analytics(
                 )
                 .expect("csv");
             }
-            // Phase 22: keyed `(order_id, line)` (three lines per order), the CSV's `id`
-            // dropped, money as decimals of the CSV's cents, the day as a `Date`.
+            // Keyed `(order_id, line)` (three lines per order), with the CSV's `id` dropped,
+            // money as decimals of the CSV's cents, and the day as a `Date`.
             let row = Row::new(vec![
                 Value::Int64(l[1]),
                 Value::Int64(l[0] - 3 * l[1]),
@@ -2518,14 +2491,14 @@ pub fn analytics(
     report
 }
 
-/// Phase 25a item A10 (A10's protocol): [`analytics`]'s query phase over the database an
-/// earlier `analytics` run left in `dir` (no load, no compaction; the load fields stay zero),
-/// so the protocol can be repeated on new code without reloading.
+/// [`analytics`]'s query phase over the database an earlier `analytics` run left in `dir` (no
+/// load, no compaction; the load fields stay zero), so the measurement can be repeated on new
+/// code without reloading.
 ///
-/// Phase 27 item 27a/1 (`--only-query`): with `only = Some(q)` (0-based) only query `q` runs:
-/// one untimed pass (its result, the cross-check), its [`WARM_RUNS`] warm passes and its
-/// captured pass, and no cold pass and no page-cache drop, so a profile of the process samples
-/// that query's warm work alone. The other queries' fields stay zero.
+/// With `only = Some(q)` (`--only-query`, 0-based) only query `q` runs: one untimed pass (its
+/// result, the cross-check), its [`WARM_RUNS`] warm passes and its captured pass, and no cold
+/// pass and no page-cache drop, so a profile of the process samples that query's warm work
+/// alone. The other queries' fields stay zero.
 ///
 /// # Panics
 ///
@@ -2562,10 +2535,9 @@ fn timed_queries(dir: &std::path::Path, report: &mut AnalyticsReport, only: Opti
         (t0.elapsed(), r)
     };
     let selected = |q: usize| only.is_none_or(|o| o == q);
-    // Phase 30b item 9: each cold query runs on an engine opened for it after the page cache
-    // was dropped (before, Q2 and Q3 followed Q1 on its open); the runner's DuckDB side
-    // matches: one fresh CLI process per query after a drop. Its result is the query's
-    // result in the report.
+    // Each cold query runs on an engine opened for it after the page cache was dropped; the
+    // runner's DuckDB side matches (one fresh CLI process per query after a drop). Its result
+    // is the query's result in the report.
     if only.is_none() {
         let mut dropped = true;
         for q in 0..3 {
@@ -2593,7 +2565,7 @@ fn timed_queries(dir: &std::path::Path, report: &mut AnalyticsReport, only: Opti
         report.warm[q] = runs[..3].iter().copied().min().expect("runs");
         runs.sort_unstable();
         report.warm_median[q] = runs[WARM_RUNS / 2];
-        // Phase 25 (item A0): one more warm run, captured (untimed).
+        // One more warm run, captured (untimed).
         report.scan[q] = rizzdb_txn::capture_scan_stats(|| timed(&engine, q)).1;
     }
     report.peak_rss_kib = peak_rss_kib();
@@ -2606,7 +2578,7 @@ fn timed_queries(dir: &std::path::Path, report: &mut AnalyticsReport, only: Opti
 }
 
 /// The block reads `engine` has served since open: column blocks read and block-cache lookups
-/// (Phase 30b item 9: 0 on an engine no query ran on).
+/// (0 on an engine no query ran on).
 fn prior_reads(engine: &Engine) -> u64 {
     let cache = engine.lsm_cache_stats();
     engine.lsm_stats().column_blocks_read + cache.hits + cache.misses
@@ -2627,9 +2599,9 @@ pub(crate) fn single_query(engine: &Engine, q: usize, from_day: i64) -> Vec<(i64
     unit_rows(&rizzdb_query::execute(&tx, &query).expect("analytics"))
 }
 
-/// Phase 30b item 9: query `q`'s (0-based) full result as CSV, as DuckDB's `COPY … (HEADER)`
-/// of [`duckdb_results_sql`] writes it: Q1 one column `sum`; Q2 and Q3 `category,sum`; sums
-/// in cents; one row per line, in the result's (sorted) order.
+/// Query `q`'s (0-based) full result as CSV, matching DuckDB's `COPY … (HEADER)` from
+/// [`duckdb_results_sql`]: Q1 has one column `sum`; Q2 and Q3 have `category,sum`; sums are in
+/// cents; one row per line, in the result's (sorted) order.
 pub fn result_csv(q: usize, rows: &[(i64, i64)]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from(if q == 0 { "sum\n" } else { "category,sum\n" });
@@ -2643,9 +2615,8 @@ pub fn result_csv(q: usize, rows: &[(i64, i64)]) -> String {
     out
 }
 
-/// Phase 30b item 9: writes each query's full result that `report` holds to
-/// `dir/q{1,2,3}.rizzdb.csv` ([`result_csv`]); with `only`, query `only`'s alone. Returns the
-/// paths written.
+/// Writes each query's full result that `report` holds to `dir/q{1,2,3}.rizzdb.csv`
+/// ([`result_csv`]); with `only`, writes query `only`'s alone. Returns the paths written.
 ///
 /// # Panics
 ///
@@ -2666,9 +2637,9 @@ pub fn write_results(
         .collect()
 }
 
-/// Phase 30b item 9: DuckDB SQL writing Q1–Q3's full results to `dir/q{1,2,3}.duckdb.csv` in
-/// [`result_csv`]'s shape (run once after the load, outside the timed passes). The queries
-/// have no `ORDER BY`: `scripts/bench/compare-results.py` compares them sorted.
+/// DuckDB SQL writing Q1–Q3's full results to `dir/q{1,2,3}.duckdb.csv` in [`result_csv`]'s
+/// shape (run once after the load, outside the timed passes). The queries have no `ORDER BY`:
+/// `scripts/bench/compare-results.py` compares them sorted.
 pub fn duckdb_results_sql(dir: &str, from_day: i64) -> String {
     let queries = [
         "SELECT SUM(amount) AS sum FROM order_lines".to_owned(),
@@ -2735,7 +2706,7 @@ mod tests {
         commit(vec![m]) - commit(vec![])
     }
 
-    /// Phase 30a item 23: the pacing's slot arithmetic on synthetic durations (what
+    /// Tests the pacing's slot arithmetic on synthetic durations (what
     /// `eshop_paced_analytics_skips_above_its_capacity` measured through the host's wake-up
     /// latency). A query that ends inside its own slot runs the next slot; one that overran
     /// skips every slot that started before it ended, so the next query's slot starts after the
@@ -2761,7 +2732,7 @@ mod tests {
             "never back to a slot"
         );
         assert_eq!(next_slot(0, ms(1), Duration::ZERO), (1_000_001, 1_000_000));
-        // Batch D review, finding 9: the last slot saturates instead of overflowing.
+        // The last slot saturates instead of overflowing.
         assert_eq!(next_slot(u32::MAX, ms(30), interval), (u32::MAX, 0));
         assert_eq!(
             next_slot(u32::MAX - 1, Duration::MAX, interval),
@@ -2785,8 +2756,8 @@ mod tests {
         }
     }
 
-    /// Phase 30b item 10: a window without a checkpoint or without a compaction is "not
-    /// steady", and the line says which is missing; flushes and GC count for nothing here.
+    /// A window without a checkpoint or without a compaction is "not steady", and the line says
+    /// which is missing; flushes and GC count for nothing here.
     #[test]
     fn a_window_without_a_checkpoint_or_a_compaction_is_not_steady() {
         let w = |compactions, checkpoints| WindowCounts {
@@ -2824,9 +2795,8 @@ mod tests {
         );
     }
 
-    /// Phase 30b review of items 9–12, row 11 (mutant r5): the window's checkpoints are the
-    /// checkpoint task's and the stalled helpers' together; flushes and compactions are their
-    /// own counters.
+    /// The window's checkpoints are the checkpoint task's and the stalled helpers' together;
+    /// flushes and compactions are their own counters.
     #[test]
     fn the_window_counts_helper_checkpoints_with_the_task_s() {
         let st = rizzdb_txn::LsmStats {
@@ -2839,9 +2809,9 @@ mod tests {
         assert_eq!(lsm_maintenance(&st), [7, 5, 5]);
     }
 
-    /// Phase 30b review of items 9–12, row 11 (mutant r4): the exported results are the
-    /// queries P2's timed DuckDB passes run (`duckdb_queries`' inner group-bys, `amount`
-    /// summed), each to its own file in the comparison's shape.
+    /// The exported results match the queries run by the timed DuckDB passes
+    /// (`duckdb_queries`' inner group-bys, `amount` summed), each to its own file in the
+    /// comparison's shape.
     #[test]
     fn the_duckdb_results_sql_exports_the_compared_queries() {
         let sql = duckdb_results_sql("/r", 19_994);
@@ -2870,10 +2840,9 @@ mod tests {
         }
     }
 
-    /// Phase 30a item 23 (batch D review, finding 5): a skipped slot counts in the window its
-    /// scheduled start lies in, `[t0, end)`. A query that began before the window and skipped
-    /// slots on both sides of `t0` counts only those from `t0` on; one that ends after the
-    /// window counts those before `end`.
+    /// A skipped slot counts in the window its scheduled start lies in, `[t0, end)`. A query
+    /// that began before the window and skipped slots on both sides of `t0` counts only those
+    /// from `t0` on; one that ends after the window counts those before `end`.
     #[test]
     fn a_skipped_slot_counts_by_its_scheduled_start() {
         let ms = Duration::from_millis;
@@ -2951,9 +2920,8 @@ mod tests {
         }
     }
 
-    /// Phase 30a batch D review, finding 4: a paced query's latency counts from its slot's
-    /// scheduled start, `first + slot × interval` (the time the thread sleeps until), not from
-    /// the first slot's.
+    /// A paced query's latency counts from its slot's scheduled start, `first + slot × interval`
+    /// (the time the thread sleeps until), not from the first slot's.
     #[test]
     fn a_paced_query_s_latency_counts_from_its_slot_s_start() {
         let first = Instant::now();
@@ -2971,12 +2939,11 @@ mod tests {
         );
     }
 
-    /// Phase 22 exit 5 (deterministic size): the stock decrement of a product row is a patch
-    /// of one `Int64` slot, a mutation of at most 40 bytes (36: table 4, row id 8, tag 1,
-    /// `base_ts` 8, count 4, slot 2, value 9), against the `Put` of the same row. Phase 24b
-    /// item 10 (exit 5, the patch-size test): the post shape's stock and price patches are one
-    /// slot each (`stock_patch`, `price_patch`, the patches the workload commits), 11 bytes
-    /// below the pre shape's two-slot patches with `stock_band` and `price_band`.
+    /// The stock decrement of a product row is a patch of one `Int64` slot, a mutation of at
+    /// most 40 bytes (36: table 4, row id 8, tag 1, `base_ts` 8, count 4, slot 2, value 9),
+    /// against the `Put` of the same row. Both stock and price patches are one slot each
+    /// (`stock_patch`, `price_patch`, the patches the workload commits), 11 bytes below
+    /// two-slot patches with derived `stock_band` and `price_band` columns.
     #[test]
     fn the_stock_and_price_patches_are_one_slot() {
         let mut rng = ChaCha8Rng::seed_from_u64(1);

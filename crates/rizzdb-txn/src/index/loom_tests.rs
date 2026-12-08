@@ -27,7 +27,7 @@ pub(crate) fn commit(ts: u64, cat: &str) -> CommitRecord {
 /// A modelled engine around one index: the catalog snapshot (tables synchronize internally),
 /// the commit section's synchronous set holding the index writer (a loom mutex), `visible_ts`,
 /// the index's shared state, and the statistics handles of the framework and of the index
-/// writer (Phase 29c, B8: the set, so the prune runs the engine's install step).
+/// writer (held in `SyncReps`, so the prune runs the engine's install step).
 pub(crate) struct Model {
     pub store: CatalogSnapshot,
     pub section: Mutex<SyncReps>,
@@ -56,7 +56,7 @@ impl Model {
         drop(retired);
     }
 
-    /// Phase 24b: a commit of row 0 = `row` at `ts`, in [`Self::commit`]'s order.
+    /// Commits row 0 = `row` at `ts`, in [`Self::commit`]'s order.
     pub fn commit_row(&self, ts: u64, row: Row) {
         let mut section = lock(&self.section);
         let record = CommitRecord {
@@ -100,7 +100,7 @@ impl Model {
         let _selected = self.prune_position(0, horizon);
     }
 
-    /// [`Self::prune`] of position `p` (Phase 24b). Returns the rows its batch selected.
+    /// [`Self::prune`] of position `p`. Returns the rows its batch selected.
     pub fn prune_position(&self, p: usize, horizon: Timestamp) -> usize {
         let epoch = self.shared.rep.epoch();
         let batch = {
@@ -153,7 +153,7 @@ impl Model {
         self.code_at(0, ts)
     }
 
-    /// Row 0's code at position `p` at `ts` from the authority (Phase 24b: its band if
+    /// Row 0's code at position `p` at `ts` from the authority (its band if
     /// `p` is banded).
     pub fn code_at(&self, p: usize, ts: Timestamp) -> Option<Value> {
         self.store
@@ -272,7 +272,7 @@ pub(crate) fn assert_exact_or_dirty(root: &IndexRoot, value: Option<&Value>, ts:
     assert_exact_or_dirty_at(root, 0, value, ts);
 }
 
-/// [`assert_exact_or_dirty`] at position `p` (Phase 24b).
+/// [`assert_exact_or_dirty`] at position `p`.
 pub(crate) fn assert_exact_or_dirty_at(
     root: &IndexRoot,
     p: usize,
@@ -355,7 +355,7 @@ fn loom_per_row_prune_skips_rows_changed_after_capture() {
     });
 }
 
-/// Phase 24 (ADR-0031): the same prune at 3 ∥ a commit at 4 that puts row 0's current
+/// ADR-0031: the same prune at 3 ∥ a commit at 4 that puts row 0's current
 /// value "b" again. Committed before the install, the row is in D, so the put is applied
 /// as before and the install skips the row (changed after its keep-set); committed after
 /// it, the row is clean with its exact bit, so the put is skipped. Either way the superset
@@ -390,7 +390,7 @@ fn loom_per_row_prune_with_a_same_value_commit() {
     });
 }
 
-/// Phase 24b (exit 7, review round 1 L5 and M5): a two-position index (`cat`, then `n`
+/// A two-position index (`cat`, then `n`
 /// banded at `[10]`). Row 0 = ("a", 1) at 2 and ("a", 20) at 3, so row 0 is in `D_1` with
 /// both bands and outside `D_0`. The prune of position 1 at 3 ∥ a commit at 4 of ("b",
 /// 25), which changes position 0 and keeps position 1's band ∥ a reader at snapshot 2,

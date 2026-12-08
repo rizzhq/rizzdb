@@ -1,4 +1,4 @@
-//! Phase 8 exit criterion 4: commit validation through the recent-change table decides every
+//! Commit validation through the recent-change table decides every
 //! conflict exactly like P0's checks. Every engine commit runs the debug cross-check against
 //! the reference authority's `changed_after` / `key_changed_after`; the model (P0 semantics,
 //! first committer wins) decides every commit independently and the results must be equal.
@@ -368,7 +368,7 @@ fn bulk_load_keeps_conflict_table_bounded() {
     }
 }
 
-/// Phase 30a item 9: with a unique ordered index a commit records one more entry per write
+/// With a unique ordered index a commit records one more entry per write
 /// (the tuple it takes), so a budget of two per write fell behind; a commit prunes twice the
 /// entries it records (tuples included) and the table stays under the same bound.
 #[test]
@@ -464,7 +464,7 @@ fn single_row_commit_prunes(engine: &Engine, key: i64) -> usize {
     rows + keys + 2 - after_rows - after_keys
 }
 
-/// Phase 30a batch C review, finding 1 (decision row 110): a commit's prune is proportional to
+/// A commit's prune is proportional to
 /// its own size. A one-row commit after a backlog of 40 000 prunable entries prunes the batch
 /// (1 024), not the backlog, under the commit mutex.
 #[test]
@@ -487,7 +487,7 @@ fn a_prunable_backlog_drains_over_following_commits() {
     assert_eq!(commits, 40);
 }
 
-/// Phase 30a item 9 (decision row 110): the budget counts the unique-index tuples a commit
+/// The budget counts the unique-index tuples a commit
 /// records. With three unique indexes each insert records five entries (a row, a key, three
 /// tuples), more than twice its two row-and-key entries, so a budget that left the tuples out
 /// would fall behind; the table stays at one commit's entries.

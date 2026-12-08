@@ -1,4 +1,4 @@
-//! Phase 22 exit 2 (ADR-0025 decision 3): composite primary keys through the engine on the
+//! Composite primary keys through the engine (ADR-0025 decision 3) on the
 //! reference, LSM and column-primary storages: insert, `get_by_pk`, delete, `DuplicateKey`, the
 //! key conflict of two concurrent inserts of one key (`ConflictTarget::Key`), full and prefix
 //! key ranges (with the transaction's own writes), `PrimaryKeyChanged`, and the same reads
@@ -402,8 +402,8 @@ fn composite_keys_through_wal_replay() {
     }
 }
 
-/// Phase 25a item 11 (`insert`'s own-write check is a lookup of the write set's keys, no
-/// longer a scan of the table's writes): `DuplicateKey` exactly when the key is visible in the
+/// `insert`'s own-write check looks up the write set's keys (not a scan of the table's
+/// writes): `DuplicateKey` occurs exactly when the key is visible in the
 /// transaction's overlaid view, through each way a row enters or leaves the write set: an own
 /// insert, updated and patched and deleted; a committed row updated, patched, deleted and its
 /// key inserted again; a failed insert, which leaves nothing behind; another table's same key.
@@ -486,7 +486,7 @@ fn own_write_uniqueness_follows_every_write_kind() {
     }
 }
 
-/// Phase 25a item 11: random inserts, updates, patches and deletes over a small key space in
+/// Random inserts, updates, patches and deletes over a small key space in
 /// transactions that commit or abort; every insert fails with `DuplicateKey` exactly when a
 /// model of the overlaid view holds its key, a read by key after each write returns the
 /// model's row, and the committed rows equal the model's.

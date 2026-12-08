@@ -1,5 +1,4 @@
-//! The chunked append-only delta log and its single writer (Phase 11 spec, "Delta log";
-//! ADR-0016; RFC 0001 section 8.4).
+//! The chunked append-only delta log and its single writer (ADR-0016; RFC 0001 section 8.4).
 //!
 //! Entries live in fixed-size [`Chunk`]s of atomic `u64` slots that are never reallocated.
 //! The single writer writes an entry's slots (Relaxed) before it publishes a [`DeltaRoot`] that
@@ -373,8 +372,7 @@ impl<T: Clone> ArenaWriter<T> {
     }
 }
 
-/// What tail seals did (the commit-section work of the writer; Phase 11 spec, lock-hold
-/// invariant: `max_seal`).
+/// What tail seals did (the commit-section work of the writer; lock-hold invariant: `max_seal`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SealStats {
     /// Tails sealed into runs.
@@ -647,8 +645,8 @@ pub(super) fn float_of(raw: u64) -> F64 {
 mod arena_tests {
     use super::ArenaWriter;
 
-    /// Phase 23 item 13b: `Arena::for_each_in` sees what `Arena::get` sees (Phase 24 item 1:
-    /// `Arena::with` removed, Phase 23 review L3), across chunk boundaries and for empty ranges.
+    /// `Arena::for_each_in` sees what `Arena::get` sees across chunk boundaries and for empty
+    /// ranges.
     #[test]
     fn borrowed_reads_equal_get() {
         let mut w = ArenaWriter::new(4);

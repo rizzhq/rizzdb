@@ -1,7 +1,7 @@
-//! The handover's attach (Phase 11 spec, "Lifecycle handover", steps 4 and 5; ADR-0016
-//! amendment 7): the catch-up of a private writer from the commit stream, and the attach under
-//! the commit section that applies the queued records, publishes the root and inserts the
-//! writer into the synchronous set. The engine's handover state machine calls them.
+//! The handover's attach (ADR-0016 amendment 7): the catch-up of a private writer from the
+//! commit stream, and the attach under the commit section that applies the queued records,
+//! publishes the root and inserts the writer into the synchronous set. The engine's handover
+//! state machine calls them.
 
 use std::sync::atomic::Ordering as StdOrdering;
 
@@ -380,14 +380,13 @@ mod loom_tests {
 
     /// Disconnect (`Disconnected`, `Empty`) → rebuild request → commit 3 (without the
     /// representation) → re-attach of a root rebuilt at `Tb = 2` (lower 2, catching up commit
-    /// 3) with the reused `applied` atomic, against readers (`visible_ts`, root, `lifecycle`;
-    /// Phase 21 P1a) at 1, 2 and 3 at or below the `visible_ts` they loaded, before, between
-    /// and after each store: every answer is exact from one `Live`
-    /// root, or `NotCovered` (code review of items 1–5b, finding 5: the rebuilt root answers
-    /// ts 1 wrongly if asked). Checked by hand: fails when `covered()` ignores the root's lower
-    /// bound, or with `applied` stored before the root at attach once the disconnect and the
-    /// reset leave the old root in place; with the empty root, the attach's store order alone
-    /// cannot be observed (a reader pairing the new `applied` with an earlier root sees
+    /// 3) with the reused `applied` atomic, against readers (`visible_ts`, root, `lifecycle`)
+    /// at 1, 2 and 3 at or below the `visible_ts` they loaded, before, between and after each
+    /// store: every answer is exact from one `Live` root, or `NotCovered` (the rebuilt root
+    /// would answer ts 1 wrongly if asked). Checked by hand: fails when `covered()` ignores the
+    /// root's lower bound, or with `applied` stored before the root at attach once the disconnect
+    /// and the reset leave the old root in place; with the empty root, the attach's store order
+    /// alone cannot be observed (a reader pairing the new `applied` with an earlier root sees
     /// `Empty`).
     #[test]
     fn loom_reattach_never_mixes_roots() {
@@ -411,7 +410,7 @@ mod loom_tests {
                 // Rebuilt at 2; commit 3 caught up; re-attached at 3.
                 drop(s.attach(&locks, rebuilt(), Timestamp::new(3)));
             });
-            // Phase 21 P1a: a reader asks only at or below a `visible_ts` it loaded.
+            // A reader asks only at or below a `visible_ts` it loaded.
             for ts in [1, 3, 2, 1] {
                 if ts <= visible.load(Ordering::Acquire) {
                     read(&shared, ts);

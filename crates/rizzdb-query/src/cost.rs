@@ -1,4 +1,4 @@
-//! Cost-based access-path selection (Phase 31, amending ADR-0032).
+//! Cost-based access-path selection (amending ADR-0032).
 //!
 //! Replaces the fixed selectivity fractions (`BITMAP_MAX_FRACTION_ROW`,
 //! `BITMAP_MAX_FRACTION_COLUMN`) with an explicit per-row / per-column cost model comparing a

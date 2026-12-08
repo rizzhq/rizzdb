@@ -1,4 +1,4 @@
-//! Phase 49 (`E1`) repeatable `bitmapist`-style event & retention cohort benchmark.
+//! Repeatable `bitmapist`-style event & retention cohort benchmark.
 //!
 //! Measures:
 //! 1. High-rate batched event marking (`EventStore::mark_batch`) durably into RizzDB
@@ -141,7 +141,7 @@ fn bench_op(reps: usize, mut f: impl FnMut() -> u64) -> (f64, f64, u64) {
     (p50, p99, acc)
 }
 
-/// Runs the Phase 49/50 `events-cohort` benchmark in `opts.dir`.
+/// Runs the `events-cohort` benchmark in `opts.dir`.
 pub fn run_events_cohort(opts: &EventsCohortOpts) -> EventsCohortReport {
     let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(StdVfs::new(&opts.dir).expect("StdVfs::new"));
     let mut cfg = EngineConfig {

@@ -14,9 +14,9 @@ use serde_json::json;
 use crate::shop::{ProductFilter, ShopApp};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-/// Phase 64: a query past the database's query memory limit (`DatabaseConfig::
-/// query_memory_limit`, shared by the running queries) answers 503 with what to do, instead of
-/// the instance growing past Cloud Run's memory limit.
+/// A query past the database's query memory limit (`DatabaseConfig::query_memory_limit`, shared
+/// by the running queries) answers 503 with what to do, instead of the instance growing past
+/// Cloud Run's memory limit.
 fn over_budget_resp(used: usize, budget: usize) -> (u16, &'static str, ResponseBody) {
     (
         503,

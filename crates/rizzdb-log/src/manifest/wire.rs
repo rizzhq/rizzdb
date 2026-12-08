@@ -52,9 +52,9 @@ fn snapshot_frame_len(data: &[u8]) -> std::result::Result<usize, String> {
     Ok(data.len() - r.remaining())
 }
 
-/// Recovery's read of one format 8 file (Phase 26 spec, "Recovery of a manifest"; ADR-0036
-/// decision 4): the snapshot, then the edit frames in order up to the first short or
-/// CRC-invalid one, the hole check over the rest, and the final rules.
+/// Recovery's read of one format 8 file (ADR-0036 decision 4): the snapshot, then the edit frames
+/// in order up to the first short or CRC-invalid one, the hole check over the rest, and the final
+/// rules.
 pub(super) fn decode_v8(name: &str, data: &[u8]) -> ManifestDecode {
     let end = match snapshot_frame_len(data) {
         Ok(end) => end,
@@ -145,8 +145,8 @@ fn edit_frame_at(data: &[u8], at: usize, salt: u64) -> Option<(u64, &[u8])> {
 /// The entry framing (kind, `kind_version`, `body_len`) of a CRC-valid format 8 snapshot body:
 /// the first entry with an unknown kind or `kind_version`, or a derived entry (kind 4 or 5) with
 /// an unknown `rep` or a kind 4 entry with an unknown `state`, if any: a newer binary may add a
-/// representation or a derived state without a new kind, so these are unsupported too (review
-/// of Phase 14 item 3, L2). Framing errors are left to the full decode (corrupted).
+/// representation or a derived state without a new kind, so these are unsupported too. Framing
+/// errors are left to the full decode (corrupted).
 fn unsupported_entry(body: &[u8]) -> Option<String> {
     let mut r = Reader::new(body.get(FIXED_LEN - 4..)?);
     let count = r.u32().ok()?;
@@ -297,7 +297,7 @@ pub(super) fn put_component(w: &mut Writer, c: &TableComponent) {
             body.u64(e.live_bytes);
             put_tree(&mut body, &e.rows);
             put_tree(&mut body, &e.keys);
-            // Phase 23 (manifest v4): the index trees.
+            // The index trees.
             body.u16(u16::try_from(e.indexes.len()).expect("index trees fit a u16"));
             for i in &e.indexes {
                 body.u32(i.index.get());

@@ -1,4 +1,4 @@
-//! Repeatable embedded OLTP benchmark (Phase 41, roadmap `B1`).
+//! Repeatable embedded OLTP benchmark.
 //!
 //! Single-threaded embedded workload over `accounts(id INT PRIMARY KEY, balance INT, payload TEXT)`
 //! designed for side-by-side comparison with native `libsqlite3` (`scripts/bench/oltp-compare-sqlite.py`).

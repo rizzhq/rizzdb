@@ -1,9 +1,9 @@
-//! Index file decode tests (Phase 14 item 4; Phase 29c, B18: without an engine, so they move
-//! with the reader): the decode rules X1–X11 crafted with valid CRCs, truncations and bit
-//! flips, a large file across read slices, and the loaded writer's inversion. The index's
-//! shared state, header and expectation are built directly ([`shared`], [`header`],
-//! [`expect`]). The tests that need an engine (round trips from random histories, replay and
-//! settle against a fresh build or the authority) are in `index_file_engine_tests.rs`.
+//! Index file decode tests (engine-free, living beside the reader): the decode rules X1–X11
+//! crafted with valid CRCs, truncations and bit flips, a large file across read slices, and the
+//! loaded writer's inversion. The index's shared state, header and expectation are built directly
+//! ([`shared`], [`header`], [`expect`]). The tests that need an engine (round trips from random
+//! histories, replay and settle against a fresh build or the authority) are in
+//! `index_file_engine_tests.rs`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -438,7 +438,7 @@ fn x6_the_code_limit_is_checked_before_interning() {
     rejects(result, "X6: position 0: 2 values above the code limit 1");
 }
 
-/// Phase 24b (exit 4): rule X11, the positions against the definition (one position read).
+/// Rule X11: the positions against the definition (one position read).
 #[test]
 fn x11_positions_columns_types_and_bands() {
     for (craft, reason) in [
@@ -510,9 +510,8 @@ fn read_craft(craft: &Craft, expect: &IndexFileExpect) -> Result<LoadedIndex> {
     read_index_file(&files, &names(&files), &file, expect)
 }
 
-/// Phase 24b (exit 4, review round 1 M3): a banded position's file reads with its bands; X5
-/// wants `Int64` band numbers in `0..=band_count`, X6 at most `band_count + 1` values, X11 the
-/// definition's bounds.
+/// A banded position's file reads with its bands; X5 wants `Int64` band numbers in
+/// `0..=band_count`, X6 at most `band_count + 1` values, and X11 the definition's bounds.
 #[test]
 fn banded_positions_x5_x6_and_x11() {
     let (expect, craft) = banded();
@@ -548,9 +547,9 @@ fn banded_positions_x5_x6_and_x11() {
     let mut c = craft.clone();
     c.bounds.pop();
     rejects(read_craft(&c, &expect), "X11: position 0: bands");
-    // Phase 29a (criterion 6): bounds that are not strictly ascending values of one variant
-    // fail at decode, before the comparison with the definition. A `band_count` is a `u8` and
-    // 0 means unbanded, so an empty or a 256-entry list cannot be written.
+    // Bounds that are not strictly ascending values of one variant fail at decode, before the
+    // comparison with the definition. A `band_count` is a `u8` and 0 means unbanded, so an
+    // empty or a 256-entry list cannot be written.
     for bad in [
         vec![Value::Int64(10), Value::Int64(1)],
         vec![Value::Int64(1), Value::Int64(1)],
@@ -896,9 +895,9 @@ fn every_truncation_and_bit_flip_is_rejected() {
     replace(&bytes).unwrap();
 }
 
-/// Phase 24b item 6: the second position of [`two_positions`]: `cat` (slot 1, `Int64`) banded
-/// at `[1]`, rows 0 in band 0 and 1 in band 1, row 2 in D with bits for both, in the file's
-/// layout (column, type, bounds, values, D).
+/// The second position of [`two_positions`]: `cat` (slot 1, `Int64`) banded at `[1]`, rows 0
+/// in band 0 and 1 in band 1, row 2 in D with bits for both, in the file's layout (column,
+/// type, bounds, values, D).
 fn second_position(values: &[(i64, &[u32])], dirty: &[u32], column: u32) -> Vec<u8> {
     let mut w = Writer::new();
     w.u32(column);
@@ -956,10 +955,9 @@ fn two_positions() -> (IndexFileExpect, Craft) {
     (expect, craft)
 }
 
-/// Phase 24b item 6 (exit 4): a file of two positions reads both; X2 is the footer count
-/// against the sum of the positions' value counts; X11 checks the position count and each
-/// position's column, type and bands; X5 applies per position; the inversion's X9 and X10
-/// apply per position.
+/// A file of two positions reads both; X2 checks the footer count against the sum of the
+/// positions' value counts; X11 checks the position count and each position's column, type and
+/// bands; X5 applies per position; the inversion's X9 and X10 apply per position.
 #[test]
 fn two_position_files_and_their_rules() {
     let (expect, craft) = two_positions();

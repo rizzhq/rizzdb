@@ -1,11 +1,11 @@
-//! Recovery v2 (ADR-0002, ADR-0012, ADR-0018; Phase 13a spec, "Recovery v2").
+//! Recovery v2 (ADR-0002, ADR-0012, ADR-0018).
 //!
 //! `rizzdb-log` plans and replays; the caller (the engine, or the test support's
 //! `MirroredDurable` through `FullStateTarget`) opens the components and re-persists:
 //!
 //! 1. [`plan`]: choose the newest valid manifest, load and verify the system component, check
 //!    the table and derived entries against the catalog history, read pending loss reports. A
-//!    manifest of another format is refused with `UnsupportedFormat` (Phase 29a); a directory
+//!    manifest of another format is refused with `UnsupportedFormat`; a directory
 //!    without a valid manifest that holds data with `ManifestMissing`.
 //! 2. The caller opens its components; [`extend_lease_before_replay`] installs the pre-replay
 //!    lease extension (review 13a-2.4).
@@ -64,7 +64,7 @@ pub struct RecoveryReport {
     /// The oldest replay point of the chosen manifest's components.
     pub min_replay_from: Timestamp,
     /// Components of the chosen manifest: the system component, the table components and the
-    /// persisted derived components (kind 5, Phase 14; `rebuild-required` entries are not
+    /// persisted derived components (kind 5; `rebuild-required` entries are not
     /// components with state).
     pub components: usize,
     /// Orphans (unreferenced id-named files below `next_file_id`) recovery deleted.
@@ -82,18 +82,18 @@ pub struct RecoveryReport {
     /// Spills skipped during replay because the pre-replay lease ran out (13b; always 0 in
     /// 13a, which has no spilling component).
     pub spill_lease_exhausted: u64,
-    /// Representations loaded from their persisted files and attached at open (Phase 14,
-    /// recovery steps 2 and 7). Filled by the engine.
+    /// Representations loaded from their persisted files and attached at open. Filled by the
+    /// engine.
     pub derived_loaded: Vec<RepKey>,
     /// Representations rebuilt through the handover after open, with the reason:
     /// "rebuild-required", "created in the tail", "file check", "replay panic" or "settle
-    /// read error" (Phase 14 invariant P3). Filled by the engine.
+    /// read error". Filled by the engine.
     pub derived_rebuilt: Vec<(RepKey, String)>,
     /// Bytes of segment and index files read by the loads.
     pub derived_bytes_read: u64,
     /// Bytes of segment and index files written by the re-persist.
     pub derived_bytes_written: u64,
-    /// Loaded dirty-set rows of indexes settled at the end of replay (Phase 14 decision 9).
+    /// Loaded dirty-set rows of indexes settled at the end of replay.
     pub settle_rows: u64,
     /// Time spent loading derived files, in nanoseconds.
     pub load_nanos: u64,
@@ -101,7 +101,7 @@ pub struct RecoveryReport {
     pub settle_nanos: u64,
 }
 
-/// What a stop-before recovery lost (Phase 13a spec, "The operator option").
+/// What a stop-before recovery lost.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Truncation {
     /// The commit timestamp of the first record that failed validation; the recovered state
@@ -135,25 +135,25 @@ pub enum InvalidRecordPolicy {
     StopBefore,
 }
 
-/// The superseded version of a replayed mutation (Phase 13a spec, `Applied::prev`).
+/// The superseded version of a replayed mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedPrev {
     /// The superseded version's encoded length (`row_len`).
     pub len: u32,
     /// Its encoded primary key (ADR-0025).
     pub key: Key,
-    /// Phase 22: the version's commit timestamp (a patch's `base_ts` must equal it, ADR-0027
+    /// The version's commit timestamp (a patch's `base_ts` must equal it, ADR-0027
     /// decision 2). Replay's row lookups fill it; the commit path's prevs carry
     /// `Timestamp::ZERO` (nothing reads it there).
     pub ts: Timestamp,
-    /// Phase 22: the version's row, kept by [`validate_commit_rows`] for a patch (its base)
-    /// and for every mutation of a table whose lookup says [`RowLookup::keep_row`] (Phase 23:
+    /// The version's row, kept by [`validate_commit_rows`] for a patch (its base)
+    /// and for every mutation of a table whose lookup says [`RowLookup::keep_row`] (for
     /// the old entries of its ordered indexes), `None` otherwise.
     pub row: Option<Row>,
 }
 
-/// What [`validate_commit_rows`] resolves for a valid record (Phase 22, "Patch after-images,
-/// replay"): per mutation, the superseded version and, for a patch, its after-image.
+/// What [`validate_commit_rows`] resolves for a valid record: per mutation, the superseded
+/// version and, for a patch, its after-image.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedRows {
     /// Per mutation, the superseded version (`None` for an insert or a skipped table).
@@ -217,7 +217,7 @@ pub trait RowLookup {
         let _ = table;
         true
     }
-    /// Phase 23 (review of items 1–5, H1): whether [`validate_commit_rows`] keeps the
+    /// Whether [`validate_commit_rows`] keeps the
     /// superseded version's row ([`OwnedPrev::row`]) for a put or delete of `table`, not only
     /// for a patch. The engine's replay target keeps it for a table with ordered indexes,
     /// whose deltas need the old entries. The default keeps none.
@@ -227,7 +227,7 @@ pub trait RowLookup {
     }
 }
 
-/// The row-level rules of a commit record (Phase 10; Phase 13a review 13a-3) for the mutations
+/// The row-level rules of a commit record for the mutations
 /// whose table `applies`, against `lookup` at `ts − 1` **with the record's own context**: no
 /// delete of a missing row, no primary key change, no update or delete of an insert-only table,
 /// no duplicate primary key, where a key freed by a delete in the record may be inserted by
@@ -236,7 +236,7 @@ pub trait RowLookup {
 /// `DurableState::validate`, the `FullStateTarget` and the engine's replay target, so their
 /// verdicts are identical.
 ///
-/// Phase 22 (ADR-0027): a patch needs a live row (else "patch of a missing row") whose version
+/// A patch (ADR-0027) needs a live row (else "patch of a missing row") whose version
 /// is the one it names (else "patch of another version"); its after-image is resolved from that
 /// version ([`patch_image`]).
 ///
@@ -351,7 +351,7 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
 
 /// The receiver of replayed records: the engine's authorities, or a `FullStateTarget`.
 ///
-/// **Routing** (Phase 14 spec, "Replay routing"): a commit record at `ts` is validated iff
+/// **Routing**: a commit record at `ts` is validated iff
 /// some mutation's table has `replay_from < ts`, and applied iff that holds or some
 /// mutation's table has [`ReplayTarget::derived_replay_from`] `< ts`; a record applied only for
 /// derived components gets `prevs` that are all `None` (each of its records is at or below its
@@ -361,7 +361,7 @@ pub trait ReplayTarget {
     fn replay_from(&self, table: TableId) -> Option<Timestamp>;
 
     /// The lowest `replay_from` of the persisted derived components (indexes loaded from
-    /// kind 5 entries) over `table`, if any (Phase 14). The default, `None`, is for
+    /// kind 5 entries) over `table`, if any. The default, `None`, is for
     /// targets without derived components (`FullStateTarget`, test targets).
     fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
         let _ = table;
@@ -376,7 +376,7 @@ pub trait ReplayTarget {
     /// The target's errors (recovery fails with them).
     fn create_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()>;
 
-    /// Phase 16: a replayed `AlterTable` at `ts`; `def` is the table's definition from `ts`
+    /// A replayed `AlterTable` at `ts`; `def` is the table's definition from `ts`
     /// on (the history took the record).
     ///
     /// # Errors
@@ -384,7 +384,7 @@ pub trait ReplayTarget {
     /// The target's errors (recovery fails with them).
     fn alter_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()>;
 
-    /// Phase 23: a replayed `CreateIndex` of an ordered index at `ts` (above the checkpoint;
+    /// A replayed `CreateIndex` of an ordered index at `ts` (above the checkpoint;
     /// the target attaches indexes the checkpoint's catalog holds when it opens). Default:
     /// nothing (targets without ordered indexes).
     ///
@@ -396,7 +396,7 @@ pub trait ReplayTarget {
         Ok(())
     }
 
-    /// Phase 23: a replayed `DropIndex` at `ts` (above the checkpoint). Default: nothing.
+    /// A replayed `DropIndex` at `ts` (above the checkpoint). Default: nothing.
     fn drop_index(&mut self, index: rizzdb_core::IndexId, ts: Timestamp) {
         let _ = (index, ts);
     }
@@ -419,8 +419,8 @@ pub trait ReplayTarget {
     ) -> Result<std::result::Result<ResolvedRows, String>>;
 
     /// Applies the mutations of `record` that belong to tables whose `replay_from < ts`
-    /// (13b's LSM target may flush inline here, hence `Result`), and gives the record to the
-    /// derived components whose `replay_from < ts` (Phase 14; `prevs` are all `None` when no
+    /// (the LSM target may flush inline here, hence `Result`), and gives the record to the
+    /// derived components whose `replay_from < ts` (`prevs` are all `None` when no
     /// table applies).
     ///
     /// # Errors
@@ -485,7 +485,7 @@ impl RecoveryPlan {
         c
     }
 
-    /// The size of the pre-replay lease (review 13a-2.4; Phase 14 recovery step 1):
+    /// The size of the pre-replay lease:
     /// `FILE_ID_LEASE + 4 × ⌈replay_bytes / spill_unit⌉ + (persisted derived entries)`
     /// (the spill term only with a spilling component; the re-persist writes at most one file
     /// per persisted representation), or `None` when no extension is written: when replay
@@ -515,17 +515,17 @@ impl RecoveryPlan {
     }
 }
 
-/// Step 1 (Phase 13a spec, "Recovery v2"): lists the directory, chooses the newest valid
+/// Step 1 of recovery: lists the directory, chooses the newest valid
 /// manifest, records newer manifests and files, and opens and verifies the system file (`FileRef` checks, `body_crc`, decode rules, `replay_from == checkpoint_ts`) and checks
 /// the entries against the history: every table the history created at or before
 /// `checkpoint_ts` has a table entry with `replay_from` at or above its creation, every table
 /// entry is such a table, and every bitmap index has exactly one derived entry, kind 4
 /// or 5 (and no other derived entry exists), a kind 5 entry with `replay_from` at or above
-/// the representation's creation (Phase 14). Pending loss reports are read.
+/// the representation's creation. Pending loss reports are read.
 ///
 /// A manifest of another format, older or newer, is refused in the newest valid one's place
 /// (on its magic alone; format byte 0 only with a valid CRC, else it is torn:
-/// [`ManifestV2::decode_outcome`]), and nothing is read past it (Phase 29a). Without a valid
+/// [`ManifestV2::decode_outcome`]), and nothing is read past it. Without a valid
 /// manifest, a directory that holds data ([`holds_data`]) is `ManifestMissing`, without
 /// replaying. Every WAL segment the replay will read is classified here, before recovery writes
 /// anything (`replay_bytes`): one of another format is refused; covered ones are skipped
@@ -617,7 +617,7 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
             "entry for table {t}, which the catalog does not have"
         ));
     }
-    // Every representation of the catalog with its creation timestamp. Phase 23: dropped ones
+    // Every representation of the catalog with its creation timestamp. Dropped ones
     // have none (the drop's next install removes it), and ordered indexes are authority, part
     // of their table's entry (ADR-0029 decision 1).
     let reps: BTreeMap<RepKey, Timestamp> = catalog
@@ -632,7 +632,7 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
             "derived entry {r:?}, which the catalog does not have"
         ));
     }
-    // Phase 14: a persisted state cannot predate its representation (P3: a manifest-structure
+    // A persisted state cannot predate its representation (a manifest-structure
     // violation, not a derived content failure).
     for (key, e) in m.persisted_derived() {
         if e.replay_from < reps[&key] {
@@ -651,7 +651,7 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
 /// # Errors
 ///
 /// `UnsupportedFormat` naming the first of them whose header is of another format, older,
-/// newer or P0 (Phase 29a: the classifier of [`WalReader`], run on every segment the replay
+/// newer or P0 (the classifier of [`WalReader`], run on every segment the replay
 /// will read, before recovery writes anything, such as the pre-replay lease's manifest); I/O
 /// errors.
 fn replay_bytes(vfs: &dyn Vfs, from: Timestamp) -> Result<u64> {
@@ -731,7 +731,7 @@ enum RecordFailure {
 /// `CreateTable` creates the target's component; a commit record is validated by the target
 /// once (if any mutation's table has `replay_from < ts`) and applied with the returned
 /// `prev`s, or, if no table needs it but a persisted derived component over one of its tables
-/// does ([`ReplayTarget::derived_replay_from`] `< ts`, Phase 14), applied unvalidated with
+/// does ([`ReplayTarget::derived_replay_from`] `< ts`), applied unvalidated with
 /// `prev`s all `None`. `next_txn_id` is raised for every replayed commit, a table's
 /// `next_sequence` for every table-applied mutation (ADR-0018: above every replayed `RowId`).
 /// The start is the manifest's `min_replay_from`, persisted derived entries included. After
@@ -928,7 +928,7 @@ fn replay_record(
                 .iter()
                 .any(|m| target.derived_replay_from(m.table).is_some_and(|r| r < ts))
             {
-                // Phase 14 replay routing: only derived components need the record. Every
+                // Replay routing: only derived components need the record. Every
                 // table holds it already, so it was validated when they applied it (at commit
                 // or in an earlier recovery); nothing is validated and `prevs` are all `None`.
                 target
@@ -1082,8 +1082,8 @@ fn unused_k(names: &BTreeSet<String>, name: impl Fn(u64) -> Vec<String>) -> u64 
 ///
 /// A truncated recovery must leave the checkpointer's current manifest durable with every
 /// component at `visible_ts` (`min_replay_from ≥ visible_ts`): only then is no record of the
-/// quarantined segments still needed (code review of item 4). So must a recovery of a torn
-/// tail (Phase 30a item 4), checked before the fresh segment is created.
+/// quarantined segments still needed. So must a recovery of a torn
+/// tail, checked before the fresh segment is created.
 ///
 /// # Errors
 ///
@@ -1123,7 +1123,7 @@ pub fn finish(
     // the chosen manifest, whose lagging components still need their segments).
     let covered = checkpointer.is_durable()
         && checkpointer.current().min_replay_from() >= replayed.visible_ts;
-    // Phase 30a item 4: after a torn tail the fresh segment follows the torn one, which a
+    // After a torn tail the fresh segment follows the torn one, which a
     // replay from an older manifest would then refuse as corrupted (no longer the last); a
     // loaded manifest is not known durable, so the recovered state must be in one this process
     // made durable first.
@@ -1178,7 +1178,7 @@ pub fn finish(
         segment_size,
         preallocate,
     )?;
-    // Phase 26: cleanup deletes covered segments from the writer's list, never listing.
+    // Cleanup deletes covered segments from the writer's list, never listing.
     checkpointer.set_segments(wal.segment_list());
 
     if wrote_manifest && !newer_manifest_exists {
@@ -1195,7 +1195,7 @@ pub fn finish(
         checkpointer.set_probe(probe);
     } else {
         report.orphans_kept = checkpointer.orphans().unwrap_or_default();
-        // Phase 25a (item A1; finding H1): a quiet reopen freezes them; the first successful
+        // A quiet reopen freezes them; the first successful
         // install of this process deletes them, each re-checked (not after a newer manifest
         // was seen: ADR-0018 amendment 2).
         if !wrote_manifest && !newer_manifest_exists && !report.orphans_kept.is_empty() {
@@ -1301,7 +1301,7 @@ impl FullStateTarget {
                 TableComponent::Lsm(_) if skip_lsm => {}
                 TableComponent::Lsm(_) => {
                     return Err(Error::Unsupported {
-                        message: format!("table {t}: an LSM component (Phase 13b)"),
+                        message: format!("table {t}: an LSM component"),
                     });
                 }
             }

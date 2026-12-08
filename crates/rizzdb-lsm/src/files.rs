@@ -1,8 +1,8 @@
-//! Phase 65 (ISS-0031, ADR-0043): the bound on open run files. A [`RunHandle`] attached with
+//! Bounded pool of open run files (ADR-0043). A [`RunHandle`] attached with
 //! [`RunHandle::with_files`] keeps no file of its own: it reads through a [`RunFiles`], which
-//! keeps at most `capacity` run files open and closes the least recently used one when a run
-//! it closed is read again (reopened by name: a run file is immutable, and it is deleted only
-//! once its last handle drops, Phase 13b "Run file lifecycle").
+//! keeps at most `capacity` run files open and closes the least recently used one when a run it
+//! closed is read again (reopened by name: a run file is immutable, and it is deleted only once
+//! its last handle drops).
 //!
 //! Invariants:
 //!

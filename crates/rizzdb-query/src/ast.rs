@@ -1,4 +1,4 @@
-//! Logical queries (Phase 6 spec, "Logical query"): the query AST, its builder, and its
+//! Logical queries: the query AST, its builder, and its
 //! binding against a table with the ADR-0010 typing rules. The result types (ADR-0021) and
 //! `AccessPath` live in `rizzdb-core` and are re-exported here. Planning and execution are this
 //! crate's `plan` and `exec` modules; the reference evaluator is the model's
@@ -367,7 +367,7 @@ impl Query {
 
     /// Binds names and checks types against the table (ADR-0010: no implicit casts).
     pub fn bind(&self, table: &TableDef) -> Result<BoundQuery> {
-        // Phase 16: names bind to live slots only (a dropped name is free for reuse).
+        // Names bind to live slots only (a dropped name is free for reuse).
         let column = |name: &str| -> Result<(ColumnId, DataType)> {
             table
                 .live_column_named(name)
@@ -1136,10 +1136,9 @@ mod tests {
         assert_eq!(ok.filter.as_ref().unwrap().conjuncts().len(), 2);
     }
 
-    /// Phase 16: names bind to live slots: a dropped name is unknown, a reused name binds the
-    /// new slot, and `SELECT *` skips the dropped slot. Phase 29b: rewritten from the end of
-    /// `schema.rs`'s `evolve_conform_and_slot`, with the same definitions (that test's `items`,
-    /// then add `n`, rename `category` to `cat`, drop it, add `cat` again).
+    /// Names bind to live slots: a dropped name is unknown, a reused name binds the new slot,
+    /// and `SELECT *` skips the dropped slot (matches `schema.rs`'s `evolve_conform_and_slot`:
+    /// `items`, then add `n`, rename `category` to `cat`, drop it, add `cat` again).
     #[test]
     fn names_bind_to_live_slots() {
         use rizzdb_core::ids::Timestamp;

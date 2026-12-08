@@ -1,10 +1,9 @@
-//! Manifest files: format 8 (format generation C; ADR-0036, Phase 26 spec, "Manifest v8"), a
-//! snapshot frame in format 2's layout (Phase 13a spec, "Manifest format 2"; ADR-0012, ADR-0018
-//! as amended) with a per-file salt, followed by edit frames ([`ManifestEdit`]). A file with the
-//! manifest magic and a format byte 1 to 7 or above 8, older or newer, is refused on the magic
-//! alone with `Error::UnsupportedFormat` (Phase 29a; ADR-0036 and ADR-0018 as amended), never read;
-//! format byte 0 is refused so only with a valid CRC over the whole file, else it is torn.
-//! "Format 2" below names the layout of the snapshot's body, which format 8 keeps.
+//! Manifest files: format 8 (format generation C; ADR-0036), a snapshot frame in format 2's
+//! layout (ADR-0012, ADR-0018 as amended) with a per-file salt, followed by edit frames
+//! ([`ManifestEdit`]). A file with the manifest magic and a format byte 1 to 7 or above 8, older
+//! or newer, is refused on the magic alone with `Error::UnsupportedFormat` (ADR-0036 and ADR-0018
+//! as amended), never read; format byte 0 is refused so only with a valid CRC over the whole file,
+//! else it is torn. "Format 2" below names the layout of the snapshot's body, which format 8 keeps.
 //!
 //! A manifest is `MANIFEST-<n:020>`, and recovery uses the highest-numbered file whose snapshot
 //! frame is complete and CRC-valid (ADR-0012, ADR-0036 decision 4); a torn snapshot falls back
@@ -35,7 +34,7 @@ pub use component_edit::*;
 pub use entries::*;
 use wire::*;
 
-/// Format 8 manifest magic (Phase 26a, format generation C; ADR-0036): the format this binary
+/// Format 8 manifest magic (format generation C; ADR-0036): the format this binary
 /// writes and reads, a snapshot frame (format 2's layout plus a salt) and edit frames. Run
 /// files, index file version 2, WAL segment format 6 and payload format 6 are unchanged.
 pub const MANIFEST_V8_MAGIC: [u8; 8] = *b"NXMAN\0\0\x08";
@@ -58,14 +57,14 @@ const KIND_SYSTEM: u8 = 1;
 const KIND_FULL_STATE: u8 = 2;
 const KIND_LSM: u8 = 3;
 const KIND_DERIVED: u8 = 4;
-/// Kind 5, persisted derived (Phase 14 spec, "Manifest entry kind 5"): a 13b binary refuses it
+/// Kind 5, persisted derived: an older binary without persisted derived support refuses it
 /// as unknown (`Unsupported`).
 const KIND_PERSISTED: u8 = 5;
 /// The highest entry kind this binary knows.
 const KIND_LAST: u8 = KIND_PERSISTED;
 /// The only `state` of a kind 4 entry (`rebuild-required`).
 const DERIVED_STATE_REBUILD_REQUIRED: u8 = 1;
-/// The `rep` of a column projection's derived entry before Phase 25b: invalid in a format 8
+/// The `rep` of a removed column projection's derived entry: invalid in a format 8
 /// manifest (a broken rule, not a newer binary's key; ADR-0035 decision 5).
 const REP_RETIRED_PROJECTION: u8 = 1;
 /// Fixed part of a snapshot frame: magic, salt, `n`, `checkpoint_ts`, `next_file_id`,
@@ -108,7 +107,7 @@ fn parse_number(digits: &str) -> Option<u64> {
 /// system entry's `replay_from` is `checkpoint_ts`; every encoded system and full-state entry
 /// names a file; every file id (derived files included) is in `1..next_file_id` and
 /// referenced once; LSM trees satisfy the level rules; a persisted derived entry's
-/// `replay_from` is at most `checkpoint_ts` (Phase 14 invariant P3).
+/// `replay_from` is at most `checkpoint_ts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestV2 {
     /// Manifest number (equals the file name's).
@@ -138,13 +137,12 @@ pub enum ManifestDecode {
     /// decode or apply (or carries the wrong `seq`), a CRC-valid frame after a torn one (a
     /// hole), a final manifest that breaks a rule, or a file above [`MAX_MANIFEST_LEN`]: a
     /// writer's bug, reported as `CheckpointCorrupted` and **never** a fallback, since cleanup
-    /// may already have deleted the files an older manifest references (ADR-0036 decision 4,
-    /// Phase 26 finding M9).
+    /// may already have deleted the files an older manifest references (ADR-0036 decision 4).
     Corrupted(String),
     /// A manifest this binary does not read, with the error recovery returns: the manifest
     /// magic with a format byte 1 to 7 or above 8, older or newer, is
     /// [`Error::UnsupportedFormat`] on the magic alone, with no CRC check, and with format byte
-    /// 0 only when the CRC over the whole file is valid (Phase 29a; ADR-0036 and ADR-0018 as
+    /// 0 only when the CRC over the whole file is valid (ADR-0036 and ADR-0018 as
     /// amended: an older magic 1–7 is never a fallback and never a leftover); a
     /// CRC-valid format 8 snapshot with an entry of an unknown kind or `kind_version`, or an
     /// edit with an unknown payload version or op, is a newer binary's (`Error::Unsupported`).
@@ -154,14 +152,13 @@ pub enum ManifestDecode {
 }
 
 impl ManifestV2 {
-    /// Decodes a manifest file, telling torn files from corrupted and unsupported ones (Phase
-    /// 26 spec, "Recovery of a manifest", steps 1–5; Phase 29a: one format check, on byte 7 of
-    /// the magic).
+    /// Decodes a manifest file, telling torn files from corrupted and unsupported ones (one
+    /// format check, on byte 7 of the magic).
     ///
     /// With the 7-byte magic prefix, a format byte 1 to 7 or above 8 is `UnsupportedFormat` on
     /// the magic alone, CRC or not: an older format is never a fallback or a leftover. Format
-    /// byte 0 keeps the rule formats 0 to 7 had before Phase 29a, the CRC over the whole file
-    /// first: a mismatch is `Invalid` (torn), only a CRC-valid file is `UnsupportedFormat {
+    /// byte 0 checks the CRC over the whole file first: a mismatch is `Invalid` (torn), and
+    /// only a CRC-valid file is `UnsupportedFormat {
     /// found: 0 }`. The magic's bytes 5 and 6 are zero, so a file whose first bytes were
     /// written and whose rest reads as zeros has the prefix and byte 7 = 0; refusing it would
     /// leave a database unopenable after a crash that tore its newest manifest (contract change
@@ -250,8 +247,8 @@ impl ManifestV2 {
     }
 
     /// [`ManifestV2::decode`], naming the reason: a torn file, a broken rule, an invalid edit
-    /// or an unsupported format ([`ManifestV2::decode_outcome`]). The snapshot's rules (Phase
-    /// 13a spec, "Manifest decode rules"): length ≤ 64 MiB; magic and CRC; `n` equals the name;
+    /// or an unsupported format ([`ManifestV2::decode_outcome`]). The snapshot's rules: length ≤
+    /// 64 MiB; magic and CRC; `n` equals the name;
     /// known kind and `kind_version`; entries consumed exactly; exactly one system entry,
     /// first, with `replay_from == checkpoint_ts`; table entries (kinds 2 and 3) before derived
     /// entries, tables strictly ascending by id, derived entries (kinds 4 and 5 together)
@@ -260,7 +257,7 @@ impl ManifestV2 {
     /// referenced once; LSM trees: `level_count` in `1..=7`, level 0 `max_ts` non-increasing,
     /// levels ≥ 1 sorted by `min_key` with `max_key[i] < min_key[i+1]`, every run `min_key ≤
     /// max_key` and `min_ts ≤ max_ts ≤ replay_from`; a kind 5 entry's `replay_from ≤
-    /// checkpoint_ts` (Phase 14 spec, "Manifest entry kind 5"). The manifest after the last
+    /// checkpoint_ts`. The manifest after the last
     /// edit satisfies the same in-memory rules ([`ManifestV2::check`]).
     pub fn decode_checked(name: &str, data: &[u8]) -> std::result::Result<Self, String> {
         match Self::decode_outcome(name, data) {
@@ -282,8 +279,7 @@ impl ManifestV2 {
 
     /// The oldest replay point over the system, table and **persisted** derived components:
     /// WAL replay starts after it, and segments are retained back to it. Derived
-    /// `rebuild-required` entries never hold the WAL (ADR-0018 as amended by Phase 14;
-    /// Phase 14 invariant P2).
+    /// `rebuild-required` entries never hold the WAL (ADR-0018 as amended).
     pub fn min_replay_from(&self) -> Timestamp {
         self.tables
             .values()
@@ -293,9 +289,9 @@ impl ManifestV2 {
     }
 
     /// The highest replay point over the system, table and persisted derived components: a
-    /// record at or below it is held by some durable component and cannot be dropped (13a's
+    /// record at or below it is held by some durable component and cannot be dropped (the
     /// `StopBefore` rule; derived points never exceed `checkpoint_ts`, so including them
-    /// changes nothing, Phase 14 invariant P3).
+    /// changes nothing).
     pub fn max_replay_from(&self) -> Timestamp {
         self.tables
             .values()
@@ -312,7 +308,7 @@ impl ManifestV2 {
     }
 
     /// Every file the manifest references with its kind: system, full-state and run files, and
-    /// the segment and index files of persisted derived entries (Phase 14: cleanup,
+    /// the segment and index files of persisted derived entries (cleanup,
     /// `retire_replaced`, the orphan scan and the "referenced once" rule see them).
     pub fn files(&self) -> impl Iterator<Item = (FileKind, FileRef)> + '_ {
         self.system

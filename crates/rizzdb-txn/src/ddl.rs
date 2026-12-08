@@ -1,4 +1,4 @@
-//! DDL (Phase 19 split of `lib.rs`): tables, indexes and schema changes.
+//! DDL: tables, indexes and schema changes.
 
 use rizzdb_core::{
     BitmapColumn, ColumnDef, ColumnId, Error, IndexDef, IndexId, Result, TableDef, TableDefInput,
@@ -13,7 +13,7 @@ use rizzdb_base::sync::{Arc, Ordering, write};
 
 impl EngineInner {
     /// Whether `TestHooks::columnar_tables` names table `name` (the columnar test authority's
-    /// branches; `false` without the `testing` feature, Phase 29a).
+    /// branches; `false` without the `testing` feature).
     #[inline]
     fn columnar_test_table(&self, name: &str) -> bool {
         #[cfg(feature = "testing")]
@@ -25,11 +25,11 @@ impl EngineInner {
         }
     }
 
-    /// Publishes a DDL commit in its drained section (Phase 21 spec, "Catalog snapshot"): the
-    /// next snapshot is the section's with `change` applied (catalog vectors cloned, every
-    /// `Arc<Table>` shared); the section's copy and the cell take it; `before_publish` runs
-    /// (`schema_changed`, representation maps, the commit stream); then `visible_ts` is
-    /// published. Returns the previous snapshot: the caller drops it after the section.
+    /// Publishes a DDL commit in its drained section: the next snapshot is the section's with
+    /// `change` applied (catalog vectors cloned, every `Arc<Table>` shared); the section's
+    /// copy and the cell take it; `before_publish` runs (`schema_changed`, representation
+    /// maps, the commit stream); then `visible_ts` is published. Returns the previous
+    /// snapshot: the caller drops it after the section.
     #[must_use]
     pub(crate) fn publish_ddl(
         &self,
@@ -82,7 +82,7 @@ impl EngineInner {
     }
 
     /// Creates a table with an optional explicit [`rizzdb_core::TableStorage`] override
-    /// (Phase 54, ISS-0015: `CREATE TABLE ... WITH (storage = 'column' | 'row')`).
+    /// (`CREATE TABLE ... WITH (storage = 'column' | 'row')`).
     pub fn create_table_with_storage(
         &self,
         input: TableDefInput,
@@ -103,7 +103,7 @@ impl EngineInner {
                     message: "too many tables".to_owned(),
                 }
             })?);
-            // Chosen at creation from explicit DDL override or engine configuration (Phase 54).
+            // Chosen at creation from explicit DDL override or engine configuration.
             let storage = if let Some(explicit) = storage_override {
                 explicit
             } else if self.columnar_test_table(&input.name) {
@@ -130,8 +130,8 @@ impl EngineInner {
             if store.catalog.table_by_name(latest, &def.name).is_ok() {
                 return Err(Error::TableExists { name: def.name });
             }
-            // A column-primary name under a reference engine, after the schema and name checks
-            // (code review of Phase 15 item 2a).
+            // A column-primary name under a reference engine, checked after schema and name
+            // validation.
             if def.storage.is_lsm() && self.config.row_storage == RowStorage::Reference {
                 return Err(lsm_unsupported(&def.name));
             }
@@ -191,8 +191,8 @@ impl EngineInner {
         Ok((id, commit_ts))
     }
 
-    /// Phase 16 (ADR-0020): adds a column with a default (auto-commit DDL): rows stored before
-    /// read `default` in it. Returns the new slot and the commit timestamp.
+    /// Adds a column with a default (auto-commit DDL, ADR-0020): rows stored before read
+    /// `default` in it. Returns the new slot and the commit timestamp.
     ///
     /// # Errors
     ///
@@ -211,7 +211,7 @@ impl EngineInner {
         Ok((c, ts))
     }
 
-    /// Phase 16: renames a live column (auto-commit DDL; running writers are not affected).
+    /// Renames a live column (auto-commit DDL; running writers are not affected).
     ///
     /// # Errors
     ///
@@ -224,9 +224,9 @@ impl EngineInner {
         self.alter_table(table, change).map(|(_, ts)| ts)
     }
 
-    /// Phase 16: drops a live column other than the primary key (auto-commit DDL): it reads
-    /// `Null` and leaves names and `SELECT *` from the commit on; LSM compactions remove its
-    /// data once no older snapshot can read it.
+    /// Drops a live column other than the primary key (auto-commit DDL): it reads `Null` and
+    /// leaves names and `SELECT *` from the commit on; LSM compactions remove its data once no
+    /// older snapshot can read it.
     ///
     /// # Errors
     ///
@@ -236,17 +236,18 @@ impl EngineInner {
             .map(|(_, ts)| ts)
     }
 
-    /// The three DDL calls of Phase 16: validates against the latest catalog, commits the
-    /// `AlterTable` record and publishes the new definition, with the table's
-    /// `schema_changed` before the commit timestamp becomes visible.
+    /// Shared implementation of `add_column`, `rename_column`, and `drop_column`: validates
+    /// against the latest catalog, commits the `AlterTable` record and publishes the new
+    /// definition, with the table's `schema_changed` before the commit timestamp becomes
+    /// visible.
     fn alter_table(
         &self,
         table: TableId,
         change: rizzdb_core::SchemaChange,
     ) -> Result<(TableDef, Timestamp)> {
         let altered = self.alter_table_in_section(table, change);
-        // Phase 30b (wake points): a shape change froze the table's memtable in the section;
-        // its storage task is woken with the section released.
+        // A shape change froze the table's memtable in the section; its storage task is woken
+        // with the section released.
         self.wake_storage_news();
         altered
     }
@@ -279,7 +280,7 @@ impl EngineInner {
                 });
             }
             if let rizzdb_core::SchemaChange::DropColumn { column } = &change {
-                // Phase 23: dropped indexes no longer reference the column.
+                // Dropped indexes no longer reference the column.
                 let indexed = store.catalog.indexes.iter().any(|e| {
                     e.def.table == table
                         && e.def.columns().contains(column)
@@ -336,10 +337,7 @@ impl EngineInner {
         self.create_bitmap_index(name, table, &[BitmapColumn::plain(column)])
     }
 
-    /// Phase 24b (exit 2): creates a bitmap index over `columns` (its positions, ADR-0033),
-    /// banded or not. Item 5: an index of several positions or with a banded position is
-    /// logged, has no persisted form until item 6 (every checkpoint records it
-    /// `RebuildRequired`, `persist::Inputs::persistable`), and is rebuilt at open.
+    /// Creates a bitmap index over `columns` (its positions, ADR-0033), banded or not.
     ///
     /// # Errors
     ///
@@ -388,7 +386,7 @@ impl EngineInner {
                     },
                 };
                 def.validate(table_def)?;
-                // Phase 23: a dropped index's name is free again.
+                // A dropped index's name is free again.
                 if store.catalog.indexes.iter().any(|e| {
                     e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id)
                 }) {
@@ -435,18 +433,17 @@ impl EngineInner {
         Ok((id, commit_ts))
     }
 
-    /// Phase 23 (ADR-0030 decisions 1–2): creates ordered index `name` on `columns` of
-    /// `table` and returns its id and `T0` without waiting for the build. In one drained
-    /// section it attaches the index to the table's storage (`ApplySink::index_added`, which
-    /// refuses a storage without ordered indexes before anything is written) and commits
-    /// `CreateIndex` at `T0`; every later commit of the table writes its entries. The backfill
-    /// runs as maintenance (`crate::build`); [`EngineInner::wait_index_ready`] waits for
-    /// `IndexReady`. Item 7a: a unique index is `Unsupported` (item 7b adds its validation).
+    /// Creates ordered index `name` on `columns` of `table` (ADR-0030 decisions 1–2) and
+    /// returns its id and `T0` without waiting for the build. In one drained section it
+    /// attaches the index to the table's storage (`ApplySink::index_added`, which refuses a
+    /// storage without ordered indexes before anything is written) and commits `CreateIndex`
+    /// at `T0`; every later commit of the table writes its entries. The backfill runs as
+    /// maintenance (`crate::build`); [`EngineInner::wait_index_ready`] waits for `IndexReady`.
     ///
     /// # Errors
     ///
     /// `InvalidSchema` (the index rules), `TableExists` for a taken name, `UnknownTable`,
-    /// `Unsupported` for a unique index or a storage without ordered indexes, `Poisoned`,
+    /// `Unsupported` for a storage without ordered indexes, `Poisoned`,
     /// `CommitOutcomeUnknown`.
     pub fn create_ordered_index(
         &self,
@@ -479,9 +476,9 @@ impl EngineInner {
         Ok((def.id, commit_ts))
     }
 
-    /// Phase 23 item 4 (test support): creates ordered index `name` on `columns` of an
-    /// **empty** table, ready at once. In one drained section it checks the table's row
-    /// sequence was never allocated (one atomic load, ADR-0019: no scan), attaches the index
+    /// **Test support:** creates ordered index `name` on `columns` of an **empty** table,
+    /// ready at once. In one drained section it checks the table's row sequence was never
+    /// allocated (one atomic load, ADR-0019: no scan), attaches the index
     /// (`ApplySink::index_added`, then `index_backfilled`: complete), commits `CreateIndex` at
     /// `T0`, then `IndexReady` at `T0 + 1`. Returns the index and `T0`.
     ///
@@ -579,10 +576,10 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateIndex(def.clone()),
         });
-        // Review of items 10–11 (M-1): the index joins the table's storage only after its
-        // `CreateIndex` is appended (the section is drained: no commit lands in between), so
-        // no flush can install a tree of a create whose append failed (a refused or unknown
-        // append leaves no trace of the id outside the log; ids stay dense, the meta rules).
+        // The index joins the table's storage only after its `CreateIndex` is appended (the
+        // section is drained: no commit lands in between), so no flush can install a tree of a
+        // create whose append failed (a refused or unknown append leaves no trace of the id
+        // outside the log; ids stay dense, per the meta rules).
         #[cfg(feature = "testing")]
         {
             let hook = self
@@ -604,9 +601,9 @@ impl EngineInner {
             self.poisoned.store(true, Ordering::Release);
             return Err(e);
         }
-        // Review of 8, 7b, 9 (L1): the empty create's index is complete only once its
-        // `CreateIndex` is durable. Before, a flush could persist `(id, Backfilled)` for an
-        // undone create, and the next create, which gets the same id, would inherit it.
+        // The empty create's index is marked complete only once its `CreateIndex` is durable,
+        // so a flush cannot persist `(id, Backfilled)` for an undone create whose id would be
+        // reused by the next create.
         #[cfg(feature = "testing")]
         if empty {
             handle.sink.index_backfilled(def.id);
@@ -630,9 +627,9 @@ impl EngineInner {
         Ok((def, table_def, commit_ts))
     }
 
-    /// Phase 23 (ADR-0030 decision 6): commits `IndexReady` for ordered index `i` in a drained
-    /// section (the builder's last step). From its catalog version on, snapshots read the
-    /// index. Returns its `T1`.
+    /// Commits `IndexReady` for ordered index `i` in a drained section (ADR-0030 decision 6;
+    /// the builder's last step). From its catalog version on, snapshots read the index.
+    /// Returns its `T1`.
     ///
     /// # Errors
     ///
@@ -685,10 +682,10 @@ impl EngineInner {
         Ok(ready_ts)
     }
 
-    /// Phase 23 (ADR-0030 decision 7): drops index `i`, bitmap or ordered, in a drained
-    /// section: `DropIndex` at `ts`, after which every read of it answers `NotCovered` (older
-    /// snapshots included) and the automatic planner falls back. A bitmap index's writer leaves
-    /// the commit section and its task stops; an ordered index leaves its table's storage
+    /// Drops index `i`, bitmap or ordered, in a drained section (ADR-0030 decision 7):
+    /// `DropIndex` at `ts`, after which every read of it answers `NotCovered` (older snapshots
+    /// included) and the automatic planner falls back. A bitmap index's writer leaves the
+    /// commit section and its task stops; an ordered index leaves its table's storage
     /// (`ApplySink::index_dropped`; its tree leaves the next manifest edit) and its build, if
     /// any, ends. A drop of an ordered index moves its table's `index_version`, so in-flight
     /// writers of the table retry with `SchemaChanged`. Its files go through the retirement
@@ -770,8 +767,7 @@ impl EngineInner {
             }
         }
         // Outside the section: the maps, the task and the build. The removal notifies the
-        // index's waits (`wait_for_index` answers `false` for an index no longer in the map;
-        // review of 30b, D3).
+        // index's waits (`wait_for_index` answers `false` for an index no longer in the map).
         let removed = write(&self.reps.indexes).remove(&i);
         if let Some(shared) = removed {
             shared.rep.control().notify();
@@ -784,8 +780,8 @@ impl EngineInner {
         Ok(commit_ts)
     }
 
-    /// Phase 45: drops a live table (auto-commit DDL). Any live indexes on the table are dropped
-    /// first. Older snapshots that began before the drop continue to read the table; newer
+    /// Drops a live table (auto-commit DDL). Any live indexes on the table are dropped first.
+    /// Older snapshots that began before the drop continue to read the table; newer
     /// transactions see `UnknownTable` and may reuse the table name.
     ///
     /// # Errors

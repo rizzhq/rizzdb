@@ -1,6 +1,6 @@
-//! The root publication protocol of an LSM table (Phase 13b, "Memtable", "Flush" step 4,
-//! "Leveled compaction" install; reviews 13b-9 and 13b-2.4), generic over its sources so the
-//! loom models drive this code with abstract memtables and versions.
+//! The root publication protocol of an LSM table (memtable, flush install, and leveled
+//! compaction install), generic over its sources so the loom models drive this code with
+//! abstract memtables and versions.
 //!
 //! Every publication takes the `install` mutex ([`LockClass::Lsm`]) and builds the next root
 //! from the root current **under** it, in O(frozen) `Arc` clones; the swapped-out root is
@@ -90,7 +90,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
         old
     }
 
-    /// Phase 23 (`index_added`): publishes `mem` as the active memtable and the version
+    /// Publishes `mem` as the active memtable (used by `index_added`) and the version
     /// `version(current)` built under `install` from the current one (O(trees)), in one swap;
     /// the frozen list and the uninstalled count are the current ones.
     #[must_use]
@@ -130,7 +130,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
     }
 
     /// [`Publisher::swap_version`] of `version(current)`, finished under `install` from the
-    /// current version (Phase 23: the caller's version gains the index trees added since it
+    /// current version (the caller's version gains the index trees added since it
     /// was built; O(trees)).
     #[must_use]
     pub fn swap_version_with(

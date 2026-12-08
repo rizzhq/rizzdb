@@ -1,7 +1,6 @@
-//! The worker pool (Phase 30b, ADR-0042 decision 2; spec "Pool"): a fixed number of threads
-//! take ready tasks from one queue. One mutex-protected state holds the ready queue, the parked
-//! tasks, a timer heap of `(MonoTime, task)` and the tick's next time; workers wait on a
-//! condition variable.
+//! The worker pool (ADR-0042 decision 2): a fixed number of threads take ready tasks from one
+//! queue. One mutex-protected state holds the ready queue, the parked tasks, a timer heap of
+//! `(MonoTime, task)` and the tick's next time; workers wait on a condition variable.
 //!
 //! - A worker takes the queue's head, runs one step **outside the lock**, then re-queues the
 //!   task at the tail (`Progress`: round robin, so one busy task delays another by at most
@@ -17,8 +16,8 @@
 //!   tests are deterministic. Under a test clock the real-time wait only bounds a re-read.
 //! - A task is in the ready queue at most once, and its step is taken out of the table while it
 //!   runs, so at most one step of a task runs at a time (I2).
-//! - The lock is a leaf (spec "Concurrency"): no step runs and nothing else is locked under it,
-//!   and the engine takes it with none of its own locks held.
+//! - The lock is a leaf: no step runs and nothing else is locked under it, and the engine takes
+//!   it with none of its own locks held.
 //!
 //! The pool's mutex and condition variables go through the loom switch (`rizzdb_base::sync`):
 //! the loom model (`pool_loom.rs`) runs this code with two workers.

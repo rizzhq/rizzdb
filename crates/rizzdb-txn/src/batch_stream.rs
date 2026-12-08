@@ -1,5 +1,5 @@
-//! Batch streams (Phase 21 spec, "Streaming"; work item 8a): a table's visible rows at a
-//! transaction's snapshot as a sequence of [`Batch`]es, with the write-set overlay.
+//! Batch streams: a table's visible rows at a transaction's snapshot as a sequence of
+//! [`Batch`]es, with the write-set overlay.
 //!
 //! A stream holds one cursor of the table ([`crate::table::TableReader::scan`]) and pulls
 //! chunks of `work_batch` items from it, each under the transaction's read guard, until a
@@ -12,8 +12,7 @@
 //! batches built from several chunks are smaller ([`FIRST_BATCH_ROWS`], then four times as
 //! many each).
 //!
-//! A column chunk is passed in one of three ways (Phase 25a item A6b; the Phase 25 spec's
-//! "Stream append"), each counted:
+//! A column chunk is passed in one of three ways, each counted:
 //! - **move-through** (`stream_rows_moved`): the chunk has no own write in its id range (the
 //!   next unmerged own write's `RowId` is above its `examined_through`), the current batch is
 //!   empty and the chunk holds at least `stream_batch_rows / 8` rows, or 128 (or as many as the
@@ -85,8 +84,8 @@ pub struct BatchStream<'t> {
     finished: bool,
     yielded: bool,
     batches: usize,
-    /// Phase 25 (item A0): the stream's counters (`stream_rows_*`), added to the engine's
-    /// and this thread's captures when the stream drops.
+    /// The stream's counters (`stream_rows_*`), added to the engine's and this thread's
+    /// captures when the stream drops.
     stats: crate::ScanStats,
 }
 
@@ -240,11 +239,10 @@ impl<'t> BatchStream<'t> {
         }
     }
 
-    /// **Measurement only** (Phase 25 item A0, "the per-row `BatchStream::pull` cost"): a
-    /// stream of `columns` of `t` whose cursor hands out `chunks` as they are, one per
-    /// `next_chunk` call, each with its last row id as `examined_through`, so draining it
-    /// times the stream's own work without a storage read. With the `testing` feature only
-    /// (the `verify` bench's `scan-costs`).
+    /// **Measurement only:** a stream of `columns` of `t` whose cursor hands out `chunks` as
+    /// they are, one per `next_chunk` call, each with its last row id as `examined_through`,
+    /// so draining it times the stream's own work without a storage read. With the `testing`
+    /// feature only (the `verify` bench's `scan-costs`).
     ///
     /// # Errors
     ///
@@ -267,10 +265,10 @@ impl<'t> BatchStream<'t> {
         Self::replay_through(txn, t, columns, chunks)
     }
 
-    /// **Test support** (item A6b, `bulk_append_equals_per_row_pull`): [`BatchStream::replay`]
-    /// with each chunk's `examined_through` given. The chunks must hold the table's committed
-    /// rows at the snapshot, ascending, each `examined_through` at or above its chunk's last
-    /// row id and below the next chunk's first.
+    /// **Test support:** [`BatchStream::replay`] with each chunk's `examined_through` given.
+    /// The chunks must hold the table's committed rows at the snapshot, ascending, each
+    /// `examined_through` at or above its chunk's last row id and below the next chunk's
+    /// first.
     ///
     /// # Errors
     ///

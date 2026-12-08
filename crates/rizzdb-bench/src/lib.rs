@@ -1,8 +1,8 @@
-//! Phase 7 experiment harness (Phase 7 spec): Zipf data generator, loader, workload driver, shadow
-//! oracle and measurements.
+//! Experiment harness: Zipf data generator, loader, workload driver, shadow oracle and
+//! measurements.
 //!
-//! The harness spawns threads (ADR-0011 amendment, Phase 7 spec) and measures with
-//! `Instant::now` (Phase 10 spec, "Clock seam"); it is not engine code.
+//! The harness spawns threads (ADR-0011 amendment) and measures with `Instant::now`; it is not
+//! engine code.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -26,9 +26,9 @@ pub mod standing;
 pub mod validation;
 pub mod workload;
 
-/// The header line of every run (Phase 29a, criterion 5): whether the engine was built with
-/// its `testing` feature (`rizzdb_txn::BUILT_WITH_TESTING`; a workspace test build turns it on
-/// whatever `verify` says), and the effective default storage and LSM settings.
+/// The header line of every run: whether the engine was built with its `testing` feature
+/// (`rizzdb_txn::BUILT_WITH_TESTING`; a workspace test build turns it on whatever `verify` says),
+/// and the effective default storage and LSM settings.
 pub fn build_header() -> String {
     format!(
         "testing: {}

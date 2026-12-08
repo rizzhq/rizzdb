@@ -1,5 +1,5 @@
-//! Phase 67 (ISS-0041): the profile of one query, like RocksDB's `PerfContext` or ClickHouse's
-//! `ProfileEvents`: what the query read and where its time went.
+//! The profile of one query, like RocksDB's `PerfContext` or ClickHouse's `ProfileEvents`:
+//! what the query read and where its time went.
 //!
 //! A query runs on its caller's thread, so the profile is thread-local. Inside [`capture`] the
 //! engine's read paths add to [`Counter`]s ([`count`]) and time [`Phase`]s ([`timer`]); outside

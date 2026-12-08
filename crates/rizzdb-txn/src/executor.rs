@@ -33,15 +33,15 @@ pub enum Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum TaskName {
-    /// The maintenance task of a bitmap index (Phase 10 spec, F4).
+    /// The maintenance task of a bitmap index.
     Index(IndexId),
-    /// The storage task of an LSM table: flushes, merges, freezes, compactions (Phase 13b).
+    /// The storage task of an LSM table: flushes, merges, freezes, compactions.
     Storage(TableId),
-    /// The engine's checkpoint task (Phase 13b).
+    /// The engine's checkpoint task.
     Checkpoint,
-    /// The task preparing preallocated WAL segments (Phase 20 item 4).
+    /// The task preparing preallocated WAL segments.
     WalSpare,
-    /// The online build of an ordered index (Phase 23).
+    /// The online build of an ordered index.
     Build(IndexId),
     /// Version garbage collection (ADR-0042 decision 3).
     Gc,

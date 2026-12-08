@@ -1,4 +1,4 @@
-//! Phase 24 (ADR-0032, spec "Facet paths", item 9): facet queries. A [`FacetQuery`] counts
+//! Facet queries (ADR-0032). A [`FacetQuery`] counts
 //! the values of some columns of one table under a filter (applied to every count) and
 //! selections (OR within a column, AND across columns, each counted column's own selection
 //! left out: disjunctive), on one of three paths:
@@ -17,7 +17,7 @@
 //! counted column without a bitmap index makes it `Scan`. A run-time `NotCovered` of an
 //! automatic `Bitmap` or `Fetch` falls back to `Scan`, and the returned path says so.
 //!
-//! Phase 24b (ADR-0033): a column resolves to the lowest `(index, position)` that holds it
+//! Under ADR-0033, a column resolves to the lowest `(index, position)` that holds it
 //! unbanded; a column addressed **by band** ([`FacetQuery::select_bands`],
 //! [`FacetQuery::count_bands`]) to the lowest one that bands it, whose `Bands` the `Fetch`
 //! and `Scan` paths apply (`Bands::band_value`), so the three paths count the same bands. A
@@ -45,7 +45,7 @@ use crate::plan::{
 };
 use crate::reader::Reader;
 
-/// Phase 24b: how a selection or a count addresses its column: by value, or by band (band
+/// How a selection or a count addresses its column: by value, or by band (band
 /// numbers, `Value::Int64`, under the lowest `(index, position)` that bands the column). One
 /// query uses a column in one way only (a mixed use is `InvalidQuery`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +95,7 @@ pub struct FacetQuery {
     pub json_ranges: Vec<JsonFacetRange>,
     /// A forced path (no fallback); `None` chooses by rule.
     pub force: Option<FacetPath>,
-    /// Phase 63: `(fulltext index, query)`: only the rows the full-text query matches are
+    /// `(fulltext index, query)`: only the rows the full-text query matches are
     /// counted (ANDed with the filter and the selections). See [`FacetQuery::matching`].
     pub text: Option<(String, String)>,
 }
@@ -116,7 +116,7 @@ impl FacetQuery {
         }
     }
 
-    /// Phase 63: counts only the rows that the full-text `query` matches in the `FULLTEXT`
+    /// Counts only the rows that the full-text `query` matches in the `FULLTEXT`
     /// index `index` (of this table). The match set restricts the bitmap request itself
     /// (`FacetRequest::rows`), so the counts and `matched` are exact on every path. The
     /// full-text index holds the latest committed state: a row committed or deleted after the
@@ -189,7 +189,7 @@ impl FacetQuery {
         self
     }
 
-    /// Phase 24b: a selection of bands of a banded column (OR within, AND across,
+    /// Adds a selection of bands of a banded column (OR within, AND across,
     /// disjunctive): rows whose band of `column` is any of `bands`, under the lowest
     /// `(index, position)` that bands `column`.
     #[must_use]
@@ -205,7 +205,7 @@ impl FacetQuery {
         self
     }
 
-    /// Phase 24b: counts `column` by band (`(Value::Int64(band), rows)`, band order), under the
+    /// Counts `column` by band (`(Value::Int64(band), rows)`, band order), under the
     /// lowest `(index, position)` that bands it; `FacetCounts::bands` gives its bounds.
     #[must_use]
     pub fn count_bands(mut self, column: &str) -> Self {
@@ -272,7 +272,7 @@ struct FacetPlan {
     json_indexes: BTreeMap<ColumnId, IndexId>,
     /// Whether every referenced JSON column has a live `JsonBitmap` index.
     json_indexed: bool,
-    /// Phase 24b: the columns addressed by band, each with the lowest `(index, position)`
+    /// The columns addressed by band, each with the lowest `(index, position)`
     /// that bands it and its bands.
     banded: BTreeMap<ColumnId, (IndexDef, u8, Bands)>,
     /// The engine request, if every selection and counted column has a bitmap index.
@@ -283,10 +283,10 @@ struct FacetPlan {
     forced: bool,
     /// The `Fetch` path's candidates estimate, when the automatic choice asked for one.
     estimate: Option<Estimate>,
-    /// Phase 63: the full-text match (row sequences), when the query has one; Phase 66: and
+    /// The full-text match (row sequences) when the query has one, intersected with
     /// the rows of ordered ranges.
     rows: Option<Candidates>,
-    /// Phase 66: the rows outside ordered ranges, left out.
+    /// The rows outside ordered ranges, left out.
     rows_not: Option<Candidates>,
 }
 
@@ -328,8 +328,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
                 name: name.to_owned(),
             })
     };
-    // Phase 24b: one way per column (review of items 7–8, M1): a column used both by value
-    // and by band is refused, on every path.
+    // One mode per column: a column used both by value and by band is refused, on every path.
     let mut by: BTreeMap<&str, FacetBy> = BTreeMap::new();
     let uses = q
         .selections
@@ -389,8 +388,8 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
             None => rest.push(e.clone()),
         }
     }
-    // Phase 66 (ISS-0035): range conjuncts an ordered index answers become a row set (its
-    // entries in the range, no row read), so the request stays on the bitmap path.
+    // Range conjuncts an ordered index answers become a row set (its entries in the range, no
+    // row read), so the request stays on the bitmap path.
     // ADR-0044: range conjuncts on a column a banded position holds become a condition on
     // the bands they touch, and the edge bands' rows outside the range are left out.
     let (band_conds, band_out) = if q.force.is_none() {
@@ -555,7 +554,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         Some((index, p, _)) => Some(IndexColumn::new(index.id, *p)),
         None => bitmap_index_on(&def, &indexes, c).map(|(i, p)| IndexColumn::new(i.id, p)),
     };
-    // Phase 63: the full-text match, as row sequences.
+    // Collect the full-text match as row sequences.
     let rows = match &q.text {
         Some((index, text)) => {
             let hits = reader.fts_search(index, text, None, 0)?;
@@ -920,7 +919,7 @@ fn banded_ranges(
     Ok((conds, out))
 }
 
-/// Phase 66 (ISS-0035): range conjuncts as row sets. [`ordered_ranges`]' answer: the rows meeting
+/// Range conjuncts as row sets. [`ordered_ranges`]' answer: the rows meeting
 /// them (`rows`, intersected), and the rows of a non-nullable column outside its range when
 /// those are fewer (`rows_not`, united: the request leaves them out of the visible rows).
 #[derive(Default)]
@@ -929,7 +928,7 @@ struct RangeRows {
     rows_not: Option<Candidates>,
 }
 
-/// Phase 66 (ISS-0035): the range conjuncts of `rest` that a readable ordered index answers
+/// The range conjuncts of `rest` that a readable ordered index answers
 /// exactly, taken out of `rest`. A column ranged by `<`, `<=`, `>`, `>=` (not `Float64`) is
 /// answered by the ordered index whose columns are an equality prefix (single-value equalities
 /// of `conds`) followed by it, the longest prefix first: the index entries in the range, read
@@ -998,9 +997,9 @@ fn ordered_ranges(
         } else {
             rizzdb_core::KeyRange::index_prefix(&index_cols, &eq)?
         };
-        // Phase 68 (ISS-0040): a wide range of a column table is read from the column (one
-        // filtered scan, ~0.03 µs a row) rather than from the index (an entry and its row's
-        // visibility, ~0.3 µs): past an eighth of the table in entries.
+        // A wide range of a column table is read from the column (one filtered scan, ~0.03 µs a
+        // row) rather than from the index (an entry and its row's visibility, ~0.3 µs): past an
+        // eighth of the table in entries.
         let entries = match (
             reader.ordered_range_estimate(index.id, &range),
             reader.ordered_range_estimate(index.id, &prefix),
@@ -1388,7 +1387,7 @@ impl<'p> Counter<'p> {
             .collect();
         let mut meets = vec![false; selected.len()];
         let mut json_meets = vec![false; json_selected.len()];
-        // Phase 24b: a column addressed by band is compared and counted by its band.
+        // A column addressed by band is compared and counted by its band.
         for r in rows {
             for (m, (c, values, column)) in meets.iter_mut().zip(&selected) {
                 *m = values.contains(&plan.code(*c, column.get(r)));
@@ -1604,7 +1603,7 @@ fn facets_on_path(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, 
     }
 }
 
-/// Phase 63: the rows of a facet query, sorted and paged ([`facet_rows`]).
+/// The rows of a facet query, sorted and paged ([`facet_rows`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacetRows {
     /// Rows under the filter, every selection and the full-text match.
@@ -1615,7 +1614,7 @@ pub struct FacetRows {
     pub rows: ResultSet,
 }
 
-/// Phase 63: the rows a facet query selects — its filter, every selection (its counts and
+/// Returns the rows a facet query selects — its filter, every selection (its counts and
 /// path are ignored) and its full-text match ([`FacetQuery::matching`]) — sorted by
 /// `order_by` (then `RowId`; with an empty `order_by` and a full-text match, by BM25
 /// relevance), skipping `offset` and keeping at most `limit`, with `columns`.
@@ -1751,9 +1750,9 @@ fn facet_rows_inner(
     let take_n = offset.saturating_add(limit);
     let mut total = 0usize;
 
-    // Phase 68 (ISS-0040): when the engine request is the whole query, its rows as a set (no row
-    // read), and the page from the set: BM25 within it, or the sort column's ordered index
-    // walked within it, or the rows' sort columns alone.
+    // When the engine request is the whole query, obtain its rows as a set (no row read), and
+    // build the page from the set: BM25 within it, or the sort column's ordered index walked
+    // within it, or the rows' sort columns alone.
     let whole = if json_applied_in_rows {
         match (&plan.request, &request) {
             (Some(r), _) if plan.residual.is_none() => Some(r),
@@ -1769,7 +1768,7 @@ fn facet_rows_inner(
         Some(Err(e)) => return Err(e),
     };
 
-    // Phase 67: choosing the page is the sort (the reads inside have their own phases).
+    // Choosing the page is timed as `Sort` (the reads inside have their own phases).
     let sort_timer = profile::timer(Phase::Sort);
     let page: Vec<RowId> = if let Some(set) = &matched {
         total = usize::try_from(set.len()).unwrap_or(usize::MAX);
@@ -1959,10 +1958,10 @@ fn is_strictly_after(row: &[Value], cursor: &[Value], keys: &[(ColumnId, crate::
     false
 }
 
-/// Phase 68: the most rows a sorted page may skip and keep for the ordered-index walk.
+/// The most rows a sorted page may skip and keep for the ordered-index walk.
 const WALK_PAGE_MAX: usize = 4_096;
 
-/// Phase 68 (ISS-0040): the page `(offset, limit)` (or keyset slice strictly after `after`) of
+/// Returns the page `(offset, limit)` (or keyset slice strictly after `after`) of
 /// the rows `set` (the query's rows, exact), ordered by `keys` then `RowId`; without keys, by
 /// BM25 relevance for a full-text query, else by `RowId`.
 #[allow(clippy::too_many_arguments)]
@@ -2131,10 +2130,10 @@ fn page_of_candidates_by_columns(
         .collect())
 }
 
-/// Phase 68: the most values of the sort column a page may span for [`page_by_values`].
+/// The most values of the sort column a page may span for [`page_by_values`].
 const PAGE_VALUES_MAX: usize = 64;
 
-/// Phase 68 (ISS-0040): the page of `whole`'s rows whose leading sort column `keys[0]` has a
+/// Returns the page of `whole`'s rows whose leading sort column `keys[0]` has a
 /// bitmap index and no condition in the query: the column's counts under `whole` identify the
 /// exact value buckets the page spans, and each spanning bucket is resolved in `RowId` order (when
 /// `keys.len() == 1`) or ordered by `keys[1..]` via PK walk, ordered-index walk, or bucket-only
@@ -2383,7 +2382,7 @@ fn walk_pk_sorted(
     }
 }
 
-/// Phase 68 (ISS-0040): the first `take_n` rows of `set` in the order of `keys`, with their ties,
+/// Returns the first `take_n` rows of `set` in the order of `keys`, with their ties,
 /// from an ordered index that starts with any single-value equality prefix pinned in `whole`
 /// followed by `keys`: each row's sort values and id, unsorted within ties. `None` when no index
 /// fits, when the set is too sparse for a walk to pay, or when the walk ran past its bound.
@@ -2649,7 +2648,7 @@ fn candidate_batches<'r>(
     if let Some(r) = request {
         match reader.try_facet_candidates(r, columns) {
             Ok(batch) => {
-                // Phase 64 (ISS-0037): the candidates are one batch, held whole.
+                // The candidates are one batch, held whole.
                 crate::budget::charge_batch(&batch);
                 crate::budget::check()?;
                 return Ok(Box::new(std::iter::once(Ok(batch))));
@@ -2676,7 +2675,7 @@ fn candidate_batches<'r>(
 ///   Filter <expression>                       (Fetch: the residual; Scan: the filter)
 /// ```
 ///
-/// Phase 24b: a counted column addressed by band is `<column> bands`. A position is named
+/// A counted column addressed by band is `<column> bands`. A position is named
 /// as `explain` names it: a one-column unbanded index by its name, any other position as
 /// `<index>[<p>] <column>`, with ` bands(<n>)` (its band count) when banded; `Positions`
 /// lists the selections' and counted columns' positions in that order.

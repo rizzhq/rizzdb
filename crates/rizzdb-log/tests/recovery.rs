@@ -1,5 +1,5 @@
-//! Recovery and corruption tests (Phase 1 spec, exit criteria 2, 4, 5), on format 2 databases
-//! since Phase 13a item 4 (`MirroredDurable` writes full-state components).
+//! Recovery and corruption tests on format 2 databases (`MirroredDurable` writes full-state
+//! components).
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -87,7 +87,7 @@ fn open(vfs: &SimVfs) -> Result<MirroredDurable, Error> {
 }
 
 /// File names and contents. Recovery recreates the empty segment after the recovered state
-/// with a fresh salt (Phase 9), so a header-only segment is compared without its salt and CRC.
+/// with a fresh salt, so a header-only segment is compared without its salt and CRC.
 fn snapshot(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
     vfs.list()
         .unwrap()
@@ -488,8 +488,8 @@ fn missing_first_segment_is_detected() {
     assert!(matches!(open(&vfs), Err(Error::WalCorrupted { .. })));
 }
 
-/// The P0 checkpointer's temporary file is removed; another `.tmp` name is not the engine's
-/// and stays (Phase 30a item 25).
+/// The legacy checkpointer's temporary file is removed; another `.tmp` name is not the
+/// engine's and stays.
 #[test]
 fn recovery_cleanup_removes_temporary_files() {
     let vfs = SimVfs::new(1);
@@ -522,7 +522,7 @@ fn row(key: i64, text: &str) -> Row {
     Row::new(vec![Value::Int64(key), Value::text(text)])
 }
 
-/// Phase 10 (review finding 1): the row-free `Durable` checks only the meta rules, so a record
+/// The row-free `Durable` checks only the meta rules, so a record
 /// that breaks a row-level rule is appended and acknowledged; recovery then fails hard with
 /// `WalCorrupted`, naming the record (commit timestamp, kind) and the offending mutation
 /// (table, `RowId`, key) with the violated rule.
@@ -575,7 +575,7 @@ fn replaying_a_row_level_violation_names_the_record() {
 
 /// The split API (`Durable` + `Checkpointer::write_from` + a `CheckpointSource`) writes the
 /// same component files as the P0 facade (byte-identical: same ids, same encoders), whose
-/// contents are the shadow state at the checkpoint (content equality, Phase 13a), and
+/// contents are the shadow state at the checkpoint (content equality), and
 /// `Durable::open` hands over the recovered state once.
 #[test]
 fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
@@ -643,7 +643,7 @@ fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
     assert!(!opened.poisoned());
 }
 
-/// Phase 20 (ADR-0023 decision 5): a torn group in the last segment (frame 5 torn, frame 6
+/// A torn group in the last segment (ADR-0023 decision 5; frame 5 torn, frame 6
 /// valid, neither ever synced) recovers the prefix ending at 4, reports the lost frame, and
 /// the next commit reuses timestamp 5 without the stale frame 6 ever being read again.
 #[test]

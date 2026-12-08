@@ -1,9 +1,8 @@
-//! Filtered facet counts and bitmap scans over a table's single-column bitmap indexes (Phase
-//! 24, ADR-0032; Phase 24b, ADR-0033): the request types, the validated plan, the sets over
-//! the captured roots and the algebra of the counts, the bitmap scan, the candidates and their
-//! estimates (Phase 29c, B13: built without the transaction). The engine's transaction keeps
-//! the read guard, the catalog lookups, the root capture, the write-set walk, the fetch from
-//! the store and the merge.
+//! Filtered facet counts and bitmap scans over a table's bitmap indexes (ADR-0032, ADR-0033):
+//! the request types, the validated plan, the sets over the captured roots and the algebra of
+//! the counts, the bitmap scan, the candidates and their estimates (built without the
+//! transaction). The engine's transaction keeps the read guard, the catalog lookups, the root
+//! capture, the write-set walk, the fetch from the store and the merge.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,8 +16,8 @@ use crate::rep::LiveRoot;
 use crate::root::{IndexRoot, PositionRoot};
 use crate::source::RowSource;
 
-/// Phase 24b: one position of a bitmap index (ADR-0033: position `p` is the index's `p`-th
-/// column, `IndexDef::bitmap_positions`).
+/// One position of a bitmap index (ADR-0033: position `p` is the index's `p`-th column,
+/// `IndexDef::bitmap_positions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IndexColumn {
     /// A bitmap index.
@@ -48,7 +47,7 @@ impl From<IndexId> for IndexColumn {
 pub struct FacetSelect {
     /// A bitmap index of the request's table.
     pub index: IndexId,
-    /// Phase 24b: the index's position.
+    /// The index's position.
     pub position: u8,
     /// The values or band numbers (OR).
     pub values: Vec<Value>,
@@ -75,16 +74,15 @@ impl FacetSelect {
 pub struct FacetRequest {
     /// The table.
     pub table: TableId,
-    /// Phase 63: a set of row sequences every count and `matched` is restricted to (a full-text
-    /// match); `None`: no restriction. Applied like a filter; a row outside the table's visible
-    /// rows at the snapshot is never counted.
+    /// A set of row sequences every count and `matched` is restricted to (a full-text match);
+    /// `None`: no restriction. Applied like a filter; a row outside the table's visible rows
+    /// at the snapshot is never counted.
     pub rows: Option<Candidates>,
-    /// Phase 66 (ISS-0035): a set of row sequences every count and `matched` leaves out (the rows
-    /// outside a range an ordered index answers, when they are fewer than the rows inside);
-    /// `None`: none left out. Applied like a filter, after `rows`.
+    /// A set of row sequences every count and `matched` leaves out (the rows outside a range an
+    /// ordered index answers, when they are fewer than the rows inside); `None`: none left out.
+    /// Applied like a filter, after `rows`.
     pub rows_not: Option<Candidates>,
-    /// Conditions applied to every counted column, its own included (spec review round 1,
-    /// M2), and to `matched`.
+    /// Conditions applied to every counted column, its own included, and to `matched`.
     pub filters: Vec<FacetSelect>,
     /// Conditions ANDed across columns, at most one per position; a counted column's counts
     /// leave out the selection on its own column (disjunctive), `matched` takes all.
@@ -104,11 +102,11 @@ pub struct FacetCounts {
     /// Per counted JSON path, in query order (`ADR-0049`): `(value, rows)` in value order, no
     /// zeros.
     pub json_columns: Vec<Vec<(Value, usize)>>,
-    /// Phase 24b (review round 1 L5): per counted position, in request order, its bands
-    /// (`None`: unbanded), so a band number maps to its bounds.
+    /// Per counted position, in request order, its bands (`None`: unbanded), so a band number
+    /// maps to its bounds.
     pub bands: Vec<Option<Bands>>,
-    /// Committed rows read for rechecks, `|R − W|` (exit 2): never a clean row, never a row of
-    /// the write set.
+    /// Committed rows read for rechecks, `|R − W|`: never a clean row, never a row of the write
+    /// set.
     pub rows_fetched: usize,
 }
 
@@ -139,9 +137,9 @@ impl BitmapScan {
     }
 }
 
-/// Phase 24 (item 8b): a plan-time estimate from the roots one call captures: the read's
-/// candidates and the table's rows, both upper bounds at the snapshot (review of items 6a–6c,
-/// M2: never a cap on a later read, which captures its own roots).
+/// A plan-time estimate from the roots one call captures: the read's candidates and the
+/// table's rows, both upper bounds at the snapshot (never a cap on a later read, which captures
+/// its own roots).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Estimate {
     /// The read's candidates (rows it can return or fetch), own writes included.
@@ -167,7 +165,7 @@ fn and_set(a: Set, b: &Candidates) -> Set {
 }
 
 /// A validated request: per involved index its definition, per involved position its column
-/// and bands (Phase 29c, B13: built without the transaction).
+/// and bands (built without the transaction).
 pub struct FacetPlan {
     /// Every involved index (filters, selections, counts), once: one capture each.
     indexes: BTreeMap<IndexId, IndexDef>,
@@ -178,10 +176,10 @@ pub struct FacetPlan {
 }
 
 impl FacetPlan {
-    /// The checks of spec "Errors": every index is a bitmap index of the request's table at
-    /// the snapshot with the addressed position, every value admitted by its column's type
-    /// (Phase 24b: a band number of `0..=len` at a banded position, M5), at most one selection
-    /// per position, at most one position per column, and at least one index.
+    /// Validation checks: every index is a bitmap index of the request's table at the snapshot
+    /// with the addressed position, every value admitted by its column's type (a band number of
+    /// `0..=len` at a banded position), at most one selection per position, at most one position
+    /// per column, and at least one index.
     ///
     /// `table` is the request's table at the snapshot; `index_def` looks an index up in the
     /// same catalog (its errors are returned as they are).
@@ -234,7 +232,7 @@ impl FacetPlan {
             if let Some(values) = values {
                 let data_type = table.columns[column.index()].data_type;
                 let bad = match &position.bands {
-                    // Phase 24b (M5): a band number of `0..=len`.
+                    // A band number of `0..=len`.
                     Some(b) => values.iter().find(|v| {
                         !matches!(v, Value::Int64(n)
                             if usize::try_from(*n).is_ok_and(|n| n <= b.len()))
@@ -288,7 +286,7 @@ impl FacetPlan {
     }
 
     /// Every involved index with its definition, once (one capture each; the transaction's
-    /// root capture walks them; review of item 3, note 7).
+    /// root capture walks them).
     pub fn indexes(&self) -> &BTreeMap<IndexId, IndexDef> {
         &self.indexes
     }
@@ -302,8 +300,8 @@ impl FacetPlan {
         self.positions[&c].code_of(v)
     }
 
-    /// Review of items 6a–6c, L2 (debug builds): the caller of `Txn::facet_candidates`
-    /// evaluates the conditions on the fetched `columns`, so they must be among them.
+    /// Debug-build check: the caller of `Txn::facet_candidates` evaluates the conditions on the
+    /// fetched `columns`, so they must be among them.
     pub fn debug_assert_fetches_conditions(&self, r: &FacetRequest, columns: &[ColumnId]) {
         debug_assert!(
             r.filters
@@ -314,19 +312,18 @@ impl FacetPlan {
         );
     }
 
-    /// Review of items 6a–6c, L3: the planner asks only valid requests (`what` names the
-    /// estimate; a debug assertion); `None` for an invalid one.
+    /// The planner asks only valid requests (`what` names the estimate; a debug assertion);
+    /// `None` for an invalid one.
     pub fn of_estimate(plan: Result<Self>, what: &str) -> Option<Self> {
         debug_assert!(plan.is_ok(), "{what}: {:?}", plan.as_ref().err());
         plan.ok()
     }
 }
 
-/// The sets of a validated request (spec "Filtered counts" steps 1–3), shared by the counts,
-/// the candidates and their estimates.
+/// The sets of a validated request, shared by the counts, the candidates and their estimates.
 pub struct FacetSets<'p> {
     plan: &'p FacetPlan,
-    /// One root per involved index (Phase 24b: one capture for all its positions).
+    /// One root per involved index (one capture for all its positions).
     roots: FacetRoots,
     /// `F`, `None`: every row.
     f: Set,
@@ -351,18 +348,17 @@ impl<'p> FacetSets<'p> {
     }
 
     /// `F` and the selections' sets of `plan`'s request `r` from `roots`, one captured root per
-    /// involved index (Phase 29c, B13: the transaction captures, the sets are built here).
+    /// involved index (the transaction captures, the sets are built here).
     pub fn new(plan: &'p FacetPlan, r: &FacetRequest, roots: FacetRoots) -> Self {
         let cond = |s: &FacetSelect| {
             let root: &LiveRoot<IndexRoot> = &roots[&s.index];
             let position = root.position(usize::from(s.position));
             Candidates::or_of(s.values.iter().filter_map(|v| position.bitmaps.get(v)))
         };
-        // Phase 63: the row restriction, within the rows the snapshot can count: one involved
-        // position's bitmaps (every clean visible row has a bit there, ADR-0008) and every
-        // involved position's dirty rows (rechecked by value, so a row the snapshot does not
-        // see is not counted).
-        // Phase 66: `rows_not` is taken out of the same visible rows.
+        // Row restriction, within the rows the snapshot can count: one involved position's
+        // bitmaps (every clean visible row has a bit there, ADR-0008) and every involved
+        // position's dirty rows (rechecked by value, so a row the snapshot does not see is not
+        // counted). `rows_not` is taken out of the same visible rows.
         let mut f: Set = (r.rows.is_some() || r.rows_not.is_some()).then(|| {
             let at = |c: &IndexColumn| {
                 let root: &LiveRoot<IndexRoot> = &roots[&c.index];
@@ -440,12 +436,12 @@ impl<'p> FacetSets<'p> {
     }
 }
 
-/// The captured roots of a request, one per involved index (Phase 24b: one capture for all its
+/// The captured roots of a request, one per involved index (one capture for all its
 /// positions).
 pub type FacetRoots = BTreeMap<IndexId, LiveRoot<IndexRoot>>;
 
-/// Phase 29c (B13): a row of the transaction's write set, as the algebra sees it: its id and
-/// its image (`None`: deleted).
+/// A row of the transaction's write set, as the algebra sees it: its id and its image (`None`:
+/// deleted).
 #[derive(Clone, Copy, Debug)]
 pub struct OwnRow<'a> {
     /// The row.
@@ -470,10 +466,10 @@ pub fn images<'a>(own: &[OwnRow<'a>]) -> Vec<(RowId, &'a Row)> {
         .collect()
 }
 
-/// Phase 29c (B13): the facet counts of `r` (the algebra of `Txn::facet_counts_filtered`)
-/// from its plan, its sets over the captured roots, the write set's rows of the table at the
-/// snapshot (`own`, ascending) and the table's committed rows at `read_ts`. `rows` yields the
-/// table's reader; it is called only when some committed row needs a recheck, once.
+/// The facet counts of `r` (the algebra of `Txn::facet_counts_filtered`) from its plan, its
+/// sets over the captured roots, the write set's rows of the table at the snapshot (`own`,
+/// ascending) and the table's committed rows at `read_ts`. `rows` yields the table's reader;
+/// it is called only when some committed row needs a recheck, once.
 ///
 /// # Errors
 ///
@@ -487,13 +483,13 @@ pub fn facet_counts<R: RowSource + ?Sized>(
     own: &[OwnRow<'_>],
     rows: &dyn Fn() -> Result<std::sync::Arc<R>>,
 ) -> Result<FacetCounts> {
-    // W, and X = W ∪ ⋃ D over every involved position (Phase 24b: not the other positions
-    // of an involved index).
+    // W, and X = W ∪ ⋃ D over every involved position (excluding the other positions of an
+    // involved index).
     let w = own_set(own);
     let x = sets.dirty(w.clone());
     // E_c per counted position (filters, and the selections not on its column), and E_all:
     // built once per distinct set (a position without a selection on its column has E_all),
-    // with `E_c − X` prepared once for every position that has it (Phase 66).
+    // with `E_c − X` prepared once for every position that has it.
     let keys: Vec<Option<ColumnId>> = r
         .counts
         .iter()
@@ -557,9 +553,8 @@ pub fn facet_counts<R: RowSource + ?Sized>(
         // The reader is obtained only for a recheck, as before.
         Some(rows()?.columns(read_ts, &ids, table, &plan.columns)?)
     };
-    // Each rechecked or own row, evaluated against every filter and selection: `get(c)`
-    // is its value in column `c`, compared by code (Phase 24b, M5: the band at a banded
-    // position).
+    // Each rechecked or own row, evaluated against every filter and selection: `get(c)` is
+    // its value in column `c`, compared by code (the band at a banded position).
     let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
     let filters: Vec<(IndexColumn, &[Value])> = r
         .filters
@@ -629,11 +624,11 @@ pub fn facet_counts<R: RowSource + ?Sized>(
     })
 }
 
-/// Phase 68 (ISS-0040): the rows `r` matches (the rows [`facet_counts`]' `matched` counts), as a
-/// set, for a transaction without writes on the table: `E_all − ⋃D` from the captured bitmaps,
-/// and the rows of `E_all ∩ ⋃D` that meet every filter and selection at `read_ts` (read once
-/// with the involved columns, as the counts' recheck). `None` without a condition (every row
-/// matches: there is no set to build). The second value is the number of rows rechecked.
+/// The rows `r` matches (the rows [`facet_counts`]' `matched` counts), as a set, for a
+/// transaction without writes on the table: `E_all − ⋃D` from the captured bitmaps, and the
+/// rows of `E_all ∩ ⋃D` that meet every filter and selection at `read_ts` (read once with the
+/// involved columns, as the counts' recheck). `None` without a condition (every row matches:
+/// there is no set to build). The second value is the number of rows rechecked.
 ///
 /// # Errors
 ///
@@ -671,7 +666,7 @@ pub fn facet_matched_rows<R: RowSource + ?Sized>(
     Ok(Some((matched, ids.len())))
 }
 
-/// Phase 29c (B13): what `Txn::bitmap_scan` returns, before the fetch from the store.
+/// What `Txn::bitmap_scan` returns, before the fetch from the store.
 pub struct ScanRows<'a> {
     /// The committed rows that meet every condition at the snapshot, outside the write set,
     /// ascending: the exact candidates and the rechecked dirty ones that passed.
@@ -686,11 +681,11 @@ pub struct ScanRows<'a> {
     pub passed: u64,
 }
 
-/// Phase 29c (B13): the rows of `s` (the algebra of `Txn::bitmap_scan`) from its plan, its
-/// sets over the captured roots and the write set's rows of the table at the snapshot (`own`,
-/// ascending). Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked with one
-/// read of the condition columns at `read_ts`; `rows` yields the table's reader and is called
-/// only when there is a dirty candidate, once.
+/// The rows of `s` (the algebra of `Txn::bitmap_scan`) from its plan, its sets over the
+/// captured roots and the write set's rows of the table at the snapshot (`own`, ascending).
+/// Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked with one read of the
+/// condition columns at `read_ts`; `rows` yields the table's reader and is called only when
+/// there is a dirty candidate, once.
 ///
 /// # Errors
 ///
@@ -709,7 +704,7 @@ pub fn bitmap_scan<'a, R: RowSource + ?Sized>(
     let d = sets.dirty(Candidates::new());
     let committed = c.and_not(&w);
     let dirty = committed.and(&d);
-    // Phase 24b (M5): each condition compared by code (band) at its position.
+    // Each condition compared by code (band) at its position.
     let meets = |get: &dyn Fn(ColumnId) -> Value| {
         s.conds.iter().all(|c| {
             c.values
@@ -749,9 +744,9 @@ pub fn bitmap_scan<'a, R: RowSource + ?Sized>(
     })
 }
 
-/// Phase 29c (B13): the committed candidates of `r` (the algebra of
-/// `Txn::facet_candidates`), the rows of `⋃_c E_c ∪ E_all` outside the write set (`own`),
-/// ascending; every row of the captured bitmaps when some `E` has no condition.
+/// The committed candidates of `r` (the algebra of `Txn::facet_candidates`), the rows of
+/// `⋃_c E_c ∪ E_all` outside the write set (`own`), ascending; every row of the captured bitmaps
+/// when some `E` has no condition.
 pub fn facet_candidates(
     plan: &FacetPlan,
     sets: &FacetSets<'_>,
@@ -770,8 +765,8 @@ pub fn facet_candidates(
     reach.and_not(&w).iter().map(RowId::new).collect()
 }
 
-/// Phase 29c (B13): the estimate of `Txn::bitmap_estimate` from the captured roots and the
-/// write set's rows of the table (`own`); `None` for a scan without a condition.
+/// The estimate of `Txn::bitmap_estimate` from the captured roots and the write set's rows of
+/// the table (`own`); `None` for a scan without a condition.
 pub fn bitmap_estimate(roots: &FacetRoots, s: &BitmapScan, own: &[OwnRow<'_>]) -> Option<Estimate> {
     let smallest = s.conds.iter().map(|c| cardinality(roots, c)).min()?;
     let own = own.len() as u64;
@@ -781,8 +776,8 @@ pub fn bitmap_estimate(roots: &FacetRoots, s: &BitmapScan, own: &[OwnRow<'_>]) -
     })
 }
 
-/// Phase 29c (B13): the estimate of `Txn::facet_candidates_estimate` from its plan, the
-/// captured roots and the write set's rows of the table (`own`).
+/// The estimate of `Txn::facet_candidates_estimate` from its plan, the captured roots and the
+/// write set's rows of the table (`own`).
 pub fn facet_candidates_estimate(
     plan: &FacetPlan,
     roots: &FacetRoots,

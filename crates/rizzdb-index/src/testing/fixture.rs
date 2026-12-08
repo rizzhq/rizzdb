@@ -1,4 +1,4 @@
-//! The engine-free fixture of the index file's decode tests (Phase 29c item 7): an index
+//! The engine-free fixture of the index file's decode tests: an index
 //! definition, its shared state and crafted files with valid envelopes and CRCs. The decode
 //! tests (`rizzdb-index`'s `file_tests`) and the engine's index-file tests
 //! (`rizzdb-txn`'s `index_file_engine_tests.rs`, which pins that the fixture is the engine's
@@ -41,7 +41,7 @@ pub fn names(vfs: &SimVfs) -> Vec<String> {
 }
 
 /// The table of the engine-free fixture: `id`, `cat` (Int64), `tag` (Text), `flag` (Bool),
-/// as the engine tests' table (Phase 29c, B18).
+/// matching the engine tests' table.
 pub fn index_def(i: IndexId) -> IndexDef {
     let (_, column, _) = INDEXES[usize::try_from(i.get()).unwrap()];
     IndexDef {
@@ -56,7 +56,7 @@ pub fn index_def(i: IndexId) -> IndexDef {
     }
 }
 
-/// Index `i`'s shared state as the engine registers it (Phase 29c, B18: no engine; the engine
+/// Index `i`'s shared state as the engine registers it (built without an engine; the engine
 /// tests pin that the two agree).
 pub fn shared(i: IndexId) -> rizzdb_base::sync::Arc<crate::shared::IndexShared> {
     rizzdb_base::sync::Arc::new(crate::shared::IndexShared::new(
@@ -86,7 +86,7 @@ pub struct Craft {
     pub lower: u64,
     /// The root's row count.
     pub rows: u64,
-    /// Phase 24b: `position_count` and the position's bounds (`band_count` is their number).
+    /// `position_count` and the position's bounds (`band_count` is their number).
     pub position_count: u8,
     /// Bytes after `type_tag` (a decimal's precision and scale).
     pub type_extra: Vec<u8>,

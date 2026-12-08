@@ -1,4 +1,4 @@
-//! Bitmap index tests (Phase 5 spec, work items 1–2).
+//! Bitmap index tests.
 
 #![allow(clippy::unwrap_used)]
 
@@ -88,7 +88,7 @@ fn index_ddl_is_validated() {
     );
 }
 
-/// Phase 24b item 5 (replaces item 1's refusal test): a bitmap index of several positions or
+/// A bitmap index of several positions or
 /// with a banded position is logged (the WAL grows, `visible_ts` moves) and survives a crash
 /// reopen; an invalid definition is still `InvalidSchema` with nothing appended; `DROP COLUMN`
 /// of any position's column is `ColumnInUse`.
@@ -181,7 +181,7 @@ fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
     let before = e.begin();
     insert(&e, &[(1, "a")]);
     e.create_index("i", T, CAT).unwrap();
-    // Phase 25b: a second table's DDL in place of the projection's.
+    // A second table's DDL advances the catalog version.
     e.create_table(TableDefInput {
         name: "u".to_owned(),
         ..table()
@@ -289,8 +289,8 @@ fn projected(rows: Vec<(rizzdb_core::RowId, Row)>) -> Vec<(rizzdb_core::RowId, V
         .collect()
 }
 
-/// `index_scan` (Phase 7c spec): exact rows from the index, values from the table's store
-/// (Phase 25b: no projection fetch source), own writes merged by `RowId`.
+/// `index_scan`: exact rows from the index, values from the table's store,
+/// own writes merged by `RowId`.
 #[test]
 fn index_scan_fetches_from_the_store() {
     let e = engine(1_000);
@@ -388,7 +388,7 @@ fn lookup_and_facets_with_recheck_and_overlay() {
 
 /// Before its first attach an index answers `NotCovered` at once (coverage `None`) and the scan
 /// path answers; once attached it is synchronous: every fresh snapshot is covered without
-/// waiting (Phase 11 exit criterion 1).
+/// waiting.
 #[test]
 fn an_unattached_index_is_not_covered_and_an_attached_one_covers_fresh_snapshots() {
     let e = engine(1_000);
@@ -452,7 +452,7 @@ fn rebuild_retires_the_writer_and_rebuilds() {
 }
 
 /// An attached index is applied in the commit section: a full commit-stream queue (capacity 2)
-/// no longer disconnects it (Phase 11).
+/// does not disconnect it.
 #[test]
 fn a_full_stream_does_not_disconnect_an_attached_index() {
     let e = engine(2);
@@ -485,8 +485,8 @@ fn gc_prunes_bits_but_keeps_those_a_retained_version_needs() {
         0,
         "the pin still sees 1 = a and 3 = b"
     );
-    // Rows 1 and 3 changed after the horizon: the per-row prune leaves them for a later pass
-    // (Phase 10), so nothing is counted as kept for an older version yet.
+    // Rows 1 and 3 changed after the horizon: the per-row prune leaves them for a later pass,
+    // so nothing is counted as kept for an older version yet.
     assert_eq!(stat(&e, |s| &s.bits_kept_for_older), 0);
     assert_same(&e, pin.snapshot().read_ts);
     drop(pin);
@@ -553,7 +553,7 @@ fn a_row_changed_after_its_batch_keeps_the_bit_of_the_version_at_the_horizon() {
     assert_same(&e, e.visible_ts());
 }
 
-/// Phase 11 spec review 2, finding 2: a row whose versions `a`, `b` are at or below `H1` and
+/// A row whose versions `a`, `b` are at or below `H1` and
 /// `c` above it is pruned at `H1` (bits `x` and `a` removed; `b` and `c` kept, and their codes
 /// stay in the row's value set), then GC at `H2 ≥ ts(c)` removes `b` and settles the row;
 /// superset and exactness after each pass. `c` is committed between the batch selection and
@@ -625,7 +625,7 @@ fn indexes_survive_recovery_as_definitions() {
     assert_same(&e, e.visible_ts());
 }
 
-/// Phase 22 item 5a (ADR-0026 decision 6): bitmap indexes on a `Date` and a `Decimal` column.
+/// Bitmap indexes on a `Date` and a `Decimal` column (ADR-0026 decision 6).
 /// Lookups and facets equal the scan path after inserts, updates moving rows between values
 /// and a delete, and again after a checkpoint (persisted index files carry the data type,
 /// a decimal's precision and scale included) and a reopen; a nullable new-type column is

@@ -1,4 +1,4 @@
-//! Phase 5 exit criteria 1, 3 and 5: index lookups and facet counts equal the model across
+//! Index lookups and facet counts equal the model across
 //! maintenance, rebuilds, disconnects, GC and crashes.
 
 #![allow(clippy::unwrap_used)]
@@ -101,9 +101,8 @@ fn index_queries_match_model_on_10k_histories() {
         t.index,
         t.index + t.fallback
     );
-    // Phase 11: an attached index is applied in the commit section, so a full stream no longer
-    // disconnects it; resets of an attached index come from rebuild requests (observed 27 537
-    // on 2026-11-03).
+    // An attached index is applied in the commit section, so a full stream does not
+    // disconnect it; resets of an attached index come from rebuild requests (observed ~27 537).
     assert_eq!(t.disconnects, 0, "no apply fails in these histories");
     assert_minimums(&[
         ("resets of an attached index", t.resets, 6_800),
@@ -136,7 +135,7 @@ fn index_queries_match_model_with_long_lived_bitmaps() {
         ("false positives", t.false_positives, 1_000),
         ("pruned bits", t.bits_pruned, 4_500),
     ]);
-    // Phase 11: the index never lags the authority, so a batch row (last touched at or below
+    // The index never lags the authority, so a batch row (last touched at or below
     // the horizon) has no newer version unless a commit lands between its batch selection
     // and its keep-set capture; these histories never interleave so ("kept for an older
     // version" is covered by `index::tests::per_row_prune_matches_p0_dirty_set` through the

@@ -1,4 +1,4 @@
-//! Phase 13b item 7, the test campaign: crash at every operation of compactions (merge,
+//! LSM crash campaign: crash at every operation of compactions (merge,
 //! trivial move, GC rewrite), of a checkpoint with frozen memtables beside a clean table, of a
 //! compaction whose output allocation extends the id lease, and of a checkpoint that writes
 //! both component kinds in a mixed database; the model differential suite on a mixed database
@@ -167,7 +167,7 @@ fn crash_at_every_operation(
     let total = vfs.ops() - start;
     check(&e);
     drop(e);
-    // Phase 26: an install alone is two operations (an edit frame's append and its sync).
+    // An install alone is two operations (an edit frame's append and its sync).
     assert!(total >= 2, "{what}: {total} operations");
     for k in 0..=total {
         let (vfs, e, expected) = fixture();
@@ -197,7 +197,7 @@ fn two_runs(
     two_runs_in(&config(RowStorage::Lsm), seed, first, second)
 }
 
-/// [`two_runs`] with `cfg` (Phase 15: a column-primary table).
+/// [`two_runs`] with `cfg` (e.g. a column-primary table).
 fn two_runs_in(
     cfg: &EngineConfig,
     seed: u64,
@@ -250,7 +250,7 @@ fn a_merge_compaction_crashed_at_every_operation() {
     );
 }
 
-/// Phase 15 exit criterion 3: the same merge compaction of a column-primary table (column
+/// The same merge compaction of a column-primary table (column
 /// blocks of at most 16 entries or 256 bytes, so its runs have several blocks).
 #[test]
 fn a_column_merge_compaction_crashed_at_every_operation() {
@@ -280,7 +280,7 @@ fn a_column_merge_compaction_crashed_at_every_operation() {
     );
 }
 
-/// Phase 25a (review of A3–A4, L7): the column merge compaction of a level-0 run in which a
+/// The column merge compaction of a level-0 run in which a
 /// row's 40 versions (kept by a reader pinned through both flushes) continue across groups at
 /// `max_group_entries` = 16, crashed at every operation. The pin is released before the
 /// compaction, which reads the continuation through its cursor and drops the old versions.
@@ -373,7 +373,7 @@ fn a_gc_compaction_crashed_at_every_operation() {
         let (t, _) = e.create_table(table("t")).unwrap();
         e.checkpoint().unwrap();
         insert(&e, t, 0..20, "v0");
-        // Phase 26 (ADR-0037 rule 1): a level 1 under the level-0 run, so level 0 is not
+        // ADR-0037 rule 1: a level 1 under the level-0 run, so level 0 is not
         // merged into level 1 (`O = 0`) but rewritten in place.
         assert!(e.lsm_freeze(t).unwrap());
         assert!(e.lsm_flush(t).unwrap());
@@ -411,7 +411,7 @@ fn a_gc_compaction_crashed_at_every_operation() {
     );
 }
 
-/// Phase 26 (review of 26a/4): an intra-L0 merge (ADR-0037 rule 2) crashed at every operation.
+/// An intra-L0 merge (ADR-0037 rule 2) crashed at every operation.
 /// Three similar level-0 runs (updates and deletes) over a large level 1, below the byte rule:
 /// `lsm_compact` merges them into one level-0 run; every crash recovers the table's rows.
 #[test]
@@ -472,7 +472,7 @@ fn a_checkpoint_with_frozen_memtables_and_a_clean_table_crashed_at_every_operati
     checkpoint_with_frozen_memtables(RowStorage::Lsm);
 }
 
-/// Phase 15 exit criterion 3: the same checkpoint with a column-primary table.
+/// The same checkpoint with a column-primary table.
 #[test]
 fn a_column_checkpoint_with_frozen_memtables_crashed_at_every_operation() {
     checkpoint_with_frozen_memtables(RowStorage::Column);
@@ -550,7 +550,7 @@ fn a_lease_extension_under_compaction_crashed_at_every_operation() {
             let installs = e.checkpoint_stats().installs;
             let _ = e.lsm_compact(TableId::ZERO);
             let after = e.current_manifest();
-            // Phase 26: installs are counted (an appended edit keeps the number).
+            // Installs are counted (an appended edit keeps the number).
             manifests.set(e.checkpoint_stats().installs - installs);
             if after.next_file_id > before.next_file_id {
                 manifests.set(manifests.get() + 100);
@@ -617,8 +617,8 @@ fn a_mixed_checkpoint_crashed_at_every_operation() {
 
 /// The model differential suite on a mixed database: a reference engine's database (a
 /// full-state table with rows) reopened with tiny LSM settings, where the history's table is
-/// an LSM table; the same with `RowStorage::Column`, where it is a column-primary table (Phase
-/// 15); and the same base reopened with `RowStorage::Reference` fed the same history: all three
+/// an LSM table; the same with `RowStorage::Column`, where it is a column-primary table;
+/// and the same base reopened with `RowStorage::Reference` fed the same history: all three
 /// equal the model for every operation, each stores the history's table as configured, and the
 /// full-state table is untouched.
 #[test]
@@ -766,7 +766,7 @@ fn a_corrupt_run_block_fails_reads_compactions_and_builds() {
     assert!(!e.poisoned());
 }
 
-/// A run value corrupt under a valid block CRC (Phase 21 item 6: values decode lazily, so the
+/// A run value corrupt under a valid block CRC (values decode lazily, so the
 /// value's own checks run at access): point reads and `get_many` of its row return
 /// `StorageCorrupted` naming the run, every time, without poisoning the engine; other rows of
 /// the same block read; the compaction meeting it marks the tree corrupt, and a commit to the
@@ -865,7 +865,7 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
     }
 }
 
-/// Phase 21 item 7 (exit 5's deterministic counters, at the standard block size): rows loaded
+/// Deterministic block-touch counters at the standard block size: rows loaded
 /// in key order and flushed; on a cold cache a key range of 100 touches at most 10 blocks (its
 /// ≈ 100 rows lie in a few consecutive row blocks, read by one batched point read), and
 /// `get_many` of 100 sorted ids touches each needed block once, where 100 `get`s touch at

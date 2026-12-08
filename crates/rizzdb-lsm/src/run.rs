@@ -1,11 +1,11 @@
-//! Run files (`<id>.run`): the immutable sorted files of an LSM tree (Phase 13b spec, "Run
-//! file"; LevelDB `doc/table_format.md` without restart points and compression).
+//! Run files (`<id>.run`): the immutable sorted files of an LSM tree (LevelDB
+//! `doc/table_format.md` without restart points and compression for Format 0).
 //!
 //! All integers are little-endian. Layout:
 //!
 //! | Region | Layout |
 //! | --- | --- |
-//! | Header (32 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (0 raw entries; 3 prefix+LZ4 entries, ADR-0014; 2 row groups, `crate::group`; 1 is refused: G0) \| 2 bytes 0 \| `table: u32` \| `index: u32` (0 unless `tree = 3`) \| 4 bytes 0 |
+//! | Header (32 bytes) | File envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (0 raw entries; 3 prefix+LZ4 entries, ADR-0014; 2 row groups, `crate::group`; 1 is refused: G0) \| 2 bytes 0 \| `table: u32` \| `index: u32` (0 unless `tree = 3`) \| 4 bytes 0 |
 //! | Data blocks | consecutive; each `payload ‖ count_and_flags: u32 ‖ crc: u32` with `crc = crc32c(payload ‖ count_and_flags)` |
 //! | Index block | `count: u32` \| `count × u32` entry offsets \| per block `last_key: u32 len + bytes \| last_ts: u64 \| offset: u64 \| len: u32` |
 //! | Filter block | [`BloomFilter`] |
@@ -82,7 +82,7 @@ pub struct RunHandle {
     parallel_reads: bool,
 }
 
-/// Where a [`RunHandle`] reads its file from (Phase 65, ADR-0043).
+/// Where a [`RunHandle`] reads its file from (ADR-0043).
 enum RunFile {
     /// Its own open file (a handle without [`RunHandle::with_files`]).
     Own(Arc<dyn VfsReadFile>),

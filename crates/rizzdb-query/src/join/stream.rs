@@ -1,4 +1,4 @@
-//! Phase 62 (ISS-0034): a hash join whose probe side streams into its consumer.
+//! Hash join whose probe side streams into its consumer.
 //!
 //! An `Aggregate` over a `Join` used to materialize both inputs and the whole join result
 //! before folding it (the analytics "revenue by category" joined every `order_items` row:
@@ -34,8 +34,8 @@ pub(super) type Sink<'s> = dyn FnMut(Vec<Column>, usize) -> Result<()> + 's;
 ///
 /// The probe side is the larger table by the storage's row estimates; without estimates, the
 /// side not joined on its primary key (a fact table joined to a dimension), else the left. When
-/// the build side has at most [`KEY_LOOKUP_MAX_KEYS`] rows and the probe side is read by key
-/// (Phase 60), its rows are point reads of the build side's keys instead of a scan.
+/// the build side has at most [`KEY_LOOKUP_MAX_KEYS`] rows and the probe side is read by key,
+/// its rows are point reads of the build side's keys instead of a scan.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stream_join(
     reader: &impl Reader,
@@ -156,7 +156,7 @@ pub(super) fn stream_join(
             config.join_memory_budget,
         )
     })?;
-    // Phase 64 (ISS-0037): the build side's columns and table.
+    // Charge the build side's columns and table to the query memory pool.
     crate::budget::charge_checked(
         estimate_columnar_build_bytes(&build_cols, build_len) + build_len * 24,
     )?;

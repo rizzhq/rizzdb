@@ -1,5 +1,5 @@
-//! What a reader loads: an immutable view of one generation of the delta log (Phase 11 spec,
-//! "Delta log", reads; since Phase 25b the memtable of every LSM table, ADR-0035 decision 3).
+//! What a reader loads: an immutable view of one generation of the delta log, the memtable of
+//! every LSM table (ADR-0035 decision 3).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -150,11 +150,11 @@ impl DeltaRoot {
         next_merge(&self.runs, self.generation, policy)
     }
 
-    /// The newest entry of row `seq` with `ts ≤ at` (Phase 13b, the tri-state an LSM source
-    /// needs): `None` = no entry, `Some((t, None))` = a tombstone (the search stops in older
-    /// sources), `Some((t, Some(e)))` = entry `e` (see [`DeltaRoot::values`]). An absent row
-    /// costs one row-set test; else one pass over the tail (at most `tail_bound` entries) and
-    /// one binary search per run, newest first.
+    /// The newest entry of row `seq` with `ts ≤ at` (the tri-state an LSM source needs): `None`
+    /// = no entry, `Some((t, None))` = a tombstone (the search stops in older sources),
+    /// `Some((t, Some(e)))` = entry `e` (see [`DeltaRoot::values`]). An absent row costs one
+    /// row-set test; else one pass over the tail (at most `tail_bound` entries) and one binary
+    /// search per run, newest first.
     pub fn newest_at(&self, seq: u64, at: Timestamp) -> Option<(Timestamp, Option<u32>)> {
         if !self.rows.contains(seq) {
             return None;
@@ -192,7 +192,7 @@ impl DeltaRoot {
     }
 
     /// Column `c` of entry `entry` (a put of this root) as a value: what a columnar scan reads,
-    /// one column at a time (Phase 15).
+    /// one column at a time.
     pub fn value_of(&self, c: usize, entry: u32) -> Value {
         debug_assert!(self.put(entry as usize), "a value of a put");
         self.value(c, entry as usize)
@@ -235,13 +235,13 @@ impl DeltaRoot {
         DeltaCursor::new(self.clone(), after)
     }
 
-    /// Heap bytes of this root's structures (Phase 13b: counted against the write buffer): the
-    /// chunks, the arenas and their values, the runs, the tail and the row set. An estimate from
-    /// slot sizes and lengths, O(1) in the entries: per chunk 8 bytes per entry for `row` and
-    /// for `ts`, one bit array (`put`), and per column 8 bytes per entry plus a validity bit
-    /// array; per arena chunk one slot per entry; one run entry per entry; the row set's nodes
-    /// and pages. The writer's interning map is counted as one 32-byte slot per string. An empty
-    /// generation reports 0.
+    /// Heap bytes of this root's structures (counted against the write buffer): the chunks, the
+    /// arenas and their values, the runs, the tail and the row set. An estimate from slot sizes
+    /// and lengths, O(1) in the entries: per chunk 8 bytes per entry for `row` and for `ts`, one
+    /// bit array (`put`), and per column 8 bytes per entry plus a validity bit array; per arena
+    /// chunk one slot per entry; one run entry per entry; the row set's nodes and pages. The
+    /// writer's interning map is counted as one 32-byte slot per string. An empty generation
+    /// reports 0.
     pub fn heap_bytes(&self) -> usize {
         let ce = self.chunk_entries;
         let words = ce.div_ceil(64);
@@ -440,8 +440,8 @@ pub(super) mod tests {
         out
     }
 
-    /// Phase 13b item 3: `newest_at`, `values`, `versions_of` and `cursor` of `root` equal the
-    /// oracle `d` for every row and snapshot.
+    /// `newest_at`, `values`, `versions_of` and `cursor` of `root` equal the oracle `d` for
+    /// every row and snapshot.
     fn check_lsm_reads(root: &DeltaRoot, d: &DeltaStore, last: u64) -> Result<(), TestCaseError> {
         let chains: BTreeMap<u64, Vec<crate::memtable::oracle::DeltaVersion>> =
             d.versions().map(|(r, chain)| (r.sequence, chain)).collect();
@@ -526,11 +526,10 @@ pub(super) mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 64, ..rizzdb_seed::proptest_config() })]
 
-        /// Phase 11 exit criterion 3 and Phase 13b item 3 (Phase 25b: the reads of the LSM
-        /// memtable, the segment merge deleted): the delta log answers every read like the
-        /// oracle on random histories with seals and tiered run merges at random points
-        /// (installed at once, later, or never), for every row and snapshot, from the final
-        /// root and from roots loaded earlier; `heap_bytes` grows with the log.
+        /// The delta log answers every LSM memtable read like the oracle on random histories
+        /// with seals and tiered run merges at random points (installed at once, later, or
+        /// never), for every row and snapshot, from the final root and from roots loaded
+        /// earlier; `heap_bytes` grows with the log.
         #[test]
         fn delta_log_equals_the_oracle(
             chunk_entries in 1usize..=8,
@@ -601,10 +600,9 @@ pub(super) mod tests {
         assert!(h >= floor && h <= 4 * floor, "{h} vs {floor}");
     }
 
-    /// Phase 29a item 5 (review of `9867e73`): `heap_bytes` pinned exactly for small shapes,
-    /// from the documented formula, so an accounting change cannot pass unnoticed. Tombstones
-    /// only (no arena chunks, no value bytes); 64 entries per chunk (one bit-array word) and the
-    /// five columns of `schema()`.
+    /// `heap_bytes` pinned exactly for small shapes, from the documented formula, so an
+    /// accounting change cannot pass unnoticed. Tombstones only (no arena chunks, no value
+    /// bytes); 64 entries per chunk (one bit-array word) and the five columns of `schema()`.
     #[test]
     fn heap_bytes_is_exact_for_small_shapes() {
         use crate::memtable::log::{INNER_BYTES, PAGE_BYTES};
@@ -907,8 +905,8 @@ pub(super) mod tests {
     }
 }
 
-/// Loom smoke model of the `crate::memtable::sync` shim (the publication models drive these types from
-/// `rizzdb-txn`, Phase 11 items 6 and 7).
+/// Loom smoke model of the `crate::memtable::sync` shim (the full publication models drive these
+/// types from `rizzdb-txn`).
 #[cfg(all(test, loom))]
 mod loom_tests {
     use std::sync::Arc;
@@ -950,14 +948,12 @@ mod loom_tests {
         });
     }
 
-    /// `RowSet` publication (bisect fix, 2026-11-03; model strengthened by its review): the
-    /// writer appends row 1, publishes root R, then appends rows 2 (row 1's page) and 130 (a new
-    /// page and, under loom, a new root that grows the tree by a level) after the publication. A
-    /// reader takes a root from the mutex while the writer may still be appending and reads
-    /// rows 1, 2 and 130 (out of order too): the empty root holds none of them; R holds row 1's
-    /// value and no entry of rows 2 and 130, even when it sees the bits, pages and nodes the
-    /// writer set after it (Phase 25b: read by `newest_at`, the fetch over segment rows
-    /// deleted).
+    /// `RowSet` publication: the writer appends row 1, publishes root R, then appends rows 2
+    /// (row 1's page) and 130 (a new page and, under loom, a new root that grows the tree by a
+    /// level) after the publication. A reader takes a root from the mutex while the writer may
+    /// still be appending and reads rows 1, 2 and 130 (out of order too) via `newest_at`: the
+    /// empty root holds none of them; R holds row 1's value and no entry of rows 2 and 130,
+    /// even when it sees the bits, pages and nodes the writer set after it.
     #[test]
     fn loom_reads_see_the_row_set_of_their_root() {
         let mut builder = loom::model::Builder::new();

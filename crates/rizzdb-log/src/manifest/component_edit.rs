@@ -10,10 +10,10 @@ use super::{
 };
 use crate::files::FileId;
 
-/// How a checkpoint (or a 13b flush or compaction) changes one table's entry. Edits, not whole
-/// entries: 13b's flushes and compactions install the same table's entry while a checkpoint
+/// How a checkpoint (or an LSM flush or compaction) changes one table's entry. Edits, not whole
+/// entries: LSM flushes and compactions install the same table's entry while a checkpoint
 /// writes files, and applying an edit to the entry current at install time never undoes their
-/// installs (Phase 13a spec, "Authority trait").
+/// installs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComponentEdit {
     /// Full-state: the new entry (only checkpoints write full-state files).
@@ -38,10 +38,9 @@ pub enum ComponentEdit {
     /// `live_bytes` = the given value; below it (a newer flush install already moved them)
     /// the three are kept, which requires every run to be skipped.
     AddL0Runs {
-        /// New runs with their trees, oldest first per tree (Phase 23 item 6a: one list over
-        /// the table's trees).
+        /// New runs with their trees, oldest first per tree (one list over the table's trees).
         runs: Vec<(LsmTreeKind, RunRef)>,
-        /// Phase 23: the table's index trees and their states when the edit was made. If `ts`
+        /// The table's index trees and their states when the edit was made. If `ts`
         /// is at or above the entry's `replay_from` they become the entry's
         /// ([`LsmEntry::merge_indexes`]) before the runs are added; an older edit (a newer
         /// install already raised `replay_from`) leaves them.
@@ -53,7 +52,7 @@ pub enum ComponentEdit {
         /// The authority's live bytes at `ts`.
         live_bytes: u64,
     },
-    /// Phase 23 (ADR-0030 decision 3): an existing LSM entry only; index `index`'s backfill
+    /// An existing LSM entry only (ADR-0030 decision 3): index `index`'s backfill
     /// runs become its tree's last level, and its state `Backfilled`. The tree must exist in
     /// the entry with an empty last level, the runs must be sorted and disjoint, and their
     /// timestamps at or below `replay_from` (the component rules).
@@ -88,7 +87,7 @@ pub enum LsmTreeKind {
     Rows,
     /// The key tree (primary key → `RowId`).
     Keys,
-    /// Phase 23: an ordered index's tree (`tuple ‖ RowId → RowId`).
+    /// An ordered index's tree (`tuple ‖ RowId → RowId`).
     Index(IndexId),
 }
 

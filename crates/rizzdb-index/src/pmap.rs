@@ -1,4 +1,4 @@
-//! Persistent ordered map (Phase 11 spec, "Index on a persistent root"): a B+tree of fanout
+//! Persistent ordered map: a B+tree of fanout
 //! 16 (non-root nodes hold 8–16 entries) whose nodes are shared through `Arc`. Cloning a map is
 //! O(1); a mutation copies only the shared nodes on its path (`Arc::make_mut`), plus at most
 //! one sibling per level when a removal rebalances. Copies are counted (`copies`) for the
@@ -250,7 +250,7 @@ pub struct PMap<K, V> {
 }
 
 impl<K, V> PMap<K, V> {
-    /// Heap bytes of the map's nodes (Phase 14 `representation_bytes`): per node its `Arc`
+    /// Heap bytes of the map's nodes (for `representation_bytes`): per node its `Arc`
     /// allocation (two counters and the node) and its key and value (or child) vectors by
     /// capacity, so the entries' inline sizes are counted; their own heap is not. A node shared
     /// with another map is counted in both. O(nodes).
@@ -512,7 +512,7 @@ impl<'a, K: Ord, V> Iterator for Range<'a, K, V> {
 
 #[cfg(all(test, not(loom)))]
 impl<K: Ord + Clone + fmt::Debug, V: Clone> PMap<K, V> {
-    /// Asserts the structural invariants (Phase 11 spec, test plan): keys strictly sorted
+    /// Asserts the structural invariants: keys strictly sorted
     /// within and across nodes, separators correct, every non-root node between
     /// `MIN_ENTRIES` and `MAX_ENTRIES` entries, the root within its own bounds, uniform leaf
     /// depth, and the cached `len` equal to the number of entries.
@@ -740,8 +740,7 @@ mod tests {
         #![proptest_config(ProptestConfig { cases: 64, ..rizzdb_seed::proptest_config() })]
 
         /// `PMap` equals `BTreeMap` on random operation sequences, with the structural
-        /// invariants checked after every operation (Phase 11 spec, test plan; exit
-        /// criterion 4).
+        /// invariants checked after every operation.
         #[test]
         fn matches_btreemap(ops in ops()) {
             let mut m = PMap::new();

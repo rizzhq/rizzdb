@@ -1,19 +1,19 @@
-//! The published data readers own: one index root and its positions (Phase 24b,
-//! ADR-0033), and the bit helpers that write a position's bitmaps.
+//! The published data readers own: one index root and its positions (ADR-0033), and the bit
+//! helpers that write a position's bitmaps.
 
 use rizzdb_core::{Timestamp, Value};
 
 use crate::pbitmap::PBitmap;
 use crate::pmap::PMap;
 
-/// One position's state in a root (Phase 24b, ADR-0033 decision 2): its bitmaps, D and D's
-/// timestamp order, as one index's were before.
+/// One position's state in a root (ADR-0033 decision 2): its bitmaps, D and D's timestamp
+/// order.
 #[derive(Clone, Default)]
 pub struct PositionRoot {
     /// Code (value, or band of a banded position) → `RowId.sequence` of every row that may
     /// hold it at a covered snapshot (superset, ADR-0008).
     pub bitmaps: PMap<Value, PBitmap>,
-    /// D (Phase 7c): rows whose bits may be inexact for some covered snapshot; every row
+    /// D: rows whose bits may be inexact for some covered snapshot; every row
     /// outside D has exactly the bit of its visible code.
     pub dirty: PBitmap,
     /// D by the last commit that touched each row: prune batches (rows last touched at or
@@ -26,9 +26,9 @@ impl PositionRoot {
     /// inline), per value its bitmap ([`PBitmap::heap_bytes`]); D and its timestamp map's
     /// nodes. One pass over the value map, the chunk maps and the nodes: O(values + chunks),
     /// no lock. A value's string is not counted here: the key shares its `Arc` with the
-    /// writer's interned value, which `IndexWriter::tables_bytes` counts (code review of
-    /// item 5b, L3: it was counted twice). A string the index shares with rows held in memory
-    /// (the reference authority's) is still counted, so the figure is an upper bound there.
+    /// writer's interned value, which `IndexWriter::tables_bytes` counts (avoiding double
+    /// counting). A string the index shares with rows held in memory (the reference authority's)
+    /// is still counted, so the figure is an upper bound there.
     pub(crate) fn heap_bytes_inner(&self) -> usize {
         let bitmaps: usize = self.bitmaps.iter().map(|(_, b)| b.heap_bytes()).sum();
         self.bitmaps.node_bytes()
@@ -37,17 +37,17 @@ impl PositionRoot {
             + self.dirty_by_ts.node_bytes()
     }
 
-    /// **Test support** (review of item 7, F2): the position's heap bytes (`heap_bytes_inner`,
-    /// which `IndexRoot::heap_bytes` sums), for the tests of the estimate.
+    /// **Test support**: the position's heap bytes (`heap_bytes_inner`, which
+    /// `IndexRoot::heap_bytes` sums), for the tests of the estimate.
     #[cfg(feature = "testing")]
     pub fn heap_bytes(&self) -> usize {
         self.heap_bytes_inner()
     }
 }
 
-/// What readers load: one index state, published by one commit or prune install. Phase 24b
-/// (ADR-0033): one root for every position of the index, so a capture is one load; `lower`
-/// and `rows` are index-wide.
+/// What readers load: one index state, published by one commit or prune install (ADR-0033):
+/// one root for every position of the index, so a capture is one load; `lower` and `rows`
+/// are index-wide.
 #[derive(Clone)]
 pub struct IndexRoot {
     /// The positions' states, in the definition's order (a `std` `Arc`: plain shared data,
@@ -67,8 +67,8 @@ impl Default for IndexRoot {
 }
 
 impl IndexRoot {
-    /// **Test support** (review of item 7, F2): a root of `positions` empty positions at
-    /// `lower` (`empty_inner`, which the writer and the exact roots build from).
+    /// **Test support**: a root of `positions` empty positions at `lower` (`empty_inner`, which
+    /// the writer and the exact roots build from).
     #[cfg(feature = "testing")]
     pub fn empty(positions: usize, lower: Timestamp) -> Self {
         Self::empty_inner(positions, lower)
@@ -89,7 +89,7 @@ impl IndexRoot {
         &self.positions[p]
     }
 
-    /// Heap bytes of the root (estimate, Phase 14 `representation_bytes`): the positions
+    /// Heap bytes of the root (estimate, for `representation_bytes`): the positions
     /// slice's allocation and the sum of its positions' (`PositionRoot::heap_bytes_inner`).
     pub fn heap_bytes(&self) -> usize {
         self.positions.len() * std::mem::size_of::<PositionRoot>()

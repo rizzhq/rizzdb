@@ -1,7 +1,7 @@
-//! Phase 15 work item 1b: column-format runs (exit criterion 1, run part). Random row-tree
-//! entry sets round-trip through the column writer and reader (cursors, point reads, lazy rows,
-//! raw blocks and their keys, zones); every truncation and every bit flip is rejected; the
-//! block format must match the run (rule C1); 13b entries runs are unaffected.
+//! Column-format runs: random row-tree entry sets round-trip through the column writer and
+//! reader (cursors, point reads, lazy rows, raw blocks and their keys, zones); every truncation
+//! and every bit flip is rejected; the block format must match the run (rule C1); entries runs
+//! are unaffected.
 
 #![allow(clippy::unwrap_used)]
 
@@ -161,8 +161,8 @@ proptest! {
             let raw = h.read_raw(b).unwrap();
             let keys = raw.decode_keys().unwrap();
             h.check_keys(b, &keys).unwrap();
-            // Phase 25a: a group passes `group_entries` only by its last sequence (it splits
-            // between sequences).
+            // A group passes `group_entries` only by its last sequence (it splits between
+            // sequences).
             let n = keys.sequences.len();
             if n > max_entries {
                 let last = keys.sequences[n - 1];
@@ -421,11 +421,10 @@ fn read_raw_peeks_the_cache() {
     assert_eq!(cache.stats().inserts, before.inserts);
 }
 
-/// Code review of items 1a–1b, amended by Phase 16: a run whose `schema_columns` is below the
-/// format's (written before an `ADD COLUMN`) holds rows of its own slots and opens under the
-/// longer format; one above the format's is rejected at open (C13); a row wider than the
-/// run's slots is rejected by the writer. `push_value` writes the same bytes as `push` of the
-/// encoded rows.
+/// A run whose `schema_columns` is below the format's (written before an `ADD COLUMN`) holds
+/// rows of its own slots and opens under the longer format; one above the format's is rejected
+/// at open (C13); a row wider than the run's slots is rejected by the writer. `push_value`
+/// writes the same bytes as `push` of the encoded rows.
 #[test]
 fn schema_columns_and_push_value() {
     let vfs = SimVfs::new(1);
@@ -481,10 +480,9 @@ fn schema_columns_and_push_value() {
     assert_eq!(content(&vfs), data, "push_value = push of the encoded rows");
 }
 
-/// Phase 16 (spec, "Column format"): a run written across an `ADD COLUMN` (rows of two slot
-/// counts) closes a block at each change of slot count; every block holds its rows' count
-/// (C2: at most the run's), its zone entry has that count (C11), and the rows read back as
-/// stored (short rows short).
+/// A run written across an `ADD COLUMN` (rows of two slot counts) closes a block at each change
+/// of slot count; every block holds its rows' count (C2: at most the run's), its zone entry has
+/// that count (C11), and the rows read back as stored (short rows short).
 #[test]
 fn a_run_holds_blocks_of_two_slot_counts() {
     let vfs = SimVfs::new(2);

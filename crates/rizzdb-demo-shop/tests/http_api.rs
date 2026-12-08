@@ -279,7 +279,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
         None,
     );
     assert_eq!(st, 200);
-    // Phase 63: the full-text match restricts the bitmap facet request itself.
+    // The full-text match restricts the bitmap facet request itself.
     assert_eq!(vs["facet_path"], "FTS+Bitmap");
     assert!(vs["total"].as_u64().unwrap() > 0);
     // The total is exact: the brand counts add up to it (one brand per product).
@@ -321,7 +321,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
     );
 
     // A search that names a category finds it in the products' full-text indexed `tags`
-    // ("laptop" is in no product name; Phase 63: plurals are stemmed).
+    // ("laptop" is in no product name; plurals are stemmed).
     let (st, v_cat) = http_json(
         &mut reader,
         &mut writer,

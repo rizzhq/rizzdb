@@ -1,5 +1,5 @@
-//! The per-run Bloom filter (Phase 13b spec, "Run file", Bloom filter; LevelDB
-//! `util/bloom.cc`: double hashing, `k = bits_per_key × ln 2`, `k` stored in the filter).
+//! The per-run Bloom filter (LevelDB `util/bloom.cc`: double hashing, `k = bits_per_key × ln 2`,
+//! `k` stored in the filter).
 //!
 //! Persisted layout (the run's filter block): `k: u8 | bits: u64 (a multiple of 64, ≥ 64) |
 //! bits / 64 words u64`, little-endian. A key's hash is `h = xxh64(key, 0)`, `h1 = h as u32`,

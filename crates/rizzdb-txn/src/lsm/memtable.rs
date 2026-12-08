@@ -14,7 +14,7 @@ use super::LsmEnv;
 use super::{LsmAuthority, SchemaSnapshot, Sources, Tokened};
 
 /// The active memtable's writers (commit section only): the row tree's delta log and one key
-/// log per key-form tree, the key tree first (Phase 23 item 6a: the table's trees are a list).
+/// log per key-form tree, the key tree first (the table's trees are stored as a list).
 pub(super) struct MemWriter {
     pub(super) rows: DeltaWriter,
     pub(super) logs: Vec<(Tree, KeyLogWriter)>,
@@ -85,7 +85,7 @@ impl MemRoot {
 /// A frozen memtable: immutable, flushed oldest first.
 pub(crate) struct Frozen {
     pub(super) mem: MemRoot,
-    /// Phase 16: the schema current at the freeze (every row of the memtable is at or below
+    /// The schema current at the freeze (every row of the memtable is at or below
     /// its definition); the flush writes with it.
     pub(super) schema: std::sync::Arc<SchemaSnapshot>,
     /// Every commit of the table at or below it is in this or an older memtable.
@@ -226,7 +226,7 @@ impl LsmAuthority {
     }
 
     /// A drained commit-section step (the caller holds the commit mutex): freezes the active
-    /// memtable at `at` (the section's `visible_ts`, at or above `applied`; Phase 21 P7) if it
+    /// memtable at `at` (the section's `visible_ts`, at or above `applied`) if it
     /// is non-empty. Returns whether it froze. The callers take `at` from
     /// `EngineInner::drained_visible_ts`, which asserts the drain: replay would skip a
     /// sequenced, unpublished commit at or below a later freeze point.

@@ -1,10 +1,9 @@
-//! Phase 14 work item 5b: representation files written by checkpoints. `CheckpointStats`
+//! Representation files written by checkpoints (ADR-0035). `CheckpointStats`
 //! counts the bytes of every index file (and the system and table files) exactly
 //! as they are on disk while two threads commit; `Engine::representation_bytes` reports the
-//! attached representations. Content equality (exit criterion 2) is checked here after every
+//! attached representations. Content equality is checked here after every
 //! checkpoint with concurrent commits, in `checkpoint.rs` (randomized histories, commits
-//! interleaved with the writes) and in `persisted_decisions.rs`. Phase 25b (ADR-0035): the
-//! second representation is a bitmap index on `s` in place of the projection.
+//! interleaved with the writes) and in `persisted_decisions.rs`.
 
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)] // test threads commit
 
@@ -193,8 +192,8 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
     );
 }
 
-/// `Engine::representation_bytes`: zero without representations, the index part once both
-/// indexes are attached (Phase 25b: the projection's segment and delta parts are deleted).
+/// `Engine::representation_bytes`: zero without representations, and reports the index bytes
+/// once both indexes are attached.
 #[test]
 fn representation_bytes_report_the_attached_representations() {
     let e = Engine::create(

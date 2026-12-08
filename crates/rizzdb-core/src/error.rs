@@ -23,8 +23,8 @@ pub enum Error {
         /// Table of the insert.
         table: TableId,
     },
-    /// Phase 23 (ADR-0029 decision 4): a write's non-NULL tuple of a unique ordered index is
-    /// held by another visible row in the transaction's overlaid view.
+    /// A write's non-NULL tuple of a unique ordered index is held by another visible row in the
+    /// transaction's overlaid view (ADR-0029 decision 4).
     #[error("duplicate tuple of unique index {index} in table {table}")]
     UniqueViolation {
         /// Table of the write.
@@ -179,8 +179,7 @@ pub enum Error {
         reason: String,
     },
     /// A block or meta region of an LSM run failed its CRC or decode, or a key-tree entry has
-    /// no row (Phase 13b spec, "Fallible reads and errors"). Permanent: the same read fails
-    /// again. It never poisons the engine.
+    /// no row. Permanent: the same read fails again. It never poisons the engine.
     #[error("storage corrupted in {file} at offset {offset}: {reason}")]
     StorageCorrupted {
         /// The run file (or the table, for a missing row).
@@ -191,10 +190,9 @@ pub enum Error {
         reason: String,
     },
     /// A commit waited `stall_timeout` for a write stall of an LSM table to clear (too many
-    /// frozen memtables or L0 runs, or the write buffer full; Phase 13b spec, "Storage tasks,
-    /// stalls and the flushing rule"). Raised by `Txn::commit` before the commit section:
-    /// nothing was written and nothing is poisoned; `commit` consumed the transaction, so a
-    /// retry runs the work again in a new transaction (as after `WriteConflict`).
+    /// frozen memtables or L0 runs, or the write buffer full). Raised by `Txn::commit` before the
+    /// commit section: nothing was written and nothing is poisoned; `commit` consumed the
+    /// transaction, so a retry runs the work again in a new transaction (as after `WriteConflict`).
     #[error(
         "write stalled on table {table}: {reason}{}",
         cause.as_ref().map(|c| format!("; cause: {c}")).unwrap_or_default()
@@ -204,9 +202,9 @@ pub enum Error {
         table: TableId,
         /// Which stall rule held.
         reason: String,
-        /// Phase 30b (ADR-0042 decision 4): the error of the background task that failed to
-        /// clear the stall (the stalled table's storage task, else the checkpoint task, else
-        /// the committer's last failed help step); `None` when the stall is plain load.
+        /// The error of the background task that failed to clear the stall (the stalled table's
+        /// storage task, else the checkpoint task, else the committer's last failed help step;
+        /// ADR-0042 decision 4); `None` when the stall is plain load.
         cause: Option<Box<Error>>,
     },
     /// WAL segments with valid frames exist, but no valid manifest.
@@ -245,34 +243,34 @@ pub enum Error {
     #[error("database already exists")]
     DatabaseExists,
     /// `create` found a file that no interrupted `create` writes, or an entry that is no
-    /// regular file (Phase 30a item 2, ADR-0038 amendment): the directory is not a database
-    /// and not empty. Nothing was removed.
+    /// regular file (ADR-0038 amendment): the directory is not a database and not empty. Nothing
+    /// was removed.
     #[error("directory not empty: {name} is not a file of an interrupted create")]
     DirectoryNotEmpty {
         /// The first such name, in listing order (files first).
         name: String,
     },
-    /// Another engine holds the directory's lock (Phase 26, ADR-0038): in this process or in
-    /// another one. Nothing in the directory was touched.
+    /// Another engine holds the directory's lock (ADR-0038): in this process or in another one.
+    /// Nothing in the directory was touched.
     #[error("database locked: {message}")]
     DatabaseLocked {
         /// Which directory, and by what the lock is held if known.
         message: String,
     },
-    /// The engine was closed (Phase 26, ADR-0039 decision 3): its `Engine` handle dropped.
-    /// A session's `begin*`, every commit and every storage step after the close return it;
-    /// nothing was written.
+    /// The engine was closed (ADR-0039 decision 3): its `Engine` handle dropped. A session's
+    /// `begin*`, every commit and every storage step after the close return it; nothing was
+    /// written.
     #[error("the engine is closed")]
     Closed,
-    /// The operation is not supported by the table's authority (Phase 8: updates and deletes
-    /// on the append-only columnar test authority). Raised at operation time; nothing reaches
-    /// the commit.
+    /// The operation is not supported by the table's authority (e.g. updates and deletes on the
+    /// append-only columnar test authority). Raised at operation time; nothing reaches the
+    /// commit.
     #[error("unsupported: {message}")]
     Unsupported {
         /// What is not supported.
         message: String,
     },
-    /// Phase 33: a query operator (such as a hash join build side) exceeded its memory budget.
+    /// A query operator (such as a hash join build side) exceeded its memory budget.
     #[error("memory budget exceeded: {used} bytes > {budget} bytes")]
     MemoryBudgetExceeded {
         /// Bytes required so far.
@@ -280,10 +278,10 @@ pub enum Error {
         /// Configured budget in bytes.
         budget: usize,
     },
-    /// Phase 29a: a file of a format this binary does not read, older or newer (ADR-0018 and
-    /// 0036 as amended: one check per kind, on the format byte; an older format is never a
-    /// fallback and never a leftover). The file itself was not modified. (For
-    /// [`FormatKind::RecordPayload`], recovery may already have extended the manifest's lease.)
+    /// A file of a format this binary does not read, older or newer (ADR-0018 and ADR-0036 as
+    /// amended: one check per kind, on the format byte; an older format is never a fallback and
+    /// never a leftover). The file itself was not modified. (For [`FormatKind::RecordPayload`],
+    /// recovery may already have extended the manifest's lease.)
     #[error("{file}: {kind} format {found}, this binary reads format {expected} only")]
     UnsupportedFormat {
         /// The file.
@@ -299,18 +297,17 @@ pub enum Error {
     /// operation time; nothing is buffered.
     #[error("write in a read-only transaction")]
     ReadOnlyTransaction,
-    /// Phase 16 (ADR-0020): the commit of a writer whose snapshot predates an `ADD COLUMN` or
-    /// `DROP COLUMN` of a table it wrote; the application retries. Phase 30a item 6: also
-    /// `rizzdb_query::run` of a retained plan, in a read or a write, made under another
-    /// definition of its table than the one at the reader's snapshot (a column added, dropped
-    /// or renamed since); the application plans again.
+    /// The commit of a writer whose snapshot predates an `ADD COLUMN` or `DROP COLUMN` of a
+    /// table it wrote (ADR-0020); the application retries. Also `rizzdb_query::run` of a
+    /// retained plan, in a read or a write, made under another definition of its table than the
+    /// one at the reader's snapshot (a column added, dropped or renamed since); the application
+    /// plans again.
     #[error("table {table} changed shape since the snapshot or the plan")]
     SchemaChanged {
         /// The table.
         table: TableId,
     },
-    /// Phase 16: `DROP COLUMN` of a column an index references (Phase 25b: projections are
-    /// retired, ADR-0035).
+    /// `DROP COLUMN` of a column an index references (projections are retired, ADR-0035).
     #[error("column {column} of table {table} is used by an index")]
     ColumnInUse {
         /// The table.
@@ -318,8 +315,8 @@ pub enum Error {
         /// The column.
         column: ColumnId,
     },
-    /// Phase 30b (review D2): a step of a background task panicked, which ended the task;
-    /// recorded as the task's background error, which no later step clears.
+    /// A step of a background task panicked, which ended the task; recorded as the task's
+    /// background error, which no later step clears.
     #[error("a background task panicked: {message}")]
     TaskPanicked {
         /// The panic's message.
@@ -327,16 +324,16 @@ pub enum Error {
     },
 }
 
-/// A physical access path (Phase 6 spec, "Execution").
+/// A physical access path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AccessPath {
     /// The row store.
     Row,
     /// A secondary index (bitmap or ordered).
     Index,
-    /// Phase 15: the table authority's columnar scan (`Txn::scan_table_columns`); what the
-    /// planner uses for column-primary tables, and forceable on every table. Phase 25b (ADR
-    /// 0035): the projection path `Column` is deleted; this is the one columnar path.
+    /// The table authority's columnar scan (`Txn::scan_table_columns`); what the planner uses
+    /// for column-primary tables, and forceable on every table (ADR-0035: this is the one
+    /// columnar path).
     TableColumns,
 }
 
@@ -372,8 +369,8 @@ pub enum ConflictTarget {
     /// A row holding a key this transaction inserted has a newer committed version (the
     /// encoded key; [`Key::display`] with the table's definition renders it, ADR-0025).
     Key(Key),
-    /// Phase 23 (ADR-0029 decision 4): a row holding a tuple of a unique index that this
-    /// transaction takes has a newer committed version (the tuple's encoded prefix).
+    /// A row holding a tuple of a unique index that this transaction takes has a newer
+    /// committed version (the tuple's encoded prefix; ADR-0029 decision 4).
     IndexKey {
         /// The unique index.
         index: crate::IndexId,

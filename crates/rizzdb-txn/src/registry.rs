@@ -1,5 +1,4 @@
-//! Snapshot pins and the two horizons (ADR-0006 as amended by ADR-0017; Phase 10 spec,
-//! "Snapshot registry v2").
+//! Snapshot pins and the two horizons (ADR-0006 as amended by ADR-0017).
 //!
 //! Every pin has a kind (read-write, read-only, maintenance) and a creation time from the
 //! engine's clock. The **conflict horizon** is the oldest read-write pin (or `visible_ts`), the
@@ -70,8 +69,8 @@ pub struct PinAges {
     pub checkpoint: PinAge,
 }
 
-/// Liveness of a pin, shared by the pin and its registry entry (Phase 10 spec, "Snapshot
-/// registry v2"). Set once, under the registry lock, when the pin is excluded.
+/// Liveness of a pin, shared by the pin and its registry entry. Set once, under the registry
+/// lock, when the pin is excluded.
 #[derive(Debug, Default)]
 pub(crate) struct PinState {
     /// Set (Release) after `horizon`; read with Acquire.
@@ -192,7 +191,7 @@ pub struct SnapshotRegistry {
     expirations: std::sync::atomic::AtomicU64,
     /// Read-only pins revoked over budget.
     revocations: std::sync::atomic::AtomicU64,
-    /// Phase 30b (ADR-0042 decision 3): pins released (dropped), for the GC task's due rule.
+    /// Pins released (dropped), for the GC task's due rule (ADR-0042 decision 3).
     releases: std::sync::atomic::AtomicU64,
     /// Lock statistics of the owning engine (disabled for a standalone registry).
     locks: std::sync::Arc<LockStats>,
@@ -200,7 +199,7 @@ pub struct SnapshotRegistry {
 
 /// Keeps a snapshot pinned until dropped or excluded (an expired read-write pin, a revoked
 /// read-only pin). An excluded pin counts in neither horizon; its owner's reads fail with
-/// `SnapshotTooOld` (the read guard, Phase 10 spec).
+/// `SnapshotTooOld` (the read guard).
 #[derive(Debug)]
 pub struct SnapshotPin {
     ts: Timestamp,
@@ -234,7 +233,7 @@ impl SnapshotPin {
     }
 
     /// `Ok` while the pin is live, else `SnapshotTooOld` with the horizon stored at the
-    /// exclusion. Both ends of the read guard (Phase 10 spec, "Liveness of a snapshot").
+    /// exclusion. Used at both ends of the read guard.
     pub fn check_live(&self) -> Result<()> {
         if !self.excluded() {
             return Ok(());
@@ -488,7 +487,7 @@ impl SnapshotRegistry {
         )
     }
 
-    /// Pins released so far (Phase 30b: the GC task runs after a release).
+    /// Pins released so far (the GC task runs after a release).
     pub fn releases(&self) -> u64 {
         self.releases.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -853,8 +852,8 @@ mod loom_tests {
 
     /// (a) A pin that stays registered is never below a horizon computed concurrently with it:
     /// either the horizon came first (it was `visible_ts`, and the pin loads a value at least as
-    /// large) or the pin came first (the horizon is at most the pin). Extended (Phase 10) with
-    /// an expired read-write pin the concurrent `horizons()` excludes.
+    /// large) or the pin came first (the horizon is at most the pin), including when an expired
+    /// read-write pin is concurrently excluded by `horizons()`.
     #[test]
     fn loom_pin_never_below_concurrent_horizon() {
         model(|| {

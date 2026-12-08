@@ -1,4 +1,4 @@
-//! Phase 14 work item 8, exit criterion 5: a `SimVfs` crash at every operation index of a
+//! `SimVfs` crash at every operation index of a
 //! checkpoint that writes two index files, of a checkpoint that turns a representation
 //! `rebuild-required`, of a checkpoint that raises the representations' `replay_from` without
 //! writing, and of a recovery that loads both files, replays a tail,
@@ -7,8 +7,7 @@
 //! rows), loads exactly the representations the durable manifest persisted, never falls back
 //! for a file check, a read error, a replay panic or error or a settle read error, and the
 //! representations answer forced queries like the row store; the next recovery that writes a
-//! manifest leaves exactly the referenced files. Phase 25b (ADR-0035): the second
-//! representation is a bitmap index `J (k)` in place of the projection `P (k, v)`.
+//! manifest leaves exactly the referenced files (ADR-0035).
 
 #![allow(clippy::unwrap_used)]
 
@@ -445,13 +444,11 @@ fn a_recovery_loading_replaying_settling_repersisting_crashed_at_every_operation
     );
 }
 
-/// Exit criterion 9 (regression part): a database as Phase 13b wrote it — every derived
-/// entry kind 4 (`rebuild-required`), a WAL tail after the checkpoint — opens, rebuilds both
-/// representations through the handover (reason "rebuild-required"), its next checkpoint
-/// persists them (kind 5), and a reopen loads them. The fixture is written by this engine with
-/// the representations not yet attached at the checkpoint, which installs exactly the 13b
-/// entries (the kind 4 codec is unchanged since 13b; item 3's manifest tests decode a 13b
-/// manifest unchanged).
+/// A database with every derived entry kind 4 (`rebuild-required`) and a WAL tail after the
+/// checkpoint opens, rebuilds both representations through the handover (reason
+/// "rebuild-required"), persists them (kind 5) at its next checkpoint, and loads them on
+/// reopen. The fixture is written with the representations not yet attached at the checkpoint,
+/// installing kind 4 entries.
 #[test]
 fn a_13b_database_rebuilds_then_persists_its_representations() {
     let vfs = SimVfs::new(5);

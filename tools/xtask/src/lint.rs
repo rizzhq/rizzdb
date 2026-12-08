@@ -1200,8 +1200,7 @@ impl Lint<'_> {
 }
 
 impl Lint<'_> {
-    /// References name what exists, and code cites history no more than before
-    /// ([`crate::refs`]).
+    /// References name what exists, and Rust code does not cite history ([`crate::refs`]).
     fn references(&self) -> Res<()> {
         let known = crate::refs::Known::read(self.root)?;
         let dangling = |src: &Source| -> BTreeSet<usize> {
@@ -1223,16 +1222,16 @@ impl Lint<'_> {
             p.extension().is_some_and(|e| e == "md") && !p.starts_with(&archive)
         })?;
         docs.extend(["README.md", "AGENTS.md"].map(|f| self.root.join(f)));
-        let (mut report, mut history) = (Vec::new(), 0);
+        let (mut report, mut history) = (Vec::new(), Vec::new());
         for path in code.iter().chain(&docs) {
             let src = Source::text(self.root, path)?;
             report.extend(dangling(&src).into_iter().map(|l| src.report(l)));
             if is_rust(path) {
-                history += src
-                    .lines
-                    .iter()
-                    .map(|l| crate::refs::history_refs(l))
-                    .sum::<usize>();
+                history.extend(
+                    (1..=src.lines.len())
+                        .filter(|&l| crate::refs::history_refs(&src.lines[l - 1]) > 0)
+                        .map(|l| src.report(l)),
+                );
             }
         }
         if !report.is_empty() {
@@ -1242,19 +1241,14 @@ impl Lint<'_> {
                 report.join("\n")
             ));
         }
-        let limit = crate::refs::HISTORY_REFS;
-        if history > limit {
+        if !history.is_empty() {
             return Err(format!(
-                "{history} 'Phase N' and 'ISS-XXXX' references in Rust under crates/ and tests/, above {limit}: a comment cites the decision (ADR-NNNN) or rule, not the issue or phase that wrote it (docs/development-process.md#identifiers)"
-            ));
-        }
-        if history < limit {
-            return Err(format!(
-                "{history} 'Phase N' and 'ISS-XXXX' references in Rust under crates/ and tests/, below {limit}: lower HISTORY_REFS in tools/xtask/src/refs.rs to {history}"
+                "'Phase N' or 'ISS-XXXX' reference in Rust under crates/ or tests/ (a comment cites the decision (ADR-NNNN) or rule, not the issue or phase that wrote it; docs/development-process.md#identifiers):\n{}",
+                history.join("\n")
             ));
         }
         println!(
-            "check-disallowed: references ok ({} files, {}; history references {history}; fixture: {fixture} flagged)",
+            "check-disallowed: references ok ({} files, {}; fixture: {fixture} flagged)",
             code.len() + docs.len(),
             known.summary()
         );

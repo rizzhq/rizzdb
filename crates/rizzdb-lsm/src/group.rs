@@ -1,7 +1,6 @@
-//! Row groups of run format 2 (Phase 25 spec, "Data formats" and "Writing a group"; ADR-0034
-//! decisions 1–3; item A4): the row tree of a column-primary table is a sequence of groups,
-//! each a run of chunks with one CRC per chunk, described by one directory entry in the run's
-//! meta region.
+//! Row groups of run format 2 (ADR-0034 decisions 1–3): the row tree of a column-primary table
+//! is a sequence of groups, each a run of chunks with one CRC per chunk, described by one
+//! directory entry in the run's meta region.
 //!
 //! ```text
 //! group g (at index entry g's offset, len bytes; len = Σ chunk_len):
@@ -17,7 +16,7 @@
 //!     flags u8 (bit 0 clean, bit 1 continues, bit 2 continued; bits 3–7 zero)
 //!     min_ts u64 | max_ts u64 | slots u16
 //!     (3 + slots) × chunk_len u32
-//!     zone entry: per zoned slot c < slots, Phase 15's Zone (nulls, flags, min, max)
+//!     zone entry: per zoned slot c < slots, Zone (nulls, flags, min, max)
 //! ```
 //!
 //! A group splits only between sequences, except when its entries reach `max_group_entries`
@@ -66,11 +65,11 @@ pub struct GroupMeta {
     pub min_ts: Timestamp,
     /// The largest timestamp.
     pub max_ts: Timestamp,
-    /// Slots the group holds (≤ the run's: Phase 16).
+    /// Slots the group holds (≤ the run's).
     pub slots: u16,
     /// Each chunk's byte length, CRC included: sequences, timestamps, kinds (0 if clean), slots.
     pub chunk_lens: Box<[u32]>,
-    /// One zone per zoned slot (Phase 15's `Zone`, Json excluded).
+    /// One zone per zoned slot (`Zone`, Json excluded).
     pub zones: Box<[Zone]>,
 }
 
@@ -620,12 +619,12 @@ pub enum Close {
     Continuation,
 }
 
-/// Builds one group: entries in entry order, typed per slot; the deterministic estimate of the
-/// spec's "Writing a group" (finding M7; keys at their FOR widths, R2-H3).
+/// Builds one group: entries in entry order, typed per slot, with a deterministic size estimate
+/// (keys at their FOR widths).
 #[derive(Debug)]
 pub struct GroupBuilder {
     specs: Arc<[ColumnSpec]>,
-    /// Phase 16: the group's slot count, fixed by its first put.
+    /// The group's slot count, fixed by its first put.
     s: Option<usize>,
     sequences: Vec<u64>,
     ts: Vec<u64>,
@@ -634,7 +633,7 @@ pub struct GroupBuilder {
     slots: Vec<Column>,
     continues: bool,
     /// Running estimate state: the key arrays' extremes (so the estimate is O(slots), not
-    /// O(entries); review of A3–A4, H1), distinct sequences, a tombstone or version seen.
+    /// O(entries)), distinct sequences, and whether a tombstone or version was seen.
     seq_min: u64,
     seq_max: u64,
     ts_min: u64,
@@ -644,14 +643,14 @@ pub struct GroupBuilder {
     i64_range: Vec<Option<(u64, u64)>>,
     text_bytes: Vec<usize>,
     nonnull: Vec<usize>,
-    /// Item A6b ([`GroupBuilder::last_sequence_bytes`]): the first entry of the last sequence,
+    /// Tracking for [`GroupBuilder::last_sequence_bytes`]: the first entry of the last sequence,
     /// and the puts, text bytes and non-NULL counts before it.
     last_start: usize,
     last_puts: usize,
     last_text_bytes: Vec<usize>,
     last_nonnull: Vec<usize>,
     /// Debug builds: the units of work [`GroupBuilder::estimate`] has done, one per entry or
-    /// slot it visits (`group_estimate_is_constant_per_entry`; review of A3–A4, H1).
+    /// slot it visits (`group_estimate_is_constant_per_entry`).
     #[cfg(debug_assertions)]
     estimate_work: std::sync::atomic::AtomicU64,
 }
@@ -751,11 +750,10 @@ impl GroupBuilder {
         est
     }
 
-    /// `L` of the scan's memory bound (Phase 25 spec, "Scan memory is bounded"; item A6b): the
-    /// encoded bytes of the group's last sequence, as the estimate counts them at the group's
-    /// current widths (its entries' sequences and timestamps, its kinds bits, its puts' values
-    /// and validity). A group closes only between sequences, so a long last sequence carries
-    /// it past `group_bytes` by about this much. O(slots).
+    /// `L` of the scan's memory bound: the encoded bytes of the group's last sequence, as the
+    /// estimate counts them at the group's current widths (its entries' sequences and timestamps,
+    /// its kinds bits, its puts' values and validity). A group closes only between sequences, so a
+    /// long last sequence carries it past `group_bytes` by about this much. O(slots).
     pub fn last_sequence_bytes(&self) -> usize {
         let n = self.len();
         if n == 0 {
@@ -805,10 +803,10 @@ impl GroupBuilder {
     }
 
     /// Where an entry of `sequence` (a put of `width` values, or a tombstone) goes under
-    /// `bounds` (the spec's "Closing a group"): a boundary close before a new sequence at
-    /// `group_entries`, at the estimate's `group_bytes` or at `max_group_entries`; a
-    /// continuation inside a sequence at `max_group_entries`. Phase 16: a group's puts have one
-    /// width, so a put of another width also closes it (a continuation inside a sequence).
+    /// `bounds`: a boundary close before a new sequence at `group_entries`, at the estimate's
+    /// `group_bytes` or at `max_group_entries`; a continuation inside a sequence at
+    /// `max_group_entries`. A group's puts have one width, so a put of another width also closes
+    /// it (a continuation inside a sequence).
     pub fn close_before(&self, sequence: u64, width: Option<usize>, bounds: &GroupBounds) -> Close {
         if self.is_empty() {
             return Close::No;
@@ -886,10 +884,10 @@ impl GroupBuilder {
         Ok(())
     }
 
-    /// [`GroupBuilder::push`] of put `j` of a decoded group's `columns` (a compaction's copy
-    /// by index, finding M1): each value is copied with `Column::push_from`, no `Row` built;
-    /// the slots in `nulled` are written as NULL (Phase 16 data removal). The columns must be
-    /// of this run's slot types (a format's slots only append).
+    /// [`GroupBuilder::push`] of put `j` of a decoded group's `columns` (a compaction's copy by
+    /// index): each value is copied with `Column::push_from`, no `Row` built; the slots in
+    /// `nulled` are written as NULL (dropped-column data removal). The columns must be of this
+    /// run's slot types (a format's slots only append).
     ///
     /// # Errors
     ///

@@ -1,6 +1,6 @@
 //! The types every table storage shares (ADR-0013, ADR-0024): the applied mutation, the checkpoint
-//! ticket and files, the retained values of an index prune (Phase 29c: defined with the index
-//! code, re-exported here), and the full-state durability
+//! ticket and files, the retained values of an index prune (defined with the index code,
+//! re-exported here), and the full-state durability
 //! helpers of the reference and columnar tables. The traits themselves are in `table.rs`
 //! ([`crate::TableReader`], [`crate::ApplySink`], [`crate::DurableComponent`], [`crate::Gc`]).
 //! They replace `Authority`, the single trait of ADR-0013.
@@ -16,13 +16,13 @@ use rizzdb_log::{Checkpointer, MutationOp, RowMutation, Vfs};
 
 use rizzdb_base::locks::{WORK_BOUND, rank};
 
-/// Phase 29c (B4): defined beside the index code that consumes them (the keep-sets and the
-/// ordered deltas); the storage traits and the storages keep naming them here.
+/// Defined beside the index code that consumes them (the keep-sets and the ordered deltas);
+/// the storage traits and the storages keep naming them here.
 pub use crate::index::{RetainedBatch, RetainedValues};
 pub use rizzdb_index::ordered::IndexDelta;
 
-/// One mutation as applied, with what the engine knows about the version it supersedes
-/// (Phase 13a spec, "Authority trait") and, from Phase 22, its full after-image.
+/// One mutation as applied, with what the engine knows about the version it supersedes and
+/// its full after-image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Applied<'a> {
     /// The mutation.
@@ -35,9 +35,9 @@ pub struct Applied<'a> {
     /// (`row_len`) and its primary key. Exact: first-committer-wins guarantees the version the
     /// transaction read at `read_ts` is the one it supersedes (computed in `Txn::prepare`).
     pub prev: Option<Prev<'a>>,
-    /// Phase 23 (ADR-0029 decision 5): the write's changes to its table's ordered indexes, in
-    /// index-id order; empty for a table without ordered indexes and for a write that keeps
-    /// every indexed tuple.
+    /// The write's changes to its table's ordered indexes (ADR-0029 decision 5), in index-id
+    /// order; empty for a table without ordered indexes and for a write that keeps every
+    /// indexed tuple.
     pub index: &'a [IndexDelta],
 }
 
@@ -97,14 +97,14 @@ pub struct CheckpointTicket {
     /// A mutation was applied after the component's `replay_from`, or
     /// [`crate::DurableComponent::needs_write`]: the checkpoint must write the table's files.
     pub dirty: bool,
-    /// Opaque to the engine; the authority's own capture identity (full-state authorities:
-    /// 0; 13b: the frozen memtable).
+    /// Opaque to the engine; the authority's own capture identity (full-state authorities: 0;
+    /// LSM: the frozen memtable).
     pub token: u64,
     /// The component's active memtable holds commits at or below `C` that only the WAL has
-    /// (Phase 13b work item 9: a checkpoint does not force the flush of a small LSM memtable).
-    /// The checkpoint must not raise its `replay_from` to `C`: a clean ticket is carried
-    /// forward unchanged, and a dirty one's `write_checkpoint` returns an edit that keeps it.
-    /// Full-state authorities: always `false`.
+    /// (a checkpoint does not force the flush of a small LSM memtable). The checkpoint must
+    /// not raise its `replay_from` to `C`: a clean ticket is carried forward unchanged, and a
+    /// dirty one's `write_checkpoint` returns an edit that keeps it. Full-state authorities:
+    /// always `false`.
     pub keeps_wal: bool,
 }
 
@@ -129,7 +129,7 @@ impl std::fmt::Debug for ComponentFiles<'_> {
 }
 
 /// Locks the manifest mutex (rank 6). Debug builds assert that no commit, store or authority
-/// lock is held (review 13a-8: an `allocate` may write a lease-extension manifest).
+/// lock is held (an `allocate` may write a lease-extension manifest).
 pub(crate) fn lock_manifest(
     manifest: &std::sync::Mutex<Checkpointer>,
 ) -> (
@@ -163,8 +163,8 @@ impl<'a> ComponentFiles<'a> {
 
     /// The next file id (a short hold of the manifest mutex; may write a lease-extension
     /// manifest). Never call it with a store or authority lock held (asserted in debug
-    /// builds). The id is recorded as created by this checkpoint, as a file of `kind` (Phase
-    /// 26: a failed attempt retires it by name).
+    /// builds). The id is recorded as created by this checkpoint, as a file of `kind` (a
+    /// failed attempt retires it by name).
     ///
     /// # Errors
     ///
@@ -176,9 +176,9 @@ impl<'a> ComponentFiles<'a> {
         Ok(id)
     }
 
-    /// The manifest mutex, for an LSM authority's flushes inside `write_checkpoint` (Phase 13b):
-    /// they allocate and install through it themselves, so their runs are never recorded as
-    /// this checkpoint's files (review of 13b item 1, finding 3).
+    /// The manifest mutex, for an LSM authority's flushes inside `write_checkpoint`: they
+    /// allocate and install through it themselves, so their runs are never recorded as this
+    /// checkpoint's files.
     pub(crate) fn manifest(&self) -> &'a std::sync::Mutex<Checkpointer> {
         self.manifest
     }
@@ -212,11 +212,10 @@ impl<'a> ComponentFiles<'a> {
     }
 }
 
-/// The durability state every full-state authority keeps (Phase 13a spec, "Dirty
-/// tracking"): its installed component and the timestamp of the last applied mutation. The
-/// component cell is a mutex of rank 7 held O(1) (read by the capture in the commit section,
-/// replaced by `installed` under the manifest mutex); not a publication protocol, so plain
-/// `std` types also under loom.
+/// The durability state every full-state authority keeps: its installed component and the
+/// timestamp of the last applied mutation. The component cell is a mutex of rank 7 held O(1)
+/// (read by the capture in the commit section, replaced by `installed` under the manifest
+/// mutex); not a publication protocol, so plain `std` types also under loom.
 #[derive(Debug, Default)]
 pub(crate) struct FullStateDurability {
     component: std::sync::Mutex<Option<TableComponent>>,
@@ -258,8 +257,7 @@ impl FullStateDurability {
         self.cell().0.clone()
     }
 
-    /// No entry, or a full-state entry without a file (review 13a-2; since the P0 upgrade was
-    /// removed in Phase 19 no recovered entry lacks one, but the entry type keeps the case).
+    /// No entry, or a full-state entry without a file.
     pub(crate) fn needs_write(&self) -> bool {
         Self::entry_needs_write(self.cell().0.as_ref())
     }
@@ -320,7 +318,7 @@ pub(crate) fn write_full_state(
             next_sequence: ticket.next_sequence,
         },
     )?;
-    // Phase 21: fed by one scan cursor (its chunks resume where the last one ended).
+    // Fed by one scan cursor (its chunks resume where the last one ended).
     let mut cursor = authority.scan(
         pin_ts,
         crate::table::RowIdRange::all(),
@@ -365,7 +363,7 @@ pub(crate) fn retained_cost(examined: usize, work: usize, len: usize, max: usize
     }
 }
 
-/// Asserts (debug builds) that the commit section does not read an authority (Phase 10 spec).
+/// Asserts (debug builds) that the commit section does not read an authority.
 pub(crate) fn assert_outside_commit_section() {
     debug_assert!(
         !rizzdb_base::locks::in_commit_section(),

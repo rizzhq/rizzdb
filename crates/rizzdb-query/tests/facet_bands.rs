@@ -1,4 +1,4 @@
-//! Phase 24b item 8 (exit 3): the query layer over positions and bands. A column resolves to
+//! The query layer over bitmap positions and bands. A column resolves to
 //! the lowest `(index, position)` that holds it unbanded, and a banded position never answers a
 //! raw predicate. `select_bands` and `count_bands` resolve to the lowest banded position and
 //! give equal counts on the `Bitmap`, `Fetch` and `Scan` paths, which equal an oracle with its
@@ -408,12 +408,12 @@ macro_rules! on_storages {
     )*};
 }
 
-/// Phase 26a item 3: the master seed of the fixed set over which
+/// The master seed of the fixed set over which
 /// `band_queries_equal_the_oracle_on_every_path` counts band queries answered on every path
 /// (any constant).
 const BAND_COVERAGE_MASTER: u64 = 0x24b8;
 
-/// Phase 26a item 3: a seed whose history has only 4 band queries answered on every path (2
+/// A seed whose history has only 4 band queries answered on every path (2
 /// queries, each at two snapshots; the other band queries have a residual filter or a raw
 /// `stock`, which `Bitmap` refuses by design). It failed the coverage count when that was
 /// asserted per random seed; it stays as a correctness case, not counted.
@@ -423,11 +423,10 @@ const FEW_BAND_QUERIES_SEED: u64 = 6_110_734_199_245_701_133;
 /// snapshot, the current one and with own writes; every path equals the oracle, and band
 /// queries are answered by all three paths.
 ///
-/// Phase 26a item 3: how many band queries all three paths answer depends on the generated
-/// queries (2,000 seeds: 6 to 52 per seed, one seed 4), so it is asserted over a fixed seed
-/// set only (as Phase 24 item 1's coverage), the same on every run. Random seeds and
-/// [`FEW_BAND_QUERIES_SEED`] are checked against the oracle, not counted. With `RIZZDB_SEED`
-/// only that seed runs, without the count.
+/// How many band queries all three paths answer depends on the generated queries (2,000 seeds:
+/// 6 to 52 per seed, one seed 4), so it is asserted over a fixed seed set only, the same on
+/// every run. Random seeds and [`FEW_BAND_QUERIES_SEED`] are checked against the oracle, not
+/// counted. With `RIZZDB_SEED` only that seed runs, without the count.
 fn band_queries_equal_the_oracle_on_every_path(storage: RowStorage) {
     let fixed = rizzdb_model::seed::fixed_seeds(3, BAND_COVERAGE_MASTER);
     let counted: std::collections::BTreeSet<u64> = fixed.iter().copied().collect();

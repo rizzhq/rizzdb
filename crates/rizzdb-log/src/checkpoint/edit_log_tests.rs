@@ -1,5 +1,5 @@
-//! The edit log's install, roll and cleanup rules (Phase 26 item 26a/3; test plan, exit 1 and
-//! exit 2's `cleanup_removes_manifests_first`), on the checkpointer with synthetic files.
+//! The edit log's install, roll and cleanup rules (including `cleanup_removes_manifests_first`),
+//! on the checkpointer with synthetic files.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

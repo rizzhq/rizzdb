@@ -22,7 +22,7 @@ pub(crate) struct LsmEnv {
     pub vfs: std::sync::Arc<dyn Vfs>,
     pub retire: RetireQueue,
     pub cache: std::sync::Arc<BlockCache>,
-    /// Phase 65 (ADR-0043): the open run files, at most `LsmConfig::max_open_runs`.
+    /// Open run files, at most `LsmConfig::max_open_runs` (ADR-0043).
     pub files: std::sync::Arc<RunFiles>,
     pub clock: std::sync::Arc<dyn Clock>,
     /// `EngineConfig::rebuild_backoff`: the first retry delay after a failed flush or
@@ -40,8 +40,8 @@ pub(crate) struct LsmEnv {
     /// and installs record positions from it, and a checkpoint freezes a memtable once its table
     /// holds back half of `checkpoint_wal_bytes` (work item 9).
     pub wal: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicU64>>,
-    /// Phase 20 (ADR-0023 decision 3's rule: nothing persisted may cover a timestamp above
-    /// `durable_ts`): makes every commit up to a timestamp durable (`Engine::sync` of the
+    /// ADR-0023 decision 3 (nothing persisted may cover a timestamp above `durable_ts`): makes
+    /// every commit up to a timestamp durable (`Engine::sync` of the
     /// engine that owns this environment), set once the engine starts. A memtable frozen by
     /// an apply at an `Async` commit's timestamp is flushed with that timestamp as its
     /// table's `replay_from`, so the flush first makes it durable. Unset (recovery, tests):

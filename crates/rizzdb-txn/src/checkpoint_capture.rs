@@ -1,6 +1,6 @@
-//! Checkpoints (Phase 19 split of `lib.rs`): the runtime checkpoint and its capture in the
-//! commit section, the component writes and the install, the derived-file checks, and the
-//! test probes of the capture and the chunk reads.
+//! Checkpoints: the runtime checkpoint and its capture in the commit section, the component
+//! writes and the install, the derived-file checks, and the test probes of the capture and the
+//! chunk reads.
 
 use rizzdb_core::{Error, Result, TableId, Timestamp};
 #[cfg(feature = "testing")]
@@ -21,8 +21,7 @@ use rizzdb_base::locks::ranked;
 use rizzdb_base::sync::Ordering;
 use rizzdb_index::persist::{CapturedRep, RepCapture};
 
-/// Which checkpoint a capture belongs to (Phase 14 decision table, code review of item 5b,
-/// M1).
+/// Which checkpoint a capture belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckpointKind {
     /// `Engine::checkpoint`, the checkpoint task.
@@ -35,34 +34,32 @@ pub(crate) enum CheckpointKind {
 }
 
 impl EngineInner {
-    /// Writes a checkpoint of the committed state (Phase 13a spec, "Engine checkpoint",
-    /// amending Phase 10's protocol): under the checkpoint-run mutex, the commit section is
-    /// held only to capture the header, the catalog history, a maintenance pin at `C =
-    /// visible_ts` and one O(1) ticket per table; then the system file and the files of every
-    /// **dirty** table are written outside every engine lock (rows read from the pin in chunks
-    /// of at most `work_batch` per authority hold; ids from short holds of the manifest mutex);
-    /// the install, under the manifest mutex, applies each table's edit to its current entry
-    /// (clean tables are carried forward: their files kept, `replay_from` raised to `C`, except
-    /// LSM tables whose small active memtable the checkpoint keeps in the WAL, Phase 13b work
-    /// item 9: their entry is unchanged, so a reopen replays their memtable — at most about
+    /// Writes a checkpoint of the committed state: under the checkpoint-run mutex, the commit
+    /// section is held only to capture the header, the catalog history, a maintenance pin at
+    /// `C = visible_ts` and one O(1) ticket per table; then the system file and the files of
+    /// every **dirty** table are written outside every engine lock (rows read from the pin in
+    /// chunks of at most `work_batch` per authority hold; ids from short holds of the manifest
+    /// mutex); the install, under the manifest mutex, applies each table's edit to its current
+    /// entry (clean tables are carried forward: their files kept, `replay_from` raised to `C`,
+    /// except LSM tables whose small active memtable the checkpoint keeps in the WAL: their
+    /// entry is unchanged, so a reopen replays their memtable — at most about
     /// `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL with the checkpoint task, plus a
     /// segment, the frames appended during a checkpoint and those in flight when the WAL
-    /// position is read; Phase 26's WAL-retention rule freezes a memtable whose first entry is
+    /// position is read; the WAL-retention rule freezes a memtable whose first entry is
     /// `checkpoint_wal_bytes` of WAL old, ADR-0037; [`Self::checkpoint_flushing`] flushes every
-    /// memtable). Every bitmap index of the catalog at `C` gets its
-    /// derived entry by the Phase 14 decision table ("Checkpoint decisions"): an attached one
-    /// is written at `C` from its root, raised to `C` (its table unchanged since the entry) or
-    /// kept (changed, holding back less than `max(checkpoint_wal_bytes / 2, F)` of WAL); one
-    /// not attached at the capture becomes `rebuild-required` and releases the WAL it held
-    /// (Phase 14 invariant P2). A no-op when the current manifest is at `C`, no table is dirty
-    /// and no derived entry would change. An error leaves the engine usable and the previous
-    /// manifest in force (ADR-0012); the files the attempt created are retired. A checkpoint
-    /// entry point (Phase 26, `crate::close`): `Closed` after the close, and one in flight at
-    /// the close finishes before the WAL is sealed.
+    /// memtable). Every bitmap index of the catalog at `C` gets its derived entry: an attached
+    /// one is written at `C` from its root, raised to `C` (its table unchanged since the entry)
+    /// or kept (changed, holding back less than `max(checkpoint_wal_bytes / 2, F)` of WAL);
+    /// one not attached at the capture becomes `rebuild-required` and releases the WAL it held.
+    /// A no-op when the current manifest is at `C`, no table is dirty and no derived entry
+    /// would change. An error leaves the engine usable and the previous manifest in force
+    /// (ADR-0012); the files the attempt created are retired. A checkpoint entry point
+    /// (`crate::close`): `Closed` after the close, and one in flight at the close finishes
+    /// before the WAL is sealed.
     pub fn checkpoint(&self) -> Result<()> {
         let _gate = self.close.enter()?;
         let done = self.checkpoint_run_with(false);
-        // Phase 30b (wake points): what the checkpoint froze or installed.
+        // Wake storage tasks for what the checkpoint froze or installed.
         self.wake_storage_news();
         done
     }
@@ -94,43 +91,42 @@ impl EngineInner {
 
     /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one
     /// maintenance-priority commit-section step each), so the checkpoint flushes them all, and
-    /// that writes every changed attached index (Phase 14 decision table): without
-    /// concurrent commits every component's `replay_from` reaches the checkpoint (a
-    /// representation not attached at the capture becomes `rebuild-required`, which holds no
-    /// WAL) and a reopen right after it replays nothing from the WAL. Commits that land between a
-    /// table's freeze and the checkpoint's capture go to a new active memtable, which the
-    /// checkpoint may keep in the WAL like a plain one (rule A; code review of item 9, L1), so
-    /// under concurrent commits it bounds the replay as a plain checkpoint does, from the
-    /// freeze on. A plain checkpoint keeps small memtables in the WAL
-    /// (Phase 13b work item 9; a reopen then replays at most about `1.5 ×
-    /// LsmConfig::checkpoint_wal_bytes` of WAL for them, which the WAL-retention rule bounds
-    /// by volume; ADR-0037). Afterwards every LSM tree without traffic counts as idle until
-    /// its next flush, write or idle push-down from level 0, so a quiet tree's tombstone-heavy
-    /// level 0 is pushed down by the next storage steps without the volume interval and the
-    /// cost limit, once per call (ADR-0037 rule 4; spec note 70).
+    /// that writes every changed attached index: without concurrent commits every component's
+    /// `replay_from` reaches the checkpoint (a representation not attached at the capture
+    /// becomes `rebuild-required`, which holds no WAL) and a reopen right after it replays
+    /// nothing from the WAL. Commits that land between a table's freeze and the checkpoint's
+    /// capture go to a new active memtable, which the checkpoint may keep in the WAL like a
+    /// plain one, so under concurrent commits it bounds the replay as a plain checkpoint does,
+    /// from the freeze on. A plain checkpoint keeps small memtables in the WAL (a reopen then
+    /// replays at most about `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL for them, which the
+    /// WAL-retention rule bounds by volume; ADR-0037). Afterwards every LSM tree without
+    /// traffic counts as idle until its next flush, write or idle push-down from level 0, so a
+    /// quiet tree's tombstone-heavy level 0 is pushed down by the next storage steps without
+    /// the volume interval and the cost limit, once per call (ADR-0037 rule 4).
     ///
     /// # Errors
     ///
-    /// `Poisoned` if the engine is poisoned; `Closed` after the engine's close (Phase 26: a
-    /// checkpoint entry point); the checkpoint's errors.
+    /// `Poisoned` if the engine is poisoned; `Closed` after the engine's close (a checkpoint
+    /// entry point); the checkpoint's errors.
     pub fn checkpoint_flushing(&self) -> Result<()> {
         let _gate = self.close.enter()?;
         for lsm in self.storage_tables() {
             let Some(section) = self.maintenance_section() else {
                 return Err(Error::Poisoned);
             };
-            // Drained: the freeze point is the section's `visible_ts` (P7).
+            // Drained: the freeze point is the section's `visible_ts`.
             lsm.freeze_at(self.drained_visible_ts(&section));
         }
         self.checkpoint_run_with(true)?;
-        // Spec note 70 (ADR-0037 rule 4): an explicit flushing checkpoint marks the quiet trees
-        // idle, so the next storage step may push their tombstone-heavy level 0 down (its own
-        // flushes just reset the volume mark). The index build's checkpoint (`build.rs`) counts
-        // too: it is rare (an install waiting for a table entry or `replay_from`), and costs at
-        // most one push-down per quiet tree.
+        // ADR-0037 rule 4: an explicit flushing checkpoint marks the quiet trees idle, so the
+        // next storage step may push their tombstone-heavy level 0 down (its own flushes just
+        // reset the volume mark). The index build's checkpoint (`build.rs`) counts too: it is
+        // rare (an install waiting for a table entry or `replay_from`), and costs at most one
+        // push-down per quiet tree.
         for lsm in self.storage_tables() {
             lsm.mark_explicit_idle();
-            // Phase 30b (wake points): the frozen memtables, and a push-down the mark allows.
+            // Wake the table's storage task for the frozen memtables and any push-down the
+            // idle mark allows.
             lsm.take_news();
             self.wake_task(crate::StorageTask::Table(lsm.table()));
         }
@@ -141,7 +137,7 @@ impl EngineInner {
     /// mutex is free and `still_needed` holds under it; `None` when skipped. A held mutex
     /// means a checkpoint is running (it, or the next one, names the runs; the helper waits on
     /// storage progress instead), possibly on this very thread (a checkpoint hook's commit),
-    /// so the helper never waits for it (agent code review of item 7).
+    /// so the helper never waits for it.
     pub(crate) fn try_checkpoint(&self, still_needed: impl FnOnce() -> bool) -> Option<Result<()>> {
         let run = match self.checkpoint.checkpoint_run.try_lock() {
             Ok(g) => g,
@@ -163,10 +159,10 @@ impl EngineInner {
 
     /// [`Self::checkpoint`] with the checkpoint-run mutex held (asserted in debug builds:
     /// the mutex is held, by this caller since it is not reentrant). A failed run restores the
-    /// WAL mark its capture moved, so the checkpoint task's volume rule stays due (Phase 30a
-    /// item 26; the mutex keeps any other capture from moving the mark meanwhile). A
-    /// successful run, of any kind, clears the checkpoint task's recorded failure and its
-    /// backoff (review of 30b, D1: the task may find nothing due afterwards); the returned
+    /// WAL mark its capture moved, so the checkpoint task's volume rule stays due (the mutex
+    /// keeps any other capture from moving the mark meanwhile). A successful run, of any kind,
+    /// clears the checkpoint task's recorded failure and its backoff (the task may find
+    /// nothing due afterwards); the returned
     /// [`Event::TaskRecovered`](crate::Event::TaskRecovered) is for the caller to send once
     /// the mutex is released.
     pub(crate) fn checkpoint_holding_run(
@@ -208,9 +204,8 @@ impl EngineInner {
         {
             let (mut manifest, _rank) = lock_manifest(&self.checkpoint.manifest);
             let current = manifest.current();
-            // P0 rule, extended by 13a step 3 and Phase 14 ("No-op rule"): a checkpoint at an
-            // unchanged state is a no-op; a representation that attached since the manifest
-            // is written even without commits.
+            // No-op rule: a checkpoint at an unchanged state is a no-op; a representation that
+            // attached since the manifest is written even without commits.
             if current.checkpoint_ts == capture.header.visible_ts
                 && current.system.file.is_some()
                 && capture.tables.iter().all(|t| !t.ticket.dirty)
@@ -219,8 +214,8 @@ impl EngineInner {
                     .iter()
                     .all(|r| derived_unchanged(r, current, capture.header.visible_ts))
             {
-                // Phase 25a (review of A1–A2, M2): frozen orphans of a quiet reopen wait for
-                // an install; with nothing else to install, a copy of the current manifest.
+                // Frozen orphans of a quiet reopen wait for an install; with nothing else to
+                // install, write a copy of the current manifest.
                 return manifest.install_for_deferred();
             }
         }
@@ -244,9 +239,9 @@ impl EngineInner {
 
     /// Checkpoint step 2 (commit section, O(tables + representations + catalog), no I/O and no
     /// row work): the header, the catalog history, the pin, one ticket per table and one
-    /// decision per bitmap index of the header (Phase 14 spec, "Checkpoint
-    /// decisions": the attached writers are the ones in `section.sync`; per representation one
-    /// root clone, one epoch load and the `RepPersist` and last-mutation loads).
+    /// decision per bitmap index of the header (the attached writers are the ones in
+    /// `section.sync`; per representation one root clone, one epoch load and the `RepPersist`
+    /// and last-mutation loads).
     fn capture_checkpoint(&self, kind: CheckpointKind) -> Result<CheckpointCapture> {
         let flushing = kind == CheckpointKind::Flushing;
         #[cfg(feature = "testing")]
@@ -295,13 +290,13 @@ impl EngineInner {
                 CapturedTable { id, table, ticket }
             })
             .collect::<Vec<_>>();
-        // Phase 23: representations only (bitmap indexes; Phase 25b: no projections).
+        // Representations only (bitmap indexes).
         let reps = header
             .bitmap_indexes()
             .map(|(&i, (def, _))| (RepId::Index(i), def.table))
             .map(|(rep, table)| {
                 let key = rizzdb_index::persist::rep_key(rep);
-                // Decide first; only a `Write` takes the root (code review of item 5a, L2).
+                // Decide first; only a `Write` takes the root.
                 let attached = section.sync.get(rep).filter(|w| w.persists()).map(|w| {
                     let control = w.control();
                     (w, control.epoch(), control.persist.clone())
@@ -377,8 +372,7 @@ impl EngineInner {
     }
 
     /// **Test only:** the steps of the last checkpoint capture in the commit section, one per
-    /// table and one per index (Phase 14 exit criterion 8: O(tables +
-    /// representations), no row work).
+    /// table and one per index (O(tables + representations), no row work).
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn checkpoint_capture_steps(&self) -> u64 {
@@ -388,9 +382,9 @@ impl EngineInner {
     }
 
     /// **Test only:** sets a probe that the checkpoint capture calls with `true` right after
-    /// it entered the commit section and with `false` right before it leaves it (Phase 14
-    /// exit criterion 8: `tests/capture_bound.rs` counts the capture's allocations with it).
-    /// The probe runs under the commit section: it must not take engine locks.
+    /// it entered the commit section and with `false` right before it leaves it
+    /// (`tests/capture_bound.rs` counts the capture's allocations with it). The probe runs
+    /// under the commit section: it must not take engine locks.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_capture_probe(&self, probe: Option<CaptureProbe>) {
@@ -398,7 +392,7 @@ impl EngineInner {
     }
 
     /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
-    /// `max_buffered`; Phase 13a exit criteria 2 and 9). Takes the manifest mutex.
+    /// `max_buffered`). Takes the manifest mutex.
     pub fn checkpoint_stats(&self) -> CheckpointStats {
         *lock_manifest(&self.checkpoint.manifest).0.stats()
     }
@@ -412,7 +406,7 @@ impl EngineInner {
     }
 
     /// **Test only:** closes the manifest's edit log, so the next install rolls to a new
-    /// manifest file (Phase 26; the fault tests of the roll path).
+    /// manifest file (used by fault tests of the roll path).
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn close_manifest_log(&self) {
@@ -455,8 +449,8 @@ impl EngineInner {
     }
 
     /// **Test only:** sets a hook that runs before every checkpoint chunk read, with the
-    /// checkpoint mutex held and no other engine lock (Phase 10 spec, checkpoint interleaving
-    /// tests: the hook may commit).
+    /// checkpoint mutex held and no other engine lock (checkpoint interleaving tests: the hook
+    /// may commit).
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_checkpoint_hook(&self, hook: Option<CheckpointHook>) {
@@ -470,9 +464,9 @@ impl EngineInner {
 
 #[cfg(feature = "testing")]
 impl EngineInner {
-    /// **Test only** (Phase 30a item 11): sets a probe that the checkpoint task's step runs
-    /// after its due and backoff checks, before it takes the checkpoint-run mutex, with no
-    /// engine lock held (the probe may checkpoint and commit).
+    /// **Test only:** sets a probe that the checkpoint task's step runs after its due and
+    /// backoff checks, before it takes the checkpoint-run mutex, with no engine lock held (the
+    /// probe may checkpoint and commit).
     #[doc(hidden)]
     pub fn set_checkpoint_step_probe(&self, probe: Option<CheckpointHook>) {
         *self
@@ -529,7 +523,7 @@ pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 
 /// Checkpoint steps 4–6 (the runtime checkpoint and recovery's re-persist): write the system
 /// file, the dirty tables' files and the files of the representations decided `Write`, sync
-/// the directory, install the next manifest (derived entries by the decisions, Phase 14), then
+/// the directory, install the next manifest (derived entries by the decisions), then
 /// (manifest mutex still held) `installed` for every table, each representation's
 /// `RepPersist` set to describe its installed entry, retire the replaced files and clean up.
 /// On an error the files this attempt created are retired, the previous manifest stays in
@@ -553,13 +547,13 @@ pub(crate) fn write_and_install(
         &mut attempt.files,
         &mut attempt.installed,
     )
-    // `attempt` drops here: unless the manifest was installed, its files are retired (an
-    // error, or a panic unwinding through a write; code review of item 5b, L1).
+    // `attempt` drops here: unless the manifest was installed, its files are retired (on an
+    // error or a panic unwinding through a write).
 }
 
 /// The files of one checkpoint attempt, retired when it ends without an installed manifest
 /// (an error or a panic mid-write), so they do not stay on disk as orphans until the next
-/// recovery's scan (code review of item 5b, L1).
+/// recovery's scan.
 struct Attempt<'a> {
     queue: rizzdb_log::checkpoint::RetireQueue,
     files: ComponentFiles<'a>,
@@ -605,8 +599,8 @@ fn install_capture(
             t.table.durable.write_checkpoint(&t.ticket, pin_ts, files)?,
         );
     }
-    // Phase 14 "Write": outside every engine lock but the manifest mutex's short `allocate`
-    // holds; the captured root keeps its generation alive until the write ends.
+    // Representation writes run outside every engine lock except the manifest mutex's short
+    // `allocate` holds; the captured root keeps its generation alive until the write ends.
     // The test hook runs before each representation write too, so commits, swaps and prunes
     // interleave with it (the content-equality tests).
     let mut written = std::collections::BTreeMap::new();
@@ -629,8 +623,8 @@ fn install_capture(
 
     let (mut manifest, _rank) = lock_manifest(manifest_mutex);
     manifest.note_buffered(files.max_buffered());
-    // Phase 26 (ADR-0036 decision 2): the checkpoint is one edit computed against the current
-    // manifest, O(tables + representations + the dirty entries), without a clone of it.
+    // ADR-0036 decision 2: the checkpoint is one edit computed against the current manifest,
+    // O(tables + representations + the dirty entries), without a clone of it.
     let created: std::collections::BTreeSet<_> =
         files.created().iter().map(|(id, _)| *id).collect();
     let edit = {
@@ -650,11 +644,10 @@ fn install_capture(
                 Err(reason) => {
                     // An engine bug (only serialized checkpoints write derived entries and
                     // `RepPersist`). Failing the checkpoint would make every later one fail
-                    // the same way and the WAL grow without bound (code review of item 5a,
-                    // L4), so release builds install kind 4 instead: it names no file and
-                    // holds no WAL, and `RepPersist` is cleared below, so the next attached
-                    // capture writes.
-                    fallbacks += 1; // counted (code review of item 5b, L2)
+                    // the same way and the WAL grow without bound, so release builds install
+                    // kind 4 instead: it names no file and holds no WAL, and `RepPersist` is
+                    // cleared below, so the next attached capture writes.
+                    fallbacks += 1;
                     debug_assert!(false, "{:?}: {reason}", r.key);
                     DerivedState::RebuildRequired
                 }
@@ -680,8 +673,8 @@ fn install_capture(
             // `(replay_from, C]` and `next_sequence` moves only with committed mutations, so
             // its file is its state; for an LSM table every commit `≤ C` is in its runs. A
             // ticket that keeps the WAL (an LSM table whose active memtable was not frozen at
-            // `C`, Phase 13b work item 9) is carried forward unchanged: the WAL after its
-            // `replay_from` still holds that memtable.
+            // `C`) is carried forward unchanged: the WAL after its `replay_from` still holds
+            // that memtable.
             let edit = edits.remove(&t.id).unwrap_or(if t.ticket.keeps_wal {
                 ComponentEdit::RaiseReplayFrom {
                     ts: Timestamp::ZERO,
@@ -720,9 +713,9 @@ fn install_capture(
         t.table.durable.installed(&manifest.current().tables[&t.id]);
         t.table.durable.checkpoint_installed(c);
     }
-    // Phase 14: `RepPersist` describes the installed entry (still under the manifest mutex).
-    // A representation rebuilt between the capture and here gets the capture's (old) epoch,
-    // so its next capture writes instead of raising.
+    // `RepPersist` describes the installed entry (still under the manifest mutex). A
+    // representation rebuilt between the capture and here gets the capture's (old) epoch, so
+    // its next capture writes instead of raising.
     let wal_now = capture.wal_now;
     for r in &capture.reps {
         let Some(handle) = &r.persist else {
@@ -751,19 +744,18 @@ fn install_capture(
             _ => handle.clear(),
         }
     }
-    // Phase 26: the replaced system, table and index files, from the install's outcome (none
-    // of them is used in memory once replaced).
+    // Retire the replaced system, table and index files from the install's outcome (none of
+    // them is used in memory once replaced).
     manifest.retire_queue().retire_all(outcome.unreferenced);
     manifest.cleanup();
     Ok(())
 }
 
-/// The derived entry a decision installs (Phase 14 decision table), relative to the current
-/// manifest's entry: `Write` at `c` with the file this checkpoint wrote; `Raise` to `c` with the
-/// current entry's file; `Keep` the current entry; `RebuildRequired` kind 4. `Raise` and
-/// `Keep` need the current entry to be the persisted one the capture read; an `Err` (that
-/// mismatch, or a `Write` without its file) is an engine bug, which the install turns into
-/// kind 4 (code review of item 5a, L4).
+/// The derived entry a decision installs, relative to the current manifest's entry: `Write` at
+/// `c` with the file this checkpoint wrote; `Raise` to `c` with the current entry's file;
+/// `Keep` the current entry; `RebuildRequired` kind 4. `Raise` and `Keep` need the current
+/// entry to be the persisted one the capture read; an `Err` (that mismatch, or a `Write`
+/// without its file) is an engine bug, which the install turns into kind 4.
 pub(crate) fn derived_entry(
     r: &CapturedRep,
     c: Timestamp,
@@ -791,8 +783,8 @@ pub(crate) fn derived_entry(
     })
 }
 
-/// The no-op rule's per-representation part (Phase 14 spec, "No-op rule"): `Raise` or `Keep`
-/// leaving the entry unchanged, or `RebuildRequired` with a kind 4 entry already.
+/// The no-op rule's per-representation part: `Raise` or `Keep` leaving the entry unchanged, or
+/// `RebuildRequired` with a kind 4 entry already.
 fn derived_unchanged(r: &CapturedRep, current: &ManifestV2, c: Timestamp) -> bool {
     match (&r.decision, current.derived.get(&r.key)) {
         (RepCapture::Keep, Some(DerivedState::Persisted(_))) => true,
@@ -802,9 +794,9 @@ fn derived_unchanged(r: &CapturedRep, current: &ManifestV2, c: Timestamp) -> boo
     }
 }
 
-/// The install assertion for derived entries (Phase 14 spec, "Install"; release builds too):
-/// a kind 5 entry names a file of its kind that the current manifest references or that this
-/// checkpoint attempt created (review of item 3, L1: per attempt, not per checkpointer).
+/// The install assertion for derived entries (release builds too): a kind 5 entry names a file
+/// of its kind that the current manifest references or that this checkpoint attempt created
+/// (per attempt, not per checkpointer).
 pub(crate) fn check_derived_file(
     manifest: &str,
     key: RepKey,
@@ -816,8 +808,8 @@ pub(crate) fn check_derived_file(
         return Ok(());
     };
     let kind = key.file_kind();
-    // Phase 26: O(1), the representation's own current entry (a file is referenced once, so
-    // no other entry can name it).
+    // O(1), the representation's own current entry (a file is referenced once, so no other
+    // entry can name it).
     let same = current
         .derived
         .get(&key)
@@ -841,8 +833,7 @@ pub(crate) fn check_derived_file(
 pub(crate) use capture::CheckpointCapture;
 
 /// The checkpoint capture in its own module so its `pin` is private: only the two
-/// constructors set it, and only [`CheckpointCapture::for_recovery`] leaves it empty (13a
-/// item 6 review).
+/// constructors set it, and only [`CheckpointCapture::for_recovery`] leaves it empty.
 mod capture {
     use rizzdb_core::Timestamp;
     use rizzdb_log::{CatalogHistory, DurableMeta};
@@ -862,7 +853,7 @@ mod capture {
         pin: Option<SnapshotPin>,
         /// Every table of `header` with its storage and ticket.
         pub tables: Vec<CapturedTable>,
-        /// Every bitmap index of `header` with its decision (Phase 14).
+        /// Every bitmap index of `header` with its decision.
         pub reps: Vec<CapturedRep>,
         /// The WAL appended-bytes counter at the capture (`RepPersist::replay_wal`).
         pub wal_now: u64,
@@ -896,9 +887,9 @@ mod capture {
                 .map_or(self.header.visible_ts, SnapshotPin::ts)
         }
 
-        /// The capture of recovery's re-persist (code review of item 5b): no maintenance pin,
-        /// which is sound only because the engine has not started yet (no commit, GC pass or
-        /// maintenance task can run against the authorities). Runtime checkpoints capture through
+        /// The capture of recovery's re-persist: no maintenance pin, which is sound only
+        /// because the engine has not started yet (no commit, GC pass or maintenance task can
+        /// run against the authorities). Runtime checkpoints capture through
         /// `EngineInner::checkpoint`, which always pins.
         pub(crate) fn for_recovery(
             header: DurableMeta,
@@ -924,8 +915,8 @@ pub(crate) struct CapturedTable {
     pub ticket: CheckpointTicket,
 }
 
-/// The install assertion (review 13a-2, 13a-2.6; release builds too): a full-state entry names
-/// a file that the current manifest references or that this checkpoint wrote.
+/// The install assertion (release builds too): a full-state entry names a file that the
+/// current manifest references or that this checkpoint wrote.
 pub(crate) fn check_full_state_file(
     manifest: &str,
     table: TableId,
@@ -941,7 +932,7 @@ pub(crate) fn check_full_state_file(
             manifest,
             format!("table {table}: full-state entry without a file"),
         )),
-        // Phase 26: O(1), the table's own current entry (a file is referenced once).
+        // O(1), the table's own current entry (a file is referenced once).
         Some(f)
             if created.contains(&f.id)
                 || current

@@ -126,9 +126,8 @@ impl Block {
     }
 
     /// [`Block::decode_owned`] decoding every row-tree value at once (as key-tree values are),
-    /// with every check, and charged in full: what a scan cursor loads, since it reads
-    /// (almost) every value of its blocks (Phase 21 review of item 9). Point reads keep the
-    /// lazy form.
+    /// with every check, and charged in full: what a scan cursor loads, since it reads (almost)
+    /// every value of its blocks. Point reads keep the lazy form.
     ///
     /// # Errors
     ///
@@ -869,7 +868,7 @@ impl Block {
 
     /// The values of `slots` of entry `i`'s row (`None` overall: a tombstone; `None` per slot:
     /// a slot the stored row does not have), decoding only those slots of a row-tree value not
-    /// decoded yet (Phase 21, projected decode; it does not fill the whole-row cell).
+    /// decoded yet (projected decode; it does not fill the whole-row cell).
     ///
     /// # Errors
     ///
@@ -942,8 +941,8 @@ impl Block {
         self.search_from(0, before)
     }
 
-    /// Like [`Block::search`], searching `[start, len())` (Phase 39: O(1) fast path when the
-    /// next sorted key sits at `start` or `start + 1`).
+    /// Like [`Block::search`], searching `[start, len())` (O(1) fast path when the next sorted
+    /// key sits at `start` or `start + 1`).
     pub(super) fn search_from(
         &self,
         start: usize,
@@ -979,14 +978,14 @@ impl Block {
 
     /// The block's charge in the cache: the heap bytes it holds now, computed by
     /// [`Block::decode`] from the real sizes (the `Arc<Block>` and the struct, the key, offset,
-    /// timestamp and value arrays, each row's `Arc<[Value]>` and its text and JSON
-    /// `Arc<str>`s; no allocator overhead). Review of 13b items 2–3 (2026-11-03): twice the
-    /// encoded length underestimated wide, NULL, bool and short-text rows about 4×.
+    /// timestamp and value arrays, each row's `Arc<[Value]>` and its text and JSON `Arc<str>`s;
+    /// no allocator overhead — estimating from twice the encoded length underestimated wide,
+    /// NULL, bool and short-text rows by ~4×).
     ///
-    /// Phase 21 (review of item 9): a lazy entries block holds its raw bytes and the values
-    /// decoded so far, so its charge starts without values and grows by each value's heap at
-    /// its first decode (a projected decode keeps nothing and adds nothing). It never shrinks.
-    /// Eager and column blocks keep the charge fixed at decode.
+    /// A lazy entries block holds its raw bytes and the values decoded so far, so its charge
+    /// starts without values and grows by each value's heap at its first decode (a projected
+    /// decode keeps nothing and adds nothing). It never shrinks. Eager and column blocks keep
+    /// the charge fixed at decode.
     pub fn charge(&self) -> u64 {
         self.charge + self.grown.load(std::sync::atomic::Ordering::Relaxed)
     }

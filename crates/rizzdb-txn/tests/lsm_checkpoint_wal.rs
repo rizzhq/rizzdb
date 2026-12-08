@@ -1,4 +1,4 @@
-//! Phase 13b work item 9 ("Write amplification with checkpoints", rule A) through the engine:
+//! Checkpoint WAL retention (rule A) through the engine:
 //! checkpoints keep small LSM memtables in the WAL, an idle table's `replay_from` follows the
 //! checkpoints, `checkpoint_flushing` flushes every memtable, the WAL that memtables hold back
 //! stays bounded with the checkpoint task (also when a table's first write comes late after a
@@ -359,8 +359,8 @@ fn a_checkpoint_with_a_held_table_crashed_at_every_operation() {
             .map(|(kind, f)| rizzdb_log::files::file_name(f.id, kind))
             .collect();
         // A recovery that writes no manifest keeps the orphans and reports them (the next one
-        // that writes one deletes them). Phase 20: a clean close seals the WAL, so the reopen
-        // replays nothing and no longer extends the lease (which wrote a manifest before).
+        // that writes one deletes them). A clean close seals the WAL, so the reopen
+        // replays nothing and does not extend the lease (which would write a manifest).
         let kept = &e.recovery_report().orphans_kept;
         for name in crashed.list().unwrap() {
             if name.ends_with(".run") {

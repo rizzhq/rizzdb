@@ -1,20 +1,17 @@
-//! Phase 13a item 5b: engine recovery v2 (exit criteria 3–6 through the engine). The authorities
-//! are opened from the manifest's components and the WAL is replayed into them: the recovery
-//! matrix on `FixtureBuilder` fixtures (components at different points, a table created after the
-//! manifest, a carried table, torn and empty tails) recovers to the model, with a crash at every
-//! operation of the recovery; replay validation reads the authorities at `ts − 1` (row-level
-//! rules, commit context, skipped tables, the insert-only rule of the columnar test authority);
-//! `StopBefore` through `EngineConfig`; the format check (Phase 29a: a manifest, segment or
-//! payload of another format, and manifest-less directories that hold data, refused by `open`
-//! and `create` with nothing changed); reopen equivalence against a shadow model of a random
-//! workload with checkpoints and crashes.
+//! Engine recovery v2: authorities are opened from the manifest's components and the WAL is
+//! replayed into them. Covers the recovery matrix on `FixtureBuilder` fixtures (components at
+//! different points, a table created after the manifest, a carried table, torn and empty tails)
+//! with a crash at every operation of the recovery; replay validation reading the authorities at
+//! `ts − 1` (row-level rules, commit context, skipped tables, the insert-only rule of the
+//! columnar test authority); `StopBefore` through `EngineConfig`; format checks (a manifest,
+//! segment or payload of another format, and manifest-less directories that hold data, refused by
+//! `open` and `create` with nothing changed); and reopen equivalence against a shadow model of a
+//! random workload with checkpoints and crashes.
 //!
-//! Item 6 (the crash and upgrade campaign): every matrix case crashed at every operation of
-//! its recovery, the `StopBefore` recovery crashed at every operation under both policies, a
-//! lease-extending checkpoint crashed at every operation (the P0 upgrade cases were removed with
-//! the upgrade in Phase 19); after each, the next recovery that
-//! writes a manifest leaves exactly the needed files (exit criterion 7) and its components
-//! decode to the engine's state (content equality).
+//! Crash campaign: every matrix case crashed at every operation of its recovery, the `StopBefore`
+//! recovery crashed at every operation under both policies, and a lease-extending checkpoint
+//! crashed at every operation; after each, the next recovery that writes a manifest leaves
+//! exactly the needed files and its components decode to the engine's state (content equality).
 
 #![allow(clippy::unwrap_used)]
 
@@ -99,8 +96,7 @@ fn catalog(ts: u64, version: u64, change: CatalogChange) -> Record {
     })
 }
 
-/// 18 records: t0 at 1, t1 at 4, an index on t0 at 7, an index on t1 at 11, t2 at 13 (Phase
-/// 25b: the second index in place of the projection on t1).
+/// 18 records: t0 at 1, t1 at 4, an index on t0 at 7, an index on t1 at 11, t2 at 13.
 fn history() -> Vec<Record> {
     vec![
         catalog(1, 1, CatalogChange::CreateTable(def(0))),
@@ -186,7 +182,7 @@ fn open(vfs: &SimVfs) -> Result<Engine, Error> {
 }
 
 /// [`open`] with `RowStorage::Reference` (tests counting manifests and versions of the
-/// reference authority; Phase 13b item 7).
+/// reference authority).
 fn open_reference(vfs: &SimVfs) -> Result<Engine, Error> {
     Engine::open(
         shared(vfs),
@@ -605,7 +601,7 @@ fn engine_replay_validates_against_the_authorities() {
     }
 }
 
-/// Phase 22 items 8a–8b1: a replayed patch of a live row resolves to the after-image the log's
+/// A replayed patch of a live row resolves to the after-image the log's
 /// state computes, and the engine applies it (the table's storage and its index); a patch of a
 /// missing row or of another version is a row-level violation with the state's verdict.
 #[test]
@@ -1111,10 +1107,9 @@ fn plant_frame(vfs: &SimVfs, ts: Timestamp, payload: &[u8]) -> String {
     name
 }
 
-/// Phase 25b exit 11: a column projection's creation (change tag 1) or drop (tag 7) in payload
-/// format 6, planted in a WAL segment above the checkpoint, is the WAL's corruption (a
-/// CRC-valid frame that does not decode); a payload format 5 record there is
-/// `UnsupportedFormat` (Phase 29a). Nothing is deleted or rewritten.
+/// A removed projection catalog change (tag 1 or tag 7) in payload format 6, planted in a WAL
+/// segment above the checkpoint, is WAL corruption (a CRC-valid frame that does not decode); a
+/// payload format 5 record there is `UnsupportedFormat`. Nothing is deleted or rewritten.
 #[test]
 fn a_planted_projection_change_is_corruption_and_an_older_payload_unsupported() {
     for (what, format, tag) in [
@@ -1156,7 +1151,7 @@ fn a_planted_projection_change_is_corruption_and_an_older_payload_unsupported() 
         let segment = plant_frame(&vfs, ts, &w.into_bytes());
         let files = snapshot(&vfs);
         match open(&vfs) {
-            // Phase 29a: a payload of another format is `UnsupportedFormat`.
+            // A payload of another format is `UnsupportedFormat`.
             Err(e) if tag.is_none() => assert!(
                 unsupported(&e, &segment, FormatKind::RecordPayload, 5),
                 "{what}: {e:?}"
@@ -1177,10 +1172,9 @@ fn a_planted_projection_change_is_corruption_and_an_older_payload_unsupported() 
     }
 }
 
-/// Phase 25b exit 11: a `.seg` file (a column projection's segment file before Phase 25b) in
-/// the directory of a v7 database is no longer an id-named file: recovery neither reads nor
-/// deletes it (not an orphan, not referenced), and the database opens and checkpoints with it
-/// in place, unchanged.
+/// A leftover `.seg` file in the database directory is not a recognized id-named file: recovery
+/// neither reads nor deletes it (not an orphan, not referenced), and the database opens and
+/// checkpoints with it in place, unchanged.
 #[test]
 fn a_leftover_segment_file_is_left_alone() {
     let vfs = current_database(7);
@@ -1235,7 +1229,7 @@ fn a_leftover_segment_file_is_left_alone() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A database whose WAL is replayed; manifest edits through the engine (Phase 26 exit 2)
+// A database whose WAL is replayed; manifest edits through the engine
 // ---------------------------------------------------------------------------------------------
 
 /// A database of this binary whose WAL must be replayed: one table, a few commits after the
@@ -1280,7 +1274,7 @@ fn newest_manifest_name(vfs: &SimVfs) -> String {
         .unwrap()
 }
 
-/// Phase 26 exit 2 through the engine: the edits appended to the newest manifest are part of
+/// Edits appended to the newest manifest are part of
 /// it at open (here a lease raised to 5 000, which every later manifest keeps), and a torn last
 /// edit is dropped.
 #[test]
@@ -1311,7 +1305,7 @@ fn appended_edits_are_recovered() {
     assert_eq!(state(&open(&vfs).unwrap()), before);
 }
 
-/// Phase 26 exit 2 through the engine (ADR-0036 decision 4): a CRC-valid edit that does not
+/// Invalid manifest edit (ADR-0036 decision 4): a CRC-valid edit that does not
 /// apply is `CheckpointCorrupted` naming the manifest, on every storage, every time, with no
 /// fallback to the previous manifest and nothing added, removed or changed; `create` says
 /// `DatabaseExists`.
@@ -1366,7 +1360,7 @@ fn invalid_edit_refuses_open_and_deletes_nothing() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The format check through the engine (Phase 29a): one check per kind, no refusal weakened
+// Format checks through the engine: one check per kind, no refusal weakened
 // ---------------------------------------------------------------------------------------------
 
 /// Every storage `open` is checked on.
@@ -1445,12 +1439,11 @@ fn copy_newest_manifest_above(vfs: &SimVfs) -> String {
     name
 }
 
-/// Phase 29a, table row 1 through the engine: the newest manifest's format byte patched to 1–7,
+/// Manifest format check through the engine: the newest manifest's format byte patched to 1–7,
 /// 9 or 255 (CRC left invalid), or to 0 with a valid CRC over the whole file, alone or above an
 /// older valid manifest, is `UnsupportedFormat` naming it at `open` on every storage (never a
 /// fallback); `create` says `DatabaseExists` for an older format and returns the error for a
-/// newer one; nothing changes. (Replaces the per-version tests of manifest formats 1 to 7 and
-/// 9.)
+/// newer one; nothing changes.
 #[test]
 fn a_manifest_of_another_format_is_refused_through_the_engine() {
     // The fixture with its copy above opens: the refusals below are the format byte's.
@@ -1493,10 +1486,10 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
     }
 }
 
-/// Phase 29a, table row 2 through the engine (the contract change of 2026-11-26): a manifest
-/// whose byte 7 is 0 keeps the CRC-first rule, so a torn one is a torn file as before the
-/// phase: the magic's first five bytes followed by zeros (lengths 8, 512 and a real
-/// manifest's) or a real manifest with byte 7 = 0 and an invalid CRC. Above a valid manifest,
+/// Torn manifest format-byte-0 check through the engine: a manifest whose byte 7 is 0 keeps the
+/// CRC-first rule, so a torn one is treated as a torn file: the magic's first five bytes
+/// followed by zeros (lengths 8, 512 and a real manifest's) or a real manifest with byte 7 = 0
+/// and an invalid CRC. Above a valid manifest,
 /// `open` recovers the state it recovers without it, twice, and `create` says
 /// `DatabaseExists`. Alone: with the WAL's data, `ManifestMissing` and `DatabaseExists`,
 /// nothing changed; without data, `NotADatabase`, nothing changed, and `create` removes the
@@ -1584,13 +1577,11 @@ fn a_torn_manifest_whose_format_byte_is_0_is_a_torn_file_through_the_engine() {
     }
 }
 
-/// Phase 29a, the manifest-less rows through the engine: without a valid manifest, a directory
-/// that holds data is `ManifestMissing` at `open` and `DatabaseExists` at `create`, and neither
-/// changes anything: a P0 checkpoint name above timestamp 0, a `.seg` leftover, a P0 segment
-/// (format byte 1) with frames, an older (2–5) or newer (7, 255) segment with data or header
-/// only, and a current segment whose frames are all of payload format 0–5, 7 or 255.
-/// (Replaces `p0_databases_are_refused_through_the_engine` and the manifest-less half of the
-/// per-generation segment tests.)
+/// Manifest-less directories holding data are refused through the engine: without a valid
+/// manifest, a directory that holds data is `ManifestMissing` at `open` and `DatabaseExists` at
+/// `create`, and neither changes anything: a legacy checkpoint name above timestamp 0, a `.seg`
+/// leftover, a format-1 segment with frames, an older (2–5) or newer (7, 255) segment with data
+/// or header only, and a current segment whose frames are all of payload format 0–5, 7 or 255.
 #[test]
 fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
     // The first WAL segment of `current_database` without a manifest; `f` makes the case.
@@ -1681,13 +1672,12 @@ fn segment_names(vfs: &SimVfs) -> Vec<String> {
         .collect()
 }
 
-/// Phase 29a, the WAL rows under a current manifest through the engine: the only (frameless)
+/// WAL segment format check under a current manifest through the engine: the only (frameless)
 /// segment, header-only or with a zero tail to the segment size (a preallocated one), or a
 /// later one whose header is patched to format 2–5, 7 or 255 (CRC recomputed), and a segment
 /// whose byte 7 is 1 (header-only, with a zero tail, or with frames), are `UnsupportedFormat` at
 /// `open` on every storage before anything is written, `DatabaseExists` at `create`, nothing
-/// changed; the last, frameless segment with byte 7 = 0 is a torn tail. (Replaces the
-/// per-generation segment tests of Phases 22, 23 and 24b.)
+/// changed; the last, frameless segment with byte 7 = 0 is a torn tail.
 #[test]
 fn a_segment_of_another_format_is_refused_through_the_engine() {
     // `current_database` with a small segment size: several segments, every one read.
@@ -1773,7 +1763,7 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
     ));
 }
 
-/// Phase 29a through the engine (review finding 6): a segment wholly below the manifest's
+/// A segment wholly below the manifest's
 /// replay start is not read, so a header of another format there (older 2–5, newer 7, P0 1)
 /// does not prevent `open`, on every storage. The components are at 16 and the WAL holds every
 /// record from 1 in segments 1, 5, 9, 13 and 17; the first four are covered. The first segment
@@ -1830,7 +1820,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
     }
 }
 
-/// Phase 29a, the payload row through the engine: one frame's payload format byte patched to
+/// Record payload format check through the engine: one frame's payload format byte patched to
 /// 0–5, 7 or 255 (frame CRC recomputed), in the first or the last segment with frames, is
 /// `UnsupportedFormat` at `open` on every storage and `DatabaseExists` at `create`; no segment
 /// changes (the open may extend the lease first).
@@ -1881,7 +1871,7 @@ fn a_manifestless_header_followed_by_zeros_is_no_database_through_the_engine() {
     drop(Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap());
 }
 
-/// Phase 30a item 2 through the engine: `create` in a directory with a file no interrupted
+/// `create` in a directory with a file no interrupted
 /// `create` writes, beside an interrupted create's leftovers, fails with `DirectoryNotEmpty`
 /// naming it, and every file remains byte for byte.
 #[test]
@@ -1975,7 +1965,7 @@ fn reopen_equals_the_model_across_checkpoints_and_crashes() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Persisted representations through the engine (Phase 14 work item 6)
+// Persisted representations through the engine
 // ---------------------------------------------------------------------------------------------
 
 const I0: rizzdb_log::manifest::RepKey = rizzdb_log::manifest::RepKey::Index(IndexId::new(0));
@@ -2033,7 +2023,7 @@ struct DerivedCase {
     rebuilt: Vec<(rizzdb_log::manifest::RepKey, &'static str)>,
 }
 
-/// The recovery matrix with derived entries and real files (Phase 14 test plan), each with an
+/// The recovery matrix with derived entries and real files, each with an
 /// empty and a torn tail: a derived component behind its table and the system (records only
 /// it applies; the mixed record 12 is validated and applied to t1 and only derived-applied to
 /// the index on t0: item 3 review L3), ahead of its table (rule A holding the table), at
@@ -2178,8 +2168,7 @@ fn engine_recovery_with_derived_components_crashed_at_every_operation() {
 }
 
 /// 10 records: t0 at 1, an index on t0's `v` at 3 and one on its `k` at 4 (two representations
-/// on one table; Phase 25b: the second index in place of the projection), then updates and
-/// deletes.
+/// on one table), then updates and deletes.
 fn two_rep_history() -> Vec<Record> {
     vec![
         catalog(1, 1, CatalogChange::CreateTable(def(0))),

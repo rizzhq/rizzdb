@@ -1,7 +1,7 @@
-//! `SimVfs` keeps file contents in pages (Phase 13b item 2b): no operation copies or
-//! reallocates a whole file. Every append and sync is measured with a counting allocator; the
-//! bytes it allocates (or grows by reallocation) stay within its own data plus a few pages.
-//! Before item 2b one `Vec` per file doubled inside appends and syncs (a 32 MiB file grew by a
+//! `SimVfs` keeps file contents in pages: no operation copies or reallocates a whole file.
+//! Every append and sync is measured with a counting allocator; the bytes it allocates (or
+//! grows by reallocation) stay within its own data plus a few pages. Previously one `Vec`
+//! per file doubled inside appends and syncs (a 32 MiB file grew by a
 //! 16 MiB reallocation, and a sync after many appends copied every unsynced byte at once into a
 //! second doubling `Vec`).
 //!
@@ -46,7 +46,7 @@ fn appends_and_syncs_never_copy_a_whole_file() {
     );
     assert!(worst.1 <= frame.len() + slack, "sync allocated {}", worst.1);
 
-    // A checkpoint file: 32 MiB in 1 MiB blocks, then one sync (the Phase 11 maxima).
+    // A checkpoint file: 32 MiB in 1 MiB blocks, then one sync.
     let mut tbl = vfs.create("1.tbl").expect("create");
     let block = vec![0x5A; 1 << 20];
     let mut worst_append = 0;

@@ -1,6 +1,6 @@
-//! Phase 25a item A10c review: the batched column gather (`multi_point_read_columns`) equals
-//! the per-key projected read across L0, deeper levels split into runs, runs without groups,
-//! narrower rows, versions, tombstones and snapshots.
+//! The batched column gather (`multi_point_read_columns`) equals the per-key projected read
+//! across L0, deeper levels split into runs, runs without groups, narrower rows, versions,
+//! tombstones and snapshots.
 #![allow(clippy::unwrap_used)]
 use std::collections::BTreeMap;
 use std::sync::Arc;

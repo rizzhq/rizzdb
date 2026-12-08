@@ -1,4 +1,4 @@
-//! Batch streams (Phase 21 spec, "Streaming"; work item 8a): `Txn::table_columns` and
+//! Batch streams: `Txn::table_columns` and
 //! `Txn::rows` on every storage return the overlaid rows in `RowId` order as batches of at
 //! most `stream_batch_rows` rows (the first ones smaller and growing), whatever the chunk size, and
 //! `scan_table_columns` is the stream collected.
@@ -117,7 +117,7 @@ fn expected(tx: &Txn<'_>, t: TableId, columns: &[ColumnId], filter: &[ValueRange
 enum Shape {
     /// The row path (`txn.rows`, `rows_columns`): every batch but the last is full.
     Rows,
-    /// A column stream (Phase 25a item A6b): a chunk with no own write in range moves through
+    /// A column stream: a chunk with no own write in range moves through
     /// as its own batch when it holds at least `max(1, max / 8)` rows, so a batch before the
     /// last is full or at least that large. (A chunk above `max` is split, and its remainder
     /// could be smaller; these streams read chunks of 50 rows, below `max`, so there is none.)

@@ -1,6 +1,6 @@
-//! Unit tests of the worker pool on the manual clock (Phase 30b test plan: tick, `wake_at`, wake
-//! during a step, round robin; I1, I2). Time is a `SimClock`, so what runs is decided by the
-//! clock's moves; real time only bounds the waits for the workers (`wait_idle`).
+//! Unit tests of the worker pool on the manual clock (tick, `wake_at`, wake during a step,
+//! round robin; I1, I2). Time is a `SimClock`, so what runs is decided by the clock's moves;
+//! real time only bounds the waits for the workers (`wait_idle`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};

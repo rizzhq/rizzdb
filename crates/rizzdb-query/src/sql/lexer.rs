@@ -1,4 +1,4 @@
-//! SQL tokenizer (Phase 34).
+//! SQL tokenizer.
 
 use rizzdb_core::{Error, Result};
 

@@ -1,4 +1,4 @@
-//! Phase 30b item 5 (ADR-0042 decision 4, criterion 2, I3): a failing background step records
+//! Background error reporting (ADR-0042 decision 4, I3): a failing background step records
 //! its error before it returns; `background_errors()` names the task and the error; a write
 //! stalled by the failure returns it as `WriteStalled`'s cause; a later successful step of the
 //! same task clears it; the event sink sees the failure and the recovery. One test per task

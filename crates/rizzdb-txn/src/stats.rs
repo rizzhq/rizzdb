@@ -1,4 +1,4 @@
-//! Engine statistics (Phase 19 split of `lib.rs`): maxima resets, the commit anatomy, lock,
+//! Engine statistics: maxima resets, the commit anatomy, lock,
 //! WAL and synchronous-maintenance statistics, and the row accessors tests read.
 
 use rizzdb_core::{Result, TableId, Timestamp};
@@ -18,13 +18,12 @@ impl EngineInner {
 
     /// **Measurement only:** the commit-section anatomy of the window since the previous call
     /// (or since open): its longest hold taken apart into pipeline phases, each phase's
-    /// maximum and each section kind's longest hold (Phase 13b item 2a). Empty with lock
-    /// statistics off.
+    /// maximum and each section kind's longest hold. Empty with lock statistics off.
     pub fn take_anatomy_window(&self) -> anatomy::AnatomyWindow {
         self.commit.anatomy.take_window()
     }
 
-    /// **Measurement only:** the slowest commits since the previous call (Phase 20 item 4):
+    /// **Measurement only:** the slowest commits since the previous call:
     /// the slowest one taken apart (prepare, section wait, sequence, wait until visible) and how
     /// many took 100 ms or more, by the part that dominated. Empty with lock statistics off.
     pub fn take_slow_commits(&self) -> anatomy::SlowCommits {
@@ -37,22 +36,21 @@ impl EngineInner {
         self.locks.snapshot()
     }
 
-    /// Durations of the WAL's `sync_data` calls since open (measurement; Phase 10 spec,
-    /// "Group commit decision"; Phase 20: the leaders' and drains' syncs included). Takes the
-    /// commit mutex without draining; `None` if it is poisoned.
+    /// Durations of the WAL's `sync_data` calls since open (measurement; includes the leaders'
+    /// and drains' syncs). Takes the commit mutex without draining; `None` if it is poisoned.
     pub fn wal_sync_stats(&self) -> Option<rizzdb_log::wal::SyncStats> {
         Some(self.sequence_section()?.durable.wal_sync_stats())
     }
 
     /// Encoded WAL frame bytes appended since open, frame headers included, segment headers
-    /// not (`Durable::appended_bytes`; measurement, Phase 22 item 0). Lock-free.
+    /// not (`Durable::appended_bytes`; measurement). Lock-free.
     pub fn wal_appended_bytes(&self) -> u64 {
         self.commit
             .wal_appended
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The WAL bytes the database retains (Phase 30b, measurement): the segments not yet
+    /// The WAL bytes the database retains (measurement): the segments not yet
     /// deleted by a checkpoint's cleanup, each counted at the segment size (an upper bound for
     /// the last one when segments are not preallocated). Takes the segment list's leaf lock.
     pub fn wal_retained_bytes(&self) -> u64 {
@@ -68,28 +66,26 @@ impl EngineInner {
     }
 
     /// **Test only:** the commits since open whose recent-change table prune stopped at its
-    /// budget with prunable entries left (Phase 30a item 9). Takes the commit mutex without
-    /// draining; `None` if it is poisoned.
+    /// budget with prunable entries left. Takes the commit mutex without draining; `None` if
+    /// it is poisoned.
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn conflict_prunes_stopped(&self) -> Option<u64> {
         Some(self.sequence_section()?.conflicts.stopped_prunes())
     }
 
-    /// The WAL segment size in use (Phase 13b: capped at `LsmConfig::segment_cap` with LSM
-    /// tables; every latency run records it, review 13b-2.6).
+    /// The WAL segment size in use (capped at `LsmConfig::segment_cap` with LSM tables).
     pub fn wal_segment_size(&self) -> u64 {
         self.config.durable.segment_size
     }
 
-    /// Run-wide counters of the synchronous framework (Phase 11).
+    /// Run-wide counters of the synchronous framework.
     pub fn sync_stats(&self) -> &SyncStats {
         &self.reps.sync_stats
     }
 
-    /// **Test only:** the table's last-mutation timestamp (Phase 14: the checkpoint capture's
-    /// `last_mut`; after recovery the last replayed commit that mutated it, code review of item
-    /// 5a, M1).
+    /// **Test only:** the table's last-mutation timestamp (the checkpoint capture's `last_mut`,
+    /// or after recovery the last replayed commit that mutated it).
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn table_last_mutation(&self, table: TableId) -> Timestamp {
@@ -106,7 +102,7 @@ impl EngineInner {
     ///
     /// # Errors
     ///
-    /// An authority read error (Phase 13b).
+    /// An authority read error.
     pub fn latest_versions(
         &self,
         table: TableId,

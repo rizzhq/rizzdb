@@ -1,13 +1,11 @@
-//! File ids, id-named data files and their common envelope (Phase 13a spec, "File ids and
-//! id-named files"; ADR-0018 as amended).
+//! File ids, id-named data files and their common envelope (ADR-0018 as amended).
 //!
 //! Every data file of a format 2 database is named `<id:020>.<ext>` by a [`FileId`] that is
 //! never reused, starts with a 16-byte header (the kind's magic and the id) and is referenced
-//! by a manifest through a [`FileRef`] (id, length, footer CRC). System and table files end
-//! with the 32-byte [`SmallFooter`], as do index files (Phase 14); run files (Phase 13b) have
-//! their own footer with the same role (Phase 25b: projections' segment files are deleted). A file no durable
-//! manifest references is an orphan: id-named files are written in place, synced, and only a
-//! manifest makes them reachable.
+//! by a manifest through a [`FileRef`] (id, length, footer CRC). System, table, and index files
+//! end with the 32-byte [`SmallFooter`]; run files have their own footer with the same role. A
+//! file no durable manifest references is an orphan: id-named files are written in place, synced,
+//! and only a manifest makes them reachable.
 
 use rizzdb_core::{Error, Result};
 
@@ -33,9 +31,9 @@ pub enum FileKind {
     System,
     /// A full-state table component (`.tbl`).
     Table,
-    /// An LSM run (`.run`, Phase 13b).
+    /// An LSM run (`.run`).
     Run,
-    /// A persisted bitmap index (`.idx`, Phase 14): a small file (envelope and
+    /// A persisted bitmap index (`.idx`): a small file (envelope and
     /// [`SmallFooter`]).
     Index,
 }
@@ -71,8 +69,8 @@ impl FileKind {
             FileKind::System => *b"NXSYS\0\0\x01",
             FileKind::Table => *b"NXTBL\0\0\x01",
             FileKind::Run => *b"NXRUN\0\0\x01",
-            // Phase 24b: version 2 (positions and bands); a version 1 file fails X1 and the
-            // index is rebuilt (a derived file, Phase 14 P3).
+            // Version 2 (positions and bands); a version 1 file fails validation and the
+            // index is rebuilt (a derived file).
             FileKind::Index => *b"NXIDX\0\0\x02",
         }
     }
@@ -192,8 +190,8 @@ impl SmallFooter {
     }
 }
 
-/// The error for a referenced file that is not what its manifest recorded (Phase 13a spec: the
-/// name `CheckpointCorrupted` is kept for every component file).
+/// The error for a referenced file that is not what its manifest recorded (the name
+/// `CheckpointCorrupted` is kept for every component file).
 pub fn corrupted(file: &str, reason: impl Into<String>) -> Error {
     Error::CheckpointCorrupted {
         file: file.to_owned(),
@@ -220,7 +218,7 @@ impl SmallFileWriter {
     ///
     /// # Panics
     ///
-    /// For [`FileKind::Run`] (its own footer, Phase 13b).
+    /// For [`FileKind::Run`] (uses its own footer).
     pub fn create(vfs: &dyn Vfs, kind: FileKind, id: FileId) -> Result<Self> {
         assert!(kind.is_small(), "{kind:?} files are not small files");
         let name = file_name(id, kind);
@@ -344,7 +342,7 @@ impl VerifiedSmallFile {
     }
 }
 
-/// Opens a small file a manifest references and checks, in order (Phase 13a spec): present in
+/// Opens a small file a manifest references and checks, in order: present in
 /// the listing `names` (sorted, as [`Vfs::list`] returns it), `len` equal, footer magic and
 /// `footer_crc` valid and equal to the reference, header magic and id, and `16 + body_len + 32
 /// == len`. Every failure is `CheckpointCorrupted` naming the file and the check.
@@ -573,9 +571,8 @@ mod tests {
         );
     }
 
-    /// Phase 14: `.idx` names and magics; index files are small files, runs are not. Phase 25b
-    /// (exit 11): a `.seg` name (a projection's segment file before Phase 25b) is no longer an
-    /// id-named file.
+    /// `.idx` names and magics; index files are small files, runs are not. A `.seg` name
+    /// (a removed projection's segment file) is no longer an id-named file.
     #[test]
     fn index_kind_and_no_segment_kind() {
         assert_eq!(parse_file_name("00000000000000000042.seg"), None);

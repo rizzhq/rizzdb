@@ -1,4 +1,4 @@
-//! Phase 10 item 8 (exit criterion 8, finding F4): one maintenance task per asynchronous
+//! One maintenance task per asynchronous
 //! representation. A manual executor steps the tasks the test chooses, deterministically.
 
 #![allow(clippy::unwrap_used)]
@@ -82,8 +82,7 @@ fn run_until_idle(x: &Manual, i: usize, limit: usize) {
 
 /// An index whose task is not stepped stays synchronous, and does not stop another index's
 /// task from catching up and covering `visible_ts`; DDL spawns a task for the new
-/// representation; dropping the engine stops every task. Phase 25b: the first representation
-/// is an index on `k` (it was a projection).
+/// representation; dropping the engine stops every task.
 #[test]
 fn each_representation_has_its_own_task() {
     let x = Arc::new(Manual::default());
@@ -111,7 +110,7 @@ fn each_representation_has_its_own_task() {
     assert_eq!(e.index_lifecycle(h), Some(Lifecycle::Attached));
     assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Attached));
 
-    // The first index's task is never stepped again: it stays synchronous (Phase 11), and the
+    // The first index's task is never stepped again: it stays synchronous, and the
     // other index's task catches up alone.
     for n in 0..10 {
         insert(&e, 100 + n * 10..110 + n * 10);
@@ -124,7 +123,7 @@ fn each_representation_has_its_own_task() {
     run_until_idle(&x, index_task, 100);
     assert!(
         e.index_coverage(i).unwrap().contains(visible),
-        "the index is synchronous (Phase 11)"
+        "the index is synchronous"
     );
     // `maintain()` (a caller) and the tasks share the per-representation mutexes: the first
     // index's rebuild runs in `maintain()`, its task never stepped.

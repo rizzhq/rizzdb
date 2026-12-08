@@ -1,4 +1,4 @@
-//! Online backup (Phase 26 exit 8, ADR-0040), local tests: a restore equals the source's
+//! Online backup (ADR-0040), local tests: a restore equals the source's
 //! snapshot at `T` under concurrent writers with flushes, compactions and checkpoints forced
 //! between exports (row and column-primary tables, a bitmap and an ordered index, the catalog);
 //! the hold defers deletions; `T` without frames; a prepared spare; an interrupted backup is
@@ -413,7 +413,7 @@ fn backup_prepares_a_spare() {
         0,
         "no other file operation in the section"
     );
-    // Phase 65 (ISS-0031): the exported segments end at their last frame, without the
+    // The exported segments end at their last frame, without the
     // preallocated zeros (`segment_size` 8 KiB of each).
     let wal: Vec<(u64, u64)> = dest
         .list()
@@ -478,7 +478,7 @@ fn interrupted_backup_is_named() {
     assert_eq!(keys(&restored, t).len(), 120);
 }
 
-/// A `dest` over a `SimVfs` (Phase 30a item 5): once the backup has created its manifest,
+/// A `dest` over a `SimVfs`: once the backup has created its manifest,
 /// `dest.sync_dir` fails (the first call only, or every later one), and with `fail_remove` the
 /// manifest's `remove` fails. With `fail_create` the manifest's `create` fails (nothing is
 /// created); with `remove_then_fail` the manifest's `remove` takes effect and then fails; with
@@ -585,7 +585,7 @@ fn holds_manifest(vfs: &SimVfs) -> bool {
         .is_some()
 }
 
-/// Phase 30a item 5: the manifest's `sync_dir` fails and so does its removal in the cleanup.
+/// The manifest's `sync_dir` fails and so does its removal in the cleanup.
 /// The cleanup then removes nothing else: the destination still holds the manifest, and it
 /// opens to the source's state (a complete backup left behind).
 #[test]
@@ -600,7 +600,7 @@ fn a_backup_whose_manifest_cannot_be_removed_leaves_its_files() {
     assert_eq!(keys(&restored, t).len(), 120);
 }
 
-/// Phase 30a item 5: the manifest is removed but every `sync_dir` from the manifest's on fails,
+/// The manifest is removed but every `sync_dir` from the manifest's on fails,
 /// then a crash: whichever directory operations survive, a destination that holds a manifest
 /// opens to the source's state (200 seeds).
 #[test]

@@ -1,8 +1,8 @@
-//! `rizzdb-experiment manifest-install` (Phase 26 item 26a/0, exit 1): the time of one LSM
-//! flush's manifest install with few and with many runs in other tables. Before the edit log
-//! (ADR-0036) an install lists the directory and writes the whole manifest, so its time grows
-//! with every run the database holds; exit 1 asks for the median with 2 000 runs in other tables
-//! to be at most 2 × the median with 10.
+//! `rizzdb-experiment manifest-install`: the time of one LSM flush's manifest install with few
+//! and with many runs in other tables. Before the edit log (ADR-0036) an install lists the
+//! directory and writes the whole manifest, so its time grows with every run the database holds;
+//! the target is for the median with 2 000 runs in other tables to be at most 2 × the median with
+//! 10.
 //!
 //! Each case is a fresh engine on `SimVfs` without an executor (nothing compacts on its own):
 //! the other runs are made by one-row flushes of `max(1, runs / 20)` other LSM tables, ten or

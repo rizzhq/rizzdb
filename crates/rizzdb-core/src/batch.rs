@@ -1,5 +1,4 @@
-//! Column batches (ADR-0009), result batches (ADR-0021) and single-column filters (Phase 4
-//! spec).
+//! Column batches (ADR-0009), result batches (ADR-0021) and single-column filters.
 
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -24,7 +23,7 @@ pub enum ColumnVec {
     Text(Vec<Arc<str>>),
     /// `Json` values.
     Json(Vec<Json>),
-    /// `Text` values as dictionary codes (Phase 7b spec, "ADR-0009 extension").
+    /// `Text` values as dictionary codes (ADR-0009).
     Dict(Dict),
     /// `Bytes` values.
     Bytes(Vec<Arc<[u8]>>),
@@ -237,9 +236,9 @@ impl Dict {
 /// [`PhysicalType::I64`] type (`Int64`, decimal units, day numbers, microseconds); the logical
 /// type is [`Column::data_type`].
 ///
-/// Invariant (Phase 29a, criterion 6): `data` and `validity` have one length, and `data`'s
-/// variant stores [`Column::data_type`]. The fields are private, so every constructor checks
-/// it ([`Column::typed`], [`Column::new`]); the only in-place access outside this module is
+/// Invariant: `data` and `validity` have one length, and `data`'s variant stores
+/// [`Column::data_type`]. The fields are private, so every constructor checks it
+/// ([`Column::typed`], [`Column::new`]); the only in-place access outside this module is
 /// [`Column::raw_parts_mut`], confined by `cargo xtask check-disallowed` to the column
 /// decoders, which call [`Column::debug_assert_parts`] before returning: debug builds check
 /// each decoded column, release builds trust the decoders.
@@ -335,7 +334,7 @@ impl Column {
     /// # Panics
     ///
     /// Unless `data` holds `t`'s physical type and has `validity`'s length (an engine bug;
-    /// checked in every build, Phase 29a).
+    /// checked in every build).
     pub fn typed(t: DataType, data: ColumnVec, validity: Vec<bool>) -> Self {
         if let Some(why) = mismatch(t, &data, &validity) {
             panic!("invalid column: {why}");
@@ -368,10 +367,10 @@ impl Column {
     /// The values and the validity flags for an in-place append by a column decoder: two plain
     /// references, no check. **Contract:** the caller leaves both parts one length and `data`
     /// of the column's physical type, and calls [`Column::debug_assert_parts`] (or
-    /// [`Column::assert_parts`]) before it returns. In release builds the decoders are trusted
-    /// as before Phase 29a; this accessor is confined to them by the lint.
-    /// Named only in `rizzdb-core/src/batch.rs` and `rizzdb-lsm/src/encoding.rs` (test code
-    /// exempt), by a rule of `cargo xtask check-disallowed` (Phase 29a).
+    /// [`Column::assert_parts`]) before it returns. In release builds the decoders are trusted;
+    /// this accessor is confined to them by the lint (named only in `rizzdb-core/src/batch.rs`
+    /// and `rizzdb-lsm/src/encoding.rs`, test code exempt, enforced by
+    /// `cargo xtask check-disallowed`).
     #[doc(hidden)]
     #[inline]
     pub fn raw_parts_mut(&mut self) -> (&mut ColumnVec, &mut Vec<bool>) {
@@ -391,8 +390,8 @@ impl Column {
         }
     }
 
-    /// [`Column::assert_parts`] in debug builds; nothing in release builds, so a decoder's
-    /// release code is what it was before Phase 29a (item 10's timing rule).
+    /// [`Column::assert_parts`] in debug builds; nothing in release builds, keeping column
+    /// decoding zero-overhead in release.
     #[inline]
     pub fn debug_assert_parts(&self) {
         #[cfg(debug_assertions)]
@@ -611,10 +610,10 @@ impl Column {
 
 impl Column {
     /// Overwrites slot `i` with slot `j` of `src` (same logical type), data and validity, by a
-    /// typed copy: no `Value` is built (Phase 25a item A6a: the scan fills the output
-    /// positions it reserved for merge winners). A `Dict` source writes its string into a
-    /// `Text` target. A NULL source slot writes NULL without reading its payload (a `Dict`
-    /// NULL slot's code is unspecified, possibly out of range).
+    /// typed copy: no `Value` is built (the scan fills the output positions it reserved for merge
+    /// winners). A `Dict` source writes its string into a `Text` target. A NULL source slot
+    /// writes NULL without reading its payload (a `Dict` NULL slot's code is unspecified,
+    /// possibly out of range).
     ///
     /// The logical types are compared in debug builds only; release builds check the
     /// physical variants.
@@ -662,12 +661,12 @@ impl Column {
     }
 
     /// Appends `src[r]` to `self`, data and validity, by `extend_from_slice`, where both
-    /// columns have one logical type (Phase 25a item A6b: `BatchStream`'s bulk append; R4-L1).
-    /// For `Dict`, the codes are extended directly only when both share one `dict`
-    /// (`Arc::ptr_eq`) and every code of a **valid** slot of `src[r]` is below `dict.len()` (no
-    /// extras; a NULL slot's code is unspecified and copied as is); otherwise per value, as
-    /// `push(&src.get(j))`, which reads a NULL slot's validity before its code. A `Text` target
-    /// from a `Dict` source, and the reverse, append per value. An empty `r` is a no-op.
+    /// columns have one logical type (used by `BatchStream`'s bulk append). For `Dict`, the
+    /// codes are extended directly only when both share one `dict` (`Arc::ptr_eq`) and every
+    /// code of a **valid** slot of `src[r]` is below `dict.len()` (no extras; a NULL slot's code
+    /// is unspecified and copied as is); otherwise per value, as `push(&src.get(j))`, which reads
+    /// a NULL slot's validity before its code. A `Text` target from a `Dict` source, and the
+    /// reverse, append per value. An empty `r` is a no-op.
     ///
     /// The logical types are compared in debug builds only.
     ///
@@ -951,14 +950,13 @@ pub struct ValueRange {
 }
 
 impl ValueRange {
-    /// Phase 25a item A10b: the range over a column of `I64` physical type `t` as inclusive
-    /// raw bounds `(lo, hi)` (empty when `lo > hi`), so that for every value `v` of `t`,
-    /// `matches(v)` is `lo ≤ v.physical() ≤ hi`: no `Value` is built per value. A bound of `t`'s
-    /// own type and scale converts to its integer (`Excluded` one step inwards); any other
-    /// bound (another type, another decimal scale, NULL, a value outside `t`'s range)
-    /// compares to every value of `t` the same way in the total `Value` order, so it is
-    /// decided once. `None` for other types and for an invalid `Decimal` type, which has no
-    /// value to compare with (Phase 30a item 7).
+    /// The range over a column of `I64` physical type `t` as inclusive raw bounds `(lo, hi)`
+    /// (empty when `lo > hi`), so that for every value `v` of `t`, `matches(v)` is
+    /// `lo ≤ v.physical() ≤ hi`: no `Value` is built per value. A bound of `t`'s own type and
+    /// scale converts to its integer (`Excluded` one step inwards); any other bound (another
+    /// type, another decimal scale, NULL, a value outside `t`'s range) compares to every value
+    /// of `t` the same way in the total `Value` order, so it is decided once. `None` for other
+    /// types and for an invalid `Decimal` type, which has no value to compare with.
     pub fn i64_bounds(&self, t: DataType) -> Option<(i64, i64)> {
         if t.physical() != PhysicalType::I64 || t.i64_range().is_none() {
             return None;
@@ -1121,7 +1119,7 @@ impl ValueRange {
     }
 }
 
-/// Random columns of every variant for the result tests (Phase 12 test plan U1, U3, U4).
+/// Random columns of every variant for the result tests.
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
@@ -1279,9 +1277,8 @@ mod tests {
         assert!(d.to_dict().is_none());
     }
 
-    /// Phase 25a (review of A6a, 1): `set_from` copies every type's slot, value and validity,
-    /// from a NULL source slot too, without reading its payload (the `Dict` junk code near
-    /// `u32::MAX`).
+    /// `set_from` copies every type's slot, value and validity, from a NULL source slot too,
+    /// without reading its payload (the `Dict` junk code near `u32::MAX`).
     #[test]
     fn set_from_copies_every_type_and_null_slots() {
         for kind in 0..KINDS {
@@ -1379,8 +1376,8 @@ mod tests {
     proptest! {
         #![proptest_config(rizzdb_seed::proptest_config())]
 
-        /// Phase 25a item A6b: `append` of any range equals pushing its values, onto an empty
-        /// or a non-empty target, NULL slots (with their junk payloads) included.
+        /// `append` of any range equals pushing its values, onto an empty or a non-empty target,
+        /// NULL slots (with their junk payloads) included.
         #[test]
         fn append_equals_pushing_values(
             kind in 0..KINDS,
@@ -1398,7 +1395,7 @@ mod tests {
                 (x.min(y), x.max(y))
             };
             // A `Dict` target shares the source's dictionary (`Arc`), so the direct code copy
-            // runs whenever no valid code of the range is an extra (review of A6b, 4c).
+            // runs whenever no valid code of the range is an extra.
             let mut target = match &src.data {
                 ColumnVec::Dict(d) => {
                     let mut t = Column::new(ColumnVec::Dict(Dict::new(d.dict.clone())), Vec::new());
@@ -1422,9 +1419,9 @@ mod tests {
         }
     }
 
-    /// Phase 25a item A6b: `append` extends `Dict` codes directly only over one shared
-    /// dictionary with every valid code inside it (NULL junk codes do not matter); extras, another
-    /// dictionary and `Text` ↔ `Dict` go per value; an empty range is a no-op.
+    /// `append` extends `Dict` codes directly only over one shared dictionary with every valid
+    /// code inside it (NULL junk codes do not matter); extras, another dictionary and
+    /// `Text` ↔ `Dict` go per value; an empty range is a no-op.
     #[test]
     fn append_copies_dict_codes_only_within_the_shared_dictionary() {
         let codes = |c: &Column| match &c.data {
@@ -1496,8 +1493,8 @@ mod tests {
         Column::empty(data_type(0)).append(&src, 1..4);
     }
 
-    /// The `I64` types of the A10b property tests: `Int64`, decimals at precision and scale
-    /// edges, `Date`, `Timestamp`.
+    /// The `I64` types for the property tests: `Int64`, decimals at precision and scale edges,
+    /// `Date`, `Timestamp`.
     fn i64_types() -> impl Strategy<Value = DataType> {
         prop_oneof![
             Just(DataType::Int64),
@@ -1525,8 +1522,8 @@ mod tests {
     proptest! {
         #![proptest_config(rizzdb_seed::proptest_config())]
 
-        /// Phase 25a item A10b: `DataType::i64_range` is exactly where
-        /// `Value::try_from_physical` makes a value (the fused check's G12 without a `Value`).
+        /// `DataType::i64_range` is exactly where `Value::try_from_physical` makes a value (the
+        /// fused check's G12 without a `Value`).
         #[test]
         fn i64_range_equals_try_from_physical(
             (t, v) in i64_types().prop_flat_map(|t| (Just(t), raw_near(t)))
@@ -1539,10 +1536,10 @@ mod tests {
             );
         }
 
-        /// Phase 25a item A10b: a range's raw `i64` bounds (`ValueRange::i64_bounds`) match
-        /// exactly the values `ValueRange::matches` admits, for every `I64` type, with `<`,
-        /// `≤`, `=`, `>`, `≥` and `BETWEEN` at the edges of the type and of `i64`, and bounds of
-        /// another scale, another type or NULL.
+        /// A range's raw `i64` bounds (`ValueRange::i64_bounds`) match exactly the values
+        /// `ValueRange::matches` admits, for every `I64` type, with `<`, `≤`, `=`, `>`, `≥` and
+        /// `BETWEEN` at the edges of the type and of `i64`, and bounds of another scale, another
+        /// type or NULL.
         #[test]
         fn typed_fused_check_equals_value_check(
             (t, vs, a, b, op, other) in i64_types().prop_flat_map(|t| (
@@ -1590,7 +1587,7 @@ mod tests {
         }
     }
 
-    /// A10b: non-`I64` columns have no raw bounds.
+    /// Non-`I64` columns have no raw bounds.
     #[test]
     fn i64_bounds_are_for_i64_types_only() {
         let r = ValueRange {
@@ -1646,9 +1643,9 @@ mod tests {
         );
     }
 
-    /// Item 4 (ADR-0026 decision 4): every type pushes, reads back and gathers through its
-    /// physical value, NULL included; `empty` and `with_capacity` keep the logical type; the
-    /// stored integers of the `I64` types are their physical values.
+    /// Every type pushes, reads back and gathers through its physical value, NULL included
+    /// (ADR-0026 decision 4); `empty` and `with_capacity` keep the logical type; the stored
+    /// integers of the `I64` types are their physical values.
     #[test]
     fn every_type_round_trips_through_its_physical_value() {
         for kind in 0..KINDS {
@@ -1687,8 +1684,8 @@ mod tests {
         }
     }
 
-    /// Item 4: equal integers of different logical types are different columns;
-    /// `Column::new` gives the P0 type of the data, `Column::typed` the given one.
+    /// Equal integers of different logical types are different columns; `Column::new` gives the
+    /// P0 type of the data, `Column::typed` the given one.
     #[test]
     fn columns_of_one_physical_type_keep_their_logical_types() {
         let date = Column::typed(DataType::Date, ColumnVec::Int64(vec![3]), vec![true]);
@@ -1718,15 +1715,15 @@ mod tests {
         }
     }
 
-    /// Item 4: a value of another physical type does not fit (in debug builds the type
-    /// check reports it first; both messages name the value).
+    /// A value of another physical type does not fit (in debug builds the type check reports it
+    /// first; both messages name the value).
     #[test]
     #[should_panic(expected = "Text(\"x\")")]
     fn push_refuses_another_physical_type() {
         Column::empty(DataType::Date).push(&Value::text("x"));
     }
 
-    /// Item 4: debug builds refuse a value of another type of the same physical type.
+    /// Debug builds refuse a value of another type of the same physical type.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "is not a")]
@@ -1734,16 +1731,14 @@ mod tests {
         Column::empty(DataType::decimal(12, 2).unwrap()).push(&Value::decimal(5, 3).unwrap());
     }
 
-    /// Item 4: `Column::typed` refuses data of another physical type (Phase 29a: in every
-    /// build).
+    /// `Column::typed` refuses data of another physical type in every build.
     #[test]
     #[should_panic(expected = "is not stored as")]
     fn typed_refuses_data_of_another_physical_type() {
         let _ = Column::typed(DataType::Date, ColumnVec::Bool(Vec::new()), Vec::new());
     }
 
-    /// Phase 29a (criterion 6): `typed` and `new` refuse parts of different lengths, in every
-    /// build.
+    /// `typed` and `new` refuse parts of different lengths, in every build.
     #[test]
     #[should_panic(expected = "2 values of Int64 but 1 validity flags")]
     fn typed_refuses_parts_of_different_lengths() {
@@ -1756,8 +1751,8 @@ mod tests {
         let _ = Column::new(ColumnVec::Dict(Dict::new(Vec::new().into())), vec![false]);
     }
 
-    /// Phase 29a (criterion 6): the checked constructors accept consistent parts; the
-    /// accessors and `into_parts` give the parts back.
+    /// The checked constructors accept consistent parts; the accessors and `into_parts` give the
+    /// parts back.
     #[test]
     fn constructors_check_lengths_and_variants() {
         let date = DataType::Date;
@@ -1774,8 +1769,7 @@ mod tests {
         assert_eq!(Column::typed(DataType::Text, text, Vec::new()).len(), 0);
     }
 
-    /// Phase 29a (criterion 6): `raw_parts_mut` lends both parts; a consistent append passes
-    /// `assert_parts`.
+    /// `raw_parts_mut` lends both parts; a consistent append passes `assert_parts`.
     #[test]
     fn raw_parts_mut_appends_to_both_parts() {
         let mut c = Column::empty(DataType::Text);

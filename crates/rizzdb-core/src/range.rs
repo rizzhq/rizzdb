@@ -1,5 +1,5 @@
-//! Primary-key ranges (Phase 3 spec, "Key ranges"; Phase 22: ranges of encoded keys, ADR-0025
-//! decision 4) and ordered-index ranges (Phase 23, ADR-0029: [`KeyRange::index`]).
+//! Primary-key ranges (ranges of encoded keys, ADR-0025 decision 4) and ordered-index ranges
+//! (ADR-0029: [`KeyRange::index`]).
 
 use std::ops::Bound;
 
@@ -131,10 +131,10 @@ impl KeyRange {
     }
 
     /// The range of ordered-index entries over `cols` whose first `eq.len()` components equal
-    /// `eq` and whose next component is within `lower`..`upper` (Phase 23 spec, "Index keys";
-    /// [`IndexKeyRange`]). A range bound never matches NULL: an `Unbounded` lower side on a
-    /// nullable column starts above its NULLs. With `eq` covering every column the bounds must
-    /// be `Unbounded`, and the range is every entry of that tuple.
+    /// `eq` and whose next component is within `lower`..`upper` ([`IndexKeyRange`]). A range bound
+    /// never matches NULL: an `Unbounded` lower side on a nullable column starts above its NULLs.
+    /// With `eq` covering every column the bounds must be `Unbounded`, and the range is every
+    /// entry of that tuple.
     ///
     /// # Errors
     ///
@@ -606,7 +606,7 @@ mod tests {
         }
     }
 
-    /// Phase 23: ordered-index ranges (`KeyRange::index`).
+    /// Ordered-index ranges (`KeyRange::index`).
     mod index {
         use proptest::prelude::*;
 

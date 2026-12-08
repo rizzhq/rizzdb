@@ -1,6 +1,5 @@
-//! `lib.rs` tests (moved out of `lib.rs` in Phase 19): read-only transactions and the commit
-//! section, authority opening, the install assertion, dirty tracking, lock ranks, GC and
-//! maintenance waits.
+//! `lib.rs` tests: read-only transactions and the commit section, authority opening, the
+//! install assertion, dirty tracking, lock ranks, GC and maintenance waits.
 
 use super::*;
 use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDef, TableDefInput, Value};
@@ -26,9 +25,8 @@ fn engine_with_table(config: EngineConfig) -> Engine {
     e
 }
 
-/// Exit criterion 1: writes in a read-only transaction fail before any other check and
-/// buffer nothing; its commit never takes the commit mutex, so it still answers after the
-/// mutex was poisoned.
+/// Writes in a read-only transaction fail before any other check and buffer nothing; its
+/// commit never takes the commit mutex, so it still answers after the mutex was poisoned.
 #[test]
 fn read_only_transactions_reject_writes_and_skip_the_commit_mutex() {
     let e = engine_with_table(EngineConfig {
@@ -85,8 +83,7 @@ fn read_only_transactions_reject_writes_and_skip_the_commit_mutex() {
     assert_eq!(rw.commit(), Err(Error::Poisoned));
 }
 
-/// The commit section never reads an authority (Phase 10 spec, exit criterion 5): a read
-/// inside it panics in debug builds.
+/// The commit section never reads an authority: a read inside it panics in debug builds.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "the commit section read an authority")]
@@ -140,9 +137,8 @@ fn the_commit_section_flag_ends_with_its_guard() {
     );
 }
 
-/// `wait_until_covered`'s timeout runs on the engine clock (review finding 9): with a
-/// background executor that never steps, it returns `false` once the `SimClock` passes the
-/// deadline.
+/// `wait_until_covered`'s timeout runs on the engine clock: with a background executor that
+/// never steps, it returns `false` once the `SimClock` passes the deadline.
 #[test]
 fn wait_until_covered_times_out_on_sim_clock() {
     #[derive(Default)]
@@ -174,7 +170,7 @@ fn wait_until_covered_times_out_on_sim_clock() {
         );
         // The waiter takes its deadline from the clock when it starts, before or (on a loaded
         // host) after the first advance: one more advance past the timeout ends the wait in
-        // either case, so at most two are needed (review of item 7, F5).
+        // either case, so at most two are needed.
         let finishes = || {
             // Up to 5 s of real time for the waiter to see the clock and return.
             for _ in 0..5_000 {
@@ -217,9 +213,9 @@ fn kv_def() -> TableDef {
     }
 }
 
-/// Phase 15 (code review of item 2a): a component of the other storage family than the
-/// catalog's (an LSM entry for a reference table, a full-state entry for a column table) is
-/// `CheckpointCorrupted`; a column table opens its LSM entry.
+/// A component of the other storage family than the catalog's (an LSM entry for a reference
+/// table, a full-state entry for a column table) is `CheckpointCorrupted`; a column table
+/// opens its LSM entry.
 #[test]
 fn open_authority_rejects_a_component_of_another_storage() {
     use rizzdb_log::manifest::{LsmEntry, LsmTree};
@@ -275,7 +271,7 @@ fn open_authority_rejects_a_component_of_another_storage() {
     );
 }
 
-/// Phase 13a item 5b: `open_authority` refuses an LSM component (13b) with `Unsupported`
+/// `open_authority` refuses an LSM component under `RowStorage::Reference` with `Unsupported`
 /// naming the table, and a full-state file whose rows repeat a primary key (the reader
 /// leaves uniqueness to the loading authority) with `CheckpointCorrupted`, for both
 /// authority kinds; a valid file loads with coverage `[replay_from, replay_from]`, the
@@ -383,9 +379,9 @@ fn open_authority_checks_the_component() {
     }
 }
 
-/// Review 13a-2, 13a-2.6: the install assertion (release builds too) rejects a full-state
-/// entry without a file and one naming a file neither in the current manifest nor written
-/// by the checkpoint; it accepts a carried file and a new one.
+/// The install assertion (release builds too) rejects a full-state entry without a file and
+/// one naming a file neither in the current manifest nor written by the checkpoint; it accepts
+/// a carried file and a new one.
 #[test]
 fn the_install_assertion_rejects_entries_without_a_written_file() {
     use rizzdb_log::files::{FileId, FileRef};
@@ -424,9 +420,9 @@ fn the_install_assertion_rejects_entries_without_a_written_file() {
     assert_eq!(check(&entry(Some(new))), Ok(()));
 }
 
-/// Dirty tracking (Phase 13a spec): a table without an entry or with an entry without a
-/// file (the entry type keeps the case, Phase 19) is dirty without mutations; after an
-/// install it is clean until a mutation is applied above its `replay_from`.
+/// Dirty tracking: a table without an entry or with an entry without a file is dirty without
+/// mutations; after an install it is clean until a mutation is applied above its
+/// `replay_from`.
 #[test]
 fn dirty_tracking_follows_mutations_and_installs() {
     use rizzdb_log::manifest::FullStateEntry;
@@ -465,9 +461,9 @@ fn dirty_tracking_follows_mutations_and_installs() {
     assert!(a.begin_checkpoint(committed, 1).dirty);
 }
 
-/// Lock ranks (review 13a-2.7): an acquisition below the highest held rank panics in debug
-/// builds, an equal one only at the authority and leaf ranks is allowed; the manifest mutex
-/// is never taken with the commit mutex held (review 13a-8).
+/// Lock ranks: an acquisition below the highest held rank panics in debug builds, an equal
+/// one only at the authority and leaf ranks is allowed; the manifest mutex is never taken with
+/// the commit mutex held.
 #[test]
 #[cfg(debug_assertions)]
 fn lock_ranks_are_checked_in_debug_builds() {
@@ -499,8 +495,7 @@ fn lock_ranks_are_checked_in_debug_builds() {
     e.checkpoint().unwrap();
 }
 
-/// `gc()` publishes the version horizon it pruned the authorities at (Phase 11 spec, GC);
-/// it never moves back.
+/// `gc()` publishes the version horizon it pruned the authorities at; it never moves back.
 #[test]
 fn gc_publishes_the_version_horizon() {
     let e = engine_with_table(EngineConfig {
@@ -527,7 +522,7 @@ fn gc_publishes_the_version_horizon() {
 }
 
 /// Waiting while another caller holds the maintenance mutex must wait for it instead of
-/// counting the busy mutex as idle maintenance (Phase 4 code review).
+/// counting the busy mutex as idle maintenance.
 #[test]
 fn waiting_during_a_concurrent_maintenance_round() {
     let e = Engine::create(

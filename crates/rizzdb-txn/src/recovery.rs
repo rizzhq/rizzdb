@@ -1,16 +1,15 @@
-//! Engine recovery v2 (Phase 13a spec, "Recovery v2", item 5b; ADR-0013, ADR-0018): `rizzdb-log`
+//! Engine recovery (ADR-0013, ADR-0018): `rizzdb-log`
 //! plans and replays, the engine opens its authorities from the manifest's components, replays
 //! the WAL into them through [`EngineReplay`] (a [`ReplayTarget`] validating every record
 //! against the authorities at `commit_ts − 1`), ends the replay, re-persists through the engine
 //! checkpoint and finishes. No full `DurableState` is built: the authorities hold the only copy
 //! of the rows.
 //!
-//! The steps (the spec's `Engine::open` sketch, Phase 14 "Recovery" amendments in
-//! [`rizzdb_index::recovery`]):
+//! The steps (derived-component details in [`rizzdb_index::recovery`]):
 //!
 //! 1. `recovery::plan`: the chosen manifest, the system component (catalog history,
 //!    `next_txn_id`), the entry checks; a manifest of another format is refused
-//!    (`UnsupportedFormat`, Phase 29a), before anything is written;
+//!    (`UnsupportedFormat`), before anything is written;
 //! 2. [`EngineReplay::open`]: every table's authority from its component
 //!    ([`EngineInner::open_authority`], rows streamed from its file), then every kind 5 entry's
 //!    file into a private writer (P3: a failing file makes that representation rebuild); then
@@ -56,25 +55,23 @@ struct RecoveredTable {
     def: TableDef,
     replay_from: Timestamp,
     table: Arc<Table>,
-    /// Phase 23: the table's ordered indexes with their creation timestamps, attached to its
-    /// storage (`ApplySink::index_added`). A replayed record writes the entries of those
-    /// created before it (review round 2, finding 4: attachment follows the catalog's `T0`,
-    /// not the replay meeting the record).
+    /// The table's ordered indexes with their creation timestamps, attached to its storage
+    /// (`ApplySink::index_added`). A replayed record writes the entries of those created
+    /// before it (attachment follows the catalog's `T0`, not the replay meeting the record).
     indexes: Vec<(rizzdb_index::ordered::OrderedIx, Timestamp)>,
-    /// Phase 23 ("Recovery", attachment by `T0` against `replay_from`): the checkpoint
-    /// catalog's ordered indexes created above `replay_from`, each with the table's definition
-    /// at its creation. Each is attached when replay passes its `T0` (before the first
-    /// replayed record of the table above it, else at the end of replay), so the storage
-    /// builds it from the table's state at `T0`.
+    /// The checkpoint catalog's ordered indexes created above `replay_from`, each with the
+    /// table's definition at its creation. Each is attached when replay passes its `T0`
+    /// (before the first replayed record of the table above it, else at the end of replay),
+    /// so the storage builds it from the table's state at `T0`.
     pending: Vec<(rizzdb_core::IndexDef, TableDef, Timestamp)>,
-    /// Phase 23: the index trees an LSM table's manifest entry lists (`None`: no LSM entry).
+    /// The index trees an LSM table's manifest entry lists (`None`: no LSM entry).
     entry_indexes: Option<Vec<rizzdb_core::IndexId>>,
-    /// Phase 23 (review of 8, 7b, 9: H1): indexes created at or below `replay_from` whose tree
-    /// the entry lacks. Valid only if replay meets their `DropIndex` (a flush after the drop
-    /// leaves the tree out); any left at the end of replay is corruption.
+    /// Indexes created at or below `replay_from` whose tree the entry lacks. Valid only if
+    /// replay meets their `DropIndex` (a flush after the drop leaves the tree out); any left
+    /// at the end of replay is corruption.
     missing_trees: Vec<(rizzdb_core::IndexId, Timestamp)>,
-    /// Phase 23 (item 11): index trees the entry lists for indexes created after the
-    /// checkpoint (not in its catalog); replay must meet their `CreateIndex`.
+    /// Index trees the entry lists for indexes created after the checkpoint (not in its
+    /// catalog); replay must meet their `CreateIndex`.
     uncreated_trees: Vec<rizzdb_core::IndexId>,
 }
 
@@ -105,11 +102,11 @@ pub(crate) struct EngineReplay<'a> {
     /// The recovery's checkpointer: spill ids come from the pre-replay lease.
     checkpointer: &'a std::sync::Mutex<Checkpointer>,
     tables: BTreeMap<TableId, RecoveredTable>,
-    /// Per table, the last replayed commit that mutated it (Phase 14: the engine's
-    /// last-mutation timestamps start here; 0 for a table without one).
+    /// Per table, the last replayed commit that mutated it (the engine's last-mutation
+    /// timestamps start here; 0 for a table without one).
     last_mutation: BTreeMap<TableId, Timestamp>,
-    /// Phase 14 recovery step 2: the representations loaded from kind 5 entries (private
-    /// writers; replay feeds them, the engine start attaches them).
+    /// Recovery step 2: the representations loaded from kind 5 entries (private writers;
+    /// replay feeds them, the engine start attaches them).
     loaded: BTreeMap<RepKey, LoadedRep>,
     /// The shared states of the catalog's representations (the loaded writers hold them).
     states: RepStates,
@@ -141,9 +138,8 @@ impl<'a> EngineReplay<'a> {
                 .tables
                 .get(&id)
                 .ok_or_else(|| corrupted(&manifest, format!("table {id} has no entry")))?;
-            // Phase 16 ("Durability of a schema change"): replay feeds an LSM table only records
-            // after its definition at `checkpoint_ts`, so no shape change of it lies in
-            // `(replay_from, checkpoint_ts]`.
+            // Replay feeds an LSM table only records after its definition at `checkpoint_ts`,
+            // so no shape change of it lies in `(replay_from, checkpoint_ts]`.
             if meta.def.storage.is_lsm() {
                 let from = component.replay_from();
                 let late = plan
@@ -178,9 +174,9 @@ impl<'a> EngineReplay<'a> {
                 vfs,
                 plan.names(),
             )?;
-            // Phase 23: the ordered indexes of the checkpoint's catalog (not dropped there).
-            // Those created above the table's `replay_from` attach when replay passes their
-            // `T0` (`RecoveredTable::pending`).
+            // The ordered indexes of the checkpoint's catalog (not dropped there). Those
+            // created above the table's `replay_from` attach when replay passes their `T0`
+            // (`RecoveredTable::pending`).
             let mut table = RecoveredTable {
                 def: meta.def.clone(),
                 replay_from: component.replay_from(),
@@ -207,10 +203,10 @@ impl<'a> EngineReplay<'a> {
                 table.pending.push((def.clone(), at.clone(), *created));
             }
             let replay_from = table.replay_from;
-            // Phase 23 ("Recovery"): an LSM entry lists every index created at or below its
-            // `replay_from` (an install at or above `T0` names every tree of the table).
-            // A tree left out because the index was dropped after the checkpoint is valid; the
-            // check waits for the end of replay (`missing_trees`).
+            // An LSM entry lists every index created at or below its `replay_from` (an
+            // install at or above `T0` names every tree of the table). A tree left out
+            // because the index was dropped after the checkpoint is valid; the check waits
+            // for the end of replay (`missing_trees`).
             if let rizzdb_log::manifest::TableComponent::Lsm(e) = component {
                 table.missing_trees = table
                     .pending
@@ -220,12 +216,12 @@ impl<'a> EngineReplay<'a> {
                     .collect();
             }
             table.attach_pending(Some(replay_from.next()))?;
-            // Phase 23 item 8: the tree of an index dropped at or below the checkpoint leaves
-            // the table (the entry may still list it: the drop came after its last edit).
-            // Item 11 (found by the build crash points): an index the checkpoint's catalog
-            // does not list at all was created after the checkpoint, and an install at or
-            // above its `T0` named its tree: the tree stays (its flushed entries with it) for
-            // the replayed `CreateIndex`, which the end of replay requires.
+            // The tree of an index dropped at or below the checkpoint leaves the table (the
+            // entry may still list it: the drop came after its last edit). An index the
+            // checkpoint's catalog does not list at all was created after the checkpoint, and
+            // an install at or above its `T0` named its tree: the tree stays (its flushed
+            // entries with it) for the replayed `CreateIndex`, which the end of replay
+            // requires.
             if let rizzdb_log::manifest::TableComponent::Lsm(e) = component {
                 for (index, _) in e.index_states() {
                     let known = table.indexes.iter().any(|(ix, _)| ix.id == index)
@@ -233,10 +229,9 @@ impl<'a> EngineReplay<'a> {
                     if known {
                         continue;
                     }
-                    // Review of items 10–11 (L-c): only a dropped index's tree leaves
-                    // silently (review of items 12–13: a dropped ordered index of this
-                    // table); one of an index the catalog holds for another table, or as a
-                    // bitmap index, is corruption.
+                    // Only a dropped ordered index of this table leaves silently; a tree for
+                    // an index the catalog holds for another table, or as a bitmap index, is
+                    // corruption.
                     let ours = catalog
                         .indexes
                         .get(&index)
@@ -262,7 +257,7 @@ impl<'a> EngineReplay<'a> {
             }
             tables.insert(id, table);
         }
-        // Phase 14 recovery step 2: open the derived components (P3: a failed load makes that
+        // Recovery step 2: open the derived components (P3: a failed load makes that
         // representation rebuild, it never fails the open).
         let mut derived = DerivedReport::default();
         let (states, loaded) =
@@ -282,20 +277,20 @@ impl<'a> EngineReplay<'a> {
     }
 
     /// Recovery step 4: every authority's coverage becomes `[visible_ts, visible_ts]`, and
-    /// every version replay superseded is pruned at `visible_ts` (code review of item 5b: no
-    /// pin exists before the engine starts, so nothing older is readable; without this the
-    /// versions stayed until the first GC pass), in steps of `work_batch` until none is left.
+    /// every version replay superseded is pruned at `visible_ts` (no pin exists before the
+    /// engine starts, so nothing older is readable; without this the versions stayed until the
+    /// first GC pass), in steps of `work_batch` until none is left.
     ///
-    /// Phase 23: first attaches the indexes still pending (created above every replayed
-    /// record of their table).
+    /// First attaches the indexes still pending (created above every replayed record of their
+    /// table).
     ///
     /// # Errors
     ///
     /// A pending index's `index_added`.
     pub(crate) fn end_replay(&mut self, visible_ts: Timestamp) -> Result<()> {
-        // Phase 23 ("Recovery"): an LSM entry lists every index created at or below its
-        // `replay_from` (an install at or above `T0` names every tree of the table), unless
-        // the index was dropped since (replayed `DropIndex`).
+        // An LSM entry lists every index created at or below its `replay_from` (an install at
+        // or above `T0` names every tree of the table), unless the index was dropped since
+        // (replayed `DropIndex`).
         for (id, t) in &self.tables {
             if let Some(index) = t.uncreated_trees.first() {
                 return Err(corrupted(
@@ -346,8 +341,8 @@ fn history_def(plan: &RecoveryPlan, id: TableId, ts: Timestamp) -> Option<&Table
 }
 
 impl RowLookup for EngineReplay<'_> {
-    // Authority reads are fallible (Phase 13b): a validation read error fails recovery with
-    // it, whatever the invalid-record policy (13a's `ReplayTarget::validate`, outer error).
+    // Authority reads are fallible: a validation read error fails recovery with it, whatever
+    // the invalid-record policy (`ReplayTarget::validate`, outer error).
     type Error = Error;
 
     fn def(&self, table: TableId) -> &TableDef {
@@ -364,8 +359,8 @@ impl RowLookup for EngineReplay<'_> {
     ) -> std::result::Result<Option<OwnedPrev>, Self::Error> {
         let t = self.table(table);
         let at = t.table.sink.applied_through();
-        // Phase 22: through `multi_get`, whose rows carry their version's commit timestamp (a
-        // patch's `base_ts` is checked against it).
+        // Through `multi_get`, whose rows carry their version's commit timestamp (a patch's
+        // `base_ts` is checked against it).
         let fetched = t
             .table
             .reader
@@ -388,8 +383,8 @@ impl RowLookup for EngineReplay<'_> {
         self.table(table).table.sink.supports_updates()
     }
 
-    /// Phase 23 (review of items 1–5, H1): a table with attached ordered indexes keeps the
-    /// superseded row of every mutation, so `apply` builds the old entries of its deltas.
+    /// A table with attached ordered indexes keeps the superseded row of every mutation, so
+    /// `apply` builds the old entries of its deltas.
     fn keep_row(&self, table: TableId) -> bool {
         let t = self.table(table);
         !t.indexes.is_empty() || !t.pending.is_empty()
@@ -401,18 +396,18 @@ impl ReplayTarget for EngineReplay<'_> {
         self.tables.get(&table).map(|t| t.replay_from)
     }
 
-    /// The lowest `replay_from` of the loaded representations over `table` (Phase 14 replay
-    /// routing); a representation dropped by P3 holds nothing.
+    /// The lowest `replay_from` of the loaded representations over `table` (replay routing); a
+    /// representation dropped by P3 holds nothing.
     fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
         rizzdb_index::recovery::derived_replay_from(&self.loaded, table)
     }
 
     /// A table created in the replayed tail: an empty authority of the kind the record names
-    /// (13a: `kind_version` 1, the reference authority or the configured columnar test
+    /// (for `kind_version` 1, the reference authority or the configured columnar test
     /// authority), without a component (`needs_write`: the re-persist writes its file).
     fn create_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()> {
-        // `CatalogHistory::push` admits only the next table id; checked in release builds too
-        // (code review of item 5b): replacing an authority would drop its rows silently.
+        // `CatalogHistory::push` admits only the next table id; checked in release builds too:
+        // replacing an authority would drop its rows silently.
         if self.tables.contains_key(&def.id) {
             return Err(corrupted(
                 &self.manifest,
@@ -438,7 +433,7 @@ impl ReplayTarget for EngineReplay<'_> {
         Ok(())
     }
 
-    /// Phase 23: an ordered index created in the replayed tail.
+    /// An ordered index created in the replayed tail.
     fn create_index(&mut self, def: &rizzdb_core::IndexDef, ts: Timestamp) -> Result<()> {
         let manifest = self.manifest.clone();
         let table = self.tables.get_mut(&def.table).ok_or_else(|| {
@@ -447,10 +442,9 @@ impl ReplayTarget for EngineReplay<'_> {
                 format!("replayed CreateIndex for unknown table {}", def.table),
             )
         })?;
-        // Review of 6b/7a (2): an install at or above `T0` named every tree of the table, so
-        // an LSM entry with `replay_from ≥ T0` that lacks the index's tree is corrupt (an
-        // empty tree would lose the flushed entries).
-        // Unless replay meets its `DropIndex` (the end of replay checks).
+        // An install at or above `T0` named every tree of the table, so an LSM entry with
+        // `replay_from ≥ T0` that lacks the index's tree is corrupt (an empty tree would lose
+        // the flushed entries), unless replay meets its `DropIndex` (the end of replay checks).
         if ts <= table.replay_from
             && table
                 .entry_indexes
@@ -467,7 +461,7 @@ impl ReplayTarget for EngineReplay<'_> {
         Ok(())
     }
 
-    /// Phase 23: an index dropped in the replayed tail.
+    /// An index dropped in the replayed tail.
     fn drop_index(&mut self, index: rizzdb_core::IndexId, ts: Timestamp) {
         for table in self.tables.values_mut() {
             table.pending.retain(|(def, _, _)| def.id != index);
@@ -479,7 +473,7 @@ impl ReplayTarget for EngineReplay<'_> {
         }
     }
 
-    /// Phase 16: the table's definition from `ts` on (its authority's `schema_changed`).
+    /// The table's definition from `ts` on (its authority's `schema_changed`).
     fn alter_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()> {
         let table = self.tables.get_mut(&def.id).ok_or_else(|| {
             corrupted(
@@ -503,19 +497,19 @@ impl ReplayTarget for EngineReplay<'_> {
     fn apply(&mut self, record: &CommitRecord, rows: &ResolvedRows) -> Result<()> {
         let prevs = &rows.prevs;
         let ts = record.commit_ts;
-        // Every mutation of a replayed record counts, also one only a derived component
-        // applies (Phase 14 routing): a persisted representation replays it.
+        // Every mutation of a replayed record counts, including one only a derived component
+        // applies (replay routing): a persisted representation replays it.
         for m in &record.mutations {
             self.last_mutation.insert(m.table, ts);
         }
-        // Phase 23: the indexes created below `ts` attach before the record applies.
+        // The indexes created below `ts` attach before the record applies.
         for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
             if let Some(t) = self.tables.get_mut(&run[0].table) {
                 t.attach_pending(Some(ts))?;
             }
         }
-        // Phase 21 (the publish step's apply, ADR-0024 decision 3): one `apply` per touched
-        // table whose component replays the record, run by run in write-set order.
+        // One `apply` per touched table whose component replays the record, run by run in
+        // write-set order (ADR-0024 decision 3).
         debug_assert!(
             record
                 .mutations
@@ -524,8 +518,8 @@ impl ReplayTarget for EngineReplay<'_> {
             "mutations in write-set order"
         );
         let mut applied: Vec<Applied<'_>> = Vec::new();
-        // Phase 23 (ADR-0029 decision 5): each mutation's deltas over the indexes created
-        // before the record, from the superseded version and the after-image.
+        // Each mutation's deltas over the indexes created before the record, from the
+        // superseded version and the after-image (ADR-0029 decision 5).
         let deltas: Vec<Vec<crate::authority::IndexDelta>> = record
             .mutations
             .iter()
@@ -545,7 +539,7 @@ impl ReplayTarget for EngineReplay<'_> {
                     return Vec::new();
                 }
                 let after = Applied::new(m, image.as_ref(), None).row;
-                // Review of item 6a, L1: `keep_row` kept every superseded row of this table.
+                // `keep_row` kept every superseded row of this table.
                 debug_assert!(
                     prev.as_ref().is_none_or(|p| p.row.is_some()),
                     "engine bug: a superseded version of table {} without its row",
@@ -566,8 +560,8 @@ impl ReplayTarget for EngineReplay<'_> {
                 continue;
             }
             applied.clear();
-            // Phase 22: a patch applies its resolved after-image (`ResolvedRows::images`), as
-            // the publish step does.
+            // A patch applies its resolved after-image (`ResolvedRows::images`), as the
+            // publish step does.
             applied.extend(
                 run.iter()
                     .zip(run_prevs)
@@ -583,9 +577,9 @@ impl ReplayTarget for EngineReplay<'_> {
             );
             let t = self.table(table);
             t.table.sink.apply(ts, &applied);
-            // Phase 13b, "Replay": a memtable apply froze at `memtable_bytes` is spilled to runs
-            // installed in memory only (named by the re-persist; no manifest mid-replay), while
-            // the pre-replay lease has ids for it (two runs).
+            // A memtable apply froze at `memtable_bytes` is spilled to runs installed in
+            // memory only (named by the re-persist; no manifest mid-replay), while the
+            // pre-replay lease has ids for it (two runs).
             if let Some(lsm) = t.table.storage() {
                 let allowed = || {
                     let (c, _rank) = lock_manifest(self.checkpointer);
@@ -594,7 +588,7 @@ impl ReplayTarget for EngineReplay<'_> {
                 lsm.spill(self.checkpointer, &allowed)?;
             }
         }
-        // Phase 14 recovery step 3: the loaded writers whose own `replay_from` is below `ts`.
+        // Recovery step 3: the loaded writers whose own `replay_from` is below `ts`.
         rizzdb_index::recovery::apply(
             &mut self.loaded,
             record,
@@ -606,7 +600,7 @@ impl ReplayTarget for EngineReplay<'_> {
     }
 }
 
-/// What loading the persisted representations takes from `config` (Phase 29c, B11).
+/// What loading the persisted representations takes from `config`.
 fn load_options(config: &EngineConfig) -> LoadOptions {
     LoadOptions {
         load: config.test_load_representations(),
@@ -621,7 +615,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     let vfs = crate::checked_vfs::CheckedVfs::wrap(vfs, counters.vfs_counters());
     #[cfg(feature = "testing")]
     let probe = config.durable.phase_probe.clone();
-    // The phase probe exists only with the `testing` feature (Phase 29a).
+    // The phase probe exists only with the `testing` feature.
     #[cfg(feature = "testing")]
     let mark = |phase: Phase| {
         if let Some(p) = &probe {
@@ -636,15 +630,14 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     let env = LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
     let manifest = std::sync::Mutex::new(checkpointer);
     let mut target = EngineReplay::open(&mut plan, &config, &locks, &env, &manifest, vfs.as_ref())?;
-    // Phase 13b: with LSM tables replay spills; the lease counts a quarter memtable of WAL
-    // bytes per spill unit (4 ids each: two runs, with slack for memtables whose heap exceeds
-    // their WAL bytes; decided by agent judgment (delegated 2026-11-02)). A spill the lease
-    // cannot cover is skipped (the memtable stays frozen; `LsmStatus::spills_skipped`).
+    // With LSM tables replay spills; the lease counts a quarter memtable of WAL bytes per
+    // spill unit (4 ids each: two runs, with slack for memtables whose heap exceeds their WAL
+    // bytes). A spill the lease cannot cover is skipped (the memtable stays frozen;
+    // `LsmStatus::spills_skipped`).
     let spilling =
         config.row_storage.is_lsm() || target.tables.values().any(|t| t.table.storage().is_some());
     // Replay reads one segment at a time: with LSM tables new segments are capped so a
-    // reopen's memory stays within the budget (review 13b-14; older, larger segments are read
-    // as written).
+    // reopen's memory stays within the budget (older, larger segments are read as written).
     let segment_size = if spilling {
         config.durable.segment_size.min(config.lsm.segment_cap())
     } else {
@@ -662,8 +655,8 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         config.durable.invalid_record,
     )?;
     target.end_replay(replayed.visible_ts)?;
-    // Phase 14 recovery step 4, after the authorities: the after-replay sequence checks and
-    // the index settles.
+    // Recovery step 4, after the authorities: the after-replay sequence checks and the index
+    // settles.
     let mut derived = std::mem::take(&mut target.derived);
     let ready = {
         let tables = &target.tables;
@@ -704,8 +697,8 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
                 }
             })
             .collect();
-        // Phase 14 recovery step 5: a loaded writer that replayed a mutation is written from
-        // its private root at `visible_ts`, one that replayed none is raised; every other
+        // Recovery step 5: a loaded writer that replayed a mutation is written from its
+        // private root at `visible_ts`, one that replayed none is raised; every other
         // representation (kind 4, created in the tail, dropped by P3) is `rebuild-required`.
         let by_key: BTreeMap<RepKey, &rizzdb_index::recovery::Ready> =
             ready.iter().map(|r| (r.key, r)).collect();
@@ -919,8 +912,8 @@ mod tests {
         );
     }
 
-    /// Review of Phase 29c item 2, finding 5 (B11): the loading's options are the reopening
-    /// engine's three accessors, the chunk size at least 1.
+    /// The loading options come from the reopening engine's three accessors, with the chunk
+    /// size at least 1.
     #[test]
     fn load_options_are_the_configurations() {
         use crate::{EngineConfig, TestHooks};

@@ -1,6 +1,5 @@
-//! Execution (Phase 6 spec, "Scans", "Operators"; Phase 12 spec, "Algorithms"): scan to a
-//! `Batch` in `RowId` order, filter to a selection vector, aggregate or project, then sort a
-//! permutation, limit it and move or gather the output columns (ADR-0021).
+//! Execution: scan to a `Batch` in `RowId` order, filter to a selection vector, aggregate or
+//! project, then sort a permutation, limit it and move or gather the output columns (ADR-0021).
 
 use std::cmp::Ordering;
 
@@ -27,9 +26,9 @@ pub struct Trace {
     pub moved_columns: u32,
     /// Output columns produced by `Column::gather`.
     pub gathered_columns: u32,
-    /// Scan batches consumed (Phase 21: a streamed scan's batches; 1 for a one-batch scan).
+    /// Scan batches consumed (a streamed scan's batches; 1 for a one-batch scan).
     pub batches: usize,
-    /// Phase 23: rows an ordered-index read materialized (the kept entries' rows; 0 for
+    /// Rows an ordered-index read materialized (the kept entries' rows; 0 for
     /// other paths).
     pub rows_fetched: usize,
 }
@@ -74,7 +73,7 @@ fn by_row_id(batch: Batch) -> Batch {
     }
 }
 
-/// What a scan yields (Phase 21): one batch, or a stream of batches in `RowId` order
+/// What a scan yields: one batch, or a stream of batches in `RowId` order
 /// (`Scan::TableColumns`, `Scan::RowFull`).
 pub(crate) enum Input<'r> {
     One(Option<Batch>),
@@ -202,8 +201,8 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             let scan = plan.scan.bitmap_scan(t).expect("a bitmap scan");
             reader.try_bitmap_scan(&scan, &plan.needed)?
         }
-        // Phase 23: the rows of the kept entries, re-sorted by `RowId` (`rows_to_batch`) before
-        // the executor's own filter, order and limit (spec "Planner" 3).
+        // The rows of the kept entries, re-sorted by `RowId` (`rows_to_batch`) before the
+        // executor's own filter, order and limit.
         Scan::OrderedIndex { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::OrderedIndex {
             index,
@@ -247,7 +246,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                     &mut pred,
                 )?
             } else {
-                // Phase 61 (ISS-0036): only the needed columns, from the storage's projected read.
+                // Read only the needed columns from the storage's projected read.
                 reader.index_range_keep_columns(t, index.id, range, keep, &plan.needed)?
             };
             FETCHED.with(|f| f.set(batch.row_ids.len()));
@@ -584,7 +583,7 @@ pub(crate) fn append_selected(out: &mut Batch, batch: &Batch, sel: &[usize]) {
 fn drain_operator(op: &mut impl Operator) -> Result<(Vec<ResultBatch>, Moves, usize)> {
     let mut out = Vec::new();
     while let Some(batch) = op.next_batch()? {
-        // Phase 64 (ISS-0037): collected output counts against the query memory pool.
+        // Collected output counts against the query memory pool.
         crate::budget::charge_result(&batch);
         crate::budget::check()?;
         out.push(batch);
@@ -709,7 +708,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
     }
     let layout = Layout(&plan.needed);
     let input = scan(reader, plan)?;
-    // Phase 64 (ISS-0037): a scan batch held whole counts against the query memory pool.
+    // A scan batch held whole counts against the query memory pool.
     if let Input::One(Some(batch)) = &input {
         crate::budget::charge_batch(batch);
         crate::budget::check()?;
@@ -768,7 +767,7 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
     ))
 }
 
-/// Phase 62 (ISS-0034): runs a plain plan (no aggregate, no order) one output batch at a time
+/// Runs a plain plan (no aggregate, no order) one output batch at a time
 /// into `sink`, holding one scan batch alive (a hash join's streamed probe side). Checks the
 /// plan's definition like [`run`].
 pub(crate) fn run_each(
@@ -838,7 +837,7 @@ pub(crate) fn matching_row_ids(reader: &impl Reader, plan: &Plan) -> Result<Vec<
 /// Runs a plan to a result set (columnar; one batch per non-empty result today, not
 /// guaranteed). A plan whose table's definition at `reader`'s snapshot differs from the one
 /// it was made under (a column added, dropped or renamed since) returns `SchemaChanged`: its
-/// column ids and types are bound to that definition (Phase 30a item 6); plan again.
+/// column ids and types are bound to that definition; plan again.
 pub fn run(reader: &impl Reader, plan: &Plan) -> Result<ResultSet> {
     if reader.table_def(plan.table)? != plan.def {
         return Err(Error::SchemaChanged { table: plan.table });

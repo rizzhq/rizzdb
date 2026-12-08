@@ -112,16 +112,16 @@ pub(crate) struct Aggregator<'q> {
     extremes: Vec<Extremes>,
     /// Per aggregate: the values a `DISTINCT` one has seen (empty for another).
     distinct: Vec<Distinct>,
-    /// Phase 25a item A9: the typed kernel, when the query's shape allows it (no key or one
+    /// The typed kernel, when the query's shape allows it (no key or one
     /// `I64` key; only `COUNT`, and `SUM`/`AVG` of `I64` inputs), merged at `finish`.
     kernel: Option<Kernel>,
     /// The aggregates the kernel sums (`SUM`, `AVG`), in kernel order.
     summed: Vec<usize>,
-    /// The kernel's columns, fixed per query (review of A9's cost: no per-batch setup): the
+    /// The kernel's columns, fixed per query (no per-batch setup): the
     /// summed inputs in kernel order, and every aggregated column once (its NULL check).
     summed_columns: Vec<ColumnId>,
     counted_columns: Vec<ColumnId>,
-    /// Phase 68 (ISS-0040): the kernel's shape for keys beyond its span ([`SparseGroups`]).
+    /// The kernel's shape for keys beyond its span ([`SparseGroups`]).
     sparse: SparseGroups,
 }
 
@@ -844,7 +844,7 @@ impl<'q> Aggregator<'q> {
                         }
                     };
                     crate::kernels::count_kernel_rows(done);
-                    // Phase 68: the rows beyond the kernel's span, still typed.
+                    // Fold the rows beyond the kernel's span, still typed.
                     if let Some(keys) = keys
                         && done < n
                     {
@@ -2144,7 +2144,7 @@ impl<'q> Aggregator<'q> {
         let mut perm = {
             let outputs: Vec<&Column> = columns.iter().collect();
             match q.limit {
-                // Phase 68: the first `limit` groups of the order (ties in key order), not a
+                // Select the first `limit` groups of the order (ties in key order), not a
                 // sort of every group.
                 Some(limit) if limit < n && !q.order_by.is_empty() => {
                     top_rows_by(&outputs, &q.order_by, perm, limit, by_key)

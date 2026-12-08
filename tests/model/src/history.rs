@@ -1,7 +1,7 @@
 //! Random transaction histories and their execution against the model.
 //!
 //! A history is one fully deterministic interleaving of transactions on the `items` table.
-//! Phase 2 replays the same [`Op`]s against the engine and compares [`OpResult`]s.
+//! Differential tests replay the same [`Op`]s against the engine and compare [`OpResult`]s.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, Range};
@@ -45,40 +45,40 @@ pub struct HistoryConfig {
     /// `items.category`; also drives `RebuildIndex` and `Pump`. With 0 no
     /// extra random number is drawn and no index exists.
     pub index_ratio: f64,
-    /// Probability that a generated `Scan` becomes an [`Op::Query`] (Phase 6); also makes most
-    /// generated values small integers. With 0 no extra random number is drawn.
+    /// Probability that a generated `Scan` becomes an [`Op::Query`]; also makes most generated
+    /// values small integers. With 0 no extra random number is drawn.
     pub query_ratio: f64,
-    /// Generates inserts in place of updates and deletes (Phase 8: the append-only columnar
-    /// test authority). With `false` no extra random number is drawn.
+    /// Generates inserts in place of updates and deletes (for the append-only columnar test
+    /// authority). With `false` no extra random number is drawn.
     pub insert_only: bool,
-    /// Phase 16: probability of an [`Op::AlterItems`] at each step (add, rename or drop of a
-    /// column of `items`: never `id`, `category` or `value`, which the history's index and
-    /// queries use). With 0 no extra random number is drawn.
+    /// Probability of an [`Op::AlterItems`] at each step (add, rename or drop of a column of
+    /// `items`: never `id`, `category` or `value`, which the history's index and queries use).
+    /// With 0 no extra random number is drawn.
     pub ddl_ratio: f64,
-    /// Phase 21: probability that a generated `Scan` becomes an [`Op::GetMany`]. With 0 no
-    /// extra random number is drawn.
+    /// Probability that a generated `Scan` becomes an [`Op::GetMany`]. With 0 no extra random
+    /// number is drawn.
     pub get_many_ratio: f64,
-    /// Phase 22 (item 10): probability that a data op is one on the `lines` table (composite
-    /// key `(order_id, line)`, the new types; inserts, updates, patches, deletes, point reads,
-    /// prefix and two-component ranges, queries with `query_ratio`) or a patch of `items`.
-    /// With 0 no extra random number is drawn and no `lines` table exists.
+    /// Probability that a data op is one on the `lines` table (composite key `(order_id, line)`,
+    /// with `Decimal`/`Date`/`Timestamp` columns; inserts, updates, patches, deletes, point
+    /// reads, prefix and two-component ranges, queries with `query_ratio`) or a patch of
+    /// `items`. With 0 no extra random number is drawn and no `lines` table exists.
     pub lines_ratio: f64,
-    /// Phase 23 (item 10): probability that a generated `Scan` becomes an ordered-index read
-    /// ([`Op::IndexRead`], [`Op::GetByUnique`]) of a live slot ([`ordered_slot`]); a sixteenth
-    /// of it is the probability of an ordered-index DDL op at each step ([`Op::CreateOrdered`]
-    /// of a slot not live, else [`Op::DropOrdered`]). It also narrows most `items.value`s to
-    /// `-8..8`. With 0 no extra random number is drawn.
+    /// Probability that a generated `Scan` becomes an ordered-index read ([`Op::IndexRead`],
+    /// [`Op::GetByUnique`]) of a live slot ([`ordered_slot`]); a sixteenth of it is the
+    /// probability of an ordered-index DDL op at each step ([`Op::CreateOrdered`] of a slot not
+    /// live, else [`Op::DropOrdered`]). It also narrows most `items.value`s to `-8..8`. With 0
+    /// no extra random number is drawn.
     pub ordered_ratio: f64,
-    /// Phase 24 (item 7): probability that a generated `Scan` becomes a filtered facet count
-    /// ([`Op::FacetCounts`]) or a bitmap scan ([`Op::BitmapQuery`]) over the history's bitmap
-    /// indexes: `items(category)`, and with `lines_ratio` also `lines(sku)` and `lines(day)`.
-    /// Phase 24b (exit 7): with `lines_ratio`, also the `lines` facet index's positions
-    /// ([`FacetTable::LinesFacet`]), created and dropped by [`Op::CreateFacet`] and
-    /// [`Op::DropFacet`] (`facet_ratio / 40` per step). With 0 no extra random number is drawn.
+    /// Probability that a generated `Scan` becomes a filtered facet count ([`Op::FacetCounts`])
+    /// or a bitmap scan ([`Op::BitmapQuery`]) over the history's bitmap indexes:
+    /// `items(category)`, and with `lines_ratio` also `lines(sku)` and `lines(day)` as well as
+    /// the `lines` facet index's positions ([`FacetTable::LinesFacet`]), created and dropped by
+    /// [`Op::CreateFacet`] and [`Op::DropFacet`] (`facet_ratio / 40` per step). With 0 no extra
+    /// random number is drawn.
     pub facet_ratio: f64,
-    /// Phase 25b: the history starts with [`Op::CreateIdIndex`], a bitmap index on
-    /// `items(id)`: a second persisted representation of `items` (in place of the Phase 4
-    /// projection). With `false` nothing changes and no random number is drawn.
+    /// When `true`, the history starts with [`Op::CreateIdIndex`], a bitmap index on
+    /// `items(id)`: a second persisted representation of `items`. With `false` nothing changes
+    /// and no random number is drawn.
     pub id_index: bool,
 }
 
@@ -127,9 +127,9 @@ impl PartialEq for RowSpec {
 }
 
 impl RowSpec {
-    /// Phase 16: the `items` row for `key` under `def` (the writing transaction's definition):
-    /// a dropped slot holds `Null`, a slot added after creation a value derived from `key`
-    /// (`Null` for every third key if nullable). `None`: the creation's four slots.
+    /// The `items` row for `key` under `def` (the writing transaction's definition): a dropped
+    /// slot holds `Null`, a slot added after creation a value derived from `key` (`Null` for
+    /// every third key if nullable). `None`: the creation's four slots.
     ///
     /// # Panics
     ///
@@ -173,7 +173,7 @@ impl RowSpec {
     }
 }
 
-/// Phase 22: the non-key values of a `lines` row.
+/// The non-key values of a `lines` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineSpec {
     /// `sku` (a short text with NULs and shared prefixes).
@@ -186,7 +186,7 @@ pub struct LineSpec {
     pub day: i32,
     /// `at` (microseconds), `None` = NULL.
     pub at: Option<i64>,
-    /// Phase 24b: `placed` (microseconds, NOT NULL; banded in the `lines` facet index).
+    /// `placed` (microseconds, NOT NULL; banded in the `lines` facet index).
     pub placed: i64,
 }
 
@@ -214,9 +214,8 @@ impl LineSpec {
     }
 }
 
-/// Phase 22 (code review of item 10, M1): the `codes` table's key texts (empty, embedded NULs,
-/// shared prefixes, `ÿ` and the largest code point, whose UTF-8 bytes are `C3 BF` and
-/// `F4 8F BF BF`).
+/// The `codes` table's key texts (empty, embedded NULs, shared prefixes, `ÿ` and the largest
+/// code point, whose UTF-8 bytes are `C3 BF` and `F4 8F BF BF`).
 pub const CODE_TEXTS: [&str; 8] = [
     "",
     "a",
@@ -259,7 +258,7 @@ pub fn code_bound(b: &CodeBound) -> Bound<Vec<Value>> {
     }
 }
 
-/// Phase 22: the row an [`Op::UpdateColumns`] patches.
+/// The row an [`Op::UpdateColumns`] patches.
 #[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchTarget {
@@ -271,11 +270,11 @@ pub enum PatchTarget {
     Codes { code: u8, day: u8 },
 }
 
-/// Phase 24 (item 7): the table of a facet op and its bitmap-indexed columns: `items`
-/// (`category`) or `lines` (`sku`, `day`; both NOT NULL, so `lines` requests span two
-/// indexes). Phase 24b (exit 7): `LinesFacet`, the five positions of the `lines` facet index
-/// (`sku`, and `qty`, `price`, `day` and `placed` banded at [`facet_bounds`]), created and
-/// dropped by [`Op::CreateFacet`] and [`Op::DropFacet`].
+/// The table of a facet op and its bitmap-indexed columns: `items` (`category`), `lines`
+/// (`sku`, `day`; both NOT NULL, so `lines` requests span two indexes), or `LinesFacet`, the
+/// five positions of the `lines` facet index (`sku`, and `qty`, `price`, `day` and `placed`
+/// banded at [`facet_bounds`]), created and dropped by [`Op::CreateFacet`] and
+/// [`Op::DropFacet`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FacetTable {
     /// `items`, index on `category`.
@@ -314,9 +313,9 @@ impl FacetTable {
     }
 }
 
-/// Phase 24b: the bounds of position `p` of the `lines` facet index (`None`: unbanded):
-/// `qty` (`Int64`) at 0, 5, 10; `price` (`Decimal(12, 2)`) at 0.00, 50.00, 100.00; `day`
-/// (`Date`) at day 0 and 7; `placed` (`Timestamp`) at 0 s and 50 s.
+/// The bounds of position `p` of the `lines` facet index (`None`: unbanded): `qty` (`Int64`) at
+/// 0, 5, 10; `price` (`Decimal(12, 2)`) at 0.00, 50.00, 100.00; `day` (`Date`) at day 0 and 7;
+/// `placed` (`Timestamp`) at 0 s and 50 s.
 ///
 /// # Panics
 ///
@@ -337,9 +336,8 @@ pub fn facet_bounds(p: u8) -> Option<Vec<Value>> {
     })
 }
 
-/// Phase 24b: the band of `v` under `bounds` by a linear search (the number of bounds at or
-/// below it; `Value` order is SQL order for the bandable types), independent of
-/// `Bands::band_of`.
+/// The band of `v` under `bounds` by a linear search (the number of bounds at or below it;
+/// `Value` order is SQL order for the bandable types), independent of `Bands::band_of`.
 pub fn band_of(bounds: &[Value], v: &Value) -> i64 {
     let mut n = 0;
     for b in bounds {
@@ -350,17 +348,16 @@ pub fn band_of(bounds: &[Value], v: &Value) -> i64 {
     n
 }
 
-/// Phase 24: one condition of a facet op: a position in [`FacetTable::columns`] and the values
-/// (OR).
+/// One condition of a facet op: a position in [`FacetTable::columns`] and the values (OR).
 pub type FacetCond = (u8, Vec<Value>);
 
-/// Phase 24: a facet op's answer: `matched`, and per counted position its `(value, rows)` in
-/// value order, no zeros.
+/// A facet op's answer: `matched`, and per counted position its `(value, rows)` in value order,
+/// no zeros.
 pub type FacetAnswer = (usize, Vec<Vec<(Value, usize)>>);
 
-/// Phase 24 (item 7): the disjunctive facet counts of `rows` (a snapshot's visible rows, own
-/// writes included), computed from the rows alone: per counted position the rows under every
-/// filter and every selection on another position, and `matched` under all of them.
+/// The disjunctive facet counts of `rows` (a snapshot's visible rows, own writes included),
+/// computed from the rows alone: per counted position the rows under every filter and every
+/// selection on another position, and `matched` under all of them.
 pub fn facet_counts_of(
     rows: &[(RowId, Row)],
     table: FacetTable,
@@ -425,7 +422,7 @@ pub enum Op {
     Facets { txn: u32 },
     /// Reset and rebuild the index (a no-op for the model).
     RebuildIndex,
-    /// A logical query on `items` (Phase 6).
+    /// A logical query on `items`.
     Query { txn: u32, query: Box<Query> },
     /// Run maintenance steps (a no-op for the model).
     Pump { steps: u32 },
@@ -435,75 +432,71 @@ pub enum Op {
     Abort { txn: u32 },
     /// Garbage-collect old versions (a no-op for the model).
     Gc,
-    /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` of `items` (auto-commit DDL).
+    /// `ADD`, `RENAME` or `DROP COLUMN` of `items` (auto-commit DDL).
     AlterItems { change: rizzdb_core::SchemaChange },
-    /// Phase 21: a batched point read of the `RowId`s every earlier `Insert` result of the
-    /// history returned (live, deleted, updated, aborted) plus one never allocated, every
-    /// `step`-th of them; with `columns`, projected to `id` and `category`. Results in `RowId`
-    /// order.
+    /// A batched point read of the `RowId`s every earlier `Insert` result of the history
+    /// returned (live, deleted, updated, aborted) plus one never allocated, every `step`-th of
+    /// them; with `columns`, projected to `id` and `category`. Results in `RowId` order.
     GetMany { txn: u32, step: u8, columns: bool },
-    /// Phase 22: insert the `lines` row `(order, line)`.
+    /// Insert the `lines` row `(order, line)`.
     LineInsert {
         txn: u32,
         order: i64,
         line: i64,
         spec: LineSpec,
     },
-    /// Phase 22: update the `lines` row `(order, line)` (full image), if visible.
+    /// Update the `lines` row `(order, line)` (full image), if visible.
     LineUpdate {
         txn: u32,
         order: i64,
         line: i64,
         spec: LineSpec,
     },
-    /// Phase 22: delete the `lines` row `(order, line)`, if visible.
+    /// Delete the `lines` row `(order, line)`, if visible.
     LineDelete { txn: u32, order: i64, line: i64 },
-    /// Phase 22: read the `lines` row `(order, line)` by its composite key.
+    /// Read the `lines` row `(order, line)` by its composite key.
     LineGet { txn: u32, order: i64, line: i64 },
-    /// Phase 22: `update_columns` of a row (by key), if visible: `slots` of `items`
-    /// (`category`, `value`) or of `lines` (`sku`, `qty`, `price`, `day`, `at`).
+    /// `update_columns` of a row (by key), if visible: `slots` of `items` (`category`, `value`)
+    /// or of `lines` (`sku`, `qty`, `price`, `day`, `at`).
     UpdateColumns {
         txn: u32,
         target: PatchTarget,
         slots: Vec<(u16, Value)>,
     },
-    /// Phase 22: the `lines` rows of one order (a one-component prefix range), in key order.
+    /// The `lines` rows of one order (a one-component prefix range), in key order.
     ScanPrefix { txn: u32, order: i64 },
-    /// Phase 22: a `lines` key range with bounds on prefixes of one or two components, in key
-    /// order.
+    /// A `lines` key range with bounds on prefixes of one or two components, in key order.
     LinesScanRange {
         txn: u32,
         lower: Bound<Vec<i64>>,
         upper: Bound<Vec<i64>>,
     },
-    /// Phase 22 (code review of item 10, M1): insert the `codes` row [`code_key`]`(code, day)`
-    /// with `n` (`None` = NULL).
+    /// Insert the `codes` row [`code_key`]`(code, day)` with `n` (`None` = NULL).
     CodeInsert {
         txn: u32,
         code: u8,
         day: u8,
         n: Option<i64>,
     },
-    /// Phase 22: delete that `codes` row, if visible.
+    /// Delete that `codes` row, if visible.
     CodeDelete { txn: u32, code: u8, day: u8 },
-    /// Phase 22: read that `codes` row by its key.
+    /// Read that `codes` row by its key.
     CodeGet { txn: u32, code: u8, day: u8 },
-    /// Phase 22: the `codes` rows of one code (a `Text` prefix range), in key order.
+    /// The `codes` rows of one code (a `Text` prefix range), in key order.
     CodeScanPrefix { txn: u32, code: u8 },
-    /// Phase 22: a `codes` key range with bounds on a code or a code and a day, in key order.
+    /// A `codes` key range with bounds on a code or a code and a day, in key order.
     CodeScanRange {
         txn: u32,
         lower: CodeBound,
         upper: CodeBound,
     },
-    /// Phase 23: creates the ordered index of `slot` ([`ordered_slot`]) and waits until it is
-    /// ready (auto-commit DDL; a unique build over duplicates fails and drops it).
+    /// Creates the ordered index of `slot` ([`ordered_slot`]) and waits until it is ready
+    /// (auto-commit DDL; a unique build over duplicates fails and drops it).
     CreateOrdered { slot: u8 },
-    /// Phase 23: drops the ordered index of `slot` (its latest create).
+    /// Drops the ordered index of `slot` (its latest create).
     DropOrdered { slot: u8 },
-    /// Phase 23: the entries (or rows) of `slot`'s index whose first `eq.len()` components
-    /// equal `eq` and whose next one lies in the bounds (`KeyRange::index`), in index order,
-    /// at most `limit`.
+    /// The entries (or rows) of `slot`'s index whose first `eq.len()` components equal `eq` and
+    /// whose next one lies in the bounds (`KeyRange::index`), in index order, at most `limit`.
     IndexRead {
         txn: u32,
         slot: u8,
@@ -513,15 +506,15 @@ pub enum Op {
         limit: Option<usize>,
         rows: bool,
     },
-    /// Phase 23: the row of a unique slot's index holding the full tuple.
+    /// The row of a unique slot's index holding the full tuple.
     GetByUnique {
         txn: u32,
         slot: u8,
         tuple: Vec<Value>,
     },
-    /// Phase 24 (item 7): filtered, disjunctive facet counts over `table`'s bitmap indexes
-    /// (`Txn::facet_counts_filtered`): filters applied to every count, selections excluded
-    /// from their own position's counts, `matched` under all.
+    /// Filtered, disjunctive facet counts over `table`'s bitmap indexes
+    /// (`Txn::facet_counts_filtered`): filters applied to every count, selections excluded from
+    /// their own position's counts, `matched` under all.
     FacetCounts {
         txn: u32,
         table: FacetTable,
@@ -529,26 +522,25 @@ pub enum Op {
         selections: Vec<FacetCond>,
         counts: Vec<u8>,
     },
-    /// Phase 24 (item 7): the rows meeting every condition (`Txn::bitmap_scan`), in `RowId`
-    /// order.
+    /// The rows meeting every condition (`Txn::bitmap_scan`), in `RowId` order.
     BitmapQuery {
         txn: u32,
         table: FacetTable,
         conds: Vec<FacetCond>,
     },
-    /// Phase 24b (exit 7): creates the `lines` facet index ([`FacetTable::LinesFacet`]) and
-    /// waits until it is ready (DDL).
+    /// Creates the `lines` facet index ([`FacetTable::LinesFacet`]) and waits until it is ready
+    /// (DDL).
     CreateFacet,
-    /// Phase 24b: drops the latest `lines` facet index (DDL).
+    /// Drops the latest `lines` facet index (DDL).
     DropFacet,
-    /// Phase 25b: creates the bitmap index on `items(id)` ([`HistoryConfig::id_index`]; DDL).
+    /// Creates the bitmap index on `items(id)` ([`HistoryConfig::id_index`]; DDL).
     CreateIdIndex,
 }
 
-/// Phase 23: an ordered-index read's bounds as values (`Op::IndexRead`): the entries whose
-/// first `eq.len()` components equal `eq` and whose next component, never NULL unless `eq`
-/// covers every column, lies within `lower`..`upper` (`KeyRange::index`'s meaning; review of
-/// items 10–11, M-2: the model evaluates them on values, an engine target encodes them).
+/// An ordered-index read's bounds as values (`Op::IndexRead`): the entries whose first `eq.len()`
+/// components equal `eq` and whose next component, never NULL unless `eq` covers every column,
+/// lies within `lower`..`upper` (`KeyRange::index`'s meaning: the model evaluates them on values,
+/// an engine target encodes them).
 #[derive(Clone, Copy, Debug)]
 pub struct IndexBounds<'a> {
     /// The equality prefix.
@@ -632,10 +624,10 @@ impl IndexBounds<'_> {
     }
 }
 
-/// Phase 23 (item 10): the ordered index of a history slot: its table, columns and
-/// uniqueness. 0: unique `items(value)` (a nullable `Float64`); 1: `items(category, value)`;
-/// 2: `lines(day, sku)` (`Date`, `Text`); 3: unique `codes(n)` (a nullable `Int64`). Slots 2
-/// and 3 exist only in histories with `lines` and `codes`.
+/// The ordered index of a history slot: its table, columns and uniqueness. 0: unique
+/// `items(value)` (a nullable `Float64`); 1: `items(category, value)`; 2: `lines(day, sku)`
+/// (`Date`, `Text`); 3: unique `codes(n)` (a nullable `Int64`). Slots 2 and 3 exist only in
+/// histories with `lines` and `codes`.
 pub fn ordered_slot(slot: u8) -> (&'static str, Vec<ColumnId>, bool) {
     match slot {
         0 => (ITEMS, vec![ColumnId::new(2)], true),
@@ -720,13 +712,13 @@ pub enum OpResult {
     Aborted,
     /// `Gc`, `Pump` or `RebuildIndex` done.
     Collected,
-    /// Phase 16: `AlterItems` committed.
+    /// `AlterItems` committed.
     Altered,
     /// `Facets` result: count per category, in value order, no zeros.
     Facets(Vec<(Value, usize)>),
-    /// Phase 23: `IndexRead` entries: the tuple and the `RowId`, in index order.
+    /// `IndexRead` entries: the tuple and the `RowId`, in index order.
     Entries(Vec<(Vec<Value>, RowId)>),
-    /// Phase 24: `FacetCounts` result: `matched` and the counts per counted position.
+    /// `FacetCounts` result: `matched` and the counts per counted position.
     FacetCounts {
         matched: usize,
         columns: Vec<Vec<(Value, usize)>>,
@@ -770,12 +762,12 @@ pub fn items_table() -> TableDefInput {
     }
 }
 
-/// Phase 22: name of the `lines` table.
+/// Name of the `lines` table.
 pub const LINES: &str = "lines";
 
-/// Phase 22: `lines(order_id Int64, line Int64, sku Text, qty Int64, price Decimal(12, 2),
-/// day Date, at Timestamp NULL, placed Timestamp)` keyed `(order_id, line)` (Phase 24b:
-/// `placed`, NOT NULL, so it can be banded; review round 1 L4).
+/// `lines(order_id Int64, line Int64, sku Text, qty Int64, price Decimal(12, 2), day Date, at
+/// Timestamp NULL, placed Timestamp)` keyed `(order_id, line)` (`placed` is NOT NULL so it can
+/// be banded).
 ///
 /// # Panics
 ///
@@ -802,11 +794,11 @@ pub fn lines_table() -> TableDefInput {
     }
 }
 
-/// Phase 22 (code review of item 10, M1): name of the `codes` table.
+/// Name of the `codes` table.
 pub const CODES: &str = "codes";
 
-/// Phase 22: `codes(code Text, day Date, n Int64 NULL)` keyed `(code, day)`: a composite key
-/// of a `Text` and a `Date` component.
+/// `codes(code Text, day Date, n Int64 NULL)` keyed `(code, day)`: a composite key of a `Text`
+/// and a `Date` component.
 pub fn codes_table() -> TableDefInput {
     let col = |name: &str, data_type, nullable| ColumnDef {
         name: name.to_owned(),
@@ -824,7 +816,7 @@ pub fn codes_table() -> TableDefInput {
     }
 }
 
-/// Phase 22: a bound on a `codes` key prefix (one or two components).
+/// A bound on a `codes` key prefix (one or two components).
 fn gen_code_bound(rng: &mut ChaCha8Rng) -> CodeBound {
     let p = (
         rng.random_range(0..8),
@@ -837,8 +829,7 @@ fn gen_code_bound(rng: &mut ChaCha8Rng) -> CodeBound {
     }
 }
 
-/// Phase 22: a `codes` op (writes only in a writing transaction; inserts only in insert-only
-/// histories).
+/// A `codes` op (writes only in a writing transaction; inserts only in insert-only histories).
 fn gen_codes_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, write: bool) -> Op {
     let (code, day) = (rng.random_range(0..8), rng.random_range(0..5));
     let r = rng.random_range(0..100);
@@ -872,7 +863,7 @@ fn gen_codes_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, write: bool
     }
 }
 
-/// Phase 22: a `lines` row's values.
+/// A `lines` row's values.
 fn gen_line_spec(rng: &mut ChaCha8Rng) -> LineSpec {
     LineSpec {
         sku: rng.random_range(0..5),
@@ -886,8 +877,8 @@ fn gen_line_spec(rng: &mut ChaCha8Rng) -> LineSpec {
     }
 }
 
-/// Phase 22: the slots of a `lines` patch (a non-empty subset of the non-key slots, in random
-/// order), with values of a fresh row; or, rarely, a patch the engine refuses.
+/// The slots of a `lines` patch (a non-empty subset of the non-key slots, in random order), with
+/// values of a fresh row; or, rarely, a patch the engine refuses.
 fn gen_line_patch(rng: &mut ChaCha8Rng) -> Vec<(u16, Value)> {
     // A few refused patches: a key slot, a value of another type, NULL in a non-nullable
     // slot, a slot beyond the table, a repeated slot, no slot.
@@ -915,7 +906,7 @@ fn gen_line_patch(rng: &mut ChaCha8Rng) -> Vec<(u16, Value)> {
         .collect()
 }
 
-/// Phase 22: the slots of an `items` patch (`category`, `value`, or both).
+/// The slots of an `items` patch (`category`, `value`, or both).
 fn gen_items_patch(rng: &mut ChaCha8Rng, spread: i32) -> Vec<(u16, Value)> {
     let spec = gen_row(rng, spread);
     let category = (1, Value::Text(spec.category.clone()));
@@ -927,7 +918,7 @@ fn gen_items_patch(rng: &mut ChaCha8Rng, spread: i32) -> Vec<(u16, Value)> {
     }
 }
 
-/// Phase 22: bounds on `lines` key prefixes of one or two components (values in `-3..5`).
+/// Bounds on `lines` key prefixes of one or two components (values in `-3..5`).
 fn gen_lines_bounds(rng: &mut ChaCha8Rng) -> (Bound<Vec<i64>>, Bound<Vec<i64>>) {
     let side = |rng: &mut ChaCha8Rng| {
         let n = rng.random_range(1..=2);
@@ -941,8 +932,9 @@ fn gen_lines_bounds(rng: &mut ChaCha8Rng) -> (Bound<Vec<i64>>, Bound<Vec<i64>>) 
     (side(rng), side(rng))
 }
 
-/// Phase 22: a query on `lines`: filters on the leading key column (pushed down), the new
-/// types and `qty`; plain or `GROUP BY day` with `SUM`/`AVG`/`MIN`/`MAX` of the new types.
+/// A query on `lines`: filters on the leading key column (pushed down), `Decimal`/`Date`/
+/// `Timestamp` columns and `qty`; plain or `GROUP BY day` with `SUM`/`AVG`/`MIN`/`MAX` over
+/// those types.
 pub fn gen_lines_query(rng: &mut ChaCha8Rng) -> Query {
     let mut q = Query::table(LINES);
     let cmp = |rng: &mut ChaCha8Rng, a: Expr, b: Expr| match rng.random_range(0..6) {
@@ -1004,8 +996,8 @@ pub fn gen_lines_query(rng: &mut ChaCha8Rng) -> Query {
     q
 }
 
-/// Phase 22: a `lines` or `codes` op of a writing transaction, or an `items` patch (in an
-/// insert-only history only inserts and reads: code review of item 10, L3).
+/// A `lines` or `codes` op of a writing transaction, or an `items` patch (in an insert-only
+/// history only inserts and reads).
 fn gen_lines_write(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
     if rng.random_bool(0.35) {
         return gen_codes_op(rng, cfg, txn, true);
@@ -1049,7 +1041,7 @@ fn gen_lines_write(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
     }
 }
 
-/// Phase 22: a `lines` or `codes` read.
+/// A `lines` or `codes` read.
 fn gen_lines_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
     if rng.random_bool(0.3) {
         return gen_codes_op(rng, cfg, txn, false);
@@ -1090,8 +1082,8 @@ pub const CATEGORIES: [&str; 6] = ["books", "toys", "café", "日本", "ünïcö
 const SPECIAL_FLOATS: [f64; 5] = [f64::NAN, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
 
 /// The `spread` of generated `items.value`s ([`gen_row`]): 0 without queries and ordered
-/// indexes; with ordered indexes (Phase 23 item 10) a narrow one, so unique `items(value)`
-/// tuples collide (`UniqueViolation`, index-key conflicts, failed unique builds).
+/// indexes; with ordered indexes a narrow one, so unique `items(value)` tuples collide
+/// (`UniqueViolation`, index-key conflicts, failed unique builds).
 fn value_spread(cfg: &HistoryConfig) -> i32 {
     if cfg.ordered_ratio > 0.0 {
         8
@@ -1103,8 +1095,7 @@ fn value_spread(cfg: &HistoryConfig) -> i32 {
 }
 
 /// A row; with a positive `spread` most values are small integers in `-spread..spread`, so
-/// float sums over them are exact in any order (Phase 6 spec, "History changes"). No extra
-/// draw with 0.
+/// float sums over them are exact in any order. No extra draw with 0.
 fn gen_row(rng: &mut ChaCha8Rng, spread: i32) -> RowSpec {
     let category = Arc::from(CATEGORIES[rng.random_range(0..CATEGORIES.len())]);
     let value = match rng.random_range(0..10) {
@@ -1167,9 +1158,7 @@ fn gen_json(rng: &mut ChaCha8Rng) -> String {
 pub const ITEMS_ID_CATEGORY: [rizzdb_core::ColumnId; 2] =
     [rizzdb_core::ColumnId::ZERO, rizzdb_core::ColumnId::new(1)];
 
-/// A `Scan`, or one of the other read ops by their ratios (no draw when a ratio is 0).
-/// Phase 23: a non-NULL value of column `pos` of `slot`'s index, from the domain its table's
-/// rows draw.
+/// A non-NULL value of column `pos` of `slot`'s index, from the domain its table's rows draw.
 fn gen_slot_value(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, slot: u8, pos: usize) -> Value {
     match (slot, pos) {
         (0, 0) | (1, 1) => loop {
@@ -1185,8 +1174,8 @@ fn gen_slot_value(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, slot: u8, pos: usiz
     }
 }
 
-/// Phase 23: an ordered-index read of `slot`: a unique slot's point read, or a range of an
-/// equality prefix and bounds on the next column, entries or rows, with or without a limit.
+/// An ordered-index read of `slot`: a unique slot's point read, or a range of an equality prefix
+/// and bounds on the next column, entries or rows, with or without a limit.
 fn gen_index_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, slot: u8) -> Op {
     let (_, columns, unique) = ordered_slot(slot);
     let k = columns.len();
@@ -1195,7 +1184,7 @@ fn gen_index_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, slot: u8)
         return Op::GetByUnique { txn, slot, tuple };
     }
     let m = rng.random_range(0..=k);
-    // Review of items 12–13: a NULL in `eq` or a bound now and then (`NullViolation`).
+    // Include a NULL in `eq` or a bound now and then (`NullViolation`).
     let null = |rng: &mut ChaCha8Rng| rng.random_bool(0.03);
     let eq: Vec<Value> = (0..m)
         .map(|p| {
@@ -1234,13 +1223,13 @@ fn gen_index_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, slot: u8)
     }
 }
 
-/// Phase 24 (item 7): a facet op on `items` or (with `lines_ratio`) `lines`: values from the
-/// generated domains plus one no row holds; 0–2 filters, selections on distinct positions,
-/// some counted positions, at least one index involved.
+/// A facet op on `items` or (with `lines_ratio`) `lines`: values from the generated domains plus
+/// one no row holds; 0–2 filters, selections on distinct positions, some counted positions, at
+/// least one index involved.
 ///
-/// Phase 24b: while the generator's `lines` facet index is live (`facet` is `Some(true)`),
-/// half of the `lines` ops address its positions, with band numbers `0..=len` at its banded
-/// ones; after its drop (`Some(false)`), a tenth (every target answers `NotCovered`).
+/// While the generator's `lines` facet index is live (`facet` is `Some(true)`), half of the
+/// `lines` ops address its positions, with band numbers `0..=len` at its banded ones; after its
+/// drop (`Some(false)`), a tenth (every target answers `NotCovered`).
 fn gen_facet_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, facet: Option<bool>) -> Op {
     let table = if cfg.lines_ratio > 0.0 && rng.random_bool(0.6) {
         let share = match facet {
@@ -1407,10 +1396,10 @@ fn gen_predicate(rng: &mut ChaCha8Rng, depth: u32) -> Expr {
     }
 }
 
-/// Phase 23 item 10: a query shaped for the ordered-index rule (`ordered_slot`): on `items`
-/// an equality on `category` and/or bounds on `value`, ordered by `value` (and maybe `id`),
-/// with a limit; on `lines` an equality on `day`, ordered by `sku`, with a limit. Ties at the
-/// cut are common (narrow values, `value_spread`).
+/// A query shaped for the ordered-index rule (`ordered_slot`): on `items` an equality on
+/// `category` and/or bounds on `value`, ordered by `value` (and maybe `id`), with a limit; on
+/// `lines` an equality on `day`, ordered by `sku`, with a limit. Ties at the cut are common
+/// (narrow values, `value_spread`).
 fn gen_ordered_query(rng: &mut ChaCha8Rng, items: bool) -> Query {
     let dir = |rng: &mut ChaCha8Rng| {
         if rng.random_bool(0.5) {
@@ -1436,8 +1425,8 @@ fn gen_ordered_query(rng: &mut ChaCha8Rng, items: bool) -> Query {
         q = q.filter(col("category").eq(lit(c)));
     }
     if !category || rng.random_bool(0.3) {
-        // Review of items 10–11 (L-b): NaN, −0.0 and ±∞ literals, and `Float64` equality
-        // conjuncts (the index's equality and order are not SQL's: the residual filter decides).
+        // NaN, −0.0 and ±∞ literals, and `Float64` equality conjuncts (the index's equality and
+        // order are not SQL's: the residual filter decides).
         let v = if rng.random_bool(0.25) {
             SPECIAL_FLOATS[rng.random_range(0..SPECIAL_FLOATS.len())]
         } else {
@@ -1459,7 +1448,7 @@ fn gen_ordered_query(rng: &mut ChaCha8Rng, items: bool) -> Query {
     q.limit(limit)
 }
 
-/// A generated query on `items` (Phase 6 spec, "History changes").
+/// A generated query on `items`.
 pub fn gen_query(rng: &mut ChaCha8Rng) -> Query {
     let mut q = Query::table(ITEMS);
     if rng.random_bool(0.5) {
@@ -1661,15 +1650,15 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut open: Vec<OpenTxn> = Vec::new();
     let mut begun = 0usize;
-    // Phase 16: the generator's view of `items`' columns beyond the creation's four: (name,
-    // live) per added slot, whether `payload` is live, and a name counter.
+    // The generator's view of `items`' columns beyond the creation's four: (name, live) per
+    // added slot, whether `payload` is live, and a name counter.
     let mut schema = GenSchema::default();
-    // Phase 23: the generator's view of the ordered-index slots (a failed unique build is
-    // still "live" here: its reads and drop answer the same on every target).
+    // The generator's view of the ordered-index slots (a failed unique build is still "live"
+    // here: its reads and drop answer the same on every target).
     let mut live = [false; 4];
     let slots = if cfg.lines_ratio > 0.0 { 4 } else { 2 };
-    // Phase 24b: the generator's view of the `lines` facet index (ops address it only while
-    // it is live here; an older snapshot may still predate it or see it dropped).
+    // The generator's view of the `lines` facet index (ops address it only while it is live
+    // here; an older snapshot may still predate it or see it dropped).
     let mut facet_live: Option<bool> = None;
     if cfg.id_index {
         ops.push(Op::CreateIdIndex);
@@ -1797,9 +1786,9 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     ops
 }
 
-/// Something a history can run against: the model, or (in later phases) the engine.
+/// Something a history can run against: the reference model or the engine.
 ///
-/// Every method has the semantics of the Phase 0 model (`docs/archive/phases/phase-0-foundations.md`).
+/// Every method has the semantics of the reference model (`Model`).
 pub trait HistoryTarget {
     /// An open transaction.
     type Txn;
@@ -1808,8 +1797,8 @@ pub trait HistoryTarget {
     /// Begins a transaction.
     fn begin(&mut self) -> Self::Txn;
     /// Begins a transaction that only reads: [`execute`] uses it for every transaction of the
-    /// history without `Insert`, `Update` or `Delete` (Phase 10: the engine's
-    /// `begin_read_only`). Defaults to [`HistoryTarget::begin`].
+    /// history without `Insert`, `Update` or `Delete` (the engine's `begin_read_only`).
+    /// Defaults to [`HistoryTarget::begin`].
     fn begin_read_only(&mut self) -> Self::Txn {
         self.begin()
     }
@@ -1827,7 +1816,7 @@ pub trait HistoryTarget {
     ) -> Result<(), Error>;
     /// Deletes a row.
     fn delete(&mut self, txn: &mut Self::Txn, table: TableId, id: RowId) -> Result<(), Error>;
-    /// Phase 22: replaces `columns` of a visible row (`Txn::update_columns`).
+    /// Replaces `columns` of a visible row (`Txn::update_columns`).
     fn update_columns(
         &mut self,
         txn: &mut Self::Txn,
@@ -1851,7 +1840,7 @@ pub trait HistoryTarget {
         table: TableId,
         range: &KeyRange,
     ) -> Result<Vec<(RowId, Row)>, Error>;
-    /// Phase 22: the rows whose key starts with the values `prefix`, in key order. Default:
+    /// The rows whose key starts with the values `prefix`, in key order. Default:
     /// [`HistoryTarget::scan_range`] of `KeyRange::prefix` (the engine's encoded range).
     ///
     /// # Panics
@@ -1868,9 +1857,9 @@ pub trait HistoryTarget {
             .expect("a target with definitions");
         self.scan_range(txn, table, &KeyRange::prefix(&def, prefix)?)
     }
-    /// Phase 22: the rows whose key lies between bounds on key prefixes (an included lower
-    /// prefix admits the keys starting with it, an excluded one only those above all of them;
-    /// likewise for the upper bound), in key order. Default: [`HistoryTarget::scan_range`] of
+    /// The rows whose key lies between bounds on key prefixes (an included lower prefix admits
+    /// the keys starting with it, an excluded one only those above all of them; likewise for the
+    /// upper bound), in key order. Default: [`HistoryTarget::scan_range`] of
     /// `KeyRange::from_values`.
     ///
     /// # Panics
@@ -1888,8 +1877,8 @@ pub trait HistoryTarget {
             .expect("a target with definitions");
         self.scan_range(txn, table, &KeyRange::from_values(&def, lower, upper)?)
     }
-    /// Phase 21: the visible rows among `ids` (ascending), in `RowId` order. Default: the
-    /// target's scan, filtered (the model).
+    /// The visible rows among `ids` (ascending), in `RowId` order. Default: the target's scan,
+    /// filtered (the model).
     fn get_many(
         &self,
         txn: &Self::Txn,
@@ -1902,8 +1891,8 @@ pub trait HistoryTarget {
             .filter(|(id, _)| ids.binary_search(id).is_ok())
             .collect())
     }
-    /// Phase 21: [`HistoryTarget::get_many`] projected to `columns` (rows of those values).
-    /// Default: the scan, filtered and projected.
+    /// [`HistoryTarget::get_many`] projected to `columns` (rows of those values). Default: the
+    /// scan, filtered and projected.
     fn get_many_columns(
         &self,
         txn: &Self::Txn,
@@ -1920,12 +1909,12 @@ pub trait HistoryTarget {
             })
             .collect())
     }
-    /// Phase 16: the definition of `table` the transaction reads and writes with (`None`: the
-    /// target has no schema changes; rows have the creation's slots).
+    /// The definition of `table` the transaction reads and writes with (`None`: the target has
+    /// no schema changes; rows have the creation's slots).
     fn table_def(&self, _txn: &Self::Txn, _table: TableId) -> Option<rizzdb_core::TableDef> {
         None
     }
-    /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` (auto-commit DDL).
+    /// `ADD`, `RENAME` or `DROP COLUMN` (auto-commit DDL).
     ///
     /// # Panics
     ///
@@ -1960,8 +1949,8 @@ pub trait HistoryTarget {
     fn abort(&mut self, txn: Self::Txn);
     /// Garbage-collects old versions; must not change any result.
     fn gc(&mut self);
-    /// Phase 23: creates `slot`'s ordered index (`columns` of `table`) and waits until it is
-    /// ready. Default: panics (histories without `ordered_ratio`).
+    /// Creates `slot`'s ordered index (`columns` of `table`) and waits until it is ready.
+    /// Default: panics (histories without `ordered_ratio`).
     fn create_ordered(
         &mut self,
         slot: u8,
@@ -1972,14 +1961,13 @@ pub trait HistoryTarget {
         let _ = (slot, table, columns, unique);
         panic!("this history target has no ordered indexes")
     }
-    /// Phase 23: drops `slot`'s ordered index.
+    /// Drops `slot`'s ordered index.
     fn drop_ordered(&mut self, slot: u8) -> Result<(), Error> {
         let _ = slot;
         panic!("this history target has no ordered indexes")
     }
-    /// Phase 24b: creates the `lines` facet index ([`FacetTable::LinesFacet`]: `sku`, and
-    /// `qty`, `price`, `day`, `placed` banded at [`facet_bounds`]) and waits until it is ready.
-    /// Default: panics.
+    /// Creates the `lines` facet index ([`FacetTable::LinesFacet`]: `sku`, and `qty`, `price`,
+    /// `day`, `placed` banded at [`facet_bounds`]) and waits until it is ready. Default: panics.
     ///
     /// # Errors
     ///
@@ -1988,7 +1976,7 @@ pub trait HistoryTarget {
         let _ = lines;
         panic!("this history target has no facet index")
     }
-    /// Phase 24b: drops the latest `lines` facet index. Default: panics.
+    /// Drops the latest `lines` facet index. Default: panics.
     ///
     /// # Errors
     ///
@@ -1996,8 +1984,8 @@ pub trait HistoryTarget {
     fn drop_facet(&mut self) -> Result<(), Error> {
         panic!("this history target has no facet index")
     }
-    /// Phase 25b: creates the bitmap index `items_id` on `items(id)` (DDL). Default: panics
-    /// (histories without [`HistoryConfig::id_index`]).
+    /// Creates the bitmap index `items_id` on `items(id)` (DDL). Default: panics (histories
+    /// without [`HistoryConfig::id_index`]).
     ///
     /// # Errors
     ///
@@ -2006,14 +1994,14 @@ pub trait HistoryTarget {
         let _ = items;
         panic!("this history target has no id index")
     }
-    /// Phase 24: creates the bitmap indexes on `lines(sku)` and `lines(day)` (DDL, in this
-    /// order). Default: panics (histories without `facet_ratio`).
+    /// Creates the bitmap indexes on `lines(sku)` and `lines(day)` (DDL, in this order).
+    /// Default: panics (histories without `facet_ratio`).
     fn create_lines_indexes(&mut self, lines: TableId) {
         let _ = lines;
         panic!("this history target has no lines indexes")
     }
-    /// Phase 24: the filtered facet counts of [`Op::FacetCounts`] on `table` (`facet`'s
-    /// table). Default: panics.
+    /// The filtered facet counts of [`Op::FacetCounts`] on `table` (`facet`'s table). Default:
+    /// panics.
     ///
     /// # Errors
     ///
@@ -2030,8 +2018,7 @@ pub trait HistoryTarget {
         let _ = (txn, table, facet, filters, selections, counts);
         panic!("this history target has no facet counts")
     }
-    /// Phase 24: the rows of [`Op::BitmapQuery`] on `table`, in `RowId` order. Default:
-    /// panics.
+    /// The rows of [`Op::BitmapQuery`] on `table`, in `RowId` order. Default: panics.
     ///
     /// # Errors
     ///
@@ -2046,7 +2033,7 @@ pub trait HistoryTarget {
         let _ = (txn, table, facet, conds);
         panic!("this history target has no bitmap scans")
     }
-    /// Phase 23: the rows of `slot`'s index within `bounds`, in index order, at most `limit`.
+    /// The rows of `slot`'s index within `bounds`, in index order, at most `limit`.
     fn index_range(
         &self,
         txn: &Self::Txn,
@@ -2057,7 +2044,7 @@ pub trait HistoryTarget {
         let _ = (txn, slot, bounds, limit);
         panic!("this history target has no ordered indexes")
     }
-    /// Phase 23: the entries (tuple, `RowId`) of `slot`'s index within `bounds`.
+    /// The entries (tuple, `RowId`) of `slot`'s index within `bounds`.
     fn index_entries(
         &self,
         txn: &Self::Txn,
@@ -2068,7 +2055,7 @@ pub trait HistoryTarget {
         let _ = (txn, slot, bounds, limit);
         panic!("this history target has no ordered indexes")
     }
-    /// Phase 23: the row of unique `slot`'s index holding `tuple`.
+    /// The row of unique `slot`'s index holding `tuple`.
     fn get_by_unique(
         &self,
         txn: &Self::Txn,
@@ -2115,7 +2102,7 @@ impl HistoryTarget for Model {
     ) -> Result<(), Error> {
         txn.update_columns(self, table, id, columns)
     }
-    // Phase 22: the model's ranges are on value tuples, independent of the key encoding.
+    // The model's ranges are on value tuples, independent of the key encoding.
     fn scan_prefix(
         &self,
         txn: &ModelTxn,
@@ -2317,8 +2304,8 @@ impl HistoryTarget for Model {
     }
     fn rebuild_index(&mut self) {}
     fn query(&mut self, txn: &ModelTxn, query: &Query) -> OpResult {
-        // Phase 16: the snapshot's definition (a renamed or dropped column fails to bind, as in
-        // the engine). Phase 22: the query's table by name (`items` or `lines`).
+        // Look up the query's table by name (`items` or `lines`) and bind against the snapshot's
+        // definition (so a renamed or dropped column fails to bind, as in the engine).
         let table = match txn.table(self, &query.table) {
             Ok(t) => t,
             Err(e) => return OpResult::Expected(Err(e)),
@@ -2334,7 +2321,7 @@ impl HistoryTarget for Model {
     fn pump(&mut self, _steps: u32) {}
 }
 
-/// Phase 16: what the generator knows of `items`' columns, to generate valid DDL.
+/// What the generator knows of `items`' columns, to generate valid DDL.
 #[derive(Default)]
 struct GenSchema {
     /// Per slot added after creation (slots 4, 5, …): its name and whether it is live.
@@ -2434,7 +2421,7 @@ pub fn execute_steps<T: HistoryTarget>(
     mut after_op: impl FnMut(&T, usize),
 ) -> Vec<OpResult> {
     let (table, _) = target.create_table(items_table()).unwrap();
-    // Phase 22: the `lines` table exists only if the history uses it.
+    // The `lines` table exists only if the history uses it.
     let lines = ops
         .iter()
         .any(|op| match op {
@@ -2466,8 +2453,7 @@ pub fn execute_steps<T: HistoryTarget>(
         })
         .then(|| target.create_table(codes_table()).unwrap().0);
     let lines_key = |order: i64, line: i64| [Value::Int64(order), Value::Int64(line)];
-    // Each representation exists only if the history uses it (Phase 25b: the `items`
-    // projection of the Phase 4 histories is deleted with projections).
+    // Each representation exists only if the history uses it.
     let uses_query = ops.iter().any(|op| matches!(op, Op::Query { .. }));
     let uses_index = uses_query
         || ops.iter().any(|op| {
@@ -2489,7 +2475,7 @@ pub fn execute_steps<T: HistoryTarget>(
     if uses_index {
         target.create_items_index();
     }
-    // Phase 24: the `lines` bitmap indexes, after the `items` one.
+    // The `lines` bitmap indexes, after the `items` one.
     if let Some(lines) = lines.filter(|_| {
         ops.iter().any(|op| {
             matches!(
@@ -2524,7 +2510,7 @@ pub fn execute_steps<T: HistoryTarget>(
         .collect();
     let mut open: HashMap<u32, T::Txn> = HashMap::new();
     let mut results = Vec::with_capacity(ops.len());
-    // Phase 23: a slot's table.
+    // A slot's table.
     let slot_table = |slot: u8| match ordered_slot(slot).0 {
         ITEMS => table,
         LINES => lines.expect("lines"),
@@ -2587,7 +2573,7 @@ pub fn execute_steps<T: HistoryTarget>(
             }
             Op::Update { key, row, .. } => {
                 let txn = open.get_mut(&id).unwrap();
-                // A read error (an LSM table's run read after a crash halt, Phase 13b) is the
+                // A read error (such as an LSM table's run read after a crash halt) is the
                 // operation's result; the model never fails a read.
                 match target.get_by_pk(txn, table, &[Value::Int64(*key)]) {
                     Err(e) => OpResult::Failed(e),
@@ -2919,8 +2905,7 @@ mod tests {
 
     #[test]
     fn execute_steps_calls_back_after_every_op() {
-        // Phase 25b: the index takes the projection's share (a history with a representation,
-        // its `Pump` steps included).
+        // A history with an index representation, including its `Pump` steps.
         let cfg = HistoryConfig {
             gc_ratio: 0.1,
             index_ratio: 0.2,
@@ -3027,9 +3012,9 @@ mod tests {
         }
     }
 
-    /// Phase 22 item 10: the model's tuple ranges (independent of the key encoding) equal the
-    /// encoded `KeyRange::from_values` ranges on `lines` keys, for the bounds the histories
-    /// draw, and a prefix is the one-order range; `update_columns` replaces only its slots.
+    /// The model's tuple ranges (independent of the key encoding) equal the encoded
+    /// `KeyRange::from_values` ranges on `lines` keys, for the bounds the histories draw, and a
+    /// prefix is the one-order range; `update_columns` replaces only its slots.
     #[test]
     fn tuple_ranges_equal_encoded_ranges() {
         let mut m = Model::new();

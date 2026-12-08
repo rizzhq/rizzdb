@@ -1,4 +1,4 @@
-//! Logical plan IR (Phase 31): a typed relational tree (`TableScan`, `Filter`, `Project`,
+//! Logical plan IR: a typed relational tree (`TableScan`, `Filter`, `Project`,
 //! `Aggregate`, `Sort`, `Limit`, `Join`, `Empty`) sitting between [`BoundQuery`] and physical
 //! planning.
 

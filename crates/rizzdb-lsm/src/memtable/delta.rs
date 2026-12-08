@@ -1,6 +1,5 @@
-//! The P0 delta store (ADR-0007; Phase 4 spec, "Delta store and merge", "Delta retention").
-//! Since Phase 11 the test oracle of the delta log ([`crate::memtable::DeltaRoot`]); since Phase 25b
-//! without the segment merge (ADR-0035 decision 3).
+//! Test-oracle delta store (ADR-0007): the reference model for the delta log
+//! ([`crate::memtable::DeltaRoot`]), without segment merge (ADR-0035 decision 3).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -13,8 +12,8 @@ pub type DeltaVersion = (Timestamp, Option<Vec<Value>>);
 /// (`None` is a delete).
 type Version = (Timestamp, Option<u32>);
 
-/// Versions per row, ascending timestamp, with their values in typed columns (Phase 7c spec,
-/// "Columnar delta store"). Text columns are dictionary codes.
+/// Versions per row, ascending timestamp, with their values in typed columns. Text columns are
+/// dictionary codes.
 #[derive(Clone, Debug)]
 pub struct DeltaStore {
     versions: BTreeMap<RowId, VecDeque<Version>>,
@@ -23,8 +22,7 @@ pub struct DeltaStore {
     /// Slots no version refers to any more.
     dead: usize,
     /// `(ts, row)` of every version applied to a non-empty chain, in commit order: the only
-    /// rows whose chains can lose a version (Phase 10 spec, "Incremental representation
-    /// prunes"). Entries of rows dropped since are skipped.
+    /// rows whose chains can lose a version. Entries of rows dropped since are skipped.
     shadowed: VecDeque<(Timestamp, RowId)>,
 }
 
@@ -137,13 +135,12 @@ impl DeltaStore {
         self.compact_slots();
     }
 
-    /// One incremental prune step at `horizon` (Phase 10 spec): visits change-list entries at
-    /// or below `horizon` and trims each row's chain to the newest version at or below it and
-    /// later ones (the rule of [`DeltaStore::prune`]), removing at most `max` versions; an
-    /// entry costs the versions it removed, at least 1. A row not finished keeps its entry.
-    /// Entries above the horizon are carried over. Slot compaction is separate
-    /// ([`DeltaStore::compact_slots`]). Steps until `more` is false equal `prune(horizon)`
-    /// without its slot compaction.
+    /// One incremental prune step at `horizon`: visits change-list entries at or below `horizon`
+    /// and trims each row's chain to the newest version at or below it and later ones (the rule
+    /// of [`DeltaStore::prune`]), removing at most `max` versions; an entry costs the versions it
+    /// removed, at least 1. A row not finished keeps its entry. Entries above the horizon are
+    /// carried over. Slot compaction is separate ([`DeltaStore::compact_slots`]). Steps until
+    /// `more` is false equal `prune(horizon)` without its slot compaction.
     pub fn prune_step(&mut self, horizon: Timestamp, max: usize) -> PruneProgress {
         let max = max.max(1);
         let mut work = 0;
@@ -176,9 +173,8 @@ impl DeltaStore {
         PruneProgress { work, more }
     }
 
-    /// Rewrites the typed columns without dead slots when they exceed `max(1024, live)`;
-    /// returns the slots copied (exempt work in Phase 10, replaced by a chunked log in
-    /// Phase 11).
+    /// Rewrites the typed columns without dead slots when they exceed `max(1024, live)`; returns
+    /// the number of slots copied.
     pub fn compact_slots(&mut self) -> usize {
         let live = self.slots() - self.dead;
         if self.dead <= live.max(1024) {
@@ -291,9 +287,9 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 64, ..rizzdb_seed::proptest_config() })]
 
-        /// Phase 10 exit criterion 7: incremental prune steps (any batch, interleaved with
-        /// applies above the horizon) equal the P0 full prune after a complete pass, and
-        /// never change a read at or above the horizon after any partial step.
+        /// Incremental prune steps (any batch, interleaved with applies above the horizon) equal
+        /// the full prune after a complete pass, and never change a read at or above the horizon
+        /// after any partial step.
         #[test]
         fn prune_steps_equal_the_full_prune(
             changes in prop::collection::vec((0u64..20, version()), 1..120),

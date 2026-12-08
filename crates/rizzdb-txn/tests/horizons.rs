@@ -1,5 +1,5 @@
-//! Phase 10: transaction kinds, the two horizons, the read-write age limit and the read-only
-//! guarantee (Phase 10 spec, exit criteria 1–4).
+//! Transaction kinds, the two horizons, the read-write age limit and the read-only
+//! guarantee.
 
 #![allow(clippy::unwrap_used)]
 
@@ -35,7 +35,7 @@ fn row(k: i64, v: i64) -> Row {
 }
 
 /// Tests asserting the reference authority's physical reclamation (versions removed, one
-/// version per row) pin it (Phase 13b item 7).
+/// version per row) pin it.
 fn reference(config: EngineConfig) -> EngineConfig {
     EngineConfig {
         row_storage: rizzdb_txn::RowStorage::Reference,
@@ -426,7 +426,7 @@ fn protected_holder_blocks_revocation_above_it() {
     assert_eq!(e.retention().revocations, 1);
 }
 
-// The asynchronous cancellation of compaction builds (Phase 11, ADR-0016 amendment 9) is
+// The asynchronous cancellation of compaction builds (ADR-0016 amendment 9) is
 // tested in `src/projection_tests.rs` (it needs a hook at a chunk boundary of the build).
 
 /// Review finding 1: GC of a single hot row with many versions holds the authority lock for

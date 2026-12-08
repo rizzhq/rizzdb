@@ -1,13 +1,13 @@
-//! Leveled compaction in bounded steps (Phase 13b spec, "Leveled compaction in bounded steps";
-//! LevelDB `version_set.cc` `Finalize`/`PickCompaction`/`IsTrivialMove`, `db_impl.cc`
-//! `DoCompactionWork`). Pure: runs in, runs out; the authority (items 5–6) owns the per-tree
-//! compaction mutex holding a [`Compaction`], the install of its [`LevelEdit`] and the retire of
-//! stale or failed outputs. Per tree, independently.
+//! Leveled compaction in bounded steps (LevelDB `version_set.cc`
+//! `Finalize`/`PickCompaction`/`IsTrivialMove`, `db_impl.cc` `DoCompactionWork`). Pure: runs in,
+//! runs out; the authority owns the per-tree compaction mutex holding a [`Compaction`], the
+//! install of its [`LevelEdit`] and the retire of stale or failed outputs. Per tree,
+//! independently.
 //!
 //! **Picking** ([`Picker::pick`]), from the in-memory [`Levels`] and the version horizon `H`:
 //!
 //! 1. **Score:** `Li` (1 ≤ i < 6) `bytes(Li) / (level_base_bytes × level_ratio^(i−1))`; level
-//!    0 by [`level0_rule`] and [`level0_score`] (Phase 26, ADR-0037 decision 2, below). The
+//!    0 by [`level0_rule`] and [`level0_score`] (ADR-0037 decision 2, below). The
 //!    highest score ≥ 1 is compacted (ties: the lower level). Inputs: `Li` — the first run after
 //!    the level's round-robin cursor (by `min_key`, wrapping) plus the overlapping `Li+1` runs,
 //!    output level `i + 1`; level 0 — its rule's runs. Inputs without overlap in the output
@@ -66,9 +66,8 @@
 //! no check. Hence no snapshot at or above `H` loses a version it reads (Invariant 6).
 //!
 //! **Steps** read at most [`MAX_BLOCK_ENTRIES`] input entries **and** write at most one output
-//! block (review 13b-16: dropped entries count). Outputs of merges split when the current one
-//! reaches `run_target_bytes`, only between two keys; a GC rewrite and an intra-L0 merge have
-//! one output.
+//! block (dropped entries count). Outputs of merges split when the current one reaches
+//! `run_target_bytes`, only between two keys; a GC rewrite and an intra-L0 merge have one output.
 
 use std::sync::Arc;
 
@@ -85,9 +84,8 @@ use crate::run::{
 };
 use crate::version::{LEVELS, LevelEdit, Levels};
 
-/// The default `l0_overlap_ratio` (ADR-0037 decision 2): set by the pre-registered selection
-/// of Phase 26 item 26a/4 over the real level-0 rules (`tests/l0_policy.rs`,
-/// `l0_cost_per_flushed_byte`; spec implementation notes).
+/// The default `l0_overlap_ratio` (ADR-0037 decision 2): chosen over the real level-0 rules
+/// (`tests/l0_policy.rs`, `l0_cost_per_flushed_byte`).
 pub const DEFAULT_L0_OVERLAP_RATIO: u64 = 2;
 
 /// The largest run of an intra-L0 group is at most this many times its smallest (ADR-0037).
@@ -143,8 +141,7 @@ pub enum CompactionKind {
     Gc,
     /// A tombstone-heavy run merged into the next level (GC picking).
     PushDown,
-    /// Phase 26 (ADR-0037): level-0 runs merged into one level-0 run (a tiered group or the
-    /// cap's pair).
+    /// Level-0 runs merged into one level-0 run (a tiered group or the cap's pair; ADR-0037).
     IntraL0,
 }
 
@@ -170,12 +167,12 @@ impl CompactionKind {
     }
 }
 
-/// What a tree's writes and flushes allow GC picking to do with level 0 (Phase 26, ADR-0037
-/// decision 2, rule 4), given by the authority, which holds the marks.
+/// What a tree's writes and flushes allow GC picking to do with level 0 (ADR-0037 decision 2,
+/// rule 4), given by the authority, which holds the marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TreeActivity {
-    /// The traffic flag (Phase 13b work item 9): this tree's part of the memtables holds an
-    /// entry, so a flush into its level 0 is coming.
+    /// The traffic flag: this tree's part of the memtables holds an entry, so a flush into its
+    /// level 0 is coming.
     pub traffic: bool,
     /// `Some(w)` when the tree is **idle by volume** (no traffic, and no write into or
     /// run-writing flush of this tree for `checkpoint_wal_bytes` of global WAL): `w` is the WAL
@@ -386,8 +383,8 @@ pub struct CompactionPlan {
     older_levels: Vec<Vec<Arc<RunHandle>>>,
     /// [`Levels::deep_fingerprint`] when picked (the edit's staleness check).
     deep: u64,
-    /// Phase 23 (ADR-0030 decision 3): the tree is an index tree in `Building`: no key is at
-    /// its base level for the drop rule, so no tombstone is dropped (shadowed versions are).
+    /// Whether the tree is an index tree in `Building` (ADR-0030 decision 3): no key is at its
+    /// base level for the drop rule, so no tombstone is dropped (shadowed versions are).
     pub keep_tombstones: bool,
 }
 
@@ -541,10 +538,10 @@ impl Picker {
 
     /// The next compaction of `levels` at the version horizon `horizon`, if any. GC picking
     /// pushes level 0 down (every level-0 run with the overlapping level 1) only when that is
-    /// a trivial move (Phase 13b work item 9's exception) or `activity` allows an idle
-    /// push-down ([`TreeActivity::allows_idle_push_down`]; ADR-0037 rule 4): a tree that keeps
-    /// flushing takes its level-0 tombstones down only with the byte rule's L0 → L1 merge.
-    /// Every other rule is unchanged.
+    /// a trivial move or `activity` allows an idle push-down
+    /// ([`TreeActivity::allows_idle_push_down`]; ADR-0037 rule 4): a tree that keeps flushing
+    /// takes its level-0 tombstones down only with the byte rule's L0 → L1 merge. Every other
+    /// rule is unchanged.
     pub fn pick_with(
         &mut self,
         levels: &Levels,
@@ -555,11 +552,11 @@ impl Picker {
         self.pick_rules(levels, horizon, config, activity, false)
     }
 
-    /// [`Picker::pick_with`] with Phase 23's rules for an index tree in `Building` (ADR-0030
-    /// decision 3) when `building`: the last level is reserved for the backfill, so level
-    /// `LEVELS − 2` (whose output it is) is never picked by score or pushed down; no run
-    /// counts tombstones as droppable, and the plan keeps every tombstone
-    /// ([`CompactionPlan::keep_tombstones`]). Shadowed versions are still dropped.
+    /// [`Picker::pick_with`] with the rules for an index tree in `Building` (ADR-0030 decision 3)
+    /// when `building`: the last level is reserved for the backfill, so level `LEVELS − 2`
+    /// (whose output it is) is never picked by score or pushed down; no run counts tombstones as
+    /// droppable, and the plan keeps every tombstone ([`CompactionPlan::keep_tombstones`]).
+    /// Shadowed versions are still dropped.
     pub fn pick_rules(
         &mut self,
         levels: &Levels,
@@ -722,16 +719,16 @@ impl Picker {
     /// The compaction of every level-0 run into level 1 whatever the score (a merge, or a
     /// trivial move under the usual rule), if level 0 holds a run. Measurement only: the
     /// latency harness drains level 0 after its window to count the compaction work the window
-    /// left owed (Phase 13b work item 9, exit criterion 11).
+    /// left owed.
     pub fn level0(levels: &Levels, horizon: Timestamp) -> Option<CompactionPlan> {
         let inputs = levels.level(0).to_vec();
         (!inputs.is_empty())
             .then(|| CompactionPlan::down(levels, CompactionKind::Merge, 0, inputs, horizon))
     }
 
-    /// Phase 16: an in-place rewrite of the runs of `level` that `include` selects (a GC rewrite, never a trivial
-    /// move), if the level holds a run: what `lsm_compact_all` runs per level so a dropped
-    /// column's data leaves every run (spec, "Data removal").
+    /// An in-place rewrite of the runs of `level` that `include` selects (a GC rewrite, never a
+    /// trivial move), if the level holds a run: what `lsm_compact_all` runs per level so a
+    /// dropped column's data leaves every run.
     pub fn rewrite(
         levels: &Levels,
         level: usize,
@@ -776,8 +773,8 @@ pub struct Compaction {
     options: RunOptions,
     run_target_bytes: u64,
     schema_columns: u32,
-    /// Phase 16: slots written as `Null` in every kept put (dropped columns whose drop no
-    /// snapshot predates any more; the caller decides).
+    /// Slots written as `Null` in every kept put (dropped columns whose drop no snapshot
+    /// predates any more; the caller decides).
     nulled: Vec<usize>,
     cursor: Option<MergeCursor>,
     writer: Option<RunWriter>,
@@ -802,10 +799,9 @@ impl std::fmt::Debug for Compaction {
 }
 
 impl Compaction {
-    /// Writes the outputs of a row-tree compaction in `format` (Phase 15: column-primary
-    /// tables); the key tree's outputs stay entries-format. Phase 25a (decision 3): the group
-    /// bounds by output level, `bounds[0]` (shallow) for level 0 and `bounds[1]` (deep) for a
-    /// rewrite into level 1 and below.
+    /// Writes the outputs of a row-tree compaction in `format` (column-primary tables); the key
+    /// tree's outputs stay entries-format. Sets the group bounds by output level: `bounds[0]`
+    /// (shallow) for level 0 and `bounds[1]` (deep) for a rewrite into level 1 and below.
     #[must_use]
     pub fn with_format(
         mut self,
@@ -826,8 +822,8 @@ impl Compaction {
         self
     }
 
-    /// Phase 16: writes `Null` in `slots` of every kept put (data removal of dropped
-    /// columns, spec "Data removal"). The caller passes only slots no reader can read.
+    /// Writes `Null` in `slots` of every kept put (data removal of dropped columns). The caller
+    /// passes only slots no reader can read.
     #[must_use]
     pub fn with_nulled(mut self, mut slots: Vec<usize>) -> Self {
         slots.sort_unstable();
@@ -949,9 +945,9 @@ impl Compaction {
         if self.cursor.is_none() {
             self.cursor = Some(self.open()?);
         }
-        // A GC rewrite keeps its run's boundaries; Phase 16's whole-level rewrite
-        // (`Picker::rewrite`, several inputs) splits like a merge. An intra-L0 merge has one
-        // output (ADR-0037: a split would hand level 0 as many runs as it merged).
+        // A GC rewrite keeps its run's boundaries; a whole-level rewrite (`Picker::rewrite`,
+        // several inputs) splits like a merge. An intra-L0 merge has one output (ADR-0037: a
+        // split would hand level 0 as many runs as it merged).
         let split = match self.plan.kind {
             CompactionKind::Gc => self.plan.inputs.len() > 1,
             CompactionKind::IntraL0 => false,
@@ -1028,8 +1024,8 @@ impl Compaction {
             let w = self.writer.as_mut().expect("created above");
             let before = w.blocks_written();
             if let Some((columns, j)) = e.columns() {
-                // Phase 25a (finding M1): a row group's put is copied by index into the output
-                // group (`Column::push_from`), building no `Row`.
+                // A row group's put is copied by index into the output group
+                // (`Column::push_from`), building no `Row`.
                 let nulled = self
                     .nulled
                     .iter()

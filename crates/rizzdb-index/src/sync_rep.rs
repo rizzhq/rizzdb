@@ -1,19 +1,17 @@
-//! The synchronous apply step of the commit section and its failure semantics (Phase 11 spec,
-//! "Commit section, Phase 11 order", "Failure semantics"; ADR-0016).
+//! The synchronous apply step of the commit section and its failure semantics (ADR-0016).
 //!
 //! Writers of attached synchronous representations live in the commit section
 //! ([`SyncReps`], `CommitSection::sync`) as trait objects. Bitmap indexes are its only
-//! representations (Phase 25b, ADR-0035 decision 4; the generation swaps of projections are
-//! deleted with them), and the framework names their writer in one place: the provided method
-//! [`SyncWriter::index_writer`] (Phase 29c, ADR-0041), `None` for every other writer, through
-//! which the index's prune install step and the engine's gated test support reach the writer
-//! without a downcast. The apply, publish, attach and disconnect paths stay generic over the
-//! trait. Every commit applies to each
-//! writer whose table it touches, under `catch_unwind`: a panic disconnects only that
-//! representation (lifecycle `Disconnected`, empty root, rebuilt by its task); then every attached
-//! writer's coverage advances. Only a panic in the authority apply or the publication itself
-//! poisons the engine (the engine's `PoisonOnUnwind`). Old roots and writers
-//! retired during a section are dropped after the commit mutex is released ([`Retired`]).
+//! representations (ADR-0035 decision 4), and the framework names their writer in one place:
+//! the provided method [`SyncWriter::index_writer`] (ADR-0041), `None` for every other writer,
+//! through which the index's prune install step and the engine's gated test support reach the
+//! writer without a downcast. The apply, publish, attach and disconnect paths stay generic over
+//! the trait. Every commit applies to each writer whose table it touches, under `catch_unwind`:
+//! a panic disconnects only that representation (lifecycle `Disconnected`, empty root, rebuilt
+//! by its task); then every attached writer's coverage advances. Only a panic in the authority
+//! apply or the publication itself poisons the engine (the engine's `PoisonOnUnwind`). Old
+//! roots and writers retired during a section are dropped after the commit mutex is released
+//! ([`Retired`]).
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -27,8 +25,8 @@ use rizzdb_base::locks::{LockStats, WaitHistogram};
 #[cfg(all(test, loom))]
 use rizzdb_base::sync::Ordering;
 
-/// The single writer of one attached synchronous representation (Phase 11 spec, "Single-writer
-/// rule"): it changes the representation's published state only under the commit mutex.
+/// The single writer of one attached synchronous representation (single-writer rule): it
+/// changes the representation's published state only under the commit mutex.
 pub trait SyncWriter: Send {
     /// The representation it writes.
     fn rep(&self) -> RepId;
@@ -38,7 +36,7 @@ pub trait SyncWriter: Send {
     fn touches(&self, record: &Record) -> bool;
     /// Applies `record` to the writer's private state, publishing nothing (also the handover's
     /// catch-up and attach tail); may unwind. `images[i]` is mutation `i`'s after-image if it
-    /// is a patch (Phase 22; empty for a catalog record).
+    /// is a patch (empty for a catalog record).
     fn apply_private(&mut self, record: &Record, images: &[Option<Row>]);
     /// Publishes the private state as the new root; the previous root goes to `retired`.
     fn publish(&mut self, locks: &LockStats, retired: &mut Retired);
@@ -54,8 +52,8 @@ pub trait SyncWriter: Send {
         self.apply_private(record, images);
         self.publish(locks, retired);
     }
-    /// Raises `applied` (Release) after the writer applied the commit at `ts` (Phase 21 P1a:
-    /// only commits that touch its table; `applied` is a catch-up position, not a read bound).
+    /// Raises `applied` (Release) after the writer applied the commit at `ts` (only commits
+    /// that touch its table; `applied` is a catch-up position, not a read bound).
     fn advance(&self, ts: Timestamp) {
         self.control().advance(ts);
     }
@@ -64,22 +62,22 @@ pub trait SyncWriter: Send {
     /// Attach (handover): publishes the private state, then `Attached`, then `applied`.
     fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp);
     /// The concrete bitmap-index writer, for the prune install step
-    /// ([`crate::writer::install_step`]) and the engine's gated test support (Phase 29c, B8:
-    /// replaces a downcast through `Any`). `None` for every other writer; only the index
-    /// writer overrides it.
+    /// ([`crate::writer::install_step`]) and the engine's gated test support (replaces a
+    /// downcast through `Any`). `None` for every other writer; only the index writer overrides
+    /// it.
     #[doc(hidden)]
     fn index_writer(&mut self) -> Option<&mut crate::writer::IndexWriter> {
         None
     }
     /// The root this writer last published (its state between commits, so the root at
-    /// `applied = visible_ts` in the commit section), for a checkpoint's write (Phase 14
-    /// spec, "Checkpoint decisions"); O(1). `None` for test writers.
+    /// `applied = visible_ts` in the commit section), for a checkpoint's write; O(1). `None`
+    /// for test writers.
     fn persist_root(&self) -> Option<crate::persist::RepRoot> {
         None
     }
     /// Whether [`Self::persist_root`] returns a root (the checkpoint capture decides with this
-    /// and takes the root only for a `Write`; code review of item 5a, L2). `false` for test
-    /// writers, which the capture treats as not attached.
+    /// and takes the root only for a `Write`). `false` for test writers, which the capture
+    /// treats as not attached.
     fn persists(&self) -> bool {
         false
     }
@@ -96,8 +94,8 @@ impl Retired {
         self.0.push(Box::new(value));
     }
 
-    /// **Test only:** whether nothing is retired (review of item 2, finding 3: the prune
-    /// install step hands its old roots back to the set).
+    /// **Test only:** whether nothing is retired (the prune install step hands its old roots
+    /// back to the set).
     #[cfg(feature = "testing")]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -119,7 +117,7 @@ loom::thread_local! {
 }
 
 /// Clears the injection flag when the apply ends (or unwinds). Without the `testing` feature
-/// there is no flag (Phase 29a) and the guard does nothing.
+/// there is no flag and the guard does nothing.
 struct InjectGuard;
 
 impl InjectGuard {
@@ -141,7 +139,7 @@ impl Drop for InjectGuard {
 }
 
 /// Runs `f` with the injection flag set to `inject` (cleared when `f` returns or unwinds): the
-/// commit-path apply and recovery's replay into loaded writers (Phase 14 step 3, reason
+/// commit-path apply and recovery's replay into loaded writers (recovery step 3, reason
 /// "replay panic").
 pub(crate) fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
     let _inject = InjectGuard::set(inject);
@@ -159,7 +157,7 @@ pub(crate) fn injection_point() {
     }
 }
 
-/// Run-wide counters of the synchronous framework (Phase 11 spec, `SyncStats`).
+/// Run-wide counters of the synchronous framework.
 #[derive(Debug, Default)]
 pub struct SyncStats {
     /// Representations disconnected by a failed synchronous apply.
@@ -174,25 +172,22 @@ pub struct SyncStats {
     pub build_restarts: StdAtomicU64,
     /// Handover attaches.
     pub attaches: StdAtomicU64,
-    /// Attaches retried because more than N records (or, Phase 30a item 12, more than 4 N
-    /// mutations) were queued (Phase 11 spec, step 5).
+    /// Attaches retried because more than N records (or more than 4 N mutations) were queued.
     pub attach_retries: StdAtomicU64,
     /// Most records an attach applied under the commit section (≤ N).
     pub max_attach_records: StdAtomicU64,
-    /// Most mutations an attach of at most N records applied under the commit section (≤ 4 N;
-    /// Phase 30a item 12).
+    /// Most mutations an attach of at most N records applied under the commit section (≤ 4 N).
     pub max_attach_mutations: StdAtomicU64,
     /// Attaches that applied more than N records: the last of 3 attach attempts applies the
-    /// whole queue, so a handover cannot retry forever behind queued commits (code review of
-    /// items 6 and 7, finding 2).
+    /// whole queue, so a handover cannot retry forever behind queued commits.
     pub forced_attaches: StdAtomicU64,
     /// Most records one such forced attach applied under the commit section.
     pub max_forced_attach_records: StdAtomicU64,
     /// Handovers restarted (after `rebuild_backoff`) because the last attach attempt found more
-    /// than 4 N mutations queued (code review of item 8, finding 1).
+    /// than 4 N mutations queued.
     pub attach_overflows: StdAtomicU64,
     /// Handover attempts whose catch-up slowed committers: after applying what was queued,
-    /// more than N records had arrived (Phase 69).
+    /// more than N records had arrived.
     pub catch_up_slowdowns: StdAtomicU64,
     /// Slowed catch-ups that reached `catch_up_slowdown` still more than N records behind.
     pub catch_up_timeouts: StdAtomicU64,
@@ -200,7 +195,7 @@ pub struct SyncStats {
     pub max_forced_attach_mutations: StdAtomicU64,
     /// Committers that waited for a maintenance install (maintenance priority).
     pub priority_waits: StdAtomicU64,
-    /// Index prune installs (Phase 11 item 7).
+    /// Index prune installs.
     pub prune_installs: StdAtomicU64,
     /// Codes handled by index prune installs, in total.
     pub prune_codes: StdAtomicU64,
@@ -213,7 +208,7 @@ pub struct SyncStats {
     /// Persistent-map nodes prune installs copied, in total.
     pub prune_nodes: StdAtomicU64,
     /// Synchronous applies under the commit section (measurement only: counted with
-    /// `EngineConfig::lock_stats` on; Phase 25b: one kind, the index).
+    /// `EngineConfig::lock_stats` on; bitmap indexes only).
     pub applies: StdAtomicU64,
     /// Mutations of the records those applies received (lock statistics only).
     pub apply_mutations: StdAtomicU64,
@@ -226,7 +221,7 @@ pub struct SyncStats {
     /// Committers' waits for the commit mutex (lock statistics only).
     pub commit_waits: WaitHistogram,
     /// The subset of `commit_waits` that overlapped a section held by a maintenance install
-    /// (the commit-mutex wait attributable to maintenance; Phase 11 spec, latency run).
+    /// (the commit-mutex wait attributable to maintenance).
     pub maintenance_waits: WaitHistogram,
     /// Maintenance episodes in progress: an index prune pass with at least one install
     /// (latency windows).
@@ -311,8 +306,8 @@ impl SyncReps {
     /// Step 3 of `Txn::publish`: applies `record` to every writer whose table it touches,
     /// each under `catch_unwind` (an unwind disconnects only that representation), and raises
     /// each of their `applied` to the record's `commit_ts`. Writers of other tables are not
-    /// called (Phase 21 P1a, ADR-0024 decision 5): their coverage upper bound is `visible_ts`.
-    #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
+    /// called (ADR-0024 decision 5): their coverage upper bound is `visible_ts`.
+    #[allow(clippy::disallowed_methods)] // measurement only (clock seam)
     #[inline]
     pub fn apply(
         &mut self,
@@ -512,7 +507,7 @@ mod loom_tests {
                 }
                 Err(_) => {}
             }
-            // Phase 21 P1a: a reader asks at 2 only once it loaded `visible_ts >= 2`.
+            // A reader asks at 2 only once it loaded `visible_ts >= 2`.
             if visible.load(Ordering::Acquire) >= 2
                 && let Ok(root) = shared.covered(&locks, Timestamp::new(2))
             {

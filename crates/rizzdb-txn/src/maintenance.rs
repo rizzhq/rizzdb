@@ -1,4 +1,4 @@
-//! Maintenance (Phase 19 split of `lib.rs`): maintenance steps, the per-representation and
+//! Maintenance: maintenance steps, the per-representation and
 //! storage tasks, rebuilds and compaction requests, and the coverage waits.
 
 use rizzdb_core::{IndexId, TableId, Timestamp};
@@ -8,10 +8,10 @@ use rizzdb_base::locks::ranked;
 use rizzdb_base::sync::Ordering;
 
 impl EngineInner {
-    /// One maintenance round without an executor: advances every index (Phase 5), each under
+    /// One maintenance round without an executor: advances every index, each under
     /// its own maintenance mutex; an index another caller (or its task) is maintaining is
-    /// skipped. The only code that sets index bits. A maintenance entry point (Phase 26,
-    /// `crate::close`): `Done` after the close.
+    /// skipped. The only code that sets index bits. A maintenance entry point
+    /// (`crate::close`): `Done` after the close.
     pub fn maintain(&self) -> Step {
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
@@ -20,7 +20,7 @@ impl EngineInner {
         for rep in self.rep_ids() {
             progress |= self.maintain_one(rep) == Step::Progress;
         }
-        // Phase 13b: one step of each storage task and of the checkpoint task.
+        // One step of each storage task and of the checkpoint task.
         let lsm = self.storage_tables();
         for table in &lsm {
             progress |= self.storage_step(table) == Step::Progress;
@@ -28,16 +28,16 @@ impl EngineInner {
         if !lsm.is_empty() {
             progress |= self.checkpoint_step() == Step::Progress;
         }
-        // Phase 23: one step of each ordered-index build.
+        // One step of each ordered-index build.
         for i in self.build_ids() {
             progress |= self.build_step(i) == Step::Progress;
         }
         if progress { Step::Progress } else { Step::Idle }
     }
 
-    /// One maintenance step of one representation (a task step, Phase 10 spec F4): `Idle` if
+    /// One maintenance step of one representation (a task step): `Idle` if
     /// another caller holds its maintenance mutex or nothing was to be done. A maintenance
-    /// entry point (Phase 26, `crate::close`): `Done` after the close.
+    /// entry point (`crate::close`): `Done` after the close.
     pub fn maintain_one(&self, rep: RepId) -> Step {
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
@@ -110,7 +110,7 @@ impl EngineInner {
             .insert(rep, std::sync::Arc::default());
     }
 
-    /// Phase 23 (drops): stops `rep`'s task and removes its maintenance mutex.
+    /// Stops `rep`'s task and removes its maintenance mutex (on drop).
     pub(crate) fn remove_rep(&self, rep: RepId) {
         let task = self
             .tasks
@@ -144,7 +144,7 @@ impl EngineInner {
                     weak.upgrade().map_or(Step::Done, |e| {
                         e.guarded_step(TaskName::Index(i), |seen| {
                             let step = e.maintain_one(rep);
-                            // Phase 30b: a rebuild backing off runs again at its retry time.
+                            // A rebuild backing off runs again at its retry time.
                             if step == Step::Idle && e.backing_off(rep) {
                                 e.wake_rep(rep, e.rep_retry_at(rep));
                             }
@@ -158,7 +158,7 @@ impl EngineInner {
     }
 
     /// Spawns the storage task of LSM table `table` (and the checkpoint task with the first
-    /// LSM table) if there is an executor and the engine is not being dropped (Phase 13b).
+    /// LSM table) if there is an executor and the engine is not being dropped.
     pub(crate) fn spawn_storage_task(&self, table: TableId) {
         let Some(executor) = &self.tasks.executor else {
             return;
@@ -206,7 +206,7 @@ impl EngineInner {
 
     /// One step of the checkpoint task.
     fn checkpoint_task_step(&self) -> Step {
-        // Phase 30b: from here on a commit crossing the WAL volume wakes the task again.
+        // From here on a commit crossing the WAL volume wakes the task again.
         self.tasks
             .checkpoint_woken
             .store(false, std::sync::atomic::Ordering::Release);
@@ -214,8 +214,8 @@ impl EngineInner {
         // run the checkpoints it would have (agent code review of item 7).
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.checkpoint_step())) {
             Ok(step) => {
-                // Phase 30b: a checkpoint freezes and flushes outside the storage tasks; a
-                // failed one retries at its backoff's end.
+                // A checkpoint freezes and flushes outside the storage tasks; a failed one
+                // retries at its backoff's end.
                 self.wake_storage_news();
                 if step == Step::Idle {
                     self.wake_task_at(StorageTask::Checkpoint, self.checkpoint_retry_at());
@@ -247,7 +247,7 @@ impl EngineInner {
             self.storage_step_outcome(&lsm)
         })) {
             Ok((step, busy)) => {
-                // Phase 30b: a failed flush or compaction retries at its backoff's end.
+                // A failed flush or compaction retries at its backoff's end.
                 if step == Step::Idle {
                     self.wake_task_at(StorageTask::Table(table), self.storage_retry_at(&lsm));
                 }
@@ -306,7 +306,7 @@ impl EngineInner {
     }
 
     /// Resets an index (its writer leaves the commit section); maintenance rebuilds it through
-    /// the handover; clears `Failed`. Not DDL. Phase 30b: wakes the index's task.
+    /// the handover; clears `Failed`. Not DDL. Wakes the index's task.
     pub fn rebuild_index(&self, i: IndexId) {
         self.request_rebuild(i);
         self.wake_rep(RepId::Index(i), None);
@@ -314,7 +314,7 @@ impl EngineInner {
 
     /// Waits until `ts` is covered by index `i`. Returns `false` at once when `ts` is below the
     /// coverage lower bound (permanent), above `visible_ts`, or the engine is poisoned or closed
-    /// (Phase 26: no task covers it any more). Without an executor it runs maintenance itself,
+    /// (no task covers it any more). Without an executor it runs maintenance itself,
     /// waiting for a concurrent caller.
     ///
     /// # Panics
@@ -336,7 +336,7 @@ impl EngineInner {
     }
 
     /// `coverage` returns `None` for an unknown representation, else its coverage. With a
-    /// background executor (Phase 30b) it waits on the representation's notifications (every
+    /// background executor it waits on the representation's notifications (every
     /// lifecycle store, attach and prune install, the close and a move of the engine's clock
     /// notify them) until `ts` is covered or the deadline; a rebuild backing off waits the same
     /// way until its retry time. No `yield_now` loop. A poisoned engine is seen at the next
@@ -408,7 +408,7 @@ impl EngineInner {
 
     /// Whether `rep`'s next rebuild attempt waits for its backoff deadline: a registered
     /// representation whose `retry_at` is in the future, after a failed attempt or an attach
-    /// overflow (which counts no rebuild; Phase 30a item 17).
+    /// overflow (which counts no rebuild).
     /// When `rep`'s next rebuild attempt may start (its backoff deadline).
     pub(crate) fn rep_retry_at(&self, rep: RepId) -> Option<crate::clock::MonoTime> {
         let RepId::Index(i) = rep;

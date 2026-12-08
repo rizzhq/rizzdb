@@ -1,5 +1,4 @@
-//! Phase 13b item 6: storage tasks, write stalls and help, the WAL-retention (Phase 26: the
-//! age rule's place) and budget rules, corrupt
+//! Storage tasks, write stalls and help, the WAL-retention and budget rules, corrupt
 //! trees, the checkpoint task, and crash tests at every operation of a flush (a table with an
 //! entry, and an entry-less table with its creating checkpoint), of a recovery that spills and
 //! re-persists (a table created in the replayed tail included) and of the lost-run scenario's
@@ -163,8 +162,8 @@ fn crash_at_every_operation(
 /// Spec "Write stall": with the storage task held (a seeded executor that is not run), a
 /// commit to a table with `max_frozen` frozen memtables waits, and with a `SimClock` it fails
 /// with `WriteStalled` once the clock passes `stall_timeout` (the clock's wake hook ends the
-/// wait at once); nothing was written. Running the tasks (in the seed's order; Phase 30b: the
-/// `SeededExecutor` replaced this file's hand-written one) clears the stall.
+/// wait at once); nothing was written. Running the tasks (in the seed's order, through
+/// `SeededExecutor`) clears the stall.
 #[test]
 fn a_held_storage_task_stalls_commits_until_the_timeout() {
     rizzdb_seed::for_each_seed(1, held_storage_task_stalls);
@@ -289,7 +288,7 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
     assert_eq!(e.recovery_report().replayed, 0);
 }
 
-/// Code review of Phase 14 item 5b, M1: a stalled committer's help checkpoint (ADR-0014
+/// A stalled committer's help checkpoint (ADR-0014
 /// amendment 12, inside `commit()`) never writes a representation file. (a) Attached
 /// representations without a persisted entry, on the stalled entry-less table: help
 /// checkpoints install them `rebuild-required` and no `.idx` file is ever written. (b)
@@ -396,7 +395,7 @@ fn a_help_checkpoint_writes_no_representation_file() {
     }
 }
 
-/// Code review of Phase 14 item 6, M1: without an executor and without user checkpoints, help
+/// Without an executor and without user checkpoints, help
 /// checkpoints are the only ones; one runs whenever an entry-less table reaches `l0_stop`
 /// uninstalled runs (once per table: its checkpoint gives it an entry), so a workload that keeps
 /// creating tables keeps running them. They keep the persisted entries of a changing table past
@@ -519,8 +518,8 @@ fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
 // Storage rules
 // ---------------------------------------------------------------------------------------------
 
-/// Phase 26 exit 3 (ADR-0037 decision 1, `wal_retention_freezes_quiet_memtable`): the age
-/// rule is gone; a quiet table's active memtable is frozen and flushed once `checkpoint_wal_bytes`
+/// WAL-retention freeze (ADR-0037 decision 1): a quiet table's active memtable is frozen
+/// and flushed once `checkpoint_wal_bytes`
 /// of WAL was appended since its first entry (the **WAL-retention rule**), with the clock never
 /// advanced, so the next checkpoint releases its WAL: replay stays bounded by volume.
 #[test]
@@ -782,7 +781,7 @@ fn a_spilling_recovery_crashed_at_every_operation() {
     spilling_recovery_crashed(config(2_048));
 }
 
-/// Phase 15 exit criterion 3: the same with column-primary tables.
+/// The same with column-primary tables.
 #[test]
 fn a_column_spilling_recovery_crashed_at_every_operation() {
     let mut cfg = config(2_048);
@@ -1074,12 +1073,10 @@ fn a_failing_checkpoint_task_backs_off() {
     assert!(e.lsm_status(z).unwrap().has_entry);
 }
 
-/// Phase 30a item 11: an explicit checkpoint that runs between the checkpoint task's due
-/// check and its run is not undone: the task, whose run would fail, runs nothing (it evaluates
-/// the due check again under the checkpoint-run mutex, batch C review, finding 5), and after
-/// the backoff it runs no checkpoint while the WAL appended since the explicit one is below
-/// the threshold (before item 11 the task restored, after a failed run, a WAL mark it had
-/// loaded before the explicit checkpoint).
+/// An explicit checkpoint that runs between the checkpoint task's due check and its run is
+/// not undone: the task, whose run would fail, runs nothing (it evaluates the due check again
+/// under the checkpoint-run mutex), and after the backoff it runs no checkpoint while the WAL
+/// appended since the explicit one is below the threshold.
 #[test]
 fn a_checkpoint_before_a_failed_task_run_keeps_its_wal_mark() {
     let clock = SimClock::new();
@@ -1128,7 +1125,7 @@ fn a_checkpoint_before_a_failed_task_run_keeps_its_wal_mark() {
     );
 }
 
-/// Phase 30a item 11 (batch C review, finding 5): the checkpoint task re-evaluates its due
+/// The checkpoint task re-evaluates its due
 /// check under the checkpoint-run mutex. An explicit checkpoint that runs between the task's
 /// first due check and its taking the mutex leaves less WAL than the threshold since, so the
 /// task runs no checkpoint.
@@ -1165,7 +1162,7 @@ fn an_explicit_checkpoint_before_the_task_takes_the_mutex_makes_it_undue() {
     );
 }
 
-/// Phase 30a item 26 (batch C review, finding 6): a failed explicit checkpoint restores the
+/// A failed explicit checkpoint restores the
 /// WAL mark its capture moved, so the volume rule stays due and the task runs the checkpoint.
 #[test]
 fn a_failed_explicit_checkpoint_leaves_the_task_due() {
@@ -1337,7 +1334,7 @@ fn a_failing_help_flush_is_waited_out_until_the_timeout() {
         panic!("{err:?}");
     };
     assert_eq!(*table, t);
-    // Phase 30b: without a task the cause is the last failed help step's error.
+    // Without a task the cause is the last failed help step's error.
     assert!(
         matches!(cause.as_deref(), Some(Error::Io { .. })),
         "{cause:?}"
@@ -1438,7 +1435,7 @@ fn a_failing_help_flush_is_retried_only_after_its_backoff() {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(vfs.failed(), n, "{what}");
     };
-    // Phase 30a item 21: the clock moves only once the committer counted the failure, which
+    // The clock moves only once the committer counted the failure, which
     // it does after the flush set its `retry_at` from the clock; the `Vfs`'s own count comes
     // before that, so an advance right after it could move the backoff's base.
     let engine = &e;
@@ -1531,9 +1528,8 @@ fn a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks() {
     assert_eq!(panics.len(), 1, "{panics:?}");
     assert!(panics[0].contains("injected"), "{panics:?}");
     // No assertion that the table is still entry-less here: a storage task may already have
-    // run the due checkpoint the dead task left (the hand-over under test), which made this
-    // assertion fail about once in 30 runs with tiny settings (found in Phase 13b item 8's
-    // definition-of-done run).
+    // run the due checkpoint the dead task left (the hand-over under test), which would race
+    // with such an assertion under tiny settings.
     for k in 100..200 {
         insert(&e, t, k * 3..k * 3 + 3);
     }
