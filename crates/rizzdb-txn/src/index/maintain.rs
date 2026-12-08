@@ -59,17 +59,18 @@ impl SyncBuild for IndexBuild {
 
     fn build(&self, engine: &EngineInner, tb: Timestamp) -> Result<Box<dyn SyncWriter>> {
         let def = &self.shared.def;
-        let authority = engine
-            .table(def.table)
-            .expect("indexed table exists")
-            .reader
-            .clone();
+        let cat = engine.catalog_snapshot();
+        let version = cat.catalog.catalog_version_at(tb);
+        let table_def = cat.catalog.table_def(version, def.table)?.clone();
+        let authority = cat.table(def.table).reader.clone();
+        drop(cat);
         engine.debug_assert_readable(tb);
         let writer = IndexWriter::build_from(
             self.shared.clone(),
             self.stats.clone(),
             self.limit,
             tb,
+            &table_def,
             &*authority,
             engine.work_batch(),
         )?;

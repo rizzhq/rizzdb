@@ -53,34 +53,41 @@ pub(crate) fn fts_filename(id: IndexId) -> String {
     format!("fts-{:08}.fts", id.get())
 }
 
-/// Appends text extracted from column `c` of `row` into `out` (space-separated).
+/// Appends text extracted from `val` into `out` (space-separated).
 /// For `Value::Json`, appends all leaf string values flattened up to `MAX_JSON_FLATTEN_DEPTH`
 /// (`ADR-0049`).
-fn append_col_text(row: &Row, c: ColumnId, out: &mut String) {
-    match row.get(c) {
-        Some(Value::Text(s)) if !s.is_empty() => {
+fn append_value_text(val: &Value, out: &mut String) {
+    match val {
+        Value::Text(s) if !s.is_empty() => {
             if !out.is_empty() {
                 out.push(' ');
             }
             out.push_str(s);
         }
-        Some(Value::Json(j)) => {
-            if let Ok(pairs) =
-                rizzdb_core::json_flatten_scalars(j, rizzdb_core::MAX_JSON_FLATTEN_DEPTH)
-            {
-                for (_, val) in pairs {
-                    if let Value::Text(s) = val
+        Value::Json(j) => {
+            let _ = rizzdb_core::json_for_each_scalar(
+                j,
+                rizzdb_core::MAX_JSON_FLATTEN_DEPTH,
+                |_path, sv| {
+                    if let rizzdb_core::JsonScalarRef::Text(s) = sv
                         && !s.is_empty()
                     {
                         if !out.is_empty() {
                             out.push(' ');
                         }
-                        out.push_str(&s);
+                        out.push_str(s);
                     }
-                }
-            }
+                },
+            );
         }
         _ => {}
+    }
+}
+
+/// Appends text extracted from column `c` of `row` into `out` (space-separated).
+fn append_col_text(row: &Row, c: ColumnId, out: &mut String) {
+    if let Some(val) = row.get(c) {
+        append_value_text(val, out);
     }
 }
 
@@ -284,7 +291,7 @@ impl FtsStore {
 }
 
 impl EngineInner {
-    /// Builds an [`FtsIndex`] by scanning all visible rows of `table` at `ts`.
+    /// Builds an [`FtsIndex`] by scanning only the indexed columns of `table` at `ts`.
     fn build_fts_from_table(
         &self,
         table: TableId,
@@ -292,14 +299,50 @@ impl EngineInner {
         ts: Timestamp,
     ) -> Result<FtsIndex> {
         let cat = self.catalog_snapshot();
+        let version = cat.catalog.catalog_version_at(ts);
+        let table_def = cat.catalog.table_def(version, table)?.clone();
         let reader = cat.table(table).reader.clone();
+        drop(cat);
+
+        let mut unique_cols: Vec<ColumnId> = Vec::with_capacity(columns.len());
+        let mut pos_to_col: Vec<usize> = Vec::with_capacity(columns.len());
+        for &c in columns {
+            if let Some(idx) = unique_cols.iter().position(|&u| u == c) {
+                pos_to_col.push(idx);
+            } else {
+                pos_to_col.push(unique_cols.len());
+                unique_cols.push(c);
+            }
+        }
+
         let mut fts = FtsIndex::new();
-        let mut cursor = reader.scan(ts, RowIdRange::all(), Projection::Rows, &[])?;
+        let mut cursor = reader.scan(
+            ts,
+            RowIdRange::all(),
+            Projection::Columns {
+                def: &table_def,
+                columns: &unique_cols,
+            },
+            &[],
+        )?;
+        let mut title = String::new();
+        let mut body = String::new();
         loop {
             let chunk = cursor.next_chunk(4_096)?;
-            for (row_id, _vts, row) in chunk.fetched.into_rows() {
+            let batch = chunk
+                .fetched
+                .into_batch()
+                .expect("a projected read gives a batch");
+            for (j, row_id) in batch.row_ids.iter().enumerate() {
                 if let Ok(doc_id) = u32::try_from(row_id.sequence) {
-                    let (title, body) = extract_title_body(&row, columns);
+                    title.clear();
+                    body.clear();
+                    if let Some(&col_idx) = pos_to_col.first() {
+                        append_value_text(&batch.columns[col_idx].get(j), &mut title);
+                    }
+                    for &col_idx in pos_to_col.iter().skip(1) {
+                        append_value_text(&batch.columns[col_idx].get(j), &mut body);
+                    }
                     fts.insert_doc(doc_id, &title, &body);
                 }
             }

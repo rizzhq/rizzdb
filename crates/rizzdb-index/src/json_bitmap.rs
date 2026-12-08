@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use rizzdb_core::{
-    DataType, Error, F64, Json, MAX_JSON_FLATTEN_DEPTH, Result, Value, ValueRange,
-    coerce_shredded_scalar, json_flatten_scalars,
+    DataType, Error, F64, Json, JsonScalarRef, MAX_JSON_FLATTEN_DEPTH, Result, Value, ValueRange,
+    coerce_shredded_scalar, json_for_each_scalar,
 };
 use roaring::RoaringBitmap;
 
@@ -174,11 +174,63 @@ impl JsonBitmapIndex {
 
     /// Indexes a document from its optional `Json` column value (`None` for SQL `NULL`).
     pub fn insert_doc_json(&mut self, doc_id: u32, json: Option<&Json>) {
-        let pairs = match json {
-            Some(j) => json_flatten_scalars(j, MAX_JSON_FLATTEN_DEPTH).unwrap_or_default(),
-            None => Vec::new(),
+        if self.live_docs.contains(doc_id) {
+            self.remove_doc(doc_id);
+        }
+        self.live_docs.insert(doc_id);
+        let Some(j) = json else {
+            return;
         };
-        self.insert_doc_pairs(doc_id, pairs);
+        let _ = json_for_each_scalar(j, MAX_JSON_FLATTEN_DEPTH, |path, sv| {
+            self.insert_scalar_ref(
+                doc_id,
+                path,
+                sv,
+                MAX_JSON_BITMAP_PATHS,
+                MAX_JSON_BITMAP_VALUES_PER_PATH,
+            );
+        });
+    }
+
+    fn insert_scalar_ref(
+        &mut self,
+        doc_id: u32,
+        path: &str,
+        val: JsonScalarRef<'_>,
+        max_paths: usize,
+        max_values_per_path: usize,
+    ) {
+        if path.is_empty()
+            || path.len() > MAX_JSON_BITMAP_PATH_LEN
+            || (!self.paths.contains_key(path) && self.paths.len() >= max_paths)
+        {
+            self.overflow_path_docs.insert(doc_id);
+            return;
+        }
+        let pb = if let Some(pb) = self.paths.get_mut(path) {
+            pb
+        } else {
+            self.paths.entry(path.to_owned()).or_default()
+        };
+        let found = match val {
+            JsonScalarRef::Bool(b) => pb.values.get_mut(&Value::Bool(b)),
+            JsonScalarRef::Int64(n) => pb.values.get_mut(&Value::Int64(n)),
+            JsonScalarRef::Float64(f) => pb.values.get_mut(&Value::float(f)),
+            JsonScalarRef::Text(s) if pb.values.len() <= 64 => {
+                pb.values.iter_mut().find_map(|(k, bm)| match k {
+                    Value::Text(ks) if ks.as_ref() == s => Some(bm),
+                    _ => None,
+                })
+            }
+            JsonScalarRef::Text(s) => pb.values.get_mut(&Value::text(s)),
+        };
+        if let Some(bm) = found {
+            bm.insert(doc_id);
+        } else if pb.values.len() < max_values_per_path {
+            pb.insert(val.to_value(), doc_id);
+        } else {
+            pb.overflow_docs.insert(doc_id);
+        }
     }
 
     /// Indexes a document from pre-flattened `(dot_path, scalar_value)` pairs.

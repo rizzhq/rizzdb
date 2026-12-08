@@ -1355,6 +1355,11 @@ impl crate::index::RowSource for dyn TableReader + '_ {
     where
         Self: 'a;
 
+    type BatchChunks<'a>
+        = ReaderBatches<'a>
+    where
+        Self: 'a;
+
     fn row(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
         self.get(ts, id)
     }
@@ -1364,6 +1369,20 @@ impl crate::index::RowSource for dyn TableReader + '_ {
             ts,
             RowIdRange::all(),
             Projection::Rows,
+            &[],
+        )?))
+    }
+
+    fn rows_projected<'a>(
+        &'a self,
+        ts: Timestamp,
+        def: &'a TableDef,
+        columns: &'a [ColumnId],
+    ) -> Result<ReaderBatches<'a>> {
+        Ok(ReaderBatches(self.scan(
+            ts,
+            RowIdRange::all(),
+            Projection::Columns { def, columns },
             &[],
         )?))
     }
@@ -1390,6 +1409,22 @@ impl crate::index::RowChunks for ReaderRows<'_> {
         let chunk = self.0.next_chunk(max)?;
         Ok(crate::index::RowChunk {
             rows: chunk.fetched.into_rows(),
+            more: chunk.more,
+        })
+    }
+}
+
+/// The reader's projected column scan as [`crate::index::BatchChunks`].
+pub struct ReaderBatches<'a>(Box<dyn ChunkedRead + 'a>);
+
+impl crate::index::BatchChunks for ReaderBatches<'_> {
+    fn next_batch(&mut self, max: usize) -> Result<crate::index::BatchChunk> {
+        let chunk = self.0.next_chunk(max)?;
+        Ok(crate::index::BatchChunk {
+            batch: chunk
+                .fetched
+                .into_batch()
+                .expect("a projected read gives a batch"),
             more: chunk.more,
         })
     }
