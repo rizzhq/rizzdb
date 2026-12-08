@@ -98,41 +98,66 @@ fn estimate_row_bytes(row: &[Value]) -> usize {
     bytes
 }
 
-/// Evaluates a bound expression on a single combined row (positional `ColumnId`).
-fn eval_row_expr(e: &BoundExpr, row: &[Value]) -> Value {
+/// Evaluates a bound expression on a single row with a caller-provided column resolver.
+fn eval_expr_with<'a>(e: &BoundExpr, get_col: &impl Fn(ColumnId) -> &'a Value) -> Value {
     match e {
-        BoundExpr::Column(c, _) => row[c.index()].clone(),
+        BoundExpr::Column(c, _) => get_col(*c).clone(),
         BoundExpr::Literal(v) => v.clone(),
-        BoundExpr::Cmp(op, a, b) => match eval_row_expr(a, row).sql_cmp(&eval_row_expr(b, row)) {
-            None => Value::Null,
-            Some(ord) => Value::Bool(op.holds(ord)),
-        },
-        BoundExpr::And(a, b) => match (eval_row_expr(a, row), eval_row_expr(b, row)) {
+        BoundExpr::Cmp(op, a, b) => {
+            match eval_expr_with(a, get_col).sql_cmp(&eval_expr_with(b, get_col)) {
+                None => Value::Null,
+                Some(ord) => Value::Bool(op.holds(ord)),
+            }
+        }
+        BoundExpr::And(a, b) => match (eval_expr_with(a, get_col), eval_expr_with(b, get_col)) {
             (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
             (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
             _ => Value::Null,
         },
-        BoundExpr::Or(a, b) => match (eval_row_expr(a, row), eval_row_expr(b, row)) {
+        BoundExpr::Or(a, b) => match (eval_expr_with(a, get_col), eval_expr_with(b, get_col)) {
             (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
             (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
             _ => Value::Null,
         },
-        BoundExpr::Not(a) => match eval_row_expr(a, row) {
+        BoundExpr::Not(a) => match eval_expr_with(a, get_col) {
             Value::Bool(b) => Value::Bool(!b),
             _ => Value::Null,
         },
-        BoundExpr::IsNull(a) => Value::Bool(eval_row_expr(a, row) == Value::Null),
-        BoundExpr::InList(list) => list.eval(&row[list.column().index()]),
+        BoundExpr::IsNull(a) => Value::Bool(eval_expr_with(a, get_col) == Value::Null),
+        BoundExpr::InList(list) => list.eval(get_col(list.column())),
         BoundExpr::Like {
             expr,
             pattern,
             negated,
         } => crate::ast::eval_like(
-            &eval_row_expr(expr, row),
-            &eval_row_expr(pattern, row),
+            &eval_expr_with(expr, get_col),
+            &eval_expr_with(pattern, get_col),
             *negated,
         ),
     }
+}
+
+/// Evaluates a bound expression on a single combined row (positional `ColumnId`).
+fn eval_row_expr(e: &BoundExpr, row: &[Value]) -> Value {
+    eval_expr_with(e, &|c| &row[c.index()])
+}
+
+/// Returns `true` when every predicate in `filters` evaluates to `Value::Bool(true)` on a
+/// projected row whose values correspond positionally to `cols`.
+pub(super) fn row_matches_filters(
+    filters: &[BoundExpr],
+    cols: &[ColumnId],
+    vals: &[Value],
+) -> bool {
+    filters.iter().all(|f| {
+        eval_expr_with(f, &|c| {
+            let idx = cols
+                .iter()
+                .position(|&id| id == c)
+                .expect("filter column fetched in projection");
+            &vals[idx]
+        }) == Value::Bool(true)
+    })
 }
 
 /// Phase 64 (ISS-0037): `rs`, a materialized intermediate result, charged to the query memory
@@ -712,11 +737,15 @@ fn eval_join_inputs(
 ) -> Result<(JoinInput, JoinInput)> {
     if let [(l_pos, r_pos)] = on {
         // Only one side may be the key-read one: the other is evaluated first (a `WITH` query
-        // is a materialized virtual table here, so its scan is the small side).
+        // is a materialized virtual table here, so its scan is the small side). When both sides
+        // are PK scans and only one is filtered, drive from the filtered side so the unfiltered
+        // side is read by key.
         let left_target = pk_lookup_target(left, *l_pos);
         let right_target = pk_lookup_target(right, *r_pos);
+        let left_unfiltered = left_target.as_ref().is_some_and(|t| t.filters.is_empty());
+        let right_unfiltered = right_target.as_ref().is_some_and(|t| t.filters.is_empty());
         if let Some(target) = right_target.as_ref()
-            && left_target.is_none()
+            && (left_target.is_none() || (right_unfiltered && !left_unfiltered))
         {
             let (left_rs, left_map) = eval_child_pruned(reader, left, left_needed, config)?;
             let right_in = if left_rs.row_count() <= KEY_LOOKUP_MAX_KEYS {
@@ -732,7 +761,7 @@ fn eval_join_inputs(
         }
         if kind == JoinKind::Inner
             && let Some(target) = left_target
-            && right_target.is_none()
+            && (right_target.is_none() || (left_unfiltered && !right_unfiltered))
         {
             let (right_rs, right_map) = eval_child_pruned(reader, right, right_needed, config)?;
             let left_in = if right_rs.row_count() <= KEY_LOOKUP_MAX_KEYS {
@@ -753,15 +782,16 @@ fn eval_join_inputs(
     ))
 }
 
-/// A join side read by primary key: its table, definition and output columns.
+/// A join side read by primary key: its table, definition, output columns and pushed-down filters.
 struct PkLookup<'p> {
     table: TableId,
     def: &'p TableDef,
     columns: Vec<ColumnId>,
+    filters: &'p [BoundExpr],
 }
 
-/// `side` as a [`PkLookup`] when it is a plain table scan (no filter, no forced path) whose
-/// output column at `pos` is its one-column primary key.
+/// `side` as a [`PkLookup`] when it is a table scan (no forced path) whose output column at `pos`
+/// is its one-column primary key.
 fn pk_lookup_target(side: &LogicalPlan, pos: usize) -> Option<PkLookup<'_>> {
     let LogicalPlan::TableScan {
         table,
@@ -773,7 +803,7 @@ fn pk_lookup_target(side: &LogicalPlan, pos: usize) -> Option<PkLookup<'_>> {
     else {
         return None;
     };
-    if !filters.is_empty() || def.primary_key.len() != 1 {
+    if def.primary_key.len() != 1 {
         return None;
     }
     let columns: Vec<ColumnId> = match projection {
@@ -785,6 +815,7 @@ fn pk_lookup_target(side: &LogicalPlan, pos: usize) -> Option<PkLookup<'_>> {
         table: *table,
         def,
         columns,
+        filters,
     })
 }
 
@@ -804,6 +835,19 @@ fn lookup_by_keys(
         return Ok(None);
     }
     let proj: Vec<ColumnId> = needed.iter().map(|&p| target.columns[p]).collect();
+    let mut fetch_cols = proj.clone();
+    let mut filter_cols = Vec::new();
+    for f in target.filters {
+        f.columns(&mut filter_cols);
+    }
+    for c in filter_cols {
+        if !fetch_cols.contains(&c) {
+            fetch_cols.push(c);
+        }
+    }
+    if fetch_cols.is_empty() {
+        fetch_cols.push(pk);
+    }
     let mut map = vec![0usize; target.columns.len()];
     for (new_idx, &old_pos) in needed.iter().enumerate() {
         map[old_pos] = new_idx;
@@ -828,10 +872,16 @@ fn lookup_by_keys(
     }
     // The rows of all the keys in one read (batched and projected by the storage).
     let rows: Vec<Vec<Value>> = reader
-        .get_many_by_pk_projected(target.table, &distinct, &proj)?
+        .get_many_by_pk_projected(target.table, &distinct, &fetch_cols)?
         .into_iter()
         .flatten()
-        .map(|(_, values)| values)
+        .filter_map(|(_, mut values)| {
+            if !row_matches_filters(target.filters, &fetch_cols, &values) {
+                return None;
+            }
+            values.truncate(proj.len());
+            Some(values)
+        })
         .collect();
     Ok(Some((rows_to_result_set(&schema, &rows), map)))
 }

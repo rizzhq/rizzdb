@@ -610,14 +610,52 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
             on,
             filter,
             schema,
-        } => LogicalPlan::Join {
-            kind,
-            left: Box::new(push_down_predicates(*left)),
-            right: Box::new(push_down_predicates(*right)),
-            on,
-            filter,
-            schema,
-        },
+        } => {
+            let left_len = left.schema().len();
+            let mut left_preds = Vec::new();
+            let mut right_preds = Vec::new();
+            let mut remaining = Vec::new();
+            if let Some(f) = filter {
+                let mut conjuncts = Vec::new();
+                f.push_conjuncts(&mut conjuncts);
+                for c in conjuncts {
+                    let mut cols = Vec::new();
+                    c.columns(&mut cols);
+                    let all_left = !cols.is_empty() && cols.iter().all(|id| id.index() < left_len);
+                    let all_right =
+                        !cols.is_empty() && cols.iter().all(|id| id.index() >= left_len);
+                    if all_right {
+                        right_preds.push(shift_columns(c, left_len));
+                    } else if all_left && matches!(kind, JoinKind::Inner) {
+                        left_preds.push(c.clone());
+                    } else {
+                        remaining.push(c.clone());
+                    }
+                }
+            }
+            let left = match combine_conjuncts(left_preds) {
+                Some(p) => push_down_predicates(LogicalPlan::Filter {
+                    predicate: p,
+                    input: left,
+                }),
+                None => push_down_predicates(*left),
+            };
+            let right = match combine_conjuncts(right_preds) {
+                Some(p) => push_down_predicates(LogicalPlan::Filter {
+                    predicate: p,
+                    input: right,
+                }),
+                None => push_down_predicates(*right),
+            };
+            LogicalPlan::Join {
+                kind,
+                left: Box::new(left),
+                right: Box::new(right),
+                on,
+                filter: combine_conjuncts(remaining),
+                schema,
+            }
+        }
         other @ (LogicalPlan::TableScan { .. } | LogicalPlan::Empty { .. }) => other,
     }
 }
