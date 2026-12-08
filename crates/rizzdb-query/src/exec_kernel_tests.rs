@@ -789,35 +789,99 @@ fn compact_sparse_groups_cover_zero_one_many_and_wide_jump() {
         run(&q_dec, &dec_batches, true).0
     );
 
-    // Two summed columns (`SparseGroups::Many`).
-    let q_many = Query::table("t")
+    // Two summed columns (`SparseGroups::Two`), full output and Top-K LIMIT.
+    let q_two = Query::table("t")
         .group_by(["k"])
         .agg(sum("v"))
         .agg(sum("w"))
         .agg(count_star());
     assert_eq!(
+        run(&q_two, &batches, false).0,
+        run(&q_two, &batches, true).0
+    );
+    let q_two_top = Query::table("t")
+        .group_by(["k"])
+        .agg(sum("v"))
+        .agg(sum("w"))
+        .agg(count_star())
+        .order_by("sum(w)", Order::Desc)
+        .limit(15);
+    assert_eq!(
+        run(&q_two_top, &batches, false).0,
+        run(&q_two_top, &batches, true).0
+    );
+
+    // Three summed columns (`SparseGroups::Many`) with direct finish and Top-K LIMIT.
+    let q_many = Query::table("t")
+        .group_by(["k"])
+        .agg(sum("v"))
+        .agg(sum("w"))
+        .agg(avg("v"))
+        .agg(count_star())
+        .order_by("sum(w)", Order::Desc)
+        .limit(15);
+    assert_eq!(
         run(&q_many, &batches, false).0,
         run(&q_many, &batches, true).0
     );
 
-    // Overflow on direct `SparseGroups::One` finish returns `NumericOverflow`.
-    let q_ovf = Query::table("t").group_by(["k"]).agg(sum("v"));
-    let bound = q_ovf.bind(&table()).unwrap();
-    let needed = bound.needed_columns();
-    let layout = Layout(&needed);
-    let mut ovf_rows: Vec<R> = vec![
-        (Some(0), Some(1), Some(0), Some(0), Some(0)),
-        (Some(far), Some(i64::MAX), Some(0), Some(0), Some(0)),
-        (Some(far), Some(1), Some(0), Some(0), Some(0)),
-    ];
-    ovf_rows.extend((0..100_i64).map(|i| (Some(i * 2000), Some(1), Some(0), Some(0), Some(0))));
-    let (ovf_batch, _) = all(ovf_rows);
-    let mut agg = Aggregator::new(&bound);
-    agg.fold_all(&layout, &ovf_batch);
-    assert!(matches!(
-        agg.finish(),
-        Err(rizzdb_core::Error::NumericOverflow)
-    ));
+    // Mixed NULL batch triggers `self.counts` fallback while earlier batches populated
+    // `SparseGroups::Two`, exercising `SparseGroups::Two::totals()`.
+    let mut mixed_batches = batches.clone();
+    mixed_batches.push(all(vec![
+        (Some(0), Some(5), None, Some(10), Some(0)),
+        (None, Some(3), Some(4), Some(20), Some(0)),
+    ]));
+    assert_eq!(
+        run(&q_two, &mixed_batches, false).0,
+        run(&q_two, &mixed_batches, true).0
+    );
+
+    // Overflow on direct `SparseGroups::One`, `Two` (2nd sum), and `Many` (3rd sum) finishes.
+    for (q_ovf, ovf_pair) in [
+        (
+            Query::table("t").group_by(["k"]).agg(sum("v")),
+            (i64::MAX, 0),
+        ),
+        (
+            Query::table("t")
+                .group_by(["k"])
+                .agg(sum("v"))
+                .agg(sum("w")),
+            (1, i64::MAX),
+        ),
+        (
+            Query::table("t")
+                .group_by(["k"])
+                .agg(sum("v"))
+                .agg(sum("w"))
+                .agg(avg("v")),
+            (1, i64::MAX),
+        ),
+    ] {
+        let bound = q_ovf.bind(&table()).unwrap();
+        let needed = bound.needed_columns();
+        let layout = Layout(&needed);
+        let mut ovf_rows: Vec<R> = vec![
+            (Some(0), Some(1), Some(1), Some(0), Some(0)),
+            (
+                Some(far),
+                Some(ovf_pair.0),
+                Some(ovf_pair.1),
+                Some(0),
+                Some(0),
+            ),
+            (Some(far), Some(1), Some(1), Some(0), Some(0)),
+        ];
+        ovf_rows.extend((0..100_i64).map(|i| (Some(i * 2000), Some(1), Some(1), Some(0), Some(0))));
+        let (ovf_batch, _) = all(ovf_rows);
+        let mut agg = Aggregator::new(&bound);
+        agg.fold_all(&layout, &ovf_batch);
+        assert!(matches!(
+            agg.finish(),
+            Err(rizzdb_core::Error::NumericOverflow)
+        ));
+    }
 }
 
 /// Whole-batch dense 1-key (`I64`, `Dict`) and 2-key (`(I64, Dict)`, `(Dict, I64)`,
