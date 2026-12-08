@@ -10,10 +10,10 @@ use std::collections::HashMap;
 
 use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, RwLock, lock, read, write};
 use rizzdb_core::{
-    ColumnId, Error, IndexDef, IndexId, IndexKind, Result, Row, RowId, TableDef, TableId,
-    Timestamp, Value,
+    Column, ColumnId, ColumnVec, Error, IndexDef, IndexId, IndexKind, Json, Result, Row, RowId,
+    TableDef, TableId, Timestamp, Value,
 };
-use rizzdb_index::fts::FtsIndex;
+use rizzdb_index::fts::{FtsBulkBuilder, FtsIndex};
 use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, Vfs};
 
 use crate::catalog::IndexEntry;
@@ -53,33 +53,47 @@ pub(crate) fn fts_filename(id: IndexId) -> String {
     format!("fts-{:08}.fts", id.get())
 }
 
+#[inline]
+fn append_nonempty_str(s: &str, out: &mut String) {
+    if !s.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn append_json_text(j: &Json, out: &mut String) {
+    let _ =
+        rizzdb_core::json_for_each_scalar(j, rizzdb_core::MAX_JSON_FLATTEN_DEPTH, |_path, sv| {
+            if let rizzdb_core::JsonScalarRef::Text(s) = sv {
+                append_nonempty_str(s, out);
+            }
+        });
+}
+
 /// Appends text extracted from `val` into `out` (space-separated).
 /// For `Value::Json`, appends all leaf string values flattened up to `MAX_JSON_FLATTEN_DEPTH`
 /// (`ADR-0049`).
 fn append_value_text(val: &Value, out: &mut String) {
     match val {
-        Value::Text(s) if !s.is_empty() => {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(s);
-        }
-        Value::Json(j) => {
-            let _ = rizzdb_core::json_for_each_scalar(
-                j,
-                rizzdb_core::MAX_JSON_FLATTEN_DEPTH,
-                |_path, sv| {
-                    if let rizzdb_core::JsonScalarRef::Text(s) = sv
-                        && !s.is_empty()
-                    {
-                        if !out.is_empty() {
-                            out.push(' ');
-                        }
-                        out.push_str(s);
-                    }
-                },
-            );
-        }
+        Value::Text(s) => append_nonempty_str(s, out),
+        Value::Json(j) => append_json_text(j, out),
+        _ => {}
+    }
+}
+
+/// Zero-copy equivalent of [`append_value_text`] directly over a projected [`Column`] batch slot.
+#[inline]
+fn append_column_text(col: &Column, row: usize, out: &mut String) {
+    if !col.validity()[row] {
+        return;
+    }
+    match col.data() {
+        ColumnVec::Text(v) => append_nonempty_str(&v[row], out),
+        ColumnVec::Dict(d) => append_nonempty_str(d.string(d.codes[row]), out),
+        ColumnVec::Json(v) => append_json_text(&v[row], out),
         _ => {}
     }
 }
@@ -291,13 +305,13 @@ impl FtsStore {
 }
 
 impl EngineInner {
-    /// Builds an [`FtsIndex`] by scanning only the indexed columns of `table` at `ts`.
-    fn build_fts_from_table(
+    /// Builds an [`FtsBulkBuilder`] by scanning only the indexed columns of `table` at `ts`.
+    fn build_fts_builder_from_table(
         &self,
         table: TableId,
         columns: &[ColumnId],
         ts: Timestamp,
-    ) -> Result<FtsIndex> {
+    ) -> Result<FtsBulkBuilder> {
         let cat = self.catalog_snapshot();
         let version = cat.catalog.catalog_version_at(ts);
         let table_def = cat.catalog.table_def(version, table)?.clone();
@@ -315,7 +329,7 @@ impl EngineInner {
             }
         }
 
-        let mut fts = FtsIndex::new();
+        let mut builder = FtsBulkBuilder::new();
         let mut cursor = reader.scan(
             ts,
             RowIdRange::all(),
@@ -338,20 +352,45 @@ impl EngineInner {
                     title.clear();
                     body.clear();
                     if let Some(&col_idx) = pos_to_col.first() {
-                        append_value_text(&batch.columns[col_idx].get(j), &mut title);
+                        append_column_text(&batch.columns[col_idx], j, &mut title);
                     }
                     for &col_idx in pos_to_col.iter().skip(1) {
-                        append_value_text(&batch.columns[col_idx].get(j), &mut body);
+                        append_column_text(&batch.columns[col_idx], j, &mut body);
                     }
-                    fts.insert_doc(doc_id, &title, &body);
+                    builder.add_doc(doc_id, &title, &body);
                 }
             }
             if !chunk.more {
                 break;
             }
         }
-        fts.shrink_to_fit();
-        Ok(fts)
+        Ok(builder)
+    }
+
+    /// Bulk-builds a fulltext index at `ts`, streams it directly to `fts-{id:08}.fts` via
+    /// [`FtsBulkBuilder::write_with_ts`] (freeing staging memory before reopening), and returns
+    /// the lazy disk-backed [`FtsIndex`].
+    fn build_and_persist_fts_from_table(
+        &self,
+        id: IndexId,
+        table: TableId,
+        columns: &[ColumnId],
+        ts: Timestamp,
+    ) -> Result<FtsIndex> {
+        let builder = self.build_fts_builder_from_table(table, columns, ts)?;
+        let final_name = fts_filename(id);
+        let tmp_name = format!("{final_name}.tmp");
+        let _ = self.vfs.remove(&tmp_name);
+        {
+            let mut f = self.vfs.create(&tmp_name)?;
+            builder.write_with_ts(ts.get(), |chunk| f.append(chunk))?;
+            f.sync()?;
+        }
+        self.vfs.rename(&tmp_name, &final_name)?;
+        self.vfs.sync_dir()?;
+        let rf = self.vfs.open_read(&final_name)?;
+        let (_, disk_fts) = FtsIndex::open_reader(&final_name, rf)?;
+        Ok(disk_fts)
     }
 
     /// Called on `Engine::open()`: loads every live [`IndexKind::Fulltext`] index directly from
@@ -394,11 +433,10 @@ impl EngineInner {
                     Timestamp::new(persisted_ts),
                 );
             } else {
-                let fts = self.build_fts_from_table(def.table, &cols, visible_ts)?;
-                let live = self
-                    .fts
-                    .register(def.id, def.table, cols, fts, true, visible_ts);
-                FtsStore::persist_one(&live, self.vfs.as_ref(), visible_ts)?;
+                let fts =
+                    self.build_and_persist_fts_from_table(def.id, def.table, &cols, visible_ts)?;
+                self.fts
+                    .register(def.id, def.table, cols, fts, false, visible_ts);
             }
         }
         Ok(())
@@ -473,12 +511,11 @@ impl EngineInner {
         drop(section);
         drop(previous);
 
-        // Build over existing rows at `commit_ts`, register live, and persist to disk.
-        let fts = self.build_fts_from_table(table, &columns, commit_ts)?;
-        let live = self
-            .fts
-            .register(def.id, table, columns, fts, true, commit_ts);
-        FtsStore::persist_one(&live, self.vfs.as_ref(), commit_ts)?;
+        // Bulk-build over existing rows at `commit_ts`, stream directly to disk, and register
+        // the lazy disk-backed index.
+        let fts = self.build_and_persist_fts_from_table(def.id, table, &columns, commit_ts)?;
+        self.fts
+            .register(def.id, table, columns, fts, false, commit_ts);
         Ok((def.id, commit_ts))
     }
 }
