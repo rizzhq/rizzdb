@@ -270,6 +270,129 @@ impl KeyRange {
         })
     }
 
+    /// The range of ordered-index entries over `cols` whose first `eq.len()` components equal
+    /// `eq` and whose encoded key bytes lie strictly or inclusively on one side (`dir_above`:
+    /// greater than when `true`, less than when `false`) of the non-null tuple prefix
+    /// `eq ‖ tail`, excluding NULLs of `cols[eq.len()]`.
+    ///
+    /// Used for composite keyset pagination bounds where every component of `tail` agrees on
+    /// encoded-key direction (including mixed `ASC`/`DESC` columns).
+    ///
+    /// # Errors
+    ///
+    /// `ArityMismatch` if `tail` is empty or `eq.len() + tail.len() > cols.len()`;
+    /// `NullViolation` for NULL in `eq` or `tail`; `TypeMismatch` as [`Key::encode_index`].
+    pub fn index_tuple(
+        cols: &[IndexColumn],
+        eq: &[Value],
+        tail: &[Value],
+        dir_above: bool,
+        inclusive: bool,
+    ) -> Result<Self> {
+        let m = eq.len();
+        let d = tail.len();
+        if d == 0 || m + d > cols.len() {
+            return Err(Error::ArityMismatch {
+                expected: cols.len(),
+                actual: m + d,
+            });
+        }
+        let null_at = |i: usize| Error::NullViolation {
+            column: crate::ids::ColumnId::new(u16::try_from(i).unwrap_or(u16::MAX)),
+        };
+        if let Some(i) = eq.iter().position(|v| matches!(v, Value::Null)) {
+            return Err(null_at(i));
+        }
+        if let Some(i) = tail.iter().position(|v| matches!(v, Value::Null)) {
+            return Err(null_at(m + i));
+        }
+        let prefix = Key::encode_index_prefix(&cols[..m], eq)?;
+        let after_prefix = || prefix.succ().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut full = Vec::with_capacity(m + d);
+        full.extend_from_slice(eq);
+        full.extend_from_slice(tail);
+        let enc = Key::encode_index_prefix(&cols[..m + d], &full)?;
+        let (lower, upper) = if dir_above {
+            let enc_lower = if inclusive {
+                Bound::Included(enc)
+            } else {
+                match enc.succ() {
+                    Some(s) => Bound::Included(s),
+                    None => return Ok(Self::empty(enc)),
+                }
+            };
+            let enc_upper = if cols[m].nullable && cols[m].desc {
+                let mut bytes = prefix.as_bytes().to_vec();
+                bytes.push(0xFF);
+                Bound::Excluded(Key::from_bytes(&bytes))
+            } else {
+                after_prefix()
+            };
+            (enc_lower, enc_upper)
+        } else {
+            let enc_upper = if inclusive {
+                enc.succ().map_or(Bound::Unbounded, Bound::Excluded)
+            } else {
+                Bound::Excluded(enc)
+            };
+            let enc_lower = if cols[m].nullable && !cols[m].desc {
+                let mut bytes = prefix.as_bytes().to_vec();
+                bytes.push(0x01);
+                Bound::Included(Key::from_bytes(&bytes))
+            } else if m == 0 {
+                Bound::Unbounded
+            } else {
+                Bound::Included(prefix)
+            };
+            (enc_lower, enc_upper)
+        };
+        Ok(Self { lower, upper })
+    }
+
+    /// The intersection of `self` and `other`. If the two ranges do not overlap, the returned
+    /// range satisfies [`Self::is_empty`].
+    pub fn intersect(&self, other: &Self) -> Self {
+        let lower = match (&self.lower, &other.lower) {
+            (Bound::Unbounded, b) | (b, Bound::Unbounded) => b.clone(),
+            (Bound::Included(a), Bound::Included(b)) => Bound::Included(a.max(b).clone()),
+            (Bound::Excluded(a), Bound::Excluded(b)) => Bound::Excluded(a.max(b).clone()),
+            (Bound::Included(a), Bound::Excluded(b)) => {
+                if a > b {
+                    Bound::Included(a.clone())
+                } else {
+                    Bound::Excluded(b.clone())
+                }
+            }
+            (Bound::Excluded(a), Bound::Included(b)) => {
+                if b > a {
+                    Bound::Included(b.clone())
+                } else {
+                    Bound::Excluded(a.clone())
+                }
+            }
+        };
+        let upper = match (&self.upper, &other.upper) {
+            (Bound::Unbounded, b) | (b, Bound::Unbounded) => b.clone(),
+            (Bound::Included(a), Bound::Included(b)) => Bound::Included(a.min(b).clone()),
+            (Bound::Excluded(a), Bound::Excluded(b)) => Bound::Excluded(a.min(b).clone()),
+            (Bound::Included(a), Bound::Excluded(b)) => {
+                if a < b {
+                    Bound::Included(a.clone())
+                } else {
+                    Bound::Excluded(b.clone())
+                }
+            }
+            (Bound::Excluded(a), Bound::Included(b)) => {
+                if b < a {
+                    Bound::Included(b.clone())
+                } else {
+                    Bound::Excluded(a.clone())
+                }
+            }
+        };
+        Self { lower, upper }
+    }
+
     /// Whether no key can be in the range: lower above upper, or equal bounds with an excluded
     /// side. Checked before any `BTreeMap::range` call, which panics on such bounds.
     pub fn is_empty(&self) -> bool {
@@ -656,6 +779,124 @@ mod tests {
                     KeyRange::index_prefix(&[c(false)], &[Value::Int64(1), Value::Int64(2)]),
                     Err(Error::ArityMismatch { .. })
                 ));
+            }
+        }
+
+        #[test]
+        fn intersect_and_index_tuple_match_lexicographic_order() {
+            let k = |n: i64| Key::encode_typed(&[DataType::Int64], &[Value::Int64(n)]).unwrap();
+            let r1 = KeyRange {
+                lower: Bound::Included(k(2)),
+                upper: Bound::Included(k(8)),
+            };
+            let r2 = KeyRange {
+                lower: Bound::Excluded(k(2)),
+                upper: Bound::Excluded(k(8)),
+            };
+            let inter = r1.intersect(&r2);
+            assert_eq!(inter, r2);
+            assert!(!inter.is_empty());
+            assert!(!inter.contains(&k(2)));
+            assert!(inter.contains(&k(5)));
+            assert!(!inter.contains(&k(8)));
+            // Touching Included/Excluded bounds produce an empty range.
+            let left = KeyRange {
+                lower: Bound::Unbounded,
+                upper: Bound::Included(k(5)),
+            };
+            let right = KeyRange {
+                lower: Bound::Excluded(k(5)),
+                upper: Bound::Unbounded,
+            };
+            assert!(left.intersect(&right).is_empty());
+
+            // Test KeyRange::index_tuple across ASC/ASC, DESC/DESC, and mixed DESC/ASC with NULLs
+            // and an optional leading eq prefix.
+            for (d0, d1) in [(false, false), (true, true), (true, false), (false, true)] {
+                for nullable0 in [false, true] {
+                    let cols = [
+                        IndexColumn {
+                            data_type: DataType::Int64,
+                            nullable: false,
+                            desc: false,
+                        },
+                        IndexColumn {
+                            data_type: DataType::Int64,
+                            nullable: nullable0,
+                            desc: d0,
+                        },
+                        IndexColumn {
+                            data_type: DataType::Int64,
+                            nullable: true,
+                            desc: d1,
+                        },
+                    ];
+                    let sample_vals: Vec<Option<i64>> = if nullable0 {
+                        vec![None, Some(-1), Some(0), Some(1), Some(2)]
+                    } else {
+                        vec![Some(-1), Some(0), Some(1), Some(2)]
+                    };
+                    let mut entries = Vec::new();
+                    for cat in [0i64, 1, 2] {
+                        for &a in &sample_vals {
+                            for b in [None, Some(0i64), Some(10), Some(20)] {
+                                let tuple = vec![
+                                    Value::Int64(cat),
+                                    a.map_or(Value::Null, Value::Int64),
+                                    b.map_or(Value::Null, Value::Int64),
+                                ];
+                                let key =
+                                    Key::encode_index(&cols, &tuple, crate::ids::RowId::new(1))
+                                        .unwrap();
+                                entries.push((cat, a, b, key));
+                            }
+                        }
+                    }
+                    let eq = [Value::Int64(1)];
+                    let tail = [Value::Int64(1), Value::Int64(10)];
+                    for dir_above in [false, true] {
+                        for inclusive in [false, true] {
+                            let range =
+                                KeyRange::index_tuple(&cols, &eq, &tail, dir_above, inclusive)
+                                    .unwrap();
+                            // Every row strictly/inclusively satisfying the composite predicate on
+                            // non-null (a, b) MUST be contained in `range`, and no row with
+                            // `cat != 1` or `a IS NULL` may be contained.
+                            for &(cat, a, b, ref key) in &entries {
+                                let in_r = range.contains(key);
+                                if cat != 1 || a.is_none() {
+                                    assert!(!in_r, "cat={cat} a={a:?} b={b:?}");
+                                    continue;
+                                }
+                                let a = a.unwrap();
+                                let a_strict = if dir_above ^ d0 { a > 1 } else { a < 1 };
+                                let b_ok = b.is_some_and(|bv| {
+                                    if dir_above ^ d1 {
+                                        if inclusive { bv >= 10 } else { bv > 10 }
+                                    } else if inclusive {
+                                        bv <= 10
+                                    } else {
+                                        bv < 10
+                                    }
+                                });
+                                let pred_matches = a_strict || (a == 1 && b_ok);
+                                if pred_matches {
+                                    assert!(
+                                        in_r,
+                                        "missed matching row cat={cat} a={a} b={b:?} d=({d0},{d1}) dir={dir_above} inc={inclusive}"
+                                    );
+                                }
+                                // When b is non-null, range containment is exact!
+                                if b.is_some() {
+                                    assert_eq!(
+                                        in_r, pred_matches,
+                                        "mismatch cat={cat} a={a} b={b:?} d=({d0},{d1}) dir={dir_above} inc={inclusive}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

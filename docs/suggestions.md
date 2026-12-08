@@ -32,3 +32,4 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 - 2026-12-07 (process): MS-0017 is still active with zero open issues while MS-0014 work has already landed while still marked planned; closing MS-0017 and activating MS-0014 will make records.py issue next return the right queue again.
 - 2026-12-07 (ISS-0166): process_kill_keeps_acknowledged_commits failed under full parallel nextest CPU load (0 recoveries loaded persisted representations across 20 10-150ms kill delays) and passed immediately in 4.3s when rerun with the same seed (2454167516836694479); marking process_kill with a nextest threads-required or longer checkpoint window would avoid spurious CI flakes
+- 2026-12-08 (ISS-0175): json_path_operators_typed_extractors_cast_and_expr_group_by asserts OrderedIndex idx_cat without waiting for async CREATE INDEX readiness; flakes under CPU load in nextest, add wait_index_ready after CREATE INDEX
