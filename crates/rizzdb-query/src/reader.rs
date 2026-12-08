@@ -157,6 +157,55 @@ pub trait Reader {
         let rows = self.scan_range(t, range)?;
         Ok(rows.into_iter().filter(|(_, row)| predicate(row)).collect())
     }
+    /// Projected counterpart of [`Reader::scan_range_filter_limit`], returning a `RowId`-ordered
+    /// [`Batch`] of `columns` (`Txn::scan_range_filter_limit_columns`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::scan_range`].
+    #[allow(clippy::too_many_arguments)]
+    fn scan_range_filter_limit_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        prefilter: Option<&rizzdb_txn::BitmapScan>,
+        prefilter_exact: bool,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&Row) -> bool,
+    ) -> Result<Batch> {
+        let _ = prefilter_exact;
+        let def = self.table_def(t)?;
+        let mut rows = self.scan_range_filter_limit(
+            t,
+            range,
+            desc,
+            limit,
+            tie,
+            prefilter,
+            predicate_columns,
+            predicate,
+        )?;
+        rows.sort_by_key(|(id, _)| *id);
+        let mut out: Vec<Column> = columns
+            .iter()
+            .map(|c| Column::with_capacity(def.columns[c.index()].data_type, rows.len()))
+            .collect();
+        let mut row_ids = Vec::with_capacity(rows.len());
+        for (id, row) in rows {
+            row_ids.push(id);
+            for (dst, c) in out.iter_mut().zip(columns) {
+                dst.push(row.slot(&def, *c));
+            }
+        }
+        Ok(Batch {
+            row_ids,
+            columns: out,
+        })
+    }
     /// Whether this reader supports answering ungrouped `MIN`/`MAX` queries directly from
     /// primary-key or ordered-index ends via [`Reader::pk_extreme`] and [`Reader::index_extreme`].
     fn supports_index_extremes(&self, t: TableId) -> bool {
@@ -267,6 +316,56 @@ pub trait Reader {
         let _ = (desc, limit, tie, prefilter, predicate_columns);
         let rows = self.index_range_keep(i, range, &rizzdb_txn::IndexKeep::All)?;
         Ok(rows.into_iter().filter(|(_, row)| predicate(row)).collect())
+    }
+    /// Projected counterpart of [`Reader::index_range_filter_limit`], returning a `RowId`-ordered
+    /// [`Batch`] of `columns` (`Txn::index_range_filter_limit_columns`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::index_range_keep`].
+    #[allow(clippy::too_many_arguments)]
+    fn index_range_filter_limit_columns(
+        &self,
+        t: TableId,
+        i: IndexId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        prefilter: Option<&rizzdb_txn::BitmapScan>,
+        prefilter_exact: bool,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&Row) -> bool,
+    ) -> Result<Batch> {
+        let _ = prefilter_exact;
+        let def = self.table_def(t)?;
+        let mut rows = self.index_range_filter_limit(
+            i,
+            range,
+            desc,
+            limit,
+            tie,
+            prefilter,
+            predicate_columns,
+            predicate,
+        )?;
+        rows.sort_by_key(|(id, _)| *id);
+        let mut out: Vec<Column> = columns
+            .iter()
+            .map(|c| Column::with_capacity(def.columns[c.index()].data_type, rows.len()))
+            .collect();
+        let mut row_ids = Vec::with_capacity(rows.len());
+        for (id, row) in rows {
+            row_ids.push(id);
+            for (dst, c) in out.iter_mut().zip(columns) {
+                dst.push(row.slot(&def, *c));
+            }
+        }
+        Ok(Batch {
+            row_ids,
+            columns: out,
+        })
     }
     /// Phase 23 item 9: whether ordered index `i` is readable at the snapshot (the planner
     /// chooses only such indexes). Default: `false`.
@@ -760,6 +859,40 @@ impl Reader for Txn<'_> {
         profile::count(Counter::ScanRows, rows.len() as u64);
         Ok(rows)
     }
+    fn scan_range_filter_limit_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        prefilter: Option<&rizzdb_txn::BitmapScan>,
+        prefilter_exact: bool,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&Row) -> bool,
+    ) -> Result<Batch> {
+        let batch = profile::timed(Phase::Scan, || {
+            Txn::scan_range_filter_limit_columns(
+                self,
+                t,
+                range,
+                desc,
+                limit,
+                tie,
+                prefilter,
+                prefilter_exact,
+                predicate_columns,
+                columns,
+                predicate,
+            )
+        })?;
+        if !columns.is_empty() {
+            profile::count(Counter::RowsFetched, batch.len() as u64);
+        }
+        profile::count(Counter::ScanRows, batch.len() as u64);
+        Ok(batch)
+    }
     fn supports_index_extremes(&self, _t: TableId) -> bool {
         true
     }
@@ -826,7 +959,7 @@ impl Reader for Txn<'_> {
         predicate_columns: &[ColumnId],
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
-        profile::timed(Phase::OrderedRead, || {
+        let rows = profile::timed(Phase::OrderedRead, || {
             Txn::index_range_filter_limit(
                 self,
                 i,
@@ -838,7 +971,43 @@ impl Reader for Txn<'_> {
                 predicate_columns,
                 predicate,
             )
-        })
+        })?;
+        profile::count(Counter::RowsFetched, rows.len() as u64);
+        Ok(rows)
+    }
+    fn index_range_filter_limit_columns(
+        &self,
+        _t: TableId,
+        i: IndexId,
+        range: &KeyRange,
+        desc: bool,
+        limit: usize,
+        tie: &std::ops::Range<usize>,
+        prefilter: Option<&rizzdb_txn::BitmapScan>,
+        prefilter_exact: bool,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&Row) -> bool,
+    ) -> Result<Batch> {
+        let batch = profile::timed(Phase::OrderedRead, || {
+            Txn::index_range_filter_limit_columns(
+                self,
+                i,
+                range,
+                desc,
+                limit,
+                tie,
+                prefilter,
+                prefilter_exact,
+                predicate_columns,
+                columns,
+                predicate,
+            )
+        })?;
+        if !columns.is_empty() {
+            profile::count(Counter::RowsFetched, batch.len() as u64);
+        }
+        Ok(batch)
     }
     fn index_readable(&self, i: IndexId) -> bool {
         Txn::index_readable(self, i)

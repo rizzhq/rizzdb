@@ -8029,3 +8029,228 @@ fn row_point_and_row_points_report_rows_fetched() {
     assert_eq!(rs_in.row_count(), 4);
     assert_eq!(st_in.rows_fetched, 4);
 }
+
+#[test]
+fn filter_limit_prunes_exact_prefilter_projects_columns_and_counts_rows_fetched() {
+    use rizzdb_core::profile::{Counter, capture};
+    use rizzdb_txn::RowStorage;
+
+    let vfs = Arc::new(SimVfs::new(1820));
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Column,
+        lsm: rizzdb_txn::LsmConfig {
+            group_entries: [32, 32],
+            group_bytes: [4096, 4096],
+            max_group_entries: 64,
+            ..rizzdb_txn::LsmConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(vfs, cfg).unwrap();
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE catalog (
+            id INT PRIMARY KEY,
+            cat INT NOT NULL,
+            in_stock BOOL NOT NULL,
+            rating INT NOT NULL,
+            score INT NOT NULL,
+            big_pad TEXT NOT NULL
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_rating ON catalog USING ORDERED (cat, rating, id)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_cat_bm ON catalog USING BITMAP (cat, in_stock)",
+    )
+    .unwrap();
+
+    // Insert 2,000 rows with a wide `big_pad` column that our query will NOT select.
+    let pad = "X".repeat(256);
+    {
+        let mut tx = engine.begin();
+        for id in 1..=2_000_i64 {
+            let cat = (id % 2) + 1; // 1,000 rows per category
+            let in_stock = id % 10 != 0; // 90% in stock
+            let rating = ((id / 2) % 50) + 1;
+            let score = (id * 7) % 100;
+            execute_sql_in_txn(
+                &mut tx,
+                &format!(
+                    "INSERT INTO catalog VALUES ({id}, {cat}, {in_stock}, {rating}, {score}, '{pad}-{id}')"
+                ),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    engine.checkpoint_flushing().unwrap();
+    let ro = engine.begin_read_only();
+    let tid = ro.table("catalog").unwrap();
+    let ts = ro.snapshot().read_ts;
+    let indexes = ro.indexes_of(tid);
+    drop(ro);
+    engine.lsm_compact_all(tid).unwrap();
+    for ix in indexes {
+        if !ix.is_ordered() {
+            assert!(engine.wait_for_index(ix.id, ts, std::time::Duration::from_secs(5)));
+        }
+    }
+
+    // 1. Exact bitmap prefilter (`in_stock = true`) + ordered index (`cat = 1`):
+    //    should NOT read `big_pad` and should report exact `Counter::RowsFetched = 12`.
+    let q_exact = "SELECT id, rating FROM catalog \
+                   WHERE cat = 1 AND in_stock = true \
+                   ORDER BY rating DESC, id DESC LIMIT 12";
+    let mut expected_exact: Vec<(i64, i64)> = (1..=2_000_i64)
+        .filter(|id| (id % 2) + 1 == 1 && id % 10 != 0)
+        .map(|id| (id, ((id / 2) % 50) + 1))
+        .collect();
+    expected_exact.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let expected_exact: Vec<Vec<Value>> = expected_exact
+        .into_iter()
+        .take(12)
+        .map(|(id, r)| vec![Value::Int64(id), Value::Int64(r)])
+        .collect();
+
+    let rtx = engine.begin_read_only();
+    let ((rs, stats), prof) =
+        capture(|| rizzdb_query::execute_sql_query_with_stats(&rtx, q_exact).unwrap());
+    assert_eq!(rs.to_rows(), expected_exact);
+    assert_eq!(stats.rows_fetched, 12);
+    assert_eq!(prof.counter(Counter::RowsFetched), 12);
+    // Reading 12 rows of 3 small columns (`id`, `rating`, `in_stock`) without `big_pad` (260 B/row)
+    // and without scanning 384 rows' `in_stock` chunks stays tiny in file_read_bytes.
+    assert!(
+        prof.counter(Counter::FileReadBytes) < 64 * 1024,
+        "expected projected clean-prefilter fetch to skip wide column and full-chunk predicate reads, got {} bytes",
+        prof.counter(Counter::FileReadBytes)
+    );
+
+    // 2. Partial bitmap prefilter (`in_stock = true AND score >= 50`): bounded sub-batch fetches.
+    let q_partial = "SELECT id, rating, score FROM catalog \
+                     WHERE cat = 1 AND in_stock = true AND score >= 50 \
+                     ORDER BY rating DESC, id DESC LIMIT 12";
+    let mut expected_partial: Vec<(i64, i64, i64)> = (1..=2_000_i64)
+        .filter(|id| (id % 2) + 1 == 1 && id % 10 != 0 && (id * 7) % 100 >= 50)
+        .map(|id| (id, ((id / 2) % 50) + 1, (id * 7) % 100))
+        .collect();
+    expected_partial.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let expected_partial: Vec<Vec<Value>> = expected_partial
+        .into_iter()
+        .take(12)
+        .map(|(id, r, s)| vec![Value::Int64(id), Value::Int64(r), Value::Int64(s)])
+        .collect();
+    let ((rs_p, st_p), prof_p) =
+        capture(|| rizzdb_query::execute_sql_query_with_stats(&rtx, q_partial).unwrap());
+    assert_eq!(rs_p.to_rows(), expected_partial);
+    assert_eq!(st_p.rows_fetched, 12);
+    assert_eq!(prof_p.counter(Counter::RowsFetched), 12);
+
+    // 3. Ties at the LIMIT cut (`ORDER BY rating DESC LIMIT 12` without trailing `id`).
+    let q_ties = "SELECT id, rating FROM catalog \
+                  WHERE cat = 1 AND in_stock = true \
+                  ORDER BY rating DESC LIMIT 12";
+    let (rs_ties, _) = rizzdb_query::execute_sql_query_with_stats(&rtx, q_ties).unwrap();
+    assert_eq!(rs_ties.row_count(), 12);
+    for row in rs_ties.to_rows() {
+        assert_eq!(row[1], Value::Int64(50));
+    }
+
+    // 4. Filtered PK `ORDER BY id DESC LIMIT 12` (scan_range_filter_limit_columns).
+    let q_pk = "SELECT id, rating FROM catalog WHERE in_stock = true ORDER BY id DESC LIMIT 12";
+    let expected_pk: Vec<Vec<Value>> = (1..=2_000_i64)
+        .rev()
+        .filter(|id| id % 10 != 0)
+        .take(12)
+        .map(|id| vec![Value::Int64(id), Value::Int64(((id / 2) % 50) + 1)])
+        .collect();
+    let ((rs_pk, st_pk), prof_pk) =
+        capture(|| rizzdb_query::execute_sql_query_with_stats(&rtx, q_pk).unwrap());
+    assert_eq!(rs_pk.to_rows(), expected_pk);
+    assert_eq!(st_pk.rows_fetched, 12);
+    assert_eq!(prof_pk.counter(Counter::RowsFetched), 12);
+
+    // 5. Dirty bitmap rows: hold `rtx` open so bitmap retains dirty markers after UPDATEs,
+    //    then query at a newer snapshot and verify exact results (no stale clean-bitmap hits).
+    let top_id = match expected_exact[0][0] {
+        Value::Int64(v) => v,
+        _ => unreachable!(),
+    };
+    let flipped_on_id = 2_000_i64;
+    execute_sql(
+        &engine,
+        &format!("UPDATE catalog SET in_stock = false WHERE id = {top_id}"),
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        &format!("UPDATE catalog SET in_stock = true, rating = 50 WHERE id = {flipped_on_id}"),
+    )
+    .unwrap();
+    let rtx2 = engine.begin_read_only();
+    let (rs_dirty, _) = rizzdb_query::execute_sql_query_with_stats(&rtx2, q_exact).unwrap();
+    let got_ids: Vec<i64> = rs_dirty
+        .to_rows()
+        .into_iter()
+        .map(|r| match r[0] {
+            Value::Int64(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert!(
+        !got_ids.contains(&top_id),
+        "dirty flipped-off row must not appear"
+    );
+    assert!(
+        got_ids.contains(&flipped_on_id),
+        "dirty flipped-on row must appear"
+    );
+    drop(rtx);
+
+    // 6. Uncommitted own writes (INSERT new top row, UPDATE another off, DELETE a third).
+    let mut wtx = engine.begin();
+    let second_id = got_ids[0];
+    let third_id = got_ids[1];
+    execute_sql_in_txn(
+        &mut wtx,
+        "INSERT INTO catalog VALUES (9999, 1, true, 50, 99, 'own-new')",
+    )
+    .unwrap();
+    execute_sql_in_txn(
+        &mut wtx,
+        &format!("UPDATE catalog SET in_stock = false WHERE id = {second_id}"),
+    )
+    .unwrap();
+    execute_sql_in_txn(
+        &mut wtx,
+        &format!("DELETE FROM catalog WHERE id = {third_id}"),
+    )
+    .unwrap();
+    let SqlResult::Query(rs_own) = execute_sql_in_txn(&mut wtx, q_exact).unwrap() else {
+        panic!("expected query");
+    };
+    let own_ids: Vec<i64> = rs_own
+        .to_rows()
+        .into_iter()
+        .map(|r| match r[0] {
+            Value::Int64(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(own_ids[0], 9999, "own inserted row must be first");
+    assert!(
+        !own_ids.contains(&second_id),
+        "own updated-off row must be excluded"
+    );
+    assert!(
+        !own_ids.contains(&third_id),
+        "own deleted row must be excluded"
+    );
+}

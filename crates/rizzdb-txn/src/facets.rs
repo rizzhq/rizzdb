@@ -262,10 +262,23 @@ impl Txn<'_> {
         &self,
         s: &BitmapScan,
     ) -> Option<rizzdb_index::pbitmap::Candidates> {
+        self.bitmap_prefilter_with_dirty(s).map(|(c, _)| c)
+    }
+
+    /// Like [`Txn::bitmap_prefilter`], also returning the union of dirty rows across every
+    /// involved bitmap position: committed rows in `candidates \ dirty` are exact matches of `s`
+    /// at this snapshot (`ADR-0008`) and need no row-store recheck for `s`.
+    pub(crate) fn bitmap_prefilter_with_dirty(
+        &self,
+        s: &BitmapScan,
+    ) -> Option<(
+        rizzdb_index::pbitmap::Candidates,
+        rizzdb_index::pbitmap::Candidates,
+    )> {
         let r = s.as_request();
         let (_, plan) = self.facet_plan(&r).ok()?;
         let sets = self.facet_sets(&plan, &r, false).ok()?;
-        sets.into_filter_candidates()
+        sets.into_filter_candidates_and_dirty()
     }
 
     /// Phase 24 (spec review round 2, M1): the `Fetch` facet path's candidates, the visible

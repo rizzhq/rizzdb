@@ -877,14 +877,16 @@ fn bitmap_conditions(
     out
 }
 
-/// Builds a [`rizzdb_txn::BitmapScan`] from all bitmap-indexed equality/IN conjuncts in `filter`,
-/// or `None` if no conjunct is covered by a bitmap index.
+/// Builds a `(BitmapScan, exact)` from all bitmap-indexed equality/IN conjuncts in `filter`,
+/// or `None` if no conjunct is covered by a bitmap index. `exact` is `true` iff every top-level
+/// conjunct of `filter` is covered by the bitmap scan (so clean bitmap hits need no row-store
+/// predicate recheck).
 pub(crate) fn bitmap_prefilter_scan(
     table: TableId,
     def: &TableDef,
     indexes: &[IndexDef],
     filter: &BoundExpr,
-) -> Option<rizzdb_txn::BitmapScan> {
+) -> Option<(rizzdb_txn::BitmapScan, bool)> {
     let conds: Vec<_> = bitmap_conditions(def, indexes, Some(filter))
         .into_iter()
         .map(|c| c.select())
@@ -892,7 +894,8 @@ pub(crate) fn bitmap_prefilter_scan(
     if conds.is_empty() {
         None
     } else {
-        Some(rizzdb_txn::BitmapScan { table, conds })
+        let exact = conds.len() == conjunct_count(Some(filter));
+        Some((rizzdb_txn::BitmapScan { table, conds }, exact))
     }
 }
 
