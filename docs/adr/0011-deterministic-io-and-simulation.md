@@ -94,3 +94,8 @@ returns the bytes copied (ADR-0038's Phase 29a amendment).
 participates so batches cannot deadlock), keeping `rizzdb-lsm` and all higher engine crates
 thread-free and `loom`-clean while `SimVfs` remains strictly sequential and deterministic.
 Wrappers (`ReadAheadFile`, `CheckedReadFile`) forward both methods.
+
+### 2026-12-08, ISS-cath
+
+`VfsReadFile` adds `read_many_files(&self, requests: &[(Arc<dyn VfsReadFile>, u64, usize)]) -> Result<Vec<Vec<u8>>>` (default sequential loop over `file.read_at(offset, len)`). `StdFile` executes multi-request batches across one or more handles on the same lazy bounded `ReadPool`, allowing `rizzdb-lsm` to batch cold entry-block and column-chunk reads across multiple disjoint runs in one parallel wave while remaining thread-free and `loom`-clean. Wrappers (`ReadAheadFile`, `CheckedReadFile`) forward `read_many_files`.
+

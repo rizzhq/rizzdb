@@ -487,7 +487,8 @@ impl Levels {
                 return Ok(());
             }
             // Runs of a deeper level are sorted and disjoint: one forward walk groups the keys
-            // by the run whose range covers them.
+            // by the run whose range covers them, then dispatches across all touched runs.
+            let mut run_groups: Vec<(&Arc<RunHandle>, Vec<usize>)> = Vec::new();
             let mut r = 0;
             let mut group: Vec<usize> = Vec::new();
             for k in p {
@@ -497,8 +498,7 @@ impl Levels {
                     r += 1;
                 }
                 if r != at_run && !group.is_empty() {
-                    runs[at_run].get_sorted(keys, hashes, &group, at, slots, out)?;
-                    group.clear();
+                    run_groups.push((&runs[at_run], std::mem::take(&mut group)));
                 }
                 if r == runs.len() {
                     break;
@@ -508,7 +508,18 @@ impl Levels {
                 }
             }
             if !group.is_empty() {
-                runs[r].get_sorted(keys, hashes, &group, at, slots, out)?;
+                run_groups.push((&runs[r], group));
+            }
+            let parallel_entries = run_groups.len() >= 2
+                && run_groups
+                    .iter()
+                    .any(|(run, _)| !run.grouped() && run.supports_parallel_reads());
+            if parallel_entries {
+                RunHandle::get_sorted_multi_run(&run_groups, keys, hashes, at, slots, out)?;
+            } else {
+                for (run, group) in &run_groups {
+                    run.get_sorted(keys, hashes, group, at, slots, out)?;
+                }
             }
         }
         Ok(())
@@ -565,6 +576,7 @@ impl Levels {
             if p.is_empty() {
                 return Ok(());
             }
+            let mut run_groups: Vec<(&Arc<RunHandle>, Vec<usize>)> = Vec::new();
             let mut r = 0;
             let mut group: Vec<usize> = Vec::new();
             for k in p {
@@ -574,20 +586,7 @@ impl Levels {
                     r += 1;
                 }
                 if r != at_run && !group.is_empty() {
-                    runs[at_run].get_sorted_entries_columns(
-                        keys,
-                        hashes,
-                        &group,
-                        at,
-                        slots,
-                        wanted,
-                        resolved,
-                        gathered,
-                        gathered_keys,
-                        cols,
-                        read,
-                    )?;
-                    group.clear();
+                    run_groups.push((&runs[at_run], std::mem::take(&mut group)));
                 }
                 if r == runs.len() {
                     break;
@@ -597,10 +596,17 @@ impl Levels {
                 }
             }
             if !group.is_empty() {
-                runs[r].get_sorted_entries_columns(
+                run_groups.push((&runs[r], group));
+            }
+            let parallel_entries = run_groups.len() >= 2
+                && run_groups
+                    .iter()
+                    .any(|(run, _)| run.supports_parallel_reads());
+            if parallel_entries {
+                RunHandle::get_sorted_entries_columns_multi_run(
+                    &run_groups,
                     keys,
                     hashes,
-                    &group,
                     at,
                     slots,
                     wanted,
@@ -610,6 +616,22 @@ impl Levels {
                     cols,
                     read,
                 )?;
+            } else {
+                for (run, group) in &run_groups {
+                    run.get_sorted_entries_columns(
+                        keys,
+                        hashes,
+                        group,
+                        at,
+                        slots,
+                        wanted,
+                        resolved,
+                        gathered,
+                        gathered_keys,
+                        cols,
+                        read,
+                    )?;
+                }
             }
         }
         Ok(())

@@ -295,6 +295,16 @@ impl VfsReadFile for CheckedReadFile {
         }
         self.inner.read_many(ranges)
     }
+
+    fn read_many_files(
+        &self,
+        requests: &[(Arc<dyn VfsReadFile>, u64, usize)],
+    ) -> Result<Vec<Vec<u8>>> {
+        for _ in requests {
+            self.check.op("read_at", Some(&self.name));
+        }
+        self.inner.read_many_files(requests)
+    }
 }
 
 #[cfg(all(test, not(loom)))]

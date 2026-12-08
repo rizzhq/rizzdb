@@ -1397,10 +1397,7 @@ pub fn multi_point_read_columns(
                     entry.push((*g, c));
                 }
             }
-            let mut prefetched = Vec::with_capacity(per_run.len());
-            for (run, items) in per_run {
-                prefetched.push((run.id(), run.prefetch_group_chunks(&items)?));
-            }
+            let prefetched = RunHandle::prefetch_runs_group_chunks(&per_run)?;
             for (run, g, positions) in window {
                 #[cfg(debug_assertions)]
                 run.read_chunk_unaccounted(*g, ChunkId::Sequences)?;

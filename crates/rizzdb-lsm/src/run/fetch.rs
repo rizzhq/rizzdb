@@ -703,36 +703,133 @@ impl RunHandle {
                 .collect();
             let buffers = self.file_read_many(&reqs)?;
             for (span, bytes) in spans.into_iter().zip(buffers) {
-                let want = (span.end - span.start) as usize;
-                if bytes.len() != want {
-                    let g = span.items[0].0.0;
-                    return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
-                }
-                if span.items.len() == 1 {
-                    let ((g, c), _) = span.items[0];
-                    let chunk =
-                        Arc::new(self.check_chunk(g, c, ChunkMode::Cached, bytes.into())?);
-                    if let Some(cache) = &self.cache {
-                        let offset = self.index.entry(g).offset;
-                        cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
-                    }
-                    out.insert((g, c), chunk);
-                } else {
-                    for ((g, c), r) in span.items {
-                        let own: Arc<[u8]> = bytes
-                            [(r.start - span.start) as usize..(r.end - span.start) as usize]
-                            .into();
-                        let chunk = Arc::new(self.check_chunk(g, c, ChunkMode::Cached, own)?);
-                        if let Some(cache) = &self.cache {
-                            let offset = self.index.entry(g).offset;
-                            cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
-                        }
-                        out.insert((g, c), chunk);
-                    }
-                }
+                self.finish_coalesced_chunk_span(span, bytes, &mut out)?;
             }
         }
         Ok(out)
+    }
+
+    /// Validates, caches, and inserts every `(group, chunk)` of a coalesced span read into `out`.
+    fn finish_coalesced_chunk_span(
+        &self,
+        span: CoalescedSpan<(usize, ChunkId)>,
+        bytes: Vec<u8>,
+        out: &mut HashMap<(usize, ChunkId), Arc<CheckedChunk>>,
+    ) -> Result<()> {
+        let want = (span.end - span.start) as usize;
+        if bytes.len() != want {
+            let g = span.items[0].0.0;
+            return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
+        }
+        if span.items.len() == 1 {
+            let ((g, c), _) = span.items[0];
+            let chunk = Arc::new(self.check_chunk(g, c, ChunkMode::Cached, bytes.into())?);
+            if let Some(cache) = &self.cache {
+                let offset = self.index.entry(g).offset;
+                cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+            }
+            out.insert((g, c), chunk);
+        } else {
+            for ((g, c), r) in span.items {
+                let own: Arc<[u8]> =
+                    bytes[(r.start - span.start) as usize..(r.end - span.start) as usize].into();
+                let chunk = Arc::new(self.check_chunk(g, c, ChunkMode::Cached, own)?);
+                if let Some(cache) = &self.cache {
+                    let offset = self.index.entry(g).offset;
+                    cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+                }
+                out.insert((g, c), chunk);
+            }
+        }
+        Ok(())
+    }
+
+    /// Prefetches distinct `(group, chunk)` pairs across multiple column runs in one cross-file
+    /// [`RunHandle::file_read_many_files`] batch, coalescing adjacent misses within each run.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::chunk`].
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn prefetch_runs_group_chunks(
+        per_run: &[(&Arc<RunHandle>, Vec<(usize, ChunkId)>)],
+    ) -> Result<
+        Vec<(
+            rizzdb_log::files::FileId,
+            HashMap<(usize, ChunkId), Arc<CheckedChunk>>,
+        )>,
+    > {
+        if per_run.len() == 1 {
+            let (run, items) = &per_run[0];
+            return Ok(vec![(run.id(), run.prefetch_group_chunks(items)?)]);
+        }
+        let mut maps: Vec<HashMap<(usize, ChunkId), Arc<CheckedChunk>>> = per_run
+            .iter()
+            .map(|(_, items)| HashMap::with_capacity(items.len()))
+            .collect();
+        let mut reqs: Vec<(Arc<dyn rizzdb_log::VfsReadFile>, u64, usize)> = Vec::new();
+        let mut pending: Vec<(usize, CoalescedSpan<(usize, ChunkId)>)> = Vec::new();
+        for (run_idx, (run, items)) in per_run.iter().enumerate() {
+            let out = &mut maps[run_idx];
+            let mut seen = HashSet::with_capacity(items.len());
+            let mut to_read: Vec<((usize, ChunkId), std::ops::Range<u64>)> = Vec::new();
+            for &(g, c) in items {
+                if !seen.insert((g, c)) {
+                    continue;
+                }
+                let offset = run.index.entry(g).offset;
+                if let Some(cache) = &run.cache {
+                    cache.count_chunk_read();
+                    if let Some(chunk) = cache.get_chunk(run.id(), offset, part_of(c)) {
+                        out.insert((g, c), chunk);
+                        continue;
+                    }
+                }
+                let Some(m) = run.groups.get(g) else {
+                    let chunk = Arc::new(run.read_chunk(g, c, ChunkMode::Cached)?);
+                    if let Some(cache) = &run.cache {
+                        cache.insert_chunk(run.id(), offset, part_of(c), chunk.clone());
+                    }
+                    out.insert((g, c), chunk);
+                    continue;
+                };
+                let r = m.chunk_range(c);
+                if r.is_empty() {
+                    let chunk = Arc::new(run.read_chunk(g, c, ChunkMode::Cached)?);
+                    if let Some(cache) = &run.cache {
+                        cache.insert_chunk(run.id(), offset, part_of(c), chunk.clone());
+                    }
+                    out.insert((g, c), chunk);
+                    continue;
+                }
+                let at = run.chunk_at(g, c);
+                to_read.push(((g, c), at..at + r.len() as u64));
+            }
+            if !to_read.is_empty() {
+                let file = run.read_file()?;
+                for span in coalesce_chunk_ranges(to_read) {
+                    reqs.push((
+                        Arc::clone(&file),
+                        span.start,
+                        (span.end - span.start) as usize,
+                    ));
+                    pending.push((run_idx, span));
+                }
+            }
+        }
+        if !reqs.is_empty() {
+            let buffers = Self::file_read_many_files(&reqs)?;
+            for ((run_idx, span), bytes) in pending.into_iter().zip(buffers) {
+                per_run[run_idx]
+                    .0
+                    .finish_coalesced_chunk_span(span, bytes, &mut maps[run_idx])?;
+            }
+        }
+        Ok(per_run
+            .iter()
+            .zip(maps)
+            .map(|((run, _), map)| (run.id(), map))
+            .collect())
     }
 
     /// Checks chunk `c` of group `g` from its `bytes` (rules G1, G3–G14 by chunk; the full
@@ -1447,27 +1544,142 @@ impl RunHandle {
         }
         let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
         self.for_each_entry_block(&blocks, |b, start, end, block| {
-            let mut start_i = 0;
-            for &(k, probed) in &hit_keys[start..end] {
-                let key = keys[k];
-                let seek = Seek::At(key, at);
-                let before = seek.before();
-                let i = block.search_from(start_i, &before);
-                start_i = i;
-                if i < block.len() && block.key(i) == key {
-                    let value = match slots {
-                        None => block.build_row(i).map_err(|r| self.corrupt_block(b, r))?,
-                        Some(slots) => block
-                            .value_columns(i, slots)
-                            .map_err(|r| self.corrupt_block(b, r))?
-                            .map(|v| RunValue::Row(sparse_row(slots, v))),
+            self.decode_entry_block_sorted(b, block, &hit_keys[start..end], keys, at, slots, out)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn decode_entry_block_sorted(
+        &self,
+        b: usize,
+        block: &Block,
+        slice: &[(usize, bool)],
+        keys: &[&[u8]],
+        at: Timestamp,
+        slots: Option<&[usize]>,
+        out: &mut [Option<(Timestamp, Option<RunValue>)>],
+    ) -> Result<()> {
+        let mut start_i = 0;
+        for &(k, probed) in slice {
+            let key = keys[k];
+            let seek = Seek::At(key, at);
+            let before = seek.before();
+            let i = block.search_from(start_i, &before);
+            start_i = i;
+            if i < block.len() && block.key(i) == key {
+                let value = match slots {
+                    None => block.build_row(i).map_err(|r| self.corrupt_block(b, r))?,
+                    Some(slots) => block
+                        .value_columns(i, slots)
+                        .map_err(|r| self.corrupt_block(b, r))?
+                        .map(|v| RunValue::Row(sparse_row(slots, v))),
+                };
+                out[k] = Some((block.ts(i), value));
+            } else if probed && let Some(cache) = &self.cache {
+                cache.count_filter_false_positive();
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits planned `(run, hit_keys, blocks)` across multiple entries runs, loading uncached
+    /// blocks in bounded cross-file waves of [`PARALLEL_BLOCK_WINDOW`] via
+    /// [`RunHandle::file_read_many_files`].
+    #[allow(clippy::type_complexity)]
+    fn for_each_multi_run_entry_block(
+        plans: &[(
+            &Arc<RunHandle>,
+            Vec<(usize, bool)>,
+            Vec<(usize, usize, usize)>,
+        )],
+        mut visit: impl FnMut(usize, usize, usize, usize, &Block) -> Result<()>,
+    ) -> Result<()> {
+        let mut flat: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (run_idx, (_, _, blocks)) in plans.iter().enumerate() {
+            for &(b, start, end) in blocks {
+                flat.push((run_idx, b, start, end));
+            }
+        }
+        if flat.is_empty() {
+            return Ok(());
+        }
+        for window in flat.chunks(PARALLEL_BLOCK_WINDOW) {
+            let mut loaded: Vec<Option<Arc<Block>>> = Vec::with_capacity(window.len());
+            let mut missed: Vec<(usize, usize, usize, u64, usize)> = Vec::new();
+            let mut run_files: Vec<Option<Arc<dyn rizzdb_log::VfsReadFile>>> =
+                vec![None; plans.len()];
+            let mut reqs: Vec<(Arc<dyn rizzdb_log::VfsReadFile>, u64, usize)> = Vec::new();
+            for (pos, &(run_idx, b, _, _)) in window.iter().enumerate() {
+                let run = plans[run_idx].0;
+                if let Some(block) = run.block_if_cached(b) {
+                    loaded.push(Some(block));
+                } else {
+                    let e = run.index.entry(b);
+                    let file = match &run_files[run_idx] {
+                        Some(f) => Arc::clone(f),
+                        None => {
+                            let f = run.read_file()?;
+                            run_files[run_idx] = Some(Arc::clone(&f));
+                            f
+                        }
                     };
-                    out[k] = Some((block.ts(i), value));
-                } else if probed && let Some(cache) = &self.cache {
-                    cache.count_filter_false_positive();
+                    reqs.push((file, e.offset, e.len as usize));
+                    missed.push((pos, run_idx, b, e.offset, e.len as usize));
+                    loaded.push(None);
                 }
             }
-            Ok(())
+            if !reqs.is_empty() {
+                let buffers = Self::file_read_many_files(&reqs)?;
+                for ((pos, run_idx, b, offset, want), bytes) in missed.into_iter().zip(buffers) {
+                    let run = plans[run_idx].0;
+                    if bytes.len() != want {
+                        return Err(run.corrupt_block(b, "block truncated".into()));
+                    }
+                    let block = Arc::new(run.decode_block(b, bytes, false)?);
+                    if let Some(cache) = &run.cache {
+                        cache.insert(run.id(), offset, block.clone());
+                    }
+                    loaded[pos] = Some(block);
+                }
+            }
+            for (&(run_idx, b, start, end), block) in window.iter().zip(&loaded) {
+                visit(
+                    run_idx,
+                    b,
+                    start,
+                    end,
+                    block.as_ref().expect("every block loaded"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cross-run batched [`RunHandle::get_sorted`] over multiple disjoint entries runs of one
+    /// level, prefetching uncached entry blocks across runs in parallel waves.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn get_sorted_multi_run(
+        run_groups: &[(&Arc<RunHandle>, Vec<usize>)],
+        keys: &[&[u8]],
+        hashes: &[u64],
+        at: Timestamp,
+        slots: Option<&[usize]>,
+        out: &mut [Option<(Timestamp, Option<RunValue>)>],
+    ) -> Result<()> {
+        let mut entry_plans = Vec::new();
+        for (run, group) in run_groups {
+            if run.grouped() {
+                run.get_sorted_groups(keys, hashes, group, at, slots, out)?;
+            } else {
+                let (hit_keys, blocks) = run.plan_entry_blocks(keys, hashes, group, at);
+                if !blocks.is_empty() {
+                    entry_plans.push((*run, hit_keys, blocks));
+                }
+            }
+        }
+        Self::for_each_multi_run_entry_block(&entry_plans, |run_idx, b, start, end, block| {
+            let (run, ref hit_keys, _) = entry_plans[run_idx];
+            run.decode_entry_block_sorted(b, block, &hit_keys[start..end], keys, at, slots, out)
         })
     }
 
@@ -1498,53 +1710,132 @@ impl RunHandle {
         let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
         let mut missing = Vec::new();
         self.for_each_entry_block(&blocks, |b, start, end, block| {
-            let mut start_i = 0;
-            for &(k, probed) in &hit_keys[start..end] {
-                let key = keys[k];
-                let seek = Seek::At(key, at);
-                let before = seek.before();
-                let i = block.search_from(start_i, &before);
-                start_i = i;
-                if i < block.len() && block.key(i) == key {
-                    let prev_len = cols.first().map_or(0, Column::len);
-                    missing.clear();
-                    if block
-                        .append_columns(i, wanted, cols, &mut missing)
-                        .map_err(|r| self.corrupt_block(b, r))?
-                    {
-                        if missing.is_empty() {
-                            resolved[k] = true;
-                            gathered[k] = true;
-                            gathered_keys.push(k);
-                        } else {
-                            for c in cols.iter_mut() {
-                                c.truncate(prev_len);
-                            }
-                            let value = block
-                                .value_columns(i, slots)
-                                .map_err(|r| self.corrupt_block(b, r))?
-                                .map(|v| RunValue::Row(sparse_row(slots, v)));
-                            resolved[k] = true;
-                            read.push((k, block.ts(i), value));
-                        }
+            self.decode_entry_block_columns(
+                b,
+                block,
+                &hit_keys[start..end],
+                keys,
+                at,
+                slots,
+                wanted,
+                &mut missing,
+                resolved,
+                gathered,
+                gathered_keys,
+                cols,
+                read,
+            )
+        })
+    }
+
+    /// Cross-run batched [`RunHandle::get_sorted_entries_columns`] over multiple disjoint entries
+    /// runs of one level, prefetching uncached entry blocks across runs in parallel waves.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn get_sorted_entries_columns_multi_run(
+        run_groups: &[(&Arc<RunHandle>, Vec<usize>)],
+        keys: &[&[u8]],
+        hashes: &[u64],
+        at: Timestamp,
+        slots: &[usize],
+        wanted: &[(usize, usize)],
+        resolved: &mut [bool],
+        gathered: &mut [bool],
+        gathered_keys: &mut Vec<usize>,
+        cols: &mut [Column],
+        read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
+    ) -> Result<()> {
+        let mut entry_plans = Vec::with_capacity(run_groups.len());
+        for (run, group) in run_groups {
+            debug_assert!(!run.grouped(), "entries runs only");
+            let (hit_keys, blocks) = run.plan_entry_blocks(keys, hashes, group, at);
+            if !blocks.is_empty() {
+                entry_plans.push((*run, hit_keys, blocks));
+            }
+        }
+        let mut missing = Vec::new();
+        Self::for_each_multi_run_entry_block(&entry_plans, |run_idx, b, start, end, block| {
+            let (run, ref hit_keys, _) = entry_plans[run_idx];
+            run.decode_entry_block_columns(
+                b,
+                block,
+                &hit_keys[start..end],
+                keys,
+                at,
+                slots,
+                wanted,
+                &mut missing,
+                resolved,
+                gathered,
+                gathered_keys,
+                cols,
+                read,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn decode_entry_block_columns(
+        &self,
+        b: usize,
+        block: &Block,
+        slice: &[(usize, bool)],
+        keys: &[&[u8]],
+        at: Timestamp,
+        slots: &[usize],
+        wanted: &[(usize, usize)],
+        missing: &mut Vec<usize>,
+        resolved: &mut [bool],
+        gathered: &mut [bool],
+        gathered_keys: &mut Vec<usize>,
+        cols: &mut [Column],
+        read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
+    ) -> Result<()> {
+        let mut start_i = 0;
+        for &(k, probed) in slice {
+            let key = keys[k];
+            let seek = Seek::At(key, at);
+            let before = seek.before();
+            let i = block.search_from(start_i, &before);
+            start_i = i;
+            if i < block.len() && block.key(i) == key {
+                let prev_len = cols.first().map_or(0, Column::len);
+                missing.clear();
+                if block
+                    .append_columns(i, wanted, cols, missing)
+                    .map_err(|r| self.corrupt_block(b, r))?
+                {
+                    if missing.is_empty() {
+                        resolved[k] = true;
+                        gathered[k] = true;
+                        gathered_keys.push(k);
                     } else {
-                        let value = if block.is_put(i) {
-                            block
-                                .value_columns(i, slots)
-                                .map_err(|r| self.corrupt_block(b, r))?
-                                .map(|v| RunValue::Row(sparse_row(slots, v)))
-                        } else {
-                            None
-                        };
+                        for c in cols.iter_mut() {
+                            c.truncate(prev_len);
+                        }
+                        let value = block
+                            .value_columns(i, slots)
+                            .map_err(|r| self.corrupt_block(b, r))?
+                            .map(|v| RunValue::Row(sparse_row(slots, v)));
                         resolved[k] = true;
                         read.push((k, block.ts(i), value));
                     }
-                } else if probed && let Some(cache) = &self.cache {
-                    cache.count_filter_false_positive();
+                } else {
+                    let value = if block.is_put(i) {
+                        block
+                            .value_columns(i, slots)
+                            .map_err(|r| self.corrupt_block(b, r))?
+                            .map(|v| RunValue::Row(sparse_row(slots, v)))
+                    } else {
+                        None
+                    };
+                    resolved[k] = true;
+                    read.push((k, block.ts(i), value));
                 }
+            } else if probed && let Some(cache) = &self.cache {
+                cache.count_filter_false_positive();
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 

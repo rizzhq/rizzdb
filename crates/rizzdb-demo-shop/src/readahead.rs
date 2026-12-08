@@ -124,6 +124,13 @@ impl VfsReadFile for ReadAheadFile {
         self.inner.read_many(ranges)
     }
 
+    fn read_many_files(
+        &self,
+        requests: &[(Arc<dyn VfsReadFile>, u64, usize)],
+    ) -> Result<Vec<Vec<u8>>> {
+        self.inner.read_many_files(requests)
+    }
+
     fn will_need(&self, offset: u64, len: u64) {
         match self.tx.try_send((Arc::clone(&self.inner), offset, len)) {
             Ok(()) => {
