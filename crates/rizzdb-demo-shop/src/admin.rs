@@ -1114,11 +1114,12 @@ impl ShopApp {
                     now_ms() - 7 * 86_400_000
                 }
             });
+            // Fulfillment `order_*` events always record `user_id = 0`, and `track_product_event`
+            // normalizes blank session IDs to `"anon"`, so `user_id > 0` alone excludes them
+            // without reading or decompressing the `session_id` text column.
             let mut ev_conds = vec![
                 format!("created_at_ms >= {cutoff}"),
                 "user_id > 0".to_owned(),
-                "session_id != ''".to_owned(),
-                "session_id NOT LIKE 'order_%'".to_owned(),
             ];
             if let Some(to) = to_ms {
                 ev_conds.push(format!("created_at_ms < {to}"));
@@ -3194,6 +3195,10 @@ impl ShopApp {
             WHEN 'add_to_cart' THEN 3 \
             WHEN 'purchase' THEN 4 \
             ELSE -1 END";
+        // Fulfillment `order_*` events carry non-funnel `event_type`s (mapped to `-1` and dropped
+        // by `max_stage >= 0`) and `user_id = 0`, while `track_product_event` normalizes empty
+        // `session_id`s to `"anon"`. Filtering `session_id NOT LIKE 'order_%'` here was redundant
+        // and forced `funnel_user_sql` to read and decompress the unused `session_id` column.
         let funnel_sess_sql = format!(
             "SELECT max_stage, \
                     COUNT(*) AS sessions, \
@@ -3208,7 +3213,6 @@ impl ShopApp {
                         SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS e4 \
                  FROM product_events \
                  WHERE created_at_ms >= {cur_start} AND created_at_ms < {cur_end} \
-                   AND session_id != '' AND session_id NOT LIKE 'order_%' \
                  GROUP BY session_id \
              ) s \
              WHERE max_stage >= 0 \
@@ -3221,7 +3225,7 @@ impl ShopApp {
                  SELECT user_id, MAX({funnel_stage_case}) AS max_stage \
                  FROM product_events \
                  WHERE created_at_ms >= {cur_start} AND created_at_ms < {cur_end} \
-                   AND user_id > 0 AND session_id != '' AND session_id NOT LIKE 'order_%' \
+                   AND user_id > 0 \
                  GROUP BY user_id \
              ) u \
              WHERE max_stage >= 0 \
@@ -3333,38 +3337,47 @@ impl ShopApp {
             (out, t)
         };
 
-        // Bound concurrency by hardware CPU quota: on 1-vCPU hosts (e.g. Cloud Run `--cpu=1`),
-        // running branches sequentially over the pinned snapshot avoids thread oversubscription,
-        // cold block-cache thundering herd, and multiplied peak query memory. On multi-core hosts,
-        // group same-table scans (`cat`+`prod`, `fsess`+`fuser`) sequentially per worker so the
-        // first scan warms the block cache for the second while disjoint tables run in parallel.
-        let parallel = std::thread::available_parallelism()
+        // Bound concurrency by hardware CPU quota so we never oversubscribe CPU-bound scans:
+        // - 1 vCPU (e.g. Cloud Run `--cpu=1`): sequential over the pinned snapshot.
+        // - 2 vCPUs: 2 balanced workers (`ord`+`cat`+`prod`+`online`+`alerts` vs `fsess`+`fuser`).
+        // - >=3 vCPUs: 3 balanced workers (`ord`+`cat`+`online`+`alerts`, `prod` starting at t=0
+        //   so `order_items` is warm before `cat` and `products IN (...)` starts immediately, and
+        //   `fsess`+`fuser` warming `product_events` sequentially).
+        let workers = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
-            > 1;
-        let (ord_res, cat_res, prod_res, online_res, fsess_res, fuser_res, alerts_res) = if parallel
-        {
-            std::thread::scope(|s| {
-                let h_ord_alerts = s.spawn(|| (run_ord(), run_online(), run_alerts()));
-                let h_items = s.spawn(|| (run_cat(), run_prod()));
-                let h_funnel = s.spawn(|| (run_fsess(), run_fuser()));
-                let (ord_r, online_r, alerts_r) =
-                    h_ord_alerts.join().expect("dashboard orders/alerts thread");
-                let (cat_r, prod_r) = h_items.join().expect("dashboard items thread");
-                let (fsess_r, fuser_r) = h_funnel.join().expect("dashboard funnel thread");
-                (ord_r, cat_r, prod_r, online_r, fsess_r, fuser_r, alerts_r)
-            })
-        } else {
-            (
-                run_ord(),
-                run_cat(),
-                run_prod(),
-                run_online(),
-                run_fsess(),
-                run_fuser(),
-                run_alerts(),
-            )
-        };
+            .min(3);
+        let (ord_res, cat_res, prod_res, online_res, fsess_res, fuser_res, alerts_res) =
+            match workers {
+                3.. => std::thread::scope(|s| {
+                    let h_ord_cat = s.spawn(|| (run_ord(), run_cat(), run_online(), run_alerts()));
+                    let h_prod = s.spawn(run_prod);
+                    let h_funnel = s.spawn(|| (run_fsess(), run_fuser()));
+                    let (ord_r, cat_r, online_r, alerts_r) =
+                        h_ord_cat.join().expect("dashboard orders/cat thread");
+                    let prod_r = h_prod.join().expect("dashboard top products thread");
+                    let (fsess_r, fuser_r) = h_funnel.join().expect("dashboard funnel thread");
+                    (ord_r, cat_r, prod_r, online_r, fsess_r, fuser_r, alerts_r)
+                }),
+                2 => std::thread::scope(|s| {
+                    let h_sales =
+                        s.spawn(|| (run_ord(), run_cat(), run_prod(), run_online(), run_alerts()));
+                    let h_funnel = s.spawn(|| (run_fsess(), run_fuser()));
+                    let (ord_r, cat_r, prod_r, online_r, alerts_r) =
+                        h_sales.join().expect("dashboard sales thread");
+                    let (fsess_r, fuser_r) = h_funnel.join().expect("dashboard funnel thread");
+                    (ord_r, cat_r, prod_r, online_r, fsess_r, fuser_r, alerts_r)
+                }),
+                _ => (
+                    run_ord(),
+                    run_cat(),
+                    run_prod(),
+                    run_online(),
+                    run_fsess(),
+                    run_fuser(),
+                    run_alerts(),
+                ),
+            };
         drop(snap_pin);
 
         // Flush all branch traces onto the request thread's OTel context in deterministic order.

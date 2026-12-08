@@ -1354,9 +1354,9 @@ impl ValueChunk {
                 let is_json = t.physical() == PhysicalType::Json;
                 let mut lo = 0usize;
                 if let Some(table) = fsst {
-                    let mut first_buf: Option<Vec<u8>> = None;
+                    let mut first_buf: Vec<u8> = Vec::new();
                     let mut prev_buf: Vec<u8> = Vec::new();
-                    let mut cur_buf: Vec<u8> = Vec::new();
+                    let mut scratch: Vec<u8> = Vec::new();
                     let mut have_prev = false;
                     for_each_offset(b, offsets, |hi_u64| {
                         if hi_u64 < lo as u64 || hi_u64 > total {
@@ -1365,25 +1365,26 @@ impl ValueChunk {
                             ));
                         }
                         let hi = hi_u64 as usize;
-                        table.decompress_into(&data_bytes[lo..hi], &mut cur_buf)?;
-                        check_text_bytes(t, &cur_buf)?;
+                        let cur = table.decompress_slice(&data_bytes[lo..hi], &mut scratch)?;
+                        check_text_bytes(t, cur)?;
                         if have_prev {
-                            if !slice_lt(&prev_buf, &cur_buf) {
+                            if !slice_lt(&prev_buf, cur) {
                                 return Err(
                                     "G8: dictionary entries not strictly ascending".to_owned()
                                 );
                             }
                         } else {
-                            first_buf = Some(cur_buf.clone());
+                            first_buf.extend_from_slice(cur);
                             have_prev = true;
                         }
-                        std::mem::swap(&mut prev_buf, &mut cur_buf);
+                        prev_buf.clear();
+                        prev_buf.extend_from_slice(cur);
                         lo = hi;
                         Ok(())
                     })?;
                     if let Some(z) = fold_zone {
                         let want = Zone::of_text_bytes(
-                            first_buf.as_deref(),
+                            have_prev.then_some(first_buf.as_slice()),
                             have_prev.then_some(prev_buf.as_slice()),
                             fused.nulls,
                         );
@@ -1529,9 +1530,10 @@ impl ValueChunk {
                 let data_bytes = &b[bytes.clone()];
                 let total = data_bytes.len() as u64;
                 let need_zone = fold_zone.is_some() && t.physical() == PhysicalType::Text;
-                let mut min_buf: Option<Vec<u8>> = None;
-                let mut max_buf: Option<Vec<u8>> = None;
-                let mut cur_buf: Vec<u8> = Vec::new();
+                let mut min_buf: Vec<u8> = Vec::new();
+                let mut max_buf: Vec<u8> = Vec::new();
+                let mut have_minmax = false;
+                let mut scratch: Vec<u8> = Vec::new();
                 if self.q > 0 {
                     let mut lo = 0usize;
                     for_each_offset(b, offsets, |hi_u64| {
@@ -1541,21 +1543,21 @@ impl ValueChunk {
                             ));
                         }
                         let hi = hi_u64 as usize;
-                        table.decompress_into(&data_bytes[lo..hi], &mut cur_buf)?;
-                        check_text_bytes(t, &cur_buf)?;
+                        let cur = table.decompress_slice(&data_bytes[lo..hi], &mut scratch)?;
+                        check_text_bytes(t, cur)?;
                         if need_zone {
-                            match (&min_buf, &max_buf) {
-                                (Some(m), Some(mx)) => {
-                                    if slice_lt(&cur_buf, m) {
-                                        min_buf = Some(cur_buf.clone());
-                                    } else if slice_lt(mx, &cur_buf) {
-                                        max_buf = Some(cur_buf.clone());
-                                    }
+                            if have_minmax {
+                                if slice_lt(cur, &min_buf) {
+                                    min_buf.clear();
+                                    min_buf.extend_from_slice(cur);
+                                } else if slice_lt(&max_buf, cur) {
+                                    max_buf.clear();
+                                    max_buf.extend_from_slice(cur);
                                 }
-                                _ => {
-                                    min_buf = Some(cur_buf.clone());
-                                    max_buf = Some(cur_buf.clone());
-                                }
+                            } else {
+                                min_buf.extend_from_slice(cur);
+                                max_buf.extend_from_slice(cur);
+                                have_minmax = true;
                             }
                         }
                         lo = hi;
@@ -1564,8 +1566,11 @@ impl ValueChunk {
                 }
                 self.check_plain_offsets_canonical(offsets, bytes)?;
                 if let Some(z) = fold_zone {
-                    let want =
-                        Zone::of_text_bytes(min_buf.as_deref(), max_buf.as_deref(), fused.nulls);
+                    let want = Zone::of_text_bytes(
+                        have_minmax.then_some(min_buf.as_slice()),
+                        have_minmax.then_some(max_buf.as_slice()),
+                        fused.nulls,
+                    );
                     if &want != z {
                         return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
                     }
@@ -3167,8 +3172,8 @@ impl ValueChunk {
                                     None => {
                                         let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
                                         let arc: Arc<str> = if let Some(table) = fsst {
-                                            table.decompress_into(raw, &mut scratch)?;
-                                            let st = std::str::from_utf8(&scratch)
+                                            let dec = table.decompress_slice(raw, &mut scratch)?;
+                                            let st = std::str::from_utf8(dec)
                                                 .map_err(|_| "G12: invalid UTF-8".to_owned())?;
                                             Arc::from(st)
                                         } else {
@@ -3228,8 +3233,8 @@ impl ValueChunk {
                                     None => {
                                         let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
                                         let arc: Arc<str> = if let Some(table) = fsst {
-                                            table.decompress_into(raw, &mut scratch)?;
-                                            let st = std::str::from_utf8(&scratch)
+                                            let dec = table.decompress_slice(raw, &mut scratch)?;
+                                            let st = std::str::from_utf8(dec)
                                                 .map_err(|_| "G12: invalid UTF-8".to_owned())?;
                                             Arc::from(st)
                                         } else {
@@ -3625,6 +3630,234 @@ impl ValueChunk {
             }
             _ => unreachable!("Text slot has DictText, Plain, or Fsst encoding"),
         }
+        Ok(evaluated)
+    }
+
+    /// [`ValueChunk::select_text`] into a dictionary-coded column holding `dict`: passing rows
+    /// emit their dictionary codes directly without cloning or allocating `Arc<str>` values.
+    /// Falls back to [`ValueChunk::select_text`] if `out` does not hold `dict`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ValueChunk::select_text`].
+    ///
+    /// # Panics
+    ///
+    /// As [`ValueChunk::select_text`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_text_codes(
+        &self,
+        r: Range<usize>,
+        filter: &TextFilter,
+        dict: &ChunkDict,
+        dict_pass: Option<&[bool]>,
+        mut fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        out: &mut Column,
+    ) -> Result<u64, String> {
+        if !self.codes_into(dict, out) {
+            return self.select_text(r, filter, dict_pass, fused, kept, Some(out));
+        }
+        assert!(
+            r.start <= r.end && r.end <= self.puts,
+            "slots {r:?} of {}",
+            self.puts
+        );
+        let Data::DictText {
+            k, width, codes, ..
+        } = &self.data
+        else {
+            unreachable!("a dictionary of a DICT Text chunk");
+        };
+        let folding = fused.as_deref_mut().is_some_and(|f| f.begin(&r));
+        if r.is_empty() {
+            if folding && let Some(f) = fused {
+                f.folded(r.end, true);
+            }
+            return Ok(0);
+        }
+        let b = self.body();
+        let (p_start, p_end) = match self.validity {
+            None => (r.start, r.end),
+            Some(_) => (self.data_index(r.start), self.data_index(r.end)),
+        };
+        let nulls_in_r = u32::try_from(r.len() - (p_end - p_start)).expect("fits u32");
+        if folding && let Some(f) = fused.as_deref_mut() {
+            f.nulls += nulls_in_r;
+        }
+        let evaluated = (p_end - p_start) as u64;
+        if p_start == p_end {
+            if folding && let Some(f) = fused {
+                f.folded(r.end, true);
+            }
+            return Ok(0);
+        }
+        let owned_pass: Vec<bool>;
+        let entry_pass: &[bool] = match dict_pass {
+            Some(p) => p,
+            None => {
+                owned_pass = dict
+                    .entries()
+                    .iter()
+                    .map(|s| filter.matches_str(s))
+                    .collect();
+                &owned_pass
+            }
+        };
+        let any_pass = entry_pass.iter().any(|&p| p);
+        if !any_pass && self.checked == Checked::Full && !folding {
+            return Ok(evaluated);
+        }
+        let (data, validity) = out.raw_parts_mut();
+        let ColumnVec::Dict(d) = data else {
+            unreachable!("checked by `codes_into`");
+        };
+        let mut f = if folding { fused.as_deref_mut() } else { None };
+        let res: Result<(), String> = (|| {
+            if self.validity.is_none() {
+                let w = usize::from(*width);
+                let packed = &b[*codes..*codes + packed_len(self.q, *width)];
+                let mut j = p_start;
+                let mut handle_code = |slot: usize,
+                                       c: usize,
+                                       f: &mut Option<&mut FusedCheck>|
+                 -> Result<(), String> {
+                    if c >= *k {
+                        return Err(format!("G8: code {c} >= {}", *k));
+                    }
+                    if let Some(f) = f.as_deref_mut() {
+                        f.fold_code(c);
+                    }
+                    if entry_pass[c] {
+                        kept.push(slot - r.start);
+                        d.codes
+                            .push(u32::try_from(c).expect("dictionary codes fit in u32"));
+                        validity.push(true);
+                    }
+                    Ok(())
+                };
+                if (1..=32).contains(&w) && packed.len() >= 8 {
+                    let wide = (packed.len() - 8) * 8 / w + 1;
+                    let first_aligned = ((j + 7) & !7).min(p_end);
+                    while j < first_aligned {
+                        let c = unpack_one(packed, *width, j) as usize;
+                        handle_code(j, c, &mut f)?;
+                        j += 1;
+                    }
+                    let mut block = [0u64; FOR_BLOCK];
+                    while j + FOR_BLOCK <= p_end && j + FOR_BLOCK <= wide {
+                        unpack_block(&packed[j * w / 8..], w, &mut block);
+                        for (o, &raw) in block.iter().enumerate() {
+                            handle_code(j + o, raw as usize, &mut f)?;
+                        }
+                        j += FOR_BLOCK;
+                    }
+                }
+                while j < p_end {
+                    let c = self.code(b, *codes, *width, j, *k)?;
+                    handle_code(j, c, &mut f)?;
+                    j += 1;
+                }
+            } else {
+                let mut p = p_start;
+                for i in r.clone() {
+                    if !self.is_valid(i) {
+                        continue;
+                    }
+                    let c = self.code(b, *codes, *width, p, *k)?;
+                    p += 1;
+                    if let Some(f) = f.as_deref_mut() {
+                        f.fold_code(c);
+                    }
+                    if entry_pass[c] {
+                        kept.push(i - r.start);
+                        d.codes
+                            .push(u32::try_from(c).expect("dictionary codes fit in u32"));
+                        validity.push(true);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        out.debug_assert_parts();
+        if folding && let Some(f) = fused {
+            f.folded(r.end, res.is_ok());
+        }
+        res?;
+        Ok(evaluated)
+    }
+
+    /// [`ValueChunk::select_text_candidates`] into a dictionary-coded column holding `dict`:
+    /// passing candidates emit their dictionary codes directly without cloning `Arc<str>` values.
+    /// Falls back to [`ValueChunk::select_text_candidates`] if `out` does not hold `dict`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ValueChunk::select_text_candidates`].
+    pub fn select_text_candidates_codes(
+        &self,
+        sel: &[u32],
+        filter: &TextFilter,
+        dict: &ChunkDict,
+        dict_pass: Option<&[bool]>,
+        kept: &mut Vec<usize>,
+        out: &mut Column,
+    ) -> Result<u64, String> {
+        if !self.codes_into(dict, out) {
+            return self.select_text_candidates(sel, filter, kept, Some(out));
+        }
+        if sel.is_empty() {
+            return Ok(0);
+        }
+        let Data::DictText {
+            k, width, codes, ..
+        } = &self.data
+        else {
+            unreachable!("a dictionary of a DICT Text chunk");
+        };
+        let owned_pass: Vec<bool>;
+        let entry_pass: &[bool] = match dict_pass {
+            Some(p) => p,
+            None => {
+                owned_pass = dict
+                    .entries()
+                    .iter()
+                    .map(|s| filter.matches_str(s))
+                    .collect();
+                &owned_pass
+            }
+        };
+        let b = self.body();
+        let (data, validity) = out.raw_parts_mut();
+        let ColumnVec::Dict(d) = data else {
+            unreachable!("checked by `codes_into`");
+        };
+        let mut evaluated = 0u64;
+        let mut result = Ok(());
+        for (x, &slot) in sel.iter().enumerate() {
+            let i = slot as usize;
+            if !self.is_valid(i) {
+                continue;
+            }
+            evaluated += 1;
+            let p = self.data_index(i);
+            match self.code(b, *codes, *width, p, *k) {
+                Ok(c) => {
+                    if entry_pass[c] {
+                        kept.push(x);
+                        d.codes
+                            .push(u32::try_from(c).expect("dictionary codes fit in u32"));
+                        validity.push(true);
+                    }
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        out.debug_assert_parts();
+        result?;
         Ok(evaluated)
     }
 

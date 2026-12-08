@@ -1472,3 +1472,85 @@ fn chunks_counts_each_miss_once_and_coalesces_adjacent_subsets() {
     assert_eq!(warm.counter(Counter::BlockCacheMisses), 0);
     assert_eq!(warm.counter(Counter::BlockCacheHits), 3);
 }
+
+/// Adjacent requested chunks that each exceed `COALESCE_SPAN` (64 KiB) still coalesce into one
+/// read as long as their skipped gap is `<= COALESCE_SPAN` and combined span stays within
+/// `COALESCE_MAX_SPAN` (512 KiB), while a chunk past an unwanted `> COALESCE_SPAN` gap stays split.
+#[test]
+fn chunks_coalesces_adjacent_large_chunks_past_gap_limit() {
+    use rizzdb_core::profile::{Counter, capture};
+
+    let specs: Arc<[ColumnSpec]> = vec![
+        spec(DataType::Text, false),
+        spec(DataType::Text, false),
+        spec(DataType::Text, false),
+        spec(DataType::Int64, false),
+    ]
+    .into();
+    let mut entries = Vec::with_capacity(128);
+    let mut rng = 0x517C_C1B7_2722_0A95u64;
+    let mut rand_text = |len: usize| -> String {
+        let mut s = String::with_capacity(len);
+        while s.len() < len {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            for b in rng.to_le_bytes() {
+                if s.len() < len {
+                    s.push((b'a' + (b % 26)) as char);
+                }
+            }
+        }
+        s
+    };
+    for s in 0..128u64 {
+        entries.push((
+            s,
+            100,
+            Some(Row::new(vec![
+                Value::text(&rand_text(700)),
+                Value::text(&rand_text(700)),
+                Value::text(&rand_text(700)),
+                Value::Int64(s as i64),
+            ])),
+        ));
+    }
+    let vfs = SimVfs::new(1);
+    let o = RunOptions {
+        format: BlockFormat::Columns(specs.clone()),
+        group_entries: 128,
+        group_bytes: 2 << 20,
+        max_group_entries: 256,
+        cluster_bytes: 0,
+        ..RunOptions::default()
+    };
+    let run = write_with(&vfs, specs.clone(), &entries, o);
+    let cache = Arc::new(rizzdb_lsm::BlockCache::new(4 << 20));
+    let h = open_with(&vfs, &run, specs).unwrap().with_cache(cache);
+    assert_eq!(h.groups().len(), 1);
+    let len0 = h.groups()[0].chunk_range(ChunkId::Slot(0)).len();
+    let len1 = h.groups()[0].chunk_range(ChunkId::Slot(1)).len();
+    let len2 = h.groups()[0].chunk_range(ChunkId::Slot(2)).len();
+    assert!(
+        len0 > rizzdb_lsm::run::COALESCE_SPAN
+            && len1 > rizzdb_lsm::run::COALESCE_SPAN
+            && len2 > rizzdb_lsm::run::COALESCE_SPAN,
+        "each large text slot must exceed COALESCE_SPAN ({len0}, {len1}, {len2})"
+    );
+    assert!(
+        len0 + len1 <= rizzdb_lsm::run::COALESCE_MAX_SPAN,
+        "adjacent requested slots must fit within COALESCE_MAX_SPAN"
+    );
+
+    // Slot(0) and Slot(1) are adjacent (gap = 0) and coalesce into 1 read despite > 64 KiB each;
+    // Slot(3) lies across the unwanted > 64 KiB Slot(2) gap, so it stays a separate read.
+    let want = [ChunkId::Slot(0), ChunkId::Slot(1), ChunkId::Slot(3)];
+    let (chunks, cold) = capture(|| h.chunks(0, &want).unwrap());
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(cold.counter(Counter::BlockCacheMisses), 3);
+    assert_eq!(
+        cold.counter(Counter::FileReads),
+        2,
+        "adjacent large Slot(0)+Slot(1) must coalesce into 1 read while distant Slot(3) takes 1 read"
+    );
+}

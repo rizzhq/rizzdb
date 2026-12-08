@@ -966,13 +966,18 @@ impl<'q> Aggregator<'q> {
     }
 
     /// Resolves every row `0..batch.len()` of `columns` into `out` via a direct-indexed cache
-    /// (1-key `Dict`, 1-key `I64`, 2-key `(I64, Dict)`/`(Dict, I64)`, or 2-key `(I64, I64)`).
-    /// Returns `false` if the keys do not qualify (wide span, NULL integer key, extras, >2 keys).
+    /// (1-key `Dict`, narrow 1-key `I64`, 2-key `(I64, Dict)`/`(Dict, I64)`, or 2-key `(I64, I64)`)
+    /// or a whole-batch typed hash lookup (1-key `Text`, wide-span/nullable 1-key `I64`).
+    /// Returns `false` if the keys do not qualify (unsupported type, dict extras, >2 keys).
     fn dense_group_of_whole(&mut self, columns: &[&Column], out: &mut Vec<u32>) -> bool {
         match columns {
             [col] => match col.data() {
                 ColumnVec::Dict(_) => self.dict_group_of_whole(col, out),
-                ColumnVec::Int64(xs) => self.int_group_of_whole(col, xs, out),
+                ColumnVec::Int64(xs) => {
+                    self.int_group_of_whole(col, xs, out)
+                        || self.int_hash_group_of_whole(col, xs, out)
+                }
+                ColumnVec::Text(xs) => self.text_group_of_whole(col, xs, out),
                 _ => false,
             },
             [c0, c1] => match (c0.data(), c1.data()) {
@@ -989,6 +994,185 @@ impl<'q> Aggregator<'q> {
             },
             _ => false,
         }
+    }
+
+    /// Finds or inserts a single non-NULL `Text` key directly without allocating a `Vec<Value>`.
+    #[inline]
+    fn find_or_insert_text(&mut self, s: &std::sync::Arc<str>, hash: u64) -> u32 {
+        let found = self.table.find(hash, |g| {
+            self.keys[0].validity()[g]
+                && matches!(
+                    self.keys[0].data(),
+                    ColumnVec::Text(v) if std::sync::Arc::ptr_eq(s, &v[g]) || **s == *v[g]
+                )
+        });
+        match found {
+            Some(g) => g,
+            None => {
+                self.keys[0].push_arc_str(std::sync::Arc::clone(s));
+                self.new_group(hash)
+            }
+        }
+    }
+
+    /// Finds or inserts a single non-NULL `I64` key directly without allocating a `Vec<Value>`.
+    #[inline]
+    fn find_or_insert_i64(&mut self, x: i64, hash: u64) -> u32 {
+        let found = self.table.find(hash, |g| {
+            self.keys[0].validity()[g]
+                && matches!(self.keys[0].data(), ColumnVec::Int64(v) if v[g] == x)
+        });
+        match found {
+            Some(g) => g,
+            None => {
+                self.keys[0].push_i64(x);
+                self.new_group(hash)
+            }
+        }
+    }
+
+    /// Finds or inserts the single-column `NULL` group without allocating a `Vec<Value>`.
+    #[inline]
+    fn find_or_insert_null(&mut self) -> u32 {
+        let hash = crate::kernels::single_null_key_hash();
+        match self.table.find(hash, |g| !self.keys[0].validity()[g]) {
+            Some(g) => g,
+            None => {
+                self.keys[0].push_null();
+                self.new_group(hash)
+            }
+        }
+    }
+
+    /// Whole-batch 1-key `Text` typed hash lookup into `out`: skips repeated adjacent keys in
+    /// O(1), batches 64-way `GroupTable::touch` prefetches on the stack, and avoids `Vec<Value>`
+    /// and `(0..n)` allocations.
+    fn text_group_of_whole(
+        &mut self,
+        col: &Column,
+        xs: &[std::sync::Arc<str>],
+        out: &mut Vec<u32>,
+    ) -> bool {
+        if !matches!(self.keys[0].data(), ColumnVec::Text(_)) {
+            return false;
+        }
+        out.clear();
+        out.reserve(xs.len());
+        let valid = col.validity();
+        let all_ok = crate::kernels::all_valid(valid);
+        let mut null_group: Option<u32> = None;
+        let mut last_key: Option<(&std::sync::Arc<str>, u32)> = None;
+        let mut hashes = [0u64; 64];
+        let mut is_repeat = [false; 64];
+        let mut base = 0usize;
+        while base < xs.len() {
+            let chunk_len = (xs.len() - base).min(64);
+            let mut nh = 0usize;
+            let mut prev_str: Option<&std::sync::Arc<str>> = last_key.map(|(s, _)| s);
+            for (k, rep) in is_repeat.iter_mut().enumerate().take(chunk_len) {
+                let r = base + k;
+                if !all_ok && !valid[r] {
+                    *rep = false;
+                    continue;
+                }
+                let s = &xs[r];
+                let same_as_prev =
+                    prev_str.is_some_and(|prev| std::sync::Arc::ptr_eq(s, prev) || **s == **prev);
+                *rep = same_as_prev;
+                if !same_as_prev {
+                    hashes[nh] = crate::kernels::single_text_key_hash(s);
+                    nh += 1;
+                    prev_str = Some(s);
+                }
+            }
+            if nh > 0 {
+                self.table.touch(&hashes[..nh]);
+            }
+            let mut hi = 0usize;
+            for (k, &rep) in is_repeat.iter().enumerate().take(chunk_len) {
+                let r = base + k;
+                let g = if !all_ok && !valid[r] {
+                    match null_group {
+                        Some(g) => g,
+                        None => *null_group.insert(self.find_or_insert_null()),
+                    }
+                } else if rep {
+                    last_key.expect("repeat implies previous valid key").1
+                } else {
+                    let h = hashes[hi];
+                    hi += 1;
+                    let s = &xs[r];
+                    let g = self.find_or_insert_text(s, h);
+                    last_key = Some((s, g));
+                    g
+                };
+                out.push(g);
+            }
+            base += chunk_len;
+        }
+        true
+    }
+
+    /// Whole-batch 1-key `I64` typed hash lookup into `out` when the span exceeds
+    /// `DENSE_GROUP_MAX` or contains NULLs.
+    fn int_hash_group_of_whole(&mut self, col: &Column, xs: &[i64], out: &mut Vec<u32>) -> bool {
+        if !matches!(self.keys[0].data(), ColumnVec::Int64(_)) {
+            return false;
+        }
+        out.clear();
+        out.reserve(xs.len());
+        let valid = col.validity();
+        let all_ok = crate::kernels::all_valid(valid);
+        let mut null_group: Option<u32> = None;
+        let mut last_key: Option<(i64, u32)> = None;
+        let mut hashes = [0u64; 64];
+        let mut is_repeat = [false; 64];
+        let mut base = 0usize;
+        while base < xs.len() {
+            let chunk_len = (xs.len() - base).min(64);
+            let mut nh = 0usize;
+            let mut prev_x: Option<i64> = last_key.map(|(x, _)| x);
+            for (k, rep) in is_repeat.iter_mut().enumerate().take(chunk_len) {
+                let r = base + k;
+                if !all_ok && !valid[r] {
+                    *rep = false;
+                    continue;
+                }
+                let x = xs[r];
+                let same_as_prev = prev_x == Some(x);
+                *rep = same_as_prev;
+                if !same_as_prev {
+                    hashes[nh] = crate::kernels::single_i64_key_hash(x);
+                    nh += 1;
+                    prev_x = Some(x);
+                }
+            }
+            if nh > 0 {
+                self.table.touch(&hashes[..nh]);
+            }
+            let mut hi = 0usize;
+            for (k, &rep) in is_repeat.iter().enumerate().take(chunk_len) {
+                let r = base + k;
+                let g = if !all_ok && !valid[r] {
+                    match null_group {
+                        Some(g) => g,
+                        None => *null_group.insert(self.find_or_insert_null()),
+                    }
+                } else if rep {
+                    last_key.expect("repeat implies previous valid key").1
+                } else {
+                    let h = hashes[hi];
+                    hi += 1;
+                    let x = xs[r];
+                    let g = self.find_or_insert_i64(x, h);
+                    last_key = Some((x, g));
+                    g
+                };
+                out.push(g);
+            }
+            base += chunk_len;
+        }
+        true
     }
 
     /// Takes the cached per-code group vector for `next_dict`, carrying over matching strings
@@ -1018,7 +1202,7 @@ impl<'q> Aggregator<'q> {
         let ColumnVec::Dict(d) = col.data() else {
             return false;
         };
-        if !d.extra().is_empty() {
+        if !d.extra().is_empty() || !matches!(self.keys[0].data(), ColumnVec::Text(_)) {
             return false;
         }
         let mut groups = self.take_dict_groups(&d.dict);
@@ -1028,7 +1212,9 @@ impl<'q> Aggregator<'q> {
             for &code in &d.codes {
                 let code = code as usize;
                 if groups[code] == u32::MAX {
-                    groups[code] = self.group_index(vec![Value::Text(d.dict[code].clone())]);
+                    let s = &d.dict[code];
+                    let h = crate::kernels::single_text_key_hash(s);
+                    groups[code] = self.find_or_insert_text(s, h);
                 }
                 out.push(groups[code]);
             }
@@ -1038,13 +1224,15 @@ impl<'q> Aggregator<'q> {
                 let g = if ok {
                     let code = code as usize;
                     if groups[code] == u32::MAX {
-                        groups[code] = self.group_index(vec![Value::Text(d.dict[code].clone())]);
+                        let s = &d.dict[code];
+                        let h = crate::kernels::single_text_key_hash(s);
+                        groups[code] = self.find_or_insert_text(s, h);
                     }
                     groups[code]
                 } else {
                     match null {
                         Some(g) => g,
-                        None => *null.insert(self.group_index(vec![Value::Null])),
+                        None => *null.insert(self.find_or_insert_null()),
                     }
                 };
                 out.push(g);
@@ -1056,7 +1244,9 @@ impl<'q> Aggregator<'q> {
 
     /// Whole-batch 1-key `I64` direct group lookup into `out` (all non-NULL, span <= `DENSE_GROUP_MAX`).
     fn int_group_of_whole(&mut self, col: &Column, xs: &[i64], out: &mut Vec<u32>) -> bool {
-        if !crate::kernels::all_valid(col.validity()) {
+        if !crate::kernels::all_valid(col.validity())
+            || !matches!(self.keys[0].data(), ColumnVec::Int64(_))
+        {
             return false;
         }
         let mut cache = match std::mem::take(&mut self.dense) {
@@ -1071,7 +1261,6 @@ impl<'q> Aggregator<'q> {
                 }
             }
         };
-        let key_type = self.q.output[0].1;
         out.clear();
         out.reserve(xs.len());
         let mut i = 0;
@@ -1104,8 +1293,8 @@ impl<'q> Aggregator<'q> {
             let slot = off as usize;
             let mut g = cache.groups[slot];
             if g == u32::MAX {
-                let key = Value::from_physical(key_type, rizzdb_core::Physical::I64(x));
-                g = self.group_index(vec![key]);
+                let h = crate::kernels::single_i64_key_hash(x);
+                g = self.find_or_insert_i64(x, h);
                 cache.groups[slot] = g;
             }
             out.push(g);

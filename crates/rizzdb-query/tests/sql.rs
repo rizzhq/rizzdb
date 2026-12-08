@@ -8534,3 +8534,151 @@ fn vectorized_expr_case_dict_and_derived_flattening() {
         vec![vec![Value::Int64(2), Value::Int64(1399)]]
     );
 }
+
+#[test]
+fn high_cardinality_text_and_wide_int_group_by_with_nulls_and_repeats() {
+    let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(1));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE agg_src ( \
+            id INT PRIMARY KEY, \
+            sess TEXT, \
+            uid INT, \
+            tag TEXT NOT NULL, \
+            val INT NOT NULL \
+        ) WITH (storage = 'column')",
+    )
+    .unwrap();
+
+    // Build > 200 rows spanning multiple 64-row hash-prefetch chunks with:
+    // - consecutive repeated Text and Int64 keys
+    // - NULLs interspersed right after a key switch across a 64-row chunk boundary
+    //   (testing `"k_prev"` -> `"k_new"` -> NULL -> `"k_prev"` lockstep)
+    // - wide Int64 span (> DENSE_GROUP_MAX = 65_536) and negative values
+    // - high-cardinality Text keys (Plain/FSST) alongside low-cardinality Dict `tag`
+    let mut rows_sql = Vec::new();
+    let mut expected_text: std::collections::BTreeMap<Option<String>, (i64, i64, i64)> =
+        std::collections::BTreeMap::new();
+    let mut expected_int: std::collections::BTreeMap<Option<i64>, (i64, i64, i64)> =
+        std::collections::BTreeMap::new();
+
+    for i in 0..220i64 {
+        let sess: Option<String> = match i {
+            63 => Some("edge_a".to_owned()),
+            64 => Some("edge_b".to_owned()),
+            65 => None,
+            66 => Some("edge_a".to_owned()),
+            67 => Some("edge_a".to_owned()),
+            _ if i % 17 == 0 => None,
+            _ => Some(format!("sess_{:04}", i / 3)),
+        };
+        let uid: Option<i64> = match i {
+            63 => Some(1_000_000),
+            64 => Some(-500_000),
+            65 => None,
+            66 => Some(1_000_000),
+            67 => Some(1_000_000),
+            _ if i % 19 == 0 => None,
+            _ => Some((i / 2) * 10_000 - 200_000),
+        };
+        let tag = match i % 4 {
+            0 => "alpha_one",
+            1 => "alpha_two",
+            2 => "beta_skip",
+            _ => "alpha_three",
+        };
+        let val = (i * 7) % 101 - 20;
+
+        let e_t = expected_text
+            .entry(sess.clone())
+            .or_insert((0, 0, i64::MIN));
+        e_t.0 += 1;
+        e_t.1 += val;
+        e_t.2 = e_t.2.max(val);
+
+        let e_i = expected_int.entry(uid).or_insert((0, 0, i64::MIN));
+        e_i.0 += 1;
+        e_i.1 += val;
+        e_i.2 = e_i.2.max(val);
+
+        let sess_lit = match &sess {
+            Some(s) => format!("'{s}'"),
+            None => "NULL".to_owned(),
+        };
+        let uid_lit = match uid {
+            Some(u) => u.to_string(),
+            None => "NULL".to_owned(),
+        };
+        rows_sql.push(format!(
+            "({}, {sess_lit}, {uid_lit}, '{tag}', {val})",
+            i + 1
+        ));
+    }
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO agg_src VALUES {}", rows_sql.join(", ")),
+    )
+    .unwrap();
+    engine.checkpoint().unwrap();
+
+    // 1. 1-key Text GROUP BY (nullable, consecutive repeats, chunk-boundary NULLs) with COUNT/SUM/MAX.
+    let got_text = query_rows(
+        &engine,
+        "SELECT sess, COUNT(*), SUM(val), MAX(val) FROM agg_src GROUP BY sess",
+    );
+    let mut got_text_map = std::collections::BTreeMap::new();
+    for r in got_text {
+        let k = match &r[0] {
+            Value::Null => None,
+            Value::Text(s) => Some(s.to_string()),
+            other => panic!("unexpected key {other:?}"),
+        };
+        let (Value::Int64(c), Value::Int64(s), Value::Int64(m)) = (&r[1], &r[2], &r[3]) else {
+            panic!("unexpected aggs {r:?}");
+        };
+        got_text_map.insert(k, (*c, *s, *m));
+    }
+    assert_eq!(got_text_map, expected_text);
+
+    // 2. 1-key wide-span nullable Int64 GROUP BY with COUNT/SUM/MAX (exceeds DENSE_GROUP_MAX).
+    let got_int = query_rows(
+        &engine,
+        "SELECT uid, COUNT(*), SUM(val), MAX(val) FROM agg_src GROUP BY uid",
+    );
+    let mut got_int_map = std::collections::BTreeMap::new();
+    for r in got_int {
+        let k = match &r[0] {
+            Value::Null => None,
+            Value::Int64(n) => Some(*n),
+            other => panic!("unexpected key {other:?}"),
+        };
+        let (Value::Int64(c), Value::Int64(s), Value::Int64(m)) = (&r[1], &r[2], &r[3]) else {
+            panic!("unexpected aggs {r:?}");
+        };
+        got_int_map.insert(k, (*c, *s, *m));
+    }
+    assert_eq!(got_int_map, expected_int);
+
+    // 3. DictText LIKE filter preserved into GROUP BY + vectorized CASE expression.
+    let got_like = query_rows(
+        &engine,
+        "SELECT tag, COUNT(*), SUM(CASE WHEN val >= 0 THEN val ELSE 0 END) \
+         FROM agg_src \
+         WHERE tag LIKE 'alpha_%' \
+         GROUP BY tag \
+         ORDER BY tag ASC",
+    );
+    assert_eq!(got_like.len(), 3);
+    assert_eq!(got_like[0][0], Value::text("alpha_one"));
+    assert_eq!(got_like[1][0], Value::text("alpha_three"));
+    assert_eq!(got_like[2][0], Value::text("alpha_two"));
+    let total_alpha: i64 = got_like
+        .iter()
+        .map(|r| match r[1] {
+            Value::Int64(n) => n,
+            _ => unreachable!(),
+        })
+        .sum();
+    assert_eq!(total_alpha, 165);
+}

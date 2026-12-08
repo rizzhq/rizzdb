@@ -28,9 +28,13 @@ enum ChunkMode {
     Unaccounted,
 }
 
-/// The widest span of a group's file [`RunHandle::chunks`] reads at once for the chunks the
-/// cache misses.
+/// The widest skipped gap between adjacent requested chunks that [`RunHandle::chunks`] and
+/// [`RunHandle::scan_chunks`] will bridge into one coalesced read.
 pub const COALESCE_SPAN: usize = 64 * 1024;
+
+/// Maximum total byte span of a single coalesced chunk read, bounding per-read memory while
+/// allowing adjacent large chunks (e.g., FSST text slots in 2 MiB row groups) to coalesce.
+pub const COALESCE_MAX_SPAN: usize = 512 * 1024;
 
 /// Maximum distinct entries-run blocks loaded in one parallel `read_many` wave so memory stays
 /// bounded even on wide batched lookups.
@@ -49,8 +53,8 @@ struct CoalescedSpan<T> {
 }
 
 /// Groups non-empty chunk file ranges into coalesced spans: sorts by file offset and greedily
-/// merges consecutive ranges while the combined span stays within [`COALESCE_SPAN`] and
-/// `span <= 4 * needed + 4096`.
+/// merges consecutive ranges while the skipped gap stays within [`COALESCE_SPAN`], the combined
+/// span stays within [`COALESCE_MAX_SPAN`], and `span <= 4 * needed + 4096`.
 fn coalesce_chunk_ranges<T>(mut items: Vec<(T, std::ops::Range<u64>)>) -> Vec<CoalescedSpan<T>> {
     if items.is_empty() {
         return Vec::new();
@@ -60,10 +64,14 @@ fn coalesce_chunk_ranges<T>(mut items: Vec<(T, std::ops::Range<u64>)>) -> Vec<Co
     for (tag, r) in items {
         let r_len = usize::try_from(r.end - r.start).unwrap_or(usize::MAX);
         if let Some(last) = spans.last_mut() {
+            let gap = usize::try_from(r.start.saturating_sub(last.end)).unwrap_or(usize::MAX);
             let new_end = last.end.max(r.end);
             let new_span = usize::try_from(new_end - last.start).unwrap_or(usize::MAX);
             let new_needed = last.needed.saturating_add(r_len);
-            if new_span <= COALESCE_SPAN && new_span <= 4 * new_needed + 4096 {
+            if gap <= COALESCE_SPAN
+                && new_span <= COALESCE_MAX_SPAN
+                && new_span <= 4 * new_needed + 4096
+            {
                 last.end = new_end;
                 last.needed = new_needed;
                 last.items.push((tag, r));
@@ -303,8 +311,8 @@ impl RunHandle {
                 .is_some_and(|cache| cache.peek_chunk(self.id(), offset, part_of(c)).is_some())
         };
         // Each missed chunk's range in the file (in a cluster the chunks of a group lie apart,
-        // and the span rule below then reads each alone).
-        let missed: Vec<(ChunkId, std::ops::Range<u64>)> = cs
+        // and the gap/span rule below then reads each alone).
+        let mut missed: Vec<(ChunkId, std::ops::Range<u64>)> = cs
             .iter()
             .map(|&c| (c, m.chunk_range(c)))
             .filter(|(c, r)| !r.is_empty() && !cached(*c))
@@ -316,12 +324,21 @@ impl RunHandle {
         if missed.len() < 2 {
             return Ok(Vec::new());
         }
-        let start = missed.iter().map(|(_, r)| r.start).min().unwrap_or(0);
-        let end = missed.iter().map(|(_, r)| r.end).max().unwrap_or(0);
+        missed.sort_unstable_by_key(|(_, r)| (r.start, r.end));
+        let start = missed[0].1.start;
+        let end = missed.iter().map(|(_, r)| r.end).max().unwrap_or(start);
         let span = usize::try_from(end - start).unwrap_or(usize::MAX);
-        // Not when the chunks between them would be most of the read.
+        let mut max_gap = 0usize;
+        let mut covered_end = missed[0].1.end;
+        for (_, r) in &missed[1..] {
+            let gap = usize::try_from(r.start.saturating_sub(covered_end)).unwrap_or(usize::MAX);
+            max_gap = max_gap.max(gap);
+            covered_end = covered_end.max(r.end);
+        }
+        // Not when an unwanted gap exceeds `COALESCE_SPAN`, total span exceeds
+        // `COALESCE_MAX_SPAN`, or the chunks between them would be most of the read.
         let needed: usize = missed.iter().map(|(_, r)| (r.end - r.start) as usize).sum();
-        if span > COALESCE_SPAN || span > 4 * needed + 4096 {
+        if max_gap > COALESCE_SPAN || span > COALESCE_MAX_SPAN || span > 4 * needed + 4096 {
             return Ok(Vec::new());
         }
         let bytes = self.file_read_at(start, span)?;

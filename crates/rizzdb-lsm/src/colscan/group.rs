@@ -804,6 +804,10 @@ impl LsmColumnScan {
                 SlotRead::Chunk(chunk) => {
                     let vc = chunk.slot();
                     if kept.is_none() && n == r.len() {
+                        let dict = need_out
+                            .then(|| self.dict(i, fk, vc, r.len()))
+                            .transpose()?
+                            .flatten();
                         let cached_mask = {
                             let Source::Groups(g) = &self.sources[i] else {
                                 unreachable!()
@@ -813,9 +817,18 @@ impl LsmColumnScan {
                         let dict_pass = match cached_mask {
                             Some(m) => m,
                             None => {
-                                let computed = vc
-                                    .dict_text_matches(tf)
-                                    .map_err(|reason| self.corrupt_in(i, &reason))?;
+                                let computed: Option<Arc<[bool]>> = match &dict {
+                                    Some(d) => Some(
+                                        d.entries()
+                                            .iter()
+                                            .map(|s| tf.matches_str(s))
+                                            .collect::<Vec<bool>>()
+                                            .into(),
+                                    ),
+                                    None => vc
+                                        .dict_text_matches(tf)
+                                        .map_err(|reason| self.corrupt_in(i, &reason))?,
+                                };
                                 let Source::Groups(g) = &mut self.sources[i] else {
                                     unreachable!()
                                 };
@@ -824,17 +837,31 @@ impl LsmColumnScan {
                                 computed
                             }
                         };
-                        let mut col = need_out.then(|| Column::empty(vc.spec().data_type));
+                        let mut col = need_out.then(|| match &dict {
+                            Some(d) => d.column(r.len()),
+                            None => Column::empty(vc.spec().data_type),
+                        });
                         let mut passed = Vec::new();
                         let evaluated = self.folded(i, fk, vc, r.clone(), |fused| {
-                            vc.select_text(
-                                r.clone(),
-                                tf,
-                                dict_pass.as_deref(),
-                                fused,
-                                &mut passed,
-                                col.as_mut(),
-                            )
+                            match (&dict, col.as_mut()) {
+                                (Some(d), Some(col)) => vc.select_text_codes(
+                                    r.clone(),
+                                    tf,
+                                    d,
+                                    dict_pass.as_deref(),
+                                    fused,
+                                    &mut passed,
+                                    col,
+                                ),
+                                _ => vc.select_text(
+                                    r.clone(),
+                                    tf,
+                                    dict_pass.as_deref(),
+                                    fused,
+                                    &mut passed,
+                                    col.as_mut(),
+                                ),
+                            }
                         })?;
                         self.stats.values_decoded += r.len() as u64;
                         self.stats.scan.filter_evaluations += evaluated;
@@ -858,11 +885,60 @@ impl LsmColumnScan {
                                 all.as_slice()
                             }
                         };
-                        let mut col = need_out.then(|| Column::empty(vc.spec().data_type));
+                        let dict = need_out
+                            .then(|| self.dict(i, fk, vc, m))
+                            .transpose()?
+                            .flatten();
+                        let dict_pass: Option<Arc<[bool]>> = if dict.is_some() {
+                            let cached_mask = {
+                                let Source::Groups(g) = &self.sources[i] else {
+                                    unreachable!()
+                                };
+                                g.loaded.as_ref().expect("loaded").text_dict_pass[at].clone()
+                            };
+                            match cached_mask {
+                                Some(mask) => mask,
+                                None => {
+                                    let computed: Option<Arc<[bool]>> = dict.as_ref().map(|d| {
+                                        d.entries()
+                                            .iter()
+                                            .map(|s| tf.matches_str(s))
+                                            .collect::<Vec<bool>>()
+                                            .into()
+                                    });
+                                    let Source::Groups(g) = &mut self.sources[i] else {
+                                        unreachable!()
+                                    };
+                                    g.loaded.as_mut().expect("loaded").text_dict_pass[at] =
+                                        Some(computed.clone());
+                                    computed
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let mut col = need_out.then(|| match &dict {
+                            Some(d) => d.column(m),
+                            None => Column::empty(vc.spec().data_type),
+                        });
                         let mut passed_idx = Vec::new();
-                        let evaluated = vc
-                            .select_text_candidates(at_puts, tf, &mut passed_idx, col.as_mut())
-                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        let evaluated = match (&dict, col.as_mut()) {
+                            (Some(d), Some(col)) => vc.select_text_candidates_codes(
+                                at_puts,
+                                tf,
+                                d,
+                                dict_pass.as_deref(),
+                                &mut passed_idx,
+                                col,
+                            ),
+                            _ => vc.select_text_candidates(
+                                at_puts,
+                                tf,
+                                &mut passed_idx,
+                                col.as_mut(),
+                            ),
+                        }
+                        .map_err(|reason| self.corrupt_in(i, &reason))?;
                         self.stats.values_decoded += m as u64;
                         self.stats.scan.filter_evaluations += evaluated;
                         let prev = kept.take();
