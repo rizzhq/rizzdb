@@ -1915,10 +1915,13 @@ fn page_of_set(
     if let Some(page) = page_by_values(reader, plan, whole, keys, offset, limit)? {
         return Ok(page);
     }
+    if let Some(ids) = walk_pk_sorted(reader, plan, keys, set, take_n)? {
+        return Ok(ids.into_iter().skip(offset).take(limit).collect());
+    }
     let by_keys = |a: &(Vec<Value>, RowId), b: &(Vec<Value>, RowId)| {
         cmp_sort_keys(&a.0, a.1, &b.0, b.1, keys)
     };
-    if let Some(mut entries) = walk_sorted(reader, plan, keys, set, take_n)? {
+    if let Some(mut entries) = walk_sorted(reader, plan, whole, keys, set, take_n)? {
         profile::count(profile::Counter::SortRows, entries.len() as u64);
         entries.sort_by(by_keys);
         return Ok(entries
@@ -1928,7 +1931,23 @@ fn page_of_set(
             .map(|(_, id)| id)
             .collect());
     }
-    // The rows' sort columns alone.
+    page_of_candidates_by_columns(reader, plan, keys, set, offset, limit)
+}
+
+/// Selects the page `(offset, limit)` of `set` ordered by `keys` then `RowId` by fetching only
+/// the `keys` columns for the rows in `set`.
+fn page_of_candidates_by_columns(
+    reader: &impl Reader,
+    plan: &FacetPlan,
+    keys: &[(ColumnId, crate::Order)],
+    set: &Candidates,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<RowId>> {
+    let take_n = offset.saturating_add(limit);
+    if limit == 0 || set.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut columns: Vec<ColumnId> = keys.iter().map(|(c, _)| *c).collect();
     columns.sort_unstable();
     columns.dedup();
@@ -2007,12 +2026,12 @@ fn page_of_set(
 /// Phase 68: the most values of the sort column a page may span for [`page_by_values`].
 const PAGE_VALUES_MAX: usize = 64;
 
-/// Phase 68 (ISS-0040): the page of `whole`'s rows ordered by one column that has a bitmap index
-/// and no condition in the query, from the bitmaps alone: the column's counts under `whole`
-/// say which values the page spans, and each such value's rows (`whole` and the value, as a
-/// set) are its rows in `RowId` order. No row is read (but a recheck's). `None` when the sort
-/// is not such a column, the page spans more than [`PAGE_VALUES_MAX`] values, or an index does
-/// not cover the snapshot.
+/// Phase 68 (ISS-0040): the page of `whole`'s rows whose leading sort column `keys[0]` has a
+/// bitmap index and no condition in the query: the column's counts under `whole` identify the
+/// exact value buckets the page spans, and each spanning bucket is resolved in `RowId` order (when
+/// `keys.len() == 1`) or ordered by `keys[1..]` via PK walk, ordered-index walk, or bucket-only
+/// column sort. `None` when `keys[0]` is not eligible, the page spans more than
+/// [`PAGE_VALUES_MAX`] values, or an index does not cover the snapshot.
 fn page_by_values(
     reader: &impl Reader,
     plan: &FacetPlan,
@@ -2021,9 +2040,13 @@ fn page_by_values(
     offset: usize,
     limit: usize,
 ) -> Result<Option<Vec<RowId>>> {
-    let &[(c, order)] = keys else {
+    let Some(&(c, order)) = keys.first() else {
         return Ok(None);
     };
+    let tail = &keys[1..];
+    if plan.def.columns[c.index()].data_type == rizzdb_core::DataType::Float64 {
+        return Ok(None);
+    }
     // A condition on the column (a selection, a filter conjunct, a range) reads it.
     if plan.needed.contains(&c) || plan.banded.contains_key(&c) {
         return Ok(None);
@@ -2067,29 +2090,96 @@ fn page_by_values(
     }
     let mut page = Vec::with_capacity(limit.min(1024));
     for (value, skip, keep) in spans {
-        let mut of_value = counted.clone();
+        let mut of_value = whole.clone();
+        of_value.counts.clear();
         of_value
             .filters
             .push(FacetSelect::new(at.index, at.position, vec![value]));
-        match reader.try_facet_matched_rows(&of_value) {
-            Ok(Some(rows)) => page.extend(rows.iter().skip(skip).take(keep).map(RowId::new)),
+        let rows = match reader.try_facet_matched_rows(&of_value) {
+            Ok(Some(rows)) => rows,
             Ok(None) => return Ok(None),
             Err(e) => return not_covered(e),
+        };
+        if tail.is_empty() {
+            page.extend(rows.iter().skip(skip).take(keep).map(RowId::new));
+        } else {
+            let bucket_take = skip.saturating_add(keep);
+            if let Some(ids) = walk_pk_sorted(reader, plan, tail, &rows, bucket_take)? {
+                page.extend(ids.into_iter().skip(skip).take(keep));
+            } else if let Some(mut entries) =
+                walk_sorted(reader, plan, &of_value, tail, &rows, bucket_take)?
+            {
+                let by_tail = |a: &(Vec<Value>, RowId), b: &(Vec<Value>, RowId)| {
+                    cmp_sort_keys(&a.0, a.1, &b.0, b.1, tail)
+                };
+                profile::count(profile::Counter::SortRows, entries.len() as u64);
+                entries.sort_by(by_tail);
+                page.extend(entries.into_iter().skip(skip).take(keep).map(|(_, id)| id));
+            } else {
+                page.extend(page_of_candidates_by_columns(
+                    reader, plan, tail, &rows, skip, keep,
+                )?);
+            }
         }
         crate::budget::check()?;
     }
     Ok(Some(page))
 }
 
+/// Walks the primary-key tree in ASC or DESC order filtered by `set` when `keys` starts with all
+/// primary-key columns in one direction (non-`Float64`) and `set` is dense enough for an early-stop
+/// key-tree walk to beat reading `keys` columns for every row in `set`.
+fn walk_pk_sorted(
+    reader: &impl Reader,
+    plan: &FacetPlan,
+    keys: &[(ColumnId, crate::Order)],
+    set: &Candidates,
+    take_n: usize,
+) -> Result<Option<Vec<RowId>>> {
+    let pk = &plan.def.primary_key;
+    if take_n > WALK_PAGE_MAX || pk.is_empty() || keys.len() < pk.len() {
+        return Ok(None);
+    }
+    let dir = keys[0].1;
+    let matches_pk = pk.iter().zip(keys.iter()).all(|(&pk_col, &(c, o))| {
+        c == pk_col
+            && o == dir
+            && plan.def.columns[pk_col.index()].data_type != rizzdb_core::DataType::Float64
+    });
+    if !matches_pk {
+        return Ok(None);
+    }
+    let Some(rows) = reader.table_rows_estimate(plan.table) else {
+        return Ok(None);
+    };
+    let (n, kept) = (take_n as u64, set.len());
+    let expected = n.saturating_mul(rows) / kept.max(1);
+    if expected.saturating_mul(16) > kept {
+        return Ok(None);
+    }
+    let bound = usize::try_from(
+        expected
+            .saturating_mul(4)
+            .max(4_096)
+            .min((kept / 8).max(4_096)),
+    )
+    .unwrap_or(usize::MAX);
+    let desc = dir == crate::Order::Desc;
+    match reader.key_entries_within(plan.table, desc, take_n, set, bound) {
+        Ok(Some(ids)) => Ok(Some(ids)),
+        Ok(None) | Err(Error::NotCovered { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Phase 68 (ISS-0040): the first `take_n` rows of `set` in the order of `keys`, with their ties,
-/// from an ordered index that starts with the sort columns: each row's sort values and id,
-/// unsorted within ties. `None` when no index fits (the sort columns in one direction, not
-/// nullable, not `Float64`, as the planner's `ORDER BY … LIMIT` pushdown), when the set is too
-/// sparse for a walk to pay (a walk passes `rows / |set|` entries per row kept; reading the
-/// set's rows instead costs `|set|`), or when the walk ran past its bound (large ties).
+/// from an ordered index that starts with any single-value equality prefix pinned in `whole`
+/// followed by `keys`: each row's sort values and id, unsorted within ties. `None` when no index
+/// fits, when the set is too sparse for a walk to pay, or when the walk ran past its bound.
 fn walk_sorted(
     reader: &impl Reader,
     plan: &FacetPlan,
+    whole: &FacetRequest,
     keys: &[(ColumnId, crate::Order)],
     set: &Candidates,
     take_n: usize,
@@ -2101,23 +2191,101 @@ fn walk_sorted(
         let column = &plan.def.columns[c.index()];
         !column.nullable && column.data_type != rizzdb_core::DataType::Float64
     });
-    let Some(rows) = reader.table_rows_estimate(plan.table) else {
+    if !plain {
+        return Ok(None);
+    }
+    let Some(table_rows) = reader.table_rows_estimate(plan.table) else {
+        return Ok(None);
+    };
+    let indexes = reader.indexes_of(plan.table);
+    let mut pinned_eq: BTreeMap<ColumnId, Value> = BTreeMap::new();
+    for sel in whole.filters.iter().chain(&whole.selections) {
+        if sel.values.len() != 1 || sel.values[0] == Value::Null {
+            continue;
+        }
+        let Some(idx) = indexes.iter().find(|i| i.id == sel.index) else {
+            continue;
+        };
+        let Some(bcol) = idx.bitmap_positions().get(usize::from(sel.position)) else {
+            continue;
+        };
+        if bcol.bands.is_some() {
+            continue;
+        }
+        if plan.def.columns[bcol.column.index()].data_type == rizzdb_core::DataType::Float64 {
+            continue;
+        }
+        pinned_eq
+            .entry(bcol.column)
+            .or_insert_with(|| sel.values[0].clone());
+    }
+
+    let mut best: Option<(
+        u64,
+        rizzdb_core::IndexDef,
+        bool,
+        rizzdb_core::KeyRange,
+        usize,
+    )> = None;
+    for i in indexes {
+        if !i.is_ordered() || !reader.index_readable(i.id) {
+            continue;
+        }
+        let cols = i.ordered_columns();
+        let mut eq = Vec::new();
+        for c in cols {
+            match pinned_eq.get(c) {
+                Some(v) => eq.push(v.clone()),
+                None => break,
+            }
+        }
+        // Try matching after the longest pinned equality prefix first, then fallback to prefix 0.
+        let candidates = if eq.is_empty() {
+            [0usize, 0usize]
+        } else {
+            [eq.len(), 0usize]
+        };
+        let mut chosen = None;
+        for &m in &candidates {
+            if let Some(reverse) = crate::plan::match_ordered_direction(&i, m, keys) {
+                chosen = Some((m, reverse));
+                break;
+            }
+            if m == 0 {
+                break;
+            }
+        }
+        let Some((m, reverse)) = chosen else {
+            continue;
+        };
+        let range = if m > 0 {
+            let index_cols = i.ordered_index_columns(&plan.def);
+            match rizzdb_core::KeyRange::index_prefix(&index_cols, &eq[..m]) {
+                Ok(r) => r,
+                Err(_) => continue,
+            }
+        } else {
+            rizzdb_core::KeyRange::all()
+        };
+        let est_rows = if m > 0 {
+            reader
+                .ordered_range_estimate(i.id, &range)
+                .map_or(table_rows, |e| e.min(table_rows))
+        } else {
+            table_rows
+        };
+        if best.as_ref().is_none_or(|(b, _, _, _, _)| est_rows < *b) {
+            best = Some((est_rows, i, reverse, range, m));
+        }
+    }
+    let Some((range_rows, index, reverse, range, eq_m)) = best else {
         return Ok(None);
     };
     let (n, kept) = (take_n as u64, set.len());
-    let expected = n.saturating_mul(rows) / kept.max(1);
-    if !plain || expected.saturating_mul(16) > kept {
+    let expected = n.saturating_mul(range_rows) / kept.max(1);
+    if expected.saturating_mul(16) > kept {
         return Ok(None);
     }
-    let Some((index, reverse)) = reader.indexes_of(plan.table).into_iter().find_map(|i| {
-        if !reader.index_readable(i.id) {
-            return None;
-        }
-        let reverse = crate::plan::match_ordered_direction(&i, 0, keys)?;
-        Some((i, reverse))
-    }) else {
-        return Ok(None);
-    };
     // The rows kept may all lie late in the order (headphones are not the dearest products):
     // the walk stops after four times the entries a uniform spread needs (at least 4,096, at
     // most an eighth of the set's size), so a walk that fails costs a fraction of reading the
@@ -2130,15 +2298,20 @@ fn walk_sorted(
             .min((kept / 8).max(4_096)),
     )
     .unwrap_or(usize::MAX);
-    let walk = reader.index_entries_within(index.id, reverse, take_n, keys.len(), set, bound);
+    let walk = reader.index_entries_within_range(
+        index.id,
+        &range,
+        reverse,
+        take_n,
+        eq_m + keys.len(),
+        set,
+        bound,
+    );
     match walk {
         Ok(Some(entries)) => Ok(Some(
             entries
                 .into_iter()
-                .map(|(mut tuple, id)| {
-                    tuple.truncate(keys.len());
-                    (tuple, id)
-                })
+                .map(|(tuple, id)| (tuple[eq_m..eq_m + keys.len()].to_vec(), id))
                 .collect(),
         )),
         Ok(None) | Err(Error::NotCovered { .. }) => Ok(None),

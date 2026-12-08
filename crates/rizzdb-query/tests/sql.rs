@@ -7392,3 +7392,245 @@ fn json_and_scalar_bitmap_intersection_and_chunked_limit() {
         );
     }
 }
+
+#[test]
+fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
+    for storage in ["column", "row"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(9780 + u64::from(storage == "row"))),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE listings (
+                    id INT PRIMARY KEY,
+                    cat INT NOT NULL,
+                    in_stock BOOL NOT NULL,
+                    rating INT NOT NULL,
+                    price INT NOT NULL
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_listings_facets ON listings USING BITMAP (cat, in_stock, rating)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_listings_cat_price ON listings USING ORDERED (cat, price, id)",
+        )
+        .unwrap();
+
+        let n = 3_000i64;
+        let mut vals = Vec::with_capacity(n as usize);
+        for i in 1..=n {
+            let cat = i % 5;
+            let in_stock = i % 10 != 0;
+            let rating = 30 + (i % 21); // 30..=50
+            let price = 100 + ((i * 37) % 5000);
+            vals.push(format!("({i}, {cat}, {in_stock}, {rating}, {price})"));
+        }
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO listings VALUES {}", vals.join(", ")),
+        )
+        .unwrap();
+        engine.checkpoint_flushing().unwrap();
+
+        let ro = engine.begin_read_only();
+
+        // 1. Multi-column `ORDER BY rating DESC, id ASC LIMIT 5` over dense `in_stock = true`:
+        //    prunes to the `rating = 50` bucket and resolves `id ASC` via `key_entries_within`.
+        let q1 = rizzdb_query::FacetQuery::table("listings").filter(rizzdb_query::Expr::eq(
+            rizzdb_query::Expr::Column("in_stock".to_owned()),
+            rizzdb_query::Expr::Literal(Value::Bool(true)),
+        ));
+        let (res1, prof1) = rizzdb_core::profile::capture(|| {
+            rizzdb_query::facet_rows(
+                &ro,
+                &q1,
+                &["id", "rating"],
+                &[
+                    ("rating", rizzdb_query::Order::Desc),
+                    ("id", rizzdb_query::Order::Asc),
+                ],
+                0,
+                5,
+            )
+            .unwrap()
+        });
+        let mut expected1: Vec<(i64, i64)> = (1..=n)
+            .filter(|&i| i % 10 != 0)
+            .map(|i| (i, 30 + (i % 21)))
+            .collect();
+        expected1.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        assert_eq!(res1.total, expected1.len());
+        assert_eq!(
+            res1.rows.to_rows(),
+            expected1[..5]
+                .iter()
+                .map(|&(id, r)| vec![Value::Int64(id), Value::Int64(r)])
+                .collect::<Vec<_>>()
+        );
+        let fetched1 = prof1.counter(rizzdb_core::profile::Counter::RowsFetched);
+        assert!(
+            fetched1 <= 200,
+            "[{storage}] expected bucket-pruned RowsFetched (<< 2700), got {fetched1}"
+        );
+
+        // Dense leading bitmap column (`cat` has 5 buckets of ~540 rows each out of 3,000):
+        // `expected = 5 * 3000 / 540 = 27`, `27 * 16 = 432 <= 540`, so `walk_pk_sorted` resolves
+        // `id ASC` inside the bucket without reading all 540 rows.
+        let (res_dense, prof_dense) = rizzdb_core::profile::capture(|| {
+            rizzdb_query::facet_rows(
+                &ro,
+                &q1,
+                &["id", "cat"],
+                &[
+                    ("cat", rizzdb_query::Order::Desc),
+                    ("id", rizzdb_query::Order::Asc),
+                ],
+                0,
+                5,
+            )
+            .unwrap()
+        });
+        let mut expected_dense: Vec<(i64, i64)> = (1..=n)
+            .filter(|&i| i % 10 != 0)
+            .map(|i| (i, i % 5))
+            .collect();
+        expected_dense.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        assert_eq!(
+            res_dense.rows.to_rows(),
+            expected_dense[..5]
+                .iter()
+                .map(|&(id, c)| vec![Value::Int64(id), Value::Int64(c)])
+                .collect::<Vec<_>>()
+        );
+        let fetched_dense = prof_dense.counter(rizzdb_core::profile::Counter::RowsFetched);
+        assert!(
+            fetched_dense <= 16,
+            "[{storage}] expected PK walk inside dense bitmap bucket (<= 16 fetched), got {fetched_dense}"
+        );
+
+        // 2. Multi-bucket window (`OFFSET` crossing bucket boundary) with `rating DESC, id DESC`.
+        let mut expected2 = expected1.clone();
+        expected2.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        let top_bucket_len = expected2.iter().filter(|&&(_, r)| r == 50).count();
+        let off = top_bucket_len.saturating_sub(2);
+        let res2 = rizzdb_query::facet_rows(
+            &ro,
+            &q1,
+            &["id", "rating"],
+            &[
+                ("rating", rizzdb_query::Order::Desc),
+                ("id", rizzdb_query::Order::Desc),
+            ],
+            off,
+            6,
+        )
+        .unwrap();
+        assert_eq!(
+            res2.rows.to_rows(),
+            expected2[off..off + 6]
+                .iter()
+                .map(|&(id, r)| vec![Value::Int64(id), Value::Int64(r)])
+                .collect::<Vec<_>>()
+        );
+
+        // 3. Direct primary-key ordering (`ORDER BY id DESC LIMIT 5`) via `walk_pk_sorted`.
+        let (res3, prof3) = rizzdb_core::profile::capture(|| {
+            rizzdb_query::facet_rows(
+                &ro,
+                &q1,
+                &["id"],
+                &[("id", rizzdb_query::Order::Desc)],
+                0,
+                5,
+            )
+            .unwrap()
+        });
+        let mut expected3: Vec<i64> = (1..=n).filter(|&i| i % 10 != 0).collect();
+        expected3.reverse();
+        assert_eq!(
+            res3.rows.to_rows(),
+            expected3[..5]
+                .iter()
+                .map(|&id| vec![Value::Int64(id)])
+                .collect::<Vec<_>>()
+        );
+        let fetched3 = prof3.counter(rizzdb_core::profile::Counter::RowsFetched);
+        assert!(
+            fetched3 <= 16,
+            "[{storage}] expected bounded RowsFetched for direct PK walk, got {fetched3}"
+        );
+
+        // 4. Equality-prefixed ordered walk: `cat = 1 AND in_stock = true ORDER BY price ASC, id ASC LIMIT 5`
+        //    walks `idx_listings_cat_price (cat, price, id)` inside `cat = 1`.
+        let q4 = rizzdb_query::FacetQuery::table("listings").filter(rizzdb_query::Expr::and(
+            rizzdb_query::Expr::eq(
+                rizzdb_query::Expr::Column("cat".to_owned()),
+                rizzdb_query::Expr::Literal(Value::Int64(1)),
+            ),
+            rizzdb_query::Expr::eq(
+                rizzdb_query::Expr::Column("in_stock".to_owned()),
+                rizzdb_query::Expr::Literal(Value::Bool(true)),
+            ),
+        ));
+        let (res4, prof4) = rizzdb_core::profile::capture(|| {
+            rizzdb_query::facet_rows(
+                &ro,
+                &q4,
+                &["id", "price"],
+                &[
+                    ("price", rizzdb_query::Order::Asc),
+                    ("id", rizzdb_query::Order::Asc),
+                ],
+                0,
+                5,
+            )
+            .unwrap()
+        });
+        let mut expected4: Vec<(i64, i64)> = (1..=n)
+            .filter(|&i| i % 5 == 1 && i % 10 != 0)
+            .map(|i| (i, 100 + ((i * 37) % 5000)))
+            .collect();
+        expected4.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        assert_eq!(
+            res4.rows.to_rows(),
+            expected4[..5]
+                .iter()
+                .map(|&(id, p)| vec![Value::Int64(id), Value::Int64(p)])
+                .collect::<Vec<_>>()
+        );
+        let fetched4 = prof4.counter(rizzdb_core::profile::Counter::RowsFetched);
+        assert!(
+            fetched4 <= 16,
+            "[{storage}] expected bounded RowsFetched for eq-prefixed ordered walk, got {fetched4}"
+        );
+
+        // 5. Uncommitted transaction overlay falls back cleanly and returns exact results.
+        let mut wtx = engine.begin();
+        execute_sql_in_txn(&mut wtx, "INSERT INTO listings VALUES (0, 1, true, 50, 1)").unwrap();
+        let res5 = rizzdb_query::facet_rows(
+            &wtx,
+            &q1,
+            &["id", "rating"],
+            &[
+                ("rating", rizzdb_query::Order::Desc),
+                ("id", rizzdb_query::Order::Asc),
+            ],
+            0,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            res5.rows.to_rows()[0],
+            vec![Value::Int64(0), Value::Int64(50)]
+        );
+    }
+}
