@@ -8,10 +8,11 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use rizzdb_core::{
-    DataType, Error, F64, Json, JsonScalarRef, MAX_JSON_FLATTEN_DEPTH, Result, Value, ValueRange,
-    coerce_shredded_scalar, json_for_each_scalar,
+    Column, ColumnVec, DataType, Error, F64, Json, JsonScalarRef, MAX_JSON_FLATTEN_DEPTH, Result,
+    Value, ValueRange, coerce_shredded_scalar, json_for_each_scalar,
 };
 use roaring::RoaringBitmap;
 
@@ -56,6 +57,20 @@ impl PathBitmap {
     fn insert(&mut self, val: Value, doc_id: u32) {
         self.type_mask |= scalar_type_bit(&val);
         self.values.entry(val).or_default().insert(doc_id);
+    }
+
+    fn merge_bitmap(&mut self, val: Value, bm: RoaringBitmap, max_values_per_path: usize) {
+        if bm.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.values.get_mut(&val) {
+            *existing |= bm;
+        } else if self.values.len() < max_values_per_path {
+            self.type_mask |= scalar_type_bit(&val);
+            self.values.insert(val, bm);
+        } else {
+            self.overflow_docs |= bm;
+        }
     }
 
     fn remove_doc(&mut self, doc_id: u32) {
@@ -190,6 +205,205 @@ impl JsonBitmapIndex {
                 MAX_JSON_BITMAP_VALUES_PER_PATH,
             );
         });
+    }
+
+    /// Marks a batch of unique snapshot `doc_ids` as live in bulk (monotonic `push` fast path).
+    ///
+    /// Intended for single-pass bulk index builds over clean snapshot chunks; caller guarantees
+    /// each `doc_id` is unique across the build.
+    pub fn add_live_docs(&mut self, doc_ids: &[u32]) {
+        for &doc_id in doc_ids {
+            if !self.live_docs.push(doc_id) {
+                self.live_docs.insert(doc_id);
+            }
+        }
+    }
+
+    /// Indexes scalar fields from a residual [`Json`] document for an already-live `doc_id`
+    /// during a bulk build over shredded chunks (`ADR-0049`).
+    pub fn insert_residual_json(&mut self, doc_id: u32, json: &Json) {
+        let _ = json_for_each_scalar(json, MAX_JSON_FLATTEN_DEPTH, |path, sv| {
+            self.insert_scalar_ref(
+                doc_id,
+                path,
+                sv,
+                MAX_JSON_BITMAP_PATHS,
+                MAX_JSON_BITMAP_VALUES_PER_PATH,
+            );
+        });
+    }
+
+    /// Bulk-indexes one decoded shredded subcolumn (`path`, `col`) aligned 1:1 with unique
+    /// snapshot `doc_ids` (already marked live via [`Self::add_live_docs`]) without reconstructing
+    /// or re-parsing JSON strings (`ADR-0049`).
+    pub fn insert_shredded_column(&mut self, path: &str, col: &Column, doc_ids: &[u32]) {
+        let validity = col.validity();
+        debug_assert_eq!(validity.len(), doc_ids.len());
+        if doc_ids.is_empty() || !validity.iter().any(|&v| v) {
+            return;
+        }
+        if path.is_empty()
+            || path.len() > MAX_JSON_BITMAP_PATH_LEN
+            || (!self.paths.contains_key(path) && self.paths.len() >= MAX_JSON_BITMAP_PATHS)
+        {
+            for (&doc_id, &valid) in doc_ids.iter().zip(validity.iter()) {
+                if valid && !self.overflow_path_docs.push(doc_id) {
+                    self.overflow_path_docs.insert(doc_id);
+                }
+            }
+            return;
+        }
+
+        match col.data() {
+            ColumnVec::Dict(d) => {
+                let n_codes = d.code_count();
+                let pb = self.paths.entry(path.to_owned()).or_default();
+                if pb.values.len().saturating_add(n_codes) <= MAX_JSON_BITMAP_VALUES_PER_PATH {
+                    let mut per_code: Vec<RoaringBitmap> = vec![RoaringBitmap::new(); n_codes];
+                    for ((&code, &valid), &doc_id) in
+                        d.codes.iter().zip(validity.iter()).zip(doc_ids.iter())
+                    {
+                        if valid {
+                            let bm = &mut per_code[code as usize];
+                            if !bm.push(doc_id) {
+                                bm.insert(doc_id);
+                            }
+                        }
+                    }
+                    for (code, bm) in per_code.into_iter().enumerate() {
+                        if !bm.is_empty() {
+                            let val = Value::Text(Arc::clone(d.string(code as u32)));
+                            pb.merge_bitmap(val, bm, MAX_JSON_BITMAP_VALUES_PER_PATH);
+                        }
+                    }
+                    return;
+                }
+                for ((&code, &valid), &doc_id) in
+                    d.codes.iter().zip(validity.iter()).zip(doc_ids.iter())
+                {
+                    if valid {
+                        let s = d.string(code);
+                        self.insert_scalar_ref(
+                            doc_id,
+                            path,
+                            JsonScalarRef::Text(s.as_ref()),
+                            MAX_JSON_BITMAP_PATHS,
+                            MAX_JSON_BITMAP_VALUES_PER_PATH,
+                        );
+                    }
+                }
+            }
+            ColumnVec::Bool(v) => {
+                let mut t_bm = RoaringBitmap::new();
+                let mut f_bm = RoaringBitmap::new();
+                for ((&b, &valid), &doc_id) in v.iter().zip(validity.iter()).zip(doc_ids.iter()) {
+                    if valid {
+                        let bm = if b { &mut t_bm } else { &mut f_bm };
+                        if !bm.push(doc_id) {
+                            bm.insert(doc_id);
+                        }
+                    }
+                }
+                let pb = self.paths.entry(path.to_owned()).or_default();
+                pb.merge_bitmap(Value::Bool(true), t_bm, MAX_JSON_BITMAP_VALUES_PER_PATH);
+                pb.merge_bitmap(Value::Bool(false), f_bm, MAX_JSON_BITMAP_VALUES_PER_PATH);
+            }
+            ColumnVec::Int64(v) => {
+                let existing_len = self.paths.get(path).map_or(0, |pb| pb.values.len());
+                let mut local: BTreeMap<i64, RoaringBitmap> = BTreeMap::new();
+                let mut may_overflow = false;
+                for ((&n, &valid), &doc_id) in v.iter().zip(validity.iter()).zip(doc_ids.iter()) {
+                    if valid {
+                        if !local.contains_key(&n)
+                            && existing_len + local.len() >= MAX_JSON_BITMAP_VALUES_PER_PATH
+                        {
+                            may_overflow = true;
+                            break;
+                        }
+                        let bm = local.entry(n).or_default();
+                        if !bm.push(doc_id) {
+                            bm.insert(doc_id);
+                        }
+                    }
+                }
+                if !may_overflow {
+                    let pb = self.paths.entry(path.to_owned()).or_default();
+                    for (n, bm) in local {
+                        pb.merge_bitmap(Value::Int64(n), bm, MAX_JSON_BITMAP_VALUES_PER_PATH);
+                    }
+                    return;
+                }
+                for ((&n, &valid), &doc_id) in v.iter().zip(validity.iter()).zip(doc_ids.iter()) {
+                    if valid {
+                        self.insert_scalar_ref(
+                            doc_id,
+                            path,
+                            JsonScalarRef::Int64(n),
+                            MAX_JSON_BITMAP_PATHS,
+                            MAX_JSON_BITMAP_VALUES_PER_PATH,
+                        );
+                    }
+                }
+            }
+            ColumnVec::Float64(v) => {
+                let existing_len = self.paths.get(path).map_or(0, |pb| pb.values.len());
+                let mut local: BTreeMap<F64, RoaringBitmap> = BTreeMap::new();
+                let mut may_overflow = false;
+                for ((&f, &valid), &doc_id) in v.iter().zip(validity.iter()).zip(doc_ids.iter()) {
+                    if valid {
+                        let raw = f.get();
+                        if !raw.is_finite() || raw.to_bits() == (-0.0_f64).to_bits() {
+                            continue;
+                        }
+                        if !local.contains_key(&f)
+                            && existing_len + local.len() >= MAX_JSON_BITMAP_VALUES_PER_PATH
+                        {
+                            may_overflow = true;
+                            break;
+                        }
+                        let bm = local.entry(f).or_default();
+                        if !bm.push(doc_id) {
+                            bm.insert(doc_id);
+                        }
+                    }
+                }
+                if !may_overflow {
+                    let pb = self.paths.entry(path.to_owned()).or_default();
+                    for (f, bm) in local {
+                        pb.merge_bitmap(Value::Float64(f), bm, MAX_JSON_BITMAP_VALUES_PER_PATH);
+                    }
+                    return;
+                }
+                for ((&f, &valid), &doc_id) in v.iter().zip(validity.iter()).zip(doc_ids.iter()) {
+                    if valid {
+                        let raw = f.get();
+                        if raw.is_finite() && raw.to_bits() != (-0.0_f64).to_bits() {
+                            self.insert_scalar_ref(
+                                doc_id,
+                                path,
+                                JsonScalarRef::Float64(raw),
+                                MAX_JSON_BITMAP_PATHS,
+                                MAX_JSON_BITMAP_VALUES_PER_PATH,
+                            );
+                        }
+                    }
+                }
+            }
+            ColumnVec::Text(v) => {
+                for ((s, &valid), &doc_id) in v.iter().zip(validity.iter()).zip(doc_ids.iter()) {
+                    if valid {
+                        self.insert_scalar_ref(
+                            doc_id,
+                            path,
+                            JsonScalarRef::Text(s.as_ref()),
+                            MAX_JSON_BITMAP_PATHS,
+                            MAX_JSON_BITMAP_VALUES_PER_PATH,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn insert_scalar_ref(
@@ -794,5 +1008,61 @@ mod tests {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(JsonBitmapIndex::decode_with_ts(&trailing).is_err());
+    }
+
+    #[test]
+    fn shredded_column_build_matches_insert_doc_json() {
+        let docs: Vec<Option<Json>> = vec![
+            Some(
+                Json::parse(r#"{"brand":"Kinetix","ram":32,"ok":true,"w":1.5,"tags":[1,2]}"#)
+                    .unwrap(),
+            ),
+            None,
+            Some(Json::parse(r#"{"brand":"Solis","ram":64,"ok":false,"w":2.25}"#).unwrap()),
+            Some(
+                Json::parse(r#"{"brand":"Kinetix","ram":32,"ok":true,"extra":"2.5\" SATA"}"#)
+                    .unwrap(),
+            ),
+        ];
+        let doc_ids = [10u32, 11, 12, 13];
+
+        let mut inc = JsonBitmapIndex::new();
+        for (&id, doc) in doc_ids.iter().zip(docs.iter()) {
+            inc.insert_doc_json(id, doc.as_ref());
+        }
+
+        let mut bulk = JsonBitmapIndex::new();
+        bulk.add_live_docs(&doc_ids);
+        let non_null_ids: Vec<u32> = doc_ids
+            .iter()
+            .zip(docs.iter())
+            .filter_map(|(&id, d)| d.as_ref().map(|_| id))
+            .collect();
+        let non_null_docs: Vec<&Json> = docs.iter().filter_map(Option::as_ref).collect();
+        let shredded = rizzdb_core::shred_json_batch(&non_null_docs, 16)
+            .unwrap()
+            .unwrap();
+        for sc in &shredded.subcolumns {
+            // Exercise both Dict-encoded text and plain/typed subcolumns.
+            let col = sc.column.to_dict().unwrap_or_else(|| sc.column.clone());
+            bulk.insert_shredded_column(&sc.path, &col, &non_null_ids);
+        }
+        if let Some(res) = &shredded.residual
+            && let ColumnVec::Json(v) = res.data()
+        {
+            for ((j_val, &valid), &id) in
+                v.iter().zip(res.validity().iter()).zip(non_null_ids.iter())
+            {
+                if valid {
+                    bulk.insert_residual_json(id, j_val);
+                }
+            }
+        }
+
+        assert_eq!(
+            bulk.encode_with_ts(77).unwrap(),
+            inc.encode_with_ts(77).unwrap(),
+            "shredded column build must produce byte-identical JsonBitmapIndex"
+        );
     }
 }

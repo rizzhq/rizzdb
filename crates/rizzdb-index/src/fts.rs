@@ -1177,6 +1177,7 @@ impl TokenizeScratch {
 /// Compact 16-byte per-term posting staging inside [`FtsBulkBuilder`]: singleton terms (such as
 /// unique SKUs) stay inline without allocating a `RoaringBitmap` or a second map entry.
 enum BulkPostings {
+    Empty,
     BothOne(u32),
     BodyOne(u32),
     General(Box<(PostingSet, Option<PostingSet>)>),
@@ -1186,6 +1187,13 @@ impl BulkPostings {
     #[inline]
     fn add(&mut self, doc_id: u32, is_title: bool) {
         match self {
+            Self::Empty => {
+                *self = if is_title {
+                    Self::BothOne(doc_id)
+                } else {
+                    Self::BodyOne(doc_id)
+                };
+            }
             Self::BothOne(prev) => {
                 if *prev != doc_id {
                     let mut all = PostingSet::One(*prev);
@@ -1257,8 +1265,7 @@ impl BulkTermTable {
     }
 
     #[inline]
-    fn add(&mut self, h: u32, tok: &str, doc_id: u32, is_title: bool) {
-        // Keep load factor <= 0.65 so average probe distance stays near 1.
+    fn intern(&mut self, h: u32, tok: &str) -> u32 {
         if (self.entries.len() + 1) * 20 >= self.buckets.len() * 13 {
             self.grow();
         }
@@ -1271,27 +1278,31 @@ impl BulkTermTable {
                 let off = u32::try_from(self.arena.len()).expect("FTS term arena exceeds 4 GiB");
                 let len = u32::try_from(tok.len()).expect("FTS term exceeds 4 GiB");
                 self.arena.push_str(tok);
-                let postings = if is_title {
-                    BulkPostings::BothOne(doc_id)
-                } else {
-                    BulkPostings::BodyOne(doc_id)
-                };
-                self.entries.push(TermEntry { postings, off, len });
+                self.entries.push(TermEntry {
+                    postings: BulkPostings::Empty,
+                    off,
+                    len,
+                });
                 self.hashes.push(h);
                 self.buckets[slot] = new_id;
-                return;
+                return new_id;
             }
             let idx = id as usize;
             if self.hashes[idx] == h {
                 let e = &self.entries[idx];
                 let start = e.off as usize;
                 if &self.arena[start..start + e.len as usize] == tok {
-                    self.entries[idx].postings.add(doc_id, is_title);
-                    return;
+                    return id;
                 }
             }
             slot = (slot + 1) & mask;
         }
+    }
+
+    #[inline]
+    fn add(&mut self, h: u32, tok: &str, doc_id: u32, is_title: bool) {
+        let id = self.intern(h, tok);
+        self.entries[id as usize].postings.add(doc_id, is_title);
     }
 }
 
@@ -1308,12 +1319,82 @@ pub struct FtsBulkBuilder {
     doc_count: u64,
     total_doc_len: u64,
     scratch: TokenizeScratch,
+    /// `(term_id, is_title)` accumulator for the streaming `begin_doc`..`finish_doc` API.
+    doc_term_ids: Vec<(u32, bool)>,
 }
 
 impl FtsBulkBuilder {
     /// Creates an empty bulk builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Starts accumulating fields for the next unique snapshot document.
+    #[inline]
+    pub fn begin_doc(&mut self) {
+        self.doc_term_ids.clear();
+    }
+
+    /// Tokenizes `text`, interns every token into this builder's vocabulary, and appends the
+    /// resulting `term_id`s to `out` (for caching dictionary-encoded column entries once per
+    /// distinct code instead of re-tokenizing per row).
+    pub fn intern_text_into(&mut self, text: &str, out: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        self.scratch.clear();
+        self.scratch.tokenize_field(text, false);
+        let tok_buf = &self.scratch.tok_buf;
+        for &(h, s, e, _) in &self.scratch.doc_tokens {
+            let tok = &tok_buf[s as usize..e as usize];
+            out.push(self.terms.intern(h, tok));
+        }
+    }
+
+    /// Appends pre-interned `term_ids` (produced by [`Self::intern_text_into`]) to the current
+    /// document started with [`Self::begin_doc`].
+    #[inline]
+    pub fn add_interned_terms(&mut self, term_ids: &[u32], is_title: bool) {
+        self.doc_term_ids
+            .extend(term_ids.iter().map(|&id| (id, is_title)));
+    }
+
+    /// Tokenizes `text` and appends its interned tokens to the current document started with
+    /// [`Self::begin_doc`].
+    pub fn add_text_field(&mut self, text: &str, is_title: bool) {
+        if text.is_empty() {
+            return;
+        }
+        self.scratch.clear();
+        self.scratch.tokenize_field(text, is_title);
+        let tok_buf = &self.scratch.tok_buf;
+        for &(h, s, e, _) in &self.scratch.doc_tokens {
+            let tok = &tok_buf[s as usize..e as usize];
+            let id = self.terms.intern(h, tok);
+            self.doc_term_ids.push((id, is_title));
+        }
+    }
+
+    /// Deduplicates accumulated tokens for the current document (title boost wins on overlap),
+    /// updates postings via O(1) `term_id` indexing, and records the document length for `doc_id`.
+    pub fn finish_doc(&mut self, doc_id: u32) {
+        self.doc_term_ids
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        self.doc_term_ids
+            .dedup_by(|later, earlier| later.0 == earlier.0);
+        for &(id, is_title) in &self.doc_term_ids {
+            self.terms.entries[id as usize]
+                .postings
+                .add(doc_id, is_title);
+        }
+        let dl = (self.doc_term_ids.len().max(1)).min(u16::MAX as usize) as u16;
+        let idx = doc_id as usize;
+        if idx >= self.doc_lengths.len() {
+            self.doc_lengths.resize(idx + 1, 0);
+        }
+        self.doc_lengths[idx] = dl;
+        self.doc_count += 1;
+        self.total_doc_len += u64::from(dl);
     }
 
     /// Indexes one unique snapshot document `doc_id` with `title` (2× BM25 boost) and `body`.
@@ -1407,6 +1488,7 @@ impl FtsBulkBuilder {
             let entry = &entries[id as usize];
             let term = &arena[entry.off as usize..entry.off as usize + entry.len as usize];
             let (all_ref, title_ref) = match &entry.postings {
+                BulkPostings::Empty => (None, None),
                 BulkPostings::BothOne(doc) => (
                     Some(DiskPostingRef::Singleton(*doc)),
                     Some(DiskPostingRef::Singleton(*doc)),
@@ -1477,6 +1559,7 @@ impl FtsBulkBuilder {
             let term: Box<str> =
                 Box::from(&arena[entry.off as usize..entry.off as usize + entry.len as usize]);
             match entry.postings {
+                BulkPostings::Empty => {}
                 BulkPostings::BothOne(id) => {
                     title_postings.insert(term.clone(), PostingSet::One(id));
                     postings.insert(term, PostingSet::One(id));
@@ -2738,24 +2821,49 @@ mod tests {
             (7, "", ""),
             (5, "NordTech USB-C", "Pro Book ultrawide"),
         ];
+        let mut stream = FtsBulkBuilder::new();
         for &(id, title, body) in docs {
             inc.insert_doc(id, title, body);
             bulk.add_doc(id, title, body);
+            stream.begin_doc();
+            stream.add_text_field(title, true);
+            stream.add_text_field(body, false);
+            stream.finish_doc(id);
         }
         // Add 1,500 sequential SKUs sharing an 8-byte prefix (`sku00000...`) to exercise
-        // BulkTermTable::grow(), prefix_key8 tie-breaking, and multi-block v3 streaming.
+        // BulkTermTable::grow(), prefix_key8 tie-breaking, and multi-block v3 streaming, plus
+        // dictionary term interning via `intern_text_into` + `add_interned_terms`.
+        let mut dict_cache: Vec<Option<Vec<u32>>> = vec![None; 31];
         for i in 100u32..1_600 {
             let title = format!("SKU00000-{i:06} Brand{}", i % 17);
-            let body = format!("Series-{} {} GB Wi-Fi", i % 31, (i % 4 + 1) * 16);
-            inc.insert_doc(i, &title, &body);
-            bulk.add_doc(i, &title, &body);
+            let series = format!("Series-{} {} GB Wi-Fi", i % 31, (i % 4 + 1) * 16);
+            inc.insert_doc(i, &title, &series);
+            bulk.add_doc(i, &title, &series);
+            stream.begin_doc();
+            stream.add_text_field(&title, true);
+            let slot = (i % 31) as usize;
+            let series_prefix = format!("Series-{slot}");
+            let ids = dict_cache[slot].get_or_insert_with(|| {
+                let mut v = Vec::new();
+                stream.intern_text_into(&series_prefix, &mut v);
+                v
+            });
+            stream.add_interned_terms(ids, false);
+            let tail = format!("{} GB Wi-Fi", (i % 4 + 1) * 16);
+            stream.add_text_field(&tail, false);
+            stream.finish_doc(i);
         }
 
         let inc_bytes = inc.encode_with_ts(42);
         let bulk_bytes = bulk.encode_with_ts(42);
+        let stream_bytes = stream.encode_with_ts(42);
         assert_eq!(
             bulk_bytes, inc_bytes,
             "FtsBulkBuilder v3 bytes must be byte-for-byte identical to FtsIndex"
+        );
+        assert_eq!(
+            stream_bytes, inc_bytes,
+            "FtsBulkBuilder streaming/interning v3 bytes must be byte-for-byte identical to FtsIndex"
         );
     }
 }

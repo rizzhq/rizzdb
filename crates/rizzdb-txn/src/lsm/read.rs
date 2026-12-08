@@ -1602,3 +1602,91 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         self.batch
     }
 }
+
+impl LsmAuthority {
+    /// If this column-primary table's visible state at `ts` is held exclusively in non-overlapping,
+    /// clean format-2 row groups (empty memtables, single non-overlapping level, every group clean
+    /// with `max_ts <= ts`, `last_seq <= u32::MAX`, and containing every slot in `slots`), returns
+    /// those runs in ascending row-sequence order so bulk index builders can read shredded
+    /// subcolumns and dictionaries directly without reconstructing rows or JSON strings (`ADR-0049`).
+    pub(crate) fn clean_column_runs_at(
+        &self,
+        ts: Timestamp,
+        slots: &[usize],
+    ) -> Option<Vec<std::sync::Arc<rizzdb_lsm::RunHandle>>> {
+        let root = self.load();
+        if root.mem.rows.version_count() > 0 || !root.frozen.is_empty() {
+            return None;
+        }
+        let tree = root.version.tree(Tree::Rows);
+        let mut active_level: Option<usize> = None;
+        for lvl in 0..rizzdb_lsm::LEVELS {
+            if !tree.level(lvl).is_empty() {
+                if active_level.is_some() {
+                    return None;
+                }
+                active_level = Some(lvl);
+            }
+        }
+        let Some(lvl) = active_level else {
+            return Some(Vec::new());
+        };
+        let runs = tree.level(lvl);
+        // Level 0 runs can overlap; only accept a single run at L0.
+        if lvl == 0 && runs.len() > 1 {
+            return None;
+        }
+        for run in runs {
+            let groups = run.groups();
+            if groups.is_empty() {
+                return None;
+            }
+            for g in groups {
+                if !g.clean
+                    || g.continues
+                    || g.continued
+                    || g.max_ts > ts
+                    || g.last_seq > u64::from(u32::MAX)
+                    || slots.iter().any(|&s| s >= usize::from(g.slots))
+                {
+                    return None;
+                }
+            }
+        }
+        Some(runs.to_vec())
+    }
+}
+
+/// Fills `out` with the `u32` document IDs (row sequences) of a clean format-2 group (`g.clean`
+/// and `g.last_seq <= u32::MAX`), reading no sequences chunk when the group is dense.
+pub(crate) fn clean_group_doc_ids(
+    run: &rizzdb_lsm::RunHandle,
+    g_idx: usize,
+    g: &rizzdb_lsm::group::GroupMeta,
+    out: &mut Vec<u32>,
+) -> Result<()> {
+    out.clear();
+    let n = g.puts as usize;
+    if n == 0 {
+        return Ok(());
+    }
+    if g.last_seq.saturating_sub(g.first_seq) + 1 == u64::from(g.puts) {
+        let start = g.first_seq as u32;
+        out.extend(start..start + g.puts);
+        return Ok(());
+    }
+    let chunk = run.chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Sequences)?;
+    let seqs = chunk
+        .keys()
+        .to_vec()
+        .map_err(|reason| Error::StorageCorrupted {
+            file: run.name().to_owned(),
+            offset: 0,
+            reason,
+        })?;
+    out.reserve(seqs.len());
+    for s in seqs {
+        out.push(s as u32);
+    }
+    Ok(())
+}

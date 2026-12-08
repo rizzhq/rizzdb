@@ -1222,6 +1222,16 @@ impl LsmStorage {
         self.0.can_bulk_load()
     }
 
+    /// Returns clean non-overlapping format-2 runs covering `slots` at `ts` when eligible for
+    /// direct shredded/dictionary bulk index builds (`ADR-0049`).
+    pub(crate) fn clean_column_runs_at(
+        &self,
+        ts: Timestamp,
+        slots: &[usize],
+    ) -> Option<Vec<std::sync::Arc<rizzdb_lsm::RunHandle>>> {
+        self.0.clean_column_runs_at(ts, slots)
+    }
+
     /// Streams `rows` into sorted deep-level `Tree::Rows` and `Tree::Keys` runs at `load_ts`.
     pub(crate) fn bulk_load_write(
         &self,

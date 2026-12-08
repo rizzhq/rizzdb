@@ -319,10 +319,94 @@ impl EngineInner {
         let cat = self.catalog_snapshot();
         let version = cat.catalog.catalog_version_at(ts);
         let table_def = cat.catalog.table_def(version, table)?.clone();
-        let reader = cat.table(table).reader.clone();
+        let tbl = cat.table(table).clone();
+        let reader = tbl.reader.clone();
         drop(cat);
-        let cols = [column];
+
         let mut idx = JsonBitmapIndex::new();
+        let slot = column.index();
+        if let Some(lsm) = tbl.storage()
+            && let Some(runs) = lsm.clean_column_runs_at(ts, &[slot])
+            && let Ok(slot_u16) = u16::try_from(slot)
+        {
+            let mut doc_ids: Vec<u32> = Vec::new();
+            let mut non_null_buf: Vec<u32> = Vec::new();
+            for run in runs {
+                for (g_idx, g) in run.groups().iter().enumerate() {
+                    crate::lsm::clean_group_doc_ids(&run, g_idx, g, &mut doc_ids)?;
+                    if doc_ids.is_empty() {
+                        continue;
+                    }
+                    idx.add_live_docs(&doc_ids);
+                    let chunk =
+                        run.chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Slot(slot_u16))?;
+                    let vc = chunk.slot();
+                    if let Some((subcols, residual)) = vc.shredded_parts() {
+                        let non_null_ids: &[u32] = if vc.has_nulls() {
+                            non_null_buf.clear();
+                            for (i, &id) in doc_ids.iter().enumerate() {
+                                if vc.is_valid(i) {
+                                    non_null_buf.push(id);
+                                }
+                            }
+                            &non_null_buf
+                        } else {
+                            &doc_ids
+                        };
+                        for sc in subcols {
+                            let col = sc.chunk.decode_all_column().map_err(|reason| {
+                                Error::StorageCorrupted {
+                                    file: run.name().to_owned(),
+                                    offset: 0,
+                                    reason,
+                                }
+                            })?;
+                            idx.insert_shredded_column(sc.path, &col, non_null_ids);
+                        }
+                        if let Some(res_vc) = residual {
+                            let res_col = res_vc.decode_all_column().map_err(|reason| {
+                                Error::StorageCorrupted {
+                                    file: run.name().to_owned(),
+                                    offset: 0,
+                                    reason,
+                                }
+                            })?;
+                            if let rizzdb_core::ColumnVec::Json(v) = res_col.data() {
+                                for ((j_val, &valid), &id) in v
+                                    .iter()
+                                    .zip(res_col.validity().iter())
+                                    .zip(non_null_ids.iter())
+                                {
+                                    if valid {
+                                        idx.insert_residual_json(id, j_val);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let col =
+                            vc.decode_all_column()
+                                .map_err(|reason| Error::StorageCorrupted {
+                                    file: run.name().to_owned(),
+                                    offset: 0,
+                                    reason,
+                                })?;
+                        if let rizzdb_core::ColumnVec::Json(v) = col.data() {
+                            for ((j_val, &valid), &id) in
+                                v.iter().zip(col.validity().iter()).zip(doc_ids.iter())
+                            {
+                                if valid {
+                                    idx.insert_residual_json(id, j_val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(idx);
+        }
+
+        let cols = [column];
         let mut cursor = reader.scan(
             ts,
             RowIdRange::all(),
@@ -339,14 +423,22 @@ impl EngineInner {
                 .into_batch()
                 .expect("a projected read gives a batch");
             let col = &batch.columns[0];
-            for (j, row_id) in batch.row_ids.iter().enumerate() {
-                if let Ok(doc_id) = u32::try_from(row_id.sequence) {
-                    let val = col.get(j);
-                    let json = match &val {
-                        Value::Json(j) => Some(j),
-                        _ => None,
-                    };
-                    idx.insert_doc_json(doc_id, json);
+            let validity = col.validity();
+            match col.data() {
+                rizzdb_core::ColumnVec::Json(v) => {
+                    for (j, row_id) in batch.row_ids.iter().enumerate() {
+                        if let Ok(doc_id) = u32::try_from(row_id.sequence) {
+                            let json = validity[j].then_some(&v[j]);
+                            idx.insert_doc_json(doc_id, json);
+                        }
+                    }
+                }
+                _ => {
+                    for row_id in &batch.row_ids {
+                        if let Ok(doc_id) = u32::try_from(row_id.sequence) {
+                            idx.insert_doc_json(doc_id, None);
+                        }
+                    }
                 }
             }
             if !chunk.more {

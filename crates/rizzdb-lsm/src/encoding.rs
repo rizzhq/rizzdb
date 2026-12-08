@@ -477,6 +477,18 @@ struct ShreddedSubcol {
     chunk: ValueChunk,
 }
 
+/// Borrowed view of one typed shredded subcolumn inside an [`Encoding::JsonShredded`] chunk
+/// (`ADR-0049`).
+#[derive(Clone, Copy, Debug)]
+pub struct ShreddedSubcolRef<'a> {
+    /// Canonical dot-separated JSON path.
+    pub path: &'a str,
+    /// Scalar data type of this subcolumn (`Bool`, `Int64`, `Float64`, or `Text`).
+    pub data_type: DataType,
+    /// Underlying encoded subcolumn chunk aligned to non-NULL parent JSON rows.
+    pub chunk: &'a ValueChunk,
+}
+
 /// The parsed data part of a value chunk.
 #[derive(Clone, Debug)]
 enum Data {
@@ -1693,6 +1705,49 @@ impl ValueChunk {
     /// Non-NULL slots.
     pub fn values(&self) -> usize {
         self.q
+    }
+
+    /// Whether this chunk contains any SQL NULL slots (`self.q < self.puts`).
+    pub fn has_nulls(&self) -> bool {
+        self.validity.is_some()
+    }
+
+    /// If this chunk uses [`Encoding::JsonShredded`], returns its typed subcolumns (aligned to
+    /// the `self.values()` non-NULL parent JSON positions) and optional residual JSON chunk
+    /// without reconstructing JSON strings (`ADR-0049`).
+    pub fn shredded_parts(&self) -> Option<(Vec<ShreddedSubcolRef<'_>>, Option<&ValueChunk>)> {
+        let Data::JsonShredded { subcols, residual } = &self.data else {
+            return None;
+        };
+        let parts = subcols
+            .iter()
+            .map(|sc| ShreddedSubcolRef {
+                path: sc.path.as_ref(),
+                data_type: sc.data_type,
+                chunk: &sc.chunk,
+            })
+            .collect();
+        Some((parts, residual.as_deref()))
+    }
+
+    /// Decodes all `self.len()` slots of this chunk into a [`Column`], preserving dictionary
+    /// encoding (`ColumnVec::Dict`) when this is a dictionary-encoded text chunk so callers can
+    /// operate directly on integer codes without copying strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption reason string if decoding fails any structural or value check.
+    pub fn decode_all_column(&self) -> Result<Column, String> {
+        let dict = self.text_dict()?;
+        let mut col = match &dict {
+            Some(d) => d.column(self.puts),
+            None => Column::with_capacity(self.spec.data_type, self.puts),
+        };
+        match &dict {
+            Some(d) => self.decode_codes(0..self.puts, d, &mut col, None)?,
+            None => self.decode_range(0..self.puts, &mut col, None)?,
+        }
+        Ok(col)
     }
 
     /// The chunk's bytes, CRC included.
