@@ -174,19 +174,26 @@ pub fn tokenize(text: &str, emit_parts: bool) -> Vec<String> {
 /// The same word always stems the same way, so an index and its queries agree; a query token is
 /// also expanded by prefix, so a partly typed word still finds the stemmed term.
 pub fn stem(t: &mut String) {
-    if t.len() < 4 || !t.bytes().all(|b| b.is_ascii_lowercase()) {
+    stem_tail(t, 0);
+}
+
+fn stem_tail(buf: &mut String, start: usize) {
+    let slice = &buf[start..];
+    if slice.len() < 4 || !slice.bytes().all(|b| b.is_ascii_lowercase()) {
         return;
     }
-    if t.ends_with("ies") && !t.ends_with("eies") && !t.ends_with("aies") {
-        t.truncate(t.len() - 3);
-        t.push('y');
+    if slice.ends_with("ies") && !slice.ends_with("eies") && !slice.ends_with("aies") {
+        buf.truncate(buf.len() - 3);
+        buf.push('y');
     } else if ["sses", "xes", "zes", "ches", "shes"]
         .iter()
-        .any(|e| t.ends_with(e))
+        .any(|e| slice.ends_with(e))
     {
-        t.truncate(t.len() - 2);
-    } else if t.ends_with('s') && !(t.ends_with("ss") || t.ends_with("us") || t.ends_with("is")) {
-        t.truncate(t.len() - 1);
+        buf.truncate(buf.len() - 2);
+    } else if slice.ends_with('s')
+        && !(slice.ends_with("ss") || slice.ends_with("us") || slice.ends_with("is"))
+    {
+        buf.truncate(buf.len() - 1);
     }
 }
 
@@ -306,6 +313,30 @@ impl PostingSet {
             }
             Self::Many(bm) => {
                 bm.insert(doc_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_sorted(&mut self, doc_id: u32) {
+        match self {
+            Self::One(existing) => {
+                if *existing != doc_id {
+                    let mut bm = RoaringBitmap::new();
+                    if *existing < doc_id {
+                        bm.push(*existing);
+                        bm.push(doc_id);
+                    } else {
+                        bm.push(doc_id);
+                        bm.push(*existing);
+                    }
+                    *self = Self::Many(bm);
+                }
+            }
+            Self::Many(bm) => {
+                if !bm.push(doc_id) {
+                    bm.insert(doc_id);
+                }
             }
         }
     }
@@ -764,6 +795,716 @@ impl<'a> BaseTermCursor<'a> {
     }
 }
 
+fn write_v3_header_and_doc_lengths<F: FnMut(&[u8]) -> Result<()>>(
+    w: &mut StreamWriter<'_, F>,
+    doc_lengths: &[u16],
+) -> Result<u64> {
+    // 1. Fixed 12-byte file header.
+    w.write_all(MAGIC_V3)?;
+    w.write_all(&FORMAT_VERSION.to_le_bytes())?;
+
+    // 2. Dense doc_lengths section with CRC32C.
+    let doc_lengths_offset = w.offset();
+    let mut dl_crc = 0u32;
+    for &dl in doc_lengths {
+        let b = dl.to_le_bytes();
+        dl_crc = crc32c::crc32c_append(dl_crc, &b);
+        w.write_all(&b)?;
+    }
+    w.write_all(&dl_crc.to_le_bytes())?;
+    Ok(doc_lengths_offset)
+}
+
+fn flush_dict_block_entries<'a, F: FnMut(&[u8]) -> Result<()>>(
+    w: &mut StreamWriter<'_, F>,
+    entries: impl ExactSizeIterator<Item = (&'a str, DiskPostingRef, Option<DiskPostingRef>)>,
+    blk: &mut Vec<u8>,
+    sparse: &mut Vec<SparseBlockRef>,
+) -> Result<()> {
+    let count = entries.len();
+    if count == 0 {
+        return Ok(());
+    }
+    let block_off = w.offset();
+    blk.clear();
+    blk.extend_from_slice(&(count as u16).to_le_bytes());
+    let mut first_term: Option<Box<str>> = None;
+    let mut prev: &[u8] = &[];
+    for (term, all, title) in entries {
+        if first_term.is_none() {
+            first_term = Some(Box::from(term));
+        }
+        let tb = term.as_bytes();
+        let shared = prev
+            .iter()
+            .zip(tb.iter())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(u16::MAX as usize);
+        let suffix = &tb[shared..];
+        blk.extend_from_slice(&(shared as u16).to_le_bytes());
+        blk.extend_from_slice(&(suffix.len() as u16).to_le_bytes());
+        blk.extend_from_slice(suffix);
+
+        let mut flags = 0u8;
+        if matches!(all, DiskPostingRef::Singleton(_)) {
+            flags |= 0x01;
+        }
+        if let Some(t) = title {
+            flags |= 0x02;
+            if matches!(t, DiskPostingRef::Singleton(_)) {
+                flags |= 0x04;
+            }
+        }
+        blk.push(flags);
+        match all {
+            DiskPostingRef::Singleton(id) => blk.extend_from_slice(&id.to_le_bytes()),
+            DiskPostingRef::Range { df, offset, len } => {
+                blk.extend_from_slice(&df.to_le_bytes());
+                blk.extend_from_slice(&offset.to_le_bytes());
+                blk.extend_from_slice(&len.to_le_bytes());
+            }
+        }
+        if let Some(t) = title {
+            match t {
+                DiskPostingRef::Singleton(id) => blk.extend_from_slice(&id.to_le_bytes()),
+                DiskPostingRef::Range { df, offset, len } => {
+                    blk.extend_from_slice(&df.to_le_bytes());
+                    blk.extend_from_slice(&offset.to_le_bytes());
+                    blk.extend_from_slice(&len.to_le_bytes());
+                }
+            }
+        }
+        prev = tb;
+    }
+    let crc = crc32c::crc32c(blk);
+    blk.extend_from_slice(&crc.to_le_bytes());
+    let block_len = blk.len() as u32;
+    w.write_all(blk)?;
+    sparse.push(SparseBlockRef {
+        first_term: first_term.expect("count > 0"),
+        block_off,
+        block_len,
+    });
+    Ok(())
+}
+
+fn flush_dict_block<F: FnMut(&[u8]) -> Result<()>>(
+    w: &mut StreamWriter<'_, F>,
+    pending: &mut Vec<DictEntry>,
+    sparse: &mut Vec<SparseBlockRef>,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut blk = Vec::with_capacity(pending.len() * 24 + 8);
+    flush_dict_block_entries(
+        w,
+        pending.iter().map(|e| (&*e.term, e.all, e.title)),
+        &mut blk,
+        sparse,
+    )?;
+    pending.clear();
+    Ok(())
+}
+
+fn write_posting_bm_buf<F: FnMut(&[u8]) -> Result<()>>(
+    w: &mut StreamWriter<'_, F>,
+    bm: &RoaringBitmap,
+    tmp: &mut Vec<u8>,
+) -> Result<Option<DiskPostingRef>> {
+    let n = bm.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    if n == 1
+        && let Some(only) = bm.iter().next()
+    {
+        return Ok(Some(DiskPostingRef::Singleton(only)));
+    }
+    tmp.clear();
+    let _ = bm.serialize_into(&mut *tmp);
+    let offset = w.offset();
+    let len = tmp.len() as u32;
+    let crc = crc32c::crc32c(tmp);
+    w.write_all(tmp)?;
+    w.write_all(&crc.to_le_bytes())?;
+    Ok(Some(DiskPostingRef::Range {
+        df: n.min(u64::from(u32::MAX)) as u32,
+        offset,
+        len,
+    }))
+}
+
+fn write_posting_bm<F: FnMut(&[u8]) -> Result<()>>(
+    w: &mut StreamWriter<'_, F>,
+    bm: &RoaringBitmap,
+) -> Result<Option<DiskPostingRef>> {
+    let mut tmp = Vec::with_capacity(bm.serialized_size());
+    write_posting_bm_buf(w, bm, &mut tmp)
+}
+
+fn write_posting_set_buf<F: FnMut(&[u8]) -> Result<()>>(
+    w: &mut StreamWriter<'_, F>,
+    ps: &PostingSet,
+    tmp: &mut Vec<u8>,
+) -> Result<Option<DiskPostingRef>> {
+    match ps {
+        PostingSet::One(id) => Ok(Some(DiskPostingRef::Singleton(*id))),
+        PostingSet::Many(bm) => write_posting_bm_buf(w, bm, tmp),
+    }
+}
+
+fn write_posting_set<F: FnMut(&[u8]) -> Result<()>>(
+    w: &mut StreamWriter<'_, F>,
+    ps: &PostingSet,
+) -> Result<Option<DiskPostingRef>> {
+    let mut tmp = Vec::new();
+    write_posting_set_buf(w, ps, &mut tmp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_v3_sparse_and_footer<F: FnMut(&[u8]) -> Result<()>>(
+    w: &mut StreamWriter<'_, F>,
+    persisted_ts: u64,
+    doc_count: u64,
+    total_doc_len: u64,
+    doc_lengths_len: u32,
+    doc_lengths_offset: u64,
+    vocab_size: u32,
+    sparse_index: &[SparseBlockRef],
+) -> Result<()> {
+    // 4. Sparse dictionary index with CRC32C.
+    let dict_index_offset = w.offset();
+    let dict_block_count = sparse_index.len() as u32;
+    let mut idx_crc = 0u32;
+    for b in sparse_index {
+        let tb = b.first_term.as_bytes();
+        let tlen = (tb.len() as u16).to_le_bytes();
+        let off = b.block_off.to_le_bytes();
+        let len = b.block_len.to_le_bytes();
+        idx_crc = crc32c::crc32c_append(idx_crc, &tlen);
+        idx_crc = crc32c::crc32c_append(idx_crc, tb);
+        idx_crc = crc32c::crc32c_append(idx_crc, &off);
+        idx_crc = crc32c::crc32c_append(idx_crc, &len);
+        w.write_all(&tlen)?;
+        w.write_all(tb)?;
+        w.write_all(&off)?;
+        w.write_all(&len)?;
+    }
+    w.write_all(&idx_crc.to_le_bytes())?;
+    let dict_index_len = (w.offset() - dict_index_offset) as u32;
+
+    // 5. Fixed 76-byte CRC32C-checked footer.
+    let mut footer = [0u8; FOOTER_LEN];
+    footer[0..8].copy_from_slice(&persisted_ts.to_le_bytes());
+    footer[8..16].copy_from_slice(&doc_count.to_le_bytes());
+    footer[16..24].copy_from_slice(&total_doc_len.to_le_bytes());
+    footer[24..28].copy_from_slice(&doc_lengths_len.to_le_bytes());
+    footer[28..36].copy_from_slice(&doc_lengths_offset.to_le_bytes());
+    footer[36..40].copy_from_slice(&vocab_size.to_le_bytes());
+    footer[40..44].copy_from_slice(&dict_block_count.to_le_bytes());
+    footer[44..52].copy_from_slice(&dict_index_offset.to_le_bytes());
+    footer[52..56].copy_from_slice(&dict_index_len.to_le_bytes());
+    footer[56..64].copy_from_slice(MAGIC_V3);
+    footer[64..68].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    // [68..72] reserved = 0
+    let f_crc = crc32c::crc32c(&footer[..72]);
+    footer[72..76].copy_from_slice(&f_crc.to_le_bytes());
+    w.write_all(&footer)?;
+    w.flush()
+}
+
+/// Fast deterministic 32-bit hash with full avalanche (including on sequential ASCII suffixes
+/// such as `sku-00000001`).
+#[inline]
+fn hash_term32(bytes: &[u8]) -> u32 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        i += 8;
+    }
+    if i + 4 <= bytes.len() {
+        let word = u64::from(u32::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+        ]));
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        i += 4;
+    }
+    while i < bytes.len() {
+        h = (h.rotate_left(5) ^ u64::from(bytes[i])).wrapping_mul(K);
+        i += 1;
+    }
+    // SplitMix64 finalizer so low and high bits both have full entropy.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h ^ (h >> 32)) as u32
+}
+
+/// First 8 UTF-8 bytes packed big-endian (zero-padded on the right) as an order-preserving
+/// sort prefix key for lexicographic term sorting.
+#[inline]
+fn prefix_key8(bytes: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    let n = bytes.len().min(8);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    u64::from_be_bytes(buf)
+}
+
+/// Reusable tokenization scratch buffers so bulk indexing performs zero heap allocations per
+/// document.
+#[derive(Default)]
+struct TokenizeScratch {
+    tok_buf: String,
+    compound: String,
+    parts_buf: String,
+    part_ranges: Vec<(usize, usize)>,
+    /// `(hash32, start, end, is_title)` spans into `tok_buf`.
+    doc_tokens: Vec<(u32, u32, u32, bool)>,
+}
+
+impl TokenizeScratch {
+    fn clear(&mut self) {
+        self.tok_buf.clear();
+        self.doc_tokens.clear();
+    }
+
+    #[inline]
+    fn push_stemmed(&mut self, start: usize, is_title: bool) {
+        stem_tail(&mut self.tok_buf, start);
+        let end = self.tok_buf.len();
+        let h = hash_term32(&self.tok_buf.as_bytes()[start..end]);
+        self.doc_tokens
+            .push((h, start as u32, end as u32, is_title));
+    }
+
+    fn flush_word(&mut self, cur_start: &mut usize, is_title: bool) {
+        if self.parts_buf.len() > *cur_start {
+            self.part_ranges.push((*cur_start, self.parts_buf.len()));
+        }
+        if self.part_ranges.is_empty() {
+            self.compound.clear();
+            self.parts_buf.clear();
+            *cur_start = 0;
+            return;
+        }
+        if self.part_ranges.len() == 1 {
+            let (a, b) = self.part_ranges[0];
+            let start = self.tok_buf.len();
+            self.tok_buf.push_str(&self.parts_buf[a..b]);
+            self.push_stemmed(start, is_title);
+        } else {
+            for idx in 0..self.part_ranges.len() {
+                let (a, b) = self.part_ranges[idx];
+                let start = self.tok_buf.len();
+                self.tok_buf.push_str(&self.parts_buf[a..b]);
+                self.push_stemmed(start, is_title);
+            }
+            if !self.compound.is_empty() {
+                let start = self.tok_buf.len();
+                self.tok_buf.push_str(&self.compound);
+                self.push_stemmed(start, is_title);
+            }
+        }
+        self.compound.clear();
+        self.parts_buf.clear();
+        self.part_ranges.clear();
+        *cur_start = 0;
+    }
+
+    /// Tokenizes `text` identically to [`tokenize`] with `emit_parts = true`, appending
+    /// `(hash32, start, end, is_title)` spans into `self.doc_tokens` over `self.tok_buf`.
+    fn tokenize_field(&mut self, text: &str, is_title: bool) {
+        self.compound.clear();
+        self.parts_buf.clear();
+        self.part_ranges.clear();
+        let mut cur_start = 0usize;
+
+        if text.is_ascii() {
+            for &b in text.as_bytes() {
+                if b.is_ascii_alphanumeric() {
+                    let fc = b.to_ascii_lowercase() as char;
+                    self.parts_buf.push(fc);
+                    self.compound.push(fc);
+                } else if b == b'-' {
+                    if self.parts_buf.len() > cur_start {
+                        self.part_ranges.push((cur_start, self.parts_buf.len()));
+                        cur_start = self.parts_buf.len();
+                    }
+                } else if !self.parts_buf.is_empty() || !self.part_ranges.is_empty() {
+                    self.flush_word(&mut cur_start, is_title);
+                }
+            }
+        } else {
+            for ch in text.chars() {
+                if let Some(fc) = fold_char(ch) {
+                    self.parts_buf.push(fc);
+                    self.compound.push(fc);
+                } else if ch == '-' || ch == '–' || ch == '—' {
+                    if self.parts_buf.len() > cur_start {
+                        self.part_ranges.push((cur_start, self.parts_buf.len()));
+                        cur_start = self.parts_buf.len();
+                    }
+                } else if !self.parts_buf.is_empty() || !self.part_ranges.is_empty() {
+                    self.flush_word(&mut cur_start, is_title);
+                }
+            }
+        }
+        if !self.parts_buf.is_empty() || !self.part_ranges.is_empty() {
+            self.flush_word(&mut cur_start, is_title);
+        }
+    }
+}
+
+/// Compact 16-byte per-term posting staging inside [`FtsBulkBuilder`]: singleton terms (such as
+/// unique SKUs) stay inline without allocating a `RoaringBitmap` or a second map entry.
+enum BulkPostings {
+    BothOne(u32),
+    BodyOne(u32),
+    General(Box<(PostingSet, Option<PostingSet>)>),
+}
+
+impl BulkPostings {
+    #[inline]
+    fn add(&mut self, doc_id: u32, is_title: bool) {
+        match self {
+            Self::BothOne(prev) => {
+                if *prev != doc_id {
+                    let mut all = PostingSet::One(*prev);
+                    all.insert_sorted(doc_id);
+                    let mut title = PostingSet::One(*prev);
+                    if is_title {
+                        title.insert_sorted(doc_id);
+                    }
+                    *self = Self::General(Box::new((all, Some(title))));
+                }
+            }
+            Self::BodyOne(prev) => {
+                if *prev == doc_id {
+                    if is_title {
+                        *self = Self::BothOne(doc_id);
+                    }
+                } else {
+                    let mut all = PostingSet::One(*prev);
+                    all.insert_sorted(doc_id);
+                    let title = is_title.then_some(PostingSet::One(doc_id));
+                    *self = Self::General(Box::new((all, title)));
+                }
+            }
+            Self::General(pair) => {
+                pair.0.insert_sorted(doc_id);
+                if is_title {
+                    match &mut pair.1 {
+                        Some(tps) => tps.insert_sorted(doc_id),
+                        None => pair.1 = Some(PostingSet::One(doc_id)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+const EMPTY_BUCKET: u32 = u32::MAX;
+
+struct TermEntry {
+    postings: BulkPostings,
+    off: u32,
+    len: u32,
+}
+
+/// Arena-backed open-addressed hash table mapping unique UTF-8 terms to [`BulkPostings`] with
+/// zero per-term `Box<str>` heap allocations and single-probe insert.
+#[derive(Default)]
+struct BulkTermTable {
+    arena: String,
+    entries: Vec<TermEntry>,
+    hashes: Vec<u32>,
+    buckets: Vec<u32>,
+}
+
+impl BulkTermTable {
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = (self.buckets.len() * 2).max(1024);
+        let mask = new_cap - 1;
+        let mut new_buckets = vec![EMPTY_BUCKET; new_cap];
+        for (id, &h) in self.hashes.iter().enumerate() {
+            let mut slot = (h as usize) & mask;
+            while new_buckets[slot] != EMPTY_BUCKET {
+                slot = (slot + 1) & mask;
+            }
+            new_buckets[slot] = id as u32;
+        }
+        self.buckets = new_buckets;
+    }
+
+    #[inline]
+    fn add(&mut self, h: u32, tok: &str, doc_id: u32, is_title: bool) {
+        // Keep load factor <= 0.65 so average probe distance stays near 1.
+        if (self.entries.len() + 1) * 20 >= self.buckets.len() * 13 {
+            self.grow();
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let id = self.buckets[slot];
+            if id == EMPTY_BUCKET {
+                let new_id = self.entries.len() as u32;
+                let off = u32::try_from(self.arena.len()).expect("FTS term arena exceeds 4 GiB");
+                let len = u32::try_from(tok.len()).expect("FTS term exceeds 4 GiB");
+                self.arena.push_str(tok);
+                let postings = if is_title {
+                    BulkPostings::BothOne(doc_id)
+                } else {
+                    BulkPostings::BodyOne(doc_id)
+                };
+                self.entries.push(TermEntry { postings, off, len });
+                self.hashes.push(h);
+                self.buckets[slot] = new_id;
+                return;
+            }
+            let idx = id as usize;
+            if self.hashes[idx] == h {
+                let e = &self.entries[idx];
+                let start = e.off as usize;
+                if &self.arena[start..start + e.len as usize] == tok {
+                    self.entries[idx].postings.add(doc_id, is_title);
+                    return;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+/// Fast single-pass bulk builder for [`FtsIndex`] over unique snapshot documents.
+///
+/// Stages postings in a single arena-backed hash table with reusable tokenization buffers (zero
+/// per-document `HashSet` / `Vec<String>` and zero per-term `Box<str>` allocations) and streams
+/// directly to format v3 (`RZFTS003`) via one prefix-keyed sort at finish without constructing
+/// two giant `BTreeMap`s.
+#[derive(Default)]
+pub struct FtsBulkBuilder {
+    terms: BulkTermTable,
+    doc_lengths: Vec<u16>,
+    doc_count: u64,
+    total_doc_len: u64,
+    scratch: TokenizeScratch,
+}
+
+impl FtsBulkBuilder {
+    /// Creates an empty bulk builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Indexes one unique snapshot document `doc_id` with `title` (2× BM25 boost) and `body`.
+    pub fn add_doc(&mut self, doc_id: u32, title: &str, body: &str) {
+        self.scratch.clear();
+        self.scratch.tokenize_field(title, true);
+        self.scratch.tokenize_field(body, false);
+
+        // Sort tokens by `(hash32, slice, !is_title)` so hash compares resolve almost every
+        // comparison without touching `tok_buf`, identical tokens become adjacent with
+        // `is_title = true` first, and each unique token is probed once with its precomputed hash.
+        let tok_buf = &self.scratch.tok_buf;
+        self.scratch.doc_tokens.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| {
+                    tok_buf[a.1 as usize..a.2 as usize].cmp(&tok_buf[b.1 as usize..b.2 as usize])
+                })
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        self.scratch.doc_tokens.dedup_by(|later, earlier| {
+            later.0 == earlier.0
+                && tok_buf[later.1 as usize..later.2 as usize]
+                    == tok_buf[earlier.1 as usize..earlier.2 as usize]
+        });
+
+        for &(h, s, e, is_title) in &self.scratch.doc_tokens {
+            let tok = &tok_buf[s as usize..e as usize];
+            self.terms.add(h, tok, doc_id, is_title);
+        }
+
+        let dl = (self.scratch.doc_tokens.len().max(1)).min(u16::MAX as usize) as u16;
+        let idx = doc_id as usize;
+        if idx >= self.doc_lengths.len() {
+            self.doc_lengths.resize(idx + 1, 0);
+        }
+        self.doc_lengths[idx] = dl;
+        self.doc_count += 1;
+        self.total_doc_len += u64::from(dl);
+    }
+
+    /// Streams this bulk-built index and its `persisted_ts` directly into a format v3
+    /// (`RZFTS003`) byte sink, consuming the builder so staging memory is freed on return.
+    ///
+    /// # Errors
+    ///
+    /// Propagates sink I/O errors.
+    pub fn write_with_ts<F>(self, persisted_ts: u64, mut sink: F) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let mut w = StreamWriter::new(&mut sink);
+        let doc_lengths_offset = write_v3_header_and_doc_lengths(&mut w, &self.doc_lengths)?;
+
+        // Free hash buckets and hashes before allocating the sort index to keep peak RSS low.
+        let BulkTermTable {
+            arena,
+            entries,
+            hashes,
+            buckets,
+        } = self.terms;
+        drop(hashes);
+        drop(buckets);
+
+        let mut order: Vec<(u64, u32)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let s = e.off as usize;
+                let pk = prefix_key8(&arena.as_bytes()[s..s + e.len as usize]);
+                (pk, i as u32)
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                let ea = &entries[a.1 as usize];
+                let eb = &entries[b.1 as usize];
+                let sa = &arena.as_bytes()[ea.off as usize..ea.off as usize + ea.len as usize];
+                let sb = &arena.as_bytes()[eb.off as usize..eb.off as usize + eb.len as usize];
+                sa.cmp(sb)
+            })
+        });
+
+        let mut vocab_size: u32 = 0;
+        let mut sparse_index: Vec<SparseBlockRef> = Vec::new();
+        let mut pending: Vec<(&str, DiskPostingRef, Option<DiskPostingRef>)> =
+            Vec::with_capacity(DICT_BLOCK_TERMS);
+        let mut blk_buf: Vec<u8> = Vec::with_capacity(DICT_BLOCK_TERMS * 24 + 8);
+        let mut bm_buf: Vec<u8> = Vec::new();
+
+        for (_, id) in order {
+            let entry = &entries[id as usize];
+            let term = &arena[entry.off as usize..entry.off as usize + entry.len as usize];
+            let (all_ref, title_ref) = match &entry.postings {
+                BulkPostings::BothOne(doc) => (
+                    Some(DiskPostingRef::Singleton(*doc)),
+                    Some(DiskPostingRef::Singleton(*doc)),
+                ),
+                BulkPostings::BodyOne(doc) => (Some(DiskPostingRef::Singleton(*doc)), None),
+                BulkPostings::General(pair) => {
+                    let a = write_posting_set_buf(&mut w, &pair.0, &mut bm_buf)?;
+                    let t = match pair.1 {
+                        Some(ref tps) => write_posting_set_buf(&mut w, tps, &mut bm_buf)?,
+                        None => None,
+                    };
+                    (a, t)
+                }
+            };
+            if let Some(all) = all_ref {
+                vocab_size += 1;
+                pending.push((term, all, title_ref));
+                if pending.len() >= DICT_BLOCK_TERMS {
+                    flush_dict_block_entries(
+                        &mut w,
+                        pending.iter().copied(),
+                        &mut blk_buf,
+                        &mut sparse_index,
+                    )?;
+                    pending.clear();
+                }
+            }
+        }
+        if !pending.is_empty() {
+            flush_dict_block_entries(
+                &mut w,
+                pending.iter().copied(),
+                &mut blk_buf,
+                &mut sparse_index,
+            )?;
+            pending.clear();
+        }
+
+        write_v3_sparse_and_footer(
+            &mut w,
+            persisted_ts,
+            self.doc_count,
+            self.total_doc_len,
+            self.doc_lengths.len() as u32,
+            doc_lengths_offset,
+            vocab_size,
+            &sparse_index,
+        )
+    }
+
+    /// Encodes this bulk-built index into a format v3 (`RZFTS003`) byte buffer.
+    pub fn encode_with_ts(self, persisted_ts: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let _ = self.write_with_ts(persisted_ts, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        });
+        out
+    }
+
+    /// Converts this builder into an in-memory [`FtsIndex`] (used only as a fallback when no
+    /// disk reader is available).
+    pub fn into_index(self) -> FtsIndex {
+        let mut postings = BTreeMap::new();
+        let mut title_postings = BTreeMap::new();
+        let arena = &self.terms.arena;
+        for entry in self.terms.entries {
+            let term: Box<str> =
+                Box::from(&arena[entry.off as usize..entry.off as usize + entry.len as usize]);
+            match entry.postings {
+                BulkPostings::BothOne(id) => {
+                    title_postings.insert(term.clone(), PostingSet::One(id));
+                    postings.insert(term, PostingSet::One(id));
+                }
+                BulkPostings::BodyOne(id) => {
+                    postings.insert(term, PostingSet::One(id));
+                }
+                BulkPostings::General(pair) => {
+                    let (all_ps, title_ps) = *pair;
+                    if let Some(tps) = title_ps {
+                        title_postings.insert(term.clone(), tps);
+                    }
+                    postings.insert(term, all_ps);
+                }
+            }
+        }
+        FtsIndex {
+            base: None,
+            postings,
+            title_postings,
+            tombstones: RoaringBitmap::new(),
+            doc_lengths: self.doc_lengths,
+            doc_count: self.doc_count,
+            total_doc_len: self.total_doc_len,
+        }
+    }
+}
+
 /// Compact hybrid inverted roaring-bitmap Full-Text Search index: an optional lazy disk-backed
 /// base segment (`RZFTS003`) overlaid with a small in-memory delta and tombstone bitmap for
 /// recent commits.
@@ -912,20 +1653,7 @@ impl FtsIndex {
         F: FnMut(&[u8]) -> Result<()>,
     {
         let mut w = StreamWriter::new(&mut sink);
-
-        // 1. Fixed 12-byte file header.
-        w.write_all(MAGIC_V3)?;
-        w.write_all(&FORMAT_VERSION.to_le_bytes())?;
-
-        // 2. Dense doc_lengths section with CRC32C.
-        let doc_lengths_offset = w.offset();
-        let mut dl_crc = 0u32;
-        for &dl in &self.doc_lengths {
-            let b = dl.to_le_bytes();
-            dl_crc = crc32c::crc32c_append(dl_crc, &b);
-            w.write_all(&b)?;
-        }
-        w.write_all(&dl_crc.to_le_bytes())?;
+        let doc_lengths_offset = write_v3_header_and_doc_lengths(&mut w, &self.doc_lengths)?;
 
         // 3. Streaming 2-way merge of base disk segment (minus tombstones) and live delta.
         let mut base_cur = self.base.as_deref().map(BaseTermCursor::new);
@@ -938,108 +1666,6 @@ impl FtsIndex {
         let mut vocab_size: u32 = 0;
         let mut sparse_index: Vec<SparseBlockRef> = Vec::new();
         let mut pending_block: Vec<DictEntry> = Vec::with_capacity(DICT_BLOCK_TERMS);
-
-        let flush_block = |w: &mut StreamWriter<'_, F>,
-                           pending: &mut Vec<DictEntry>,
-                           sparse: &mut Vec<SparseBlockRef>|
-         -> Result<()> {
-            if pending.is_empty() {
-                return Ok(());
-            }
-            let block_off = w.offset();
-            let first_term = pending[0].term.clone();
-            let mut blk = Vec::with_capacity(pending.len() * 24 + 8);
-            blk.extend_from_slice(&(pending.len() as u16).to_le_bytes());
-            let mut prev: &[u8] = &[];
-            for e in pending.iter() {
-                let tb = e.term.as_bytes();
-                let shared = prev
-                    .iter()
-                    .zip(tb.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count()
-                    .min(u16::MAX as usize);
-                let suffix = &tb[shared..];
-                blk.extend_from_slice(&(shared as u16).to_le_bytes());
-                blk.extend_from_slice(&(suffix.len() as u16).to_le_bytes());
-                blk.extend_from_slice(suffix);
-
-                let mut flags = 0u8;
-                if matches!(e.all, DiskPostingRef::Singleton(_)) {
-                    flags |= 0x01;
-                }
-                if let Some(t) = e.title {
-                    flags |= 0x02;
-                    if matches!(t, DiskPostingRef::Singleton(_)) {
-                        flags |= 0x04;
-                    }
-                }
-                blk.push(flags);
-                match e.all {
-                    DiskPostingRef::Singleton(id) => blk.extend_from_slice(&id.to_le_bytes()),
-                    DiskPostingRef::Range { df, offset, len } => {
-                        blk.extend_from_slice(&df.to_le_bytes());
-                        blk.extend_from_slice(&offset.to_le_bytes());
-                        blk.extend_from_slice(&len.to_le_bytes());
-                    }
-                }
-                if let Some(t) = e.title {
-                    match t {
-                        DiskPostingRef::Singleton(id) => blk.extend_from_slice(&id.to_le_bytes()),
-                        DiskPostingRef::Range { df, offset, len } => {
-                            blk.extend_from_slice(&df.to_le_bytes());
-                            blk.extend_from_slice(&offset.to_le_bytes());
-                            blk.extend_from_slice(&len.to_le_bytes());
-                        }
-                    }
-                }
-                prev = tb;
-            }
-            let crc = crc32c::crc32c(&blk);
-            blk.extend_from_slice(&crc.to_le_bytes());
-            let block_len = blk.len() as u32;
-            w.write_all(&blk)?;
-            sparse.push(SparseBlockRef {
-                first_term,
-                block_off,
-                block_len,
-            });
-            pending.clear();
-            Ok(())
-        };
-
-        let write_posting_bm =
-            |w: &mut StreamWriter<'_, F>, bm: &RoaringBitmap| -> Result<Option<DiskPostingRef>> {
-                let n = bm.len();
-                if n == 0 {
-                    return Ok(None);
-                }
-                if n == 1
-                    && let Some(only) = bm.iter().next()
-                {
-                    return Ok(Some(DiskPostingRef::Singleton(only)));
-                }
-                let mut tmp = Vec::with_capacity(bm.serialized_size());
-                let _ = bm.serialize_into(&mut tmp);
-                let offset = w.offset();
-                let len = tmp.len() as u32;
-                let crc = crc32c::crc32c(&tmp);
-                w.write_all(&tmp)?;
-                w.write_all(&crc.to_le_bytes())?;
-                Ok(Some(DiskPostingRef::Range {
-                    df: n.min(u64::from(u32::MAX)) as u32,
-                    offset,
-                    len,
-                }))
-            };
-
-        let write_posting_set =
-            |w: &mut StreamWriter<'_, F>, ps: &PostingSet| -> Result<Option<DiskPostingRef>> {
-                match ps {
-                    PostingSet::One(id) => Ok(Some(DiskPostingRef::Singleton(*id))),
-                    PostingSet::Many(bm) => write_posting_bm(w, bm),
-                }
-            };
 
         loop {
             enum Pick {
@@ -1149,51 +1775,22 @@ impl FtsIndex {
                 vocab_size += 1;
                 pending_block.push(entry);
                 if pending_block.len() >= DICT_BLOCK_TERMS {
-                    flush_block(&mut w, &mut pending_block, &mut sparse_index)?;
+                    flush_dict_block(&mut w, &mut pending_block, &mut sparse_index)?;
                 }
             }
         }
-        flush_block(&mut w, &mut pending_block, &mut sparse_index)?;
+        flush_dict_block(&mut w, &mut pending_block, &mut sparse_index)?;
 
-        // 4. Sparse dictionary index with CRC32C.
-        let dict_index_offset = w.offset();
-        let dict_block_count = sparse_index.len() as u32;
-        let mut idx_crc = 0u32;
-        for b in &sparse_index {
-            let tb = b.first_term.as_bytes();
-            let tlen = (tb.len() as u16).to_le_bytes();
-            let off = b.block_off.to_le_bytes();
-            let len = b.block_len.to_le_bytes();
-            idx_crc = crc32c::crc32c_append(idx_crc, &tlen);
-            idx_crc = crc32c::crc32c_append(idx_crc, tb);
-            idx_crc = crc32c::crc32c_append(idx_crc, &off);
-            idx_crc = crc32c::crc32c_append(idx_crc, &len);
-            w.write_all(&tlen)?;
-            w.write_all(tb)?;
-            w.write_all(&off)?;
-            w.write_all(&len)?;
-        }
-        w.write_all(&idx_crc.to_le_bytes())?;
-        let dict_index_len = (w.offset() - dict_index_offset) as u32;
-
-        // 5. Fixed 76-byte CRC32C-checked footer.
-        let mut footer = [0u8; FOOTER_LEN];
-        footer[0..8].copy_from_slice(&persisted_ts.to_le_bytes());
-        footer[8..16].copy_from_slice(&self.doc_count.to_le_bytes());
-        footer[16..24].copy_from_slice(&self.total_doc_len.to_le_bytes());
-        footer[24..28].copy_from_slice(&(self.doc_lengths.len() as u32).to_le_bytes());
-        footer[28..36].copy_from_slice(&doc_lengths_offset.to_le_bytes());
-        footer[36..40].copy_from_slice(&vocab_size.to_le_bytes());
-        footer[40..44].copy_from_slice(&dict_block_count.to_le_bytes());
-        footer[44..52].copy_from_slice(&dict_index_offset.to_le_bytes());
-        footer[52..56].copy_from_slice(&dict_index_len.to_le_bytes());
-        footer[56..64].copy_from_slice(MAGIC_V3);
-        footer[64..68].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        // [68..72] reserved = 0
-        let f_crc = crc32c::crc32c(&footer[..72]);
-        footer[72..76].copy_from_slice(&f_crc.to_le_bytes());
-        w.write_all(&footer)?;
-        w.flush()
+        write_v3_sparse_and_footer(
+            &mut w,
+            persisted_ts,
+            self.doc_count,
+            self.total_doc_len,
+            self.doc_lengths.len() as u32,
+            doc_lengths_offset,
+            vocab_size,
+            &sparse_index,
+        )
     }
 
     /// Encodes this [`FtsIndex`] and its covered `persisted_ts` into a self-describing,
@@ -2107,5 +2704,58 @@ mod tests {
         assert_eq!(reopened.search("oled", None, 10).total_hits, 599);
         assert!(!reopened.search("aether", None, 10).matched.contains(4242));
         assert_eq!(reopened.search("RZ-09-006001", None, 5).total_hits, 1);
+    }
+
+    #[test]
+    fn bulk_builder_produces_byte_identical_v3_and_search_results() {
+        // Empty index parity.
+        assert_eq!(
+            FtsBulkBuilder::new().encode_with_ts(0),
+            FtsIndex::new().encode_with_ts(0),
+            "empty FtsBulkBuilder must match empty FtsIndex"
+        );
+
+        let mut inc = FtsIndex::new();
+        let mut bulk = FtsBulkBuilder::new();
+        // Mix out-of-order doc IDs, diacritics, hyphen compounds, duplicate tokens, and empty docs.
+        let docs: &[(u32, &str, &str)] = &[
+            (
+                12,
+                "Wi-Fi–Ready Monitor",
+                "QD-OLED 32\" ultrawide glasses bus axis",
+            ),
+            (
+                1,
+                "RZ-01-000001 NordTech Pro Book",
+                "Wi-Fi 7 USB-C Laptops OLED batteries 2.5\" SATA",
+            ),
+            (
+                2,
+                "RZ-02-000002 Aether Studio",
+                "Černý řidič -- Pro-Grade headphones USB-C",
+            ),
+            (3, "RZ-01-000003", "NordTech Pro Pro Book switches"),
+            (7, "", ""),
+            (5, "NordTech USB-C", "Pro Book ultrawide"),
+        ];
+        for &(id, title, body) in docs {
+            inc.insert_doc(id, title, body);
+            bulk.add_doc(id, title, body);
+        }
+        // Add 1,500 sequential SKUs sharing an 8-byte prefix (`sku00000...`) to exercise
+        // BulkTermTable::grow(), prefix_key8 tie-breaking, and multi-block v3 streaming.
+        for i in 100u32..1_600 {
+            let title = format!("SKU00000-{i:06} Brand{}", i % 17);
+            let body = format!("Series-{} {} GB Wi-Fi", i % 31, (i % 4 + 1) * 16);
+            inc.insert_doc(i, &title, &body);
+            bulk.add_doc(i, &title, &body);
+        }
+
+        let inc_bytes = inc.encode_with_ts(42);
+        let bulk_bytes = bulk.encode_with_ts(42);
+        assert_eq!(
+            bulk_bytes, inc_bytes,
+            "FtsBulkBuilder v3 bytes must be byte-for-byte identical to FtsIndex"
+        );
     }
 }
