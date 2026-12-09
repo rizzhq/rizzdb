@@ -972,17 +972,18 @@ impl EngineInner {
     /// Bulk-loads `rows` into `table`, returning the number of rows loaded.
     ///
     /// When `table` is an empty LSM or column-primary table with storage active, no indexes on
-    /// `table`, and no persisted derived bitmap entries in the manifest, rows are validated and
-    /// streamed directly into sorted deep-level (`LEVELS - 1`) `Tree::Rows` and `Tree::Keys` runs
-    /// and installed atomically through the manifest (skipping WAL row frames, memtable inserts,
-    /// L0 flushes, and L0→L1 compaction) while preserving full crash atomicity and MVCC snapshot
-    /// isolation. Otherwise falls back to batched transactions of 5,000 rows each.
+    /// `table`, no persisted derived bitmap entries in the manifest, and no active online backup
+    /// hold (`ADR-0040`, `ADR-0051`), rows are validated and streamed directly into sorted
+    /// deep-level (`LEVELS - 1`) `Tree::Rows` and `Tree::Keys` runs and installed atomically
+    /// through the manifest (skipping WAL row frames, memtable inserts, L0 flushes, and L0→L1
+    /// compaction) while preserving full crash atomicity and MVCC snapshot isolation. Otherwise
+    /// falls back to WAL-logged batched transactions of 5,000 rows each.
     ///
     /// # Errors
     ///
     /// `UnknownTable`, `Closed`, `Poisoned`, `DuplicateKey`, `ArityMismatch`, `TypeMismatch`,
-    /// `NullViolation`, `WriteConflict` (if a concurrent commit raced during a direct bulk load),
-    /// or a storage/manifest I/O error.
+    /// `NullViolation`, `WriteConflict` (if a concurrent commit or online backup hold raced during
+    /// a direct bulk load), or a storage/manifest I/O error.
     pub fn bulk_load(
         &self,
         table: TableId,
@@ -1008,6 +1009,14 @@ impl EngineInner {
             drop(gate);
             return self.bulk_load_batched(table, rows);
         };
+        // Avoid an unnecessary flushing checkpoint when a backup hold is already active.
+        if lock_manifest(&self.checkpoint.manifest)
+            .0
+            .has_active_holds()
+        {
+            drop(gate);
+            return self.bulk_load_batched(table, rows);
+        }
 
         // Bring all existing tables and manifest entries up to a clean checkpoint before
         // installing direct runs at `t0 + 1`.
@@ -1021,11 +1030,10 @@ impl EngineInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let (t0, load_ts, history, next_txn_id, still_ok) = {
-            let derived_empty = lock_manifest(&self.checkpoint.manifest)
-                .0
-                .current()
-                .derived
-                .is_empty();
+            let (derived_empty, backup_held) = {
+                let (m, _mrank) = lock_manifest(&self.checkpoint.manifest);
+                (m.current().derived.is_empty(), m.has_active_holds())
+            };
             let Some(section) = self.commit_section() else {
                 return Err(Error::Poisoned);
             };
@@ -1036,7 +1044,13 @@ impl EngineInner {
             let has_index = meta.indexes.values().any(|(ix, _)| ix.table == table);
             let cur_def_matches = meta.tables.get(&table).is_some_and(|m| m.def == def)
                 && !meta.lifecycle.table_dropped.contains_key(&table);
-            let ok = derived_empty && !has_index && cur_def_matches && lsm.can_bulk_load();
+            // ADR-0040 / ADR-0051: never bypass the WAL while an online backup holds an older
+            // manifest; fall back to WAL-logged `bulk_load_batched` instead.
+            let ok = derived_empty
+                && !backup_held
+                && !has_index
+                && cur_def_matches
+                && lsm.can_bulk_load();
             let t0 = Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire));
             (t0, t0.next(), section.history.clone(), meta.next_txn_id, ok)
         };
@@ -1101,7 +1115,12 @@ impl EngineInner {
         let installed_entry = {
             let (mut manifest, _mrank) = lock_manifest(&self.checkpoint.manifest);
             let previous = manifest.current();
-            if previous.checkpoint_ts != t0 || !previous.derived.is_empty() {
+            // Re-check active backup holds under the manifest mutex (strictly ordered with
+            // `Checkpointer::hold`, ADR-0040 / ADR-0051).
+            if previous.checkpoint_ts != t0
+                || !previous.derived.is_empty()
+                || manifest.has_active_holds()
+            {
                 return Err(Error::WriteConflict {
                     table,
                     target: rizzdb_core::ConflictTarget::Row(rizzdb_core::RowId::new(0)),

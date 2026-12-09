@@ -779,3 +779,85 @@ fn backup_after_ddl() {
     );
     drop(at_t);
 }
+
+/// A `bulk_load` onto an empty unindexed column-primary table that starts while an online
+/// backup holds an older manifest (`BackupPoint::Held`) must fall back to WAL-logged commits so
+/// the backup never straddles a WAL-less checkpoint (ADR-0040, ADR-0051).
+#[test]
+fn backup_with_bulk_load_between_hold_and_seal() {
+    let mut cfg = config();
+    cfg.column_primary_tables.push("bulk_col".to_owned());
+    let vfs = SimVfs::new(28);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let (bulk_col, _) = e.create_table(table("bulk_col")).unwrap();
+    insert(&e, t, 0..20);
+    e.checkpoint().unwrap();
+
+    e.set_backup_hook(Some(Arc::new(
+        move |e: &EngineInner, point: &BackupPoint| {
+            if *point == BackupPoint::Held {
+                let loaded = e.bulk_load(bulk_col, (0..200).map(|k| row(k, 1))).unwrap();
+                assert_eq!(loaded, 200);
+                insert(e, t, 20..25);
+            }
+        },
+    )));
+    let dest = SimVfs::new(29);
+    let report = e.backup(shared(&dest), BackupOptions::default()).unwrap();
+    e.set_backup_hook(None);
+
+    let at_t = e.read_at(report.backup_ts).unwrap();
+    let restored = Engine::open(shared(&dest), cfg).unwrap();
+    assert_eq!(restored.visible_ts(), report.backup_ts);
+    let now = restored.begin_read_only();
+    for tbl in [t, bulk_col] {
+        assert_eq!(now.scan(tbl).unwrap(), at_t.scan(tbl).unwrap());
+    }
+    assert_eq!(now.scan(bulk_col).unwrap().len(), 200);
+    assert_eq!(now.scan(t).unwrap().len(), 25);
+    drop(at_t);
+}
+
+/// Concurrent `Engine::backup` and `Engine::bulk_load` threads always yield a consistent,
+/// recoverable backup matching the source snapshot at `report.backup_ts` (ADR-0040, ADR-0051).
+#[test]
+fn backup_concurrent_with_bulk_load_recovers_exact_snapshot() {
+    let mut cfg = config();
+    for i in 0..8 {
+        cfg.column_primary_tables.push(format!("bulk_{i}"));
+    }
+    let vfs = SimVfs::new(30);
+    let e = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+    let (base, _) = e.create_table(table("base")).unwrap();
+    insert(&e, base, 0..10);
+
+    for i in 0..8u64 {
+        let (bulk_tbl, _) = e.create_table(table(&format!("bulk_{i}"))).unwrap();
+        let pin = e.begin_read_only(); // keeps `read_at(report.backup_ts)` above the horizon
+        let dest = SimVfs::new(100 + i);
+        let e_bulk = Arc::clone(&e);
+        let h = std::thread::spawn(move || {
+            match e_bulk.bulk_load(bulk_tbl, (0..1_000).map(|k| row(k, i))) {
+                Ok(n) => assert_eq!(n, 1_000),
+                Err(Error::WriteConflict { .. }) => {}
+                Err(other) => panic!("unexpected bulk_load error: {other:?}"),
+            }
+        });
+        let report = e.backup(shared(&dest), BackupOptions::default()).unwrap();
+        h.join().unwrap();
+
+        let at_t = e.read_at(report.backup_ts).unwrap();
+        let restored = Engine::open(shared(&dest), cfg.clone()).unwrap();
+        assert_eq!(restored.visible_ts(), report.backup_ts);
+        let now = restored.begin_read_only();
+        for tbl in [base, bulk_tbl] {
+            assert_eq!(
+                now.scan(tbl).unwrap(),
+                at_t.scan(tbl).unwrap(),
+                "round {i} table {tbl}"
+            );
+        }
+        drop((at_t, pin));
+    }
+}
