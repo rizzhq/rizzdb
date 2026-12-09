@@ -13,14 +13,13 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- *(No active milestone yet — choosing the next milestone after closing `MS-0018`.)*
+- [MS-0015 — Full-text search and facets at Tantivy scale](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md):
+  $O(\text{terms})$ incremental FTS updates (`ISS-0139`), lazy disk-backed FST & posting blocks
+  for sub-5 ms open (`ISS-0140`, done), Block-Max WAND exact top-K BM25 (`ISS-0141`), automaton
+  typo search & SQL FTS predicate (`ISS-0142`).
 
 ## Next
 
-- [MS-0015 — Full-text search and facets at Tantivy scale](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md):
-  $O(\text{terms})$ incremental FTS updates (`ISS-0139`), lazy disk-backed FST & posting blocks
-  for sub-5 ms open (`ISS-0140`), Block-Max WAND exact top-K BM25 (`ISS-0141`), FST Levenshtein
-  typo search & SQL FTS predicate (`ISS-0142`).
 - [MS-0016 — Observability OTel rollups, ingest and time-series compression](milestones/0016-observability-otel-rollups-ingest-and-time.md):
   SQL-pushed OTel `overview()` rollup (`ISS-0143`), batched OTLP ingest & adaptive WAL sizing
   (`ISS-0144`), delta-of-delta timestamp/metric encoding & Zstd (`ISS-0145`).

@@ -972,6 +972,69 @@ fn phase58_persistent_fulltext_index_ddl_dml_reopen_and_crash_rebuild() {
     assert!(remaining_fts.is_empty(), "DROP INDEX must remove .fts file");
 }
 
+#[test]
+fn fts_patch_skips_unindexed_columns_and_updates_indexed_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    db.execute(
+        "CREATE TABLE products (
+            id INT PRIMARY KEY,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            stock INT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO products VALUES
+            (1, 'NordTech Pro Laptop', 'OLED 64GB USB-C', 10),
+            (2, 'Aether Studio Monitor', 'QD-OLED 240Hz', 5)",
+    )
+    .unwrap();
+    db.execute("CREATE FULLTEXT INDEX idx_prod_fts ON products (title, body)")
+        .unwrap();
+
+    let mem_before = db.fts_stats("idx_prod_fts").unwrap().memory_bytes;
+    // Updating only the unindexed `stock` column leaves FTS untouched (no delta/tombstone growth).
+    db.execute("UPDATE products SET stock = 7 WHERE id = 1")
+        .unwrap();
+    let mem_after_stock = db.fts_stats("idx_prod_fts").unwrap().memory_bytes;
+    assert_eq!(mem_after_stock, mem_before);
+    let r = db.fts_search("idx_prod_fts", "nordtech", 10).unwrap();
+    assert_eq!(r.total_hits, 1);
+    assert_eq!(r.rows.row(0).get_i64("stock").unwrap(), Some(7));
+
+    // Updating an indexed text column updates FTS immediately and persists cleanly on reopen.
+    db.execute("UPDATE products SET title = 'Quantum Mechanical Keyboard' WHERE id = 1")
+        .unwrap();
+    assert_eq!(
+        db.fts_search("idx_prod_fts", "nordtech", 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    let r_new = db.fts_search("idx_prod_fts", "quantum", 10).unwrap();
+    assert_eq!(r_new.total_hits, 1);
+    assert_eq!(r_new.rows.row(0).get_i64("id").unwrap(), Some(1));
+    assert_eq!(r_new.rows.row(0).get_i64("stock").unwrap(), Some(7));
+    db.close().unwrap();
+
+    let db2 = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    assert_eq!(
+        db2.fts_search("idx_prod_fts", "quantum", 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+    assert_eq!(
+        db2.fts_search("idx_prod_fts", "nordtech", 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    db2.close().unwrap();
+}
+
 /// A facet query restricted to a full-text match counts exactly the matching rows on every path,
 /// and `facet_rows` lists them sorted, paged, or by relevance.
 #[test]
