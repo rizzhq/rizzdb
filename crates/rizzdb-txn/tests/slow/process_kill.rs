@@ -7,7 +7,6 @@
 //! rebuilt indexes against the row store. This checks
 //! real `fsync`, `rename` and directory semantics, not power loss (that is `SimVfs`'s job).
 
-#![cfg(unix)]
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
 // The harness keeps its acknowledgement files and the temporary directory outside the engine,
@@ -31,9 +30,10 @@ use rizzdb_log::{DurableConfig, StdVfs};
 use rizzdb_model::seed;
 use rizzdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, WorkerPool};
 
-const TEST_NAME: &str = "process_kill_keeps_acknowledged_commits";
-const TEST_NAME_LSM: &str = "process_kill_keeps_acknowledged_commits_with_lsm";
-const TEST_NAME_COLUMN: &str = "process_kill_keeps_acknowledged_commits_with_column_tables";
+const TEST_NAME: &str = "process_kill::process_kill_keeps_acknowledged_commits";
+const TEST_NAME_LSM: &str = "process_kill::process_kill_keeps_acknowledged_commits_with_lsm";
+const TEST_NAME_COLUMN: &str =
+    "process_kill::process_kill_keeps_acknowledged_commits_with_column_tables";
 const ROLE_VAR: &str = "RIZZDB_PROCESS_KILL_CHILD";
 const ITERATIONS: usize = 20;
 /// A normal run takes about 2 s; reaching the cap fails the test.

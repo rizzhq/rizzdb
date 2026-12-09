@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Run the full issue-close verification matrix from AGENTS.md in one command.
+"""Run the pre-push or full issue-close verification matrix from AGENTS.md in one command.
 
 Usage:
-    scripts/check-closeout.py [--fast] [--differentials] [--dry-run]
+    scripts/check-closeout.py [--pre-push | --fast | --differentials] [--dry-run]
 
-`--fast` skips the two alternate-mode workspace test runs (`RIZZDB_LSM_TINY=1` and
-`RIZZDB_STORAGE=column`), which are the slowest steps and also run in CI's nightly workflow.
+`--pre-push` runs the fast local pre-push gate (`fmt`, `clippy --all-targets`, cached
+`xtask check-disallowed`, `records check`, and scoped `--profile ci` tests excluding
+`rizzdb-bench`); CI `fast` additionally checks `--lib --bins`, `cargo doc`, uncached `xtask`,
+and `frontend`.
+`--fast` runs the full closeout matrix except the two alternate-mode workspace test runs
+(`RIZZDB_LSM_TINY=1` and `RIZZDB_STORAGE=column`), which also run in CI's nightly workflow.
 `--differentials` runs only the release differentials command, dynamically scoped to the exact
 crates and test binaries selected by `[profile.differentials]` in `.config/nextest.toml`.
 `--dry-run` prints the commands without executing them.
@@ -33,6 +37,17 @@ PER_CRATE = (
     "rizzdb-model",
 )
 
+CI_NEXTEST_CMD = [
+    "cargo",
+    "nextest",
+    "run",
+    "--workspace",
+    "--exclude",
+    "rizzdb-bench",
+    "--profile",
+    "ci",
+]
+
 
 def differentials_targets(config_path: Path = NEXTEST_CONFIG) -> tuple[list[str], bool, list[str]]:
     """Parse `[profile.differentials]` from `.config/nextest.toml`.
@@ -45,7 +60,6 @@ def differentials_targets(config_path: Path = NEXTEST_CONFIG) -> tuple[list[str]
     if marker not in text:
         raise ValueError(f"{marker} not found in {config_path}")
     section = text.split(marker, 1)[1]
-    # Stop at the next TOML table header if another profile is added after `differentials`.
     next_header = re.search(r"^\[", section, re.MULTILINE)
     if next_header is not None:
         section = section[: next_header.start()]
@@ -84,8 +98,22 @@ def differentials_cmd(config_path: Path = NEXTEST_CONFIG) -> list[str]:
 def steps(
     fast: bool,
     differentials_only: bool = False,
+    pre_push: bool = False,
 ) -> list[tuple[str, list[str], dict[str, str]]]:
-    """Return `(label, argv, extra_env)` tuples for the closeout verification matrix."""
+    """Return `(label, argv, extra_env)` tuples for the verification matrix."""
+    if pre_push:
+        return [
+            ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
+            (
+                "clippy (all targets)",
+                ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+                {},
+            ),
+            ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], {}),
+            ("records check", [sys.executable, "scripts/records.py", "check"], {}),
+            ("nextest (ci)", list(CI_NEXTEST_CMD), {}),
+        ]
+
     diff_step = ("nextest (release differentials)", differentials_cmd(), {})
     if differentials_only:
         return [diff_step]
@@ -107,7 +135,7 @@ def steps(
             ["cargo", "clippy", "--workspace", "--all-targets", "--release", "--", "-D", "warnings"],
             {},
         ),
-        ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], {}),
+        ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], {"XTASK_NO_CACHE": "1"}),
         ("records check", [sys.executable, "scripts/records.py", "check"], {}),
         ("rustdoc (default)", ["cargo", "doc", "--workspace", "--no-deps"], {"RUSTDOCFLAGS": "-D warnings"}),
         (
@@ -154,8 +182,14 @@ def steps(
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--fast", action="store_true", help="skip RIZZDB_LSM_TINY and RIZZDB_STORAGE=column runs")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--pre-push",
+        action="store_true",
+        help="run the fast local pre-push gate (fmt, clippy, cached xtask, records, scoped ci nextest)",
+    )
+    mode.add_argument("--fast", action="store_true", help="skip RIZZDB_LSM_TINY and RIZZDB_STORAGE=column runs")
+    mode.add_argument(
         "--differentials",
         action="store_true",
         help="run only the scoped release differentials step",
@@ -164,7 +198,11 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     total_start = time.monotonic()
-    for label, cmd, extra_env in steps(args.fast, differentials_only=args.differentials):
+    for label, cmd, extra_env in steps(
+        args.fast,
+        differentials_only=args.differentials,
+        pre_push=args.pre_push,
+    ):
         prefix = " ".join(f"{k}={v!r}" for k, v in extra_env.items())
         shown = f"{prefix} {' '.join(cmd)}".strip()
         print(f"==> {label}: {shown}", flush=True)

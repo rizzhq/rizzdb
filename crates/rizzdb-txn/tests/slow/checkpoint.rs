@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-mod common;
+use crate::common;
 
 use rizzdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexId, Result, Row, RowId, TableDefInput, TableId,

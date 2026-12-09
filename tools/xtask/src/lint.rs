@@ -12,10 +12,12 @@
 use crate::tokens::{
     Item, Kind, Tok, attr_args, direct, has_feature, items, lex, named, path_sep, test_only,
 };
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 type Res<T> = Result<T, String>;
 /// A rule: the lines of a file it reports.
@@ -700,9 +702,28 @@ fn crate_srcs(root: &Path) -> Res<Vec<PathBuf>> {
 
 struct Lint<'a> {
     root: &'a Path,
+    rust_cache: RefCell<HashMap<PathBuf, Rc<Source>>>,
 }
 
-impl Lint<'_> {
+impl<'a> Lint<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            rust_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn rust(&self, path: &Path) -> Res<Rc<Source>> {
+        if let Some(src) = self.rust_cache.borrow().get(path) {
+            return Ok(Rc::clone(src));
+        }
+        let src = Rc::new(Source::rust(self.root, path)?);
+        self.rust_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), Rc::clone(&src));
+        Ok(src)
+    }
+
     /// Runs `rule` on the fixtures and requires exactly their `// VIOLATION:` lines. Returns
     /// `hits/expected` for the summary line.
     fn fixture(&self, name: &str, fixtures: &[&str], rule: Rule<'_>) -> Res<String> {
@@ -742,7 +763,7 @@ impl Lint<'_> {
     fn scan(&self, paths: &[PathBuf], message: &str, rule: Rule<'_>) -> Res<()> {
         let mut report = Vec::new();
         for path in paths {
-            let src = Source::rust(self.root, path)?;
+            let src = self.rust(path)?;
             report.extend(rule(&src).into_iter().map(|l| src.report(l)));
         }
         if report.is_empty() {
@@ -780,6 +801,16 @@ impl Lint<'_> {
         if expected == 0 {
             return Err("clippy.toml lists no disallowed path".into());
         }
+        let stamp_path = self.root.join("target/xtask-clippy-fixture.stamp");
+        let stamp = self.clippy_fixture_stamp(&toml)?;
+        let no_cache = std::env::var_os("XTASK_NO_CACHE").is_some_and(|v| !v.is_empty());
+        if !no_cache && std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+        {
+            println!(
+                "check-disallowed: ok ({expected}/{expected} methods and types flagged, cached)"
+            );
+            return Ok(());
+        }
         let (ok, output) = self.cargo(
             &self.root.join("tests/fixtures/disallowed"),
             &["clippy", "--quiet", "--", "-D", "warnings"],
@@ -808,8 +839,38 @@ impl Lint<'_> {
                 "expected {expected} disallowed-method/type errors, got {flagged} (clippy passed: {ok})\n{output}"
             ));
         }
+        if let Some(parent) = stamp_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::write(&stamp_path, &stamp);
+        }
         println!("check-disallowed: ok ({flagged}/{expected} methods and types flagged)");
         Ok(())
+    }
+
+    /// Deterministic FNV-1a fingerprint over every file that can change the `clippy.toml` fixture
+    /// check's outcome.
+    fn clippy_fixture_stamp(&self, clippy_toml: &str) -> Res<String> {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(clippy_toml.as_bytes());
+        for rel in [
+            "rust-toolchain.toml",
+            "tests/fixtures/disallowed/Cargo.toml",
+            "tests/fixtures/disallowed/Cargo.lock",
+            "tests/fixtures/disallowed/src/main.rs",
+        ] {
+            let data = std::fs::read(self.root.join(rel))
+                .map_err(|e| format!("cannot read {rel}: {e}"))?;
+            mix(&data);
+        }
+        Ok(format!("{h:016x}\n"))
     }
 
     fn slot(&self) -> Res<()> {
@@ -1166,7 +1227,7 @@ impl Lint<'_> {
         let txn = files(&[self.root.join("crates/rizzdb-txn/src")], &is_rust)?;
         let (mut report, mut locks_seen) = (Vec::new(), false);
         for path in &txn {
-            let src = Source::rust(self.root, path)?;
+            let src = self.rust(path)?;
             let (found, seen) = lock_reexports(&src);
             report.extend(
                 found
@@ -1257,7 +1318,7 @@ impl Lint<'_> {
 
 /// Runs every rule; the error is the first failing rule's report.
 pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
-    let lint = Lint { root };
+    let lint = Lint::new(root);
     lint.clippy_config()?;
     lint.slot()?;
     lint.dispatch()?;
@@ -1286,7 +1347,7 @@ mod tests {
     #[test]
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let lint = Lint { root: &root };
+        let lint = Lint::new(&root);
         let cases: [(&str, &[&str], Rule<'_>); 12] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -1353,7 +1414,7 @@ mod tests {
     #[test]
     fn a_fixture_must_be_reported_exactly() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let lint = Lint { root: &root };
+        let lint = Lint::new(&root);
         // A rule that reports nothing, and a rule that reports an unmarked line, both fail.
         assert!(
             lint.fixture("slot", &["slot/reads.rs"], &|_| BTreeSet::new())

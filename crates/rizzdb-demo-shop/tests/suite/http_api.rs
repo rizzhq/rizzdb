@@ -7,7 +7,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 use rizzdb_demo_shop::http::DemoHttpServer;
-use rizzdb_demo_shop::seed::{Scale, open_or_create, seed_database};
+use rizzdb_demo_shop::seed::{Scale, ensure_schema, open_or_create, seed_database};
 use rizzdb_demo_shop::shop::ShopApp;
 use serde_json::json;
 
@@ -741,7 +741,7 @@ fn demo_shop_end_to_end_disjunctive_facets_typeahead_checkout_and_analytics() {
 fn memory_endpoint_reports_rss_the_open_time_and_a_stable_instance_id() {
     let dir = tempfile::tempdir().unwrap();
     let (db, events) = open_or_create(dir.path()).unwrap();
-    seed_database(&db, &events, Scale::Small).unwrap();
+    ensure_schema(&db).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv = DemoHttpServer::bind("127.0.0.1:0", Arc::clone(&app)).unwrap();
     // The first recorded open time is the one reported (the only test of this binary that
@@ -774,7 +774,7 @@ fn missing_assets_directory_returns_503_fallback_while_api_stays_up() {
     let dir = tempfile::tempdir().unwrap();
     let missing_assets = dir.path().join("nonexistent-assets");
     let (db, events) = open_or_create(dir.path()).unwrap();
-    seed_database(&db, &events, Scale::Small).unwrap();
+    ensure_schema(&db).unwrap();
     let app = Arc::new(ShopApp::new(db, events).unwrap());
     let srv =
         DemoHttpServer::bind_with_assets("127.0.0.1:0", Arc::clone(&app), missing_assets).unwrap();

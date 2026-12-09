@@ -3,7 +3,6 @@
 //! gets `DatabaseLocked` in the same process or another one, on `StdVfs` and `SimVfs`; the
 //! lock file is never deleted.
 
-#![cfg(unix)]
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
 // The harness owns its temporary directories and spawns its own threads (std::fs, scoped
@@ -19,7 +18,7 @@ use rizzdb_log::{LOCK_FILE, SimVfs, StdVfs, Vfs};
 use rizzdb_txn::{Engine, EngineConfig};
 
 const CHILD_VAR: &str = "RIZZDB_DIR_LOCK_CHILD";
-const CHILD_TEST: &str = "child_process_open_is_locked";
+const CHILD_TEST: &str = "dir_lock::child_process_open_is_locked";
 
 /// A temporary directory removed on drop.
 struct TempDir(PathBuf);

@@ -30,3 +30,4 @@ are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
 
+- 2026-12-09 (ISS-t47s): clippy.toml lists rand 0.9 paths (rand::rng, rand::random_range, rand::random_bool, rand::random_iter, rand::SeedableRng::from_os_rng) that emit harmless noise warnings during workspace clippy now that workspace crates no longer depend on rand 0.9 (only tests/fixtures/disallowed uses rand 0.9); decide whether to keep them for future rand 0.9 protection or align clippy.toml + tests/fixtures/disallowed with the active rand version.

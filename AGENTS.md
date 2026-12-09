@@ -54,19 +54,28 @@
 ## Commands
 
 Setup (once): `cargo install cargo-nextest --locked`. The toolchain is pinned in `rust-toolchain.toml`.
+Optional faster linking locally (CI already uses `mold`): install `mold` or `lld` and export
+`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"` (do not hardcode
+a linker in `.cargo/config.toml` so clean machines without `mold` still build).
 For the script lint: `pip install ruff==0.16.9 shellcheck-py` (`shellcheck` is missing in the cloud
 environment: there `CHECK_SCRIPTS_SKIP_SHELLCHECK=1`, and claims say "shellcheck not run").
 
-Before every push (a few minutes; CI runs the same on code pushes):
+Integration tests are consolidated into grouped binaries (`tests/fast/main.rs`, `tests/diff/main.rs`,
+`tests/slow/main.rs`, or `tests/suite/main.rs`; only tests needing a custom `#[global_allocator]` or
+standalone release differential binary stay top-level) — add new integration test modules to an
+existing binary rather than adding new top-level `tests/*.rs` crates.
+
+Before every push (fast local gate via `scripts/check-closeout.py --pre-push`; CI `fast` also runs
+`clippy --lib --bins`, `cargo doc --workspace --no-deps`, uncached `xtask`, and `frontend` — run
+those locally too when changing public docs/API or `#[cfg(feature = "testing")]`):
 
 ```bash
+scripts/check-closeout.py --pre-push   # runs the 5 fast checks below
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --lib --bins -- -D warnings   # no dev-dependency, so no `testing` feature
-cargo xtask check-disallowed
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-scripts/records.py check   # issues, ADRs, and suggestion box (prints open suggestion count)
-cargo nextest run --workspace --profile ci   # fast tier: skips bench/stress/slow_ tests, fails tests > 15 s (.config/nextest.toml)
+cargo xtask check-disallowed           # caches clippy.toml fixture hash in target/; set XTASK_NO_CACHE=1 to force
+scripts/records.py check               # issues, ADRs, and suggestion box (prints open suggestion count)
+cargo nextest run --workspace --exclude rizzdb-bench --profile ci   # fast tier, fails tests > 15 s (.config/nextest.toml)
 ```
 
 Full checks, once at issue close (run all at once via `scripts/check-closeout.py`, or in CI via

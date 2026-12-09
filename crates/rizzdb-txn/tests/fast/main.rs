@@ -1,0 +1,29 @@
+//! Consolidated `fast` integration test binary.
+mod background_errors;
+mod backup;
+mod batch_stream;
+mod carry_forward;
+#[path = "../common/mod.rs"]
+mod common;
+#[cfg(unix)]
+mod dir_lock;
+mod drops;
+mod engine_close;
+mod horizons;
+mod index;
+mod index_build;
+mod keys;
+mod lsm;
+mod lsm_storage;
+mod maintenance;
+mod maintenance_driver;
+mod manifest_log;
+mod open_run_files;
+mod patch;
+mod persisted_decisions;
+mod persisted_recovery;
+mod persisted_writes;
+mod read_errors;
+mod recovery_v2;
+mod storage_policy;
+mod touched_apply;
