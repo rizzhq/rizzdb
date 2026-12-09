@@ -5,15 +5,22 @@ Usage:
     scripts/check-closeout.py [--pre-push | --fast | --differentials] [--from STEP] [--dry-run]
 
 Modes (ordered fail-fast from quickest static/lint checks to heaviest test suites):
-- `--pre-push`: fast local pre-push gate (~2 min): `fmt`, `records check`, cached `xtask`,
+- `--pre-push`: fast local pre-push gate: `fmt`, `records check`, cached `xtask`,
   `clippy --all-targets`, and `nextest --exclude rizzdb-bench --profile ci`.
-- `--fast`: fast local issue-close gate (~3-4 min): all CI/static/feature/doc/loom/plain/release-clippy
-  checks plus `nextest --profile ci`, skipping slow debug workspace crash-loops, release
-  differentials, `RIZZDB_LSM_TINY=1`, and `RIZZDB_STORAGE=column` (all covered by `nightly.yml`).
-- default (no mode flag): full local closeout matrix including `nextest --workspace`, scoped
-  release differentials, `RIZZDB_LSM_TINY=1`, and `RIZZDB_STORAGE=column`.
+- `--fast`: fast local issue-close gate (dev profile only — no cold `--release` builds):
+  `fmt`, `records check`, uncached `xtask`, `clippy --all-targets`, `clippy --lib --bins`,
+  `rustdoc (default)`, `cargo check -p rizzdb --no-default-features`, `doctests`, and
+  `nextest --profile ci`. Heavy release/per-crate/nightly matrices (`loom`, `check-bench-plain`,
+  `clippy --release`, `PER_CRATE`, slow workspace tests, differentials, `lsm-tiny`,
+  `storage-column`) stay in the default full closeout and `nightly.yml`.
+- default (no mode flag): full local closeout matrix including per-crate checks, `loom`,
+  `check-bench-plain`, `rustdoc --all-features`, `clippy --release`, `nextest --workspace`,
+  scoped release differentials, `RIZZDB_LSM_TINY=1`, and `RIZZDB_STORAGE=column`.
 - `--differentials`: only the scoped release differentials command selected by
   `[profile.differentials]` in `.config/nextest.toml`.
+
+On Linux `x86_64`, when neither `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` nor `RUSTFLAGS`
+is set, the script automatically enables `-C link-arg=-fuse-ld=mold` (or `lld`) if installed.
 
 Use `--from STEP` (case-insensitive substring match against step labels) to resume after fixing a
 failure without re-running earlier steps, and `--dry-run` to print the plan without executing it.
@@ -23,14 +30,18 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NEXTEST_CONFIG = ROOT / ".config" / "nextest.toml"
+LINUX_X86_RUSTFLAGS_VAR = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
 
 PER_CRATE = (
     "rizzdb-base",
@@ -55,6 +66,36 @@ CI_NEXTEST_CMD = [
 ]
 
 Step = tuple[str, list[str], dict[str, str]]
+
+
+def detect_fast_linker_env(
+    base_env: Mapping[str, str],
+    extra_env: Mapping[str, str],
+    *,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> tuple[dict[str, str], str | None]:
+    """Return `(env_additions, linker_name)` to enable `mold` or `lld` on Linux `x86_64`.
+
+    Leaves `RUSTFLAGS` untouched whenever the caller or step already sets `RUSTFLAGS` or
+    `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS`, or on non-Linux/non-`x86_64` hosts.
+    """
+    plat = sys.platform if sys_platform is None else sys_platform
+    arch = platform.machine() if machine is None else machine
+    if plat != "linux" or arch != "x86_64":
+        return {}, None
+    if (
+        LINUX_X86_RUSTFLAGS_VAR in base_env
+        or LINUX_X86_RUSTFLAGS_VAR in extra_env
+        or "RUSTFLAGS" in base_env
+        or "RUSTFLAGS" in extra_env
+    ):
+        return {}, None
+    for linker in ("mold", "lld"):
+        if which(linker) is not None:
+            return {LINUX_X86_RUSTFLAGS_VAR: f"-C link-arg=-fuse-ld={linker}"}, linker
+    return {}, None
 
 
 def differentials_targets(config_path: Path = NEXTEST_CONFIG) -> tuple[list[str], bool, list[str]]:
@@ -126,8 +167,9 @@ def steps(
     if differentials_only:
         return [diff_step]
 
-    # Fail-fast prefix shared by `--fast` and full closeout: cheapest static, feature, and
-    # compilation gates run before multi-minute test matrices.
+    # Fail-fast dev-profile prefix shared by `--fast` and full closeout: covers every CI `fast`
+    # Rust gate plus `--no-default-features` and doctests without triggering cold `--release`
+    # builds.
     plan: list[Step] = [
         ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
         ("records check", [sys.executable, "scripts/records.py", "check"], {}),
@@ -142,17 +184,29 @@ def steps(
             ["cargo", "clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"],
             {},
         ),
+        ("rustdoc (default)", ["cargo", "doc", "--workspace", "--no-deps"], {"RUSTDOCFLAGS": "-D warnings"}),
         (
             "cargo check -p rizzdb --no-default-features",
             ["cargo", "check", "-p", "rizzdb", "--no-default-features", "--all-targets"],
             {},
         ),
+        ("doctests", ["cargo", "test", "--doc", "--workspace"], {}),
     ]
+
+    if fast:
+        plan.append(("nextest (ci)", list(CI_NEXTEST_CMD), {}))
+        return plan
+
     for crate in PER_CRATE:
         plan.append((f"cargo check -p {crate}", ["cargo", "check", "-p", crate, "--all-targets"], {}))
 
     plan.extend(
         [
+            (
+                "rustdoc (all features)",
+                ["cargo", "doc", "--workspace", "--no-deps", "--all-features"],
+                {"RUSTDOCFLAGS": "-D warnings"},
+            ),
             (
                 "loom tests",
                 [
@@ -171,27 +225,11 @@ def steps(
                 {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
             ),
             ("check-bench-plain", [sys.executable, "scripts/check-bench-plain.py"], {}),
-            ("doctests", ["cargo", "test", "--doc", "--workspace"], {}),
-            ("rustdoc (default)", ["cargo", "doc", "--workspace", "--no-deps"], {"RUSTDOCFLAGS": "-D warnings"}),
-            (
-                "rustdoc (all features)",
-                ["cargo", "doc", "--workspace", "--no-deps", "--all-features"],
-                {"RUSTDOCFLAGS": "-D warnings"},
-            ),
             (
                 "clippy (release)",
                 ["cargo", "clippy", "--workspace", "--all-targets", "--release", "--", "-D", "warnings"],
                 {},
             ),
-        ]
-    )
-
-    if fast:
-        plan.append(("nextest (ci)", list(CI_NEXTEST_CMD), {}))
-        return plan
-
-    plan.extend(
-        [
             ("nextest (workspace)", ["cargo", "nextest", "run", "--workspace"], {}),
             diff_step,
             ("nextest (RIZZDB_LSM_TINY=1)", ["cargo", "nextest", "run", "--workspace"], {"RIZZDB_LSM_TINY": "1"}),
@@ -228,7 +266,7 @@ def main(argv: list[str]) -> int:
     mode.add_argument(
         "--fast",
         action="store_true",
-        help="run all fast/static/doc/loom/plain/release-clippy gates + ci nextest (skip heavy nightly matrices)",
+        help="run fast dev-profile local closeout (all CI fast Rust checks + --no-default-features + doctests + ci nextest)",
     )
     mode.add_argument(
         "--differentials",
@@ -255,15 +293,31 @@ def main(argv: list[str]) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    _, detected_linker = detect_fast_linker_env(os.environ, {})
+    if detected_linker is not None:
+        print(f"note: using fast linker '{detected_linker}'", flush=True)
+    elif (
+        sys.platform == "linux"
+        and platform.machine() == "x86_64"
+        and LINUX_X86_RUSTFLAGS_VAR not in os.environ
+        and "RUSTFLAGS" not in os.environ
+    ):
+        print(
+            "note: neither mold nor lld found on PATH; using default ld (linking will be slower)",
+            flush=True,
+        )
+
     total_start = time.monotonic()
     for label, cmd, extra_env in plan:
-        prefix = " ".join(f"{k}={v!r}" for k, v in extra_env.items())
+        linker_env, _ = detect_fast_linker_env(os.environ, extra_env)
+        effective_extra = {**linker_env, **extra_env}
+        prefix = " ".join(f"{k}={v!r}" for k, v in effective_extra.items())
         shown = f"{prefix} {' '.join(cmd)}".strip()
         print(f"==> {label}: {shown}", flush=True)
         if args.dry_run:
             continue
         env = os.environ.copy()
-        env.update(extra_env)
+        env.update(effective_extra)
         t0 = time.monotonic()
         res = subprocess.run(cmd, cwd=ROOT, env=env, check=False)
         elapsed = time.monotonic() - t0
